@@ -130,7 +130,7 @@ auth = "subscription"
 def seed_sandbox_files(root: Path) -> None:
     """Seed the ADR-0018 artifacts a healthy interactive setup has: an untracked
     devcontainer spec and the git info/exclude entries."""
-    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=doctor.pi.project_image_name(root)))
+    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=doctor.project_image_name(root)))
     info_dir = root / ".git" / "info"
     info_dir.mkdir(parents=True, exist_ok=True)
     (info_dir / "exclude").write_text("/.devcontainer\n/.booley\n", encoding="utf-8")

@@ -16,7 +16,7 @@ from booley.harness.setup import git_hooks
 from booley.harness.setup.common import InitContext
 from booley.projects import inventory
 from booley.runtime import session_runtime as sr
-from booley.runtime.image_lifecycle import Diagnostic, ImageCleanup
+from booley.runtime.images.image_lifecycle import Diagnostic, ImageCleanup
 from tests.conftest import symlink_or_skip, use_terminal_stdin
 from tests.docker_cli_guard import docker_cli_absent, docker_cli_answers
 from tests.harness.init_agent_support import (

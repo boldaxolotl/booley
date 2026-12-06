@@ -20,6 +20,7 @@ from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import authority
 from booley.runtime import devcontainer as dc
 from booley.runtime import inspection, session_issuance
+from booley.runtime.images import image_identity
 from booley.runtime.runtime_context import RuntimeLocation
 
 
@@ -55,12 +56,8 @@ def _fake_runtime_transport(monkeypatch):
         "inspection_error": None,
         "listing_error": False,
     }
-    host_identity = inspection.image_identity.BooleyBuildIdentity(
-        "1.0", "abc123", None, "wheel-source"
-    )
-    monkeypatch.setattr(
-        inspection.image_identity, "current_host_build_identity", lambda: host_identity
-    )
+    host_identity = image_identity.BooleyBuildIdentity("1.0", "abc123", None, "wheel-source")
+    monkeypatch.setattr(image_identity, "current_host_build_identity", lambda: host_identity)
 
     def run(argv, **kwargs):
         calls.append((list(argv), kwargs))
@@ -208,7 +205,7 @@ def test_malformed_spec_returns_independent_configuration_and_issuance_failures(
 def test_doctor_issuance_owner_reports_alias_probe_failure_without_mutation(
     issued_environment, monkeypatch
 ):
-    from booley.runtime import project_image
+    from booley.runtime.images import project_image
 
     request, _observations, _calls = issued_environment
     project = request.project_root

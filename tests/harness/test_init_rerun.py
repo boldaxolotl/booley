@@ -37,12 +37,12 @@ from booley.core.booley_dir import reset_cache
 from booley.harness import init_cmd
 from booley.harness.setup import interactive as interactive_init
 from booley.harness.setup.common import InitContext
-from booley.runtime import project_image as pi
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
 from booley.runtime.git import add_git_excludes
-from booley.runtime.image_lifecycle import LifecycleResult
-from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
+from booley.runtime.images import project_image as pi
+from booley.runtime.images.image_lifecycle import LifecycleResult
+from booley.runtime.images.image_lifecycle import Status as ImageLifecycleStatus
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from tests.conftest import symlink_or_skip, use_terminal_stdin
 from tests.docker_host_support import fake_docker_host
@@ -435,7 +435,7 @@ def test_curated_override_advisory(repo, monkeypatch, capsys, base_packages):
         '[sandbox]\npip_requirements = ["requirements.txt"]\n'
     )
     (repo / "requirements.txt").write_text("cocotb==1.5.1\nnumpy==2.0\n")
-    monkeypatch.setattr(pi, "base_image_packages", lambda *_a, **_k: base_packages)
+    monkeypatch.setattr(init_cmd, "base_image_packages", lambda *_a, **_k: base_packages)
 
     assert _run_full_init(repo) == 0
 

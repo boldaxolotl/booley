@@ -19,7 +19,7 @@ from tests.fake_docker_executable import (
 )
 from tests.subprocess_budget import run_bounded_child
 
-from booley.runtime import docker_base_contract
+from booley.runtime.images import docker_base_contract
 
 _SCRIPT = Path(".github/scripts/docker_base_contract.py").resolve()
 _MANIFEST = Path("src/booley/data/docker/stable-base-inputs.txt")

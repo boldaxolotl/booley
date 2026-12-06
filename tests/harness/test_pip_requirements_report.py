@@ -12,7 +12,8 @@ from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
 from booley.harness.setup.common import InitContext
-from booley.runtime import image_lifecycle as lifecycle
+from booley.runtime.images import build_execution
+from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.version_attribution import VersionOrigin
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.harness.test_image_lifecycle import pin_image_inputs
@@ -56,7 +57,7 @@ def test_init_check_warns_once_through_real_planning(
         "version_attribution",
         SimpleNamespace(origin=VersionOrigin.DISTRIBUTION, version="0.2.6"),
     )
-    monkeypatch.setattr(harness_lifecycle, "embedded_official_release", lambda: True)
+    monkeypatch.setattr(build_execution, "embedded_official_release", lambda: True)
     pin_image_inputs(monkeypatch, contracts=lifecycle.ImageBuildContracts("a" * 64, "b" * 64))
 
     init_cmd._reconcile_initialized_image(InitContext(project_root=root, check_only=True))

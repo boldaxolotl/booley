@@ -21,7 +21,7 @@ from booley.projects.image_keepers import (
 )
 from booley.runtime import host_docker as docker
 from booley.runtime import project_resources
-from booley.runtime.image_lifecycle import sweep_absent_owned_images
+from booley.runtime.images import sweep_absent_owned_images
 from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from booley.runtime.path_absence import path_is_gone
@@ -89,7 +89,7 @@ def forget_project(
                 with inventory.locked_protected_roots() as roots:
                     sweep_absent_owned_images(roots())
                 return forgotten, outcomes[0], purged
-            from booley.runtime.image_lifecycle import TAG_RETAINED, cleanup_owned_images
+            from booley.runtime.images import TAG_RETAINED, cleanup_owned_images
 
             for line in cleanup_owned_images(forgotten):
                 # A still-tagged image is already in forget's leftover table.
@@ -189,7 +189,7 @@ def prune_keepers(confirm: str | None = None) -> PruneResult:
                     )
                     return result
                 _apply(result, roots)
-                from booley.runtime.image_lifecycle import cleanup_owned_images
+                from booley.runtime.images import cleanup_owned_images
 
                 result.retained.extend(cleanup_owned_images())
                 return result

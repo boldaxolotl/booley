@@ -16,7 +16,7 @@ from booley.harness.terminal_status import LineStatus, section_header, status_li
 from booley.presentation.colors import green, red, yellow
 from booley.runtime.guarded_write import replace_regular_file
 from booley.runtime.host_install import HostInstallationError, register_host_installation
-from booley.runtime.image_lifecycle import Intent
+from booley.runtime.images import Intent
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from booley.runtime.paths import skills_dir
 from booley.runtime.qa_skill_selection import QaSkillSelectionError

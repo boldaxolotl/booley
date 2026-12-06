@@ -481,8 +481,10 @@ def _deny(_path: Path) -> os.stat_result:
 
 
 def _current_image(project: Path) -> init_cmd.LifecycleResult:
+    from booley.config.sandbox import project_image_name
+
     return init_cmd.LifecycleResult(
-        selected_reference=init_cmd.pi.project_image_name(project),
+        selected_reference=project_image_name(project),
         selected_id=SANDBOX_IMAGE_ID,
         status=init_cmd.ImageLifecycleStatus.CURRENT,
     )

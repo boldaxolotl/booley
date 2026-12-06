@@ -146,10 +146,22 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D26", "booley.audit.core_tree_inspection", "booley.harness.init_cmd", "seed.py"),
         ("D26", "booley.runtime.core_repository_hygiene", "booley.harness.booley", "seed.py"),
         ("D26", "booley.runtime.core_resolution", "booley.presentation.colors", "seed.py"),
-        ("D26", "booley.runtime.project_image", "booley.harness.setup.common", "seed.py"),
+        ("D26", "booley.runtime.images.project_image", "booley.harness.setup.common", "seed.py"),
         ("D26", "booley.mcp.server_inspection", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.flows.runtime_reality", "booley.harness.init_cmd", "seed.py"),
         ("D26", "booley.flows.fpga.vivado_startup", "booley.harness.booley", "seed.py"),
+        (
+            "D43",
+            "booley.runtime.images.image_lifecycle",
+            "booley.runtime.session_issuance",
+            "seed.py",
+        ),
+        (
+            "D43",
+            "booley.runtime.images.image_lifecycle",
+            "booley.runtime.issuance_invalidation",
+            "seed.py",
+        ),
     ),
 )
 def test_every_direction_rule_selector_family_finds_a_forbidden_edge(

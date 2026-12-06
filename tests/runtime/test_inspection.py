@@ -29,13 +29,13 @@ from booley.runtime import (
     auth_token,
     inspection,
     license_relay,
-    project_image,
     session_admission,
     session_runtime,
 )
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
+from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.runtime_context import RuntimeLocation
 
 
@@ -356,11 +356,9 @@ def test_immutable_image_pin_is_not_stale_when_resolution_unavailable(tmp_path, 
     dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE, image=_OLD_ID))
     # The comparison needs a Docker image store; only its verdict matters here.
     monkeypatch.setattr(
-        idk,
+        image_inspection,
         "compare_issued_selection",
-        lambda *_args, **_kwargs: inspection.image_identity.Comparison(
-            inspection.image_identity.Status.UNKNOWN
-        ),
+        lambda *_args, **_kwargs: image_identity.Comparison(image_identity.Status.UNKNOWN),
     )
     rec = _configuration(tmp_path, monkeypatch, image=project_image.project_image_name(tmp_path))
     assert rec.fails() == []
@@ -375,11 +373,9 @@ def test_same_source_immutable_image_tag_move_passes(tmp_path, monkeypatch):
     dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE, image=_OLD_ID))
     # The comparison needs a Docker image store; only its verdict matters here.
     monkeypatch.setattr(
-        idk,
+        image_inspection,
         "compare_issued_selection",
-        lambda *_args, **_kwargs: inspection.image_identity.Comparison(
-            inspection.image_identity.Status.MATCH
-        ),
+        lambda *_args, **_kwargs: image_identity.Comparison(image_identity.Status.MATCH),
     )
     rec = _configuration(tmp_path, monkeypatch, image=project_image.project_image_name(tmp_path))
     assert rec.fails() == []
@@ -392,10 +388,10 @@ def test_same_source_immutable_image_tag_move_passes(tmp_path, monkeypatch):
 )
 def test_changed_image_warns_stale(tmp_path, monkeypatch, comparator, image):
     dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE, image=_OLD_ID))
-    mismatch = inspection.image_identity.Comparison(inspection.image_identity.Status.MISMATCH)
-    # idk's comparators are patched because they need a live Docker image store; only
+    mismatch = image_identity.Comparison(image_identity.Status.MISMATCH)
+    # image_inspection's comparators are patched because they need a live Docker image store; only
     # the one the image kind selects answers MISMATCH, so a swapped dispatch finds no warn.
-    monkeypatch.setattr(idk, comparator, lambda *_a, **_kw: mismatch)
+    monkeypatch.setattr(image_inspection, comparator, lambda *_a, **_kw: mismatch)
     selected = project_image.project_image_name(tmp_path) if image == "managed" else image
     rec = _configuration(tmp_path, monkeypatch, image=selected)
     assert any(level == "warn" and "stale" in message for level, message in rec.events), comparator

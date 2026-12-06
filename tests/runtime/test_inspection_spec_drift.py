@@ -34,16 +34,10 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime import (
-    auth_token,
-    inspection,
-    project_image,
-    sandbox_apply,
-    session_argv,
-    session_runtime,
-)
+from booley.runtime import auth_token, inspection, sandbox_apply, session_argv, session_runtime
 from booley.runtime import devcontainer as dc
 from booley.runtime import session_issuance as runtime_spec
+from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.runtime_context import RuntimeLocation
 
 _IMAGE_A = "sha256:" + "a" * 64
@@ -161,11 +155,9 @@ def _inspect(
 ) -> tuple[DiagnosticFinding, ...]:
     """Doctor's drift findings for *root*; image currency is not what is tested here."""
     monkeypatch.setattr(
-        inspection.idk,
+        image_inspection,
         "compare_issued_image",
-        lambda *_a, **_kw: inspection.image_identity.Comparison(
-            inspection.image_identity.Status.MATCH
-        ),
+        lambda *_a, **_kw: image_identity.Comparison(image_identity.Status.MATCH),
     )
     request = inspection.RuntimeInspectionRequest(
         root,
@@ -550,11 +542,9 @@ def test_inconclusive_image_comparison_names_host_doctor_only_off_a_hand_written
     if hand_written:
         place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     monkeypatch.setattr(
-        inspection.idk,
+        image_inspection,
         "compare_issued_image",
-        lambda *_a, **_kw: inspection.image_identity.Comparison(
-            inspection.image_identity.Status.UNKNOWN
-        ),
+        lambda *_a, **_kw: image_identity.Comparison(image_identity.Status.UNKNOWN),
     )
     inspected = inspection.RuntimeInspectionRequest(project, "booley-sandbox", None)
     report = Findings()

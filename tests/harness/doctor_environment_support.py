@@ -22,8 +22,9 @@ from booley.core.resources import package_data_dir
 from booley.harness import doctor, host_diagnostics
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.runtime import devcontainer as dc
-from booley.runtime import image_lifecycle as lifecycle
 from booley.runtime import incontainer_setup, runtime_context, session_issuance
+from booley.runtime.images import image_identity, image_inspection
+from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.diagnostic_helpers import _issued_runtime_state
 from tests.docker_cli_guard import (
@@ -100,11 +101,9 @@ def patch_doctor_environment(
         doctor.session_runtime, "up_without_recovery", lambda _root: "booley-session-test"
     )
     monkeypatch.setattr(
-        doctor.idk,
+        image_inspection,
         "compare_issued_build",
-        lambda *_args, **_kwargs: doctor.image_identity.Comparison(
-            doctor.image_identity.Status.MATCH
-        ),
+        lambda *_args, **_kwargs: image_identity.Comparison(image_identity.Status.MATCH),
     )
     payload = mcp_payload or {
         "tools": mcp_tools or _MCP_TOOLS,

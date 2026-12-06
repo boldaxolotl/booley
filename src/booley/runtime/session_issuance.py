@@ -34,6 +34,7 @@ from booley.config.gateway import (
     gateway_forwarded_keys,
 )
 from booley.config.host_config import HostConfigError, load_host_policy
+from booley.config.sandbox import project_sandbox_image
 from booley.core import docker_cli
 from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
 from booley.core.boundary import (
@@ -68,7 +69,6 @@ from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
 from booley.runtime import auth_token, host_docker, mount_history, platform_paths
 from booley.runtime import devcontainer as dc
-from booley.runtime import project_image as pi
 from booley.runtime.auth_token import WORKSPACE_ID_ENV
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.devcontainer import (
@@ -80,6 +80,7 @@ from booley.runtime.devcontainer import (
     render_devcontainer_json,
 )
 from booley.runtime.guarded_write import replace_regular_file
+from booley.runtime.images import DockerImageError, probe_docker_host_memory
 from booley.runtime.incontainer_git_identity import (
     GitIdentity,
     GitIdentityError,
@@ -1974,7 +1975,7 @@ class SandboxSpecSources:
         return dc.build_devcontainer_spec(
             self.app,
             cli_seeds=[_cli_seeds(plan) for plan in self.credential_plans],
-            image=self.runtime_image_id or pi.project_sandbox_image(self.project_root),
+            image=self.runtime_image_id or project_sandbox_image(self.project_root),
             booley_dir_source=docker_mount_path(inputs.project_data_source),
             project_id=dc.canonical_project_id(self.project_root),
             mcp_start_command=dc.mcp_post_start_command(),
@@ -2077,8 +2078,8 @@ def current_sandbox_spec_sources(
     memory_swap = ""
     if sandbox.memory:
         try:
-            host = pi.probe_docker_host_memory(image_id or pi.project_sandbox_image(project_root))
-        except pi.DockerImageError as exc:
+            host = probe_docker_host_memory(image_id or project_sandbox_image(project_root))
+        except DockerImageError as exc:
             raise RuntimeSpecError(str(exc)) from exc
         memory_swap = memory_swap_limit(sandbox.memory, sandbox.swap, host.swap_bytes)
     return SandboxSpecSources(
@@ -2778,7 +2779,7 @@ def spec_project_data_layout(spec: dict[str, Any]) -> str:
 
 
 def _project_data_alias_capable(image_id: str) -> bool:
-    from booley.runtime.project_image import DockerImageError, project_data_alias_capable
+    from booley.runtime.images import DockerImageError, project_data_alias_capable
 
     if not isinstance(image_id, str):
         raise RuntimeSpecError("Sandbox image identity is unavailable for Booley Directory proof")
