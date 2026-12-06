@@ -21,6 +21,7 @@ from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import (
     SerialWorkExecutor,
     WorkExecutionRequest,
+    publish_pre_sim_firing,
     simulation_options_from_policy,
 )
 from booley.flows.sim.record.model import (
@@ -31,7 +32,6 @@ from booley.flows.sim.record.model import (
     frozen_pre_sim_commands,
     frozen_resource_flags,
 )
-from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
 from booley.flows.sim.record.run_directory import RunDirectory
 from booley.flows.sim.record.store_records import (
     BuildScope,

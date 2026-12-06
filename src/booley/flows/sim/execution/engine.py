@@ -1748,9 +1748,7 @@ def _build_own_run_directory(
     """Fill the claimed Run View of a private launch (#6424, #6413)."""
     from booley.flows.sim.record.own_run_directory import OwnRunDirectoryError, own_run_directory
 
-    view = own_run_directory(
-        path, handle.project_root, work.runtime_inputs, work.trace_files, cwd
-    )
+    view = own_run_directory(path, handle.project_root, work.runtime_inputs, work.trace_files, cwd)
     try:
         view.build()
     except OwnRunDirectoryError as exc:
