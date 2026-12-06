@@ -527,7 +527,7 @@ def _observed_hook_request(tmp_path, observer):
 
 @pytest.mark.parametrize("stop", ["before", "after", "observer"])
 def test_actual_publication_observer_checkpoint_and_exception_semantics(tmp_path, stop):
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
 
     events = []
 

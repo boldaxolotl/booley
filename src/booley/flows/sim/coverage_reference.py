@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from booley.core.boundary import BoundaryError, require_int, require_str_value
 from booley.core.sandbox_layout import canonical_project_alias_path
@@ -25,9 +25,6 @@ from booley.flows.sim.record_layout import (
     RECORD_DIRECTORY,
     refuse_older_nested_path,
 )
-
-if TYPE_CHECKING:
-    from booley.flows.sim.record import SimulationRecordWorkItemEvidence
 
 REFERENCE_SCHEMA = "booley.coverage-record-reference/v1"
 MAX_REFERENCE_BYTES = 1024 * 1024
@@ -208,61 +205,6 @@ def build_coverage_record_reference(
     )
 
 
-def authenticate_coverage_record_owner(
-    resolved: ResolvedCoverageRecord,
-) -> SimulationRecordWorkItemEvidence:
-    """Authenticate the enclosing Simulation manifest, result, and nested evidence."""
-    from booley.flows.sim.record import (
-        SimulationRecordIntegrityError,
-        SimulationRecordManifestView,
-        SimulationRecordWorkItemError,
-        authenticate_work_item,
-    )
-
-    document = resolved.reference.document
-    nested = cast(Mapping[str, object], document["coverage_record"])
-    manifest_path = resolved.reference_path.parent / RECORD_DIRECTORY / "manifest.json"
-    try:
-        authenticated = authenticate_work_item(
-            manifest_path, cast(str, document["simulation_work_item_id"])
-        )
-    except SimulationRecordWorkItemError as exc:
-        raise CoverageRecordReferenceError(
-            "reference has no exact enclosing Simulation result"
-        ) from exc
-    except SimulationRecordIntegrityError as exc:
-        raise CoverageRecordReferenceError(
-            "enclosing Simulation Record cannot be authenticated"
-        ) from exc
-    manifest = authenticated.manifest
-    view = SimulationRecordManifestView(manifest)
-    result = authenticated.result
-    evidence = cast(tuple[Mapping[str, object], ...], result.document["evidence"])
-    try:
-        # The result decoder checks only the document boundary (#1744).
-        nested_evidence = [
-            (item["bytes"], item["sha256"], Path(cast(str, item["path"])).parts)
-            for item in evidence
-            if item["kind"] == "coverage_record_manifest"
-        ]
-    except (KeyError, TypeError) as exc:
-        raise CoverageRecordReferenceError(
-            "enclosing Simulation result evidence is malformed"
-        ) from exc
-    if (
-        view.simulation_record_id != document["simulation_record_id"]
-        or authenticated.manifest_sha256 != document["simulation_manifest_sha256"]
-        or view.target.selector != cast(Mapping[str, str], document["target"])["selector"]
-        or view.target.identity != cast(Mapping[str, str], document["target"])["identity"]
-        or result.document["attempt_id"] != document["simulation_attempt_id"]
-        or result.document["producer_invocation_id"] != document["producer_invocation_id"]
-        or nested_evidence
-        != [(nested["bytes"], nested["sha256"], Path(cast(str, nested["path"])).parts[5:])]
-    ):
-        raise CoverageRecordReferenceError("enclosing Simulation Record disagrees with reference")
-    return authenticated
-
-
 def _validate_reference(value: Mapping[str, object]) -> None:
     _exact(
         value,
@@ -399,7 +341,6 @@ __all__ = [
     "CoverageRecordReference",
     "CoverageRecordReferenceError",
     "ResolvedCoverageRecord",
-    "authenticate_coverage_record_owner",
     "build_coverage_record_reference",
     "decode_coverage_record_reference",
     "encode_coverage_record_reference",

@@ -77,7 +77,12 @@ from .codec import (
     encode_simulator_bundle,
     reads_simulation_record_documents,
 )
-from .coordinator import SerialWorkExecutor, WorkExecutionRequest, simulation_options_from_policy
+from .coordinator import (
+    SerialWorkExecutor,
+    WorkExecutionRequest,
+    publish_pre_sim_firing,
+    simulation_options_from_policy,
+)
 from .model import (
     AssertionObservation,
     BundleBuildAttempt,
@@ -101,7 +106,6 @@ from .own_run_directory import (
     written_paths,
 )
 from .planning import manifest_digest
-from .pre_sim_evidence import publish_pre_sim_firing
 from .run_directory import (
     RunDirectory,
     claimed_run_directory,
