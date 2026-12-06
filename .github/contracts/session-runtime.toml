@@ -46,7 +46,7 @@ required_paths = [
   "/etc/claude-code/managed-settings.json",
   "/etc/codex/requirements.toml",
   "/etc/t3code/policy.json",
-  "/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.gz",
+  "/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.xz",
   "/usr/local/share/doc/openroad/source-manifest.json",
   "/usr/local/include/iverilog/vpi_user.h",
   "/usr/include/zlib.h",
@@ -126,6 +126,7 @@ absent_paths = [
   "/usr/local/libexec/booley/veriloghdl-1.29.1.vsix",
   "/usr/local/rustup",
   "/usr/local/share/booley/licenses",
+  "/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.gz",
   "/usr/local/share/verilator/bin/verilator_bin_dbg",
   "/usr/local/share/verilator/bin/verilator_coverage_bin_dbg",
 ]
@@ -269,6 +270,24 @@ test -n "$(find /opt/t3code/node_modules/@transcribe-cpp -type f -print -quit)"
 test -n "$(find /opt/t3code/node_modules/@cursor -type f -print -quit)"
 test -n "$(find /opt/t3code/client/assets -maxdepth 1 -type f -name '*.wasm' -print -quit)"
 test -n "$(find /opt/t3code/client/assets -maxdepth 1 -type f \( -name '*.otf' -o -name '*.ttf' -o -name '*.woff2' \) -print -quit)"
+'''
+
+[[common.probe]]
+name = "OpenROAD Corresponding Source archive and unstripped binary"
+timeout_seconds = 60
+command = '''
+doc=/usr/local/share/doc/openroad
+archive="$doc/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.xz"
+test "$(tar -xJOf "$archive" ./src/rsz/src/Resizer.tcl | sha256sum | awk '{print $1}')" = "8f72ff3a40bf361df9eee1d4a6ecf163285ebabca3d49c0f8eb958810f65a590"
+listing="$(tar -tJf "$archive")"
+for required in ./test/regression.bzl ./test/BUILD ./LICENSE ./src/sta/LICENSE; do
+  printf '%s\n' "$listing" | grep -Fx "$required" >/dev/null
+done
+grep -Fx "Corresponding Source: $archive" "$doc/BOOLEY-SOURCE.txt" >/dev/null
+python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); assert m["revision"] == "c4d317e4fa2398b9880920a1411c20258a2175a9" and len(m["submodules"]) == 5' "$doc/source-manifest.json"
+test -f "$doc/LICENSE"
+test -f "$doc/OpenSTA-LICENSE"
+file -b /usr/bin/openroad | grep -F "not stripped" >/dev/null
 '''
 
 [[common.probe]]

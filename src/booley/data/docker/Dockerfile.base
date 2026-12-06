@@ -12,17 +12,59 @@ FROM docker.io/openroad/ubuntu26.04@sha256:c3185708e2f1cdb4fed9fb4d84d2882d36a1f
 
 USER root
 ARG OPENROAD_SOURCE_REF
-# Corresponding Source excludes build outputs. Since 26Q4 the builder also
-# leaves an install prefix whose ./install/bin/openroad duplicates the shipped
-# executable (~58 MB compressed), so both trees stay out and the archive
-# listing must prove it before the archive leaves this stage.
-RUN archive="/tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz" \
+# Corresponding Source excludes build/install outputs and individually verified
+# regression-fixture data. Build-loaded files (test/regression.bzl, BUILD,
+# CMakeLists.txt, scripts, C/C++ sources, third-party submodules, and licenses)
+# stay in the archive so OpenROAD builds cleanly from the extracted tarball.
+RUN archive="/tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz" \
+    && ( \
+        printf '%s\n' \
+            ./build ./install \
+            ./test/Nangate45 ./test/Nangate45_io ./test/asap7 \
+            ./test/asap7_augmented ./test/gf180 ./test/gt2n_data \
+            ./test/ihp-sg13g2 ./test/sky130hd ./test/sky130hs \
+            ./test/sky130hvl ./test/upf; \
+        cd /OpenROAD && find ./test ./src/*/test ./src/sta/*/test \
+            \( \
+                -path './test/Nangate45' -o -path './test/Nangate45_io' \
+                -o -path './test/asap7' -o -path './test/asap7_augmented' \
+                -o -path './test/gf180' -o -path './test/gt2n_data' \
+                -o -path './test/ihp-sg13g2' -o -path './test/sky130hd' \
+                -o -path './test/sky130hs' -o -path './test/sky130hvl' \
+                -o -path './test/upf' \
+                -o -path './src/web/test' -o -path './src/tst/test' \
+            \) -prune -o \
+            \( -type f -o -type l \) \
+            ! \( \
+                -name 'BUILD' -o -name 'BUILD.bazel' -o -name 'CMakeLists.txt' \
+                -o -name 'LICENSE*' -o -name 'COPYING*' \
+                -o -name 'synthetic_linear.lib' \
+                -o -name '*.bzl' -o -name '*.cmake' \
+                -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
+                -o -name '*.h' -o -name '*.hh' -o -name '*.hpp' -o -name '*.hxx' \
+                -o -name '*.tcl' -o -name '*.py' -o -name '*.sh' \
+            \) -print \
+    ) > /tmp/openroad-exclude.txt \
     && tar --sort=name --mtime='UTC 2026-10-01' --owner=0 --group=0 --numeric-owner \
-        --exclude='./build' --exclude='./install' -C /OpenROAD -czf "$archive" . \
-    && tar -tzf "$archive" > /tmp/openroad-source-listing.txt \
-    && grep -Fx './src/rsz/src/Resizer.tcl' /tmp/openroad-source-listing.txt >/dev/null \
+        --no-wildcards --anchored --exclude-from=/tmp/openroad-exclude.txt \
+        -C /OpenROAD -cJf "$archive" . \
+    && tar -tJf "$archive" > /tmp/openroad-source-listing.txt \
+    && for required in \
+        ./src/rsz/src/Resizer.tcl \
+        ./test/regression.bzl \
+        ./test/BUILD \
+        ./test/CMakeLists.txt \
+        ./src/web/test/pnpm-lock.yaml \
+        ./src/dbSta/test/synthetic_linear.lib \
+        ./third-party/abc/src/base/test/test.c \
+        ./LICENSE \
+        ./src/sta/LICENSE; do \
+        grep -Fx "$required" /tmp/openroad-source-listing.txt >/dev/null || exit 1; \
+    done \
     && ! grep -Eq '^\./(build|install)(/|$)' /tmp/openroad-source-listing.txt \
-    && rm /tmp/openroad-source-listing.txt
+    && ! grep -Eq '^\./test/(Nangate45|Nangate45_io|asap7|asap7_augmented|gf180|gt2n_data|ihp-sg13g2|sky130hd|sky130hs|sky130hvl|upf)(/|$)' /tmp/openroad-source-listing.txt \
+    && ! grep -Eq '^\./(test|src/[^/]+/test|src/sta/[^/]+/test)/.*\.(def|defok|lef|lefok|v|vok|ok|odb|spef|spefok)$' /tmp/openroad-source-listing.txt \
+    && rm /tmp/openroad-source-listing.txt /tmp/openroad-exclude.txt
 
 FROM docker.io/openroad/ubuntu26.04-dev@sha256:a971c4db78c9a4a8db18a9fe136c9731c613e4582a5093180bc7c07e24351e09 AS eda-artifacts
 
@@ -221,7 +263,7 @@ ARG OPENROAD_SOURCE_SENTINEL_SHA256=8f72ff3a40bf361df9eee1d4a6ecf163285ebabca3d4
 COPY --from=openroad-artifacts /OpenROAD/build/bin/openroad /usr/bin/openroad
 COPY --from=openroad-artifacts /OpenROAD/LICENSE /usr/local/share/doc/openroad/LICENSE
 COPY --from=openroad-artifacts /OpenROAD/src/sta/LICENSE /usr/local/share/doc/openroad/OpenSTA-LICENSE
-COPY --from=openroad-artifacts /tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz /usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz
+COPY --from=openroad-artifacts /tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz /usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz
 COPY src/booley/data/docker/openroad-source-manifest.json /usr/local/share/doc/openroad/source-manifest.json
 RUN echo ">>> Verifying OpenROAD ${OPENROAD_VERSION} (${OPENROAD_SOURCE_REF})..." \
     && test ! -e /opt/or-tools \
@@ -230,7 +272,7 @@ RUN echo ">>> Verifying OpenROAD ${OPENROAD_VERSION} (${OPENROAD_SOURCE_REF})...
         if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; \
     done \
     && test "$(/usr/bin/openroad -version | xargs)" = "${OPENROAD_BINARY_VERSION}" \
-    && test "$(tar -xOf "/usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz" \
+    && test "$(tar -xJOf "/usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz" \
         ./src/rsz/src/Resizer.tcl | sha256sum | awk '{print $1}')" = \
         "${OPENROAD_SOURCE_SENTINEL_SHA256}" \
     && python3 -c 'import json; manifest=json.load(open("/usr/local/share/doc/openroad/source-manifest.json")); import sys; assert manifest["revision"] == sys.argv[1]; assert len(manifest["submodules"]) == 5' "${OPENROAD_SOURCE_REF}" \
@@ -239,7 +281,7 @@ RUN echo ">>> Verifying OpenROAD ${OPENROAD_VERSION} (${OPENROAD_SOURCE_REF})...
     && ln -s /usr/bin/openroad /usr/local/bin/openroad \
     && printf '%s\n' \
         "OpenROAD source revision: ${OPENROAD_SOURCE_REF}" \
-        "Corresponding Source: /usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz" \
+        "Corresponding Source: /usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz" \
         'Recursive source manifest: /usr/local/share/doc/openroad/source-manifest.json' \
         'OpenROAD license: /usr/local/share/doc/openroad/LICENSE' \
         'OpenSTA license: /usr/local/share/doc/openroad/OpenSTA-LICENSE' \

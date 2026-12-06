@@ -7,19 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from booley.core.file_lock import LockContentionError
 from booley.flows.sim.record_layout import RECORD_DIRECTORY, refuse_older_manifest_path
-from booley.flows.simulation_record_results import (
-    DurableSimulationRecordResults,
-    SimulationRecordBusyError,
-)
 
 from .codec import SimulationRecordIntegrityError
-from .coordinator import collected_result_facts
 from .model import SimulationRecordManifest, SimulationResult
 from .planning import manifest_digest
 from .store import SimulationRecordStore, collect_pre_sim_firings
-from .test_run_report import observation_test_run_rows
 
 
 class SimulationRecordWorkItemError(SimulationRecordIntegrityError):
@@ -71,69 +64,6 @@ def authenticate_work_item(
     )
 
 
-def read_durable_results(
-    manifest_path: Path, manifest_sha256: str
-) -> DurableSimulationRecordResults:
-    """Authenticate and return the terminal results of the record at *manifest_path*.
-
-    For a record that never returned an outcome (it was cancelled or
-    killed): the same Test Run rows a completed record's acceptance
-    records, for the work items that finished. *manifest_sha256* is the
-    digest recorded when the record started; another manifest is refused.
-    Every result is decoded and bound to its attempt by the store's validated
-    scan (evidence is trusted on read), and each row carries the Test Run the
-    manifest recorded with the fingerprint its observation bound. The read holds the record's
-    mutation lock, so the results returned are all there are until the
-    record is resumed.
-
-    Raises :class:`~booley.flows.simulation_record_results.SimulationRecordBusyError` while a
-    scheduler owns the record,
-    :class:`~booley.flows.simulation_record_results.OlderBooleyRecordError` when an older
-    Booley wrote it, and :class:`SimulationRecordIntegrityError`
-    when the record is gone, is not the expected one, or any of its results
-    cannot be authenticated.
-    """
-    store = _store_for_manifest(manifest_path)
-    try:
-        with store.mutation_lock():
-            return _durable_results(store, manifest_sha256)
-    except LockContentionError as exc:
-        raise SimulationRecordBusyError(
-            f"Simulation Record {manifest_path} is running: its results are not final"
-        ) from exc
-    except OSError as exc:
-        raise SimulationRecordIntegrityError(
-            f"cannot inspect Simulation Record storage: {exc}"
-        ) from exc
-
-
-def _durable_results(
-    store: SimulationRecordStore, manifest_sha256: str
-) -> DurableSimulationRecordResults:
-    manifest = store.load_manifest()
-    digest = manifest_digest(manifest)
-    if digest != manifest_sha256:
-        raise SimulationRecordIntegrityError(
-            "Simulation Record manifest is not the one that was registered"
-        )
-    recovery = store.scan(manifest, digest)
-    items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
-    by_id = {item["work_item_id"]: item for item in items}
-    consumed, observations = collected_result_facts(store, recovery, by_id)
-    results = tuple(
-        (str(fact["work_item_id"]), str(cast(Mapping[str, object], fact["result"])["sha256"]))
-        for fact in consumed
-    )
-    rows = tuple(observation_test_run_rows(manifest, observations))
-    return DurableSimulationRecordResults(
-        digest,
-        str(manifest.document["simulation_record_id"]),
-        results,
-        rows,
-        complete=not recovery.pending and not recovery.interrupted,
-    )
-
-
 def _store_for_manifest(manifest_path: Path) -> SimulationRecordStore:
     canonical = manifest_path.absolute()
     refuse_older_manifest_path(canonical)
@@ -147,5 +77,4 @@ __all__ = [
     "SimulationRecordWorkItemEvidence",
     "authenticate_work_item",
     "collect_pre_sim_firings",
-    "read_durable_results",
 ]

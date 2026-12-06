@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import shutil
 import sys
 import tarfile
 import threading
@@ -120,9 +122,77 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
 def test_openroad_source_archive_contract_matches_runtime_base() -> None:
     dockerfile = (DOCKER_DIR / "Dockerfile.base").read_text(encoding="utf-8")
     revision = dockerfile_syntax.argument_default(dockerfile, "OPENROAD_SOURCE_REF")
-    archive = f"/usr/local/share/doc/openroad/OpenROAD-{revision}.tar.gz"
+    xz_archive = f"/usr/local/share/doc/openroad/OpenROAD-{revision}.tar.xz"
+    gz_archive = f"/usr/local/share/doc/openroad/OpenROAD-{revision}.tar.gz"
     for flavor in ("standard", "riscv"):
-        assert archive in image_contract.load_contract(CONTRACT, flavor)["required_paths"]
+        contract = image_contract.load_contract(CONTRACT, flavor)
+        assert xz_archive in contract["required_paths"]
+        assert gz_archive in contract["absent_paths"]
+        assert "/usr/bin/openroad" not in contract["stripped_elf"]
+    notices = (Path(__file__).parents[2] / "THIRD_PARTY_NOTICES.md").read_text(encoding="utf-8")
+    assert xz_archive in notices
+    assert gz_archive not in notices
+
+
+def _stage_openroad_probe(tmp_path: Path, rev: str, case: str) -> tuple[Path, Path, Path]:
+    doc, bin_dir = tmp_path / "openroad", tmp_path / "bin"
+    doc.mkdir()
+    bin_dir.mkdir()
+    archive = doc / f"OpenROAD-{rev}.tar.xz"
+    entries = [
+        ("./src/rsz/src/Resizer.tcl", b"bad\n" if case == "bad-sentinel" else b"good\n"),
+        ("./test/BUILD", b""),
+        ("./LICENSE", b""),
+        ("./src/sta/LICENSE", b""),
+    ]
+    if case != "missing-regression-bzl":
+        entries.append(("./test/regression.bzl", b""))
+    with tarfile.open(archive, "w:gz" if case == "gzip-archive" else "w:xz") as tar:
+        for member, data in entries:
+            info = tarfile.TarInfo(member)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    (doc / "BOOLEY-SOURCE.txt").write_text(f"Corresponding Source: {archive}\n", encoding="utf-8")
+    (doc / "LICENSE").write_text("BSD\n", encoding="utf-8")
+    (doc / "OpenSTA-LICENSE").write_text("GPL\n", encoding="utf-8")
+    shutil.copyfile(DOCKER_DIR / "openroad-source-manifest.json", doc / "source-manifest.json")
+    fake_bin = tmp_path / "openroad-bin"
+    (bin_dir / "python3").symlink_to(sys.executable)
+    status = "stripped" if case == "stripped-binary" else "not stripped"
+    PathToolFake(bin_dir, "file").answer("-b", str(fake_bin), stdout=f"ELF 64-bit, {status}\n")
+    return doc, bin_dir, fake_bin
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("xz") is None,
+    reason="OpenROAD archive probe requires Linux bash and xz",
+)
+@pytest.mark.parametrize(
+    "case", ["valid", "bad-sentinel", "missing-regression-bzl", "stripped-binary", "gzip-archive"]
+)
+def test_openroad_contract_probe_enforces_xz_archive_and_unstripped_binary(
+    tmp_path: Path, case: str
+) -> None:
+    probes = [
+        p
+        for f in ("standard", "riscv")
+        for p in image_contract.load_contract(CONTRACT, f)["probes"]
+        if p["name"] == "OpenROAD Corresponding Source archive and unstripped binary"
+    ]
+    assert len(probes) == 2 and probes[0] == probes[1], "missing shared OpenROAD probe"
+    df = (DOCKER_DIR / "Dockerfile.base").read_text(encoding="utf-8")
+    rev = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_REF")
+    sha = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_SENTINEL_SHA256")
+    doc, bin_dir, fake_bin = _stage_openroad_probe(tmp_path, rev, case)
+    cmd = (
+        probes[0]["command"]
+        .replace("/usr/local/share/doc/openroad", str(doc))
+        .replace("/usr/bin/openroad", str(fake_bin))
+        .replace(sha, hashlib.sha256(b"good\n").hexdigest())
+    )
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    res = run_bounded_child(["bash", "-euo", "pipefail", "-c", cmd], env=env, check=False)
+    assert (res.returncode == 0) is (case == "valid"), res.stderr
 
 
 def test_retired_editor_extensions_are_absent_from_the_image() -> None:
