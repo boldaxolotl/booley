@@ -374,11 +374,14 @@ def _run_fields(value: object, workflow: str, event: str, branch: str) -> Run:
     conclusion = None
     if status == "completed":
         conclusion = matching(run.get("conclusion"), "conclusion", release_readiness.CONCLUSION)
-    started = require_str_value(run.get("run_started_at"), field="run_started_at")
-    release_readiness.parse_time(started)
-    created = release_readiness.parse_time(
-        require_str_value(run.get("created_at"), field="created_at")
-    )
+    created_raw = require_str_value(run.get("created_at"), field="created_at")
+    created = release_readiness.parse_time(created_raw)
+    started_raw = run.get("run_started_at")
+    if started_raw is None and status != "completed":
+        started = created_raw
+    else:
+        started = require_str_value(started_raw, field="run_started_at")
+        release_readiness.parse_time(started)
     number = require_positive_int(run.get("id"), field="id")
     commit = matching(run.get("head_sha"), "head_sha", release_readiness.COMMIT)
     return Run(
