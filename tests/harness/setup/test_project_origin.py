@@ -6,8 +6,8 @@ import subprocess
 from booley.harness import init_cmd
 from booley.harness.setup import project_origin, scaffold
 from booley.harness.setup.common import InitContext
-from booley.harness.setup.plan import InitPreconditionError
 from booley.runtime import issuance_invalidation
+from booley.runtime.init_plan import InitPreconditionError
 
 
 def test_origin_never_infers_legacy_headers(tmp_path):

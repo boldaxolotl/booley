@@ -8,8 +8,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TextIO
 
+from booley.core.file_lock import LockTimeoutError, release_file_lock, wait_for_file_lock
 from booley.runtime.auth_token import config_dir
-from booley.runtime.file_lock import LockTimeoutError, release_file_lock, wait_for_file_lock
 
 _LOCK_DIR = "locks"
 _LOCK_NAME = "docker-lifecycle.lock"

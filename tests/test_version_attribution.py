@@ -109,7 +109,6 @@ def test_imported_checkout_ignores_stale_current_and_legacy_metadata(tmp_path) -
         "__init__.py",
         "core/boundary.py",
         "core/checkout_role.py",
-        "runtime/checkout_role.py",
         "runtime/version_attribution.py",
     )
     for relative in ("core/__init__.py", "runtime/__init__.py"):

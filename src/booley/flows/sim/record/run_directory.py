@@ -16,15 +16,15 @@ from typing import IO
 
 from booley.core.booley_dir import checkout_runtime_dir
 from booley.core.directories import make_directories
-from booley.flows.sim.config import literal_run_cwd_error
-from booley.flows.sim.record_reports import is_report_link, report_link_ancestor
-from booley.runtime.file_lock import (
+from booley.core.file_lock import (
     LockContentionError,
     LockTimeoutError,
     acquire_file_lock,
     release_file_lock,
     wait_for_file_lock,
 )
+from booley.flows.sim.config import literal_run_cwd_error
+from booley.flows.sim.record_reports import is_report_link, report_link_ancestor
 from booley.runtime.mount_history import MountHistoryError, translate_stored_path
 
 from .codec import SimulationRecordIntegrityError, canonical_json_bytes
