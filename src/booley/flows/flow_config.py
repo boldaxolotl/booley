@@ -37,9 +37,9 @@ def tb_top_for_target(target: str, work_dir: Path | None = None) -> str:
 
 def _load_flow_config(flow_name: str, work_dir: Path) -> dict[str, Any]:
     try:
-        from booley.runtime.shared_infra import _load_rtl_config
+        from booley.runtime.shared_infra import load_rtl_config
 
-        cfg = _load_rtl_config(work_dir) or {}
+        cfg = load_rtl_config(work_dir) or {}
     except Exception:  # noqa: BLE001 — best-effort config read; degrades to empty Flow config
         cfg = {}
     flows = cfg.get("flows", {})

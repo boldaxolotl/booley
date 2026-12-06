@@ -453,7 +453,7 @@ def cleanup_owned_images(
     records = [OwnedImages(project)] if project else [OwnedImages(name=p.name) for p in paths]
     if not any(record.ids or record.refs for record in records):
         return ()
-    adapter = docker or _docker_adapter()
+    adapter = docker or docker_adapter()
     present = set(adapter.image_ids())
     tags = {row.reference: row.image_id for row in adapter.image_references()}
     retained: dict[str, str] = {}
@@ -487,7 +487,7 @@ def sweep_absent_owned_images(
     records = [OwnedImages(name=path.name) for path in paths if path.name not in skipped]
     if not records:
         return
-    adapter = docker or _docker_adapter()
+    adapter = docker or docker_adapter()
     present = adapter.image_ids()
     tags = {row.reference for row in adapter.image_references()}
     for record in records:
@@ -627,6 +627,19 @@ def _user_project_requirements(project_root: Path) -> str | None:
         raise ImageLifecycleError(
             f"cannot read Project requirements {requirements}: {exc}"
         ) from exc
+
+
+def uses_managed_project_overlay(project_root: Path) -> bool:
+    """Whether *project_root* uses a Booley-managed Project image overlay."""
+    selected = _selected_reference(project_root)
+    if selected != project_image.project_image_name(project_root):
+        return False
+    dockerfile = _direct_booley_dir(project_root) / "docker" / "Dockerfile"
+    if _manual_parent(project_root) is not None:
+        return True
+    return _project_requirements_body(project_root) is not None and (
+        not dockerfile.is_file() or project_image.is_managed_generated_file(dockerfile)
+    )
 
 
 def _selected_reference(project_root: Path) -> str:
@@ -859,6 +872,14 @@ def _stamp_logical_selection(selected: str, nodes: tuple[ImageNode, ...]) -> tup
         selected, projection, initial_parent_key=nodes[0].logical_selection_fingerprint or ""
     )
     return (*nodes[:-1], replace(nodes[-1], logical_selection_fingerprint=fingerprint))
+
+
+def runtime_base_provenance_labels(
+    contracts: ImageBuildContracts, docker_dir: Path
+) -> dict[str, str]:
+    """Return the required provenance labels for the local runtime base image."""
+    node, _ = _source_graph_base(contracts, docker_dir)
+    return _prepared_provenance(node, None)
 
 
 def _source_graph_base(
@@ -1137,7 +1158,7 @@ def plan(
     intent: Intent = Intent.ENSURE,
 ) -> LifecyclePlan:
     """Observe and purely plan the minimal invalid closure for one Project or the host."""
-    resolved_docker = docker or _docker_adapter()
+    resolved_docker = docker or docker_adapter()
     if isinstance(scope, HostImageScope):
         return _plan_host(resolved_docker, intent, artifact_policy)
     if not isinstance(scope, ProjectImageScope):
@@ -1394,7 +1415,7 @@ def prepare(
     verbose: bool = False,
 ) -> PreparedConvergence:
     """Acquire and verify candidates without changing any managed image tag."""
-    resolved_docker = docker or _docker_adapter()
+    resolved_docker = docker or docker_adapter()
     identity = lifecycle_plan.project_root or HOST_IDENTITY
     _discard_orphaned_candidates(resolved_docker, identity)
     resolved_builder = builder or _transaction_build_adapter(
@@ -1505,7 +1526,7 @@ def _prepare_node(
 
 def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> None:
     """Revalidate inputs and candidate identities before external downtime."""
-    resolved_docker = docker or _docker_adapter()
+    resolved_docker = docker or docker_adapter()
     root = prepared.plan.project_root
     if root is None:
         nodes = _host_graph(prepared.plan.acquisition_policy)
@@ -1537,7 +1558,7 @@ def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None)
 
 def abort(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> None:
     """Discard transaction references without disturbing managed tags."""
-    resolved_docker = docker or _docker_adapter()
+    resolved_docker = docker or docker_adapter()
     expected = {
         image.candidate_reference: image.image_id
         for image in prepared.candidates
@@ -1550,7 +1571,7 @@ def abort(prepared: PreparedConvergence, *, docker: DockerPort | None = None) ->
 
 def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -> LifecycleResult:
     """Revalidate inputs and atomically adopt verified candidates in graph order."""
-    resolved_docker = docker or _docker_adapter()
+    resolved_docker = docker or docker_adapter()
     try:
         validate(prepared, docker=resolved_docker)
     except ImageLifecycleError:
@@ -1919,7 +1940,7 @@ def _inspect_container_image_ids(container_ids: list[str]) -> frozenset[str]:
     return frozenset(image_ids)
 
 
-def _docker_adapter() -> DockerPort:
+def docker_adapter() -> DockerPort:
     return _DockerCli()
 
 

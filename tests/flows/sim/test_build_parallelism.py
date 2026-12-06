@@ -12,6 +12,7 @@ import pytest
 from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.sim import build_parallelism
 from booley.flows.sim.build_parallelism import verilator_backend_arguments
+from booley.runtime import cpu_budget
 from booley.runtime.cpu_budget import available_cpu_count
 from booley.targets.domain import TargetHandle, TargetInspection
 
@@ -52,12 +53,11 @@ def test_cgroup_reader_ignores_absent_files_but_surfaces_access_failures(
 def _cores(monkeypatch: pytest.MonkeyPatch, affinity: int, files: dict[str, str]) -> None:
     """The container's cores: the affinity set, bounded by the cgroup files *files*.
 
-    Private seam: verilator_backend_arguments passes these build_parallelism names to
-    available_cpu_count, so only they reach the build's -j (endpoint admission's
-    eight_cores fixture patches the same names).
+    Private seam: available_cpu_count reads host affinity and cgroup files through
+    these cpu_budget helpers, so patching them controls the build's -j.
     """
-    monkeypatch.setattr(build_parallelism, "_affinity_cpu_count", lambda: affinity)
-    monkeypatch.setattr(build_parallelism, "_read_text", lambda path: files.get(path.as_posix()))
+    monkeypatch.setattr(cpu_budget, "_affinity_cpu_count", lambda: affinity)
+    monkeypatch.setattr(cpu_budget, "_read_text", lambda path: files.get(path.as_posix()))
 
 
 def _make_jobs(monkeypatch: pytest.MonkeyPatch) -> tuple[str, ...]:

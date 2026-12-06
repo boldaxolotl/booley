@@ -112,7 +112,7 @@ _APP_STATE_DIR = {APP_CLAUDE: f"{AGENT_HOME}/.claude", APP_CODEX: f"{AGENT_HOME}
 # Mounted read-only so ``incontainer_register`` applies it container-side on
 # every start (see :func:`booley.runtime.incontainer_setup.apply_stored_credential`).
 # Kept outside ``~/.codex`` to dodge state-volume nesting.
-_APP_TOKEN_SEED_TARGET = {
+APP_TOKEN_SEED_TARGET = {
     app: f"{AGENT_HOME}/{name}" for app, name in auth_token.TOKEN_SEED_BASENAME.items()
 }
 
@@ -513,7 +513,7 @@ def _cli_seed_mounts(
     """
     mounts: list[str] = []
     for seed in seeds:
-        token_target = _APP_TOKEN_SEED_TARGET.get(seed.app)
+        token_target = APP_TOKEN_SEED_TARGET.get(seed.app)
         if seed.token and token_target:
             mounts.append(_bind_mount(seed.token, token_target, readonly=True))
         legacy = seed.app in legacy_clis and seed.policy == "subscription"

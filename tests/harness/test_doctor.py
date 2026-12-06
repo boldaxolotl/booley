@@ -1425,7 +1425,7 @@ def test_validate_stealth_native_core_ignore(stealth, valid):
 # table. Only three exist; a fourth would have to be added here, but the
 # "no call sites found" guard below catches a wholesale rename. These names are read from
 # production source on purpose (the repository-text scan of #4359), not called.
-_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "_load_booley_config", "_load_rtl_config"})
+_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "_load_booley_config", "load_rtl_config"})
 
 
 def _tables_read_by_production_code() -> dict[str, str]:

@@ -723,7 +723,7 @@ class _IncrementalBuildAdapter:
 
 
 def _docker_adapter() -> DockerPort:
-    return runtime_lifecycle._docker_adapter()
+    return runtime_lifecycle.docker_adapter()
 
 
 def _transaction_build_adapter(
@@ -745,24 +745,14 @@ def _artifact_policy(project_root: Path | None = None) -> ArtifactPolicy:
     if booley.version_attribution.origin is VersionOrigin.DISTRIBUTION:
         if not embedded_official_release():
             return ArtifactPolicy.LOCAL_ONLY
-        if project_root is not None and _uses_managed_project_overlay(project_root):
+        if project_root is not None and runtime_lifecycle.uses_managed_project_overlay(
+            project_root
+        ):
             return ArtifactPolicy.VERIFIED_RELEASE_THEN_LOCAL
         return ArtifactPolicy.VERIFIED_RELEASE_ONLY
     raise ImageLifecycleError(
         "cannot select managed Sandbox Images because the running Booley code is "
         "neither an attributed source checkout nor an installed distribution"
-    )
-
-
-def _uses_managed_project_overlay(project_root: Path) -> bool:
-    selected = runtime_lifecycle._selected_reference(project_root)
-    if selected != project_image.project_image_name(project_root):
-        return False
-    dockerfile = resolve_checkout_booley_dir(project_root) / "docker" / "Dockerfile"
-    if runtime_lifecycle._manual_parent(project_root) is not None:
-        return True
-    return runtime_lifecycle._project_requirements_body(project_root) is not None and (
-        not dockerfile.is_file() or project_image.is_managed_generated_file(dockerfile)
     )
 
 

@@ -1612,7 +1612,7 @@ def _validate_seed_targets(spec: dict[str, Any], record: dict[str, str]) -> None
     codex_token_allowed = auth_token.APP_CODEX in record and auth_token.uses_stored_credential(
         auth_token.APP_CODEX, record[auth_token.APP_CODEX]
     )
-    codex_token_target = dc._APP_TOKEN_SEED_TARGET[auth_token.APP_CODEX]
+    codex_token_target = dc.APP_TOKEN_SEED_TARGET[auth_token.APP_CODEX]
     skills_prefix = f"{dc.HOST_SKILLS_SIDECAR}/"
     home_prefix = f"{dc.AGENT_HOME}/"
     for raw in spec.get("mounts", []):
@@ -2640,7 +2640,7 @@ def _copy_from_image(image_id: str, sources: Mapping[str, Path], *, refusal: str
     """
     from booley.runtime import host_docker as docker
 
-    created = docker._run_docker(
+    created = docker.run_docker(
         [
             "container",
             "create",
@@ -2664,13 +2664,13 @@ def _copy_from_image(image_id: str, sources: Mapping[str, Path], *, refusal: str
         raise RuntimeSpecError("cannot create inert container for Sandbox Image inspection")
     try:
         for source, destination in sources.items():
-            copied = docker._run_docker(
+            copied = docker.run_docker(
                 ["container", "cp", "-L", f"{container}:{source}", str(destination)], timeout=60
             )
             if copied.returncode != 0:
                 raise RuntimeSpecError(refusal.format(source=source))
     finally:
-        removed = docker._run_docker(["container", "rm", "-f", container], timeout=30)
+        removed = docker.run_docker(["container", "rm", "-f", container], timeout=30)
         if removed.returncode != 0:
             raise RuntimeSpecError(
                 f"inert Sandbox Image inspection container could not be removed: {container}"

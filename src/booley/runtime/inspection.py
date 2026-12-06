@@ -49,7 +49,7 @@ from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.devcontainer import devcontainer_path
-from booley.runtime.git import _git_common_dir
+from booley.runtime.git import find_git_common_dir
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
 from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS
 
@@ -893,7 +893,7 @@ def _check_issued_image_keepers(
 
 def _check_devcontainer_excludes(project_root: Path, report: Findings) -> None:
     """ADR 0018: Booley files hidden via the honored info/exclude (not .gitignore)."""
-    common = _git_common_dir(project_root)
+    common = find_git_common_dir(project_root)
     exclude = (common / "info" / "exclude") if common else None
     body = exclude.read_text(encoding="utf-8") if exclude and exclude.is_file() else ""
     required = (
