@@ -609,7 +609,7 @@ def test_authenticated_bundle_rejects_timed_out_compiler_process() -> None:
 
 
 def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = _manifest_for(("alpha", "beta"))
     project, build_root = _project_with_build(tmp_path)
@@ -622,9 +622,18 @@ def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation
     first = _executor(build_root, counters, launched_bundles=launched).execute(
         _request(store, manifest, items[0], project, invocation=1)
     )
-    second = _executor(build_root, counters, launched_bundles=launched).execute(
-        _request(store, manifest, items[1], project, invocation=1)
-    )
+    recovered_reads: list[Path] = []
+    real_open = Path.open
+
+    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if "r" in mode and "w" not in mode and "a" not in mode and "x" not in mode:
+            recovered_reads.append(self.resolve())
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy_open)
+    recovering = _executor(build_root, counters, launched_bundles=launched)
+    second = recovering.execute(_request(store, manifest, items[1], project, invocation=1))
+    monkeypatch.undo()
     third = _executor(build_root, counters, launched_bundles=launched).execute(
         _request(store, manifest, items[0], project, invocation=2)
     )
@@ -635,10 +644,22 @@ def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation
     assert len(tuple(store.root.glob("build-variants/*/attempts/*/build-result.json"))) == 2
     # The recovered bundle is the one launched: second runs the first's, not a rebuild.
     assert launched[0] == launched[1] != launched[2]
+    assert recovered_reads.count((launched[0] / "simv").resolve()) == 1
     for result, bundle in zip((first, second, third), launched, strict=True):
         assert (bundle / "build-result.json").is_file()
         assert result.document["build_result"]["path"].endswith("build-result.json")
-        assert result.document["bundle_verification"]["verified_after_exit"] is True
+        verification = result.document["bundle_verification"]
+        assert set(verification.keys()) == {
+            "bundle_manifest_sha256",
+            "pre_launch_sha256",
+            "post_exit_sha256",
+            "verified_after_exit",
+        }
+        assert verification["pre_launch_sha256"] == verification["post_exit_sha256"]
+        assert verification["verified_after_exit"] is True
+    mutate_bundle_directory(launched[0], "changed_artifact")
+    with pytest.raises(SimulationRecordIntegrityError, match="bundle artifact changed"):
+        recovering.execute(_request(store, manifest, items[1], project, invocation=1))
 
 
 @pytest.mark.parametrize("mapped", [False, True])
@@ -799,11 +820,21 @@ def test_shared_bundle_stores_the_simulator_once_and_every_attempt_launches_it(
     invocation, counters, launched, run = _bundle_run(
         tmp_path, monkeypatch, kind="shared", names=("alpha", "beta", "gamma"), observe_hooks=True
     )
+    read_opens: list[Path] = []
+    real_open = Path.open
 
-    assert run().complete is True  # type: ignore[attr-defined]
+    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if "r" in mode and "w" not in mode and "a" not in mode and "x" not in mode:
+            read_opens.append(self.resolve())
+        return real_open(self, mode, *args, **kwargs)
+
+    with monkeypatch.context() as spy:
+        spy.setattr(Path, "open", spy_open)
+        assert run().complete is True  # type: ignore[attr-defined]
 
     store = SimulationRecordStore(invocation / "targets/sim/record")
     (bundle,) = _bundle_directories(invocation, "shared")
+    assert read_opens.count((bundle / "simv").resolve()) == 1
     assert counters == {"compile": 1, "durable_reuse": 0, "launch": 3}
     assert launched == [bundle, bundle, bundle]
     copies = [
@@ -928,6 +959,65 @@ def test_in_place_verification_refuses_every_change_to_the_bundle(
 
     with pytest.raises(SimulationRecordIntegrityError, match=message):
         verify(bundle, result, directory)
+
+
+def _write_readonly(path: Path, data: bytes) -> None:
+    mode = path.stat().st_mode
+    path.chmod(mode | stat.S_IWRITE)
+    path.write_bytes(data)
+    path.chmod(mode)
+
+
+def test_warm_bundle_cache_refuses_mutations_and_rehashes_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
+
+    bundle, result, directory = _ready_bundle(tmp_path, monkeypatch)
+    cache = BundleVerificationCache()
+    read_opens: list[Path] = []
+    real_open = Path.open
+
+    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if "r" in mode and "w" not in mode and "a" not in mode and "x" not in mode:
+            read_opens.append(self.resolve())
+        return real_open(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy_open)
+    expected = bundle.document["inventory_sha256"]
+    assert verify_bundle_in_place(bundle, result, directory, cache) == expected
+    assert verify_bundle_in_place(bundle, result, directory, cache) == expected
+    simv = (directory / "simv").resolve()
+    manifest_path = (directory / "evidence/bundle.json").resolve()
+    evidence_path = (directory / "evidence/build-execution.json").resolve()
+    assert read_opens.count(simv) == 1
+    assert read_opens.count(manifest_path) == 2
+    assert read_opens.count(evidence_path) == 2
+
+    alias = tmp_path / "simv-alias"
+    os.link(simv, alias)
+    try:
+        with pytest.raises(SimulationRecordIntegrityError, match="another hard link"):
+            verify_bundle_in_place(bundle, result, directory, cache)
+    finally:
+        alias.unlink()
+
+    original = simv.read_bytes()
+    _write_readonly(simv, b"imXge")
+    with pytest.raises(SimulationRecordIntegrityError, match="bundle artifact changed"):
+        verify_bundle_in_place(bundle, result, directory, cache)
+    _write_readonly(simv, original)
+    assert verify_bundle_in_place(bundle, result, directory, cache) == expected
+
+    stray = directory / "stray.txt"
+    stray.write_bytes(b"extra")
+    with pytest.raises(SimulationRecordIntegrityError, match="undeclared bundle entry"):
+        verify_bundle_in_place(bundle, result, directory, cache)
+    stray.unlink()
+
+    manifest_path.write_bytes(b"changed")
+    with pytest.raises(SimulationRecordIntegrityError, match="bundle manifest changed"):
+        verify_bundle_in_place(bundle, result, directory, cache)
 
 
 def _run_failed_shared_build_simulation_record(
