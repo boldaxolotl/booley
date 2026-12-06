@@ -14,8 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import resolve_authoritative_booley_dir, resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError, as_str, require_int
+from booley.runtime import _session_ops
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
     RUNTIME_EXECUTION_ENV,
@@ -27,6 +28,8 @@ from booley.runtime.execution_records import (
     request_cancellation,
     write_attachment_heartbeat,
 )
+from booley.runtime.session_argv import exec_argv
+from booley.runtime.session_errors import SessionError
 
 _HEARTBEAT_INTERVAL_SECONDS = 0.25
 _ATTACHMENT_TIMEOUT_SECONDS = 2.0
@@ -265,9 +268,7 @@ def _report_execution_failure(
     if cause in _QUIET_CAUSES:
         return
     if cause in {"protocol_mismatch", "protocol_unavailable"}:
-        from booley.runtime import session_runtime
-
-        remedy = session_runtime.sandbox_remedy(project_root)
+        remedy = _session_ops.sandbox_remedy(project_root)
         logger.error("Sandbox execution protocol is unavailable or incompatible; %s", remedy)
     elif cause == "recovery_timeout":
         logger.error("%s", _lost_sandbox_message(project_root, container, sandbox_name))
@@ -278,11 +279,9 @@ def _report_execution_failure(
 
 def _lost_sandbox_message(project_root: Path, container: str, sandbox_name: str) -> str:
     """Describe a recovery timeout from the Project's running Sandbox as it is now."""
-    from booley.runtime import session_runtime
-
     try:
-        running = session_runtime.resolve_running_sandbox(project_root)
-    except session_runtime.SessionError as exc:
+        running = _session_ops.resolve_running_sandbox(project_root)
+    except SessionError as exc:
         return (
             f"lost the command in Sandbox {sandbox_name!r} (recovery timeout); "
             f"cannot inspect the Sandbox: {exc}"
@@ -304,6 +303,33 @@ def _lost_sandbox_message(project_root: Path, container: str, sandbox_name: str)
     )
 
 
+def probe_command_cwd(container_id: str, cwd: str) -> None:
+    """Refuse a selected Sandbox directory the agent user cannot enter.
+
+    Discovery only maps into the issued ``/work`` and ``/booley``
+    mounts, so a probe inside the container is the whole check.
+    """
+    probe = _session_ops.run_argv(
+        [
+            "docker",
+            "exec",
+            "--user",
+            "agent",
+            "--workdir",
+            "/",
+            container_id,
+            "python3",
+            "-I",
+            "-c",
+            "import os,sys; p=sys.argv[1]; sys.exit(0 if os.path.isdir(p) and os.access(p, os.R_OK | os.X_OK) else 1)",
+            cwd,
+        ],
+        timeout=10,
+    )
+    if probe.returncode:
+        raise SessionError(f"Sandbox directory {cwd!r} is missing or inaccessible")
+
+
 def run_command(
     project_root: Path,
     container_id: str,
@@ -320,15 +346,10 @@ def run_command(
     as "replaced" when the Project's running Sandbox has another one. *sandbox_name*
     names the Sandbox in failure messages and defaults to the ID.
     """
-    from booley.runtime.session_argv import exec_argv
-    from booley.runtime.session_runtime import probe_command_cwd
-
     if cwd is not None:
         probe_command_cwd(container_id, cwd)
 
     execution_id = ExecutionId(uuid.uuid4().hex)
-    from booley.core.booley_dir import resolve_authoritative_booley_dir
-
     project_data = (
         resolve_authoritative_booley_dir(project_root)
         if cwd is not None

@@ -2279,7 +2279,7 @@ def _staleness_run(
         _write_project_dockerfile(tmp_path, dockerfile_mtime)
     if bakes is not None:
         monkeypatch.setattr(doctor.idk, "compare_issued_build", lambda *_a, **_k: bakes)
-    monkeypatch.setattr(doctor.session_runtime, "image_is_managed", lambda _root: managed)
+    monkeypatch.setattr(sandbox_apply, "image_is_managed", lambda _root: managed)
     return run_doctor(tmp_path)
 
 

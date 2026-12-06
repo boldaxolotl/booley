@@ -21,33 +21,44 @@ import logging
 import os
 import re
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
 from booley.config import gateway
 from booley.core import docker_cli
-from booley.core.boundary import require_dict, require_str, require_str_value
-from booley.core.differences import format_differences
+from booley.core.boundary import require_dict, require_str
 from booley.core.sandbox_layout import DASHBOARD_PORT
-from booley.core.sharing_retry import read_file_bytes
-from booley.runtime import auth_token, incontainer_setup, license_relay, session_argv
+from booley.runtime import (
+    _session_ops,
+    auth_token,
+    incontainer_setup,
+    license_relay,
+    runtime_attachment,
+    sandbox_apply,
+    sandbox_up,
+    session_admission,
+    session_argv,
+)
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime.platform_paths import (
-    docker_mount_path,
-    host_path_from_docker_mount,
-    run_captured_bounded,
+from booley.runtime._session_ops import (
+    container_matches_issuance,  # noqa: F401 - public re-export for runtime callers and tests
+    requested_issued_license,  # noqa: F401 - public re-export for runtime callers and tests
+    resolve_running_sandbox,  # noqa: F401 - public re-export for runtime callers and tests
+    run_argv,  # noqa: F401 - public re-export for runtime callers and tests
+    sandbox_remedy,  # noqa: F401 - public re-export for runtime callers and tests
+    sessions_on_stale_image,  # noqa: F401 - public re-export for runtime callers and tests
+    stale_image_advice,  # noqa: F401 - public re-export for runtime callers and tests
+    verify_refreshed_session,  # noqa: F401 - public re-export for runtime callers and tests
 )
-from booley.runtime.sandbox_apply import apply_steps, image_is_managed, in_sandbox_steps
+from booley.runtime.devcontainer import session_container_name  # noqa: F401 - public re-export for harness callers and tests
+from booley.runtime.session_admission import Sandbox
 from booley.runtime.session_errors import SessionError
 
 if TYPE_CHECKING:
-    from booley.eda.provisioning.authority import LicenseProfile
     from booley.eda.provisioning.licensing.flexnet_docker import RelayResources
-    from booley.runtime import sandbox_up
-    from booley.runtime.session_admission import Sandbox
     from booley.runtime.session_issuance import Issuance
     from booley.runtime.t3_relay import RelayObservation, RelayStart
 
@@ -57,128 +68,9 @@ logger = logging.getLogger(__name__)
 _T3_ENTRY = "python -m booley.harness.incontainer_t3 "
 
 
-def requested_issued_license(workspace: Path, issuance: Issuance) -> LicenseProfile | None:
-    """Resolve exactly the licence named by a validated Sandbox issuance."""
-    from booley.runtime import session_issuance as runtime_spec
-
-    return runtime_spec.requested_license(workspace, expected_name=issuance.license_profile)
-
-
-def session_container_name(workspace: Path) -> str:
-    """Container name for *workspace*'s session (one per canonical Project).
-
-    The identity resolves non-strictly: it equals `dc.canonical_project_id` for an
-    existing directory, and for a deleted Project it still names the container
-    `session up` created, so `session down` can stop it.
-    """
-    return f"booley-session-{dc.project_name_id(str(workspace.resolve()))}"
-
-
-_T = TypeVar("_T")
-
-
-def _docker_stdout(argv: list[str]) -> str | None:
-    """Stripped stdout of *argv*, or None if docker is missing, the call failed, or it timed out.
-
-    Every probe below is advisory — it decides whether to *warn*, never whether
-    to proceed — so a host without Docker, or an object that vanished mid-probe,
-    must read as "nothing to say" rather than blow up the caller.
-    """
-    from booley.runtime import session_admission
-
-    try:
-        result = run_argv(argv, timeout=session_admission.DOCKER_TIMEOUT_S)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip() if result.returncode == 0 else None
-
-
-def _probe_container(name: str, read: Callable[..., _T], **options: Any) -> _T | None:
-    """Return ``read(<runner>, "container", name, ...)``, or None when Docker cannot answer.
-
-    Same timeout and "nothing to say" rule as :func:`_docker_stdout`.
-    """
-    from booley.runtime import session_admission
-
-    try:
-        return read(
-            docker_runner, "container", name, timeout=session_admission.DOCKER_TIMEOUT_S, **options
-        )
-    except (docker_cli.InspectError, OSError, subprocess.SubprocessError):
-        return None
-
-
-def _container_image_id(name: str) -> str | None:
-    return _probe_container(
-        name, docker_cli.inspect_value, template="{{json .Image}}", require=require_str_value
-    )
-
-
-def _running_sandbox_containers() -> list[str]:
-    """Names of every running container carrying the Sandbox role label."""
-    names = _docker_stdout(
-        [
-            "docker",
-            "ps",
-            "--filter",
-            f"label={dc.INTERACTIVE_ROLE_LABEL}",
-            "--format",
-            "{{.Names}}",
-        ]
-    )
-    if names is None:
-        return []
-    return [name for line in names.splitlines() if (name := line.strip())]
-
-
-def sessions_on_stale_image(workspace: Path, image: str) -> list[str]:
-    """Running Sandbox containers for *workspace* not on *image*'s current ID.
-
-    A rebuild moves the tag; it does not touch a container already created from
-    the old image, which keeps serving the layers it was born with. The tag being
-    unchanged is precisely what makes this invisible — so compare resolved image
-    *IDs*, never names. Callers use this to tell the user their fresh build is not
-    what the live session is running.
-
-    Empty on any doubt: this only ever gates a warning, and a false alarm is worse
-    than a missed one. A missing image is silent; a Docker failure while resolving
-    *image* logs a warning naming it, so a blind probe is not mistaken for "none".
-    """
-    try:
-        image_id = idk.image_id(image)
-    except idk.ImageInspectError as exc:
-        logger.warning("cannot check running Sandboxes against image %r: %s", image, exc)
-        return []
-    if not image_id:
-        return []
-    canonical = session_container_name(workspace)
-    stale = []
-    for name in _running_sandbox_containers():
-        if name != canonical:
-            continue
-        container_image = _container_image_id(name)
-        if container_image and container_image != image_id:
-            stale.append(name)
-    return stale
-
-
 # ---------------------------------------------------------------------------
 # Lifecycle
 # ---------------------------------------------------------------------------
-
-
-def load_spec(workspace: Path) -> dict:
-    import json
-
-    path = dc.devcontainer_path(workspace)
-    try:
-        return json.loads(read_file_bytes(path).decode("utf-8"))
-    except FileNotFoundError:
-        raise SessionError(
-            f"no {path} — run `booley init` in this folder to generate it"
-        ) from None
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SessionError(f"could not read {path}: {exc}") from exc
 
 
 def _warn_on_unforwarded_credentials(spec: dict) -> None:
@@ -197,45 +89,6 @@ def _warn_on_unforwarded_credentials(spec: dict) -> None:
                 key,
                 key,
             )
-
-
-def stale_image_advice(workspace: Path) -> str:
-    """Steps that restart the live Sandbox on the image just built."""
-    return apply_steps(managed=image_is_managed(workspace))
-
-
-def run_argv(
-    argv: list[str], *, capture: bool = True, timeout: int | None = None
-) -> subprocess.CompletedProcess:
-    """Run *argv*, by default capturing its text output.
-
-    A captured call with a *timeout* is bounded: on timeout the whole process
-    tree is killed and ``subprocess.TimeoutExpired`` is raised within a bounded
-    margin even if a descendant still holds the output pipes. A call without a
-    *timeout* waits for the command; an uncaptured call with a *timeout* uses
-    ``subprocess.run``'s timeout, which kills only the direct child.
-    """
-    logger.debug("running: %s", " ".join(argv))
-    env = argv.environment if isinstance(argv, session_argv.DockerRunArgv) else None
-    if capture and timeout is not None:
-        # subprocess.run kills only the direct child on timeout and, on Windows,
-        # then waits on the output pipes with no limit.
-        return run_captured_bounded(argv, timeout=timeout, env=env)
-    return subprocess.run(
-        argv,
-        env=env,
-        capture_output=capture,
-        timeout=timeout,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-
-
-def docker_runner(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
-    """The core Docker ``Runner`` over :func:`run_argv`, so admission calls reach its debug log."""
-    return run_argv(["docker", *args], timeout=timeout)
 
 
 def _refresh_candidate_matches(found: sandbox_up.HeadlessContainer, issuance: Issuance) -> bool:
@@ -306,7 +159,7 @@ def ensure(
         if not ui:
             return result
         if not result.started:  # a Sandbox left running by `up --no-ui` has no UI yet
-            run_hook(result.name, _T3_ENTRY + "start", "T3 Code start")
+            _session_ops.run_hook(result.name, _T3_ENTRY + "start", "T3 Code start")
         return replace(result, relay=t3_relay.start(workspace, result.name))
 
 
@@ -321,13 +174,11 @@ def _ensure_unlocked(
     before_stop: Callable[[Sandbox], None] | None = None,
 ) -> EnsureResult:
     """Reuse the selected Sandbox, or run the headless startup transaction."""
-    from booley.runtime import sandbox_up
-
     sandbox_up.validate_up_spec(workspace)
     refuse_devcontainers_containers(workspace)
     request = replace(sandbox_up.prepare_up_request(workspace), ui=ui)
     _warn_on_unforwarded_credentials(request.spec)
-    selected = resolve_running_sandbox(workspace)
+    selected = _session_ops.resolve_running_sandbox(workspace)
     if rebuild and selected is not None and selected.name != request.name:
         raise SessionError(
             f"headless Sandbox {selected.name!r} has an unexpected name; "
@@ -336,14 +187,14 @@ def _ensure_unlocked(
     if selected is not None and not rebuild:
         _validate_selected_runtime(workspace, request, selected)
         if expected_image_id is not None:
-            verify_refreshed_session(
+            _session_ops.verify_refreshed_session(
                 workspace,
                 expected_image_id,
                 expected_wheel_source_fingerprint=expected_wheel_source_fingerprint,
                 expected_wheel_sha256=expected_wheel_sha256,
             )
         return EnsureResult(selected.name, False)
-    if resolve_running_sandbox(workspace) != selected:
+    if _session_ops.resolve_running_sandbox(workspace) != selected:
         raise SessionError("Sandbox identity changed before startup; retry")
     sandbox_up.run_up_transaction(
         workspace,
@@ -401,10 +252,10 @@ class DevContainersContainerError(SandboxEntrySkippedError):
 
 def refuse_devcontainers_containers(workspace: Path) -> None:
     """Refuse to start a Sandbox while a Dev Containers container exists for *workspace*."""
-    from booley.runtime import session_admission
-
     try:
-        names = session_admission.devcontainers_containers(workspace, run=docker_runner)
+        names = session_admission.devcontainers_containers(
+            workspace, run=_session_ops.docker_runner
+        )
     except session_admission.AdmissionError as exc:
         raise SessionError(str(exc)) from exc
     if names:
@@ -451,13 +302,13 @@ def validate(workspace: Path) -> str:
     if _has_pending_invalidation(workspace):
         raise SessionError("Sandbox recovery is pending; run a lifecycle command")
 
-    spec = load_spec(workspace)
+    spec = _session_ops.load_spec(workspace)
     try:
         issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
     except runtime_spec.RuntimeSpecError as exc:
-        raise SessionError(f"{exc}; {spec_refusal_remedy(workspace, exc)}") from exc
-    selected = resolve_running_sandbox(workspace)
-    if selected is not None and not container_matches_issuance(
+        raise SessionError(f"{exc}; {_session_ops.spec_refusal_remedy(workspace, exc)}") from exc
+    selected = _session_ops.resolve_running_sandbox(workspace)
+    if selected is not None and not _session_ops.container_matches_issuance(
         selected.container_id,
         issuance,
         spec=spec,
@@ -466,24 +317,6 @@ def validate(workspace: Path) -> str:
     ):
         raise SessionError("running Sandbox does not match the current host issuance")
     return issuance.spec_sha256
-
-
-def spec_refusal_remedy(workspace: Path, exc: Exception) -> str:
-    """Name the host workflow that cures one Sandbox spec refusal."""
-    from booley.runtime import session_issuance as runtime_spec
-
-    if isinstance(exc, runtime_spec.HostPolicyError):
-        return f"fix {exc.path} on the host, then start the Sandbox again"
-    if isinstance(exc, runtime_spec.ProjectConfigError):
-        return f"fix {exc.location}, then start the Sandbox again"
-    return sandbox_remedy(workspace)
-
-
-def _inspected_running(state: dict) -> bool | None:
-    status = state.get("State")
-    if not isinstance(status, dict) or not isinstance(status.get("Running"), bool):
-        return None
-    return status["Running"]
 
 
 def _ambiguous_sandbox_remedy(names: list[str]) -> str:
@@ -514,14 +347,14 @@ def _strict_sandbox_states(
     inventory_argv: list[str], *, inventory_error: str
 ) -> list[tuple[str, dict[str, Any]]]:
     """Inspect every container returned by a strict Sandbox inventory."""
-    names = _docker_stdout(inventory_argv)
+    names = _session_ops.docker_stdout(inventory_argv)
     if names is None:
         raise SessionError(inventory_error)
     states: list[tuple[str, dict[str, Any]]] = []
     for name in (line.strip() for line in names.splitlines()):
         if not name:
             continue
-        state = _probe_container(name, docker_cli.inspect)
+        state = _session_ops.probe_container(name, docker_cli.inspect)
         if state is None:
             raise SessionError(f"cannot inspect Sandbox {name!r}")
         states.append((name, state))
@@ -532,20 +365,20 @@ def issued_runtime_drift_fix(
     workspace: Path, drifted: list[str], *, checkout: Path | None = None
 ) -> str:
     """Return the documented recreate steps for each drifted Sandbox resource."""
-    canonical = session_container_name(workspace)
-    managed = image_is_managed(workspace)
+    canonical = dc.session_container_name(workspace)
+    managed = sandbox_apply.image_is_managed(workspace)
     ambiguous = [name for name in drifted if name != canonical]
     actions: list[str] = []
     if ambiguous:
         actions.append(_ambiguous_sandbox_remedy(ambiguous))
     if canonical in drifted or not actions:
-        actions.append(apply_steps(managed=managed, checkout=checkout))
+        actions.append(sandbox_apply.apply_steps(managed=managed, checkout=checkout))
     return "; ".join(actions)
 
 
 def _remove_stopped_session_container(name: str) -> None:
     """Remove one inspected-stopped container without crossing a start race."""
-    result = run_argv(["docker", "rm", name])
+    result = _session_ops.run_argv(["docker", "rm", name])
     if result.returncode != 0:
         detail = docker_cli.failure_detail(result, "docker rm failed")
         raise SessionError(
@@ -572,10 +405,8 @@ def plan_stopped_headless_runtime_reconciliation(
     workspace: Path, issuance: Issuance
 ) -> StoppedHeadlessRuntimePlan:
     """Inspect the cleanup ordinary init would apply, without changing Docker."""
-    name = session_container_name(workspace)
+    name = dc.session_container_name(workspace)
     project_id = _refresh_project_id(issuance)
-    from booley.runtime import sandbox_up
-
     found = sandbox_up.probe_headless_container(workspace)
     container = None
     if found is not None:
@@ -589,7 +420,7 @@ def plan_stopped_headless_runtime_reconciliation(
         if found.state["State"]["Running"]:
             raise SessionError(
                 f"running Sandbox {name!r} uses an older host issuance; "
-                f"{sandbox_remedy(workspace)}"
+                f"{_session_ops.sandbox_remedy(workspace)}"
             )
         _assert_no_other_project_sessions(project_id, excluding=name)
         container = name
@@ -630,204 +461,6 @@ def _assert_no_other_project_sessions(project_id: str, *, excluding: str = "") -
         )
 
 
-def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
-    name: str, issuance: Issuance, *, spec: dict, workspace: Path, expected_id: str | None = None
-) -> bool:
-    """True when an existing container exactly matches its trusted issuance.
-
-    Doctor inspection and the resume path both call this. Beyond the issuance
-    labels it compares the immutable image, user/workdir, mounts, environment,
-    hardening, and networks against the spec and workspace.
-    A ``remoteEnv`` key the spec fills from the caller's shell (``${localEnv:KEY}``) is
-    left out when the shell supplies nothing for it: the container holds its own value.
-    An exported value is still compared.
-    """
-    from booley.runtime import session_issuance as runtime_spec
-
-    labels = _probe_container(name, docker_cli.inspect_labels, allow_empty=True)
-    if labels is None or not runtime_spec.labels_cover(issuance, labels):
-        return False
-    state = _probe_container(name, docker_cli.inspect)
-    if state is None:
-        return False
-    if expected_id is not None and (
-        state.get("Id") != expected_id or _inspected_running(state) is not True
-    ):
-        return False
-    config = state.get("Config", {})
-    host = state.get("HostConfig", {})
-    networks = state.get("NetworkSettings", {}).get("Networks", {})
-    if (
-        not isinstance(config, dict)
-        or not isinstance(host, dict)
-        or not isinstance(networks, dict)
-    ):
-        return False
-    image_id = getattr(issuance, "image_id", None)
-    if (
-        state.get("Image") != image_id
-        or config.get("Image") != spec.get("image")
-        or config.get("User") != spec.get("remoteUser")
-    ):
-        return False
-    if config.get("WorkingDir") != spec.get("workspaceFolder"):
-        return False
-    if not _session_hardening_matches(config, host):
-        return False
-    if not _memory_limits_match(spec, host):
-        return False
-    expected_networks = flag_values(spec.get("runArgs", []), "--network")
-    if set(networks) != set(expected_networks):
-        return False
-    if not _environment_matches(spec, config, workspace):
-        return False
-    return _mounts_match_spec(state.get("Mounts"), spec, workspace)
-
-
-def _environment_matches(spec: dict, config: dict, workspace: Path) -> bool:
-    """True when the container's environment holds every variable the spec sets."""
-    remote_env = {
-        key: value
-        for key, value in (spec.get("remoteEnv") or {}).items()
-        if not (
-            session_argv.LOCAL_ENV_RE.search(str(value))
-            and not session_argv.substitute(str(value), workspace)
-        )
-    }
-    env_sections = (spec.get("containerEnv") or {}, remote_env)
-    expected_env = {
-        f"{key}={session_argv.substitute(str(value), workspace)}"
-        for section in env_sections
-        for key, value in section.items()
-    }
-    actual_env = config.get("Env")
-    return isinstance(actual_env, list) and expected_env.issubset(set(actual_env))
-
-
-def _session_hardening_matches(config: dict, host: dict) -> bool:
-    security = host.get("SecurityOpt")
-    return (
-        host.get("CapAdd") in (None, [])
-        and host.get("CapDrop") == ["ALL"]
-        and host.get("Privileged") is False
-        and host.get("PidMode") in (None, "")
-        and host.get("IpcMode") in (None, "", "private")
-        and host.get("UsernsMode") in (None, "", "private")
-        and host.get("Devices") in (None, [])
-        and host.get("DeviceRequests") in (None, [])
-        and host.get("PortBindings") in (None, {})
-        and host.get("PublishAllPorts") is False
-        and config.get("ExposedPorts") in (None, {})
-        and isinstance(security, list)
-        and len(security) == 1
-        and security[0] in {"no-new-privileges", "no-new-privileges:true"}
-        and host.get("PidsLimit") == 4096
-    )
-
-
-def _memory_limits_match(spec: Mapping[str, object], host: Mapping[str, object]) -> bool:
-    """The container's memory limit, and its swap limit when the spec sets one, are the issued."""
-    run_args = spec.get("runArgs", [])
-    memory = flag_values(run_args, "--memory")
-    expected_memory = 0 if not memory else _memory_bytes(memory[0])
-    if expected_memory is None or host.get("Memory") != expected_memory:
-        return False
-    memory_swap = flag_values(run_args, "--memory-swap")
-    if not memory_swap or host.get("MemorySwap") == _memory_bytes(memory_swap[0]):
-        return True
-    # A Docker host without swap-limit support drops the issued limit to -1.
-    return (
-        host.get("MemorySwap") == -1
-        and _docker_stdout(["docker", "info", "--format", "{{.SwapLimit}}"]) == "false"
-    )
-
-
-def flag_values(raw: object, flag: str) -> list[str]:
-    if not isinstance(raw, list):
-        return []
-    return [raw[index + 1] for index, value in enumerate(raw[:-1]) if value == flag]
-
-
-def _memory_bytes(value: str) -> int | None:
-    match = re.fullmatch(r"([1-9][0-9]*)([kKmMgG]?)", value)
-    if match is None:
-        return None
-    multipliers = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
-    return int(match.group(1)) * multipliers[match.group(2).lower()]
-
-
-def _canonical_bind_source(raw: object) -> str | None:
-    """Return a bind source in Docker's canonical mount format, if usable."""
-    if not isinstance(raw, str):
-        return None
-    host_path = host_path_from_docker_mount(raw)
-    try:
-        return None if host_path is None else docker_mount_path(host_path.resolve(strict=False))
-    except (OSError, RuntimeError):
-        return None
-
-
-def _mounts_match_spec(raw: object, spec: dict, workspace: Path) -> bool:
-    """Compare Docker's resolved mount state with every issued spec mount."""
-    if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
-        return False
-    expected_raw = [spec.get("workspaceMount"), *(spec.get("mounts") or [])]
-    expected: dict[str, tuple[str, str, bool]] = {}
-    for value in expected_raw:
-        if not isinstance(value, str):
-            return False
-        fields = dict(
-            field.split("=", 1)
-            for field in session_argv.substitute(value, workspace).split(",")
-            if "=" in field
-        )
-        target = fields.get("target")
-        source = fields.get("source")
-        kind = fields.get("type")
-        if not target or not source or not kind:
-            return False
-        expected[target] = (source, kind, "readonly" not in value)
-    observed = {str(item.get("Destination", "")): item for item in raw}
-    extras = [item for target, item in observed.items() if target not in expected]
-    missing = set(expected) - set(observed)
-    if missing or extras:
-        return False
-    for target, item in observed.items():
-        if target not in expected:
-            continue
-        source, kind, writable = expected[target]
-        observed_source = item.get("Name") if kind == "volume" else item.get("Source")
-        if kind == "bind":
-            observed_source = _canonical_bind_source(observed_source)
-            expected_source = _canonical_bind_source(source)
-            source_matches = (
-                observed_source is not None
-                and expected_source is not None
-                and observed_source == expected_source
-            )
-        else:
-            source_matches = observed_source == source
-        if not source_matches or item.get("Type") != kind or item.get("RW") is not writable:
-            return False
-    return True
-
-
-def run_hook(name: str, hook: str, label: str, env: Mapping[str, str] | None = None) -> None:
-    """Run a lifecycle hook, warning (not failing) when it errors.
-
-    The hooks are best-effort by construction — the seed steps already end in
-    ``|| true`` because a missing host credential is a legitimate state — so a
-    non-zero exit here means the *registrar* failed. That leaves a usable
-    container with no MCP endpoint, which is worth a loud warning but not a
-    teardown: the user can re-run `booley session up` once the cause is fixed.
-    """
-    result = run_argv(session_argv.hook_argv(name, hook, env))
-    if result.returncode != 0:
-        logger.warning(
-            "%s failed (exit %d): %s", label, result.returncode, docker_cli.failure_detail(result)
-        )
-
-
 # An argv element carrying a Windows drive path (`C:\...` or `C:/...`), anywhere
 # in the string so `--report-dir=C:/tmp/x` is caught alongside a bare value.
 _HOST_PATH_IN_ARG_RE = re.compile(r"(?:^|=)[A-Za-z]:[\\/]")
@@ -859,29 +492,12 @@ def _warn_on_mangled_args(command: list[str]) -> None:
     )
 
 
-def resolve_running_sandbox(workspace: Path) -> Sandbox | None:
-    """Select structurally, independently of the current host issuance."""
-    from booley.runtime import session_admission
-
-    try:
-        candidates = session_admission.running_project_sandboxes(workspace, run=docker_runner)
-    except session_admission.AdmissionError as exc:
-        raise SessionError(str(exc)) from exc
-    if len(candidates) > 1:
-        names = ", ".join(repr(item.name) for item in candidates)
-        raise SessionError(
-            f"multiple running Sandboxes serve this Project: {names}; "
-            "stop all but the current issued Sandbox"
-        )
-    return candidates[0] if candidates else None
-
-
 def _validate_selected_runtime(
     workspace: Path, request: sandbox_up.UpRequest, selected: Sandbox
 ) -> None:
     # The match skips a gateway variable this shell lacks, so name it first.
     session_argv.require_forwarded_gateway(request.spec)
-    if not container_matches_issuance(
+    if not _session_ops.container_matches_issuance(
         selected.container_id,
         request.issuance,
         spec=request.spec,
@@ -896,10 +512,8 @@ def _validate_selected_runtime(
 
 def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str, str]]:
     """Select the one current runtime, or create/resume the headless Sandbox."""
-    from booley.runtime import sandbox_up
-
     sandbox_up.validate_up_spec(workspace)
-    selected = resolve_running_sandbox(workspace)
+    selected = _session_ops.resolve_running_sandbox(workspace)
     if selected is None:
         refuse_devcontainers_containers(workspace)
     request = sandbox_up.prepare_up_request(workspace)
@@ -913,41 +527,14 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
     if selected is not None:
         _validate_selected_runtime(workspace, request, selected)
         return selected, command_env
-    if resolve_running_sandbox(workspace) is not None:
+    if _session_ops.resolve_running_sandbox(workspace) is not None:
         raise SessionError("Sandbox appeared before startup; retry")
     sandbox_up.run_up_transaction(workspace, request, rebuild=False, expected_image_id=None)
-    selected = resolve_running_sandbox(workspace)
+    selected = _session_ops.resolve_running_sandbox(workspace)
     if selected is None:
         raise SessionError("Sandbox disappeared after startup; retry")
     _validate_selected_runtime(workspace, request, selected)
     return selected, command_env
-
-
-def probe_command_cwd(container_id: str, cwd: str) -> None:
-    """Refuse a selected Sandbox directory the agent user cannot enter.
-
-    Discovery only maps into the issued ``/work`` and ``/booley``
-    mounts, so a probe inside the container is the whole check.
-    """
-    probe = run_argv(
-        [
-            "docker",
-            "exec",
-            "--user",
-            "agent",
-            "--workdir",
-            "/",
-            container_id,
-            "python3",
-            "-I",
-            "-c",
-            "import os,sys; p=sys.argv[1]; sys.exit(0 if os.path.isdir(p) and os.access(p, os.R_OK | os.X_OK) else 1)",
-            cwd,
-        ],
-        timeout=10,
-    )
-    if probe.returncode:
-        raise SessionError(f"Sandbox directory {cwd!r} is missing or inaccessible")
 
 
 def run_project_command(
@@ -960,10 +547,8 @@ def run_project_command(
         _recover_before_lifecycle(None)
         selected, command_env = _select_or_start_project_runtime(workspace)
     _warn_on_mangled_args(command)
-    from booley.runtime.runtime_attachment import run_command
-
     try:
-        return run_command(
+        return runtime_attachment.run_command(
             workspace,
             selected.container_id,
             list(command),
@@ -990,73 +575,6 @@ def enter(
     return run_project_command(workspace, command or ["/bin/bash", "-l"], tty=tty, cwd=cwd)
 
 
-def verify_refreshed_session(
-    workspace: Path,
-    expected_image_id: str,
-    *,
-    expected_wheel_source_fingerprint: str | None = None,
-    expected_wheel_sha256: str | None = None,
-) -> None:
-    """Verify image and installed-wheel identity after recreation."""
-    name = session_container_name(workspace)
-    actual_image_id = _container_image_id(name)
-    if actual_image_id != expected_image_id:
-        raise SessionError(
-            f"refreshed Sandbox uses {actual_image_id or '<unknown>'}, "
-            f"expected {expected_image_id}"
-        )
-    if expected_wheel_source_fingerprint is None and expected_wheel_sha256 is None:
-        return
-    _verify_wheel_identity(name, expected_wheel_source_fingerprint, expected_wheel_sha256)
-
-
-def _verify_wheel_identity(
-    name: str, expected_source: str | None, expected_sha256: str | None
-) -> None:
-    probe = (
-        "import importlib.metadata, json, os; "
-        "import booley; "
-        "from booley.runtime.build_stamp import embedded_wheel_source_fingerprint; "
-        "print(json.dumps({"
-        "'source': embedded_wheel_source_fingerprint() or '', "
-        "'sha256': os.environ.get('BOOLEY_WHEEL_SHA256', ''), "
-        "'package_version': importlib.metadata.version('booley-rtl'), "
-        "'module_version': booley.__version__}))"
-    )
-    result = run_argv(["docker", "exec", name, "python3", "-I", "-c", probe], capture=True)
-    try:
-        identity = json.loads(result.stdout)
-    except json.JSONDecodeError:
-        detail = docker_cli.failure_detail(result, "probe produced no output")
-        raise SessionError("refreshed Sandbox wheel identity probe failed: " + detail) from None
-    if result.returncode != 0 or not isinstance(identity, dict):
-        detail = docker_cli.failure_detail(result, "probe produced no output")
-        raise SessionError("refreshed Sandbox wheel identity probe failed: " + detail)
-    source = identity.get("source") if isinstance(identity, dict) else None
-    wheel_sha256 = identity.get("sha256") if isinstance(identity, dict) else None
-    package_version = identity.get("package_version") if isinstance(identity, dict) else None
-    module_version = identity.get("module_version") if isinstance(identity, dict) else None
-    expected = {
-        "source_fingerprint": expected_source,
-        "wheel_sha256": expected_sha256,
-        "package_version": module_version,
-    }
-    actual = {
-        "source_fingerprint": source,
-        "wheel_sha256": wheel_sha256,
-        "package_version": package_version,
-    }
-    if (
-        (expected_source is not None and source != expected_source)
-        or (expected_sha256 is not None and wheel_sha256 != expected_sha256)
-        or (not package_version or package_version != module_version)
-    ):
-        raise SessionError(
-            "refreshed Sandbox wheel identity does not match: "
-            + format_differences(expected, actual)
-        )
-
-
 @dataclass(frozen=True, slots=True)
 class DownResult:
     """Observable resources cleaned by ``session down``."""
@@ -1079,21 +597,21 @@ def _down_unlocked(
     """
     from booley.runtime import t3_relay
 
-    selected = resolve_running_sandbox(workspace)
-    name = selected.container_id if selected is not None else session_container_name(workspace)
+    selected = _session_ops.resolve_running_sandbox(workspace)
+    name = selected.container_id if selected is not None else dc.session_container_name(workspace)
     relay = license_relay.resources(workspace)
     session_exists = selected is not None or idk.container_exists(name)
     relay_exists = license_relay.exists(relay)
     if session_exists and before_stop is not None:
         before_stop(selected)
-    if resolve_running_sandbox(workspace) != selected:
+    if _session_ops.resolve_running_sandbox(workspace) != selected:
         raise SessionError("Sandbox identity changed before stop; retry")
     if session_exists:
-        result = run_argv(["docker", "stop", name])
+        result = _session_ops.run_argv(["docker", "stop", name])
         if result.returncode:
             detail = docker_cli.failure_detail(result, "docker stop failed")
             raise SessionError(f"cannot stop headless Sandbox {name!r}: {detail}")
-        result = run_argv(["docker", "rm", "-f", name])
+        result = _session_ops.run_argv(["docker", "rm", "-f", name])
         if result.returncode:
             detail = docker_cli.failure_detail(result, "docker rm failed")
             raise SessionError(f"cannot remove headless Sandbox {name!r}: {detail}")
@@ -1121,10 +639,10 @@ def status(workspace: Path) -> str:
     """Return the Sandbox state, including pending host recovery."""
     if _has_pending_invalidation(workspace):
         return "recovery-pending"
-    selected = resolve_running_sandbox(workspace)
+    selected = _session_ops.resolve_running_sandbox(workspace)
     if selected is not None:
         return "running"
-    name = session_container_name(workspace)
+    name = dc.session_container_name(workspace)
     if not idk.container_exists(name):
         return "absent"
     return "running" if idk.container_running(name) else "stopped"
@@ -1153,7 +671,7 @@ def create_pairing_link(container: str, port: int) -> PairingLink:
     """
     prefix = f"http://127.0.0.1:{port}/"
     try:
-        result = run_argv(
+        result = _session_ops.run_argv(
             session_argv.hook_argv(container, f"{_T3_ENTRY}pair {port}"),
             timeout=_PAIRING_TIMEOUT_S,
         )
@@ -1178,7 +696,7 @@ def pairing_link(workspace: Path) -> PairingLink:
     """A new pairing link for the Project's running Sandbox, through its relay."""
     from booley.runtime import t3_relay
 
-    selected = resolve_running_sandbox(workspace)
+    selected = _session_ops.resolve_running_sandbox(workspace)
     if selected is None:
         raise SessionError("no running Sandbox; run `booley session up`")
     port = t3_relay.running_port(workspace, selected.name)
@@ -1201,11 +719,11 @@ def ui_state(workspace: Path) -> UiState | None:
     """Observe T3 Code, its relay and the Dashboard; ``None`` when no Sandbox runs."""
     from booley.runtime import t3_relay
 
-    selected = resolve_running_sandbox(workspace)
+    selected = _session_ops.resolve_running_sandbox(workspace)
     if selected is None:
         return None
     try:
-        state = run_argv(
+        state = _session_ops.run_argv(
             session_argv.hook_argv(selected.name, f"{_T3_ENTRY}state"), timeout=_PAIRING_TIMEOUT_S
         )
         reply = _last_line(state.stdout) if state.returncode == 0 else ""
@@ -1245,8 +763,6 @@ def ui_status(workspace: Path) -> str | None:
 
 def refresh_container_id(workspace: Path) -> str:
     """Require the immutable identity of the verified canonical Sandbox."""
-    from booley.runtime import sandbox_up
-
     found = sandbox_up.probe_headless_container(workspace)
     state = found.state if found else None
     identity = state.get("Id") if state else None
@@ -1263,43 +779,6 @@ SANDBOX_HOST_INSPECTION_REMEDY = (
 )
 
 
-def _misnamed_stamp_prefix(workspace: Path) -> str:
-    """Name the file to remove first when the issuance stamp is named by the old rule."""
-    from booley.runtime import session_issuance as runtime_spec
-
-    store = runtime_spec.stamp_store()
-    root = str(workspace.resolve())
-    try:
-        store.locate(root)
-    except runtime_spec.RuntimeSpecError:
-        return f"remove {store.paths(root)[-1]}, then "
-    return ""
-
-
-def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
-    """Choose the documented host workflow that recreates the Project's Sandbox.
-
-    *checkout* is where the user reads the remedy, when that may be a linked worktree.
-    """
-    from booley.runtime import session_issuance as runtime_spec
-    from booley.runtime.runtime_context import inside_session_runtime
-
-    if inside_session_runtime():
-        return in_sandbox_steps()
-    refreshable = True
-    try:
-        runtime_spec.load_issued_snapshot(workspace)
-    except runtime_spec.RuntimeSpecError:
-        # A stamp that is merely absent (withdrawn by an EDA Grant change) is what
-        # refresh repairs; a corrupt or misnamed one still needs the reseed workflow.
-        refreshable = runtime_spec.stamp_is_absent(workspace)
-    managed = image_is_managed(workspace)
-    prefix = "" if managed else "rebuild/pull the selected external image, then "
-    if not refreshable:
-        prefix = _misnamed_stamp_prefix(workspace) + prefix
-    return prefix + apply_steps(managed=managed, refreshable=refreshable, checkout=checkout)
-
-
 def sandbox_entry_remedy(workspace: Path, exc: Exception, *, checkout: Path | None = None) -> str:
     """Advise on a failure to enter the Project's Sandbox for a diagnostic probe.
 
@@ -1310,4 +789,4 @@ def sandbox_entry_remedy(workspace: Path, exc: Exception, *, checkout: Path | No
     """
     if isinstance(exc, SessionError) and str(exc).startswith("Sandbox start refused:"):
         return "free Sandbox capacity using the command in the refusal, then retry"
-    return f"{sandbox_remedy(workspace, checkout=checkout)}, then retry"
+    return f"{_session_ops.sandbox_remedy(workspace, checkout=checkout)}, then retry"

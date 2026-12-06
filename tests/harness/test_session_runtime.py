@@ -33,8 +33,8 @@ import pytest
 
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import project_label_id
-from booley.runtime import devcontainer as dc
 from booley.runtime import (
+    _session_ops,
     health,
     image_identity,
     issuance_invalidation,
@@ -44,6 +44,7 @@ from booley.runtime import (
     session_argv,
     session_refresh,
 )
+from booley.runtime import devcontainer as dc
 from booley.runtime import session_admission as _session_admission_mod
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
@@ -1067,7 +1068,7 @@ class TestContainerResumeChecks:
         spec["workspaceMount"] = f"source={spec_source},target=/work,type=bind"
         state["Mounts"][0]["Source"] = "/run/desktop/mnt/host/c/Users/dev/project"
 
-        assert sr._mounts_match_spec(state["Mounts"], spec, workspace)
+        assert _session_ops._mounts_match_spec(state["Mounts"], spec, workspace)
 
     @pytest.mark.parametrize(
         "drift",
@@ -2096,7 +2097,9 @@ def test_a_bad_pairing_reply_is_refused_without_its_token(
 
     caplog.set_level(logging.DEBUG)
     # No program can show the Docker CLI's 60 s timeout in time.
-    monkeypatch.setattr(sr, "run_captured_bounded", answer)  # boundary: runs the Docker CLI
+    monkeypatch.setattr(
+        _session_ops, "run_captured_bounded", answer
+    )  # boundary: runs the Docker CLI
 
     with pytest.raises(sr.SessionError, match=problem) as refused:
         sr.create_pairing_link("c", 3780)
@@ -2562,7 +2565,7 @@ class TestSessionsOnStaleImage:
         self, workspace: Path, docker: FakeDocker, caplog: pytest.LogCaptureFixture
     ) -> None:
         # The probe stays advisory, but says why it is blind.
-        with docker.absent(), caplog.at_level("WARNING", logger=sr.logger.name):
+        with docker.absent(), caplog.at_level("WARNING", logger=_session_ops.logger.name):
             assert sr.sessions_on_stale_image(workspace, self.IMAGE) == []
         warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
         assert len(warnings) == 1
@@ -2923,8 +2926,8 @@ def _container_matches_swap(fake, tmp_path, monkeypatch, memory_swap, swap_limit
     }
     # Only the swap limit is under test: labels, hardening and mounts have their own tests.
     monkeypatch.setattr(runtime_spec, "labels", lambda _stamp: ())
-    monkeypatch.setattr(sr, "_session_hardening_matches", lambda *_args: True)
-    monkeypatch.setattr(sr, "_mounts_match_spec", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(_session_ops, "_session_hardening_matches", lambda *_args: True)
+    monkeypatch.setattr(_session_ops, "_mounts_match_spec", lambda *_args, **_kwargs: True)
     _place(fake, "test", state)
     fake.answer("info", stdout=swap_limit)
     return sr.container_matches_issuance(
@@ -3097,7 +3100,7 @@ def project_sandbox_resolution(workspace, monkeypatch, fake_docker):
         session_admission, "running_project_sandboxes", real_running_project_sandboxes
     )
     # Tests edit `fixture.spec` after setup, and no public entry takes a spec.
-    monkeypatch.setattr(sr, "load_spec", lambda _: spec)
+    monkeypatch.setattr(_session_ops, "load_spec", lambda _: spec)
     # The host issuance store and its stamp lie outside these entry points.
     validate = Mock(return_value=issuance)
     monkeypatch.setattr(runtime_spec, "validate", validate)

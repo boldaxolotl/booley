@@ -148,10 +148,8 @@ def running_project_sandboxes(
     Listing hints exclude Dev Containers containers and host sidecars. Every
     possibly relevant object is inspected, so uncertainty never means absence.
     """
-    from booley.runtime.session_runtime import session_container_name
-
     root = _canonical_root(project_root)
-    local_name = session_container_name(project_root)
+    local_name = dc.session_container_name(project_root)
     command = ["ps", "--no-trunc", "--format", _PROJECT_LISTING_FORMAT]
     try:
         result = run(command, DOCKER_TIMEOUT_S)

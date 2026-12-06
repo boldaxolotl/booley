@@ -21,6 +21,7 @@ from booley.harness import image_lifecycle as harness_image_lifecycle
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
 from booley.runtime import (
+    _session_ops,
     docker_capacity,
     host_base_acquisition,
     host_docker,
@@ -28,7 +29,6 @@ from booley.runtime import (
     inspection,
     platform_paths,
     project_image,
-    session_runtime,
 )
 
 
@@ -158,7 +158,7 @@ def route_bounded_capture_through_subprocess_run(
 
 def route_session_helpers_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run the session runtime's and ``host_docker``'s timed captures through ``subprocess.run``."""
-    route_bounded_capture_through_subprocess_run(monkeypatch, session_runtime, host_docker)
+    route_bounded_capture_through_subprocess_run(monkeypatch, _session_ops, host_docker)
 
 
 def route_bounded_captures_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) -> None:
