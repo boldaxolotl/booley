@@ -623,3 +623,76 @@ def test_agent_policy_probe_derives_node_and_npm_from_the_packaged_recipe() -> N
         dockerfile_syntax.argument_default(base, "NODE_VERSION"),
         dockerfile_syntax.argument_default(base, "NPM_VERSION"),
     )
+
+
+def _setup_spike_build_stubs(
+    tmp_path: Path, case: str, spike_ref: str
+) -> tuple[dict[str, str], Path, Path]:
+    stubs, opt = tmp_path / "stubs", tmp_path / "opt/riscv"
+    strip_log, ldd_log = tmp_path / "strip.log", tmp_path / "ldd.log"
+    stubs.mkdir(parents=True, exist_ok=True)
+    libs = "libriscv.so libcustomext.so libdisasm.a libfesvr.a" + (
+        "" if case == "missing-artifact" else " libsoftfloat.so"
+    )
+    ldd_out = "libriscv.so => not found" if case == "missing-lib" else "libc.so.6 => /lib/libc"
+    scripts = {
+        "booley-retry": '#!/bin/sh\nexec "$@"\n',
+        "git": '#!/bin/sh\ncase "$1" in init) mkdir -p "$2"; '
+        'printf "#!/bin/sh\\nexit 0\\n" > "$2/configure"; chmod +x "$2/configure";; '
+        f'rev-parse) echo "{spike_ref}";; esac\n',
+        "make": f'#!/bin/sh\ntest "$1" = install || exit 0\nmkdir -p "{opt}/bin" "{opt}/lib"\n'
+        f'printf \'#!/bin/sh\\ntest "${{1:-}}" = --help && echo ok >&2\\n\' > "{opt}/bin/spike"\n'
+        f'printf \'#!/bin/sh\\nIFS= read -r l\\ntest "$l" = "DASM(00000013)" && echo nop\\n\' '
+        f'> "{opt}/bin/spike-dasm"\nchmod +x "{opt}/bin/spike" "{opt}/bin/spike-dasm"\n'
+        f'for b in xspike termios-xspike spike-log-parser; do : > "{opt}/bin/$b"; done\n'
+        f'for l in {libs}; do : > "{opt}/lib/$l"; done\n',
+        "strip": f'#!/bin/sh\nfor a in "$@"; do case "$a" in -*) continue;; esac; '
+        f'test -f "$a" || exit 1; printf "%s\\n" "$a" >> "{strip_log}"; done\n',
+        "ldd": f'#!/bin/sh\nprintf "%s\\n" "$1" >> "{ldd_log}"\necho "{ldd_out}"\n',
+    }
+    for name, body in scripts.items():
+        path = stubs / name
+        path.write_bytes(body.encode("utf-8"))
+        path.chmod(0o755)
+    env = os.environ.copy()
+    env["SPIKE_REF"] = spike_ref
+    env["PATH"] = f"{stubs}{os.pathsep}{opt / 'bin'}{os.pathsep}{env.get('PATH', '')}"
+    return env, strip_log, ldd_log
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Spike install requires POSIX shell")
+@pytest.mark.parametrize("case", ["good", "missing-lib", "missing-artifact"])
+def test_riscv_spike_install_prunes_unused_artifacts_and_verifies_kept_binaries(
+    tmp_path: Path, case: str
+) -> None:
+    dockerfile = (_DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
+    spike_ref = dockerfile_syntax.argument_default(dockerfile, "SPIKE_REF")
+    install = next(
+        item.value
+        for item in logical_instructions(dockerfile)
+        if item.keyword == "RUN" and "Building Spike" in item.value
+    )
+    opt, spike_dir = tmp_path / "opt/riscv", tmp_path / "spike"
+    script = install.replace("/tmp/spike", str(spike_dir)).replace("/opt/riscv", str(opt))
+    env, strip_log, ldd_log = _setup_spike_build_stubs(tmp_path, case, spike_ref)
+    result = run_bounded_child(["sh", "-c", script], env=env, check=False)
+    assert (result.returncode == 0) is (case == "good"), result.stderr
+    if case != "good":
+        return
+    pruned = (
+        "bin/xspike",
+        "bin/termios-xspike",
+        "bin/spike-log-parser",
+        "lib/libriscv.so",
+        "lib/libcustomext.so",
+        "lib/libdisasm.a",
+        "lib/libfesvr.a",
+        "lib/libsoftfloat.so",
+    )
+    for rel in pruned:
+        assert not (opt / rel).exists(), rel
+    kept = {str(opt / "bin/spike"), str(opt / "bin/spike-dasm")}
+    assert (opt / "bin/spike").is_file() and (opt / "bin/spike-dasm").is_file()
+    assert set(strip_log.read_text(encoding="utf-8").splitlines()) == kept
+    assert set(ldd_log.read_text(encoding="utf-8").splitlines()) == kept
+    assert not spike_dir.exists()

@@ -262,9 +262,7 @@ required_commands = [
   "pdftotext",
   "srec_cat",
   "spike",
-  "spike-log-parser",
-  "termios-xspike",
-  "xspike",
+  "spike-dasm",
   "riscv-none-elf-gcc",
   "riscv-none-elf-g++",
   "riscv32-unknown-elf-gcc",
@@ -280,18 +278,23 @@ required_paths = [
   "/opt/riscv-docs/riscv-isa-privileged.html",
   "/opt/riscv-docs/riscv-isa-unprivileged.pdf",
   "/opt/riscv-docs/riscv-isa-privileged.pdf",
-  "/opt/riscv/lib/libcustomext.so",
-  "/opt/riscv/lib/libfesvr.a",
-  "/opt/riscv/lib/libriscv.so",
-]
-
-stripped_elf = [
   "/opt/riscv/bin/spike",
+  "/opt/riscv/bin/spike-dasm",
+]
+absent_paths = [
   "/opt/riscv/bin/spike-log-parser",
   "/opt/riscv/bin/termios-xspike",
   "/opt/riscv/bin/xspike",
   "/opt/riscv/lib/libcustomext.so",
+  "/opt/riscv/lib/libdisasm.a",
+  "/opt/riscv/lib/libfesvr.a",
   "/opt/riscv/lib/libriscv.so",
+  "/opt/riscv/lib/libsoftfloat.so",
+]
+
+stripped_elf = [
+  "/opt/riscv/bin/spike",
+  "/opt/riscv/bin/spike-dasm",
 ]
 
 [[riscv.probe]]
@@ -410,4 +413,37 @@ riscv-none-elf-gcc -nostdlib -nostartfiles -march=rv32imac -mabi=ilp32 \
 SPIKE_EXTLIB_MARKER="$work/extlib-loaded" timeout 10 spike \
   --extlib="$work/extlib.so" --isa=rv32imac "$work/pass.elf"
 test "$(cat "$work/extlib-loaded")" = loaded
+'''
+
+[[riscv.probe]]
+name = "Spike payload pruned and binaries verified"
+command = '''
+for removed in \
+  /opt/riscv/bin/xspike \
+  /opt/riscv/bin/termios-xspike \
+  /opt/riscv/bin/spike-log-parser \
+  /opt/riscv/lib/libriscv.so \
+  /opt/riscv/lib/libcustomext.so \
+  /opt/riscv/lib/libdisasm.a \
+  /opt/riscv/lib/libfesvr.a \
+  /opt/riscv/lib/libsoftfloat.so; do
+  test ! -e "$removed"
+  test ! -L "$removed"
+done
+for binary in /opt/riscv/bin/spike /opt/riscv/bin/spike-dasm; do
+  test -x "$binary"
+  info="$(file -b "$binary")"
+  case "$info" in
+    *'not stripped'*) echo "unstripped: $binary ($info)" >&2; exit 1 ;;
+    *stripped*) ;;
+    *) echo "unexpected file output: $binary ($info)" >&2; exit 1 ;;
+  esac
+  ldd_out="$(ldd "$binary" 2>&1)"
+  case "$ldd_out" in
+    *'not found'*) echo "$ldd_out" >&2; exit 1 ;;
+  esac
+done
+spike --help >/dev/null 2>&1
+dasm_out="$(printf 'DASM(00000013)\n' | spike-dasm)"
+test "$dasm_out" = nop
 '''

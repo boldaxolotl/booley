@@ -144,15 +144,30 @@ RUN echo ">>> Building Spike (riscv-isa-sim) ${SPIKE_REF} from source..." \
     && make -j"$(nproc)" \
     && make check \
     && make install \
+    && for artifact in \
+           /opt/riscv/bin/xspike \
+           /opt/riscv/bin/termios-xspike \
+           /opt/riscv/bin/spike-log-parser \
+           /opt/riscv/lib/libriscv.so \
+           /opt/riscv/lib/libcustomext.so \
+           /opt/riscv/lib/libdisasm.a \
+           /opt/riscv/lib/libfesvr.a \
+           /opt/riscv/lib/libsoftfloat.so; do \
+           test -f "$artifact" || exit 1; \
+           rm -f "$artifact" || exit 1; \
+       done \
     && test -x /opt/riscv/bin/spike \
+    && test -x /opt/riscv/bin/spike-dasm \
     && strip --strip-all \
         /opt/riscv/bin/spike \
-        /opt/riscv/bin/spike-log-parser \
-        /opt/riscv/bin/termios-xspike \
-        /opt/riscv/bin/xspike \
-        /opt/riscv/lib/libcustomext.so \
-        /opt/riscv/lib/libriscv.so \
-    && spike --help >/dev/null \
+        /opt/riscv/bin/spike-dasm \
+    && for binary in /opt/riscv/bin/spike /opt/riscv/bin/spike-dasm; do \
+           ldd_out="$(ldd "$binary" 2>&1)" || exit 1; \
+           case "$ldd_out" in *'not found'*) echo "$ldd_out" >&2; exit 1 ;; esac; \
+       done \
+    && /opt/riscv/bin/spike --help >/dev/null 2>&1 \
+    && dasm_out="$(printf 'DASM(00000013)\n' | /opt/riscv/bin/spike-dasm)" \
+    && test "$dasm_out" = nop \
     && rm -rf /tmp/spike
 
 # ---------------------------------------------------------------------------
@@ -261,7 +276,9 @@ ENV BOOLEY_RISCV_DOCS=/opt/riscv-docs
 RUN riscv-none-elf-gcc --version >/dev/null \
     && riscv32-unknown-elf-gcc --version >/dev/null \
     && riscv64-unknown-elf-gcc --version >/dev/null \
-    && spike --help >/dev/null \
+    && spike --help >/dev/null 2>&1 \
+    && dasm_out="$(printf 'DASM(00000013)\n' | spike-dasm)" \
+    && test "$dasm_out" = nop \
     && echo ">>> RISC-V toolchain on PATH: $(riscv-none-elf-gcc -dumpversion)"
 
 # Marks the image variant so utility scripts and Doctor can detect the RISC-V flavour.

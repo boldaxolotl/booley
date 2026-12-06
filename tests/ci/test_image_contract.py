@@ -57,6 +57,18 @@ def test_repository_contract_distinguishes_standard_and_riscv_capabilities() -> 
     assert "riscv32-unknown-elf riscv64-unknown-elf" in multilib_probe["command"]
 
 
+_PRUNED_SPIKE_PATHS = (
+    "/opt/riscv/bin/xspike",
+    "/opt/riscv/bin/termios-xspike",
+    "/opt/riscv/bin/spike-log-parser",
+    "/opt/riscv/lib/libriscv.so",
+    "/opt/riscv/lib/libcustomext.so",
+    "/opt/riscv/lib/libdisasm.a",
+    "/opt/riscv/lib/libfesvr.a",
+    "/opt/riscv/lib/libsoftfloat.so",
+)
+
+
 def test_repository_contract_preserves_slimmed_image_payload() -> None:
     standard = image_contract.load_contract(CONTRACT, "standard")
     riscv = image_contract.load_contract(CONTRACT, "riscv")
@@ -73,15 +85,16 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
         "/usr/local/bin/verible-verilog-lint",
     ):
         assert path in standard["stripped_elf"]
-    for path in (
-        "/opt/riscv/bin/spike",
-        "/opt/riscv/bin/spike-log-parser",
-        "/opt/riscv/bin/termios-xspike",
-        "/opt/riscv/bin/xspike",
-        "/opt/riscv/lib/libcustomext.so",
-        "/opt/riscv/lib/libriscv.so",
-    ):
-        assert path in riscv["stripped_elf"]
+    for binary in ("spike", "spike-dasm"):
+        assert binary in riscv["required_commands"]
+        assert f"/opt/riscv/bin/{binary}" in riscv["required_paths"]
+        assert f"/opt/riscv/bin/{binary}" in riscv["stripped_elf"]
+    for binary in ("xspike", "termios-xspike", "spike-log-parser"):
+        assert binary not in riscv["required_commands"]
+    for path in _PRUNED_SPIKE_PATHS:
+        assert path in riscv["absent_paths"]
+        assert path not in riscv["required_paths"]
+        assert path not in riscv["stripped_elf"]
     assert any(probe["name"] == "xPack duplicate files share storage" for probe in riscv["probes"])
     spike_probe = next(
         probe
@@ -617,3 +630,64 @@ def test_riscv_runtime_contract_requires_both_offline_isa_volumes() -> None:
     for volume in ("unprivileged", "privileged"):
         for extension in ("pdf", "html"):
             assert f"/opt/riscv-docs/riscv-isa-{volume}.{extension}" in docs
+
+
+def _write_exec(path: Path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body.encode("utf-8"))
+    path.chmod(0o755)
+
+
+def _setup_spike_probe_env(tmp_path: Path, case: str) -> dict[str, str]:
+    rbin, rlib, stubs = tmp_path / "opt/riscv/bin", tmp_path / "opt/riscv/lib", tmp_path / "stubs"
+    rlib.mkdir(parents=True, exist_ok=True)
+    _write_exec(rbin / "spike", '#!/bin/sh\ntest "${1:-}" = --help && echo ok >&2\n')
+    dasm = (
+        "#!/bin/sh\necho bad\n"
+        if case == "broken-spike-dasm"
+        else "#!/bin/sh\nIFS= read -r l\ntest \"$l\" = 'DASM(00000013)' && echo nop\n"
+    )
+    _write_exec(rbin / "spike-dasm", dasm)
+    file_sh = (
+        '#!/bin/sh\ncase "$2" in *spike-dasm) echo "not stripped";; *) echo "stripped";; esac\n'
+        if case == "unstripped-spike-dasm"
+        else '#!/bin/sh\necho "ELF 64-bit, stripped"\n'
+    )
+    _write_exec(stubs / "file", file_sh)
+    ldd_out = "libriscv.so => not found" if case == "unresolved-ldd" else "libc.so.6 => /lib/libc"
+    _write_exec(stubs / "ldd", f'#!/bin/sh\necho "{ldd_out}"\n')
+    if case == "leftover-xspike":
+        (rbin / "xspike").write_bytes(b"stub")
+    elif case == "leftover-lib":
+        (rlib / "libriscv.so").write_bytes(b"stub")
+    env = os.environ.copy()
+    env["PATH"] = f"{stubs}{os.pathsep}{rbin}{os.pathsep}{env.get('PATH', '')}"
+    return env
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
+@pytest.mark.parametrize(
+    "case",
+    [
+        "conforming",
+        "leftover-xspike",
+        "leftover-lib",
+        "unstripped-spike-dasm",
+        "unresolved-ldd",
+        "broken-spike-dasm",
+    ],
+)
+def test_riscv_spike_probe_enforces_pruning_stripping_ldd_and_cli_smoke(
+    tmp_path: Path, case: str
+) -> None:
+    riscv = image_contract.load_contract(CONTRACT, "riscv")
+    probe = next(
+        (p for p in riscv["probes"] if p["name"] == "Spike payload pruned and binaries verified"),
+        None,
+    )
+    assert probe is not None, "missing Spike payload pruned and binaries verified probe"
+    cmd = probe["command"].replace("/opt/riscv", str(tmp_path / "opt/riscv"))
+    result = run_bounded_child(
+        ["bash", "-euo", "pipefail", "-c", cmd], env=_setup_spike_probe_env(tmp_path, case)
+    )
+    assert (result.returncode == 0) is (case == "conforming"), result.stderr
