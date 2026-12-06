@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import threading
 import tomllib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import BinaryIO, NotRequired, TypedDict
 
@@ -114,9 +115,14 @@ def check_paths(contract, report):
 
 def check_absent_paths(contract, report):
     for path in contract["absent_paths"]:
-        absent = not os.path.lexists(path)
-        report["absent_paths"].append({"path": path, "absent": absent})
-        if not absent:
+        try:
+            os.lstat(path)
+        except (FileNotFoundError, NotADirectoryError):
+            report["absent_paths"].append({"path": path, "absent": True})
+        except PermissionError:
+            report["absent_paths"].append({"path": path, "absent": None, "unreadable": True})
+        else:
+            report["absent_paths"].append({"path": path, "absent": False})
             report["errors"].append(f"forbidden payload is present: {path}")
 
 
@@ -334,12 +340,19 @@ def _open_layer(stream: BinaryIO) -> tarfile.TarFile:
     return tarfile.open(fileobj=stream, mode="r|*")
 
 
-def _scan_layer(stream: BinaryIO, wanted: set[str]) -> list[dict]:
-    """Group-path entries of one layer tar (plain, gzip, bzip2, xz or zstd)."""
+def _scan_layer(
+    stream: BinaryIO, wanted: set[str], absent_entries: list[tuple[str, str]]
+) -> tuple[list[dict], list[str]]:
+    """Group-path and forbidden-path entries of one layer tar."""
     found: list[dict] = []
+    absent_hits: set[str] = set()
     with _open_layer(stream) as inner:
         for member in inner:
             name = _normalized(member.name)
+            if absent_entries and name and not posixpath.basename(name).startswith(".wh."):
+                for norm, original in absent_entries:
+                    if name == norm or name.startswith(norm + "/"):
+                        absent_hits.add(original)
             if name not in wanted:
                 continue
             kind = (
@@ -359,7 +372,7 @@ def _scan_layer(stream: BinaryIO, wanted: set[str]) -> list[dict]:
                     "size": member.size,
                 }
             )
-    return found
+    return found, sorted(absent_hits)
 
 
 class _ZstdUnavailableError(Exception):
@@ -367,10 +380,10 @@ class _ZstdUnavailableError(Exception):
 
 
 def _read_export(
-    archive: BinaryIO, wanted: set[str]
-) -> tuple[dict[str, list[dict] | str], dict[str, str], object]:
+    archive: BinaryIO, wanted: set[str], absent_entries: list[tuple[str, str]]
+) -> tuple[dict[str, tuple[list[dict], list[str]] | str], dict[str, str], object]:
     """Stream a `docker save` archive: per-member layer scans, links, manifest."""
-    scans: dict[str, list[dict] | str] = {}
+    scans: dict[str, tuple[list[dict], list[str]] | str] = {}
     links: dict[str, str] = {}
     manifest: object = None
     with tarfile.open(fileobj=archive, mode="r|*") as outer:
@@ -389,7 +402,7 @@ def _read_export(
                 manifest = json.loads(stream.read())
                 continue
             try:
-                scans[member.name] = _scan_layer(stream, wanted)
+                scans[member.name] = _scan_layer(stream, wanted, absent_entries)
             except _ZstdUnavailableError:
                 scans[member.name] = "zstd"
             except (tarfile.TarError, OSError, EOFError):
@@ -415,16 +428,20 @@ def _group_errors(paths: list[str], carriers: dict[int, list[dict]]) -> list[str
     return []
 
 
-def audit_layer_links(archive: BinaryIO, groups: list[list[str]]) -> tuple[list[dict], list[str]]:
-    """Require each hard-link group to live in one exported layer.
+def audit_layer_links(
+    archive: BinaryIO, groups: list[list[str]], absent_paths: Sequence[str] = ()
+) -> tuple[list[dict], list[str]]:
+    """Audit exported layer tars for single-layer hard-link groups and absent paths.
 
     A layer diff cannot record a hard link whose other name lives only in a
     lower layer, so a group split across layers stores the bytes twice.  This
     inspects the layer tars of a `docker save` stream, which is independent of
-    the image store that produced them.
+    the image store that produced them, and also rejects any forbidden path
+    that persisted in an intermediate or root-only layer.
     """
     wanted = {_normalized(path) for paths in groups for path in paths}
-    scans, links, manifest = _read_export(archive, wanted)
+    absent_entries = [(_normalized(path), path) for path in absent_paths if _normalized(path)]
+    scans, links, manifest = _read_export(archive, wanted, absent_entries)
     entries = manifest if isinstance(manifest, list) else []
     if len(entries) != 1 or not isinstance(entries[0], dict):
         return [], [
@@ -433,6 +450,7 @@ def audit_layer_links(archive: BinaryIO, groups: list[list[str]]) -> tuple[list[
     layers = as_str_list(entries[0].get("Layers"))
     errors: list[str] = []
     per_layer: list[list[dict]] = []
+    per_layer_absent: list[list[str]] = []
     for name in layers:
         scan = scans.get(links.get(name, name), "unreadable")
         if scan == "zstd":
@@ -441,7 +459,8 @@ def audit_layer_links(archive: BinaryIO, groups: list[list[str]]) -> tuple[list[
             )
         elif isinstance(scan, str):
             errors.append(f"exported layer is unreadable: {name}")
-        per_layer.append([] if isinstance(scan, str) else scan)
+        per_layer.append([] if isinstance(scan, str) else scan[0])
+        per_layer_absent.append([] if isinstance(scan, str) else scan[1])
     if errors:
         return [], errors  # an unreadable layer makes any group verdict unreliable
     rows = [{**row, "layer": layers[i]} for i, found in enumerate(per_layer) for row in found]
@@ -452,6 +471,9 @@ def audit_layer_links(archive: BinaryIO, groups: list[list[str]]) -> tuple[list[
             for i, found in enumerate(per_layer)
         }
         errors.extend(_group_errors(paths, {i: r for i, r in carriers.items() if r}))
+    for index, hits in enumerate(per_layer_absent):
+        for path in hits:
+            errors.append(f"forbidden payload is present in exported layer {index}: {path}")
     return rows, errors
 
 
@@ -460,26 +482,45 @@ def _read_text(stream: BinaryIO) -> str:
     return stream.read().decode(errors="replace").strip()
 
 
-def _layer_link_audit(image: str, groups: list[list[str]]) -> tuple[list[dict], list[str]]:
+def _raise_save_error(
+    exc: Exception,
+    image: str,
+    expired: threading.Event,
+    killed_by_us: bool,
+    proc: subprocess.Popen[bytes],
+    stderr: BinaryIO,
+) -> None:
+    if expired.is_set():
+        raise RuntimeError(
+            f"docker save {image} exceeded its {_DOCKER_SAVE_DEADLINE_SECONDS}s deadline"
+        ) from exc
+    if killed_by_us and isinstance(exc, subprocess.TimeoutExpired):
+        raise RuntimeError(
+            f"docker save {image} closed its output but did not exit; killed"
+        ) from exc
+    if not killed_by_us and proc.returncode not in (0, None):
+        raise RuntimeError(f"docker save {image} failed: {_read_text(stderr)}") from exc
+
+
+def _layer_link_audit(
+    image: str, groups: list[list[str]], absent_paths: Sequence[str] = ()
+) -> tuple[list[dict], list[str]]:
     """Run `docker save` under a deadline and audit its layers."""
-    if not groups:
+    if not groups and not absent_paths:
         return [], []
     with tempfile.TemporaryFile() as stderr:
         proc = subprocess.Popen(["docker", "save", image], stdout=subprocess.PIPE, stderr=stderr)
         expired = threading.Event()
-
-        def expire() -> None:
-            expired.set()
-            proc.kill()
-
-        timer = threading.Timer(_DOCKER_SAVE_DEADLINE_SECONDS, expire)
+        timer = threading.Timer(
+            _DOCKER_SAVE_DEADLINE_SECONDS, lambda: (expired.set(), proc.kill())
+        )
         timer.daemon = True  # a stray timer must never hold the interpreter open
         timer.start()
         killed_by_us = False
         try:
             try:
                 assert proc.stdout is not None
-                result = audit_layer_links(proc.stdout, groups)
+                result = audit_layer_links(proc.stdout, groups, absent_paths)
                 # Let docker finish writing so it exits cleanly.  Bounded by the
                 # deadline timer above, which kills the process and ends the read.
                 while proc.stdout.read(1 << 20):
@@ -496,16 +537,7 @@ def _layer_link_audit(image: str, groups: list[list[str]]) -> tuple[list[dict], 
                     proc.kill()
                     proc.wait(timeout=60)
         except Exception as exc:
-            if expired.is_set():
-                raise RuntimeError(
-                    f"docker save {image} exceeded its {_DOCKER_SAVE_DEADLINE_SECONDS}s deadline"
-                ) from exc
-            if killed_by_us and isinstance(exc, subprocess.TimeoutExpired):
-                raise RuntimeError(
-                    f"docker save {image} closed its output but did not exit; killed"
-                ) from exc
-            if not killed_by_us and proc.returncode not in (0, None):
-                raise RuntimeError(f"docker save {image} failed: {_read_text(stderr)}") from exc
+            _raise_save_error(exc, image, expired, killed_by_us, proc, stderr)
             raise
         if proc.returncode != 0:
             raise RuntimeError(f"docker save {image} failed: {_read_text(stderr)}")
@@ -536,7 +568,9 @@ def validate(
     layer_contract = _layer_contract(identity, base)
     probe = _probe_image(image, contract)
     errors = _string_list(probe, "errors")
-    layer_links, layer_link_errors = _layer_link_audit(image, contract["hard_link_groups"])
+    layer_links, layer_link_errors = _layer_link_audit(
+        image, contract["hard_link_groups"], contract["absent_paths"]
+    )
     errors.extend(layer_link_errors)
     if base is not None and not layer_contract["prefix_match"]:
         errors.append("derived image RootFS layers do not prefix-match its base image")
