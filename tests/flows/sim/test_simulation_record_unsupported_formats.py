@@ -67,8 +67,9 @@ def _assert_refused(text: str, schema: str, invocation: Path | None = None) -> N
 
 
 def _assert_unsupported_type(error: BaseException) -> None:
-    """Compare by name: the class must not be an integrity error, whatever it inherits."""
+    """Older-format refusals inherit OlderBooleyRecordError and never SimulationRecordIntegrityError."""
     assert type(error).__name__ == _UNSUPPORTED
+    assert isinstance(error, codec.OlderBooleyRecordError)
     assert "SimulationRecordIntegrityError" not in [t.__name__ for t in type(error).__mro__]
 
 
