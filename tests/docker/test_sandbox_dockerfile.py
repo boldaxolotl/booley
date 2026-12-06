@@ -625,6 +625,183 @@ def test_agent_policy_probe_derives_node_and_npm_from_the_packaged_recipe() -> N
     )
 
 
+_REWRITE_PATHS = re.compile(
+    r"(?<![\w.:-])(?=/(?:tmp(?:/|\b)|opt/|usr/local(?:/|\b)|etc/t3code|root/|var/lib/apt/lists))"
+)
+_CURL_STUB = (
+    'curl() { for a; do if [ "$a" = "-o" ]; then shift; break; fi; shift; done; '
+    'cp "$FIXTURE" "$1"; }; '
+)
+
+
+def _base_run_and_args(marker: str) -> tuple[str, dict[str, str]]:
+    instructions = logical_instructions(_BASE_DOCKERFILE.read_text(encoding="utf-8"))
+    args = {
+        key: value
+        for item in instructions
+        if item.keyword == "ARG" and "=" in item.value
+        for key, value in [item.value.split("=", 1)]
+    }
+    body = next(
+        item.value for item in instructions if item.keyword == "RUN" and marker in item.value
+    )
+    return body, args
+
+
+def _write_stub(directory: Path, name: str, script: str) -> None:
+    path = directory / name
+    path.write_text(f"#!/bin/sh\n{script}\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _add_tar_file(archive: tarfile.TarFile, name: str, content: str, mode: int = 0o755) -> None:
+    data = content.encode("utf-8")
+    info = tarfile.TarInfo(name)
+    info.mode = mode
+    info.size = len(data)
+    archive.addfile(info, io.BytesIO(data))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the build step needs a POSIX shell")
+def test_node_and_agent_cli_install_prunes_npm_cache_and_node_headers(tmp_path: Path) -> None:
+    body, args = _base_run_and_args("/tmp/node.tar.xz")
+    root, stubs = tmp_path / "root", tmp_path / "stubs"
+    for path in (root / "tmp", root / "root", root / "opt/agent-clis", root / "usr/local", stubs):
+        path.mkdir(parents=True)
+    npm_stub = (
+        'if [ "$1" = "--version" ]; then echo "$NPM_VERSION"; exit 0; fi\n'
+        'prefix=""; cache="$HOME/.npm"\n'
+        'while [ "$#" -gt 0 ]; do case "$1" in '
+        '--prefix) prefix="$2"; shift 2;; --cache) cache="$2"; shift 2;; *) shift;; esac; done\n'
+        'mkdir -p "$cache/_cacache" "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64" '
+        '"$prefix/node_modules/@anthropic-ai/claude-code/bin" '
+        '"$prefix/node_modules/@anthropic-ai/claude-code-linux-x64-musl" "$prefix/node_modules/.bin"\n'
+        'printf cached > "$cache/_cacache/entry"\n'
+        'printf bin > "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64/claude"\n'
+        'ln "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64/claude" '
+        '"$prefix/node_modules/@anthropic-ai/claude-code/bin/claude.exe"\n'
+        'touch "$prefix/node_modules/.bin/claude" "$prefix/node_modules/.bin/codex"'
+    )
+    tarball = tmp_path / "node.tar.xz"
+    prefix = f"node-v{args['NODE_VERSION']}-linux-x64"
+    with tarfile.open(tarball, "w:xz") as archive:
+        _add_tar_file(archive, f"{prefix}/bin/node", "#!/bin/sh\necho v24\n")
+        _add_tar_file(archive, f"{prefix}/bin/npm", f"#!/bin/sh\n{npm_stub}\n")
+        _add_tar_file(archive, f"{prefix}/include/node/node.h", "/* header */\n", mode=0o644)
+    for tool in ("apt-get", "bwrap"):
+        _write_stub(stubs, tool, "exit 0")
+    env = {
+        **os.environ,
+        **args,
+        "NODE_SHA256": hashlib.sha256(tarball.read_bytes()).hexdigest(),
+        "FIXTURE": str(tarball),
+        "HOME": str(root / "root"),
+        "PATH": f"{root / 'usr/local/bin'}{os.pathsep}{stubs}{os.pathsep}{os.environ['PATH']}",
+    }
+    result = run_bounded_child(
+        ["sh", "-c", _CURL_STUB + _REWRITE_PATHS.sub(str(root), body)], env=env
+    )
+    assert result.returncode == 0, result.stderr
+    for absent in ("root/.npm", "tmp/npm-cache", "usr/local/include/node"):
+        assert not (root / absent).exists(), absent
+    assert not (
+        root / "opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64-musl"
+    ).exists()
+    for cli in ("claude", "codex"):
+        assert (root / "usr/local/bin" / cli).resolve().is_file(), cli
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the build step needs a POSIX shell")
+def test_verilator_build_removes_debug_binaries_before_copy(tmp_path: Path) -> None:
+    body, args = _base_run_and_args("Building Verilator")
+    root, stubs, strip_log = tmp_path / "root", tmp_path / "stubs", tmp_path / "strip.log"
+    for rel in ("tmp", "usr/local/bin", "usr/local/share/verilator/bin"):
+        (root / rel).mkdir(parents=True)
+    stubs.mkdir()
+    _write_stub(stubs, "apt-get", "exit 0")
+    _write_stub(stubs, "booley-retry", 'exec "$@"')
+    _write_stub(
+        stubs, "git", 'case "$1" in init) mkdir -p "$2";; rev-parse) echo "$VERILATOR_REF";; esac'
+    )
+    _write_stub(
+        stubs, "autoconf", 'printf "#!/bin/sh\\nexit 0\\n" > ./configure && chmod +x ./configure'
+    )
+    _write_stub(
+        stubs, "strip", 'for a; do case "$a" in -*) ;; *) echo "$a" >> "$STRIP_LOG";; esac; done'
+    )
+    make_install = (
+        '[ "$1" = "install" ] || exit 0\n'
+        "for t in verilator verilator_coverage; do\n"
+        '  printf "#!/bin/sh\\necho Verilator %s\\n" "${VERILATOR_VERSION#v}" > "$R/usr/local/bin/$t"\n'
+        '  chmod +x "$R/usr/local/bin/$t"\n'
+        "done\n"
+        "for b in verilator_bin verilator_bin_dbg verilator_coverage_bin verilator_coverage_bin_dbg; do\n"
+        '  printf elf > "$R/usr/local/bin/$b"\n'
+        "done\n"
+        'for b in verilator_bin_dbg verilator_coverage_bin_dbg; do printf w > "$R/usr/local/share/verilator/bin/$b"; done'
+    )
+    _write_stub(stubs, "make", make_install)
+    env = {
+        **os.environ,
+        **args,
+        "R": str(root),
+        "STRIP_LOG": str(strip_log),
+        "PATH": f"{root / 'usr/local/bin'}{os.pathsep}{stubs}{os.pathsep}{os.environ['PATH']}",
+    }
+    result = run_bounded_child(["sh", "-c", _REWRITE_PATHS.sub(str(root), body)], env=env)
+    assert result.returncode == 0, result.stderr
+    stripped = {Path(line).name for line in strip_log.read_text(encoding="utf-8").splitlines()}
+    assert {"verilator_bin", "verilator_coverage_bin"} <= stripped
+    for base_dir in ("usr/local/bin", "usr/local/share/verilator/bin"):
+        for dbg in ("verilator_bin_dbg", "verilator_coverage_bin_dbg"):
+            assert not (root / base_dir / dbg).exists(), f"{base_dir}/{dbg}"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the build step needs a POSIX shell")
+def test_verible_install_ships_only_lint_and_format(tmp_path: Path) -> None:
+    body, args = _base_run_and_args("/tmp/verible.tar.gz")
+    root, stubs = tmp_path / "root", tmp_path / "stubs"
+    for path in (root / "tmp", root / "usr/local/bin", stubs):
+        path.mkdir(parents=True)
+    tools = (
+        "verible-patch-tool",
+        "verible-verilog-diff",
+        "verible-verilog-format",
+        "verible-verilog-kythe-extractor",
+        "verible-verilog-kythe-kzip-writer",
+        "verible-verilog-lint",
+        "verible-verilog-ls",
+        "verible-verilog-obfuscate",
+        "verible-verilog-preprocessor",
+        "verible-verilog-project",
+        "verible-verilog-syntax",
+    )
+    tarball = tmp_path / "verible.tar.gz"
+    with tarfile.open(tarball, "w:gz") as archive:
+        for tool in tools:
+            _add_tar_file(
+                archive,
+                f"verible-{args['VERIBLE_VERSION']}/bin/{tool}",
+                f"#!/bin/sh\necho {tool} {args['VERIBLE_VERSION']}\n",
+            )
+    _write_stub(stubs, "strip", "exit 0")
+    env = {
+        **os.environ,
+        **args,
+        "VERIBLE_SHA256": hashlib.sha256(tarball.read_bytes()).hexdigest(),
+        "FIXTURE": str(tarball),
+        "PATH": f"{root / 'usr/local/bin'}{os.pathsep}{stubs}{os.pathsep}{os.environ['PATH']}",
+    }
+    result = run_bounded_child(
+        ["sh", "-c", _CURL_STUB + _REWRITE_PATHS.sub(str(root), body)], env=env
+    )
+    assert result.returncode == 0, result.stderr
+    assert sorted(p.name for p in (root / "usr/local/bin").glob("verible*")) == [
+        "verible-verilog-format",
+        "verible-verilog-lint",
+    ]
+
+
 def _setup_spike_build_stubs(
     tmp_path: Path, case: str, spike_ref: str
 ) -> tuple[dict[str, str], Path, Path]:

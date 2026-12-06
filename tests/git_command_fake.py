@@ -118,17 +118,20 @@ def _completed(
     return subprocess.CompletedProcess(command, returncode, stdout, stderr)
 
 
-def answer_git_version(monkeypatch: pytest.MonkeyPatch, reply: str | OSError) -> None:
+def answer_git_version(monkeypatch: pytest.MonkeyPatch, reply: str | OSError) -> list[list[str]]:
     """Answer ``git --version`` with *reply* (stdout, or the error starting Git raises).
 
     Booley probes the version through ``platform_paths.run_captured_bounded``, not
-    ``subprocess.run``; every other command still runs real Git.
+    ``subprocess.run``; every other command still runs real Git. Returns the list of
+    recorded ``argv`` commands executed through ``run_captured_bounded``.
     """
     from booley.runtime import platform_paths
 
     real = platform_paths.run_captured_bounded
+    commands: list[list[str]] = []
 
     def run(argv: list[str], **kwargs: Any) -> Any:
+        commands.append([str(part) for part in argv])
         if argv != ["git", "--version"]:
             return real(argv, **kwargs)
         if isinstance(reply, OSError):
@@ -136,3 +139,4 @@ def answer_git_version(monkeypatch: pytest.MonkeyPatch, reply: str | OSError) ->
         return subprocess.CompletedProcess(argv, 0, reply, "")
 
     monkeypatch.setattr(platform_paths, "run_captured_bounded", run)
+    return commands

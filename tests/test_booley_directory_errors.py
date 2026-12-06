@@ -10,6 +10,7 @@ import pytest
 
 from booley.audit.diagnostic_results import Findings
 from booley.core.booley_dir import checkout_booley_dir_relative_to, reset_cache
+from booley.core.booley_layout import BooleyLayoutError
 from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.authority import AuthorityError, grant_project_identity
 from booley.evidence.acceptance import PairedProjectBaseline
@@ -18,7 +19,7 @@ from booley.harness import init_cmd
 from booley.harness.setup import guidance_links, readiness
 from booley.harness.setup.common import InitContext
 from booley.projects import inventory
-from booley.runtime import project_worktree_pairing
+from booley.runtime.worktrees import WorktreeError, prepare_worktree
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.flows.test_baseline_worktree import _init_repo, _paired_checkout_without_upstream
 from tests.harness.doctor_environment_support import patch_doctor_environment
@@ -171,39 +172,50 @@ def test_forget_unremembered_project_preserves_inventory(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def versioned_source(tmp_path, monkeypatch):
-    """A committed Versioned Booley Directory to pair a new worktree with."""
+def linked_versioned_worktree(tmp_path, monkeypatch):
+    """A linked worktree and its committed Versioned Booley Directory."""
     isolate_git(tmp_path, monkeypatch)
-    source = tmp_path / "versioned"
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    reset_cache()
+    root = tmp_path / "project"
+    init_repo(root)
+    (root / "rtl.v").write_bytes(b"module m; endmodule\n")
+    commit_all(root)
+    source = root / ".booley"
     init_repo(source)
-    (source / "booley.toml").write_text("", encoding="utf-8")
+    (source / "booley.toml").write_bytes(b"")
     commit_all(source)
-    return source
+    linked = tmp_path / "p1"
+    git(root, "worktree", "add", "-q", "-b", "p1", str(linked), "HEAD")
+    return linked, source
 
 
-def _pair(tmp_path, outer, source):
-    with pytest.raises(project_worktree_pairing.ProjectPairingError) as refused:
-        project_worktree_pairing.pair_project_worktree(tmp_path, outer, "p1", source=source)
+def test_prepare_worktree_refuses_to_replace_an_existing_git_checkout(linked_versioned_worktree):
+    linked, source = linked_versioned_worktree
+    nested = linked / ".booley"
+    (nested / ".git").mkdir(parents=True)
+    with pytest.raises(WorktreeError, match="not a Paired Checkout"):
+        prepare_worktree(linked)
     assert "booley-worktree/p1" not in git(source, "branch", "--list")
-    return str(refused.value)
+    assert (nested / ".git").is_dir()
 
-
-def test_pairing_refuses_to_replace_an_existing_git_checkout(tmp_path, versioned_source):
-    nested = tmp_path / "outer" / ".booley"
-    nested.mkdir(parents=True)
-    (nested / ".git").write_text("gitdir: keep", encoding="utf-8")
-    assert "Booley Directory with a Git checkout" in _pair(
-        tmp_path, nested.parent, versioned_source
-    )
-    assert (nested / ".git").read_text(encoding="utf-8") == "gitdir: keep"
+    (nested / ".git").rmdir()
+    (nested / ".git").write_bytes(b"gitdir: keep\n")
+    prepared = prepare_worktree(linked)
+    assert prepared is not None and not prepared.booley_dir.created
+    assert (nested / ".git").read_bytes() == b"gitdir: keep\n"
+    assert "booley-worktree/p1" not in git(source, "branch", "--list")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires host privilege")
-def test_pairing_refuses_an_escaping_directory_symlink(tmp_path, versioned_source):
+def test_prepare_worktree_refuses_an_escaping_directory_symlink(
+    tmp_path, linked_versioned_worktree
+):
+    linked, source = linked_versioned_worktree
     outside = tmp_path / "outside"
     outside.mkdir()
-    outer = tmp_path / "outer"
-    outer.mkdir()
-    (outer / ".booley").symlink_to(outside, target_is_directory=True)
-    assert "escapes its containing worktree" in _pair(tmp_path, outer, versioned_source)
+    (linked / ".booley").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(BooleyLayoutError, match="is a symlink"):
+        prepare_worktree(linked)
+    assert "booley-worktree/p1" not in git(source, "branch", "--list")
     assert outside.is_dir()

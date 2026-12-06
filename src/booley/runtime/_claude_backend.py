@@ -35,19 +35,14 @@ from booley.core.models import (
 )
 from booley.core.timefmt import rfc3339_from_epoch, utc_now_rfc3339
 
-from ._claude_transcript_md import (  # noqa: F401 — re-exported for backward compat
-    _claude_md_block_lines,
-    _claude_md_prompt_lines,
-    _claude_md_usage_lines,
-    _claude_write_markdown,
-)
+from ._claude_transcript_md import write_claude_markdown
 from ._cost import estimate_cost, format_usage_log
 from ._retry import (
     MAX_API_RETRIES,
     RATE_LIMIT_FALLBACK_BACKOFF_S,
     RATE_LIMIT_SLEEP_BUFFER_S,
-    _is_transient_error,
     compute_backoff,
+    is_transient_error,
     transcript_path_for_attempt,
     transcript_path_for_label,
 )
@@ -324,7 +319,7 @@ class ClaudeSDKBackend:
                         model=_options_model(options),
                     )
         finally:
-            _claude_write_markdown(transcript_path, markdown_path=paths.transcript_markdown)
+            write_claude_markdown(transcript_path, markdown_path=paths.transcript_markdown)
 
         return _finalize_result(
             counters,
@@ -872,7 +867,7 @@ def _handle_stream_exception(
         raise model_unavailable_error(model, "claude", provider_message) from exc
     if is_workspace_id_required(provider_message):
         raise AgentProviderError(_WORKSPACE_ID_NEEDED, provider="claude") from exc
-    if _is_transient_error(RuntimeError(provider_message)):
+    if is_transient_error(RuntimeError(provider_message)):
         logger.warning("Transient API error: %s", provider_message)
         raise TransientAPIError(provider_message) from exc
     log_exception(logger, exc, summary="Agent call failed")

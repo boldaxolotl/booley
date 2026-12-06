@@ -9,7 +9,7 @@ from tests.booley_checkouts_support import commit_all, init_repo
 from tests.project_runtime_git_support import git
 
 from booley.core.booley_layout import BooleyLayoutError
-from booley.runtime.primary_checkout import primary_checkout
+from booley.runtime.worktrees import primary_checkout
 
 
 def test_primary_checkout_resolves_main_and_linked_worktree(tmp_path: Path) -> None:

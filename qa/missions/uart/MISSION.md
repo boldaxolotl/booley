@@ -26,8 +26,8 @@ child rules](../../shared/DEVELOPER-CHILD.md).
   from the standard image. The evaluator needs cocotb 2.1.0 and Icarus outside the Sandbox.
 - Also: Codex or Claude signed in; the previous
   published Booley release (upgrade cases); a digest-pinned
-  external image with the same Booley build and EDA tools. Optional: VS Code
-  with Dev Containers, a run-owned Git server.
+  external image with the same Booley build and EDA tools. Optional: a
+  run-owned Git server.
 - Hosts: written for Ubuntu and Windows (Docker Desktop WSL2) with Codex and
   Claude, in T3 Code threads or as CLIs in the Sandbox; rerun on another host
   or client for coverage.
@@ -230,7 +230,7 @@ must follow the documented precedence. `booley init --auth auto` must be refused
 credentials are unchanged. Search the Project, logs and `evidence/` for credential material.
 Look for: secrets echoed in errors or logs, precedence that differs from the docs.
 
-### 10. runtime-lifecycle — Session runtime and VS Code refusal (~30 min)
+### 10. runtime-lifecycle — Sandbox lifecycle and Dev Containers refusal (~30 min)
 Try:
 - From no runtime: `booley session up`, `status`, `validate`; `down` leaves no owned
   descendants. `session enter -- <cmd>` passes the command's exit code through (0 and
@@ -238,11 +238,16 @@ Try:
   descendants; then `up`/`enter` again.
 - `session refresh` after a permitted change gives a new immutable identity; an injected
   replacement failure names the failing step and what is still running, and
-  rerunning `session refresh` converges; refreshing a runtime that VS Code
-  created before the candidate was installed is refused.
-- VS Code **Reopen in Container** (needs VS Code with Dev Containers)
-  stops at the host hook with a refusal naming `booley session up`; no
-  container, network or relay is created.
+  rerunning `session refresh` converges.
+- Running the issued Sandbox spec's `initializeCommand` (`booley session
+  prepare --project <root>`) on the host exits 2 with a refusal naming
+  `booley session up`; no container, network or relay is created.
+- Dev Containers container refusal and removal
+  ([fixtures/legacy-client/README.md](fixtures/legacy-client/README.md)): when
+  a container labeled as created by Dev Containers exists for the Project,
+  `booley session up`, `booley session refresh` and `booley doctor` refuse or
+  fail without changing it and print its removal commands; removing it lets
+  `booley session up` start a Sandbox.
 Look for: orphaned processes, a container stopped or removed, a failure that
 names no step or leaves a rerun unable to converge.
 
