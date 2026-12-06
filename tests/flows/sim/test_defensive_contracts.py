@@ -17,8 +17,6 @@ from booley.flows.endpoint_admission import (
 )
 from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.sim.mode import SimulationMode
-
-# Private seam: the freeze rule has no public caller that feeds it a non-JSON-shaped value.
 from booley.flows.sim.record.model import freeze_json
 from booley.flows.sim.request import SimRequest
 from booley.runtime.endpoint_execution import ExecutionResult, execute_endpoint
