@@ -257,12 +257,25 @@ def test_coverage_aggregate_executes_authenticated_bundle_not_original(tmp_path:
     _assert_native_build_scope(store)
 
 
-def test_coverage_attempt_launches_from_its_private_bundle_without_a_copy(tmp_path: Path) -> None:
+def test_coverage_attempt_launches_from_its_private_bundle_without_a_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     native = NativeExecution()
-    outcome, store = _run_coverage_simulation_record(tmp_path, native)
+    read_opens: list[Path] = []
+    real_open = Path.open
+
+    def spy_open(self: Path, mode: str = "r", *args: object, **kwargs: object) -> object:
+        if "r" in mode and "w" not in mode and "a" not in mode and "x" not in mode:
+            read_opens.append(self.resolve())
+        return real_open(self, mode, *args, **kwargs)
+
+    with monkeypatch.context() as spy:
+        spy.setattr(Path, "open", spy_open)
+        outcome, store = _run_coverage_simulation_record(tmp_path, native)
 
     assert outcome.complete is True
     (attempt,) = store.root.glob("work-items/*/attempts/*")
+    assert read_opens.count((attempt / "private-build" / "simv").resolve()) == 1
     assert native.executable.parent == attempt / "private-build"
     assert native.evidence_root == attempt / "execution-evidence"
     assert not (attempt / "snapshot").exists()

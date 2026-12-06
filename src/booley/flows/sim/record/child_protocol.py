@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
 from collections.abc import Mapping
@@ -10,10 +12,9 @@ from pathlib import Path
 from time import monotonic
 from typing import cast
 
-from booley.core.atomic_files import atomic_write_json
+from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.timefmt import utc_now_rfc3339
-from booley.flows.artifact_durability import durable_create
 from booley.flows.sim.record_files import read_bounded
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
@@ -118,7 +119,11 @@ class ChildExecutionRegistry:
         paths = execution_paths(execution_id, booley_dir=self._project_data)
         _publish_or_verify(paths.context, context_raw)
         if read_json(paths.record) is None:
-            atomic_write_json(paths.record, _waiting_record())
+            atomic_replace_bytes(
+                paths.record,
+                (json.dumps(_waiting_record(), sort_keys=True) + "\n").encode("utf-8"),
+                durability=Durability.NONE,
+            )
         return PreparedChild(execution_id, paths.context)
 
     def mark_terminal(self, prepared: PreparedChild, terminal_cause: str) -> None:
@@ -214,7 +219,7 @@ def _terminal_record(cause: str) -> dict[str, object]:
 
 
 def _publish_or_verify(path: Path, raw: bytes) -> None:
-    if path.exists():
+    if os.path.lexists(path):
         current = read_bounded(
             path, limit=_PROTOCOL_RECORD_LIMIT, error=SimulationRecordIntegrityError
         )
@@ -223,16 +228,7 @@ def _publish_or_verify(path: Path, raw: bytes) -> None:
                 f"child protocol record disagrees with durable identity: {path}"
             )
         return
-    try:
-        durable_create(path, raw)
-    except FileExistsError:
-        if (
-            read_bounded(path, limit=_PROTOCOL_RECORD_LIMIT, error=SimulationRecordIntegrityError)
-            != raw
-        ):
-            raise SimulationRecordIntegrityError(
-                f"child protocol publication raced with different bytes: {path}"
-            ) from None
+    atomic_replace_bytes(path, raw, durability=Durability.NONE)
 
 
 @reads_simulation_record_documents

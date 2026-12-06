@@ -191,3 +191,89 @@ def test_store_rejects_manifest_and_result_republication(tmp_path):
     with pytest.raises(FileExistsError):
         store.publish_result(completed.item_id, decode_simulation_result(before[1]))
     assert (store.manifest_path.read_bytes(), result_path.read_bytes()) == before
+
+
+def _record_fsync_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    import inspect
+    import os
+
+    record_fsyncs: list[str] = []
+    real_fsync = os.fsync
+    wrappers = ("booley/core/atomic_files.py", "booley/flows/artifact_durability.py")
+
+    def spy_fsync(fd: int) -> None:
+        for frame in inspect.stack()[1:]:
+            caller = Path(frame.filename).as_posix()
+            if any(caller.endswith(wrapper) for wrapper in wrappers):
+                continue
+            if "booley/flows/sim/record/" in caller:
+                record_fsyncs.append(f"{caller}:{frame.lineno}")
+            break
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    return record_fsyncs
+
+
+def test_record_persistence_and_child_protocol_publish_atomically_without_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
+    from booley.flows.sim.record.run_directory import (
+        claimed_run_directory,
+        expand_run_directory,
+        mark_run_directory_kept,
+    )
+    from booley.flows.sim.record.store import SimulationRecordStore
+    from booley.runtime.execution_records import ExecutionId
+    from tests.flows.sim.simulation_record_test_support import _executor, _manifest_for, _request
+
+    record_fsyncs = _record_fsync_spy(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    build_root = tmp_path / "engine-build"
+    build_root.mkdir()
+    (build_root / "simv").write_bytes(b"image")
+    for kind, access in (("shared", "immutable"), ("private", "legacy-per-test")):
+        manifest = _manifest_for(("alpha",), access=access)
+        store = SimulationRecordStore(tmp_path / f"record-{kind}")
+        store.publish_manifest(manifest)
+        item = manifest.document["work_items"][0]
+        result = _executor(build_root, {"compile": 0, "durable_reuse": 0, "launch": 0}).execute(
+            _request(store, manifest, item, project, invocation=1)
+        )
+        store.publish_result(item["work_item_id"], result)
+        store.regenerate_summary()
+        assert (store.work_item_directory(item["work_item_id"]) / "result.json").is_file()
+
+    manifest = _manifest_for(("alpha",))
+    item_id = manifest.document["work_items"][0]["work_item_id"]
+    attempt_id = "550e8400-e29b-41d4-a716-446655440000"
+    prepared = ChildExecutionRegistry.from_project_data(manifest, tmp_path / ".booley").prepare(
+        ExecutionId("1" * 32),
+        work_item_id=item_id,
+        attempt_id=attempt_id,
+        attempt_ordinal=1,
+        attempt_directory=tmp_path / "attempt",
+        parent_execution_id=ExecutionId("2" * 32),
+    )
+    assert prepared.context_path.is_file()
+    run = expand_run_directory(
+        "runs/{target}/{test}/{attempt}",
+        project_root=project,
+        simulation_record_id=manifest.document["simulation_record_id"],
+        target_key="sim",
+        work_item_key="alpha",
+        attempt_key="0001",
+    )
+    identity = {
+        "simulation_record_id": manifest.document["simulation_record_id"],
+        "work_item_id": item_id,
+        "attempt_id": attempt_id,
+    }
+    with claimed_run_directory(run, identity=identity, keep=True):
+        pass
+    assert mark_run_directory_kept(
+        run, identity, target="sim", failed=False, invocation=tmp_path / "inv"
+    )
+    assert record_fsyncs == []
