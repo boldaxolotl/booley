@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import build_stamp, image_build_contracts
+from booley.runtime.images import build_stamp, image_build_contracts
 
 STAMP_MODULE = "booley._build_commit"  # private: only a wheel build generates this module
 
@@ -26,7 +26,7 @@ def install_package(monkeypatch: pytest.MonkeyPatch, package_root: Path) -> None
         (build_stamp, "build_stamp.py"),
         (image_build_contracts, "image_build_contracts.py"),
     ):
-        location = str(package_root / "runtime" / name)
+        location = str(package_root / "runtime" / "images" / name)
         monkeypatch.setattr(module, "__file__", location)  # boundary: install location
     stamp: types.ModuleType | None = types.ModuleType(STAMP_MODULE)
     try:

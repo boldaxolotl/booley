@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import image_provenance
+from booley.runtime.images import image_provenance
 
 
 def test_missing_recipe_cannot_be_fingerprinted(tmp_path: Path) -> None:

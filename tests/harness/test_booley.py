@@ -956,7 +956,7 @@ def test_session_refresh_capacity_refusal_precedes_spec_and_sandbox_change(
     session_main, tmp_path, monkeypatch, capsys
 ):
     from booley.harness import session_refresh as harness_refresh
-    from booley.runtime.docker_capacity import DockerCapacityError
+    from booley.runtime.images import DockerCapacityError
 
     spec = tmp_path / ".devcontainer/devcontainer.json"
     spec.parent.mkdir()

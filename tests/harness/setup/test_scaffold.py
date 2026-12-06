@@ -666,9 +666,7 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
     """
     (root / ".booley" / "AGENTS.md").write_bytes(b"Run Booley Flows inside the Sandbox.\n")
     ensure_guidance_links(root, root / ".booley")  # the setup skill's guidance step
-    dc.write_devcontainer(
-        root, build_spec(dc.APP_CLAUDE, image=doctor.pi.project_image_name(root))
-    )
+    dc.write_devcontainer(root, build_spec(dc.APP_CLAUDE, image=doctor.project_image_name(root)))
     with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
         exclude.write("/.devcontainer\n/home/\n")  # the fake host's home is <root>/home
     config = root / ".booley" / "booley.toml"

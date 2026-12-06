@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import project_image as pi
+from booley.runtime.images import project_image as pi
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 
 # ===========================================================================

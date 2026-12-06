@@ -41,7 +41,7 @@ import confidential_content_guard
 
 from booley.core.boundary import require_dict
 from booley.runtime.changelog import parse_stable_version
-from booley.runtime.docker_base_contract import resolve_labeled_image_remote
+from booley.runtime.images.docker_base_contract import resolve_labeled_image_remote
 
 BOOLEY_REPOSITORY = "boldaxolotl/booley"
 DEMO_REPOSITORY = "boldaxolotl/booley-prj-picorv32"

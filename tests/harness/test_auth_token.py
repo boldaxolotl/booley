@@ -612,7 +612,7 @@ def _auth_sandbox_ports(project, monkeypatch):
 def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     from booley.harness import bootstrap, host_sidecars, image_lifecycle, init_cmd
     from booley.runtime import session_issuance
-    from booley.runtime.image_lifecycle import Intent, LifecycleResult, Status
+    from booley.runtime.images import Intent, LifecycleResult, Status
 
     bootstrap_calls = []
     captured = []

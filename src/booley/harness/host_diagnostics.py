@@ -28,7 +28,7 @@ from booley.runtime.host_install import (
     load_host_installation,
     shadowing_installs,
 )
-from booley.runtime.image_lifecycle import Intent
+from booley.runtime.images import Intent
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
 
