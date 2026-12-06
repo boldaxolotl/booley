@@ -67,7 +67,7 @@ def _simulate(
         dump = (
             Path(launch.work.work_dir) / trace_subdir / "trace.fst"
             if trace_in_work_dir
-            else launch.cwd / f"{'+'.join(launch.tests)}.fst"
+            else (launch.cwd / launch.work.run_cwd) / f"{'+'.join(launch.tests)}.fst"
         )
         dump.parent.mkdir(parents=True, exist_ok=True)
         dump.write_bytes(b"waveform")

@@ -204,6 +204,8 @@ def _write_runtime_input_project(
 ) -> Path:
     state = root / ".booley"
     state.mkdir(parents=True)
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
     (state / "booley.toml").write_text("", encoding="utf-8")
     (root / "tb.sv").write_text("module tb; endmodule\n", encoding="utf-8")
     firmware = root / "data" / "firmware.hex"
@@ -262,8 +264,11 @@ def _write_fake_icarus_tools(root: Path) -> Path:
 
 def _write_stale_compiler_fixture(root: Path) -> tuple[Path, Path]:
     """A compiler that deliberately leaves an existing image stale."""
+    from tests.booley_checkouts_support import init_repo
+
     project = root / "project"
     project.mkdir()
+    init_repo(project)
     (project / ".booley").mkdir()
     source = project / "tb.sv"
     source.write_text("module tb; // OLD\nendmodule\n", encoding="utf-8")
@@ -1484,6 +1489,8 @@ def stale_icarus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _StaleIcaru
     pytest.importorskip("fusesoc")
     pytest.importorskip("edalize")
     project, source = _write_stale_compiler_fixture(tmp_path)
+    if not (project / ".git").exists():
+        run_bounded_child(["git", "-C", str(project), "init", "-q"], check=True)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     return _StaleIcarus(project, source)
 
@@ -2088,24 +2095,20 @@ def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
     ("configured", "shown"),
     [
         ("runs/{target}/{attempt}", "runs/<target>/<attempt>"),
-        ("tests/work", "tests/work"),
-        pytest.param(
-            None, ".booley/.runtime/sim-runs/<record>/<test>/<attempt>", id="own"
-        ),  # sim-run-view (#6424)
+        ("/abs/work", "/abs/work"),
+        pytest.param(None, ".booley/.runtime/sim-runs/<record>/<test>/<attempt>", id="own"),
         pytest.param(
             "tests/work",
             ".booley/.runtime/sim-runs/<record>/<test>/<attempt>/tests/work",
             id="view",
-        ),  # sim-run-view with a literal run_cwd (#6413)
+        ),
     ],
 )
 def test_preview_shows_unfilled_run_cwd_placeholders(
     tmp_path: Path, configured: str | None, shown: str
 ) -> None:
     (tmp_path / ".booley").mkdir()
-    toml = '[features]\nenable = ["sim-run-view"]\n' if "sim-runs" in shown else ""
-    if configured is not None:
-        toml = f'[flows.sim]\nrun_cwd = "{configured}"\n' + toml
+    toml = f'[flows.sim]\nrun_cwd = "{configured}"\n' if configured is not None else ""
     (tmp_path / ".booley/booley.toml").write_text(toml, encoding="utf-8")
 
     script = _preview(_handle(tmp_path), NamedTests(("smoke",))).commands[0][2]
@@ -3242,9 +3245,7 @@ def test_private_launch_falls_back_to_shared_run_directory_when_symlinks_fail(
     from booley.flows.test_runs import build_test_run
 
     (tmp_path / ".booley").mkdir()
-    toml = (
-        f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
-    ) + '[features]\nenable = ["sim-run-view"]\n'
+    toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
     (tmp_path / ".booley/booley.toml").write_bytes(toml.encode())
     if run_cwd:
         (tmp_path / run_cwd).mkdir(parents=True)

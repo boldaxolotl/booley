@@ -102,11 +102,13 @@ from booley.flows.invocation import default_timeout_ms
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
+    own_run_cwd,
     parse_run_cwd_template,
     resolve_run_cwd,
     resolve_sim_build_timeout_ms,
     resolve_sim_timeout_ms,
     resolve_trace_files,
+    shared_literal_run_cwd,
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
@@ -4399,9 +4401,13 @@ def _check_sim_copyto_collisions(
         safe_runtime_relative,
     )
 
+    if shared_literal_run_cwd(root) is None:
+        return
     configured = resolve_run_cwd(root)
     try:
-        if parse_run_cwd_template(configured) or literal_run_cwd_problem(root) is not None:
+        if parse_run_cwd_template(configured):
+            configured = "."
+        if literal_run_cwd_problem(root) is not None:
             return
         run = (root / configured).absolute()
     except (ValueError, OSError):
@@ -4462,9 +4468,9 @@ def _main_dump_names(
 def _check_stale_sim_outputs(
     audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
 ) -> None:
-    """Under ``sim-run-view``, name the untracked top-level outputs that can be deleted.
+    """Name the untracked top-level simulation outputs that can be deleted.
 
-    Silent unless runs use their own run directory, and when no such file exists.
+    Silent unless runs use their own Run View, and when no such file exists.
     """
     from booley.flows.sim.execution import stale_top_level_outputs
 
@@ -4486,7 +4492,7 @@ def _check_stale_sim_outputs(
     )
     _warning_sink(audit.warn, "sim.stale-output")(
         "the Project Root holds simulation outputs that no run writes or reads since "
-        f"sim-run-view runs each attempt in its own run directory: {listed}",
+        f"each attempt runs in its own Run View: {listed}",
         "delete them: they can be deleted since Git does not track them",
     )
 
@@ -4854,6 +4860,18 @@ def _owned_main_verilator_sims(refs: dict) -> list[tuple[str, TargetHandle]]:
     return owned
 
 
+def _effective_dump_run_cwd(root: Path) -> str:
+    """Return the effective run working directory for trace-dump declaration checks."""
+    configured = resolve_run_cwd(root)
+    has_fields = bool(_safe_run_cwd_fields(configured))
+    if shared_literal_run_cwd(root) is not None:
+        return "." if has_fields else configured
+    own = own_run_cwd(root)
+    if own is not None:
+        return own if has_fields or configured == "." else f"{own}/{configured}"
+    return configured
+
+
 def _check_sim_dump_declared(
     root: Path, refs: dict, _pass: Check, _warn: Check, *, inputs: _CoreAuditInputs
 ) -> None:
@@ -4873,7 +4891,7 @@ def _check_sim_dump_declared(
     if not candidates:
         return
     patterns = resolve_trace_files(root)
-    run_cwd = resolve_run_cwd(root)
+    run_cwd = _effective_dump_run_cwd(root)
     is_template = bool(_safe_run_cwd_fields(run_cwd))
     undeclared: dict[str, list[str]] = {}
     scanned = 0

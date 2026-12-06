@@ -344,6 +344,7 @@ def _prepare_scratch(checkout: Path) -> Path:
     try:
         for name in ("home", "tmp", "runtime", "bin"):
             (scratch / name).mkdir()
+        (scratch / "runtime" / "commit-export").touch()
         write_git_refusal(scratch / "bin")
     except BaseException:  # includes a Ctrl-C: the directory must not outlive the run
         shutil.rmtree(scratch, ignore_errors=True)

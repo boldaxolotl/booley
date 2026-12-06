@@ -9,6 +9,7 @@ import posixpath
 import re
 import shlex
 import stat
+import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
@@ -47,6 +48,7 @@ from booley.flows.sim.execution.engine import (
     BUILD_LEASE_ENDED,
     PreparedOrdinaryGroup,
     SimulationExecution,
+    private_run_directory,
     simulation_target_environment,
     target_test_plan,
 )
@@ -107,6 +109,18 @@ class _PreSimSnapshot:
     image: tuple[tuple[str, int, int, str], ...]
     raw: ArtifactStamp | None
     hook: ArtifactStamp | None
+
+
+@contextmanager
+def _coverage_run_directory(
+    handle: TargetHandle, attempt_run_cwd: Path | None, work: PreparedSimulationWork
+) -> Iterator[Path]:
+    """Yield the directory a coverage attempt runs in, claiming a Run View when direct."""
+    if attempt_run_cwd is not None:
+        yield attempt_run_cwd
+        return
+    with private_run_directory(handle, work, uuid.uuid4().hex[:12]) as run_cwd:
+        yield run_cwd
 
 
 class VerilatorCoverageExecution:
@@ -250,32 +264,30 @@ class VerilatorCoverageExecution:
         )
         _prepare_artifact_directories(request)
         evidence_root = self._evidence_root or prepared.build_root
-        work = group.work
-        if self._attempt_run_cwd is not None:
-            work = replace(work, run_cwd=str(self._attempt_run_cwd))
-        fired: list[PreSimEvidence] = []
-        try:
-            pre_sim = self._fire_pre_sim(request, prepared, work, evidence_root, fired)
-        except _PreSimStateChangedError as exc:
-            return SimulationRunResult(
-                "inconclusive",
-                f"coverage image verification failed: {exc}",
-                fired[0] if fired else None,
-                infrastructure_error=True,
-            )
-        if pre_sim is not None and pre_sim.status != "passed":
-            return SimulationRunResult(
-                "elab_error",
-                pre_sim_failure_message(pre_sim.status, pre_sim.detail),
-                pre_sim,
-                infrastructure_error=pre_sim.status == "spawn_error",
-            )
-        if self._verify_bundle is not None:
-            # Pre-Sim Commands and the run before this one could change the bundle.
-            self._verify_bundle()
-        run_cwd = self._attempt_run_cwd or (self._handle.project_root / work.run_cwd).resolve()
-        result = _launch_run(group, prepared.build_root, evidence_root, run_cwd)
-        return replace(result, pre_sim=pre_sim)
+        with _coverage_run_directory(self._handle, self._attempt_run_cwd, group.work) as run_cwd:
+            work = replace(group.work, run_cwd=str(run_cwd))
+            fired: list[PreSimEvidence] = []
+            try:
+                pre_sim = self._fire_pre_sim(request, prepared, work, evidence_root, fired)
+            except _PreSimStateChangedError as exc:
+                return SimulationRunResult(
+                    "inconclusive",
+                    f"coverage image verification failed: {exc}",
+                    fired[0] if fired else None,
+                    infrastructure_error=True,
+                )
+            if pre_sim is not None and pre_sim.status != "passed":
+                return SimulationRunResult(
+                    "elab_error",
+                    pre_sim_failure_message(pre_sim.status, pre_sim.detail),
+                    pre_sim,
+                    infrastructure_error=pre_sim.status == "spawn_error",
+                )
+            if self._verify_bundle is not None:
+                # Pre-Sim Commands and the run before this one could change the bundle.
+                self._verify_bundle()
+            result = _launch_run(group, prepared.build_root, evidence_root, run_cwd)
+            return replace(result, pre_sim=pre_sim)
 
     def _fire_pre_sim(
         self,

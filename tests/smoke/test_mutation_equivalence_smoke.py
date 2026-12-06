@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
 from booley.core.booley_dir import reset_cache
@@ -113,6 +114,8 @@ def _write_project(root: Path) -> None:
         },
     }
     (root / "smoke.core").write_text("CAPI=2:\n" + yaml.safe_dump(core))
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
 
 
 def _seed_with_a_default_mutant_in_the_selection(root: Path) -> int:
