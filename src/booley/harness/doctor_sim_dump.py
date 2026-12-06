@@ -88,6 +88,27 @@ def _absolute_form(value: str, base: str) -> str:
     return posixpath.normpath(value if posixpath.isabs(value) else posixpath.join(base, value))
 
 
+def _literal_prefix(path: str) -> tuple[str, ...]:
+    """Return leading path segments of *path* before the first glob or template segment."""
+    prefix: list[str] = []
+    for part in PurePosixPath(posixpath.normpath(path)).parts:
+        if any(char in part for char in "*?[") or _TEMPLATE_FIELD.search(part):
+            break
+        prefix.append(part)
+    return tuple(prefix)
+
+
+def _template_prefix_could_match(
+    run_cwd: str, project_root: Path, relative: str, absolute: str
+) -> bool:
+    """True when an absolute path could match a relative path under a templated *run_cwd*."""
+    templated = _absolute_form(relative, _absolute_form(run_cwd, project_root.as_posix()))
+    left = _literal_prefix(templated)
+    right = _literal_prefix(absolute)
+    limit = min(len(left), len(right))
+    return left[:limit] == right[:limit]
+
+
 def literal_is_declared(
     literal: str,
     patterns: list[str],
@@ -101,7 +122,7 @@ def literal_is_declared(
     The literal is relative to the process cwd (``run_cwd``). Relative patterns
     are tried against it directly; anything that only an absolute comparison can
     decide is compared under a literal ``run_cwd`` and assumed covered under a
-    templated one (undecidable statically, and Doctor must never cry wolf).
+    templated one only when the static leading path segments can match.
     """
     literal_absolute = posixpath.isabs(literal)
     # A templated run_cwd component (``{attempt}``) becomes one placeholder
@@ -117,7 +138,9 @@ def literal_is_declared(
             if glob_covers(pattern, literal):
                 return True
         elif run_cwd_is_template and (pattern_absolute or literal_absolute):
-            return True  # only an expanded run_cwd could decide this
+            relative, absolute = (literal, pattern) if pattern_absolute else (pattern, literal)
+            if _template_prefix_could_match(run_cwd, project_root, relative, absolute):
+                return True  # only an expanded run_cwd could decide this
         elif glob_covers(_absolute_form(pattern, base), _absolute_form(literal, base)):
             return True
     return False

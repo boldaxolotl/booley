@@ -102,13 +102,11 @@ with a `--test` that already names a seed, with an elaboration check, or with
 `--resume-from`.
 
 Tests run in the order you name them; with `--coverage`, in order of Test name.
-By default they run one at a time, because they all run in the Project Root.
-With the `{attempt}` placeholder in
-[`run_cwd`](#sim-working-directory-flowssimrun_cwd), each attempt gets its own
-directory, and they run in parallel, up to one per CPU core, while their memory
-reservations fit the Memory Budget (see
-[Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)). A `--coverage` run
-always runs its Tests one at a time.
+By default each attempt runs in its own
+[Run View](#sim-working-directory-flowssimrun_cwd), so a Target's Test Runs run
+in parallel, up to one per CPU core, while their memory reservations fit the
+Memory Budget (see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)). A
+`--coverage` run always runs its Tests one at a time.
 
 <details markdown>
 <summary>With a cocotb testbench</summary>
@@ -629,7 +627,7 @@ directories for you, so `mkdir -p` any you write into. Booley exports:
 | `BOOLEY_TEST_NAMES` | The Tests being prepared, space-separated. |
 | `BOOLEY_TEST_RUN_NAMES` | The Test Runs being prepared (`stress+soak@42`), space-separated. |
 | `BOOLEY_TEST_RUN_NAME`, `BOOLEY_TEST_VARIANT`, `BOOLEY_TEST_SEED` | The Test Run, its Variant and seed, when exactly one Test Run is prepared and it has them. |
-| `BOOLEY_RUN_CWD` | The directory the simulation runs in: `run_cwd`, or the Project Root. |
+| `BOOLEY_RUN_CWD` | The directory the simulation runs in: the attempt's Run View (or the relative `run_cwd` subdirectory inside it), or the configured templated or absolute `run_cwd`. |
 | `BOOLEY_PROJECT_ROOT`, `BOOLEY_DIR` | The Project Root of the checkout being simulated and that checkout's own Booley Directory (`/work/.booley` for the main checkout inside the Sandbox). |
 | `BOOLEY_SIM_EDA_TOOL` | The simulator: `verilator` or `icarus`. |
 
@@ -662,38 +660,83 @@ If a command must write into the build tree, set
 exposed as `BOOLEY_BUILD_ROOT`, which is slower. A `--coverage` run refuses this
 setting before anything builds.
 
+Because Test Runs execute in parallel, Pre-Sim Commands of the same Target take
+turns by default (`pre_sim_concurrency = "per-target"`) so parallel firings
+don't race on shared build files. Set `pre_sim_concurrency = "per-test"` when
+your commands are safe to overlap across different Tests of the same Target.
+
+To reuse Pre-Sim Command output across attempts without writing into the
+checkout, build shared outputs under `$BOOLEY_DIR/.runtime/pre-sim` (for
+example `$BOOLEY_DIR/.runtime/pre-sim/fw-cache`) and copy or link what the Test
+reads into `$BOOLEY_RUN_CWD`.
+
 For a setup step that runs per checkout rather than before every test, use
 the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.
 
 ## Sim working directory (`[flows.sim].run_cwd`)
 
-Booley runs the simulation from the Project Root. A testbench that loads
-vectors or firmware with relative paths (`data/…`, `../fw/…`) then can't find
-them. Point `run_cwd` at the directory those paths are relative to, usually the
-testbench directory:
+By default each simulation attempt runs in its own **Run View** under the
+Booley Directory. Booley links top-level Project entries except the Booley
+Directory and untracked or ignored top-level files, and gives each attempt its
+own working directory (plus private paths for `copyto` inputs and declared
+trace files), so a Target's Test Runs run in parallel while their memory
+reservations fit the Memory Budget (`--coverage` runs Tests one at a time).
+
+Files the testbench writes stay inside the attempt's Run View instead of the
+Project Root. With `run_cwd` unset, Booley keeps the last run's Run Views and
+the previous run's failed ones, and prints their paths under `run directories:`
+in the report.
+
+A testbench that loads vectors or firmware with relative paths (`data/…`,
+`../fw/…`) can point `run_cwd` at the subdirectory those paths are relative to,
+usually the testbench directory:
 
 ```toml
 [flows.sim]
 run_cwd = "tests/work"   # relative to the Project Root
 ```
 
-`run_cwd` itself must not contain a `..` component: Booley refuses it before
-running. Paths the testbench opens from there, such as `../fw/…`, are fine.
+A relative literal `run_cwd` runs each attempt in its own Run View with that
+subdirectory as its working directory. `run_cwd` itself must not contain a `..`
+component: Booley refuses it before running. Paths the testbench opens from
+there, such as `../fw/…`, work inside the Run View. The directory must already
+exist in every checkout: Booley doesn't create it, so commit a placeholder file
+such as `.gitkeep`.
 
-The directory must already exist in every checkout: Booley doesn't create it.
-Commit a placeholder file such as `.gitkeep` so it does.
+<details markdown>
+<summary>On Windows</summary>
 
-Tests that share a run directory run one at a time, so they don't overwrite
-each other's files. The default, the Project Root, is shared too, so by default
-a run's Tests run one after another. To run them in parallel (never with
-`--coverage`), add the `{attempt}` placeholder
-(`run_cwd = "runs/{attempt}"`): Booley then creates a fresh directory for each
-attempt and removes it afterwards. Of the Project's files, Booley copies only
-the Target's
-[`copyto` files](TARGETS.md#design-description-core) into it. That suits a
-testbench that writes its per-run output there; one that reads other files by
-paths relative to the Project Root or another fixed directory can't use
-`{attempt}` as is. `{target}`, `{test}` and `{record}` are also available.
+If symlinks cannot be created in the Booley Directory, Booley warns and falls
+back to running attempts one at a time in the shared directory (the Project
+Root or the literal `run_cwd`); see
+[Windows support](FEATURES.md#windows-support).
+
+</details>
+
+Other `run_cwd` forms:
+
+- **Templated (`{attempt}`, `{target}`, `{test}`, `{record}`):** e.g.
+    `run_cwd = "runs/{attempt}"`. Booley creates the expanded directory, copies
+    only the Target's [`copyto` files](TARGETS.md#design-description-core) into
+    it, and removes it afterwards. Templates with `{attempt}` or `{test}`
+    isolate attempts; templates without either (such as `runs/{target}`) share
+    a directory and run Tests one at a time.
+- **Absolute path:** shared across attempts, so Tests run one at a time.
+
+Because each attempt runs in a Run View under the Booley Directory, a testbench
+must not rely on:
+
+- Relative paths with `../` that escape above the Run View.
+- Top-level files created in the Project Root by something else during the run,
+    or untracked top-level files (untracked top-level files are not linked into
+    the Run View).
+- Writing through a linked top-level directory: those writes reach the
+    checkout, and in a run of several Test Runs Booley warns naming the Test
+    Runs that were running.
+
+If your workflow opens `./dump.vcd` or top-level logs in the Project Root by
+habit, open the attempt path printed under `run directories:` in the report
+instead (or pass `--trace` for waveforms).
 
 ## Build reuse
 
@@ -750,9 +793,10 @@ shown are the defaults. Coverage settings are on the
 # pass_sentinels = ["[SIM_RESULT] PASSED"]    # see Pass/fail sentinels
 # fail_sentinels = ["[SIM_RESULT] FAILED"]
 # cycle_sentinels = ["[SIM_CYCLES]"]
-# run_cwd = "."                      # see Sim working directory
+# run_cwd = ""                       # unset: each attempt runs in its own Run View
 # pre_run_commands = []              # see Pre-Sim Commands
 # pre_sim_build_access = "immutable" # or a private build per test
+# pre_sim_concurrency = "per-target" # or "per-test" to overlap Pre-Sim Commands across Tests
 # trace_args = ["+trace", "+tracefile={file}"]   # Verilator; see Waveforms
 # trace_files = []                   # see Waveforms
 # max_rundir_bytes = 5368709120      # stop a run that writes more than 5 GiB; 0 = off

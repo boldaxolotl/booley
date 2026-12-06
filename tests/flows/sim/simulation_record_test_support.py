@@ -26,6 +26,7 @@ import pytest
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext, _Claim
 from booley.flows.sim.build_session import TargetCompileSurface
+from booley.flows.sim.config import own_run_cwd
 from booley.flows.sim.coverage_invocation import (
     CoverageInvocationRequest,
     prepare_coverage_invocation,
@@ -1395,6 +1396,8 @@ def _facts(
 ) -> tuple[TargetHandle, TargetInspection, SimulationPreview]:
     project = root / ".booley"
     project.mkdir()
+    if not (root / ".git").exists():
+        init_repo(root)
     (project / "booley.toml").write_text(
         f"[flows.sim]\nrun_cwd = '.'\npre_sim_build_access = '{access}'\n", encoding="utf-8"
     )
@@ -1518,8 +1521,8 @@ def _coverage_simulation_record_plan(
     own: bool = False,
     run_cwd: str | None = None,
 ):
-    """Plan the coverage aggregate; *own* turns on ``sim-run-view`` in a Git Project that
-    tracks a ``data/stimulus.bin`` (below *run_cwd*) of other bytes than the runtime input."""
+    """Plan the coverage aggregate; *own* commits a tracked ``data/stimulus.bin`` (below *run_cwd*)
+    of other bytes than the runtime input in a Git Project."""
     context = project(root)
     if runtime_input:
         _coverage_runtime_input(root)
@@ -1529,7 +1532,6 @@ def _coverage_simulation_record_plan(
         "[flows.sim]\npre_run_commands = "
         + json.dumps(pre_sim_commands)
         + (f"\nrun_cwd = {json.dumps(run_cwd)}" if run_cwd else "")
-        + ('\n\n[features]\nenable = ["sim-run-view"]' if own else "")
         + "\n",
         encoding="utf-8",
     )
@@ -1566,6 +1568,9 @@ def _coverage_simulation_record_plan(
     if own:
         (root / (run_cwd or ".") / "data").mkdir(parents=True)
         (root / (run_cwd or ".") / "data/stimulus.bin").write_bytes(b"tracked")
+        init_repo(root)
+        commit_all(root)
+    elif own_run_cwd(root) is not None and not (root / ".git").exists():
         init_repo(root)
         commit_all(root)
     return plan, target

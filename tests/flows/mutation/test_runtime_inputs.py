@@ -8,6 +8,7 @@ afterwards, with a missing declared ``$readmemh`` input read as infrastructure.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import signal
@@ -78,8 +79,9 @@ def _copyto_run(
     """Run a whole one-Mutant campaign whose Target ``copyto``s ``vectors.hex`` (issue #2061).
 
     The adapter's run half is real and starts the stand-in ``Vtb`` of *binary* in the
-    configured *run_cwd* (``run``; ``None`` leaves it unset under ``sim-run-view``, in a Git
-    Project that tracks a ``vectors.hex`` of other bytes; *view* does so with ``run`` set);
+    configured *run_cwd* (an absolute ``run`` directory for literal-directory staging;
+    ``None`` leaves it unset for a Run View in a Git Project that tracks a ``vectors.hex``
+    of other bytes; *view* does so with relative ``run`` set);
     *launch(cmd, original)* may
     replace a launch of the run half.  Returns the campaign result and the ``run`` directory.
     """
@@ -105,8 +107,11 @@ def _copyto_run(
 
     monkeypatch.setattr(engine, "prepare_simulation_build", _prepare)
     (tmp_path / ".booley").mkdir(exist_ok=True)
+    run_dir = tmp_path / "run"
     toml = '[project]\nname = "demo"\n\n[flows.sim]\n'
-    if run_cwd is not None:
+    if run_cwd == "run" and not view:
+        toml += f"run_cwd = {json.dumps(str(run_dir.resolve()))}\n"
+    elif run_cwd is not None:
         toml += f'run_cwd = "{run_cwd}"\n'
     if run_cwd is None or view:
         isolate_git(tmp_path, monkeypatch)
@@ -114,9 +119,7 @@ def _copyto_run(
         (tmp_path / (run_cwd or ".")).mkdir(exist_ok=True)
         (tmp_path / (run_cwd or ".") / "vectors.hex").write_bytes(b"other\n")
         commit_all(tmp_path)
-        toml += '\n[features]\nenable = ["sim-run-view"]\n'
     (tmp_path / ".booley" / "booley.toml").write_text(toml, encoding="utf-8")
-    run_dir = tmp_path / "run"
     if run_cwd is not None and "{" not in run_cwd:
         run_dir.mkdir(exist_ok=True)
     if staged_before is not None:
