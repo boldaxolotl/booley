@@ -11,12 +11,10 @@ from tests.subprocess_budget import run_bounded_child
 
 
 @pytest.fixture(autouse=True)
-def _select_worktree_state(tmp_path: Path, monkeypatch):
+def _select_worktree_state(monkeypatch):
     from booley.core.booley_dir import reset_cache
 
-    state = tmp_path / ".booley"
-    state.mkdir(exist_ok=True)
-    monkeypatch.setenv("BOOLEY_DIR", str(state))
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     reset_cache()
 
 
@@ -44,13 +42,12 @@ def _add_worktree(project_root: Path, name: str) -> subprocess.CompletedProcess[
 
 def _create_and_set_up(project_root: Path, name: str) -> subprocess.CompletedProcess[str]:
     """Add a worktree, then apply the setup `booley worktree prepare` runs."""
-    from booley.runtime.worktree_setup import configure_worktree_git, copy_root_fusesoc_ignore
+    from booley.runtime.worktrees import prepare_worktree
 
     result = _add_worktree(project_root, name)
     if result.returncode == 0:
         worktree = project_root / ".booley" / "worktrees" / name
-        configure_worktree_git(project_root, worktree, booley_dir=project_root / ".booley")
-        copy_root_fusesoc_ignore(project_root, worktree)
+        assert prepare_worktree(worktree) is not None
     return result
 
 
@@ -77,13 +74,13 @@ class TestWorktreeSetup:
     def test_worktree_git_identity_comes_from_booley_toml(
         self, tmp_path: Path, file, identity, expected
     ):
-        from booley.runtime.worktree_setup import WorktreeSetupError
+        from booley.runtime.worktrees import WorktreeError
 
         project_root, project_data = _project(tmp_path)
         (project_data / "booley.toml").unlink()
         (project_data / file).write_text(f"[agent.git]\n{identity}", encoding="utf-8")
         if expected is None:
-            with pytest.raises(WorktreeSetupError, match=r"\[agent.git\] name must be a string"):
+            with pytest.raises(WorktreeError, match=r"\[agent.git\] name must be a string"):
                 _create_and_set_up(project_root, "identity")
             return
 
@@ -99,8 +96,6 @@ class TestWorktreeSetup:
     @pytest.mark.timeout(120)
     def test_handles_parent_core_worktree_from_docker(self, tmp_path: Path):
         """Host setup must survive a parent config polluted with /work."""
-        from booley.runtime.worktree_setup import mark_fusesoc_ignore
-
         project_root, project_data = _project(tmp_path)
         (project_root / "FUSESOC_IGNORE").write_text("quarantine\n", encoding="utf-8")
 
@@ -109,7 +104,6 @@ class TestWorktreeSetup:
         _git(project_root, "config", "core.worktree", "/work")
 
         slug = "core-worktree-repro"
-        mark_fusesoc_ignore(project_data, paired=False)
         result = _create_and_set_up(project_root, slug)
 
         assert result.returncode == 0, result.stderr
@@ -136,28 +130,26 @@ class TestWorktreeSetup:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ):
         from booley.core.file_lock import LockTimeoutError, nonblocking_file_lock
-        from booley.runtime import worktree_setup
+        from booley.runtime.worktrees import _setup, prepare_worktree
 
         project_root, project_data = _project(tmp_path)
         assert _add_worktree(project_root, "locked").returncode == 0
         worktree = project_data / "worktrees" / "locked"
         # Private on purpose: the bound is the only way to observe the wait deterministically.
-        monkeypatch.setattr(worktree_setup, "_PARENT_LOCK_TIMEOUT_S", 0.2)
+        monkeypatch.setattr(_setup, "_PARENT_LOCK_TIMEOUT_S", 0.2)
         lock = project_data / "worktrees" / ".locks" / "_parent_git.lock"
         lock.parent.mkdir(parents=True)
 
         with lock.open("a+", encoding="utf-8") as handle, nonblocking_file_lock(handle):
             with pytest.raises(LockTimeoutError):
-                worktree_setup.configure_worktree_git(
-                    project_root, worktree, booley_dir=project_data
-                )
+                prepare_worktree(worktree)
             assert _git(worktree, "config", "--worktree", "--get", "core.worktree").returncode != 0
 
-        worktree_setup.configure_worktree_git(project_root, worktree, booley_dir=project_data)
+        assert prepare_worktree(worktree) is not None
         assert _git(worktree, "config", "--worktree", "--get", "core.worktree").stdout.strip()
 
     def test_relative_worktree_policy_refuses_an_absolute_pointer(self, tmp_path: Path):
-        from booley.runtime.worktree_setup import WorktreeSetupError, configure_worktree_git
+        from booley.runtime.worktrees import WorktreeError, prepare_worktree
 
         project_root, project_data = _project(tmp_path)
         assert _add_worktree(project_root, "absolute").returncode == 0
@@ -169,8 +161,8 @@ class TestWorktreeSetup:
         pointer.write_text(f"gitdir: {git_dir}\n", encoding="utf-8", newline="\n")
         _git(project_root, "config", "worktree.useRelativePaths", "true")
 
-        with pytest.raises(WorktreeSetupError, match="non-portable metadata"):
-            configure_worktree_git(project_root, worktree, booley_dir=project_data)
+        with pytest.raises(WorktreeError, match="non-portable metadata"):
+            prepare_worktree(worktree)
 
 
 # ===========================================================================

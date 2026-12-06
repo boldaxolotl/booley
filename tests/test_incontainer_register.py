@@ -22,10 +22,10 @@ from booley.core import booley_dir, sandbox_layout
 from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
-from booley.runtime import auth_token, mount_history, paths, worktree_mount_repair
+from booley.runtime import auth_token, mount_history, paths, worktrees
 from booley.runtime import devcontainer as dc
 from booley.runtime import incontainer_setup as reg
-from booley.runtime.worktree_mount_repair import MountRepair, RegistrationProblem
+from booley.runtime.worktrees import MountRepair, RegistrationProblem
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
@@ -225,7 +225,7 @@ def test_hook_repairs_worktree_pointers_first_and_never_stops_on_them(
         history.parent.mkdir()
         history.write_text(outcome, encoding="utf-8")
     repairs = []
-    real_repair = worktree_mount_repair.repair_mount_registrations
+    real_repair = worktrees.repair_mount_registrations
 
     def repair(root):
         repairs.append((root, first_run.server.listening))
@@ -235,7 +235,7 @@ def test_hook_repairs_worktree_pointers_first_and_never_stops_on_them(
             raise outcome
         return outcome if isinstance(outcome, MountRepair) else real_repair(root)
 
-    monkeypatch.setattr(worktree_mount_repair, "repair_mount_registrations", repair)
+    monkeypatch.setattr(worktrees, "repair_mount_registrations", repair)
 
     code, err = _main(capsys)
 

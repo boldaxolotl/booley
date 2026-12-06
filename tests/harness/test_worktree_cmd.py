@@ -138,7 +138,7 @@ def _assert_creation_absent(root, name):
 def test_pairing_failure_rolls_back_both_repositories(
     versioned_project, monkeypatch, capsys, failure
 ):
-    from booley.runtime import project_worktree_pairing as pairing
+    from booley.runtime.worktrees import _pairing as pairing
 
     root = versioned_project
     name = f"failure-{failure}"
