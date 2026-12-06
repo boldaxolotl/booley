@@ -625,7 +625,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
 def _authenticate_planning_disclosure(
     request: WorkExecutionRequest, group: PreparedOrdinaryGroup
 ) -> None:
-    authenticate_planning_disclosure(request, group.planning_disclosure())
+    authenticate_planning_disclosure(request, group.planning_disclosure)
 
 
 def _immutable_hook_failure(

@@ -11,7 +11,7 @@ import shlex
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any, TypeGuard
@@ -743,10 +743,18 @@ class PreparedOrdinaryGroup:
         attempt = _relocated_attempt(
             self._handle, self._attempt, bundle_root, evidence_root, run_cwd
         )
-        _, outcome = self._execution._launch_and_normalize(
-            self._handle, attempt, build, self._started, build_process=build_process
+        policies = _artifact_policies(self._handle, attempt)
+        executed = self._execution._launch_attempt(self._handle, attempt, in_place=False)
+        process = replace(
+            executed.process,
+            stdout=build_process.stdout + "\n" + executed.process.stdout,
+            stderr=build_process.stderr + "\n" + executed.process.stderr,
+            duration_s=build_process.duration_s + executed.process.duration_s,
         )
-        return outcome
+        executed = replace(executed, process=process)
+        return self._execution._executed_outcome(
+            self._handle, attempt, executed, build, policies, self._started
+        )
 
     def _compiled(self) -> tuple[SubprocessResult, BuildOutcome]:
         if self._build_process is None or self._build is None:
@@ -1081,63 +1089,32 @@ class SimulationExecution:
             )
         return launch
 
-    def _launch_and_normalize(
-        self,
-        handle: TargetHandle,
-        attempt: _Attempt,
-        build: BuildOutcome,
-        started: float,
-        *,
-        in_place: bool = False,
-        build_process: SubprocessResult | None = None,
-        launch_context: Callable[[], AbstractContextManager[object]] = nullcontext,
-        translate_artifact_error: bool = False,
-    ) -> tuple[AdapterAttemptOutcome, SimulationTargetOutcome]:
-        policies = _artifact_policies(handle, attempt)
-        with launch_context():
-            executed = self._launch_attempt(handle, attempt, in_place=in_place)
-        if build_process is not None:
-            process = replace(
-                executed.process,
-                stdout=build_process.stdout + "\n" + executed.process.stdout,
-                stderr=build_process.stderr + "\n" + executed.process.stderr,
-                duration_s=build_process.duration_s + executed.process.duration_s,
-            )
-            executed = replace(executed, process=process)
-        try:
-            outcome = self._executed_outcome(handle, attempt, executed, build, policies, started)
-        except ArtifactValidationError as exc:
-            if not translate_artifact_error:
-                raise
-            outcome = _infrastructure_outcome(
-                handle, attempt, build, "adapter_protocol", str(exc), started
-            )
-        return executed, outcome
-
     def _launch_in_run_directory(
         self, build: SimulationBuildHandle, attempt: _Attempt, started: float
     ) -> SimulationLaunch:
         handle = build._target
+        policies = _artifact_policies(handle, attempt)
         try:
-            executed, outcome = self._launch_and_normalize(
-                handle,
-                attempt,
-                build._build,
-                started,
-                in_place=True,
-                launch_context=lambda: materialize_runtime_inputs(
-                    build._prepared.build_root,
-                    Path(attempt.work.run_cwd),
-                    attempt.work.runtime_inputs,
-                    booley_dir=resolve_checkout_booley_dir(handle.project_root),
-                ),
-                translate_artifact_error=True,
-            )
+            with materialize_runtime_inputs(
+                build._prepared.build_root,
+                Path(attempt.work.run_cwd),
+                attempt.work.runtime_inputs,
+                booley_dir=resolve_checkout_booley_dir(handle.project_root),
+            ):
+                executed = self._launch_attempt(handle, attempt, in_place=True)
         except RuntimeInputError as exc:
             return SimulationLaunch(
                 _infrastructure_outcome(
                     handle, attempt, build._build, "runtime_inputs", str(exc), started
                 )
+            )
+        try:
+            outcome = self._executed_outcome(
+                handle, attempt, executed, build._build, policies, started
+            )
+        except ArtifactValidationError as exc:
+            outcome = _infrastructure_outcome(
+                handle, attempt, build._build, "adapter_protocol", str(exc), started
             )
         return SimulationLaunch(outcome, executed.process, executed.result)
 

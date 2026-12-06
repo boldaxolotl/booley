@@ -7,7 +7,7 @@ import os
 import stat
 import threading
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -180,7 +180,7 @@ def request_workload(request: WorkExecutionRequest) -> Mapping[str, object]:
 
 
 def authenticate_planning_disclosure(
-    request: WorkExecutionRequest, disclosure: Mapping[str, object]
+    request: WorkExecutionRequest, disclosure: Callable[[], Mapping[str, object]]
 ) -> None:
     """Verify *disclosure* matches the manifest's recorded planning disclosure."""
     disclosures = cast(
@@ -189,7 +189,7 @@ def authenticate_planning_disclosure(
     ordinal = cast(int, request.work_item["ordinal"])
     if disclosures and (
         ordinal >= len(disclosures)
-        or canonical_json_bytes(disclosure) != canonical_json_bytes(disclosures[ordinal])
+        or canonical_json_bytes(disclosure()) != canonical_json_bytes(disclosures[ordinal])
     ):
         raise SimulationRecordIntegrityError(
             "prepared generator source closure disagrees with record plan"
