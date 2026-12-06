@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import Literal, Protocol, Self, TypeAlias
+from typing import Literal, Protocol, Self, TypeAlias, cast
 
 from booley.core.boundary import BoundaryError, require_int
 
@@ -29,6 +29,7 @@ _Exc: TypeAlias = BaseException | None
 _Tb: TypeAlias = TracebackType | None
 _FilterKey: TypeAlias = tuple[str | None, str | None, bool | None, str | None, CoveragePointOrder]
 _Overview: TypeAlias = tuple[Mapping[str, int], Mapping[str, int], tuple[tuple[str, int], ...]]
+_PointIndex: TypeAlias = "tuple[tuple[IndexedCoveragePoint, ...], dict[str, IndexedCoveragePoint]]"
 
 
 class CoveragePointQueryError(ValueError):
@@ -98,9 +99,6 @@ class CoveragePointOverview:
 class IndexedCoveragePoint:
     ordinal: int
     point: CoveragePoint
-
-
-_PointIndex: TypeAlias = tuple[tuple[IndexedCoveragePoint, ...], dict[str, IndexedCoveragePoint]]
 
 
 @dataclass(frozen=True)
@@ -257,9 +255,11 @@ def _require_int_range(value: object, field: str, minimum: int, maximum: int | N
 def _require_point_ids(value: object, *, minimum: int, maximum: int) -> tuple[str, ...]:
     if isinstance(value, (str, bytes, bytearray, memoryview)) or not isinstance(value, Sequence):
         raise CoveragePointQueryError("point_ids must be a sequence of strings")
-    if not minimum <= len(value) <= maximum or any(not isinstance(item, str) for item in value):
+    items = cast(Sequence[object], value)
+    strings = tuple(item for item in items if isinstance(item, str))
+    if not minimum <= len(items) <= maximum or len(strings) != len(items):
         raise CoveragePointQueryError(f"point_ids must contain {minimum}..{maximum} strings")
-    return tuple(str(item) for item in value)
+    return strings
 
 
 def _validate_point_filters(
@@ -269,7 +269,7 @@ def _validate_point_filters(
         raise CoveragePointQueryError("metric and source must be strings or None")
     if covered is not None and not isinstance(covered, bool):
         raise CoveragePointQueryError("covered must be a boolean or None")
-    if disposition is not None and disposition not in COVERAGE_POINT_QUERY_CONTRACT.dispositions:
+    if disposition is not None and disposition not in _C.dispositions:
         raise CoveragePointQueryError("disposition must be eligible, waived, or unscored")
     if order not in ("id", "listing"):
         raise CoveragePointQueryError("order must be 'id' or 'listing'")
@@ -292,8 +292,7 @@ def _compute_overview(points: Sequence[CoveragePoint]) -> _Overview:
 def _source_excerpt(
     by_id: Mapping[str, IndexedCoveragePoint], pid: str, sources: CoverageSourceClosure, ctx: int
 ) -> CoverageSourceExcerpt:
-    indexed = by_id.get(pid)
-    if indexed is None:
+    if (indexed := by_id.get(pid)) is None:
         raise CoveragePointQueryError(f"Unknown Coverage Point: {pid}")
     point = indexed.point
     entry = sources.files.get(point.identity.source)
@@ -301,9 +300,12 @@ def _source_excerpt(
         raise CoveragePointQueryError(f"Verified source unavailable for Coverage Point: {pid}")
     end = point.identity.location["end"]
     assert isinstance(end, Mapping) and isinstance(end["line"], int)
-    lines = raw_text.splitlines(keepends=True)
-    first = max(1, coverage_point_line(point) - ctx)
-    last = min(len(lines), end["line"] + ctx)
+    parts = raw_text.split("\n")
+    lines = [f"{p}\n" for p in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+    start_line, end_line = coverage_point_line(point), end["line"]
+    if not 1 <= start_line <= end_line <= len(lines):
+        raise CoveragePointQueryError(f"Verified source lines out of range: {pid}")
+    first, last = max(1, start_line - ctx), min(len(lines), end_line + ctx)
     sha = entry.get("sha256")
     return CoverageSourceExcerpt(
         indexed.ordinal,
@@ -322,18 +324,16 @@ def _filter_items(
 ) -> tuple[IndexedCoveragePoint, ...]:
     metric, source, covered, disposition, order = key
     matched = [
-        item
-        for item in items
+        i
+        for i in items
         if coverage_point_matches(
-            item.point, metric=metric, source=source, covered=covered, disposition=disposition
+            i.point, metric=metric, source=source, covered=covered, disposition=disposition
         )
     ]
-    if order == "listing" or not already_id_sorted:
-        matched.sort(
-            key=(lambda i: _listing_order(i.point))
-            if order == "listing"
-            else (lambda i: i.ordinal)
-        )
+    if order == "listing":
+        matched.sort(key=lambda i: _listing_order(i.point))
+    elif not already_id_sorted:
+        matched.sort(key=lambda i: i.ordinal)
     return tuple(matched)
 
 
@@ -413,12 +413,11 @@ class StoreCoveragePointQuery:
     ) -> CoveragePointPage:
         self._require_open()
         _validate_point_filters(metric, source, covered, disposition, order)
-        cap = COVERAGE_POINT_QUERY_CONTRACT.max_point_limit
         start = _require_int_range(offset, "offset", 0)
-        page_limit = _require_int_range(limit, "limit", 0, cap)
+        page_limit = _require_int_range(limit, "limit", 0, _C.max_point_limit)
         key: _FilterKey = (metric, source, covered, disposition, order)
         if point_ids is not None:
-            ids = _require_point_ids(point_ids, minimum=0, maximum=cap)
+            ids = _require_point_ids(point_ids, minimum=0, maximum=_C.max_point_limit)
             if not ids:
                 return CoveragePointPage(0, (), start, False)
             by_id = self._ensure_point_index()[1]
@@ -442,14 +441,16 @@ class StoreCoveragePointQuery:
         context_lines: int = 8,
     ) -> CoverageSourceView:
         self._require_open()
-        c = COVERAGE_POINT_QUERY_CONTRACT
-        ids = _require_point_ids(point_ids, minimum=1, maximum=c.max_source_points)
-        ctx = _require_int_range(context_lines, "context_lines", 0, c.max_context_lines)
+        ids = _require_point_ids(point_ids, minimum=1, maximum=_C.max_source_points)
+        ctx = _require_int_range(context_lines, "context_lines", 0, _C.max_context_lines)
         if sources is None:
             return CoverageSourceView("report_only", ())
+        if sources.target_identity != self._metadata.target.identity:
+            raise CoveragePointQueryError("Verified source closure target identity mismatch")
         by_id = self._ensure_point_index()[1]
-        excerpts = tuple(_source_excerpt(by_id, pid, sources, ctx) for pid in ids)
-        return CoverageSourceView("verified", excerpts)
+        return CoverageSourceView(
+            "verified", tuple(_source_excerpt(by_id, pid, sources, ctx) for pid in ids)
+        )
 
     def zero_point_sources(self, *, offset: int = 0, limit: int = 50) -> ZeroPointSourcesPage:
         record = self._require_open()

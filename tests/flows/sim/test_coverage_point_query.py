@@ -40,6 +40,7 @@ def _point(
     line: int,
     metric: str = "line",
     *,
+    end_line: int | None = None,
     subject: dict[str, object] | None = None,
     hits: dict[str, int] | None = None,
     kind: str = "eligible",
@@ -51,7 +52,7 @@ def _point(
         "location": {
             "source": source,
             "start": {"line": line, "column": 1},
-            "end": {"line": line, "column": 9},
+            "end": {"line": line if end_line is None else end_line, "column": 9},
         },
         "hierarchy": hierarchy,
         "subject": {"basic_block": 0} if subject is None else subject,
@@ -393,6 +394,10 @@ def test_points_boundary_semantics() -> None:
     assert dedup.matched_points == 2
     assert [item.point.id for item in dedup.items] == [p_a.id, p_b.id]
 
+    hi, lo = sorted((p_a.id, p_b.id), reverse=True)
+    id_ordered = query.points(point_ids=(hi, lo), order="id")
+    assert [item.point.id for item in id_ordered.items] == [lo, hi]
+
     filtered_ids = query.points(point_ids=(p_a.id, p_w.id), disposition="eligible")
     assert [item.point.id for item in filtered_ids.items] == [p_a.id]
 
@@ -512,29 +517,46 @@ def test_zero_point_sources_preserves_gap_findings_semantics_and_paging() -> Non
 def test_source_view_preserves_order_duplicates_and_adr0063_modes() -> None:
     p_first = _point("rtl/counter.sv", 2)
     p_second = _point("rtl/counter.sv", 4)
+    p_span = _point("rtl/counter.sv", 2, end_line=4)
     p_missing_src = _point("rtl/absent.sv", 1)
-    record = _record_with((p_second, p_first, p_missing_src))
+    p_empty = _point("rtl/empty.sv", 1)
+    p_past_eof = _point("rtl/counter.sv", 50)
+    p_inverted = _point("rtl/counter.sv", 4, end_line=2)
+    record = _record_with(
+        (p_second, p_first, p_span, p_missing_src, p_empty, p_past_eof, p_inverted)
+    )
     query = cpq.coverage_point_query_from_record(record)
 
     report_only = query.source(["cp1:unknown", p_second.id], None)
     assert report_only == cpq.CoverageSourceView(source_access="report_only", excerpts=())
 
-    rtl_text = "line1\nline2\nline3\nline4\nline5\n"
-    sources = _source_closure({"rtl/counter.sv": rtl_text})
+    rtl_text = "line1\x0ctail\nline2\nline3\nline4\nline5\n"
+    sources = _source_closure({"rtl/counter.sv": rtl_text, "rtl/empty.sv": ""})
     ordinals = {item.point.id: item.ordinal for item in query.points(limit=10).items}
-    verified = query.source([p_second.id, p_first.id, p_second.id], sources, context_lines=0)
+    verified = query.source(
+        [p_second.id, p_first.id, p_second.id, p_span.id], sources, context_lines=0
+    )
     assert verified.source_access == "verified"
-    assert [item.point_id for item in verified.excerpts] == [p_second.id, p_first.id, p_second.id]
+    assert [item.point_id for item in verified.excerpts] == [
+        p_second.id,
+        p_first.id,
+        p_second.id,
+        p_span.id,
+    ]
     assert [item.ordinal for item in verified.excerpts] == [
         ordinals[p_second.id],
         ordinals[p_first.id],
         ordinals[p_second.id],
+        ordinals[p_span.id],
     ]
     assert verified.excerpts[0].text == "line4\n"
     assert verified.excerpts[0].start_line == 4 and verified.excerpts[0].end_line == 4
-    assert verified.excerpts[0].source_lines_sha256 == sources.point_source_lines_sha256(p_second)
+    assert verified.excerpts[0].source_lines_sha256 == content_digest(b"line4")
     assert verified.excerpts[0].sha256 == content_digest(rtl_text.encode("utf-8"))
     assert verified.excerpts[1].text == "line2\n"
+    assert verified.excerpts[3].start_line == 2 and verified.excerpts[3].end_line == 4
+    assert verified.excerpts[3].text == "line2\nline3\nline4\n"
+    assert verified.excerpts[3].source_lines_sha256 == content_digest(b"line2\nline3\nline4")
 
     clamped = query.source([p_first.id], sources, context_lines=20)
     assert clamped.excerpts[0].start_line == 1 and clamped.excerpts[0].end_line == 5
@@ -544,3 +566,9 @@ def test_source_view_preserves_order_duplicates_and_adr0063_modes() -> None:
         query.source(["cp1:unknown"], sources)
     with pytest.raises(cpq.CoveragePointQueryError, match="Verified source unavailable"):
         query.source([p_missing_src.id], sources)
+    for bad_point in (p_empty, p_past_eof, p_inverted):
+        with pytest.raises(cpq.CoveragePointQueryError, match="out of range"):
+            query.source([bad_point.id], sources)
+    wrong_target = CoverageSourceClosure("other:target:1.0#sim", sources.files)
+    with pytest.raises(cpq.CoveragePointQueryError, match="target identity mismatch"):
+        query.source([p_first.id], wrong_target)
