@@ -65,7 +65,7 @@ _AUDITED_MODULES = (
     "runtime/core_resolution.py",
     "runtime/core_repository_hygiene.py",
     "runtime/incontainer_setup.py",
-    "runtime/project_image.py",
+    "runtime/images/project_image.py",
     "runtime/t3_inspection.py",
 )
 

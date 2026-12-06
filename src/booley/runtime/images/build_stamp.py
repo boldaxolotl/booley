@@ -8,7 +8,7 @@ transient) just before ``python -m build`` runs, which
 
 Both wheel builders go through this module — ``src/booley/data/docker/build.sh``
 and ``booley init``'s in-process build
-(``booley.harness.image_lifecycle._docker_build_wheel``). init used to build unstamped, so
+(``booley.runtime.images.build_execution._docker_build_wheel``). init used to build unstamped, so
 every init-driven image reported a bare ``booley <version>`` and the prescribed
 "does the wheel match the commit?" freshness check was unanswerable exactly
 where it matters (F-3).
@@ -21,7 +21,6 @@ sources here, so no builder can pack a stale or missing copy.
 
 from __future__ import annotations
 
-import ast
 import contextlib
 import gzip
 import hashlib
@@ -30,12 +29,13 @@ import subprocess
 import tarfile
 import tempfile
 import zipfile
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path, PurePosixPath
 
 from booley.runtime import platform_paths
-from booley.runtime.packaged_docs import (
+from booley.runtime.images._stamp_primitives import files_fingerprint, stamp_constants
+from booley.runtime.images.packaged_docs import (
     CHANGELOG_SOURCE,
     PACKAGED_CHANGELOG_RELATIVE_PATH,
     PACKAGED_DOCS_RELATIVE_DIR,
@@ -125,7 +125,7 @@ def development_context_path(booley_root: Path) -> Path:
 
 def embedded_development_context_path() -> Path:
     """Return the development context shipped beside this installed module."""
-    package_root = Path(__file__).resolve().parents[1]
+    package_root = Path(__file__).resolve().parents[2]
     return package_root / "data" / Path(DEVELOPMENT_CONTEXT_RELPATH).name
 
 
@@ -194,22 +194,6 @@ def _iter_tree_files(
             yield path
 
 
-def files_fingerprint(booley_root: Path, files: Iterable[Path]) -> str:
-    """Return the path-and-content SHA-256 of *files*, hashed in the order given.
-
-    Each file contributes ``<posix path relative to booley_root>\\0<bytes>\\0``.
-    The digest is persisted in image labels and stamps, so its layout is a
-    compatibility contract.
-    """
-    digest = hashlib.sha256()
-    for path in files:
-        digest.update(path.relative_to(booley_root).as_posix().encode())
-        digest.update(b"\0")
-        digest.update(path.read_bytes())
-        digest.update(b"\0")
-    return digest.hexdigest()
-
-
 def _tree_fingerprint(
     booley_root: Path, trees: tuple[str, ...], files: tuple[str, ...]
 ) -> str | None:
@@ -236,32 +220,6 @@ def iter_wheel_source_files(booley_root: Path) -> Iterator[Path]:
 def resolve_wheel_source_fingerprint(booley_root: Path) -> str | None:
     """Return the deterministic compatibility identity of a wheel's sources."""
     return _tree_fingerprint(booley_root, _WHEEL_SOURCE_TREES, _WHEEL_SOURCE_FILES)
-
-
-def stamp_constants(source: str, names: Collection[str]) -> dict[str, object]:
-    """Return the literal values of top-level assignments to *names* in a stamp module.
-
-    Only single-name assignments count and the first assignment to each name
-    wins; names never assigned are absent from the result. The source is parsed,
-    never executed. Raises ``ValueError`` when the source does not parse or a
-    requested value is not a Python literal.
-    """
-    try:
-        module = ast.parse(source)
-    except SyntaxError as exc:
-        raise ValueError(f"build stamp is not valid Python: {exc}") from exc
-    values: dict[str, object] = {}
-    for statement in module.body:
-        if not isinstance(statement, ast.Assign) or len(statement.targets) != 1:
-            continue
-        target = statement.targets[0]
-        if not isinstance(target, ast.Name) or target.id not in names or target.id in values:
-            continue
-        try:
-            values[target.id] = ast.literal_eval(statement.value)
-        except (ValueError, TypeError, SyntaxError) as exc:
-            raise ValueError(f"build stamp constant {target.id} is not a literal") from exc
-    return values
 
 
 def _wheel_stamp_source(wheel: Path) -> str:
@@ -296,15 +254,6 @@ def wheel_embedded_source_fingerprint(wheel: Path) -> str:
     if not isinstance(value, str) or len(value) != 64:
         raise ValueError(f"wheel build provenance has no valid wheel-source fingerprint: {wheel}")
     return value
-
-
-def embedded_payload_fingerprint() -> str | None:
-    """Return the canonical fingerprint embedded in an installed wheel, if any."""
-    try:
-        from booley._build_commit import PAYLOAD_FINGERPRINT  # pyright: ignore[reportMissingImports]
-    except (ImportError, AttributeError):
-        return None
-    return PAYLOAD_FINGERPRINT or None
 
 
 def embedded_wheel_source_fingerprint() -> str | None:
@@ -412,7 +361,7 @@ def write_build_stamp(
     commit = resolve_build_commit(booley_root)
     _render_packaged_copies(booley_root)
     from booley.core.timefmt import parse_timestamp, rfc3339_from_datetime
-    from booley.runtime.image_build_contracts import source_image_build_contracts
+    from booley.runtime.images.image_build_contracts import source_image_build_contracts
 
     try:
         commit_time = rfc3339_from_datetime(
@@ -424,24 +373,23 @@ def write_build_stamp(
     image_contracts = source_image_build_contracts(booley_root)
     payload_fingerprint = resolve_payload_fingerprint(booley_root) or ""
     wheel_source_fingerprint = resolve_wheel_source_fingerprint(booley_root) or ""
-    official_release = profile is BuildProfile.OFFICIAL_RELEASE
-    include_context = profile is BuildProfile.DEVELOPMENT_WHEEL
     completed = False
     try:
         context_sha256 = (
-            _write_development_context(booley_root, context) if include_context else ""
+            _write_development_context(booley_root, context)
+            if profile is BuildProfile.DEVELOPMENT_WHEEL
+            else ""
         )
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
-            '"""Source commit baked in at wheel-build time (generated — do not edit)."""\n'
-            "\n"
+            '"""Source commit baked in at wheel-build time (generated — do not edit)."""\n\n'
             f'COMMIT = "{commit}"\n'
             f'COMMIT_TIME = "{commit_time}"\n'
             f'PAYLOAD_FINGERPRINT = "{payload_fingerprint}"\n'
             f'WHEEL_SOURCE_FINGERPRINT = "{wheel_source_fingerprint}"\n'
             f'RUNTIME_BASE_CONTRACT = "{image_contracts.runtime_base}"\n'
             f'STANDARD_SUBSTRATE_CONTRACT = "{image_contracts.standard_substrate}"\n'
-            f"OFFICIAL_RELEASE = {official_release!r}\n"
+            f"OFFICIAL_RELEASE = {profile is BuildProfile.OFFICIAL_RELEASE!r}\n"
             f'DEVELOPMENT_CONTEXT_SHA256 = "{context_sha256}"\n',
             encoding="utf-8",
         )
@@ -546,7 +494,7 @@ def extracted_development_context() -> Iterator[Path]:
         )
     if not _is_sha256(DEVELOPMENT_CONTEXT_SHA256) or not _is_sha256(PAYLOAD_FINGERPRINT):
         raise ValueError("development wheel has invalid build-context provenance")
-    package_root = Path(__file__).resolve().parents[1]
+    package_root = Path(__file__).resolve().parents[2]
     archive_path = embedded_development_context_path()
     stamp_source = package_root / "_build_commit.py"
     with tempfile.TemporaryDirectory(prefix="booley-image-source-") as temporary:
@@ -575,3 +523,28 @@ def runtime_image_build_stamp(booley_root: Path) -> Iterator[str]:
     finally:
         stamp_path(booley_root).unlink(missing_ok=True)
         development_context_path(booley_root).unlink(missing_ok=True)
+
+
+def validate_development_wheel_inputs(checkout: Path) -> None:
+    """Validate development-wheel source inputs and image build contracts for *checkout*."""
+    from booley.runtime.images.image_build_contracts import source_image_build_contracts
+
+    for source in iter_development_context_files(checkout):
+        for parent in source.parents:
+            if parent == checkout:
+                break
+            if parent.is_symlink():
+                raise ValueError(f"checkout source directory is a symlink: {parent}")
+    source_image_build_contracts(checkout)
+
+
+@contextlib.contextmanager
+def development_wheel_build_stamp(checkout: Path) -> Iterator[str]:
+    """Stamp *checkout* for a development wheel and unconditionally clean up generated files."""
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(stamp_path(checkout).unlink, missing_ok=True)
+        cleanup.callback(development_context_path(checkout).unlink, missing_ok=True)
+        commit = write_build_stamp(checkout, profile=BuildProfile.DEVELOPMENT_WHEEL)
+        if not commit:
+            raise ValueError("cannot resolve source revision/commit while stamping")
+        yield commit

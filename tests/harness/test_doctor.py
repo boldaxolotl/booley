@@ -50,7 +50,8 @@ from booley.runtime import (
     session_runtime,
 )
 from booley.runtime import devcontainer as dc
-from booley.runtime import image_lifecycle as lifecycle
+from booley.runtime.images import image_identity, image_inspection, project_image
+from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog
@@ -356,10 +357,10 @@ def test_doctor_fails_when_issued_runtime_has_different_booley_identity(
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir, runtime_booley_version="9.9.9")
     monkeypatch.setattr(
-        doctor.inspection.idk,
+        image_inspection,
         "compare_issued_build",
-        lambda *_args, **_kwargs: doctor.inspection.image_identity.Comparison(
-            doctor.inspection.image_identity.Status.MISMATCH,
+        lambda *_args, **_kwargs: image_identity.Comparison(
+            image_identity.Status.MISMATCH,
             "version 1.0 -> 9.9.9; revision abc123 -> def456; "
             "wheel_source_fingerprint current -> stale",
         ),
@@ -2244,9 +2245,7 @@ targets:
 
 _OLD = "2000-01-01T00:00:00Z"
 _NEW = "2099-01-01T00:00:00Z"
-_MISMATCH = doctor.image_identity.Comparison(
-    doctor.image_identity.Status.MISMATCH, "revision old -> new"
-)
+_MISMATCH = image_identity.Comparison(image_identity.Status.MISMATCH, "revision old -> new")
 
 
 def _staleness_run(
@@ -2256,7 +2255,7 @@ def _staleness_run(
     created: dict[str, str | None],
     image: str | None = None,
     dockerfile_mtime: float | None = None,
-    bakes: doctor.image_identity.Comparison | None = None,
+    bakes: image_identity.Comparison | None = None,
     managed: bool = True,
 ) -> doctor.DoctorRunResult:
     """Run Doctor on a Project whose Sandbox Images carry the given build times.
@@ -2266,7 +2265,7 @@ def _staleness_run(
     """
     booley_dir = write_project(tmp_path, sandbox_image=image)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    names = {"base": doctor.DOCKER_IMAGE, "derived": doctor.pi.project_image_name(tmp_path)}
+    names = {"base": doctor.DOCKER_IMAGE, "derived": doctor.project_image_name(tmp_path)}
     for role, stamp in created.items():
         name = names.get(role, role)
         _answer_command(
@@ -2278,13 +2277,13 @@ def _staleness_run(
     if dockerfile_mtime is not None:
         _write_project_dockerfile(tmp_path, dockerfile_mtime)
     if bakes is not None:
-        monkeypatch.setattr(doctor.idk, "compare_issued_build", lambda *_a, **_k: bakes)
+        monkeypatch.setattr(image_inspection, "compare_issued_build", lambda *_a, **_k: bakes)
     monkeypatch.setattr(doctor.session_runtime, "image_is_managed", lambda _root: managed)
     return run_doctor(tmp_path)
 
 
-_MATCH = doctor.image_identity.Comparison(doctor.image_identity.Status.MATCH)
-_UNKNOWN = doctor.image_identity.Comparison(doctor.image_identity.Status.UNKNOWN)
+_MATCH = image_identity.Comparison(image_identity.Status.MATCH)
+_UNKNOWN = image_identity.Comparison(image_identity.Status.UNKNOWN)
 _CUSTOM = {"image": "openc910-booley-sandbox"}
 # row: (image build times, run options, warn | pass | silent, text the check's row has or lacks)
 _STALENESS_ROWS = {
@@ -3074,9 +3073,9 @@ def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
     elif row == "host-unknown":
 
         def unreadable(_image):
-            raise doctor.pi.DockerImageError("probe failed")
+            raise doctor.DockerImageError("probe failed")
 
-        monkeypatch.setattr(doctor.pi, "probe_docker_host_memory", unreadable, raising=False)
+        monkeypatch.setattr(project_image, "probe_docker_host_memory", unreadable, raising=False)
 
     result = run_doctor(tmp_path)
 

@@ -15,7 +15,7 @@ from tests.docker.isolation.container_names import next_ci_container_name
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.runtime import project_image
+from booley.runtime.images import project_image
 
 
 def _run(args: list[str], *, cwd: Path | None = None):

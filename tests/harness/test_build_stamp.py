@@ -25,9 +25,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from booley.harness import image_lifecycle as harness_lifecycle
-from booley.runtime import build_stamp as build_stamp_module
-from booley.runtime.build_stamp import (
+from booley.runtime.images import build_execution
+from booley.runtime.images import build_stamp as build_stamp_module
+from booley.runtime.images.build_stamp import (
     STAMP_RELPATH,
     BuildProfile,
     development_context_path,
@@ -43,8 +43,8 @@ from booley.runtime.build_stamp import (
     wheel_embedded_source_fingerprint,
     write_build_stamp,
 )
-from booley.runtime.image_lifecycle import ImageLifecycleError
-from booley.runtime.packaged_docs import PACKAGED_DOCS_RELATIVE_DIR, SHIPPED_DOCS
+from booley.runtime.images.image_lifecycle import ImageLifecycleError
+from booley.runtime.images.packaged_docs import PACKAGED_DOCS_RELATIVE_DIR, SHIPPED_DOCS
 from tests.installed_wheel_support import install_package
 from tests.source_checkout_support import copy_source_checkout
 from tests.subprocess_budget import run_bounded_child
@@ -100,7 +100,7 @@ def _write_doc_sources(root: Path) -> None:
 
 def _rendered(root: Path, source: str) -> bytes:
     """Return the packaged copy of *source* as the renderer defines it."""
-    from booley.runtime.packaged_docs import render_packaged_doc
+    from booley.runtime.images.packaged_docs import render_packaged_doc
 
     return render_packaged_doc(source, (root / source).read_bytes().decode("utf-8")).encode(
         "utf-8"
@@ -266,7 +266,7 @@ class TestWriteBuildStamp:
             "import importlib.util, sys\n"
             "from pathlib import Path\n"
             "assert importlib.util.find_spec('markdown_it') is None\n"
-            "from booley.runtime.build_stamp import BuildProfile, write_build_stamp\n"
+            "from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp\n"
             "write_build_stamp(Path(sys.argv[1]), profile=BuildProfile.RUNTIME_IMAGE)\n"
         )
 
@@ -377,7 +377,7 @@ class TestWriteBuildStamp:
         assert _stamp_values(repo).get("COMMIT_TIME") == "2026-10-27T06:30:00Z"
 
     def test_release_readers_accept_stamp_with_commit_time(self, repo: Path, monkeypatch):
-        from booley.runtime import image_build_contracts
+        from booley.runtime.images import image_build_contracts
 
         self._commit_at(repo, "2026-10-26T12:00:00+00:00")
         commit = write_build_stamp(repo, profile=BuildProfile.OFFICIAL_RELEASE)
@@ -592,7 +592,7 @@ def wheel_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WheelBuild:
 def _build_wheel(repo: Path, *, preserve_stamp: bool = False) -> None:
     # private: no public function reaches the wheel step without a whole local Sandbox Image
     # build (tests/harness/setup/test_docker_image.py)
-    harness_lifecycle._docker_build_wheel(repo, verbose=False, preserve_stamp=preserve_stamp)
+    build_execution._docker_build_wheel(repo, verbose=False, preserve_stamp=preserve_stamp)
 
 
 class TestInitStampsItsWheel:

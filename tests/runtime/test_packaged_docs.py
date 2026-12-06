@@ -1,6 +1,6 @@
 """The packaged user-doc renderer: link rewriting and unclassified-link errors.
 
-The copies are build output written by ``booley.runtime.build_stamp`` (#2495, #3658)."""
+The copies are build output written by ``booley.runtime.images.build_stamp`` (#2495, #3658)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import packaged_docs
+from booley.runtime.images import packaged_docs
 
 SOURCE = "docs/user/CONFIG.md"
 MARKER = "(host doc, not shipped)"

@@ -6,7 +6,6 @@ import os
 from dataclasses import dataclass
 
 from booley.core.timefmt import format_human_datetime
-from booley.runtime import build_stamp
 
 
 @dataclass(frozen=True)
@@ -26,6 +25,15 @@ def _baked_revision() -> str:
     except (ImportError, AttributeError):
         return ""
     return COMMIT
+
+
+def embedded_payload_fingerprint() -> str | None:
+    """Return the canonical fingerprint embedded in an installed wheel, if any."""
+    try:
+        from booley._build_commit import PAYLOAD_FINGERPRINT  # pyright: ignore[reportMissingImports]
+    except (ImportError, AttributeError):
+        return None
+    return PAYLOAD_FINGERPRINT or None
 
 
 def current_build_metadata() -> BuildMetadata:
@@ -55,7 +63,7 @@ def current_build_metadata() -> BuildMetadata:
             or (image_updated_at if is_distribution and package_matches_image else "")
         ),
         payload_fingerprint=(
-            (build_stamp.embedded_payload_fingerprint() if is_distribution else "")
+            (embedded_payload_fingerprint() if is_distribution else "")
             or (
                 os.environ.get("BOOLEY_PAYLOAD_FINGERPRINT", "")
                 if is_distribution and package_matches_image

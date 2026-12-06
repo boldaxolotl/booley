@@ -44,11 +44,11 @@ def image_is_managed(project_root: Path) -> bool:
     An invalid ``[sandbox].image`` or a symlinked ``.booley`` entry counts as
     managed: the remedy is advice, and ``booley init`` reports either itself.
     """
-    from booley.runtime import image_lifecycle
+    from booley.runtime.images import ImageLifecycleError, is_externally_managed
 
     try:
-        return not image_lifecycle.is_externally_managed(project_root)
-    except (image_lifecycle.ImageLifecycleError, SymlinkedBooleyDirError):
+        return not is_externally_managed(project_root)
+    except (ImageLifecycleError, SymlinkedBooleyDirError):
         return True
 
 

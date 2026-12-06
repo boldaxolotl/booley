@@ -9,7 +9,7 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 
 from booley.data.docker import export_project_dependencies as exporter
-from booley.runtime import docker_base_contract
+from booley.runtime.images import docker_base_contract
 
 _EXPORTER = Path(__file__).parents[2] / "src/booley/data/docker/export_project_dependencies.py"
 

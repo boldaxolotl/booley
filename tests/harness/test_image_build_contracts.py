@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import image_build_contracts as contracts
-from booley.runtime.build_stamp import BuildProfile, write_build_stamp
-from booley.runtime.packaged_docs import SHIPPED_DOCS, render_packaged_doc
+from booley.runtime.images import image_build_contracts as contracts
+from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp
+from booley.runtime.images.packaged_docs import SHIPPED_DOCS, render_packaged_doc
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 from tests.installed_wheel_support import install_package
 from tests.source_checkout_support import copy_source_checkout
@@ -115,12 +115,12 @@ def test_publisher_and_build_stamp_share_standard_contract_calculator() -> None:
     workflow = (SOURCE_ROOT / ".github" / "workflows" / "docker-publish.yml").read_text(
         encoding="utf-8"
     )
-    stamp = (SOURCE_ROOT / "src" / "booley" / "runtime" / "build_stamp.py").read_text(
+    stamp = (SOURCE_ROOT / "src" / "booley" / "runtime" / "images" / "build_stamp.py").read_text(
         encoding="utf-8"
     )
-    owner = (SOURCE_ROOT / "src" / "booley" / "runtime" / "image_build_contracts.py").read_text(
-        encoding="utf-8"
-    )
+    owner = (
+        SOURCE_ROOT / "src" / "booley" / "runtime" / "images" / "image_build_contracts.py"
+    ).read_text(encoding="utf-8")
     test_workflow = (SOURCE_ROOT / ".github" / "workflows" / "test.yml").read_text(
         encoding="utf-8"
     )
@@ -355,9 +355,10 @@ sys.addaudithook(audit)
 
 import booley
 from booley.harness import image_lifecycle as harness_lifecycle
-from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime.image_build_contracts import expected_image_build_contracts
-from booley.runtime.image_identity import ImageMetadata
+from booley.runtime.images import build_execution
+from booley.runtime.images import image_lifecycle as lifecycle
+from booley.runtime.images.image_build_contracts import expected_image_build_contracts
+from booley.runtime.images.image_identity import ImageMetadata
 
 # DockerPort and TransactionBuildPort stand-ins: the logic above them under test is planning and
 # preparing the hybrid image graph from an installed wheel.
@@ -404,7 +405,7 @@ class Builder:
         return candidate_reference
 
 docker = Docker()
-harness_lifecycle._docker_adapter = lambda: docker
+build_execution._docker_adapter = lambda: docker
 lifecycle.project_image.project_data_alias_capable = lambda _image: False
 plan = harness_lifecycle.plan(lifecycle.ProjectImageScope(Path(sys.argv[1])))
 prepared = lifecycle.prepare(plan, docker=docker, builder=Builder(docker))

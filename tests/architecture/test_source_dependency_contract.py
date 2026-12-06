@@ -952,6 +952,235 @@ def test_worktrees_subpackage_has_no_module_cycles_or_private_leaks(
     assert not private_leaks, f"Private-name leaks involving {_WORKTREES_PREFIX}: {private_leaks}"
 
 
+_RETIRED_IMAGE_RUNTIME_MODULES = (
+    "build_stamp",
+    "docker_base_contract",
+    "docker_build",
+    "docker_capacity",
+    "dockerfile_syntax",
+    "host_base_acquisition",
+    "image_build_contracts",
+    "image_identity",
+    "image_lifecycle",
+    "image_provenance",
+    "packaged_docs",
+    "project_image",
+)
+_MOVED_HOST_DOCKER_IMAGE_INSPECTION_HELPERS = (
+    "inspect_image_metadata",
+    "compare_issued_build",
+    "compare_issued_image",
+    "compare_issued_selection",
+    "compare_issued_reference",
+)
+_IMAGES_PREFIX = "booley.runtime.images"
+_IMAGES_FORBIDDEN_ISSUANCE_MODULES = frozenset(
+    {"booley.runtime.session_issuance", "booley.runtime.issuance_invalidation"}
+)
+_IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
+    {
+        "ci/test_docker_base_contract.py",
+        "ci/test_image_contract.py",
+        "ci/test_picorv32_demo_contract.py",
+        "ci/test_riscv_tooling.py",
+        "ci/test_sandbox_image_contract.py",
+        "dev_support/test_build_development_wheel.py",
+        "docker/agent_policy_probe.py",
+        "docker/test_dockerfile_pins.py",
+        "docker/test_export_project_dependencies.py",
+        "docker/test_sandbox_dockerfile.py",
+        "docker/test_sandbox_headless_chrome_e2e.py",
+        "docker/test_validate_installed_artifact.py",
+        "docker/test_worktree_mount_paths_e2e.py",
+        "docker_cli_guard.py",
+        "docker_host_support.py",
+        "docs/test_sandbox_doc_citations.py",
+        "docs/test_shipped_doc_link_forms.py",
+        "harness/doctor_environment_support.py",
+        "harness/setup/test_docker_image.py",
+        "harness/test_bootstrap.py",
+        "harness/test_bounded_docker_host_calls.py",
+        "harness/test_build_stamp.py",
+        "harness/test_doctor.py",
+        "harness/test_host_docker.py",
+        "harness/test_host_sidecars.py",
+        "harness/test_image_build_contracts.py",
+        "harness/test_image_lifecycle.py",
+        "harness/test_init_agent_selection.py",
+        "harness/test_init_flavor_image.py",
+        "harness/test_init_rerun.py",
+        "harness/test_init_superseded_images.py",
+        "harness/test_pip_requirements_report.py",
+        "harness/test_project_image.py",
+        "harness/test_project_image_ownership.py",
+        "harness/test_session_refresh.py",
+        "harness/test_session_refresh_docker.py",
+        "harness/test_session_runtime.py",
+        "installed_wheel_support.py",
+        "runtime/test_bounded_docker_calls.py",
+        "runtime/test_docker_build.py",
+        "runtime/test_dockerfile_syntax.py",
+        "runtime/test_docs_links.py",
+        "runtime/test_host_base_acquisition.py",
+        "runtime/test_image_identity.py",
+        "runtime/test_image_provenance.py",
+        "runtime/test_inspection.py",
+        "runtime/test_inspection_authority.py",
+        "runtime/test_inspection_spec_drift.py",
+        "runtime/test_packaged_docs.py",
+        "runtime/test_project_image_native_dependencies.py",
+        "runtime/test_project_resources.py",
+        "runtime/test_session_issuance.py",
+        "shipped_docs_support.py",
+        "sidecar_image_helpers.py",
+        "test_project_inventory_cli.py",
+    }
+)
+
+
+def _imports_internal_images_submodule(tree: ast.AST, public_names: frozenset[str]) -> bool:
+    """Return whether *tree* imports an internal ``booley.runtime.images`` submodule or non-facade name."""
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Import)
+            and any(alias.name.startswith(f"{_IMAGES_PREFIX}.") for alias in node.names)
+        ) or (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module is not None
+            and (
+                node.module.startswith(f"{_IMAGES_PREFIX}.")
+                or (
+                    node.module == _IMAGES_PREFIX
+                    and any(alias.name not in public_names for alias in node.names)
+                )
+            )
+        ):
+            return True
+    return False
+
+
+def _files_importing_internal_images_submodules(
+    root: Path, public_names: frozenset[str]
+) -> set[str]:
+    """Return test files relative to *root* that import an internal images submodule."""
+    importers: set[str] = set()
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        if _imports_internal_images_submodule(tree, public_names):
+            importers.add(path.relative_to(root).as_posix())
+    return importers
+
+
+def _images_modules(production_source: SourceTreeAnalysis) -> set[str]:
+    return {
+        mod.name
+        for mod in production_source.modules
+        if mod.name == _IMAGES_PREFIX or mod.name.startswith(f"{_IMAGES_PREFIX}.")
+    }
+
+
+def test_images_subpackage_has_no_session_issuance_imports(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """booley.runtime.images has no direct or transitive dependency on session issuance."""
+    image_modules = _images_modules(production_source)
+    assert len(image_modules) > 1, f"{_IMAGES_PREFIX} must be a multi-module subpackage"
+
+    edges: dict[str, set[str]] = {}
+    for dependency in production_source.dependencies:
+        edges.setdefault(dependency.source, set()).add(dependency.target)
+
+    for owner in sorted(image_modules):
+        pending, visited = [owner], set()
+        while pending:
+            module = pending.pop()
+            if module in visited:
+                continue
+            assert module not in _IMAGES_FORBIDDEN_ISSUANCE_MODULES, f"{owner} depends on {module}"
+            visited.add(module)
+            pending.extend(edges.get(module, set()) - visited)
+
+
+def test_images_subpackage_owns_image_modules_behind_narrow_facade(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """Sandbox Image modules live in booley.runtime.images behind a narrow public facade."""
+    spec = importlib.util.find_spec(_IMAGES_PREFIX)
+    assert spec is not None and spec.submodule_search_locations is not None, (
+        f"{_IMAGES_PREFIX} must be a subpackage"
+    )
+    package = importlib.import_module(_IMAGES_PREFIX)
+    exported = getattr(package, "__all__", None)
+    assert isinstance(exported, (list, tuple)) and exported, (
+        f"{_IMAGES_PREFIX} must declare a non-empty __all__"
+    )
+    missing = [name for name in exported if not hasattr(package, name)]
+    assert not missing, f"{_IMAGES_PREFIX} __all__ names missing: {missing}"
+
+    external_internal_imports = [
+        f"{dep.source} -> {dep.target} ({dep.path.name}:{dep.line})"
+        for dep in production_source.dependencies
+        if not (dep.source == _IMAGES_PREFIX or dep.source.startswith(f"{_IMAGES_PREFIX}."))
+        and dep.target.startswith(f"{_IMAGES_PREFIX}.")
+    ]
+    assert not external_internal_imports, (
+        f"Production code imports internal {_IMAGES_PREFIX} submodules: "
+        f"{external_internal_imports}"
+    )
+
+    test_internal = _files_importing_internal_images_submodules(_TESTS_ROOT, frozenset(exported))
+    unexpected_tests = sorted(test_internal - _IMAGES_TEST_SUBMODULE_ALLOWLIST)
+    assert not unexpected_tests, (
+        f"Tests import internal {_IMAGES_PREFIX} submodules outside allowlist: {unexpected_tests}"
+    )
+    stale_allowlist = sorted(_IMAGES_TEST_SUBMODULE_ALLOWLIST - test_internal)
+    assert not stale_allowlist, (
+        f"Remove stale entries from _IMAGES_TEST_SUBMODULE_ALLOWLIST: {stale_allowlist}"
+    )
+
+
+@pytest.mark.parametrize("short_name", _RETIRED_IMAGE_RUNTIME_MODULES)
+def test_retired_image_runtime_modules_have_no_shims_or_imports(short_name: str) -> None:
+    """Retired flat Sandbox Image Runtime modules have no shims or production/test imports."""
+    retired = f"booley.runtime.{short_name}"
+    assert importlib.util.find_spec(retired) is None, f"{retired} must be retired"
+    prod_importers = _files_importing_retired_runtime_module(
+        _SOURCE_ROOT, short_name, package_root="booley"
+    )
+    assert not prod_importers, f"Production code still imports {retired}: {prod_importers}"
+    test_importers = _files_importing_retired_runtime_module(_TESTS_ROOT, short_name)
+    assert not test_importers, f"Test code still imports {retired}: {test_importers}"
+
+    host_docker = importlib.import_module("booley.runtime.host_docker")
+    shims = [
+        name for name in _MOVED_HOST_DOCKER_IMAGE_INSPECTION_HELPERS if hasattr(host_docker, name)
+    ]
+    assert not shims, f"booley.runtime.host_docker still defines moved image shims: {shims}"
+
+
+def test_images_subpackage_has_no_module_cycles_or_private_leaks(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """booley.runtime.images has >1 module, zero module cycles, and zero private-name leaks."""
+    image_modules = _images_modules(production_source)
+    assert len(image_modules) > 1, f"{_IMAGES_PREFIX} must be a multi-module subpackage"
+
+    cycles = [
+        list(scc)
+        for scc in import_graph.module_sccs(production_source.dependencies)
+        if len(scc) > 1 and set(scc) & image_modules
+    ]
+    assert not cycles, f"Module cycles involving {_IMAGES_PREFIX}: {cycles}"
+
+    private_leaks = [
+        f"{user}:{line} -> {owner}.{name}"
+        for user, line, name, owner in test_private_name_ratchet._source_sites()
+        if user in image_modules or owner in image_modules
+    ]
+    assert not private_leaks, f"Private-name leaks involving {_IMAGES_PREFIX}: {private_leaks}"
+
+
 _RETIRED_RESULTS_READER_PATTERN = re.compile(
     r"\b(?:"
     r"simulation_record_results"

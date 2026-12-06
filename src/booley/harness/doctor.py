@@ -62,6 +62,7 @@ from booley.config.gateway import (
 )
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
+from booley.config.sandbox import project_image_name
 from booley.core import docker_cli
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
@@ -136,7 +137,6 @@ from booley.runtime import (
     core_resolution,
     doctor_stamp,
     health,
-    image_identity,
     incontainer_setup,
     inspection,
     project_repositories,
@@ -147,13 +147,22 @@ from booley.runtime import (
 from booley.runtime import devcontainer as dc
 from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
-from booley.runtime import project_image as pi
 from booley.runtime.agent_errors import ModelUnavailableError
 from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
-from booley.runtime.image_lifecycle import ImageLifecycleError, ProjectImageScope
-from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
-from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
-from booley.runtime.image_provenance import ImageProvenanceError, is_local_image_id
+from booley.runtime.images import (
+    DockerImageError,
+    IdentityStatus,
+    ImageLifecycleError,
+    ImageProvenanceError,
+    NativeDependencyRequest,
+    ProjectImageScope,
+    compare_issued_build,
+    inspect_native_dependencies,
+    is_local_image_id,
+    probe_docker_host_memory,
+)
+from booley.runtime.images import Intent as ImageLifecycleIntent
+from booley.runtime.images import Status as ImageLifecycleStatus
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
@@ -1961,8 +1970,8 @@ def _read_host_memory(
     if docker_exe is None:
         return None, "Docker is not available"
     try:
-        return pi.probe_docker_host_memory(sandbox_image), ""
-    except pi.DockerImageError as exc:
+        return probe_docker_host_memory(sandbox_image), ""
+    except DockerImageError as exc:
         return None, str(exc)
 
 
@@ -2550,7 +2559,7 @@ def _check_custom_image_freshness(
     _warn = _warning_sink(_warn, "sandbox.image-stale", subject=image, dedupe=image)
     if not docker_exe or project is None:
         return
-    if image == DOCKER_IMAGE or image == pi.project_image_name(project.project_root):
+    if image == DOCKER_IMAGE or image == project_image_name(project.project_root):
         return  # base / auto-generated derived — judged by provenance
     dockerfile = project.common_booley_dir / "docker" / "Dockerfile"
     if not dockerfile.is_file():
@@ -2585,7 +2594,7 @@ def _check_image_bakes_current_booley(
     _warn = _warning_sink(_warn, "sandbox.image-stale", subject=image, dedupe=image)
     if not docker_exe:
         return
-    generated = pi.project_image_name(project.project_root) if project else None
+    generated = project_image_name(project.project_root) if project else None
     if image not in (DOCKER_IMAGE, generated, *FLAVOR_IMAGES):
         return
     if project is not None:
@@ -2598,8 +2607,8 @@ def _check_image_bakes_current_booley(
         issued_image = spec.get("image") if isinstance(spec, dict) else None
         if not isinstance(issued_image, str) or not issued_image:
             return
-        result = idk.compare_issued_build(issued_image, executable=docker_exe)
-        if result.status is image_identity.Status.MISMATCH:
+        result = compare_issued_build(issued_image, executable=docker_exe)
+        if result.status is IdentityStatus.MISMATCH:
             _warn(
                 f"issued Sandbox Image '{issued_image}' bakes Booley sources that no longer "
                 f"match the canonical host installation ({result.detail}); the sandbox runs "
@@ -2607,7 +2616,7 @@ def _check_image_bakes_current_booley(
                 f"fix). Recreate the Sandbox: {_image_stale_remedy(project, checkout)}."
             )
             return
-        if result.status is image_identity.Status.MATCH:
+        if result.status is IdentityStatus.MATCH:
             _pass(f"issued Sandbox Image '{issued_image}' bakes current Booley sources")
             return
 
@@ -4535,7 +4544,7 @@ def _run_core_audit(
             TargetTestPlanInspectionRequest(project.project_root, project.booley_dir)
         )
     )
-    _diagnostics(pi.inspect_native_dependencies(_native_dependency_request(project)))
+    _diagnostics(inspect_native_dependencies(_native_dependency_request(project)))
 
 
 def _check_sim_target_tb_staging(
@@ -5161,9 +5170,9 @@ def _native_dependency_sources(project: ProjectAudit) -> list[str]:
     return sources
 
 
-def _native_dependency_request(project: ProjectAudit) -> pi.NativeDependencyRequest:
+def _native_dependency_request(project: ProjectAudit) -> NativeDependencyRequest:
     """Build the Project image owner's request from Doctor's selected Targets."""
-    return pi.NativeDependencyRequest(
+    return NativeDependencyRequest(
         project_root=project.project_root,
         sources=tuple(_native_dependency_sources(project)),
         dockerfile=project.common_booley_dir / "docker" / "Dockerfile",

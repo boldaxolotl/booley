@@ -25,7 +25,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest import mock
 
 import pytest
 
@@ -36,10 +35,10 @@ from booley.eda.provisioning.licensing.flexnet_docker import resources_for_sessi
 from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
-from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
 from booley.runtime import host_docker, license_relay
+from booley.runtime.images import ImageBuildReporter, build_execution
 from booley.runtime.session_admission import Sandbox
 from tests.pipe_holding_tree import (
     heartbeat_tree,
@@ -128,8 +127,7 @@ def _sandbox_probe_returncode() -> int:
 
 def _build_cache_messages() -> list[str]:
     messages: list[str] = []
-    with mock.patch.object(harness_lifecycle, "info", messages.append):
-        harness_lifecycle._report_build_cache()
+    build_execution._report_build_cache(reporter=ImageBuildReporter(info=messages.append))
     return messages
 
 
@@ -308,7 +306,7 @@ def _sites() -> list[_Site]:
         ),
         _Site(
             "docker_image build cache",
-            harness_lifecycle,
+            build_execution,
             ["docker", "system", "df"],
             15,
             lambda _root: _build_cache_messages(),

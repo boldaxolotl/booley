@@ -13,7 +13,7 @@ dockerfile_from() {
 import sys
 from pathlib import Path
 
-from booley.runtime import dockerfile_syntax
+from booley.runtime.images import dockerfile_syntax
 
 references = dockerfile_syntax.from_references(Path(sys.argv[1]).read_text(encoding="utf-8"))
 selector = sys.argv[2]

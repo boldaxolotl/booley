@@ -5,7 +5,7 @@ Installed runtimes and the Sandbox cannot rely on a repository checkout, so the
 docs listed in :data:`SHIPPED_DOCS` are rendered, flat, to ``src/booley/data/docs/``
 (``/booley-docs/`` inside the Sandbox image). That directory is Git-ignored build
 output: never commit or edit it. Every wheel and image builder renders it through
-``booley.runtime.build_stamp.write_build_stamp`` before it packs anything. The same
+``booley.runtime.images.build_stamp.write_build_stamp`` before it packs anything. The same
 step copies the root ``CHANGELOG.md`` byte for byte to :data:`PACKAGED_CHANGELOG_RELATIVE_PATH`.
 
 This module is stdlib only (plus the stdlib-only ``booley.runtime.docs_links`` and
@@ -88,7 +88,7 @@ _SITE_DOCS_PREFIX = "/docs/"
 _SLUG_TO_FILE = {doc.slug: doc.file for doc in USER_DOCS}
 _GITHUB_BLOB = re.compile(r"^/boldaxolotl/booley/blob/[^/]+/(?P<path>.+)$", re.IGNORECASE)
 _FENCE = re.compile(r"^ *(```+|~~~+)")
-_REMEDY = "add the target to SHIPPED_DOCS or PLAIN_TEXT_TARGETS in booley/runtime/packaged_docs.py"
+_REMEDY = "add the target to SHIPPED_DOCS or PLAIN_TEXT_TARGETS in booley/runtime/images/packaged_docs.py"
 
 
 CHANGELOG_SOURCE = "CHANGELOG.md"
