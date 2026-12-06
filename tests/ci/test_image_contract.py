@@ -633,8 +633,8 @@ _REQUIRED_RUNTIME_PACKAGES = (
 
 
 def _prepare_runtime_loader_probe(
-    tmp_path: Path, command: str, case: str
-) -> tuple[str, dict[str, str], Path, list[str]]:
+    tmp_path: Path, command: str, case: str, monkeypatch: pytest.MonkeyPatch
+) -> tuple[str, PathToolFake, list[str]]:
     root = tmp_path / "root"
     stub_paths: list[str] = []
     for binary in _RUNTIME_LOADER_BINARIES:
@@ -662,24 +662,19 @@ def _prepare_runtime_loader_probe(
             }
         ).encode("utf-8")
     )
-    ldd_log = tmp_path / "ldd.log"
-    missing = f'if [ "$1" = "{stub_paths[-1]}" ]; then echo "libgbm.so.1 => not found"; fi\n'
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    fake_ldd = fake_bin / "ldd"
-    fake_ldd.write_bytes(
-        (
-            f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{ldd_log}'\n"
-            + (missing if case == "missing-shared-lib" else "")
-            + "echo 'libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)'\n"
-        ).encode("utf-8")
-    )
-    fake_ldd.chmod(0o755)
+    ldd = PathToolFake.install(tmp_path / "bin", "ldd", monkeypatch)
+    if case == "missing-shared-lib":
+        ldd.answer(
+            stub_paths[-1],
+            stdout=(
+                "libgbm.so.1 => not found\nlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n"
+            ),
+        )
+    ldd.answer(stdout="libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n")
     command = command.replace(_INVENTORY_PATH, str(fixture)).replace(
         "python3 -I", f"{sys.executable} -I"
     )
-    env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
-    return command, env, ldd_log, stub_paths
+    return command, ldd, stub_paths
 
 
 @pytest.mark.parametrize("flavor", ["standard", "riscv"])
@@ -688,7 +683,7 @@ def _prepare_runtime_loader_probe(
 )
 @pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
 def test_runtime_loader_and_pruned_packages_probe_enforces_ldd_and_inventory(
-    tmp_path: Path, flavor: str, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flavor: str, case: str
 ) -> None:
     contract = image_contract.load_contract(CONTRACT, flavor)
     probe = next(
@@ -701,14 +696,22 @@ def test_runtime_loader_and_pruned_packages_probe_enforces_ldd_and_inventory(
     )
     assert probe is not None, "missing runtime dynamic loader and pruned packages probe"
 
-    command, env, ldd_log, stub_paths = _prepare_runtime_loader_probe(
-        tmp_path, probe["command"], case
+    command, ldd, stub_paths = _prepare_runtime_loader_probe(
+        tmp_path, probe["command"], case, monkeypatch
     )
-    result = run_bounded_child(["bash", "-euo", "pipefail", "-c", command], env=env, check=False)
+    result = run_bounded_child(["bash", "-euo", "pipefail", "-c", command], check=False)
 
-    assert (result.returncode == 0) is (case == "clean"), result.stderr
-    if case == "clean":
-        assert ldd_log.read_text(encoding="utf-8").splitlines() == stub_paths
+    expected_error = {
+        "unused-package": "unused runtime packages still installed",
+        "missing-required-package": "required runtime packages missing",
+        "missing-shared-lib": "libgbm.so.1 => not found",
+    }.get(case)
+    if expected_error is None:
+        assert result.returncode == 0, result.stderr
+        assert [call.args for call in ldd.calls()] == [[path] for path in stub_paths]
+    else:
+        assert result.returncode != 0
+        assert expected_error in result.stderr
 
 
 def test_images_install_same_verible_source_under_both_flow_module_names():

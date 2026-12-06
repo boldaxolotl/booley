@@ -200,7 +200,7 @@ COPY --from=eda-artifacts /usr/local/share/man/man1/verilator* /usr/local/share/
 # OpenROAD — physical synthesis: placement, buffering/sizing, and estimated
 # wire RC. The binary remains byte-identical to the digest-pinned builder and
 # statically links OR-Tools, Qt5, OpenGL, yaml-cpp, and pixman, so /opt/or-tools
-# is omitted from the runtime image.
+# is omitted from the Sandbox Image.
 ARG OPENROAD_VERSION=26Q4
 ARG OPENROAD_SOURCE_REF
 ARG OPENROAD_BINARY_VERSION=26Q3-2927-gc4d317e4fa
@@ -213,7 +213,7 @@ COPY src/booley/data/docker/openroad-source-manifest.json /usr/local/share/doc/o
 RUN echo ">>> Verifying OpenROAD ${OPENROAD_VERSION} (${OPENROAD_SOURCE_REF})..." \
     && test ! -e /opt/or-tools \
     && for bin in /usr/bin/openroad /usr/local/bin/yosys /usr/local/bin/iverilog /usr/local/bin/vvp /usr/local/bin/verilator_bin; do \
-        out="$(ldd "$bin" 2>&1)" || exit 1; \
+        out="$(ldd "$bin" 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }; \
         if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; \
     done \
     && test "$(/usr/bin/openroad -version | xargs)" = "${OPENROAD_BINARY_VERSION}" \
@@ -516,8 +516,8 @@ ENV CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=7200000
 # The stable image must never accidentally acquire candidate application code.
 RUN python -c 'import importlib.util; assert importlib.util.find_spec("booley") is None' \
     && test ! -e /opt/or-tools \
-    && out="$(ldd /opt/chrome-headless-shell/chrome-headless-shell 2>&1)" \
-    && ! printf '%s\n' "$out" | grep -Fq 'not found' \
+    && { out="$(ldd /opt/chrome-headless-shell/chrome-headless-shell 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }; \
+        if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; } \
     && yosys -V \
     && iverilog -V \
     && verilator --version \
