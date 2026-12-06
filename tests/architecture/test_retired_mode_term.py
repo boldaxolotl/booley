@@ -48,13 +48,9 @@ _OLD_PRIVATE_NAMES = (
 )
 _RETIRED_VARIABLE_OR_DIRECTORY = re.compile(r"BOOLEY_MCP_MODE|\.interactive_logs")
 _HISTORY_PREFIXES = ("CHANGELOG.md", "changelog.d/", "docs/adr/")
-# The only lines allowed to name the retired variable or directory, counted per file: the
-# Doctor leftover check and its guarded behavior, and the Sandbox issued before the rename.
-_ALLOWED_HITS = {
-    "src/booley/harness/doctor.py": 1,
-    "tests/harness/test_doctor.py": 1,
-    "tests/runtime/test_session_issuance.py": 1,
-}
+# The only line allowed to name the retired variable or directory, counted per file: the
+# Sandbox issued before the rename.
+_ALLOWED_HITS = {"tests/runtime/test_session_issuance.py": 1}
 
 
 def _files(suffixes: tuple[str, ...] | None = None) -> list[Path]:
