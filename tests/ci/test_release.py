@@ -1775,6 +1775,26 @@ def test_push_tag_creates_annotated_tag_and_reconciles_without_retry(
     assert len(_git_pushes(git_fake)) == before_pushes
 
 
+@_TOOLS_BY_NAME
+def test_push_tag_refuses_lightweight_or_wrong_commit_local_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """push-tag refuses to push a pre-existing lightweight or wrong-commit local tag."""
+    publisher = _publisher(tmp_path, monkeypatch)
+    cand = git(publisher.repo, "rev-parse", "HEAD~1")
+    head = git(publisher.repo, "rev-parse", "HEAD")
+    git(publisher.repo, "tag", "v1.2.6", cand)
+    git(publisher.repo, "tag", "-a", "v1.2.7", head, "-m", "wrong commit")
+    git_fake, _ = _install_git_fake(tmp_path, monkeypatch)
+
+    for version in ("1.2.6", "1.2.7"):
+        bad = _release(
+            "--repo", str(publisher.repo), "push-tag", "--target", version, "--commit", cand
+        )
+        assert bad.returncode == 2
+    assert _git_pushes(git_fake) == []
+
+
 def _pr_payload(
     *,
     state: str = "closed",
@@ -1829,6 +1849,7 @@ def test_delete_branch_deletes_closed_release_branch_and_refuses_others(
         {"author": "someone"},
         {"head_repo": "fork/booley"},
         {"base": "develop"},
+        {"head_ref": "release/9.9.9"},
         {"head_sha": other},
     ):
         publisher.gh.rules.clear()
