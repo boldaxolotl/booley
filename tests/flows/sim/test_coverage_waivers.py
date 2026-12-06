@@ -384,37 +384,48 @@ def test_non_regular_files_and_invalid_roots_are_rejected(tmp_path: Path) -> Non
         tree.read_file("rtl")
     assert (dir_read_err.value.relative_path, dir_read_err.value.kind) == ("rtl", "invalid")
 
-    if os.name != "nt" and os.geteuid() != 0:
-        locked = roots.rtl_repository / "rtl" / "locked.sv"
-        locked.write_bytes(b"module locked; endmodule\n")
-        locked.chmod(0)
-        try:
-            with (
-                coverage_waiver_files.SecureTree(roots.rtl_repository) as tree,
-                pytest.raises(coverage_waiver_files.SecurePathError) as locked_err,
-            ):
-                tree.read_file("rtl/locked.sv")
-        finally:
-            locked.chmod(0o600)
-        assert (locked_err.value.relative_path, locked_err.value.kind) == (
-            "rtl/locked.sv",
-            "unreadable",
-        )
 
-    if hasattr(os, "mkfifo"):
-        waiver_dir = roots.project_data_repository / "coverage-waivers" / "rtl"
-        waiver_dir.mkdir(parents=True)
-        os.mkfifo(waiver_dir / "pipe.sv.toml")
-        os.mkfifo(roots.rtl_repository / "rtl" / "pipe.sv")
-        assert [(item.code, item.pointer) for item in _refusal(roots)] == [
-            ("COV_WAIVER_FILE_INVALID", "/files/rtl/pipe.sv.toml")
-        ]
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="POSIX non-root chmod(0) enforcement",
+)
+def test_unreadable_rtl_file_is_rejected(tmp_path: Path) -> None:
+    roots = _roots(tmp_path)
+    locked = roots.rtl_repository / "rtl" / "locked.sv"
+    locked.parent.mkdir()
+    locked.write_bytes(b"module locked; endmodule\n")
+    locked.chmod(0)
+    try:
         with (
             coverage_waiver_files.SecureTree(roots.rtl_repository) as tree,
-            pytest.raises(coverage_waiver_files.SecurePathError) as fifo_err,
+            pytest.raises(coverage_waiver_files.SecurePathError) as locked_err,
         ):
-            tree.read_file("rtl/pipe.sv")
-        assert (fifo_err.value.relative_path, fifo_err.value.kind) == ("rtl/pipe.sv", "invalid")
+            tree.read_file("rtl/locked.sv")
+    finally:
+        locked.chmod(0o600)
+    assert (locked_err.value.relative_path, locked_err.value.kind) == (
+        "rtl/locked.sv",
+        "unreadable",
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs require POSIX os.mkfifo")
+def test_fifo_entries_are_rejected_without_blocking(tmp_path: Path) -> None:
+    roots = _roots(tmp_path)
+    (roots.rtl_repository / "rtl").mkdir()
+    waiver_dir = roots.project_data_repository / "coverage-waivers" / "rtl"
+    waiver_dir.mkdir(parents=True)
+    os.mkfifo(waiver_dir / "pipe.sv.toml")
+    os.mkfifo(roots.rtl_repository / "rtl" / "pipe.sv")
+    assert [(item.code, item.pointer) for item in _refusal(roots)] == [
+        ("COV_WAIVER_FILE_INVALID", "/files/rtl/pipe.sv.toml")
+    ]
+    with (
+        coverage_waiver_files.SecureTree(roots.rtl_repository) as tree,
+        pytest.raises(coverage_waiver_files.SecurePathError) as fifo_err,
+    ):
+        tree.read_file("rtl/pipe.sv")
+    assert (fifo_err.value.relative_path, fifo_err.value.kind) == ("rtl/pipe.sv", "invalid")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="NTFS junctions are Windows-only")

@@ -1,8 +1,8 @@
-"""Path-based, no-follow filesystem access for approved coverage waivers.
+"""Path-based, no-follow filesystem access for Waiver Set files.
 
 Every traversed path component is checked with ``lstat`` to refuse symlinks
 (including in-tree symlinks), Windows reparse points, non-regular files, and
-paths escaping the Project Root.
+paths escaping the validated root (Project Root or Booley Directory).
 
 Dropping POSIX ``O_DIRECTORY | O_NOFOLLOW`` descriptor chains and Windows
 reparse-point handle walking explicitly gives up TOCTOU protection against
@@ -148,8 +148,6 @@ class SecureTree:
                 raise SecurePathError(joined, "symlink", "directory")
             if not stat.S_ISDIR(info.st_mode):
                 raise SecurePathError(joined, "invalid", "directory")
-        if parts:
-            _require_contained(current, root, PurePosixPath(*parts).as_posix(), "directory")
         return current
 
     def read_file(self, relative: str) -> bytes:
@@ -172,6 +170,7 @@ class SecureTree:
         root = self._require_root()
         parts = _parts(relative, "directory")
         directory = self._walk_directories(root, parts)
+        _require_contained(directory, root, relative, "directory")
         try:
             entries = sorted(directory.iterdir(), key=lambda item: item.name)
         except OSError as exc:
