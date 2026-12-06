@@ -438,7 +438,7 @@ for binary in /opt/riscv/bin/spike /opt/riscv/bin/spike-dasm; do
     *stripped*) ;;
     *) echo "unexpected file output: $binary ($info)" >&2; exit 1 ;;
   esac
-  ldd_out="$(ldd "$binary" 2>&1)"
+  ldd_out="$(ldd "$binary" 2>&1)" || { echo "$ldd_out" >&2; exit 1; }
   case "$ldd_out" in
     *'not found'*) echo "$ldd_out" >&2; exit 1 ;;
   esac

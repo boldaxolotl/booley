@@ -641,7 +641,12 @@ def _write_exec(path: Path, body: str) -> None:
 def _setup_spike_probe_env(tmp_path: Path, case: str) -> dict[str, str]:
     rbin, rlib, stubs = tmp_path / "opt/riscv/bin", tmp_path / "opt/riscv/lib", tmp_path / "stubs"
     rlib.mkdir(parents=True, exist_ok=True)
-    _write_exec(rbin / "spike", '#!/bin/sh\ntest "${1:-}" = --help && echo ok >&2\n')
+    spike_sh = (
+        "#!/bin/sh\nexit 1\n"
+        if case == "broken-spike"
+        else '#!/bin/sh\ntest "${1:-}" = --help && echo ok >&2\n'
+    )
+    _write_exec(rbin / "spike", spike_sh)
     dasm = (
         "#!/bin/sh\necho bad\n"
         if case == "broken-spike-dasm"
@@ -674,6 +679,7 @@ def _setup_spike_probe_env(tmp_path: Path, case: str) -> dict[str, str]:
         "leftover-lib",
         "unstripped-spike-dasm",
         "unresolved-ldd",
+        "broken-spike",
         "broken-spike-dasm",
     ],
 )

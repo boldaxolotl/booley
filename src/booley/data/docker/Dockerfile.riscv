@@ -153,7 +153,7 @@ RUN echo ">>> Building Spike (riscv-isa-sim) ${SPIKE_REF} from source..." \
            /opt/riscv/lib/libdisasm.a \
            /opt/riscv/lib/libfesvr.a \
            /opt/riscv/lib/libsoftfloat.so; do \
-           test -f "$artifact" || exit 1; \
+           test -f "$artifact" && test ! -L "$artifact" || exit 1; \
            rm -f "$artifact" || exit 1; \
        done \
     && test -x /opt/riscv/bin/spike \
@@ -162,7 +162,7 @@ RUN echo ">>> Building Spike (riscv-isa-sim) ${SPIKE_REF} from source..." \
         /opt/riscv/bin/spike \
         /opt/riscv/bin/spike-dasm \
     && for binary in /opt/riscv/bin/spike /opt/riscv/bin/spike-dasm; do \
-           ldd_out="$(ldd "$binary" 2>&1)" || exit 1; \
+           ldd_out="$(ldd "$binary" 2>&1)" || { echo "$ldd_out" >&2; exit 1; }; \
            case "$ldd_out" in *'not found'*) echo "$ldd_out" >&2; exit 1 ;; esac; \
        done \
     && /opt/riscv/bin/spike --help >/dev/null 2>&1 \

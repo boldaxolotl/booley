@@ -635,14 +635,24 @@ def _setup_spike_build_stubs(
         "" if case == "missing-artifact" else " libsoftfloat.so"
     )
     ldd_out = "libriscv.so => not found" if case == "missing-lib" else "libc.so.6 => /lib/libc"
+    spike_cmd = (
+        "printf '#!/bin/sh\\nexit 1\\n' "
+        if case == "broken-spike"
+        else "printf '#!/bin/sh\\ntest \"${1:-}\" = --help && echo ok >&2\\n' "
+    )
+    dasm_cmd = (
+        "printf '#!/bin/sh\\necho bad\\n' "
+        if case == "broken-spike-dasm"
+        else 'printf \'#!/bin/sh\\nIFS= read -r l\\ntest "$l" = "DASM(00000013)" && echo nop\\n\' '
+    )
     scripts = {
         "booley-retry": '#!/bin/sh\nexec "$@"\n',
         "git": '#!/bin/sh\ncase "$1" in init) mkdir -p "$2"; '
         'printf "#!/bin/sh\\nexit 0\\n" > "$2/configure"; chmod +x "$2/configure";; '
         f'rev-parse) echo "{spike_ref}";; esac\n',
         "make": f'#!/bin/sh\ntest "$1" = install || exit 0\nmkdir -p "{opt}/bin" "{opt}/lib"\n'
-        f'printf \'#!/bin/sh\\ntest "${{1:-}}" = --help && echo ok >&2\\n\' > "{opt}/bin/spike"\n'
-        f'printf \'#!/bin/sh\\nIFS= read -r l\\ntest "$l" = "DASM(00000013)" && echo nop\\n\' '
+        f'{spike_cmd}> "{opt}/bin/spike"\n'
+        f"{dasm_cmd}"
         f'> "{opt}/bin/spike-dasm"\nchmod +x "{opt}/bin/spike" "{opt}/bin/spike-dasm"\n'
         f'for b in xspike termios-xspike spike-log-parser; do : > "{opt}/bin/$b"; done\n'
         f'for l in {libs}; do : > "{opt}/lib/$l"; done\n',
@@ -661,7 +671,9 @@ def _setup_spike_build_stubs(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Spike install requires POSIX shell")
-@pytest.mark.parametrize("case", ["good", "missing-lib", "missing-artifact"])
+@pytest.mark.parametrize(
+    "case", ["good", "missing-lib", "missing-artifact", "broken-spike", "broken-spike-dasm"]
+)
 def test_riscv_spike_install_prunes_unused_artifacts_and_verifies_kept_binaries(
     tmp_path: Path, case: str
 ) -> None:
