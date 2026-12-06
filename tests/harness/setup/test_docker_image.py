@@ -146,7 +146,7 @@ def _host_pull(monkeypatch: pytest.MonkeyPatch, root: Path) -> str | None:
     )
     # The pull deadline's public path needs an official-release install, so reach its adapter.
     adapter = harness_lifecycle._transaction_build_adapter(
-        None, runtime_lifecycle._docker_adapter(), verbose=False
+        None, runtime_lifecycle.docker_adapter(), verbose=False
     )
     return adapter.prepare(node, candidate_reference=BASE_IMAGE, parent_reference=None)
 

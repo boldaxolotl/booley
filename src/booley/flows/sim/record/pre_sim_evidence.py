@@ -10,18 +10,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from booley.core.timefmt import utc_now_rfc3339
-from booley.flows.sim import faults
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.execution.contract import PreSimEvidence, PreSimScopeStoppedError
+from booley.flows.sim.execution.contract import PreSimEvidence
 from booley.flows.sim.execution.pre_sim_reporting import pre_sim_document
-from booley.runtime.supervised_execution import current_supervised_execution
 
 from .codec import MANIFEST_MAX_BYTES, SimulationRecordIntegrityError, canonical_json_bytes
 from .model import FrozenJson, SimulationRecordDocument
 from .planning import manifest_digest
 
 if TYPE_CHECKING:
-    from .coordinator import WorkExecutionRequest
     from .model import SimulationRecordManifest
 
 _SCHEMA = "booley.pre-sim-evidence/v2"
@@ -70,14 +67,19 @@ def pre_sim_reference(path: Path, raw: bytes, owner: str) -> dict[str, object]:
     }
 
 
-def publish_pre_sim_firing(
-    request: WorkExecutionRequest, evidence: PreSimEvidence, *, ordinal: int = 1
-) -> Mapping[str, object]:
-    """Publish before later build checks or simulator work can fail."""
-    decoder = request.pre_sim_decoder
+def encode_pre_sim_firing(
+    decoder: PreSimFiringDecoder,
+    work_item: Mapping[str, object],
+    attempt_id: str,
+    producer_invocation_id: int,
+    evidence: PreSimEvidence,
+    *,
+    ordinal: int = 1,
+) -> tuple[bytes, tuple[str, str, str, int]]:
+    """Encode one firing document and return its canonical bytes and key."""
     document = {
         "$schema": _SCHEMA,
-        **decoder.owner(request.work_item, request.attempt_id, request.producer_invocation_id),
+        **decoder.owner(work_item, attempt_id, producer_invocation_id),
         "ordinal": ordinal,
         "recorded_at": utc_now_rfc3339(),
         **pre_sim_document(evidence),
@@ -85,20 +87,7 @@ def publish_pre_sim_firing(
     raw = canonical_json_bytes(document)
     if len(raw) > MANIFEST_MAX_BYTES:
         raise SimulationRecordIntegrityError("Pre-Sim Commands evidence exceeds byte limit")
-    key = _firing_key(document)
-    faults.fault_point("before:pre_sim_evidence")
-    observer = request.pre_sim_firing_published
-    path = request.store.publish_pre_sim_evidence(
-        request.attempt_directory,
-        ordinal,
-        raw,
-        on_published=(lambda: observer(key)) if observer is not None else None,
-    )
-    faults.fault_point("after:pre_sim_evidence")
-    scope = current_supervised_execution()
-    if scope is not None and scope.cancelled():
-        raise PreSimScopeStoppedError("execution scope stopped after Pre-Sim Commands")
-    return pre_sim_reference(path, raw, request.attempt_id)
+    return raw, _firing_key(document)
 
 
 def decode_pre_sim_firing(raw: bytes) -> Mapping[str, object]:

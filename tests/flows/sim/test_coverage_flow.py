@@ -351,7 +351,7 @@ def _frozen_hook_execution(tmp_path, data, received):
             from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
 
             evidence = run_pre_sim_commands(
-                SimpleNamespace(project_root=tmp_path, selector="sim_0"),
+                SimpleNamespace(project_root=tmp_path, selector="sim_0", identity="sim_0-id"),
                 test_names=(request.test.name,),
                 build_root=tmp_path / "build",
                 eda_tool="verilator",
@@ -407,7 +407,7 @@ def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, mo
 
 def _publish_real_hook_series(request, handle, commands, count):
     from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
 
     for ordinal in range(1, count + 1):
         evidence = run_pre_sim_commands(

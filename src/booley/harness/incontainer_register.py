@@ -117,7 +117,7 @@ def resolve_auto_choice() -> agent_app.AgentAppChoice:
     lookups = {app: policy or agent.unrecorded_cli_policy(app, start) for app in _LABELS}
     # Look where registration looks ($HOME), so the published reason names a
     # credential the registered app will really use.
-    home = incontainer_setup._agent_home()
+    home = incontainer_setup.agent_home()
     logged_in = {
         app: credential
         for app in _LABELS

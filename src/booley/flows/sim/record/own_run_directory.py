@@ -16,13 +16,27 @@ from pathlib import Path, PurePosixPath
 from typing import cast
 
 from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_layout import BooleyLayoutError
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
 from booley.flows.sim.config import sim_runs_root
 from booley.runtime.project_repositories import git_ls_files
 
 from .model import SimulationRecordManifest
 
+_COMMIT_EXPORT_MARKER = "commit-export"
 _PROBE_ATTEMPTS = 3
+
+
+def _is_commit_export(project_root: Path) -> bool:
+    runtime_override = os.environ.get("BOOLEY_RUNTIME_DIR", "").strip()
+    if runtime_override and (Path(runtime_override) / _COMMIT_EXPORT_MARKER).is_file():
+        return True
+    try:
+        booley_dir = resolve_checkout_booley_dir(project_root)
+    except (BooleyLayoutError, FileNotFoundError, SourceCheckoutProjectError):
+        return False
+    return (booley_dir / ".runtime" / _COMMIT_EXPORT_MARKER).is_file()
 
 
 def _ensure_probe_directory(directory: Path, created: list[Path]) -> None:
@@ -85,7 +99,7 @@ def run_view_fallback_warning(shared_run_cwd: str, reason: str) -> str:
 
 
 def plans_own_run_directory(manifest: SimulationRecordManifest) -> bool:
-    """Whether the record froze an own run directory per attempt (``sim-run-view``)."""
+    """Whether the record froze a Run View per attempt."""
     workload = cast(Mapping[str, object], manifest.document["workload"])
     return cast(Mapping[str, object], workload["run_cwd"])["kind"] == "own"
 
@@ -194,10 +208,15 @@ class OwnRunDirectory:
 def untracked_files(project_root: Path, names: list[str]) -> frozenset[str]:
     """The top-level file *names* Git does not track, ignored ones included.
 
+    Clean commit exports hold only exported tracked files (and post-setup outputs) with no
+    Git repository, so every top-level file is linked without invoking Git.
+
     Raises:
         OwnRunDirectoryError: Git cannot answer.
     """
-    listed = git_ls_files(project_root, ["--others"], names) if names else []
+    if not names or _is_commit_export(project_root):
+        return frozenset()
+    listed = git_ls_files(project_root, ["--others"], names)
     if listed is None:
         raise OwnRunDirectoryError(
             f"Git cannot list the untracked files of the Project Root: {project_root}"

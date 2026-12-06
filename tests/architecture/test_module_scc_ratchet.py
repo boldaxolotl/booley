@@ -21,14 +21,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.config.jobs", "booley.config.retired")),
     frozenset(
         (
-            "booley.core.atomic_files",
-            "booley.core.booley_layout",
-            "booley.core.directories",
-            "booley.core.private_store",
-        )
-    ),
-    frozenset(
-        (
             "booley.flows.base",
             "booley.flows.builtin_cli",
             "booley.flows.endpoint_admission",
@@ -45,18 +37,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.flows.sim.coverage_invocation", "booley.flows.sim.coverage_provenance")),
     frozenset(
         (
-            "booley.flows.sim.coverage_reference",
-            "booley.flows.sim.record",
-            "booley.flows.sim.record.coordinator",
-            "booley.flows.sim.record.inspection",
-            "booley.flows.sim.record.manifest_view",
-            "booley.flows.sim.record.outcome_view",
-            "booley.flows.sim.record.pre_sim_evidence",
-            "booley.flows.sim.record.store",
-        )
-    ),
-    frozenset(
-        (
             "booley.flows.sim.flow",
             "booley.flows.sim.flow_resume",
             "booley.flows.sim.record_invocation",
@@ -65,25 +45,8 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.flows.sim.record.codec", "booley.flows.sim.record.model")),
     frozenset(("booley.flows.synth.backends.pipeline", "booley.flows.synth.backends.yosys.core")),
     frozenset(("booley.flows.synth.flow", "booley.flows.synth.implementation_report")),
-    frozenset(
-        (
-            "booley.harness.dashboard.launch",
-            "booley.harness.dashboard.review",
-            "booley.harness.dashboard.run_form",
-            "booley.harness.dashboard.specialist_form",
-        )
-    ),
     frozenset(("booley.mcp.application", "booley.mcp.live_catalog")),
     frozenset(("booley.mcp.endpoint_config", "booley.mcp.registry")),
-    frozenset(
-        (
-            "booley.runtime._claude_backend",
-            "booley.runtime._codex_backend",
-            "booley.runtime.agent",
-            "booley.runtime.agent_backend",
-            "booley.runtime.agent_config",
-        )
-    ),
     frozenset(("booley.runtime.auth_token", "booley.runtime.incontainer_setup")),
     frozenset(("booley.runtime.build_stamp", "booley.runtime.image_build_contracts")),
     frozenset(

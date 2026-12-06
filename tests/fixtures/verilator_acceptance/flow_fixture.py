@@ -1,12 +1,14 @@
 """Small projects exercising real Booley execution and coverage finalization."""
 
 import math
+import subprocess
 from pathlib import Path
 
 import yaml
 from tests.time_budget import hang_guard_s, scaled
 
 from booley.flows.sim.execution import SimulationOptions
+from booley.runtime.platform_paths import run_captured_bounded
 
 # Base wall limit that the ``timeout`` outcome asserts on.
 TIMEOUT_CASE_WALL_S = 2
@@ -59,6 +61,14 @@ def write_project(root: Path, harness: str, outcome: str) -> None:
         },
     }
     (root / "acceptance.core").write_text("CAPI=2:\n" + yaml.safe_dump(core))
+    if not (root / ".git").exists():
+        result = run_captured_bounded(
+            ["git", "-C", str(root), "init", "-q"], timeout=hang_guard_s()
+        )
+        if result.returncode:
+            raise subprocess.CalledProcessError(
+                result.returncode, result.args, result.stdout, result.stderr
+            )
 
 
 def _generated(root: Path, outcome: str):

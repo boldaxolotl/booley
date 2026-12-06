@@ -4,7 +4,7 @@ This module shells out to ``docker`` to inspect networks, containers, images,
 issued-image keepers, and per-project state volumes, and creates the unproxied
 network. The egress proxy and idle reaper are owned by ``harness/host_sidecars``,
 which reads the shared object names defined here. All commands go through
-:func:`_run_docker` so tests can patch a single seam.
+:func:`run_docker` so tests can patch a single seam.
 """
 
 from __future__ import annotations
@@ -57,9 +57,9 @@ _T = TypeVar("_T")
 # ---------------------------------------------------------------------------
 
 
-def _run_docker(
+def run_docker(
     args: list[str], *, timeout: int = _DOCKER_TIMEOUT, executable: str = "docker"
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     """Run ``docker <args>`` capturing text output. Never raises on non-zero exit.
 
     Honors *timeout* even when a descendant of the Docker CLI keeps the output
@@ -78,15 +78,15 @@ def relay_docker(args: list[str], timeout: int) -> subprocess.CompletedProcess[s
 
     ``booley.eda`` cannot import this package, so runtime composers inject this
     function as the relay's runner, and Sandbox admission uses it by default. It shares
-    :func:`_run_docker`, so a hung Docker CLI is killed as a whole process tree within
+    :func:`run_docker`, so a hung Docker CLI is killed as a whole process tree within
     *timeout* plus the bounded margin.
     """
-    return _run_docker(args, timeout=timeout)
+    return run_docker(args, timeout=timeout)
 
 
 def runner(executable: str) -> docker_cli.Runner:
     """:func:`relay_docker` for a chosen Docker *executable*."""
-    return lambda args, timeout: _run_docker(args, timeout=timeout, executable=executable)
+    return lambda args, timeout: run_docker(args, timeout=timeout, executable=executable)
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +293,7 @@ _ISSUED_IMAGE_RE = re.compile(r"^booley-issued-[0-9a-f]{64}:session$")
 def tag_image(source: str, target: str) -> None:
     """Create or move *target* to exact image *source*, raising on failure."""
     try:
-        result = _run_docker(["image", "tag", source, target], timeout=30)
+        result = run_docker(["image", "tag", source, target], timeout=30)
     except (subprocess.SubprocessError, FileNotFoundError) as exc:
         raise RuntimeError(f"cannot retain issued Sandbox Image: {exc}") from exc
     if result.returncode != 0:
@@ -304,7 +304,7 @@ def tag_image(source: str, target: str) -> None:
 def remove_image_tag(target: str) -> None:
     """Release one tag without force; Docker may reclaim otherwise unreferenced bytes."""
     try:
-        result = _run_docker(["image", "rm", "--no-prune", target], timeout=30)
+        result = run_docker(["image", "rm", "--no-prune", target], timeout=30)
     except (subprocess.SubprocessError, FileNotFoundError) as exc:
         raise RuntimeError(f"cannot remove issued Sandbox Image keeper: {exc}") from exc
     if result.returncode == 0:
@@ -318,7 +318,7 @@ def remove_image_tag(target: str) -> None:
 def strict_docker(args: list[str], *, context: str = _STRICT_CONTEXT, timeout: int = 30) -> str:
     """Run one Docker command, raising ``RuntimeError`` with *context* on any failure."""
     try:
-        result = _run_docker(args, timeout=timeout)
+        result = run_docker(args, timeout=timeout)
     except (subprocess.SubprocessError, OSError) as exc:
         raise RuntimeError(f"{context}: {exc}") from exc
     if result.returncode != 0:
@@ -395,7 +395,7 @@ def state_volumes() -> list[str]:
     Empty on any error.
     """
     try:
-        result = _run_docker(["volume", "ls", "--format", "{{.Name}}"], timeout=15)
+        result = run_docker(["volume", "ls", "--format", "{{.Name}}"], timeout=15)
     except (subprocess.SubprocessError, FileNotFoundError):
         return []
     if result.returncode != 0:
@@ -427,7 +427,7 @@ def ensure_unproxied_network() -> bool:
             f"network {UNPROXIED_NETWORK} cannot route outside Docker; remove it when no "
             f"container uses it (`docker network rm {UNPROXIED_NETWORK}`) and start again"
         )
-    result = _run_docker(["network", "create", "--driver", "bridge", UNPROXIED_NETWORK])
+    result = run_docker(["network", "create", "--driver", "bridge", UNPROXIED_NETWORK])
     if result.returncode != 0:
         raise RuntimeError(
             f"failed to create network {UNPROXIED_NETWORK}: {docker_cli.failure_detail(result)}"

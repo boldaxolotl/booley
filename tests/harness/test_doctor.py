@@ -1425,7 +1425,7 @@ def test_validate_stealth_native_core_ignore(stealth, valid):
 # table. Only three exist; a fourth would have to be added here, but the
 # "no call sites found" guard below catches a wholesale rename. These names are read from
 # production source on purpose (the repository-text scan of #4359), not called.
-_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "_load_booley_config", "_load_rtl_config"})
+_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "_load_booley_config", "load_rtl_config"})
 
 
 def _tables_read_by_production_code() -> dict[str, str]:
@@ -4245,6 +4245,20 @@ def _open(path, options="[--timing, --exe]", tool="verilator"):
             '["a.vcd", "../b.vcd", "*.fst", "b.vcd"]',
             id="templated",
         ),
+        pytest.param(
+            'trace_files = ["declared.vcd", "/unrelated/sim.vcd"]\n',
+            {"undeclared": _open("sim.vcd"), "declared": _open("declared.vcd")},
+            "sim_undeclared opens sim.vcd",
+            '["declared.vcd", "/unrelated/sim.vcd", "sim.vcd"]',
+            id="run-view-default",
+        ),
+        pytest.param(
+            'run_cwd = "tests/work"\ntrace_files = ["sim.vcd"]\n',
+            {"outside": _open("/proj/tests/work/sim.vcd")},
+            "sim_outside opens /proj/tests/work/sim.vcd",
+            '["sim.vcd", "/proj/tests/work/sim.vcd"]',
+            id="run-view-relative-literal",
+        ),
     ],
 )
 def test_owned_main_dump_declaration(tmp_path, monkeypatch, sim, opens, dumps, fix):
@@ -4752,7 +4766,8 @@ def _copyto_project(tmp_path, monkeypatch, inputs, *, run_cwd):
         + _target("sim_copy", filesets="data", top="dut")
         + _target("lint_copy", flow="lint", filesets="data", top="dut")
     )
-    return _core_project(tmp_path, monkeypatch, files, sim=f'run_cwd = "{run_cwd}"\n')
+    sim = "" if run_cwd is None else f"run_cwd = {json.dumps(run_cwd)}\n"
+    return _core_project(tmp_path, monkeypatch, files, sim=sim)
 
 
 def test_sim_copyto_collision_warns_with_paths_and_remedies(tmp_path, monkeypatch):
@@ -4773,7 +4788,7 @@ def test_sim_copyto_collision_warns_with_paths_and_remedies(tmp_path, monkeypatc
             ),
             "source",
         ),
-        run_cwd=".",
+        run_cwd=str(tmp_path),
     )
     (tmp_path / "collide.mem").write_text("other", encoding="utf-8")
     (tmp_path / "same.mem").write_text("source", encoding="utf-8")
@@ -4802,24 +4817,52 @@ def test_sim_copyto_collision_warns_with_paths_and_remedies(tmp_path, monkeypatc
 @pytest.mark.parametrize(
     ("run_cwd", "setup", "collides"),
     [
-        ("runs", "runs/runtime.mem", True),
+        ("abs:runs", "runs/runtime.mem", True),
         # `{{` is a literal brace in a run_cwd template.
-        ("{{escaped}}", "{{escaped}}/runtime.mem", True),
+        ("abs:{{escaped}}", "{{escaped}}/runtime.mem", True),
+        # Relative literal run_cwd runs in a Run View where copyto destinations are private.
+        ("runs", "runs/runtime.mem", False),
+        # When symlinks fail, unset run_cwd falls back to the shared Project Root.
+        ("symlink-fallback", "runtime.mem", True),
         # A template resolves per run, so a lookalike at the literal path is no collision.
         ("runs/{attempt}", "runs/{attempt}/runtime.mem", False),
         ("{unknown_placeholder}", "runtime.mem", False),
         # The configured cwd is a file; the run-cwd check owns that failure.
-        ("runtime.mem", "runtime.mem", False),
-        (".", "runtime.mem", False),
+        ("abs:runtime.mem", "runtime.mem", False),
+        ("abs:.", "runtime.mem", False),
     ],
-    ids=["literal", "escaped", "template", "unknown-placeholder", "cwd-is-file", "unreadable"],
+    ids=[
+        "literal",
+        "escaped",
+        "run-view-relative",
+        "symlink-fallback",
+        "template",
+        "unknown-placeholder",
+        "cwd-is-file",
+        "unreadable",
+    ],
 )
 def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd, setup, collides):
-    _copyto_project(tmp_path, monkeypatch, {"runtime.mem": "source"}, run_cwd=run_cwd)
+    if run_cwd == "runs":
+        from tests.conftest import require_symlinks
+
+        require_symlinks(tmp_path)
+    effective: str | None = run_cwd
+    if run_cwd == "symlink-fallback":
+        effective = None
+        monkeypatch.setattr(
+            os,
+            "symlink",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+    elif run_cwd.startswith("abs:"):
+        suffix = run_cwd.removeprefix("abs:")
+        effective = str(tmp_path if suffix == "." else tmp_path / suffix)
+    _copyto_project(tmp_path, monkeypatch, {"runtime.mem": "source"}, run_cwd=effective)
     destination = tmp_path / setup
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text("collision", encoding="utf-8")
-    if run_cwd == ".":
+    if run_cwd == "abs:.":
 
         def unreadable(*_args, **_kwargs):
             raise PermissionError("unreadable input")
@@ -4832,13 +4875,16 @@ def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd
 
 
 def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
-    """A `sim-run-view` Project with simulation outputs and other files at its top level.
+    """A Project with simulation outputs and other files at its top level.
 
     The Target names `boot.hex` and `lut[1].hex` (`copyto`), `wave.ghw` (`trace_files`) and
     `SIM.VCD` (C++ main). Runs still use `live.vcd` (absolute `trace_files`), `sandbox.vcd`
     (its Sandbox path), `main.vcd` (absolute in the C++ main) and `back.vcd` (`..` there).
     `results.xml` is ignored; *tracked* names are committed.
     """
+    from tests.conftest import require_symlinks
+
+    require_symlinks(tmp_path)
     if git:
         _committed_repo(tmp_path)
     live = (tmp_path / "live.vcd").as_posix()
@@ -4867,7 +4913,6 @@ def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
         monkeypatch,
         files,
         sim=f'trace_files = ["wave.ghw", "{live}", "/work/sandbox.vcd"]\n',
-        toml='\n[features]\nenable = ["sim-run-view"]\n',
     )
     for name in tracked:
         run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
@@ -4898,17 +4943,24 @@ def test_stale_top_level_sim_outputs_are_named_for_deletion(tmp_path, monkeypatc
     assert "can be deleted" in finding.fix
 
 
-def test_stale_sim_output_finding_needs_the_flag_and_a_stale_file(tmp_path, monkeypatch):
+def test_stale_sim_output_finding_needs_run_views_and_a_stale_file(tmp_path, monkeypatch):
     config = _stale_output_project(tmp_path, monkeypatch) / "booley.toml"
-    flagged = config.read_text(encoding="utf-8")
+    default_toml = config.read_text(encoding="utf-8")
     assert len(_stale_findings(run_doctor(tmp_path))) == 1
 
     config.write_text(
-        flagged.replace('enable = ["sim-run-view"]', "enable = []"), encoding="utf-8"
+        default_toml.replace("[flows.sim]\n", '[flows.sim]\nrun_cwd = "runs/{attempt}"\n'),
+        encoding="utf-8",
     )
     assert not _stale_findings(run_doctor(tmp_path))
 
-    config.write_text(flagged, encoding="utf-8")
+    config.write_text(default_toml, encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os, "symlink", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied"))
+        )
+        assert not _stale_findings(run_doctor(tmp_path))
+
     for name in ["SIM.VCD", "boot.hex", "dump.vcd", "lut[1].hex", "results.xml", "wave.ghw"]:
         (tmp_path / name).unlink()
     assert not _stale_findings(run_doctor(tmp_path))

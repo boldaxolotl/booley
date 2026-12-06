@@ -344,12 +344,7 @@ def test_iter_batch_without_executor_refuses_before_publishing(tmp_path: Path) -
     assert not tuple(invocation.glob("targets/*/record/*manifest*"))
 
 
-def test_missing_literal_run_cwd_fails_coverage_before_attempt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(
-        "booley.flows.sim.record.flow_planning.resolve_run_cwd", lambda _root: "missing-run"
-    )
+def test_missing_literal_run_cwd_fails_coverage_before_attempt(tmp_path: Path) -> None:
     builds: list[object] = []
 
     class CountingNative(NativeExecution):
@@ -358,7 +353,7 @@ def test_missing_literal_run_cwd_fails_coverage_before_attempt(
             return SimulationBuildResult(True)
 
     with pytest.raises(SimulationRecordIntegrityError, match=_MISSING):
-        _run_coverage_simulation_record(tmp_path, CountingNative())
+        _run_coverage_simulation_record(tmp_path, CountingNative(), run_cwd="missing-run")
 
     store = tmp_path / "reports/1/targets/sim_0/record"
     assert builds == []
@@ -488,10 +483,7 @@ def test_missing_literal_run_cwd_fails_under_the_run_view_before_any_launch(
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
     commit_all(tmp_path)
-    files = {
-        ".booley/booley.toml": '[flows.sim]\nrun_cwd = "tests/work"\n'
-        '[features]\nenable = ["sim-run-view"]\n'
-    }
+    files = {".booley/booley.toml": '[flows.sim]\nrun_cwd = "tests/work"\n'}
     run = run_simulation_record_sim(
         tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", files=files
     )

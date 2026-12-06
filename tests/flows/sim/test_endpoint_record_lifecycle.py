@@ -88,8 +88,11 @@ def _pre_sim_plan(access, commands, transform):
 
 
 def _hook_project(tmp_path, commands, live_commands):
+    from tests.booley_checkouts_support import init_repo
+
     project = tmp_path / "project"
     project.mkdir()
+    init_repo(project)
     config = project / ".booley"
     config.mkdir()
     (config / "booley.toml").write_text(
@@ -342,9 +345,11 @@ def _coverage_cli_project(
 
     Returns the coverage CLI arguments that select every Target and write to *reports*.
     """
+    from tests.booley_checkouts_support import init_repo
     from tests.flows.sim.test_coverage_invocation import project
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    init_repo(tmp_path)
     project(tmp_path, ("verilator",) * targets)
     data = tmp_path / ".booley"
     data.mkdir()

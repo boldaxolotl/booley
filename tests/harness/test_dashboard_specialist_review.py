@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from booley.harness.dashboard import launch
-from booley.harness.dashboard.review import specialist_lines
+from booley.harness.dashboard.review import SpecialistFacts, specialist_lines
 from tests.harness import test_dashboard_run as run_tests
 from tests.harness.test_dashboard_run import write_config
 from tests.harness.test_dashboard_run_specialist import empty_home as empty_home_fixture
@@ -25,7 +25,7 @@ SIGN_IN = "run claude and use /login"
 BASE_ARGUMENTS = ("--category", "rtl", "--focus", "bugs", "--scope", "fifo.v")
 
 
-def check_facts(checkout: Path, *extra: str) -> launch.SpecialistFacts:
+def check_facts(checkout: Path, *extra: str) -> SpecialistFacts:
     """The real check child's Specialist facts for the reviewer in *checkout*."""
     result = launch.check(checkout, "specialist", "reviewer", (*BASE_ARGUMENTS, *extra))
     assert result.error == ""

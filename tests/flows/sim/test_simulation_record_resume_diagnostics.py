@@ -17,6 +17,7 @@ from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.request import SimRequest
 from booley.fusesoc import fusesoc_registry
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+from tests.conftest import require_symlinks
 from tests.flows.sim.simulation_record_boundary import (
     PASS_PROCESS,
     Launch,
@@ -494,9 +495,27 @@ _RUN_CWD_TOML = '[flows.sim]\nrun_cwd = "runs/{}/{{attempt}}"\n'
 @pytest.mark.parametrize(
     ("planned_default", "resumed_toml", "resumed_default", "run_parent"),
     [
-        pytest.param(".", None, "runs/{attempt}", ".", id="default-changed"),
-        pytest.param("runs/{attempt}", None, ".", "runs", id="default-restored"),
-        pytest.param(".", _RUN_CWD_TOML.format("b"), ".", None, id="configured-changed"),
+        pytest.param(
+            "runs/{attempt}",
+            None,
+            ".booley/.runtime/sim-runs/{record}/{test}/{attempt}",
+            "runs",
+            id="default-changed",
+        ),
+        pytest.param(
+            ".booley/.runtime/sim-runs/{record}/{test}/{attempt}",
+            None,
+            "runs/{attempt}",
+            ".booley/.runtime/sim-runs",
+            id="default-restored",
+        ),
+        pytest.param(
+            "runs/{attempt}",
+            _RUN_CWD_TOML.format("b"),
+            "runs/{attempt}",
+            None,
+            id="configured-changed",
+        ),
     ],
 )
 def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
@@ -511,12 +530,13 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
     init_repo(tmp_path)
     (tmp_path / "tracked.txt").write_text("x", encoding="utf-8")
     commit_all(tmp_path)
-    # The default is "." in every release so far; simulate a release that changes it.
+    # Simulate a release that changes the default Run View template.
     default = [planned_default]
     configured = resumed_toml is not None
     if not configured:
+        require_symlinks(tmp_path)
         monkeypatch.setattr(
-            "booley.flows.sim.record.flow_planning.resolve_run_cwd",  # boundary: no release changes the default yet
+            "booley.flows.sim.record.flow_planning.own_run_cwd",  # boundary: simulate a release changing the default template
             lambda _root: default[0],
         )
     flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
@@ -550,35 +570,26 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
         assert resumed.launched == [("sim", ("t1",))]
         run_cwd = Path(resumed.launches[0].work.run_cwd)
         expected = (tmp_path / run_parent).resolve()
-        assert (run_cwd if run_parent == "." else run_cwd.parent) == expected
+        assert run_cwd.is_relative_to(expected)
 
 
 @pytest.mark.parametrize(
-    ("run_cwd", "planned_with_flag", "keep_run_cwd"),
-    [
-        (None, True, True),
-        ("tests/work", True, True),
-        ("tests/work", False, True),
-        ("tests/work", True, False),
-    ],
-    ids=["own", "literal", "literal-planned-without-flag", "literal-removed-on-resume"],
+    ("run_cwd", "keep_run_cwd"),
+    [(None, True), ("tests/work", True), ("tests/work", False)],
+    ids=["own", "literal", "literal-removed-on-resume"],
 )
-def test_resume_under_the_flag_keeps_the_own_run_directory(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    run_cwd: str | None,
-    planned_with_flag: bool,
-    keep_run_cwd: bool,
+def test_resume_keeps_the_run_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str | None, keep_run_cwd: bool
 ) -> None:
+    require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
     (tmp_path / "tests/work").mkdir(parents=True)
     (tmp_path / "tests/work/tracked.txt").write_text("x", encoding="utf-8")
     commit_all(tmp_path)
-    flag = '[features]\nenable = ["sim-run-view"]\n'
     cwd_line = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
     flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
-    files = {".booley/booley.toml": cwd_line + (flag if planned_with_flag else "")}
+    files = {".booley/booley.toml": cwd_line}
 
     def interrupt(launch: Launch):
         if launch.tests == ("t1",):
@@ -590,12 +601,12 @@ def test_resume_under_the_flag_keeps_the_own_run_directory(
             tmp_path, monkeypatch, targets, interrupt, flow=flow, files=files
         )
     (manifest,) = (tmp_path / "reports").rglob("manifest.json")
-    resumed_toml = (cwd_line if keep_run_cwd else "") + flag
+    resumed_toml = cwd_line if keep_run_cwd else ""
     (tmp_path / ".booley/booley.toml").write_text(resumed_toml, encoding="utf-8", newline="\n")
     sim_runs = tmp_path / ".booley/.runtime/sim-runs"
     planned = json.loads(manifest.read_text())["workload"]["run_cwd"]
-    assert planned["kind"] == ("own" if planned_with_flag else "literal")
-    assert planned.get("cwd") == (run_cwd if planned_with_flag else None)
+    assert planned["kind"] == "own"
+    assert planned.get("cwd") == run_cwd
     assert not any(
         path.is_dir() for path in sim_runs.glob("*/*/*")
     )  # cancelling removed the interrupted attempt's directory
@@ -606,7 +617,7 @@ def test_resume_under_the_flag_keeps_the_own_run_directory(
     assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
     assert resumed.launched == [("sim", ("t1",))]
     resumed_in = Path(resumed.launches[0].work.run_cwd)
-    assert resumed_in.is_relative_to(sim_runs.resolve()) is planned_with_flag
+    assert resumed_in.is_relative_to(sim_runs.resolve())
     assert resumed_in.as_posix().endswith(run_cwd or "")
     kept = [path.resolve() for path in sim_runs.glob("*/*/*") if path.is_dir()]
     assert kept == ([] if run_cwd else [resumed_in])  # nothing is kept when run_cwd is set
@@ -621,9 +632,7 @@ def test_resume_keeps_shared_run_directory_frozen_by_symlink_fallback(
     (tmp_path / "tests/work").mkdir(parents=True)
     (tmp_path / "tests/work/tracked.txt").write_bytes(b"x\n")
     commit_all(tmp_path)
-    toml = (f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else "") + (
-        '[features]\nenable = ["sim-run-view"]\n'
-    )
+    toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
     flow, targets, real_symlink = SimulateFlow(), {"sim": ["t0", "t1"]}, os.symlink
 
     def fail_symlink(*_args: object, **_kwargs: object) -> None:

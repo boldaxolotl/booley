@@ -123,6 +123,8 @@ targets:
     toplevel: {top}
 """
     (root / "counter.core").write_text(content, encoding="utf-8")
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
 
 
 def _collect_target(root: Path, test: str):

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from booley.harness.dashboard.review import RunFacts, SpecialistFacts, model_line
 from booley.mcp.registry import McpToolInfo, discover_mcp_inventory, flow_blurb
 from booley.runtime import detached_job
 
@@ -37,10 +38,6 @@ NO_FACTS = "argument check gave no run facts"
 # Flows whose default per-work-unit timeout reaches this get a timeout line on the review screen.
 _LONG_TIMEOUT_MS = 30 * 60_000
 _Endpoint = TypeVar("_Endpoint", bound="EndpointState")
-
-
-class ArgumentsError(ValueError):
-    """The arguments text cannot be split into shell words."""
 
 
 @dataclass(frozen=True)
@@ -124,60 +121,9 @@ def builtin_specialists(worktree: Path) -> SpecialistListing:
     )
 
 
-def split_arguments(text: str) -> tuple[str, ...]:
-    """Split the arguments text the way a shell would."""
-    try:
-        return tuple(shlex.split(text))
-    except ValueError as exc:
-        raise ArgumentsError(f"unbalanced quotes: {exc}") from exc
-
-
 def shell_command(worktree: Path, kind: str, name: str, argv: tuple[str, ...]) -> str:
     """The shell command equal to the submitted Job: type it in *worktree*."""
     return f"cd {shlex.quote(str(worktree))} && {shlex.join(['booley', kind, name, *argv])}"
-
-
-@dataclass(frozen=True)
-class SpecialistFacts:
-    """What the check child resolved for a Specialist run, for the review screen.
-
-    ``model``, ``cli`` and ``policy`` are empty when the settings could not be read
-    (``refusal`` then says why). ``timeout_ms`` is what each model call will use and
-    ``asked_ms`` what the form asked for. ``refusal`` is a failed auth check or an error
-    the check could not evaluate (empty: the run may launch); ``warning`` is the sign-in
-    fix shown when the visitor mode (shown as ``auto``) found no credential (empty: none).
-    """
-
-    model: str
-    cli: str
-    policy: str
-    timeout_ms: int
-    asked_ms: int
-    refusal: str = ""
-    warning: str = ""
-
-
-@dataclass(frozen=True)
-class RunFacts:
-    """What the child's parse says about the run, for the review screen.
-
-    ``job_class`` is the admission class (``None``: no slot); ``timeout_ms`` is
-    set only for Flows with a long default budget, and ``timeout_problem`` says
-    why the configured value cannot be resolved; ``timeout_whole_run`` says the budget
-    covers the whole run, not each work unit. ``specialist`` is set for a Specialist.
-    """
-
-    job_class: str | None
-    dry_run: bool
-    timeout_ms: int | None = None
-    timeout_problem: str = ""
-    specialist: SpecialistFacts | None = None
-    timeout_whole_run: bool = False
-
-    @property
-    def takes_slot(self) -> bool:
-        """True when admission would queue this run: a classed Flow that is not a dry run."""
-        return self.job_class is not None and not self.dry_run
 
 
 @dataclass(frozen=True)
@@ -472,7 +418,6 @@ def agent_note(worktree: Path, name: str) -> str:
     lines come from the check child, which has the worker's environment.
     """
     from booley.config.agent import worktree_agent_settings
-    from booley.harness.dashboard.review import model_line
     from booley.harness.dashboard.targets import first_line
 
     try:

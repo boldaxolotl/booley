@@ -37,6 +37,7 @@ from booley.core.timefmt import rfc3339_from_epoch, utc_now_rfc3339
 
 from ._claude_transcript_md import write_claude_markdown
 from ._cost import estimate_cost, format_usage_log
+from ._json_extract import extract_json
 from ._retry import (
     MAX_API_RETRIES,
     RATE_LIMIT_FALLBACK_BACKOFF_S,
@@ -880,7 +881,6 @@ def _try_structured_fallback(
     """Attempt structured output fallback via JSON extraction."""
     if output_format is None or structured:
         return structured, False
-    from .agent import extract_json
 
     extracted = extract_json(final_text)
     if extracted is not None:

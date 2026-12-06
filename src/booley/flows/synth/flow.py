@@ -195,9 +195,9 @@ def synth_target_report_slug(target: str) -> str:
 def _load_flow_config(work_dir: Path) -> dict[str, Any]:
     """Read the ``[flows.synth]`` runtime-policy section."""
     try:
-        from booley.runtime.shared_infra import _load_rtl_config
+        from booley.runtime.shared_infra import load_rtl_config
 
-        cfg = _load_rtl_config(work_dir) or {}
+        cfg = load_rtl_config(work_dir) or {}
     except Exception:  # noqa: BLE001 — best-effort config read; any failure degrades to empty knobs
         cfg = {}
     flows = cfg.get("flows", {})

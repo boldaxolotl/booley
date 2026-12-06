@@ -65,7 +65,7 @@ class Sandbox:
 
 
 #: Seconds an admission Docker command may run before it is killed.
-_DOCKER_TIMEOUT_S = 30
+DOCKER_TIMEOUT_S = 30
 
 
 def admit_start(
@@ -101,7 +101,7 @@ def devcontainers_containers(
         f'{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}',
     ]
     try:
-        result = run(command, _DOCKER_TIMEOUT_S)
+        result = run(command, DOCKER_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as exc:
         raise AdmissionError(f"cannot list containers that Dev Containers created: {exc}") from exc
     if result.returncode:
@@ -154,7 +154,7 @@ def running_project_sandboxes(
     local_name = session_container_name(project_root)
     command = ["ps", "--no-trunc", "--format", _PROJECT_LISTING_FORMAT]
     try:
-        result = run(command, _DOCKER_TIMEOUT_S)
+        result = run(command, DOCKER_TIMEOUT_S)
         if result.returncode:
             raise AdmissionError(
                 "cannot enumerate Project Sandboxes safely: " + docker_cli.failure_detail(result)
@@ -256,7 +256,7 @@ def _verify_workspace_mount(item: Sandbox, root: str, run: docker_cli.Runner) ->
     container_id = item.container_id
     try:
         # The second probe verifies full identity again, rather than trusting a name.
-        document = docker_cli.inspect(run, "container", container_id, timeout=_DOCKER_TIMEOUT_S)
+        document = docker_cli.inspect(run, "container", container_id, timeout=DOCKER_TIMEOUT_S)
         if (
             require_str(document, "Id") != container_id
             or require_str(document, "Name").removeprefix("/") != item.name
@@ -298,7 +298,7 @@ def _inventory(run: docker_cli.Runner) -> tuple[Sandbox, ...]:
         "--format",
         f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}',
     ]
-    result = run(command, _DOCKER_TIMEOUT_S)
+    result = run(command, DOCKER_TIMEOUT_S)
     if result.returncode:
         raise AdmissionError(
             "cannot enumerate Booley Sandboxes safely: " + docker_cli.failure_detail(result)
@@ -319,7 +319,7 @@ def _inspect_document(
 ) -> dict[str, Any]:
     """Run the one ``docker container inspect`` for a listed container and parse it."""
     try:
-        return docker_cli.inspect(run, "container", container_id, timeout=_DOCKER_TIMEOUT_S)
+        return docker_cli.inspect(run, "container", container_id, timeout=DOCKER_TIMEOUT_S)
     except docker_cli.InspectError as exc:
         if exc.result is not None:
             detail = docker_cli.failure_detail(exc.result)

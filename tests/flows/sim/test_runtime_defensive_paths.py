@@ -43,7 +43,8 @@ def _fire_supervised(tmp_path: Path, monkeypatch, scope, popen):
     monkeypatch.setattr(pre_sim, "current_supervised_execution", lambda: scope)
     monkeypatch.setattr(pre_sim, "MeasuredPopen", popen)
     monkeypatch.setattr(pre_sim, "own_process_group", id)  # boundary: no OS process to own
-    handle = SimpleNamespace(project_root=tmp_path.resolve(), selector="lite")
+    (tmp_path / ".booley").mkdir(exist_ok=True)
+    handle = SimpleNamespace(project_root=tmp_path.resolve(), selector="lite", identity="lite-id")
     return run_pre_sim_commands(
         handle,
         test_names=("smoke",),

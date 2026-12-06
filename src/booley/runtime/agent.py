@@ -9,9 +9,7 @@ The actual SDK interaction lives in the backend modules (agent_backend.py).
 
 from __future__ import annotations
 
-import json
 import logging
-import re
 import sys
 from collections.abc import Callable
 from typing import Any
@@ -19,6 +17,7 @@ from typing import Any
 from booley.core.models import AgentCallParams, AgentResult
 
 from . import agent_config
+from ._json_extract import extract_json  # noqa: F401 (re-export for importers)
 from .agent_errors import TransientAPIError  # noqa: F401 (re-export for importers)
 
 logger = logging.getLogger(__name__)
@@ -74,39 +73,3 @@ async def call_agent(params: AgentCallParams, *, on_event: Any = None) -> AgentR
 
     backend = cfg.backend_for(params.agent_cli or cfg.settings.default_cli)
     return await backend.call(params, on_event=on_event, on_start=_once_start_notice(params))
-
-
-def extract_json(text: str) -> dict[str, Any] | None:
-    """Extract first JSON object from agent output text.
-
-    Tries markdown code fences first, then bare JSON objects.
-    """
-    # Fenced JSON block: ```json ... ```
-    fence_match = re.search(r"```(?:json)?\s*\n([\s\S]*?)\n```", text)
-    if fence_match:
-        fenced = fence_match.group(1).strip()
-        if fenced.startswith("{"):
-            try:
-                obj, _ = json.JSONDecoder().raw_decode(fenced)
-                if isinstance(obj, dict):
-                    return obj
-            except json.JSONDecodeError:
-                pass
-
-    # Bare JSON object
-    decoder = json.JSONDecoder()
-    search_from = 0
-    while search_from < len(text):
-        start = text.find("{", search_from)
-        if start == -1:
-            break
-        try:
-            obj, _end_idx = decoder.raw_decode(text, start)
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            pass
-        search_from = start + 1
-
-    logger.warning("Could not extract JSON from agent output")
-    return None

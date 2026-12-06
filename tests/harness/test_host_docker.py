@@ -1,7 +1,7 @@
 """Tests for the Sandbox Docker probes (ADR 0018).
 
 The Docker CLI is the shared fake program, so these run without Docker installed.
-The last two tests run real processes through `_run_docker`, the CLI boundary itself.
+The last two tests run real processes through `run_docker`, the CLI boundary itself.
 """
 
 from __future__ import annotations
@@ -268,7 +268,7 @@ def test_issued_comparisons_report_inspect_failure_cause(docker: FakeDocker) -> 
         assert "'issued'" in result.detail, name
 
 
-# `_run_docker` is the Docker CLI boundary itself. Its public callers fix the argv to Docker
+# `run_docker` is the Docker CLI boundary itself. Its higher-level callers fix the argv to Docker
 # verbs and swallow or wrap the timeout, so only a direct call runs a stand-in process tree.
 
 
@@ -297,7 +297,7 @@ def test_run_docker_timeout_stops_or_abandons_the_tree(
         start_deadline_after_tree_start(monkeypatch, paths)
 
         with pytest.raises(subprocess.TimeoutExpired):
-            idk._run_docker(args, timeout=_DEADLINE_S, executable=python)
+            idk.run_docker(args, timeout=_DEADLINE_S, executable=python)
 
         assert not paths["done"].exists()
         if mode != "escape":
@@ -308,17 +308,17 @@ def test_run_docker_decodes_utf8_output_whatever_the_locale() -> None:
     """Admission reads child output as UTF-8, so non-ASCII Sandbox labels survive on Windows."""
     text = "Zo\u00eb \u0141"
     script = f"import sys; sys.stdout.buffer.write({text.encode()!r})"
-    result = idk._run_docker(["-c", script], timeout=hang_guard_s(), executable=sys.executable)
+    result = idk.run_docker(["-c", script], timeout=hang_guard_s(), executable=sys.executable)
     assert result.stdout == text
 
 
 def test_run_docker_returns_output_and_raises_for_a_missing_cli(tmp_path: Path) -> None:
     code = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"
 
-    result = idk._run_docker(["-c", code], timeout=hang_guard_s(), executable=sys.executable)
+    result = idk.run_docker(["-c", code], timeout=hang_guard_s(), executable=sys.executable)
 
     assert (result.returncode, result.stdout.strip(), result.stderr.strip()) == (3, "out", "err")
     with pytest.raises(FileNotFoundError):
-        idk._run_docker(
+        idk.run_docker(
             ["version"], timeout=hang_guard_s(), executable=str(tmp_path / "no-such-docker")
         )
