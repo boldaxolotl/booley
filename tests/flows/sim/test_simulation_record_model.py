@@ -277,3 +277,19 @@ def test_record_persistence_and_child_protocol_publish_atomically_without_fsync(
         run, identity, target="sim", failed=False, invocation=tmp_path / "inv"
     )
     assert record_fsyncs == []
+
+
+def test_run_directory_retention_advances_ledger_without_fsync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.record.run_directory_retention import retire_kept_run_directories
+    from tests.flows.sim.simulation_record_test_support import _manifest_for
+
+    record_fsyncs = _record_fsync_spy(monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    manifest = _manifest_for(("alpha",))
+    retire_kept_run_directories(manifest, project)
+    ledgers = tuple(project.rglob(".booley-latest-runs.json"))
+    assert len(ledgers) == 1
+    assert record_fsyncs == []

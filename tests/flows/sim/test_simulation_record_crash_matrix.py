@@ -634,7 +634,7 @@ def _serial_kill_case(
 def test_serial_publication_killed_mid_write_resumes_like_an_uninterrupted_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A SIGKILL inside any durable write leaves nothing a reader trusts, and resume completes.
+    """A SIGKILL inside any staged write leaves nothing a reader trusts, and resume completes.
 
     Every boundary, on both build routes, killed inside its write; ``after-link``
     applies to ``runtime_inputs``, which stages through hard-link publication.
@@ -713,7 +713,7 @@ def _coverage_kill_case(root: Path, boundary: str, phase: str) -> None:
 
 @_needs_fork
 def test_coverage_aggregate_killed_mid_write_resumes(tmp_path: Path) -> None:
-    """The coverage aggregate's durable writes survive a SIGKILL like the serial executor's."""
+    """The coverage aggregate's staged writes survive a SIGKILL like the serial executor's."""
     cases = [
         (boundary, phase)
         for boundary in ("simulation_attempt", "runtime_inputs", "coverage_reference")

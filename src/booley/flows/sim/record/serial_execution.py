@@ -409,9 +409,7 @@ class VerifiedBundle:
 
     def verify(self) -> str:
         """Check the bundle in place; return its inventory digest."""
-        if self.cache is not None:
-            return verify_bundle_in_place(self.bundle, self.result, self.directory, self.cache)
-        return verify_bundle_in_place(self.bundle, self.result, self.directory)
+        return verify_bundle_in_place(self.bundle, self.result, self.directory, self.cache)
 
     def after_exit(self) -> dict[str, object]:
         """Check again once the process tree is dead; return the Result's record."""
@@ -2095,7 +2093,7 @@ def _outcome_artifact_reference(
     destination: Path,
     live_root: Path,
 ) -> dict[str, object]:
-    """Make one outcome artifact durable and reference it.
+    """Publish one outcome artifact atomically without fsync and reference it.
 
     A file already inside the attempt's ``execution-evidence/`` is referenced
     where it is, so the attempt keeps one copy; a file outside the attempt is

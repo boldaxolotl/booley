@@ -41,23 +41,27 @@ never resumes. Ordinary HDL tests are independently resumable; Cocotb and
 coverage initially publish coarser work-item results that match their real
 execution granularity.
 
-Simulation Record persistence and child protocol writes use atomic
-temp-and-rename replacement (`Durability.NONE`) and standard directory creation
-so process death cannot expose torn files. Per-attempt power-loss `fsync`
-durability is omitted because it adds I/O without protecting against a Developer
-Agent inside the Sandbox. Record evidence precedes terminal results, and
-terminal results precede the `simulation.json` projection.
+Simulation Record store and execution publications, kept-marker updates,
+run-directory retention ledgers, and child-lane preparation use atomic
+temp-and-rename replacement without `fsync` and standard directory creation so
+process death cannot expose torn files. Attempt and parent ownership markers
+use direct writes without `fsync` so partial-write prefix recovery stays
+intact. Per-attempt power-loss `fsync` durability is omitted in the Simulation
+Record package because it adds I/O without protecting against a Developer Agent
+inside the Sandbox; shared runtime execution-record updates and runtime-input
+staging keep their own persistence contracts. Record evidence precedes terminal
+results, and terminal results precede the `simulation.json` projection.
 
 Simulator Bundle verification runs in place on recovery or initial verification
 with full SHA-256 hashing, and again before launch and after process-tree exit.
-Stored `bundle_verification` evidence retains its four-field schema and
-semantics. Within one process, read-only bundle artifacts avoid redundant
-per-attempt re-hashing by matching a per-bundle stat stamp (device, inode, size,
-mode, `mtime_ns`, `ctime_ns`), while small writable JSON metadata files
-(`bundle.json`, `build-execution.json`) are always hashed unconditionally. This
-targets unintended mutation by a running simulator or tool rather than an
-adversary inside the Sandbox (note: Windows `st_ctime_ns` tracks file creation
-time rather than POSIX inode change time).
+Each Simulation Result records the bundle manifest digest alongside the
+pre-launch and post-exit inventory digests and post-exit verification status.
+Within one process, read-only bundle artifacts avoid redundant per-attempt
+re-hashing by matching an in-process stat stamp, while writable bundle manifest
+and build-evidence JSON files (whenever present) are always hashed
+unconditionally. This targets unintended mutation by a running simulator or EDA
+tool rather than an adversary inside the Sandbox (note: Windows creation
+timestamps do not record POSIX inode metadata changes).
 
 On read, a scan decodes each work item's final attempt and result and binds them
 by attempt ID and ordinal without re-reading the build or bundle chain or

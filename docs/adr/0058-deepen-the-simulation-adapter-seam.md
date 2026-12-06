@@ -14,8 +14,9 @@ current attempt's evidence.
 ### Who owns what
 
 - The Simulation Record owns policy: the immutable plan, manifest, atomic
-  serial scheduling and resume. `SimulateFlow` owns Target and test selection,
-  reports and the exit code. Neither depends on leaf-adapter details.
+  persistence, serial scheduling and resume. `SimulateFlow` owns Target and
+  test selection, reports and the exit code. Neither depends on leaf-adapter
+  details.
 - Adapter composition is the only place that selects a simulator. Leaf
   adapters run only their own simulator (launch, verdict normalization, trace
   finalization) and import neither a sibling adapter nor the Flow. Waveform
@@ -48,18 +49,15 @@ current attempt's evidence.
   all return in the outcome, never rebuilt from output markers.
 - Transport failure is typed infrastructure evidence, except that a wrapper
   timeout keeps its precedence when the child published no result.
-- Simulation Record and child protocol writes use atomic temp-and-rename
-  replacement (`Durability.NONE`) and standard directory creation. Atomic
-  replacement prevents torn reads on process death; per-attempt power-loss
-  `fsync` is omitted because it does not protect against a Developer Agent
-  inside the Sandbox.
-- Simulator Bundles are verified in place on recovery or reuse, before launch
-  and after process-tree exit, and trusted on read (binding final attempt and
-  result by ID and ordinal without re-hashing the build chain). Writable bundle
-  JSON metadata (`bundle.json`, `build-execution.json`) is hashed
-  unconditionally; read-only artifacts skip per-attempt SHA-256 re-hashing
-  within one process once their stat stamp matches (unintended-mutation model;
-  Windows `st_ctime_ns` is creation time, not POSIX inode change time).
+- Simulation Record store and execution publications, kept-marker updates,
+  retention ledgers and child-lane preparation use atomic temp-and-rename
+  replacement without `fsync` and standard directory creation; attempt
+  ownership markers use direct writes without `fsync`. Simulator Bundles are
+  verified in place on recovery or reuse, before launch and after process-tree
+  exit, skipping redundant per-attempt SHA-256 re-hashing of unchanged
+  read-only artifacts within one process while always hashing writable bundle
+  manifest and build-evidence JSON files, and trusted on read; see
+  [ADR 0064](0064-make-simulation-campaign-the-resume-authority.md).
 - Project-owned settings (test list, selector, environment, Pre-Sim Commands)
   resolve from the Target's own checkout on every invocation, so each
   checkout is judged by its own configuration, never by a cache filled for
