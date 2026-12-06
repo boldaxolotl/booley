@@ -665,13 +665,29 @@ def test_validate_rejects_absent_path_in_intermediate_layer_and_marks_unreadable
     locked = tmp_path / "locked"
     locked.mkdir()
     unreadable = locked / ".npm"
+    exact_file = tmp_path / "verilator_bin_dbg"
+    unreadable_rel = str(unreadable).lstrip("/")
+    exact_rel = str(exact_file).lstrip("/")
     archive = _archive(
         [
-            ([("root/.npm/_cacache/entry", "file", ""), ("root/.npmrc", "file", "")], "gzip"),
-            ([("root/.wh..npm", "file", "")], "gzip"),
+            (
+                [
+                    (f"{unreadable_rel}/_cacache/entry", "file", ""),
+                    (exact_rel, "file", ""),
+                    (f"{unreadable_rel}rc", "file", ""),
+                ],
+                "gzip",
+            ),
+            (
+                [
+                    (f"{unreadable_rel}/.wh..wh..opq", "file", ""),
+                    (f"{str(locked).lstrip('/')}/.wh..npm", "file", ""),
+                ],
+                "gzip",
+            ),
         ]
     )
-    extra = f"absent_paths = {json.dumps(['/root/.npm', str(unreadable)])}\n"
+    extra = f"absent_paths = {json.dumps([str(unreadable), str(exact_file)])}\n"
     _docker(tmp_path, monkeypatch, save=_save_answer(tmp_path, archive), probe=_RUN_PROBE)
     locked.chmod(0o000)
     try:
@@ -685,5 +701,8 @@ def test_validate_rejects_absent_path_in_intermediate_layer_and_marks_unreadable
         "absent": None,
         "unreadable": True,
     }
-    assert "forbidden payload is present in exported layer 0: /root/.npm" in evidence["errors"]
-    assert not any(".npmrc" in error for error in evidence["errors"])
+    assert absent_rows[str(exact_file)] == {"path": str(exact_file), "absent": True}
+    assert evidence["errors"] == [
+        f"forbidden payload is present in exported layer 0: {path}"
+        for path in sorted((str(unreadable), str(exact_file)))
+    ]
