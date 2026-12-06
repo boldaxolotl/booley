@@ -4,7 +4,7 @@ One request (:func:`prepare_up_request`), the transaction with rebuild parking a
 candidate rollback (:func:`run_up_transaction`), and the strict probe of the
 canonical headless container (:func:`probe_headless_container`). The Docker and
 spec helpers it shares with the rest of the Session runtime are reached as
-``session_runtime`` attributes.
+``_session_ops`` attributes.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from booley.core import docker_cli
 from booley.core.boundary import BoundaryError
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
+from booley.runtime import _session_ops as ops
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import (
@@ -26,9 +27,10 @@ from booley.runtime import (
     incontainer_setup,
     license_relay,
     project_image,
+    session_admission,
     session_argv,
 )
-from booley.runtime import session_runtime as sr
+from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.project_prepare import find_post_setup_hook
 from booley.runtime.sandbox_apply import apply_steps, image_is_managed
 from booley.runtime.session_errors import SessionError
@@ -49,7 +51,7 @@ def _preflight(spec: dict, *, license_required: bool = False) -> None:
     ``--network`` flags name the mode's network: the egress network must exist,
     and the routed unproxied network is created on demand.
     """
-    networks = sr.flag_values(spec.get("runArgs"), "--network")
+    networks = ops.flag_values(spec.get("runArgs"), "--network")
     if dc.EGRESS_NETWORK in networks and not idk.network_exists(dc.EGRESS_NETWORK):
         raise SessionError(
             f"the '{dc.EGRESS_NETWORK}' network does not exist — run `booley init` "
@@ -103,7 +105,7 @@ def _warn_on_stale_sandbox_image(spec: dict, workspace: Path) -> None:
             "issued Sandbox Image '%s' is out of date: %s; %s",
             spec_image,
             ", and ".join(reasons),
-            sr.sandbox_remedy(workspace),
+            ops.sandbox_remedy(workspace),
         )
 
 
@@ -117,19 +119,19 @@ def _warn_on_stale_session_containers(spec: dict, workspace: Path) -> None:
     image = spec.get("image")
     if not isinstance(image, str) or not image:
         return
-    for name in sr.sessions_on_stale_image(workspace, image):
+    for name in ops.sessions_on_stale_image(workspace, image):
         logger.warning(
             "container '%s' is running an image superseded by a rebuild of "
             "'%s'; to pick up the new image, %s.",
             name,
             image,
-            sr.stale_image_advice(workspace),
+            ops.stale_image_advice(workspace),
         )
 
 
 def _unbounded_docker_runner(args: list[str], _timeout: int) -> subprocess.CompletedProcess[str]:
     """A ``Runner`` that ignores the bound: refresh inspection has always waited for Docker."""
-    return sr.run_argv(["docker", *args])
+    return ops.run_argv(["docker", *args])
 
 
 @dataclass(frozen=True)
@@ -170,7 +172,7 @@ def probe_headless_container(workspace: Path) -> HeadlessContainer | None:
     Return ``None`` when it does not exist; raise ``SessionError`` when Docker fails or
     answers with something other than a complete inspection.
     """
-    name = sr.session_container_name(workspace)
+    name = dc.session_container_name(workspace)
     try:
         # The adapter ignores the bound, so the value passed here has no effect.
         state = docker_cli.inspect(_unbounded_docker_runner, "container", name, timeout=0)
@@ -204,16 +206,16 @@ def probe_headless_container(workspace: Path) -> HeadlessContainer | None:
 def _park_session_container(parked: _ParkedSession) -> None:
     """Stop and rename one Session using its deterministic recovery name."""
     if parked.was_running:
-        stopped = sr.run_argv(["docker", "stop", parked.name])
+        stopped = ops.run_argv(["docker", "stop", parked.name])
         if stopped.returncode:
             raise SessionError(
                 f"could not stop existing Sandbox: {docker_cli.failure_detail(stopped)}"
             )
-    renamed = sr.run_argv(["docker", "rename", parked.name, parked.backup])
+    renamed = ops.run_argv(["docker", "rename", parked.name, parked.backup])
     if renamed.returncode:
         restart_detail = ""
         if parked.was_running:
-            restarted = sr.run_argv(["docker", "start", parked.name])
+            restarted = ops.run_argv(["docker", "start", parked.name])
             if restarted.returncode:
                 restart_detail = (
                     f"; recovery restart also failed: {docker_cli.failure_detail(restarted)}"
@@ -224,7 +226,7 @@ def _park_session_container(parked: _ParkedSession) -> None:
 
 def _restore_parked_name(parked: _ParkedSession) -> None:
     """Restore a retained container's original name and running state."""
-    renamed = sr.run_argv(["docker", "rename", parked.backup, parked.name])
+    renamed = ops.run_argv(["docker", "rename", parked.backup, parked.name])
     if renamed.returncode:
         raise SessionError(
             f"could not restore recovery Session name {parked.name!r}: "
@@ -235,7 +237,7 @@ def _restore_parked_name(parked: _ParkedSession) -> None:
 
 
 def _remove_session_candidate(name: str) -> None:
-    removed = sr.run_argv(["docker", "rm", "-f", name])
+    removed = ops.run_argv(["docker", "rm", "-f", name])
     if removed.returncode:
         raise SessionError(
             f"could not remove failed Session candidate {name!r}: "
@@ -264,7 +266,10 @@ def _park_session_for_rebuild(
         raise SessionError(
             f"cannot rebuild while recovery container {backup!r} exists; inspect it first"
         )
-    if before_stop is not None and (selected := sr.resolve_running_sandbox(workspace)) is not None:
+    if (
+        before_stop is not None
+        and (selected := ops.resolve_running_sandbox(workspace)) is not None
+    ):
         before_stop(selected)
     parked = _ParkedSession(name, backup, idk.container_running(name))
     _park_session_container(parked)
@@ -274,12 +279,12 @@ def _park_session_for_rebuild(
 def _restore_parked_session(parked: _ParkedSession) -> None:
     """Restore the pre-rebuild Session after replacement failed."""
     if idk.container_exists(parked.name):
-        sr.run_argv(["docker", "rm", "-f", parked.name])
+        ops.run_argv(["docker", "rm", "-f", parked.name])
     _restore_parked_name(parked)
 
 
 def _discard_parked_session(parked: _ParkedSession) -> None:
-    result = sr.run_argv(["docker", "rm", "-f", parked.backup])
+    result = ops.run_argv(["docker", "rm", "-f", parked.backup])
     if result.returncode != 0:
         logger.warning(
             "replacement succeeded but old recovery Session %r could not be removed: %s",
@@ -309,42 +314,36 @@ class UpRequest:
 
 def validate_up_spec(workspace: Path) -> tuple[dict[str, Any], Any]:
     """Load and validate the host-issued Sandbox spec without touching Docker."""
-    from booley.runtime import session_issuance as runtime_spec
-
-    spec = sr.load_spec(workspace)
+    spec = ops.load_spec(workspace)
     try:
         issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
     except runtime_spec.RuntimeSpecError as exc:
         raise SessionError(
-            f"refusing Sandbox startup: {exc}; {sr.spec_refusal_remedy(workspace, exc)}"
+            f"refusing Sandbox startup: {exc}; {ops.spec_refusal_remedy(workspace, exc)}"
         ) from exc
     return spec, issuance
 
 
 def prepare_up_request(workspace: Path) -> UpRequest:
-    from booley.runtime import session_issuance as runtime_spec
-
     spec, issuance = validate_up_spec(workspace)
-    profile = sr.requested_issued_license(workspace, issuance)
+    profile = ops.requested_issued_license(workspace, issuance)
     _preflight(spec, license_required=profile is not None)
     _warn_on_stale_sandbox_image(spec, workspace)
     return UpRequest(
         spec,
         issuance,
         profile,
-        sr.session_container_name(workspace),
+        dc.session_container_name(workspace),
         runtime_spec.labels(issuance),
         license_relay.resources(workspace),
     )
 
 
 def _create_or_resume_session(workspace: Path, request: UpRequest, *, exists: bool) -> bool:
-    from booley.runtime import session_admission
-
     if not exists or not idk.container_running(request.name):
         try:
             session_admission.admit_start(
-                workspace, target_name=request.name, run=sr.docker_runner
+                workspace, target_name=request.name, run=ops.docker_runner
             )
         except session_admission.AdmissionError as exc:
             raise SessionError(str(exc)) from exc
@@ -374,9 +373,11 @@ def _create_or_resume_session(workspace: Path, request: UpRequest, *, exists: bo
     # Both lifecycle commands run the registrar, which launches the Automatic Doctor.
     _run_main_checkout_setup(workspace, request, env, created=created, relay_created=relay_created)
     if created and request.spec.get("postCreateCommand"):
-        sr.run_hook(request.name, str(request.spec["postCreateCommand"]), "postCreateCommand", env)
+        ops.run_hook(
+            request.name, str(request.spec["postCreateCommand"]), "postCreateCommand", env
+        )
     if request.spec.get("postStartCommand"):
-        sr.run_hook(request.name, str(request.spec["postStartCommand"]), "postStartCommand", env)
+        ops.run_hook(request.name, str(request.spec["postStartCommand"]), "postStartCommand", env)
     return relay_created
 
 
@@ -392,7 +393,7 @@ def _run_main_checkout_setup(
     if find_post_setup_hook(workspace) is None:
         return
     try:
-        result = sr.run_argv(
+        result = ops.run_argv(
             session_argv.hook_argv(request.name, _MAIN_CHECKOUT_SETUP, env), capture=False
         )
     except BaseException:
@@ -408,12 +409,12 @@ def _require_resumable(workspace: Path, request: UpRequest) -> None:
     """Refuse to resume an existing Sandbox that does not match the current issuance."""
     # The match skips a gateway variable this shell lacks, so name it first.
     session_argv.require_forwarded_gateway(request.spec)
-    if not sr.container_matches_issuance(
+    if not ops.container_matches_issuance(
         request.name, request.issuance, spec=request.spec, workspace=workspace
     ):
         raise SessionError(
             f"existing Sandbox {request.name!r} does not match the current host "
-            f"issuance; {sr.sandbox_remedy(workspace)}"
+            f"issuance; {ops.sandbox_remedy(workspace)}"
         )
 
 
@@ -437,14 +438,14 @@ def run_up_transaction(
         relay_created = _create_or_resume_session(workspace, request, exists=exists)
         candidate_ready = True
         if expected_image_id is not None:
-            if not sr.container_matches_issuance(
+            if not ops.container_matches_issuance(
                 request.name, request.issuance, spec=request.spec, workspace=workspace
             ):
                 raise SessionError(
                     "refreshed Sandbox labels or network topology do not match "
                     "the replacement issuance"
                 )
-            sr.verify_refreshed_session(
+            ops.verify_refreshed_session(
                 workspace,
                 expected_image_id,
                 expected_wheel_source_fingerprint=expected_wheel_source_fingerprint,
@@ -474,7 +475,7 @@ def _create_session_container(
     relay_image_id: str | None,
 ) -> None:
     """Create the issued Session and roll back every owned relay on failure."""
-    result = sr.run_argv(session_argv.docker_run_argv(spec, workspace, name))
+    result = ops.run_argv(session_argv.docker_run_argv(spec, workspace, name))
     if result.returncode != 0:
         if relay_created:
             license_relay.remove(relay)
@@ -486,7 +487,7 @@ def _create_session_container(
     try:
         license_relay.validate(relay, name, profile, labels, relay_image_id)
     except RelayDockerError as exc:
-        sr.run_argv(["docker", "rm", "-f", name])
+        ops.run_argv(["docker", "rm", "-f", name])
         license_relay.remove(relay)
         raise SessionError(f"licensed Sandbox topology failed: {exc}") from exc
 
@@ -495,6 +496,6 @@ def _start_session_container(name: str) -> None:
     """Start a stopped issued container after its relay validation."""
     if idk.container_running(name):
         return
-    result = sr.run_argv(["docker", "start", name])
+    result = ops.run_argv(["docker", "start", name])
     if result.returncode != 0:
         raise SessionError(f"docker start failed: {docker_cli.failure_detail(result)}")
