@@ -182,36 +182,6 @@ def coverage_point_matches(
     )
 
 
-@dataclass(frozen=True)
-class UncoveredPoints:
-    """Eligible never-hit points, in listing order, and the waived ones left out."""
-
-    points: tuple[CoveragePoint, ...]
-    waived_omitted: int
-
-
-def uncovered_points(
-    points: Iterable[CoveragePoint], *, metric: str | None = None, source: str | None = None
-) -> UncoveredPoints:
-    """Select eligible never-hit points sorted by source, line, then metric.
-
-    Hierarchy, detail, and point id break ties so the order is deterministic.
-    ``waived_omitted`` counts the waived never-hit points the same filters match:
-    the ones the listing would otherwise have shown.
-    """
-    eligible: list[CoveragePoint] = []
-    waived_omitted = 0
-    for point in points:
-        if not coverage_point_matches(point, metric=metric, source=source, covered=False):
-            continue
-        if point.disposition["kind"] == "eligible":
-            eligible.append(point)
-        elif point.disposition["kind"] == "waived":
-            waived_omitted += 1
-    eligible.sort(key=_listing_order)
-    return UncoveredPoints(points=tuple(eligible), waived_omitted=waived_omitted)
-
-
 def coverage_point_detail(point: CoveragePoint) -> str:
     """The point's subject value as text, such as ``if``, ``wr_ptr[2]:1->0`` or ``0``.
 
