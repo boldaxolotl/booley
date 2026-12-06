@@ -61,6 +61,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/ci/test_release_publication_evidence.py",
     "tests/ci/test_release_readiness_evidence.py",
     "tests/ci/test_release_simulation_selftest.py",
+    "tests/ci/test_release_workflow.py",
     "tests/ci/test_renovate_artifacts.py",
     "tests/ci/test_riscv_tooling.py",
     "tests/ci/test_riscv_tooling_workflow.py",

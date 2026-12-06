@@ -1656,7 +1656,7 @@ def _install_git_fake(
         "elif 'ls-remote' in args and mode == 'fail-ls-remote':\n"
         "    stderr, returncode = 'network unreachable\\n', 128\n"
         "else:\n"
-        "    res = subprocess.run([real_git, *args], capture_output=True, text=True, timeout=30)\n"
+        f"    res = subprocess.run([real_git, *args], capture_output=True, text=True, timeout={SUBPROCESS_TIMEOUT_S!r})\n"
         "    stdout, stderr, returncode = res.stdout, res.stderr, res.returncode\n"
         "    if 'push' in args and mode == 'fail-after-push':\n"
         "        stderr, returncode = stderr + 'connection reset after push\\n', 1\n"
@@ -1670,7 +1670,8 @@ def _git_pushes(git_fake: PathToolFake) -> list[list[str]]:
     return [call.args for call in git_fake.calls() if "push" in call.args]
 
 
-def _shallow_clone(tmp_path: Path, origin: Path) -> Path:
+def _shallow_clone(tmp_path: Path, repo: Path, origin: Path) -> Path:
+    git(repo, "push", "origin", "main")
     git(origin, "config", "uploadpack.allowReachableSHA1InWant", "true")
     shallow = tmp_path / "shallow"
     git(
@@ -1686,12 +1687,13 @@ def test_push_tag_creates_annotated_tag_and_reconciles_without_retry(
     publisher = _publisher(tmp_path, monkeypatch)
     cand = git(publisher.repo, "rev-parse", "HEAD~1")
     head = git(publisher.repo, "rev-parse", "HEAD")
-    shallow = _shallow_clone(tmp_path, publisher.origin)
+    shallow = _shallow_clone(tmp_path, publisher.repo, publisher.origin)
     git_fake, mode_file = _install_git_fake(tmp_path, monkeypatch)
 
     # Shallow clone lacks ancestor candidate commit; prepare-tag fetches it from origin.
     prep = _release("--repo", str(shallow), "prepare-tag", "--target", "1.2.3", "--commit", cand)
     assert prep.returncode == 0, prep.stderr
+    assert any("fetch" in call.args for call in git_fake.calls())
     assert _git_pushes(git_fake) == []
     assert git(shallow, "cat-file", "-t", "refs/tags/v1.2.3") == "tag"
     assert git(shallow, "rev-parse", "refs/tags/v1.2.3^{commit}") == cand

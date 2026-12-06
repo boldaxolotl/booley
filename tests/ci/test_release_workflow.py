@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import os
 import re
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,7 @@ from typing import Any
 import pytest
 import yaml
 from tests.path_tool_fake import PathToolFake
+from tests.subprocess_budget import run_bounded_child
 
 _REPO = Path(__file__).resolve().parents[2]
 _WORKFLOW = _REPO / ".github/workflows/release.yml"
@@ -426,12 +426,9 @@ def _run_notify_step(
         "MAINTAINER": "maintainer",
         **extra_env,
     }
-    res = subprocess.run(
+    res = run_bounded_child(
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
         env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
         check=False,
     )
     assert res.returncode == 0, res.stderr
@@ -538,6 +535,24 @@ def _flag_value(args: list[str], flag: str) -> str:
             "success",
             "timed_out",
             "publication wait timed out",
+        ),
+        (
+            "report-publication",
+            {
+                "JOB_RESULT": "success",
+                "VERDICT": "fail",
+                "REASON": "docker publish still queued",
+                "PUBLISHED": "PyPI",
+                "WAIT_STATUS": "timed_out",
+                "VERIFIED": "success",
+                "TAG_RESULT": "success",
+                "TAG_REASON": "",
+            },
+            True,
+            "PyPI",
+            "success",
+            "fail",
+            "docker publish still queued",
         ),
         (
             "report-publication",
