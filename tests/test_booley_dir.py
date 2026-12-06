@@ -22,7 +22,7 @@ from booley.core.booley_dir import (
     resolve_common_booley_dir,
 )
 from booley.core.booley_layout import BooleyLayoutError, layout_metadata
-from booley.runtime.checkout_role import SourceCheckoutProjectError
+from booley.core.checkout_role import SourceCheckoutProjectError
 from tests.booley_checkouts_support import (
     commit_all,
     init_repo,

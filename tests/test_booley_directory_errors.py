@@ -190,7 +190,7 @@ def linked_versioned_worktree(tmp_path, monkeypatch):
     return linked, source
 
 
-def test_pairing_refuses_to_replace_an_existing_git_checkout(linked_versioned_worktree):
+def test_prepare_worktree_refuses_to_replace_an_existing_git_checkout(linked_versioned_worktree):
     linked, source = linked_versioned_worktree
     nested = linked / ".booley"
     (nested / ".git").mkdir(parents=True)
@@ -208,7 +208,9 @@ def test_pairing_refuses_to_replace_an_existing_git_checkout(linked_versioned_wo
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires host privilege")
-def test_pairing_refuses_an_escaping_directory_symlink(tmp_path, linked_versioned_worktree):
+def test_prepare_worktree_refuses_an_escaping_directory_symlink(
+    tmp_path, linked_versioned_worktree
+):
     linked, source = linked_versioned_worktree
     outside = tmp_path / "outside"
     outside.mkdir()

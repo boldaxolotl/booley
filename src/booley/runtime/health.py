@@ -29,10 +29,10 @@ from booley.core.atomic_files import atomic_write_text
 from booley.core.booley_dir import contains, resolve_common_booley_dir, resolve_main_checkout_root
 from booley.core.boundary import as_dict
 from booley.core.file_hash import file_sha256_or_none
+from booley.core.file_lock import try_file_lock
 from booley.core.sharing_retry import read_file_bytes
 from booley.core.timefmt import parse_timestamp, rfc3339_from_datetime, utc_now_rfc3339
 from booley.runtime import doctor_stamp
-from booley.runtime.file_lock import try_file_lock
 
 _STATE_DIR = Path("runtime") / "doctor"
 _REPORT_NAME = "last.json"

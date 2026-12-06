@@ -1213,7 +1213,7 @@ def publish_ready_build_result(
     document = _ready_result_document(
         request, build_directory, build_attempt, bundle, bundle_raw, execution_ref, elapsed
     )
-    # _freeze_json checks the values when the document is constructed.
+    # freeze_json checks the values when the document is constructed.
     result = BundleBuildResult(cast(Mapping[str, FrozenJson], document))
     request.store.publish_build_result(build_directory, result)
     return result, bundle

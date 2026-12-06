@@ -94,7 +94,7 @@ from pathlib import Path
 
 from booley.flows.synth.backends.openroad.timing import OpenRoadPdk, write_openroad_script
 from booley.flows.synth.backends.pipeline import SynthSpec
-from booley.flows.synth.backends.yosys.core import _build_yosys_script
+from booley.flows.synth.backends.yosys.core import build_yosys_script
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.timing import StaTimingConfig
 
@@ -122,7 +122,7 @@ def probe_spec(design: str, liberty_path: Path, abc_recipe: str | None) -> Synth
     )
 
 
-yosys_script = _build_yosys_script(
+yosys_script = build_yosys_script(
     probe_spec("dut", liberty, "balanced"),
     sources=[work / "dut.v"],
     inc_dirs=[],
@@ -138,7 +138,7 @@ write_yosys_script(work / "synth-undriven.ys", undriven_script)
 
 abc_control_dir = work / "abc-control"
 abc_control_dir.mkdir()
-abc_control_script = _build_yosys_script(
+abc_control_script = build_yosys_script(
     probe_spec("dut", liberty, "balanced"),
     sources=[work / "dut.v"],
     inc_dirs=[],
@@ -168,7 +168,7 @@ def write_collision_case(label: str, design_name: str, rtl: str) -> None:
     run_dir.mkdir()
     source = run_dir / "dut.v"
     source.write_text(rtl, encoding="utf-8")
-    script = _build_yosys_script(
+    script = build_yosys_script(
         probe_spec(design_name, collision_liberty, None),
         sources=[source],
         inc_dirs=[],
@@ -208,7 +208,7 @@ comb_loop_dir.mkdir()
 )
 write_yosys_script(
     comb_loop_dir / "synth.ys",
-    _build_yosys_script(
+    build_yosys_script(
         probe_spec("dut", liberty, "balanced"),
         sources=[comb_loop_dir / "dut.v"],
         inc_dirs=[],

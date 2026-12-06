@@ -25,7 +25,7 @@ from booley.flows.sim import flow as sim
 from booley.flows.sim import record_presentation
 
 # private: standalone recipe types, as above.
-from booley.flows.sim.standalone import StandaloneMixin, _StandalonePlanRecipe, _StandaloneProbe
+from booley.flows.sim.standalone import StandaloneMixin, StandalonePlanRecipe, _StandaloneProbe
 from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics
 from booley.mcp.report_encoding import ReportEncoder
 from booley.runtime.endpoint_execution import EndpointOutcome
@@ -66,7 +66,7 @@ def _one_probe_recipe():
     Project's sources and a frontend tool.
     """
     probe = _StandaloneProbe("top", "top.sv", "verilator", (), False, ())
-    return _StandalonePlanRecipe(
+    return StandalonePlanRecipe(
         probes=(probe,), shared=(), commands=(("verilator", "--lint-only", "top.sv"),)
     )
 
@@ -153,7 +153,7 @@ def _protected_transport():
         stdout = io.StringIO()
         # private: console publication runs at the end of a Flow invocation; the
         # endpoint state and witness stand in for one.
-        witness = endpoint_reporting._StdoutWitness(stdout)
+        witness = endpoint_reporting.StdoutWitness(stdout)
         endpoint = SimpleNamespace(
             _console_publication_requested=True,
             _stdout_witness=witness,
@@ -163,7 +163,7 @@ def _protected_transport():
         outcome = EndpointOutcome(exit_code=0 if passed else 1, report_text=report_text)
         with redirect_stdout(witness):
             print(report_text)
-            endpoint_reporting._publish_console_report(endpoint, outcome)
+            endpoint_reporting.publish_console_report(endpoint, outcome)
         assert stdout.getvalue() == report_text + "\n"
         encoded = ReportEncoder.text_result(
             outcome.exit_code, stdout.getvalue(), "", {"report_text": report_text}

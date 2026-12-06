@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim import record
-from tests.architecture import booley_contract, import_graph
+from tests.architecture import booley_contract, import_graph, test_private_name_ratchet
 from tests.architecture import contract as contract_module
 from tests.architecture.booley_contract import BOOLEY_SOURCE_DEPENDENCY_CONTRACT
 from tests.architecture.contract import evaluate_contract, format_problems
@@ -47,6 +47,29 @@ _SIMULATION_RECORD_SCAN = "simulation-record-storage-types"
 _TARGET_SCAN = "target-mechanics"
 _RECORD_PACKAGE_IMPORT_SCAN = "simulation-record-package-imports"
 _FUNCTION_SCAN = "defined-functions"
+_RETIRED_REEXPORT_SHIM_SCAN = "retired-reexport-shim-imports"
+_RETIRED_SHIM_SHORTS = (
+    "eda.config",
+    "flows.execution",
+    "flows.synth.profiles",
+    "harness.setup.plan",
+    "runtime.checkout_role",
+    "runtime.file_lock",
+    "specialists.coverage_input",
+)
+_RETIRED_SHIM_MODULES = frozenset(f"booley.{s}" for s in _RETIRED_SHIM_SHORTS)
+_RETIRED_SHIM_TEXT_PATTERN = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(token)
+        for s in _RETIRED_SHIM_SHORTS
+        for token in (f"booley.{s}", f"{s.replace('.', '/')}.py", s.replace(".", "/"))
+    )
+    + r")\b"
+)
+_RETIRED_SHIM_SHORT_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(s) for s in _RETIRED_SHIM_SHORTS) + r")\b"
+)
 
 
 @pytest.fixture(scope="module")
@@ -59,6 +82,7 @@ def production_source() -> SourceTreeAnalysis:
             _TARGET_SCAN: _target_mechanics_scan,
             _RECORD_PACKAGE_IMPORT_SCAN: _simulation_record_package_imports,
             _FUNCTION_SCAN: _defined_functions,
+            _RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan,
         },
     )
 
@@ -570,6 +594,113 @@ def test_contract_docstring_names_only_existing_functions(
     assert sorted(named - set(production_source.findings(_FUNCTION_SCAN))) == []
 
 
+def _is_retired_shim(target: str) -> bool:
+    return any(target == shim or target.startswith(f"{shim}.") for shim in _RETIRED_SHIM_MODULES)
+
+
+def _retired_shim_import_scan(module: SourceModule, tree: ast.Module) -> list[str]:
+    return _retired_shim_import_violations(tree, module.name, module.is_package)
+
+
+def _retired_shim_import_violations(tree: ast.Module, module: str, is_package: bool) -> list[str]:
+    """Flag imports targeting a retired shim without requiring the shim file to exist."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            violations.extend(
+                f"{module}:{node.lineno}: import {alias.name}"
+                for alias in node.names
+                if _is_retired_shim(alias.name)
+            )
+        elif isinstance(node, ast.ImportFrom):
+            imported_from = _resolved_import_from(module, is_package, node)
+            if imported_from is None:
+                continue
+            if _is_retired_shim(imported_from):
+                violations.append(f"{module}:{node.lineno}: from {imported_from}")
+                continue
+            violations.extend(
+                f"{module}:{node.lineno}: from {imported_from} import {alias.name}"
+                for alias in node.names
+                if _is_retired_shim(f"{imported_from}.{alias.name}")
+            )
+    return violations
+
+
+def _retired_shim_text_references() -> list[str]:
+    this_file = Path(__file__).resolve()
+    arch_root = (_TESTS_ROOT / "architecture").resolve()
+    repo_root = _SOURCE_ROOT.parents[1]
+    hits: list[str] = []
+    for root in (_SOURCE_ROOT, _TESTS_ROOT):
+        for path in sorted(root.rglob("*.py")):
+            if path.resolve() == this_file:
+                continue
+            in_arch = path.resolve().is_relative_to(arch_root)
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if _RETIRED_SHIM_TEXT_PATTERN.search(line) or (
+                    in_arch and _RETIRED_SHIM_SHORT_PATTERN.search(line)
+                ):
+                    hits.append(
+                        f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
+                    )
+    return hits
+
+
+def test_retired_reexport_shims_are_deleted() -> None:
+    existing_files = [
+        rel
+        for s in _RETIRED_SHIM_SHORTS
+        if (_SOURCE_ROOT / (rel := f"{s.replace('.', '/')}.py")).exists()
+    ]
+    importable = [
+        mod
+        for s in _RETIRED_SHIM_SHORTS
+        if importlib.util.find_spec(mod := f"booley.{s}") is not None
+    ]
+    assert existing_files == [], f"Retired re-export shim files still exist: {existing_files}"
+    assert importable == [], f"Retired re-export shims are still importable: {importable}"
+
+
+def test_retired_reexport_shims_have_no_references(production_source: SourceTreeAnalysis) -> None:
+    prod_imports = list(production_source.findings(_RETIRED_REEXPORT_SHIM_SCAN))
+    test_imports = list(
+        analyze_source_tree(
+            _TESTS_ROOT, {_RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan}
+        ).findings(_RETIRED_REEXPORT_SHIM_SCAN)
+    )
+    text_hits = _retired_shim_text_references()
+    assert not prod_imports, "Production code imports retired shims:\n" + "\n".join(prod_imports)
+    assert not test_imports, "Tests import retired shims:\n" + "\n".join(test_imports)
+    assert not text_hits, "References to retired shims remain:\n" + "\n".join(text_hits)
+
+
+@pytest.mark.parametrize(
+    ("source", "module", "is_package", "flagged"),
+    [
+        ("from booley.flows import execution\n", "booley.flows.base", False, True),
+        ("from booley.runtime import file_lock as fl\n", "booley.flows.edam", False, True),
+        ("from .file_lock import try_file_lock\n", "booley.runtime.health", False, True),
+        ("from . import checkout_role\n", "booley.runtime", True, True),
+        ("from ..flows import execution\n", "booley.harness.doctor", False, True),
+        ("from booley.runtime.checkout_role import X\n", "booley.mcp.server", False, True),
+        ("import booley.eda.config\n", "booley.harness.doctor", False, True),
+        (
+            "from booley.core.file_lock import try_file_lock\n",
+            "booley.runtime.health",
+            False,
+            False,
+        ),
+        ("from .init_plan import InitPlan\n", "booley.runtime.health", False, False),
+    ],
+)
+def test_retired_reexport_shim_import_gate(
+    source: str, module: str, is_package: bool, flagged: bool
+) -> None:
+    """Parent-package, relative, and dotted shim imports are flagged even after files are gone."""
+    assert bool(_retired_shim_import_violations(ast.parse(source), module, is_package)) is flagged
+
+
 def _resolved_import_from_module(
     path: Path, root: Path, node: ast.ImportFrom, package_root: str | None
 ) -> str | None:
@@ -695,82 +826,39 @@ _WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset(
 )
 
 
+def _imports_internal_worktrees_submodule(tree: ast.AST) -> bool:
+    """Return whether *tree* imports an internal ``booley.runtime.worktrees`` submodule."""
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Import)
+            and any(alias.name.startswith(f"{_WORKTREES_PREFIX}.") for alias in node.names)
+        ) or (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 0
+            and node.module is not None
+            and (
+                node.module.startswith(f"{_WORKTREES_PREFIX}.")
+                or (
+                    node.module == _WORKTREES_PREFIX
+                    and any(
+                        alias.name.startswith("_") and not alias.name.startswith("__")
+                        for alias in node.names
+                    )
+                )
+            )
+        ):
+            return True
+    return False
+
+
 def _files_importing_internal_worktrees_submodules(root: Path) -> set[str]:
     """Return test files relative to *root* that import an internal worktrees submodule."""
     importers: set[str] = set()
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        rel = path.relative_to(root).as_posix()
-        for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Import)
-                and any(alias.name.startswith(f"{_WORKTREES_PREFIX}.") for alias in node.names)
-            ) or (
-                isinstance(node, ast.ImportFrom)
-                and node.level == 0
-                and node.module is not None
-                and (
-                    node.module.startswith(f"{_WORKTREES_PREFIX}.")
-                    or (
-                        node.module == _WORKTREES_PREFIX
-                        and any(
-                            alias.name.startswith("_") and not alias.name.startswith("__")
-                            for alias in node.names
-                        )
-                    )
-                )
-            ):
-                importers.add(rel)
+        if _imports_internal_worktrees_submodule(tree):
+            importers.add(path.relative_to(root).as_posix())
     return importers
-
-
-def _dfs_finishing_order(adjacency: dict[str, set[str]]) -> list[str]:
-    visited: set[str] = set()
-    order: list[str] = []
-    for start in sorted(adjacency):
-        if start in visited:
-            continue
-        stack: list[tuple[str, bool]] = [(start, False)]
-        while stack:
-            node, expanded = stack.pop()
-            if expanded:
-                order.append(node)
-            elif node not in visited:
-                visited.add(node)
-                stack.append((node, True))
-                stack.extend(
-                    (nxt, False)
-                    for nxt in sorted(adjacency[node], reverse=True)
-                    if nxt not in visited
-                )
-    return order
-
-
-def _module_sccs(dependencies: tuple[Dependency, ...]) -> list[frozenset[str]]:
-    """Return multi-module strongly connected components over exact module edges."""
-    adjacency: dict[str, set[str]] = {}
-    reverse: dict[str, set[str]] = {}
-    for dep in dependencies:
-        adjacency.setdefault(dep.source, set()).add(dep.target)
-        adjacency.setdefault(dep.target, set())
-        reverse.setdefault(dep.target, set()).add(dep.source)
-        reverse.setdefault(dep.source, set())
-    assigned: set[str] = set()
-    sccs: list[frozenset[str]] = []
-    for start in reversed(_dfs_finishing_order(adjacency)):
-        if start in assigned:
-            continue
-        comp: set[str] = set()
-        pending = [start]
-        while pending:
-            node = pending.pop()
-            if node not in assigned:
-                assigned.add(node)
-                comp.add(node)
-                pending.extend(nxt for nxt in reverse[node] if nxt not in assigned)
-        if len(comp) > 1:
-            sccs.append(frozenset(comp))
-    return sccs
 
 
 def test_worktrees_subpackage_owns_worktree_modules_behind_narrow_facade(
@@ -792,6 +880,14 @@ def test_worktrees_subpackage_owns_worktree_modules_behind_narrow_facade(
     missing = [name for name in exported if not hasattr(package, name)]
     assert not missing, f"{_WORKTREES_PREFIX} __all__ names missing: {missing}"
 
+    assert _imports_internal_worktrees_submodule(ast.parse(f"import {_WORKTREES_PREFIX}._paths\n"))
+    assert _imports_internal_worktrees_submodule(
+        ast.parse(f"from {_WORKTREES_PREFIX} import _paths\n")
+    )
+    assert not _imports_internal_worktrees_submodule(
+        ast.parse(f"from {_WORKTREES_PREFIX} import prepare_worktree\n")
+    )
+
     external_internal_imports = [
         f"{dep.source} -> {dep.target} ({dep.path.name}:{dep.line})"
         for dep in production_source.dependencies
@@ -808,6 +904,10 @@ def test_worktrees_subpackage_owns_worktree_modules_behind_narrow_facade(
     assert not unexpected_tests, (
         f"Tests import internal {_WORKTREES_PREFIX} submodules outside fault-injection allowlist: "
         f"{unexpected_tests}"
+    )
+    stale_allowlist = sorted(_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST - test_internal)
+    assert not stale_allowlist, (
+        f"Remove stale entries from _WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST: {stale_allowlist}"
     )
 
 
@@ -837,20 +937,15 @@ def test_worktrees_subpackage_has_no_module_cycles_or_private_leaks(
     assert len(worktree_modules) > 1, f"{_WORKTREES_PREFIX} must be a multi-module subpackage"
 
     cycles = [
-        sorted(scc)
-        for scc in _module_sccs(production_source.dependencies)
-        if scc & worktree_modules
+        list(scc)
+        for scc in import_graph.module_sccs(production_source.dependencies)
+        if len(scc) > 1 and set(scc) & worktree_modules
     ]
     assert not cycles, f"Module cycles involving {_WORKTREES_PREFIX}: {cycles}"
 
     private_leaks = [
-        f"{dep.source} -> {dep.target}.{name} ({dep.path.name}:{dep.line})"
-        for dep in production_source.dependencies
-        if (dep.source in worktree_modules or dep.target in worktree_modules)
-        and dep.source != dep.target
-        for name in dep.names
-        if name.startswith("_")
-        and not name.startswith("__")
-        and f"{dep.target}.{name}" not in known_modules
+        f"{user}:{line} -> {owner}.{name}"
+        for user, line, name, owner in test_private_name_ratchet._source_sites()
+        if user in worktree_modules or owner in worktree_modules
     ]
     assert not private_leaks, f"Private-name leaks involving {_WORKTREES_PREFIX}: {private_leaks}"

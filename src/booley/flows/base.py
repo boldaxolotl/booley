@@ -23,11 +23,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 from urllib.parse import urlsplit
 
+from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
 from booley.evidence.acceptance import PairedProjectBaseline
-from booley.flows import execution, job_resources
+from booley.flows import job_resources
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.cli_selection import CliInvocation
@@ -292,8 +293,8 @@ class FlowMechanics:
         from booley.core.booley_layout import BooleyLayoutError
 
         try:
-            execution.flow_enabled(self.name, Path(self.args.work_dir))
-        except (execution.FlowConfigError, BooleyLayoutError) as exc:
+            flow_enabled(self.name, Path(self.args.work_dir))
+        except (FlowConfigError, BooleyLayoutError) as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=str(exc))
         return None
 

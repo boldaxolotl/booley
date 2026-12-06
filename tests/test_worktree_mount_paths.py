@@ -24,7 +24,7 @@ def _host_git_supports_relative_paths() -> bool:
 
 @pytest.fixture
 def linked_versioned_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A linked worktree of a Versioned Project asking Git for relative worktree pointers."""
+    """A linked worktree of a Project with a Versioned Booley Directory asking Git for relative worktree pointers."""
     isolate_git(tmp_path, monkeypatch)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     reset_cache()
@@ -58,17 +58,24 @@ def test_relative_metadata_needs_git_2_48(
     reply: str | OSError,
     relative: bool,
 ) -> None:
-    if relative and not _host_git_supports_relative_paths():
-        pytest.skip("host git < 2.48 cannot write relative worktree pointers")
-    answer_git_version(monkeypatch, reply)
+    commands = answer_git_version(monkeypatch, reply)
 
     prepared = prepare_worktree(linked_versioned_worktree)
 
     assert prepared is not None and prepared.booley_dir.created
-    gitdir = (
-        (linked_versioned_worktree / ".booley" / ".git")
-        .read_text(encoding="utf-8")
-        .strip()
-        .removeprefix("gitdir: ")
+    add_commands = [cmd for cmd in commands if "worktree" in cmd and "add" in cmd]
+    assert len(add_commands) == 1
+    cmd = add_commands[0]
+    has_override = any(
+        cmd[index : index + 2] == ["-c", "worktree.useRelativePaths=false"]
+        for index in range(len(cmd) - 1)
     )
-    assert bool(_ABSOLUTE_POINTER.match(gitdir)) is (not relative)
+    assert has_override is (not relative)
+    if _host_git_supports_relative_paths():
+        gitdir = (
+            (linked_versioned_worktree / ".booley" / ".git")
+            .read_text(encoding="utf-8")
+            .strip()
+            .removeprefix("gitdir: ")
+        )
+        assert bool(_ABSOLUTE_POINTER.match(gitdir)) is (not relative)
