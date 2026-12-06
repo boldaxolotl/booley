@@ -10,14 +10,12 @@ Simulation Campaign as Simulation Record. Its other decisions stand.
 
 `SimulateFlow` remains the CLI and immediate-presentation adapter and publishes
 each Campaign Outcome's `simulation.json` projection.
-A deep `SimulationCampaign` module owns the immutable workload plan, Simulator Bundle,
-scheduling, per-work-item durability, aggregation, and explicit resume. An
-immutable `manifest.json` and immutable terminal work-item results are the
+A deep `SimulationCampaign` module owns the immutable workload plan, Simulator
+Bundle, scheduling, per-work-item persistence, aggregation, and explicit resume.
+An immutable `manifest.json` and immutable terminal work-item results are the
 authority; replaceable summaries and `simulation.json` are projections. This
 supersedes ADR 0058's placement of campaign policy in `SimulateFlow` while
-retaining its normalized simulator-adapter seam and evidence contract
-(authenticated at launch and reuse; trusted on read, amended 2026-10-21, see
-Amendments).
+retaining its normalized simulator-adapter seam and evidence contract.
 
 ## Considered Options
 
@@ -38,23 +36,37 @@ run, and continues the record only when that plan's workload matches the
 recorded one, comparing only the resumed Target's Tests. The continued record
 keeps its id, creation time and origin. The workload includes the checkout's
 location and the simulator found on the search path, so a moved checkout or
-another simulator refuses. A record with Cycle Count baseline
-prerequisites never resumes. Ordinary HDL tests are independently resumable;
-Cocotb and coverage initially publish coarser work-item results that match
-their real execution granularity. Durable evidence precedes terminal results,
-and terminal results precede the `simulation.json` projection. These read-side
-re-validations of records Booley wrote are deliberately absent: readers do not
-re-authenticate earlier attempts' Pre-Sim evidence, re-hash a nested Coverage
-Record, or refuse a record file for extra hard links or for changing during the
-read, because the Developer Agent can rewrite a record and its digests inside
-the Sandbox.
+another simulator refuses. A record with Cycle Count baseline prerequisites
+never resumes. Ordinary HDL tests are independently resumable; Cocotb and
+coverage initially publish coarser work-item results that match their real
+execution granularity.
 
-## Amendments (2026-10-21)
+Simulation Record store and execution publications, kept-marker updates,
+run-directory retention ledgers, and child-lane preparation use atomic
+temp-and-rename replacement without `fsync` and standard directory creation so
+process death cannot expose torn files. Attempt and parent ownership markers
+use direct writes without `fsync` so partial-write prefix recovery stays
+intact. Per-attempt power-loss `fsync` durability is omitted in the Simulation
+Record package because it adds I/O without protecting against a Developer Agent
+inside the Sandbox; shared runtime execution-record updates and runtime-input
+staging keep their own persistence contracts. Record evidence precedes terminal
+results, and terminal results precede the `simulation.json` projection.
 
-Recorded while implementing issue #1745. Campaign evidence is authenticated
-when a Simulator Bundle is launched (in place, before launch and after the
-process tree is dead) or reused, and trusted on read. A scan decodes each work
-item's final attempt and result and binds them by attempt ID and ordinal. It
-does not re-read the build or bundle chain or re-hash evidence files.
-Retention owns the files a completed attempt's result names and its
-Booley-written build trees.
+Simulator Bundle verification runs in place on recovery or initial verification
+with full SHA-256 hashing, and again before launch and after process-tree exit.
+Each Simulation Result records the bundle manifest digest alongside the
+pre-launch and post-exit inventory digests and post-exit verification status.
+Within one process, read-only bundle artifacts avoid redundant per-attempt
+re-hashing by matching an in-process stat stamp, while writable bundle manifest
+and build-evidence JSON files (whenever present) are always hashed
+unconditionally. This targets unintended mutation by a running simulator or EDA
+tool rather than an adversary inside the Sandbox (note: Windows creation
+timestamps do not record POSIX inode metadata changes).
+
+On read, a scan decodes each work item's final attempt and result and binds them
+by attempt ID and ordinal without re-reading the build or bundle chain or
+re-hashing evidence files. Readers do not re-authenticate earlier attempts'
+Pre-Sim evidence, re-hash a nested Coverage Record, or refuse a record file for
+extra hard links or for changing during the read, because the Developer Agent
+can rewrite a record and its digests inside the Sandbox. Retention owns the
+files a completed attempt's result names and its Booley-written build trees.
