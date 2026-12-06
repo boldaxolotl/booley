@@ -82,7 +82,7 @@ def test_maximum_selection_uses_large_sidecar_and_bounded_report_preview(tmp_pat
     # Private seam: the per-record ``test_names[:8]`` cut and the 16 MiB sidecar have no public
     # entry below a full ``SimulateFlow`` run of 4,000 Tests.
     from booley.flows.sim.pre_sim_presentation import pre_sim_projection
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
 
     names = tuple(f"test{index:04d}" + "x" * 504 for index in range(4000))
 
