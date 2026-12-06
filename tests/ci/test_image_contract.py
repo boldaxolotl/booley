@@ -96,6 +96,37 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     for contract in (standard, riscv):
         assert f"/usr/local/libexec/booley/{retired_hook}.py" in contract["absent_paths"]
         assert f"/usr/local/libexec/booley/{retired_hook}.py" not in contract["required_paths"]
+        for pruned in (
+            "/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host",
+            "/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-musl",
+        ):
+            assert pruned in contract["absent_paths"], pruned
+        for kept in (
+            "/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg",
+            "/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so",
+            "/opt/t3code/node_modules/@transcribe-cpp",
+            "/opt/t3code/node_modules/@cursor",
+        ):
+            assert kept in contract["required_paths"], kept
+        retained_probe = next(
+            (
+                probe
+                for probe in contract["probes"]
+                if probe["name"] == "T3 Code and Codex retained helpers"
+            ),
+            None,
+        )
+        assert retained_probe is not None
+        for token in (
+            "t3 --version",
+            "t3 policy check /etc/t3code/policy.json",
+            "codex-path/rg --version",
+            "@transcribe-cpp",
+            "@cursor",
+            "*.wasm",
+            "*.woff2",
+        ):
+            assert token in retained_probe["command"], token
     for policy in ("claude-managed-settings.json", "codex-requirements.toml", "Dockerfile.base"):
         assert retired_hook not in (DOCKER_DIR / policy).read_text(encoding="utf-8"), policy
 

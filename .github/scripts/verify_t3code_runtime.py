@@ -15,15 +15,21 @@ Claude and Codex. Standard library only: the image's Python runs it without Bool
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import http.cookiejar
 import json
 import os
 import pwd
 import re
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -32,6 +38,10 @@ _INSTALLED_POLICY = "/etc/t3code/policy.json"
 _PAIRING_BASE_URL = "http://127.0.0.1:3780"
 _READY = "T3 Code server is ready."
 _COMMAND_TIMEOUT_S = 60
+_CANARY_PATH = "rtl/booley_fff_canary.sv"
+_CANARY_QUERY = "booley_fff_canary"
+_LISTENING = re.compile(r"Listening on http://127\.0\.0\.1:(?P<port>\d+)")
+_WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _HEADER = re.compile(r"Managed by (?P<organization>.+) \((?P<path>.+), fingerprint \w+\)\.")
 _SETTING = re.compile(r"\s+(?P<key>\w+) = (?P<value>.+?)(?P<locked> \(locked\))?")
 _LOADED = re.compile(r"The running server \(.*\) loaded this policy\.")
@@ -148,7 +158,7 @@ def _expires_in_future(value: object) -> bool:
         return False
 
 
-def _check_pairing(root: Path) -> dict[str, Any]:
+def _check_pairing(root: Path) -> tuple[dict[str, Any], str]:
     result = run_t3(
         *["auth", "pairing", "create", "--base-dir", str(root / "home"), "--ttl", "5m"],
         *["--base-url", _PAIRING_BASE_URL, "--json"],
@@ -165,14 +175,189 @@ def _check_pairing(root: Path) -> dict[str, Any]:
             "(output withheld: it may hold a token)",
         )
     link = re.escape(_PAIRING_BASE_URL) + r"/pair#token=\S+"
-    problems = []
+    problems: list[str] = []
     if not re.fullmatch(link, str(pairing.get("pairUrl"))):
         problems.append(f"pairUrl is not {_PAIRING_BASE_URL}/pair#token=<token>")
     if not _expires_in_future(pairing.get("expiresAt")):
         problems.append("expiresAt is not a time in the future")
+    credential = pairing.get("credential")
+    if not isinstance(credential, str) or not credential:
+        problems.append("credential is missing or empty")
     if problems:
         fail("t3 auth pairing create is not in the form session up reads", "\n".join(problems))
-    return {"keys": sorted(pairing), "expiresAt": pairing["expiresAt"]}
+    assert isinstance(credential, str)
+    return {"keys": sorted(pairing), "expiresAt": pairing["expiresAt"]}, credential
+
+
+def _listening_port(log: Path) -> int:
+    text = log.read_text(encoding="utf-8", errors="replace")
+    match = _LISTENING.search(text)
+    if match is None:
+        fail("T3 Code did not log a loopback listening port", text)
+    return int(match["port"])
+
+
+def _ws_ticket(port: int, credential: str) -> str:
+    jar = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar)
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        req1 = urllib.request.Request(
+            f"{base}/api/auth/browser-session",
+            data=json.dumps({"credential": credential}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req1, timeout=_COMMAND_TIMEOUT_S):
+            pass
+        req2 = urllib.request.Request(
+            f"{base}/api/auth/websocket-ticket/rpc",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with opener.open(req2, timeout=_COMMAND_TIMEOUT_S) as resp:
+            payload: Any = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        fail("T3 Code file search auth failed", str(exc))
+    ticket = payload.get("ticket") if isinstance(payload, dict) else None
+    if not isinstance(ticket, str) or not ticket:
+        fail("T3 Code file search auth failed", "missing websocket ticket")
+    return ticket
+
+
+def _ws_read_exact(sock: socket.socket, buf: bytearray, count: int) -> bytes:
+    while len(buf) < count:
+        chunk = sock.recv(4096)
+        if not chunk:
+            fail("T3 Code file search WebSocket closed unexpectedly", "")
+        buf.extend(chunk)
+    out = bytes(buf[:count])
+    del buf[:count]
+    return out
+
+
+def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
+    mask = os.urandom(4)
+    length = len(payload)
+    if length < 126:
+        header = struct.pack("!BB", 0x80 | opcode, 0x80 | length)
+    elif length < 65536:
+        header = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, length)
+    else:
+        header = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, length)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(header + mask + masked)
+
+
+def _ws_recv_frame(sock: socket.socket, buf: bytearray) -> tuple[int, bool, bytes]:
+    hdr = _ws_read_exact(sock, buf, 2)
+    fin = bool(hdr[0] & 0x80)
+    opcode = hdr[0] & 0x0F
+    masked = bool(hdr[1] & 0x80)
+    length = hdr[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _ws_read_exact(sock, buf, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _ws_read_exact(sock, buf, 8))[0]
+    mask = _ws_read_exact(sock, buf, 4) if masked else None
+    payload = _ws_read_exact(sock, buf, length)
+    if mask is not None:
+        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    return opcode, fin, payload
+
+
+def _ws_handshake(sock: socket.socket, port: int, ticket: str) -> bytearray:
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    expected_accept = base64.b64encode(
+        hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
+    ).decode("ascii")
+    request = (
+        f"GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1\r\n"
+        f"Host: 127.0.0.1:{port}\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    sock.sendall(request.encode("ascii"))
+    raw = bytearray()
+    while b"\r\n\r\n" not in raw:
+        chunk = sock.recv(4096)
+        if not chunk:
+            fail("T3 Code file search WebSocket handshake closed", "")
+        raw.extend(chunk)
+    sep = raw.index(b"\r\n\r\n")
+    head_lines = raw[:sep].decode("utf-8", errors="replace").split("\r\n")
+    status_line = head_lines[0] if head_lines else ""
+    headers = {
+        k.lower(): v.strip()
+        for line in head_lines[1:]
+        if ":" in line
+        for k, v in [line.split(":", 1)]
+    }
+    if " 101 " not in status_line or headers.get("sec-websocket-accept") != expected_accept:
+        fail("T3 Code file search WebSocket handshake rejected", status_line)
+    return bytearray(raw[sep + 4 :])
+
+
+def _ws_search_entries(port: int, ticket: str, project: Path, query: str) -> dict[str, Any]:
+    deadline = time.monotonic() + _COMMAND_TIMEOUT_S
+    request_msg = json.dumps(
+        {
+            "_tag": "Request",
+            "id": "1",
+            "tag": "projects.searchEntries",
+            "payload": {"cwd": str(project), "query": query, "limit": 10},
+            "headers": [],
+        }
+    ).encode("utf-8")
+    with socket.create_connection(("127.0.0.1", port), timeout=_COMMAND_TIMEOUT_S) as sock:
+        buf = _ws_handshake(sock, port, ticket)
+        _ws_send_frame(sock, 0x1, request_msg)
+        chunks: list[bytes] = []
+        while time.monotonic() < deadline:
+            sock.settimeout(max(0.1, deadline - time.monotonic()))
+            opcode, fin, payload = _ws_recv_frame(sock, buf)
+            if opcode == 0x9:
+                _ws_send_frame(sock, 0xA, payload)
+                continue
+            if opcode == 0x8:
+                fail("T3 Code file search WebSocket closed before reply", "")
+            if opcode in (0x0, 0x1):
+                chunks.append(payload)
+                if fin:
+                    msg: Any = json.loads(b"".join(chunks).decode("utf-8"))
+                    chunks.clear()
+                    if (
+                        isinstance(msg, dict)
+                        and msg.get("_tag") == "Exit"
+                        and msg.get("requestId") == "1"
+                    ):
+                        return msg
+    fail("T3 Code file search timed out waiting for reply", "")
+
+
+def _check_file_search(project: Path, port: int, credential: str) -> dict[str, Any]:
+    ticket = _ws_ticket(port, credential)
+    reply = _ws_search_entries(port, ticket, project, _CANARY_QUERY)
+    exit_obj: Any = reply.get("exit")
+    if not isinstance(exit_obj, dict) or exit_obj.get("_tag") != "Success":
+        fail("T3 Code file search failed", json.dumps(reply, sort_keys=True))
+    value: Any = exit_obj.get("value")
+    raw_entries: Any = value.get("entries") if isinstance(value, dict) else None
+    if not isinstance(raw_entries, list):
+        fail("T3 Code file search returned invalid entries", json.dumps(reply, sort_keys=True))
+    paths = sorted(
+        entry["path"]
+        for entry in raw_entries
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str)
+    )
+    if _CANARY_PATH not in paths:
+        fail(f"T3 Code file search did not find {_CANARY_PATH}", json.dumps(paths))
+    return {"query": _CANARY_QUERY, "entries": paths}
 
 
 def main() -> int:
@@ -188,13 +373,21 @@ def main() -> int:
         fail("t3 policy check rejected the installed policy", command_output(check))
     with tempfile.TemporaryDirectory(prefix="t3code-") as tmp:
         root = Path(tmp)
-        (root / "project").mkdir()
+        canary = root / "project" / _CANARY_PATH
+        canary.parent.mkdir(parents=True, exist_ok=True)
+        canary.write_text("module booley_fff_canary; endmodule\n", encoding="utf-8")
         log = root / "serve.log"
         server = start_server(root, log)
         try:
             wait_until_ready(server, log, args.ready_timeout)
             shown = _check_policy_show(root, policy)
-            pairing = _check_pairing(root)
+            pairing, credential = _check_pairing(root)
+            if server.poll() is not None:
+                fail(
+                    f"T3 Code exited during the checks (exit status {server.poll()})",
+                    log.read_text(encoding="utf-8", errors="replace"),
+                )
+            file_search = _check_file_search(root / "project", _listening_port(log), credential)
             if server.poll() is not None:
                 fail(
                     f"T3 Code exited during the checks (exit status {server.poll()})",
@@ -207,6 +400,7 @@ def main() -> int:
         "interfaces": [name for _index, name in socket.if_nameindex()],
         "policy_show": shown,
         "pairing": pairing,
+        "file_search": file_search,
     }
     text = json.dumps(evidence, indent=2, sort_keys=True)
     print(text)

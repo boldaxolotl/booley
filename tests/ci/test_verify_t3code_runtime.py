@@ -109,6 +109,11 @@ _WITHOUT_CONNECT = {k: v for k, v in _LIMITS.items() if k != "connect"}
         ),
         pytest.param({"pairing": "not json"}, "did not print a JSON object", id="pairing-text"),
         pytest.param({"pairing": "[1]"}, "did not print a JSON object", id="pairing-list"),
+        pytest.param(
+            {"search": "missing-gnu"}, "fff native library not found", id="search-missing-gnu"
+        ),
+        pytest.param({"search": "empty"}, "booley_fff_canary.sv", id="search-empty"),
+        pytest.param({"search": "ws-rejected"}, "file search", id="search-ws-rejected"),
     ],
 )
 def test_t3code_runtime_check(tmp_path: Path, fake: dict[str, Any], failure: str) -> None:
@@ -147,6 +152,7 @@ def test_t3code_runtime_check(tmp_path: Path, fake: dict[str, Any], failure: str
         recorded = json.loads(evidence.read_text(encoding="utf-8"))
         assert recorded["policy_show"]["limits"] == _LIMITS
         assert {"pairUrl", "expiresAt"} <= set(recorded["pairing"]["keys"])
+        assert recorded["file_search"]["entries"] == ["rtl/booley_fff_canary.sv"]
     if fake.get("serve") == "hang":
         with pytest.raises(ProcessLookupError):
             os.kill(int((bin_dir / "serve.pid").read_text(encoding="utf-8")), 0)

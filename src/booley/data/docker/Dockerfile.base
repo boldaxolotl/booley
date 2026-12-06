@@ -317,6 +317,12 @@ RUN echo ">>> Installing Node.js ${NODE_VERSION} and exact agent CLIs..." \
     && test "$CLAUDE_GLIBC" -ef "$CLAUDE_ACTIVE" \
     && rm -rf "$CLAUDE_MUSL" \
     && test ! -e "$CLAUDE_MUSL" \
+    && CODEX_VENDOR=/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl \
+    && CODEX_VOICE_HOST="$CODEX_VENDOR/codex-resources/voice/bin/codex-voice-host" \
+    && test -f "$CODEX_VOICE_HOST" \
+    && test -x "$CODEX_VENDOR/codex-path/rg" \
+    && rm -f "$CODEX_VOICE_HOST" \
+    && test ! -e "$CODEX_VOICE_HOST" \
     && ln -s /opt/agent-clis/node_modules/.bin/claude /usr/local/bin/claude \
     && ln -s /opt/agent-clis/node_modules/.bin/codex /usr/local/bin/codex \
     && command -v bwrap \
@@ -346,6 +352,12 @@ RUN t3code_pin() { python3 -I -c 'import json, sys; print(json.load(open(sys.arg
     && install -d -m 0755 /opt/t3code \
     && tar -xzf /tmp/t3code.tar.gz -C /opt/t3code --strip-components=1 --no-same-owner \
     && rm -f /tmp/t3code.tar.gz \
+    && T3_FFF_GNU=/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so \
+    && T3_FFF_MUSL=/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-musl \
+    && test -f "$T3_FFF_GNU" \
+    && test -d "$T3_FFF_MUSL" \
+    && rm -rf "$T3_FFF_MUSL" \
+    && test ! -e "$T3_FFF_MUSL" \
     && printf '%s\n' '#!/bin/sh' 'export NODE_USE_ENV_PROXY=1' 'exec /opt/t3code/t3 "$@"' \
         > /usr/local/bin/t3 \
     && chmod 0755 /usr/local/bin/t3 \
