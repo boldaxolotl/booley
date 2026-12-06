@@ -23,7 +23,7 @@ from booley.flows.sim.record.run_directory import (
 )
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
-from tests.conftest import symlink_or_skip
+from tests.conftest import require_symlinks, symlink_or_skip
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record,
     _resume_until_execution,
@@ -420,6 +420,8 @@ def _killed_with_leftover(
     root: Path, monkeypatch: pytest.MonkeyPatch, reports: Path, booley_toml: str = _TEMPLATED
 ):
     """A killed record plus the owned run directory a SIGKILL during its simulation leaves."""
+    if booley_toml == _OWN:
+        require_symlinks(root)
     reports, manifest, executions = _interrupted_simulation_record(
         root, monkeypatch, booley_toml=booley_toml, report_dir=reports
     )

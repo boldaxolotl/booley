@@ -107,6 +107,7 @@ from booley.flows.sim.config import (
     resolve_sim_build_timeout_ms,
     resolve_sim_timeout_ms,
     resolve_trace_files,
+    shared_literal_run_cwd,
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
@@ -4409,9 +4410,13 @@ def _check_sim_copyto_collisions(
         safe_runtime_relative,
     )
 
+    if shared_literal_run_cwd(root) is None:
+        return
     configured = resolve_run_cwd(root)
     try:
-        if parse_run_cwd_template(configured) or literal_run_cwd_problem(root) is not None:
+        if parse_run_cwd_template(configured):
+            configured = "."
+        if literal_run_cwd_problem(root) is not None:
             return
         run = (root / configured).absolute()
     except (ValueError, OSError):
@@ -4864,6 +4869,22 @@ def _owned_main_verilator_sims(refs: dict) -> list[tuple[str, TargetHandle]]:
     return owned
 
 
+def _effective_dump_run_cwd(root: Path) -> str:
+    """Return the effective run working directory for trace-dump declaration checks."""
+    configured = resolve_run_cwd(root)
+    has_fields = bool(_safe_run_cwd_fields(configured))
+    if shared_literal_run_cwd(root) is not None:
+        return "." if has_fields else configured
+    if has_fields:
+        return configured
+    try:
+        parse_run_cwd_template(configured)
+    except ValueError:
+        return configured
+    run_view_template = ".booley/.runtime/sim-runs/{record}/{test}/{attempt}"
+    return run_view_template if configured == "." else f"{run_view_template}/{configured}"
+
+
 def _check_sim_dump_declared(
     root: Path, refs: dict, _pass: Check, _warn: Check, *, inputs: _CoreAuditInputs
 ) -> None:
@@ -4883,7 +4904,7 @@ def _check_sim_dump_declared(
     if not candidates:
         return
     patterns = resolve_trace_files(root)
-    run_cwd = resolve_run_cwd(root)
+    run_cwd = _effective_dump_run_cwd(root)
     is_template = bool(_safe_run_cwd_fields(run_cwd))
     undeclared: dict[str, list[str]] = {}
     scanned = 0

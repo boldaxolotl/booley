@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -49,8 +48,8 @@ from booley.runtime.endpoint_execution import ExecutionResult
 from booley.targets.catalog import TargetCatalog
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session
+from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import write_sim_preview_project
-from tests.time_budget import hang_guard_s
 
 # Canned simulator processes shared by the record-path tests.
 PASS_PROCESS = SubprocessResult(
@@ -138,12 +137,7 @@ def run_simulation_record_sim(
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     if git and not (tmp_path / ".git").exists():
-        subprocess.run(
-            ["git", "-C", str(tmp_path), "init", "-q"],
-            check=True,
-            timeout=hang_guard_s(),
-            capture_output=True,
-        )
+        run_bounded_child(["git", "-C", str(tmp_path), "init", "-q"], check=True)
     data = write_sim_preview_project(tmp_path, targets)
     for relative, text in (files or {}).items():
         path = tmp_path / relative

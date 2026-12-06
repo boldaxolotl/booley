@@ -124,8 +124,7 @@ it has no measurement yet. A step with no record at all also runs alone. A
 Simulation Record gives each Test Run its own
 [Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so
 its tests run in parallel while their reservations fit; they run one at a time
-only when sharing a run directory (an absolute `run_cwd`, symlink fallback, or
-`--coverage`). A physical-mode ASIC
+under `--coverage` or when attempts share a run directory. A physical-mode ASIC
 synthesis Job lowers its reservation to what OpenROAD needs once Yosys
 finishes. A Target's
 [Pre-Sim Commands](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands)

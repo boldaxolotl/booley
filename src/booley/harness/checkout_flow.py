@@ -77,7 +77,12 @@ from typing import TYPE_CHECKING, Any
 
 from booley.config.flow_enablement import flow_enabled
 from booley.core import sandbox_layout
-from booley.core.booley_dir import BOOLEY_DIR_NAME, contains, resolve_authoritative_booley_dir
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    checkout_runtime_dir,
+    contains,
+    resolve_authoritative_booley_dir,
+)
 from booley.core.booley_layout import validate_environment
 from booley.core.boundary import as_dict, as_float
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
@@ -887,6 +892,7 @@ class PreparedCheckoutFlow:
         try:
             job_records.write_record_strict(record, jobs_root)
             register_job(main, run_id, request.flow)
+            (checkout_runtime_dir(self.checkout) / "commit-export").touch(exist_ok=True)
             process = _launch(
                 request, self.checkout, main, self.report_dir, run_id, log_path, self.environment
             )

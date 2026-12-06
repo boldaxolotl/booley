@@ -17,6 +17,7 @@ from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.request import SimRequest
 from booley.fusesoc import fusesoc_registry
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+from tests.conftest import require_symlinks
 from tests.flows.sim.simulation_record_boundary import (
     PASS_PROCESS,
     Launch,
@@ -533,6 +534,7 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
     default = [planned_default]
     configured = resumed_toml is not None
     if not configured:
+        require_symlinks(tmp_path)
         monkeypatch.setattr(
             "booley.flows.sim.record.flow_planning.own_run_cwd",  # boundary: simulate a release changing the default template
             lambda _root: default[0],
@@ -576,9 +578,10 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
     [(None, True), ("tests/work", True), ("tests/work", False)],
     ids=["own", "literal", "literal-removed-on-resume"],
 )
-def test_resume_under_the_flag_keeps_the_own_run_directory(
+def test_resume_keeps_the_run_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str | None, keep_run_cwd: bool
 ) -> None:
+    require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
     (tmp_path / "tests/work").mkdir(parents=True)

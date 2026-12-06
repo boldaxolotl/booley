@@ -41,6 +41,7 @@ from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
 from tests.booley_checkouts_support import isolate_git
+from tests.conftest import require_symlinks
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
@@ -479,6 +480,8 @@ def test_coverage_timeout_before_design_abort_publishes_aborted_fail(tmp_path: P
 def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: bool, run_cwd: str | None
 ) -> None:
+    if own:
+        require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     native = _RuntimeCheckingExecution()
     native.records_dir = tmp_path / ".booley/.runtime/staged-runtime-inputs"

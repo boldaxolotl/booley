@@ -35,7 +35,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
-from booley.core.booley_dir import BOOLEY_DIR_NAME, main_booley_dir_of, resolve_checkout_booley_dir
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    checkout_runtime_dir,
+    main_booley_dir_of,
+    resolve_checkout_booley_dir,
+)
 from booley.core.booley_dir_parts import (
     BooleyDirClass,
     UnclassifiedBooleyPathError,
@@ -115,6 +120,7 @@ def baseline_worktree(
         dangling = _prepare_baseline_booley_dir(
             project_root, checkout, scratch, export.paired_commit
         )
+        (checkout_runtime_dir(checkout) / "commit-export").touch(exist_ok=True)
         copy_root_fusesoc_ignore(project_root, checkout)
         with job_resources.common_booley_dir_scope(_main_booley_dir(project_root)):
             _run_post_setup(checkout, ref)

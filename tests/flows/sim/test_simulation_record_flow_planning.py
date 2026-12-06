@@ -11,10 +11,11 @@ from booley.flows.sim.execution.contract import SimulationPreview
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
-from tests.conftest import symlink_or_skip
+from tests.conftest import require_symlinks, symlink_or_skip
 
 
 def test_resolved_target_plans_one_private_serial_item_per_exact_test(tmp_path: Path) -> None:
+    require_symlinks(tmp_path)
     project, handle, inspection, preview = _planning_fixture(tmp_path)
     document = _plan(handle, inspection, preview, ("reset", "count"))
     assert "build_timeout" not in repr(document)

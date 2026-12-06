@@ -666,9 +666,9 @@ don't race on shared build files. Set `pre_sim_concurrency = "per-test"` when
 your commands are safe to overlap across different Tests of the same Target.
 
 To reuse Pre-Sim Command output across attempts without writing into the
-checkout, build shared outputs under `$BOOLEY_DIR` (for example
-`$BOOLEY_DIR/.runtime/fw-cache`) and copy or link what the Test reads into
-`$BOOLEY_RUN_CWD`.
+checkout, build shared outputs under `$BOOLEY_DIR/.runtime/pre-sim` (for
+example `$BOOLEY_DIR/.runtime/pre-sim/fw-cache`) and copy or link what the Test
+reads into `$BOOLEY_RUN_CWD`.
 
 For a setup step that runs per checkout rather than before every test, use
 the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.
@@ -676,11 +676,11 @@ the [worktree setup hook](CONFIG.md#worktree-setup-hooks-booleyhooks) instead.
 ## Sim working directory (`[flows.sim].run_cwd`)
 
 By default each simulation attempt runs in its own **Run View** under the
-Booley Directory. Booley links the Project Root's top-level tracked entries
-into that Run View and gives each attempt private directories for its working
-directory and outputs, so a Target's Test Runs run in parallel while their
-memory reservations fit the Memory Budget (`--coverage` still runs Tests one at
-a time).
+Booley Directory. Booley links top-level Project entries except the Booley
+Directory and untracked or ignored top-level files, and gives each attempt its
+own working directory (plus private paths for `copyto` inputs and declared
+trace files), so a Target's Test Runs run in parallel while their memory
+reservations fit the Memory Budget (`--coverage` runs Tests one at a time).
 
 Files the testbench writes stay inside the attempt's Run View instead of the
 Project Root. With `run_cwd` unset, Booley keeps the last run's Run Views and
@@ -703,32 +703,39 @@ there, such as `../fw/…`, work inside the Run View. The directory must already
 exist in every checkout: Booley doesn't create it, so commit a placeholder file
 such as `.gitkeep`.
 
+<details markdown>
+<summary>On Windows</summary>
+
 If symlinks cannot be created in the Booley Directory, Booley warns and falls
 back to running attempts one at a time in the shared directory (the Project
 Root or the literal `run_cwd`).
 
-Other `run_cwd` forms keep their own isolation rules:
+</details>
+
+Other `run_cwd` forms:
 
 - **Templated (`{attempt}`, `{target}`, `{test}`, `{record}`):** e.g.
-    `run_cwd = "runs/{attempt}"`. Booley creates a fresh directory for each
-    attempt, copies only the Target's
-    [`copyto` files](TARGETS.md#design-description-core) into it, and removes
-    it afterwards.
+    `run_cwd = "runs/{attempt}"`. Booley creates the expanded directory, copies
+    only the Target's [`copyto` files](TARGETS.md#design-description-core) into
+    it, and removes it afterwards. Templates with `{attempt}` or `{test}`
+    isolate attempts; templates without either (such as `runs/{target}`) share
+    a directory and run Tests one at a time.
 - **Absolute path:** shared across attempts, so Tests run one at a time.
 
 Because each attempt runs in a Run View under the Booley Directory, a testbench
 must not rely on:
 
-- `../` escaping above the working directory when `run_cwd` is unset.
-- Untracked top-level files created in the Project Root by something else
-    during the run (only tracked entries are linked into the Run View).
-- Writing through a linked top-level directory: those writes reach the checkout
-    and Booley warns naming the Tests that were running.
+- Relative paths with `../` that escape above the Run View.
+- Top-level files created in the Project Root by something else during the run,
+    or untracked top-level files (untracked top-level files are not linked into
+    the Run View).
+- Writing through a linked top-level directory: those writes reach the
+    checkout, and in a run of several Test Runs Booley warns naming the Test
+    Runs that were running.
 
 If your workflow opens `./dump.vcd` or top-level logs in the Project Root by
 habit, open the attempt path printed under `run directories:` in the report
-instead (or pass `--trace` for waveforms). Run `booley doctor` to list stale
-untracked simulation outputs left in the Project Root that can be deleted.
+instead (or pass `--trace` for waveforms).
 
 ## Build reuse
 

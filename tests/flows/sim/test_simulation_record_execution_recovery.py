@@ -50,7 +50,7 @@ from booley.runtime.supervised_execution import (
     supervised_execution_scope,
 )
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
-from tests.conftest import symlink_or_skip
+from tests.conftest import require_symlinks, symlink_or_skip
 from tests.execution_test_support import run_with_recovery_between_read_and_write
 from tests.flows.sim.simulation_record_test_support import (
     _BAD_DIGEST,
@@ -357,6 +357,8 @@ def _project_relative_hook_simulation_record(tmp_path: Path, route: str, configu
 def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, configured: str
 ) -> None:
+    if configured == "own":
+        require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     project, plan, disclosures = _project_relative_hook_simulation_record(
         tmp_path, route, configured

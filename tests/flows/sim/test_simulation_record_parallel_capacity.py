@@ -707,14 +707,8 @@ def test_unsized_memory_admitted_simulation_record_runs_work_items_without_child
     assert [attempt["child_execution_id"] for attempt in attempts] == [None] * 3
 
 
-@pytest.mark.parametrize("cwd", [None, "tests/work"], ids=["unset", "literal"])
-def test_own_run_directories_let_two_items_launch_together(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots, cwd: str | None
-) -> None:
-    """Two items in their own Run Views launch at once, each in its own built directory (#6424)."""
-    project, state = _parallel_environment(tmp_path)
-    require_symlinks(project)
-    isolate_git(tmp_path, monkeypatch)
+def _plan_run_view_record(project: Path, cwd: str | None):
+    """Write an unflagged Git Project with *cwd* and plan its Simulation Record."""
     init_repo(project)
     booley_toml = f'[flows.sim]\nrun_cwd = "{cwd}"\n' if cwd else ""
     (project / ".booley/booley.toml").write_bytes(booley_toml.encode())
@@ -749,7 +743,7 @@ def test_own_run_directories_let_two_items_launch_together(
         parameters={},
         flow_options={},
     )
-    plan = plan_ordinary_hdl_simulation_record(
+    return plan_ordinary_hdl_simulation_record(
         handle=handle,
         inspection=inspection,
         preview=preview,
@@ -760,6 +754,17 @@ def test_own_run_directories_let_two_items_launch_together(
         execution_id="",
         trace=False,
     )
+
+
+@pytest.mark.parametrize("cwd", [None, "tests/work"], ids=["unset", "literal"])
+def test_own_run_directories_let_two_items_launch_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots, cwd: str | None
+) -> None:
+    """Two items in their own Run Views launch at once, each in its own built directory (#6424)."""
+    project, state = _parallel_environment(tmp_path)
+    require_symlinks(project)
+    isolate_git(tmp_path, monkeypatch)
+    plan = _plan_run_view_record(project, cwd)
     run_cwd_doc = cast(dict[str, object], plan.manifest.document["workload"]["run_cwd"])  # type: ignore[index]
     assert run_cwd_doc["kind"] == "own"
     meeting = threading.Barrier(2, timeout=hang_guard_s())

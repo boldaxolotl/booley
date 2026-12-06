@@ -826,7 +826,7 @@ def test_probe_retries_when_concurrent_probe_removes_sim_runs(
 @pytest.mark.parametrize(
     "run_cwd", [pytest.param("runs/{attempt}", id="templated"), pytest.param("abs", id="absolute")]
 )
-def test_no_symlink_probe_when_flag_off_or_non_view_run_cwd(
+def test_no_symlink_probe_for_non_view_run_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str
 ) -> None:
     isolate_git(tmp_path, monkeypatch)
@@ -850,7 +850,7 @@ def test_no_symlink_probe_when_flag_off_or_non_view_run_cwd(
         {"sim": ["t0"]},
         PASS_PROCESS,
         target="sim",
-        files={".booley/booley.toml": toml} if toml else {},
+        files={".booley/booley.toml": toml},
     )
 
     assert run.result.exit_code == 0, run.result.outcome.report_text
@@ -858,6 +858,34 @@ def test_no_symlink_probe_when_flag_off_or_non_view_run_cwd(
     (manifest,) = (tmp_path / "reports").rglob("manifest.json")
     expected_kind = "templated" if run_cwd == "runs/{attempt}" else "literal"
     assert json.loads(manifest.read_bytes())["workload"]["run_cwd"]["kind"] == expected_kind
+
+
+def test_commit_export_builds_run_view_with_git_refused_on_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clean commit exports (booley measure / baseline) build Run Views without calling git."""
+    from booley.core.booley_dir import checkout_runtime_dir
+    from booley.flows.sim.record.own_run_directory import OwnRunDirectory
+    from booley.measurement.environment import write_git_refusal
+
+    require_symlinks(tmp_path)
+    checkout = tmp_path / "export"
+    (checkout / ".booley").mkdir(parents=True)
+    (checkout / "README.md").write_bytes(b"exported\n")
+    (checkout_runtime_dir(checkout) / "commit-export").touch(exist_ok=True)
+    refusal_bin = tmp_path / "refusal-bin"
+    refusal_bin.mkdir()
+    write_git_refusal(refusal_bin)
+    monkeypatch.setenv("PATH", f"{refusal_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    view_dir = tmp_path / "run-view"
+    view_dir.mkdir()
+    OwnRunDirectory(
+        directory=view_dir, project_root=checkout, booley_dir=checkout / ".booley"
+    ).build()
+
+    assert (view_dir / "README.md").is_symlink()
+    assert (view_dir / "README.md").read_bytes() == b"exported\n"
 
 
 def test_dry_run_surfaces_symlink_fallback_warning(

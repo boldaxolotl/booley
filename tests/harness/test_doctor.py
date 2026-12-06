@@ -4245,6 +4245,20 @@ def _open(path, options="[--timing, --exe]", tool="verilator"):
             '["a.vcd", "../b.vcd", "*.fst", "b.vcd"]',
             id="templated",
         ),
+        pytest.param(
+            'trace_files = ["declared.vcd", "/unrelated/sim.vcd"]\n',
+            {"undeclared": _open("sim.vcd"), "declared": _open("declared.vcd")},
+            "sim_undeclared opens sim.vcd",
+            '["declared.vcd", "/unrelated/sim.vcd", "sim.vcd"]',
+            id="run-view-default",
+        ),
+        pytest.param(
+            'run_cwd = "tests/work"\ntrace_files = ["sim.vcd"]\n',
+            {"outside": _open("/proj/tests/work/sim.vcd")},
+            "sim_outside opens /proj/tests/work/sim.vcd",
+            '["sim.vcd", "/proj/tests/work/sim.vcd"]',
+            id="run-view-relative-literal",
+        ),
     ],
 )
 def test_owned_main_dump_declaration(tmp_path, monkeypatch, sim, opens, dumps, fix):
@@ -4752,7 +4766,8 @@ def _copyto_project(tmp_path, monkeypatch, inputs, *, run_cwd):
         + _target("sim_copy", filesets="data", top="dut")
         + _target("lint_copy", flow="lint", filesets="data", top="dut")
     )
-    return _core_project(tmp_path, monkeypatch, files, sim=f'run_cwd = "{run_cwd}"\n')
+    sim = "" if run_cwd is None else f"run_cwd = {json.dumps(run_cwd)}\n"
+    return _core_project(tmp_path, monkeypatch, files, sim=sim)
 
 
 def test_sim_copyto_collision_warns_with_paths_and_remedies(tmp_path, monkeypatch):
@@ -4773,7 +4788,7 @@ def test_sim_copyto_collision_warns_with_paths_and_remedies(tmp_path, monkeypatc
             ),
             "source",
         ),
-        run_cwd=".",
+        run_cwd=str(tmp_path),
     )
     (tmp_path / "collide.mem").write_text("other", encoding="utf-8")
     (tmp_path / "same.mem").write_text("source", encoding="utf-8")
@@ -4802,24 +4817,52 @@ def test_sim_copyto_collision_warns_with_paths_and_remedies(tmp_path, monkeypatc
 @pytest.mark.parametrize(
     ("run_cwd", "setup", "collides"),
     [
-        ("runs", "runs/runtime.mem", True),
+        ("abs:runs", "runs/runtime.mem", True),
         # `{{` is a literal brace in a run_cwd template.
-        ("{{escaped}}", "{{escaped}}/runtime.mem", True),
+        ("abs:{{escaped}}", "{{escaped}}/runtime.mem", True),
+        # Relative literal run_cwd runs in a Run View where copyto destinations are private.
+        ("runs", "runs/runtime.mem", False),
+        # When symlinks fail, unset run_cwd falls back to the shared Project Root.
+        ("symlink-fallback", "runtime.mem", True),
         # A template resolves per run, so a lookalike at the literal path is no collision.
         ("runs/{attempt}", "runs/{attempt}/runtime.mem", False),
         ("{unknown_placeholder}", "runtime.mem", False),
         # The configured cwd is a file; the run-cwd check owns that failure.
-        ("runtime.mem", "runtime.mem", False),
-        (".", "runtime.mem", False),
+        ("abs:runtime.mem", "runtime.mem", False),
+        ("abs:.", "runtime.mem", False),
     ],
-    ids=["literal", "escaped", "template", "unknown-placeholder", "cwd-is-file", "unreadable"],
+    ids=[
+        "literal",
+        "escaped",
+        "run-view-relative",
+        "symlink-fallback",
+        "template",
+        "unknown-placeholder",
+        "cwd-is-file",
+        "unreadable",
+    ],
 )
 def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd, setup, collides):
-    _copyto_project(tmp_path, monkeypatch, {"runtime.mem": "source"}, run_cwd=run_cwd)
+    if run_cwd == "runs":
+        from tests.conftest import require_symlinks
+
+        require_symlinks(tmp_path)
+    effective: str | None = run_cwd
+    if run_cwd == "symlink-fallback":
+        effective = None
+        monkeypatch.setattr(
+            os,
+            "symlink",
+            lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+    elif run_cwd.startswith("abs:"):
+        suffix = run_cwd.removeprefix("abs:")
+        effective = str(tmp_path if suffix == "." else tmp_path / suffix)
+    _copyto_project(tmp_path, monkeypatch, {"runtime.mem": "source"}, run_cwd=effective)
     destination = tmp_path / setup
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text("collision", encoding="utf-8")
-    if run_cwd == ".":
+    if run_cwd == "abs:.":
 
         def unreadable(*_args, **_kwargs):
             raise PermissionError("unreadable input")

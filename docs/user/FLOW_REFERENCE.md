@@ -157,7 +157,7 @@ Simulation runs each Test Run in its own
 [Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so
 tests run in parallel while their memory reservations fit the
 [Memory Budget](CONFIG.md#jobs--concurrency-jobs). When several tests run at
-once, each gets its own progress row and output lines, labelled
+once, each gets its own progress row and output lines, labeled
 `lane=<test>/<attempt>`.
 
 On a terminal, Booley prints the log paths once, on one line, after the verdict.

@@ -206,12 +206,7 @@ def _write_runtime_input_project(
     state = root / ".booley"
     state.mkdir(parents=True)
     if not (root / ".git").exists():
-        subprocess.run(
-            ["git", "-C", str(root), "init", "-q"],
-            check=True,
-            timeout=hang_guard_s(),
-            capture_output=True,
-        )
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
     (state / "booley.toml").write_text("", encoding="utf-8")
     (root / "tb.sv").write_text("module tb; endmodule\n", encoding="utf-8")
     firmware = root / "data" / "firmware.hex"
@@ -1493,12 +1488,7 @@ def stale_icarus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _StaleIcaru
     pytest.importorskip("edalize")
     project, source = _write_stale_compiler_fixture(tmp_path)
     if not (project / ".git").exists():
-        subprocess.run(
-            ["git", "-C", str(project), "init", "-q"],
-            check=True,
-            timeout=hang_guard_s(),
-            capture_output=True,
-        )
+        run_bounded_child(["git", "-C", str(project), "init", "-q"], check=True)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
     return _StaleIcarus(project, source)
 
