@@ -81,7 +81,7 @@ def test_resume_from_a_record_with_an_executable_snapshot_is_refused_before_any_
         raise AssertionError("resume reached execution")
 
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.OrdinaryHdlSerialExecutor.execute", reached
+        "booley.flows.sim.execution.record_executor.SimulationRecordExecutor.execute", reached
     )
 
     result = SimulateFlow().execute(

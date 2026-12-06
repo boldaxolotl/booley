@@ -13,7 +13,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -3276,3 +3276,120 @@ def test_private_launch_falls_back_to_shared_run_directory_when_symlinks_fail(
         == (tmp_path / (run_cwd or ".")).resolve()
     )
     assert any("symlink denied" in rec.message for rec in caplog.records)
+
+
+def _unified_run_invoker(project: Path, *, fail_rc: int = 0) -> Callable[..., SubprocessResult]:
+    fusesoc_invoke = _subprocess_invoker(project)
+
+    def _invoke(cmd: list[str], *, timeout: int, cwd: Path | None = None) -> SubprocessResult:
+        if is_fusesoc_command(cmd):
+            return fusesoc_invoke(cmd, timeout=timeout)
+        script = cmd[-1]
+        token_match = re.search(r"BOOLEY_BUILD_STAGE token=([0-9a-f]+)", script)
+        if token_match is not None:
+            words = shlex.split(script)
+            build_dir = Path(words[words.index("-C") + 1])
+            if not build_dir.is_absolute():
+                build_dir = (cwd or project) / build_dir
+            (build_dir / "acme_lib_runtime_input_1").write_bytes(b"sim-image")
+            return SubprocessResult(
+                returncode=0,
+                stdout=f"BOOLEY_BUILD_STAGE token={token_match.group(1)} rc=0 duration_ms=1\n",
+            )
+        work = launched_work(cmd)
+        result_path = Path(work.adapter_result_path)
+        write_adapter_result(
+            AdapterTransportIdentity(
+                adapter=work.adapter,
+                attempt_token=work.attempt_token,
+                target_identity=work.target_identity,
+                selected_tests=work.tests,
+                result_path=result_path,
+            ),
+            AdapterResult(
+                True,
+                False,
+                0,
+                work.tests,
+                test_results=(AdapterTestResult(name="smoke", verdict="pass"),),
+            ),
+        )
+        return SubprocessResult(returncode=fail_rc, stdout="contradiction" if fail_rc else "")
+
+    return _invoke
+
+
+def test_unified_execution_path_serves_record_and_private_runs(tmp_path: Path) -> None:
+    import importlib.util
+    import uuid
+
+    assert importlib.util.find_spec("booley.flows.sim.execution.record_executor") is not None, (
+        "unified record executor module booley.flows.sim.execution.record_executor is missing"
+    )
+    from booley.flows.endpoint_admission import AdmissionContext
+    from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+    from booley.flows.sim.record.coordinator import SimulationRecordPolicy, WorkExecutionRequest
+    from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
+    from booley.flows.sim.record.store import SimulationRecordStore
+    from booley.flows.test_runs import build_test_run
+
+    project = tmp_path / "project"
+    _write_runtime_input_project(project)
+    catalog = TargetCatalog.build(project)
+    handle = catalog.select("sim", for_flow="sim")
+    invoke = _unified_run_invoker(project)
+    execution = SimulationExecution(invoke=invoke, options=SimulationOptions())
+    plan = plan_ordinary_hdl_simulation_record(
+        handle=handle,
+        inspection=catalog.inspect(handle),
+        preview=execution.preview(handle, NamedTests(("smoke",))),
+        groups=(("smoke",),),
+        required_suite=("smoke",),
+        required_suite_catalog_backed=False,
+        revision="0" * 40,
+        invocation_id=1,
+        execution_id=str(uuid.uuid4()),
+        trace=False,
+    )
+    store = SimulationRecordStore(tmp_path / "record")
+    store.publish_manifest(plan.manifest)
+    manifest = store.load_manifest()
+    work_item = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])[0]
+    attempt_id = str(uuid.uuid4())
+    attempt_ordinal, attempt_dir = store.allocate_attempt_directory(
+        cast(str, work_item["work_item_id"]), attempt_id
+    )
+    request = WorkExecutionRequest(
+        store=store,
+        manifest=manifest,
+        work_item=work_item,
+        attempt_id=attempt_id,
+        attempt_ordinal=attempt_ordinal,
+        attempt_directory=attempt_dir,
+        producer_invocation_id=1,
+        policy=SimulationRecordPolicy(),
+        admission=AdmissionContext(
+            "unmanaged", None, None, "interactive", "", None, lambda: False
+        ),
+        project_root=project,
+        target_handle=handle,
+    )
+    executor = SimulationRecordExecutor(invoke=invoke)
+    executor.prepare_attempt(request)
+    assert executor.execute(request).document["grade"] == "pass"
+
+    private_build = execution.build(handle, build_root=tmp_path / "private-build")
+    assert private_build.handle is not None
+    assert (
+        execution.launch(private_build.handle, (build_test_run("smoke"),)).outcome.verdict
+        == "pass"
+    )
+
+    bad_launch = SimulationExecution(
+        invoke=_unified_run_invoker(project, fail_rc=1), options=SimulationOptions()
+    ).launch(private_build.handle, (build_test_run("smoke"),))
+    assert bad_launch.outcome.infrastructure_failure is not None
+    assert bad_launch.outcome.infrastructure_failure.kind == "adapter_protocol"
+    assert bad_launch.process is not None and bad_launch.process.returncode == 1
+    assert bad_launch.process.stdout == "contradiction"
+    assert bad_launch.adapter is not None and bad_launch.adapter.passed
