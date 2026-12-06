@@ -16,8 +16,9 @@ The sandbox image includes the OpenROAD executable from the official,
 digest-pinned `openroad/ubuntu26.04` OCI artifact. The selected artifact maps
 to OpenROAD 26Q4 source commit
 `c4d317e4fa2398b9880920a1411c20258a2175a9`. Its Corresponding Source
-(excluding build outputs) accompanies the executable
-at `/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.gz`,
+(excluding build/install outputs and regression-fixture data) accompanies the
+executable at
+`/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.xz`,
 with recursive revisions in `source-manifest.json` in the same directory.
 The licenses are `/usr/local/share/doc/openroad/LICENSE` and
 `/usr/local/share/doc/openroad/OpenSTA-LICENSE`. The immutable upstream artifact

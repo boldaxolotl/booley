@@ -18,6 +18,7 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 
 from booley.runtime import dockerfile_syntax
@@ -489,6 +490,107 @@ def test_openroad_uses_verified_oci_artifact() -> None:
         and "| sha256sum" in instruction.value
         for instruction in logical_instructions(dockerfile)
     )
+
+
+_OPENROAD_RETAINED = [
+    "src/rsz/src/Resizer.tcl",
+    "test/regression.bzl",
+    "test/BUILD",
+    "test/CMakeLists.txt",
+    "test/helpers.tcl",
+    "src/web/test/pnpm-lock.yaml",
+    "src/dbSta/test/synthetic_linear.lib",
+    "third-party/abc/src/base/test/test.c",
+    "src/gpl/test/sample.tcl",
+    "LICENSE",
+    "src/sta/LICENSE",
+]
+_OPENROAD_EXCLUDED = [
+    "build/bin/openroad",
+    "install/bin/openroad",
+    "test/sky130hd/fixture.lib",
+    "test/upf_aes.defok",
+    "test/aes_nangate45.v",
+    "src/gpl/test/design.def",
+    "src/sta/liberty/test/cell.lib",
+]
+
+
+def _stage_openroad_runtime(
+    tmp_path: Path, src: Path, archive: Path, verify_run: str, rev: str, ver: str, case: str
+) -> tuple[str, dict[str, str], Path, Path]:
+    doc = tmp_path / "root/usr/local/share/doc/openroad"
+    ubin, lbin = tmp_path / "root/usr/bin", tmp_path / "root/usr/local/bin"
+    for d in (doc, ubin, lbin):
+        d.mkdir(parents=True)
+    shutil.copyfile(archive, doc / archive.name)
+    shutil.copyfile(src / "LICENSE", doc / "LICENSE")
+    shutil.copyfile(src / "src/sta/LICENSE", doc / "OpenSTA-LICENSE")
+    shutil.copyfile(_DOCKER_DIR / "openroad-source-manifest.json", doc / "source-manifest.json")
+    PathToolFake(ubin, "openroad").answer("-version", stdout=f"{ver}\n")
+    PathToolFake(lbin, "yosys").answer("-p", "help read_slang")
+    PathToolFake(lbin, "iverilog").answer("-V")
+    PathToolFake(lbin, "verilator").answer("--version")
+    PathToolFake(lbin, "ldd").answer(stdout="libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n")
+    (lbin / "python3").symlink_to(sys.executable)
+    sha = hashlib.sha256((src / "src/rsz/src/Resizer.tcl").read_bytes()).hexdigest()
+    cmd = (
+        verify_run.replace("/opt/or-tools", str(tmp_path / "root/opt/or-tools"))
+        .replace("/usr/bin/openroad", str(ubin / "openroad"))
+        .replace("/usr/local/bin/", f"{lbin}/")
+        .replace("/usr/local/share/doc/openroad", str(doc))
+    )
+    env = {
+        **os.environ,
+        "PATH": f"{lbin}{os.pathsep}{ubin}{os.pathsep}{os.environ['PATH']}",
+        "OPENROAD_VERSION": "26Q4",
+        "OPENROAD_SOURCE_REF": rev,
+        "OPENROAD_BINARY_VERSION": ver,
+        "OPENROAD_SOURCE_SENTINEL_SHA256": "0" * 64 if case == "bad-sentinel" else sha,
+    }
+    return cmd, env, doc, lbin
+
+
+@pytest.mark.skipif(
+    os.name == "nt" or shutil.which("xz") is None,
+    reason="OpenROAD archive check requires a POSIX shell and xz",
+)
+@pytest.mark.parametrize("case", ["good", "bad-sentinel"])
+def test_openroad_source_archive_excludes_fixtures_and_verifies_xz(
+    tmp_path: Path, case: str
+) -> None:
+    df = _BASE_DOCKERFILE.read_text(encoding="utf-8")
+    runs = [i.value for i in logical_instructions(df) if i.keyword == "RUN"]
+    pack_run = next(r for r in runs if "openroad-source-listing.txt" in r)
+    verify_run = next(r for r in runs if '"${OPENROAD_SOURCE_SENTINEL_SHA256}"' in r)
+    rev = dockerfile_syntax.argument_default(df, "OPENROAD_SOURCE_REF")
+    ver = dockerfile_syntax.argument_default(df, "OPENROAD_BINARY_VERSION")
+    src = tmp_path / "OpenROAD"
+    for rel in (*_OPENROAD_RETAINED, *_OPENROAD_EXCLUDED):
+        p = src / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(f"fixture:{rel}\n", encoding="utf-8", newline="\n")
+    (src / "src/cut/test").mkdir(parents=True, exist_ok=True)
+    (src / "src/cut/test/aes_nangate45.v").symlink_to("../../../test/aes_nangate45.v")
+    (src / "src/dbSta/test/helpers.tcl").symlink_to("../../../test/helpers.tcl")
+    pack_cmd = pack_run.replace("/tmp/", f"{tmp_path}/").replace(" /OpenROAD", f" {src}")
+    pack_env = {**os.environ, "OPENROAD_SOURCE_REF": rev}
+    assert run_bounded_child(["sh", "-c", pack_cmd], env=pack_env).returncode == 0
+    archive = tmp_path / f"OpenROAD-{rev}.tar.xz"
+    with tarfile.open(archive, "r:xz") as tar:
+        names = {m.name for m in tar.getmembers()}
+    assert {f"./{p}" for p in (*_OPENROAD_RETAINED, "src/dbSta/test/helpers.tcl")} <= names
+    assert not ({f"./{p}" for p in (*_OPENROAD_EXCLUDED, "src/cut/test/aes_nangate45.v")} & names)
+    cmd, env, doc, lbin = _stage_openroad_runtime(
+        tmp_path, src, archive, verify_run, rev, ver, case
+    )
+    res = run_bounded_child(["sh", "-c", cmd], env=env)
+    assert (res.returncode == 0) is (case == "good"), res.stderr
+    assert (lbin / "openroad").is_symlink() is (case == "good")
+    source_txt = doc / "BOOLEY-SOURCE.txt"
+    assert source_txt.exists() is (case == "good")
+    if case == "good":
+        assert f"Corresponding Source: {doc / archive.name}" in source_txt.read_text("utf-8")
 
 
 _GIT_FETCH_OR_CLONE = re.compile(r"\bgit\s+(?:-c\s+\S+\s+)?(?:fetch|clone)\b")
