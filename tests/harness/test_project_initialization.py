@@ -10,11 +10,11 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
+from booley.core.booley_dir import init_booley_dir_scope, reset_cache
 from booley.harness import init_cmd
 from booley.harness.setup import readiness
 from booley.harness.setup.common import InitContext, StepResult
 from booley.runtime import auth_token
-from booley.runtime.booley_dir import init_booley_dir_scope, reset_cache
 from tests.harness.git_support import git_stdout as _git
 from tests.subprocess_budget import run_bounded_child
 

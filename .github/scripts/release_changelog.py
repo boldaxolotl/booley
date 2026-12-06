@@ -14,6 +14,7 @@ from typing import NamedTuple
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
 
+from booley.core.timefmt import format_human_date
 from booley.runtime.changelog import (
     ChangelogError,
     StableVersion,
@@ -21,7 +22,6 @@ from booley.runtime.changelog import (
     parse_stable_version,
     release_entry,
 )
-from booley.runtime.timefmt import format_human_date
 
 DEFAULT_ROOT = REPOSITORY_ROOT / "CHANGELOG.md"
 UNRELEASED_HEADING = "## Unreleased"

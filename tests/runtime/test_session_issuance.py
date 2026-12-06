@@ -43,6 +43,7 @@ from tests.time_budget import hang_guard_s
 from booley.audit.diagnostic_results import Severity
 from booley.config.host_config import host_config_path
 from booley.config.sandbox import project_image_name
+from booley.core.booley_dir import reset_cache
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
@@ -64,7 +65,6 @@ from booley.runtime import (
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.platform_paths import docker_mount_path
 
 # Issuance fixtures replace PATH with a synthetic launcher directory.

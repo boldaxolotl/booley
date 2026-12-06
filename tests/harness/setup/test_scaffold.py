@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from booley.audit import target_matrix
+from booley.core.booley_dir import init_booley_dir_scope, reset_cache
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.fusesoc_registry import core_schema_errors, read_core
 from booley.harness import doctor, init_cmd
@@ -29,7 +30,6 @@ from booley.harness.setup.scaffold import (
     step_scaffold,
 )
 from booley.runtime import devcontainer as dc
-from booley.runtime.booley_dir import init_booley_dir_scope, reset_cache
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
 from tests.conftest import symlink_or_skip

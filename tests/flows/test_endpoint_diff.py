@@ -11,8 +11,8 @@ def pinned_project_root() -> None:
 
 
 def _detached_data_config(tmp_path, monkeypatch, text):
+    from booley.core.booley_dir import reset_cache
     from booley.runtime import shared_infra
-    from booley.runtime.booley_dir import reset_cache
 
     data = tmp_path / ".booley"
     data.mkdir()

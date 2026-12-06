@@ -15,8 +15,8 @@ from booley.config.gateway import (
     gateway_settings_from_env,
 )
 from booley.core import atomic_files
+from booley.core.booley_dir import resolve_booley_dir, resolve_common_booley_dir
 from booley.runtime import auth_token, health, incontainer_setup
-from booley.runtime.booley_dir import resolve_booley_dir, resolve_common_booley_dir
 
 
 def launch_auto_doctor(project_root: Path | None = None) -> str:

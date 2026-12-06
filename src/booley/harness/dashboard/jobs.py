@@ -13,11 +13,11 @@ from typing import NamedTuple
 
 from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 from booley.core.boundary import as_dict, as_float
+from booley.core.timefmt import parse_timestamp
 from booley.harness import standalone_job
 from booley.runtime import job_records
 from booley.runtime.handles import HandleStore, job_handle_expired
 from booley.runtime.job_observation import JobObservation, JobObserver
-from booley.runtime.timefmt import parse_timestamp
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TARGET_AWARE_FLOWS, FuseSocError
 

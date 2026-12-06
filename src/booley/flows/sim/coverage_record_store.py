@@ -13,8 +13,8 @@ from pathlib import Path
 
 from booley.core.atomic_files import atomic_write_once
 from booley.core.boundary import BoundaryError, require_dict, require_int, require_str
+from booley.core.directories import make_directories
 from booley.core.sandbox_layout import canonical_project_alias_path
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.regular_file import open_regular_nofollow
 
 from .coverage_json import (

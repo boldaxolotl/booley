@@ -41,6 +41,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
 from booley.flows.eda_failures import FailureKind, new_attempt_token, render_failure_marker
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth.backends.openroad import reporting as openroad_reporting
@@ -51,7 +52,6 @@ from booley.flows.synth.mode import SynthMode, runs_openroad
 from booley.flows.synth.timing import StaTimingConfig
 from booley.flows.synth.warnings import SynthDiagnostics, parse_synth_diagnostics
 from booley.flows.target_parameters import ParameterValue
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.platform_paths import posix_relpath
 
 # Bounded log tail echoed by a failing make recipe so the actionable

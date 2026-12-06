@@ -8,9 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.core.timefmt import rfc3339_from_epoch
 from booley.mcp import server
 from booley.runtime import handles, job_records
-from booley.runtime.timefmt import rfc3339_from_epoch
 from tests.time_budget import hang_guard_s
 from tests.uvicorn_support import capture_serving
 

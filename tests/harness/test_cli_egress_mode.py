@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime.booley_dir import reset_cache
+from booley.core.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.booley_cli_support import record_dispatch, run_booley
 from tests.sandbox_venue_fake import place

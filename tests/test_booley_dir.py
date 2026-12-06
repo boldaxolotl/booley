@@ -9,8 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.commit_policy.policy import checkout_booley_dir
-from booley.core.booley_layout import BooleyLayoutError, layout_metadata
-from booley.runtime.booley_dir import (
+from booley.core.booley_dir import (
     booley_dir_for_init,
     checkout_booley_dir_relative_to,
     checkout_runtime_dir,
@@ -22,6 +21,7 @@ from booley.runtime.booley_dir import (
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
 )
+from booley.core.booley_layout import BooleyLayoutError, layout_metadata
 from booley.runtime.checkout_role import SourceCheckoutProjectError
 from tests.booley_checkouts_support import (
     commit_all,
@@ -523,7 +523,6 @@ class TestCheckoutOwnBooleyDir:
     def test_checkout_local_helpers_and_outside_error_are_removed(self, tmp_path: Path) -> None:
         from booley.core import booley_dir as core_booley_dir
         from booley.measurement import run_key
-        from booley.runtime import booley_dir as runtime_booley_dir
         from booley.runtime import git as runtime_git
 
         removed = (
@@ -534,16 +533,6 @@ class TestCheckoutOwnBooleyDir:
                     "own_booley_dir",
                     "own_booley_dir_relative",
                     "booley_dir_relative",
-                    "own_booley_dir_repo_path",
-                    "in_checkout_booley_dir",
-                ),
-            ),
-            (
-                runtime_booley_dir,
-                (
-                    "BooleyDirOutsideCheckoutError",
-                    "own_booley_dir",
-                    "own_booley_dir_relative",
                     "own_booley_dir_repo_path",
                     "in_checkout_booley_dir",
                     "sandbox_booley_dir",

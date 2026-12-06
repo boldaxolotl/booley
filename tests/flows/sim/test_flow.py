@@ -122,8 +122,8 @@ def _preview(
 
     *targets* maps each selector to its configured Tests (empty: none configured).
     """
+    from booley.core.booley_dir import reset_cache
     from booley.flows.sim.request import SimRequest
-    from booley.runtime.booley_dir import reset_cache
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     data = write_sim_preview_project(tmp_path, targets)

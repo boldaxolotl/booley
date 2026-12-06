@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.harness import booley as cli
 from booley.harness.terminal_status import section_header
 from booley.presentation import colors
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.booley_cli_support import actions, root_parser, run_booley
 from tests.harness.doctor_run_support import write_project

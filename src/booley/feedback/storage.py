@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from booley.runtime.booley_dir import BOOLEY_DIR_NAME, resolve_common_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_common_booley_dir
 from booley.runtime.checkout_role import is_booley_source_checkout
 from booley.runtime.git import git_common_dir
 

@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING
 
+from booley.core.directories import make_directories
 from booley.core.file_hash import file_sha256_and_size
 from booley.flows.artifact_durability import durable_copy, durable_directory
 from booley.flows.sim.staged_input_ledger import StagedInputLedger, leftover_message
-from booley.runtime.filesystem_utils import make_directories
 
 if TYPE_CHECKING:
     from booley.fusesoc.fusesoc_registry import ResolvedTarget

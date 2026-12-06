@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.flows.baseline_worktree import baseline_worktree
 from booley.fusesoc import fusesoc_registry, selftest_overlay, target_inspection
 from booley.harness import doctor
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.project_repositories import paired_project_repository
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (

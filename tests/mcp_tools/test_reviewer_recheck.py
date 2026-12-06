@@ -16,9 +16,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from booley.core.booley_dir import resolve_common_booley_dir
 from booley.mcp.base import McpToolResult
 from booley.mcp.server import _params_to_argv
-from booley.runtime.booley_dir import resolve_common_booley_dir
 from booley.specialists.reviewer import ReviewerSpecialist
 from tests.agent_call_fake import install_agent
 

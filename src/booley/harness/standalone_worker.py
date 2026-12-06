@@ -23,6 +23,7 @@ from pathlib import Path
 from booley.config.settings import set_agent_settings, worktree_agent_settings
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.boundary import BoundaryError, require_dict, require_list, require_str
+from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.harness.standalone_job import (
     RUN_ID_ENV,
     STANDALONE_TIMEOUT_S,
@@ -36,7 +37,6 @@ from booley.harness.standalone_job import (
 from booley.runtime import detached_job, job_records
 from booley.runtime.handles import register_job
 from booley.runtime.heartbeat import reaper_heartbeat
-from booley.runtime.timefmt import compact_utc_now, utc_now_rfc3339
 
 _KINDS = frozenset({"flow", "specialist"})
 # The Dashboard shows only Jobs whose endpoint matches this pattern.

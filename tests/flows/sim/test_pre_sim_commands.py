@@ -192,7 +192,7 @@ def test_unset_or_empty_pre_run_commands_run_nothing(tmp_path: Path, table: str)
 def test_uninitialized_checkout_uses_build_cache_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     reset_cache()
@@ -361,7 +361,7 @@ def test_main_checkout_pre_sim_commands_see_the_main_booley_dir(
 
 
 def test_python_and_pytest_caches_stay_under_project_runtime(tmp_path: Path, monkeypatch) -> None:
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     handle = _handle(tmp_path)
     helper = tmp_path / "project_helper.py"
@@ -655,7 +655,7 @@ def _turn_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, *, flag: bool = True
 ) -> Path:
     """A Project with ``pre_sim_concurrency = setting``, ``sim-run-view`` on or off."""
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     root = tmp_path / "project"
     (root / ".booley").mkdir(parents=True)
@@ -853,7 +853,7 @@ def test_firings_that_need_no_turn_overlap(
         config = tomllib.loads((root / ".booley" / "booley.toml").read_text(encoding="utf-8"))
         (finding,) = audit_flow_tables(config, ()).findings
         assert finding.check_id == "config.flow-knob-ignored"
-        from booley.runtime.booley_dir import checkout_runtime_dir
+        from booley.core.booley_dir import checkout_runtime_dir
 
         assert not (checkout_runtime_dir(root) / "simulation-run-locks" / "pre-sim").exists()
 

@@ -36,7 +36,7 @@ from booley.core.boundary import (
     require_list,
     require_str_value,
 )
-from booley.runtime.filesystem_utils import make_directories
+from booley.core.directories import make_directories
 
 _FST_HEADER_BLOCK = 0
 _FST_HEADER_LENGTH = 329

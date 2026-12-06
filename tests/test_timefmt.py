@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 
 import pytest
 
-from booley.runtime import timefmt
+from booley.core import timefmt
 
 
 @pytest.mark.parametrize(

@@ -13,9 +13,10 @@ from types import SimpleNamespace
 import pytest
 
 import booley
+from booley.core import timefmt
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup.docker_image import remote_tag
-from booley.runtime import host_base_acquisition, project_image, timefmt
+from booley.runtime import host_base_acquisition, project_image
 from booley.runtime import image_lifecycle as lifecycle
 from booley.runtime.docker_capacity import BuildEstimateClass, DockerBuildRequest
 from booley.runtime.image_identity import ImageMetadata

@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from booley.core.atomic_files import Durability, atomic_write_text
-from booley.runtime.filesystem_utils import RemovedDirectoryError
+from booley.core.directories import RemovedDirectoryError
 
 logger = logging.getLogger(__name__)
 

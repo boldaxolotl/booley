@@ -14,11 +14,11 @@ import pytest
 
 import booley
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.harness import auto_doctor, doctor
 from booley.harness import doctor_deep as deep
 from booley.harness.setup import readiness
 from booley.runtime import doctor_stamp, health, health_presentation
-from booley.runtime.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run

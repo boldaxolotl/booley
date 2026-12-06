@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.feedback import findings, render
 from booley.feedback.findings import Finding, append, log_path, read_log
 from booley.harness.setup import cleanup_cli
-from booley.runtime.booley_dir import reset_cache
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.conftest import symlink_or_skip
 from tests.time_budget import scaled

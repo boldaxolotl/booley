@@ -1528,8 +1528,8 @@ def test_goal_spec_arg_ignores_ticket_document(
 def test_unbound_done_findings_do_not_claim_goal_approval(
     agent: ScriptedAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: bool
 ) -> None:
+    from booley.core.booley_dir import reset_cache
     from booley.flows.cli_selection import CliInvocation
-    from booley.runtime.booley_dir import reset_cache
 
     directory = tmp_path / ".booley"
     directory.mkdir()

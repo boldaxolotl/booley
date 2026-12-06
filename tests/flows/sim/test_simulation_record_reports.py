@@ -868,9 +868,7 @@ def test_alias_normalization_precedes_simulation_preparation(
     from booley.flows.sim.mode import SimulationMode
 
     alias, data = project_alias
-    monkeypatch.setattr(
-        "booley.runtime.booley_dir.resolve_checkout_booley_dir", lambda _root: alias
-    )
+    monkeypatch.setattr("booley.core.booley_dir.resolve_checkout_booley_dir", lambda _root: alias)
     flow = SimulateFlow()
     result = flow.execute(
         SimRequest(
@@ -964,7 +962,7 @@ def test_host_run_refuses_reservation_under_symlinked_booley_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reports_name: str
 ) -> None:
     """A symlinked ``.booley`` is refused at reservation for every report root."""
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     project = tmp_path / "project"
     project.mkdir()

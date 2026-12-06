@@ -514,7 +514,7 @@ def test_uninitialized_nested_checkout_is_not_adopted_as_ancestor_project(tmp_pa
 
 @pytest.fixture
 def auth_project(home, monkeypatch):
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     (home / "config").mkdir(mode=0o700)
     project = home / "project"

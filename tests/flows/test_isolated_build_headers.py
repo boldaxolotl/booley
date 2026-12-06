@@ -156,7 +156,7 @@ def _real_fusesoc(monkeypatch: pytest.MonkeyPatch, scratch: Path) -> None:
 
 @pytest.fixture
 def real_fusesoc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     reset_cache()
     scratch = tmp_path.parent / f"{tmp_path.name}-fusesoc"

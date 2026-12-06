@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from booley.audit.project_schema import audit_specialist_table
+from booley.core.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError, as_dict, require_dict
-from booley.runtime.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
 
 
 class EndpointConfigError(ValueError):

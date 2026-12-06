@@ -58,9 +58,11 @@ from mcp.types import Tool as McpSdkTool
 from booley import __version__
 from booley.config.feature_flags import FeatureConfigError, enabled_features, readable_features
 from booley.config.retired import RetiredConfigError, refuse_retired_config
+from booley.core.booley_dir import resolve_booley_dir, resolve_common_booley_dir
 from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME, BooleyLayoutError
 from booley.core.boundary import BoundaryError, require_finite_number
 from booley.core.sandbox_layout import canonical_project_alias_path
+from booley.core.timefmt import format_human_datetime
 from booley.mcp import (
     call_context,
     caller_checkout,
@@ -99,7 +101,6 @@ from booley.mcp.tool_changes import ChangingToolsServer, ToolChanges
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
 from booley.runtime import loopback_http, pid, runtime_context
-from booley.runtime.booley_dir import resolve_booley_dir, resolve_common_booley_dir
 from booley.runtime.build_metadata import format_status_line
 from booley.runtime.checkout_role import SourceCheckoutProjectError
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
@@ -116,7 +117,6 @@ from booley.runtime.mcp_config import (
 )
 from booley.runtime.owned_scratch import sweep_stale_scratch
 from booley.runtime.session_paths import logs_runtime_dir
-from booley.runtime.timefmt import format_human_datetime
 
 if TYPE_CHECKING:
     from mcp.server.context import ServerRequestContext
@@ -427,7 +427,7 @@ def _resolve_transcript_dir(
         from booley.runtime.checkout_role import SourceCheckoutProjectError
 
         try:
-            from booley.runtime.booley_dir import runtime_dir as _project_runtime_dir
+            from booley.core.booley_dir import runtime_dir as _project_runtime_dir
 
             runtime_dir = _project_runtime_dir()
             logger.info(

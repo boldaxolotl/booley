@@ -31,6 +31,7 @@ from fusesoc.vlnv import Vlnv
 
 from booley.core.boundary import as_float, as_int, as_str, require_bool
 from booley.core.build_paths import work_root_for
+from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.evidence.timing import per_clock_from_json, worst_clock
 from booley.flows.cli_help import CliHelp
 from booley.flows.eda_failures import (
@@ -69,7 +70,6 @@ from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.presentation import colors
 from booley.presentation.terminal_table import render_table
 from booley.runtime.platform_paths import posix_relpath
-from booley.runtime.timefmt import format_duration, utc_now_rfc3339
 from booley.targets.parameter_integrity import validate_top_parameter_intent
 
 from .. import artifacts, run_evidence

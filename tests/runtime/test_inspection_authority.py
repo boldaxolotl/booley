@@ -16,10 +16,10 @@ from tests.session_issuance_support import install_trusted_validator
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
+from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import authority
 from booley.runtime import devcontainer as dc
 from booley.runtime import inspection, session_issuance
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 
 

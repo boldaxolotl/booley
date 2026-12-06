@@ -215,7 +215,7 @@ def test_lasting_handle_map_sharing_error_is_a_snapshot_diagnostic(tmp_path, mon
 
 
 def test_dashboard_names_expired_unallocated_job_by_run_id(tmp_path):
-    from booley.runtime.timefmt import rfc3339_from_epoch
+    from booley.core.timefmt import rfc3339_from_epoch
 
     now = 1_800_000_000.0
     root = tmp_path / "job_logs/old/.runtime/jobs"

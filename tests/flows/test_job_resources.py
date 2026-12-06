@@ -19,6 +19,7 @@ from unittest.mock import patch
 
 import pytest
 
+from booley.core.timefmt import rfc3339_from_datetime, utc_now_rfc3339
 from booley.flows import job_resources
 from booley.flows.base import SubprocessResult
 from booley.flows.fpga.flow import FpgaImplFlow
@@ -35,7 +36,6 @@ from booley.runtime.supervised_execution import (
     SupervisedExecutionScope,
     supervised_execution_scope,
 )
-from booley.runtime.timefmt import rfc3339_from_datetime, utc_now_rfc3339
 from tests.flows.test_flow_base import EchoFlow, _flow_env
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
@@ -1164,7 +1164,7 @@ def test_unreadable_history_is_kept_aside(tmp_path, caplog, unreadable):
     first = path.with_name("history.json.unreadable-20261118T000000Z")
     second = path.with_name("history.json.unreadable-20261118T000000Z-2")
 
-    with patch("booley.runtime.timefmt.compact_utc_now", return_value="20261118T000000Z"):
+    with patch("booley.core.timefmt.compact_utc_now", return_value="20261118T000000Z"):
         path.write_bytes(unreadable.encode())
         resource_history.append_records(tmp_path, [_record("a")])
         assert first.is_file()

@@ -10,11 +10,11 @@ from pathlib import Path
 import pytest
 
 from booley.core import sandbox_detection
+from booley.core.booley_dir import init_booley_dir_scope, reset_cache
 from booley.harness import booley as cli
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.runtime import auth_token
-from booley.runtime.booley_dir import init_booley_dir_scope, reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.git_command_fake import GitCommandFake
 from tests.harness.test_project_initialization import HOST_PRIVATE_ENVIRONMENT, _repository_state

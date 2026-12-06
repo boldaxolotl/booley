@@ -22,8 +22,8 @@ import stat
 from collections.abc import Mapping
 from pathlib import Path
 
+from booley.core.timefmt import LOCAL_TIMEZONE_ENV
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV
-from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV
 
 # Spelled out: importing ``runtime.session_issuance`` for one name is far too heavy.
 SANDBOX_IMAGE_ID_ENV = "BOOLEY_SANDBOX_IMAGE_ID"

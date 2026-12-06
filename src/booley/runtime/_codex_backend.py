@@ -24,9 +24,9 @@ from booley.config.gateway import (
     GatewayConfigError,
     gateway_settings_from_env,
 )
+from booley.core.directories import make_directories
 from booley.core.models import AgentArtifactPaths, AgentCallParams, AgentResult
 from booley.core.sandbox_detection import container_marker_file, inside_session_runtime
-from booley.runtime.filesystem_utils import make_directories
 
 from ._codex_live_usage import CodexLiveUsage
 from ._codex_transcript_md import (  # noqa: F401 — re-exported for backward compat

@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.commit_policy import stealth_choice_unset
+from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.core.booley_dir_parts import RETIRED_TICKET_HISTORY_DIR
 from booley.runtime import platform_paths, runtime_context
-from booley.runtime.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_gitignore import project_transient_pattern
 from booley.runtime.project_repositories import is_git_worktree_root, run_git

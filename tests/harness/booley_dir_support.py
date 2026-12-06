@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime.booley_dir import reset_cache
+from booley.core.booley_dir import reset_cache
 
 
 def select_booley_dir(

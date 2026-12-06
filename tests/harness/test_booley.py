@@ -20,10 +20,10 @@ import pytest
 
 import booley
 from booley import __version__
+from booley.core.booley_dir import reset_cache
 from booley.harness import booley as tlr
 from booley.harness import bootstrap_cli, sandbox_stop_warning
 from booley.runtime import health, host_install, job_records
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS

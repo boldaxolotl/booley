@@ -1,4 +1,4 @@
-"""Tests for filesystem_utils: safe_rmtree and replace_file."""
+"""Tests for ``booley.core.directories`` and ``booley.core.sharing_retry``."""
 
 from __future__ import annotations
 
@@ -11,16 +11,14 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.sharing_retry import link_file, write_file_text
-from booley.runtime.filesystem_utils import (
-    RemovedDirectoryError,
-    make_directories,
+from booley.core.directories import RemovedDirectoryError, make_directories, run_roots, safe_rmtree
+from booley.core.sharing_retry import (
+    link_file,
     open_with_sharing_retry,
     read_file_bytes,
     replace_file,
-    run_roots,
-    safe_rmtree,
     unlink_file,
+    write_file_text,
 )
 from tests.host_platform_fake import use_sys_platform
 from tests.sharing_error_support import flaky
@@ -75,7 +73,7 @@ class TestSafeRmtree:
         def failing_rmtree(path, onerror):
             onerror(Path.unlink, str(link), None)
 
-        monkeypatch.setattr("booley.runtime.filesystem_utils.shutil.rmtree", failing_rmtree)
+        monkeypatch.setattr("booley.core.directories.shutil.rmtree", failing_rmtree)
         # The handler retries ``func`` (unlink), which removes the link itself.
         safe_rmtree(d)
 

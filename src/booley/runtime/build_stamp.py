@@ -411,8 +411,8 @@ def write_build_stamp(
     # stale or missing doc or changelog. The copies are Git-ignored, so this never dirties the tree.
     commit = resolve_build_commit(booley_root)
     _render_packaged_copies(booley_root)
+    from booley.core.timefmt import parse_timestamp, rfc3339_from_datetime
     from booley.runtime.image_build_contracts import source_image_build_contracts
-    from booley.runtime.timefmt import parse_timestamp, rfc3339_from_datetime
 
     try:
         commit_time = rfc3339_from_datetime(

@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, ClassVar, cast
 
 from booley.config.project_config import lookup_target_section
+from booley.core.directories import make_directories
 from booley.flows.base import ResultCardLink
 from booley.flows.cli_help import CliHelp
 from booley.flows.display import format_flow_display_label
@@ -72,7 +73,6 @@ from booley.runtime.endpoint_execution import (
     normalize_completion_error,
 )
 from booley.runtime.file_lock import LockContentionError
-from booley.runtime.filesystem_utils import make_directories
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 

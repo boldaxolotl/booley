@@ -18,9 +18,9 @@ from pathlib import Path
 from typing import Final
 
 from booley.core.boundary import as_dict
+from booley.core.timefmt import format_clock, parse_timestamp
 from booley.harness.dashboard.jobs import FINISHED_JOB_STATES, JobView
 from booley.harness.dashboard.run_form import Field, text_words
-from booley.runtime.timefmt import format_clock, parse_timestamp
 
 # The built-in Specialists with a form: every one of them.
 REVIEWER: Final = "reviewer"

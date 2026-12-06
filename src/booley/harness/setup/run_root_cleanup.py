@@ -14,12 +14,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from booley.feedback import findings, materialize
-from booley.runtime.booley_dir import (
+from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
 )
+from booley.feedback import findings, materialize
 
 MARKER = ".booley-setup-run"
 

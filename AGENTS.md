@@ -58,7 +58,7 @@ simulation, synthesis, linting, and measurement workflows.
   Before committing, run the complete Ruff lint command reported by Agent
   Readiness (`ruff.ci-check`) and make it pass; a changed-files-only check is
   insufficient.
-- Keep project-specific content in the directory resolved by `booley.runtime.booley_dir`;
+- Keep project-specific content in the directory resolved by `booley.core.booley_dir`;
   framework code must not hardcode project paths or names.
 - Keep implementation plans under `docs/plans/`. Plans are local-only artifacts
   and must not be committed to version control.

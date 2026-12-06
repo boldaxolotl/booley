@@ -306,7 +306,7 @@ def test_actual_reviewer_evidence_keeps_versioned_project_clean(
     payload: dict[str, Any],
     code: int,
 ) -> None:
-    from booley.runtime import booley_dir
+    from booley.core import booley_dir
     from tests.project_runtime_git_support import assert_clean, initialize_repository
 
     data = project / ".booley"
