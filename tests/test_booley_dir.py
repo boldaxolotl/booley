@@ -10,6 +10,7 @@ import pytest
 
 from booley.commit_policy.policy import checkout_booley_dir
 from booley.core.booley_layout import BooleyLayoutError, layout_metadata
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.runtime.booley_dir import (
     booley_dir_for_init,
     checkout_booley_dir_relative_to,
@@ -22,7 +23,6 @@ from booley.runtime.booley_dir import (
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
 )
-from booley.runtime.checkout_role import SourceCheckoutProjectError
 from tests.booley_checkouts_support import (
     commit_all,
     init_repo,

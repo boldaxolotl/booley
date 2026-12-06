@@ -8,11 +8,11 @@ import re
 import pytest
 
 from booley.core.boundary import BoundaryError
+from booley.flows.implementation_profiles import validate_ppa_profile
 from booley.flows.synth.backends.openroad import ppa as openroad_ppa
 from booley.flows.synth.backends.yosys import ppa
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.ppa_config import append_ppa_args
-from booley.flows.synth.profiles import validate_ppa_profile
 
 
 @pytest.mark.parametrize(

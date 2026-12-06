@@ -18,9 +18,9 @@ from booley.core.booley_dir_parts import RETIRED_GOALS_DIR
 from booley.core.booley_layout import DOCTOR_TMP_DIR, JOB_LOGS_DIR_NAME, BooleyLayoutError
 from booley.core.boundary import as_str, require_dict, require_list
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.file_lock import nonblocking_file_lock
 from booley.flows.base import ResultCardLink
 from booley.flows.sim import faults
-from booley.runtime.file_lock import nonblocking_file_lock
 from booley.runtime.session_paths import RUNTIME_DIR
 
 _MAX_PROJECTION_BYTES = 2 * 1024 * 1024

@@ -16,9 +16,9 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Literal
 
+from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.core.progress_shape import TERMINAL_PHASES, validate_progress_shape
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
-from booley.runtime.file_lock import release_file_lock, wait_for_file_lock
 from booley.runtime.filesystem_utils import (
     is_transient_read_error,
     make_directories,

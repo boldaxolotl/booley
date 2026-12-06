@@ -43,10 +43,10 @@ from booley.harness.setup.line_endings import LineEndingActionResult as ActionRe
 from booley.harness.setup.line_endings import LineEndingActionState as ActionState
 from booley.harness.setup.line_endings import LineEndingObservation as Observation
 from booley.harness.setup.line_endings import LineEndingObservationCode as ObservationCode
-from booley.harness.setup.plan import InitPlan
 from booley.harness.setup.project_git_hook_bundle import BUNDLE_NAME, build_project_git_hook_bundle
 from booley.harness.setup.project_git_hook_reconcile import step_project_git_hooks
 from booley.runtime.booley_dir import init_booley_dir_scope, reset_cache, resolve_booley_dir
+from booley.runtime.init_plan import InitPlan
 from booley.runtime.sandbox_apply import shell_command
 from tests.conftest import symlink_or_skip
 from tests.harness.booley_dir_support import select_booley_dir

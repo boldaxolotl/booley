@@ -15,8 +15,8 @@ import os
 import sys
 from pathlib import Path
 
+from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core.booley_layout import BooleyLayoutError
-from booley.flows.execution import FlowConfigError, flow_enabled
 from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
 from booley.runtime.project_worktree_pairing import (

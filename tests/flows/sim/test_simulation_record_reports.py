@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from booley.core.file_lock import LockContentionError
 from booley.flows.sim import record_reports
 from booley.flows.sim.coverage_record import CoverageRollup
 from booley.flows.sim.flow import SimulateFlow
@@ -24,7 +25,6 @@ from booley.flows.test_runs import build_test_run
 # Private seam: the MCP reader of report.json is the consumer these regressions pin; it has no
 # public alias.
 from booley.mcp.job_results import _read_report_json
-from booley.runtime.file_lock import LockContentionError
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (

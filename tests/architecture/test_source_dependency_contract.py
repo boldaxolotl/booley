@@ -46,6 +46,33 @@ _SIMULATION_RECORD_SCAN = "simulation-record-storage-types"
 _TARGET_SCAN = "target-mechanics"
 _RECORD_PACKAGE_IMPORT_SCAN = "simulation-record-package-imports"
 _FUNCTION_SCAN = "defined-functions"
+_RETIRED_REEXPORT_SHIM_SCAN = "retired-reexport-shim-imports"
+_RETIRED_REEXPORT_SHIMS: tuple[tuple[str, str, str], ...] = (
+    ("booley.eda.config", "eda.config", "eda/config.py"),
+    ("booley.flows.execution", "flows.execution", "flows/execution.py"),
+    ("booley.flows.synth.profiles", "flows.synth.profiles", "flows/synth/profiles.py"),
+    ("booley.harness.setup.plan", "harness.setup.plan", "harness/setup/plan.py"),
+    ("booley.runtime.checkout_role", "runtime.checkout_role", "runtime/checkout_role.py"),
+    ("booley.runtime.file_lock", "runtime.file_lock", "runtime/file_lock.py"),
+    (
+        "booley.specialists.coverage_input",
+        "specialists.coverage_input",
+        "specialists/coverage_input.py",
+    ),
+)
+_RETIRED_SHIM_MODULES = frozenset(module for module, _, _ in _RETIRED_REEXPORT_SHIMS)
+_RETIRED_SHIM_TEXT_PATTERN = re.compile(
+    r"\b(?:"
+    + "|".join(
+        re.escape(token)
+        for module, _, relative in _RETIRED_REEXPORT_SHIMS
+        for token in (module, relative, relative.removesuffix(".py"))
+    )
+    + r")\b"
+)
+_RETIRED_SHIM_SHORT_PATTERN = re.compile(
+    r"\b(?:" + "|".join(re.escape(short) for _, short, _ in _RETIRED_REEXPORT_SHIMS) + r")\b"
+)
 
 
 @pytest.fixture(scope="module")
@@ -58,6 +85,7 @@ def production_source() -> SourceTreeAnalysis:
             _TARGET_SCAN: _target_mechanics_scan,
             _RECORD_PACKAGE_IMPORT_SCAN: _simulation_record_package_imports,
             _FUNCTION_SCAN: _defined_functions,
+            _RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan,
         },
     )
 
@@ -567,3 +595,118 @@ def test_contract_docstring_names_only_existing_functions(
 
     assert named
     assert sorted(named - set(production_source.findings(_FUNCTION_SCAN))) == []
+
+
+def _is_retired_shim_module(target: str) -> bool:
+    return any(target == shim or target.startswith(f"{shim}.") for shim in _RETIRED_SHIM_MODULES)
+
+
+def _retired_shim_import_scan(module: SourceModule, tree: ast.Module) -> list[str]:
+    return _retired_shim_import_violations(tree, module.name, module.is_package)
+
+
+def _retired_shim_import_violations(tree: ast.Module, module: str, is_package: bool) -> list[str]:
+    """Flag imports targeting a retired shim without requiring the shim file to exist."""
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            violations.extend(
+                f"{module}:{node.lineno}: import {alias.name}"
+                for alias in node.names
+                if _is_retired_shim_module(alias.name)
+            )
+        elif isinstance(node, ast.ImportFrom):
+            imported_from = _resolved_import_from(module, is_package, node)
+            if imported_from is None:
+                continue
+            if _is_retired_shim_module(imported_from):
+                violations.append(f"{module}:{node.lineno}: from {imported_from}")
+                continue
+            violations.extend(
+                f"{module}:{node.lineno}: from {imported_from} import {alias.name}"
+                for alias in node.names
+                if _is_retired_shim_module(f"{imported_from}.{alias.name}")
+            )
+    return violations
+
+
+def _retired_shim_text_references() -> list[str]:
+    this_file = Path(__file__).resolve()
+    arch_root = (_TESTS_ROOT / "architecture").resolve()
+    repo_root = _SOURCE_ROOT.parents[1]
+    hits: list[str] = []
+    for root in (_SOURCE_ROOT, _TESTS_ROOT):
+        for path in sorted(root.rglob("*.py")):
+            if path.resolve() == this_file:
+                continue
+            in_arch = path.resolve().is_relative_to(arch_root)
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if _RETIRED_SHIM_TEXT_PATTERN.search(line) or (
+                    in_arch and _RETIRED_SHIM_SHORT_PATTERN.search(line)
+                ):
+                    hits.append(
+                        f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
+                    )
+    return hits
+
+
+def test_retired_reexport_shims_are_deleted() -> None:
+    existing_files = [
+        relative
+        for _, _, relative in _RETIRED_REEXPORT_SHIMS
+        if (_SOURCE_ROOT / relative).exists()
+    ]
+    importable = [
+        module
+        for module, _, _ in _RETIRED_REEXPORT_SHIMS
+        if importlib.util.find_spec(module) is not None
+    ]
+
+    assert existing_files == [], f"Retired re-export shim files still exist: {existing_files}"
+    assert importable == [], f"Retired re-export shims are still importable: {importable}"
+
+
+def test_retired_reexport_shims_have_no_references(production_source: SourceTreeAnalysis) -> None:
+    prod_imports = list(production_source.findings(_RETIRED_REEXPORT_SHIM_SCAN))
+    tests_analysis = analyze_source_tree(
+        _TESTS_ROOT, {_RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan}
+    )
+    test_imports = list(tests_analysis.findings(_RETIRED_REEXPORT_SHIM_SCAN))
+    text_hits = _retired_shim_text_references()
+
+    assert not prod_imports, "Production code imports retired shims:\n" + "\n".join(prod_imports)
+    assert not test_imports, "Tests import retired shims:\n" + "\n".join(test_imports)
+    assert not text_hits, "References to retired shims remain:\n" + "\n".join(text_hits)
+
+
+@pytest.mark.parametrize(
+    ("source", "module", "is_package", "flagged"),
+    [
+        ("from booley.flows import execution\n", "booley.flows.base", False, True),
+        ("from booley.runtime import file_lock as fl\n", "booley.flows.edam", False, True),
+        ("from .file_lock import try_file_lock\n", "booley.runtime.health", False, True),
+        ("from . import checkout_role\n", "booley.runtime", True, True),
+        ("from ..flows import execution\n", "booley.harness.doctor", False, True),
+        (
+            "from booley.runtime.checkout_role import SourceCheckoutProjectError\n",
+            "booley.mcp.server",
+            False,
+            True,
+        ),
+        ("import booley.eda.config\n", "booley.harness.doctor", False, True),
+        (
+            "from booley.core.file_lock import try_file_lock\n",
+            "booley.runtime.health",
+            False,
+            False,
+        ),
+        ("from .init_plan import InitPlan\n", "booley.runtime.health", False, False),
+    ],
+)
+def test_retired_reexport_shim_import_gate(
+    source: str, module: str, is_package: bool, flagged: bool
+) -> None:
+    """Parent-package, relative, and dotted shim imports are flagged even after files are gone."""
+    violations = _retired_shim_import_violations(ast.parse(source), module, is_package)
+
+    assert bool(violations) is flagged
