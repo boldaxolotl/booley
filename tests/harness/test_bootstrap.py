@@ -16,12 +16,12 @@ from booley.config.host_config import HostConfigError, SandboxHostPolicy
 from booley.harness import bootstrap, bootstrap_cli, init_cmd
 from booley.harness.setup.skills import HostSkillReconciliation
 from booley.runtime import issuance_invalidation
-from booley.runtime.docker_capacity import (
+from booley.runtime.images.docker_capacity import (
     BuildEstimateClass,
     DockerBuildRequest,
     DockerCapacityError,
 )
-from booley.runtime.image_lifecycle import ImageCleanup, Intent, LifecycleResult, Status
+from booley.runtime.images.image_lifecycle import ImageCleanup, Intent, LifecycleResult, Status
 from booley.runtime.skill_links import Outcome, SkillLinkEvent, SkillLinkReport
 from tests.conftest import require_symlinks
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run

@@ -17,7 +17,7 @@ import pytest
 
 from booley.harness import init_cmd
 from booley.runtime import auth_token
-from booley.runtime.image_lifecycle import ImageLifecycleError, LifecycleResult
+from booley.runtime.images import ImageLifecycleError, LifecycleResult
 
 _CLAUDE_LOGIN = {
     "claudeAiOauth": {"accessToken": "a", "refreshToken": "r", "expiresAt": 4102444800000}

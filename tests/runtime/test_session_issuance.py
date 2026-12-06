@@ -57,7 +57,6 @@ from booley.runtime import (
     auth_token,
     inspection,
     issuance_invalidation,
-    project_image,
     session_argv,
     session_refresh,
     session_runtime,
@@ -65,6 +64,7 @@ from booley.runtime import (
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
+from booley.runtime.images import project_image
 from booley.runtime.platform_paths import docker_mount_path
 
 # Issuance fixtures replace PATH with a synthetic launcher directory.

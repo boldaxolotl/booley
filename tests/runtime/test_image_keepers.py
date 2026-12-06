@@ -3,7 +3,7 @@
 from pathlib import Path
 from unittest.mock import Mock
 
-from booley.runtime import image_keepers, image_lifecycle
+from booley.runtime import image_keepers, images
 
 
 def test_forget_cleans_images_of_the_forgotten_root(tmp_path: Path, monkeypatch, caplog):
@@ -33,7 +33,7 @@ def test_forget_cleans_images_of_the_forgotten_root(tmp_path: Path, monkeypatch,
             f"{failed}: deferred (daemon unavailable)",
         )
     )
-    monkeypatch.setattr(image_lifecycle, "cleanup_owned_images", cleanup)
+    monkeypatch.setattr(images, "cleanup_owned_images", cleanup)
     image_keepers.forget_project(project)
     cleanup.assert_called_once_with(forgotten)
     # A tagged image is already in forget's leftover table; no "refresh" wording.

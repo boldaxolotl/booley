@@ -11,7 +11,7 @@ import pytest
 from tests.docs.test_links import _markdown_anchors
 
 from booley.runtime.docs_links import CONTRIBUTOR_DOCS, SITE_DOCS, USER_DOCS, docs_url
-from booley.runtime.packaged_docs import PLAIN_TEXT_TARGETS, SHIPPED_DOCS
+from booley.runtime.images.packaged_docs import PLAIN_TEXT_TARGETS, SHIPPED_DOCS
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_ROOT = REPO_ROOT / "src/booley"
@@ -26,7 +26,7 @@ _REPO_PATH_ALLOWED = {
     # Locates the packaged TROUBLESHOOTING.md mirror on disk.
     "runtime/paths.py",
     # Owns the shipped-doc allowlist and renders the packaged copies, not printed links.
-    "runtime/packaged_docs.py",
+    "runtime/images/packaged_docs.py",
 }
 
 
@@ -183,7 +183,7 @@ def test_sandbox_doc_path_calls_name_shipped_docs() -> None:
 
 def test_metric_driven_development_guide_is_registered_under_get_started() -> None:
     """The guide follows Usage in "Get started", has its published URL, and is packaged."""
-    from booley.runtime.packaged_docs import render_packaged_doc
+    from booley.runtime.images.packaged_docs import render_packaged_doc
 
     files = [doc.file for doc in USER_DOCS]
     entry = USER_DOCS[files.index("METRIC-DRIVEN-DEVELOPMENT.md")]

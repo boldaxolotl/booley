@@ -9,7 +9,7 @@ from pathlib import Path
 from booley.harness import image_lifecycle, init_cmd, nangate_pdk
 from booley.runtime import session_issuance as issuance
 from booley.runtime import session_refresh as runtime_refresh
-from booley.runtime.image_lifecycle import Intent, ProjectImageScope
+from booley.runtime.images import Intent, ProjectImageScope
 from booley.runtime.lifecycle_lock import LifecycleLockError, host_lifecycle_lock
 from booley.runtime.session_admission import Sandbox
 from booley.runtime.session_runtime import SessionError

@@ -15,7 +15,7 @@ from typing import Any, TypeVar
 
 from booley.core import docker_cli
 from booley.core.boundary import BoundaryError, is_str_list
-from booley.runtime.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
+from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 
 DEFAULT_MANIFEST = "src/booley/data/docker/stable-base-inputs.txt"
 CONTRACT_TAG_PREFIX = "contract-"

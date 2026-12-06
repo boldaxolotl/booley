@@ -35,27 +35,27 @@ FP_PY=""
 for cand in "${PYTHON:-}" python3 /usr/bin/python3 python; do
   [ -n "$cand" ] || continue
   if command -v "$cand" >/dev/null 2>&1 \
-     && PYTHONPATH="$BOOLEY_ROOT/src" "$cand" -c 'import booley.runtime.host_base_acquisition' 2>/dev/null; then
+     && PYTHONPATH="$BOOLEY_ROOT/src" "$cand" -c 'import booley.runtime.images.host_base_acquisition' 2>/dev/null; then
     FP_PY="$cand"; break
   fi
 done
 FP_PY="${FP_PY:-python3}"
 CAPACITY_PLAN_INDEX=3
 WHEEL_SOURCE_FINGERPRINT="$(PYTHONPATH="$BOOLEY_ROOT/src" "$FP_PY" -P -c \
-  'import sys; from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path(sys.argv[1])) or "")' \
+  'import sys; from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path(sys.argv[1])) or "")' \
   "$BOOLEY_ROOT")"
 WHEEL_SHA256="$(sha256sum "$BOOLEY_ROOT"/dist/booley_rtl-*.whl | cut -d' ' -f1)"
 RUNTIME_BASE_CONTRACT="$(docker image inspect booley-sandbox --format '{{ index .Config.Labels "io.booley.runtime-base.contract" }}')"
 STANDARD_SUBSTRATE_CONTRACT="$(docker image inspect booley-sandbox --format '{{ index .Config.Labels "io.booley.standard-substrate.contract" }}')"
 RECIPE_FINGERPRINT="$(PYTHONPATH="$BOOLEY_ROOT/src" "$FP_PY" -P -c \
-  'import sys; from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path(sys.argv[1]),)))' \
+  'import sys; from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path(sys.argv[1]),)))' \
   "$SCRIPT_DIR/Dockerfile.riscv")"
 STANDARD_ID="$(docker image inspect booley-sandbox-standard-substrate:local --format '{{.Id}}')"
 
 run_docker_build() {
   local image="$1"
   shift
-  PYTHONPATH="$BOOLEY_ROOT/src" "${FP_PY:-python3}" -P -m booley.runtime.docker_capacity \
+  PYTHONPATH="$BOOLEY_ROOT/src" "${FP_PY:-python3}" -P -m booley.runtime.images.docker_capacity \
     --image "$image" --plan-file "$BOOLEY_IMAGE_BUILD_PLAN_FILE" \
     --current-index "$CAPACITY_PLAN_INDEX" -- "$@"
   "$@"
@@ -76,14 +76,14 @@ run_docker_build booley-sandbox-riscv-substrate:local docker build "$@" \
   -f "$SCRIPT_DIR/Dockerfile.riscv" "$SCRIPT_DIR"
 RISCV_ID="$(docker image inspect booley-sandbox-riscv-substrate:local --format '{{.Id}}')"
 OVERLAY_RECIPE="$(PYTHONPATH="$BOOLEY_ROOT/src" "$FP_PY" -P -c \
-  'import sys; from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path(sys.argv[1]),)))' \
+  'import sys; from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path(sys.argv[1]),)))' \
   "$SCRIPT_DIR/Dockerfile.wheel")"
 BASE_INPUTS="$(docker image inspect booley-runtime-base:local --format '{{ with index .Config.Labels "io.booley.artifact.effective-inputs" }}{{ . }}{{ end }}')"
 BASE_RECIPE="$(docker image inspect booley-runtime-base:local --format '{{ with index .Config.Labels "io.booley.build.recipe-fingerprint" }}{{ . }}{{ end }}')"
 STANDARD_INPUTS="$(docker image inspect booley-sandbox-standard-substrate:local --format '{{ with index .Config.Labels "io.booley.artifact.effective-inputs" }}{{ . }}{{ end }}')"
 STANDARD_RECIPE="$(docker image inspect booley-sandbox-standard-substrate:local --format '{{ with index .Config.Labels "io.booley.build.recipe-fingerprint" }}{{ . }}{{ end }}')"
 SELECTION_FINGERPRINT="$(PYTHONPATH="$BOOLEY_ROOT/src" "$FP_PY" -P -c \
-  'import sys; from booley.runtime.image_identity import logical_selection_fingerprint_for_chain as fingerprint; values=sys.argv[2:]; print(fingerprint(sys.argv[1], tuple(tuple(values[index:index+5]) for index in range(0, len(values), 5))))' \
+  'import sys; from booley.runtime.images.image_identity import logical_selection_fingerprint_for_chain as fingerprint; values=sys.argv[2:]; print(fingerprint(sys.argv[1], tuple(tuple(values[index:index+5]) for index in range(0, len(values), 5))))' \
   booley-sandbox-riscv \
   runtime-base "$BASE_INPUTS" "$BASE_RECIPE" "" "" \
   standard-substrate "$STANDARD_INPUTS" "$STANDARD_RECIPE" "" "" \

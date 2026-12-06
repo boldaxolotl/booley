@@ -20,7 +20,7 @@ from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import issuance_invalidation, license_relay, session_argv, session_issuance
 from booley.runtime import session_runtime as sr
-from booley.runtime.docker_capacity import DockerCapacityError
+from booley.runtime.images import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 
 if TYPE_CHECKING:
@@ -369,11 +369,11 @@ def finalize_project(project: Path) -> None:
 
 
 def _cleanup_owned_images(project: Path) -> None:
-    from booley.runtime import image_lifecycle
+    from booley.runtime.images import ImageLifecycleError, cleanup_owned_images
 
     try:
-        retained_images = image_lifecycle.cleanup_owned_images(project)
-    except image_lifecycle.ImageLifecycleError as exc:
+        retained_images = cleanup_owned_images(project)
+    except ImageLifecycleError as exc:
         sr.logger.warning("refresh image cleanup deferred: %s", exc)
         return
     for retained in retained_images:

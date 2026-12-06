@@ -39,7 +39,6 @@ from booley.eda.provisioning.policies.vivado import (
 )
 from booley.runtime import (
     auth_token,
-    image_identity,
     license_relay,
     platform_paths,
     runtime_context,
@@ -50,6 +49,7 @@ from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.devcontainer import devcontainer_path
 from booley.runtime.git import find_git_common_dir
+from booley.runtime.images import IdentityStatus, compare_issued_build, compare_issued_image
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
 from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS
 
@@ -257,13 +257,13 @@ def _image_current(request: RuntimeInspectionRequest, spec: dict, report: Findin
     spec_image = spec.get("image")
     if not isinstance(spec_image, str) or spec_image == request.image:
         return True
-    comparison = idk.compare_issued_image(
+    comparison = compare_issued_image(
         spec_image,
         request.image,
         project_root=request.project_root,
         executable=request.docker_exe or "docker",
     )
-    if comparison.status is image_identity.Status.UNKNOWN:
+    if comparison.status is IdentityStatus.UNKNOWN:
         authority = (
             ""
             if runtime_context.in_hand_written_sandbox()
@@ -274,7 +274,7 @@ def _image_current(request: RuntimeInspectionRequest, spec: dict, report: Findin
             f"'{request.image}' cannot be compared conclusively here; image drift is "
             f"unverified{authority}"
         )
-    elif comparison.status is image_identity.Status.MISMATCH:
+    elif comparison.status is IdentityStatus.MISMATCH:
         _spec_warning(
             request,
             report,
@@ -569,14 +569,14 @@ def _check_runtime_booley_version(
     request: RuntimeInspectionRequest, docker_exe: str, image: str, report: Findings
 ) -> None:
     """Require comparable host and issued-image Booley identities to agree."""
-    result = idk.compare_issued_build(image, executable=docker_exe)
-    if result.status is image_identity.Status.MISMATCH:
+    result = compare_issued_build(image, executable=docker_exe)
+    if result.status is IdentityStatus.MISMATCH:
         report.fail(
             f"host and issued Sandbox Image contain different Booley code ({result.detail})",
             request.remedy,
         )
         return
-    if result.status is image_identity.Status.MATCH:
+    if result.status is IdentityStatus.MATCH:
         report.pass_("host and issued Sandbox Image use the same Booley code")
 
 

@@ -320,7 +320,7 @@ DIRECTION_RULES = (
             exact("booley.audit.core_tree_inspection"),
             exact("booley.runtime.core_repository_hygiene"),
             exact("booley.runtime.core_resolution"),
-            exact("booley.runtime.project_image"),
+            exact("booley.runtime.images.project_image"),
             exact("booley.mcp.server_inspection"),
             exact("booley.flows.runtime_reality"),
             exact("booley.flows.fpga.vivado_startup"),
@@ -335,6 +335,13 @@ DIRECTION_RULES = (
         "diagnostic owners return observations without command orchestration or rendering",
     ),
     DirectionRule("D21", (prefix("booley.review"),), (prefix("booley.harness"),), _D21_REASON),
+    DirectionRule(
+        "D43",
+        (prefix("booley.runtime.images"),),
+        (exact("booley.runtime.session_issuance"), exact("booley.runtime.issuance_invalidation")),
+        "Sandbox Image lifecycle, provenance, and build modules remain independent of"
+        " Sandbox Issuance and invalidation",
+    ),
     DirectionRule(
         "D20",
         (prefix("booley.eda"),),
@@ -533,7 +540,8 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(12, 3),
     "booley.review": InterfaceCeiling(30, 4),
-    "booley.runtime": InterfaceCeiling(382, 92),
+    "booley.runtime": InterfaceCeiling(329, 83),
+    "booley.runtime.images": InterfaceCeiling(43, 1),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),
     "booley.runtime.worktrees": InterfaceCeiling(14, 1),
     "booley.specialists": InterfaceCeiling(10, 6),

@@ -17,8 +17,8 @@ from tests.docker.isolation.container_names import next_ci_container_name
 from tests.subprocess_budget import run_bounded_child
 
 from booley.core.resources import package_data_dir
-from booley.runtime import dockerfile_syntax
 from booley.runtime.devcontainer import EGRESS_NETWORK
+from booley.runtime.images import dockerfile_syntax
 from booley.runtime.session_issuance import _FIXED_RUN_ARGS
 
 _IMAGE = os.environ.get("BOOLEY_CHROME_E2E_IMAGE", "booley-sandbox")

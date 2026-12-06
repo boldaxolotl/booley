@@ -314,7 +314,7 @@ review a doc. A PR that changes docs gets the label `docs-premerge` or
 what each means.
 
 Docs the Developer Agent reads in the Sandbox ship inside the package: edit
-only the sources listed in `SHIPPED_DOCS` in `src/booley/runtime/packaged_docs.py`,
+only the sources listed in `SHIPPED_DOCS` in `src/booley/runtime/images/packaged_docs.py`,
 never a rendered copy under `src/booley/data/docs/`. Its module docstring
 explains the render and the link rules.
 
