@@ -61,7 +61,7 @@ from booley.flows.reservation_phases import report_phase_end
 from booley.flows.result_table import MISSING, TARGET_WIDTH, note_line, status_cell
 from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
 from booley.flows.source_paths import ProjectSourcePaths
-from booley.flows.target_parameters import vlogparam_specs
+from booley.flows.target_parameters import vlogdefine_args, vlogparam_specs
 from booley.flows.terminal_progress import ProgressText, observe_source_names
 from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import fusesoc_registry
@@ -94,12 +94,11 @@ from .backends.vivado import edam as fpga_edam
 from .backends.vivado.edam import validate_vivado_parameter_types
 from .backends.vivado.metrics import (
     FpgaMetrics,
-    _delta_pct,
-    _first_valid_display,
-    _metrics_detail,
-    _resolved_sources,
-    _unique_strings,
-    _vlogdefine_args,
+    delta_pct,
+    first_valid_display,
+    metrics_detail,
+    resolved_sources,
+    unique_strings,
 )
 from .implementation_report import build_fpga_implementation_report
 from .profiles import VIVADO_PROFILES, VivadoProfile, resolve_fpga_profile
@@ -232,7 +231,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         return self._aggregate_detail(targets, current, aggregate)
 
     def _display_lines(self, targets: list[str], current: dict[str, FpgaMetrics], /) -> list[str]:
-        return _first_valid_display(targets, current)
+        return first_valid_display(targets, current)
 
     def _fpga_work_unit(
         self, target: str, recipe: ResolvedFpgaRecipe, *, role: WorkUnitRole, revision: str | None
@@ -358,7 +357,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             raise ValueError(
                 f"fpga: top module not found for target {target!r} (set the Target toplevel)"
             )
-        sources, include_dirs = _resolved_sources(resolved)
+        sources, include_dirs = resolved_sources(resolved)
         out_of_context = require_bool(
             resolved.flow_options,
             "out_of_context",
@@ -381,7 +380,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             xdc_files=xdc_files,
             sources=tuple(sources),
             include_dirs=tuple(include_dirs),
-            defines=tuple(_unique_strings(_vlogdefine_args(resolved.parameters))),
+            defines=tuple(unique_strings(vlogdefine_args(resolved.parameters))),
             vlogparams=vlogparam_specs(resolved.parameters),
             out_of_context=out_of_context,
             ppa_profile=ppa_profile,
@@ -1056,7 +1055,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         if base is None:
             return []
         deltas = [
-            _delta_pct(getattr(cur, field), getattr(base, field))
+            delta_pct(getattr(cur, field), getattr(base, field))
             for field in ("lut_count", "ff_count", "bram_count", "dsp_count")
         ]
         if all(pct is None for pct in deltas):
@@ -1122,7 +1121,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 ("BRAMs", cur.bram_count, base.bram_count),
                 ("DSPs", cur.dsp_count, base.dsp_count),
             ):
-                pct = _delta_pct(cur_val, base_val)
+                pct = delta_pct(cur_val, base_val)
                 if pct is not None:
                     sign = "+" if pct >= 0 else ""
                     deltas.append(f"{label} {sign}{pct:.1f}%")
@@ -1190,13 +1189,13 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             "infra_error": current.infra_error,
             "cached": current.cached,
             "cache_fingerprint": current.cache_fingerprint or None,
-            "metrics": _metrics_detail(current),
+            "metrics": metrics_detail(current),
             "recipe_fingerprint": current.recipe_fingerprint or None,
             "recipe_snapshot": current.recipe_snapshot or None,
             "run_evidence": current.run_evidence or None,
             "cache_consumer_run_id": current.cache_consumer_run_id or None,
             "baseline_ref": baseline_ref,
-            "baseline_metrics": _metrics_detail(baseline, baseline=True) if baseline else None,
+            "baseline_metrics": metrics_detail(baseline, baseline=True) if baseline else None,
             "baseline_recipe_fingerprint": baseline.recipe_fingerprint if baseline else None,
             "baseline_recipe_snapshot": baseline.recipe_snapshot if baseline else None,
             "baseline_run_evidence": baseline.run_evidence if baseline else None,

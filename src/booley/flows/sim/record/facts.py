@@ -10,7 +10,7 @@ from booley.evidence.fields import ACCEPTANCE_FACTS_SCHEMA_V2
 from booley.flows.sim.record_files import document_digest
 
 from .codec import canonical_json_bytes
-from .model import _freeze_json
+from .model import freeze_json
 
 # v2 names the Test Run and its fingerprint of every observation and of every
 # prerequisite's baseline ``cycle_observation`` (ADR 0072). It is the only
@@ -29,7 +29,7 @@ class AcceptanceFacts:
 
     def __post_init__(self) -> None:
         object.__setattr__(
-            self, "document", cast(Mapping[str, object], _freeze_json(self.document))
+            self, "document", cast(Mapping[str, object], freeze_json(self.document))
         )
 
     @property

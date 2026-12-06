@@ -761,7 +761,7 @@ def test_elab_only_branch_skips_test_and_cocotb_discovery(
     # Private seam: a test that discovery never runs can only fail the run if discovery is replaced.
     for module in ("booley.flows.sim.flow", "booley.flows.sim.test_selection"):
         monkeypatch.setattr(
-            f"{module}._get_test_names",
+            f"{module}.get_test_names",
             lambda *_args, **_kwargs: pytest.fail("test discovery ran in elab-only mode"),
         )
     monkeypatch.setattr(

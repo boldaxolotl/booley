@@ -19,7 +19,7 @@ from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.sim.mode import SimulationMode
 
 # Private seam: the freeze rule has no public caller that feeds it a non-JSON-shaped value.
-from booley.flows.sim.record.model import _freeze_json
+from booley.flows.sim.record.model import freeze_json
 from booley.flows.sim.request import SimRequest
 from booley.runtime.endpoint_execution import ExecutionResult, execute_endpoint
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV, ExecutionId
@@ -219,9 +219,9 @@ def test_run_cwd_template_deduplicates_placeholders_in_first_seen_order() -> Non
 
 def test_simulation_record_model_only_freezes_json_shaped_values() -> None:
     with pytest.raises(TypeError, match="keys"):
-        _freeze_json({1: "value"})
+        freeze_json({1: "value"})
     with pytest.raises(TypeError, match="non-JSON"):
-        _freeze_json(object())
+        freeze_json(object())
 
 
 @pytest.mark.parametrize("value", [None, "true", 0, 1, [], {}])

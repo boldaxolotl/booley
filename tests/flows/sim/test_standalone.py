@@ -244,7 +244,7 @@ class TestStandaloneSweep:
     ) -> None:
         # Private seam: the frozen recipe is read back only by a resumed run, which needs a prior record.
         flow = _make_flow(tmp_path)
-        recipe = standalone_mod._StandalonePlanRecipe(
+        recipe = standalone_mod.StandalonePlanRecipe(
             probes=(
                 standalone_mod._StandaloneProbe(
                     "top", "rtl/top.sv", "iverilog", (), False, ("rtl/pkg.sv",)

@@ -61,7 +61,7 @@ from .model import (
     StrictGrade,
 )
 from .planning import manifest_digest
-from .pre_sim_evidence import PreSimFiring, _reference, decode_pre_sim_firing
+from .pre_sim_evidence import PreSimFiring, decode_pre_sim_firing, pre_sim_reference
 
 _T = TypeVar("_T", bound=SimulationRecordDocument)
 _SUMMARY_SCHEMA = "booley.simulation-record-summary/v1"
@@ -358,7 +358,7 @@ class SimulationRecordStore:
     def pre_sim_references(self, directory: Path) -> list[dict[str, object]]:
         """Read contained immutable sidecars in their ordinal order."""
         return [
-            _reference(
+            pre_sim_reference(
                 path, self._read(path, limit=MANIFEST_MAX_BYTES), directory.name.split("-", 1)[1]
             )
             for path in self._pre_sim_paths(directory)
