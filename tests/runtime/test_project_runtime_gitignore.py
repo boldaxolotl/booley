@@ -44,11 +44,6 @@ RUNTIME_PATHS = (
     "runtime/sessions/thread.json",
     "runtime/jobs/slots/memory/token.json",
     "job_logs/session.log",
-    "tickets/board/ticket.md",
-    "tickets/state/state.json",
-    "tickets/waiver-candidates/candidate.json",
-    "tickets/logs/run.log",
-    "tickets/locks/ticket.lock",
     "worktrees/run/rtl/top.sv",
     "logs/diagnostic.log",
     ".baseline-wt-old/rtl/top.sv",
@@ -174,14 +169,6 @@ def _publish_bookkeeping(root, data, repo):
     return (stamp, jobs / "run.json", execution)
 
 
-def _publish_ticket(root, data, repo):
-    """Retained Ticket state: a local owner."""
-    ticket = data / "tickets/state/audit.json"
-    ticket.parent.mkdir(parents=True, exist_ok=True)
-    ticket.write_bytes(b'{"schema_version": 1}\n')
-    return (ticket,)
-
-
 def _publish_logs_and_cache(root, data, repo):
     """Build/trace logs, mutation proposals, diagnostics, MCP transcripts."""
     from booley.core.booley_dir import runtime_dir
@@ -191,7 +178,7 @@ def _publish_logs_and_cache(root, data, repo):
 
     runtime = runtime_dir(root)
     outputs = []
-    for directory in (runtime / "build", data / "logs", data / "tickets/logs", data / "job_logs"):
+    for directory in (runtime / "build", data / "logs", data / "job_logs"):
         directory.mkdir(parents=True, exist_ok=True)
         outputs.append(write_run_log(directory, "actual diagnostic publication\n"))
         assert outputs[-1].is_file()
@@ -232,9 +219,6 @@ def test_audited_storage_families_keep_project_clean(versioned_project):
         assert outputs, publish.__name__
         assert all(path.is_file() for path in outputs), outputs
         assert_clean(repo)
-    outputs = _publish_ticket(root, data, repo)
-    assert all(path.is_file() for path in outputs), outputs
-    assert_clean(repo)
     # Git worktrees are themselves a runtime storage family. The real Git
     # command publishes administrative state and a checkout under its owner.
     for linked in (data / "worktrees/audit", data / ".baseline-wt-audit"):
@@ -384,21 +368,4 @@ def test_default_mutation_log_storage_keeps_project_clean(versioned_project, mon
     mutant_log.parent.mkdir(parents=True, exist_ok=True)
     mutant_log.write_bytes(b"mutant simulator output\n")
     assert mutant_log.is_file()
-    assert_clean(repo)
-
-
-def test_retained_ticket_storage_families_keep_project_clean(versioned_project):
-    from booley.core.atomic_files import atomic_write_once
-
-    _root, data, repo = versioned_project
-    board = data / "tickets/board/audit.md"
-    board.parent.mkdir(parents=True)
-    assert atomic_write_once(board, b"runtime ticket record\n", mode=0o644)
-    assert board.is_file()
-    assert_clean(repo)
-    record_dir = data / "tickets/waiver-candidates/audit"
-    record_dir.mkdir(parents=True)
-    for name in ("candidates.json", "candidates.lock"):
-        assert atomic_write_once(record_dir / name, b"{}\n", mode=0o644)
-        assert (record_dir / name).is_file()
     assert_clean(repo)

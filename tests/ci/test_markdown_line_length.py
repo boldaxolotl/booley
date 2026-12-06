@@ -71,10 +71,10 @@ def test_unchanged_over_long_lines_pass(repo: Path) -> None:
 
 
 def test_generator_and_test_owned_markdown_is_not_checked(repo: Path) -> None:
-    """Generated, fixture and changelog-fragment Markdown is owned elsewhere."""
+    """Generated and changelog-fragment Markdown is owned elsewhere."""
     _commit(repo, {"keep.md": "x\n"}, "base")
     git(repo, "switch", "-q", "-c", "codex/feature")
-    owned = ["CHANGELOG.md", "changelog.d/1.fix.md", "tests/fixtures/ticket_guidance/x.md"]
+    owned = ["CHANGELOG.md", "changelog.d/1.fix.md"]
     _commit(repo, dict.fromkeys(owned, _LONG + "\n"), "owned")
     assert _run(repo)[0] == 0
 
@@ -196,7 +196,6 @@ def test_untracked_ignored_and_skipped_markdown_not_checked(repo: Path) -> None:
     _commit(repo, {".gitignore": "ignored.md\nignored_dir/\n", "keep.md": "x\n"}, "base")
     git(repo, "switch", "-q", "-c", "codex/feature")
     excluded = ["ignored.md", "ignored_dir/doc.md", "CHANGELOG.md", "changelog.d/1.fix.md"]
-    excluded.append("tests/fixtures/ticket_guidance/x.md")
     _write(repo, {**dict.fromkeys(excluded, _LONG + "\n"), "note.md": "short\n"})
     code, out, _ = _run(repo)
     assert code == 0, out
