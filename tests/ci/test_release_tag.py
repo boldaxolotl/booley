@@ -259,3 +259,229 @@ def test_decide_tag_rejects_an_unset_maintainer() -> None:
     module = _script()
     with pytest.raises(module.ReadinessError, match="maintainer"):
         module.decide(_record(), "")
+
+
+def _guard_commit(
+    sha: str,
+    author: str | None,
+    *,
+    committer: str | None = "web-flow",
+    verified: bool = True,
+    reason: str = "valid",
+    subject: str = "chore: release 1.2.10",
+) -> dict[str, Any]:
+    return {
+        "commit": sha,
+        "author": author,
+        "committer": committer,
+        "verified": verified,
+        "verification_reason": reason,
+        "subject": subject,
+    }
+
+
+def _guard_record(*, tag_changes: dict[str, Any] | None = None, **changes: Any) -> dict[str, Any]:
+    tag = _record(
+        merged=False,
+        head_repository="boldaxolotl/Booley",
+        candidate_in_main=False,
+        **(tag_changes or {}),
+    )
+    record: dict[str, Any] = {
+        "open": True,
+        "tag": tag,
+        "draft": False,
+        "labels": ["release"],
+        "guard_commits": [
+            _guard_commit(_CANDIDATE, _APP, committer=_APP),
+            _guard_commit(_UPDATE, "mergify[bot]", subject="Merge branch 'main'"),
+        ],
+        "branch_guard_status": None,
+        "required_checks": {"ci-required": "success", "confidential-content": "success"},
+        "branch_events": [],
+        "event_commits": [],
+    }
+    return {**record, **changes}
+
+
+def test_decide_approval_requires_maintainer_approval_of_the_candidate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _script()
+    release = importlib.import_module("release")
+
+    def decide(record: dict[str, Any]) -> dict[str, str]:
+        evidence = tmp_path / "guard.json"
+        evidence.write_bytes(json.dumps(record).encode())
+        assert (
+            release.main(
+                ["decide-approval", "--maintainer", "boldaxolotl", "--evidence", str(evidence)]
+            )
+            == 0
+        )
+        return dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+
+    ok = decide(_guard_record())
+    assert (ok["outcome"], ok["state"], ok["candidate"]) == ("approved", "success", _CANDIDATE)
+
+    forged = _guard_commit(
+        _UPDATE, "mergify[bot]", committer="someone", verified=False, reason="unsigned"
+    )
+    bad_cases: list[tuple[str, dict[str, Any], str]] = [
+        ("draft", _guard_record(draft=True), "draft"),
+        ("no-label", _guard_record(labels=[]), "release label"),
+        (
+            "ci-pending",
+            _guard_record(
+                required_checks={"ci-required": None, "confidential-content": "success"}
+            ),
+            "ci-required",
+        ),
+        (
+            "cc-failed",
+            _guard_record(
+                required_checks={"ci-required": "success", "confidential-content": "failure"}
+            ),
+            "confidential-content",
+        ),
+        (
+            "old-approval",
+            _guard_record(tag_changes={"reviews": [_review(commit=_OLD)]}),
+            "approved aaaaaaaaaaaa",
+        ),
+        ("no-approval", _guard_record(tag_changes={"reviews": []}), "has not reviewed"),
+        (
+            "changes-req",
+            _guard_record(tag_changes={"reviews": [_review(), _review("CHANGES_REQUESTED")]}),
+            "CHANGES_REQUESTED",
+        ),
+        (
+            "dismissed",
+            _guard_record(tag_changes={"reviews": [_review(), _review("DISMISSED")]}),
+            "DISMISSED",
+        ),
+        (
+            "unassociated",
+            _guard_record(tag_changes={"reviews": [_review(association="NONE")]}),
+            "association NONE",
+        ),
+        (
+            "no-cand-status",
+            _guard_record(tag_changes={"candidate_status": None}),
+            "booley-release/candidate is missing",
+        ),
+        (
+            "failed-cand-status",
+            _guard_record(tag_changes={"candidate_status": "failure"}),
+            "booley-release/candidate is failure",
+        ),
+        (
+            "pending-cand-status",
+            _guard_record(tag_changes={"candidate_status": "pending"}),
+            "booley-release/candidate is pending",
+        ),
+        (
+            "forged-mergify",
+            _guard_record(guard_commits=[_guard_commit(_CANDIDATE, _APP), forged]),
+            "not verified by mergify[bot]",
+        ),
+        (
+            "timeline-foreign",
+            _guard_record(event_commits=[_guard_commit(_OLD, "someone", subject="slip")]),
+            "not verified by mergify[bot]",
+        ),
+        (
+            "force-push",
+            _guard_record(
+                branch_events=[
+                    {"event": "head_ref_force_pushed", "actor": "someone", "commit": _OLD}
+                ]
+            ),
+            "head_ref_force_pushed",
+        ),
+        (
+            "base-retarget",
+            _guard_record(
+                branch_events=[{"event": "base_ref_changed", "actor": "someone", "commit": None}]
+            ),
+            "base_ref_changed",
+        ),
+        (
+            "branch-guard",
+            _guard_record(branch_guard_status="failure"),
+            "booley-release/branch-guard is failure",
+        ),
+    ]
+    for label, rec, needle in bad_cases:
+        res = decide(rec)
+        assert (res["outcome"], res["state"]) == ("refused", "failure"), label
+        assert needle in res["reason"], label
+
+    closed = decide({"open": False})
+    assert (closed["outcome"], closed["state"], closed["candidate"]) == ("closed", "failure", "")
+
+
+def test_decide_foreign_commits_catches_reverted_forged_and_timeline_tampering(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _script()
+    release = importlib.import_module("release")
+
+    def decide(record: dict[str, Any]) -> dict[str, str]:
+        evidence = tmp_path / "guard.json"
+        evidence.write_bytes(json.dumps(record).encode())
+        assert release.main(["decide-foreign-commits", "--evidence", str(evidence)]) == 0
+        return dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+
+    clean = decide(_guard_record())
+    assert (clean["outcome"], clean["version"], clean["candidate"]) == (
+        "clean",
+        "1.2.10",
+        _CANDIDATE,
+    )
+
+    forged = _guard_commit(_UPDATE, "mergify[bot]", verified=False, reason="unsigned")
+    reverted = _guard_commit(_OLD, "someone", subject="reverted push")
+    gc_missing = _guard_commit(
+        _OLD, None, committer=None, verified=False, reason="missing", subject=""
+    )
+    cases: list[tuple[str, dict[str, Any], str]] = [
+        (
+            "forged",
+            _guard_record(guard_commits=[_guard_commit(_CANDIDATE, _APP), forged]),
+            "not verified by mergify[bot]",
+        ),
+        ("reverted", _guard_record(event_commits=[reverted]), "aaaaaaaaaaaa"),
+        ("gc-missing", _guard_record(event_commits=[gc_missing]), "aaaaaaaaaaaa"),
+        (
+            "force-push",
+            _guard_record(
+                branch_events=[
+                    {"event": "head_ref_force_pushed", "actor": "someone", "commit": _OLD}
+                ]
+            ),
+            "head_ref_force_pushed",
+        ),
+        (
+            "retarget",
+            _guard_record(
+                branch_events=[{"event": "base_ref_changed", "actor": "someone", "commit": None}]
+            ),
+            "base_ref_changed",
+        ),
+    ]
+    for label, rec, needle in cases:
+        res = decide(rec)
+        assert res["outcome"] == "foreign", label
+        assert needle in res["reason"], label
+
+    # Full guard records with open=False or malformed required_checks fail loudly.
+    bad_open = tmp_path / "bad_open.json"
+    bad_open.write_text(json.dumps(_guard_record(open=False)), encoding="utf-8")
+    assert release.main(["decide-foreign-commits", "--evidence", str(bad_open)]) == 2
+    bad_checks = tmp_path / "bad_checks.json"
+    bad_checks.write_text(
+        json.dumps(_guard_record(required_checks={"ci-required": "success"})), encoding="utf-8"
+    )
+    assert release.main(["decide-foreign-commits", "--evidence", str(bad_checks)]) == 2
+    capsys.readouterr()

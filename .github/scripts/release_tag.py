@@ -29,6 +29,17 @@ RELEASE_APP = "booley-release[bot]"
 MERGIFY = "mergify[bot]"
 # The commit status the candidate validation workflow writes on the candidate.
 CANDIDATE_STATUS = "booley-release/candidate"
+APPROVAL_STATUS = "booley-release/approval"
+BRANCH_GUARD_STATUS = "booley-release/branch-guard"
+STATUS_CONTEXTS = (CANDIDATE_STATUS, APPROVAL_STATUS, BRANCH_GUARD_STATUS)
+REQUIRED_CHECKS = ("ci-required", "confidential-content")
+_MERGIFY_COMMITTERS = (MERGIFY, "web-flow")
+BRANCH_EVENTS = (
+    "head_ref_force_pushed",
+    "head_ref_deleted",
+    "head_ref_restored",
+    "base_ref_changed",
+)
 # A login, repository or branch is printed in a reason, so it must not break a line.
 NAME = re.compile(r"\S+")
 REVIEW_STATE = re.compile("APPROVED|CHANGES_REQUESTED|COMMENTED|DISMISSED|PENDING")
@@ -155,10 +166,10 @@ def _decidable(record: object) -> _Record:
         raise ReadinessError(str(exc)) from exc
 
 
-def _pull_request_reasons(record: _Record) -> list[str]:
+def _pull_request_reasons(record: _Record, *, require_merged: bool = True) -> list[str]:
     reasons: list[str] = []
     pull = f"pull request #{record.pull_request}"
-    if not record.merged:
+    if require_merged and not record.merged:
         reasons.append(f"{pull} is not merged")
     if record.author != RELEASE_APP:
         reasons.append(f"{pull} was opened by {record.author}, not {RELEASE_APP}")
@@ -246,3 +257,212 @@ def check_foreign(record: object) -> list[str]:
     if foreign:
         return ["outcome=foreign", f"reason={'; '.join(foreign)}"]
     return ["outcome=clean", f"reason=every commit other than the candidate is by {MERGIFY}"]
+
+
+class GuardCommit(NamedTuple):
+    commit: str
+    author: str | None
+    committer: str | None
+    verified: bool
+    verification_reason: str
+    subject: str
+
+
+class BranchEvent(NamedTuple):
+    event: str
+    actor: str | None
+    commit: str | None
+
+
+class _GuardRecord(NamedTuple):
+    open: bool
+    tag: _Record
+    draft: bool
+    labels: list[str]
+    guard_commits: list[GuardCommit]
+    branch_guard_status: str | None
+    required_checks: dict[str, str | None]
+    branch_events: list[BranchEvent]
+    event_commits: list[GuardCommit]
+
+
+def _read_guard_commit(value: object, field: str) -> GuardCommit:
+    item = record_fields(value, field, GuardCommit._fields)
+    subject = require_str_value(
+        item["subject"], field=f"{PREFIX}{field}.subject", allow_empty=True
+    )
+    return GuardCommit(
+        matching(item["commit"], f"{field}.commit", COMMIT),
+        _optional(item["author"], f"{field}.author", NAME),
+        _optional(item["committer"], f"{field}.committer", NAME),
+        require_bool_value(item["verified"], field=f"{PREFIX}{field}.verified"),
+        matching(item["verification_reason"], f"{field}.verification_reason", NAME),
+        subject,
+    )
+
+
+def _read_branch_event(value: object) -> BranchEvent:
+    item = record_fields(value, "branch_events[]", BranchEvent._fields)
+    event = require_str_value(item["event"], field=f"{PREFIX}branch_events[].event")
+    if event not in BRANCH_EVENTS:
+        raise ReadinessError(f"{PREFIX}unknown branch event {event!r}")
+    return BranchEvent(
+        event,
+        _optional(item["actor"], "branch_events[].actor", NAME),
+        _optional(item["commit"], "branch_events[].commit", COMMIT),
+    )
+
+
+def _read_required_checks(value: object) -> dict[str, str | None]:
+    raw = record_fields(value, "required_checks", REQUIRED_CHECKS)
+    return {
+        name: _optional(raw[name], f"required_checks.{name}", release_readiness.CONCLUSION)
+        for name in REQUIRED_CHECKS
+    }
+
+
+def _decidable_guard(record: object) -> _GuardRecord:
+    try:
+        item = record_fields(record, "", _GuardRecord._fields)
+        is_open = require_bool_value(item["open"], field=f"{PREFIX}open")
+        if not is_open:
+            raise ReadinessError(f"{PREFIX}open must be true for a full guard record")
+        labels = [
+            require_str_value(lbl, field=f"{PREFIX}labels[]")
+            for lbl in require_list(item["labels"], field=f"{PREFIX}labels")
+        ]
+        return _GuardRecord(
+            is_open,
+            _read_record(item["tag"]),
+            require_bool_value(item["draft"], field=f"{PREFIX}draft"),
+            labels,
+            [
+                _read_guard_commit(c, "guard_commits[]")
+                for c in require_list(item["guard_commits"], field=f"{PREFIX}guard_commits")
+            ],
+            _optional(item["branch_guard_status"], "branch_guard_status", STATUS_STATE),
+            _read_required_checks(item["required_checks"]),
+            [
+                _read_branch_event(e)
+                for e in require_list(item["branch_events"], field=f"{PREFIX}branch_events")
+            ],
+            [
+                _read_guard_commit(c, "event_commits[]")
+                for c in require_list(item["event_commits"], field=f"{PREFIX}event_commits")
+            ],
+        )
+    except BoundaryError as exc:
+        raise ReadinessError(str(exc)) from exc
+
+
+def _is_verified_mergify(commit: GuardCommit) -> bool:
+    return (
+        commit.author == MERGIFY
+        and commit.committer in _MERGIFY_COMMITTERS
+        and commit.verified
+        and commit.verification_reason == "valid"
+    )
+
+
+def _tampering_reasons(
+    guard: _GuardRecord, *, include_missing_candidate: bool = True
+) -> list[str]:
+    candidate = guard.tag.candidate
+    reasons: list[str] = []
+    if candidate is None:
+        if include_missing_candidate:
+            reasons.append(_no_candidate(guard.tag.version))
+    else:
+        for commit in (*guard.guard_commits, *guard.event_commits):
+            if commit.commit != candidate and not _is_verified_mergify(commit):
+                author = commit.author or "an author with no GitHub account"
+                reasons.append(
+                    f"commit {commit.commit[:12]} by {author} "
+                    f"(committer={commit.committer or 'none'}, "
+                    f"verification={commit.verification_reason}) is not verified by {MERGIFY}"
+                )
+    for event in guard.branch_events:
+        if event.actor != MERGIFY:
+            actor = event.actor or "an unknown actor"
+            reasons.append(f"branch event {event.event} by {actor} is not by {MERGIFY}")
+    return reasons
+
+
+def decide_foreign_guard(record: object) -> list[str]:
+    """Return ``key=value`` lines for the release PR foreign-commit and tampering guard."""
+    if record == {"open": False}:
+        return ["outcome=clean", "version=", "candidate=", "reason=no open release pull request"]
+    guard = _decidable_guard(record)
+    reasons = _tampering_reasons(guard)
+    candidate = guard.tag.candidate or ""
+    if reasons:
+        return [
+            "outcome=foreign",
+            f"version={guard.tag.version}",
+            f"candidate={candidate}",
+            f"reason={'; '.join(reasons)}",
+        ]
+    return [
+        "outcome=clean",
+        f"version={guard.tag.version}",
+        f"candidate={candidate}",
+        f"reason=every commit other than the candidate is verified by {MERGIFY}",
+    ]
+
+
+class ApprovalDecision(NamedTuple):
+    outcome: str
+    state: str
+    candidate: str
+    reason: str
+
+    def lines(self) -> list[str]:
+        return [
+            f"outcome={self.outcome}",
+            f"state={self.state}",
+            f"candidate={self.candidate}",
+            f"reason={self.reason}",
+        ]
+
+
+def guard_target(record: object) -> tuple[int, str, str | None] | None:
+    """Validate *record* once and return ``(pull_request, version, candidate)`` or ``None``."""
+    if record == {"open": False}:
+        return None
+    guard = _decidable_guard(record)
+    return guard.tag.pull_request, str(guard.tag.version), guard.tag.candidate
+
+
+def decide_approval(record: object, maintainer: str) -> ApprovalDecision:
+    """Decide whether ``booley-release/approval`` may be set to ``success``."""
+    if record == {"open": False}:
+        return ApprovalDecision("closed", "failure", "", "no open release pull request")
+    if NAME.fullmatch(maintainer) is None:
+        raise ReadinessError(f"the maintainer must be a GitHub login, got {maintainer!r}")
+    guard = _decidable_guard(record)
+    evidence = guard.tag
+    reasons = _pull_request_reasons(evidence, require_merged=False)
+    if guard.draft:
+        reasons.append(f"pull request #{evidence.pull_request} is a draft")
+    if "release" not in {label.lower() for label in guard.labels}:
+        reasons.append(f"pull request #{evidence.pull_request} lacks the release label")
+    candidate = evidence.candidate
+    if candidate is None:
+        reasons.append(_no_candidate(evidence.version))
+    else:
+        reasons += _approval_reasons(evidence, candidate, maintainer)
+        if evidence.candidate_status != "success":
+            state = evidence.candidate_status or "missing"
+            reasons.append(f"candidate status {CANDIDATE_STATUS} is {state}")
+        for name in REQUIRED_CHECKS:
+            conclusion = guard.required_checks.get(name)
+            if conclusion != "success":
+                reasons.append(f"required check {name} is {conclusion or 'missing'}")
+    reasons += _tampering_reasons(guard, include_missing_candidate=False)
+    if guard.branch_guard_status == "failure":
+        reasons.append(f"branch guard status {BRANCH_GUARD_STATUS} is failure")
+    if reasons or candidate is None:
+        return ApprovalDecision("refused", "failure", candidate or "", "; ".join(reasons))
+    return ApprovalDecision(
+        "approved", "success", candidate, f"candidate {candidate[:12]} is approved by {maintainer}"
+    )

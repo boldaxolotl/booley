@@ -18,7 +18,7 @@ from typing import Any, BinaryIO
 
 from booley.core.booley_dir import resolve_booley_dir
 from booley.mcp.call_context import CallContext
-from booley.mcp.report_encoding import _max_stderr_bytes, _max_stdout_bytes
+from booley.mcp.report_encoding import max_stderr_bytes, max_stdout_bytes
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, REVIEW_ENDPOINT
 from booley.runtime.process_group import (
     ProcessGroup,
@@ -33,7 +33,7 @@ from booley.runtime.python_artifacts import relocate_python_artifacts
 from booley.runtime.session_paths import logs_runtime_dir
 
 _STREAM_CAP_MULTIPLIER = 4
-_WATCHDOG_TICK_SECONDS = 5.0
+WATCHDOG_TICK_SECONDS = 5.0
 CANCEL_GRACE_SECONDS = 5.0
 # ``booley measure`` stops its children within 30 s (``checkout_flow.STOP_GRACE_S``) and then
 # stores the cancelled run; a test keeps this number above that window.
@@ -58,12 +58,12 @@ def cancel_grace_seconds(endpoint: str) -> float:
 
 def _stdout_cap_bytes() -> int:
     """Peak-memory cap for the buffered stdout of a endpoint subprocess."""
-    return _max_stdout_bytes() * _STREAM_CAP_MULTIPLIER
+    return max_stdout_bytes() * _STREAM_CAP_MULTIPLIER
 
 
 def _stderr_cap_bytes() -> int:
     """Peak-memory cap for the buffered stderr of a endpoint subprocess."""
-    return _max_stderr_bytes() * _STREAM_CAP_MULTIPLIER
+    return max_stderr_bytes() * _STREAM_CAP_MULTIPLIER
 
 
 class _JobLog:
@@ -139,7 +139,7 @@ async def _wait_with_queue_credit(
     is_queued: Callable[[], bool],
     on_first_active: Callable[[], None] | None,
     *,
-    tick_seconds: float = _WATCHDOG_TICK_SECONDS,
+    tick_seconds: float = WATCHDOG_TICK_SECONDS,
     is_requeued: Callable[[], bool] | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> bool:
@@ -193,7 +193,7 @@ async def _wait_with_queue_credit(
                 active_used += clock() - started
 
 
-def _endpoint_subprocess_env(
+def endpoint_subprocess_env(
     context: CallContext, *, pytest_scope: str = "endpoint", **overrides: str
 ) -> dict[str, str]:
     """Return the child environment after MCP composes runtime persistence.
@@ -238,7 +238,39 @@ class _RunningProcess:
         await asyncio.wait({self.stdout, self.stderr})
 
 
-async def _run_subprocess(
+async def _spawn_process(
+    cmd: list[str], *, env: dict[str, str] | None, cwd: Path | None
+) -> asyncio.subprocess.Process:
+    return await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+        cwd=cwd,
+        **_async_process_group_kwargs(),
+    )
+
+
+def _attach_running_process(
+    proc: asyncio.subprocess.Process, log_path: Path | None, on_spawn: Callable[[int], None] | None
+) -> tuple[_RunningProcess, _JobLog]:
+    group = capture_process_group(proc)
+    if on_spawn is not None:
+        # PID publication remains best-effort, as in the historical supervisor.
+        with contextlib.suppress(Exception):
+            on_spawn(proc.pid)
+    assert proc.stdout is not None and proc.stderr is not None
+    log = _JobLog(log_path)
+    child = _RunningProcess(
+        proc,
+        group,
+        asyncio.create_task(_read_tail(proc.stdout, _stdout_cap_bytes(), log.write)),
+        asyncio.create_task(_read_tail(proc.stderr, _stderr_cap_bytes(), log.write)),
+    )
+    return child, log
+
+
+async def run_subprocess(
     cmd: list[str],
     *,
     timeout: int = 600,
@@ -247,7 +279,7 @@ async def _run_subprocess(
     is_queued: Callable[[], bool] | None = None,
     on_first_active: Callable[[], None] | None = None,
     is_requeued: Callable[[], bool] | None = None,
-    watchdog_tick: float = _WATCHDOG_TICK_SECONDS,
+    watchdog_tick: float = WATCHDOG_TICK_SECONDS,
     cancel_grace: float = CANCEL_GRACE_SECONDS,
     stop_grace: float | None = None,
     log_path: Path | None = None,
@@ -264,31 +296,12 @@ async def _run_subprocess(
     stderr line.
     """
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            cwd=cwd,
-            **_async_process_group_kwargs(),
-        )
+        proc = await _spawn_process(cmd, env=env, cwd=cwd)
     except OSError as exc:
         return 2, "", f"Subprocess launch failed for {cmd[0]!r}: {exc}", False
-    group = capture_process_group(proc)
     if stop_grace is not None:
         cancel_grace = stop_grace
-    if on_spawn is not None:
-        # PID publication remains best-effort, as in the historical supervisor.
-        with contextlib.suppress(Exception):
-            on_spawn(proc.pid)
-    assert proc.stdout is not None and proc.stderr is not None
-    log = _JobLog(log_path)
-    child = _RunningProcess(
-        proc,
-        group,
-        asyncio.create_task(_read_tail(proc.stdout, _stdout_cap_bytes(), log.write)),
-        asyncio.create_task(_read_tail(proc.stderr, _stderr_cap_bytes(), log.write)),
-    )
+    child, log = _attach_running_process(proc, log_path, on_spawn)
     try:
         exit_code, stdout, stderr, timed_out = await _supervise_output(
             child,
@@ -372,7 +385,7 @@ async def _await_supervised_process(
     is_queued: Callable[[], bool] | None,
     on_first_active: Callable[[], None] | None,
     is_requeued: Callable[[], bool] | None = None,
-    watchdog_tick: float = _WATCHDOG_TICK_SECONDS,
+    watchdog_tick: float = WATCHDOG_TICK_SECONDS,
 ) -> None:
     """Wait for a child, charging either wall-clock or active-only time."""
     if is_queued is None:
@@ -504,7 +517,7 @@ async def _cancel_async_process_tree(
     await terminate_async_process_group(proc, group, grace_seconds=grace_seconds)
 
 
-async def _cancel_adopted_process_group(
+async def cancel_adopted_process_group(
     pid: int, grace_seconds: float = CANCEL_GRACE_SECONDS
 ) -> None:
     """Cancel a disk-only job by its session-leader PID."""

@@ -23,6 +23,7 @@ except ImportError:
 from booley.core.booley_dir import reset_cache
 from booley.core.timefmt import utc_now_rfc3339
 from booley.mcp.application import McpInputRequired
+from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
 
@@ -286,7 +287,8 @@ async def test_notice_failure_keeps_result(monkeypatch, caplog):
     def broken(_self, _caller):
         raise RuntimeError("scan failed")
 
-    monkeypatch.setattr(server.job_lifecycle.JobLifecycle, "unread_owned", broken)
+    # No public hook forces unread_owned to raise during notice assembly.
+    monkeypatch.setattr(JobLifecycle, "unread_owned", broken)
     with caplog.at_level(logging.WARNING):
         result = await _call(application, "booley_targets")
 

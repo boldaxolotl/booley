@@ -10,9 +10,9 @@
     {"sha": "dddddddddddddddddddddddddddddddddddddddd", "author": {"login": "mergify[bot]"}, "commit": {"message": "Merge branch 'main' into release/1.2.10"}}
   ]},
   "https://api.github.com/repos/boldaxolotl/booley/commits/cccccccccccccccccccccccccccccccccccccccc/statuses?per_page=100&page=1": {"body": [
-    {"id": 3, "context": "confidential-content", "state": "failure"},
-    {"id": 2, "context": "booley-release/candidate", "state": "success"},
-    {"id": 1, "context": "booley-release/candidate", "state": "failure"}
+    {"id": 3, "context": "confidential-content", "state": "failure", "creator": {"login": "github-actions[bot]"}},
+    {"id": 2, "context": "booley-release/candidate", "state": "success", "creator": {"login": "booley-release[bot]"}},
+    {"id": 1, "context": "booley-release/candidate", "state": "failure", "creator": {"login": "booley-release[bot]"}}
   ]},
   "https://api.github.com/repos/boldaxolotl/booley/compare/cccccccccccccccccccccccccccccccccccccccc...main?per_page=1": {"body": {"status": "ahead", "ahead_by": 2}},
   "https://api.github.com/repos/boldaxolotl/booley/git/matching-refs/tags/v1.2.10": {"body": []},
