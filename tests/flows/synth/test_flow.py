@@ -2453,22 +2453,22 @@ def _ok(stdout: str, **process: Any) -> SubprocessResult:
 
 _SUMMARY_CASES: dict[str, dict[str, Any]] = {
     "pass": {
-        "openroad": _sta(0.25, ("clk", 2.0, 0.75, 0.1), reg2reg_fmax=410.0),
+        "openroad": _sta(0.12, ("clk", 2.5, 0.12, 0.1), reg2reg_fmax=263.435),
         "has": [
             "RESULT: PASS",
-            "kGE",
+            "65.8 kGE (52,480 µm²)",
             "12,345 cells",
-            "1,250 ps",
-            "800 MHz",
-            "+0.250 ns",
-            "hold slack +0.100 ns, reg2reg Fmax 410 MHz",
+            "2,380 ps",
+            "420.168 MHz",
+            "+0.120 ns",
+            "hold slack +0.100 ns, reg2reg Fmax 263.435 MHz",
         ],
         "lacks": ["I/O-bound"],
         "fields": {"passed": True, "io_bound_critical": False},
     },
     "multiclock": {
         "openroad": _sta(0.0, ("fast", 1.0, 0.5, 0.1), ("slow", 4.0, 0.0, 0.1)),
-        "has": ["4,000 ps", "250 MHz [slow]"],
+        "has": ["65.8 kGE (52,480 µm²)", "4,000 ps", "250.000 MHz [slow]"],
     },
     "setup-violated": {
         "openroad": _sta(-1.25, ("clk", 4.0, -1.25, 0.1)),
@@ -2483,10 +2483,11 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
         "has": ["reg2reg slack -0.500 ns"],
     },
     "logical-estimate": {
-        "stdout": "Chip area for top module '\\t': 6400.0\nYOSYS_ABC_LOGIC_DELAY_PS: 500.000\n",
+        "stdout": "Chip area for top module '\\t': 6400.25\nYOSYS_ABC_LOGIC_DELAY_PS: 3796.000\n",
         "has": [
+            "8.0 kGE (6,400.25 µm²)",
             "logical estimate",
-            "estimated Fmax 2000 MHz",
+            "estimated Fmax 263.435 MHz",
             "estimated Fmax is probably inaccurate",
             "excludes placement and wire delays",
             "RESULT: PASS",
@@ -3084,8 +3085,9 @@ def test_timing_markers_rederived_from_openroad_log(synth_cli: SynthCli, scenari
     assert outcome.exit_code == EXIT_SUCCESS
     # period 4 ns, wns 2 ns -> crit path 2000 ps -> Fmax 500 MHz, derived
     # at interpret time from the log file (not from process stdout).
+    assert "8.8 kGE (7,000 µm²)" in outcome.report_text
     assert "2,000 ps" in outcome.report_text
-    assert "500 MHz" in outcome.report_text
+    assert "500.000 MHz" in outcome.report_text
     assert "+2.000 ns" in outcome.report_text
     # The check never changes the verdict or exit code (the raw OpenSTA
     # "Warning:" form would have turned this PASS into WARN).
@@ -3156,7 +3158,11 @@ class TestBaselineFlow:
             ["+2.5%", "+25.0%"],
             ["-1.6%", "+0.0%"],
         ]
-        assert "(delta +2.5%)" in capsys.readouterr().err
+        assert "9.0 kGE (7,175 µm²)" in rows[0] and "400.000 MHz" in rows[0]
+        assert "8.6 kGE (6,890 µm²)" in rows[1] and "500.000 MHz" in rows[1]
+        err = capsys.readouterr().err
+        assert "(delta +2.5%)" in err
+        assert "9.0 kGE (7,175 µm²)" in err and "8.6 kGE (6,890 µm²)" in err
         assert [(unit.role, unit.selector) for unit in synth_cli.run_plan.work_units] == [
             ("baseline", "lite"),
             ("baseline", "full"),
@@ -4709,11 +4715,11 @@ class TestSummaryTable:
         header, rows = self._table(outcome.report_text)
         assert len(rows) == len(targets)
         area_col = header.index("Area")
-        assert rows[0][area_col:].startswith("8.0 kGE")
+        assert rows[0][area_col:].startswith("8.0 kGE (6,400 µm²)")
         assert "Time" in header and "Status" in header
         assert "Δ" not in header, "no baseline, no delta columns"
         if len(targets) == 2:
-            assert rows[1][area_col:].startswith("1.5 kGE")
+            assert rows[1][area_col:].startswith("1.5 kGE (1,200 µm²)")
             name_cell = rows[1][:area_col].strip()
             assert len(name_cell) <= 40 and name_cell.endswith("…")
         # The invocation report records the EDA tool, or the tool of each Target.
@@ -4947,6 +4953,10 @@ def test_synth_output_matches_golden(
 
     text = render_implementation_output(flow, "synth_lite.json", outcome, tmp_path)
     assert_matches_golden(f"implementation/synth_{case}.txt", text)
+    header, rows = TestSummaryTable._table(outcome.report_text)
+    area_col = header.index("Area")
+    assert rows[0][area_col:].startswith("12.3 kGE")
+    assert "µm²" not in rows[0] and "None" not in rows[0]
 
 
 @pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])

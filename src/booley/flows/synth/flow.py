@@ -21,6 +21,7 @@ import shutil
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar
 
@@ -2031,8 +2032,27 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     # -- Formatting helpers ---------------------------------------------------
 
     @staticmethod
-    def _fmt_area(kge: float | None) -> str:
-        return f"{kge:>6.1f} kGE" if kge is not None else "   -- kGE"
+    def _fmt_area_um2(area_um2: float) -> str:
+        value = Decimal("0") if area_um2 == 0 else Decimal(str(area_um2)).normalize()
+        return f"{value:,f} µm²"
+
+    @staticmethod
+    def _fmt_fmax(mhz: float) -> str:
+        return f"{mhz:.3f} MHz"
+
+    @classmethod
+    def _fmt_area(
+        cls,
+        kge: float | None,
+        area_um2: float | None = None,
+        *,
+        pad: bool = True,
+        missing: str = "   -- kGE",
+    ) -> str:
+        if kge is None:
+            return missing
+        kge_text = f"{kge:>6.1f} kGE" if pad else f"{kge:.1f} kGE"
+        return f"{kge_text} ({cls._fmt_area_um2(area_um2)})" if area_um2 is not None else kge_text
 
     @staticmethod
     def _fmt_timing(ps: float | None) -> str:
@@ -2529,7 +2549,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         self, tgt: str, cur: SynthMetrics, base: SynthMetrics | None, *, human: bool = False
     ) -> str:
         """Format one target's area/timing/elapsed line."""
-        area_str = self._fmt_area(cur.area_kge)
+        area_str = self._fmt_area(cur.area_kge, cur.area_um2)
         timing_str = (
             "logical estimate"
             if cur.synth_mode is SynthMode.LOGICAL
@@ -2566,8 +2586,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         indented = "\n".join(f"    {ln}" for ln in cur.failure_output.splitlines())
         return f"  {tgt}: subprocess output:\n{indented}"
 
-    @staticmethod
-    def _format_detail_note(tgt: str, cur: SynthMetrics) -> str | None:
+    @classmethod
+    def _format_detail_note(cls, tgt: str, cur: SynthMetrics) -> str | None:
         """Metrics the table has no column for (cells, estimated Fmax, hold, reg2reg).
 
         These numbers otherwise land only in ``util/syn/`` report files; a
@@ -2578,12 +2598,12 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if cur.cells is not None:
             parts.append(f"{cur.cells:,} cells")
         if cur.estimated_fmax_mhz is not None:
-            parts.append(f"estimated Fmax {cur.estimated_fmax_mhz:.0f} MHz")
+            parts.append(f"estimated Fmax {cls._fmt_fmax(cur.estimated_fmax_mhz)}")
         worst_hold = _worst_hold_slack_ns(cur)
         if worst_hold is not None:
             parts.append(f"hold slack {worst_hold:+.3f} ns")
         if cur.reg2reg_fmax_mhz is not None:
-            parts.append(f"reg2reg Fmax {cur.reg2reg_fmax_mhz:.0f} MHz")
+            parts.append(f"reg2reg Fmax {cls._fmt_fmax(cur.reg2reg_fmax_mhz)}")
         elif cur.reg2reg_slack_ns is not None:
             parts.append(f"reg2reg slack {cur.reg2reg_slack_ns:+.3f} ns")
         return f"  {tgt}: {', '.join(parts)}" if parts else None
@@ -2635,11 +2655,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         else:
             crit = f"{crit_ps:,.0f} ps" if crit_ps is not None else MISSING
         fmax = (
-            f"{worst.fmax_mhz:.0f} MHz{tag}"
+            f"{self._fmt_fmax(worst.fmax_mhz)}{tag}"
             if worst is not None and worst.fmax_mhz is not None and not logical
             else MISSING
         )
-        area = f"{cur.area_kge:.1f} kGE" if cur.area_kge is not None else MISSING
+        area = self._fmt_area(cur.area_kge, cur.area_um2, pad=False, missing=MISSING)
         slack = f"{cur.wns_ns:+.3f} ns" if cur.wns_ns is not None else MISSING
         status = self._format_status_suffix(cur).strip() or self._run_status(
             target, cur, baseline_not_meaningful=baseline_not_meaningful
