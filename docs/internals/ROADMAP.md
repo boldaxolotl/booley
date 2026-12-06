@@ -308,4 +308,4 @@ supervising agents rather than editing code:
 
 The end state is Booley as a **standalone ADE**: an app built around running
 and reviewing Developer Agent sessions, with the editor as one pane among
-many. Whether it embeds VS Code, forks it, or uses a lighter editor is open.
+many.

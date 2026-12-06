@@ -18,7 +18,7 @@ the findings format and cleanup bookkeeping.
   `91daba2db4f265549bc52e5394c89817b20a1e84`, cloned as `.booley` inside the
   upstream checkout (a Stealth, Versioned Booley Directory).
 - Host: Docker with at least 6 GB free, and both Claude Code and Codex logged
-  in. Optional: Vivado on x86-64 Linux, VS Code.
+  in. Optional: Vivado on x86-64 Linux.
 - Docs: drive Booley from the candidate's `README.md`, `docs/user/`, `--help`, cheat sheets and
   packaged skills. Read Booley's Python source and `docs/internals/` only to diagnose a finding.
 - Budget: 8 h: 460 area minutes (50 baseline, 70 mdd, 60 agent-clis, 40
