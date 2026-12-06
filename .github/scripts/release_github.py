@@ -583,8 +583,14 @@ def _demo_statuses_ready(http_: sources.Http, commit: str) -> bool:
     for req, item in sources.listing(http_, f"{_DEMO_GITHUB}/commits/{commit}/statuses"):
         with sources.reading(req):
             sid = require_int(item.get("id"), field="id")
-            ctx, st = require_str(item, "context"), require_str(item, "state")
-            login = require_str(require_dict(item.get("creator"), field="creator"), "login")
+            ctx = require_str(item, "context")
+            st = sources.matching(item.get("state"), "state", release_tag.STATUS_STATE)
+            creator = item.get("creator")
+            login = (
+                None
+                if creator is None
+                else require_str(require_dict(creator, field="creator"), "login")
+            )
         if ctx not in latest or sid > latest[ctx][0]:
             latest[ctx] = (sid, st)
         if (
@@ -601,7 +607,7 @@ def _demo_statuses_ready(http_: sources.Http, commit: str) -> bool:
     return (
         trusted_cc is not None
         and trusted_cc[1] == "success"
-        and all(st != "pending" for _, st in latest.values())
+        and all(st == "success" for _, st in latest.values())
     )
 
 
@@ -633,7 +639,8 @@ def _demo_runs_ready(http_: sources.Http, commit: str) -> bool:
         if 'rel="next"' not in headers.get("Link", ""):
             break
         if len(batch) < _PAGE_SIZE or page == _MAX_PAGES:
-            raise sources.EvidenceError(f"GET {url}: invalid pagination")
+            with sources.reading(url):
+                raise ValueError("invalid pagination")
     if not runs:
         return False
     for status, conc in runs:
@@ -641,9 +648,7 @@ def _demo_runs_ready(http_: sources.Http, commit: str) -> bool:
             raise ValueError(f"demo workflow run ended with conclusion {conc!r}")
     if any(status != "completed" for status, _ in runs):
         return False
-    if not any(conc == "success" for _, conc in runs):
-        raise ValueError("all demo workflow runs were skipped or neutral; need at least one pass")
-    return True
+    return any(conc == "success" for _, conc in runs)
 
 
 def _poll_demo_checks(
@@ -659,11 +664,19 @@ def _poll_demo_checks(
     while True:
         try:
             _check_demo_pull_request(http_, pull_request, commit)
-            ready = _demo_statuses_ready(http_, commit) and _demo_runs_ready(http_, commit)
+            statuses_ready = _demo_statuses_ready(http_, commit)
+            runs_ready = _demo_runs_ready(http_, commit)
+            ready = statuses_ready and runs_ready
             errors = 0
         except sources.EvidenceError as exc:
             errors += 1
-            transient = "unexpected answer:" not in str(exc) and _HTTP_4XX.search(str(exc)) is None
+            msg = str(exc)
+            transient = (
+                "unexpected answer:" not in msg
+                and "short page links" not in msg
+                and "longer than" not in msg
+                and _HTTP_4XX.search(msg) is None
+            )
             if not transient or errors >= _MAX_CONSECUTIVE_ERRORS:
                 raise
             ready = False

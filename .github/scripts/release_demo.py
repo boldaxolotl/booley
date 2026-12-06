@@ -4,16 +4,20 @@ In the demo repository's ``fly/Dockerfile`` it rewrites the image reference of t
 ``FROM`` that names the Sandbox Image repository, and nothing else.
 
 Run as ``release.py repin-demo``. The caller provides, in the environment, what
-the tools it runs need; this module only hands the environment on to them:
+the tools it runs need:
 
 * ``GH_TOKEN`` with write access to the demo repository, for ``gh`` and, through
   the Git credential helper, ``git push``;
 * Booley's confidential vocabulary key (``BOOLEY_LEAK_GUARD_KEY_B64``, or the key
-  directory ``BOOLEY_LEAK_GUARD_KEY_DIR``), for the pull request text scan;
-* the demo guard's vocabulary (``BOOLEY_LEAK_GUARD_CONFIG_B64`` or the file
+  directory ``BOOLEY_LEAK_GUARD_KEY_DIR``), for the pull request text scan and
+  fallback unsealing;
+* optionally, the demo guard's vocabulary (``BOOLEY_LEAK_GUARD_CONFIG_B64`` or
   ``BOOLEY_LEAK_GUARD_CONFIG``) and an allowlist that admits the commit identity
-  (``BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS``, or the vocabulary's own). The demo guard
-  sees only these three variables, ``PATH`` and ``HOME``.
+  (``BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS``, or the vocabulary's own). When neither
+  vocabulary variable is set (or is blank), this module unseals Booley's sealed
+  vocabulary in memory and passes it as ``BOOLEY_LEAK_GUARD_CONFIG_B64``. The
+  demo guard sees only these variables, ``PATH``, and ``HOME`` (never ``GH_TOKEN``
+  or Booley's decryption key).
 
 ``gh``, ``git`` and ``docker`` come from ``PATH``. Docker reads the registry only;
 those calls have no timeout of their own, so the caller bounds the whole run.

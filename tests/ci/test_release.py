@@ -466,6 +466,45 @@ def test_repin_demo_pins_only_the_image_by_digest(
     assert {f"old_image={image}", f"pull_request={_PR_URL}", "pull_request_number=7"} <= set(lines)
 
 
+@pytest.mark.parametrize(
+    ("mode", "config_env"),
+    [
+        ("key-b64-only", {}),
+        ("explicit-config-path", {"BOOLEY_LEAK_GUARD_CONFIG": "/custom/vocab.toml"}),
+        ("explicit-config-b64", {"BOOLEY_LEAK_GUARD_CONFIG_B64": "Y3VzdG9t"}),
+    ],
+    ids=["key-b64-only", "explicit-config-path", "explicit-config-b64"],
+)
+@_TOOLS_BY_NAME
+def test_repin_demo_unseals_via_key_b64_and_preserves_explicit_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, config_env: dict[str, str]
+) -> None:
+    demo = _demo(tmp_path, monkeypatch)
+    (key_file,) = list((tmp_path / "keys").iterdir())
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", key_file.read_text(encoding="ascii").strip())
+    empty_keys = tmp_path / "empty-keys"
+    empty_keys.mkdir()
+    monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(empty_keys))
+    for k, v in config_env.items():
+        monkeypatch.setenv(k, v)
+
+    result = _repin(demo)
+
+    assert result.returncode == 0, result.stderr
+    scan = json.loads(demo.guard_log.read_text(encoding="utf-8"))
+    assert not {"GH_TOKEN", "BOOLEY_LEAK_GUARD_KEY_B64", "BOOLEY_LEAK_GUARD_KEY_DIR"} & set(
+        scan["env"]
+    )
+    if mode == "key-b64-only":
+        assert scan["config_path"] is None
+        assert "zzqx-forbidden-codename" in base64.b64decode(scan["config_b64"]).decode("utf-8")
+    elif mode == "explicit-config-path":
+        assert scan["config_path"] == "/custom/vocab.toml"
+        assert scan["config_b64"] is None
+    else:
+        assert scan["config_b64"] == "Y3VzdG9t"
+
+
 @_TOOLS_BY_NAME
 def test_repin_demo_without_push_writes_nothing_remote(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1966,7 +2005,6 @@ def _demo_wait_answers(
 def test_wait_and_merge_demo_pr_merges_pinned_commit_when_checks_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert hasattr(release_github, "wait_and_merge_demo_pr")
     monkeypatch.setenv("GH_TOKEN", "ghs_test")
     gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
     gh.answer(
@@ -1979,11 +2017,12 @@ def test_wait_and_merge_demo_pr_merges_pinned_commit_when_checks_pass(
     )
     st_url = f"{_DEMO_API}/commits/{_DEMO_COMMIT}/statuses?per_page=100&page=1"
     runs_url = f"{_DEMO_API}/actions/runs?head_sha={_DEMO_COMMIT}&per_page=100&page=1"
+    null_creator_st = {"id": 9, "context": "other-ci", "state": "success", "creator": None}
     fake = HttpsOpenerFake(_demo_wait_answers(statuses=[_st(1, "pending")], runs=[]))
     steps: list[dict[str, Answer | OSError]] = [
         {runs_url: Answer({}, 502)},
         {
-            st_url: Answer([_st(2, "success")]),
+            st_url: Answer([_st(2, "success"), null_creator_st]),
             runs_url: Answer({"workflow_runs": [_wrun(1, "in_progress", None)]}),
         },
         {runs_url: _demo_wait_answers()[runs_url]},
@@ -2006,6 +2045,8 @@ def test_wait_and_merge_demo_pr_merges_pinned_commit_when_checks_pass(
         sleep=advance,
     )
     assert lines == ["merged=true", f"merge_commit={_DEMO_MERGE_COMMIT}"]
+    assert now[0] == 15.0
+    assert sum(req.url == runs_url for req in fake.requests) == 4
     assert not any("/check-runs" in req.url for req in fake.requests)
     (merge_call,) = gh.calls()
     assert json.loads(merge_call.input or "{}") == {"sha": _DEMO_COMMIT}
@@ -2015,35 +2056,92 @@ def test_wait_and_merge_demo_pr_merges_pinned_commit_when_checks_pass(
     assert capsys.readouterr().out.splitlines() == lines
 
 
-@pytest.mark.parametrize(
-    ("case_id", "override", "merge_rc"),
-    [
-        ("cc-failure", {"statuses": [_st(2, "failure")]}, 0),
-        ("cc-shadowed", {"statuses": [_st(1, "failure"), _st(2, "success", login="attacker")]}, 0),
-        ("other-error", {"statuses": [_st(1, "success"), _st(2, "error", "other", "bot")]}, 0),
-        ("run-failure", {"runs": [_wrun(1, conclusion="failure")]}, 0),
-        ("all-skipped", {"runs": [_wrun(1, conclusion="skipped")]}, 0),
-        ("timeout-pending", {"runs": [_wrun(1, "in_progress", None)]}, 0),
-        ("spoofed-cc-timeout", {"statuses": [_st(1, "success", login="attacker")]}, 0),
-        ("wrong-base", {"pr": {"base": {"ref": "develop"}}}, 0),
-        ("draft-pr", {"pr": {"draft": True}}, 0),
-        (
-            "moved-sha",
-            {
-                "pr": {
-                    "head": {
-                        "ref": "repin/booley-1.2.3",
-                        "sha": "e" * 40,
-                        "repo": {"full_name": "boldaxolotl/booley-prj-picorv32"},
-                    }
+_DEMO_FAIL_CASES: list[tuple[str, dict[str, Any], int, str, int]] = [
+    ("cc-failure", {"statuses": [_st(2, "failure")]}, 0, "confidential-content status", 0),
+    (
+        "cc-shadowed",
+        {"statuses": [_st(1, "failure"), _st(2, "success", login="attacker")]},
+        0,
+        "confidential-content status",
+        0,
+    ),
+    (
+        "other-error",
+        {"statuses": [_st(1, "success"), _st(2, "error", "other", "bot")]},
+        0,
+        "demo commit status 'other' is error",
+        0,
+    ),
+    (
+        "unexpected-status-state",
+        {"statuses": [_st(1, "success"), _st(2, "bogus", "other", "bot")]},
+        0,
+        "unexpected answer:",
+        0,
+    ),
+    ("run-failure", {"runs": [_wrun(1, conclusion="failure")]}, 0, "conclusion 'failure'", 0),
+    (
+        "run-fail-while-cc-pending",
+        {"statuses": [_st(1, "pending")], "runs": [_wrun(1, conclusion="failure")]},
+        0,
+        "conclusion 'failure'",
+        0,
+    ),
+    ("all-skipped", {"runs": [_wrun(1, conclusion="skipped")]}, 0, "timed out", 2),
+    ("timeout-pending", {"runs": [_wrun(1, "in_progress", None)]}, 0, "timed out", 2),
+    ("spoofed-cc-timeout", {"statuses": [_st(1, "success", login="attacker")]}, 0, "timed out", 2),
+    (
+        "null-creator-cc",
+        {
+            "statuses": [
+                {"id": 1, "context": "confidential-content", "state": "success", "creator": None}
+            ]
+        },
+        0,
+        "timed out",
+        2,
+    ),
+    ("wrong-base", {"pr": {"base": {"ref": "develop"}}}, 0, "does not match open repin", 0),
+    ("draft-pr", {"pr": {"draft": True}}, 0, "does not match open repin", 0),
+    (
+        "moved-sha",
+        {
+            "pr": {
+                "head": {
+                    "ref": "repin/booley-1.2.3",
+                    "sha": "e" * 40,
+                    "repo": {"full_name": "boldaxolotl/booley-prj-picorv32"},
                 }
-            },
-            0,
-        ),
-        ("closed-pr", {"pr": {"state": "closed"}}, 0),
-        ("http-403", {"http_403": True}, 0),
-        ("merge-api-failure", {}, 1),
-    ],
+            }
+        },
+        0,
+        "does not match open repin",
+        0,
+    ),
+    ("closed-pr", {"pr": {"state": "closed"}}, 0, "does not match open repin", 0),
+    ("http-403", {"http_403": True}, 0, "HTTP 403", 0),
+    ("5xx-exhausted", {"http_502": True}, 0, "HTTP 502", 4),
+    ("invalid-pagination", {"bad_pagination": True}, 0, "invalid pagination", 0),
+    ("merge-api-failure", {}, 1, "merge the pull request", 0),
+]
+
+
+def _fail_case_answers(override: dict[str, Any]) -> dict[str, Answer | OSError]:
+    runs_url = f"{_DEMO_API}/actions/runs?head_sha={_DEMO_COMMIT}&per_page=100&page=1"
+    if override.get("http_403"):
+        return {f"{_DEMO_API}/pulls/7": Answer({}, 403)}
+    if override.get("http_502"):
+        return {**_demo_wait_answers(), runs_url: Answer({}, 502)}
+    if override.get("bad_pagination"):
+        bad = Answer({"workflow_runs": [_wrun(1)]}, headers={"Link": '<https://x>; rel="next"'})
+        return {**_demo_wait_answers(), runs_url: bad}
+    return _demo_wait_answers(**override)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "override", "merge_rc", "match", "expected_sleeps"),
+    _DEMO_FAIL_CASES,
+    ids=[case[0] for case in _DEMO_FAIL_CASES],
 )
 @_TOOLS_BY_NAME
 def test_wait_and_merge_demo_pr_fails_without_merging_on_failed_or_timed_out_checks(
@@ -2052,8 +2150,9 @@ def test_wait_and_merge_demo_pr_fails_without_merging_on_failed_or_timed_out_che
     case_id: str,
     override: dict[str, Any],
     merge_rc: int,
+    match: str,
+    expected_sleeps: int,
 ) -> None:
-    assert hasattr(release_github, "wait_and_merge_demo_pr")
     monkeypatch.setenv("GH_TOKEN", "ghs_test")
     gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
     gh.answer(
@@ -2066,28 +2165,28 @@ def test_wait_and_merge_demo_pr_fails_without_merging_on_failed_or_timed_out_che
         returncode=merge_rc,
         reads_input=True,
     )
-    answers = (
-        {f"{_DEMO_API}/pulls/7": Answer({}, 403)}
-        if override.get("http_403")
-        else _demo_wait_answers(**override)
-    )
-    fake = HttpsOpenerFake(answers)
-    with pytest.raises(release_github.GitHubWriteError):
+    fake = HttpsOpenerFake(_fail_case_answers(override))
+    now, sleeps = [0.0], []
+
+    def advance(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+
+    timeout = 60.0 if case_id == "5xx-exhausted" else 10.0
+    with pytest.raises(release_github.GitHubWriteError, match=match):
         release_github.wait_and_merge_demo_pr(
             tmp_path,
             7,
             _DEMO_COMMIT,
-            poll_interval=1.0,
-            timeout_seconds=0.0,
+            poll_interval=5.0,
+            timeout_seconds=timeout,
             opener=fake,
-            clock=lambda: 0.0,
-            sleep=lambda _: None,
+            clock=lambda: now[0],
+            sleep=advance,
         )
+    assert len(sleeps) == expected_sleeps
     assert not any("/check-runs" in req.url for req in fake.requests)
-    if case_id == "http-403":
-        assert len(fake.requests) == 1
-    if merge_rc == 0:
-        assert gh.calls() == []
+    assert len(gh.calls()) == (1 if merge_rc else 0)
 
 
 def _run_open_demo_pins(repo: Path, target: str = "1.2.3") -> subprocess.CompletedProcess[str]:

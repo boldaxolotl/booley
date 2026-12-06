@@ -1,8 +1,8 @@
 name: Release post-merge
 
 # Default-branch post-merge release workflow: tags the approved merged candidate once,
-# verifies publication read-only outside the release Environment, reports blockers, and
-# deletes the workflow-created release branch on close.
+# verifies publication read-only outside the release Environment, repins the demo and
+# opens Booley's demo-pins PR, reports failures, and deletes workflow-created branches.
 on:
   pull_request_target:
     branches: [main]
@@ -312,6 +312,6 @@ jobs:
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: read
-      - name: Delete workflow-created release branch
+      - name: Delete workflow-created branch
         env: {GH_TOKEN: "${{ steps.app-token.outputs.token }}", PR_NUMBER: "${{ github.event.pull_request.number }}", HEAD_REF: "${{ github.event.pull_request.head.ref }}", HEAD_SHA: "${{ github.event.pull_request.head.sha }}"}
         run: python .github/scripts/release.py delete-branch --pull-request "${PR_NUMBER}" --branch "${HEAD_REF}" --head-sha "${HEAD_SHA}"
