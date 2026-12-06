@@ -288,7 +288,7 @@ def parse_openroad_area(text: str) -> tuple[float | None, float | None]:
         return None, None
 
 
-def _print_openroad_area_markers(stdout: str) -> None:
+def print_openroad_area_markers(stdout: str) -> None:
     """Print the informational OPENROAD_DESIGN_AREA_UM2/UTILIZATION_PCT markers.
 
     Placed area is independent of the timing path group, so it is printed

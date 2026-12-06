@@ -19,7 +19,7 @@ from booley.targets.selection import TargetSectionConflictError
 from .config import resolve_sim_build_timeout_ms, resolve_sim_trace_convert_timeout_ms
 from .execution.engine import TRACE_CLEANUP_MARGIN_S
 from .mode import SimulationMode, normalize_simulation_mode
-from .test_selection import _get_test_names, _get_test_skips
+from .test_selection import get_test_names, get_test_skips
 
 
 def _target_is_cocotb(work_dir: Path, target: str) -> bool:
@@ -167,8 +167,8 @@ def resolve_simulation_record_work_units(
         return len(targets)
     if selected_mode is SimulationMode.ELAB_ONLY_STANDALONE:
         return len(targets) + 1
-    test_names = _get_test_names(work_dir)
-    configured_skips = _get_test_skips(work_dir)
+    test_names = get_test_names(work_dir)
+    configured_skips = get_test_skips(work_dir)
     selectors = (test_selector,) if isinstance(test_selector, str) else test_selector
     units = 0
     for target in targets:
