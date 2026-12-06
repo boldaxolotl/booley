@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from booley.runtime.checkout_role import is_booley_source_checkout
+from booley.core.checkout_role import is_booley_source_checkout
 
 _GIT_TIMEOUT_SECONDS = 5
 

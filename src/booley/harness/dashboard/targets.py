@@ -11,8 +11,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core.booley_layout import BooleyLayoutError
-from booley.flows.execution import FlowConfigError, flow_enabled
 from booley.flows.target_test_plan_loading import load_checkout_target_test_plan
 from booley.targets.domain import FuseSocError, TargetHandle
 from booley.targets.target_surface import collect_surface

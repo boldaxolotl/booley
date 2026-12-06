@@ -331,6 +331,16 @@ _Avoid_: Simulation Campaign, campaign, regression run, test batch
 An authenticated simulator executable and its supporting build outputs, built for a declared build variant of one **Simulation Record**. Its scope is either shared by compatible work items in that Simulation Record or private to one simulation attempt; it is not a cross-record cache.
 _Avoid_: binary cache, global build cache, simulator image
 
+**Run View**:
+One simulation attempt's view of the **Project Root**: a directory under the
+**Booley Directory** that links the Project's top-level entries and is private
+to the attempt ([ADR
+0101](adr/0101-run-each-simulation-attempt-in-its-own-run-view.md)). A
+relative literal `run_cwd` without `..` names the working directory inside it.
+_Avoid_: attempt directory, own run directory, owned run directory, attempt run
+directory, run directory (bare, for the whole view), overlay, mirror, shadow
+tree
+
 **Trace Artifact**:
 Fresh waveform evidence produced by a traced simulation and proven queryable by
 [B-Wave](../crates/bwave/GLOSSARY.md). It is an FST store; VCD is an input or

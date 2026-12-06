@@ -6,11 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from booley.eda.config import (
-    EdaConfig,
-    EdaConfigError,
+from booley.config.eda import EdaConfig, EdaConfigError, parse_eda_config
+from booley.eda.provisioning.configuration import (
     load_eda_config,
-    parse_eda_config,
     validate_host_provisioning_platform,
 )
 
