@@ -96,7 +96,7 @@ can replace the Python packages.
 
 The [RISC-V image](SANDBOX.md#custom-sandbox-image) adds the xPack RISC-V GCC
 `15.2.0-1` and upstream Spike at commit
-`4094d29094b690a7c4ae392c6d71260e5ec30b6b` (`1.1.1-dev`). This is upstream
+`1d1fdefd17e5fae0f399c2f6ab716cd8c9bb92d8` (`1.1.1-dev`). This is upstream
 Spike, not lowRISC's `ibex-cosim` fork that Ibex's UVM co-simulation needs.
 
 </details>
