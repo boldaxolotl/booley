@@ -96,6 +96,8 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     for contract in (standard, riscv):
         assert f"/usr/local/libexec/booley/{retired_hook}.py" in contract["absent_paths"]
         assert f"/usr/local/libexec/booley/{retired_hook}.py" not in contract["required_paths"]
+        assert "/opt/or-tools" in contract["absent_paths"]
+        assert not any(path.startswith("/opt/or-tools") for path in contract["required_paths"])
     for policy in ("claude-managed-settings.json", "codex-requirements.toml", "Dockerfile.base"):
         assert retired_hook not in (DOCKER_DIR / policy).read_text(encoding="utf-8"), policy
 
@@ -592,6 +594,121 @@ def test_package_inventory_probe_changes_contract_status(
     result = run_bounded_child(["bash", "-euo", "pipefail", "-c", command], check=False)
 
     assert (result.returncode == 0) is passes, result.stderr
+
+
+_RUNTIME_LOADER_BINARIES = (
+    "/usr/bin/openroad",
+    "/usr/local/bin/yosys",
+    "/usr/local/bin/iverilog",
+    "/usr/local/bin/vvp",
+    "/usr/local/bin/verilator_bin",
+    "/opt/chrome-headless-shell/chrome-headless-shell",
+)
+_REQUIRED_RUNTIME_PACKAGES = (
+    "libdbus-1-3",
+    "libfontconfig1",
+    "libgbm1",
+    "libice6",
+    "libpixman-1-0",
+    "libsm6",
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcb1",
+    "libxcb-cursor0",
+    "libxcb-icccm4",
+    "libxcb-image0",
+    "libxcb-keysyms1",
+    "libxcb-randr0",
+    "libxcb-render0",
+    "libxcb-render-util0",
+    "libxcb-shape0",
+    "libxcb-shm0",
+    "libxcb-sync1",
+    "libxcb-util1",
+    "libxcb-xfixes0",
+    "libxcb-xkb1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+)
+
+
+def _prepare_runtime_loader_probe(
+    tmp_path: Path, command: str, case: str
+) -> tuple[str, dict[str, str], Path, list[str]]:
+    root = tmp_path / "root"
+    stub_paths: list[str] = []
+    for binary in _RUNTIME_LOADER_BINARIES:
+        stub = root / binary.lstrip("/")
+        stub.parent.mkdir(parents=True, exist_ok=True)
+        stub.write_bytes(b"#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+        stub_paths.append(str(stub))
+        command = command.replace(binary, str(stub))
+    packages: list[str] = list(_REQUIRED_RUNTIME_PACKAGES)
+    if case == "unused-package":
+        packages.append("libqt5core5t64")
+    elif case == "missing-required-package":
+        packages.remove("libgbm1")
+    fixture = tmp_path / "base-package-inventory.json"
+    fixture.write_bytes(
+        json.dumps(
+            {
+                "schema": 1,
+                "scope": "runtime-base",
+                "python": {"version": "3.14.0", "pip_version": "26.0"},
+                "packages": [
+                    {"name": name, "version": "1", "architecture": "amd64"} for name in packages
+                ],
+            }
+        ).encode("utf-8")
+    )
+    ldd_log = tmp_path / "ldd.log"
+    missing = f'if [ "$1" = "{stub_paths[-1]}" ]; then echo "libgbm.so.1 => not found"; fi\n'
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_ldd = fake_bin / "ldd"
+    fake_ldd.write_bytes(
+        (
+            f"#!/bin/sh\nprintf '%s\\n' \"$1\" >> '{ldd_log}'\n"
+            + (missing if case == "missing-shared-lib" else "")
+            + "echo 'libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)'\n"
+        ).encode("utf-8")
+    )
+    fake_ldd.chmod(0o755)
+    command = command.replace(_INVENTORY_PATH, str(fixture)).replace(
+        "python3 -I", f"{sys.executable} -I"
+    )
+    env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}
+    return command, env, ldd_log, stub_paths
+
+
+@pytest.mark.parametrize("flavor", ["standard", "riscv"])
+@pytest.mark.parametrize(
+    "case", ["clean", "unused-package", "missing-required-package", "missing-shared-lib"]
+)
+@pytest.mark.skipif(sys.platform == "win32", reason="Sandbox Image probe requires Linux bash")
+def test_runtime_loader_and_pruned_packages_probe_enforces_ldd_and_inventory(
+    tmp_path: Path, flavor: str, case: str
+) -> None:
+    contract = image_contract.load_contract(CONTRACT, flavor)
+    probe = next(
+        (
+            p
+            for p in contract["probes"]
+            if p["name"] == "runtime dynamic loader and pruned packages"
+        ),
+        None,
+    )
+    assert probe is not None, "missing runtime dynamic loader and pruned packages probe"
+
+    command, env, ldd_log, stub_paths = _prepare_runtime_loader_probe(
+        tmp_path, probe["command"], case
+    )
+    result = run_bounded_child(["bash", "-euo", "pipefail", "-c", command], env=env, check=False)
+
+    assert (result.returncode == 0) is (case == "clean"), result.stderr
+    if case == "clean":
+        assert ldd_log.read_text(encoding="utf-8").splitlines() == stub_paths
 
 
 def test_images_install_same_verible_source_under_both_flow_module_names():
