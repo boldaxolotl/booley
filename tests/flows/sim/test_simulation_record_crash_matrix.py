@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import signal
 import threading
 import time
@@ -484,7 +485,8 @@ def _check_every_case(tmp_path: Path, cases, check) -> None:
 
 
 def _staging_of(boundary: str) -> tuple[str, ...]:
-    return (_STAGED, ".tmp") if boundary == "summary_replace" else (_STAGED,)
+    del boundary
+    return (_STAGED, ".tmp")
 
 
 @dataclass
@@ -585,11 +587,15 @@ def _comparable_results(store: SimulationRecordStore, *, per_root: bool = False)
     return [_comparable(json.loads(path.read_bytes()), per_root=per_root) for path in paths]
 
 
+_STAGED_TMP = re.compile(r"\..+\.[0-9a-f]{16}\.tmp")
+
+
 def _assert_no_staged_files(target_directory: Path) -> None:
     leftovers = [
         path.name
         for path in target_directory.rglob("*")
         if path.name.endswith(_STAGED)
+        or _STAGED_TMP.fullmatch(path.name) is not None
         or (path.name.startswith(".summary.json.") and path.suffix == ".tmp")
     ]
     assert leftovers == []
@@ -630,15 +636,15 @@ def test_serial_publication_killed_mid_write_resumes_like_an_uninterrupted_run(
 ) -> None:
     """A SIGKILL inside any durable write leaves nothing a reader trusts, and resume completes.
 
-    Every durable boundary, on both build routes, killed inside its write and right
-    after its link (the summary is replaced, never linked).
+    Every boundary, on both build routes, killed inside its write; ``after-link``
+    applies to ``runtime_inputs``, which stages through hard-link publication.
     """
     cases = [
         (boundary, route, phase)
         for boundary in _DURABLE_BOUNDARIES
         for route in ("shared", "private")
         for phase in ("mid-write", "after-link")
-        if not (phase == "after-link" and boundary == "summary_replace")
+        if not (phase == "after-link" and boundary != "runtime_inputs")
     ]
     _check_every_case(
         tmp_path, cases, lambda root, *case: _serial_kill_case(root, monkeypatch, *case)
@@ -688,7 +694,9 @@ def _coverage_kill_case(root: Path, boundary: str, phase: str) -> None:
     record, request, resume, store, target_directory = _coverage_case(root / "killed")
     with inject_faults(kill):
         _run_killed(lambda: record.run(request), root / "trace.txt")
-        _assert_killed_inside_the_write(side_file, phase, target_directory)
+        _assert_killed_inside_the_write(
+            side_file, phase, target_directory, staging=_staging_of(boundary)
+        )
         outcome = record.run(resume)
     base_record, base_request, _resume, base_store, _target = _coverage_case(root / "baseline")
     baseline = base_record.run(base_request)
@@ -710,6 +718,7 @@ def test_coverage_aggregate_killed_mid_write_resumes(tmp_path: Path) -> None:
         (boundary, phase)
         for boundary in ("simulation_attempt", "runtime_inputs", "coverage_reference")
         for phase in ("mid-write", "after-link")
+        if not (phase == "after-link" and boundary == "simulation_attempt")
     ]
     _check_every_case(tmp_path, cases, _coverage_kill_case)
 
@@ -726,7 +735,7 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
         )
     invocation = root / "reports/1"
     store = SimulationRecordStore(invocation / "targets/sim/record")
-    _assert_killed_inside_the_write(side_file, "mid-write", invocation)
+    _assert_killed_inside_the_write(side_file, "mid-write", invocation, staging=(_STAGED, ".tmp"))
     # The worker's patches died with it: the resume in this process needs its own.
     from tests.flows.sim.simulation_record_test_support import _handle
 

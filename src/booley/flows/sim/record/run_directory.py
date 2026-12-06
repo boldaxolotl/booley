@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import stat
 import sys
 import time
 from collections.abc import Iterator, Mapping
@@ -14,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO
 
+from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.booley_dir import checkout_runtime_dir
 from booley.core.directories import make_directories
 from booley.core.file_lock import (
@@ -220,7 +220,7 @@ def mark_run_directory_kept(
             marker.is_symlink()
         ):  # a Project file of that name: drop the link, never write through it
             marker.unlink()
-        _write_marker(marker, canonical_json_bytes(document))
+        atomic_replace_bytes(marker, canonical_json_bytes(document), durability=Durability.NONE)
         return True
 
 
@@ -348,7 +348,7 @@ def _create_marked_attempt(run: RunDirectory, expected: bytes) -> None:
     """Create the attempt directory and its marker, bracketed by a creation note."""
     note = _noted_mkdir(run, run.path)
     note.write_bytes(_identity_bytes(run.path))
-    _write_marker(run.path / _MARKER, expected)
+    (run.path / _MARKER).write_bytes(expected)
     note.unlink()
 
 
@@ -512,12 +512,6 @@ def _held_path_lock(lock_path: Path, *, discard: bool, wait: bool = True) -> Ite
                 lock_path.unlink()
 
 
-def _write_marker(path: Path, content: bytes) -> None:
-    """Write one ownership marker and make it durable."""
-    path.write_bytes(content)
-    _fsync_file(path)
-
-
 def _create_run_directory(run: RunDirectory, expected: bytes) -> None:
     """Create the attempt directory, marking each parent Booley itself creates.
 
@@ -644,17 +638,6 @@ def _require_no_links(path: Path) -> None:
     parent = report_link_ancestor(existing)
     if parent is not None:
         raise SimulationRecordIntegrityError(f"run-directory path contains a link: {parent}")
-
-
-def _fsync_file(path: Path) -> None:
-    descriptor = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode):
-            raise SimulationRecordIntegrityError("ownership marker is not regular")
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
 
 
 __all__ = [

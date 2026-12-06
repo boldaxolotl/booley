@@ -187,18 +187,27 @@ def test_traced_attempt_keeps_one_copy_of_each_evidence_file(
     assert sum(name.startswith("adapter-") for name in names) == 1
 
 
-def test_nested_trace_is_kept_in_place_with_every_new_folder_synced(
+def test_nested_trace_is_kept_in_place_without_fsync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from booley.flows.sim.record import serial_execution
+    import inspect
+    import os
 
-    synced: list[Path] = []
-    real = serial_execution.fsync_directory
-    monkeypatch.setattr(
-        serial_execution,
-        "fsync_directory",
-        lambda path: (synced.append(Path(path).resolve()), real(path))[1],
-    )
+    record_fsyncs: list[str] = []
+    real_fsync = os.fsync
+    wrappers = ("booley/core/atomic_files.py", "booley/flows/artifact_durability.py")
+
+    def spy_fsync(fd: int) -> None:
+        for frame in inspect.stack()[1:]:
+            caller = Path(frame.filename).as_posix()
+            if any(caller.endswith(wrapper) for wrapper in wrappers):
+                continue
+            if "booley/flows/sim/record/" in caller:
+                record_fsyncs.append(f"{caller}:{frame.lineno}")
+            break
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
     _run(
         tmp_path,
         monkeypatch,
@@ -212,13 +221,8 @@ def test_nested_trace_is_kept_in_place_with_every_new_folder_synced(
 
     (trace,) = [item for item in document["evidence"] if item["kind"] == "trace"]
     assert trace["path"] == "execution-evidence/wave/dump/trace.fst"
-    for directory in (
-        "execution-evidence/wave/dump",
-        "execution-evidence/wave",
-        "execution-evidence",
-    ):
-        assert (attempt / directory).resolve() in synced
-    assert attempt.resolve() in synced
+    assert (attempt / "execution-evidence/wave/dump/trace.fst").is_file()
+    assert record_fsyncs == []
 
 
 def test_references_and_projection_name_the_kept_files(

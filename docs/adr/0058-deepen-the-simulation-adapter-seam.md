@@ -13,7 +13,7 @@ current attempt's evidence.
 
 ### Who owns what
 
-- The Simulation Record owns policy: the immutable plan, manifest, durable
+- The Simulation Record owns policy: the immutable plan, manifest, atomic
   serial scheduling and resume. `SimulateFlow` owns Target and test selection,
   reports and the exit code. Neither depends on leaf-adapter details.
 - Adapter composition is the only place that selects a simulator. Leaf
@@ -48,11 +48,18 @@ current attempt's evidence.
   all return in the outcome, never rebuilt from output markers.
 - Transport failure is typed infrastructure evidence, except that a wrapper
   timeout keeps its precedence when the child published no result.
-- Record evidence is authenticated when a Simulator Bundle is launched (in
-  place, before launch and after the process tree is dead) or reused, and
-  trusted on read: a scan binds each work item's final
-  attempt and result by attempt ID and ordinal without re-hashing the build
-  chain.
+- Simulation Record and child protocol writes use atomic temp-and-rename
+  replacement (`Durability.NONE`) and standard directory creation. Atomic
+  replacement prevents torn reads on process death; per-attempt power-loss
+  `fsync` is omitted because it does not protect against a Developer Agent
+  inside the Sandbox.
+- Simulator Bundles are verified in place on recovery or reuse, before launch
+  and after process-tree exit, and trusted on read (binding final attempt and
+  result by ID and ordinal without re-hashing the build chain). Writable bundle
+  JSON metadata (`bundle.json`, `build-execution.json`) is hashed
+  unconditionally; read-only artifacts skip per-attempt SHA-256 re-hashing
+  within one process once their stat stamp matches (unintended-mutation model;
+  Windows `st_ctime_ns` is creation time, not POSIX inode change time).
 - Project-owned settings (test list, selector, environment, Pre-Sim Commands)
   resolve from the Target's own checkout on every invocation, so each
   checkout is judged by its own configuration, never by a cache filled for
@@ -60,11 +67,11 @@ current attempt's evidence.
 
 ### Pre-Sim and Elaboration Check
 
-- On the durable path, Pre-Sim Commands fire once per Simulation Attempt,
-  after bundle authentication and runtime-input staging and before launch. The
-  explicit legacy per-test access mode uses a private build per work item and
-  fires before compilation. Cocotb fires once per batch, or once per Test
-  Run in a coverage run.
+- On the Simulation Record path, Pre-Sim Commands fire once per Simulation
+  Attempt, after bundle verification and runtime-input staging and before
+  launch. The explicit legacy per-test access mode uses a private build per work
+  item and fires before compilation. Cocotb fires once per batch, or once per
+  Test Run in a coverage run.
 - Elaboration Check does not use this seam; it shares only build preparation
   and classification with full Simulation.
 
