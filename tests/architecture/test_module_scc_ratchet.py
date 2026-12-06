@@ -75,15 +75,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     ),
     frozenset(("booley.mcp.application", "booley.mcp.live_catalog")),
     frozenset(("booley.mcp.endpoint_config", "booley.mcp.registry")),
-    frozenset(
-        (
-            "booley.runtime._claude_backend",
-            "booley.runtime._codex_backend",
-            "booley.runtime.agent",
-            "booley.runtime.agent_backend",
-            "booley.runtime.agent_config",
-        )
-    ),
     frozenset(("booley.runtime.auth_token", "booley.runtime.incontainer_setup")),
     frozenset(("booley.runtime.build_stamp", "booley.runtime.image_build_contracts")),
     frozenset(
