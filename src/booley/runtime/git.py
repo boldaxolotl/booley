@@ -81,7 +81,7 @@ def _git_dir_for_worktree(wt: Path) -> Path | None:
         return git_dir
 
 
-def _git_common_dir(wt: Path) -> Path | None:
+def find_git_common_dir(wt: Path) -> Path | None:
     """Resolve the *shared* git dir, where the honored ``info/exclude`` lives.
 
     Git treats ``info/`` as a path shared across all worktrees: it reads
@@ -120,7 +120,7 @@ def _git_common_dir(wt: Path) -> Path | None:
 
 def git_common_dir(wt: Path) -> Path:
     """Return the shared Git metadata directory for a checkout or worktree."""
-    common = _git_common_dir(Path(wt).resolve())
+    common = find_git_common_dir(Path(wt).resolve())
     if common is None:
         raise RuntimeError(f"cannot resolve Git's shared metadata directory for {wt}")
     return common
@@ -172,7 +172,7 @@ def _git_exclude_update(
     wt: Path, names: Iterable[str], *, header: str
 ) -> tuple[Path | None, list[str] | None]:
     """Prepare the exact shared-info exclude update, if one is needed."""
-    common = _git_common_dir(wt)
+    common = find_git_common_dir(wt)
     if common is None:
         logger.debug("no git common dir for %s; skipping exclude update", wt)
         return None, None
@@ -238,7 +238,7 @@ def add_git_excludes(
 
 def git_exclude_entries(wt: Path, names: Iterable[str]) -> tuple[str, ...]:
     """Return the ``/<name>`` lines of *names* present in the honored ``info/exclude``."""
-    common = _git_common_dir(wt)
+    common = find_git_common_dir(wt)
     if common is None:
         return ()
     exclude = common / "info" / "exclude"
@@ -259,7 +259,7 @@ def remove_git_excludes(wt: Path, entries: Iterable[str]) -> None:
     leave the caller's promise (the path is no longer excluded) unmet. The
     header and every other entry stay untouched.
     """
-    common = _git_common_dir(wt)
+    common = find_git_common_dir(wt)
     if common is None:
         return
     exclude = common / "info" / "exclude"

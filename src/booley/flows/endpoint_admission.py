@@ -35,7 +35,7 @@ from booley.runtime.endpoint_execution import (
     EndpointRejectedError,
 )
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV, ExecutionId
-from booley.runtime.job_records import _proc_cmdline
+from booley.runtime.job_records import proc_cmdline
 from booley.runtime.shared_infra import load_job_budget_config
 from booley.runtime.supervised_execution import no_cancellation_cause
 
@@ -395,7 +395,7 @@ def _acquire_memory_reservation(
     token = store.acquire(
         job_slots.CLASS_MEMORY,
         pid=pid,
-        argv=_proc_cmdline(pid) or [],
+        argv=proc_cmdline(pid) or [],
         role=job_slots.ROLE_INTERACTIVE,
         timeout_s=_holder_deadline_seconds(),
         on_queued=_memory_narrator(endpoint, store, pid),
