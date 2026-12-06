@@ -19,13 +19,16 @@ def test_the_policy_reports_nothing_missing_from_itself() -> None:
 
 
 def test_managed_patterns_classify_through_the_booley_directory_table() -> None:
-    from booley.runtime.project_gitignore import is_common_state_pattern
+    from booley.runtime.project_gitignore import is_common_state_pattern, is_project_transient_path
 
     # Raises, so fails, for an anchored managed pattern the table does not classify.
     common = {p for p in PROJECT_GITIGNORE_PATTERNS if is_common_state_pattern(p)}
 
-    assert {"/t3-worktrees/", "/measurements/", "tickets/board/"} <= common
+    assert {"/t3-worktrees/", "/measurements/"} <= common
     assert common.isdisjoint({"flow-reports/", "job_logs/", "__pycache__/"})
+    for name in ("board", "state", "waiver-candidates", "logs", "locks"):
+        assert not is_project_transient_path(f"tickets/{name}/entry")
+    assert "tickets/" not in PROJECT_GITIGNORE
 
 
 @pytest.fixture
