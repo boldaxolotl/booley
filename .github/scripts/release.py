@@ -513,6 +513,11 @@ def _add_candidate_parser(commands: argparse._SubParsersAction[argparse.Argument
 
 
 def _add_publication_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    waiter = commands.add_parser("wait-publication", help="poll tag-triggered publication runs")
+    waiter.add_argument("--target", required=True)
+    waiter.add_argument("--commit", required=True)
+    waiter.add_argument("--poll-interval", type=float, default=30.0)
+    waiter.add_argument("--timeout-seconds", type=float, default=13200.0)
     gatherer = commands.add_parser(
         "gather-publication-evidence",
         help="print the evidence record verify-publication reads",
@@ -530,6 +535,20 @@ def _add_publication_parser(commands: argparse._SubParsersAction[argparse.Argume
     verifier.add_argument("--evidence", type=Path, required=True, help="evidence record JSON file")
 
 
+def _add_post_merge_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    prep = commands.add_parser("prepare-tag", help="create local annotated release tag")
+    prep.add_argument("--target", required=True)
+    prep.add_argument("--commit", required=True)
+    pusher = commands.add_parser("push-tag", help="push annotated tag once or reconcile remote")
+    pusher.add_argument("--target", required=True)
+    pusher.add_argument("--commit", required=True)
+    pusher.add_argument("--reconcile-only", action="store_true")
+    deleter = commands.add_parser("delete-branch", help="delete closed workflow release branch")
+    deleter.add_argument("--pull-request", type=parse_positive_int_arg, required=True)
+    deleter.add_argument("--branch", required=True)
+    deleter.add_argument("--head-sha", required=True)
+
+
 def _add_github_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     opener = commands.add_parser("open-release-pr", help="push and open the release pull request")
     opener.add_argument("--target", required=True)
@@ -543,6 +562,8 @@ def _add_github_parsers(commands: argparse._SubParsersAction[argparse.ArgumentPa
     notifier.add_argument("--version", default="", help="release version, when one was decided")
     notifier.add_argument("--run-url", required=True)
     notifier.add_argument("--assignee", required=True, help="maintainer assigned to a new issue")
+    notifier.add_argument("--blocker", action="store_true", help="file as a release-blocker issue")
+    notifier.add_argument("--published", default=None, help="comma-separated published surfaces")
     dispatcher = commands.add_parser(
         "dispatch-candidate-validation",
         help="verify release/<target> and dispatch validation runs",
@@ -569,6 +590,7 @@ def _add_github_parsers(commands: argparse._SubParsersAction[argparse.ArgumentPa
     publisher.add_argument("--evidence", type=Path, required=True, help="guard evidence JSON file")
     publisher.add_argument("--maintainer", required=True, help="login whose approval counts")
     publisher.add_argument("--target-url", required=True)
+    _add_post_merge_parsers(commands)
 
 
 def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -635,10 +657,27 @@ def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentPars
     )
 
 
+def _post_merge_write(args: argparse.Namespace) -> list[str] | None:
+    if args.command == "prepare-tag":
+        return release_github.prepare_tag(args.repo, args.target, args.commit)
+    if args.command == "push-tag":
+        return release_github.push_tag(
+            args.repo, args.target, args.commit, reconcile_only=args.reconcile_only
+        )
+    if args.command == "delete-branch":
+        return release_github.delete_branch(
+            args.repo, args.pull_request, args.branch, args.head_sha
+        )
+    return None
+
+
 def _write_command(
     args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
 ) -> list[str]:
     """Run a command that changes something and return the lines it reports."""
+    post_merge = _post_merge_write(args)
+    if post_merge is not None:
+        return post_merge
     if args.command == "repin-demo":
         identity = release_demo.Identity(args.git_name, args.git_email)
         lines = release_demo.repin_demo(args.repo, args.target, identity, push=args.push)
@@ -675,6 +714,8 @@ def _write_command(
             args.version,
             args.run_url,
             args.assignee,
+            blocker=args.blocker,
+            published=args.published,
         )
     elif args.command == "update-demo-pins":
         lines = [f"set {path}" for path in update_demo_pins(args.repo, args.commit)]
@@ -766,7 +807,16 @@ def _publication_command(
     opener: release_readiness_evidence.Opener | None,
     run: release_publication_evidence.Runner | None,
 ) -> int:
-    if args.command == "verify-publication":
+    if args.command == "wait-publication":
+        lines = release_publication_evidence.wait(
+            args.target,
+            args.commit,
+            poll_interval=args.poll_interval,
+            timeout_seconds=args.timeout_seconds,
+            opener=opener,
+        )
+        print("\n".join(lines))
+    elif args.command == "verify-publication":
         verdict = release_publication.verify(_read_record(args.evidence), args.target)
         print("\n".join(verdict.lines()))
     else:
@@ -819,6 +869,7 @@ _TAG_COMMANDS = (
 _RECORD_COMMANDS = (
     *_CANDIDATE_COMMANDS,
     *_TAG_COMMANDS,
+    "wait-publication",
     "gather-publication-evidence",
     "verify-publication",
 )

@@ -32,7 +32,7 @@ SKILLS = DATA / "skills"
 # Python modules whose string literals are agent-facing runtime messages.
 MESSAGE_MODULES = (
     ROOT / "src/booley/specialists/review_contract.py",
-    ROOT / "src/booley/runtime/project_worktree_pairing.py",
+    ROOT / "src/booley/runtime/worktrees/_pairing.py",
 )
 
 _FIXED_PATH = re.compile(r"/booley-docs/(?P<name>[\w-]+\.md)(?:#(?P<anchor>[\w-]+))?")

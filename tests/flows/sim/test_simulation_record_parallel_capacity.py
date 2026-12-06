@@ -59,7 +59,7 @@ from booley.runtime.supervised_execution import (
     SupervisedProcessSet,
     supervised_execution_scope,
 )
-from booley.runtime.worktree_evidence import untracked_common_paths
+from booley.runtime.worktrees import untracked_common_paths
 from tests.booley_checkouts_support import (
     LAYOUTS,
     RUNTIMES,
