@@ -46,7 +46,6 @@ required_paths = [
   "/etc/claude-code/managed-settings.json",
   "/etc/codex/requirements.toml",
   "/etc/t3code/policy.json",
-  "/opt/or-tools/lib/libortools.so.9",
   "/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.gz",
   "/usr/local/share/doc/openroad/source-manifest.json",
   "/usr/local/include/iverilog/vpi_user.h",
@@ -100,8 +99,7 @@ absent_paths = [
   "/OpenROAD",
   "/home/agent/.cargo/bin/rustc",
   "/opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64-musl",
-  "/opt/or-tools/bin",
-  "/opt/or-tools/include",
+  "/opt/or-tools",
   "/root/.npm",
   "/usr/local/bin/verible-patch-tool",
   "/usr/local/bin/verible-verilog-diff",
@@ -253,6 +251,75 @@ codex doctor --json > /tmp/codex-doctor.json || status=$?
 test "$status" -eq 0 -o "$status" -eq 1
 python3 -c 'import json; report = json.load(open("/tmp/codex-doctor.json")); assert report["checks"]["config.load"]["summary"] == "config loaded"'
 rm -f /tmp/codex-doctor.json
+'''
+
+[[common.probe]]
+name = "runtime dynamic loader and pruned packages"
+timeout_seconds = 30
+command = '''
+for binary in \
+  /usr/bin/openroad \
+  /usr/local/bin/yosys \
+  /usr/local/bin/iverilog \
+  /usr/local/bin/vvp \
+  /usr/local/bin/verilator_bin \
+  /opt/chrome-headless-shell/chrome-headless-shell
+do
+  test -x "$binary"
+  out="$(ldd "$binary" 2>&1)"
+  if printf '%s\n' "$out" | grep -Fq 'not found'; then
+    printf '%s\n' "$out" >&2
+    exit 1
+  fi
+done
+python3 -I - /usr/local/share/booley/base-package-inventory.json <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    data = json.load(stream)
+installed = {entry["name"] for entry in data["packages"]}
+forbidden = {
+    "libgl1",
+    "libopengl0",
+    "libqt5charts5",
+    "libqt5core5t64",
+    "libqt5gui5t64",
+    "libqt5widgets5t64",
+    "qt5-image-formats-plugins",
+    "libyaml-cpp0.8",
+}
+required = {
+    "libdbus-1-3",
+    "libfontconfig1",
+    "libgbm1",
+    "libice6",
+    "libpixman-1-0",
+    "libsm6",
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcb1",
+    "libxcb-cursor0",
+    "libxcb-icccm4",
+    "libxcb-image0",
+    "libxcb-keysyms1",
+    "libxcb-randr0",
+    "libxcb-render0",
+    "libxcb-render-util0",
+    "libxcb-shape0",
+    "libxcb-shm0",
+    "libxcb-sync1",
+    "libxcb-util1",
+    "libxcb-xfixes0",
+    "libxcb-xkb1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+}
+unexpected = sorted(installed & forbidden)
+missing = sorted(required - installed)
+assert not unexpected, f"unused runtime packages still installed: {unexpected}"
+assert not missing, f"required runtime packages missing: {missing}"
+PY
 '''
 
 [standard]
