@@ -407,7 +407,7 @@ def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, mo
 
 def _publish_real_hook_series(request, handle, commands, count):
     from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
 
     for ordinal in range(1, count + 1):
         evidence = run_pre_sim_commands(

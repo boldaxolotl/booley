@@ -24,7 +24,11 @@ from booley.flows.sim.coverage_reference import (
     encode_coverage_record_reference,
     publish_coverage_record_reference,
 )
-from booley.flows.sim.execution.contract import PreSimScopeStoppedError, SimulationOptions
+from booley.flows.sim.execution.contract import (
+    PreSimEvidence,
+    PreSimScopeStoppedError,
+    SimulationOptions,
+)
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 from booley.flows.sim.record_reports import (
     simulation_record_invocation_lock,
@@ -54,7 +58,12 @@ from .model import (
 )
 from .own_run_directory import plans_own_run_directory
 from .planning import manifest_digest, verify_workload
-from .pre_sim_evidence import PreSimFiring, PreSimFiringDecoder
+from .pre_sim_evidence import (
+    PreSimFiring,
+    PreSimFiringDecoder,
+    encode_pre_sim_firing,
+    pre_sim_reference,
+)
 from .project_writes import ProjectWriteWatch
 from .resume import ValidatedResumeManifest
 from .run_directory import (
@@ -215,6 +224,33 @@ class WorkExecutionRequest:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "pre_sim_decoder", PreSimFiringDecoder(self.manifest))
+
+
+def publish_pre_sim_firing(
+    request: WorkExecutionRequest, evidence: PreSimEvidence, *, ordinal: int = 1
+) -> Mapping[str, object]:
+    """Publish before later build checks or simulator work can fail."""
+    raw, key = encode_pre_sim_firing(
+        request.pre_sim_decoder,
+        request.work_item,
+        request.attempt_id,
+        request.producer_invocation_id,
+        evidence,
+        ordinal=ordinal,
+    )
+    faults.fault_point("before:pre_sim_evidence")
+    observer = request.pre_sim_firing_published
+    path = request.store.publish_pre_sim_evidence(
+        request.attempt_directory,
+        ordinal,
+        raw,
+        on_published=(lambda: observer(key)) if observer is not None else None,
+    )
+    faults.fault_point("after:pre_sim_evidence")
+    scope = current_supervised_execution()
+    if scope is not None and scope.cancelled():
+        raise PreSimScopeStoppedError("execution scope stopped after Pre-Sim Commands")
+    return pre_sim_reference(path, raw, request.attempt_id)
 
 
 class SerialWorkExecutor(Protocol):
@@ -1212,4 +1248,5 @@ __all__ = [
     "SimulationRecordOutcome",
     "SimulationRecordPolicy",
     "WorkExecutionRequest",
+    "publish_pre_sim_firing",
 ]

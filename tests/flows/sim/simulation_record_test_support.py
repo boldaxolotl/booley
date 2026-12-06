@@ -983,7 +983,7 @@ def _hook_publication_request(root, names=("alpha", "beta"), invocation=1):
 
 def _publish_request_hook(request, name="alpha", ordinal=1, status="passed", returncode=0):
     from booley.flows.sim.execution.contract import PreSimEvidence
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
 
     return publish_pre_sim_firing(
         request,

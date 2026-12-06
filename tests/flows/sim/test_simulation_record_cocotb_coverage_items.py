@@ -888,7 +888,7 @@ def _aggregate_result_bound_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "fsync", lambda _descriptor: None)
     from booley.flows.sim.execution.contract import PreSimEvidence
     from booley.flows.sim.record.codec import RESULT_SCHEMA
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
     from tests.flows.sim.test_simulation_record_codec_golden import _simulation_result
 
     names = tuple(f"test{index:04d}" for index in range(4000))
