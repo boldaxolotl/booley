@@ -13,8 +13,8 @@ from tests.mount_change_support import respell_registration, simulate_mount_chan
 from tests.subprocess_budget import run_bounded_child
 
 from booley.core import booley_dir
-from booley.runtime import mount_history, worktree_mount_repair
-from booley.runtime.worktree_mount_repair import repair_mount_registrations
+from booley.runtime import mount_history
+from booley.runtime.worktrees import MountRepair, _mount_repair, repair_mount_registrations
 
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="Sandbox-only; POSIX paths")
 
@@ -49,7 +49,7 @@ class _Repo:
     def respell(self, checkout: Path, *, relative: bool = False) -> None:
         respell_registration(self.admin(checkout), self.booley, self.former, relative=relative)
 
-    def repair(self) -> worktree_mount_repair.MountRepair:
+    def repair(self) -> MountRepair:
         return repair_mount_registrations(self.root)
 
 
@@ -90,7 +90,7 @@ def test_a_registration_naming_no_former_mount_is_left_as_found(
 
     result = repo.repair()
 
-    assert result == worktree_mount_repair.MountRepair()
+    assert result == MountRepair()
     assert _snapshot(repo.admin(outside)) == before
     if marker is not None:
         assert (outside / ".git").read_bytes() == marker
@@ -110,7 +110,7 @@ def test_a_second_run_changes_nothing(repo: _Repo, relative: bool) -> None:
     assert first.repaired == (repo.admin(checkout),)
     assert (checkout / ".git").stat().st_mtime_ns == 10**18
     assert _git(checkout, "status", "--porcelain") == ""
-    assert second == worktree_mount_repair.MountRepair()
+    assert second == MountRepair()
     assert _snapshot(repo.admin(checkout)) == again
 
 
@@ -210,14 +210,14 @@ def test_a_failed_write_is_reported_and_the_other_registrations_still_run(
     repo.respell(second)
     # Private patch: one registration's write failing while the next succeeds has no portable
     # real cause (permission bits do not stop root), so the test fails that one write.
-    real = worktree_mount_repair._rewrite
+    real = _mount_repair._rewrite
 
     def flaky(path: Path, content: bytes, *, keep_time: bool) -> None:
         if "/a/" in str(path) or path.parent.name == "a":
             raise OSError("disk full")
         real(path, content, keep_time=keep_time)
 
-    monkeypatch.setattr(worktree_mount_repair, "_rewrite", flaky)
+    monkeypatch.setattr(_mount_repair, "_rewrite", flaky)
 
     result = repo.repair()
 
@@ -244,9 +244,9 @@ def test_without_a_mount_history_nothing_runs(
     repo: _Repo, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     (repo.booley / ".runtime" / "sandbox-mounts.json").unlink()
-    monkeypatch.setattr(worktree_mount_repair, "common_git_dir", pytest.fail)
+    monkeypatch.setattr(_mount_repair, "common_git_dir", pytest.fail)
 
-    assert repo.repair() == worktree_mount_repair.MountRepair()
+    assert repo.repair() == MountRepair()
 
 
 def test_a_malformed_mount_history_raises(repo: _Repo) -> None:
@@ -260,7 +260,7 @@ def test_a_project_without_git_has_nothing_to_repair(repo: _Repo, tmp_path: Path
     plain = tmp_path / "plain"
     plain.mkdir()
 
-    assert repair_mount_registrations(plain) == worktree_mount_repair.MountRepair()
+    assert repair_mount_registrations(plain) == MountRepair()
 
 
 def test_overlapping_former_mounts_repair_a_pointer_under_the_deeper_one(repo: _Repo) -> None:
@@ -288,7 +288,7 @@ def test_a_config_read_that_times_out_is_reported_not_raised(
         raise subprocess.TimeoutExpired("git config", 30)
 
     # Private patch: production's 30 s Git bound cannot elapse within a test.
-    monkeypatch.setattr(worktree_mount_repair, "_git_config", hang)
+    monkeypatch.setattr(_mount_repair, "_git_config", hang)
 
     result = repo.repair()
 

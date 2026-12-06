@@ -592,7 +592,7 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
     """
     from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
     from booley.evidence.acceptance import PairedProjectBaseline
-    from booley.runtime.worktree_evidence import untracked_common_paths
+    from booley.runtime.worktrees import untracked_common_paths
     from tests.booley_checkouts_support import linked_worktree
 
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)

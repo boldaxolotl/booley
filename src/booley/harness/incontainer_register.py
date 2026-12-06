@@ -212,10 +212,10 @@ def _repair_worktrees() -> str:
 
     Returns ``current``, ``repaired``, ``problems`` or ``failed``.
     """
-    from booley.runtime import worktree_mount_repair
+    from booley.runtime.worktrees import repair_mount_registrations
 
     try:
-        result = worktree_mount_repair.repair_mount_registrations(hook_start_directory())
+        result = repair_mount_registrations(hook_start_directory())
     except (OSError, RuntimeError) as exc:
         # MountHistoryError is a RuntimeError; either way the Sandbox still starts.
         print(f"warning: worktree pointers not repaired: {exc}", file=sys.stderr)

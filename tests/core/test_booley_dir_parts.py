@@ -159,7 +159,7 @@ def test_walk_yields_topmost_uniform_entries(tmp_path):
 
 
 def test_copy_snapshot_reports_an_unreadable_source(tmp_path: Path) -> None:
-    from booley.runtime.worktree_snapshot import SnapshotError, copy_snapshot
+    from booley.runtime.worktrees import SnapshotError, copy_snapshot
 
     with pytest.raises(SnapshotError, match="cannot list the Booley Directory for the Snapshot"):
         copy_snapshot(tmp_path / "missing", tmp_path / "copy")
@@ -168,7 +168,7 @@ def test_copy_snapshot_reports_an_unreadable_source(tmp_path: Path) -> None:
 def test_copy_snapshot_names_every_unclassified_path_without_git(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime.worktree_snapshot import copy_snapshot
+    from booley.runtime.worktrees import copy_snapshot
 
     source = tmp_path / "data"
     (source / "eval_tmp").mkdir(parents=True)
@@ -199,7 +199,7 @@ def test_copy_snapshot_names_every_unclassified_path_without_git(
 def test_unclassified_paths_names_every_path_when_git_cannot_answer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git: str
 ) -> None:
-    from booley.runtime import worktree_snapshot
+    from booley.runtime.worktrees import unclassified_paths
 
     for relative in ("README.md", "sim/main.cc", "cores/ip.core"):
         (tmp_path / relative).parent.mkdir(parents=True, exist_ok=True)
@@ -213,7 +213,7 @@ def test_unclassified_paths_names_every_path_when_git_cannot_answer(
         (tmp_path / ".git").write_text(f"gitdir: {tmp_path / 'gone'}\n", encoding="utf-8")
 
     # Untracked as far as Doctor can tell, so each one still warns.
-    assert worktree_snapshot.unclassified_paths(tmp_path) == ["README.md", "sim"]
+    assert unclassified_paths(tmp_path) == ["README.md", "sim"]
 
 
 def test_a_configured_directory_never_reclassifies_booley_state(tmp_path: Path) -> None:
@@ -241,7 +241,7 @@ def test_a_configured_directory_never_reclassifies_booley_state(tmp_path: Path) 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_copy_snapshot_names_unclassified_paths_and_skips_tool_state(tmp_path: Path) -> None:
-    from booley.runtime.worktree_snapshot import copy_snapshot
+    from booley.runtime.worktrees import copy_snapshot
 
     source = tmp_path / "data"
     for relative in (
@@ -267,7 +267,7 @@ def test_copy_snapshot_names_unclassified_paths_and_skips_tool_state(tmp_path: P
 
 @pytest.mark.skipif(os.name == "nt", reason="needs symlinks and FIFOs")
 def test_copy_snapshot_replaces_existing_entries_without_following_links(tmp_path: Path) -> None:
-    from booley.runtime.worktree_snapshot import SnapshotError, copy_snapshot
+    from booley.runtime.worktrees import SnapshotError, copy_snapshot
 
     source, destination = tmp_path / "data", tmp_path / "copy"
     outside = tmp_path / "outside.txt"
