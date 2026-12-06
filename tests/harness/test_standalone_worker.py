@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.timefmt import utc_now_rfc3339
+from booley.harness import standalone_job
 from booley.harness import standalone_worker as worker
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.standalone_job import (
@@ -160,7 +161,7 @@ finally:
 SUBMITTER = f"""
 import json, sys, time
 from pathlib import Path
-from booley.harness.standalone_worker import StandaloneRequest, submit
+from booley.harness.standalone_job import StandaloneRequest, submit
 from booley.runtime import detached_job
 
 # No public entry point: the worker argv is fixed, and the recorder must precede the run.
@@ -500,9 +501,9 @@ def test_spawn_failure_leaves_failed_record(
         raise OSError(2, "no interpreter")
 
     monkeypatch.setattr(detached_job.subprocess, "Popen", refuse)
-    request = worker.StandaloneRequest(project, "flow", "stub_flow")
+    request = standalone_job.StandaloneRequest(project, "flow", "stub_flow")
 
-    run_id = worker.submit(booley_dir_of(project), request)
+    run_id = standalone_job.submit(booley_dir_of(project), request)
 
     record = job_records.read_record(run_id, jobs_root_of(project))
     assert record is not None
@@ -517,11 +518,13 @@ def test_unwritable_log_still_leaves_failed_record(
     def refuse(*_args: object, **_kwargs: object) -> None:
         raise OSError(13, "log not writable")
 
-    monkeypatch.setattr(worker.detached_job, "spawn", refuse)
+    monkeypatch.setattr(standalone_job.detached_job, "spawn", refuse)
     # A directory cannot be opened for append, so the reason line cannot be written.
-    monkeypatch.setattr(worker, "standalone_log_path", lambda *_args: tmp_path)
+    monkeypatch.setattr(standalone_job, "standalone_log_path", lambda *_args: tmp_path)
 
-    run_id = worker.submit(booley_dir_of(project), worker.StandaloneRequest(project, "flow", "x"))
+    run_id = standalone_job.submit(
+        booley_dir_of(project), standalone_job.StandaloneRequest(project, "flow", "x")
+    )
 
     record = job_records.read_record(run_id, jobs_root_of(project))
     assert record is not None

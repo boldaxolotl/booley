@@ -67,23 +67,10 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.flows.synth.flow", "booley.flows.synth.implementation_report")),
     frozenset(
         (
-            "booley.harness.booley",
-            "booley.harness.checkout_flow",
             "booley.harness.dashboard.launch",
-            "booley.harness.dashboard.model",
             "booley.harness.dashboard.review",
             "booley.harness.dashboard.run_form",
             "booley.harness.dashboard.specialist_form",
-            "booley.harness.dashboard.web",
-            "booley.harness.dashboard.web_job_report",
-            "booley.harness.dashboard.web_run",
-            "booley.harness.dashboard.web_snapshot",
-            "booley.harness.dashboard.web_waveform",
-            "booley.harness.measure_children",
-            "booley.harness.measure_command",
-            "booley.harness.review_command",
-            "booley.harness.review_verify",
-            "booley.harness.standalone_worker",
         )
     ),
     frozenset(("booley.mcp.application", "booley.mcp.live_catalog")),
