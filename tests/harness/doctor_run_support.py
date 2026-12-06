@@ -54,11 +54,7 @@ def findings(result: doctor.DoctorRunResult, check_id: str) -> list[DiagnosticFi
 
 
 def write_project(
-    root: Path,
-    *,
-    sandbox_image: str | None = None,
-    seed_interactive: bool = True,
-    write_tickets: bool = True,
+    root: Path, *, sandbox_image: str | None = None, seed_interactive: bool = True
 ) -> Path:
     (root / "rtl").mkdir()
     (root / "tb").mkdir()
@@ -119,9 +115,6 @@ auth = "subscription"
     (root / "tb" / "tb.sv").write_text(
         'module tb; initial $display("[SIM_RESULT] PASSED"); endmodule\n', encoding="utf-8"
     )
-    if write_tickets:
-        for name in ("board", "state", "logs", "locks"):
-            (booley_dir / "tickets" / name).mkdir(parents=True, exist_ok=True)
     if seed_interactive:
         seed_sandbox_files(root)
     return booley_dir
