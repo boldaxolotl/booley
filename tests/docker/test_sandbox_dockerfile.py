@@ -515,22 +515,23 @@ if [ "$1" = "--version" ]; then
   echo "$NPM_VERSION"
   exit 0
 fi
-prefix=""
+prefix=""; cache="$HOME/.npm"
 while [ $# -gt 0 ]; do
-  if [ "$1" = "--prefix" ]; then
-    prefix="$2"
-    shift 2
-  else
-    shift
-  fi
+  case "$1" in
+    --prefix) prefix="$2"; shift 2;;
+    --cache) cache="$2"; shift 2;;
+    *) shift;;
+  esac
 done
 nm="$prefix/node_modules"
-mkdir -p "$nm/@anthropic-ai/claude-code-linux-x64" \
+mkdir -p "$cache/_cacache" \
+  "$nm/@anthropic-ai/claude-code-linux-x64" \
   "$nm/@anthropic-ai/claude-code/bin" \
   "$nm/@anthropic-ai/claude-code-linux-x64-musl" \
   "$nm/.bin" \
   "$nm/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-resources/voice/bin" \
   "$nm/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path"
+printf 'cached' > "$cache/_cacache/entry"
 printf 'glibc' > "$nm/@anthropic-ai/claude-code-linux-x64/claude"
 ln -s "../../claude-code-linux-x64/claude" "$nm/@anthropic-ai/claude-code/bin/claude.exe"
 printf 'musl' > "$nm/@anthropic-ai/claude-code-linux-x64-musl/claude"
@@ -562,12 +563,19 @@ def test_agent_cli_install_prunes_codex_voice_host_and_keeps_rg(tmp_path: Path, 
     assert install, "Dockerfile.base never installs agent CLIs"
     node_tar = tmp_path / "node.tar.xz"
     with tarfile.open(node_tar, "w:xz") as archive:
-        info = tarfile.TarInfo("node-v1.0.0-linux-x64/README.txt")
-        info.size = 4
-        archive.addfile(info, io.BytesIO(b"node"))
+        _add_tar_file(archive, "node-v1.0.0-linux-x64/README.txt", "node", mode=0o644)
+        _add_tar_file(
+            archive, "node-v1.0.0-linux-x64/include/node/node.h", "/* h */\n", mode=0o644
+        )
     root = tmp_path / "root"
     bin_dir = root / "usr/local/bin"
-    for path in (bin_dir, root / "tmp", root / "opt/agent-clis", root / "var/lib/apt/lists"):
+    for path in (
+        bin_dir,
+        root / "root",
+        root / "tmp",
+        root / "opt/agent-clis",
+        root / "var/lib/apt/lists",
+    ):
         path.mkdir(parents=True)
     for name, text in (
         ("npm", _NPM_STUB),
@@ -580,6 +588,7 @@ def test_agent_cli_install_prunes_codex_voice_host_and_keeps_rg(tmp_path: Path, 
     env = {
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "HOME": str(root / "root"),
         "NODE_VERSION": "1.0.0",
         "NPM_VERSION": "9.9.9",
         "NODE_SHA256": hashlib.sha256(node_tar.read_bytes()).hexdigest(),
@@ -800,25 +809,11 @@ def test_node_and_agent_cli_install_prunes_npm_cache_and_node_headers(tmp_path: 
     root, stubs = tmp_path / "root", tmp_path / "stubs"
     for path in (root / "tmp", root / "root", root / "opt/agent-clis", root / "usr/local", stubs):
         path.mkdir(parents=True)
-    npm_stub = (
-        'if [ "$1" = "--version" ]; then echo "$NPM_VERSION"; exit 0; fi\n'
-        'prefix=""; cache="$HOME/.npm"\n'
-        'while [ "$#" -gt 0 ]; do case "$1" in '
-        '--prefix) prefix="$2"; shift 2;; --cache) cache="$2"; shift 2;; *) shift;; esac; done\n'
-        'mkdir -p "$cache/_cacache" "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64" '
-        '"$prefix/node_modules/@anthropic-ai/claude-code/bin" '
-        '"$prefix/node_modules/@anthropic-ai/claude-code-linux-x64-musl" "$prefix/node_modules/.bin"\n'
-        'printf cached > "$cache/_cacache/entry"\n'
-        'printf bin > "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64/claude"\n'
-        'ln "$prefix/node_modules/@anthropic-ai/claude-code-linux-x64/claude" '
-        '"$prefix/node_modules/@anthropic-ai/claude-code/bin/claude.exe"\n'
-        'touch "$prefix/node_modules/.bin/claude" "$prefix/node_modules/.bin/codex"'
-    )
     tarball = tmp_path / "node.tar.xz"
     prefix = f"node-v{args['NODE_VERSION']}-linux-x64"
     with tarfile.open(tarball, "w:xz") as archive:
         _add_tar_file(archive, f"{prefix}/bin/node", "#!/bin/sh\necho v24\n")
-        _add_tar_file(archive, f"{prefix}/bin/npm", f"#!/bin/sh\n{npm_stub}\n")
+        _add_tar_file(archive, f"{prefix}/bin/npm", _NPM_STUB)
         _add_tar_file(archive, f"{prefix}/include/node/node.h", "/* header */\n", mode=0o644)
     for tool in ("apt-get", "bwrap"):
         _write_stub(stubs, tool, "exit 0")
