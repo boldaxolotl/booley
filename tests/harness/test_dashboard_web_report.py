@@ -1975,7 +1975,7 @@ def _review_verify_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
 def test_report_page_renders_measurement_reports(world, monkeypatch):
     _write_root_job(world, "meas-red", "measure", _measure_doc(failing=True), exit_code=1)
     _write_root_job(
-        world, "meas-amber", "measure", _measure_doc(failing=False, amber=["rules loosened"])
+        world, "meas-amber", "measure", _measure_doc(failing=False, amber=["metrics.toml changed"])
     )
     _write_root_job(
         world,
@@ -2002,7 +2002,6 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
         "row-fail",
         "pill-destructive",
         "<h2>Wall time</h2>",
-        "<h2>Rules changes</h2>",
         "<h2>Warnings</h2>",
         "<h2>Changed files</h2>",
         "<h2>Files</h2>",
@@ -2011,7 +2010,7 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     assert "<h2>Additional fields</h2>" not in red_html
     assert (
         "report-banner-warn" in pages["meas-amber"].text
-        and "Amber: needs review (rules loosened)" in pages["meas-amber"].text
+        and "Amber: needs review (metrics.toml changed)" in pages["meas-amber"].text
         and ">PASSED<" not in pages["meas-amber"].text
     )
     assert (

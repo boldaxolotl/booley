@@ -31,10 +31,9 @@ from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list
 from booley.measurement.base import resolve_rules_base
 from booley.measurement.metrics_file import table_header
-from booley.measurement.rules_diff import commit_file
 from booley.measurement.run_key import KeyedCommit
 from booley.runtime.commit_export import versioned_booley_dir
-from booley.runtime.pinned_history import FileCommitError, raw_git
+from booley.runtime.pinned_history import FileCommitError, commit_file, raw_git
 from booley.specialists.reviewer import RTL_FOCUSES, TB_FOCUS_CATEGORIES
 
 REVIEWS_FILE = "reviews.toml"
@@ -321,8 +320,7 @@ def parse_reviews_as_written(raw: bytes) -> tuple[TargetReviews, ...]:
 def declared_reviews_at(repository: Path, keyed: KeyedCommit) -> tuple[TargetReviews, ...]:
     """The effective Declared Reviews of the commit *keyed*, read from Git objects.
 
-    Reads ``reviews.toml`` where :func:`booley.measurement.rules_diff.rules_diff` reads
-    ``metrics.toml``: in the measured tree at its Booley Directory, or, when
+    Reads ``reviews.toml`` from the measured tree at its Booley Directory, or, when
     ``keyed.booley_commit`` is set, at the root of the Versioned Booley Directory at
     that commit. A missing file declares nothing. No review runs and no checkout is made.
 

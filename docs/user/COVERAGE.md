@@ -277,11 +277,9 @@ How to add a waiver:
 
 In a
 [Measurement Report](METRIC-DRIVEN-DEVELOPMENT.md#read-the-measurement-report),
-the **Coverage waivers vs Base** section lists every waiver entry added or
-removed since the Base commit (and any unreadable waiver file). Adding a waiver
-or introducing an unreadable waiver file turns the report header amber with
-`coverage waivers added` so reviewers see it; it never changes the exit code or
-metric verdicts.
+**Changed files** lists any coverage waiver file modified since the Base commit
+and turns the report header amber with `coverage waivers changed` so reviewers
+see it; it never changes the exit code or metric verdicts.
 
 ### Converting `booley.coverage-waivers/v1` files
 

@@ -282,53 +282,6 @@ def _times(document: Mapping[str, Any], names: _Names) -> Section:
     return ("Wall time", [*lines, Text(f"total: {format_duration(document['wall_time_s'])}")])
 
 
-def _change_line(change: Mapping[str, Any]) -> Text:
-    old, new, kind = change["old"], change["new"], f"{change['kind']} ({change['direction']})"
-    if old is not None and new is not None:
-        detail = kind if old == new else f"{kind}, {_num(old)} → {_num(new)}"
-    else:  # a bound or table added or removed, or a tracked entry edited
-        detail = ", ".join([kind, *([f"new {_num(new)}"] if new is not None else [])])
-        detail += f", was {_num(old)}" if old is not None else ""
-    where = " ".join(part for part in (change["target"], change["flow"], change["key"]) if part)
-    note = f" — {change['note']}" if change["note"] else ""
-    return Text(f"{where}: {detail}{note}", "warn" if change["direction"] == "loosened" else None)
-
-
-def _rules_diff(view: Mapping[str, Any]) -> Section:
-    diff = view["rules_diff"]
-    ordered = sorted(diff["changes"], key=lambda change: change["direction"] != "loosened")
-    blocks: list[Block] = [_change_line(change) for change in ordered]
-    if diff["not_compared"] is not None:
-        blocks.append(Text(f"rules not compared: {diff['not_compared']}"))
-    if diff["unreadable"] is not None:
-        blocks.append(Text(f"rules file unreadable: {diff['unreadable']}", "warn"))
-    if diff["tests_diff"]:
-        blocks.extend([Text("tests changed", "warn"), Code(diff["tests_diff"])])
-    return ("Rules changes", blocks or [Text("no rules changes")])
-
-
-def _waiver_line(verb: str, change: Mapping[str, Any], tone: Tone) -> Text:
-    scope = "all Targets" if change["target"] is None else f"Target `{change['target']}`"
-    where = f"{verb} `{change['file']}` {change['point_id']} ({scope})"
-    return Text(f"{where}: {change['reason']} — {change['justification']}", tone)
-
-
-def _waiver_diff(view: Mapping[str, Any]) -> Section:
-    diff = view.get("waiver_diff")
-    blocks: list[Block] = []
-    if diff is not None:
-        added = len(diff["added"]) + len(diff["unreadable"])
-        counts = f"{added} added, {len(diff['removed'])} removed"
-        blocks.append(Text(counts, "warn" if added else None))
-        blocks.extend(
-            Text(f"added `{item['file']}`: unknown content, {item['problem']}", "warn")
-            for item in diff["unreadable"]
-        )
-        blocks.extend(_waiver_line("added", change, "warn") for change in diff["added"])
-        blocks.extend(_waiver_line("removed", change, None) for change in diff["removed"])
-    return ("Coverage waivers vs Base", blocks)
-
-
 def _warnings(document: Mapping[str, Any], names: _Names) -> Section:
     view = document["view"]
     base_run = view["base_run"]
@@ -497,8 +450,6 @@ def _sections(document: Mapping[str, Any]) -> list[Section]:
         _failing(document, names),
         _metrics(document, names),
         _times(document, names),
-        _rules_diff(view),
-        _waiver_diff(view),
         _warnings(document, names),
         ("Targets", targets),
         _changed(view),

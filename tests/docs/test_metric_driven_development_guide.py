@@ -30,7 +30,7 @@ REQUIRED_TERMS = {
     "Check the file": ("booley measure --validate", "booley cheat --metrics"),
     "Measure a commit": ("amend",),
     "Give the Developer Agent a relative target": ("Δ",),
-    "Read the Measurement Report": ("amber", "rules loosened", "tests changed"),
+    "Read the Measurement Report": ("amber", "metrics.toml changed", "tests.toml changed"),
     "Base runs": ("booley measure --all",),
     "Limits": ("Git LFS", "filter", "git", "advisory", "absolute path", "Heavy generated"),
 }
