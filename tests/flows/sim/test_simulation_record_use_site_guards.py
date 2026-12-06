@@ -19,7 +19,6 @@ from booley.flows.sim.record.codec import (
     decode_simulator_bundle,
 )
 from booley.flows.sim.record.coordinator import result_observations
-from booley.flows.sim.record.inspection import read_durable_results
 from booley.flows.sim.record.model import BundleBuildResult
 from booley.flows.sim.record.planning import manifest_digest
 from tests.flows.sim.simulation_record_test_support import (
@@ -139,27 +138,18 @@ def test_a_bundle_inventory_the_decoder_no_longer_checks_is_refused(case: str) -
         require_bundle_inventory(_bundle_with_artifacts(artifacts))
 
 
-@pytest.mark.parametrize("case", ["grade", "observation_missing", "observation_enum"])
-def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path, case: str) -> None:
+def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path) -> None:
     """Nested result data the decoder no longer checks fails as the integrity error at its use (#1744)."""
     completed = _completed(tmp_path)
     store = completed.store
     result_path = store.work_item_directory(completed.item_id) / "result.json"
     result = _read(result_path)
-    if case == "grade":
-        result["grade"] = "PASS"
-    elif case == "observation_missing":
-        del result["observations"][0]["execution"]
-    else:
-        result["observations"][0]["assertions"] = "unknown"
+    result["grade"] = "PASS"
     _write(result_path, result)
     manifest = store.load_manifest()
     digest = manifest_digest(manifest)
     with pytest.raises(SimulationRecordIntegrityError):
-        if case == "grade":
-            store.regenerate_summary(manifest, digest)
-        else:
-            read_durable_results(store.manifest_path, digest)
+        store.regenerate_summary(manifest, digest)
 
 
 @pytest.mark.parametrize(
@@ -173,6 +163,9 @@ def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path, case: s
         lambda document: document["observations"][0].update(role="candidate"),
         # A mapping in place of the observation list is refused, not iterated by key (#1744).
         lambda document: document.update(observations={}),
+        # Missing required observation member or invalid assertions enum (#1744).
+        lambda document: document["observations"][0].pop("execution"),
+        lambda document: document["observations"][0].update(assertions="unknown"),
     ],
     ids=[
         "cycle_count_text",
@@ -180,6 +173,8 @@ def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path, case: s
         "cycle_count_bool",
         "identity_member",
         "not_a_list",
+        "observation_missing",
+        "observation_enum",
     ],
 )
 def test_result_observations_refuses_a_malformed_observation(alter) -> None:
