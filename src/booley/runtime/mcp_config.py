@@ -105,7 +105,7 @@ def _codex_server_env(
     return merged_env
 
 
-def _codex_editor() -> ModuleType:
+def codex_editor() -> ModuleType:
     """Lazily import tomlkit; a missing, broken or too-old install is not a user-config fault."""
     try:
         import tomlkit
@@ -125,7 +125,7 @@ def _warning_preference(existing_config: str | None) -> bool:
     """Recover only the destination's root preference; interrupted scratch heals."""
     if existing_config is None or existing_config == "":
         return True
-    editor = _codex_editor()
+    editor = codex_editor()
     try:
         parsed = editor.parse(existing_config).unwrap()
     except (ValueError, editor.exceptions.TOMLKitError):

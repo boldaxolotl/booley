@@ -321,10 +321,10 @@ def run_command(
     names the Sandbox in failure messages and defaults to the ID.
     """
     from booley.runtime.session_argv import exec_argv
-    from booley.runtime.session_runtime import _probe_command_cwd
+    from booley.runtime.session_runtime import probe_command_cwd
 
     if cwd is not None:
-        _probe_command_cwd(container_id, cwd)
+        probe_command_cwd(container_id, cwd)
 
     execution_id = ExecutionId(uuid.uuid4().hex)
     from booley.core.booley_dir import resolve_authoritative_booley_dir

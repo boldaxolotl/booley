@@ -2142,7 +2142,7 @@ def sandbox_git_version(image_id: str | None) -> tuple[int, int, int] | None:
     if image_id is None:
         return None
     try:
-        result = idk._run_docker(["run", "--rm", image_id, "git", "--version"], timeout=15)
+        result = idk.run_docker(["run", "--rm", image_id, "git", "--version"], timeout=15)
     except (OSError, subprocess.SubprocessError):
         return None
     return parse_git_version(result.stdout) if result.returncode == 0 else None

@@ -42,9 +42,9 @@ def resolve_timeout_ms(flow_name: str, work_dir: Path | None, requested: Any) ->
     field = "timeout_ms"
     if requested is not None:
         return require_positive_int(requested, field=field)
-    from booley.runtime.shared_infra import _load_rtl_config
+    from booley.runtime.shared_infra import load_rtl_config
 
-    config = _load_rtl_config(work_dir or Path.cwd()) or {}
+    config = load_rtl_config(work_dir or Path.cwd()) or {}
     flows = config.get("flows", {})
     name = canonical(flow_name)
     section = config_section(flows, name) if isinstance(flows, dict) else {}

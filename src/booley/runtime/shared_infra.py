@@ -42,7 +42,7 @@ def resolve_project_root(fallback_dir: Path | None = None) -> Path:
 # ============================================================================
 
 # Module-level cache for the CWD-resolved config. ONLY consulted when no
-# project_root is threaded through — see _load_rtl_config(project_root).
+# project_root is threaded through — see load_rtl_config(project_root).
 # project_root-scoped reads bypass this cache so that one project's CWD-
 # cached toml can't leak into another project's work_dir context.
 _TOML_CACHE: dict | None = None
@@ -75,7 +75,7 @@ def _load_toml_from_root(root: Path) -> dict | None:
     return None
 
 
-def _load_rtl_config(project_root: Path | None = None) -> dict | None:
+def load_rtl_config(project_root: Path | None = None) -> dict | None:
     """Load booley.toml. The single CWD-resolution path lives here.
 
     Threading rules:
@@ -124,7 +124,7 @@ def load_job_budget_config(
                 return {}
             with toml_path.open("rb") as handle:
                 return tomllib.load(handle)
-        return _load_rtl_config(project_root) or {}
+        return load_rtl_config(project_root) or {}
     except (OSError, tomllib.TOMLDecodeError) as exc:
         logger.warning("Failed to load the shared Project job budget: %s", exc)
         return {}
@@ -183,7 +183,7 @@ def get_tb_source_dirs(project_root: Path | None = None) -> list[str]:
 def get_syn_output_dir(project_root: Path | None = None) -> Path:
     """Synthesis output directory from [flows.synth].output_dir (fallback: 'util/syn')."""
     root = project_root or resolve_project_root()
-    cfg = _load_rtl_config(project_root)
+    cfg = load_rtl_config(project_root)
     if cfg:
         from booley.core.boundary import require_str_value
         from booley.targets.flow_names import config_section
