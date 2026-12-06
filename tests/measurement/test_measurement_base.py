@@ -15,8 +15,8 @@ from booley.measurement.base import (
     ChangedFiles,
     SubmoduleChange,
     changed_files,
-    is_protected,
-    protected_edits,
+    config_edits,
+    is_config_or_waiver,
     resolve_base,
     resolve_rules_base,
 )
@@ -283,9 +283,7 @@ def test_added_and_removed_submodule_list_the_files_of_the_side_that_exists(
     assert removed.submodules == (SubmoduleChange("sub", sub_pin, None, names),)
 
 
-def test_submodule_without_objects_has_an_unknown_count_and_is_protected_when_a_protected_path_lies_under_it(
-    tmp_path: Path,
-) -> None:
+def test_submodule_without_objects_has_an_unknown_count(tmp_path: Path) -> None:
     repo = new_repository(tmp_path / "repo")
     write(repo / "top.v", "top\n")
     git(repo, "add", "top.v")
@@ -297,29 +295,19 @@ def test_submodule_without_objects_has_an_unknown_count_and_is_protected_when_a_
     changed = changed_files(repo, fork, head)
 
     assert changed.submodules == (SubmoduleChange("libs/core", FAKE_OID, "b" * 40, None),)
-    assert protected_edits(changed, ["libs/core/rtl.v"]) == ("libs/core",)
-    assert protected_edits(changed, ["top.v", "libs/other/rtl.v"]) == ()
 
 
-def test_protected_edits_match_files_directory_prefixes_and_submodule_files() -> None:
+def test_config_edits_match_booley_config_and_waiver_files() -> None:
     changed = ChangedFiles(
         tuple(
             ChangedFile(name, "M", constraint=False)
-            for name in ("booley.toml", "vectors/a.hex", "rtl.v")
+            for name in (".booley/metrics.toml", ".booley/waivers/sim.toml", "rtl.v")
         ),
-        (SubmoduleChange("sub", "a", "b", ("sub/tb.v", "sub/lib.v")),),
+        (),
     )
 
-    assert is_protected("vectors/a.hex", ["vectors/"])
-    assert not is_protected("vectors", ["vectors/"])
-    assert protected_edits(changed, ["booley.toml", "vectors/"]) == (
-        "booley.toml",
-        "vectors/a.hex",
-    )
-    assert protected_edits(changed, ["sub/tb.v"]) == ("sub",)
-    assert protected_edits(changed, ["sub/"]) == ("sub",)
-    assert protected_edits(changed, ["sub"]) == ("sub",)  # the submodule path itself
-    assert protected_edits(changed, ["sub/other.v"]) == ()
-    nested = ChangedFiles((), (SubmoduleChange("sub", "a", "b", ("sub/inner",)),))
-    assert protected_edits(nested, ["sub/inner/tb.sv"]) == ("sub",)  # a bumped nested submodule
-    assert protected_edits(nested, ["sub/other/tb.sv"]) == ()
+    assert is_config_or_waiver(".booley/metrics.toml")
+    assert is_config_or_waiver(".booley/waivers/sim.toml")
+    assert not is_config_or_waiver("metrics.toml")
+    assert is_config_or_waiver("metrics.toml", versioned_booley=True)
+    assert config_edits(changed) == (".booley/metrics.toml", ".booley/waivers/sim.toml")

@@ -266,16 +266,17 @@ the base first, then give me a Measured Commit.*
 
 The terminal report starts with a verdict line and a header whose color says
 whether the work is accepted. The Markdown report names the state in words
-above its verdict line, for example "Amber: needs review (tests changed)". The
-states are:
+above its verdict line, for example
+"Amber: needs review (tests.toml changed)". The states are:
 
 - **Red:** a bound is unmet or a Flow errored.
 - **Green:** the commit is Measured, and nothing is amber.
-- **Amber:** everything else. The header names the reason. A rule change
-    shows as "rules loosened" or "tests changed", added or unreadable
-    [coverage waivers](COVERAGE.md#coverage-waivers) show as "coverage waivers
-    added", a `--target` run shows "not stored", and a cancelled run shows its
-    status.
+- **Amber:** everything else. The header names the reason. An edit to
+    `metrics.toml`, `tests.toml`, or
+    [coverage waivers](COVERAGE.md#coverage-waivers) shows as
+    "metrics.toml changed", "tests.toml changed", or
+    "coverage waivers changed"; a `--target` run shows "not stored"; and a
+    cancelled run shows its status.
 
 Failing rows come first, and the metric table follows. A simulation or
 coverage table with failing tests lists them, and an unmet lint or mutation
@@ -292,14 +293,10 @@ Tracked metrics that errored or were not evaluated are counted after the
 enforced total, not in it, as in
 `3 of 3 enforced met; 3 tracked not evaluated`.
 
-The report also compares your rules and coverage waivers with the Base's. A
-loosened bound is shown, never refused, with its note or "(no note)" beside it,
-so a reviewer sees it. Only a bound still in force carries a note, so a bound
-turned `off`, moved to `track` or removed, and a removed table, always show
-"(no note)" and still mark the report "rules loosened". Give the reason for
-such a change in the commit message. Added or removed coverage waivers appear
-under **Coverage waivers vs Base**; added or unreadable waivers mark the report
-"coverage waivers added".
+The report also lists changed Booley configuration and coverage waiver files
+since the Base under **Changed files**, and marks the header amber when
+`metrics.toml`, `tests.toml`, or coverage waivers changed. It never blocks on
+those edits; inspect the exact changes in `git diff` or pull request review.
 
 <details markdown>
 <summary>In stealth mode</summary>

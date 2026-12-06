@@ -143,3 +143,16 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 - The glossary gains **Metric-Driven Development**, **Target Metrics**,
   **Measurement Run**, **Measured Commit**, **Measurement Report** and
   **Base**. The Goal Mode vocabulary retires with Goal Mode.
+
+## Amendments (2026-12-06)
+
+- **Simplified config/waiver reporting in place of Git-object forensics.**
+  Commit measurement (`booley measure`, `metrics.toml`, clean exported
+  checkouts, tree-pair keying, and Base numeric deltas) stands. Semantic
+  rule-change classification (`rules_diff`), per-entry waiver diffing
+  (`waiver_diff`), checkout protected-set discovery (`protected_set`), and
+  static/FuseSoC live-path scanning (`live_paths`) are removed. Instead, the
+  Measurement Report lists changed Booley configuration and coverage waiver
+  files from the Git diff against the Base and marks the header amber when
+  `metrics.toml`, `tests.toml`, or coverage waivers changed; exact diffs are
+  left to `git diff` and pull request review.

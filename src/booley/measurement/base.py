@@ -1,27 +1,30 @@
-"""The Base of a measured commit: how it is chosen, what changed since, which edits are protected.
+"""The Base of a measured commit: how it is chosen, what changed since, and config edits.
 
 Contract for the caller (``booley measure``, #3507; rendering is #3505): resolve the
 Base with :func:`resolve_base` (a Versioned Booley Directory's rules Base:
 :func:`resolve_rules_base`), list what the commit changed since it with
-:func:`changed_files`, then report which of those changes touch the measured tree's
-protected set (:func:`protected_edits`, built from ``protected_set``). Everything
-reads Git objects of the live RTL repository, never its working tree, and only
-reports: nothing here blocks a measurement.
+:func:`changed_files`, then report which of those changes touch Booley configuration or
+waiver files (:func:`config_edits`). Everything reads Git objects of the live RTL
+repository, never its working tree, and only reports: nothing here blocks a measurement.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Collection
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from booley.runtime.commit_export import has_commit
+from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.runtime.commit_export import has_commit, versioned_booley_dir
 from booley.runtime.pinned_history import FileCommitError, raw_git
 
 _GITLINK_MODE = "160000"
 _CONSTRAINT_SUFFIXES = (".sdc", ".xdc")
+_CONFIG_FILES = frozenset(
+    ("booley.toml", "pipeline.toml", "tests.toml", "metrics.toml", "reviews.toml")
+)
+_WAIVER_DIR = "waivers/"
 
 
 def is_constraint(path: str) -> bool:
@@ -243,30 +246,41 @@ def changed_files(repository: Path, base: str, commit: str) -> ChangedFiles:
     return ChangedFiles(tuple(files), tuple(submodules))
 
 
-def is_protected(path: str, protected: Collection[str]) -> bool:
-    """Whether *path* is a protected file, or lies under a protected ``dir/`` prefix."""
-    return any(
-        path == entry or (entry.endswith("/") and path.startswith(entry)) for entry in protected
-    )
-
-
-def _submodule_is_protected(change: SubmoduleChange, protected: Collection[str]) -> bool:
-    if is_protected(change.path, protected):
+def is_config_or_waiver(path: str, *, versioned_booley: bool = False) -> bool:
+    """Whether *path* is a Booley config file or coverage waiver path."""
+    if path.startswith(_WAIVER_DIR):
         return True
-    if change.files is None:
-        # The changed files are unknown, so any protected entry inside could have changed.
-        return any(entry.startswith(f"{change.path}/") for entry in protected)
-    # A changed path that is itself a nested submodule is one name for the files under it.
-    return any(
-        is_protected(name, protected) or any(entry.startswith(f"{name}/") for entry in protected)
-        for name in change.files
+    relative = path
+    if not versioned_booley:
+        prefix = f"{BOOLEY_DIR_NAME}/"
+        if not path.startswith(prefix):
+            return False
+        relative = path.removeprefix(prefix)
+    return relative in _CONFIG_FILES or relative.startswith(_WAIVER_DIR)
+
+
+def config_edits(changed: ChangedFiles, *, versioned_booley: bool = False) -> tuple[str, ...]:
+    """Changed Booley config or waiver paths, in diff order."""
+    return tuple(
+        file.path
+        for file in changed.files
+        if is_config_or_waiver(file.path, versioned_booley=versioned_booley)
     )
 
 
-def protected_edits(changed: ChangedFiles, protected: Collection[str]) -> tuple[str, ...]:
-    """Changed paths that are protected: files in diff order, then submodule paths."""
-    edits = [file.path for file in changed.files if is_protected(file.path, protected)]
-    edits.extend(
-        change.path for change in changed.submodules if _submodule_is_protected(change, protected)
+def rules_base_tree(
+    repository: Path, booley_commit: str | None, booley_tree: str | None, rules_base: Base | None
+) -> str | None:
+    """The tree of the paired rules Base, or None when rules live in the RTL repository."""
+    if booley_commit is None:
+        return None
+    if rules_base is None or rules_base.commit is None:
+        return booley_tree
+    paired = versioned_booley_dir(repository)
+    if paired is None:
+        return booley_tree
+    return (
+        raw_git(paired, "rev-parse", "--verify", f"{rules_base.commit}^{{tree}}")
+        .decode("ascii")
+        .strip()
     )
-    return tuple(edits)
