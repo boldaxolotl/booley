@@ -1058,7 +1058,9 @@ class SimulationExecution:
         handle = build._target
         stack = ExitStack()
         try:
-            run_cwd = stack.enter_context(_private_run_directory(handle, attempt))
+            run_cwd = stack.enter_context(
+                private_run_directory(handle, attempt.work, attempt.identity.attempt_token)
+            )
         except (ValueError, OSError) as exc:  # an unusable run directory, not a Target defect
             return SimulationLaunch(
                 _infrastructure_outcome(
@@ -1666,15 +1668,17 @@ def _unfilled_view_run_cwd(root: Path) -> str:
 
 
 @contextmanager
-def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[Path]:
+def private_run_directory(
+    handle: TargetHandle, work: PreparedSimulationWork, attempt_token: str
+) -> Iterator[Path]:
     """Yield the directory a private launch runs in; claim and later remove a templated one.
 
     ``{target}`` is filled as for a Simulation Record; ``{record}``, ``{test}`` and
-    ``{attempt}`` take the launch's attempt token, which keeps each launch's directory its own.
+    ``{attempt}`` take *attempt_token*, which keeps each launch's directory its own.
     """
     root = handle.project_root
     if selftest_overlay.bad_selftest_requested(os.environ):
-        yield root / attempt.work.run_cwd
+        yield root / work.run_cwd
         return
     own = own_run_cwd(root)
     if own is not None:
@@ -1691,7 +1695,7 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
             return
     configured = own or resolve_run_cwd(root)
     if not parse_run_cwd_template(configured):
-        yield root / attempt.work.run_cwd
+        yield root / work.run_cwd
         return
     # Imported here: ``booley.flows.sim.record`` imports this module.
     from booley.flows.sim.record.run_directory import (
@@ -1700,27 +1704,30 @@ def _private_run_directory(handle: TargetHandle, attempt: _Attempt) -> Iterator[
         target_run_key,
     )
 
-    token = attempt.identity.attempt_token
     run = expand_run_directory(
         configured,
         project_root=root,
-        simulation_record_id=token,
+        simulation_record_id=attempt_token,
         target_key=target_run_key(handle.selector),
-        work_item_key=token,
-        attempt_key=token,
+        work_item_key=attempt_token,
+        attempt_key=attempt_token,
     )
-    identity = {"simulation_record_id": token, "work_item_id": token, "attempt_id": token}
+    identity = {
+        "simulation_record_id": attempt_token,
+        "work_item_id": attempt_token,
+        "attempt_id": attempt_token,
+    }
     with claimed_run_directory(run, identity=identity) as path:
         if own is not None:
             cwd = PurePosixPath(run_view_cwd(root) or ".")
-            _build_own_run_directory(handle, attempt, path, cwd)
+            _build_own_run_directory(handle, work, path, cwd)
             yield path / cwd
         else:
             yield path
 
 
 def _build_own_run_directory(
-    handle: TargetHandle, attempt: _Attempt, path: Path, cwd: PurePosixPath
+    handle: TargetHandle, work: PreparedSimulationWork, path: Path, cwd: PurePosixPath
 ) -> None:
     """Fill the claimed Run View of a private launch (#6424, #6413)."""
     from booley.flows.sim.record.own_run_directory import (
@@ -1734,7 +1741,7 @@ def _build_own_run_directory(
         directory=path,
         project_root=root,
         booley_dir=resolve_checkout_booley_dir(handle.project_root),
-        written=written_paths(root / cwd, attempt.work.runtime_inputs, attempt.work.trace_files),
+        written=written_paths(root / cwd, work.runtime_inputs, work.trace_files),
         cwd=cwd,
     )
     try:

@@ -361,13 +361,13 @@ def test_coverage_runs_pre_sim_commands_before_the_adapter(tmp_path: Path, monke
         result = execution.run(_run_request(target, raw_path))
 
         assert result.verdict == "pass"
-        assert marker.read_text(encoding="utf-8").splitlines() == [
-            "wrap",
-            "wrap",
-            "sim",
-            str(tmp_path),
-            "unset",
-        ]
+        lines = marker.read_text(encoding="utf-8").splitlines()
+        assert lines[:3] == ["wrap", "wrap", "sim"]
+        assert lines[4:] == ["unset"]
+        run_cwd = Path(lines[3]).resolve()
+        assert run_cwd == tmp_path.resolve() or run_cwd.is_relative_to(
+            (tmp_path / ".booley" / ".runtime" / "sim-runs").resolve()
+        )
         assert captured["staged_values"] == ["wrap"]
         assert "run_script" in captured
 
@@ -846,6 +846,10 @@ def _execution_fixture(
     options: SimulationOptions | None = None,
     files: tuple[ResolvedFile, ...] = (),
 ):
+    from tests.booley_checkouts_support import init_repo
+
+    if not (tmp_path / ".git").exists():
+        init_repo(tmp_path)
     _write_target(tmp_path)
     handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
     build_root = tmp_path / "build" / "coverage"

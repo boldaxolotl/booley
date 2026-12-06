@@ -265,8 +265,11 @@ def _write_fake_icarus_tools(root: Path) -> Path:
 
 def _write_stale_compiler_fixture(root: Path) -> tuple[Path, Path]:
     """A compiler that deliberately leaves an existing image stale."""
+    from tests.booley_checkouts_support import init_repo
+
     project = root / "project"
     project.mkdir()
+    init_repo(project)
     (project / ".booley").mkdir()
     source = project / "tb.sv"
     source.write_text("module tb; // OLD\nendmodule\n", encoding="utf-8")

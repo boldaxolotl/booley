@@ -102,11 +102,13 @@ from booley.flows.invocation import default_timeout_ms
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
+    own_run_cwd,
     parse_run_cwd_template,
     resolve_run_cwd,
     resolve_sim_build_timeout_ms,
     resolve_sim_timeout_ms,
     resolve_trace_files,
+    run_view_cwd,
     shared_literal_run_cwd,
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
@@ -4865,14 +4867,11 @@ def _effective_dump_run_cwd(root: Path) -> str:
     has_fields = bool(_safe_run_cwd_fields(configured))
     if shared_literal_run_cwd(root) is not None:
         return "." if has_fields else configured
-    if has_fields:
-        return configured
-    try:
-        parse_run_cwd_template(configured)
-    except ValueError:
-        return configured
-    run_view_template = ".booley/.runtime/sim-runs/{record}/{test}/{attempt}"
-    return run_view_template if configured == "." else f"{run_view_template}/{configured}"
+    own = own_run_cwd(root)
+    if own is not None:
+        view = run_view_cwd(root)
+        return f"{own}/{view}" if view else own
+    return configured
 
 
 def _check_sim_dump_declared(
