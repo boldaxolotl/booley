@@ -4,8 +4,6 @@ Reads back a Claude SDK JSONL transcript and renders a human-readable
 Markdown sidecar. This cluster is self-contained: it shares no mutable state
 with :class:`ClaudeSDKBackend` and only reads files the backend already wrote,
 so it lives apart from the backend proper (single-responsibility).
-
-``_claude_backend`` re-exports these names for backward compatibility.
 """
 
 from __future__ import annotations
@@ -82,7 +80,7 @@ def _claude_md_usage_lines(usage: dict) -> list[str]:
     return [f"---\n*Tokens: {', '.join(parts)}*\n"]
 
 
-def _claude_write_markdown(
+def write_claude_markdown(
     transcript_path: Path | None, *, markdown_path: Path | None = None
 ) -> None:
     """Read back JSONL and write human-readable Markdown to the human log tree."""
