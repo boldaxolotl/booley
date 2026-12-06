@@ -30,6 +30,7 @@ FLOWS = (LintFlow, SimulateFlow, AsicSynthesizeFlow, FpgaImplFlow)
 
 def test_standalone_cli_wires_utc_formatter(monkeypatch):
     from booley.flows import endpoint_cli
+    from booley.flows.base import BooleyFlow
 
     configured = {}
     endpoint = MagicMock()
@@ -46,6 +47,25 @@ def test_standalone_cli_wires_utc_formatter(monkeypatch):
     record = logging.LogRecord("booley.flow", logging.INFO, "", 0, "event", (), None)
     record.created = 1_790_341_637.0
     assert handler.format(record) == "2026-09-25T13:07:17Z [booley.flow] INFO: event"
+
+    configured.clear()
+
+    class _ProbeFlow(BooleyFlow):
+        name = "probe"
+
+        def _add_args(self, parser):
+            pass
+
+        def main(self, argv=None):
+            return 0
+
+    with pytest.raises(SystemExit) as flow_exc:
+        _ProbeFlow().cli()
+
+    assert flow_exc.value.code == 0
+    assert configured["handlers"][0].format(record) == (
+        "2026-09-25T13:07:17Z [booley.flow] INFO: event"
+    )
 
     configured.clear()
 
