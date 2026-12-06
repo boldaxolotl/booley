@@ -21,7 +21,7 @@ from typing import Any
 
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.evidence.review_vocabulary import OPEN_STATUSES, STATUS_WAIVED
-from booley.harness.review_command import (
+from booley.harness.review_support import (
     ReviewProgress,
     ReviewRefusedError,
     ReviewRequest,
