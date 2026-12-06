@@ -49,6 +49,7 @@ def flow_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     verilator_bin = _write_fake_verilator(tmp_path)
     path = os.pathsep.join((str(verilator_bin), str(tmp_path / "toolbin"), os.environ["PATH"]))
     monkeypatch.setenv("PATH", path)
+    monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:test-sandbox-image")
     for name in ("VERILATOR_ROOT", "MAKEFLAGS", "MFLAGS", "EDALIZE_LAUNCHER"):
         monkeypatch.delenv(name, raising=False)
     # The adapter runs as ``python -m``; it must import this checkout's source.

@@ -19,7 +19,6 @@ from booley.flows.sim import build_reuse
 from booley.flows.sim.build_reuse import (
     ReadClosureError,
     VerilatorIdentity,
-    VerilatorRecipe,
     build_environment_digest,
     capture_core_closure,
     collect_read_closure,
@@ -41,14 +40,13 @@ def _sha(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def _identity(root: Path, include: Path | None = None) -> VerilatorIdentity:
+def _identity(root: Path) -> VerilatorIdentity:
     verilator_root = root / "vroot"
     (verilator_root / "include").mkdir(parents=True, exist_ok=True)
     verilated_mk = verilator_root / "include" / "verilated.mk"
     if not verilated_mk.exists():
         verilated_mk.write_text("CXX = g++\nLINK = g++\n", encoding="utf-8")
-    dirs = (include.resolve(),) if include is not None else ()
-    return VerilatorIdentity("tool", verilator_root.resolve(), dirs)
+    return VerilatorIdentity("tool", verilator_root.resolve())
 
 
 # --------------------------------------------------------------------------
@@ -122,7 +120,7 @@ def test_stock_recipe_with_contained_search_dirs_is_supported(
     tmp_path: Path, vc: str, make_options: str
 ) -> None:
     _stock_recipe(tmp_path / "b", vc, make_options=make_options)
-    assert stock_verilator_recipe(tmp_path / "b") is not None
+    assert stock_verilator_recipe(tmp_path / "b") is True
 
 
 @pytest.mark.parametrize(
@@ -132,7 +130,9 @@ def test_stock_recipe_with_contained_search_dirs_is_supported(
         (_CONTAINED_VC + "+incdir+/usr/share\n", ""),
         (_CONTAINED_VC + "-CFLAGS -I/opt/include\n", ""),
         (_CONTAINED_VC + '-CFLAGS "-isystem /opt/include"\n', ""),
+        (_CONTAINED_VC + "-CFLAGS -include/opt/defs.h\n", ""),
         (_CONTAINED_VC + "-LDFLAGS /opt/lib/libdpi.a\n", ""),
+        (_CONTAINED_VC + '-LDFLAGS "-l:/opt/lib/libdpi.so"\n', ""),
         (_CONTAINED_VC + "/opt/lib/libdpi.so\n", ""),
         (_CONTAINED_VC + "../outside/libdpi.a\n", ""),
         (_CONTAINED_VC + '-LDFLAGS "-L/opt/lib -ldpi"\n', ""),
@@ -147,22 +147,7 @@ def test_recipe_gate_declines_uncontained_search_and_toolchain_overrides(
     tmp_path: Path, vc: str, make_options: str
 ) -> None:
     _stock_recipe(tmp_path / "b", vc, make_options=make_options)
-    assert stock_verilator_recipe(tmp_path / "b") is None
-
-
-def test_recipe_reports_libraries_the_linker_finds_outside_the_generation(tmp_path: Path) -> None:
-    build = tmp_path / "b"
-    _stock_recipe(build, _CONTAINED_VC + '-LDFLAGS "-Llib -lstaged -lz -l m -l:libspecial.so.1"\n')
-    (build / "lib").mkdir()
-    (build / "lib" / "libstaged.a").write_bytes(b"!<arch>\n")
-    recipe = stock_verilator_recipe(build)
-    assert recipe is not None
-    # ``libstaged`` is a staged input; the others resolve on the system path.
-    assert recipe.system_libraries == (
-        ("libz.so", "libz.a"),
-        ("libm.so", "libm.a"),
-        ("libspecial.so.1",),
-    )
+    assert stock_verilator_recipe(tmp_path / "b") is False
 
 
 @pytest.mark.parametrize(
@@ -182,7 +167,7 @@ def test_recipe_gate_declines_non_stock_makefiles(tmp_path: Path, change: Any) -
     _stock_recipe(build_root, _CONTAINED_VC)
     makefile = build_root / "Makefile"
     makefile.write_text(change(makefile.read_text(encoding="utf-8")), encoding="utf-8")
-    assert stock_verilator_recipe(build_root) is None
+    assert stock_verilator_recipe(build_root) is False
 
 
 # --------------------------------------------------------------------------
@@ -400,100 +385,257 @@ def test_generated_makefiles_reading_unkeyed_environment_are_reported(tmp_path: 
     assert unkeyed_build_environment(build, identity, {"OTHER": "x"}) == []
 
 
-def _fake_install(tmp_path: Path) -> tuple[Path, dict[str, str]]:
-    """A Verilator wrapper, install tree, and scripted C++ driver."""
+def _write_script(path: Path, body: str) -> None:
+    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _fake_install(
+    tmp_path: Path, *, verilator_version: str = "Verilator 5.028", cxx_version: str = "fakecxx 1.0"
+) -> tuple[Path, dict[str, str]]:
+    """A Verilator wrapper, install tree, and minimal ``--version``-only C++ driver."""
     root = tmp_path / "vroot"
     bin_dir = tmp_path / "bin"
-    include = tmp_path / "sysinclude"
-    for path in (root / "bin", root / "include", bin_dir, include / "bits"):
-        path.mkdir(parents=True)
-    (include / "stdio.h").write_text("// libc\n", encoding="utf-8")
+    for path in (root / "bin", root / "include", bin_dir):
+        path.mkdir(parents=True, exist_ok=True)
     (root / "include" / "verilated.mk").write_text(
-        "CXX = fakecxx\nLINK = fakecxx\nAR = ar\n", encoding="utf-8"
+        "CXX = fakecxx\nLINK = fakecxx\n", encoding="utf-8"
     )
     (root / "include" / "verilated.h").write_text("// v\n", encoding="utf-8")
     (root / "bin" / "verilator_bin").write_text("bin\n", encoding="utf-8")
-    scripts = {
-        "verilator": f"print({str(root)!r})\n",
-        "fakecxx": (
-            "import sys\n"
-            "args = sys.argv[1:]\n"
-            "if args and args[0].startswith('-print-prog-name='):\n"
-            "    print(sys.argv[0])\n"
-            "elif args and args[0].startswith('-print-file-name='):\n"
-            "    import os\n"
-            "    name = args[0].split('=', 1)[1]\n"
-            f"    found = os.path.join({str(tmp_path / 'syslib')!r}, name)\n"
-            "    print(found if os.path.isfile(found) else name)\n"
-            "elif '-E' in args:\n"
-            "    sys.stderr.write('#include <...> search starts here:\\n "
-            f"{include}\\nEnd of search list.\\n')\n"
-            "else:\n"
-            "    print('fakecxx 1.0 ' + ' '.join(args))\n"
-        ),
+    _write_script(
+        bin_dir / "verilator",
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['--getenv', 'VERILATOR_ROOT']:\n"
+        f"    print(os.environ.get('VERILATOR_ROOT', {str(root)!r}))\n"
+        "elif args == ['--version']:\n"
+        f"    print({verilator_version!r})\n"
+        "else:\n"
+        "    sys.exit(1)\n",
+    )
+    _write_script(
+        bin_dir / "fakecxx",
+        "import sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        f"    print({cxx_version!r})\n"
+        "else:\n"
+        "    sys.exit(1)\n",
+    )
+    return root, {
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "BOOLEY_SANDBOX_IMAGE_ID": "sha256:sandbox-v1",
     }
-    for name, body in scripts.items():
-        script = bin_dir / name
-        script.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-        script.chmod(0o755)
-    return root, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+
+
+def _assert_split_install_closure(tmp_path: Path, bin_dir: Path) -> None:
+    """Split Sandbox install: verilator & verilator_bin in bin/, VERILATOR_ROOT in share/."""
+    split = tmp_path / "split"
+    split_bin, share_root = split / "usr-bin", split / "share" / "verilator"
+    for directory in (split_bin, share_root / "bin", share_root / "include"):
+        directory.mkdir(parents=True)
+    (share_root / "include" / "verilated.mk").write_text(
+        "CXX = fakecxx\nLINK = fakecxx\n", encoding="utf-8"
+    )
+    (share_root / "include" / "verilated.h").write_text("// v\n", encoding="utf-8")
+    (split_bin / "verilator_bin").write_text("bin\n", encoding="utf-8")
+    (split_bin / "unrelated").write_text("other\n", encoding="utf-8")
+    _write_script(
+        split_bin / "verilator",
+        "import os, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['--getenv', 'VERILATOR_ROOT']:\n"
+        "    print(os.environ['VERILATOR_ROOT'])\n"
+        "elif args == ['--version']:\n"
+        "    print('Verilator 5.028')\n"
+        "else:\n"
+        "    sys.exit(1)\n",
+    )
+    split_env = {
+        "PATH": f"{split_bin}{os.pathsep}{bin_dir}",
+        "VERILATOR_ROOT": str(share_root),
+        "BOOLEY_SANDBOX_IMAGE_ID": "sha256:sandbox-v1",
+    }
+    split_id = verilator_identity(split_env)
+    assert split_id is not None
+    assert split_id.verilator_root == share_root.resolve()
+    assert (split_bin / "verilator_bin").resolve() in split_id.tool_files
+    assert (split_bin / "unrelated").resolve() not in split_id.tool_files
+
+    project, work, build, _ = _fresh_build(tmp_path / "split-closure")
+    (build / "Vtop__ver.d").write_text(
+        f"Vtop.cpp : {split_bin / 'verilator_bin'} src/top.sv\n", encoding="utf-8"
+    )
+    (build / "Vtop.d").write_text(
+        f"Vtop.o: Vtop.cpp {share_root / 'include' / 'verilated.h'}\n", encoding="utf-8"
+    )
+    (build / "dpi.d").write_text(
+        f"dpi.o: dpi.cpp {share_root / 'include' / 'verilated.h'}\n", encoding="utf-8"
+    )
+    closure = collect_read_closure(build, work, split_id, project, _settled_capture_ns())
+    assert verify_read_closure(closure, work, split_id, project)
+    assert not verify_read_closure(
+        {**closure, f"abs:{(split_bin / 'unrelated').resolve()}": _sha(split_bin / "unrelated")},
+        work,
+        split_id,
+        project,
+    )
+
+
+def _assert_symlink_driver_identity(
+    tmp_path: Path, bin_dir: Path, mk: Path, environment: dict[str, str]
+) -> None:
+    """argv[0]-dispatched symlink driver: probe via symlink path, not resolved target."""
+    dispatch = tmp_path / "dispatch_target"
+    _write_script(
+        dispatch,
+        "import os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print(os.path.basename(sys.argv[0]) + ' 9.9')\n"
+        "else:\n"
+        "    sys.exit(1)\n",
+    )
+    sym_a, sym_b = bin_dir / "sym_cxx_a", bin_dir / "sym_cxx_b"
+    sym_a.symlink_to(dispatch)
+    sym_b.symlink_to(dispatch)
+    mk.write_text("CXX = sym_cxx_a\nLINK = sym_cxx_a\n", encoding="utf-8")
+    id_a = verilator_identity(environment)
+    mk.write_text("CXX = sym_cxx_b\nLINK = sym_cxx_b\n", encoding="utf-8")
+    id_b = verilator_identity(environment)
+    assert id_a is not None and id_b is not None and id_a.digest != id_b.digest
 
 
 @posix_only
-def test_toolchain_identity_covers_install_compiler_and_system_headers(tmp_path: Path) -> None:
+def test_toolchain_identity_keys_sandbox_image_verilator_and_drivers(tmp_path: Path) -> None:
+    assert not hasattr(build_reuse, "is_elf")
+    assert not hasattr(build_reuse, "elf_dependencies")
     root, environment = _fake_install(tmp_path)
     identity = verilator_identity(environment)
     assert identity is not None
     assert identity.verilator_root == root.resolve()
-    assert identity.system_include_dirs == ((tmp_path / "sysinclude").resolve(),)
     assert verilator_identity(environment) == identity
 
-    # Only the compiler drivers are mandatory, but any named tool must resolve.
+    # Image ID, Verilator version, C++ driver version, and LINK driver version each change the key.
+    image_changed = verilator_identity({**environment, "BOOLEY_SANDBOX_IMAGE_ID": "sha256:v2"})
+    assert image_changed is not None and image_changed.digest != identity.digest
+
+    bin_dir = tmp_path / "bin"
+    _write_script(
+        bin_dir / "verilator",
+        (bin_dir / "verilator").read_text(encoding="utf-8").replace("5.028", "5.030"),
+    )
+    v_changed = verilator_identity(environment)
+    assert v_changed is not None and v_changed.digest != identity.digest
+
+    _write_script(
+        bin_dir / "fakecxx",
+        (bin_dir / "fakecxx").read_text(encoding="utf-8").replace("1.0", "2.0"),
+    )
+    cxx_changed = verilator_identity(environment)
+    assert cxx_changed is not None and cxx_changed.digest != v_changed.digest
+
+    _write_script(
+        bin_dir / "fakelink",
+        "import sys\nprint('fakelink 1.0') if sys.argv[1:] == ['--version'] else sys.exit(1)\n",
+    )
     mk = root / "include" / "verilated.mk"
-    mk.write_text("CXX = fakecxx\nLINK = fakecxx\n", encoding="utf-8")
-    assert verilator_identity(environment) is not None
-    mk.write_text("CXX = fakecxx\nLINK = fakecxx\nAR = no-such-ar\n", encoding="utf-8")
-    assert verilator_identity(environment) is None
-    mk.write_text("CXX = fakecxx\nLINK = fakecxx\n", encoding="utf-8")
+    mk.write_text("CXX ?= fakecxx\nLINK = fakelink\n", encoding="utf-8")
+    link_split = verilator_identity(environment)
+    assert link_split is not None and link_split.digest != cxx_changed.digest
+    cxx_overridden = verilator_identity({**environment, "CXX": "fakelink"})
+    assert cxx_overridden is not None and cxx_overridden.digest != link_split.digest
 
-    for change in (
-        lambda: (root / "include" / "verilated.h").write_text("// v2\n", encoding="utf-8"),
-        lambda: (tmp_path / "sysinclude" / "bits" / "new.h").write_text("", encoding="utf-8"),
-        lambda: (tmp_path / "bin" / "fakecxx").write_text(
-            (tmp_path / "bin" / "fakecxx").read_text(encoding="utf-8") + "# v2\n", encoding="utf-8"
+    _assert_split_install_closure(tmp_path, bin_dir)
+    _assert_symlink_driver_identity(tmp_path, bin_dir, mk, environment)
+
+
+def _break_identity(case: str, tmp_path: Path, root: Path, environment: dict[str, str]) -> None:
+    mk = root / "include" / "verilated.mk"
+    bin_dir = tmp_path / "bin"
+    mutations: dict[str, Any] = {
+        "missing-image-id": lambda: environment.pop("BOOLEY_SANDBOX_IMAGE_ID"),
+        "empty-image-id": lambda: environment.__setitem__("BOOLEY_SANDBOX_IMAGE_ID", ""),
+        "blank-image-id": lambda: environment.__setitem__("BOOLEY_SANDBOX_IMAGE_ID", "   \t\n"),
+        "verilator-version-error": lambda: _write_script(
+            bin_dir / "verilator",
+            f"import sys\nprint({str(root)!r}) if '--getenv' in sys.argv else sys.exit(1)\n",
         ),
-    ):
-        before = verilator_identity(environment)
-        change()
-        after = verilator_identity(environment)
-        assert before is not None and after is not None
-        assert after.digest != before.digest
+        "verilator-version-empty": lambda: _write_script(
+            bin_dir / "verilator",
+            f"import sys\nprint({str(root)!r} if '--getenv' in sys.argv else '   ')\n",
+        ),
+        "verilator-root-empty": lambda: _write_script(bin_dir / "verilator", "print('   ')\n"),
+        "verilator-root-relative": lambda: _write_script(
+            bin_dir / "verilator", "print('relative/vroot')\n"
+        ),
+        "missing-cxx-in-mk": lambda: mk.write_text("LINK = fakecxx\n", encoding="utf-8"),
+        "missing-link-in-mk": lambda: mk.write_text("CXX = fakecxx\n", encoding="utf-8"),
+        "duplicate-cxx-in-mk": lambda: mk.write_text(
+            "CXX = fakecxx\nCXX = fakecxx\nLINK = fakecxx\n", encoding="utf-8"
+        ),
+        "unsupported-mk-operator": lambda: mk.write_text(
+            "CXX += fakecxx\nLINK = fakecxx\n", encoding="utf-8"
+        ),
+        "unsupported-mk-qualifier": lambda: mk.write_text(
+            "override CXX = fakecxx\nLINK = fakecxx\n", encoding="utf-8"
+        ),
+        "missing-cxx-binary": lambda: mk.write_text(
+            "CXX = no-such-cxx\nLINK = fakecxx\n", encoding="utf-8"
+        ),
+        "relative-cxx-path": lambda: mk.write_text(
+            "CXX = ./fakecxx\nLINK = fakecxx\n", encoding="utf-8"
+        ),
+        "cxx-version-error": lambda: _write_script(
+            bin_dir / "fakecxx", "import sys\nsys.exit(1)\n"
+        ),
+        "cxx-version-empty": lambda: _write_script(bin_dir / "fakecxx", "print('   ')\n"),
+        "missing-link-binary": lambda: mk.write_text(
+            "CXX = fakecxx\nLINK = no-such-link\n", encoding="utf-8"
+        ),
+        "link-version-error": lambda: (
+            _write_script(bin_dir / "badlink", "import sys\nsys.exit(1)\n"),
+            mk.write_text("CXX = fakecxx\nLINK = badlink\n", encoding="utf-8"),
+        ),
+        "missing-verilator": lambda: environment.__setitem__("PATH", str(tmp_path / "empty")),
+        "missing-path-env": lambda: environment.pop("PATH"),
+    }
+    mutations[case]()
 
 
 @posix_only
-def test_toolchain_identity_hashes_linked_system_libraries(tmp_path: Path) -> None:
-    _root, environment = _fake_install(tmp_path)
-    syslib = tmp_path / "syslib"
-    syslib.mkdir()
-    (syslib / "libz.a").write_bytes(b"archive v1")
-    libz = (("libz.so", "libz.a"),)
-    before = verilator_identity(environment, libz)
-    assert before is not None
-    assert (syslib / "libz.a").resolve() in before.tool_files
-    assert verilator_identity(environment) != before
-    (syslib / "libz.a").write_bytes(b"archive v2")
-    after = verilator_identity(environment, libz)
-    assert after is not None and after.digest != before.digest
-    # A library the linker cannot be shown to find is never guessed at.
-    assert verilator_identity(environment, (("libnone.so", "libnone.a"),)) is None
-
-
-@posix_only
-def test_toolchain_identity_declines_without_compiler_or_installation(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing-image-id",
+        "empty-image-id",
+        "blank-image-id",
+        "verilator-version-error",
+        "verilator-version-empty",
+        "verilator-root-empty",
+        "verilator-root-relative",
+        "missing-cxx-in-mk",
+        "missing-link-in-mk",
+        "duplicate-cxx-in-mk",
+        "unsupported-mk-operator",
+        "unsupported-mk-qualifier",
+        "missing-cxx-binary",
+        "relative-cxx-path",
+        "cxx-version-error",
+        "cxx-version-empty",
+        "missing-link-binary",
+        "link-version-error",
+        "missing-verilator",
+        "missing-path-env",
+    ],
+)
+def test_toolchain_identity_declines_without_compiler_or_installation(
+    tmp_path: Path, case: str
+) -> None:
     root, environment = _fake_install(tmp_path)
-    (root / "include" / "verilated.mk").write_text("AR = ar\n", encoding="utf-8")
+    # Control: valid environment succeeds before the single fail-closed mutation.
+    assert verilator_identity(environment) is not None
+    _break_identity(case, tmp_path, root, environment)
     assert verilator_identity(environment) is None
-    assert verilator_identity({"PATH": str(tmp_path / "empty")}) is None
 
 
 # --------------------------------------------------------------------------
@@ -565,7 +707,7 @@ def _keyed_generation(
     (work / "Vtop").chmod(0o755)
     identity = _identity(tmp_path)
     monkeypatch.setattr(build_reuse, "verilator_identity", lambda *_args: identity)
-    monkeypatch.setattr(build_reuse, "stock_verilator_recipe", lambda _root: VerilatorRecipe())
+    monkeypatch.setattr(build_reuse, "stock_verilator_recipe", lambda _root: True)
     prepared = SimpleNamespace(
         work_root=work,
         build_root=work,
@@ -762,35 +904,66 @@ def test_generated_makefile_reading_unkeyed_environment_downgrades(
 
 
 @posix_only
-@pytest.mark.parametrize(
-    ("e_type", "byteorder", "loadable"),
-    [
-        (1, "little", False),
-        (2, "little", True),
-        (3, "little", True),
-        (3, "big", True),
-        (0, "", False),
-    ],
-    ids=["relocatable", "executable", "shared-object", "big-endian-shared-object", "script"],
-)
-def test_only_executables_and_shared_objects_get_a_dynamic_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, e_type: int, byteorder: str, loadable: bool
+def test_previous_schema_entries_are_invalidated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _root, environment = _fake_install(tmp_path)
-    syslib = tmp_path / "syslib"
-    syslib.mkdir()
-    library = syslib / "libz.a"
-    data = 1 if byteorder == "little" else 2
-    elf = b"\x7fELF" + bytes([2, data]) + bytes(10) + e_type.to_bytes(2, byteorder or "little")
-    library.write_bytes((elf if byteorder else b"#!/bin/sh\n") + bytes(32))
-    real_dependencies = build_reuse.elf_dependencies
+    _root, environment = _fake_install(tmp_path / "install")
+    for name in ("VERILATOR_ROOT", "MAKEFLAGS", "MFLAGS", "EDALIZE_LAUNCHER"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
+    with session:
+        work = session.new_generation()
+        _stock_recipe(work, _CONTAINED_VC)
+        for name, text in (
+            ("src/top.sv", "module top; endmodule\n"),
+            ("Vtop", "#!/bin/sh\n"),
+            ("Vtop__ver.d", "Vtop.cpp : src/top.sv\n"),
+            ("Vtop.cpp", "// generated\n"),
+            ("Vtop.o", "o"),
+            ("Vtop.d", "Vtop.o: Vtop.cpp\n"),
+            ("test.eda.yml", "{}\n"),
+        ):
+            (work / name).write_text(text, encoding="utf-8")
+        (work / "Vtop").chmod(0o755)
+        prepared = cast(
+            Any,
+            SimpleNamespace(
+                work_root=work,
+                build_root=work,
+                eda_tool="verilator",
+                target_identity=session.handle.identity,
+                toplevel="top",
+                resolved=SimpleNamespace(
+                    cocotb_module="",
+                    edam_path=work / "test.eda.yml",
+                    name="demo",
+                    vlnv="a:b:demo:1",
+                ),
+                environment={},
+                core_closure={},
+                booley_make_options=(),
+                option_patch=None,
+            ),
+        )
+        inputs = dict(session.capture_inputs(prepared))
+        session._captured_ns[prepared.work_root] = _settled_capture_ns()
+        key = session.reusable_key(prepared, inputs, hooks=False)
+        assert key is not None
+        session.authorize_fresh_image(prepared, inputs, key)
 
-    def dependencies(path: Path) -> tuple[Path, ...] | None:
-        # The host make, sh and ar are ELF files whose real dependencies must resolve.
-        return None if path.resolve() == library.resolve() else real_dependencies(path)
+        manifest_path = prepared.build_root / ".booley-build-manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest["schema"] == 2
+        assert manifest["reusable"] is True
 
-    monkeypatch.setattr(build_reuse, "elf_dependencies", dependencies)
+        manifest["schema"] = 1
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        assert session.try_reuse(prepared, key) is None
+        assert session.cache_decision == CacheDecision.CHANGED_KEY
 
-    identity = verilator_identity(environment, (("libz.so", "libz.a"),))
-
-    assert (identity is None) is loadable
+        # A Target's prepared.environment must not forge an absent process Sandbox Image ID.
+        monkeypatch.delenv("BOOLEY_SANDBOX_IMAGE_ID")
+        prepared.environment = {"BOOLEY_SANDBOX_IMAGE_ID": "sha256:forged"}
+        assert session.reusable_key(prepared, inputs, hooks=False) is None
