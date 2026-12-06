@@ -5,8 +5,6 @@ list, and renders a human-readable Markdown sidecar from those events. This
 cluster shares no mutable state with :class:`CodexBackend`; it only consumes
 strings/event dicts the backend hands it, so it lives apart from the backend
 proper (single-responsibility).
-
-``_codex_backend`` re-exports these names for backward compatibility.
 """
 
 from __future__ import annotations
@@ -62,7 +60,7 @@ class CodexParsedEvents(NamedTuple):
     events: list[dict]
 
 
-def _codex_parse_events(raw_output: str) -> CodexParsedEvents:
+def parse_codex_events(raw_output: str) -> CodexParsedEvents:
     """Parse Codex JSONL output into a :class:`CodexParsedEvents`."""
     output_parts: list[str] = []
     input_tokens = 0
@@ -180,13 +178,12 @@ def _codex_md_usage_lines(usage: dict) -> list[str]:
     return [f"---\n*Tokens: {', '.join(parts)}*\n"]
 
 
-def _codex_write_markdown(
+def write_codex_markdown(
     events: list[dict],
     transcript_path: Path | None,
     *,
     markdown_path: Path | None = None,
-    system_prompt: str | None = None,
-    user_prompt: str | None = None,
+    actual_prompt: str | None = None,
 ) -> None:
     """Write a human-readable Markdown transcript in the human log tree."""
     if transcript_path is None or not events:
@@ -195,13 +192,7 @@ def _codex_write_markdown(
 
     lines: list[str] = []
 
-    if system_prompt or user_prompt:
-        # Deferred import: _codex_build_prompt stays in _codex_backend (shared
-        # with the backend proper), which re-exports this module — a top-level
-        # import here would form a cycle.
-        from ._codex_backend import _codex_build_prompt
-
-        actual_prompt = _codex_build_prompt(user_prompt or "", system_prompt)
+    if actual_prompt:
         lines.append("# Actual Prompt Sent\n")
         lines.append(f"```\n{actual_prompt}\n```\n")
         lines.append("---\n")

@@ -15,7 +15,7 @@ import pytest
 _SOURCE_ROOT = Path(__file__).parents[2] / "src"
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
-PRIVATE_NAME_CEILING = 87
+PRIVATE_NAME_CEILING = 68
 
 # A local name keeps every import target it gets, as in a try/except ImportError fallback.
 _Bindings = dict[str, set[str]]
@@ -182,6 +182,10 @@ def test_private_names_across_modules_stay_at_the_ceiling() -> None:
         ("booley.mcp.job_lifecycle", None),
         ("booley.mcp.job_results", None),
         ("booley.mcp.report_encoding", None),
+        ("booley.runtime._claude_transcript_md", None),
+        ("booley.runtime._codex_backend", None),
+        ("booley.runtime._codex_transcript_md", None),
+        ("booley.runtime._retry", None),
     ],
     ids=[
         "flows-endpoint-reporting",
@@ -202,6 +206,10 @@ def test_private_names_across_modules_stay_at_the_ceiling() -> None:
         "mcp-job-lifecycle",
         "mcp-job-results",
         "mcp-report-encoding",
+        "runtime-claude-transcript-md",
+        "runtime-codex-backend",
+        "runtime-codex-transcript-md",
+        "runtime-retry",
     ],
 )
 def test_private_names_stay_in_their_module(owner: str, user: str | None) -> None:
