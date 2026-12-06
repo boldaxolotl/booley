@@ -10,10 +10,7 @@ from typing import TYPE_CHECKING, ClassVar
 from booley.runtime.endpoint_execution import EndpointOutcome
 
 if TYPE_CHECKING:
-    from booley.flows.base import BuiltinFlow
     from booley.flows.job_estimates import JobRequest
-    from booley.targets.catalog import PreparedTargetSelection
-    from booley.targets.domain import TargetHandle
 
 
 class PreparedInvocation(ABC):
@@ -51,23 +48,8 @@ class OrdinaryRunInvocation(PreparedInvocation):
 
 
 @dataclass(frozen=True)
-class TargetSelectionInvocation(PreparedInvocation):
-    """A built-in Flow run over the Target selection resolved during preparation."""
+class PreparedExecution:
+    """Adapter-owned state carried through the neutral execution sequence."""
 
-    flow: BuiltinFlow
-    selection: PreparedTargetSelection | None
-    run_endpoint: Callable[[], EndpointOutcome]
-
-    def run(self, admission: object | None) -> EndpointOutcome:  # noqa: ARG002 — implements PreparedInvocation.run
-        return self.run_endpoint()
-
-    def _selected_handles(self) -> tuple[TargetHandle, ...]:
-        """The prepared Targets, or none when the invocation no longer matches them."""
-        args = self.flow.args
-        if self.selection is not None and self.selection.matches(args.work_dir, args.target):
-            return self.selection.handles
-        return ()
-
-    def job_requests(self) -> tuple[JobRequest, ...] | None:
-        handles = self._selected_handles()
-        return self.flow.memory_job_requests(handles) if handles else None
+    non_persisting_dry_run: bool
+    invocation: PreparedInvocation
