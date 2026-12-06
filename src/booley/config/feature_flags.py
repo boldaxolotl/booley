@@ -49,11 +49,6 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         4387,
     ),
     FeatureFlag(
-        "sim-run-view",
-        "booley flow sim: each attempt runs in its own run directory that looks like the Project Root",
-        6401,
-    ),
-    FeatureFlag(
         "egress-probes",
         "booley doctor: in a proxy Sandbox, connect to the egress proxy and check that direct egress is blocked",
         5939,

@@ -153,12 +153,12 @@ from the agent's shell, Booley prints plain timestamped `[booley-progress]`
 lines instead: one per new step, plus one every five seconds with any new
 output.
 
-Simulation runs tests one at a time by default. When it runs several in
-parallel (each Test Run has its own
-[run directory](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) and their
-memory reservations fit the
-[Memory Budget](CONFIG.md#jobs--concurrency-jobs)), each running test gets its
-own progress row and output lines, labelled `lane=<test>/<attempt>`.
+Simulation runs each Test Run in its own
+[Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so
+tests run in parallel while their memory reservations fit the
+[Memory Budget](CONFIG.md#jobs--concurrency-jobs). When several tests run at
+once, each gets its own progress row and output lines, labelled
+`lane=<test>/<attempt>`.
 
 On a terminal, Booley prints the log paths once, on one line, after the verdict.
 In redirected output it prints them before the run starts and again after the

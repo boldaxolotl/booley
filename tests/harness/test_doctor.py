@@ -4832,13 +4832,16 @@ def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd
 
 
 def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
-    """A `sim-run-view` Project with simulation outputs and other files at its top level.
+    """A Project with simulation outputs and other files at its top level.
 
     The Target names `boot.hex` and `lut[1].hex` (`copyto`), `wave.ghw` (`trace_files`) and
     `SIM.VCD` (C++ main). Runs still use `live.vcd` (absolute `trace_files`), `sandbox.vcd`
     (its Sandbox path), `main.vcd` (absolute in the C++ main) and `back.vcd` (`..` there).
     `results.xml` is ignored; *tracked* names are committed.
     """
+    from tests.conftest import require_symlinks
+
+    require_symlinks(tmp_path)
     if git:
         _committed_repo(tmp_path)
     live = (tmp_path / "live.vcd").as_posix()
@@ -4867,7 +4870,6 @@ def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
         monkeypatch,
         files,
         sim=f'trace_files = ["wave.ghw", "{live}", "/work/sandbox.vcd"]\n',
-        toml='\n[features]\nenable = ["sim-run-view"]\n',
     )
     for name in tracked:
         run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
@@ -4898,17 +4900,24 @@ def test_stale_top_level_sim_outputs_are_named_for_deletion(tmp_path, monkeypatc
     assert "can be deleted" in finding.fix
 
 
-def test_stale_sim_output_finding_needs_the_flag_and_a_stale_file(tmp_path, monkeypatch):
+def test_stale_sim_output_finding_needs_run_views_and_a_stale_file(tmp_path, monkeypatch):
     config = _stale_output_project(tmp_path, monkeypatch) / "booley.toml"
-    flagged = config.read_text(encoding="utf-8")
+    default_toml = config.read_text(encoding="utf-8")
     assert len(_stale_findings(run_doctor(tmp_path))) == 1
 
     config.write_text(
-        flagged.replace('enable = ["sim-run-view"]', "enable = []"), encoding="utf-8"
+        default_toml.replace("[flows.sim]\n", '[flows.sim]\nrun_cwd = "runs/{attempt}"\n'),
+        encoding="utf-8",
     )
     assert not _stale_findings(run_doctor(tmp_path))
 
-    config.write_text(flagged, encoding="utf-8")
+    config.write_text(default_toml, encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os, "symlink", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied"))
+        )
+        assert not _stale_findings(run_doctor(tmp_path))
+
     for name in ["SIM.VCD", "boot.hex", "dump.vcd", "lut[1].hex", "results.xml", "wave.ghw"]:
         (tmp_path / name).unlink()
     assert not _stale_findings(run_doctor(tmp_path))

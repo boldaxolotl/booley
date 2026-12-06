@@ -194,7 +194,7 @@ def test_rows_are_informative_relative_to_the_targets_own_default_seed(
     if rows is None:
         assert [r["name"] for r in report["test_runs"]] == ["smoke@7"]
         assert "Test Runs:" not in text
-        assert "smoke@7" not in text
+        assert "PASS         smoke@7" not in text
     else:
         assert [r["name"] for r in report["test_runs"]] == ["smoke@1"]
         assert all(line in text.splitlines() for line in rows)

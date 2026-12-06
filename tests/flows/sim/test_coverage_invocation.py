@@ -1,3 +1,4 @@
+import subprocess
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
@@ -13,9 +14,17 @@ from booley.flows.sim.coverage_invocation import (
 from booley.flows.sim.coverage_policy import CoverageCriterion, CoverageThreshold
 from booley.flows.sim.coverage_record import DurableTargetIdentity
 from booley.targets.catalog import PreparedTargetSelection
+from tests.time_budget import hang_guard_s
 
 
 def project(root: Path, tools: tuple[str, ...] = ("verilator",)) -> CoverageProjectContext:
+    if not (root / ".git").exists():
+        subprocess.run(
+            ["git", "-C", str(root), "init", "-q"],
+            check=True,
+            timeout=hang_guard_s(),
+            capture_output=True,
+        )
     (root / "rtl").mkdir()
     (root / "rtl/counter.sv").write_text("module counter; endmodule\n")
     targets = "".join(

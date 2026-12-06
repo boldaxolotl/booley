@@ -125,7 +125,10 @@ def test_booley_commands_from_checkout_hooks_reach_main_common_state(
         from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
         from booley.targets.domain import TargetHandle
 
-        handle = cast(TargetHandle, SimpleNamespace(project_root=worktree.resolve(), selector="t"))
+        handle = cast(
+            TargetHandle,
+            SimpleNamespace(project_root=worktree.resolve(), selector="t", identity="t-id"),
+        )
         evidence = run_pre_sim_commands(
             handle,
             test_names=("smoke",),

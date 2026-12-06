@@ -4472,9 +4472,9 @@ def _main_dump_names(
 def _check_stale_sim_outputs(
     audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
 ) -> None:
-    """Under ``sim-run-view``, name the untracked top-level outputs that can be deleted.
+    """Name the untracked top-level simulation outputs that can be deleted.
 
-    Silent unless runs use their own run directory, and when no such file exists.
+    Silent unless runs use their own Run View, and when no such file exists.
     """
     from booley.flows.sim.execution import stale_top_level_outputs
 
@@ -4496,7 +4496,7 @@ def _check_stale_sim_outputs(
     )
     _warning_sink(audit.warn, "sim.stale-output")(
         "the Project Root holds simulation outputs that no run writes or reads since "
-        f"sim-run-view runs each attempt in its own run directory: {listed}",
+        f"each attempt runs in its own Run View: {listed}",
         "delete them: they can be deleted since Git does not track them",
     )
 

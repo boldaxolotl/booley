@@ -84,7 +84,7 @@ def run_view_fallback_warning(shared_run_cwd: str, reason: str) -> str:
 
 
 def plans_own_run_directory(manifest: SimulationRecordManifest) -> bool:
-    """Whether the record froze an own run directory per attempt (``sim-run-view``)."""
+    """Whether the record froze a Run View per attempt."""
     workload = cast(Mapping[str, object], manifest.document["workload"])
     return cast(Mapping[str, object], workload["run_cwd"])["kind"] == "own"
 

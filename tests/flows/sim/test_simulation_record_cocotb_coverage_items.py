@@ -473,8 +473,8 @@ def test_coverage_timeout_before_design_abort_publishes_aborted_fail(tmp_path: P
 
 @pytest.mark.parametrize(
     ("own", "run_cwd"),
-    [(False, None), (True, None), (True, "tests/work")],
-    ids=["root", "own", "view"],
+    [(False, "abs"), (True, None), (True, "tests/work")],
+    ids=["absolute", "own", "view"],
 )
 def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: bool, run_cwd: str | None
@@ -482,8 +482,13 @@ def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_t
     isolate_git(tmp_path, monkeypatch)
     native = _RuntimeCheckingExecution()
     native.records_dir = tmp_path / ".booley/.runtime/staged-runtime-inputs"
+    effective_cwd = run_cwd
+    if run_cwd == "abs":
+        abs_dir = tmp_path / "abs-run"
+        abs_dir.mkdir()
+        effective_cwd = str(abs_dir.resolve())
     outcome, store = _run_coverage_simulation_record(
-        tmp_path, native, runtime_input=True, own=own, run_cwd=run_cwd
+        tmp_path, native, runtime_input=True, own=own, run_cwd=effective_cwd
     )
     assert bool(native.records) is not own  # an own run directory needs no staged-input ledger
     if own:  # the tracked file the input is staged over stays as it was (#6424)

@@ -1,4 +1,4 @@
-"""The turn a Pre-Sim Commands firing takes under the ``sim-run-view`` Feature Flag."""
+"""The turn a Pre-Sim Commands firing takes before a simulation attempt runs."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import IO
 
 from booley.core.booley_dir import checkout_runtime_dir
+from booley.core.booley_layout import BooleyLayoutError
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockTimeoutError, release_file_lock, wait_for_file_lock
 from booley.flows.sim.config import resolve_pre_sim_concurrency
@@ -21,9 +23,9 @@ _POLL_S = 0.5  # how long one wait round lasts before a cancelled scope is notic
 _TEST_STRIPES = 64  # Test keys share this many locks, so a large batch cannot exhaust descriptors
 
 
-def _lock_path(root: Path, key: str) -> Path:
+def _lock_path(runtime_dir: Path, key: str) -> Path:
     name = hashlib.sha256(key.encode("utf-8")).hexdigest() + ".lock"
-    return checkout_runtime_dir(root) / "simulation-run-locks" / "pre-sim" / name
+    return runtime_dir / "simulation-run-locks" / "pre-sim" / name
 
 
 def _lock_keys(handle: TargetHandle, test_names: tuple[str, ...], mode: str) -> list[str]:
@@ -45,19 +47,20 @@ def _lock_keys(handle: TargetHandle, test_names: tuple[str, ...], mode: str) -> 
 def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[tuple[int, ...]]:
     """Hold this firing's turn; yield the lock descriptors a hook must inherit.
 
-    Without ``sim-run-view`` nothing is held and nothing is created. A firing that has to wait
-    announces it in the progress output, and a stopped supervised scope ends the wait with
-    :class:`PreSimScopeStoppedError`.
+    A firing that has to wait announces it in the progress output, and a stopped supervised
+    scope ends the wait with :class:`PreSimScopeStoppedError`.
     """
     from booley.flows.terminal_progress import announce_unit
 
     try:
+        runtime_dir = checkout_runtime_dir(handle.project_root)
+    except (BooleyLayoutError, FileNotFoundError, SourceCheckoutProjectError):
+        yield ()
+        return
+    try:
         mode = resolve_pre_sim_concurrency(handle.project_root)
     except ValueError:
         mode = "per-target"  # edited invalid during the run: the mode that locks most
-    if mode is None:
-        yield ()
-        return
     tests = ",".join(test_names)
     waited = False
 
@@ -73,7 +76,7 @@ def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[
     descriptors: list[int] = []
     with ExitStack() as stack:
         for key in _lock_keys(handle, test_names, mode):
-            path = _lock_path(handle.project_root, key)
+            path = _lock_path(runtime_dir, key)
             make_directories(path.parent)
             lock = stack.enter_context(path.open("a+", encoding="utf-8"))
             _take(lock, announce_wait)

@@ -248,7 +248,6 @@ def _write_flag_project(
     monkeypatch: pytest.MonkeyPatch,
     run_cwd: str | None,
     *,
-    flag: bool = True,
     require_links: bool = True,
 ) -> None:
     """Commit the Project the flag test runs: its files live below *run_cwd*, or at the root.
@@ -271,7 +270,6 @@ def _write_flag_project(
         settings += (
             f"pre_run_commands = [{json.dumps(shlex.quote(sys.executable) + ' hook.py')}]\n"
         )
-    settings += '[features]\nenable = ["sim-run-view"]\n' if flag else ""
     (data / "booley.toml").write_bytes(settings.encode())
     tracked = {f"{run_cwd or '.'}/{name}": "tracked" for name in ("data/vec.hex", "waves/old.fst")}
     if run_cwd == "tests/work":
@@ -401,7 +399,6 @@ def test_flag_places_only_a_relative_literal_run_cwd_in_the_attempt_directory(
 
     (tmp_path / ".booley").mkdir()
     toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
-    toml += '[features]\nenable = ["sim-run-view"]\n'
     (tmp_path / ".booley/booley.toml").write_bytes(toml.replace("\\", "\\\\").encode())
 
     assert (own_run_cwd(tmp_path) is not None) is own
@@ -413,9 +410,8 @@ def test_flag_outside_a_git_project_fails_the_attempt_naming_the_project(
 ) -> None:
     require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
-    files = {".booley/booley.toml": '[features]\nenable = ["sim-run-view"]\n'}
     run = run_simulation_record_sim(
-        tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", files=files
+        tmp_path, monkeypatch, {"sim": ["t0"]}, PASS_PROCESS, target="sim", git=False
     )
 
     assert run.launched == []
@@ -423,7 +419,6 @@ def test_flag_outside_a_git_project_fails_the_attempt_naming_the_project(
     assert "Git cannot list the untracked files" in run.result.outcome.report_text
 
 
-_FLAG = {".booley/booley.toml": '[features]\nenable = ["sim-run-view"]\n'}
 _KEPT = ".booley-simulation-kept.json"
 
 
@@ -449,7 +444,6 @@ def _flagged_run(
         monkeypatch,
         {"sim": list(tests)},
         process or split,  # type: ignore[arg-type]
-        files=_FLAG,
         report_dir=tmp_path / ".booley/flow-reports",  # inside the Booley Directory: swept
         **({} if "resume_from" in request else {"target": "sim"}),  # type: ignore[arg-type]
         **request,  # type: ignore[arg-type]
@@ -615,14 +609,14 @@ def _stamped(path: Path, content: bytes) -> None:
     os.utime(path)
 
 
-@pytest.mark.parametrize("case", ["added", "changed", "removed", "one-attempt", "flag-off"])
+@pytest.mark.parametrize("case", ["added", "changed", "removed", "one-attempt", "templated"])
 def test_a_project_file_changed_through_a_link_warns_naming_its_tests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    _write_flag_project(tmp_path, monkeypatch, None, flag=case != "flag-off")
+    _write_flag_project(tmp_path, monkeypatch, "runs/{attempt}" if case == "templated" else None)
     outside = tmp_path.parent / f"{tmp_path.name}-outside"
     outside.mkdir()
-    (tmp_path / "data/keep.txt").write_bytes(b"keep\n")
+    _stamped(tmp_path / "data/keep.txt", b"keep\n")
     (tmp_path / "data/outside").symlink_to(outside, target_is_directory=True)
     (tmp_path / "data/loop").symlink_to("loop")
     _stamped(tmp_path / "__pycache__/old.pyc", b"old")
@@ -637,14 +631,18 @@ def test_a_project_file_changed_through_a_link_warns_naming_its_tests(
 
     def simulate(launch: Launch) -> SubprocessResult:
         run, test = Path(launch.work.run_cwd), launch.tests[0]
-        (run / ".git/probe").write_bytes(b"x")  # through the linked .git
-        (tmp_path / ".booley/probe").write_bytes(b"x")
-        _stamped(run / "data/__pycache__/m.pyc", b"x")
-        _stamped(run / "__pycache__/m.pyc", b"x")
-        (run / "data/outside/x.txt").write_bytes(b"x")  # through a link out of the Project
-        (run / "data/vec.hex").read_bytes()
-        if test == "t1" and case in {"added", "flag-off"}:
-            _stamped(run / "data/sub/new.txt", b"new")
+        if case != "templated":
+            for probe in (
+                run / ".git/probe",
+                tmp_path / ".booley/probe",
+                run / "data/outside/x.txt",
+            ):
+                probe.write_bytes(b"x")
+            _stamped(run / "data/__pycache__/m.pyc", b"x")
+            _stamped(run / "__pycache__/m.pyc", b"x")
+            (run / "data/vec.hex").read_bytes()
+        if test == "t1" and case in {"added", "templated"}:
+            _stamped((tmp_path if case == "templated" else run) / "data/sub/new.txt", b"new")
         if test == "t1" and case == "changed":
             _stamped(run / "data/vec.hex", b"changed, longer\n")
         if test == "t0" and case == "removed":
@@ -662,7 +660,7 @@ def test_a_project_file_changed_through_a_link_warns_naming_its_tests(
     ]
     data_walks = [top for top in walked if top == tmp_path.resolve() / "data"]
     detail = cast(dict[str, Any], run.result.outcome.detail)["records"]["sim"]
-    if case in {"one-attempt", "flag-off"}:
+    if case in {"one-attempt", "templated"}:
         assert lines == [] and "warnings" not in detail and data_walks == []
         return
     path, kind, named = _WARNED[case]
@@ -826,15 +824,10 @@ def test_probe_retries_when_concurrent_probe_removes_sim_runs(
 
 
 @pytest.mark.parametrize(
-    ("flag", "run_cwd"),
-    [
-        pytest.param(False, None, id="flag-off"),
-        pytest.param(True, "runs/{attempt}", id="templated"),
-        pytest.param(True, "abs", id="absolute"),
-    ],
+    "run_cwd", [pytest.param("runs/{attempt}", id="templated"), pytest.param("abs", id="absolute")]
 )
 def test_no_symlink_probe_when_flag_off_or_non_view_run_cwd(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: bool, run_cwd: str | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str
 ) -> None:
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
@@ -842,12 +835,10 @@ def test_no_symlink_probe_when_flag_off_or_non_view_run_cwd(
     commit_all(tmp_path)
     if run_cwd == "abs":
         (tmp_path / "abs-work").mkdir()
-        effective: str | None = (tmp_path / "abs-work").as_posix()
+        effective = (tmp_path / "abs-work").as_posix()
     else:
         effective = run_cwd
-    toml = (f'[flows.sim]\nrun_cwd = "{effective}"\n' if effective else "") + (
-        '[features]\nenable = ["sim-run-view"]\n' if flag else ""
-    )
+    toml = f'[flows.sim]\nrun_cwd = "{effective}"\n'
 
     def forbid_symlink(_src: str | Path, dst: str | Path, *_args: Any, **_kwargs: Any) -> None:
         raise AssertionError(f"unexpected symlink call: {dst}")

@@ -346,7 +346,7 @@ def claimed_attempt_run_directory(
 
 
 def _own_view(request: WorkExecutionRequest, run_cwd: Path) -> OwnRunDirectory | None:
-    """The own run directory claimed at *run_cwd* when the record plans one (``sim-run-view``)."""
+    """The Run View claimed at *run_cwd* when the record plans one."""
     if not plans_own_run_directory(request.manifest):
         return None
     workload = cast(Mapping[str, object], request.manifest.document["workload"])

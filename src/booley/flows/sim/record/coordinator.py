@@ -679,7 +679,7 @@ class SimulationRecord:
                 self._flow_claim.release(store.root)
             raise_if_cancelled_before_publication()
             note_final_work_item_oom_kill(work_item_label(work_item), passed=passed)
-            if own is not None and keeps_run_directories(manifest, request.project_root):
+            if own is not None and keeps_run_directories(manifest):
                 marked = mark_run_directory_kept(
                     own.run,
                     own.identity,
@@ -795,7 +795,7 @@ def _clean_up_earlier_runs(
     recover_interrupted_attempts(
         manifest, store.interrupted_attempts(recovery), project_data, main_booley_dir=main_dir
     )
-    if keeps_run_directories(manifest, project_root):
+    if keeps_run_directories(manifest):
         retire_kept_run_directories(manifest, project_root)
     sweep_cancelled_run_inputs(project_data)
 
