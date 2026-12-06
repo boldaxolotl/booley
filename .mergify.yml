@@ -112,6 +112,19 @@ pull_request_rules:
     actions:
       queue:
         name: default
+  - name: queue demo-pins pull request
+    conditions:
+      - base = main
+      - author = booley-release[bot]
+      - -label = release
+      - -from-fork
+      - 'head ~= ^demo-pins/booley-(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+      - -draft
+      - check-success = @github-actions/ci-required
+      - check-success = @github-actions/confidential-content
+    actions:
+      queue:
+        name: default
 
 # Agents act through an authenticated repository writer. External contributors
 # submit ready PRs; a maintainer or repository agent queues them.
