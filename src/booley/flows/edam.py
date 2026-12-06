@@ -43,14 +43,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any, NamedTuple
 
-from booley.flows.target_parameters import ParameterValue
-from booley.runtime.file_lock import (
+from booley.core.directories import make_directories
+from booley.core.file_lock import (
     LockContentionError,
     acquire_file_lock,
     release_file_lock,
     wait_for_file_lock,
 )
-from booley.runtime.filesystem_utils import make_directories
+from booley.flows.target_parameters import ParameterValue
 from booley.runtime.platform_paths import posix_relpath
 
 logger = logging.getLogger(__name__)

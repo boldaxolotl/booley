@@ -24,8 +24,8 @@ from booley.core.boundary import (
     require_opt_str,
     require_str_value,
 )
+from booley.core.timefmt import utc_now_rfc3339
 from booley.evidence.timing import CLOCK_TIMING_FIELDS
-from booley.runtime.timefmt import utc_now_rfc3339
 
 if TYPE_CHECKING:
     from booley.flows.implementation_comparison import TargetPairPlan

@@ -8,8 +8,8 @@ from pathlib import Path
 from types import MappingProxyType
 
 from booley.config.project_config import TargetFieldMap, lookup_target_section
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.test_runs import TestRun
-from booley.runtime.timefmt import utc_now_rfc3339
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle, immutable_mapping
 

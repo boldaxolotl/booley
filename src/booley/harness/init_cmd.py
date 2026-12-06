@@ -1,7 +1,7 @@
 """booley init / booley doctor — project setup and health checks.
 
 Replaces bootstrap.py with package-aware logic. Uses booley.runtime.paths for all
-package data resolution and booley.runtime.booley_dir for Booley Directory discovery.
+package data resolution and booley.core.booley_dir for Booley Directory discovery.
 
 Idempotent — safe to re-run. Each step checks preconditions and skips if
 already satisfied. A first init defaults to Claude with automatic credential
@@ -68,6 +68,16 @@ from booley.config.agent import (
 )
 from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.host_config import retired_project_policy_message
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    booley_dir_for_init,
+    init_booley_dir_scope,
+    require_supported_layout,
+    reset_cache,
+    resolve_booley_dir,
+    resolve_checkout_booley_dir,
+    resolve_common_booley_dir,
+)
 from booley.core.boundary import as_dict, as_str, require_dict
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.stealth_cores import (
@@ -116,7 +126,6 @@ from booley.harness.setup.line_endings import (
     pending_normalization_paths,
     sample_worktree_cleanliness,
 )
-from booley.harness.setup.plan import InitPlan, InitPreconditionError
 from booley.harness.setup.project_git_hook_reconcile import (
     step_project_git_hooks as _step_project_git_hooks,
 )
@@ -135,16 +144,6 @@ from booley.runtime import (
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import project_image as pi
-from booley.runtime.booley_dir import (
-    BOOLEY_DIR_NAME,
-    booley_dir_for_init,
-    init_booley_dir_scope,
-    require_supported_layout,
-    reset_cache,
-    resolve_booley_dir,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-)
 from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.docs_links import docs_url, sandbox_doc_path
 from booley.runtime.git import add_git_excludes
@@ -159,6 +158,7 @@ from booley.runtime.image_lifecycle import (
 )
 from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
 from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
+from booley.runtime.init_plan import InitPlan, InitPreconditionError
 from booley.runtime.platform_paths import IS_WINDOWS
 from booley.runtime.project_gitignore import (
     PROJECT_GITIGNORE,
@@ -2350,7 +2350,7 @@ def _reconcile_init_bootstrap(
 
 def _project_checkout_ready(ctx: InitContext) -> bool:
     """Reject Booley source before Host Bootstrap or Project mutation."""
-    from booley.runtime.checkout_role import SourceCheckoutProjectError, require_project_checkout
+    from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 
     try:
         require_project_checkout(ctx.project_root)

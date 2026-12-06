@@ -19,10 +19,10 @@ from typing import Any
 
 from booley.core.atomic_files import atomic_replace_bytes, atomic_write_json
 from booley.core.file_hash import file_sha256
+from booley.core.timefmt import compact_utc_now
 from booley.evidence.review_vocabulary import OPEN_STATUSES
 from booley.measurement.base import Base
 from booley.review.review_resolution import DeclaredReview
-from booley.runtime.timefmt import compact_utc_now
 from booley.specialists.review_contract import reviewable
 
 SCHEMA_VERSION = 1

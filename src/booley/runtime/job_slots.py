@@ -74,7 +74,8 @@ from typing import cast
 
 from booley.core.boundary import as_int, require_finite_number
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
-from booley.core.sharing_retry import link_file, write_file_text
+from booley.core.sharing_retry import link_file, replace_file, unlink_file, write_file_text
+from booley.core.timefmt import rfc3339_from_epoch
 from booley.runtime.execution_records import (
     RUNTIME_EXECUTION_ENV,
     ExecutionId,
@@ -85,7 +86,6 @@ from booley.runtime.execution_records import (
     verify_inherited_execution_id,
 )
 from booley.runtime.execution_recovery import recover_execution, recover_process_owner
-from booley.runtime.filesystem_utils import replace_file, unlink_file
 from booley.runtime.job_records import DEADLINE_SLACK_SECONDS, _proc_cmdline, parse_stamp
 from booley.runtime.pid import (
     DEAD_PROCESS_STATES,
@@ -95,7 +95,6 @@ from booley.runtime.pid import (
     is_pid_alive,
     observe_process,
 )
-from booley.runtime.timefmt import rfc3339_from_epoch
 
 __all__ = ["MemoryClaim"]
 
@@ -783,7 +782,7 @@ def slots_dir(booley_dir: Path | None = None) -> Path | None:
     if env:
         return Path(env)
     try:
-        from booley.runtime.booley_dir import resolve_common_booley_dir
+        from booley.core.booley_dir import resolve_common_booley_dir
 
         project = booley_dir if booley_dir is not None else resolve_common_booley_dir()
     except (OSError, ValueError, RuntimeError):
@@ -819,7 +818,7 @@ def _default_inherited_execution_verifier(
     candidate: object, root: Path, owner_pid: int
 ) -> ExecutionId | None:
     try:
-        from booley.runtime.booley_dir import resolve_common_booley_dir
+        from booley.core.booley_dir import resolve_common_booley_dir
 
         common = resolve_common_booley_dir()
         if root.resolve() != (common / "runtime" / "jobs" / "slots").resolve():

@@ -39,6 +39,7 @@ from booley.config.feature_flags import (
     readable_features,
 )
 from booley.config.retired import RetiredConfigError, refuse_retired_config
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.egress_modes import EGRESS_MODES
 from booley.feedback import cli as feedback_cli
 from booley.harness import cheatsheet, coverage_cli, resources_cli, upgrade_cli
@@ -49,7 +50,6 @@ from booley.harness.worktree_cmd import run as run_worktree
 from booley.presentation.terminal_table import render_table, width_budget
 from booley.projects import cli as project_inventory_cli
 from booley.runtime import runtime_context
-from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.docs_links import docs_url
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.paths import cheatsheet_path
@@ -314,7 +314,7 @@ def _code_identity() -> tuple[str, str]:
 
 def _utc_date(timestamp: str) -> str:
     """UTC ``YYYY-MM-DD`` of an ISO-8601 *timestamp*, or ``""`` when unparseable."""
-    from booley.runtime.timefmt import parse_timestamp
+    from booley.core.timefmt import parse_timestamp
 
     try:
         return parse_timestamp(timestamp).astimezone(UTC).date().isoformat()
@@ -1209,12 +1209,12 @@ def _cheat_lists_sections(args: argparse.Namespace) -> bool:
 def _cheat_flow_reference(text: str, project_root: Path | None) -> str:
     """Splice live Flow and Specialist catalogs, retaining committed fallbacks."""
     try:
+        from booley.core.booley_dir import resolve_checkout_booley_dir
         from booley.dev_support.flow_specialist_reference import (
             render_flow_reference,
             render_specialists_reference,
             splice_generated,
         )
-        from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
         if project_root is None:
             raise ValueError("No selected Project for live reference")
@@ -1385,8 +1385,8 @@ def _report_relay(relay: RelayStart) -> None:
 def _report_upgrade_before_session(project_root: Path) -> None:
     """Observe host version state and advise before starting a Sandbox."""
     # Imported before the `try` so an import failure is not swallowed as advisory noise.
+    from booley.core.booley_dir import resolve_common_booley_dir
     from booley.harness import upgrade_review
-    from booley.runtime.booley_dir import resolve_common_booley_dir
 
     try:
         status = upgrade_review.observe(resolve_common_booley_dir(project_root))
@@ -1803,9 +1803,9 @@ def _cmd_flow(args: argparse.Namespace, project_root: Path) -> int:
 
 def _cmd_specialist(args: argparse.Namespace, project_root: Path) -> int:
     """Run a visible Specialist through its existing entry point."""
+    from booley.core.booley_dir import resolve_checkout_booley_dir
     from booley.mcp.endpoint_config import get_endpoint_config
     from booley.mcp.registry import discover_mcp_tools
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
     config, flows = get_endpoint_config(project_root)
     try:
@@ -2084,7 +2084,7 @@ def _reject_source_project_command(command: str, project_root: Path) -> int | No
         ProjectBinding.FEEDBACK,
     }:
         return None
-    from booley.runtime.checkout_role import SourceCheckoutProjectError, require_project_checkout
+    from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 
     try:
         require_project_checkout(project_root)
@@ -2190,12 +2190,12 @@ class ProjectRequiredError(RuntimeError):
 
 def _doctor_reports_layout_failure(project_root: Path) -> bool:
     """Whether ``run_doctor`` should report this checkout's layout failure as a FAIL."""
+    from booley.core.booley_dir import require_supported_layout
     from booley.core.booley_layout import (
         BOOLEY_DIR_NAME,
         BooleyLayoutError,
         SymlinkedBooleyDirError,
     )
-    from booley.runtime.booley_dir import require_supported_layout
 
     try:
         require_supported_layout(project_root)
@@ -2210,12 +2210,12 @@ def _doctor_reports_layout_failure(project_root: Path) -> bool:
 
 def _require_command_project(command: str, project_root: Path) -> None:
     """Validate required Project context before dispatch, allowing initialization."""
+    from booley.core.booley_dir import resolve_checkout_booley_dir
     from booley.core.booley_layout import (
         BOOLEY_DIR_NAME,
         BooleyLayoutError,
         SymlinkedBooleyDirError,
     )
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
     # Initialization creates the context this guard requires, including in non-Git folders.
     if command == "init":
@@ -2278,7 +2278,7 @@ def _optional_project_root(args: argparse.Namespace) -> Path | None:
             else find_project_root()
         )
         root = require_project_checkout(root)
-        from booley.runtime.booley_dir import resolve_checkout_booley_dir
+        from booley.core.booley_dir import resolve_checkout_booley_dir
 
         booley_dir = resolve_checkout_booley_dir(root)
         require_project_checkout(booley_dir)
@@ -2307,7 +2307,7 @@ def _linked_auth_error(selected: Path | None) -> str | None:
 
 def _auth_project_root(args: argparse.Namespace) -> Path | None:
     """Keep optional auth authority within the selected checkout's own state."""
-    from booley.runtime.booley_dir import resolve_authoritative_booley_dir
+    from booley.core.booley_dir import resolve_authoritative_booley_dir
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     root = _optional_project_root(args)
@@ -2520,8 +2520,8 @@ def _dispatch_help_candidate(args: argparse.Namespace, project_root: Path | None
 def main() -> int:
     """Run the CLI with one rendering boundary for lifecycle contention."""
     from booley.core.booley_layout import BooleyLayoutError
+    from booley.core.checkout_role import SourceCheckoutProjectError
     from booley.mcp.endpoint_config import EndpointConfigError
-    from booley.runtime.checkout_role import SourceCheckoutProjectError
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     try:

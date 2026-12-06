@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any
 from booley.config.project_config import lookup_target_section
 from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.build_paths import work_root_for
+from booley.core.directories import make_directories
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.eda_failures import find_missing_executable, new_attempt_token
 from booley.flows.job_resources import judged_commands_failing_on_error, resolved_source_bytes
 from booley.flows.plan import (
@@ -43,9 +45,7 @@ from booley.runtime.endpoint_execution import (
     EndpointOutcome,
     normalize_completion_error,
 )
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.platform_paths import posix_relpath
-from booley.runtime.timefmt import utc_now_rfc3339
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
@@ -70,8 +70,8 @@ from .build_session import (
     resolve_target_compile_surface,
 )
 from .execution.artifacts import artifact_path_component as _artifact_path_component
-from .standalone import _StandaloneOutcome, _StandalonePlanRecipe
-from .test_selection import _get_test_envs
+from .standalone import StandaloneOutcome, StandalonePlanRecipe
+from .test_selection import get_test_envs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -142,10 +142,10 @@ class ElabOnlyMixin:
         def _effective_build_timeout_ms(self) -> int: ...
         def _effective_timeout_ms(self) -> int: ...
         def _standalone_requested(self) -> bool: ...
-        def _plan_standalone_check(self, targets: list[str]) -> _StandalonePlanRecipe: ...
+        def _plan_standalone_check(self, targets: list[str]) -> StandalonePlanRecipe: ...
         def _run_standalone_check(
             self, targets: list[str], *, primary_ok: bool = True
-        ) -> _StandaloneOutcome: ...
+        ) -> StandaloneOutcome: ...
         def reserve_invocation_dir(self) -> Path | None: ...
         def _record_eda_tool(self, target: str, eda_tool: str | None) -> None: ...
         def _open_run_log(
@@ -172,9 +172,7 @@ class ElabOnlyMixin:
         the ambient environment exactly as before.
         """
         return dict(
-            lookup_target_section(
-                _get_test_envs(self.args.work_dir), self._target_identity(target)
-            )
+            lookup_target_section(get_test_envs(self.args.work_dir), self._target_identity(target))
             or {}
         )
 
@@ -367,7 +365,7 @@ class ElabOnlyMixin:
         return self._standalone_work_unit(targets, standalone), None
 
     def _standalone_work_unit(
-        self, targets: list[str], standalone: _StandalonePlanRecipe
+        self, targets: list[str], standalone: StandalonePlanRecipe
     ) -> WorkUnitPlan:
         modules = tuple(module for module, _path in standalone.modules)
         sources = tuple(
@@ -430,7 +428,7 @@ class ElabOnlyMixin:
 
     def _run_optional_standalone(
         self, targets: list[str], results: list[ElabOnlyTargetResult]
-    ) -> tuple[int, _StandaloneOutcome | None]:
+    ) -> tuple[int, StandaloneOutcome | None]:
         """Merge the optional module sweep into the record exit status."""
         exit_code = self._elab_only_exit_code(results)
         if not self._standalone_requested():
@@ -449,7 +447,7 @@ class ElabOnlyMixin:
         self,
         results: list[ElabOnlyTargetResult],
         exit_code: int,
-        standalone: _StandaloneOutcome | None,
+        standalone: StandaloneOutcome | None,
     ) -> EndpointOutcome:
         """Compose the final compile-only report and MCP result."""
         passed = sum(result.outcome.passed for result in results)

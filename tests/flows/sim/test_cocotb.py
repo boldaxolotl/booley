@@ -496,8 +496,8 @@ class TestCocotbDryRun:
     def test_dry_run_batches_the_selected_cocotb_tests_into_one_work_item(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from booley.core.booley_dir import reset_cache
         from booley.flows.sim.request import SimRequest
-        from booley.runtime.booley_dir import reset_cache
 
         monkeypatch.setenv("BOOLEY_CONTAINER", "1")
         (tmp_path / "ccfg.core").write_text(_COCOTB_CORE_TEXT, encoding="utf-8")

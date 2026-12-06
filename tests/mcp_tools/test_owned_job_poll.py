@@ -21,13 +21,13 @@ except ImportError:
 
 from starlette.testclient import TestClient
 
-from booley.mcp import job_ownership
+from booley.core.timefmt import utc_now_rfc3339
+from booley.mcp import job_lifecycle, job_ownership
 from booley.mcp.agent_thread import AgentThread
 from booley.mcp.application import McpApplication, McpRequestContext, McpToolPayload
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
-from booley.runtime.timefmt import utc_now_rfc3339
 from tests import mcp_runner_fake
 from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 from tests.time_budget import hang_guard_s
@@ -51,8 +51,8 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "jobs" / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")  # detach at once
-    # Private seam: no environment knob, and an adopted-Job poll would wait 5 s per tick.
-    monkeypatch.setattr(mcp_server.job_lifecycle, "_DISK_POLL_TICK_SECONDS", 0.05)
+    # No environment knob, and an adopted-Job poll would wait 5 s per tick.
+    monkeypatch.setattr(job_lifecycle, "DISK_POLL_TICK_SECONDS", 0.05)
     monkeypatch.setattr(mcp_server, "is_pid_alive", lambda _pid: True)  # the fake PID
 
 

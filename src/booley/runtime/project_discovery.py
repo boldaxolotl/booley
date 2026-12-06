@@ -10,11 +10,10 @@ from itertools import chain
 from pathlib import Path, PurePosixPath
 from typing import Literal, overload
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_authoritative_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, contains, resolve_authoritative_booley_dir
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
-from booley.runtime.booley_dir import contains
 from booley.runtime.runtime_context import located_worktree_owner
 
 

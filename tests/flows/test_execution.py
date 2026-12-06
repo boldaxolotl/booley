@@ -2,7 +2,7 @@
 
 import pytest
 
-from booley.flows.execution import FlowConfigError, flow_enabled, flow_enabled_from_config
+from booley.config.flow_enablement import FlowConfigError, flow_enabled, flow_enabled_from_config
 
 
 def _project(tmp_path, toml_text: str):

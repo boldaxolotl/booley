@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from booley.core.boundary import as_dict, as_positive_int, as_str
+from booley.core.directories import make_directories
 from booley.core.file_hash import file_sha256_and_size
 from booley.eda.provisioning.policies.vivado import POLICY_REVISION, SUPPORTED_VERSION
 from booley.flows.fpga.recipe import normalized_fpga_flow_options
-from booley.runtime.filesystem_utils import make_directories
 
 CACHE_SCHEMA = 3
 CACHE_FILE = ".booley-fpga-cache.json"

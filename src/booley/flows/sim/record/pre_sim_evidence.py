@@ -9,12 +9,12 @@ from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim import faults
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import PreSimEvidence, PreSimScopeStoppedError
 from booley.flows.sim.execution.pre_sim_reporting import pre_sim_document
 from booley.runtime.supervised_execution import current_supervised_execution
-from booley.runtime.timefmt import utc_now_rfc3339
 
 from .codec import MANIFEST_MAX_BYTES, SimulationRecordIntegrityError, canonical_json_bytes
 from .model import FrozenJson, SimulationRecordDocument
@@ -60,7 +60,7 @@ def _firing_key(value: Mapping[str, object]) -> tuple[str, str, str, int]:
     )
 
 
-def _reference(path: Path, raw: bytes, owner: str) -> dict[str, object]:
+def pre_sim_reference(path: Path, raw: bytes, owner: str) -> dict[str, object]:
     return {
         "kind": "pre_sim_commands",
         "path": f"pre-sim/{path.name}",
@@ -98,7 +98,7 @@ def publish_pre_sim_firing(
     scope = current_supervised_execution()
     if scope is not None and scope.cancelled():
         raise PreSimScopeStoppedError("execution scope stopped after Pre-Sim Commands")
-    return _reference(path, raw, request.attempt_id)
+    return pre_sim_reference(path, raw, request.attempt_id)
 
 
 def decode_pre_sim_firing(raw: bytes) -> Mapping[str, object]:

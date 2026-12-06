@@ -76,7 +76,7 @@ def test_guard_reports_host_module_whose_tests_are_all_sandbox_only() -> None:
     "module",
     [
         "booley.flows.cli_arguments",
-        "booley.flows.execution",
+        "booley.config.flow_enablement",
         "booley.flows.sim.config",
         "booley.flows.target_test_plan",
         "booley.flows.test_runs",

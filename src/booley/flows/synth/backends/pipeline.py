@@ -41,6 +41,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
 from booley.flows.eda_failures import FailureKind, new_attempt_token, render_failure_marker
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth.backends.openroad import reporting as openroad_reporting
@@ -51,7 +52,6 @@ from booley.flows.synth.mode import SynthMode, runs_openroad
 from booley.flows.synth.timing import StaTimingConfig
 from booley.flows.synth.warnings import SynthDiagnostics, parse_synth_diagnostics
 from booley.flows.target_parameters import ParameterValue
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.platform_paths import posix_relpath
 
 # Bounded log tail echoed by a failing make recipe so the actionable
@@ -291,7 +291,7 @@ def _write_yosys_script(spec: SynthSpec, build_dir: Path) -> None:
     # consumed them, so read_verilog ignores them; the post-frontend parameter
     # guard still needs the original list to detect an enabled macro that left
     # a same-named top parameter at zero.
-    script = syn_core._build_yosys_script(
+    script = syn_core.build_yosys_script(
         spec,
         sources=yosys_sources,
         inc_dirs=inc_dirs,
@@ -910,7 +910,7 @@ def _timing_sections(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -
         if openroad_text is not None:
             parts.append(f"--- openroad.log ---\n{openroad_text}")
             surfaced = openroad_reporting.emit_timing_markers(openroad_text, report_dir)
-            openroad_timing._print_openroad_area_markers(openroad_text)
+            openroad_timing.print_openroad_area_markers(openroad_text)
         if not surfaced and openroad_text is not None:
             print("WARNING: STA completed but no timing path slack was reported")
     derived = buf.getvalue()

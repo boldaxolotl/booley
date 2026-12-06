@@ -33,8 +33,8 @@ from .record.planning import (
     WorkloadDiagnostic,
     workload_diagnostic,
 )
-from .record_scaffold import _SimulationRecordRun, _SimulationRecordSteps
-from .test_selection import _get_test_names
+from .record_scaffold import SimulationRecordRun, SimulationRecordSteps
+from .test_selection import get_test_names
 
 if TYPE_CHECKING:
     from contextlib import ExitStack
@@ -113,7 +113,7 @@ class SimulationRecordResumeMixin:
         ) -> SimulationRecordPlan: ...
         def _ordinary_simulation_record_run(
             self, planning: OrdinarySimulationRecordPlanning, record_directory: Path | None = None
-        ) -> _SimulationRecordRun: ...
+        ) -> SimulationRecordRun: ...
         def _simulation_record_policy(self) -> SimulationRecordPolicy: ...
         @staticmethod
         def _simulation_record_cancelled_outcome(
@@ -287,11 +287,11 @@ class SimulationRecordResumeMixin:
         self._test_runs.resolved[(str(Path(request.work_dir)), selector)] = runs
         self._target_handles = {selector: validated.target_handles[0]}
         self._resumed_run_cwd = view.run_cwd
-        return (selector,), _get_test_names(request.work_dir)
+        return (selector,), get_test_names(request.work_dir)
 
     def _resume_simulation_record(
         self, prepared: PreparedSimulationEndpoint
-    ) -> EndpointOutcome | _SimulationRecordRun:
+    ) -> EndpointOutcome | SimulationRecordRun:
         """Plan the replayed record as a new run: a refusal, a preview or the run."""
         validated = prepared.resume
         assert validated is not None, "only a resume reaches this path"
@@ -363,7 +363,7 @@ class SimulationRecordResumeMixin:
         validated: ValidatedResumeManifest,
         observed: SimulationRecordRecoveryStatus,
         planning: OrdinarySimulationRecordPlanning,
-    ) -> _SimulationRecordRun:
+    ) -> SimulationRecordRun:
         """The ordinary run into the record's own directory, behind its origin lock."""
         ordinary = self._ordinary_simulation_record_run(
             planning, record_directory=validated.record_directory
@@ -373,12 +373,12 @@ class SimulationRecordResumeMixin:
             admission: AdmissionContext,
             invocation: Path,
             manifest_published: Callable[[Path], None],
-        ) -> _SimulationRecordSteps | EndpointOutcome:
+        ) -> SimulationRecordSteps | EndpointOutcome:
             lock_error = self._lock_simulation_record_resume_origin(validated, observed)
             if lock_error is not None:
                 return lock_error
             steps = ordinary.start(admission, invocation, manifest_published)
-            assert isinstance(steps, _SimulationRecordSteps), "an ordinary start never refuses"
+            assert isinstance(steps, SimulationRecordSteps), "an ordinary start never refuses"
 
             def run() -> EndpointOutcome:
                 result = steps.run()

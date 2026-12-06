@@ -23,6 +23,13 @@ pass on it. It posts no status comments: read its state from the
 `dequeued` labels. Only an identity with write permission can post
 `@mergifyio queue` or `@mergifyio dequeue`.
 
+Among PRs labeled `release` or on a `release/` branch, only non-draft,
+same-repo `booley-release[bot]` PRs on `release/<X.Y.Z>` targeting `main` with
+the `release` label, maintainer approval, `booley-release/candidate`,
+`booley-release/approval`, `ci-required`, `confidential-content`, and no
+`booley-release/branch-guard` failure enter the queue, and they enter
+automatically.
+
 ### Priority
 
 PRs labeled `urgent` or `ci` share one high-priority tier, ahead of unlabeled
@@ -38,7 +45,11 @@ work and first-in, first-out within it:
 
 Apply the label before queueing. A priority change does not interrupt running
 checks, so an expedited PR waits for them and the CI time already spent is
-kept. Labels are the only priority mechanism; agents never reorder the queue.
+kept. Labels are the only priority mechanism for ordinary PRs; agents never
+reorder the queue.
+
+PRs labeled `release` or on a `release/` branch stay at ordinary priority and
+ignore the `urgent` and `ci` labels.
 
 ### Live GitHub settings
 

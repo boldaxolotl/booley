@@ -21,6 +21,7 @@ from typing import Any, Literal
 
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import require_dict, require_str_value
+from booley.core.timefmt import parse_timestamp
 from booley.runtime.commit_export import versioned_booley_dir
 from booley.runtime.execution_identity import (
     IdentityError,
@@ -28,7 +29,6 @@ from booley.runtime.execution_identity import (
     booley_source_identity,
 )
 from booley.runtime.pinned_history import FileCommitError, raw_git, validate_pin
-from booley.runtime.timefmt import parse_timestamp
 
 SANDBOX_IMAGE_ID_ENV = "BOOLEY_SANDBOX_IMAGE_ID"
 MEASUREMENT_SCHEMA = 1

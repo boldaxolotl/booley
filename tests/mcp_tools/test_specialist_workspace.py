@@ -359,7 +359,7 @@ def test_category_refuses_no_core_but_diagnostic_snapshot_remains_usable(tmp_pat
 def test_snapshot_sanitizes_resolved_copy_roots_and_unregistered_scope(
     tmp_path, monkeypatch, category, external, caplog, config_name
 ):
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
     from tests.test_target_catalog import _category_sim_core
 
     repo = _repo(tmp_path)
@@ -477,7 +477,7 @@ def test_snapshot_rebases_relative_reentry_symlink_without_writing_live_files(
 def test_snapshot_sanitizes_checkout_and_goal_copies_despite_external_selection(
     tmp_path, monkeypatch
 ):
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
     from tests.test_target_catalog import _category_sim_core
 
     repo = _repo(tmp_path)
@@ -547,7 +547,7 @@ _UNSCOPED_CPP = ["shared/unknown.C", "shared/unknown.HXX", "shared/backup.HPP.ba
 
 
 def _cpp_review_project(tmp_path, monkeypatch, layout="flat"):
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     repo = _repo(tmp_path)
     if layout != "flat":

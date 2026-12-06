@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.job_estimates import JobRequest
@@ -28,7 +29,6 @@ from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.runtime.job_records import _proc_cmdline
 from booley.runtime.oom_priority import COORDINATOR_GAP, tool_adj
-from booley.runtime.timefmt import utc_now_rfc3339
 from tests.flows.mutation.test_flow import (
     _SCOPE,
     _fake_proc,

@@ -15,6 +15,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from booley.core import docker_cli
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import (
     BoundaryError,
     is_str_list,
@@ -25,14 +26,13 @@ from booley.core.boundary import (
 )
 from booley.core.differences import format_differences
 from booley.core.private_store import PrivateStore
+from booley.core.sharing_retry import unlink_file
 from booley.core.user_paths import config_dir
 from booley.runtime import host_docker, project_image
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.build_stamp import (
     embedded_wheel_source_fingerprint,
     resolve_wheel_source_fingerprint,
 )
-from booley.runtime.filesystem_utils import unlink_file
 from booley.runtime.image_build_contracts import (
     ImageBuildContractMetadataError,
     ImageBuildContracts,

@@ -134,7 +134,7 @@ def _real_simulation_transport(monkeypatch, flow_project, alias, data, host):
                 scoped.setenv(name, value)
             flow = SimulateFlow()
             outcome = flow.execute_cli(values).outcome
-            from booley.runtime.booley_dir import resolve_common_booley_dir
+            from booley.core.booley_dir import resolve_common_booley_dir
 
             launches[-1] += (resolve_common_booley_dir(),)
         executions.append(outcome)
@@ -148,8 +148,8 @@ def _real_simulation_transport(monkeypatch, flow_project, alias, data, host):
 def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
     flow_project, tmp_path, monkeypatch, run_cwd, capsys, request
 ):
+    from booley.core.booley_dir import reset_cache
     from booley.presentation import colors
-    from booley.runtime.booley_dir import reset_cache
 
     reset_cache()
     request.addfinalizer(reset_cache)
@@ -204,7 +204,7 @@ def _assert_real_bad_simulation_report(outcome, build_failure):
 def test_project_alias_doctor_executes_real_simulation(
     flow_project, tmp_path, monkeypatch, host, build_failure, capsys, request
 ):
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     reset_cache()
     request.addfinalizer(reset_cache)

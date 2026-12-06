@@ -38,7 +38,7 @@ from booley.core.boundary import (
     require_list,
     require_str,
 )
-from booley.runtime.timefmt import format_human_date, parse_timestamp, rfc3339_from_datetime
+from booley.core.timefmt import format_human_date, parse_timestamp, rfc3339_from_datetime
 
 MIN_HITS = 2
 #: The bar for quarantine: this many hits within this many days, or a hit after

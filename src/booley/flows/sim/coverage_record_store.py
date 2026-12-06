@@ -13,8 +13,8 @@ from pathlib import Path
 
 from booley.core.atomic_files import atomic_write_once
 from booley.core.boundary import BoundaryError, require_dict, require_int, require_str
+from booley.core.directories import make_directories
 from booley.core.sandbox_layout import canonical_project_alias_path
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.regular_file import open_regular_nofollow
 
 from .coverage_json import (
@@ -31,7 +31,7 @@ from .coverage_record import (
     CoverageRecordValidationError,
     CoverageRollup,
     DurableTargetIdentity,
-    _decode_manifest,
+    decode_manifest,
     derive_coverage_source_rollups,
     encode_coverage_point,
     encode_coverage_record,
@@ -333,7 +333,7 @@ def decode_coverage_record(
     derived from the points; a stored pass/fail evaluation is re-scored from
     them with the stored thresholds, so no stored derived value is trusted.
     """
-    coverage_record = _decode_manifest(manifest, points, expected_target)
+    coverage_record = decode_manifest(manifest, points, expected_target)
     if coverage_record.evaluation["status"] not in {"pass", "fail"}:
         return coverage_record
     try:

@@ -20,8 +20,8 @@ from pathlib import Path
 
 from booley.core import sandbox_layout
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.directories import safe_rmtree
 from booley.runtime import mount_history, platform_paths
-from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.project_repositories import common_git_dir, resolve_inner_project_repo
 from booley.runtime.worktree_paths import worktree_state_dir
 

@@ -106,7 +106,7 @@ def test_the_refusal_names_an_escaped_section_without_a_line(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from booley.config import retired
-    from booley.runtime import booley_dir as booley_dir_module
+    from booley.core import booley_dir as booley_dir_module
 
     booley_dir = tmp_path / "project" / ".booley"
     booley_dir.mkdir(parents=True)

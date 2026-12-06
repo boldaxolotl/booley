@@ -16,9 +16,9 @@ from typing import Any
 import pytest
 
 from booley.core.booley_dir import main_booley_dir_of
+from booley.core.timefmt import rfc3339_from_datetime
 from booley.measurement.run_key import resolve_measurement_key
 from booley.measurement.toolchain import collect_toolchain_fingerprint
-from booley.runtime.timefmt import rfc3339_from_datetime
 from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 

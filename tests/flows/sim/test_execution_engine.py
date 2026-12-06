@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.core.build_paths import work_root_for
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.flows import run_log
@@ -69,7 +70,6 @@ from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
 from booley.runtime import paths as runtime_paths
 from booley.runtime import resource_history
-from booley.runtime.booley_dir import reset_cache
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.bwave.native_binary import fake_native_binary

@@ -550,12 +550,25 @@ def _add_github_parsers(commands: argparse._SubParsersAction[argparse.ArgumentPa
     dispatcher.add_argument("--target", required=True)
     dispatcher.add_argument("--candidate", required=True)
     status = commands.add_parser(
-        "set-candidate-status", help="set the booley-release/candidate commit status"
+        "set-candidate-status", help="set a booley-release/* commit status"
     )
     status.add_argument("--candidate", required=True)
     status.add_argument("--state", required=True, choices=["success", "failure"])
     status.add_argument("--description", required=True)
     status.add_argument("--target-url", required=True)
+    status.add_argument("--context", default=release_tag.CANDIDATE_STATUS)
+    invalidator = commands.add_parser(
+        "invalidate-release", help="mark commits failed on branch-guard and approval"
+    )
+    invalidator.add_argument("--commit", action="append", default=[])
+    invalidator.add_argument("--description", required=True)
+    invalidator.add_argument("--target-url", required=True)
+    publisher = commands.add_parser(
+        "publish-approval", help="revalidate and publish booley-release/approval"
+    )
+    publisher.add_argument("--evidence", type=Path, required=True, help="guard evidence JSON file")
+    publisher.add_argument("--maintainer", required=True, help="login whose approval counts")
+    publisher.add_argument("--target-url", required=True)
 
 
 def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -585,10 +598,23 @@ def _add_tag_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser
     )
     gatherer.add_argument("--pull-request", type=parse_positive_int_arg, required=True)
     gatherer.add_argument("--version", required=True, help="the release version, X.Y.Z")
+    guard_gatherer = commands.add_parser(
+        "gather-guard-evidence", help="print the guard evidence record for an open release PR"
+    )
+    guard_gatherer.add_argument("--pull-request", type=parse_positive_int_arg, default=None)
+    guard_gatherer.add_argument("--version", default=None, help="the release version, X.Y.Z")
+    guard_gatherer.add_argument("--head-branch", default=None, help="release/<version> or empty")
+    guard_gatherer.add_argument("--event-commit", action="append", default=[])
     decider = commands.add_parser("decide-tag", help="decide whether a release may be tagged")
     decider.add_argument("--maintainer", required=True, help="login whose approval counts")
+    approval = commands.add_parser("decide-approval", help="decide booley-release/approval status")
+    approval.add_argument("--maintainer", required=True, help="login whose approval counts")
     checker = commands.add_parser("check-foreign-commits", help="report non-Mergify commits")
-    for reader in (decider, checker):
+    guard_checker = commands.add_parser(
+        "decide-foreign-commits",
+        help="decide foreign commits and branch tampering on a release PR",
+    )
+    for reader in (decider, approval, checker, guard_checker):
         reader.add_argument("--evidence", type=Path, required=True, help="evidence JSON file")
 
 
@@ -609,7 +635,9 @@ def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentPars
     )
 
 
-def _write_command(args: argparse.Namespace) -> list[str]:
+def _write_command(
+    args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
+) -> list[str]:
     """Run a command that changes something and return the lines it reports."""
     if args.command == "repin-demo":
         identity = release_demo.Identity(args.git_name, args.git_email)
@@ -622,7 +650,20 @@ def _write_command(args: argparse.Namespace) -> list[str]:
         )
     elif args.command == "set-candidate-status":
         lines = release_github.set_candidate_status(
-            args.repo, args.candidate, args.state, args.description, args.target_url
+            args.repo,
+            args.candidate,
+            args.state,
+            args.description,
+            args.target_url,
+            context=args.context,
+        )
+    elif args.command == "invalidate-release":
+        lines = release_github.invalidate_release_commits(
+            args.repo, args.commit, args.description, args.target_url
+        )
+    elif args.command == "publish-approval":
+        lines = release_github.publish_approval(
+            args.repo, _read_record(args.evidence), args.maintainer, args.target_url, opener=opener
         )
     elif args.command == "notify":
         lines = release_github.notify(
@@ -699,8 +740,21 @@ def _tag_command(
     if args.command == "gather-tag-evidence":
         record = release_tag_evidence.gather(args.pull_request, args.version, opener)
         lines = [json.dumps(record, indent=2)]
+    elif args.command == "gather-guard-evidence":
+        record = release_tag_evidence.gather_guard(
+            args.pull_request,
+            args.version,
+            head_branch=args.head_branch,
+            event_commits=args.event_commit,
+            opener=opener,
+        )
+        lines = [json.dumps(record, indent=2)]
     elif args.command == "decide-tag":
         lines = release_tag.decide(_read_record(args.evidence), args.maintainer).lines()
+    elif args.command == "decide-approval":
+        lines = release_tag.decide_approval(_read_record(args.evidence), args.maintainer).lines()
+    elif args.command == "decide-foreign-commits":
+        lines = release_tag.decide_foreign_guard(_read_record(args.evidence))
     else:
         lines = release_tag.check_foreign(_read_record(args.evidence))
     print("\n".join(lines))
@@ -754,7 +808,14 @@ _CANDIDATE_COMMANDS = (
     "gather-candidate-evidence",
     "decide-candidate-validation",
 )
-_TAG_COMMANDS = ("gather-tag-evidence", "decide-tag", "check-foreign-commits")
+_TAG_COMMANDS = (
+    "gather-tag-evidence",
+    "gather-guard-evidence",
+    "decide-tag",
+    "decide-approval",
+    "check-foreign-commits",
+    "decide-foreign-commits",
+)
 _RECORD_COMMANDS = (
     *_CANDIDATE_COMMANDS,
     *_TAG_COMMANDS,
@@ -794,7 +855,7 @@ def main(
         if args.command == "prepare":
             _run_prepare(args)
         else:
-            for line in _write_command(args):
+            for line in _write_command(args, opener):
                 print(line)
     except (
         ChangelogError,

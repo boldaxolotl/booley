@@ -4,10 +4,10 @@ from argparse import ArgumentParser
 
 import pytest
 
+from booley.core import booley_dir as booley_dir_mod
 from booley.feedback import cli as feedback_cli
 from booley.feedback.findings import Finding, append
 from booley.harness import booley, feedback_environment
-from booley.runtime import booley_dir as booley_dir_mod
 from booley.runtime import doctor_stamp
 from tests.sharing_error_support import hold_opens
 

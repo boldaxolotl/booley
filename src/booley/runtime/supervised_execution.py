@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
     ExecutionId,
@@ -20,7 +21,6 @@ from booley.runtime.execution_records import (
 )
 from booley.runtime.pid import ProcessIdentity, capture_process_identity
 from booley.runtime.platform_paths import kill_process_tree
-from booley.runtime.timefmt import utc_now_rfc3339
 
 
 class SupervisedProcessSet:

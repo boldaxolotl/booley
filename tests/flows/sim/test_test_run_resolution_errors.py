@@ -58,7 +58,7 @@ def test_labels_fall_back_to_registered_test_names(tmp_path, monkeypatch):
 def test_coverage_reports_a_request_the_target_cannot_run(tmp_path, monkeypatch):
     flow = _flow(tmp_path, monkeypatch, "--coverage", "--seed", "3", adapter="icarus")
     # Private seam: no public request reaches the Target-plan error once the endpoint resolved the Target (ADR 0072).
-    monkeypatch.setattr("booley.flows.sim.flow._get_test_names", lambda _work_dir: dict(_MAP))
+    monkeypatch.setattr("booley.flows.sim.flow.get_test_names", lambda _work_dir: dict(_MAP))
     handle = SimpleNamespace(selector="sim")
 
     with pytest.raises(UnseededTargetError, match="is unseeded"):

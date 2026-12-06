@@ -21,6 +21,7 @@ from tests.flows.sim.prepared_group import run_prepared_group
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s
 
+from booley.core.booley_dir import reset_cache
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.compiler_cache import (
     compose_environment,
@@ -28,7 +29,6 @@ from booley.flows.sim.compiler_cache import (
     resolve_policy,
 )
 from booley.flows.sim.execution import SimulationExecution, SimulationOptions
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.compiler_cache import COMPILER_CACHE_RELATIVE, COMPILER_CACHE_ROOT_ENV
 from booley.targets.catalog import TargetCatalog
 

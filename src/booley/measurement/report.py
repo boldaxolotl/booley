@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.timefmt import format_duration
 from booley.measurement.run_document import is_measured
 from booley.presentation.colors import bold
 from booley.presentation.report_blocks import (
@@ -39,7 +40,6 @@ from booley.presentation.report_blocks import (
     paint,
     terminal_sections,
 )
-from booley.runtime.timefmt import format_duration
 
 _LIST_CAP = 20
 _MISSING = "—"

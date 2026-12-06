@@ -819,7 +819,7 @@ def _guard_booley_dir(repository_root: Path) -> Path | None:
         # managed bundle is deliberately stdlib-only and isolated from it.
         return None
     try:
-        from booley.runtime.booley_dir import resolve_checkout_booley_dir
+        from booley.core.booley_dir import resolve_checkout_booley_dir
 
         return resolve_checkout_booley_dir(repository_root).resolve()
     except (ImportError, FileNotFoundError):

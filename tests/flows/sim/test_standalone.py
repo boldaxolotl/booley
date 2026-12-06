@@ -11,13 +11,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import standalone as standalone_mod
 from booley.flows.sim.flow import SimulateFlow
 
 # Private seam: the scanner is the lexical rule; the sweep only reports its result.
 from booley.flows.sim.standalone import _scan_hdl_declarations
-from booley.runtime.booley_dir import reset_cache
 from booley.targets.domain import immutable_mapping
 
 
@@ -244,7 +244,7 @@ class TestStandaloneSweep:
     ) -> None:
         # Private seam: the frozen recipe is read back only by a resumed run, which needs a prior record.
         flow = _make_flow(tmp_path)
-        recipe = standalone_mod._StandalonePlanRecipe(
+        recipe = standalone_mod.StandalonePlanRecipe(
             probes=(
                 standalone_mod._StandaloneProbe(
                     "top", "rtl/top.sv", "iverilog", (), False, ("rtl/pkg.sv",)

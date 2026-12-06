@@ -31,7 +31,7 @@ import yaml
 from fusesoc.capi2 import exprs as capi2_exprs
 from fusesoc.utils import yaml_read as fusesoc_yaml_read
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME, main_booley_dir_of
+from booley.core.booley_dir import BOOLEY_DIR_NAME, main_booley_dir_of, resolve_checkout_booley_dir
 from booley.evidence.acceptance import PairedProjectBaseline
 from booley.evidence.measurement_runs import (
     MeasurementStoreError,
@@ -59,7 +59,6 @@ from booley.fusesoc.stealth_cores import (
     stealth_core_root,
     stealth_cores_enabled,
 )
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.commit_export import (
     CHECKOUT_ATTRIBUTES,
     pinned_attributes,

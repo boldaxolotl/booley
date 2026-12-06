@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from booley.core.file_lock import LockContentionError
 from booley.flows.sim import record_reports
 from booley.flows.sim.coverage_record import CoverageRollup
 from booley.flows.sim.flow import SimulateFlow
@@ -24,7 +25,6 @@ from booley.flows.test_runs import build_test_run
 # Private seam: the MCP reader of report.json is the consumer these regressions pin; it has no
 # public alias.
 from booley.mcp.job_results import _read_report_json
-from booley.runtime.file_lock import LockContentionError
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
@@ -868,9 +868,7 @@ def test_alias_normalization_precedes_simulation_preparation(
     from booley.flows.sim.mode import SimulationMode
 
     alias, data = project_alias
-    monkeypatch.setattr(
-        "booley.runtime.booley_dir.resolve_checkout_booley_dir", lambda _root: alias
-    )
+    monkeypatch.setattr("booley.core.booley_dir.resolve_checkout_booley_dir", lambda _root: alias)
     flow = SimulateFlow()
     result = flow.execute(
         SimRequest(
@@ -964,7 +962,7 @@ def test_host_run_refuses_reservation_under_symlinked_booley_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reports_name: str
 ) -> None:
     """A symlinked ``.booley`` is refused at reservation for every report root."""
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     project = tmp_path / "project"
     project.mkdir()

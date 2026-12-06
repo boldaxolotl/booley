@@ -20,7 +20,7 @@ from time import time as wall_clock
 
 from booley.core.boundary import as_float
 from booley.core.file_lock import nonblocking_file_lock
-from booley.runtime.timefmt import format_duration
+from booley.core.timefmt import format_duration
 
 HeartbeatRenderer = Callable[[str, str, str], None]
 

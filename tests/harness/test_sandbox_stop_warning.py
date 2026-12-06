@@ -11,9 +11,9 @@ from typing import Any
 
 import pytest
 
+from booley.core import booley_dir as booley_dir_module
 from booley.harness import sandbox_stop_warning
 from booley.harness.standalone_job import standalone_jobs_dir
-from booley.runtime import booley_dir as booley_dir_module
 from booley.runtime import job_records, session_admission
 from booley.runtime.pid import capture_process_identity
 from tests.fake_docker_executable import install_fake_docker

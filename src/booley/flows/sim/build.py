@@ -19,12 +19,12 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.build_paths import work_root_for
 from booley.flows import job_resources
 from booley.flows.eda_failures import classify_eda_failure
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
 from booley.targets.parameter_integrity import (

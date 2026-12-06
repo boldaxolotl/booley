@@ -20,13 +20,13 @@ from pathlib import Path
 from time import time as wall_clock
 
 from booley.core.boundary import BoundaryError, as_str_list, require_dict
+from booley.core.timefmt import format_duration
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import job_records
 from booley.runtime.job_records import JobRecord, JobRecordError, target_arg
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.session_admission import Sandbox
 from booley.runtime.session_argv import exec_argv
-from booley.runtime.timefmt import format_duration
 
 _PROBE_TIMEOUT_S = 15
 _SKIPPED = "warning: skipped the running Standalone Job check: "

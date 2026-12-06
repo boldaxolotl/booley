@@ -12,12 +12,12 @@ from tests.bwave.native_binary import require_exact_binary
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
+from booley.core.booley_dir import reset_cache
 from booley.dev_support.test_profiles import native_test_binary, native_test_problem
 from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
-from booley.runtime.booley_dir import reset_cache
 
 _TOOLS = ("verilator", "verilator_coverage", "make", "g++", "fusesoc")
 pytestmark = [

@@ -12,6 +12,8 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from booley.core.atomic_files import atomic_write_json
+from booley.core.directories import make_directories
+from booley.core.timefmt import utc_now_rfc3339
 from booley.presentation.colors import strip_ansi
 from booley.runtime.endpoint_execution import (
     EXIT_SUCCESS,
@@ -21,8 +23,6 @@ from booley.runtime.endpoint_execution import (
     EndpointOutcome,
     normalize_completion_error,
 )
-from booley.runtime.filesystem_utils import make_directories
-from booley.runtime.timefmt import utc_now_rfc3339
 
 if TYPE_CHECKING:
     from booley.flows.endpoint_state import EndpointState
@@ -37,7 +37,7 @@ def automatic_target_notice(flow: str, target: str) -> str:
 
 
 class _BufferWitness:
-    """Byte-level tee for :attr:`_StdoutWitness.buffer`.
+    """Byte-level tee for :attr:`StdoutWitness.buffer`.
 
     ``bwave._safe_print``'s legacy-Windows fallback writes encoded bytes
     straight to ``sys.stdout.buffer``, which bypasses ``write`` entirely.
@@ -45,7 +45,7 @@ class _BufferWitness:
     this?" honest on that path instead of silently answering no.
     """
 
-    def __init__(self, wrapped: Any, witness: _StdoutWitness) -> None:
+    def __init__(self, wrapped: Any, witness: StdoutWitness) -> None:
         self.wrapped = wrapped
         self._witness = witness
 
@@ -68,7 +68,7 @@ class _BufferWitness:
         return getattr(self.wrapped, name)
 
 
-class _StdoutWitness:
+class StdoutWitness:
     """A tee that remembers the tail of what a endpoint wrote to ``sys.stdout``.
 
     Several Booley Flows end ``_run()`` with ``print(report_text)`` — the verdict
@@ -161,12 +161,12 @@ class _StdoutWitness:
         coloured console copy of its plain report on a terminal, and that copy
         still counts as the report having been shown.
         """
-        return _contains_whole_line_block(
+        return contains_whole_line_block(
             strip_ansi("".join(self._chunks)), text, leading_truncated=self._truncated
         )
 
 
-def _contains_whole_line_block(blob: str, text: str, *, leading_truncated: bool = False) -> bool:
+def contains_whole_line_block(blob: str, text: str, *, leading_truncated: bool = False) -> bool:
     """Return whether *text* appears in *blob* as complete lines.
 
     Leading indentation belongs to the needle: a block that begins with an
@@ -201,7 +201,7 @@ def emit_completion(endpoint: EndpointState, line: str, *, repeats_at_end: bool 
         observer.stage_changed(line)
 
 
-def _next_invocation_dir(endpoint: EndpointState, report_dir: Path) -> Path:
+def next_invocation_dir(endpoint: EndpointState, report_dir: Path) -> Path:
     """Atomically reserve the next numbered ``{endpoint_name}/{N}`` directory."""
     endpoint_dir = report_dir / endpoint.name
     make_directories(endpoint_dir)
@@ -348,7 +348,7 @@ def _report_usage(result: EndpointOutcome) -> dict[str, object]:
     }
 
 
-def _warn_no_report_artifact(endpoint: EndpointState) -> None:
+def warn_no_report_artifact(endpoint: EndpointState) -> None:
     """Say, once per run, that this run persisted no verdict artifact.
 
     Without ``--report-dir`` (outside a ticket, where the runtime fills it
@@ -376,7 +376,7 @@ def _warn_no_report_artifact(endpoint: EndpointState) -> None:
     )
 
 
-def _get_head_sha(endpoint: EndpointState) -> str | None:
+def get_head_sha(endpoint: EndpointState) -> str | None:
     """Return current HEAD SHA, or None on failure."""
     try:
         result = subprocess.run(
@@ -394,7 +394,7 @@ def _get_head_sha(endpoint: EndpointState) -> str | None:
     return None
 
 
-def _finalize_result(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def finalize_result(endpoint: EndpointState, result: EndpointOutcome) -> None:
     """Hook for subclasses to enrich an EndpointOutcome before reporting.
 
     Called after _run() completes. Base implementation stamps git diff
@@ -405,7 +405,7 @@ def _finalize_result(endpoint: EndpointState, result: EndpointOutcome) -> None:
         endpoint._stamp_git_diff_stats(result)
 
 
-def _stamp_git_diff_stats(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def stamp_git_diff_stats(endpoint: EndpointState, result: EndpointOutcome) -> None:
     """Compute lines_added/lines_removed from git diff --numstat."""
     ref = endpoint._pre_run_head
     if not ref:
@@ -438,7 +438,7 @@ def _publish_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
         endpoint._warn_no_report_artifact()
 
 
-def _publish_console_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def publish_console_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
     """Publish one CLI verdict without coupling it to durable persistence."""
     if not endpoint._console_publication_requested:
         return
@@ -510,7 +510,7 @@ def report_root_removed(endpoint: EndpointState) -> bool:
     )
 
 
-def _finish_main(endpoint: EndpointState, result: EndpointOutcome, *, persist_report: bool) -> int:
+def finish_main(endpoint: EndpointState, result: EndpointOutcome, *, persist_report: bool) -> int:
     """Post-run bookkeeping shared by every exit path."""
     try:
         if persist_report:

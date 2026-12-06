@@ -35,6 +35,7 @@ from booley.config.host_config import (
 )
 from booley.config.jobs import RETIRED_JOBS_KEYS
 from booley.config.retired import refuse_retired_config
+from booley.core import booley_dir as booley_dir_module
 from booley.core import booley_layout
 from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.synth.backends.yosys import core as yosys_core
@@ -45,7 +46,6 @@ from booley.fusesoc.fusesoc_registry import core_schema_errors
 from booley.mcp.endpoint_config import parse_endpoint_config
 from booley.mcp.endpoint_validation import validate_custom_endpoints
 from booley.mcp.live_catalog import custom_directory
-from booley.runtime import booley_dir as booley_dir_module
 from booley.targets.flow_names import LEGACY_TO_CANONICAL, RETIRED_SPECIALIST_TO_FLOW
 
 _ROOT = Path(__file__).resolve().parents[2]

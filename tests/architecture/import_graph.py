@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -229,17 +229,12 @@ def compare_dependency_graphs(
 
 def top_level_package_sccs(dependencies: tuple[Dependency, ...]) -> tuple[tuple[str, ...], ...]:
     """Return deterministic SCCs after projection to ``booley.<package>`` owners."""
-    adjacency = _package_adjacency(dependencies)
-    finishing_order = _finishing_order(adjacency)
-    reverse = _reverse_adjacency(adjacency)
-    assigned: set[str] = set()
-    groups: list[tuple[str, ...]] = []
-    for package in reversed(finishing_order):
-        if package in assigned:
-            continue
-        members = _reachable(package, reverse, assigned)
-        groups.append(tuple(sorted(members)))
-    return tuple(sorted(groups))
+    return _strongly_connected_components(_package_adjacency(dependencies))
+
+
+def module_sccs(dependencies: tuple[Dependency, ...]) -> tuple[tuple[str, ...], ...]:
+    """Return deterministic module-level SCCs across all resolved dependencies."""
+    return _strongly_connected_components(_module_adjacency(dependencies))
 
 
 def mutual_package_pairs(dependencies: tuple[Dependency, ...]) -> tuple[tuple[str, str], ...]:
@@ -352,6 +347,29 @@ def _package_adjacency(dependencies: tuple[Dependency, ...]) -> dict[str, set[st
     return dict(adjacency)
 
 
+def _module_adjacency(dependencies: tuple[Dependency, ...]) -> dict[str, set[str]]:
+    adjacency: dict[str, set[str]] = defaultdict(set)
+    for dependency in dependencies:
+        adjacency[dependency.source]
+        adjacency[dependency.target]
+        if dependency.source != dependency.target:
+            adjacency[dependency.source].add(dependency.target)
+    return dict(adjacency)
+
+
+def _strongly_connected_components(adjacency: dict[str, set[str]]) -> tuple[tuple[str, ...], ...]:
+    finishing_order = _finishing_order(adjacency)
+    reverse = _reverse_adjacency(adjacency)
+    assigned: set[str] = set()
+    groups: list[tuple[str, ...]] = []
+    for node in reversed(finishing_order):
+        if node in assigned:
+            continue
+        members = _reachable(node, reverse, assigned)
+        groups.append(tuple(sorted(members)))
+    return tuple(sorted(groups))
+
+
 def _scc_memberships(
     modules: tuple[str, ...], dependencies: tuple[Dependency, ...]
 ) -> dict[str, tuple[str, ...]]:
@@ -368,17 +386,21 @@ def _scc_memberships(
 def _finishing_order(adjacency: dict[str, set[str]]) -> list[str]:
     visited: set[str] = set()
     order: list[str] = []
-
-    def visit(package: str) -> None:
-        visited.add(package)
-        for target in sorted(adjacency[package]):
-            if target not in visited:
-                visit(target)
-        order.append(package)
-
-    for package in sorted(adjacency):
-        if package not in visited:
-            visit(package)
+    for start in sorted(adjacency):
+        if start in visited:
+            continue
+        visited.add(start)
+        stack: list[tuple[str, Iterator[str]]] = [(start, iter(sorted(adjacency[start])))]
+        while stack:
+            node, targets = stack[-1]
+            for target in targets:
+                if target not in visited:
+                    visited.add(target)
+                    stack.append((target, iter(sorted(adjacency[target]))))
+                    break
+            else:
+                stack.pop()
+                order.append(node)
     return order
 
 

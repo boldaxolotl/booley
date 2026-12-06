@@ -96,7 +96,7 @@ def linked_worktree(
     Booley Directory by walk-up; ``"sandbox"`` selects main's through
     ``BOOLEY_DIR``, as the Sandbox does.
     """
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     isolate_git(tmp_path, monkeypatch)
     main = main_project(tmp_path)
@@ -121,7 +121,7 @@ def enter_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pat
     cleared, so the selected directory is the worktree's own and only the Common
     resolver reaches main.
     """
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     isolate_git(tmp_path, monkeypatch)
     main = main_project(tmp_path)

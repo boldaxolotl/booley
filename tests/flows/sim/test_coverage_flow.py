@@ -9,6 +9,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+from booley.core.directories import safe_rmtree
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.coverage_record_store import load_coverage_record
@@ -21,7 +22,6 @@ from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.fusesoc import fusesoc_registry
 from booley.mcp.flow_adapter import flow_schema
-from booley.runtime.filesystem_utils import safe_rmtree
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
@@ -1236,12 +1236,12 @@ def test_resume_reports_busy_origin_lock(tmp_path, monkeypatch):
 
 def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path):
     """The OOM requeue resumes the same origin again: this process must not refuse its own lock."""
+    from booley.core.file_lock import LockContentionError
     from booley.flows.sim.record.codec import (
         canonical_json_bytes,
         decode_simulation_record_manifest,
     )
     from booley.flows.sim.record.resume import ValidatedManifestNode, ValidatedResumeManifest
-    from booley.runtime.file_lock import LockContentionError
     from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
 
     origin = tmp_path / "sim/1"
@@ -1519,8 +1519,8 @@ def test_retention_failure_preserves_in_memory_simulation_record_truth(tmp_path,
 def test_coverage_lock_covers_final_flow_report_publication(tmp_path, monkeypatch):
     from pathlib import Path
 
+    from booley.core.file_lock import LockContentionError
     from booley.flows.sim.record_reports import simulation_record_invocation_lock
-    from booley.runtime.file_lock import LockContentionError
 
     _coverage_project(tmp_path, monkeypatch)
     replace = Path.replace

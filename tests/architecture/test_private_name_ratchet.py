@@ -15,7 +15,7 @@ import pytest
 _SOURCE_ROOT = Path(__file__).parents[2] / "src"
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
-PRIVATE_NAME_CEILING = 153
+PRIVATE_NAME_CEILING = 87
 
 # A local name keeps every import target it gets, as in a try/except ImportError fallback.
 _Bindings = dict[str, set[str]]
@@ -164,10 +164,45 @@ def test_private_names_across_modules_stay_at_the_ceiling() -> None:
 @pytest.mark.parametrize(
     ("owner", "user"),
     [
+        ("booley.flows.endpoint_reporting", None),
+        ("booley.flows.endpoint_session", None),
+        ("booley.flows.fpga.backends.vivado.metrics", None),
+        ("booley.flows.sim.coverage_record", None),
+        ("booley.flows.sim.record.model", None),
+        ("booley.flows.sim.record.pre_sim_evidence", None),
+        ("booley.flows.sim.record_scaffold", None),
+        ("booley.flows.sim.standalone", None),
+        ("booley.flows.sim.test_selection", None),
+        ("booley.flows.synth.backends.openroad.timing", None),
+        ("booley.flows.synth.backends.yosys.core", None),
         ("booley.flows.sim.record_presentation", None),
         ("booley.flows.sim.record.coverage_execution", "booley.flows.sim.record_presentation"),
+        ("booley.mcp.catalog", None),
+        ("booley.mcp.endpoint_process", None),
+        ("booley.mcp.job_lifecycle", None),
+        ("booley.mcp.job_results", None),
+        ("booley.mcp.report_encoding", None),
     ],
-    ids=["record-presentation", "coverage-executor-by-presentation"],
+    ids=[
+        "flows-endpoint-reporting",
+        "flows-endpoint-session",
+        "flows-fpga-vivado-metrics",
+        "flows-sim-coverage-record",
+        "flows-sim-record-model",
+        "flows-sim-record-pre-sim-evidence",
+        "flows-sim-record-scaffold",
+        "flows-sim-standalone",
+        "flows-sim-test-selection",
+        "flows-synth-openroad-timing",
+        "flows-synth-yosys-core",
+        "record-presentation",
+        "coverage-executor-by-presentation",
+        "mcp-catalog",
+        "mcp-endpoint-process",
+        "mcp-job-lifecycle",
+        "mcp-job-results",
+        "mcp-report-encoding",
+    ],
 )
 def test_private_names_stay_in_their_module(owner: str, user: str | None) -> None:
     """Another source module (or *user* alone) uses none of *owner*'s private names."""
