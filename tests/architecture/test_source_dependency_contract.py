@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim import record
+from booley.flows.sim.record import codec
 from tests.architecture import booley_contract, import_graph, test_private_name_ratchet
 from tests.architecture import contract as contract_module
 from tests.architecture.booley_contract import BOOLEY_SOURCE_DEPENDENCY_CONTRACT
@@ -949,3 +950,38 @@ def test_worktrees_subpackage_has_no_module_cycles_or_private_leaks(
         if user in worktree_modules or owner in worktree_modules
     ]
     assert not private_leaks, f"Private-name leaks involving {_WORKTREES_PREFIX}: {private_leaks}"
+
+
+_RETIRED_RESULTS_READER_PATTERN = re.compile(
+    r"\b(?:"
+    r"simulation_record_results"
+    r"|read_durable_results"
+    r"|DurableSimulationRecordResults"
+    r"|SimulationRecordResultsReader"
+    r"|SimulationRecordBusyError"
+    r")\b"
+)
+
+
+def test_retired_simulation_record_results_reader_is_deleted() -> None:
+    """The unused durable-results reader module, function, and types are deleted."""
+    assert importlib.util.find_spec("booley.flows.simulation_record_results") is None
+    assert not (_SOURCE_ROOT / "flows" / "simulation_record_results.py").exists()
+    assert codec.OlderBooleyRecordError.__module__ != "booley.flows.simulation_record_results"
+    assert not hasattr(record, "read_durable_results")
+    inspection = importlib.import_module("booley.flows.sim.record.inspection")
+    assert not hasattr(inspection, "read_durable_results")
+
+    this_file = Path(__file__).resolve()
+    repo_root = _SOURCE_ROOT.parents[1]
+    hits: list[str] = []
+    for root in (_SOURCE_ROOT, _TESTS_ROOT):
+        for path in sorted(root.rglob("*.py")):
+            if path.resolve() == this_file:
+                continue
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                if _RETIRED_RESULTS_READER_PATTERN.search(line):
+                    hits.append(
+                        f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
+                    )
+    assert not hits, "References to retired results reader remain:\n" + "\n".join(hits)

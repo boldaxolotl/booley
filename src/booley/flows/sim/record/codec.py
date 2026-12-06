@@ -17,7 +17,6 @@ from typing import NoReturn, ParamSpec, TypeAlias, TypeVar, cast
 
 from booley.core.boundary import BoundaryError, require_dict, require_str_value
 from booley.flows.sim.record_files import canonical_json
-from booley.flows.simulation_record_results import OlderBooleyRecordError
 
 from .model import (
     BundleBuildAttempt,
@@ -46,6 +45,13 @@ _WINDOWS_DRIVE_RE = re.compile(r"[A-Za-z]:")
 
 class SimulationRecordIntegrityError(ValueError):
     """An authoritative record value violates its exact contract."""
+
+
+class OlderBooleyRecordError(ValueError):
+    """A record an older Booley wrote: intact, only too old.
+
+    Never report it as unreadable or corrupt.
+    """
 
 
 class UnsupportedSimulationRecordFormatError(OlderBooleyRecordError):

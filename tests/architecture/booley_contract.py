@@ -40,7 +40,7 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   and its half of FIFO streaming. The Simulation Flow owns attempt freshness, stall policy,
   manifests, publication, and the decision that a store is a Trace Artifact.
 - Simulation Record storage (D31): callers use the public `booley.flows.sim.record` package
-  (`authenticate_work_item()`, `read_durable_results()`, `collect_pre_sim_firings()`), which
+  (`authenticate_work_item()`, `collect_pre_sim_firings()`), which
   return immutable results and hide store layout and recovery. Only the coordinator and the
   inspection module touch the store; an AST check keeps `SimulationRecordStore`,
   `SimulationRecordRecovery`, `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
@@ -518,7 +518,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.eda.provisioning": InterfaceCeiling(19, 5),
     "booley.evidence": InterfaceCeiling(42, 8),
     "booley.feedback": InterfaceCeiling(8, 5),
-    "booley.flows": InterfaceCeiling(228, 53),
+    "booley.flows": InterfaceCeiling(225, 52),
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),
