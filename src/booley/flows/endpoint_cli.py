@@ -13,6 +13,7 @@ from typing import Any
 from booley.core.boundary import require_str_value
 from booley.core.timefmt import UtcLogFormatter
 from booley.flows.cli_arguments import add_project_args
+from booley.flows.endpoint_reporting import runtime_report_root
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult, execute_endpoint
 
 logger = logging.getLogger(__name__)
@@ -218,9 +219,7 @@ def main(endpoint, argv: list[str] | None = None) -> int:
 
 def cli(endpoint) -> None:
     """Entry point for ``if __name__ == '__main__'`` usage."""
-    from booley.flows.base import BuiltinFlow
-
-    if isinstance(endpoint, BuiltinFlow):
+    if getattr(endpoint, "owns_cli_logging", False) is True:
         # Built-ins own their invocation-scoped presentation. Installing INFO
         # console logging here leaks EDA text around quiet and the live region.
         sys.exit(endpoint.main())
@@ -261,14 +260,6 @@ def require_usable_report_dir(report_dir: str | os.PathLike[str]) -> None:
                 reason = f"'{found}' is not writable"
         break
     raise ReportDirError(f"argument --report-dir: cannot write reports to '{given}': {reason}")
-
-
-def runtime_report_root(endpoint_kind: str) -> Path | None:
-    """Report root under ``BOOLEY_RUNTIME_DIR``, or None when the variable is unset."""
-    runtime_env = os.environ.get("BOOLEY_RUNTIME_DIR", "")
-    if not runtime_env:
-        return None
-    return Path(runtime_env) / ("flow-reports" if endpoint_kind == "flow" else "mcp-tool-reports")
 
 
 def apply_environment(args, endpoint_kind: str) -> None:
