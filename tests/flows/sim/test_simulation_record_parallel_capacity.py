@@ -20,6 +20,7 @@ import pytest
 
 from booley.flows.base import FlowMechanics
 from booley.flows.memory_admission import job_threads_at_start
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record.capacity import (
     LeaseLostError,
     SimulationRecordCapacity,
@@ -34,7 +35,6 @@ from booley.flows.sim.record.coordinator import (
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.runtime.execution_records import (
     ExecutionId,
@@ -585,13 +585,13 @@ def test_managed_simulation_record_publishes_lane_results_in_plan_order_and_clea
         assert untracked_common_paths(project, project / ".booley") == []
 
 
-def _parallel_executor(monkeypatch: pytest.MonkeyPatch, state) -> OrdinaryHdlSerialExecutor:
+def _parallel_executor(monkeypatch: pytest.MonkeyPatch, state) -> SimulationRecordExecutor:
     """An executor whose every work item runs the shared ``_ParallelExecution`` of *state*."""
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: state.handle),
     )
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _ParallelExecution(state),  # type: ignore[arg-type,return-value]
     )

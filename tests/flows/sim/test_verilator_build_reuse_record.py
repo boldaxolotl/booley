@@ -1,7 +1,7 @@
 """Verilator build reuse through the real ``booley flow sim`` path.
 
 ``SimulateFlow.execute`` runs every ordinary Simulation as a Simulation
-Simulation Record: ``OrdinaryHdlSerialExecutor`` drives
+Simulation Record: ``SimulationRecordExecutor`` drives
 ``SimulationExecution.ordinary_group`` and ``PreparedOrdinaryGroup.compile``.
 These tests pin build reuse on that path, so a
 second identical ``sim`` call is served by the retained image and its durable

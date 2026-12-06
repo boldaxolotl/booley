@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import importlib
+import importlib.util
 import os
 import subprocess
 import sys
@@ -88,15 +90,40 @@ def test_native_coverage_execution_imports_no_private_serial_executor_names() ->
     tree = ast.parse(source_file.read_text(encoding="utf-8"), filename=str(source_file))
     imported_names: set[str] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("serial_execution"):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").endswith("store_records"):
             imported_names.update(alias.name for alias in node.names)
         elif (
             isinstance(node, ast.Attribute)
             and isinstance(node.value, ast.Name)
-            and node.value.id == "serial_execution"
+            and node.value.id == "store_records"
         ):
             imported_names.add(node.attr)
     assert not {name for name in imported_names if name.startswith("_")}
+
+
+def test_simulation_execution_is_consolidated_without_serial_execution_bridge() -> None:
+    retired = FLOWS_ROOT / "sim" / "record" / "serial_execution.py"
+    assert not retired.exists(), "serial_execution.py must be retired"
+    assert importlib.util.find_spec("booley.flows.sim.record.serial_execution") is None
+
+    self_path = Path(__file__).resolve()
+    forbidden_tokens = ("serial_execution", "OrdinaryHdlSerialExecutor")
+    residuals: list[str] = []
+    for root in (REPO_ROOT / "src", REPO_ROOT / "tests"):
+        for path in root.rglob("*.py"):
+            if path.resolve() == self_path:
+                continue
+            text = path.read_text(encoding="utf-8")
+            for token in forbidden_tokens:
+                if token in text:
+                    residuals.append(f"{path.relative_to(REPO_ROOT).as_posix()}: {token}")
+    assert not residuals, f"residual serial executor references: {residuals}"
+
+    assert importlib.util.find_spec("booley.flows.sim.execution.record_executor") is not None
+    record_executor = importlib.import_module("booley.flows.sim.execution.record_executor")
+    executor_cls = record_executor.SimulationRecordExecutor
+    assert callable(executor_cls.prepare_attempt)
+    assert callable(executor_cls.execute)
 
 
 def test_flow_packages_do_not_import_one_another() -> None:

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows import endpoint_admission
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record.capacity import LeaseLostError
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -19,7 +20,6 @@ from booley.flows.sim.record.coordinator import (
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.scheduler import BoundedSimulationRecordScheduler
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.runtime.job_slots import SlotStore
 from tests.flows.sim.simulation_record_test_support import (
@@ -131,7 +131,7 @@ def test_cancelled_simulation_record_stops_before_publication(tmp_path: Path) ->
     project = tmp_path / "project"
     invocation = tmp_path / "reports" / "000001"
     invocation.mkdir(parents=True)
-    executor = OrdinaryHdlSerialExecutor(invoke=lambda *_args, **_kwargs: None)  # type: ignore[arg-type]
+    executor = SimulationRecordExecutor(invoke=lambda *_args, **_kwargs: None)  # type: ignore[arg-type]
     with pytest.raises(
         SimulationRecordCancellationError, match="cancelled: Memory Reservation missing"
     ):

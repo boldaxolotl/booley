@@ -40,7 +40,7 @@ from .coordinator import SerialWorkExecutor, WorkExecutionRequest, simulation_op
 from .model import BundleBuildAttempt, SimulationResult, frozen_pre_sim_commands
 from .pre_sim_evidence import publish_pre_sim_firing
 from .run_directory import RunDirectory
-from .serial_execution import (
+from .store_records import (
     BUILD_FAILED_REASON,
     PreparedAttempts,
     VerifiedBundle,

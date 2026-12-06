@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import cast
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
 from booley.flows.sim.config import sim_runs_root
 from booley.runtime.project_repositories import git_ls_files
@@ -251,3 +252,21 @@ def written_paths(
                 if match.is_dir()
             )
     return frozenset(paths)
+
+
+def own_run_directory(
+    directory: Path,
+    project_root: Path,
+    destinations: Iterable[str],
+    trace_files: Iterable[str],
+    cwd: PurePosixPath,
+) -> OwnRunDirectory:
+    """Build the :class:`OwnRunDirectory` mirroring *project_root* for one attempt."""
+    root = project_root.resolve()
+    return OwnRunDirectory(
+        directory=directory,
+        project_root=root,
+        booley_dir=resolve_checkout_booley_dir(project_root),
+        written=written_paths(root / cwd, destinations, trace_files),
+        cwd=cwd,
+    )

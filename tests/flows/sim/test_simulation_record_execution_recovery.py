@@ -15,12 +15,14 @@ from typing import Any
 import pytest
 
 from booley.flows.base import DEFAULT_TIMEOUT_S
+from booley.flows.sim.execution import record_executor
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
     PreSimScopeStoppedError,
     SimulationOptions,
 )
-from booley.flows.sim.record import collect_pre_sim_firings, serial_execution
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record import collect_pre_sim_firings
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
 from booley.flows.sim.record.codec import (
     RECORD_MAX_BYTES,
@@ -41,7 +43,6 @@ from booley.flows.sim.record.run_directory import (
     claimed_run_directory,
     cleanup_interrupted_run_directory,
 )
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.runtime.execution_records import ExecutionId, execution_paths, read_json
@@ -128,7 +129,7 @@ def test_simulation_record_policy_carries_build_budget_into_execution_options(
         captured.append(options)
         return _Execution(build_root, counters, disclosures=disclosures)
 
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=factory,  # type: ignore[arg-type,return-value]
     )
@@ -202,9 +203,9 @@ def test_immutable_hook_compile_surface_mutation_stops_before_snapshot_launch(
     project, build_root = _project_with_build(tmp_path)
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     surfaces = iter(("before", "after"))
-    monkeypatch.setattr(serial_execution, "project_compile_surface", lambda _root: next(surfaces))
+    monkeypatch.setattr(record_executor, "project_compile_surface", lambda _root: next(surfaces))
     monkeypatch.setattr(
-        serial_execution.TargetCatalog,
+        record_executor.TargetCatalog,
         "build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(project)),
     )
@@ -239,12 +240,12 @@ def test_scope_stop_after_real_hook_retains_firing_without_simulator_launch(tmp_
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     executor = _executor(build, counters, disclosures=disclosures)
     monkeypatch.setattr(
-        serial_execution.TargetCatalog,
+        record_executor.TargetCatalog,
         "build",
         lambda _root: SimpleNamespace(select=lambda *_a, **_k: _handle(project)),
     )
-    monkeypatch.setattr(serial_execution, "simulation_target_environment", lambda _handle: {})
-    original_hook = serial_execution.run_pre_sim_commands
+    monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _handle: {})
+    original_hook = record_executor.run_pre_sim_commands
     timeouts: list[int] = []
     stopped = False
 
@@ -255,7 +256,7 @@ def test_scope_stop_after_real_hook_retains_firing_without_simulator_launch(tmp_
         stopped = True
         return evidence
 
-    monkeypatch.setattr(serial_execution, "run_pre_sim_commands", stop_after_hook)
+    monkeypatch.setattr(record_executor, "run_pre_sim_commands", stop_after_hook)
     scope = SupervisedExecutionScope(None, project / ".booley", lambda: stopped)
     with supervised_execution_scope(scope), pytest.raises(PreSimScopeStoppedError):
         executor.execute(request)
@@ -363,7 +364,7 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     )
     store, _project, build, request = _published_request(tmp_path, plan.manifest)
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
-    monkeypatch.setattr(serial_execution, "simulation_target_environment", lambda _handle: {})
+    monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _handle: {})
     result = _executor(build, counters, disclosures=disclosures).execute(request)
     firings = store.pre_sim_references(request.attempt_directory)
     firing = json.loads((request.attempt_directory / firings[0]["path"]).read_text())

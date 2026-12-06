@@ -24,6 +24,7 @@ from booley.flows.sim.execution.contract import (
     SimulationArtifactEvidence,
     SimulationInfrastructureFailure,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record.codec import decode_simulation_result, encode_simulation_result
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -31,7 +32,6 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.test_runs import build_test_run
@@ -265,7 +265,7 @@ class _NativeAdapterExecution(_AdapterAbortExecution):
 
 def _run_simulation_record_result(tmp_path: Path, plan: Any, execution: Any) -> Any:
     """Run ``plan`` through the ordinary executor and return the scanned result."""
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None, execution_factory=lambda _options: execution
     )
     invocation = tmp_path / "reports/1"
@@ -609,8 +609,8 @@ def test_backend_timeout_on_simulation_record_path_preserves_detail_and_adds_hin
         execution = _native_execution(adapter_detail=backend_detail)
         tests = ()
     monkeypatch.setattr(
-        "booley.flows.sim.flow.OrdinaryHdlSerialExecutor",
-        lambda **kwargs: OrdinaryHdlSerialExecutor(
+        "booley.flows.sim.flow.SimulationRecordExecutor",
+        lambda **kwargs: SimulationRecordExecutor(
             **kwargs, execution_factory=lambda _options: execution
         ),
     )
