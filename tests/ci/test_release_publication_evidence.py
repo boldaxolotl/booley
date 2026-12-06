@@ -366,3 +366,113 @@ def test_gather_follows_a_download_redirect_without_the_token(fake: HttpsOpenerF
 
     [request] = [item for item in fake.requests if item.url == _ARCHIVE]
     assert "Authorization" not in request.headers
+
+
+def _wait_run(
+    workflow: str,
+    *,
+    status: str = "completed",
+    conclusion: str | None = "success",
+    commit: str = _COMMIT,
+    started_at: str | None = "2026-11-30T10:00:00Z",
+) -> Answer:
+    return Answer(
+        {
+            "workflow_runs": [
+                {
+                    "id": 21,
+                    "path": f".github/workflows/{workflow}",
+                    "event": "push",
+                    "head_branch": "v1.2.10",
+                    "head_sha": commit,
+                    "status": status,
+                    "conclusion": conclusion,
+                    "run_started_at": started_at,
+                }
+            ]
+        }
+    )
+
+
+def test_wait_publication_polls_both_workflows_handles_timeout_and_rejects_wrong_commit(
+    fake: HttpsOpenerFake, capsys: pytest.CaptureFixture[str]
+) -> None:
+    script = _script()
+    now, sleeps = [0.0], []
+    steps = [
+        {
+            _PUBLISH: _wait_run("publish.yml", status="queued", conclusion=None, started_at=None),
+            _DOCKER: Answer({"workflow_runs": []}),
+        },
+        {_PUBLISH: Answer({}, 502), _DOCKER: Answer({}, 502)},
+        {
+            _PUBLISH: _wait_run("publish.yml", status="completed", conclusion="failure"),
+            _DOCKER: _wait_run("docker-publish.yml", status="in_progress", conclusion=None),
+        },
+        {_DOCKER: _wait_run("docker-publish.yml", status="completed", conclusion="success")},
+    ]
+    fake.answers.update(
+        {_PUBLISH: Answer({"workflow_runs": []}), _DOCKER: Answer({"workflow_runs": []})}
+    )
+
+    def advance(dt: float) -> None:
+        sleeps.append(dt)
+        now[0] += dt
+        if steps:
+            fake.answers.update(steps.pop(0))
+
+    assert script.wait(
+        "1.2.10",
+        _COMMIT,
+        poll_interval=10.0,
+        timeout_seconds=100.0,
+        opener=fake,
+        clock=lambda: now[0],
+        sleep=advance,
+    ) == ["status=completed"]
+    assert len(sleeps) == 4
+    assert [r.url for r in fake.requests][-2:] == [_DOCKER, _DOCKER]
+
+    fake.answers[_DOCKER] = _wait_run("docker-publish.yml", status="in_progress", conclusion=None)
+    assert (
+        _script("release").main(
+            [
+                "wait-publication",
+                "--target",
+                "1.2.10",
+                "--commit",
+                _COMMIT,
+                "--timeout-seconds",
+                "0",
+            ],
+            opener=fake,
+        )
+        == 0
+    )
+    assert capsys.readouterr().out.splitlines() == ["status=timed_out"]
+
+    fake.answers[_PUBLISH] = _wait_run("publish.yml", commit="b" * 40)
+    with pytest.raises(script.EvidenceError, match="unexpected answer"):
+        script.wait(
+            "1.2.10",
+            _COMMIT,
+            poll_interval=1.0,
+            timeout_seconds=10.0,
+            opener=fake,
+            clock=lambda: 0.0,
+            sleep=lambda _: None,
+        )
+
+    for bad, max_calls in ((Answer({}, 403), 1), (Answer({}, 502), 5)):
+        err_fake = HttpsOpenerFake({_PUBLISH: bad, _DOCKER: bad})
+        with pytest.raises(script.EvidenceError):
+            script.wait(
+                "1.2.10",
+                _COMMIT,
+                poll_interval=1.0,
+                timeout_seconds=100.0,
+                opener=err_fake,
+                clock=lambda: 0.0,
+                sleep=lambda _: None,
+            )
+        assert len(err_fake.requests) == max_calls

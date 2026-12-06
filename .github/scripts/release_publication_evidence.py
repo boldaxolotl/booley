@@ -18,9 +18,11 @@ import functools
 import hashlib
 import io
 import os
+import re
 import subprocess
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zlib
 from collections.abc import Callable
@@ -33,11 +35,21 @@ import release_readiness
 import release_readiness_evidence as sources
 from release_readiness_evidence import EvidenceError
 
-from booley.core.boundary import require_bool_value, require_dict, require_list, require_str_value
+from booley.core.boundary import (
+    BoundaryError,
+    require_bool_value,
+    require_dict,
+    require_finite_number,
+    require_list,
+    require_str_value,
+)
 from booley.runtime.changelog import StableVersion, parse_stable_version
 
 _DOWNLOADS = f"https://github.com/{release_demo.BOOLEY_REPOSITORY}/releases/download"
 _RAW = f"https://raw.githubusercontent.com/{release_demo.BOOLEY_REPOSITORY}"
+PUBLICATION_WORKFLOWS = ("publish.yml", "docker-publish.yml")
+_MAX_CONSECUTIVE_ERRORS = 5
+_HTTP_4XX = re.compile(r": HTTP 4\d\d\b")
 
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 _RUN: Runner = functools.partial(
@@ -190,3 +202,85 @@ def gather(
             key: sources.image_exists(http_, name, version) for key, name in sources.IMAGES.items()
         },
     }
+
+
+def _wait_inputs(
+    target: str, commit: str, poll_interval: float, timeout_seconds: float
+) -> tuple[StableVersion, float, float]:
+    version = parse_stable_version(target)
+    if release_readiness.COMMIT.fullmatch(commit) is None:
+        raise EvidenceError(f"commit must be a 40-hex commit SHA, got {commit!r}")
+    try:
+        interval = require_finite_number(poll_interval, field="poll_interval")
+        timeout = require_finite_number(timeout_seconds, field="timeout_seconds")
+    except BoundaryError as exc:
+        raise EvidenceError(str(exc)) from exc
+    if interval <= 0 or timeout < 0:
+        raise EvidenceError(
+            f"poll_interval must be > 0 and timeout_seconds >= 0, got {poll_interval!r}, {timeout_seconds!r}"
+        )
+    return version, interval, timeout
+
+
+def _publication_run_status(
+    http_: sources.Http, workflow: str, version: StableVersion, commit: str
+) -> str | None:
+    url = f"{sources.GITHUB}/actions/workflows/{workflow}/runs?branch=v{version}&event=push&per_page=1"
+    value, _ = http_.github(url)
+    with sources.reading(url):
+        runs = require_list(require_dict(value).get("workflow_runs"), field="workflow_runs")
+        if not runs:
+            return None
+        run = require_dict(runs[0], field="workflow_runs[0]")
+        if require_str_value(run.get("event"), field="event") != "push":
+            raise ValueError(f"expected push event for {workflow}")
+        if require_str_value(run.get("head_branch"), field="head_branch") != f"v{version}":
+            raise ValueError(f"expected head_branch v{version} for {workflow}")
+        if require_str_value(run.get("path"), field="path") != f".github/workflows/{workflow}":
+            raise ValueError(f"expected workflow path .github/workflows/{workflow}")
+        head_sha = sources.matching(run.get("head_sha"), "head_sha", release_readiness.COMMIT)
+        if head_sha != commit:
+            raise ValueError(f"{workflow} ran on {head_sha[:12]}, not tag commit {commit[:12]}")
+        status = require_str_value(run.get("status"), field="status")
+        if status not in sources.RUN_STATUSES:
+            raise ValueError(f"unexpected status {status!r}")
+        if status == "completed":
+            sources.matching(run.get("conclusion"), "conclusion", release_readiness.CONCLUSION)
+        return status
+
+
+def wait(
+    target: str,
+    commit: str,
+    *,
+    poll_interval: float = 30.0,
+    timeout_seconds: float = 13200.0,
+    opener: sources.Opener | None = None,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> list[str]:
+    """Poll the tag-triggered publication workflows until both complete or timeout elapses."""
+    version, interval, timeout = _wait_inputs(target, commit, poll_interval, timeout_seconds)
+    http_ = sources.Http(
+        token("wait-publication"),
+        opener or functools.partial(urllib.request.urlopen, timeout=sources.TIMEOUT),
+    )
+    pending, deadline, errors = list(PUBLICATION_WORKFLOWS), clock() + timeout, 0
+    while pending:
+        try:
+            for workflow in list(pending):
+                if _publication_run_status(http_, workflow, version, commit) == "completed":
+                    pending.remove(workflow)
+            errors = 0
+        except EvidenceError as exc:
+            errors += 1
+            transient = "unexpected answer:" not in str(exc) and _HTTP_4XX.search(str(exc)) is None
+            if not transient or errors >= _MAX_CONSECUTIVE_ERRORS:
+                raise
+        if not pending:
+            return ["status=completed"]
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return ["status=timed_out"]
+        sleep(min(interval, remaining))
+    return ["status=completed"]

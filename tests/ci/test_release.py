@@ -1091,6 +1091,16 @@ def test_open_release_pr_failure_after_the_scan_names_its_step(
             None,
             id="foreign-commits-clean",
         ),
+        pytest.param(
+            "tag",
+            "success",
+            "refuse",
+            "1.2.3",
+            "[]",
+            "Release 1.2.3: tag refused",
+            None,
+            id="tag-refuse",
+        ),
     ],
 )
 def test_notify_reports_a_failure_or_skip_once_per_title(
@@ -1531,3 +1541,304 @@ def test_publish_approval_revalidates_before_posting(
     )
     assert "status=skipped" in capsys.readouterr().out
     assert len(gh.calls()) == calls_before
+
+
+def _publication_evidence(*, partial: bool) -> dict[str, Any]:
+    commit = "a" * 40
+    run = {"conclusion": "failure", "started_at": "2026-11-30T10:00:00Z", "commit": commit}
+    return {
+        "version": "1.2.3",
+        "tag_commit": commit,
+        "publish_run": run if partial else None,
+        "docker_publish_run": None,
+        "demo_smoke_job": None,
+        "pypi_release": partial,
+        "github_release": {"body": _NOTES, "assets": ["SHA256SUMS"]} if partial else None,
+        "changelog_entry": _NOTES,
+        "checksum_file": None,
+        "bwave_archive": None,
+        "sandbox_image": False,
+        "sandbox_riscv_image": False,
+    }
+
+
+def _kv(stdout: str) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in stdout.splitlines() if "=" in line)
+
+
+@_TOOLS_BY_NAME
+def test_notify_blocker_records_published_surfaces_from_verdict_and_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch)
+    ev_partial = tmp_path / "partial.json"
+    ev_partial.write_bytes(json.dumps(_publication_evidence(partial=True)).encode("utf-8"))
+    verdict = _kv(
+        _release("verify-publication", "--target", "1.2.3", "--evidence", str(ev_partial)).stdout
+    )
+    assert verdict["verdict"] == "fail"
+
+    def call_notify(
+        stage: str, outcome: str, reason: str, *, published: str | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        extra = ["--blocker"] + ([] if published is None else ["--published", published])
+        return _release(
+            *("--repo", str(publisher.repo), "notify", "--stage", stage),
+            *("--job-result", "success", "--outcome", outcome, "--reason", reason),
+            *("--version", "1.2.3", "--run-url", _RUN_URL, "--assignee", "maintainer", *extra),
+        )
+
+    res = call_notify("publication", "fail", verdict["reason"], published=verdict["published"])
+    assert res.returncode == 0, res.stderr
+    listing, create = publisher.gh.calls()[:2]
+    assert _option(listing.args, "--label") == "release-blocker"
+    assert _option(create.args, "--label") == "release-blocker"
+    assert "PyPI release booley-rtl 1.2.3, GitHub Release v1.2.3" in (create.input or "")
+    assert "GitHub Release asset SHA256SUMS" in (create.input or "")
+
+    # Deduplicates by commenting on an existing open release-blocker issue with the same title.
+    publisher.gh.answer(
+        "issue",
+        "list",
+        stdout=json.dumps([{"number": 11, "title": "Release 1.2.3: publication failed"}]),
+    )
+    dedupe = call_notify("publication", "fail", verdict["reason"], published=verdict["published"])
+    assert dedupe.returncode == 0 and "commented=#11" in dedupe.stdout.splitlines()
+    publisher.gh.answer("issue", "list", stdout="[]")
+
+    assert call_notify("publication", "timed_out", "wait timed out", published="").returncode == 0
+    assert "Published surfaces: none (verified)" in (publisher.gh.calls()[-1].input or "")
+    assert call_notify("tag", "uncertain", "remote tag state unknown").returncode == 0
+    assert "Published surfaces: unknown (publication evidence could not be gathered)" in (
+        publisher.gh.calls()[-1].input or ""
+    )
+    assert (
+        call_notify(
+            "publication",
+            "fail",
+            "tag job failure after tag landed",
+            published=verdict["published"],
+        ).returncode
+        == 0
+    )
+    assert "tag job failure after tag landed" in (publisher.gh.calls()[-1].input or "")
+
+    before = len(publisher.gh.calls())
+    blocked = call_notify("publication", "fail", f"{_TERM} leaked", published=verdict["published"])
+    assert blocked.returncode == 2 and len(publisher.gh.calls()) == before
+
+
+def _install_git_observer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    import shutil
+
+    real_git = shutil.which("git")
+    assert real_git is not None
+    wrap_dir, log_file, mode_file = tmp_path / "gitwrap", tmp_path / "git.jsonl", tmp_path / "mode"
+    wrap_dir.mkdir()
+    script = (
+        f"#!{sys.executable}\n"
+        "import json, subprocess, sys\nfrom pathlib import Path\n"
+        f"real_git, log, mode_f = {real_git!r}, Path({str(log_file)!r}), Path({str(mode_file)!r})\n"
+        "args = sys.argv[1:]\n"
+        "with log.open('a', encoding='utf-8') as f: f.write(json.dumps(args) + '\\n')\n"
+        "mode = mode_f.read_text(encoding='utf-8').strip() if mode_f.exists() else ''\n"
+        "if 'push' in args and mode == 'reject-push':\n"
+        "    sys.stderr.write('remote rejected\\n'); raise SystemExit(1)\n"
+        "if 'ls-remote' in args and mode == 'fail-ls-remote':\n"
+        "    sys.stderr.write('network unreachable\\n'); raise SystemExit(128)\n"
+        "res = subprocess.run([real_git, *args])\n"
+        "if 'push' in args and mode == 'fail-after-push':\n"
+        "    sys.stderr.write('connection reset after push\\n'); raise SystemExit(1)\n"
+        "raise SystemExit(res.returncode)\n"
+    )
+    wrapper = wrap_dir / "git"
+    wrapper.write_bytes(script.encode("utf-8"))
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{wrap_dir}{os.pathsep}{os.environ['PATH']}")
+    return log_file, mode_file
+
+
+def _git_pushes(log_file: Path) -> list[list[str]]:
+    if not log_file.exists():
+        return []
+    lines = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln]
+    return [argv for argv in lines if "push" in argv]
+
+
+@_TOOLS_BY_NAME
+def test_push_tag_creates_annotated_tag_and_reconciles_without_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch)
+    cand = git(publisher.repo, "rev-parse", "HEAD~1")
+    head = git(publisher.repo, "rev-parse", "HEAD")
+    log_file, mode_file = _install_git_observer(tmp_path, monkeypatch)
+
+    prep = _release(
+        "--repo", str(publisher.repo), "prepare-tag", "--target", "1.2.3", "--commit", cand
+    )
+    assert prep.returncode == 0, prep.stderr
+    assert _git_pushes(log_file) == []
+    assert git(publisher.repo, "cat-file", "-t", "refs/tags/v1.2.3") == "tag"
+    assert git(publisher.repo, "rev-parse", "refs/tags/v1.2.3^{commit}") == cand
+    assert "booley-release[bot]" in git(
+        publisher.repo, "for-each-ref", "--format=%(taggername)", "refs/tags/v1.2.3"
+    )
+
+    pushed = _release(
+        "--repo", str(publisher.repo), "push-tag", "--target", "1.2.3", "--commit", cand
+    )
+    assert pushed.returncode == 0, pushed.stderr
+    assert _kv(pushed.stdout)["tagged"] == "true" and _kv(pushed.stdout)["reconciled"] == "false"
+    assert git(publisher.origin, "rev-parse", "refs/tags/v1.2.3^{commit}") == cand
+
+    # Failed push where tag landed on origin reconciles as tagged=true without retrying push.
+    mode_file.write_bytes(b"fail-after-push")
+    before_pushes = len(_git_pushes(log_file))
+    rec = _release(
+        "--repo", str(publisher.repo), "push-tag", "--target", "1.2.4", "--commit", cand
+    )
+    assert rec.returncode == 0, rec.stderr
+    assert _kv(rec.stdout)["tagged"] == "true" and _kv(rec.stdout)["reconciled"] == "true"
+    assert len(_git_pushes(log_file)) == before_pushes + 1
+    assert "--force" not in _git_pushes(log_file)[-1] and "-f" not in _git_pushes(log_file)[-1]
+
+    # --reconcile-only confirms landed tag with zero push calls and returns uncertain on mismatch/unreadable.
+    before_pushes = len(_git_pushes(log_file))
+    mode_file.write_bytes(b"")
+    ro = _release(
+        "--repo",
+        str(publisher.repo),
+        "push-tag",
+        "--target",
+        "1.2.4",
+        "--commit",
+        cand,
+        "--reconcile-only",
+    )
+    assert (
+        ro.returncode == 0
+        and _kv(ro.stdout)["tagged"] == "true"
+        and len(_git_pushes(log_file)) == before_pushes
+    )
+    wrong = _release(
+        "--repo",
+        str(publisher.repo),
+        "push-tag",
+        "--target",
+        "1.2.4",
+        "--commit",
+        head,
+        "--reconcile-only",
+    )
+    assert wrong.returncode == 0 and _kv(wrong.stdout)["tagged"] == "uncertain"
+
+    mode_file.write_bytes(b"reject-push")
+    absent = _release(
+        "--repo", str(publisher.repo), "push-tag", "--target", "1.2.5", "--commit", cand
+    )
+    assert absent.returncode == 0 and _kv(absent.stdout)["tagged"] == "uncertain"
+    mode_file.write_bytes(b"fail-ls-remote")
+    unreach = _release(
+        "--repo",
+        str(publisher.repo),
+        "push-tag",
+        "--target",
+        "1.2.4",
+        "--commit",
+        cand,
+        "--reconcile-only",
+    )
+    assert unreach.returncode == 0 and _kv(unreach.stdout)["tagged"] == "uncertain"
+
+    bad = _release(
+        "--repo", str(publisher.repo), "prepare-tag", "--target", "1.2.6", "--commit", "not-a-sha"
+    )
+    assert bad.returncode == 2
+
+
+def _pr_payload(
+    *,
+    state: str = "closed",
+    author: str = "booley-release[bot]",
+    base: str = "main",
+    head_ref: str = "release/1.2.3",
+    head_sha: str,
+    head_repo: str = "boldaxolotl/booley",
+) -> str:
+    return json.dumps(
+        {
+            "state": state,
+            "user": {"login": author},
+            "base": {"ref": base},
+            "head": {"ref": head_ref, "sha": head_sha, "repo": {"full_name": head_repo}},
+        }
+    )
+
+
+@_TOOLS_BY_NAME
+def test_delete_branch_deletes_closed_release_branch_and_refuses_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = _publisher(tmp_path, monkeypatch)
+    head = git(publisher.repo, "rev-parse", "HEAD")
+    other = git(publisher.repo, "rev-parse", "HEAD~1")
+    git(publisher.repo, "push", "-q", "origin", f"{head}:refs/heads/release/1.2.3")
+    git(publisher.repo, "tag", "-a", "v1.2.3", head, "-m", "Booley v1.2.3")
+    git(publisher.repo, "push", "-q", "origin", "refs/tags/v1.2.3")
+
+    def run_del(branch: str, sha: str = head, pr: str = "42") -> subprocess.CompletedProcess[str]:
+        return _release(
+            *("--repo", str(publisher.repo), "delete-branch", "--pull-request", pr),
+            *("--branch", branch, "--head-sha", sha),
+        )
+
+    # Non-workflow branches and tags refused before any gh/git call.
+    for bad in (
+        "main",
+        "feature/x",
+        "release/v1.2.3",
+        "release/1.2.3/../main",
+        "v1.2.3",
+        "refs/tags/v1.2.3",
+    ):
+        assert run_del(bad).returncode == 2
+    assert publisher.gh.calls() == []
+
+    # Open PR, non-App author, fork, wrong base, mismatched SHA refused.
+    for kwargs in (
+        {"state": "open"},
+        {"author": "someone"},
+        {"head_repo": "fork/booley"},
+        {"base": "develop"},
+        {"head_sha": other},
+    ):
+        publisher.gh.rules.clear()
+        payload_args: dict[str, Any] = {"head_sha": head, **kwargs}
+        publisher.gh.answer(
+            "api", "repos/boldaxolotl/booley/pulls/42", stdout=_pr_payload(**payload_args)
+        )
+        assert run_del("release/1.2.3").returncode == 2
+        assert git(publisher.origin, "rev-parse", _RELEASE_REF) == head
+
+    # Valid closed PR deletes refs/heads/release/1.2.3 and second call is idempotent (deleted=false).
+    publisher.gh.rules.clear()
+    publisher.gh.answer(
+        "api", "repos/boldaxolotl/booley/pulls/42", stdout=_pr_payload(head_sha=head)
+    )
+    ok = run_del("release/1.2.3")
+    assert ok.returncode == 0, ok.stderr
+    assert _kv(ok.stdout) == {"branch": "release/1.2.3", "deleted": "true"}
+    assert "refs/heads/release/1.2.3" not in git(publisher.origin, "for-each-ref")
+    assert git(publisher.origin, "rev-parse", "refs/tags/v1.2.3^{commit}") == head
+
+    idem = run_del("release/1.2.3")
+    assert idem.returncode == 0 and _kv(idem.stdout) == {
+        "branch": "release/1.2.3",
+        "deleted": "false",
+    }
+
+    # Recreated branch pointing at a different commit is refused and left untouched.
+    git(publisher.repo, "push", "-q", "origin", f"{other}:refs/heads/release/1.2.3")
+    assert run_del("release/1.2.3").returncode == 2
+    assert git(publisher.origin, "rev-parse", _RELEASE_REF) == other

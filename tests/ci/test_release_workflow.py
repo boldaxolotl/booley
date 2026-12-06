@@ -12,7 +12,12 @@ import yaml
 
 _REPO = Path(__file__).resolve().parents[2]
 _WORKFLOW = _REPO / ".github/workflows/release.yml"
-_RELEASE_WORKFLOWS = ("release.yml", "release-guard.yml", "release-review-relay.yml")
+_RELEASE_WORKFLOWS = (
+    "release.yml",
+    "release-guard.yml",
+    "release-review-relay.yml",
+    "release-post-merge.yml",
+)
 _MAIN_ONLY = "github.ref == 'refs/heads/main'"
 _NOT_DRY_RUN = "inputs.dry_run != true"
 _BASE_REFS = ("main", "${{ needs.readiness.outputs.release_base }}")
@@ -138,6 +143,18 @@ def test_app_token_only_in_release_environment_on_default_branch_code() -> None:
         "permission-statuses": "write"
     }
     assert minting_by_wf["release-review-relay.yml"] == {}
+    post_minting = minting_by_wf["release-post-merge.yml"]
+    assert set(post_minting) == {"tag", "notify", "cleanup-branch"}
+    assert _app_token_permissions(post_minting["tag"]) == {
+        "permission-contents": "write",
+        "permission-pull-requests": "read",
+        "permission-statuses": "read",
+    }
+    assert _app_token_permissions(post_minting["notify"]) == {"permission-issues": "write"}
+    assert _app_token_permissions(post_minting["cleanup-branch"]) == {
+        "permission-contents": "write",
+        "permission-pull-requests": "read",
+    }
 
 
 def test_dry_run_turns_off_every_job_that_can_write() -> None:
@@ -309,3 +326,83 @@ def test_release_guard_fails_and_notifies_on_non_mergify_commit() -> None:
     assert '--head-branch ""' in check_step["run"]
     assert '--head-branch "${RUN_HEAD_BRANCH}"' in check_step["run"]
     assert any("publish-approval" in s.get("run", "") for s in gate_job["steps"])
+
+
+def _assert_no_tag_mutation_or_rerun(workflow: dict[Any, Any]) -> None:
+    forbidden = (
+        r"\bgit\b.*\btag\s+(-[df]|--force|--delete)",
+        r"\bgit\b.*\bpush\b.*(--force\b|-f\b|:refs/tags/)",
+        r"git/refs/tags",
+        r"workflow_dispatch|/dispatches\b|/rerun\b|gh\s+(run\s+rerun|workflow\s+run)",
+        r"permission-actions\s*:",
+    )
+    text = yaml.safe_dump(workflow)
+    for pattern in forbidden:
+        assert re.search(pattern, text) is None, f"forbidden pattern matched: {pattern}"
+
+
+def _assert_post_merge_verify_and_notify(jobs: dict[str, dict[str, Any]]) -> None:
+    verify_job, notify_job, cleanup_job = jobs["verify"], jobs["notify"], jobs["cleanup-branch"]
+    assert verify_job["needs"] == "tag" and "environment" not in verify_job
+    assert verify_job["permissions"] == {"contents": "read", "actions": "read"}
+    assert {"!cancelled()", "needs.tag.outputs.tagged == 'true'"} <= set(_conjuncts(verify_job))
+    assert {"verdict", "published", "wait_status", "verified", "version", "reason"} <= set(
+        verify_job["outputs"]
+    )
+    verify_step = next(s for s in verify_job["steps"] if "verify-publication" in s.get("run", ""))
+    assert "!cancelled()" in str(verify_step.get("if", ""))
+    assert "gather-publication-evidence" in verify_step["run"]
+
+    assert "!cancelled()" in _conjuncts(notify_job)
+    assert "needs.tag.result != 'success'" in str(notify_job["if"])
+    tag_report = next(s for s in notify_job["steps"] if s.get("name") == "Report tag")
+    pub_report = next(s for s in notify_job["steps"] if s.get("name") == "Report publication")
+    assert "PUSH_OUTCOME" in tag_report["env"] and "--blocker" in tag_report["run"]
+    assert "TAG_RESULT" in pub_report["env"] and "--blocker" in pub_report["run"]
+    assert tag_report["env"]["BOOLEY_LEAK_GUARD_KEY_B64"] == (
+        "${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}"
+    )
+
+    assert "!cancelled()" in _conjuncts(cleanup_job)
+    assert "github.event.pull_request.merged == true" not in _conjuncts(cleanup_job)
+    delete_step = next(s for s in cleanup_job["steps"] if "delete-branch" in s.get("run", ""))
+    assert delete_step["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}"
+    assert '--head-sha "${HEAD_SHA}"' in delete_step["run"]
+
+
+def test_release_post_merge_structure_and_invariants() -> None:
+    """Post-merge workflow enforces tag/verify/notify/cleanup trust boundaries (AC1, AC3, AC4)."""
+    wf = _workflow("release-post-merge.yml")
+    triggers = wf[True]
+    assert set(triggers) == {"pull_request_target"}
+    assert triggers["pull_request_target"] == {"branches": ["main"], "types": ["closed"]}
+    jobs = wf["jobs"]
+    assert set(jobs) == {"tag", "verify", "notify", "cleanup-branch"}
+
+    tag_job = jobs["tag"]
+    assert tag_job["environment"] == "release"
+    assert {
+        _MAIN_ONLY,
+        "github.event.pull_request.merged == true",
+        "github.event.pull_request.user.login == 'booley-release[bot]'",
+    } <= set(_conjuncts(tag_job))
+    assert {"tagged", "version", "tag_target", "outcome", "reason", "push_outcome"} <= set(
+        tag_job["outputs"]
+    )
+    for step_id, cmd in (("prepare-tag", "prepare-tag"), ("push", "push-tag")):
+        step = next(s for s in tag_job["steps"] if s.get("id") == step_id)
+        assert "steps.decide.outputs.outcome == 'proceed'" in str(step.get("if", ""))
+        assert step["env"]["TAG_TARGET"] == "${{ steps.decide.outputs.tag_target }}"
+        assert cmd in step["run"] and '--commit "${TAG_TARGET}"' in step["run"]
+    reconcile = next(s for s in tag_job["steps"] if s.get("id") == "reconcile")
+    assert "--reconcile-only" in reconcile["run"]
+    assert all(
+        term in str(reconcile.get("if", ""))
+        for term in (
+            "!cancelled()",
+            "steps.push.outcome == 'failure'",
+            "steps.push.outputs.tagged",
+        )
+    )
+    _assert_post_merge_verify_and_notify(jobs)
+    _assert_no_tag_mutation_or_rerun(wf)
