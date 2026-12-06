@@ -82,6 +82,7 @@ from .review_recheck import (
 )
 from .review_simulators import render_simulation_context, resolve_scope_simulators
 from .specialist import Specialist
+from .specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -999,6 +1000,17 @@ class ReviewerSpecialist(Specialist):
         """Grant the whole declared scope: unchanged context files stay readable."""
         return self._full_scope if self._full_scope is not None else tuple(self._parse_scope())
 
+    def _workspace_merge_base(self) -> MergeBaseSnapshot | None:
+        """Materialize read-only merge-base copies for changed in-scope files."""
+        if self._review_change is None or not self._review_change.changed:
+            return None
+        source_root = self._review_change.source_root or Path(self.args.work_dir).resolve()
+        return MergeBaseSnapshot(
+            source_root=source_root,
+            commit=self._review_change.merge_base,
+            paths=self._review_change.changed,
+        )
+
     @property
     def _diff_scoped(self) -> bool:
         """Whether this run reviews a change (``--base``) rather than whole files."""
@@ -1379,6 +1391,23 @@ match the strength of the evidence.
         return [f"Spec (file): {source.removeprefix('spec file: ')}"]
 
     @staticmethod
+    def _snapshot_workspace_section() -> str:
+        """Explain the single-commit synthetic snapshot and where merge-base copies live."""
+        return f"""\
+### Snapshot workspace and merge-base copies
+
+This workspace is a single-commit synthetic snapshot without Git history. The
+base and merge-base SHAs above are informational only and cannot be passed to
+``git diff`` or ``git show``.
+
+Read-only merge-base copies of changed in-scope files live under
+``{MERGE_BASE_DIR_NAME}/<path>`` (relative to this workspace). Files that did
+not exist as regular tracked files at that path in the merge-base commit (such
+as newly added files, renamed files' new paths, and files inside moved
+submodules) have no copy under ``{MERGE_BASE_DIR_NAME}/``. Always cite workspace
+paths (never ``{MERGE_BASE_DIR_NAME}/`` paths) in finding ``file`` fields."""
+
+    @staticmethod
     def _build_change_section(change: ReviewChange) -> str:
         """Render the ``## Change under review`` section of a diff-scoped prompt."""
         if change.context:
@@ -1386,11 +1415,14 @@ match the strength of the evidence.
         else:
             context = "  (none: no unchanged scope file uses the changed files)"
         commits = change.commits or "No commits in range; uncommitted changes only."
+        snapshot_note = ReviewerSpecialist._snapshot_workspace_section()
         return f"""\
 ## Change under review
 
 Base: {change.base} (merge-base {change.merge_base[:12]}). The files listed above
 are the ones this change touches; review the change, not the whole files.
+
+{snapshot_note}
 
 ### Context files
 
@@ -1403,8 +1435,9 @@ problem.
 
 Set ``origin`` on every finding. ``introduced``: the change adds or changes the
 faulty code, or makes unchanged code wrong. ``pre_existing``: the same problem
-exists at the merge-base and the change does not worsen it. When the diff does
-not show a line's earlier state (a file's diff is marked TRUNCATED), use
+exists at the merge-base and the change does not worsen it. When a file's diff
+is marked TRUNCATED, compare against the merge-base copy under
+``{MERGE_BASE_DIR_NAME}/<path>``; if neither shows the line's earlier state, use
 ``introduced``.
 
 ### Commit messages

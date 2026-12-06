@@ -8,6 +8,7 @@ the shared ``ScriptedAgent``, never a live model.
 from __future__ import annotations
 
 import json
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -114,6 +115,16 @@ def finding(origin: str = "introduced", **overrides: Any) -> dict[str, Any]:
     return row
 
 
+def _capture_review_snapshot(params: Any) -> tuple[Path, str, str | None, bool]:
+    cwd = Path(params.cwd)
+    base_copy = cwd / ".booley-merge-base" / "rtl" / "a.sv"
+    base_text = base_copy.read_text(encoding="utf-8") if base_copy.is_file() else None
+    read_only = bool(
+        base_copy.is_file() and (stat.S_IMODE(base_copy.stat().st_mode) & stat.S_IWRITE) == 0
+    )
+    return cwd, (cwd / "rtl" / "a.sv").read_text(encoding="utf-8"), base_text, read_only
+
+
 def test_review_runs_needed_reviews_in_the_export_and_keeps_every_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -127,20 +138,27 @@ def test_review_runs_needed_reviews_in_the_export_and_keeps_every_run(
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
     write(root / "rtl" / "a.sv", "module a; // UNCOMMITTED\nendmodule\n")
-    seen: list[tuple[Path, str]] = []
-    agent.on_call = lambda params: seen.append(
-        (Path(params.cwd), (Path(params.cwd) / "rtl" / "a.sv").read_text(encoding="utf-8"))
-    )
+    seen: list[tuple[Path, str, str | None, bool]] = []
+    agent.on_call = lambda params: seen.append(_capture_review_snapshot(params))
 
     assert review(monkeypatch, root) == 0
 
     assert len(agent.calls) == 1
-    (cwd, text), prompt = seen[0], agent.calls[0].prompt
-    assert text == A_V2
+    (cwd, text, base_text, base_read_only), prompt = seen[0], agent.calls[0].prompt
+    assert (text, base_text, base_read_only) == (A_V2, A_V1, True)
     assert root.resolve() not in cwd.resolve().parents and cwd.resolve() != root.resolve()
-    assert "Edit a" in prompt
-    assert "+  // v2 committed edit" in prompt
-    assert "SPEC-TEXT-V1" in prompt
+    assert all(
+        snippet in prompt
+        for snippet in (
+            "Edit a",
+            "+  // v2 committed edit",
+            "SPEC-TEXT-V1",
+            "single-commit synthetic snapshot without Git history",
+            "git diff",
+            "git show",
+            ".booley-merge-base/<path>",
+        )
+    )
     (run,) = stored_runs(root, commit)
     assert run["kind"] == "discovery"
     assert run["commit"] == commit
