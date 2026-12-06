@@ -201,7 +201,6 @@ def test_real_roll_forward_replacement_and_failed_start_convergence(tmp_path: Pa
     mutations = _instrument(monkeypatch, name, tags, containers, owned)
     workspace = tmp_path.resolve()
     monkeypatch.setattr(devcontainer, "session_container_name", lambda _workspace: name)
-    monkeypatch.setattr(session_runtime, "project_label_id", lambda _root: token)
     monkeypatch.setattr(session_refresh, "project_label_id", lambda _root: token)
     # Private seam: no setting relocates the owned-image store without the host lock,
     # which must stay real. Isolate only private authority/provenance.

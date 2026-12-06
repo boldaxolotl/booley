@@ -44,14 +44,14 @@ from booley.runtime import (
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime._session_ops import (
-    container_matches_issuance,  # noqa: F401 - public re-export for runtime callers and tests
+    container_matches_issuance,
     requested_issued_license,  # noqa: F401 - public re-export for runtime callers and tests
-    resolve_running_sandbox,  # noqa: F401 - public re-export for runtime callers and tests
-    run_argv,  # noqa: F401 - public re-export for runtime callers and tests
-    sandbox_remedy,  # noqa: F401 - public re-export for runtime callers and tests
+    resolve_running_sandbox,
+    run_argv,
+    sandbox_remedy,
     sessions_on_stale_image,  # noqa: F401 - public re-export for runtime callers and tests
     stale_image_advice,  # noqa: F401 - public re-export for runtime callers and tests
-    verify_refreshed_session,  # noqa: F401 - public re-export for runtime callers and tests
+    verify_refreshed_session,
 )
 from booley.runtime.devcontainer import session_container_name  # noqa: F401 - public re-export for harness callers and tests
 from booley.runtime.session_admission import Sandbox
@@ -178,7 +178,7 @@ def _ensure_unlocked(
     refuse_devcontainers_containers(workspace)
     request = replace(sandbox_up.prepare_up_request(workspace), ui=ui)
     _warn_on_unforwarded_credentials(request.spec)
-    selected = _session_ops.resolve_running_sandbox(workspace)
+    selected = resolve_running_sandbox(workspace)
     if rebuild and selected is not None and selected.name != request.name:
         raise SessionError(
             f"headless Sandbox {selected.name!r} has an unexpected name; "
@@ -187,14 +187,14 @@ def _ensure_unlocked(
     if selected is not None and not rebuild:
         _validate_selected_runtime(workspace, request, selected)
         if expected_image_id is not None:
-            _session_ops.verify_refreshed_session(
+            verify_refreshed_session(
                 workspace,
                 expected_image_id,
                 expected_wheel_source_fingerprint=expected_wheel_source_fingerprint,
                 expected_wheel_sha256=expected_wheel_sha256,
             )
         return EnsureResult(selected.name, False)
-    if _session_ops.resolve_running_sandbox(workspace) != selected:
+    if resolve_running_sandbox(workspace) != selected:
         raise SessionError("Sandbox identity changed before startup; retry")
     sandbox_up.run_up_transaction(
         workspace,
@@ -307,8 +307,8 @@ def validate(workspace: Path) -> str:
         issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
     except runtime_spec.RuntimeSpecError as exc:
         raise SessionError(f"{exc}; {_session_ops.spec_refusal_remedy(workspace, exc)}") from exc
-    selected = _session_ops.resolve_running_sandbox(workspace)
-    if selected is not None and not _session_ops.container_matches_issuance(
+    selected = resolve_running_sandbox(workspace)
+    if selected is not None and not container_matches_issuance(
         selected.container_id,
         issuance,
         spec=spec,
@@ -378,7 +378,7 @@ def issued_runtime_drift_fix(
 
 def _remove_stopped_session_container(name: str) -> None:
     """Remove one inspected-stopped container without crossing a start race."""
-    result = _session_ops.run_argv(["docker", "rm", name])
+    result = run_argv(["docker", "rm", name])
     if result.returncode != 0:
         detail = docker_cli.failure_detail(result, "docker rm failed")
         raise SessionError(
@@ -420,7 +420,7 @@ def plan_stopped_headless_runtime_reconciliation(
         if found.state["State"]["Running"]:
             raise SessionError(
                 f"running Sandbox {name!r} uses an older host issuance; "
-                f"{_session_ops.sandbox_remedy(workspace)}"
+                f"{sandbox_remedy(workspace)}"
             )
         _assert_no_other_project_sessions(project_id, excluding=name)
         container = name
@@ -497,7 +497,7 @@ def _validate_selected_runtime(
 ) -> None:
     # The match skips a gateway variable this shell lacks, so name it first.
     session_argv.require_forwarded_gateway(request.spec)
-    if not _session_ops.container_matches_issuance(
+    if not container_matches_issuance(
         selected.container_id,
         request.issuance,
         spec=request.spec,
@@ -513,7 +513,7 @@ def _validate_selected_runtime(
 def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str, str]]:
     """Select the one current runtime, or create/resume the headless Sandbox."""
     sandbox_up.validate_up_spec(workspace)
-    selected = _session_ops.resolve_running_sandbox(workspace)
+    selected = resolve_running_sandbox(workspace)
     if selected is None:
         refuse_devcontainers_containers(workspace)
     request = sandbox_up.prepare_up_request(workspace)
@@ -527,10 +527,10 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
     if selected is not None:
         _validate_selected_runtime(workspace, request, selected)
         return selected, command_env
-    if _session_ops.resolve_running_sandbox(workspace) is not None:
+    if resolve_running_sandbox(workspace) is not None:
         raise SessionError("Sandbox appeared before startup; retry")
     sandbox_up.run_up_transaction(workspace, request, rebuild=False, expected_image_id=None)
-    selected = _session_ops.resolve_running_sandbox(workspace)
+    selected = resolve_running_sandbox(workspace)
     if selected is None:
         raise SessionError("Sandbox disappeared after startup; retry")
     _validate_selected_runtime(workspace, request, selected)
@@ -597,21 +597,21 @@ def _down_unlocked(
     """
     from booley.runtime import t3_relay
 
-    selected = _session_ops.resolve_running_sandbox(workspace)
+    selected = resolve_running_sandbox(workspace)
     name = selected.container_id if selected is not None else dc.session_container_name(workspace)
     relay = license_relay.resources(workspace)
     session_exists = selected is not None or idk.container_exists(name)
     relay_exists = license_relay.exists(relay)
     if session_exists and before_stop is not None:
         before_stop(selected)
-    if _session_ops.resolve_running_sandbox(workspace) != selected:
+    if resolve_running_sandbox(workspace) != selected:
         raise SessionError("Sandbox identity changed before stop; retry")
     if session_exists:
-        result = _session_ops.run_argv(["docker", "stop", name])
+        result = run_argv(["docker", "stop", name])
         if result.returncode:
             detail = docker_cli.failure_detail(result, "docker stop failed")
             raise SessionError(f"cannot stop headless Sandbox {name!r}: {detail}")
-        result = _session_ops.run_argv(["docker", "rm", "-f", name])
+        result = run_argv(["docker", "rm", "-f", name])
         if result.returncode:
             detail = docker_cli.failure_detail(result, "docker rm failed")
             raise SessionError(f"cannot remove headless Sandbox {name!r}: {detail}")
@@ -639,7 +639,7 @@ def status(workspace: Path) -> str:
     """Return the Sandbox state, including pending host recovery."""
     if _has_pending_invalidation(workspace):
         return "recovery-pending"
-    selected = _session_ops.resolve_running_sandbox(workspace)
+    selected = resolve_running_sandbox(workspace)
     if selected is not None:
         return "running"
     name = dc.session_container_name(workspace)
@@ -671,7 +671,7 @@ def create_pairing_link(container: str, port: int) -> PairingLink:
     """
     prefix = f"http://127.0.0.1:{port}/"
     try:
-        result = _session_ops.run_argv(
+        result = run_argv(
             session_argv.hook_argv(container, f"{_T3_ENTRY}pair {port}"),
             timeout=_PAIRING_TIMEOUT_S,
         )
@@ -696,7 +696,7 @@ def pairing_link(workspace: Path) -> PairingLink:
     """A new pairing link for the Project's running Sandbox, through its relay."""
     from booley.runtime import t3_relay
 
-    selected = _session_ops.resolve_running_sandbox(workspace)
+    selected = resolve_running_sandbox(workspace)
     if selected is None:
         raise SessionError("no running Sandbox; run `booley session up`")
     port = t3_relay.running_port(workspace, selected.name)
@@ -719,11 +719,11 @@ def ui_state(workspace: Path) -> UiState | None:
     """Observe T3 Code, its relay and the Dashboard; ``None`` when no Sandbox runs."""
     from booley.runtime import t3_relay
 
-    selected = _session_ops.resolve_running_sandbox(workspace)
+    selected = resolve_running_sandbox(workspace)
     if selected is None:
         return None
     try:
-        state = _session_ops.run_argv(
+        state = run_argv(
             session_argv.hook_argv(selected.name, f"{_T3_ENTRY}state"), timeout=_PAIRING_TIMEOUT_S
         )
         reply = _last_line(state.stdout) if state.returncode == 0 else ""
@@ -789,4 +789,4 @@ def sandbox_entry_remedy(workspace: Path, exc: Exception, *, checkout: Path | No
     """
     if isinstance(exc, SessionError) and str(exc).startswith("Sandbox start refused:"):
         return "free Sandbox capacity using the command in the refusal, then retry"
-    return f"{_session_ops.sandbox_remedy(workspace, checkout=checkout)}, then retry"
+    return f"{sandbox_remedy(workspace, checkout=checkout)}, then retry"
