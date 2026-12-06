@@ -96,6 +96,21 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     for contract in (standard, riscv):
         assert f"/usr/local/libexec/booley/{retired_hook}.py" in contract["absent_paths"]
         assert f"/usr/local/libexec/booley/{retired_hook}.py" not in contract["required_paths"]
+        for pruned in (
+            "/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host",
+            "/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-musl",
+        ):
+            assert pruned in contract["absent_paths"], pruned
+        for kept in (
+            "/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg",
+            "/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so",
+            "/opt/t3code/node_modules/@transcribe-cpp",
+            "/opt/t3code/node_modules/@cursor",
+        ):
+            assert kept in contract["required_paths"], kept
+        assert any(
+            probe["name"] == "T3 Code and Codex retained helpers" for probe in contract["probes"]
+        )
     for policy in ("claude-managed-settings.json", "codex-requirements.toml", "Dockerfile.base"):
         assert retired_hook not in (DOCKER_DIR / policy).read_text(encoding="utf-8"), policy
 
@@ -592,6 +607,44 @@ def test_package_inventory_probe_changes_contract_status(
     result = run_bounded_child(["bash", "-euo", "pipefail", "-c", command], check=False)
 
     assert (result.returncode == 0) is passes, result.stderr
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the probe runs in bash")
+@pytest.mark.parametrize("missing", [None, "rg", "transcribe", "cursor", "wasm", "font"])
+def test_retained_helpers_probe_enforces_assets(tmp_path: Path, missing: str | None) -> None:
+    contract = image_contract.load_contract(CONTRACT, "standard")
+    probe = next(
+        probe
+        for probe in contract["probes"]
+        if probe["name"] == "T3 Code and Codex retained helpers"
+    )
+    root = tmp_path / "root"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    t3_stub = bin_dir / "t3"
+    t3_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
+    t3_stub.chmod(0o755)
+    assets = {
+        "rg": (
+            root
+            / "opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg",
+            "#!/bin/sh\nexit 0\n",
+            0o755,
+        ),
+        "transcribe": (root / "opt/t3code/node_modules/@transcribe-cpp/index.js", "", 0o644),
+        "cursor": (root / "opt/t3code/node_modules/@cursor/index.js", "", 0o644),
+        "wasm": (root / "opt/t3code/client/assets/demo.wasm", "", 0o644),
+        "font": (root / "opt/t3code/client/assets/demo.woff2", "", 0o644),
+    }
+    for key, (path, text, mode) in assets.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if key != missing:
+            path.write_text(text, encoding="utf-8", newline="\n")
+            path.chmod(mode)
+    command = probe["command"].replace("/opt/", f"{root}/opt/")
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    result = run_bounded_child(["bash", "-euo", "pipefail", "-c", command], env=env, check=False)
+    assert (result.returncode == 0) is (missing is None), result.stderr
 
 
 def test_images_install_same_verible_source_under_both_flow_module_names():
