@@ -17,20 +17,24 @@ human ``argv`` stored here is for display and never matched against a process.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
+import re
 import signal
 import sys
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import Any, BinaryIO, TextIO
 
+from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_layout import JOB_LOGS_DIR_NAME
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.progress_lifecycle import abort_open_progress, after_progress_publication
 from booley.presentation.job_log_stream import JobLogStream
-from booley.runtime import job_records
+from booley.runtime import detached_job, job_records
 from booley.runtime.handles import register_job
 from booley.runtime.pid import (
     DEAD,
@@ -48,6 +52,10 @@ _STANDALONE_DIR = "standalone"
 JOB_LOG_NAME = "job.log"
 RUN_ID_ENV = "BOOLEY_RUN_ID"
 _CTRL_C_EXIT_CODE = 130
+# The Dashboard shows only Jobs whose endpoint matches this pattern.
+_ENDPOINT_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
+_FALLBACK_STEM = "standalone"
+_START_FAILURE_EXIT_CODE = 2
 _SignalHandler = signal.Handlers | int | Callable[[int, FrameType | None], object] | None
 
 
@@ -328,3 +336,64 @@ class StandaloneJob:
             self._end(job_records.STATUS_CANCELLED, 128 + signum)
         signal.signal(signum, signal.SIG_DFL)
         os.kill(os.getpid(), signum)
+
+
+@dataclass(frozen=True)
+class StandaloneRequest:
+    """One Flow or Specialist run: ``booley <kind> <name> *argv`` typed in *worktree*."""
+
+    worktree: Path
+    kind: str
+    name: str
+    argv: tuple[str, ...] = ()
+
+
+def submit(booley_dir: Path, request: StandaloneRequest) -> str:
+    """Run *request* as a detached Standalone Job and return its ``run_id``.
+
+    The caller may exit at once. A start failure (bad request, unknown Flow,
+    missing worktree) leaves a ``failed`` record with the reason in ``job.log``;
+    ``OSError`` is raised only when the record itself cannot be written.
+    """
+    # One validated stem names both run and endpoint, so a bad name still
+    # yields a Job the Dashboard can list as failed.
+    stem = request.name if _ENDPOINT_PATTERN.fullmatch(request.name) else _FALLBACK_STEM
+    run_id = job_records.make_run_id(stem, compact_utc_now(), 1)
+    log_path = standalone_log_path(booley_dir, run_id)
+    document = {
+        "worktree": str(request.worktree),
+        "kind": request.kind,
+        "name": request.name,
+        "argv": list(request.argv),
+    }
+    record = job_records.JobRecord(
+        run_id=run_id,
+        endpoint=stem,
+        started_at=utc_now_rfc3339(),
+        timeout_s=STANDALONE_TIMEOUT_S,
+        argv=["booley", request.kind, request.name, *request.argv],
+        work_dir=str(request.worktree),
+        report_root=checkout_report_root(request.worktree),
+    )
+    atomic_replace_bytes(
+        standalone_request_path(booley_dir, run_id), json.dumps(document).encode("utf-8")
+    )
+    jobs_root = standalone_jobs_dir(booley_dir)
+    job_records.write_record_strict(record, jobs_root)
+    register_job(booley_dir, run_id, stem)
+    try:
+        detached_job.spawn(
+            detached_job.worker_command("standalone", str(booley_dir), run_id),
+            log_path,
+            jobs_root=jobs_root,
+            run_id=run_id,
+        )
+    except OSError as exc:
+        # Best effort: an unwritable log must not stop the record turning failed.
+        with contextlib.suppress(OSError), log_path.open("ab") as log:
+            log.write(f"Standalone Job not started: {exc}\n".encode())
+        record.status = job_records.STATUS_FAILED
+        record.exit_code = _START_FAILURE_EXIT_CODE
+        record.ended_at = utc_now_rfc3339()
+        job_records.write_record(record, jobs_root)
+    return run_id

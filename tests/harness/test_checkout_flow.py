@@ -761,7 +761,7 @@ def test_deleted_checkout_is_named_by_no_job_record(world: World, outcome: str) 
 def test_child_main_runs_the_adopted_record_with_the_checkout_selected(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.harness import checkout_flow
+    from booley.harness import checkout_flow_child
 
     run_id = "checkout_stub-20261107T000000Z-1-abcd1234"
     jobs_root = standalone_jobs_dir(world.main)
@@ -776,7 +776,7 @@ def test_child_main_runs_the_adopted_record_with_the_checkout_selected(
     monkeypatch.setattr(sys, "argv", ["pytest"])
     booley_dir.reset_cache()
 
-    code = checkout_flow.child_main(
+    code = checkout_flow_child.child_main(
         [str(world.main), run_id, FLOW, "--target", "pass", "--report-dir", str(world.report_dir)]
     )
 
@@ -791,9 +791,9 @@ def test_child_main_runs_the_adopted_record_with_the_checkout_selected(
 def test_child_main_without_a_record_reports_it(
     world: World, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from booley.harness import checkout_flow
+    from booley.harness import checkout_flow_child
 
-    assert checkout_flow.child_main([str(world.main), "missing-1", FLOW]) == 2
+    assert checkout_flow_child.child_main([str(world.main), "missing-1", FLOW]) == 2
     assert "record not found: missing-1" in capsys.readouterr().err
 
 
@@ -931,7 +931,7 @@ def test_child_selects_the_checkout_explicitly(
     world: World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from booley.harness import booley as booley_cli
-    from booley.harness import checkout_flow
+    from booley.harness import checkout_flow_child
 
     seen: list[list[str]] = []
 
@@ -945,7 +945,7 @@ def test_child_selects_the_checkout_explicitly(
     # ``child_main`` passing with RTL_PROJECT_ROOT set), so only the argv handed to the CLI does.
     monkeypatch.setattr(booley_cli, "main", main)
 
-    assert checkout_flow._run_flow_cli(FLOW, ["--target", "pass"]) == 0
+    assert checkout_flow_child._run_flow_cli(FLOW, ["--target", "pass"]) == 0
 
     # ``--project`` beats discovery, so no ancestor of the checkout can become the root.
     assert seen == [
