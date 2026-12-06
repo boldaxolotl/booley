@@ -110,8 +110,7 @@ Inside a table:
   add to this table.
 - `notes = { area_kge_max = "after DSP sharing" }` records why a bound is what
   it is. A note names a bound in force in this table, its own or one from
-  `[defaults.<flow>]`, spelled as that bound's key; when a later commit
-  changes that bound, the report shows the note beside the change.
+  `[defaults.<flow>]`, spelled as that bound's key.
 
 `[defaults.<flow>]` adds its bounds to every table of that Flow. It never
 creates a table, so a Target with no table of its own is still not measured.

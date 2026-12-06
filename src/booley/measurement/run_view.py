@@ -31,12 +31,14 @@ from typing import Any
 from booley.measurement.base import (
     Base,
     ChangedFiles,
+    amber_reasons,
     changed_files,
     config_edits,
     is_config_or_waiver,
     resolve_base,
     resolve_rules_base,
     rules_base_tree,
+    waiver_prefix_for,
 )
 from booley.measurement.base_run import base_run_view
 from booley.measurement.run_document import RunStatus, Verdict
@@ -102,7 +104,9 @@ def _commit_block(
     }
 
 
-def _changed_block(changed: ChangedFiles | None) -> dict[str, Any] | None:
+def _changed_block(
+    changed: ChangedFiles | None, *, waiver_prefix: str | None = None
+) -> dict[str, Any] | None:
     """What the commit changed since the Base; None without a Base commit."""
     if changed is None:
         return None
@@ -111,7 +115,9 @@ def _changed_block(changed: ChangedFiles | None) -> dict[str, Any] | None:
             {
                 "path": file.path,
                 "status": file.status,
-                "protected": is_config_or_waiver(file.path, versioned_booley=False),
+                "protected": is_config_or_waiver(
+                    file.path, versioned_booley=False, waiver_prefix=waiver_prefix
+                ),
                 "constraint": file.constraint,
             }
             for file in changed.files
@@ -120,19 +126,6 @@ def _changed_block(changed: ChangedFiles | None) -> dict[str, Any] | None:
         "file_count": len(changed.files),
         "submodule_count": len(changed.submodules),
     }
-
-
-def _amber_reasons(repo_edits: tuple[str, ...], booley_edits: tuple[str, ...]) -> list[str]:
-    """Concise amber reasons when rules, tests, or waivers changed since Base."""
-    touched = (*repo_edits, *booley_edits)
-    reasons: list[str] = []
-    if any(path == "metrics.toml" or path.endswith("/metrics.toml") for path in touched):
-        reasons.append("metrics.toml changed")
-    if any(path == "tests.toml" or path.endswith("/tests.toml") for path in touched):
-        reasons.append("tests.toml changed")
-    if any(path.startswith("waivers/") or "/waivers/" in path for path in touched):
-        reasons.append("coverage waivers changed")
-    return reasons
 
 
 def _outcome(document: Mapping[str, Any]) -> str:
@@ -237,10 +230,10 @@ def _base_run_block(
 
 def _paired_rules_edits(
     repository: Path, keyed: KeyedCommit
-) -> tuple[Base | None, tuple[str, ...]]:
-    """The paired rules Base and its config/waiver edits, or ``(None, ())`` if in-tree."""
+) -> tuple[Base | None, tuple[str, ...], str | None]:
+    """The paired rules Base, its config/waiver edits, and waiver prefix."""
     if keyed.booley_commit is None:
-        return None, ()
+        return None, (), None
     paired = versioned_booley_dir(repository)
     if paired is None:
         raise ValueError(
@@ -249,10 +242,30 @@ def _paired_rules_edits(
     # A vanished paired commit must not read as "shares no history" below.
     validate_pin(paired, keyed.booley_commit)
     rules_base = resolve_rules_base(paired, keyed.booley_commit)
+    waiver_prefix = waiver_prefix_for(paired, keyed.booley_commit, versioned_booley=True)
     if rules_base.commit is None:
-        return rules_base, ()
+        return rules_base, (), waiver_prefix
     booley_changed = changed_files(paired, rules_base.commit, keyed.booley_commit)
-    return rules_base, config_edits(booley_changed, versioned_booley=True)
+    return (
+        rules_base,
+        config_edits(booley_changed, versioned_booley=True, waiver_prefix=waiver_prefix),
+        waiver_prefix,
+    )
+
+
+def _repo_edits(
+    repository: Path, commit: str, resolved: Base
+) -> tuple[ChangedFiles | None, tuple[str, ...], str | None]:
+    waivers = waiver_prefix_for(repository, commit, versioned_booley=False)
+    changed = (
+        None if resolved.commit is None else changed_files(repository, resolved.commit, commit)
+    )
+    edits = (
+        ()
+        if changed is None
+        else config_edits(changed, versioned_booley=False, waiver_prefix=waivers)
+    )
+    return changed, edits, waivers
 
 
 def _view(
@@ -267,36 +280,33 @@ def _view(
     tree = _check_tree(repository, commit, run)
     keyed, message = _commit_identity(repository, commit, document)
     resolved = resolve_base(repository, commit, base)
-    rules_base, booley_edits = _paired_rules_edits(repository, keyed)
-    changed = (
-        None if resolved.commit is None else changed_files(repository, resolved.commit, commit)
-    )
-    repo_edits = () if changed is None else config_edits(changed, versioned_booley=False)
+    rules_base, booley_edits, booley_waivers = _paired_rules_edits(repository, keyed)
+    changed, repo_edits, repo_waivers = _repo_edits(repository, commit, resolved)
     tabled = {rules["identity"] for rules in document["rules"]}
+    rules_tree = rules_base_tree(
+        repository, keyed.booley_commit, keyed.key.booley_tree, rules_base
+    )
     return {
         "commit": _commit_block(keyed, tree, message, document),
         "base": asdict(resolved),
         "rules_base": None if rules_base is None else asdict(rules_base),
-        "changed": _changed_block(changed),
+        "changed": _changed_block(changed, waiver_prefix=repo_waivers),
         "protected_edits": {
             "repository": list(repo_edits),
             "booley_directory": list(booley_edits),
         },
-        "amber": _amber_reasons(repo_edits, booley_edits),
-        "base_run": _base_run_block(
-            repository,
-            store,
-            document,
-            resolved,
-            rules_base_tree(repository, keyed.booley_commit, keyed.key.booley_tree, rules_base),
+        "amber": amber_reasons(
+            repo_edits,
+            booley_edits,
+            repo_waiver_prefix=repo_waivers,
+            booley_waiver_prefix=booley_waivers,
         ),
+        "base_run": _base_run_block(repository, store, document, resolved, rules_tree),
         "excerpts": _excerpts(document),
         "target": target,
         "history": None if target is not None else _history_block(store, run),
         "counts": _counts_block(document),
-        "targets_without_table": [
-            target for target in document["targets"] if target not in tabled
-        ],
+        "targets_without_table": [t for t in document["targets"] if t not in tabled],
         "evidence": _evidence(run),
         "paths": {"json": str(run.path), "markdown": str(run.markdown)},
     }

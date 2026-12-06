@@ -287,11 +287,17 @@ def _enclosing_checkout(start: Path, outside: Path) -> Path | None:
     )
 
 
-def _live_roots(main: Path) -> list[tuple[str, Path]]:
+@dataclass(frozen=True)
+class _LiveRoot:
+    label: str
+    path: Path
+
+
+def _live_roots(main: Path) -> list[_LiveRoot]:
     """The directories that hold uncommitted work, most specific first."""
-    roots: list[tuple[str, Path]] = [("Main Booley Directory", main)]
+    roots = [_LiveRoot("Main Booley Directory", main)]
     if os.environ.get("BOOLEY_DIR"):
-        roots.append(("BOOLEY_DIR", Path(os.environ["BOOLEY_DIR"]).resolve()))
+        roots.append(_LiveRoot("BOOLEY_DIR", Path(os.environ["BOOLEY_DIR"]).resolve()))
     work_dir = Path(sandbox_layout.WORK_DIR)
     if runtime_context.runtime_location() is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
         if not work_dir.is_dir():
@@ -310,26 +316,27 @@ def _live_roots(main: Path) -> list[tuple[str, Path]]:
                 "or the working directory"
             )
         trees = list(dict.fromkeys(derived))
-    return [*roots, *(("live working tree", tree) for tree in trees)]
+    return [*roots, *(_LiveRoot("live working tree", tree) for tree in trees)]
 
 
-def _refuse_live_checkout(checkout: Path, roots: list[tuple[str, Path]]) -> None:
+def _refuse_live_checkout(checkout: Path, roots: list[_LiveRoot]) -> None:
     """Raise when *checkout* sits inside a live root."""
-    for label, path in roots:
-        if contains(checkout, booley_dir=path) is not None:
-            raise CheckoutFlowError(f"checkout {checkout} is inside the {label} {path}")
+    for root in roots:
+        if contains(checkout, booley_dir=root.path) is not None:
+            raise CheckoutFlowError(f"checkout {checkout} is inside the {root.label} {root.path}")
 
 
-def _pdk_root(roots: list[tuple[str, Path]]) -> Path | None:
+def _pdk_root(roots: list[_LiveRoot]) -> Path | None:
     """The caller's ``PRJ_LIB_DIR``, absolute and symlink-free; raise when it is in a live root."""
     value = os.environ.get(PDK_ROOT_ENV)
     if not value:
         return None
     resolved = Path(value).resolve()
-    for label, path in roots:
-        if contains(resolved, booley_dir=path) is not None:
+    for root in roots:
+        if contains(resolved, booley_dir=root.path) is not None:
             raise CheckoutFlowError(
-                f"checkout run refused: {PDK_ROOT_ENV} names {resolved}, inside the {label} {path}"
+                f"checkout run refused: {PDK_ROOT_ENV} names {resolved}, "
+                f"inside the {root.label} {root.path}"
             )
     return resolved
 

@@ -14,12 +14,15 @@ from booley.measurement.base import (
     ChangedFile,
     ChangedFiles,
     SubmoduleChange,
+    amber_reasons,
     changed_files,
     config_edits,
     is_config_or_waiver,
     resolve_base,
     resolve_rules_base,
+    waiver_prefix_for,
 )
+from booley.runtime.pinned_history import FileCommitError, commit_file
 from tests.runtime.test_commit_export import (
     FAKE_OID,
     add_gitlink,
@@ -301,13 +304,40 @@ def test_config_edits_match_booley_config_and_waiver_files() -> None:
     changed = ChangedFiles(
         tuple(
             ChangedFile(name, "M", constraint=False)
-            for name in (".booley/metrics.toml", ".booley/waivers/sim.toml", "rtl.v")
+            for name in (
+                "booley.toml",
+                ".booley/metrics.toml",
+                "coverage-waivers/top.toml",
+                "rtl.v",
+            )
         ),
         (),
     )
 
+    assert is_config_or_waiver("booley.toml")
     assert is_config_or_waiver(".booley/metrics.toml")
     assert is_config_or_waiver(".booley/waivers/sim.toml")
     assert not is_config_or_waiver("metrics.toml")
     assert is_config_or_waiver("metrics.toml", versioned_booley=True)
-    assert config_edits(changed) == (".booley/metrics.toml", ".booley/waivers/sim.toml")
+    edits = config_edits(changed, waiver_prefix="coverage-waivers/")
+    assert edits == ("booley.toml", ".booley/metrics.toml", "coverage-waivers/top.toml")
+    assert amber_reasons(edits, (), repo_waiver_prefix="coverage-waivers/") == [
+        "metrics.toml changed",
+        "coverage waivers changed",
+    ]
+
+
+def test_waiver_prefix_for_reads_custom_directory_and_commit_file_rejects_tree(
+    tmp_path: Path,
+) -> None:
+    repo = new_repository(tmp_path / "repo")
+    write(
+        repo / ".booley" / "booley.toml",
+        '[project]\n[coverage.waivers]\nanchor = "rtl_repository"\ndirectory = "coverage-waivers"\n',
+    )
+    write(repo / "coverage-waivers" / "top.toml", "# waiver\n")
+    head = commit_all(repo, "custom waivers")
+
+    assert waiver_prefix_for(repo, head, versioned_booley=False) == "coverage-waivers/"
+    with pytest.raises(FileCommitError, match="not a file"):
+        commit_file(repo, head, "coverage-waivers")

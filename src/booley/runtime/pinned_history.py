@@ -95,11 +95,11 @@ def tree_rows(repository: Path, commit: str) -> dict[bytes, bytes]:
 
 
 def commit_file(repository: Path, commit: str, path: str) -> bytes | None:
-    """The blob at *path* in *commit*, or None when absent or not a regular file."""
+    """The blob at *path* in *commit*, or None when absent. Raises if not a regular file."""
     try:
         kind = raw_git(repository, "cat-file", "-t", f"{commit}:{path}").strip()
     except FileCommitError:
         return None
     if kind != b"blob":
-        return None
+        raise FileCommitError(f"{path} is a {kind.decode('utf-8', 'replace')}, not a file")
     return raw_git(repository, "cat-file", "blob", f"{commit}:{path}")

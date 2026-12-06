@@ -76,7 +76,7 @@ class MeasurementRun:
     wall_time_s: float
     rules: MetricsRules  # effective rules; the file path is not stored
     toolchain: ToolchainFingerprint
-    protected_paths: tuple[str, ...]  # from #3504's helper; never read by ``is_measured``
+    protected_paths: tuple[str, ...]  # kept as () for stored schema-1 document compatibility
     tables: tuple[TableRun, ...]
     targets: tuple[str, ...]  # Target identities (``vlnv#name``) of the measured checkout
 
