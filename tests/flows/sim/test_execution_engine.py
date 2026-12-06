@@ -30,7 +30,6 @@ from booley.flows import run_log
 from booley.flows.base import SubprocessResult
 from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.observed_process import communicate_observed
-from booley.flows.sim import build_parallelism
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
     AdapterTestResult,
@@ -68,8 +67,8 @@ from booley.flows.sim.trace_session import TraceSession
 from booley.flows.terminal_progress import TerminalProgress, current_progress
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.runtime import cpu_budget, resource_history
 from booley.runtime import paths as runtime_paths
-from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.bwave.native_binary import fake_native_binary
@@ -1324,10 +1323,10 @@ def test_cgroup_probe_failure_is_a_typed_setup_error(
         project, tool_declaration="    flow: sim\n    flow_options: {tool: verilator}\n"
     )
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    # Private seam: the cgroup quota is host state read through `build_parallelism._read_text`
-    # (imported from `cpu_budget`); no public input makes that read fail.
+    # Private seam: the cgroup quota is host state read through `cpu_budget._read_text`;
+    # no public input makes that read fail.
     monkeypatch.setattr(
-        build_parallelism,
+        cpu_budget,
         "_read_text",
         lambda _path: (_ for _ in ()).throw(PermissionError("cgroup denied")),
     )

@@ -346,7 +346,7 @@ def _remove_state_volume(spec: dict) -> None:
 
 
 def _remove_token_seed(spec: dict) -> None:
-    target = dc._APP_TOKEN_SEED_TARGET[dc.APP_CODEX]
+    target = dc.APP_TOKEN_SEED_TARGET[dc.APP_CODEX]
     spec["mounts"] = [m for m in spec["mounts"] if dc._parse_mount(m).get("target") != target]
 
 

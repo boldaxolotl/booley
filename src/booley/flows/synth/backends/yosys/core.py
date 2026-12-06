@@ -694,9 +694,9 @@ def load_timing_config(project_root: Path | None = None) -> dict:
     in-process asic_synthesize configure half, ADR 0037 §8); ``None`` keeps the
     default project-root resolution path for direct configuration.
     """
-    from booley.runtime.shared_infra import _load_rtl_config
+    from booley.runtime.shared_infra import load_rtl_config
 
-    cfg = _load_rtl_config(project_root) or {}
+    cfg = load_rtl_config(project_root) or {}
     from booley.targets.flow_names import config_section
 
     timing = config_section(cfg.get("flows", {}), "synth").get("timing", {})

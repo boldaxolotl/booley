@@ -9,22 +9,19 @@ the sole completion marker for a work item.
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar, cast
 
-from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.atomic_files import Durability, atomic_replace_bytes
+from booley.core.directories import make_directories
 from booley.core.file_lock import nonblocking_file_lock
-from booley.flows.artifact_durability import (
-    discard_published_staging,
-    discard_staged_files,
-    durable_create,
-    durable_directory,
-    fsync_directory,
-)
+from booley.flows.artifact_durability import discard_published_staging, discard_staged_files
 from booley.flows.sim.record_files import read_bounded, read_json_object
 from booley.flows.sim.record_layout import RECORD_DIRECTORY, refuse_older_manifest_path
 from booley.flows.sim.record_reports import is_report_link
@@ -66,6 +63,7 @@ from .pre_sim_evidence import PreSimFiring, decode_pre_sim_firing, pre_sim_refer
 _T = TypeVar("_T", bound=SimulationRecordDocument)
 _SUMMARY_SCHEMA = "booley.simulation-record-summary/v1"
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_STAGED_TMP = re.compile(r"\..+\.[0-9a-f]{16}\.tmp")
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,7 +128,23 @@ def _require_safe_parents(path: Path, root: Path) -> None:
 
 
 def _create_immutable(path: Path, raw: bytes) -> None:
-    durable_create(path, raw)
+    if os.path.lexists(path):
+        raise FileExistsError(path)
+    atomic_replace_bytes(path, raw, durability=Durability.NONE)
+
+
+def _discard_staged_temp_files(root: Path) -> None:
+    for staged in root.rglob(".*.tmp"):
+        if staged.is_symlink() or not staged.is_file():
+            continue
+        if _STAGED_TMP.fullmatch(staged.name) is None and not (
+            staged.parent == root and staged.name.startswith(".summary.json.")
+        ):
+            continue
+        if os.name == "nt":
+            with suppress(OSError):
+                staged.chmod(stat.S_IWRITE)
+        staged.unlink(missing_ok=True)
 
 
 class SimulationRecordStore:
@@ -195,8 +209,7 @@ class SimulationRecordStore:
         _require_safe_parents(path, self.root)
         with path.open("a+", encoding="utf-8") as stream, nonblocking_file_lock(stream):
             discard_staged_files(self.root.parent)
-            for staged in self.root.glob(".summary.json.*.tmp"):
-                staged.unlink(missing_ok=True)
+            _discard_staged_temp_files(self.root)
             yield
 
     def work_item_directory(self, work_item_id: str) -> Path:
@@ -223,14 +236,13 @@ class SimulationRecordStore:
 
     def allocate_attempt_directory(self, work_item_id: str, attempt_id: str) -> tuple[int, Path]:
         attempts = self.work_item_directory(work_item_id) / "attempts"
-        durable_directory(attempts)
+        make_directories(attempts)
         existing = self._attempt_directories(attempts)
         ordinal = len(existing) + 1
         if ordinal > 10_000:
             raise SimulationRecordIntegrityError("work-item attempt ceiling exceeded")
         path = attempts / f"{ordinal:04d}-{attempt_id}"
         path.mkdir(mode=0o700)
-        fsync_directory(attempts)
         return ordinal, path
 
     def allocate_build_attempt_directory(
@@ -239,14 +251,13 @@ class SimulationRecordStore:
         """Allocate one append-only record-owned shared build attempt."""
         digest = _variant_digest(build_variant_id)
         attempts = self.root / "build-variants" / digest / "attempts"
-        durable_directory(attempts)
+        make_directories(attempts)
         existing = self._attempt_directories(attempts)
         ordinal = len(existing) + 1
         if ordinal > 10_000:
             raise SimulationRecordIntegrityError("shared build attempt ceiling exceeded")
         path = attempts / f"{ordinal:04d}-{build_attempt_id}"
         path.mkdir(mode=0o700)
-        fsync_directory(attempts)
         return ordinal, path
 
     def publish_attempt(self, directory: Path, attempt: SimulationAttempt) -> Path:
@@ -553,7 +564,7 @@ class SimulationRecordStore:
         if len(raw) > MANIFEST_MAX_BYTES:
             raise SimulationRecordIntegrityError("summary exceeds size ceiling")
         _require_safe_parents(self.summary_path, self.root)
-        atomic_replace_bytes(self.summary_path, raw)
+        atomic_replace_bytes(self.summary_path, raw, durability=Durability.NONE)
         return json.loads(raw)
 
 

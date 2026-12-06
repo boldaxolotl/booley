@@ -72,7 +72,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from booley.config.flow_enablement import flow_enabled
 from booley.core import sandbox_layout
@@ -90,7 +90,6 @@ from booley.harness.standalone_job import (
 )
 from booley.measurement.environment import PDK_ROOT_ENV, measurement_environment, write_git_refusal
 from booley.measurement.flow_metrics import report_metric_values
-from booley.measurement.live_paths import LiveRoot, input_findings, resolved_findings
 from booley.runtime import job_records, runtime_context
 from booley.runtime.handles import register_job
 from booley.runtime.process_group import (
@@ -100,12 +99,9 @@ from booley.runtime.process_group import (
     owned_group_kwargs,
     release_process_group,
 )
-from booley.runtime.project_discovery import discover_project_root, has_git_worktree_marker
+from booley.runtime.project_discovery import has_git_worktree_marker
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
 from booley.targets.flow_names import canonical
-
-if TYPE_CHECKING:
-    from booley.fusesoc.fusesoc_registry import ResolvedTarget
 
 # The Flow's tools run in sessions of their own: SIGINT lets the Flow reap them
 # before this grace period ends and the process group is killed.
@@ -117,14 +113,6 @@ _BOOTSTRAP = (
     "import sys;sys.path.insert(0,sys.argv.pop(1));"
     "from booley.harness.checkout_flow_child import child_main;raise SystemExit(child_main())"
 )
-_PREFLIGHT_BOOTSTRAP = (
-    "import sys;sys.path.insert(0,sys.argv.pop(1));"
-    "from booley.harness.checkout_flow import preflight_main;raise SystemExit(preflight_main())"
-)
-# The preflight's own bound when the request has a timeout: a short Flow budget must
-# not be eaten by the interpreter start and a FuseSoC setup.
-_PREFLIGHT_MIN_S = 60
-_PREFLIGHT_LOG_LINES = 20
 # Bounds of a failed run's excerpt (see :func:`_failure_excerpt`).
 _EXCERPT_LINES = 20
 _EXCERPT_TARGET_CHARS = 500
@@ -296,29 +284,23 @@ def _enclosing_checkout(start: Path, outside: Path) -> Path | None:
     )
 
 
-def _live_roots(main: Path) -> list[LiveRoot]:
-    """The directories that hold uncommitted work, most specific first.
+@dataclass(frozen=True)
+class _LiveRoot:
+    label: str
+    path: Path
 
-    The Booley-issued Sandbox mounts the live working tree at ``/work`` and the Booley
-    Directory at a separate mount, so the tree is not derivable from *main* there; other
-    working trees are not mounted. A hand-written Sandbox's ``/work`` is the live tree only
-    when it is a Git checkout (the image's empty ``WORKDIR`` is not); the others are the Git
-    checkout around *main* or around the caller's working directory, outside the Booley
-    Directory itself. The run is
-    refused there when no such checkout is found, since nothing could be scanned for. A
-    Booley Directory inside an unrelated repository, with the caller outside the live
-    tree, makes that repository the only tree found: a limit of the derivation.
-    """
-    roots = [LiveRoot("Main Booley Directory", main)]
+
+def _live_roots(main: Path) -> list[_LiveRoot]:
+    """The directories that hold uncommitted work, most specific first."""
+    roots = [_LiveRoot("Main Booley Directory", main)]
     if os.environ.get("BOOLEY_DIR"):
-        roots.append(LiveRoot("BOOLEY_DIR", Path(os.environ["BOOLEY_DIR"]).resolve()))
+        roots.append(_LiveRoot("BOOLEY_DIR", Path(os.environ["BOOLEY_DIR"]).resolve()))
     work_dir = Path(sandbox_layout.WORK_DIR)
     if runtime_context.runtime_location() is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
         if not work_dir.is_dir():
             raise CheckoutFlowError(f"no live working tree found: {work_dir} is not mounted")
         trees = [work_dir]
     else:
-        # Only a ``/work`` with a Git marker is a live tree here: the image's is empty.
         derived = [work_dir] if has_git_worktree_marker(work_dir) else []
         derived.extend(
             owner
@@ -331,26 +313,18 @@ def _live_roots(main: Path) -> list[LiveRoot]:
                 "or the working directory"
             )
         trees = list(dict.fromkeys(derived))
-    return [*roots, *(LiveRoot("live working tree", tree) for tree in trees)]
+    return [*roots, *(_LiveRoot("live working tree", tree) for tree in trees)]
 
 
-def _refuse_live_inputs(checkout: Path, roots: list[LiveRoot]) -> None:
-    """Raise when the checkout sits in a live root or one of its inputs reads from one."""
+def _refuse_live_checkout(checkout: Path, roots: list[_LiveRoot]) -> None:
+    """Raise when *checkout* sits inside a live root."""
     for root in roots:
-        # ``_refuse_unsafe`` walks ``.git`` markers, which an empty mounted one escapes.
         if contains(checkout, booley_dir=root.path) is not None:
             raise CheckoutFlowError(f"checkout {checkout} is inside the {root.label} {root.path}")
-    findings = input_findings(checkout, roots)
-    if findings:
-        raise CheckoutFlowError("checkout run refused:\n" + "\n".join(findings))
 
 
-def _pdk_root(roots: list[LiveRoot]) -> Path | None:
-    """The caller's ``PRJ_LIB_DIR``, absolute and symlink-free; raise when it is in a live root.
-
-    Resolved here because the child's working directory is the checkout: a relative
-    value would name another directory there.
-    """
+def _pdk_root(roots: list[_LiveRoot]) -> Path | None:
+    """The caller's ``PRJ_LIB_DIR``, absolute and symlink-free; raise when it is in a live root."""
     value = os.environ.get(PDK_ROOT_ENV)
     if not value:
         return None
@@ -423,160 +397,10 @@ def _launch(
     return process
 
 
-def _run_preflight_child(
-    command: list[str],
-    checkout: Path,
-    environment: dict[str, str],
-    bound_s: float,
-    log_path: Path,
-    target: str,
-) -> None:
-    """Run the preflight child to completion; raise when it cannot start, hangs or fails."""
-    try:
-        with log_path.open("wb") as log:
-            process = subprocess.Popen(
-                command,
-                cwd=checkout,
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                **owned_group_kwargs(),
-            )
-            own_process_group(process)
-    except OSError as exc:
-        raise CheckoutFlowError(
-            f"the preflight of Target {target} could not start: {exc}"
-        ) from exc
-    try:
-        process.wait(timeout=bound_s)
-    except subprocess.TimeoutExpired as exc:
-        _kill(process)
-        raise CheckoutFlowError(
-            f"checkout run refused: the preflight of Target {target} did not finish within {bound_s:g} s"
-        ) from exc
-    except BaseException:  # a caller's Ctrl-C: never leave the preflight running
-        _kill(process)
-        raise
-    finally:
-        release_process_group(process)
-    if process.returncode != 0:
-        tail = "\n".join(
-            log_path.read_text(encoding="utf-8", errors="replace").splitlines()[
-                -_PREFLIGHT_LOG_LINES:
-            ]
-        )
-        raise CheckoutFlowError(
-            f"checkout run refused: the preflight could not resolve Target {target}:\n{tail}"
-        )
-
-
-def _preflight(
-    request: CheckoutFlowRequest,
-    checkout: Path,
-    roots: list[LiveRoot],
-    scratch: Path,
-    environment: dict[str, str],
-) -> None:
-    """Resolve the Target in the measurement environment; raise when it reads a live root."""
-    target = request.target.strip()
-    result_path, log_path = scratch / "preflight.json", scratch / "preflight.log"
-    command = [
-        sys.executable,
-        "-c",
-        _PREFLIGHT_BOOTSTRAP,
-        str(_BOOLEY_SOURCE_ROOT),
-        target,
-        str(scratch / "tmp" / "preflight-build"),
-        str(result_path),
-    ]
-    if request.timeout_s is None:
-        bound_s: float = STANDALONE_TIMEOUT_S
-    else:
-        bound_s = max(request.timeout_s, _PREFLIGHT_MIN_S)
-    _run_preflight_child(command, checkout, environment, bound_s, log_path, target)
-    document = as_dict(json.loads(result_path.read_bytes())) or {}
-    files = document.get("files")
-    if isinstance(files, list):
-        findings = resolved_findings(
-            target,
-            [str(entry) for entry in files],
-            [str(entry) for entry in document.get("cores") or ()],
-            checkout,
-            roots,
-        )
-        if findings:
-            raise CheckoutFlowError("checkout run refused:\n" + "\n".join(findings))
-
-
 def _kill(process: subprocess.Popen[Any]) -> None:
     """End the child's whole process group and reap it."""
     force_group_termination(process, capture_process_group(process))
     process.wait()
-
-
-def _resolved_paths(resolved: ResolvedTarget) -> dict[str, object]:
-    """The paths a resolved Target reads: its files (with include paths) and its core files."""
-    import yaml
-
-    edam = as_dict(yaml.safe_load(resolved.edam_path.read_text(encoding="utf-8"))) or {}
-    cores = as_dict(edam.get("cores")) or {}
-    entries = [as_dict(item) or {} for item in edam.get("files") or ()]
-    include_paths = [str(entry["include_path"]) for entry in entries if entry.get("include_path")]
-    return {
-        "files": [
-            os.path.normpath(resolved.build_root / name)
-            for name in (*(f.name for f in resolved.files), *include_paths)
-        ],
-        "cores": [
-            os.path.normpath(resolved.build_root / str(entry["core_file"]))
-            for entry in (as_dict(item) or {} for item in cores.values())
-            if entry.get("core_file")
-        ],
-    }
-
-
-def _report_resolution_failure(error: Exception) -> int:
-    """Print the preflight's resolution failure; a missing source also names the hook route."""
-    from booley.targets.domain import MissingSourceError
-
-    print(error, file=sys.stderr)
-    if isinstance(error, MissingSourceError):
-        print(_MISSING_SOURCE_HINT, file=sys.stderr)
-    return _START_FAILURE_EXIT_CODE
-
-
-def preflight_main(argv: list[str] | None = None) -> int:
-    """The preflight child: resolve the Target in the cwd and write the paths it reads.
-
-    *argv* is ``<target> <build root> <result file>``. The result is JSON: ``files`` is
-    null when no FuseSoC Target has that name (a Project Flow takes none), else the
-    resolved file paths, and ``cores`` the core files that contributed, both lexical
-    and absolute.
-    """
-    from booley.fusesoc import fusesoc_registry
-    from booley.targets.catalog import TargetCatalog
-    from booley.targets.domain import UnknownTargetError
-
-    target, build_dir, result_file = sys.argv[1:] if argv is None else argv
-    root = discover_project_root(Path.cwd(), explicit_selection=True) or Path.cwd()
-    result: dict[str, object] = {"files": None, "cores": []}
-    try:
-        handle = TargetCatalog.build(root).select(target)
-    except UnknownTargetError:
-        pass
-    except fusesoc_registry.FuseSocError as exc:
-        return _report_resolution_failure(exc)
-    else:
-        try:
-            resolved = fusesoc_registry.resolve_target_handle(
-                handle, build_root=build_dir, export=False
-            )
-        except fusesoc_registry.FuseSocError as exc:
-            return _report_resolution_failure(exc)
-        result = _resolved_paths(resolved)
-    Path(result_file).write_text(json.dumps(result), encoding="utf-8")
-    return 0
 
 
 def _stop(process: subprocess.Popen[Any]) -> None:
@@ -907,13 +731,6 @@ class PreparedCheckoutFlow:
         shutil.rmtree(self.scratch, ignore_errors=True)
 
 
-_MISSING_SOURCE_HINT = (
-    "hint: the measurement checkout holds only the commit's files; an input the Project "
-    "builds reaches it only through the post-setup hook (.booley/hooks/post-setup.*), "
-    "which runs there before this check"
-)
-
-
 def _run_environment(main: Path, scratch: Path, pdk_root: Path | None) -> dict[str, str]:
     """The scrubbed environment of every process that runs in the checkout."""
     return measurement_environment(
@@ -941,9 +758,8 @@ def run_post_setup_hook(checkout: Path, main: Path, *, slug: str, log: Path) -> 
     hook = find_post_setup_hook(checkout)
     if hook is None:
         return
-    # The children repeat this scan, but they run after the hook: no live code may execute.
     roots = _live_roots(main)
-    _refuse_live_inputs(checkout, roots)
+    _refuse_live_checkout(checkout, roots)
     pdk_root = _pdk_root(roots)
     shown = os.path.relpath(hook, checkout)
     print(f"Running post-setup hook {shown} (log: {log})...", file=sys.stderr)
@@ -976,12 +792,11 @@ def prepare_checkout_flow(request: CheckoutFlowRequest) -> PreparedCheckoutFlow:
     checkout, main, report_dir = _refuse_unsafe(request)
     request = replace(request, flow=canonical(request.flow))  # the CLI reports under this name
     roots = _live_roots(main)
-    _refuse_live_inputs(checkout, roots)
+    _refuse_live_checkout(checkout, roots)
     pdk_root = _pdk_root(roots)
     scratch = _prepare_scratch(checkout)
     try:
         environment = _run_environment(main, scratch, pdk_root)
-        _preflight(request, checkout, roots, scratch, environment)
     except BaseException:  # includes a Ctrl-C: the directory must not outlive the run
         shutil.rmtree(scratch, ignore_errors=True)
         raise

@@ -15,7 +15,7 @@ import pytest
 _SOURCE_ROOT = Path(__file__).parents[2] / "src"
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
-PRIVATE_NAME_CEILING = 68
+PRIVATE_NAME_CEILING = 35
 
 # A local name keeps every import target it gets, as in a try/except ImportError fallback.
 _Bindings = dict[str, set[str]]
@@ -186,6 +186,12 @@ def test_private_names_across_modules_stay_at_the_ceiling() -> None:
         ("booley.runtime._codex_backend", None),
         ("booley.runtime._codex_transcript_md", None),
         ("booley.runtime._retry", None),
+        ("booley.runtime.shared_infra", None),
+        ("booley.runtime.image_lifecycle", None),
+        ("booley.runtime.host_docker", None),
+        ("booley.runtime.job_records", None),
+        ("booley.runtime.cpu_budget", None),
+        ("booley.runtime.session_admission", None),
     ],
     ids=[
         "flows-endpoint-reporting",
@@ -210,6 +216,12 @@ def test_private_names_across_modules_stay_at_the_ceiling() -> None:
         "runtime-codex-backend",
         "runtime-codex-transcript-md",
         "runtime-retry",
+        "runtime-shared-infra",
+        "runtime-image-lifecycle",
+        "runtime-host-docker",
+        "runtime-job-records",
+        "runtime-cpu-budget",
+        "runtime-session-admission",
     ],
 )
 def test_private_names_stay_in_their_module(owner: str, user: str | None) -> None:
@@ -218,6 +230,17 @@ def test_private_names_stay_in_their_module(owner: str, user: str | None) -> Non
         f"{site_user}:{line} {name}"
         for site_user, line, name, site_owner in _source_sites()
         if site_owner == owner and user in (None, site_user)
+    ]
+
+    assert sites == []
+
+
+def test_runtime_package_has_no_cross_module_private_name_uses() -> None:
+    """No source module uses a private name owned by any module in ``booley.runtime``."""
+    sites = [
+        f"{site_user}:{line} {name} ({site_owner})"
+        for site_user, line, name, site_owner in _source_sites()
+        if site_owner == "booley.runtime" or site_owner.startswith("booley.runtime.")
     ]
 
     assert sites == []

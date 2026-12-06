@@ -42,10 +42,10 @@ the copy it writes for you to share.
 
 ### Additional Protected Inputs: `[project].protected_inputs`
 
-Booley's own configuration and `.booley/hooks/` are always protected. List your
-own files here when they also shape the result, such as a Makefile a hook runs,
-firmware sources, or
-reference vectors. Booley can't find them from your scripts, so list each one:
+Booley's own configuration files (`booley.toml`, `metrics.toml`, `tests.toml`,
+`reviews.toml`, `pipeline.toml`) and coverage waivers are always flagged in
+Measurement Reports. List your own files here when they also shape the result,
+such as a Makefile a hook runs, firmware sources, or reference vectors:
 
 ```toml
 [project]
@@ -64,7 +64,7 @@ Project Root and use `/` on every host.
 
 Booley rejects an entry that is absolute, contains `..`, a backslash, `[]`,
 `{}`, or `**` joined to other characters (`**.c`), or names a directory without
-the trailing `/`. A Measurement reports edits to the files these entries match.
+the trailing `/`.
 
 Keep build outputs out of the patterns. A build that writes into a protected
 folder counts as an edit, so prefer `firmware/**/*.c` to `firmware/` when

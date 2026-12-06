@@ -87,7 +87,7 @@ def _docker_stdout(argv: list[str]) -> str | None:
     from booley.runtime import session_admission
 
     try:
-        result = run_argv(argv, timeout=session_admission._DOCKER_TIMEOUT_S)
+        result = run_argv(argv, timeout=session_admission.DOCKER_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError):
         return None
     return result.stdout.strip() if result.returncode == 0 else None
@@ -102,11 +102,7 @@ def _probe_container(name: str, read: Callable[..., _T], **options: Any) -> _T |
 
     try:
         return read(
-            docker_runner,
-            "container",
-            name,
-            timeout=session_admission._DOCKER_TIMEOUT_S,
-            **options,
+            docker_runner, "container", name, timeout=session_admission.DOCKER_TIMEOUT_S, **options
         )
     except (docker_cli.InspectError, OSError, subprocess.SubprocessError):
         return None
@@ -927,7 +923,7 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
     return selected, command_env
 
 
-def _probe_command_cwd(container_id: str, cwd: str) -> None:
+def probe_command_cwd(container_id: str, cwd: str) -> None:
     """Refuse a selected Sandbox directory the agent user cannot enter.
 
     Discovery only maps into the issued ``/work`` and ``/booley``

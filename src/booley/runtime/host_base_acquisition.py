@@ -17,12 +17,12 @@ from booley.runtime.docker_capacity import (
     DockerBuildPlan,
     DockerBuildRequest,
     DockerCapacityError,
-    _plan_from_file,
+    plan_from_file,
 )
 from booley.runtime.host_docker import inspect_image_metadata
 from booley.runtime.image_build_contracts import source_image_build_contracts
 from booley.runtime.image_identity import ImageMetadata
-from booley.runtime.image_lifecycle import _prepared_provenance, _source_graph_base
+from booley.runtime.image_lifecycle import runtime_base_provenance_labels
 from booley.runtime.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from booley.runtime.platform_paths import run_captured_bounded
@@ -31,10 +31,9 @@ REFERENCE = "booley-runtime-base:local"
 
 
 def _labels(root: Path) -> dict[str, str]:
-    node, _ = _source_graph_base(
+    return runtime_base_provenance_labels(
         source_image_build_contracts(root), root / "src/booley/data/docker"
     )
-    return _prepared_provenance(node, None)
 
 
 class RuntimeBaseBuildError(RuntimeError):
@@ -209,7 +208,7 @@ def main() -> int:
     parser.add_argument("--current-index", type=int, default=0)
     args = parser.parse_args()
     try:
-        plan = _plan_from_file(args.plan_file, args.current_index)[1] if args.plan_file else None
+        plan = plan_from_file(args.plan_file, args.current_index)[1] if args.plan_file else None
         with host_lifecycle_lock("host runtime-base maintenance"):
             acquire(args.repo.resolve(), rebuild=args.refresh, capacity_plan=plan)
     except (RuntimeError, OSError, ValueError) as exc:

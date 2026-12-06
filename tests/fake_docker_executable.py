@@ -824,7 +824,7 @@ class FakeDocker:
 
         monkeypatch.setattr(  # boundary: runs the Docker CLI; its 30 s deadline cannot elapse here
             host_docker,
-            "_run_docker",
+            "run_docker",
             lambda args, *, timeout=30, executable="docker": self.runner(args, timeout),
         )
 

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
 
-from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
 from booley.flows.sim.record_reports import is_report_link, simulation_record_invocation_lock
@@ -123,7 +123,11 @@ def _advance_ledger(root: Path, selector: str, record: str) -> str | None:
     if latest != record:
         ledger[selector] = (record, latest)
         make_directories(root)
-        atomic_replace_bytes(path, canonical_json_bytes({k: list(v) for k, v in ledger.items()}))
+        atomic_replace_bytes(
+            path,
+            canonical_json_bytes({k: list(v) for k, v in ledger.items()}),
+            durability=Durability.NONE,
+        )
         return latest
     return previous
 

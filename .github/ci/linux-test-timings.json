@@ -1132,7 +1132,6 @@
     "tests/mcp_tools/test_sim_seed_dispatch.py::test_sim_tool_dispatch_refuses_contradictory_seed_requests[arguments4-has more than one '@']": 1.386,
     "tests/mcp_tools/test_specialist_cli_contract.py::test_listing_filters_disabled_and_discovers_project_specialist": 1.263,
     "tests/mcp_tools/test_specialist_cli_contract.py::test_listing_resolves_booley_directory_override": 1.221,
-    "tests/measurement/test_rules_diff.py::test_each_metrics_change_is_classified_with_its_note": 1.69,
     "tests/measurement/test_run_view.py::test_stealth_rules_base_follows_unpushed_main_and_picks_its_base_run": 1.365,
     "tests/presentation/test_heartbeat.py::test_every_standalone_heartbeat_caller_passes_a_style": 4.225,
     "tests/review/test_review_verify.py::test_status_follows_the_stored_runs": 2.27,

@@ -113,7 +113,7 @@ def _require_git(checkout: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _worktree_config_path(checkout: Path) -> Path:
+def worktree_config_path(checkout: Path) -> Path:
     raw_path = _require_git(checkout, "rev-parse", "--git-path", "config.worktree")
     path = Path(raw_path)
     return path if path.is_absolute() else checkout / path
@@ -168,7 +168,7 @@ def apply_git_identity(checkout: Path, identity: GitIdentity) -> None:
         _identity_field({"name": identity.name}, "name", _DEFAULT_NAME),
         _identity_field({"email": identity.email}, "email", _DEFAULT_EMAIL),
     )
-    target = _worktree_config_path(checkout)
+    target = worktree_config_path(checkout)
     staged = _stage_worktree_config(checkout, target, normalized)
     try:
         enabled = _worktree_config_enabled(checkout)

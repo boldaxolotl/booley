@@ -283,6 +283,7 @@ def test_mutation_lock_discards_killed_publication_leftovers(tmp_path: Path) -> 
     item_directory = store.work_item_directory(completed.item_id)
     leftovers = (
         item_directory / ".result.json.x.booley-staged",
+        item_directory / ".result.json.0123456789abcdef.tmp",
         store.root.parent / ".coverage.json.x.booley-staged",
         store.root / ".summary.json.x.tmp",
     )
@@ -293,6 +294,6 @@ def test_mutation_lock_discards_killed_publication_leftovers(tmp_path: Path) -> 
     with store.mutation_lock():
         pass
 
-    assert [path.exists() for path in leftovers] == [False, False, False]
+    assert [path.exists() for path in leftovers] == [False, False, False, False]
     assert unrelated.exists()
     assert (item_directory / "result.json").is_file()
