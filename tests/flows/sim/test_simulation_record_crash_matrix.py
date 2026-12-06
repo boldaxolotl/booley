@@ -26,6 +26,7 @@ from booley.flows.sim.execution.contract import (
     SimulationTargetOutcome,
     SimulationTestOutcome,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import collect_pre_sim_firings
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
@@ -36,7 +37,6 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.record_reports import write_compatibility_projection
 from booley.runtime.supervised_execution import current_supervised_execution
@@ -508,10 +508,10 @@ def _serial_case(root: Path, monkeypatch: pytest.MonkeyPatch, shared: bool):
     launches: list[int] = []
     group = _CrashGroup(build_root, run_log, launches)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: _CrashCatalog(project),
     )
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _CrashExecution(group),  # type: ignore[arg-type,return-value]
     )
@@ -746,11 +746,11 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
     from tests.flows.sim.simulation_record_test_support import _handle
 
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(root / "project")),
     )
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.simulation_target_environment",
+        "booley.flows.sim.execution.record_executor.simulation_target_environment",
         lambda _handle: {},
     )
 
@@ -916,13 +916,13 @@ def _failed_build_case(tmp_path, monkeypatch, failure_path):
         identity="acme:lib:dut:1#sim", project_root=project, selector="sim", eda_tool="icarus"
     )
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     if failure_path.startswith("legacy"):
         status = "spawn_error" if infrastructure else "failed"
         monkeypatch.setattr(
-            "booley.flows.sim.record.serial_execution.run_pre_sim_commands",
+            "booley.flows.sim.execution.record_executor.run_pre_sim_commands",
             lambda _handle, *, test_names, commands, **_kwargs: PreSimEvidence(
                 commands, test_names, status, 0.1, "hook failed", 127 if infrastructure else 7
             ),
@@ -931,7 +931,7 @@ def _failed_build_case(tmp_path, monkeypatch, failure_path):
     execution = SimpleNamespace(
         ordinary_group=lambda *_args: contextmanager(lambda: (yield group))()
     )
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: execution,  # type: ignore[arg-type,return-value]
     )

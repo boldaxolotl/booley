@@ -223,7 +223,7 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
         raise OSError("failed")
 
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.OrdinaryHdlSerialExecutor.execute",
+        "booley.flows.sim.execution.record_executor.SimulationRecordExecutor.execute",
         fail_after_attempts,
     )
 

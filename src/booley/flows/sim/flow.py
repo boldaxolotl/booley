@@ -88,6 +88,7 @@ from .execution import (
     SimulationSelection,
 )
 from .execution.engine import TRACE_CLEANUP_MARGIN_S
+from .execution.record_executor import SimulationRecordExecutor
 from .flow_resume import SimulationRecordResumeMixin
 from .mode import SimulationMode
 from .pre_sim_presentation import pre_sim_integrity_failure, published_pre_sim_outcome
@@ -114,7 +115,6 @@ from .record.flow_planning import (
     plan_coarse_simulation_record,
     plan_ordinary_hdl_simulation_record,
 )
-from .record.serial_execution import OrdinaryHdlSerialExecutor
 from .record_presentation import (
     FailedCoverageTarget,
     coverage_failure_outcome,
@@ -1241,7 +1241,7 @@ class SimulateFlow(
             manifest_published: Callable[[Path], None],
         ) -> SimulationRecordSteps:
             simulation_record = SimulationRecord(
-                OrdinaryHdlSerialExecutor(invoke=self._execute_boundary),
+                SimulationRecordExecutor(invoke=self._execute_boundary),
                 manifest_published=manifest_published,
                 work_item_request=self.work_item_job_request,
             )

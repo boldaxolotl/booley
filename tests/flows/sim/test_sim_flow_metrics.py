@@ -22,8 +22,8 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
-from booley.flows.sim.record.serial_execution import observation_document
 from booley.flows.sim.record.store import SimulationRecordStore
+from booley.flows.sim.record.store_records import observation_document
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationBuildResult, SimulationRunResult
 from tests.flows.sim.simulation_record_test_support import (

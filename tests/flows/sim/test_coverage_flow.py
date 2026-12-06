@@ -1793,8 +1793,8 @@ def _observe_pre_sim_projection(monkeypatch):
 def _owned_coverage_hook_request(tmp_path):
     from booley.flows.sim.record.codec import canonical_json_bytes
     from booley.flows.sim.record.planning import finalize_manifest
-    from booley.flows.sim.record.serial_execution import simulation_attempt
     from booley.flows.sim.record.store import SimulationRecordStore
+    from booley.flows.sim.record.store_records import simulation_attempt
     from tests.flows.sim.simulation_record_test_support import (
         _maximum_hook_selection_plan,
         _request,

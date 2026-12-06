@@ -44,7 +44,7 @@ from .coordinator import (
 )
 from .model import BundleBuildAttempt, SimulationResult, frozen_pre_sim_commands
 from .run_directory import RunDirectory
-from .serial_execution import (
+from .store_records import (
     BUILD_FAILED_REASON,
     PreparedAttempts,
     VerifiedBundle,

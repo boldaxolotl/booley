@@ -12,7 +12,7 @@ import pytest
 
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
-from booley.flows.sim.record import planning, serial_execution
+from booley.flows.sim.record import planning, store_records
 from booley.flows.sim.record.codec import (
     MANIFEST_SCHEMA,
     SimulationRecordIntegrityError,
@@ -452,8 +452,8 @@ def test_serial_result_classifies_simulator_crash_as_design_failure() -> None:
     test = SimulationTestOutcome(
         name="smoke", verdict="crash", passed=False, crashed=True, reason="terminated by signal 11"
     )
-    observation = serial_execution.observation_document(test)
-    assert serial_execution.settled_state([observation]) == "crash"
+    observation = store_records.observation_document(test)
+    assert store_records.settled_state([observation]) == "crash"
     assert observation["execution"] == "crash"
     assert observation["failure_class"] == "design"
     assert observation["functional"] == "not_observed"

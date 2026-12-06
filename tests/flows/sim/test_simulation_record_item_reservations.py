@@ -40,6 +40,7 @@ from booley.flows.sim.build_session import (
     SimulationBuildSession,
     simulation_build_slot,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import capacity, coordinator
 from booley.flows.sim.record.capacity import LeaseLostError, SimulationRecordCapacity
 from booley.flows.sim.record.codec import canonical_json_bytes
@@ -51,7 +52,6 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.model import SimulationRecordManifest, create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots, oom_priority, resource_history
@@ -282,7 +282,7 @@ class _Scenario:
         )
 
     def simulation_record(self) -> SimulationRecord:
-        executor = OrdinaryHdlSerialExecutor(
+        executor = SimulationRecordExecutor(
             invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
             execution_factory=lambda _options: _ObservedExecution(self.state),  # type: ignore[arg-type,return-value]
         )
@@ -332,7 +332,7 @@ def _scenario(
     path.parent.mkdir(parents=True)
     path.write_text(json.dumps({"$schema": SCHEMA, "records": list(history)}), encoding="utf-8")
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(
             select=lambda *_args, **_kwargs: state.handle,
             # A synthesis Job plans its tools from the Target's flow options.
@@ -342,7 +342,7 @@ def _scenario(
     # Private seam: the fake simulators stand in for the Pre-Sim hook runner, which has no public
     # injection point on the executor.
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution._run_hook", lambda *_args, **_kwargs: None
+        "booley.flows.sim.execution.record_executor._run_hook", lambda *_args, **_kwargs: None
     )
     # A fake /proc with no process: ranking never touches the worker's real OOM priority.
     monkeypatch.setattr("booley.runtime.oom_priority.PROC", FakeProc())
