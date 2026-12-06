@@ -12,6 +12,8 @@ import stat
 import sys
 from pathlib import Path
 
+from tests.time_budget import hang_guard_s
+
 _SCRIPT = """#!{python}
 import json, sys, time
 thread = sys.argv[3]
@@ -38,7 +40,7 @@ def write_t3_cli(
 
 
 _SERVER_SCRIPT = """\
-import base64, hashlib, json, os, select, socket, struct, sys, time
+import base64, hashlib, json, os, select, socket, struct, sys, time, urllib.parse
 from pathlib import Path
 
 here = Path(__file__).parent
@@ -57,8 +59,13 @@ def _read_exact(conn, n):
     return bytes(buf)
 
 
-def _handle_ws(conn, headers):
-    if cfg["search"] == "ws-rejected":
+def _handle_ws(conn, target, headers):
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(target).query)
+    if (
+        cfg["search"] == "ws-rejected"
+        or query.get("orchestrationProtocol") != ["2"]
+        or query.get("wsTicket") != ["fake-ticket"]
+    ):
         conn.sendall(b"HTTP/1.1 403 Forbidden\\r\\nContent-Length: 0\\r\\n\\r\\n")
         return
     key = headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -69,7 +76,10 @@ def _handle_ws(conn, headers):
         return
     length = hdr[1] & 0x7F
     if length == 126:
-        length = struct.unpack("!H", _read_exact(conn, 2))[0]
+        ext = _read_exact(conn, 2)
+        if ext is None:
+            return
+        length = struct.unpack("!H", ext)[0]
     mask = _read_exact(conn, 4) if (hdr[1] & 0x80) else None
     raw = _read_exact(conn, length)
     if raw is None:
@@ -78,7 +88,14 @@ def _handle_ws(conn, headers):
         raw = bytes(b ^ mask[i % 4] for i, b in enumerate(raw))
     req = json.loads(raw.decode("utf-8"))
     mode = cfg["search"]
-    if mode == "missing-gnu":
+    if mode == "ws-stall":
+        select.select([conn], [], [], cfg["timeout_s"])
+        return
+    if mode == "ws-close":
+        reason = b"Unauthorized"
+        conn.sendall(struct.pack("!BBH", 0x88, 2 + len(reason), 4001) + reason)
+        return
+    if mode == "missing-gnu" or req.get("tag") != "projects.searchEntries":
         exit_val = {"_tag": "Failure", "cause": [{"_tag": "Fail", "error": {"_tag": "ProjectSearchEntriesError", "failure": "search_index_create_failed", "cause": {"name": "Error", "message": "fff native library not found"}}}]}
     else:
         cwd, q = Path(req["payload"]["cwd"]), req["payload"]["query"]
@@ -90,7 +107,7 @@ def _handle_ws(conn, headers):
 
 
 def _handle_conn(conn):
-    conn.settimeout(5.0)
+    conn.settimeout(cfg["timeout_s"])
     raw = b""
     while b"\\r\\n\\r\\n" not in raw:
         chunk = conn.recv(4096)
@@ -107,6 +124,11 @@ def _handle_conn(conn):
             break
         rest += chunk
     if method == "POST" and target == "/api/auth/browser-session":
+        expected = cfg["pairing"].get("credential") if isinstance(cfg["pairing"], dict) else None
+        posted = json.loads(rest.decode("utf-8")) if rest else {}
+        if cfg["search"] == "auth-rejected" or (expected and posted.get("credential") != expected):
+            conn.sendall(b"HTTP/1.1 401 Unauthorized\\r\\nContent-Length: 0\\r\\n\\r\\n")
+            return
         conn.sendall(b"HTTP/1.1 200 OK\\r\\nSet-Cookie: t3_session=fake; HttpOnly; Path=/\\r\\nContent-Length: 2\\r\\n\\r\\n{}")
     elif method == "POST" and target == "/api/auth/websocket-ticket/rpc":
         body = b'{"ticket":"fake-ticket"}'
@@ -115,7 +137,7 @@ def _handle_conn(conn):
             return
         conn.sendall(f"HTTP/1.1 200 OK\\r\\nContent-Length: {len(body)}\\r\\n\\r\\n".encode() + body)
     elif method == "GET" and target.startswith("/ws"):
-        _handle_ws(conn, headers)
+        _handle_ws(conn, target, headers)
     else:
         conn.sendall(b"HTTP/1.1 404 Not Found\\r\\nContent-Length: 0\\r\\n\\r\\n")
 
@@ -185,6 +207,7 @@ def write_t3_server_cli(
         "show": show,
         "pairing": pairing,
         "search": search,
+        "timeout_s": hang_guard_s(),
     }
     (directory / "t3.json").write_text(json.dumps(config), encoding="utf-8", newline="\n")
     fake = directory / "t3"

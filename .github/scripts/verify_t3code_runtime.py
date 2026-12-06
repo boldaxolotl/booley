@@ -3,10 +3,12 @@
 CI runs this as the Sandbox user with no network inside ``bwave-smoke``. It starts
 ``t3 serve`` on loopback with the installed managed policy, then fails when the
 policy is rejected, the server does not become ready, ``t3 policy show`` does not
-report Booley's policy as in effect, or ``t3 auth pairing create`` stops returning a
-link under the base URL that ``booley session up`` will print. The file named by
-``--policy`` holds the expected values: ``organization``, ``limits`` and optional
-``settings``, each a ``{"value", "locked"}`` entry as T3 Code's policy file writes it.
+report Booley's policy as in effect, ``t3 auth pairing create`` stops returning a
+link under the base URL that ``booley session up`` will print, or an authenticated
+WebSocket ``projects.searchEntries`` request (exercising ``fff-bin-linux-x64-gnu``)
+fails to return the canary file. The file named by ``--policy`` holds the expected
+values: ``organization``, ``limits`` and optional ``settings``, each a
+``{"value", "locked"}`` entry as T3 Code's policy file writes it.
 
 ``verify_t3code_agent_tools.py`` reuses its helpers for the check of the tools T3 Code offers
 Claude and Codex. Standard library only: the image's Python runs it without Booley installed.
@@ -29,6 +31,7 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,6 +45,8 @@ _CANARY_PATH = "rtl/booley_fff_canary.sv"
 _CANARY_QUERY = "booley_fff_canary"
 _LISTENING = re.compile(r"Listening on http://127\.0\.0\.1:(?P<port>\d+)")
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_MAX_WS_HEADER_BYTES = 16384
+_MAX_WS_FRAME_BYTES = 1024 * 1024
 _HEADER = re.compile(r"Managed by (?P<organization>.+) \((?P<path>.+), fingerprint \w+\)\.")
 _SETTING = re.compile(r"\s+(?P<key>\w+) = (?P<value>.+?)(?P<locked> \(locked\))?")
 _LOADED = re.compile(r"The running server \(.*\) loaded this policy\.")
@@ -197,7 +202,21 @@ def _listening_port(log: Path) -> int:
     return int(match["port"])
 
 
-def _ws_ticket(port: int, credential: str) -> str:
+class _FileSearchError(Exception):
+    def __init__(self, step: str, detail: str) -> None:
+        super().__init__(step)
+        self.step = step
+        self.detail = detail
+
+
+def _set_remaining_timeout(sock: socket.socket, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("deadline exceeded")
+    sock.settimeout(remaining)
+
+
+def _ws_ticket(port: int, credential: str, timeout_s: float = _COMMAND_TIMEOUT_S) -> str:
     jar = http.cookiejar.CookieJar()
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}), urllib.request.HTTPCookieProcessor(jar)
@@ -210,7 +229,7 @@ def _ws_ticket(port: int, credential: str) -> str:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with opener.open(req1, timeout=_COMMAND_TIMEOUT_S):
+        with opener.open(req1, timeout=timeout_s):
             pass
         req2 = urllib.request.Request(
             f"{base}/api/auth/websocket-ticket/rpc",
@@ -218,21 +237,22 @@ def _ws_ticket(port: int, credential: str) -> str:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with opener.open(req2, timeout=_COMMAND_TIMEOUT_S) as resp:
+        with opener.open(req2, timeout=timeout_s) as resp:
             payload: Any = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, OSError, ValueError) as exc:
-        fail("T3 Code file search auth failed", str(exc))
+        raise _FileSearchError("T3 Code file search auth failed", str(exc)) from None
     ticket = payload.get("ticket") if isinstance(payload, dict) else None
     if not isinstance(ticket, str) or not ticket:
-        fail("T3 Code file search auth failed", "missing websocket ticket")
+        raise _FileSearchError("T3 Code file search auth failed", "missing websocket ticket")
     return ticket
 
 
-def _ws_read_exact(sock: socket.socket, buf: bytearray, count: int) -> bytes:
+def _ws_read_exact(sock: socket.socket, buf: bytearray, count: int, deadline: float) -> bytes:
     while len(buf) < count:
+        _set_remaining_timeout(sock, deadline)
         chunk = sock.recv(4096)
         if not chunk:
-            fail("T3 Code file search WebSocket closed unexpectedly", "")
+            raise _FileSearchError("T3 Code file search WebSocket closed unexpectedly", "")
         buf.extend(chunk)
     out = bytes(buf[:count])
     del buf[:count]
@@ -252,43 +272,52 @@ def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
     sock.sendall(header + mask + masked)
 
 
-def _ws_recv_frame(sock: socket.socket, buf: bytearray) -> tuple[int, bool, bytes]:
-    hdr = _ws_read_exact(sock, buf, 2)
+def _ws_recv_frame(
+    sock: socket.socket, buf: bytearray, deadline: float
+) -> tuple[int, bool, bytes]:
+    hdr = _ws_read_exact(sock, buf, 2, deadline)
     fin = bool(hdr[0] & 0x80)
     opcode = hdr[0] & 0x0F
     masked = bool(hdr[1] & 0x80)
     length = hdr[1] & 0x7F
     if length == 126:
-        length = struct.unpack("!H", _ws_read_exact(sock, buf, 2))[0]
+        length = struct.unpack("!H", _ws_read_exact(sock, buf, 2, deadline))[0]
     elif length == 127:
-        length = struct.unpack("!Q", _ws_read_exact(sock, buf, 8))[0]
-    mask = _ws_read_exact(sock, buf, 4) if masked else None
-    payload = _ws_read_exact(sock, buf, length)
+        length = struct.unpack("!Q", _ws_read_exact(sock, buf, 8, deadline))[0]
+    if length > _MAX_WS_FRAME_BYTES:
+        raise _FileSearchError("T3 Code file search WebSocket frame too large", str(length))
+    mask = _ws_read_exact(sock, buf, 4, deadline) if masked else None
+    payload = _ws_read_exact(sock, buf, length, deadline)
     if mask is not None:
         payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
     return opcode, fin, payload
 
 
-def _ws_handshake(sock: socket.socket, port: int, ticket: str) -> bytearray:
+def _ws_handshake(sock: socket.socket, port: int, ticket: str, deadline: float) -> bytearray:
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     expected_accept = base64.b64encode(
         hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()
     ).decode("ascii")
+    quoted_ticket = urllib.parse.quote(ticket, safe="")
     request = (
-        f"GET /ws?orchestrationProtocol=2&wsTicket={ticket} HTTP/1.1\r\n"
+        f"GET /ws?orchestrationProtocol=2&wsTicket={quoted_ticket} HTTP/1.1\r\n"
         f"Host: 127.0.0.1:{port}\r\n"
         "Upgrade: websocket\r\n"
         "Connection: Upgrade\r\n"
         f"Sec-WebSocket-Key: {key}\r\n"
         "Sec-WebSocket-Version: 13\r\n\r\n"
     )
+    _set_remaining_timeout(sock, deadline)
     sock.sendall(request.encode("ascii"))
     raw = bytearray()
     while b"\r\n\r\n" not in raw:
+        _set_remaining_timeout(sock, deadline)
         chunk = sock.recv(4096)
         if not chunk:
-            fail("T3 Code file search WebSocket handshake closed", "")
+            raise _FileSearchError("T3 Code file search WebSocket handshake closed", "")
         raw.extend(chunk)
+        if len(raw) > _MAX_WS_HEADER_BYTES and b"\r\n\r\n" not in raw:
+            raise _FileSearchError("T3 Code file search WebSocket handshake headers too large", "")
     sep = raw.index(b"\r\n\r\n")
     head_lines = raw[:sep].decode("utf-8", errors="replace").split("\r\n")
     status_line = head_lines[0] if head_lines else ""
@@ -299,12 +328,55 @@ def _ws_handshake(sock: socket.socket, port: int, ticket: str) -> bytearray:
         for k, v in [line.split(":", 1)]
     }
     if " 101 " not in status_line or headers.get("sec-websocket-accept") != expected_accept:
-        fail("T3 Code file search WebSocket handshake rejected", status_line)
+        raise _FileSearchError("T3 Code file search WebSocket handshake rejected", status_line)
     return bytearray(raw[sep + 4 :])
 
 
-def _ws_search_entries(port: int, ticket: str, project: Path, query: str) -> dict[str, Any]:
-    deadline = time.monotonic() + _COMMAND_TIMEOUT_S
+def _ws_close_detail(payload: bytes) -> str:
+    if len(payload) < 2:
+        return ""
+    code = struct.unpack("!H", payload[:2])[0]
+    reason = payload[2:].decode("utf-8", errors="replace")
+    return f"close {code}: {reason}" if reason else f"close {code}"
+
+
+def _ws_await_reply(sock: socket.socket, buf: bytearray, deadline: float) -> dict[str, Any]:
+    chunks: list[bytes] = []
+    in_text = False
+    while time.monotonic() < deadline:
+        opcode, fin, payload = _ws_recv_frame(sock, buf, deadline)
+        if opcode == 0x9:
+            _set_remaining_timeout(sock, deadline)
+            _ws_send_frame(sock, 0xA, payload)
+            continue
+        if opcode == 0x8:
+            raise _FileSearchError(
+                "T3 Code file search WebSocket closed before reply", _ws_close_detail(payload)
+            )
+        if opcode == 0x1:
+            chunks = [payload]
+            in_text = not fin
+        elif opcode == 0x0 and in_text:
+            chunks.append(payload)
+            in_text = not fin
+        elif opcode < 0x8:
+            chunks.clear()
+            in_text = False
+            continue
+        else:
+            continue
+        if fin:
+            msg: Any = json.loads(b"".join(chunks).decode("utf-8"))
+            chunks.clear()
+            if isinstance(msg, dict) and msg.get("_tag") == "Exit" and msg.get("requestId") == "1":
+                return msg
+    raise TimeoutError("deadline exceeded")
+
+
+def _ws_search_entries(
+    port: int, ticket: str, project: Path, query: str, timeout_s: float = _COMMAND_TIMEOUT_S
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
     request_msg = json.dumps(
         {
             "_tag": "Request",
@@ -314,49 +386,65 @@ def _ws_search_entries(port: int, ticket: str, project: Path, query: str) -> dic
             "headers": [],
         }
     ).encode("utf-8")
-    with socket.create_connection(("127.0.0.1", port), timeout=_COMMAND_TIMEOUT_S) as sock:
-        buf = _ws_handshake(sock, port, ticket)
-        _ws_send_frame(sock, 0x1, request_msg)
-        chunks: list[bytes] = []
-        while time.monotonic() < deadline:
-            sock.settimeout(max(0.1, deadline - time.monotonic()))
-            opcode, fin, payload = _ws_recv_frame(sock, buf)
-            if opcode == 0x9:
-                _ws_send_frame(sock, 0xA, payload)
-                continue
-            if opcode == 0x8:
-                fail("T3 Code file search WebSocket closed before reply", "")
-            if opcode in (0x0, 0x1):
-                chunks.append(payload)
-                if fin:
-                    msg: Any = json.loads(b"".join(chunks).decode("utf-8"))
-                    chunks.clear()
-                    if (
-                        isinstance(msg, dict)
-                        and msg.get("_tag") == "Exit"
-                        and msg.get("requestId") == "1"
-                    ):
-                        return msg
-    fail("T3 Code file search timed out waiting for reply", "")
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout_s) as sock:
+            buf = _ws_handshake(sock, port, ticket, deadline)
+            _set_remaining_timeout(sock, deadline)
+            _ws_send_frame(sock, 0x1, request_msg)
+            return _ws_await_reply(sock, buf, deadline)
+    except TimeoutError:
+        raise _FileSearchError("T3 Code file search timed out waiting for reply", "") from None
+    except (OSError, ValueError) as exc:
+        raise _FileSearchError("T3 Code file search WebSocket error", str(exc)) from None
 
 
-def _check_file_search(project: Path, port: int, credential: str) -> dict[str, Any]:
-    ticket = _ws_ticket(port, credential)
-    reply = _ws_search_entries(port, ticket, project, _CANARY_QUERY)
+def _file_search_detail(detail: str, server: subprocess.Popen[bytes], log: Path) -> str:
+    parts = [detail] if detail else []
+    status = server.poll()
+    if status is not None:
+        parts.append(f"T3 Code exited (exit status {status})")
+    log_text = log.read_text(encoding="utf-8", errors="replace").strip()
+    if log_text:
+        parts.append(log_text)
+    return "\n".join(parts)
+
+
+def _check_file_search(
+    project: Path,
+    port: int,
+    credential: str,
+    server: subprocess.Popen[bytes],
+    log: Path,
+    timeout_s: float = _COMMAND_TIMEOUT_S,
+) -> dict[str, Any]:
+    try:
+        ticket = _ws_ticket(port, credential, timeout_s=timeout_s)
+        reply = _ws_search_entries(port, ticket, project, _CANARY_QUERY, timeout_s=timeout_s)
+    except _FileSearchError as exc:
+        fail(exc.step, _file_search_detail(exc.detail, server, log))
     exit_obj: Any = reply.get("exit")
     if not isinstance(exit_obj, dict) or exit_obj.get("_tag") != "Success":
-        fail("T3 Code file search failed", json.dumps(reply, sort_keys=True))
+        fail(
+            "T3 Code file search failed",
+            _file_search_detail(json.dumps(reply, sort_keys=True), server, log),
+        )
     value: Any = exit_obj.get("value")
     raw_entries: Any = value.get("entries") if isinstance(value, dict) else None
     if not isinstance(raw_entries, list):
-        fail("T3 Code file search returned invalid entries", json.dumps(reply, sort_keys=True))
+        fail(
+            "T3 Code file search returned invalid entries",
+            _file_search_detail(json.dumps(reply, sort_keys=True), server, log),
+        )
     paths = sorted(
         entry["path"]
         for entry in raw_entries
         if isinstance(entry, dict) and isinstance(entry.get("path"), str)
     )
     if _CANARY_PATH not in paths:
-        fail(f"T3 Code file search did not find {_CANARY_PATH}", json.dumps(paths))
+        fail(
+            f"T3 Code file search did not find {_CANARY_PATH}",
+            _file_search_detail(json.dumps(paths), server, log),
+        )
     return {"query": _CANARY_QUERY, "entries": paths}
 
 
@@ -365,6 +453,7 @@ def main() -> int:
     default_policy = Path(__file__).parents[2] / "src/booley/data/docker/t3code-policy.json"
     parser.add_argument("--policy", type=Path, default=default_policy)
     parser.add_argument("--ready-timeout", type=float, default=120)
+    parser.add_argument("--search-timeout", type=float, default=_COMMAND_TIMEOUT_S)
     parser.add_argument("--evidence", type=Path)
     args = parser.parse_args()
     policy = json.loads(args.policy.read_text(encoding="utf-8"))
@@ -387,7 +476,14 @@ def main() -> int:
                     f"T3 Code exited during the checks (exit status {server.poll()})",
                     log.read_text(encoding="utf-8", errors="replace"),
                 )
-            file_search = _check_file_search(root / "project", _listening_port(log), credential)
+            file_search = _check_file_search(
+                root / "project",
+                _listening_port(log),
+                credential,
+                server,
+                log,
+                timeout_s=args.search_timeout,
+            )
             if server.poll() is not None:
                 fail(
                     f"T3 Code exited during the checks (exit status {server.poll()})",

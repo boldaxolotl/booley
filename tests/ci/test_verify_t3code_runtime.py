@@ -110,10 +110,20 @@ _WITHOUT_CONNECT = {k: v for k, v in _LIMITS.items() if k != "connect"}
         pytest.param({"pairing": "not json"}, "did not print a JSON object", id="pairing-text"),
         pytest.param({"pairing": "[1]"}, "did not print a JSON object", id="pairing-list"),
         pytest.param(
+            {"pairing": {**_PAIRING, "credential": ""}},
+            "credential",
+            id="pairing-empty-credential",
+        ),
+        pytest.param(
             {"search": "missing-gnu"}, "fff native library not found", id="search-missing-gnu"
         ),
         pytest.param({"search": "empty"}, "booley_fff_canary.sv", id="search-empty"),
         pytest.param({"search": "ws-rejected"}, "file search", id="search-ws-rejected"),
+        pytest.param(
+            {"search": "auth-rejected"}, "file search auth failed", id="search-auth-rejected"
+        ),
+        pytest.param({"search": "ws-close"}, "close 4001: Unauthorized", id="search-ws-close"),
+        pytest.param({"search": "ws-stall"}, "timed out waiting for reply", id="search-ws-stall"),
     ],
 )
 def test_t3code_runtime_check(tmp_path: Path, fake: dict[str, Any], failure: str) -> None:
@@ -138,9 +148,21 @@ def test_t3code_runtime_check(tmp_path: Path, fake: dict[str, Any], failure: str
         "TMPDIR": str(tmp_path),
     }
 
+    extra_args: list[str] = []
+    if fake.get("serve") == "hang":
+        extra_args += ["--ready-timeout", f"{scaled(2):g}"]
+    if fake.get("search") == "ws-stall":
+        extra_args += ["--search-timeout", f"{scaled(0.5):g}"]
     result = run_bounded_child(
-        [sys.executable, str(_SCRIPT), "--policy", str(policy), "--evidence", str(evidence)]
-        + (["--ready-timeout", f"{scaled(2):g}"] if fake.get("serve") == "hang" else []),
+        [
+            sys.executable,
+            str(_SCRIPT),
+            "--policy",
+            str(policy),
+            "--evidence",
+            str(evidence),
+            *extra_args,
+        ],
         env=env,
     )
 
