@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 from booley.runtime.images import image_inspection, project_image
 from booley.runtime.images._capacity import (
@@ -28,7 +28,6 @@ from booley.runtime.images.build_stamp import (
     resolve_build_commit,
     validate_development_wheel_inputs,
 )
-from booley.runtime.images.image_identity import Comparison
 from booley.runtime.images.image_identity import Status as IdentityStatus
 from booley.runtime.images.image_lifecycle import (
     TAG_RETAINED,
@@ -51,12 +50,17 @@ from booley.runtime.images.image_lifecycle import (
 from booley.runtime.images.image_provenance import ImageProvenanceError, is_local_image_id
 from booley.runtime.images.project_image import (
     DockerImageError,
-    HostMemory,
     NativeDependencyRequest,
     base_image_packages,
     curated_overrides,
     inspect_native_dependencies,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from booley.runtime.images.image_identity import Comparison
+    from booley.runtime.images.project_image import HostMemory
 
 
 def probe_docker_host_memory(image: str) -> HostMemory:

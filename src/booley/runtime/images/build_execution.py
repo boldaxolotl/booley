@@ -268,7 +268,14 @@ def _size_to_gb(size: str) -> float:
 def _report_build_cache(
     prune_hint_gb: float = 10.0, *, reporter: ImageBuildReporter | None = None
 ) -> None:
-    """Report the docker build-cache size after a build so it can't balloon silently."""
+    """Report the docker build-cache size after a build so it can't balloon silently.
+
+    A first sandbox build leaves a large builder cache — Ibex onboarding saw
+    ~29 GB, which filled the disk and killed a running synth (SETUP-24). init
+    does not prune automatically (the cache may be shared with other projects/
+    images), but it surfaces the size and hints at ``docker builder prune`` once
+    it grows past a threshold so the growth is visible rather than a surprise.
+    """
     active = _active_reporter(reporter)
     try:
         result = run_captured_bounded(
@@ -308,6 +315,18 @@ def _wheel_build_stamp(booley_root: Path, *, preserve_stamp: bool):
     return contextlib.nullcontext(commit)
 
 
+def _clean_wheel_staging(build_dir: Path, dist_dir: Path) -> None:
+    """Remove stale build and wheel staging outputs before building a wheel."""
+    # setuptools incrementally reuses build/lib. Package moves otherwise
+    # leave deleted modules in the next wheel after a package move.
+    shutil.rmtree(build_dir, ignore_errors=True)
+    # Docker COPY and pip both expand this glob. A wheel from an older
+    # Booley version would therefore make pip resolve two explicit
+    # versions of the same package and fail with ResolutionImpossible.
+    for wheel in dist_dir.glob(_WHEEL_GLOB):
+        wheel.unlink()
+
+
 def _docker_build_wheel(
     booley_root: Path,
     *,
@@ -323,9 +342,11 @@ def _docker_build_wheel(
     try:
         with _wheel_build_stamp(booley_root, preserve_stamp=preserve_stamp) as commit:
             active.info(f"  build commit: {commit or '<unknown — not a git checkout>'}")
-            shutil.rmtree(build_dir, ignore_errors=True)
-            for wheel in dist_dir.glob(_WHEEL_GLOB):
-                wheel.unlink()
+            _clean_wheel_staging(build_dir, dist_dir)
+            # -P keeps the repo-root ``build/`` setuptools artifact dir from
+            # shadowing the pypa ``build`` module (cwd is prepended to sys.path
+            # for ``-m`` otherwise, and the failure mode is a stale wheel being
+            # silently reused by the docker COPY layer on the next image build).
             subprocess.run(
                 [sys.executable, "-P", "-m", "build", "--wheel", "--outdir", str(dist_dir)],
                 cwd=str(booley_root),
@@ -361,6 +382,11 @@ def _report_wheel_failure(
     """Explain a failed wheel build, then raise the lifecycle's error."""
     active = _active_reporter(reporter)
     active.err(f"wheel build failed: {exc}")
+    # A bare exit status is undebuggable (F-4) — surface the EDA tool's own
+    # words. BOTH streams: pypa ``build`` writes its progress log *and* the
+    # actual diagnosis to STDOUT and leaves stderr empty, so a stderr-only
+    # report showed one useless "Creating isolated environment" line and hid
+    # the real cause (fpu F-1). The common failures get their exact fix named.
     stdout = (getattr(exc, "stdout", "") or "").strip()
     stderr = (getattr(exc, "stderr", "") or "").strip()
     combined = "\n".join(part for part in (stdout, stderr) if part)
@@ -369,6 +395,9 @@ def _report_wheel_failure(
     if "No module named build" in combined or isinstance(exc, FileNotFoundError):
         active.hint("pip install build   (or: pip install -e '.[dev]')")
     elif "ensurepip is not available" in combined:
+        # Debian/Ubuntu split venv out of the interpreter package; ``build``
+        # needs it to make its isolated environment. The version must match the
+        # interpreter running init, not the distro default.
         pyver = f"{sys.version_info.major}.{sys.version_info.minor}"
         active.hint(f"sudo apt install python{pyver}-venv   (matches this interpreter)")
         active.hint("or: pip install build && python -m build --wheel --no-isolation")
@@ -392,6 +421,10 @@ def _docker_build_command(spec: _DockerBuildSpec) -> list[str]:
         if spec.network != "none":
             raise ValueError("unsupported layout build network")
         build_cmd += ["--network", "none", "--pull=false"]
+    # A refresh must not discard Docker's layer cache.  The current wheel COPY
+    # invalidates Booley's own layers, while changed Dockerfile inputs invalidate
+    # their normal descendants.  Keeping earlier EDA-tool layers is what makes an
+    # explicit refresh practical instead of another cold 20-60 minute build.
     if spec.parent_artifact:
         build_cmd += _local_parent_label_args(spec.parent_artifact)
     for name, value in spec.labels:

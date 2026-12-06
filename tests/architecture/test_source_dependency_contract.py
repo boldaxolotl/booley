@@ -1118,18 +1118,25 @@ def test_images_subpackage_owns_image_modules_behind_narrow_facade(
     missing = [name for name in exported if not hasattr(package, name)]
     assert not missing, f"{_IMAGES_PREFIX} __all__ names missing: {missing}"
 
+    public_names = frozenset(exported)
     external_internal_imports = [
         f"{dep.source} -> {dep.target} ({dep.path.name}:{dep.line})"
         for dep in production_source.dependencies
         if not (dep.source == _IMAGES_PREFIX or dep.source.startswith(f"{_IMAGES_PREFIX}."))
-        and dep.target.startswith(f"{_IMAGES_PREFIX}.")
+        and (
+            dep.target.startswith(f"{_IMAGES_PREFIX}.")
+            or (
+                dep.target == _IMAGES_PREFIX
+                and any(name not in public_names for name in dep.names)
+            )
+        )
     ]
     assert not external_internal_imports, (
-        f"Production code imports internal {_IMAGES_PREFIX} submodules: "
+        f"Production code imports internal {_IMAGES_PREFIX} submodules or non-facade names: "
         f"{external_internal_imports}"
     )
 
-    test_internal = _files_importing_internal_images_submodules(_TESTS_ROOT, frozenset(exported))
+    test_internal = _files_importing_internal_images_submodules(_TESTS_ROOT, public_names)
     unexpected_tests = sorted(test_internal - _IMAGES_TEST_SUBMODULE_ALLOWLIST)
     assert not unexpected_tests, (
         f"Tests import internal {_IMAGES_PREFIX} submodules outside allowlist: {unexpected_tests}"
