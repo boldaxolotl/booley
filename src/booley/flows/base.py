@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 from urllib.parse import urlsplit
@@ -28,7 +28,7 @@ from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
 from booley.evidence.acceptance import PairedProjectBaseline
-from booley.flows import job_resources
+from booley.flows import builtin_cli, endpoint_cli, endpoint_reporting, job_resources
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.cli_selection import CliInvocation
@@ -37,11 +37,7 @@ from booley.flows.endpoint_state import EndpointState
 from booley.flows.invocation import requested_timeout_ms, resolve_timeout_ms
 from booley.flows.job_estimates import JobRequest
 from booley.flows.job_resources import JobResourceMonitor
-from booley.flows.prepared_invocation import (
-    OrdinaryRunInvocation,
-    PreparedInvocation,
-    TargetSelectionInvocation,
-)
+from booley.flows.prepared_invocation import OrdinaryRunInvocation, PreparedInvocation
 from booley.flows.request import FlowRequest
 from booley.fusesoc.stealth_cores import sweep_leftovers
 from booley.runtime import runtime_context
@@ -535,6 +531,29 @@ class BooleyFlow(FlowMechanics, EndpointContext):
 RequestT = TypeVar("RequestT", bound=FlowRequest)
 
 
+@dataclass(frozen=True)
+class TargetSelectionInvocation(PreparedInvocation):
+    """A built-in Flow run over the Target selection resolved during preparation."""
+
+    flow: BuiltinFlow
+    selection: PreparedTargetSelection | None
+    run_endpoint: Callable[[], EndpointOutcome]
+
+    def run(self, admission: object | None) -> EndpointOutcome:  # noqa: ARG002 — implements PreparedInvocation.run
+        return self.run_endpoint()
+
+    def _selected_handles(self) -> tuple[TargetHandle, ...]:
+        """The prepared Targets, or none when the invocation no longer matches them."""
+        args = self.flow.args
+        if self.selection is not None and self.selection.matches(args.work_dir, args.target):
+            return self.selection.handles
+        return ()
+
+    def job_requests(self) -> tuple[JobRequest, ...] | None:
+        handles = self._selected_handles()
+        return self.flow.memory_job_requests(handles) if handles else None
+
+
 class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
     """Invocation seam shared only by Booley's five shipped Flows.
 
@@ -545,6 +564,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
 
     request_type: ClassVar[type[FlowRequest]] = FlowRequest
     argument_adapter: ClassVar[type[BuiltinArguments]] = BuiltinArguments
+    owns_cli_logging: ClassVar[bool] = True
     # The in-process caller's explicit CLI origin and outer Project; None reads the env marker.
     _cli_invocation: CliInvocation | None = None
 
@@ -616,10 +636,8 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         self._prepared_target_selection = selection
         self.set_report_targets([handle.selector for handle in selection.handles])
         if selection.automatic:
-            from booley.flows.endpoint_reporting import automatic_target_notice
-
             self.args.target = selection.target_arg
-            self._automatic_target_notice = automatic_target_notice(
+            self._automatic_target_notice = endpoint_reporting.automatic_target_notice(
                 self.name, selection.target_arg
             )
         return None
@@ -715,9 +733,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         return PairedProjectBaseline.standalone()
 
     def parse_args(self, argv: list[str] | None = None) -> RequestT:
-        from booley.flows.builtin_cli import parse_request
-
-        self._start_invocation(parse_request(self, argv))
+        self._start_invocation(builtin_cli.parse_request(self, argv))
         return self.args
 
     def begin_invocation(self) -> None:
@@ -731,28 +747,20 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
 
     def execute(self, request: RequestT) -> ExecutionResult:
         """Execute typed input through a fresh, transport-independent invocation."""
-        from dataclasses import replace
-
-        from booley.flows.endpoint_cli import apply_environment
-
         if not isinstance(request, self.request_type):
             raise TypeError(f"{self.name} requires {self.request_type.__name__}")
         self._start_invocation(replace(request))
-        apply_environment(self._args, self.endpoint_kind)
+        endpoint_cli.apply_environment(self._args, self.endpoint_kind)
         return self.execute_prepared()
 
     def execute_cli(self, argv: list[str] | None = None) -> ExecutionResult:
-        from booley.flows.builtin_cli import execute_cli
-
-        return execute_cli(self, argv)
+        return builtin_cli.execute_cli(self, argv)
 
     def main(self, argv: list[str] | None = None) -> int:
         return self.execute_cli(argv).exit_code
 
     def cli(self) -> None:
-        from booley.flows.endpoint_cli import cli
-
-        cli(self)
+        endpoint_cli.cli(self)
 
     default_timeout: ClassVar[int] = 600
     # True when the timeout budget is the whole run's, not each work unit's.

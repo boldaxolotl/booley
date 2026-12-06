@@ -27,19 +27,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
             "booley.core.private_store",
         )
     ),
-    frozenset(
-        (
-            "booley.flows.base",
-            "booley.flows.builtin_cli",
-            "booley.flows.endpoint_admission",
-            "booley.flows.endpoint_cli",
-            "booley.flows.endpoint_context",
-            "booley.flows.endpoint_reporting",
-            "booley.flows.endpoint_session",
-            "booley.flows.endpoint_state",
-            "booley.flows.prepared_invocation",
-        )
-    ),
     frozenset(("booley.flows.mutation.flow", "booley.flows.mutation.memory_claims")),
     frozenset(("booley.flows.sim.config", "booley.flows.sim.record.own_run_directory")),
     frozenset(("booley.flows.sim.coverage_invocation", "booley.flows.sim.coverage_provenance")),

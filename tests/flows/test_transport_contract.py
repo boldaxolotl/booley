@@ -47,6 +47,18 @@ def test_standalone_cli_wires_utc_formatter(monkeypatch):
     record.created = 1_790_341_637.0
     assert handler.format(record) == "2026-09-25T13:07:17Z [booley.flow] INFO: event"
 
+    configured.clear()
+
+    class _ProbeBuiltin(LintFlow):
+        def main(self, argv=None):
+            return 0
+
+    with pytest.raises(SystemExit) as builtin_exc:
+        _ProbeBuiltin().cli()
+
+    assert builtin_exc.value.code == 0
+    assert configured == {}
+
 
 def test_complete_builtin_schema_is_compatible():
     expected = json.loads((Path(__file__).parent / "fixtures/builtin_schemas.json").read_text())

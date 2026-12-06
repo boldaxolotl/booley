@@ -25,9 +25,9 @@ from booley.core.directories import safe_rmtree
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext, AdmissionGate, AdmissionIdentityError
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.endpoint_state import EndpointState
 from booley.flows.fpga.flow import FpgaImplFlow
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots, resource_history
@@ -141,7 +141,7 @@ def _build_harness(kind: str, runtime: Path, monkeypatch: pytest.MonkeyPatch) ->
     else:
 
         def prepare() -> None:
-            from booley.flows.prepared_invocation import TargetSelectionInvocation
+            from booley.flows.base import TargetSelectionInvocation
             from tests.flows.invocation_doubles import prepare_as
 
             prepare_as(monkeypatch, flow, TargetSelectionInvocation(flow, None, run))
@@ -536,7 +536,7 @@ def _target_selection(
     flow: Any, work_dir: Path, *names: str, drivable_by: str = "synth"
 ) -> PreparedExecution:
     """The preparation of *flow* as a Target-selection invocation over the Targets *names*."""
-    from booley.flows.prepared_invocation import TargetSelectionInvocation
+    from booley.flows.base import TargetSelectionInvocation
     from tests.target_test_support import make_target_handle
 
     handles = tuple(make_target_handle(work_dir, n, drivable_by=(drivable_by,)) for n in names)
@@ -672,8 +672,8 @@ def test_memory_admission_survives_a_budget_it_cannot_compute(
 def test_over_budget_job_result_carries_the_memory_warning(
     harness: _Harness, memory_runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from booley.flows.base import TargetSelectionInvocation
     from booley.flows.job_estimates import JobRequest
-    from booley.flows.prepared_invocation import TargetSelectionInvocation
     from booley.flows.sim.record_invocation import SimulationRecordInvocation
 
     # A 2,000 MiB peak is a 2,500 MiB estimate against the 1,000 MiB budget.
@@ -1129,8 +1129,8 @@ def _requeue_harness(
     kind: str, memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> _Harness:
     """A harness whose Job is sized from the Resource History: 400 MiB, reserving 500 MiB."""
+    from booley.flows.base import TargetSelectionInvocation
     from booley.flows.job_estimates import JobRequest
-    from booley.flows.prepared_invocation import TargetSelectionInvocation
     from booley.flows.sim.record_invocation import SimulationRecordInvocation
 
     _seed_history(memory_runtime, ("demo", 400))
