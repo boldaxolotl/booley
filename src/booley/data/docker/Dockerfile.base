@@ -209,15 +209,21 @@ RUN printf 'Acquire::Check-Date "false";\n' > /etc/apt/apt.conf.d/99-tolerate-cl
 
 # Development support intentionally stops at the native C/C++ toolchain and
 # headers needed by project and Verilator builds. The remaining packages are
-# the audited runtime closure for OpenROAD, Yosys, Icarus, Python, and Booley.
+# the audited runtime closure for OpenROAD (its directly NEEDED X11/xcb/dbus/
+# fontconfig/xkbcommon libraries; OR-Tools/Qt5/OpenGL/yaml-cpp/pixman are
+# statically linked), Yosys, Icarus, Python, Booley, and host-provisioned
+# Vivado (libpixman-1-0, libudev1, locales).
 RUN echo ">>> Installing minimal runtime dependencies and Python 3.14..." \
     && apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates ccache curl file g++ gcc git gnu-coreutils jq locales make \
         ripgrep time unzip xz-utils zlib1g-dev \
         libbz2-1.0 libffi8 libgomp1 liblz4-dev libpixman-1-0 libpython3.14 \
-        libreadline8t64 libtcl8.6 libudev1 libyaml-cpp0.8 tcl tcllib zlib1g \
-        libgl1 libopengl0 libqt5charts5 libqt5core5t64 libqt5gui5t64 \
-        libqt5widgets5t64 libxcb-cursor0 qt5-image-formats-plugins \
+        libreadline8t64 libtcl8.6 libudev1 tcl tcllib zlib1g \
+        libdbus-1-3 libfontconfig1 libice6 libsm6 libx11-6 libx11-xcb1 \
+        libxcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+        libxcb-randr0 libxcb-render0 libxcb-render-util0 libxcb-shape0 \
+        libxcb-shm0 libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xkb1 \
+        libxkbcommon0 libxkbcommon-x11-0 \
         python3.14 python3.14-dev python3.14-venv python3-pip \
     && locale-gen en_US.UTF-8 \
     && rm -rf /var/lib/apt/lists/* \
@@ -247,20 +253,24 @@ COPY --from=eda-artifacts /usr/local/share/man/man1/iverilog* /usr/local/share/m
 COPY --from=eda-artifacts /usr/local/share/man/man1/verilator* /usr/local/share/man/man1/
 
 # OpenROAD — physical synthesis: placement, buffering/sizing, and estimated
-# wire RC. The binary remains byte-identical to the digest-pinned builder. Its
-# runtime receives only the OR-Tools library closure, not its 177 MB development
-# headers, examples, executables, or CMake metadata.
+# wire RC. The binary remains byte-identical to the digest-pinned builder and
+# statically links OR-Tools, Qt5, OpenGL, yaml-cpp, and pixman, so /opt/or-tools
+# is omitted from the Sandbox Image.
 ARG OPENROAD_VERSION=26Q4
 ARG OPENROAD_SOURCE_REF
 ARG OPENROAD_BINARY_VERSION=26Q3-2927-gc4d317e4fa
 ARG OPENROAD_SOURCE_SENTINEL_SHA256=8f72ff3a40bf361df9eee1d4a6ecf163285ebabca3d49c0f8eb958810f65a590
 COPY --from=openroad-artifacts /OpenROAD/build/bin/openroad /usr/bin/openroad
-COPY --from=openroad-artifacts /opt/or-tools/lib/ /opt/or-tools/lib/
 COPY --from=openroad-artifacts /OpenROAD/LICENSE /usr/local/share/doc/openroad/LICENSE
 COPY --from=openroad-artifacts /OpenROAD/src/sta/LICENSE /usr/local/share/doc/openroad/OpenSTA-LICENSE
 COPY --from=openroad-artifacts /tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz /usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz
 COPY src/booley/data/docker/openroad-source-manifest.json /usr/local/share/doc/openroad/source-manifest.json
 RUN echo ">>> Verifying OpenROAD ${OPENROAD_VERSION} (${OPENROAD_SOURCE_REF})..." \
+    && test ! -e /opt/or-tools \
+    && for bin in /usr/bin/openroad /usr/local/bin/yosys /usr/local/bin/iverilog /usr/local/bin/vvp /usr/local/bin/verilator_bin; do \
+        out="$(ldd "$bin" 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }; \
+        if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; \
+    done \
     && test "$(/usr/bin/openroad -version | xargs)" = "${OPENROAD_BINARY_VERSION}" \
     && test "$(tar -xJOf "/usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz" \
         ./src/rsz/src/Resizer.tcl | sha256sum | awk '{print $1}')" = \
@@ -334,7 +344,7 @@ ARG CHROME_HEADLESS_SHELL_VERSION=157.0.8103.78
 ARG CHROME_HEADLESS_SHELL_SHA256=f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 \
-        libnspr4 libnss3 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+        libgbm1 libnspr4 libnss3 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
     && rm -rf /var/lib/apt/lists/*
 RUN echo ">>> Installing chrome-headless-shell ${CHROME_HEADLESS_SHELL_VERSION}..." \
     && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_HEADLESS_SHELL_VERSION}/linux64/chrome-headless-shell-linux64.zip" \
@@ -569,6 +579,9 @@ ENV CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=7200000
 
 # The stable image must never accidentally acquire candidate application code.
 RUN python -c 'import importlib.util; assert importlib.util.find_spec("booley") is None' \
+    && test ! -e /opt/or-tools \
+    && { out="$(ldd /opt/chrome-headless-shell/chrome-headless-shell 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }; \
+        if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; } \
     && yosys -V \
     && iverilog -V \
     && verilator --version \

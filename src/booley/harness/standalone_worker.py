@@ -1,7 +1,7 @@
 """The detached Standalone Job worker: ``python -m booley.harness.standalone_worker <kind> ...``.
 
 Kind: ``standalone <booley_dir> <run_id>`` runs the Flow or Specialist request
-:func:`submit` wrote beside the Job's ``job.log``. The worker stamps
+:func:`booley.harness.standalone_job.submit` wrote beside the Job's ``job.log``. The worker stamps
 the submitter's pid-less record and writes the terminal state like a shell run.
 A Specialist runs with its worktree's agent settings and a transcript directory
 beside ``job.log``.
@@ -11,104 +11,29 @@ waits for admission.
 
 from __future__ import annotations
 
-import contextlib
 import io
 import json
 import os
-import re
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
 from booley.config.settings import set_agent_settings, worktree_agent_settings
-from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.boundary import BoundaryError, require_dict, require_list, require_str
-from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.harness.standalone_job import (
     RUN_ID_ENV,
-    STANDALONE_TIMEOUT_S,
     StandaloneJob,
-    checkout_report_root,
-    standalone_jobs_dir,
-    standalone_log_path,
     standalone_request_path,
     standalone_transcript_dir,
 )
-from booley.runtime import detached_job, job_records
-from booley.runtime.handles import register_job
 from booley.runtime.heartbeat import reaper_heartbeat
 
 _KINDS = frozenset({"flow", "specialist"})
-# The Dashboard shows only Jobs whose endpoint matches this pattern.
-_ENDPOINT_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
-_FALLBACK_STEM = "standalone"
 _PARENT_WATCHDOG_ENV = "BOOLEY_PARENT_WATCHDOG"
 _START_FAILURE_EXIT_CODE = 2
 # Far below any useful host idle timeout (2 h by default, any positive
 # number of seconds allowed) and still only one tiny file write per tick.
 _JOB_HEARTBEAT_SECONDS = 10
 _USAGE = "usage: standalone_worker standalone <booley_dir> <run_id>"
-
-
-@dataclass(frozen=True)
-class StandaloneRequest:
-    """One Flow or Specialist run: ``booley <kind> <name> *argv`` typed in *worktree*."""
-
-    worktree: Path
-    kind: str
-    name: str
-    argv: tuple[str, ...] = ()
-
-
-def submit(booley_dir: Path, request: StandaloneRequest) -> str:
-    """Run *request* as a detached Standalone Job and return its ``run_id``.
-
-    The caller may exit at once. A start failure (bad request, unknown Flow,
-    missing worktree) leaves a ``failed`` record with the reason in ``job.log``;
-    ``OSError`` is raised only when the record itself cannot be written.
-    """
-    # One validated stem names both run and endpoint, so a bad name still
-    # yields a Job the Dashboard can list as failed.
-    stem = request.name if _ENDPOINT_PATTERN.fullmatch(request.name) else _FALLBACK_STEM
-    run_id = job_records.make_run_id(stem, compact_utc_now(), 1)
-    log_path = standalone_log_path(booley_dir, run_id)
-    document = {
-        "worktree": str(request.worktree),
-        "kind": request.kind,
-        "name": request.name,
-        "argv": list(request.argv),
-    }
-    record = job_records.JobRecord(
-        run_id=run_id,
-        endpoint=stem,
-        started_at=utc_now_rfc3339(),
-        timeout_s=STANDALONE_TIMEOUT_S,
-        argv=["booley", request.kind, request.name, *request.argv],
-        work_dir=str(request.worktree),
-        report_root=checkout_report_root(request.worktree),
-    )
-    atomic_replace_bytes(
-        standalone_request_path(booley_dir, run_id), json.dumps(document).encode("utf-8")
-    )
-    jobs_root = standalone_jobs_dir(booley_dir)
-    job_records.write_record_strict(record, jobs_root)
-    register_job(booley_dir, run_id, stem)
-    try:
-        detached_job.spawn(
-            detached_job.worker_command("standalone", str(booley_dir), run_id),
-            log_path,
-            jobs_root=jobs_root,
-            run_id=run_id,
-        )
-    except OSError as exc:
-        # Best effort: an unwritable log must not stop the record turning failed.
-        with contextlib.suppress(OSError), log_path.open("ab") as log:
-            log.write(f"Standalone Job not started: {exc}\n".encode())
-        record.status = job_records.STATUS_FAILED
-        record.exit_code = _START_FAILURE_EXIT_CODE
-        record.ended_at = utc_now_rfc3339()
-        job_records.write_record(record, jobs_root)
-    return run_id
 
 
 def _start_request(request_path: Path, transcript_dir: Path) -> int:

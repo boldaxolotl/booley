@@ -531,11 +531,13 @@ def _stage_openroad_runtime(
     PathToolFake(lbin, "yosys").answer("-p", "help read_slang")
     PathToolFake(lbin, "iverilog").answer("-V")
     PathToolFake(lbin, "verilator").answer("--version")
+    PathToolFake(lbin, "ldd").answer(stdout="libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x0)\n")
     (lbin / "python3").symlink_to(sys.executable)
     sha = hashlib.sha256((src / "src/rsz/src/Resizer.tcl").read_bytes()).hexdigest()
     cmd = (
-        verify_run.replace("/usr/bin/openroad", str(ubin / "openroad"))
-        .replace("/usr/local/bin/openroad", str(lbin / "openroad"))
+        verify_run.replace("/opt/or-tools", str(tmp_path / "root/opt/or-tools"))
+        .replace("/usr/bin/openroad", str(ubin / "openroad"))
+        .replace("/usr/local/bin/", f"{lbin}/")
         .replace("/usr/local/share/doc/openroad", str(doc))
     )
     env = {
