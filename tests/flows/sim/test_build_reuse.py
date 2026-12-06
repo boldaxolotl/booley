@@ -133,6 +133,8 @@ def test_stock_recipe_with_contained_search_dirs_is_supported(
         (_CONTAINED_VC + "-CFLAGS -include/opt/defs.h\n", ""),
         (_CONTAINED_VC + "-LDFLAGS /opt/lib/libdpi.a\n", ""),
         (_CONTAINED_VC + '-LDFLAGS "-l:/opt/lib/libdpi.so"\n', ""),
+        (_CONTAINED_VC + '-LDFLAGS "-Wl,-L/opt/lib -ldpi"\n', ""),
+        (_CONTAINED_VC + '-LDFLAGS "-Xlinker -L -Xlinker /opt/lib -ldpi"\n', ""),
         (_CONTAINED_VC + "/opt/lib/libdpi.so\n", ""),
         (_CONTAINED_VC + "../outside/libdpi.a\n", ""),
         (_CONTAINED_VC + '-LDFLAGS "-L/opt/lib -ldpi"\n', ""),
@@ -490,8 +492,9 @@ def _assert_symlink_driver_identity(
     _write_script(
         dispatch,
         "import os, sys\n"
-        "if sys.argv[1:] == ['--version']:\n"
-        "    print(os.path.basename(sys.argv[0]) + ' 9.9')\n"
+        "name = os.path.basename(sys.argv[0])\n"
+        "if sys.argv[1:] == ['--version'] and name in {'sym_cxx_a', 'sym_cxx_b'}:\n"
+        "    print(name + ' 9.9')\n"
         "else:\n"
         "    sys.exit(1)\n",
     )
@@ -539,9 +542,12 @@ def test_toolchain_identity_keys_sandbox_image_verilator_and_drivers(tmp_path: P
         "import sys\nprint('fakelink 1.0') if sys.argv[1:] == ['--version'] else sys.exit(1)\n",
     )
     mk = root / "include" / "verilated.mk"
-    mk.write_text("CXX ?= fakecxx\nLINK = fakelink\n", encoding="utf-8")
+    mk.write_text("CXX = fakecxx\nLINK ?= fakelink\n", encoding="utf-8")
     link_split = verilator_identity(environment)
     assert link_split is not None and link_split.digest != cxx_changed.digest
+    link_overridden = verilator_identity({**environment, "LINK": "fakecxx"})
+    assert link_overridden is not None and link_overridden.digest != link_split.digest
+    mk.write_text("CXX ?= fakecxx\nLINK = fakelink\n", encoding="utf-8")
     cxx_overridden = verilator_identity({**environment, "CXX": "fakelink"})
     assert cxx_overridden is not None and cxx_overridden.digest != link_split.digest
 
@@ -549,7 +555,27 @@ def test_toolchain_identity_keys_sandbox_image_verilator_and_drivers(tmp_path: P
     _assert_symlink_driver_identity(tmp_path, bin_dir, mk, environment)
 
 
-def _break_identity(case: str, tmp_path: Path, root: Path, environment: dict[str, str]) -> None:
+_DECLINING_SEARCH_ENV_CASES = {
+    "env-cpath": "CPATH",
+    "env-c-include-path": "C_INCLUDE_PATH",
+    "env-cplus-include-path": "CPLUS_INCLUDE_PATH",
+    "env-library-path": "LIBRARY_PATH",
+    "env-ld-library-path": "LD_LIBRARY_PATH",
+    "env-compiler-path": "COMPILER_PATH",
+    "env-gcc-exec-prefix": "GCC_EXEC_PREFIX",
+}
+
+
+def _break_identity(
+    case: str,
+    tmp_path: Path,
+    root: Path,
+    environment: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if case in _DECLINING_SEARCH_ENV_CASES:
+        environment[_DECLINING_SEARCH_ENV_CASES[case]] = str(tmp_path)
+        return
     mk = root / "include" / "verilated.mk"
     bin_dir = tmp_path / "bin"
     mutations: dict[str, Any] = {
@@ -558,20 +584,27 @@ def _break_identity(case: str, tmp_path: Path, root: Path, environment: dict[str
         "blank-image-id": lambda: environment.__setitem__("BOOLEY_SANDBOX_IMAGE_ID", "   \t\n"),
         "verilator-version-error": lambda: _write_script(
             bin_dir / "verilator",
-            f"import sys\nprint({str(root)!r}) if '--getenv' in sys.argv else sys.exit(1)\n",
+            f"import sys\nif '--getenv' in sys.argv:\n    print({str(root)!r})\nelse:\n    print('Verilator 5.028')\n    sys.exit(1)\n",
         ),
         "verilator-version-empty": lambda: _write_script(
             bin_dir / "verilator",
             f"import sys\nprint({str(root)!r} if '--getenv' in sys.argv else '   ')\n",
         ),
-        "verilator-root-empty": lambda: _write_script(bin_dir / "verilator", "print('   ')\n"),
-        "verilator-root-relative": lambda: _write_script(
-            bin_dir / "verilator", "print('relative/vroot')\n"
+        "verilator-root-empty": lambda: (
+            monkeypatch.chdir(root),
+            _write_script(bin_dir / "verilator", "print('   ')\n"),
+        ),
+        "verilator-root-relative": lambda: (
+            monkeypatch.chdir(tmp_path),
+            _write_script(bin_dir / "verilator", "print('vroot')\n"),
         ),
         "missing-cxx-in-mk": lambda: mk.write_text("LINK = fakecxx\n", encoding="utf-8"),
         "missing-link-in-mk": lambda: mk.write_text("CXX = fakecxx\n", encoding="utf-8"),
         "duplicate-cxx-in-mk": lambda: mk.write_text(
             "CXX = fakecxx\nCXX = fakecxx\nLINK = fakecxx\n", encoding="utf-8"
+        ),
+        "unset-cxx-conditional": lambda: mk.write_text(
+            "CXX ?= fakecxx\nLINK = fakecxx\n", encoding="utf-8"
         ),
         "unsupported-mk-operator": lambda: mk.write_text(
             "CXX += fakecxx\nLINK = fakecxx\n", encoding="utf-8"
@@ -582,22 +615,34 @@ def _break_identity(case: str, tmp_path: Path, root: Path, environment: dict[str
         "missing-cxx-binary": lambda: mk.write_text(
             "CXX = no-such-cxx\nLINK = fakecxx\n", encoding="utf-8"
         ),
-        "relative-cxx-path": lambda: mk.write_text(
-            "CXX = ./fakecxx\nLINK = fakecxx\n", encoding="utf-8"
+        "relative-cxx-path": lambda: (
+            monkeypatch.chdir(bin_dir),
+            mk.write_text("CXX = ./fakecxx\nLINK = fakecxx\n", encoding="utf-8"),
         ),
         "cxx-version-error": lambda: _write_script(
-            bin_dir / "fakecxx", "import sys\nsys.exit(1)\n"
+            bin_dir / "fakecxx", "import sys\nprint('fakecxx 1.0')\nsys.exit(1)\n"
         ),
         "cxx-version-empty": lambda: _write_script(bin_dir / "fakecxx", "print('   ')\n"),
         "missing-link-binary": lambda: mk.write_text(
             "CXX = fakecxx\nLINK = no-such-link\n", encoding="utf-8"
         ),
         "link-version-error": lambda: (
-            _write_script(bin_dir / "badlink", "import sys\nsys.exit(1)\n"),
+            _write_script(bin_dir / "badlink", "import sys\nprint('badlink 1.0')\nsys.exit(1)\n"),
             mk.write_text("CXX = fakecxx\nLINK = badlink\n", encoding="utf-8"),
         ),
         "missing-verilator": lambda: environment.__setitem__("PATH", str(tmp_path / "empty")),
-        "missing-path-env": lambda: environment.pop("PATH"),
+        "missing-path-env": lambda: (
+            monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"),
+            environment.pop("PATH"),
+        ),
+        "relative-path-entry-cwd": lambda: (
+            monkeypatch.chdir(bin_dir),
+            environment.__setitem__("PATH", f".{os.pathsep}{bin_dir}"),
+        ),
+        "relative-path-entry-preceding": lambda: environment.__setitem__(
+            "PATH", f"relbin{os.pathsep}{bin_dir}"
+        ),
+        "empty-path-segment": lambda: environment.__setitem__("PATH", f"{os.pathsep}{bin_dir}"),
     }
     mutations[case]()
 
@@ -616,6 +661,7 @@ def _break_identity(case: str, tmp_path: Path, root: Path, environment: dict[str
         "missing-cxx-in-mk",
         "missing-link-in-mk",
         "duplicate-cxx-in-mk",
+        "unset-cxx-conditional",
         "unsupported-mk-operator",
         "unsupported-mk-qualifier",
         "missing-cxx-binary",
@@ -626,15 +672,19 @@ def _break_identity(case: str, tmp_path: Path, root: Path, environment: dict[str
         "link-version-error",
         "missing-verilator",
         "missing-path-env",
+        "relative-path-entry-cwd",
+        "relative-path-entry-preceding",
+        "empty-path-segment",
+        *_DECLINING_SEARCH_ENV_CASES,
     ],
 )
 def test_toolchain_identity_declines_without_compiler_or_installation(
-    tmp_path: Path, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     root, environment = _fake_install(tmp_path)
     # Control: valid environment succeeds before the single fail-closed mutation.
     assert verilator_identity(environment) is not None
-    _break_identity(case, tmp_path, root, environment)
+    _break_identity(case, tmp_path, root, environment, monkeypatch)
     assert verilator_identity(environment) is None
 
 
@@ -963,7 +1013,11 @@ def test_previous_schema_entries_are_invalidated(
         assert session.try_reuse(prepared, key) is None
         assert session.cache_decision == CacheDecision.CHANGED_KEY
 
-        # A Target's prepared.environment must not forge an absent process Sandbox Image ID.
-        monkeypatch.delenv("BOOLEY_SANDBOX_IMAGE_ID")
+        # A Target's prepared.environment must not pin or forge the process Sandbox Image ID.
         prepared.environment = {"BOOLEY_SANDBOX_IMAGE_ID": "sha256:forged"}
+        key_v1 = session.reusable_key(prepared, inputs, hooks=False)
+        monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", "sha256:sandbox-v2")
+        key_v2 = session.reusable_key(prepared, inputs, hooks=False)
+        assert key_v1 is not None and key_v2 is not None and key_v1 != key_v2
+        monkeypatch.delenv("BOOLEY_SANDBOX_IMAGE_ID")
         assert session.reusable_key(prepared, inputs, hooks=False) is None

@@ -56,6 +56,19 @@ SANDBOX_IMAGE_ID_ENV = "BOOLEY_SANDBOX_IMAGE_ID"
 # Compiler drivers ``verilated.mk`` must assign.
 _REQUIRED_TOOLS = ("CXX", "LINK")
 _SUPPORTED_MAKE_OPERATORS = frozenset({"=", ":=", "?="})
+# Search-path variables that can inject mutable headers, libraries, or compiler
+# sub-programs invisible to depfiles and driver version strings.
+_IDENTITY_DECLINING_ENVIRONMENT = frozenset(
+    {
+        "CPATH",
+        "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH",
+        "LIBRARY_PATH",
+        "LD_LIBRARY_PATH",
+        "COMPILER_PATH",
+        "GCC_EXEC_PREFIX",
+    }
+)
 # Environment names read by compilers, linkers, or the Verilator wrapper even
 # when no Makefile references them.
 _TOOLCHAIN_ENVIRONMENT = frozenset(
@@ -323,8 +336,11 @@ def _scan_compiler_flags(flags: list[str]) -> list[str] | None:
             value = flags[index]
         elif flag.startswith(("-I", "-L", "-l")) and len(flag) > 2:
             flag, value = flag[:2], flag[2:]
-        elif flag.startswith(("-isystem", "-iquote", "-idirafter", "-include")):
-            return None  # glued spellings are rare; decline instead of parsing
+        elif (
+            flag.startswith(("-isystem", "-iquote", "-idirafter", "-include", "-Wl,"))
+            or flag == "-Xlinker"
+        ):
+            return None  # glued/linker-passthrough spellings can hide search paths; decline
         elif not flag.startswith("-"):
             paths.append(flag)  # a library or object operand
         if value is not None:
@@ -341,7 +357,11 @@ def _scan_compiler_flags(flags: list[str]) -> list[str] | None:
 def verilator_identity(environment: Mapping[str, str]) -> VerilatorIdentity | None:
     """Key Verilator reuse on the pinned Sandbox Image, Verilator, and C++ drivers."""
     sandbox_image_id = environment.get(SANDBOX_IMAGE_ID_ENV)
-    if not sandbox_image_id or not sandbox_image_id.strip():
+    if (
+        not sandbox_image_id
+        or not sandbox_image_id.strip()
+        or any(environment.get(name) for name in _IDENTITY_DECLINING_ENVIRONMENT)
+    ):
         return None
     try:
         located = _verilator_root(environment)
@@ -375,12 +395,26 @@ def verilator_identity(environment: Mapping[str, str]) -> VerilatorIdentity | No
 def _which(name: str, environment: Mapping[str, str]) -> tuple[str, Path] | None:
     """Resolve *name* on *environment*'s ``PATH``, declining relative paths."""
     has_sep = os.sep in name or (os.altsep is not None and os.altsep in name)
-    if not name or name in {".", ".."} or (has_sep and not Path(name).is_absolute()):
+    candidate = Path(name)
+    if (
+        not name
+        or name in {".", ".."}
+        or ((has_sep or bool(candidate.drive)) and not candidate.is_absolute())
+    ):
         return None
-    found = shutil.which(name, path=environment.get("PATH", ""))
-    if found is None:
+    if candidate.is_absolute():
+        found = shutil.which(name)
+        return (found, Path(found).resolve()) if found and Path(found).is_absolute() else None
+    raw_path = environment.get("PATH", "")
+    if not raw_path:
         return None
-    return found, Path(found).resolve()
+    for entry in raw_path.split(os.pathsep):
+        if not entry or not Path(entry).is_absolute():
+            return None
+        found = shutil.which(name, path=entry)
+        if found is not None:
+            return (found, Path(found).resolve()) if Path(found).is_absolute() else None
+    return None
 
 
 def _verilator_root(environment: Mapping[str, str]) -> tuple[Path, str, Path] | None:
@@ -432,6 +466,8 @@ def _verilated_mk_drivers(text: str, environment: Mapping[str, str]) -> dict[str
             continue
         if qualifier or operator not in _SUPPORTED_MAKE_OPERATORS or name in drivers:
             raise ValueError(f"unsupported verilated.mk {name} assignment")
+        if operator == "?=" and name == "CXX" and name not in environment:
+            raise ValueError("verilated.mk CXX ?= inherits GNU Make's built-in CXX default")
         effective = environment[name] if operator == "?=" and name in environment else value
         command = [word for word in shlex.split(effective) if word != "ccache"]
         if not command or "$" in effective:
