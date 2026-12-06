@@ -9,8 +9,6 @@
     "tests/architecture/test_docker_cli_ratchet.py::test_docker_cli_plumbing_stays_at_its_ceiling[fallback]": 5.954,
     "tests/architecture/test_docker_cli_ratchet.py::test_docker_cli_plumbing_stays_at_its_ceiling[inspect]": 5.225,
     "tests/architecture/test_docker_cli_ratchet.py::test_docker_cli_plumbing_stays_at_its_ceiling[label]": 5.782,
-    "tests/architecture/test_doctor_remedies.py::test_every_doctor_fail_and_warn_names_a_remedy": 9.707,
-    "tests/architecture/test_doctor_remedies.py::test_every_sink_value_is_traced": 12.244,
     "tests/architecture/test_file_hash_helper.py::test_no_file_hash_function_outside_the_helper": 6.783,
     "tests/architecture/test_goal_mode_boundaries.py::test_removed_modules_are_gone_and_nothing_imports_them": 24.556,
     "tests/architecture/test_os_specific_tests.py::test_platform_dependent_code_has_os_specific_tests": 28.387,
