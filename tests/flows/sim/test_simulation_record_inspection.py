@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from collections.abc import Mapping
@@ -296,3 +297,62 @@ def test_mutation_lock_discards_killed_publication_leftovers(tmp_path: Path) -> 
     assert [path.exists() for path in leftovers] == [False, False, False]
     assert unrelated.exists()
     assert (item_directory / "result.json").is_file()
+
+
+def test_pre_sim_evidence_round_trips_and_projects_on_host(tmp_path: Path) -> None:
+    from booley.flows.sim.execution.contract import PreSimEvidence
+    from booley.flows.sim.pre_sim_presentation import pre_sim_projection
+    from booley.flows.sim.record.pre_sim_evidence import (
+        PreSimFiring,
+        PreSimFiringDecoder,
+        decode_pre_sim_firing,
+        encode_pre_sim_firing,
+        pre_sim_reference,
+    )
+
+    manifest = _manifest_for(("smoke",))
+    work_item = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])[0]
+    decoder = PreSimFiringDecoder(manifest)
+    evidence = PreSimEvidence(("echo ok",), ("smoke",), "passed", 0.25, returncode=0)
+
+    raw, key = encode_pre_sim_firing(decoder, work_item, "attempt-1", 3, evidence, ordinal=2)
+    document = decode_pre_sim_firing(raw)
+
+    assert document["$schema"] == "booley.pre-sim-evidence/v2"
+    assert document["manifest_sha256"] == manifest_digest(manifest)
+    assert document["attempt_id"] == "attempt-1"
+    assert document["producer_invocation_id"] == 3
+    assert document["ordinal"] == 2
+    assert key == (
+        manifest.document["simulation_record_id"],
+        work_item["work_item_id"],
+        "attempt-1",
+        2,
+    )
+
+    record_root = tmp_path / "targets/sim/record"
+    manifest_path = record_root / "manifest.json"
+    firing_path = record_root / "work-items/item/attempts/0001/pre-sim/0002.json"
+    firing_path.parent.mkdir(parents=True)
+    manifest_path.write_bytes(canonical_json_bytes(manifest.document))
+    firing_path.write_bytes(raw)
+
+    reference = pre_sim_reference(firing_path, raw, "attempt-1")
+    assert reference == {
+        "kind": "pre_sim_commands",
+        "path": "pre-sim/0002.json",
+        "bytes": len(raw),
+        "sha256": f"sha256:{hashlib.sha256(raw).hexdigest()}",
+        "owner": "attempt-1",
+    }
+
+    firing = PreSimFiring(manifest_path, firing_path, document, terminal=True)
+    assert firing.key == key
+    assert firing.target_root == tmp_path / "targets/sim"
+    detail, card = pre_sim_projection({firing.key: firing}, frozenset({firing.key}), tmp_path)
+    assert detail["pre_sim_total"] == 1
+    assert detail["pre_sim_current"] == 1
+    assert len(card) == 1
+
+    with pytest.raises(SimulationRecordIntegrityError, match="unsupported \\$schema"):
+        decode_pre_sim_firing(canonical_json_bytes({"$schema": "unknown"}))
