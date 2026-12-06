@@ -860,8 +860,9 @@ def test_no_symlink_probe_for_non_view_run_cwd(
     assert json.loads(manifest.read_bytes())["workload"]["run_cwd"]["kind"] == expected_kind
 
 
+@pytest.mark.parametrize("marker_location", ["checkout", "runtime-env"])
 def test_commit_export_builds_run_view_with_git_refused_on_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker_location: str
 ) -> None:
     """Clean commit exports (booley measure / baseline) build Run Views without calling git."""
     from booley.core.booley_dir import checkout_runtime_dir
@@ -872,7 +873,13 @@ def test_commit_export_builds_run_view_with_git_refused_on_path(
     checkout = tmp_path / "export"
     (checkout / ".booley").mkdir(parents=True)
     (checkout / "README.md").write_bytes(b"exported\n")
-    (checkout_runtime_dir(checkout) / "commit-export").touch(exist_ok=True)
+    if marker_location == "checkout":
+        (checkout_runtime_dir(checkout) / "commit-export").touch(exist_ok=True)
+    else:
+        runtime_dir = tmp_path / "scratch-runtime"
+        runtime_dir.mkdir()
+        (runtime_dir / "commit-export").touch()
+        monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(runtime_dir))
     refusal_bin = tmp_path / "refusal-bin"
     refusal_bin.mkdir()
     write_git_refusal(refusal_bin)

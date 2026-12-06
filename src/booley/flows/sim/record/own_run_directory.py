@@ -29,6 +29,9 @@ _PROBE_ATTEMPTS = 3
 
 
 def _is_commit_export(project_root: Path) -> bool:
+    runtime_override = os.environ.get("BOOLEY_RUNTIME_DIR", "").strip()
+    if runtime_override and (Path(runtime_override) / _COMMIT_EXPORT_MARKER).is_file():
+        return True
     try:
         booley_dir = resolve_checkout_booley_dir(project_root)
     except (BooleyLayoutError, FileNotFoundError, SourceCheckoutProjectError):
