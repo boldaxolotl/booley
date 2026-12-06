@@ -248,18 +248,12 @@ def compare_issued_image(
     if not is_local_image_id(spec_image):
         return Comparison(Status.MISMATCH)
     if project_image.is_managed_sandbox_image(project_root, configured):
-        return compare_issued_selection(
-            spec_image, configured, project_root=project_root, executable=executable
-        )
+        return compare_issued_selection(spec_image, configured, executable=executable)
     return compare_issued_reference(spec_image, configured, executable=executable)
 
 
 def compare_issued_selection(
-    issued_reference: str,
-    configured_reference: str,
-    *,
-    executable: str = "docker",
-    project_root: Path | None = None,
+    issued_reference: str, configured_reference: str, *, executable: str = "docker"
 ) -> Comparison:
     """Inspect and compare issued/configured selection without mutation."""
     from booley.runtime.image_identity import Comparison, Status, compare_logical_selection
@@ -268,13 +262,7 @@ def compare_issued_selection(
         return inspect_image_metadata(reference, executable=executable)
 
     try:
-        return compare_logical_selection(
-            issued_reference,
-            configured_reference,
-            inspect,
-            project_root=project_root,
-            executable=executable,
-        )
+        return compare_logical_selection(issued_reference, configured_reference, inspect)
     except ImageInspectError as exc:
         return Comparison(Status.UNKNOWN, str(exc))
 

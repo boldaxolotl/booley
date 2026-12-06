@@ -1,11 +1,9 @@
-"""`bwave gui` waveform view URL builder and Dashboard flag agreement (`waveform-view` flag)."""
+"""`bwave gui` Waveform Viewer URL builder."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
-import http.client
-import json
 import secrets
 import sys
 from collections.abc import Mapping
@@ -17,7 +15,6 @@ from booley.bwave import view_records, view_url, waveform_store
 from booley.bwave.contract import exit_usage
 from booley.bwave.sessions import alias_markers, is_time_token, session_store
 from booley.bwave.waveform_store import ExistingStorePolicy, conversion_failure_messages
-from booley.config.feature_flags import feature_enabled, readable_features
 from booley.core.booley_dir import resolve_authoritative_booley_dir
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import as_dict, as_int, as_str
@@ -53,49 +50,6 @@ def resolve_gui_worktree() -> Path | None:
     except _DISCOVERY_ERRORS:
         return None
     return found.resolve() if found is not None else None
-
-
-def waveform_view_enabled(worktree: Path | None) -> bool:
-    return worktree is not None and feature_enabled("waveform-view", readable_features(worktree))
-
-
-def probe_dashboard_waveform_flag(
-    host: str = DASHBOARD_HOST, port: int = DASHBOARD_PORT, *, timeout_s: float = 1.5
-) -> bool | None:
-    """Return True if Dashboard serves /waveform, False if it 404s, else None."""
-    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
-    headers = {"Host": f"{host}:{port}"}
-    try:
-        conn.request("HEAD", "/waveform", headers=headers)
-        resp = conn.getresponse()
-        resp.read()
-        if resp.status == 200:
-            return True
-        if resp.status != 404:
-            return None
-        conn.request("GET", "/api/snapshot", headers=headers)
-        snap = conn.getresponse()
-        raw = snap.read()
-        if snap.status == 400:
-            body = as_dict(json.loads(raw.decode("utf-8")))
-            if body is not None and "worktree" in (as_str(body.get("error")) or "").lower():
-                return False
-        return None
-    except (OSError, http.client.HTTPException, ValueError):
-        return None
-    finally:
-        conn.close()
-
-
-def require_dashboard_flag_agreement() -> None:
-    if probe_dashboard_waveform_flag(DASHBOARD_HOST, DASHBOARD_PORT) is False:
-        print(
-            f"ERROR: Dashboard server at {dashboard_origin()} started with 'waveform-view' "
-            "disabled, so waveform URLs would 404. Restart the Dashboard server after enabling "
-            "'waveform-view' in booley.toml.",
-            file=sys.stderr,
-        )
-        raise SystemExit(1)
 
 
 def _require_booley_dir(worktree: Path) -> Path:
@@ -242,32 +196,25 @@ def build_view_selection(
 
 def publish_view_url(worktree: Path, selection: view_url.ViewSelection) -> str:
     origin = dashboard_origin()
-    inline = origin + view_url.view_url(selection)
-    if (
-        len(inline) <= view_url.MAX_INLINE_URL_LENGTH
-        and Path(selection.trace).resolve() in session_store(worktree).named_traces()
-    ):
-        return inline
+    force_record = Path(selection.trace).resolve() not in session_store(worktree).named_traces()
     try:
-        return origin + view_records.write_view_record(worktree, selection).url
+        built = view_records.build_view_link(
+            worktree, selection, origin=origin, force_record=force_record
+        )
     except view_records.ViewRecordError as exc:
         sys.exit(f"ERROR: {exc}")
+    return origin + built.url
 
 
-def run_gui_waveform_view(args: argparse.Namespace, worktree: Path) -> None:
+def run_gui_view(args: argparse.Namespace, worktree: Path) -> None:
     from booley.bwave import cli
 
-    if args.append:
-        exit_usage(
-            "ERROR: --append is not supported with waveform-view; repeat the full selection."
-        )
     if (args.time or args.cursor) and not (args.signals or args.groups):
         exit_usage(
             f"ERROR: {'--time' if args.time else '--cursor'} requires --signals or --group."
         )
     if args.max_signals is not None and args.max_signals <= 0:
         exit_usage("ERROR: --max-signals must be greater than zero")
-    require_dashboard_flag_agreement()
     from_dir = bool(args.target and not args.target.startswith("@") and Path(args.target).is_dir())
     trace_abs, alias = cli.resolve_gui_target(args.target, progress_stream=sys.stderr)
     trace_abs = ensure_waveform_store(worktree, trace_abs, from_directory=from_dir)

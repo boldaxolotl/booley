@@ -1,14 +1,14 @@
-"""Headless lifecycle for the Sandbox container (``booley session``).
+"""Lifecycle for the Sandbox container (``booley session``).
 
-This is the supported way into the Sandbox: the spec's host hook refuses VS
-Code's "Reopen in Container". The module reads the generated
+This is the supported way into the Sandbox: the spec's host hook refuses
+external devcontainer launchers. The module reads the generated
 ``.devcontainer/devcontainer.json`` and derives the ``docker run`` argv from it
 through :mod:`session_argv`: mounts, env, network, user, and the
 ``postCreateCommand``. It is emphatically
 *not* the ``booley up`` daemon the lineage rejected (see ``host_docker``):
 nothing is supervised here.
-The container carries the same ``booley.role=interactive`` label as one VS Code
-created, so the idle reaper owns its lifecycle either way.
+The container carries the ``booley.role=interactive`` label, so the idle reaper
+owns its lifecycle.
 
 The long-lived Docker objects (egress network, proxy, reaper) remain ``booley
 init``'s to create; this module only refuses to start without them.
@@ -30,26 +30,17 @@ from booley.config import gateway
 from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_str, require_str_value
 from booley.core.differences import format_differences
-from booley.core.project_identity import project_label_id
-from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, DASHBOARD_PORT
+from booley.core.sandbox_layout import DASHBOARD_PORT
+from booley.core.sharing_retry import read_file_bytes
 from booley.runtime import auth_token, incontainer_setup, license_relay, session_argv
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime.filesystem_utils import read_file_bytes
 from booley.runtime.platform_paths import (
     docker_mount_path,
     host_path_from_docker_mount,
     run_captured_bounded,
-    same_host_path,
 )
-from booley.runtime.runtime_context import booley_init_command
-from booley.runtime.sandbox_apply import (
-    REBUILD_CONTAINER,
-    Attachment,
-    apply_steps,
-    image_is_managed,
-    in_sandbox_steps,
-)
+from booley.runtime.sandbox_apply import apply_steps, image_is_managed, in_sandbox_steps
 from booley.runtime.session_errors import SessionError
 
 if TYPE_CHECKING:
@@ -75,9 +66,6 @@ def requested_issued_license(workspace: Path, issuance: Issuance) -> LicenseProf
 
 def session_container_name(workspace: Path) -> str:
     """Container name for *workspace*'s session (one per canonical Project).
-
-    Distinct from the VS Code container (Dev Containers derives its own name), so
-    `booley session up` never adopts or clobbers a container VS Code is driving.
 
     The identity resolves non-strictly: it equals `dc.canonical_project_id` for an
     existing directory, and for a deleted Project it still names the container
@@ -131,11 +119,7 @@ def _container_image_id(name: str) -> str | None:
 
 
 def _running_sandbox_containers() -> list[str]:
-    """Names of every running container carrying the Sandbox role label.
-
-    Covers both doors onto the Sandbox: the container VS Code's Dev
-    Containers CLI creates and the headless one `booley session up` runs.
-    """
+    """Names of every running container carrying the Sandbox role label."""
     names = _docker_stdout(
         [
             "docker",
@@ -149,38 +133,6 @@ def _running_sandbox_containers() -> list[str]:
     if names is None:
         return []
     return [name for line in names.splitlines() if (name := line.strip())]
-
-
-def _vscode_local_folder(name: str) -> str | None:
-    """Host folder the Dev Containers CLI opened *name* from, if it stamped one."""
-    return _probe_container(
-        name, docker_cli.inspect_label, label=docker_cli.DEVCONTAINER_FOLDER_LABEL
-    )
-
-
-def _serves_workspace(name: str, workspace: Path) -> bool:
-    """True if container *name* is the Sandbox for *workspace*.
-
-    Two shapes to recognise: our own Sandbox is named after the
-    workspace, while VS Code's carries the host folder in a label, compared by
-    ``same_host_path`` (case folds only on Windows).
-    """
-    if name == session_container_name(workspace):
-        return True
-    folder = _vscode_local_folder(name)
-    return bool(folder) and same_host_path(folder, workspace)
-
-
-def vscode_session_container(workspace: Path) -> str | None:
-    """Name of the running VS Code-created devcontainer for *workspace*, if any.
-
-    Recognised by the ``devcontainer.local_folder`` label the Dev Containers CLI
-    stamps — our own headless `session up` container never carries it, so this
-    distinguishes the two container origins. The label does not prove that a
-    renderer or extension host is still attached.
-    """
-    selected = resolve_running_sandbox(workspace)
-    return selected.name if selected is not None and selected.vscode else None
 
 
 def sessions_on_stale_image(workspace: Path, image: str) -> list[str]:
@@ -203,9 +155,10 @@ def sessions_on_stale_image(workspace: Path, image: str) -> list[str]:
         return []
     if not image_id:
         return []
+    canonical = session_container_name(workspace)
     stale = []
     for name in _running_sandbox_containers():
-        if not _serves_workspace(name, workspace):
+        if name != canonical:
             continue
         container_image = _container_image_id(name)
         if container_image and container_image != image_id:
@@ -250,16 +203,9 @@ def _warn_on_unforwarded_credentials(spec: dict) -> None:
             )
 
 
-def stale_image_advice(workspace: Path, name: str) -> str:
-    """Steps that restart live container *name* on the image just built.
-
-    ``sessions_on_stale_image`` returns only the canonical headless name or a VS
-    Code container; the spec already names the rebuilt tag, so Rebuild Container
-    picks it up.
-    """
-    if name == session_container_name(workspace):
-        return apply_steps(Attachment.HEADLESS, managed=image_is_managed(workspace))
-    return REBUILD_CONTAINER
+def stale_image_advice(workspace: Path) -> str:
+    """Steps that restart the live Sandbox on the image just built."""
+    return apply_steps(managed=image_is_managed(workspace))
 
 
 def run_argv(
@@ -316,7 +262,6 @@ class EnsureResult:
     """Selected Sandbox and whether this invocation ran its startup hooks."""
 
     name: str
-    vscode: bool
     started: bool
     relay: RelayStart | None = None
 
@@ -362,8 +307,7 @@ def ensure(
             t3_relay.stop(workspace)
             # `stop` keeps a record whose process it cannot observe: fail, as that raises.
             t3_relay.observe(workspace, result.name)
-        # A VS Code-owned Sandbox is not stopped by `session down`, so it gets no relay.
-        if result.vscode or not ui:
+        if not ui:
             return result
         if not result.started:  # a Sandbox left running by `up --no-ui` has no UI yet
             run_hook(result.name, _T3_ENTRY + "start", "T3 Code start")
@@ -383,11 +327,11 @@ def _ensure_unlocked(
     """Reuse the selected Sandbox, or run the headless startup transaction."""
     from booley.runtime import sandbox_up
 
+    sandbox_up.validate_up_spec(workspace)
+    refuse_devcontainers_containers(workspace)
     request = replace(sandbox_up.prepare_up_request(workspace), ui=ui)
     _warn_on_unforwarded_credentials(request.spec)
     selected = resolve_running_sandbox(workspace)
-    if rebuild:
-        _refuse_editor(selected, "rebuild from the CLI")
     if rebuild and selected is not None and selected.name != request.name:
         raise SessionError(
             f"headless Sandbox {selected.name!r} has an unexpected name; "
@@ -402,10 +346,9 @@ def _ensure_unlocked(
                 expected_wheel_source_fingerprint=expected_wheel_source_fingerprint,
                 expected_wheel_sha256=expected_wheel_sha256,
             )
-        return EnsureResult(selected.name, selected.vscode, False)
+        return EnsureResult(selected.name, False)
     if resolve_running_sandbox(workspace) != selected:
         raise SessionError("Sandbox identity changed before startup; retry")
-    stale_vscode = _stopped_vscode_reconcile_candidates(workspace, request.issuance)
     sandbox_up.run_up_transaction(
         workspace,
         request,
@@ -415,9 +358,7 @@ def _ensure_unlocked(
         expected_wheel_sha256=expected_wheel_sha256,
         before_stop=before_stop,
     )
-    for name in stale_vscode:
-        _remove_stopped_session_container(name)
-    return EnsureResult(request.name, False, True)
+    return EnsureResult(request.name, True)
 
 
 def _recover_before_lifecycle(retry_command: str | None) -> None:
@@ -458,6 +399,23 @@ class SandboxEntrySkippedError(SessionError):
     """A diagnostic check skips the Sandbox; the Sandbox itself is not at fault."""
 
 
+class DevContainersContainerError(SandboxEntrySkippedError):
+    """A container Dev Containers created exists for this Project."""
+
+
+def refuse_devcontainers_containers(workspace: Path) -> None:
+    """Refuse to start a Sandbox while a Dev Containers container exists for *workspace*."""
+    from booley.runtime import session_admission
+
+    try:
+        names = session_admission.devcontainers_containers(workspace, run=docker_runner)
+    except session_admission.AdmissionError as exc:
+        raise SessionError(str(exc)) from exc
+    if names:
+        message, fix = session_admission.devcontainers_finding(names)
+        raise DevContainersContainerError(f"{message}; {fix}")
+
+
 class RecoveryPendingError(SandboxEntrySkippedError):
     """Sandbox recovery is pending; only a lifecycle command completes it."""
 
@@ -486,11 +444,12 @@ def up_without_recovery(workspace: Path) -> str:
     with host_lifecycle_lock("Doctor Sandbox start"):
         if recovery_pending():
             raise RecoveryPendingError
+        refuse_devcontainers_containers(workspace)
         return _up_unlocked(workspace)
 
 
 def validate(workspace: Path) -> str:
-    """Validate the host-issued spec used by VS Code and the headless CLI."""
+    """Validate the host-issued spec used by the headless CLI."""
     from booley.runtime import session_issuance as runtime_spec
 
     if _has_pending_invalidation(workspace):
@@ -529,44 +488,6 @@ def _inspected_running(state: dict) -> bool | None:
     if not isinstance(status, dict) or not isinstance(status.get("Running"), bool):
         return None
     return status["Running"]
-
-
-def _vscode_runtime_labels_for_workspace(
-    state: dict, workspace: Path, expected: dict[str, str]
-) -> dict[str, Any] | None:
-    """Return labels only for a positively identified VS Code Sandbox."""
-    config = state.get("Config")
-    labels = config.get("Labels") if isinstance(config, dict) else None
-    if not isinstance(labels, dict):
-        return None
-    local_folder = labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL)
-    if (
-        labels.get(docker_cli.PROJECT_ID_LABEL) != expected[docker_cli.PROJECT_ID_LABEL]
-        or not isinstance(local_folder, str)
-        or not same_host_path(local_folder, workspace)
-    ):
-        return None
-    return labels
-
-
-def _vscode_config_matches_workspace(labels: Mapping[str, Any], workspace: Path) -> bool:
-    """Whether Dev Containers named this Project's current configuration file."""
-    config_file = labels.get("devcontainer.config_file")
-    return isinstance(config_file, str) and same_host_path(
-        config_file, dc.devcontainer_path(workspace)
-    )
-
-
-def _outdated_vscode_container_remedy(names: list[str], checkout: Path | None) -> str:
-    """Name the host repair for running VS Code containers with outdated mounts."""
-    joined = " ".join(names)
-    return (
-        f"close VS Code, then on the host run `docker stop {joined}` and `docker rm {joined}` "
-        "(mounted folders and named volumes survive; anything written only inside the "
-        f"container is lost), run {booley_init_command(checkout, seed=True, code=True)}, "
-        "and reopen the folder in the "
-        "container (Dev Containers: Rebuild Container)"
-    )
 
 
 def _ambiguous_sandbox_remedy(names: list[str]) -> str:
@@ -611,91 +532,19 @@ def _strict_sandbox_states(
     return states
 
 
-def _classify_drifted_container(
-    name: str, workspace: Path, issuance: Issuance, expected: dict[str, str], pending: Path
-) -> str:
-    """Return ``vscode``, ``outdated`` (running, old mount layout), or ``ambiguous``."""
-    state = _probe_container(name, docker_cli.inspect)
-    if state is None:
-        return "ambiguous"
-    labels = _vscode_runtime_labels_for_workspace(state, workspace, expected)
-    is_ours = labels is not None and _vscode_config_matches_workspace(labels, workspace)
-    running = _inspected_running(state)
-    if not is_ours or running is None:
-        return "ambiguous"
-    if not running:
-        return "vscode"
-    try:
-        pinned = _project_data_mount_root_is_pinned(
-            state, workspace, pending, layout=issuance.project_data_layout
-        )
-    except SessionError:
-        # The image probe failed: treat the container as unproven, not as a crash.
-        return "ambiguous"
-    return "vscode" if pinned else "outdated"
-
-
 def issued_runtime_drift_fix(
-    workspace: Path, issuance: Issuance, drifted: list[str], *, checkout: Path | None = None
+    workspace: Path, drifted: list[str], *, checkout: Path | None = None
 ) -> str:
     """Return the documented recreate steps for each drifted Sandbox resource."""
-    from booley.runtime import session_issuance as runtime_spec
-
-    expected = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
     canonical = session_container_name(workspace)
     managed = image_is_managed(workspace)
-    assert issuance.project_data_source is not None
-    pending = Path(issuance.project_data_source)
-    groups: dict[str, list[str]] = {"vscode": [], "outdated": [], "ambiguous": []}
-    for name in drifted:
-        if name != canonical:
-            kind = _classify_drifted_container(name, workspace, issuance, expected, pending)
-            groups[kind].append(name)
-    ambiguous, outdated, vscode = groups["ambiguous"], groups["outdated"], groups["vscode"]
+    ambiguous = [name for name in drifted if name != canonical]
     actions: list[str] = []
     if ambiguous:
         actions.append(_ambiguous_sandbox_remedy(ambiguous))
-    if outdated:
-        actions.append(_outdated_vscode_container_remedy(outdated, checkout))
-    if vscode:
-        names = ", ".join(repr(name) for name in vscode)
-        steps = apply_steps(Attachment.VSCODE, managed=managed, checkout=checkout)
-        actions.append(f"for VS Code Sandbox(s) {names}, {steps}")
-    if canonical in drifted:
-        actions.append(apply_steps(Attachment.HEADLESS, managed=managed, checkout=checkout))
-    if actions:
-        return "; ".join(actions)
-    return apply_steps(None, managed=managed, checkout=checkout)
-
-
-def _stopped_vscode_reconcile_candidates(workspace: Path, issuance: Issuance) -> list[str]:
-    """Validate VS Code Sandbox state and return safe stopped cleanup targets."""
-    from booley.runtime import session_issuance as runtime_spec
-
-    expected = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
-    project_id = expected[docker_cli.PROJECT_ID_LABEL]
-    candidates: list[str] = []
-    for name, state in _strict_all_sandbox_states(project_id):
-        labels = _vscode_runtime_labels_for_workspace(state, workspace, expected)
-        if labels is None:
-            continue
-        issuance_matches = _vscode_config_matches_workspace(
-            labels, workspace
-        ) and runtime_spec.labels_cover(issuance, labels)
-        running = _inspected_running(state)
-        if running is None:
-            raise SessionError(f"cannot inspect state for Sandbox {name!r}")
-        if running:
-            if not issuance_matches:
-                raise SessionError(
-                    f"running Sandbox {name!r} uses an older host issuance; "
-                    "stop it before recreating the VS Code container"
-                )
-            continue
-        if issuance_matches:
-            continue
-        candidates.append(name)
-    return candidates
+    if canonical in drifted or not actions:
+        actions.append(apply_steps(managed=managed, checkout=checkout))
+    return "; ".join(actions)
 
 
 def _remove_stopped_session_container(name: str) -> None:
@@ -785,65 +634,6 @@ def _assert_no_other_project_sessions(project_id: str, *, excluding: str = "") -
         )
 
 
-def _project_data_mount_root_is_pinned(
-    state: dict[str, Any], workspace: Path, pending_project_data: Path, *, layout: str
-) -> bool:
-    local_source = workspace.resolve() / ".booley"
-    mounts = state.get("Mounts")
-    if not isinstance(mounts, list) or any(not isinstance(item, dict) for item in mounts):
-        return False
-    by_target = {item.get("Destination"): item for item in mounts}
-    if pending_project_data != local_source:
-        # An external Booley Directory is bound straight at the target.
-        external = _writable_bind(by_target.get(BOOLEY_DIR_TARGET))
-        raw_external = external.get("Source", "") if external is not None else None
-        return (
-            isinstance(raw_external, str)
-            and host_path_from_docker_mount(raw_external) == pending_project_data
-        )
-    canonical_alias = layout == "canonical-alias"
-    # The container's own image proves its alias: a Sandbox started before the mount
-    # point moved has the same /work/.booley bind as a new one.
-    container_image = state.get("Image")
-    if canonical_alias and (
-        not isinstance(container_image, str)
-        or not _project_data_alias_capable(container_image)
-        or any(
-            isinstance(target, str)
-            and (target == BOOLEY_DIR_TARGET or target.startswith(f"{BOOLEY_DIR_TARGET}/"))
-            for target in by_target
-        )
-    ):
-        by_target = {}
-    project_data = _writable_bind(
-        by_target.get("/work/.booley" if canonical_alias else BOOLEY_DIR_TARGET)
-    )
-    if project_data is None:
-        return False
-    raw_source = project_data.get("Source", "")
-    source = host_path_from_docker_mount(raw_source) if isinstance(raw_source, str) else None
-    if source is None or source != local_source:
-        return False
-    workspace_view = _writable_bind(by_target.get("/work/.booley"))
-    if workspace_view is None:
-        return False
-    ws_raw = workspace_view.get("Source", "")
-    ws_source = host_path_from_docker_mount(ws_raw) if isinstance(ws_raw, str) else None
-    return ws_source is not None and ws_source == source
-
-
-def _writable_bind(raw: object) -> dict[str, object] | None:
-    """Return the inspected mount when it is a writable bind with a string source."""
-    if (
-        isinstance(raw, dict)
-        and raw.get("Type") == "bind"
-        and raw.get("RW") is True
-        and isinstance(raw.get("Source"), str)
-    ):
-        return raw
-    return None
-
-
 def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
     name: str, issuance: Issuance, *, spec: dict, workspace: Path, expected_id: str | None = None
 ) -> bool:
@@ -893,18 +683,12 @@ def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
     expected_networks = flag_values(spec.get("runArgs", []), "--network")
     if set(networks) != set(expected_networks):
         return False
-    devcontainer_workspace = labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL)
-    is_devcontainer = isinstance(devcontainer_workspace, str) and same_host_path(
-        devcontainer_workspace, workspace
-    )
-    if not _environment_matches(spec, config, workspace, is_devcontainer):
+    if not _environment_matches(spec, config, workspace):
         return False
-    return _mounts_match_spec(
-        state.get("Mounts"), spec, workspace, allow_vscode_mounts=is_devcontainer
-    )
+    return _mounts_match_spec(state.get("Mounts"), spec, workspace)
 
 
-def _environment_matches(spec: dict, config: dict, workspace: Path, is_devcontainer: bool) -> bool:
+def _environment_matches(spec: dict, config: dict, workspace: Path) -> bool:
     """True when the container's environment holds every variable the spec sets."""
     remote_env = {
         key: value
@@ -914,9 +698,7 @@ def _environment_matches(spec: dict, config: dict, workspace: Path, is_devcontai
             and not session_argv.substitute(str(value), workspace)
         )
     }
-    env_sections = (spec.get("containerEnv") or {},)
-    if not is_devcontainer:
-        env_sections += (remote_env,)
+    env_sections = (spec.get("containerEnv") or {}, remote_env)
     expected_env = {
         f"{key}={session_argv.substitute(str(value), workspace)}"
         for section in env_sections
@@ -989,9 +771,7 @@ def _canonical_bind_source(raw: object) -> str | None:
         return None
 
 
-def _mounts_match_spec(
-    raw: object, spec: dict, workspace: Path, *, allow_vscode_mounts: bool = False
-) -> bool:
+def _mounts_match_spec(raw: object, spec: dict, workspace: Path) -> bool:
     """Compare Docker's resolved mount state with every issued spec mount."""
     if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
         return False
@@ -1014,10 +794,7 @@ def _mounts_match_spec(
     observed = {str(item.get("Destination", "")): item for item in raw}
     extras = [item for target, item in observed.items() if target not in expected]
     missing = set(expected) - set(observed)
-    unsafe_extras = extras and (
-        not allow_vscode_mounts or not all(_is_vscode_managed_mount(item) for item in extras)
-    )
-    if missing or unsafe_extras:
+    if missing or extras:
         return False
     for target, item in observed.items():
         if target not in expected:
@@ -1037,29 +814,6 @@ def _mounts_match_spec(
         if not source_matches or item.get("Type") != kind or item.get("RW") is not writable:
             return False
     return True
-
-
-def _is_vscode_managed_mount(item: dict) -> bool:
-    """Recognize only the mounts Dev Containers injects outside the sealed spec."""
-    target = item.get("Destination")
-    if target == "/vscode":
-        return (
-            item.get("Type") == "volume"
-            and item.get("Name") == "vscode"
-            and item.get("RW") is True
-        )
-    if (
-        not isinstance(target, str)
-        or re.fullmatch(r"/tmp/vscode-wayland-[\w-]+\.sock", target) is None
-    ):
-        return False
-    source = item.get("Source")
-    return (
-        item.get("Type") == "bind"
-        and item.get("RW") is True
-        and isinstance(source, str)
-        and re.fullmatch(r"/run/user/[0-9]+/wayland-[0-9]+", source) is not None
-    )
 
 
 def run_hook(name: str, hook: str, label: str, env: Mapping[str, str] | None = None) -> None:
@@ -1129,10 +883,8 @@ def resolve_running_sandbox(workspace: Path) -> Sandbox | None:
 def _validate_selected_runtime(
     workspace: Path, request: sandbox_up.UpRequest, selected: Sandbox
 ) -> None:
-    if not selected.vscode:
-        # The match skips a gateway variable this shell lacks, so name it first;
-        # a VS Code-owned Sandbox is matched without reading ``localEnv``.
-        session_argv.require_forwarded_gateway(request.spec)
+    # The match skips a gateway variable this shell lacks, so name it first.
+    session_argv.require_forwarded_gateway(request.spec)
     if not container_matches_issuance(
         selected.container_id,
         request.issuance,
@@ -1146,21 +898,15 @@ def _validate_selected_runtime(
         )
 
 
-def _refuse_editor(selected: Sandbox | None, action: str) -> None:
-    if selected is not None and selected.vscode:
-        raise SessionError(
-            f"VS Code owns the active Sandbox {selected.name!r}; "
-            f"cannot {action}; close the window or use 'Dev Containers: Rebuild Container' "
-            "or stop it through Dev Containers"
-        )
-
-
 def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str, str]]:
     """Select the one current runtime, or create/resume the headless Sandbox."""
     from booley.runtime import sandbox_up
 
-    request = sandbox_up.prepare_up_request(workspace)
+    sandbox_up.validate_up_spec(workspace)
     selected = resolve_running_sandbox(workspace)
+    if selected is None:
+        refuse_devcontainers_containers(workspace)
+    request = sandbox_up.prepare_up_request(workspace)
     remote_env = request.spec["remoteEnv"]
     command_env = {
         name: value
@@ -1335,14 +1081,9 @@ def _down_unlocked(
     ``before_stop`` runs once, with the running Sandbox (``None`` when the container exists
     but is not running), after every refusal and before the stop actually proceeds.
     """
-    from booley.runtime import session_admission, t3_relay
+    from booley.runtime import t3_relay
 
     selected = resolve_running_sandbox(workspace)
-    _refuse_editor(selected, "stop from the CLI")
-    try:
-        session_admission.vscode_sandboxes(workspace, run=docker_runner)
-    except session_admission.AdmissionError as exc:
-        raise SessionError(str(exc)) from exc
     name = selected.container_id if selected is not None else session_container_name(workspace)
     relay = license_relay.resources(workspace)
     session_exists = selected is not None or idk.container_exists(name)
@@ -1386,7 +1127,7 @@ def status(workspace: Path) -> str:
         return "recovery-pending"
     selected = resolve_running_sandbox(workspace)
     if selected is not None:
-        return f"running (owner: VS Code, name: {selected.name})" if selected.vscode else "running"
+        return "running"
     name = session_container_name(workspace)
     if not idk.container_exists(name):
         return "absent"
@@ -1444,8 +1185,6 @@ def pairing_link(workspace: Path) -> PairingLink:
     selected = resolve_running_sandbox(workspace)
     if selected is None:
         raise SessionError("no running Sandbox; run `booley session up`")
-    if selected.vscode:
-        raise SessionError("VS Code owns the Sandbox, and it has no T3 Code relay")
     port = t3_relay.running_port(workspace, selected.name)
     if port is None:
         raise SessionError("the UI is off; run `booley session up` to start T3 Code and its relay")
@@ -1456,7 +1195,6 @@ def pairing_link(workspace: Path) -> PairingLink:
 class UiState:
     """What the running Sandbox and the host's relay record say about the UI."""
 
-    vscode: bool
     t3: str  # the Sandbox's "running", "off" or "port-taken"; "unknown" when it gave no answer
     dashboard: str  # the Sandbox's "running", "off" or "skipped"; "unknown" without an answer
     relay: RelayObservation | None
@@ -1482,8 +1220,8 @@ def ui_state(workspace: Path) -> UiState | None:
     try:
         relay = t3_relay.observe(workspace, selected.name)
     except t3_relay.T3RelayError as exc:
-        return UiState(selected.vscode, t3_state, dashboard, None, str(exc))
-    return UiState(selected.vscode, t3_state, dashboard, relay)
+        return UiState(t3_state, dashboard, None, str(exc))
+    return UiState(t3_state, dashboard, relay)
 
 
 def ui_status(workspace: Path) -> str | None:
@@ -1509,23 +1247,6 @@ def ui_status(workspace: Path) -> str | None:
     return f"T3 Code: {t3}\nT3 Code relay: {relay}\nDashboard: {dashboard}"
 
 
-def _project_data_alias_capable(image_id: str) -> bool:
-    from booley.runtime.project_image import (
-        DockerImageError,
-        ImageLayoutMissingError,
-        project_data_alias_capable,
-    )
-
-    if not isinstance(image_id, str):
-        raise SessionError("Sandbox image identity is unavailable for Booley Directory proof")
-    try:
-        return project_data_alias_capable(image_id)
-    except ImageLayoutMissingError:
-        return False
-    except DockerImageError as exc:
-        raise SessionError(str(exc)) from exc
-
-
 def refresh_container_id(workspace: Path) -> str:
     """Require the immutable identity of the verified canonical Sandbox."""
     from booley.runtime import sandbox_up
@@ -1546,26 +1267,6 @@ SANDBOX_HOST_INSPECTION_REMEDY = (
 )
 
 
-def sandbox_attachment(workspace: Path) -> Attachment | None:
-    """Return how the Project's Sandbox is entered, running or stopped.
-
-    ``None`` when no Sandbox container exists or both kinds do. Raises
-    ``SessionError`` when Docker cannot be inventoried.
-    """
-    running = resolve_running_sandbox(workspace)
-    if running is not None:
-        return Attachment.VSCODE if running.vscode else Attachment.HEADLESS
-    project_id = project_label_id(str(workspace.resolve()))
-    expected = {docker_cli.PROJECT_ID_LABEL: project_id}
-    found: set[Attachment] = set()
-    for name, state in _strict_all_sandbox_states(project_id):
-        if _vscode_runtime_labels_for_workspace(state, workspace, expected) is not None:
-            found.add(Attachment.VSCODE)
-        elif name == session_container_name(workspace):
-            found.add(Attachment.HEADLESS)
-    return found.pop() if len(found) == 1 else None
-
-
 def _misnamed_stamp_prefix(workspace: Path) -> str:
     """Name the file to remove first when the issuance stamp is named by the old rule."""
     from booley.runtime import session_issuance as runtime_spec
@@ -1577,19 +1278,6 @@ def _misnamed_stamp_prefix(workspace: Path) -> str:
     except runtime_spec.RuntimeSpecError:
         return f"remove {store.paths(root)[-1]}, then "
     return ""
-
-
-def _owner_steps(
-    workspace: Path, attachment: Attachment | None, *, refreshable: bool, checkout: Path | None
-) -> str:
-    """Return the documented steps for *attachment*, with the first-step prefixes."""
-    managed = image_is_managed(workspace)
-    prefix = "" if managed else "rebuild/pull the selected external image, then "
-    if not refreshable:
-        prefix = _misnamed_stamp_prefix(workspace) + prefix
-    return prefix + apply_steps(
-        attachment, managed=managed, refreshable=refreshable, checkout=checkout
-    )
 
 
 def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
@@ -1609,13 +1297,11 @@ def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
         # A stamp that is merely absent (withdrawn by an EDA Grant change) is what
         # refresh repairs; a corrupt or misnamed one still needs the reseed workflow.
         refreshable = runtime_spec.stamp_is_absent(workspace)
-    try:
-        attachment = sandbox_attachment(workspace)
-    except SessionError:
-        return (
-            "restore Docker connectivity and inspect Sandbox ownership on the host before repair"
-        )
-    return _owner_steps(workspace, attachment, refreshable=refreshable, checkout=checkout)
+    managed = image_is_managed(workspace)
+    prefix = "" if managed else "rebuild/pull the selected external image, then "
+    if not refreshable:
+        prefix = _misnamed_stamp_prefix(workspace) + prefix
+    return prefix + apply_steps(managed=managed, refreshable=refreshable, checkout=checkout)
 
 
 def sandbox_entry_remedy(workspace: Path, exc: Exception, *, checkout: Path | None = None) -> str:

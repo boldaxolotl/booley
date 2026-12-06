@@ -20,9 +20,9 @@ from pathlib import Path
 from types import MappingProxyType
 
 from booley.flows.sim.coverage_policy import (
-    ApprovedWaiverSet,
     CoverageCriterion,
     CoverageThreshold,
+    WaiverSet,
     evaluate_coverage_record,
 )
 from booley.flows.sim.coverage_provenance import coverage_digest
@@ -199,25 +199,20 @@ def test_approved_waiver_set_digest_golden(tmp_path: Path) -> None:
     rtl = tmp_path / "rtl-repository"
     project_data = tmp_path / "project-data-repository"
     source = rtl / "rtl" / "counter.sv"
-    source_bytes = b"module counter; endmodule\n"
+    source_bytes = b"module counter;\n" * 9 + b"  logic x;\nendmodule\n"
     waiver_file = project_data / "coverage-waivers" / "rtl" / "counter.sv.toml"
     source.parent.mkdir(parents=True)
     waiver_file.parent.mkdir(parents=True)
     source.write_bytes(source_bytes)
     waiver_file.write_bytes(
-        f'''schema = "booley.coverage-waivers/v1"
-source = "rtl/counter.sv"
-source_sha256 = "sha256:{_sha256_hex(source_bytes)}"
+        f'''schema = "booley.coverage-waivers/v2"
 
-[[approval]]
-id = "counter-basic-block"
-target = "acme:demo:counter:1.0#sim_counter"
+[[waiver]]
 point_id = "{GOLDEN_POINT_ID}"
+target = "acme:demo:counter:1.0#sim_counter"
 reason = "excluded"
 justification = "Reserved behavior of zähler is intentionally excluded."
-approved_by = "verification-owner@example.test"
-approved_at = "2026-08-31T09:00:00Z"
-approval_ref = "review:CR-1042"
+source_lines_sha256 = "sha256:{_sha256_hex(b"  logic x;")}"
 '''.encode()
     )
     roots = CoverageRepositoryRoots(rtl_repository=rtl, project_data_repository=project_data)
@@ -227,7 +222,7 @@ approval_ref = "review:CR-1042"
 
     assert (
         approved.digest
-        == "sha256:a97ff6046fe5ab5a68d099fd37481063c18cbf725fad536269ed3fcd875fa4b1"
+        == "sha256:5a046fd77bd798cd34ff5d7e072734eda20119b2a0d0618f08d5ef4d31cb315f"
     )
     assert (
         load_approved_waiver_set(None, roots, known_targets=()).digest
@@ -244,12 +239,11 @@ def test_criterion_fingerprint_golden() -> None:
         ),
         tests=("smoke",),
     )
-    waivers = ApprovedWaiverSet(
+    waivers = WaiverSet(
         configuration=MappingProxyType(
             {"directory": "waivers-zähler", "anchor": "project_data_repository"}
         ),
         digest="sha256:" + "c" * 64,
-        waivers=(),
     )
 
     evaluated = evaluate_coverage_record(_two_metric_coverage_record(), criterion, waivers)

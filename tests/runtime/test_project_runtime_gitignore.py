@@ -13,12 +13,12 @@ from tests.project_runtime_git_support import (
 )
 from tests.subprocess_budget import run_bounded_child
 
+from booley.core import booley_dir
 from booley.feedback.findings import Finding, append, rewrite
 
 # The public `initialize_project` also writes skeletons, hooks and Sandbox files,
 # which would hide whether only the tracked evidence changed.
 from booley.harness.init_cmd import InitContext, _backfill_project_gitignore
-from booley.runtime import booley_dir
 
 # Audit policy owners, including interrupted publications. Concrete writer calls
 # below complement these path fixtures; these are deliberately Git-policy tests.
@@ -184,10 +184,10 @@ def _publish_ticket(root, data, repo):
 
 def _publish_logs_and_cache(root, data, repo):
     """Build/trace logs, mutation proposals, diagnostics, MCP transcripts."""
+    from booley.core.booley_dir import runtime_dir
     from booley.flows.mutation import workspace as mutation_workspace
     from booley.flows.run_log import write_run_log
     from booley.flows.sim.trace_session import TraceSession
-    from booley.runtime.booley_dir import runtime_dir
 
     runtime = runtime_dir(root)
     outputs = []
@@ -402,25 +402,3 @@ def test_retained_ticket_storage_families_keep_project_clean(versioned_project):
         assert atomic_write_once(record_dir / name, b"{}\n", mode=0o644)
         assert (record_dir / name).is_file()
     assert_clean(repo)
-
-
-def test_stealth_exclude_names_cover_default_and_relocated(tmp_path):
-    from booley.runtime.booley_dir import reset_cache
-    from booley.runtime.git import stealth_exclude_names
-
-    # Default Project: exactly the default spelling, no duplicate.
-    reset_cache()
-    assert stealth_exclude_names(tmp_path) == (".booley",)
-
-    # Relocated Project: `.booley` (full init still works there) plus the own directory.
-    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    (tmp_path / "tools/booley").mkdir(parents=True)
-    reset_cache()
-    assert stealth_exclude_names(tmp_path) == (".booley", "tools/booley")
-
-    # Project-authored text that a gitignore pattern would read differently is not excluded.
-    for unsafe in ("*", "x[1]", "trailing ", "a\\nb"):
-        (tmp_path / "booley.toml").write_text(f'[project]\ndir = "{unsafe}"\n', encoding="utf-8")
-        reset_cache()
-        assert stealth_exclude_names(tmp_path) == (".booley",), unsafe
-    reset_cache()

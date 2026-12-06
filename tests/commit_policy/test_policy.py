@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from booley.commit_policy.policy import (
+    RetiredProjectDirError,
     StealthPolicy,
     allowed_authors,
     banned_phrases,
@@ -18,6 +19,7 @@ from booley.commit_policy.policy import (
     identity_allowed,
     max_body_lines,
     parse_stealth_vocabulary,
+    reject_project_dir_config,
     source_checkout_policy_owner,
     stealth_choice_unset,
     stealth_enabled,
@@ -116,6 +118,39 @@ def test_banned_words_coexist_with_the_enabled_choice(tmp_path: Path) -> None:
     assert policy.enabled is False
     assert policy.banned_phrases == ("foo",)
     assert stealth_choice_unset(root) is False
+
+
+@pytest.mark.parametrize("case", ["dot-booley", "versioned-parent", "explicit-booley-dir"])
+def test_reject_project_dir_in_versioned_and_explicit_booley_dirs(
+    tmp_path: Path, case: str
+) -> None:
+    if case == "dot-booley":
+        root = write_project(tmp_path, b'[project]\ndir = "state"\n')
+        toml_path = root / ".booley" / "booley.toml"
+        with pytest.raises(RetiredProjectDirError) as exc_info:
+            reject_project_dir_config(root)
+    elif case == "versioned-parent":
+        root = tmp_path / "repo"
+        (root / ".git").mkdir(parents=True)
+        (root / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+        dot_booley = root / ".booley"
+        (dot_booley / ".git").mkdir(parents=True)
+        (dot_booley / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+        toml_path = root / "booley.toml"
+        toml_path.write_bytes(b'[project]\ndir = "state"\n')
+        with pytest.raises(RetiredProjectDirError) as exc_info:
+            reject_project_dir_config(dot_booley)
+    else:
+        external = tmp_path / "external"
+        external.mkdir()
+        toml_path = external / "booley.toml"
+        toml_path.write_bytes(b'[project]\ndir = "state"\n')
+        with pytest.raises(RetiredProjectDirError) as exc_info:
+            reject_project_dir_config(None, booley_dir=external)
+    message = str(exc_info.value)
+    assert "[project].dir" in message
+    assert str(toml_path) in message
+    assert "delete the key" in message
 
 
 def test_stealth_choice_is_unset_without_the_enabled_key(tmp_path: Path) -> None:
@@ -505,3 +540,18 @@ def test_disabled_policy_rejects_invalid_explicit_substring_tier(tmp_path: Path)
     write_project(tmp_path, b'[stealth]\nenabled = false\nbanned_substrings = ["red"]\n')
     with pytest.raises(BoundaryError, match="reserved"):
         stealth_policy(tmp_path)
+
+
+def test_project_dir_refusal_ignores_is_file_permission_error(tmp_path: Path) -> None:
+    from booley.core.booley_layout import reject_project_dir_key
+
+    orig = Path.is_file
+
+    def denied(self: Path) -> bool:
+        if self.name == "booley.toml":
+            raise PermissionError("denied")
+        return orig(self)
+
+    with patch.object(Path, "is_file", denied):
+        reject_project_dir_key(tmp_path / ".booley" / "booley.toml")
+        reject_project_dir_config(tmp_path)

@@ -5,8 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from booley.core.timefmt import format_human_datetime
 from booley.runtime import build_stamp
-from booley.runtime.timefmt import format_human_datetime
 
 
 @dataclass(frozen=True)

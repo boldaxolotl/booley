@@ -36,7 +36,7 @@ _DEV_SUPPORT_DIR = str(Path(__file__).resolve().parent)
 if _DEV_SUPPORT_DIR not in sys.path:
     sys.path.insert(0, _DEV_SUPPORT_DIR)
 
-from commit_msg_utils import find_banned, stealth_enabled  # pyright: ignore[reportMissingImports]
+from commit_msg_utils import RetiredProjectDirError, find_banned, stealth_enabled  # pyright: ignore[reportMissingImports]
 
 try:
     from booley.core.host_shell import quote_arg
@@ -256,8 +256,12 @@ def main() -> int:
     # a no-op, even if a prior setup left it installed. Ticket worktrees are set
     # up fresh so the install is already gated; this makes the flag
     # authoritative at runtime too.
-    if not stealth_enabled(project_root):
-        return 0
+    try:
+        if not stealth_enabled(project_root):
+            return 0
+    except RetiredProjectDirError as exc:
+        print(f"ERROR: commit blocked: {exc}", file=sys.stderr)
+        return 1
 
     msg_file = Path(sys.argv[1])
     if not msg_file.is_file():
@@ -265,7 +269,11 @@ def main() -> int:
         return 1
 
     raw = msg_file.read_text(encoding="utf-8", errors="replace")
-    return _check_message(msg_file, raw, project_root)
+    try:
+        return _check_message(msg_file, raw, project_root)
+    except RetiredProjectDirError as exc:
+        print(f"ERROR: commit blocked: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

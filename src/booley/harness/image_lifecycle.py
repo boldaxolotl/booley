@@ -17,8 +17,9 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NoReturn
-from uuid import uuid4
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.timefmt import format_duration
 from booley.harness.setup.common import err, hint, info, warn
 from booley.harness.setup.docker_image import (
     DOCKER_IMAGE,
@@ -27,7 +28,6 @@ from booley.harness.setup.docker_image import (
 )
 from booley.runtime import image_lifecycle as runtime_lifecycle
 from booley.runtime import project_image
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.build_stamp import (
     embedded_official_release,
     embedded_payload_fingerprint,
@@ -77,7 +77,6 @@ from booley.runtime.image_provenance import (
 from booley.runtime.paths import docker_data_dir
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_resources import own_tag_snapshot, record_superseded_images
-from booley.runtime.timefmt import format_duration
 from booley.runtime.version_attribution import VersionOrigin
 
 logger = logging.getLogger(__name__)
@@ -413,7 +412,7 @@ def _capacity_request(node: ImageNode, *, output_tag: str | None = None) -> Dock
     """Project one BUILD node into validated Docker capacity facts."""
     estimate = (
         BuildEstimateClass.THIN_OVERLAY
-        if node.role in {ImageRole.WHEEL_OVERLAY, ImageRole.PROJECT_DATA_LAYOUT}
+        if node.role is ImageRole.WHEEL_OVERLAY
         else BuildEstimateClass.HEAVYWEIGHT
     )
     labels = [
@@ -481,11 +480,8 @@ class _IncrementalBuildAdapter:
             raise ImageLifecycleError(
                 f"could not resolve prepared parent {parent_reference!r} for {node.reference}"
             )
-        if node.role is ImageRole.PROJECT_DATA_LAYOUT:
-            self._build_layout(node, candidate_reference, parent_id)
-        else:
-            self._materialize_managed_project_recipe(node)
-            self._build_role(node, candidate_reference, parent_reference, parent_id)
+        self._materialize_managed_project_recipe(node)
+        self._build_role(node, candidate_reference, parent_reference, parent_id)
         if self.docker.image_id(candidate_reference) is None:
             raise ImageLifecycleError(f"candidate build produced no image {candidate_reference!r}")
         if node.manual_parent is not None:
@@ -508,6 +504,8 @@ class _IncrementalBuildAdapter:
                 capacity_plan=DockerBuildPlan((_capacity_request(node), *remaining)),
                 verbose=self.verbose,
             )
+        except DockerCapacityError:
+            raise
         except RuntimeBaseBuildError as exc:
             _report_runtime_base_build_failure(exc)
         except (OSError, ValueError, RuntimeError) as exc:
@@ -522,95 +520,6 @@ class _IncrementalBuildAdapter:
             raise ImageLifecycleError(
                 "manual Project recipe final image does not descend from the verified selected parent"
             )
-
-    def _build_layout(self, node: ImageNode, candidate: str, parent_id: str | None) -> None:
-        if parent_id is None:
-            raise ImageLifecycleError(
-                "Booley Directory layout parent is unavailable; run init or refresh"
-            )
-        user = self._validated_layout_user(node, parent_id)
-        tag = f"127.0.0.1:1/booley-lifecycle-{os.getpid()}-{uuid4().hex}-layout-parent:candidate"
-        self.docker.tag(parent_id, tag)
-        try:
-            with tempfile.TemporaryDirectory(prefix="booley-layout-context-") as directory:
-                if self.docker.image_id(tag) != parent_id:
-                    raise ImageLifecycleError(
-                        "Booley Directory layout parent tag changed before build"
-                    )
-                spec, matching = self._layout_build_spec(
-                    node, candidate, parent_id, user, tag, directory
-                )
-                try:
-                    result = _docker_build_image(spec, verbose=self.verbose)
-                except ImageLifecycleError:
-                    result = None  # the build step already printed why
-                if result != 0 or self.docker.image_id(tag) != parent_id:
-                    raise ImageLifecycleError(
-                        "local-only Booley Directory layout build failed or parent was substituted"
-                    )
-                child_id = self.docker.image_id(candidate)
-                if child_id is None:
-                    raise ImageLifecycleError(
-                        "local-only Booley Directory layout build produced no image"
-                    )
-                project_image.verify_layout_parent_identity(child_id, parent_id, "docker")
-                if matching:
-                    self._next_request_index += 1
-        except RuntimeError as exc:
-            raise ImageLifecycleError(str(exc)) from exc
-        finally:
-            self._remove_layout_parent_tag(tag, parent_id)
-
-    def _remove_layout_parent_tag(self, tag: str, parent_id: str) -> None:
-        try:
-            if self.docker.image_id(tag) == parent_id:
-                self.docker.remove_tag(tag)
-        except (ImageLifecycleError, OSError) as exc:
-            logger.warning("layout parent tag cleanup failed: %s", exc)
-
-    def _validated_layout_user(self, node: ImageNode, parent_id: str) -> str:
-        try:
-            parent = project_image.inspect_layout_image(parent_id)
-            user = project_image.layout_image_user(parent)
-        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            raise ImageLifecycleError(str(exc)) from exc
-        if parent.get("Id") != parent_id:
-            raise ImageLifecycleError("Booley Directory layout parent identity changed")
-        labels = parent.get("Config", {}).get("Labels", {}) or {}
-        wheel_sha = labels.get(runtime_lifecycle.LABEL_WHEEL_SHA256)
-        if (
-            not wheel_sha
-            or labels.get(runtime_lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT)
-            != node.wheel_source_fingerprint
-        ):
-            raise ImageLifecycleError(
-                "Booley Directory layout parent has no matching wheel identity"
-            )
-        self._wheel_sha256 = wheel_sha
-        return user
-
-    def _layout_build_spec(self, node, candidate, parent_id, user, tag, directory):
-        current = _capacity_request(node, output_tag=candidate)
-        index = self._next_request_index
-        matching = (
-            index < len(self._requests) and self._requests[index].managed_image == node.reference
-        )
-        tail = self._requests[index + int(matching) :]
-        spec = _DockerBuildSpec(
-            dockerfile=node.recipe,
-            context=Path(directory),
-            exists=False,
-            image=candidate,
-            build_contexts=(("booley-layout-parent", f"docker-image://{tag}"),),
-            build_args=("--build-arg", f"BOOLEY_LAYOUT_USER={user}"),
-            parent_artifact=parent_id,
-            labels=tuple(self._build_labels(node, parent_id)),
-            network="none",
-            capacity_request=current,
-            capacity_plan=DockerBuildPlan((current, *tail)),
-            build_note="preparing Booley Directory layout",
-        )
-        return spec, matching
 
     def _pull_complete_release(self, node: ImageNode) -> str:
         published = node.published_reference or node.reference
@@ -727,8 +636,6 @@ class _IncrementalBuildAdapter:
             (runtime_lifecycle.LABEL_BUILD_ORIGIN, "local"),
             (runtime_lifecycle.LABEL_VERSION, node.payload.version),
         ]
-        if node.role is ImageRole.PROJECT_DATA_LAYOUT:
-            labels.append((project_image.LABEL_LAYOUT_REFERENCE, node.reference))
         if node.wheel_source_fingerprint is not None:
             labels.append(
                 (runtime_lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT, node.wheel_source_fingerprint)

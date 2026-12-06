@@ -271,39 +271,11 @@ def _gitignored_booley_directory(tmp_path: Path) -> tuple[Path, str]:
     return repo, commit_all(repo, staged_only=True)
 
 
-def _outside_booley_directory(tmp_path: Path) -> tuple[Path, str]:
-    repo = new_repository(tmp_path / "repo")
-    write(repo / "booley.toml", f'[project]\ndir = "{(tmp_path / "elsewhere").as_posix()}"\n')
-    write(repo / "rtl.v", "x\n")
-    return repo, commit_all(repo)
-
-
 def test_unversioned_rules_fail_with_rules_must_be_versioned(tmp_path: Path) -> None:
-    for name, layout in (
-        ("ignored", _gitignored_booley_directory),
-        ("outside", _outside_booley_directory),
-    ):
-        repo, head = layout(tmp_path / name)
+    repo, head = _gitignored_booley_directory(tmp_path / "ignored")
 
-        with pytest.raises(RulesNotVersionedError, match="rules must be versioned"):
-            key_of(repo, head)
-
-
-def test_booley_directory_place_is_read_from_the_commit(tmp_path: Path) -> None:
-    repo = new_repository(tmp_path / "repo")
-    write(repo / "booley.toml", '[project]\ndir = "cfg/booley"\n')
-    write(repo / "cfg" / "booley" / "booley.toml", "[project]\n")
-    old = commit_all(repo)
-    git(repo, "mv", "cfg/booley", "moved")
-    write(repo / "booley.toml", '[project]\ndir = "moved"\n')
-    commit_all(repo)
-    write(repo / "booley.toml", "[project\n")  # unreadable: the default place, not tracked
-    unreadable = commit_all(repo)
-
-    # The live configuration now selects "moved"; the old commit still resolves by its own.
-    assert key_of(repo, old).commit == old
-    with pytest.raises(RulesNotVersionedError, match=r"\.booley/booley\.toml is not in commit"):
-        key_of(repo, unreadable)
+    with pytest.raises(RulesNotVersionedError, match="rules must be versioned"):
+        key_of(repo, head)
 
 
 def test_reports_beyond_the_cap_are_dropped_and_named(

@@ -12,12 +12,12 @@ from queue import Empty, Full, Queue
 from time import monotonic
 from typing import TextIO
 
+from booley.core.timefmt import format_duration
 from booley.runtime.docker_capacity import (
     DockerBuildPlan,
     DockerBuildRequest,
     ensure_docker_build_capacity,
 )
-from booley.runtime.timefmt import format_duration
 
 HEARTBEAT_INTERVAL_S = 60.0
 _QUEUE_SIZE = 256

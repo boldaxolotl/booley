@@ -110,7 +110,7 @@ def test_host_bootstrap_states_are_complete_typed_findings(
     offline_host.findings = (_bootstrap_finding(state),)
     docker = PathToolFake.install(tmp_path / "bin", "docker", monkeypatch)
 
-    result = host_diagnostics.inspect_host(tmp_path)
+    result = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path)
 
     finding = next(f for f in result.report.findings if "Host Bootstrap docker" in f.message)
     assert (finding.severity, finding.check_id) == (severity, check_id)
@@ -141,14 +141,18 @@ def test_host_egress_check_never_lists_sandboxes_without_ready_docker_and_policy
     monkeypatch, tmp_path, offline_host, docker_state, policy, expected_egress_messages
 ):
     """The Sandbox inventory runs only when Docker is ready and the host policy parsed."""
+    from tests.fake_docker_executable import install_fake_docker
+
     offline_host.findings = (_bootstrap_finding(docker_state),)
     offline_host.policy = policy
+    if docker_state == "CURRENT":
+        install_fake_docker(tmp_path / "docker-bin", monkeypatch, {})
     monkeypatch.setattr(
         host_diagnostics.session_admission,
         "running_sandboxes",
         lambda **_kw: pytest.fail("Sandbox inventory listed"),
     )
-    findings = host_diagnostics.inspect_host(tmp_path).report.findings
+    findings = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path).report.findings
     egress_messages = [f.message for f in findings if "egress" in f.message]
     assert egress_messages == expected_egress_messages
 
@@ -163,7 +167,7 @@ def test_in_runtime_host_diagnosis_does_not_prepare_or_probe_host(monkeypatch, t
     monkeypatch.setattr(
         host_environment, "probe_host_clock", lambda: pytest.fail("host clock probe")
     )
-    result = host_diagnostics.inspect_host(tmp_path)
+    result = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path)
     assert result.docker_exe is None
     assert any(
         f.severity is Severity.SKIP and "inside" in f.message for f in result.report.findings
@@ -211,7 +215,7 @@ def test_host_diagnosis_reports_the_installation_state(
     if case == "missing":
         host_install.host_installation_path().unlink()
 
-    findings = host_diagnostics.inspect_host(tmp_path).report.findings
+    findings = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path).report.findings
 
     (finding,) = [f for f in findings if "host installation" in f.message]
     assert (finding.severity, finding.fix) == (severity, fix)
@@ -238,7 +242,7 @@ def test_host_diagnosis_lists_shadowing_path_install(tmp_path, monkeypatch, offl
         identity, executable=str(new), version="1.2.3", revision="def456"
     )
 
-    findings = host_diagnostics.inspect_host(tmp_path).report.findings
+    findings = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path).report.findings
 
     (finding,) = [f for f in findings if "host installation" in f.message]
     assert finding.severity is Severity.FAIL
@@ -281,7 +285,7 @@ def test_host_diagnostics_preserves_environment_failures_and_warning_identity(
         "host.legacy-package" if severity is host_environment.EnvironmentSeverity.WARN else None,
     )
     monkeypatch.setattr(host_environment, "audit_legacy_distribution", lambda: observation)
-    report = host_diagnostics.inspect_host(tmp_path).report
+    report = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path).report
     actual = next(f for f in report.findings if f.message == observation.message)
     assert actual.severity == severity.value
     assert (actual.fix, actual.check_id) == (observation.fix, observation.check_id)
@@ -333,7 +337,7 @@ def test_host_doctor_reports_session_store_file_named_for_another_root(
 
     own_root, main = own_checkout
 
-    result = host_diagnostics.inspect_host(own_root)
+    result = host_diagnostics.inspect_host(own_root, sandbox_root=own_root)
 
     findings = result.report.findings
     _assert_store_repairs(findings, len(misnamed), main)
@@ -379,13 +383,13 @@ def test_host_doctor_fails_for_this_projects_unusable_stamp_only(
             symlink_or_skip(stamps.private.root / name, target, target_is_directory=False)
 
     break_stamp(other_name)
-    findings = host_diagnostics.inspect_host(own_root).report.findings
+    findings = host_diagnostics.inspect_host(own_root, sandbox_root=own_root).report.findings
     assert not [f for f in findings if f.severity is Severity.FAIL]
     notes = [f for f in findings if f.severity is Severity.NOTE]
     assert len(notes) == 1 and other_name in notes[0].message
 
     break_stamp(own_name)
-    findings = host_diagnostics.inspect_host(own_root).report.findings
+    findings = host_diagnostics.inspect_host(own_root, sandbox_root=own_root).report.findings
     failures = [f for f in findings if f.severity is Severity.FAIL]
     notes = [f for f in findings if f.severity is Severity.NOTE]
     assert len(failures) == 1 and own_name in failures[0].message
@@ -398,7 +402,7 @@ def test_host_doctor_passes_healthy_session_stores(tmp_path: Path, offline_host)
     stores = (session_issuance.stamp_store(), issuance_invalidation.journal_store())
     for store in stores:
         store.write(project_root, json.dumps({"project_root": project_root}))
-    findings = host_diagnostics.inspect_host(tmp_path).report.findings
+    findings = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path).report.findings
 
     assert not [f for f in findings if f.severity is Severity.FAIL]
     assert any(f"Session stores: {len(stores)} per-Project file(s)" in f.message for f in findings)
@@ -442,7 +446,7 @@ def test_host_doctor_notes_once_for_stamps_of_deleted_forgotten_projects(
     for root in (remembered, remembered_gone, granted_gone, str(seeded), *deleted):
         stamps.write(root, json.dumps({"project_root": root}))
 
-    report = host_diagnostics.inspect_host(tmp_path).report
+    report = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path).report
     findings = report.findings
 
     notes = _forgotten_stamp_findings(findings)
@@ -468,7 +472,7 @@ def test_host_doctor_skips_forgotten_stamp_check_when_inventory_is_unreadable(
     inventory.state_path().parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     inventory.state_path().write_bytes(b"not json")
     inventory.state_path().chmod(0o600)
-    findings = host_diagnostics.inspect_host(tmp_path).report.findings
+    findings = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path).report.findings
 
     assert not _forgotten_stamp_findings(findings)
     skips = [f for f in findings if f.severity is Severity.SKIP]
@@ -490,6 +494,6 @@ def test_host_doctor_does_not_call_an_unreadable_root_deleted(
         return real_stat(path, *args, **kwargs)
 
     monkeypatch.setattr(os, "stat", stat)
-    findings = host_diagnostics.inspect_host(tmp_path).report.findings
+    findings = host_diagnostics.inspect_host(tmp_path, sandbox_root=tmp_path).report.findings
 
     assert not _forgotten_stamp_findings(findings)

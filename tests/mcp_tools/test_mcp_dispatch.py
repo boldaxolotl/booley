@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.flows import progress_lifecycle
 from booley.flows.sim.flow import SimulateFlow
 from booley.mcp import catalog, catalog_worker, endpoint_process, job_lifecycle
@@ -24,7 +25,6 @@ from booley.mcp.application import McpApplication, McpToolPayload
 from booley.mcp.job_lifecycle import JobPoll
 from booley.mcp.registry import discover_mcp_tools
 from booley.mcp.report_encoding import ReportEncoder
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
@@ -1100,8 +1100,8 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
 
 
 def test_poll_of_an_adopted_job_returns_when_it_finishes_mid_wait(app, monkeypatch):
-    # private: the 5 s disk tick has no setting; the poll's wait_seconds is the only bound.
-    monkeypatch.setattr(job_lifecycle, "_DISK_POLL_TICK_SECONDS", 0.01)
+    # The 5 s disk tick has no setting; the poll's wait_seconds is the only bound.
+    monkeypatch.setattr(job_lifecycle, "DISK_POLL_TICK_SECONDS", 0.01)
     _write_job("sim-d", pid=os.getpid())
 
     async def scenario():
@@ -1302,7 +1302,7 @@ def test_held_report_of_another_run_does_not_hide_this_run(app, monkeypatch, tmp
 
     assert found.structured_content["passed"] is True
     assert absent.is_error
-    assert "unreadable" in _text(absent) and str(held) in _text(absent)
+    assert _text(absent).startswith(f"Job report {held} unreadable:")
 
 
 def test_running_handoff_notes_unreadable_progress(app, monkeypatch, tmp_path):

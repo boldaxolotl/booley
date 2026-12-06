@@ -4,7 +4,7 @@
 Subcommands:
     worktree  Prepare a linked worktree made with Git or T3 Code
     cheat     Print quick-reference cheatsheet
-    coverage  List uncovered coverage points of a finished coverage run
+    coverage  List uncovered coverage points or convert waiver files
     doctor    Run environment health checks
     bootstrap Prepare Project-independent host resources
     init      Initialize a Project
@@ -26,7 +26,6 @@ import sys
 import textwrap
 import warnings
 from collections.abc import Callable
-from contextlib import nullcontext
 from datetime import UTC
 from enum import Enum
 from pathlib import Path
@@ -40,6 +39,7 @@ from booley.config.feature_flags import (
     readable_features,
 )
 from booley.config.retired import RetiredConfigError, refuse_retired_config
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.egress_modes import EGRESS_MODES
 from booley.feedback import cli as feedback_cli
 from booley.harness import cheatsheet, coverage_cli, resources_cli, upgrade_cli
@@ -50,7 +50,6 @@ from booley.harness.worktree_cmd import run as run_worktree
 from booley.presentation.terminal_table import render_table, width_budget
 from booley.projects import cli as project_inventory_cli
 from booley.runtime import runtime_context
-from booley.runtime.booley_dir import own_booley_dir
 from booley.runtime.docs_links import docs_url
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.paths import cheatsheet_path
@@ -315,7 +314,7 @@ def _code_identity() -> tuple[str, str]:
 
 def _utc_date(timestamp: str) -> str:
     """UTC ``YYYY-MM-DD`` of an ISO-8601 *timestamp*, or ``""`` when unparseable."""
-    from booley.runtime.timefmt import parse_timestamp
+    from booley.core.timefmt import parse_timestamp
 
     try:
         return parse_timestamp(timestamp).astimezone(UTC).date().isoformat()
@@ -536,7 +535,7 @@ def _build_parser(features: frozenset[str] = frozenset()) -> argparse.ArgumentPa
         help="Show top-level help and exit",
     )
     add_worktree_subparser(sub)
-    _add_utility_subparsers(sub, features)
+    _add_utility_subparsers(sub)
     _add_dashboard_subparser(sub)
 
     for command in GATED_COMMANDS:
@@ -798,11 +797,6 @@ def _add_init_subparser(sub) -> None:
         metavar="{subscription,api-key}",
         help="Agent authentication policy to record (default: detected from your credentials)",
     )
-    init_p.add_argument(
-        "--repin-booley-dir",
-        action="store_true",
-        help="Re-pin a symlinked .booley entry to its current target",
-    )
     _add_init_scaffold_arguments(init_p)
 
 
@@ -987,9 +981,7 @@ def _add_session_subparser(sub) -> None:
     """Add lifecycle controls for the Sandbox."""
 
     root_opt = _project_root_parent("_cli_project_session_down")
-    session_p = sub.add_parser(
-        "session", help="Start/enter/stop the Sandbox container without VS Code"
-    )
+    session_p = sub.add_parser("session", help="Start, enter, pair, refresh, or stop the Sandbox")
     session_sub = session_p.add_subparsers(
         dest="session_command", metavar="{up,enter,pair,down,status,validate,refresh}"
     )
@@ -1048,7 +1040,7 @@ def _add_shell_subparser(sub) -> None:
     )
 
 
-def _add_utility_subparsers(sub, features: frozenset[str]) -> None:
+def _add_utility_subparsers(sub) -> None:
     """Add host utilities, setup commands, and direct Flow commands."""
     _add_cheat_subparser(sub)
 
@@ -1064,7 +1056,7 @@ def _add_utility_subparsers(sub, features: frozenset[str]) -> None:
     _add_commit_subparsers(sub)
     _add_targets_subparser(sub)
     resources_cli.add_subparser(sub)
-    coverage_cli.add_subparser(sub, features)
+    coverage_cli.add_subparser(sub)
 
     # Skill adapters stay registered; top-level help advertises human commands only.
     feedback_cli.add_subparser(sub)
@@ -1217,12 +1209,12 @@ def _cheat_lists_sections(args: argparse.Namespace) -> bool:
 def _cheat_flow_reference(text: str, project_root: Path | None) -> str:
     """Splice live Flow and Specialist catalogs, retaining committed fallbacks."""
     try:
+        from booley.core.booley_dir import resolve_checkout_booley_dir
         from booley.dev_support.flow_specialist_reference import (
             render_flow_reference,
             render_specialists_reference,
             splice_generated,
         )
-        from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
         if project_root is None:
             raise ValueError("No selected Project for live reference")
@@ -1344,8 +1336,6 @@ def _session_up(args: argparse.Namespace, project_root: Path) -> int:
         before_stop=_warn_standalone_jobs,
     )
     name = result.name
-    if result.vscode:
-        print(f"Reusing Sandbox owned by VS Code: {name}")
     _report_session_health(
         project_root, startup_due_reason=startup_due_reason, started=result.started
     )
@@ -1395,8 +1385,8 @@ def _report_relay(relay: RelayStart) -> None:
 def _report_upgrade_before_session(project_root: Path) -> None:
     """Observe host version state and advise before starting a Sandbox."""
     # Imported before the `try` so an import failure is not swallowed as advisory noise.
+    from booley.core.booley_dir import resolve_common_booley_dir
     from booley.harness import upgrade_review
-    from booley.runtime.booley_dir import resolve_common_booley_dir
 
     try:
         status = upgrade_review.observe(resolve_common_booley_dir(project_root))
@@ -1489,7 +1479,7 @@ def _session_validate(_args: argparse.Namespace, project_root: Path) -> int:
 
 
 def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
-    """Drive the Sandbox container headlessly (no VS Code, no UI)."""
+    """Drive the Sandbox lifecycle (``booley session``)."""
     from booley.runtime import session_runtime as sr
     from booley.runtime.docker_capacity import DockerCapacityError
 
@@ -1544,7 +1534,7 @@ def _cmd_shell(args: argparse.Namespace, project_root: Path) -> int:
     A **host** command by design: it spawns a throwaway `booley-sandbox`
     container with the worktree bind-mounted at `/work` and the same security /
     resource flags as the MCP-tool-call path, so a host-side agent (or a person) can
-    poke at the toolchain during setup without Reopen-in-Container. It cannot run
+    poke at the toolchain during setup without starting a full Sandbox. It cannot run
     inside the sandbox — the container has no Docker access (ADR 0016).
     """
     if runtime_context.inside_session_runtime():
@@ -1627,7 +1617,11 @@ def _discover_project_mcp_tools(project_root: Path) -> list[McpToolInfo]:
     """
     from booley.mcp.registry import discover_mcp_tools
 
-    return discover_mcp_tools(project_mcp_tools_dir=own_booley_dir(project_root) / "mcp_tools")
+    return discover_mcp_tools(
+        project_mcp_tools_dir=Path(os.path.normpath(project_root.absolute()))
+        / BOOLEY_DIR_NAME
+        / "mcp_tools"
+    )
 
 
 def _load_mcp_tool_class(info: McpToolInfo) -> type | None:
@@ -1809,9 +1803,9 @@ def _cmd_flow(args: argparse.Namespace, project_root: Path) -> int:
 
 def _cmd_specialist(args: argparse.Namespace, project_root: Path) -> int:
     """Run a visible Specialist through its existing entry point."""
+    from booley.core.booley_dir import resolve_checkout_booley_dir
     from booley.mcp.endpoint_config import get_endpoint_config
     from booley.mcp.registry import discover_mcp_tools
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
     config, flows = get_endpoint_config(project_root)
     try:
@@ -2090,7 +2084,7 @@ def _reject_source_project_command(command: str, project_root: Path) -> int | No
         ProjectBinding.FEEDBACK,
     }:
         return None
-    from booley.runtime.checkout_role import SourceCheckoutProjectError, require_project_checkout
+    from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 
     try:
         require_project_checkout(project_root)
@@ -2158,6 +2152,19 @@ def _host_install_authority_error(command: str | None) -> str | None:
     return host_install_error(skills_dir())
 
 
+def _checkout_root_at(start: Path) -> Path:
+    """Nearest Git checkout root at or above *start*, else *start* resolved."""
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
+
+    current = start.resolve()
+    for parent in (current, *current.parents):
+        if (parent / ".git").exists() and not (
+            parent.name == BOOLEY_DIR_NAME and (parent.parent / ".git").exists()
+        ):
+            return parent
+    return current
+
+
 def _command_project_root(command: str) -> Path:
     """Feedback retains its explicitly supported source-checkout routing."""
     from booley.core.checkout_role import is_booley_source_checkout
@@ -2165,11 +2172,7 @@ def _command_project_root(command: str) -> Path:
 
     if command in {"init", "doctor"}:
         # Init/Doctor must reach their layout boundary even for an old-only Project.
-        current = Path.cwd().resolve()
-        for parent in (current, *current.parents):
-            if (parent / ".git").exists():
-                return parent
-        return current
+        return _checkout_root_at(Path.cwd())
     try:
         return find_project_root()
     except ProjectRootDiscoveryError:
@@ -2185,18 +2188,41 @@ class ProjectRequiredError(RuntimeError):
     """A Project-bound CLI command has no initialized Project context."""
 
 
+def _doctor_reports_layout_failure(project_root: Path) -> bool:
+    """Whether ``run_doctor`` should report this checkout's layout failure as a FAIL."""
+    from booley.core.booley_dir import require_supported_layout
+    from booley.core.booley_layout import (
+        BOOLEY_DIR_NAME,
+        BooleyLayoutError,
+        SymlinkedBooleyDirError,
+    )
+
+    try:
+        require_supported_layout(project_root)
+    except SymlinkedBooleyDirError:
+        if not (project_root / BOOLEY_DIR_NAME).is_symlink():
+            raise
+        return True  # run_doctor reports this checkout's symlinked .booley as a FAIL
+    except BooleyLayoutError:
+        return True  # run_doctor reports the refusal as a FAIL
+    return False
+
+
 def _require_command_project(command: str, project_root: Path) -> None:
     """Validate required Project context before dispatch, allowing initialization."""
-    from booley.core.booley_dir_pin import BooleyDirPinError, entry_needs_pin
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
+    from booley.core.booley_dir import resolve_checkout_booley_dir
+    from booley.core.booley_layout import (
+        BOOLEY_DIR_NAME,
+        BooleyLayoutError,
+        SymlinkedBooleyDirError,
+    )
 
     # Initialization creates the context this guard requires, including in non-Git folders.
     if command == "init":
         return
-    if command == "doctor":
-        from booley.core.booley_layout import require_current_layout
-
-        require_current_layout(project_root)
+    if command == "doctor" and _doctor_reports_layout_failure(project_root):
+        return
+    local_symlink = (project_root / BOOLEY_DIR_NAME).is_symlink()
     try:
         with warnings.catch_warnings():
             # Replace the stale-selection warning with the CLI's actionable error.
@@ -2210,12 +2236,16 @@ def _require_command_project(command: str, project_root: Path) -> None:
         present = False
     except PermissionError as exc:
         raise ProjectRequiredError(f"cannot access Booley Directory: {exc}") from exc
-    except BooleyDirPinError:
-        # Doctor reports the checkout's own untrusted entry as a FAIL; an ancestor's
-        # untrusted link is not Doctor's to report, so it refuses like any command.
-        if command != "doctor" or not entry_needs_pin(project_root):
+    except SymlinkedBooleyDirError:
+        # Doctor reports this checkout's own symlinked .booley as a FAIL; an ancestor's
+        # symlink is not Doctor's to report, so it refuses like any other command.
+        if command != "doctor" or not local_symlink:
             raise
         present = True
+    except BooleyLayoutError:
+        if command == "doctor":
+            return  # run_doctor reports the refusal as a FAIL
+        raise
     if not present:
         from booley.runtime.project_discovery import linked_project_owner
 
@@ -2248,7 +2278,7 @@ def _optional_project_root(args: argparse.Namespace) -> Path | None:
             else find_project_root()
         )
         root = require_project_checkout(root)
-        from booley.runtime.booley_dir import resolve_checkout_booley_dir
+        from booley.core.booley_dir import resolve_checkout_booley_dir
 
         booley_dir = resolve_checkout_booley_dir(root)
         require_project_checkout(booley_dir)
@@ -2277,7 +2307,7 @@ def _linked_auth_error(selected: Path | None) -> str | None:
 
 def _auth_project_root(args: argparse.Namespace) -> Path | None:
     """Keep optional auth authority within the selected checkout's own state."""
-    from booley.runtime.booley_dir import resolve_authoritative_booley_dir
+    from booley.core.booley_dir import resolve_authoritative_booley_dir
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     root = _optional_project_root(args)
@@ -2308,7 +2338,14 @@ def _selected_project_root(
     if binding is ProjectBinding.OPTIONAL:
         return _auth_project_root(args) if command == "auth" else _optional_project_root(args)
     if hasattr(args, "_cli_selection"):
-        return _resolve_cli_selection(args)
+        from booley.core.booley_layout import BooleyLayoutError
+
+        try:
+            return _resolve_cli_selection(args)
+        except BooleyLayoutError:
+            if command in {"init", "doctor"}:
+                return _checkout_root_at(Path(args._cli_selection.value))
+            raise
     if getattr(args, "project_root", None):
         return Path(args.project_root).resolve()
     return _command_project_root(command)
@@ -2379,9 +2416,9 @@ def _dispatch_main() -> int:
         return 2
 
     if deleted_root := _deleted_session_down_root(command, args):
-        # A deleted Project has no checkout to discover or guard; INDEPENDENT skips
-        # only those checks, while the host-only and host-install gates still run.
-        return _dispatch_selected(args, command, deleted_root, ProjectBinding.INDEPENDENT)
+        # A deleted Project has no checkout to discover or guard; skipping discovery
+        # here still runs the host-only and host-install gates.
+        return _dispatch_selected(args, command, deleted_root)
 
     binding = _command_project_binding(command, args)
     project_root = _selected_project_root(command, args, binding)
@@ -2405,7 +2442,7 @@ def _dispatch_main() -> int:
     if project_root is not None and binding is not ProjectBinding.INDEPENDENT:
         _refuse_gated_command(command, project_root)
 
-    return _dispatch_selected(args, command, project_root, binding)
+    return _dispatch_selected(args, command, project_root)
 
 
 def _refuse_gated_command(command: str, project_root: Path) -> None:
@@ -2422,10 +2459,8 @@ def _refuse_gated_command(command: str, project_root: Path) -> None:
         _build_parser(selected).parse_args([command])  # argparse's own unknown-command exit
 
 
-def _dispatch_selected(
-    args: argparse.Namespace, command: str, project_root: Path | None, binding: ProjectBinding
-) -> int:
-    """Dispatch an already validated selection under its host consumer admission."""
+def _dispatch_selected(args: argparse.Namespace, command: str, project_root: Path | None) -> int:
+    """Dispatch an already validated selection."""
     if _endpoint_help_candidate(args):
         return _dispatch_help_candidate(args, project_root)
     # Read-only `booley auth --status` works inside a Sandbox to report in-Sandbox sign-in;
@@ -2466,28 +2501,18 @@ def _dispatch_selected(
 
     if _outer_endpoint_selection(args) and command in {"flow", "specialist"}:
         args._cli_endpoint_project = project_root
-    from booley.runtime.layout_consumers import directory_consumer
-
-    guarded = binding is ProjectBinding.REQUIRED and command not in {"init"}
-    scope = (
-        directory_consumer(project_root) if guarded and project_root is not None else nullcontext()
-    )
-    with scope:
-        early = _handle_early_exits(args, project_root)
+    early = _handle_early_exits(args, project_root)
     if early is not None:
         return early
     raise AssertionError(f"unhandled command: {command}")
 
 
 def _dispatch_help_candidate(args: argparse.Namespace, project_root: Path | None) -> int:
-    """Keep metadata admission while avoiding execution-path runtime setup."""
-    from booley.runtime.layout_consumers import directory_consumer
-
+    """Run endpoint help without execution-path runtime setup."""
     assert project_root is not None, "endpoint help applies to Project-bound commands"
     if _outer_endpoint_selection(args):
         args._cli_endpoint_project = project_root
-    with directory_consumer(project_root):
-        result = _handle_early_exits(args, project_root)
+    result = _handle_early_exits(args, project_root)
     assert result is not None, "endpoint help command has no handler"
     return result
 
@@ -2495,8 +2520,8 @@ def _dispatch_help_candidate(args: argparse.Namespace, project_root: Path | None
 def main() -> int:
     """Run the CLI with one rendering boundary for lifecycle contention."""
     from booley.core.booley_layout import BooleyLayoutError
+    from booley.core.checkout_role import SourceCheckoutProjectError
     from booley.mcp.endpoint_config import EndpointConfigError
-    from booley.runtime.checkout_role import SourceCheckoutProjectError
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     try:

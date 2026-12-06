@@ -18,11 +18,11 @@ from unittest.mock import MagicMock
 import pytest
 
 import tests.mcp_runner_fake as fake
+from booley.core.booley_dir import reset_cache
 from booley.flows.lint.flow import LintFlow
 from booley.mcp import catalog, endpoint_process, job_results, report_encoding, server
 from booley.mcp.application import McpRequestContext
 from booley.mcp.report_encoding import ReportEncoder
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.pid import is_pid_alive
 from tests.target_test_support import write_sim_preview_project
 from tests.time_budget import hang_guard_s, scaled
@@ -312,7 +312,7 @@ class TestRunSubprocess:
 
         async def drive():
             try:  # the server's wrapper does not forward the watchdog tick
-                await endpoint_process._run_subprocess(
+                await endpoint_process.run_subprocess(
                     _orphaning_child(tmp_path),
                     on_spawn=children.append,
                     is_queued=is_queued,
@@ -327,7 +327,7 @@ class TestRunSubprocess:
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process-group semantics")
     def test_queue_credit_times_out_a_child_that_left_its_output_held(self, tmp_path):
         async def drive():
-            result = await endpoint_process._run_subprocess(
+            result = await endpoint_process.run_subprocess(
                 _orphaning_child(tmp_path),
                 timeout=math.ceil(scaled(5)),  # covers two interpreter startups
                 is_queued=lambda: False,
@@ -735,8 +735,6 @@ class TestCoverageEvidenceTool:
 
 
 def test_bwave_definition_states_the_investigation_contract():
-    from dataclasses import replace
-
     definitions = catalog.visible_definitions(catalog.Exposure.from_mapping(_DEV), [])
     description = next(tool for tool in definitions if tool["name"] == "bwave")["description"]
 
@@ -751,14 +749,6 @@ def test_bwave_definition_states_the_investigation_contract():
     # Detailed syntax and presentation guidance are discovered through these entry points.
     assert 'extra_args=["skill"]' in description
     assert 'extra_args=["--help"]' in description
-    assert "preview_open" not in description
-
-    flag_on = catalog.visible_definitions(
-        replace(catalog.Exposure.from_mapping(_DEV), features=frozenset({"waveform-view"})), []
-    )
-    flag_on_desc = next(tool for tool in flag_on if tool["name"] == "bwave")["description"]
-    assert "before editing RTL" in flag_on_desc
-    assert 'extra_args=["skill"]' in flag_on_desc
     for phrase in (
         "preview_open",
         "T3 Code's preview panel",
@@ -766,7 +756,7 @@ def test_bwave_definition_states_the_investigation_contract():
         "host's browser cannot reach",
         "repeat the full selection",
     ):
-        assert phrase in flag_on_desc
+        assert phrase in description
 
 
 # ---------------------------------------------------------------------------
@@ -776,9 +766,9 @@ def test_bwave_definition_states_the_investigation_contract():
 
 class TestBooleyStatus:
     def test_status_mcp_tool_list_entry_is_appended(self, monkeypatch):
-        # Private patch: empties the B-Wave list so the listing shows only meta tools and Flows;
+        # Empties the B-Wave list so the listing shows only meta tools and Flows;
         # the list is module data with no public setter or environment switch.
-        monkeypatch.setattr(catalog, "_BWAVE_MCP_TOOLS", [])
+        monkeypatch.setattr(catalog, "BWAVE_MCP_TOOLS", [])
         monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
         monkeypatch.delenv("BOOLEY_MCP_TOOLS", raising=False)
         monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
@@ -874,9 +864,9 @@ class TestBooleySleep:
         assert "booley_sleep" in [mcp_tool["name"] for mcp_tool in mcp_tools]
 
     def test_list_entry_appended_when_enabled(self, monkeypatch):
-        # Private patch: empties the B-Wave list so the listing shows only meta tools and Flows;
+        # Empties the B-Wave list so the listing shows only meta tools and Flows;
         # the list is module data with no public setter or environment switch.
-        monkeypatch.setattr(catalog, "_BWAVE_MCP_TOOLS", [])
+        monkeypatch.setattr(catalog, "BWAVE_MCP_TOOLS", [])
         monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
         monkeypatch.delenv("BOOLEY_MCP_TOOLS", raising=False)
         monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
@@ -1175,19 +1165,6 @@ class TestLoadAgentSettingsFromToml:
         self._load()
 
         assert self._get().settings.default_cli == "claude"
-
-    def test_nested_relocated_booley_dir_is_read_in_place(self, tmp_path, monkeypatch):
-        # ``dir = "cfg/state"``: the Booley Directory's parent is not the Project Root,
-        # so the loader must read BOOLEY_DIR itself rather than ``<parent>/.booley``.
-        (tmp_path / "booley.toml").write_text('[project]\ndir = "cfg/state"\n')
-        state = tmp_path / "cfg" / "state"
-        state.mkdir(parents=True)
-        (state / "booley.toml").write_text('[agent]\nprovider = "codex"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(state))
-
-        self._load()
-
-        assert self._get().settings.default_cli == "codex"
 
     def test_falls_back_to_cwd_when_env_unset(self, tmp_path, monkeypatch):
         root = self._write_project(tmp_path, '[agent]\nprovider = "claude"\n')
@@ -1541,7 +1518,7 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    from booley.runtime.timefmt import utc_now_rfc3339
+    from booley.core.timefmt import utc_now_rfc3339
     from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 
     run_id = "gated-record-sim"

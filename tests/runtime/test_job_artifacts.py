@@ -123,17 +123,16 @@ def test_overflow_reuses_unchanged_documents(tmp_path, monkeypatch, invalid):
 
 
 @pytest.mark.parametrize("kind", ["report", "progress"])
-def test_project_boundary_follows_only_the_booley_directory_entry(tmp_path, monkeypatch, kind):
+def test_project_boundary_refuses_symlinked_root(tmp_path, monkeypatch, kind):
     real = tmp_path / "real"
     progress(report(real / "project/jobs", "sim", 1).with_name("progress.json"))
     if kind == "progress":
         bound(monkeypatch, 0)
-    # The entry itself (the cache's Project is the Booley Directory) is followed.
     linked_project = tmp_path / "linked"
-    linked_project.symlink_to(real / "project", target_is_directory=True)
+    symlink_or_skip(linked_project, real / "project", target_is_directory=True)
     cache = JobArtifactCache(linked_project)
     cache.begin()
-    assert cache.find(linked_project / "jobs", "sim", "1", kind) is not None
+    assert cache.find(linked_project / "jobs", "sim", "1", kind) is None
 
 
 @pytest.mark.parametrize(
@@ -241,17 +240,12 @@ def test_directory_checks_shared_once_and_refreshed_after_link_change(tmp_path, 
     assert cache.find(root, "sim", "1", "report") is None
 
 
-# Component 6 is the Project entry itself (the Booley Directory in production): it
-# may be a followed link, but is still refused when dangling or not a directory.
 @pytest.mark.parametrize(
     ("component", "refusal"),
     [
-        *((component, "link") for component in range(6)),
-        *(
-            (component, refusal)
-            for component in range(7)
-            for refusal in ("dangling", "non-directory")
-        ),
+        (component, refusal)
+        for component in range(7)
+        for refusal in ("link", "dangling", "non-directory")
     ],
 )
 @pytest.mark.parametrize("overflow", [True, False])

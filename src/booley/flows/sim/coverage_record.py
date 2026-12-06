@@ -29,6 +29,7 @@ from booley.core.boundary import (
     require_str,
     require_str_value,
 )
+from booley.core.timefmt import parse_timestamp, rfc3339_from_epoch
 from booley.flows.sim.coverage_json import (
     POINT_ID_JSON,
     FrozenJson,
@@ -37,7 +38,6 @@ from booley.flows.sim.coverage_json import (
 )
 from booley.flows.sim.coverage_metrics import SCORED_METRICS
 from booley.flows.test_runs import build_test_run, declared_inputs_fingerprint
-from booley.runtime.timefmt import parse_timestamp, rfc3339_from_epoch
 
 DurableTargetIdentity = NewType("DurableTargetIdentity", str)
 CoverageCapabilityStatus: TypeAlias = Literal["reported", "absent", "unsupported"]
@@ -1441,7 +1441,7 @@ def _decode_valid_coverage_record(
     )
 
 
-def _decode_manifest(
+def decode_manifest(
     manifest: Mapping[str, object],
     points: list[dict[str, object]],
     expected_target: DurableTargetIdentity,

@@ -547,7 +547,7 @@ def test_session_id_persists_where_resume_can_find_it(
 ):
     """SETUP-F-42: outside Ticket Mode there is no BOOLEY_LOGS_DIR, and returning nothing
     there silently disabled resume, so every retry round cold-started the agent."""
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     logs = tmp_path / "logs"
     logs.mkdir()

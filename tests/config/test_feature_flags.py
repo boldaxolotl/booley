@@ -95,17 +95,20 @@ def test_registered_flags_are_well_formed() -> None:
         assert flag.summary.strip() and "\n" not in flag.summary, flag.name
         assert type(flag.issue) is int
         assert flag.issue > 0, flag.name
-    # Contract of #5982 (ADR 0095): #3605 tracks this flag. Delete with the flag.
-    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["coverage-waivers-v2"] == 3605
+    assert "coverage-waivers-v2" not in names
+    with pytest.raises(flags.UnknownFeatureFlagError):
+        flags.feature_enabled("coverage-waivers-v2")
     # Contract of #5972 (ADR 0095): #4387 tracks this flag. Delete with the flag.
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}[
         "coverage-test-metrics-removal"
     ] == 4387
     # Contract of #6423 (ADR 0095): #6401 tracks this flag. Delete with the flag.
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["sim-run-view"] == 6401
-    # Contract of #6439 (ADR 0098): #4373 tracks this flag. Delete with the flag.
-    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["waveform-view"] == 4373
     # Contract of #5939 (ADR 0095): #5939 tracks this flag. Delete with the flag.
     assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}["egress-probes"] == 5939
+    # Contract of #6633 (ADR 0095): #4373 tracks this flag. Delete with the flag.
+    assert {flag.name: flag.issue for flag in flags.FEATURE_FLAGS}[
+        "waveform-hierarchy-picker"
+    ] == 4373
     with pytest.raises(flags.FeatureConfigError, match="sandbox-login"):
         flags.parse_enabled_features({"features": {"enable": ["sandbox-login"]}})

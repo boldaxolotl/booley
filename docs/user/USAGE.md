@@ -215,10 +215,11 @@ or to start a built-in Flow or Specialist yourself.
    the main checkout.
 
 The page shows the running and queued Jobs, and the finished ones with links to
-each report, Job log, artifacts, and Specialist transcripts. Click **Run**
-in the Dashboard's top bar to launch any enabled built-in Booley Flow or
-Specialist in that worktree after reviewing its equivalent CLI command and
-warnings, or copy the command to run it yourself.
+each report, Job log, artifacts, Specialist transcripts, and traced simulation
+waveforms ([Viewing waveforms](#viewing-waveforms)). Click **Run** in the
+Dashboard's top bar to launch any enabled built-in Booley Flow or Specialist in
+that worktree after reviewing its equivalent CLI command and warnings, or copy
+the command to run it yourself.
 Jobs started from **Run** or typed as `booley flow` or `booley specialist` in
 a container terminal are Standalone Jobs, owned by `you`, and are admitted
 against the same Memory Budget.
@@ -286,12 +287,31 @@ instead: `git -C .booley commit`. See [STEALTH.md](STEALTH.md#turning-it-on).
 
 ### Viewing waveforms
 
-When a simulation with tracing fails, the Developer Agent reads the waveform
-on its own with `bwave`. Booley has no waveform viewer for now, and
-`bwave gui` fails with a message. When *you* want to know what happened, ask:
-*"what does the FIFO handshake do around the failure"*. The agent answers from
-the waveform, naming the signals, times and values. You can open the FST file
-in a viewer of your own, such as GTKWave or Surfer.
+When a simulation with tracing fails, the Developer Agent reads the waveform on
+its own with `bwave` and can also open a scoped waveform view for you in Booley
+UI's preview panel.
+
+1. Ask the Developer Agent for the signals and time window you want to see, for
+   example: *"show the FIFO handshake signals around the failure"*.
+2. The agent opens the scoped Waveform Viewer in Booley UI's preview panel, or
+   gives you a link to open there. Waveform links open only in Booley UI's
+   preview panel, because they are served inside the Sandbox and cannot open in
+   a host browser tab. To add or change signals, ask the agent for a new view.
+
+To reopen a traced simulation later, click **Waveform** on its finished Job
+card in the Dashboard to open a default view of its top-level signals.
+
+Inside the Waveform Viewer:
+
+- **Zoom:** scroll wheel, the **+**, **−**, and **Fit** buttons, or the `+`,
+  `-`, `0`, and `f` keys.
+- **Pan:** drag across the waveform, or press the Left and Right arrow keys
+  (hold `Shift` for a larger step), `Home`, and `End`.
+- **Inspect values:** click on the waveform to place the cursor and read exact
+  values at that time.
+
+The underlying trace is a standard FST file, so you can also open it in an
+external viewer such as GTKWave or Surfer.
 
 ## When Booley itself misbehaves
 

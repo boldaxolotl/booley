@@ -101,10 +101,8 @@ def _analysis_envelope(
 class CoverageAnalyzer:
     """Compose analysis with one external, text-only model call."""
 
-    def __init__(self, model: Callable[[str], object], *, waiver_entries: bool = False) -> None:
+    def __init__(self, model: Callable[[str], object]) -> None:
         self._model = model
-        # Candidates are advice for a waiver entry (``coverage-waivers-v2``), not approvals.
-        self._waiver_entries = waiver_entries
 
     def analyze_coverage_record(
         self,
@@ -124,16 +122,12 @@ class CoverageAnalyzer:
         response, analysis_scope = _model_response(
             self._model(_analysis_prompt(envelope, sources, instruction)),
             coverage_record,
-            _candidate_fields(self._waiver_entries),
+            _CANDIDATE_FIELDS,
         )
         points = {point.id: point for point in coverage_record.points}
         response = _validate_response(response, points)
         response["waiver_candidates"] = _screen_candidates(
-            response["waiver_candidates"],
-            coverage_record,
-            points,
-            sources,
-            waiver_entries=self._waiver_entries,
+            response["waiver_candidates"], coverage_record, points, sources
         )
         report = {
             "$schema": envelope.schema,
@@ -170,9 +164,7 @@ def _analysis_prompt(
     )
 
 
-def _candidate_fields(waiver_entries: bool) -> set[str]:
-    """The model-authored candidate fields besides the point reference."""
-    return {"reason", "evidence"} | (set() if waiver_entries else {"proof_reference"})
+_CANDIDATE_FIELDS = {"reason", "evidence"}
 
 
 def _model_response(
@@ -454,8 +446,6 @@ def _screen_candidates(
     coverage_record: CoverageRecord,
     points: Mapping[str, CoveragePoint],
     sources: CoverageSourceClosure | None,
-    *,
-    waiver_entries: bool,
 ) -> list[dict[str, object]]:
     rtl = {
         record["path"]: record["sha256"]
@@ -464,9 +454,9 @@ def _screen_candidates(
     screened = []
     seen = set()
     for value_item in require_list(value):
-        item = _candidate_item(value_item, _candidate_fields(waiver_entries) | {"point_id"})
+        item = _candidate_item(value_item, _CANDIDATE_FIELDS | {"point_id"})
         point = points.get(item["point_id"])
-        screening, detail = _candidate_screen(item, point, rtl, sources, waiver_entries)
+        screening, detail = _candidate_screen(item, point, rtl, sources)
         if item["point_id"] in seen:
             screening, detail = "forbidden", "Duplicate candidate for the same exact point"
         seen.add(item["point_id"])
@@ -478,7 +468,7 @@ def _screen_candidates(
                 "source_fingerprint": rtl.get(point.identity.source) if point else None,
                 "screening": screening,
                 "screening_reason": detail,
-                **_candidate_status(point, sources, waiver_entries),
+                **_candidate_status(point, sources),
             }
         )
     return screened
@@ -497,33 +487,28 @@ def _candidate_item(value: object, fields: set[str]) -> dict[str, str]:
 
 
 def _candidate_status(
-    point: CoveragePoint | None, sources: CoverageSourceClosure | None, waiver_entries: bool
+    point: CoveragePoint | None, sources: CoverageSourceClosure | None
 ) -> dict[str, str | None]:
-    if not waiver_entries:
-        return {"approval": "not_approved"}
     digest = None
     if point is not None and sources is not None:
         digest = sources.point_source_lines_sha256(point)
     return {"source_lines_sha256": digest}
 
 
-def _candidate_screen(item, point, rtl, sources, waiver_entries: bool = False) -> tuple[str, str]:
+def _candidate_screen(item, point, rtl, sources) -> tuple[str, str]:
     problem = waivable_point_problem([] if point is None else [point], rtl)
     if point is None or (problem is not None and problem != "ineligible"):
         return "forbidden", "Candidate must identify an exact RTL Coverage Point"
     if problem == "ineligible" or item["reason"] not in {"excluded", "unreachable"}:
-        allowed = "waiver" if waiver_entries else "approval"
-        return "forbidden", f"Point is not eligible or reason is not an allowed {allowed} reason"
+        return "forbidden", "Point is not eligible or reason is not an allowed waiver reason"
     if sources is None or not item["evidence"].strip():
-        needed = "before writing a waiver entry" if waiver_entries else "for human review"
-        return "investigate", f"Verified sources and supporting evidence are required {needed}"
-    if item["reason"] == "unreachable" and sum(point.hits_by_run.values()) > 0:
-        # No model proof reference is required or trusted here:
-        # observed hits contradict the claim whatever the model cites.
-        return "investigate", "Unreachability is contradicted by observed hits"
-    if waiver_entries:
         return (
-            "ready_for_human_review",
-            "A person or the Developer Agent may write this waiver entry",
+            "investigate",
+            "Verified sources and supporting evidence are required before writing a waiver entry",
         )
-    return ("ready_for_human_review", "A human must accept or reject this candidate")
+    if item["reason"] == "unreachable" and sum(point.hits_by_run.values()) > 0:
+        return "investigate", "Unreachability is contradicted by observed hits"
+    return (
+        "ready_for_human_review",
+        "A person or the Developer Agent may write this waiver entry",
+    )

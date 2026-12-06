@@ -131,36 +131,13 @@ _TOML_NAMES = ("booley.toml", "pipeline.toml")
 _DEFAULT_BOOLEY_DIR = ".booley"
 
 
-def checkout_booley_dir(checkout_root: Path) -> Path:
-    """Return one checkout's own Booley Directory, spelled lexically under its root.
+class RetiredProjectDirError(RuntimeError):
+    """A Project's ``booley.toml`` sets the removed ``[project].dir`` key."""
 
-    Standard-library mirror of ``booley.core.booley_dir.own_booley_dir`` for the
-    installed Git hooks, which cannot import Booley: a non-empty string
-    ``[project].dir`` in ``<root>/booley.toml`` selects the directory, else it is
-    ``<root>/.booley``. An unreadable or malformed ``booley.toml`` means "not
-    configured", as for the packaged resolver. Unlike it, this does not validate
-    the selection, so a retired ``.booley_project`` value is followed as a path
-    rather than refused.
-    """
-    try:
-        import tomllib
-    except ModuleNotFoundError:
-        tomllib = None
-    root = Path(os.path.normpath(checkout_root.absolute()))
-    configured = ""
-    toml_path = root / "booley.toml"
-    if tomllib is not None and toml_path.is_file():
-        try:
-            with toml_path.open("rb") as f:
-                project = as_dict(tomllib.load(f).get("project"), default={}) or {}
-                value = project.get("dir")
-        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-            value = None
-        if isinstance(value, str) and "\x00" not in value:
-            configured = value
-    if not configured:
-        return root / _DEFAULT_BOOLEY_DIR
-    return Path(os.path.normpath(root / configured))
+
+def checkout_booley_dir(checkout_root: Path) -> Path:
+    """Return one checkout's own Booley Directory (``<root>/.booley``)."""
+    return Path(os.path.normpath(checkout_root.absolute())) / _DEFAULT_BOOLEY_DIR
 
 
 def _has_git_marker(path: Path) -> bool:
@@ -177,19 +154,47 @@ def _has_git_marker(path: Path) -> bool:
 
 
 def is_booley_dir_repository(root: Path) -> bool:
-    """Whether *root* is a Booley Directory's own Git repository.
+    """Whether *root* is a Booley Directory's own Git repository (named ``.booley``)."""
+    return Path(os.path.normpath(root.absolute())).name == _DEFAULT_BOOLEY_DIR
 
-    True for a directory named ``.booley`` and for a directory its nearest strict
-    Git ancestor selects through ``[project].dir`` (a relocated Versioned Booley
-    Directory or Paired Checkout). Mirrors ``project_discovery`` without importing it.
-    """
-    location = Path(os.path.normpath(root.absolute()))
-    if location.name == _DEFAULT_BOOLEY_DIR:
-        return True
-    for ancestor in location.parents:
-        if _has_git_marker(ancestor):
-            return checkout_booley_dir(ancestor) == location
-    return False
+
+def reject_project_dir_config(
+    project_root: Path | None, *, booley_dir: Path | None = None
+) -> None:
+    """Refuse ``[project].dir`` in a Project's ``booley.toml`` files."""
+    if project_root is None and booley_dir is None:
+        return
+    if project_root is not None and source_checkout_policy_owner(project_root):
+        return
+    import tomllib
+
+    candidates: list[Path] = []
+    if project_root is not None:
+        root = Path(os.path.normpath(project_root.absolute()))
+        candidates.extend((root / "booley.toml", root / _DEFAULT_BOOLEY_DIR / "booley.toml"))
+        if is_booley_dir_repository(root) and _has_git_marker(root.parent):
+            candidates.append(root.parent / "booley.toml")
+    if booley_dir is not None:
+        candidates.append(Path(os.path.normpath(booley_dir.absolute())) / "booley.toml")
+    seen: set[Path] = set()
+    for toml_path in candidates:
+        if toml_path in seen:
+            continue
+        seen.add(toml_path)
+        try:
+            if not toml_path.is_file():
+                continue
+            with toml_path.open("rb") as f:
+                data = tomllib.load(f)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            continue
+        project = as_dict(data.get("project"))
+        if project is not None and "dir" in project:
+            raise RetiredProjectDirError(
+                f"[project].dir in {toml_path} is removed; "
+                f"move the Booley Directory to {_DEFAULT_BOOLEY_DIR} "
+                "at the Project Root and delete the key"
+            )
 
 
 def _load_booley_config(
@@ -209,6 +214,7 @@ def _load_booley_config(
 
     if project_root is None:
         return {}
+    reject_project_dir_config(project_root, booley_dir=booley_dir)
     root = Path(booley_dir if booley_dir is not None else project_root).resolve()
 
     if booley_dir is not None:

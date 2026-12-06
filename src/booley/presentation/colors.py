@@ -46,18 +46,6 @@ def _color_supported() -> bool:
 COLORS_ENABLED = _color_supported()
 
 
-def in_vscode() -> bool:
-    """True when stdout is VS Code's integrated terminal.
-
-    VS Code sets ``TERM_PROGRAM=vscode`` for its terminal (including the one
-    attached to a devcontainer). It matters because VS Code only makes OSC 8
-    hyperlinks clickable for ``http``/``https`` -- ``file://`` links render as
-    dead underlined text (microsoft/vscode#176812). Callers use this to fall
-    back to plain file paths, which VS Code's own link detector *does* open.
-    """
-    return os.environ.get("TERM_PROGRAM", "").lower() == "vscode"
-
-
 # --- ANSI codes ---
 _RESET = "\033[0m"
 _BOLD = "\033[1m"
@@ -195,10 +183,9 @@ def close_style(active: str) -> str:
 def hyperlink(text: str, uri: str) -> str:
     """Wrap *text* in an OSC 8 terminal hyperlink to *uri*.
 
-    Modern terminals (VS Code integrated terminal, iTerm2, WezTerm,
-    Windows Terminal) render this as a clickable link; with a ``file://``
-    URI, VS Code opens the file in the editor on Ctrl/Cmd+Click. Gated on
-    the same tty check as colors so piped output stays plain text.
+    Modern terminals (T3 Code terminal, iTerm2, WezTerm, Windows Terminal)
+    render this as a clickable link. Gated on the same tty check as colors so
+    piped output stays plain text.
     """
     if not COLORS_ENABLED or not uri:
         return text

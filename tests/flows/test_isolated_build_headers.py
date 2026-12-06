@@ -30,7 +30,6 @@ from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.stealth_cores import stealth_core_root, stealth_cores_enabled
 from booley.targets.catalog import TargetCatalog
-from tests.fusesoc_test_support import relocated_project, symlinked_booley_dir
 
 pytest.importorskip("fusesoc")
 pytest.importorskip("edalize")
@@ -92,29 +91,20 @@ def _core(
     return "CAPI=2:\n" + yaml.safe_dump(body, sort_keys=False)
 
 
-def _write_project(
-    root: Path,
-    variant: str,
-    *,
-    symlinked_booley: Path | None = None,
-    relocated: bool = False,
-    **core_kwargs,
-) -> Path:
+def _write_project(root: Path, variant: str, **core_kwargs) -> Path:
     """Create a Project: ``isolated``, ``projected`` (stealth, native core) or ``plain``.
 
     An ``isolated`` Project also holds a native core that FuseSoC rejects, so
     every test that resolves it shows the core is never loaded.
     """
     root.mkdir(parents=True, exist_ok=True)
-    if symlinked_booley is not None:
-        symlinked_booley_dir(root, symlinked_booley)
     (root / "rtl" / "inc").mkdir(parents=True)
     (root / "constraints").mkdir()
     (root / "rtl" / "top.v").write_text(_TOP, encoding="utf-8")
     for name in ("listed", "keep", "unlisted"):
         (root / "rtl" / "inc" / f"{name}.vh").write_text(f"// {name} v1\n", encoding="utf-8")
     (root / "constraints" / "timing.xdc").write_text("create_clock\n", encoding="utf-8")
-    booley = relocated_project(root) if relocated else root / ".booley"
+    booley = root / ".booley"
     booley.mkdir(exist_ok=True)
     if variant == "isolated":
         (root / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
@@ -166,7 +156,7 @@ def _real_fusesoc(monkeypatch: pytest.MonkeyPatch, scratch: Path) -> None:
 
 @pytest.fixture
 def real_fusesoc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     reset_cache()
     scratch = tmp_path.parent / f"{tmp_path.name}-fusesoc"
@@ -233,12 +223,9 @@ def _lint_incdirs(root: Path) -> tuple[Path, list[Path], str]:
 
 
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
 @pytest.mark.parametrize("flow_name", ["fpga", "lint"])
-def test_isolated_include_dirs_hold_only_listed_headers(
-    tmp_path: Path, flow_name: str, relocated: bool
-) -> None:
-    root = _write_project(tmp_path / "proj", "isolated", relocated=relocated)
+def test_isolated_include_dirs_hold_only_listed_headers(tmp_path: Path, flow_name: str) -> None:
+    root = _write_project(tmp_path / "proj", "isolated")
     if flow_name == "fpga":
         folders, export = _fpga_dirs(_fpga_flow(root)), _fpga_fusesoc_root(root).resolve()
     else:
@@ -255,10 +242,9 @@ def test_isolated_include_dirs_hold_only_listed_headers(
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("variant", ["isolated", "projected"])
-@pytest.mark.parametrize("layout", ["plain-dir", "symlinked-booley-dir"])
 @pytest.mark.parametrize("folder", ["rtl/inc", "tb"])
 def test_stealth_tb_file_in_exported_sources_is_in_vivado_key(
-    tmp_path: Path, variant: str, layout: str, folder: str
+    tmp_path: Path, variant: str, folder: str
 ) -> None:
     """A test-only header Vivado can read moves the key: via an include dir or a ``../``."""
     sim_only = {
@@ -272,8 +258,7 @@ def test_stealth_tb_file_in_exported_sources_is_in_vivado_key(
         ],
         "tags": ["tb"],
     }
-    external = tmp_path / "external-booley" if layout == "symlinked-booley-dir" else None
-    root = _write_project(tmp_path / "proj", variant, symlinked_booley=external)
+    root = _write_project(tmp_path / "proj", variant)
     header = root / folder / "sim_only.vh"
     header.parent.mkdir(parents=True, exist_ok=True)
     header.write_text("// sim v1\n", encoding="utf-8")
@@ -304,12 +289,9 @@ def test_isolated_absolute_in_checkout_include_folder_is_in_vivado_key(tmp_path:
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("relocated", [False, True], ids=["default-dir", "relocated-dir"])
-def test_isolated_synth_include_dirs_hold_only_listed_headers(
-    tmp_path: Path, relocated: bool
-) -> None:
+def test_isolated_synth_include_dirs_hold_only_listed_headers(tmp_path: Path) -> None:
     """AC1: synthesis ``--inc-dir`` and ``--extra-rtl`` stay inside the synth work root."""
-    root = _write_project(tmp_path / "proj", "isolated", relocated=relocated)
+    root = _write_project(tmp_path / "proj", "isolated")
     flow = AsicSynthesizeFlow()
     flow.parse_args(["--target", "synth", "--work-dir", str(root)])
     resolved = flow._resolve_synth_target("synth")

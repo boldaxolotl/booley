@@ -11,18 +11,24 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import hashlib
+import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
 from booley.core.build_paths import work_root_for
+from booley.core.directories import make_directories
+from booley.core.file_hash import file_sha256_and_size
+from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
-from booley.runtime.filesystem_utils import make_directories
 from booley.targets.domain import TargetHandle
 
 from . import edam
@@ -60,7 +66,6 @@ from .plan import FlowPlan
 from .progress_lifecycle import ProgressPublicationError
 from .result_table import compose_result, note_line, tty_text
 from .run_log import RUN_LOG_NAME, persist_run_log
-from .source_fingerprint import compute_source_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +76,7 @@ class _TargetMetrics(Protocol):
     infra_error: str
     log_path: str
     recipe_fingerprint: str
+    rtl_source_digest: str
 
 
 class _BaselineRequest(Protocol):
@@ -82,42 +88,159 @@ class _BaselineRequest(Protocol):
 MetricsT = TypeVar("MetricsT", bound=_TargetMetrics)
 
 
-def baseline_self_compare_warning(
-    project_root: Path, wt: Path, *, verb: str = "implemented"
-) -> str | None:
-    """Detect a no-op ``--baseline`` self-comparison and return an actionable warning.
+_CONSTRAINT_FILE_TYPES = frozenset({"sdc", "xdc"})
+_INCLUDE_RE = re.compile(r'^\s*`include\s+"([^"]+)"', re.MULTILINE)
 
-    A Project without a Paired Checkout may mirror live ``.booley/cores/`` (ADR 0036)
-    into the baseline worktree because the outer Git ref does not contain those
-    files. A project whose RTL lives as real files below those cores can therefore
-    build byte-identical sources on both sides. Paired Checkouts instead materialize
-    their pinned or fork-point revision, but can still compare identical RTL.
 
-    Compare the canonical source fingerprint (:func:`compute_source_fingerprint`) of the
-    two trees. Only flag when the project HAS stealth cores *and* both sides hash
-    identical, so a plain project whose git-tracked RTL genuinely didn't change
-    between the ref and HEAD isn't nagged about a legitimately-zero delta.
-    Returns ``None`` when there is nothing to warn about (or the fingerprint
-    can't be computed — never let the guard itself break a run).
+def _relative_posix_path(path: Path, *, build_root: Path, work_dir: Path | None) -> str:
+    """Return a checkout-independent POSIX path relative to *build_root* or *work_dir*."""
+    resolved = path.resolve()
+    for base in (build_root, work_dir):
+        if base is None:
+            continue
+        try:
+            return resolved.relative_to(base.resolve()).as_posix()
+        except ValueError:
+            continue
+    return resolved.as_posix()
 
-    The caller later suppresses this warning when the two normalized Target
-    recipes differ, because that is a meaningful comparison even with identical
-    RTL sources.
-    """
-    from booley.fusesoc.stealth_cores import stealth_core_root
 
-    if not stealth_core_root(project_root).is_dir():
-        return None
+def _normalized_resolved_file_name(
+    item: ResolvedFile, *, build_root: Path, work_dir: Path | None
+) -> str:
+    """Return a checkout-independent POSIX identity for one resolved file."""
+    raw = item.name.replace("\\", "/")
+    posix = PurePosixPath(raw)
+    if (
+        not posix.is_absolute()
+        and not Path(item.name).is_absolute()
+        and (not posix.parts or posix.parts[0] != "..")
+    ):
+        return posix.as_posix()
+    return _relative_posix_path(
+        item.absolute(build_root), build_root=build_root, work_dir=work_dir
+    )
+
+
+def _collect_relative_includes(
+    initial_paths: Sequence[Path],
+    *,
+    search_dirs: Sequence[Path],
+    build_root: Path,
+    work_dir: Path | None,
+) -> list[dict[str, Any]]:
+    """Hash headers reached via `` `include "..." `` outside ``resolved.rtl_files``."""
+    seen = {p.resolve() for p in initial_paths}
+    pending = list(seen)
+    extra: list[dict[str, Any]] = []
+    while pending:
+        current = pending.pop()
+        text = current.read_text(encoding="utf-8", errors="ignore")
+        for match in _INCLUDE_RE.finditer(text):
+            inc_name = match.group(1)
+            for base in (current.parent, *search_dirs, build_root):
+                candidate = (base / inc_name).resolve()
+                if not candidate.is_file():
+                    continue
+                if candidate not in seen:
+                    seen.add(candidate)
+                    pending.append(candidate)
+                    digest, size = file_sha256_and_size(candidate)
+                    extra.append(
+                        {
+                            "name": _relative_posix_path(
+                                candidate, build_root=build_root, work_dir=work_dir
+                            ),
+                            "file_type": "include",
+                            "is_include": True,
+                            "sha256": digest,
+                            "size": size,
+                        }
+                    )
+                break
+    return sorted(extra, key=lambda entry: entry["name"])
+
+
+def resolved_rtl_source_digest(resolved: ResolvedTarget, *, work_dir: Path | None = None) -> str:
+    """Hash one Target's resolved non-TB, non-constraint RTL sources; ``""`` on error."""
     try:
-        cur = compute_source_fingerprint(project_root)["rtl"]["digest"]
-        base = compute_source_fingerprint(wt)["rtl"]["digest"]
-    except Exception:  # a guard must never fail the implementation run
-        logger.debug("baseline self-compare fingerprint check failed", exc_info=True)
-        return None
-    if cur != base:
-        return None
+        entries: list[dict[str, Any]] = []
+        rtl_paths: list[Path] = []
+        build_root = Path(resolved.build_root)
+        for item in resolved.rtl_files:
+            if item.file_type.lower() in _CONSTRAINT_FILE_TYPES:
+                continue
+            abs_path = item.absolute(build_root)
+            digest, size = file_sha256_and_size(abs_path)
+            rtl_paths.append(abs_path)
+            entries.append(
+                {
+                    "name": _normalized_resolved_file_name(
+                        item, build_root=build_root, work_dir=work_dir
+                    ),
+                    "file_type": item.file_type,
+                    "is_include": item.is_include,
+                    "sha256": digest,
+                    "size": size,
+                }
+            )
+        if not entries:
+            return ""
+        entries.extend(
+            _collect_relative_includes(
+                rtl_paths,
+                search_dirs=resolved.rtl_include_dirs,
+                build_root=build_root,
+                work_dir=work_dir,
+            )
+        )
+        payload = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+    except (OSError, ValueError):  # guard must never fail the implementation run
+        logger.debug(
+            "resolved RTL source digest failed for target %s",
+            getattr(resolved, "name", "?"),
+            exc_info=True,
+        )
+        return ""
+
+
+def self_compared_targets(
+    project_root: Path,
+    targets: Sequence[str],
+    current_results: Mapping[str, _TargetMetrics],
+    baseline_results: Mapping[str, _TargetMetrics],
+    *,
+    pairs: Sequence[TargetPairPlan] = (),
+) -> tuple[str, ...]:
+    """Return executed Targets that compared identical RTL and recipe in Stealth Mode."""
+    if not baseline_results or not stealth_cores_enabled(project_root):
+        return ()
+    pairs_by_selector = {plan.candidate.selector: plan for plan in pairs}
+    affected: list[str] = []
+    for target in targets:
+        cur = current_results.get(target)
+        base = baseline_results.get(target)
+        if cur is None or base is None or cur.infra_error or base.infra_error:
+            continue
+        pair = pairs_by_selector.get(target)
+        if pair is not None and pair.baseline.identity != pair.candidate.identity:
+            continue
+        if (
+            cur.rtl_source_digest
+            and cur.rtl_source_digest == base.rtl_source_digest
+            and cur.recipe_fingerprint
+            and cur.recipe_fingerprint == base.recipe_fingerprint
+        ):
+            affected.append(target)
+    return tuple(affected)
+
+
+def _format_self_compare_warning(affected: Sequence[str], *, verb: str) -> str:
+    label = "Target" if len(affected) == 1 else "Targets"
+    names = ", ".join(affected)
     return (
-        f"baseline and current {verb} byte-identical RTL with an unchanged "
+        f"{label} {names}: baseline and current {verb} byte-identical RTL with an unchanged "
         "Target recipe -- the reported delta is a no-op self-comparison, not a "
         "real regression check. Compare against a ref whose RTL or Target recipe "
         "differs before trusting a +0.0% delta."
@@ -132,12 +255,12 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     """Target lookup, report publication and checkpoints for an implementation Flow."""
 
     _self_compare_verb: ClassVar[str] = "implemented"
-    _baseline_selfcompare_msg: str | None = None
+    _resolved_rtl_source_digest = staticmethod(resolved_rtl_source_digest)
     _implementation_reports: dict[str, ImplementationReport]
     _baseline_full_sha: str | None
     _execution_role: str
     # The initially selected checkout: it tells primary-run artifacts from the
-    # temporary baseline ones while ``args.work_dir`` points at a baseline worktree.
+    # temporary baseline ones while ``args.work_dir`` points at a baseline export.
     _project_root: Path
 
     @classmethod
@@ -168,7 +291,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
 
     @contextlib.contextmanager
     def _target_workspace_lease(self, target: str) -> Iterator[Path]:
-        """Hold the per-Target workspace lease for planning or execution."""
+        """Hold the per-Target workspace lease during execution."""
         with edam.work_root_lease(
             self._target_work_root(target),
             timeout_s=self._get_timeout(),
@@ -177,26 +300,17 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             yield lease_path
 
     @contextlib.contextmanager
-    def _candidate_plan_workspace(self, target: str) -> Iterator[Path | None]:
-        """Provide disposable scratch for a dry run, else hold the Target workspace lease."""
-        if self.args.dry_run:
-            with self._dry_run_build_root(target) as build_root:
-                yield build_root
-            return
-        with self._target_workspace_lease(target):
-            yield None
-
-    @contextlib.contextmanager
-    def _dry_run_build_root(self, target: str) -> Iterator[Path]:
+    def _candidate_plan_workspace(self, target: str) -> Iterator[Path]:
         """A disposable build root for planning *target*, beside its real work root.
 
-        A killed dry run cannot remove it, so it lives in the Booley Directory's
-        ignored build tree and never in the Project Root itself.
+        Candidate planning never acquires the shared Target workspace lease or
+        mutates the live build tree; a killed run leaves any leftover scratch
+        inside the Booley Directory's ignored build tree, never in Project Root.
         """
-        parent = self._target_work_root(target).parent
-        make_directories(parent)
-        with tempfile.TemporaryDirectory(prefix=".plan-", dir=parent) as scratch:
-            yield Path(scratch) / target
+        work_root = self._target_work_root(target)
+        make_directories(work_root.parent)
+        with tempfile.TemporaryDirectory(prefix=".plan-", dir=work_root.parent) as scratch:
+            yield Path(scratch) / work_root.name
 
     # -- Flow hooks -----------------------------------------------------------
 
@@ -213,7 +327,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         raise NotImplementedError
 
     def _after_leased_baseline(self, metrics: MetricsT, target: str, /) -> None:
-        """Publish extra baseline artifacts while the worktree and lease are still owned."""
+        """Publish extra baseline artifacts while the baseline export and lease are still owned."""
 
     def _finish_target_phases(self, target: str, /) -> None:
         """Release any unreached Memory Reservation phases after a Target finishes."""
@@ -282,7 +396,6 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     def _run(self) -> EndpointOutcome:
         """Plan, run the optional baseline pass, run each Target and aggregate."""
         self._baseline_full_sha = None
-        self._baseline_selfcompare_msg = None
         self._implementation_reports = {}
         self._execution_role = "candidate"
         self._project_root = Path(self.args.work_dir)
@@ -367,9 +480,9 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     def _run_baseline_configs(
         self, pairs: Sequence[TargetPairPlan], baseline_results: dict[str, MetricsT] | None = None
     ) -> tuple[dict[str, MetricsT] | EndpointOutcome, str | None]:
-        """Run each paired baseline Target in an ephemeral ``git worktree``.
+        """Run each paired baseline Target in an ephemeral commit export.
 
-        ``args.work_dir`` points at the worktree while it runs and the selected
+        ``args.work_dir`` points at the export while it runs and the selected
         checkout's handles, execution refs and role are restored afterwards, even
         when a baseline Target raises.
         """
@@ -395,12 +508,6 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
                         pairs, worktree
                     )
                     self._execution_role = "baseline"
-                    if pairs and all(
-                        plan.baseline.identity == plan.candidate.identity for plan in pairs
-                    ):
-                        self._baseline_selfcompare_msg = baseline_self_compare_warning(
-                            project_root, worktree, verb=self._self_compare_verb
-                        )
                     results = self._execute_baseline_pairs(pairs, short_sha, baseline_results)
                 finally:
                     self._target_handles = handles
@@ -412,7 +519,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         return results, short_sha
 
     def _persist_baseline_log(self, target: str, output: str) -> str:
-        """Keep a baseline run's log in the real Project before its worktree is deleted."""
+        """Keep a baseline run's log in the real Project before its export is deleted."""
         root = getattr(self, "_project_root", Path(self.args.work_dir))
         log_dir = work_root_for(root, self.name, target, variant="baseline")
         return persist_run_log(log_dir / RUN_LOG_NAME, output, root=root)
@@ -562,7 +669,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
 
     def _publisher(self) -> ImplementationPublisher:
         return ImplementationPublisher(
-            work_dir=Path(self.args.work_dir),
+            work_dir=getattr(self, "_project_root", Path(self.args.work_dir)),
             report_dir=self.args.report_dir,
             invocation_dir=self.reserve_invocation_dir(),
         )
@@ -622,40 +729,39 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
 
     # -- Run-level notes ------------------------------------------------------
 
-    def _discard_stale_selfcompare(
-        self,
-        targets: list[str],
-        current_results: dict[str, MetricsT],
-        baseline_results: dict[str, MetricsT],
-    ) -> None:
-        if self._baseline_selfcompare_msg and any(
-            baseline_results.get(target) is not None
-            and baseline_results[target].recipe_fingerprint
-            != current_results[target].recipe_fingerprint
-            for target in targets
-        ):
-            self._baseline_selfcompare_msg = None
-
     def _baseline_run_notes(
         self,
         targets: list[str],
         current_results: dict[str, MetricsT],
         baseline_results: dict[str, MetricsT],
         reports: dict[str, ImplementationReport],
-    ) -> tuple[list[str], list[str], str | None]:
-        """Return run-level baseline/comparison notes, failure reasons, and self-compare warning."""
-        self._discard_stale_selfcompare(targets, current_results, baseline_results)
+    ) -> tuple[list[str], list[str], tuple[str, ...]]:
+        """Return run-level baseline/comparison notes, failure reasons, and self-compared Targets."""
         lines, failures = self._baseline_error_notes(baseline_results, reports)
-        selfcompare_msg = getattr(self, "_baseline_selfcompare_msg", None)
-        if selfcompare_msg:
-            lines.append(note_line("", "WARNING", selfcompare_msg))
-        return lines, failures, selfcompare_msg
+        project_root = getattr(self, "_project_root", Path(self.args.work_dir))
+        affected = self_compared_targets(
+            project_root,
+            targets,
+            current_results,
+            baseline_results,
+            pairs=getattr(self, "_target_pairs", ()),
+        )
+        if affected:
+            lines.append(
+                note_line(
+                    "",
+                    "WARNING",
+                    _format_self_compare_warning(affected, verb=self._self_compare_verb),
+                )
+            )
+        return lines, failures, affected
 
-    def _self_compare_headline(self) -> str:
+    def _self_compare_headline(self, affected: Sequence[str] = ()) -> str:
         """The ``RESULT: WARN`` headline when baseline and current built identical sources."""
+        prefix = f"{', '.join(affected)}: " if affected else ""
         return (
             "RESULT: WARN -- baseline delta not meaningful "
-            f"(baseline and current {self._self_compare_verb} identical sources)"
+            f"({prefix}baseline and current {self._self_compare_verb} identical sources)"
         )
 
     @staticmethod

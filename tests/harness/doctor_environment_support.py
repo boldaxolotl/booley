@@ -17,13 +17,13 @@ import pytest
 
 from booley import __version__
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+from booley.core.booley_dir import reset_cache
 from booley.core.resources import package_data_dir
 from booley.harness import doctor, host_diagnostics
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.runtime import devcontainer as dc
 from booley.runtime import image_lifecycle as lifecycle
 from booley.runtime import incontainer_setup, runtime_context, session_issuance
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.diagnostic_helpers import _issued_runtime_state
 from tests.docker_cli_guard import (
@@ -215,7 +215,9 @@ def _patch_host_environment(monkeypatch, root: Path) -> None:
     monkeypatch.setattr(
         host_diagnostics,
         "inspect_host",
-        lambda _root: host_diagnostics.HostDiagnosticResult(report, "docker"),
+        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
+            report, "docker"
+        ),
     )
 
 

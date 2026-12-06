@@ -169,13 +169,13 @@ def test_public_simulation_record_outcome_replays_exact_projection(
     monkeypatch.setattr(os, "fsync", lambda _descriptor: None)
     outcome, _invocation = _one_item_outcome(tmp_path)
 
-    publish_simulation_record_projections(tmp_path / "project", (outcome,))
+    publish_simulation_record_projections((outcome,))
     projection = outcome.manifest_path.parents[1] / "simulation.json"
     projection_document = json.loads(projection.read_bytes())
     assert projection_document["tests"][0]["error_tail"] == "synthetic no-EDA build failure"
     first_projection = projection.read_bytes()
 
-    publish_simulation_record_projections(tmp_path / "project", (outcome,))
+    publish_simulation_record_projections((outcome,))
     assert projection.read_bytes() == first_projection
     # Publishing a projection records no state and no acceptance ledger.
     assert not (tmp_path / "state.json").exists()
@@ -188,4 +188,4 @@ def test_simulation_record_projection_error_tail_rejects_malformed_detail(tmp_pa
     malformed = replace(outcome, observations=(malformed_observation,))
 
     with pytest.raises(SimulationRecordIntegrityError, match="detail"):
-        publish_simulation_record_projections(None, (malformed,))
+        publish_simulation_record_projections((malformed,))

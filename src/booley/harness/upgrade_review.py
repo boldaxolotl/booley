@@ -18,12 +18,12 @@ from typing import IO, Any
 
 from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_opt_str, require_str
+from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
+from booley.core.sharing_retry import read_file_bytes
+from booley.core.timefmt import parse_timestamp, utc_now_rfc3339
 from booley.runtime import doctor_stamp
 from booley.runtime.changelog import ChangelogError, StableVersion, parse_releases
-from booley.runtime.file_lock import LockContentionError, acquire_file_lock, release_file_lock
-from booley.runtime.filesystem_utils import read_file_bytes
 from booley.runtime.paths import changelog_path
-from booley.runtime.timefmt import parse_timestamp, utc_now_rfc3339
 
 STATE_SCHEMA = 1
 STATE_FILENAME = "upgrade_review.json"

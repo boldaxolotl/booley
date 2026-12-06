@@ -1,4 +1,4 @@
-//! The hidden `window` mode: every change of exact signals inside a tick
+//! The `window` mode: every change of exact signals inside a tick
 //! window, thinned to a number of columns.
 
 use serde::Serialize;

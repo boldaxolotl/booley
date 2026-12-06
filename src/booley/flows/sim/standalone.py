@@ -16,10 +16,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from booley.core.build_paths import work_root_for
 from booley.core.hdl import declared_module_names, strip_comments
+from booley.core.timefmt import format_duration
 from booley.flows.eda_parsers import extract_error_gist
 from booley.flows.sim.live_progress import attempt_scope, observe_stage
 from booley.fusesoc import fusesoc_registry
-from booley.runtime.timefmt import format_duration
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetInspection
 
@@ -244,7 +244,7 @@ def _target_dialect(inspection: TargetInspection) -> _ProbeDialect | None:
 
 
 @dataclass
-class _StandaloneOutcome:
+class StandaloneOutcome:
     """Result of one standalone-elaboration sweep, ready to merge into _run."""
 
     lines: list[str] = field(default_factory=list)
@@ -272,7 +272,7 @@ class _StandaloneProbe:
 
 
 @dataclass(frozen=True)
-class _StandalonePlanRecipe:
+class StandalonePlanRecipe:
     """Resolved standalone sweep shared by planning and execution."""
 
     probes: tuple[_StandaloneProbe, ...]
@@ -299,7 +299,7 @@ class StandaloneMixin:
     """Standalone module sweep mixed into :class:`SimulateFlow`."""
 
     # Planned at work-unit time, reused by the run; restarts with each invocation.
-    _standalone_plan_recipe: _StandalonePlanRecipe | None
+    _standalone_plan_recipe: StandalonePlanRecipe | None
 
     if TYPE_CHECKING:
         # Host members SimulateFlow provides; Pyright checks them against the host.
@@ -542,11 +542,11 @@ class StandaloneMixin:
 
     def _run_standalone_check(
         self, targets: list[str], *, primary_ok: bool = True
-    ) -> _StandaloneOutcome:
+    ) -> StandaloneOutcome:
         """Run the optional per-module sweep."""
         t0 = monotonic()
         recipe = self._prepare_standalone_check(targets)
-        if isinstance(recipe, _StandaloneOutcome):
+        if isinstance(recipe, StandaloneOutcome):
             return recipe
         # Only a one-frontend sweep names a run-level tool; a mixed sweep leaves
         # the scalar unset rather than inventing one.
@@ -565,7 +565,7 @@ class StandaloneMixin:
 
     def _prepare_standalone_check(
         self, targets: list[str]
-    ) -> _StandalonePlanRecipe | _StandaloneOutcome:
+    ) -> StandalonePlanRecipe | StandaloneOutcome:
         """Return the planned (or freshly planned) recipe, or the error outcome."""
         self._open_run_log(
             "standalone", work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep")
@@ -578,7 +578,7 @@ class StandaloneMixin:
         except ValueError as exc:
             return self._standalone_error(str(exc))
 
-    def _plan_standalone_check(self, targets: list[str]) -> _StandalonePlanRecipe:
+    def _plan_standalone_check(self, targets: list[str]) -> StandalonePlanRecipe:
         """Resolve the complete standalone scope without opening logs or running tools."""
         try:
             coverage = self._standalone_rtl_scope(targets)
@@ -603,16 +603,16 @@ class StandaloneMixin:
             )
             for probe in probes
         )
-        return _StandalonePlanRecipe(probes=tuple(probes), shared=tuple(shared), commands=commands)
+        return StandalonePlanRecipe(probes=tuple(probes), shared=tuple(shared), commands=commands)
 
     def _standalone_probe_error(
         self,
-        recipe: _StandalonePlanRecipe,
+        recipe: StandalonePlanRecipe,
         failures: list[_ProbeRecord],
         unparsed: list[_ProbeRecord],
         eda_tool_error: str,
         log_pointer: str | None,
-    ) -> _StandaloneOutcome | None:
+    ) -> StandaloneOutcome | None:
         """Return the no-verdict outcome for probe infrastructure/gaps."""
         if eda_tool_error:
             return self._standalone_error(eda_tool_error, log_pointer=log_pointer)
@@ -629,12 +629,12 @@ class StandaloneMixin:
 
     def _standalone_verdict(
         self,
-        recipe: _StandalonePlanRecipe,
+        recipe: StandalonePlanRecipe,
         failures: list[_ProbeRecord],
         unparsed: list[_ProbeRecord],
         log_pointer: str | None,
         elapsed: float,
-    ) -> _StandaloneOutcome:
+    ) -> StandaloneOutcome:
         """Compose one completed standalone sweep verdict."""
         passed = not failures
         module_count = len(recipe.modules)
@@ -663,7 +663,7 @@ class StandaloneMixin:
             if passed
             else f"standalone: {failed_modules}/{module_count} modules FAIL{ungraded}"
         )
-        return _StandaloneOutcome(
+        return StandaloneOutcome(
             lines=lines,
             passed=passed,
             eda_tool_failed=False,
@@ -673,7 +673,7 @@ class StandaloneMixin:
 
     @staticmethod
     def _standalone_detail(
-        recipe: _StandalonePlanRecipe,
+        recipe: StandalonePlanRecipe,
         failures: list[_ProbeRecord],
         unparsed: list[_ProbeRecord],
         log_pointer: str | None,
@@ -800,14 +800,14 @@ class StandaloneMixin:
         *,
         log_pointer: str | None = None,
         extra_detail: dict[str, Any] | None = None,
-    ) -> _StandaloneOutcome:
+    ) -> StandaloneOutcome:
         """Return a no-verdict standalone Flow ERROR without changing Criteria."""
         detail: dict[str, Any] = {"error": message}
         if extra_detail:
             detail.update(extra_detail)
         if log_pointer:
             detail["log"] = log_pointer
-        return _StandaloneOutcome(
+        return StandaloneOutcome(
             lines=[f"[sim:elab-only] standalone ERROR: {message}"],
             passed=False,
             eda_tool_failed=True,

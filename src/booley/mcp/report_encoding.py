@@ -13,7 +13,7 @@ import logging
 import os
 from typing import Any
 
-from booley.flows.endpoint_reporting import _contains_whole_line_block
+from booley.flows.endpoint_reporting import contains_whole_line_block
 from booley.runtime.endpoint_execution import OOM_REQUEUE_MARKER
 
 logger = logging.getLogger(__name__)
@@ -45,12 +45,12 @@ def _env_positive_int(name: str, default: int) -> int:
     return value
 
 
-def _max_stdout_bytes() -> int:
+def max_stdout_bytes() -> int:
     """Byte cap for the stdout section of an MCP tool result."""
     return _env_positive_int("BOOLEY_MCP_MAX_STDOUT_BYTES", _DEFAULT_MAX_STDOUT_BYTES)
 
 
-def _max_stderr_bytes() -> int:
+def max_stderr_bytes() -> int:
     """Byte cap for the stderr section of an MCP tool result."""
     return _env_positive_int("BOOLEY_MCP_MAX_STDERR_BYTES", _DEFAULT_MAX_STDERR_BYTES)
 
@@ -512,10 +512,10 @@ def _append_report_section(
             continue
         if field == "report_text":
             report_text = str(report[field])
-            shown_in_stdout = _contains_whole_line_block(
+            shown_in_stdout = contains_whole_line_block(
                 shown_stdout, report_text, leading_truncated=stdout_truncated
             )
-            shown_in_stderr = _contains_whole_line_block(
+            shown_in_stderr = contains_whole_line_block(
                 shown_stderr, report_text, leading_truncated=stderr_truncated
             )
             if shown_in_stdout or shown_in_stderr:
@@ -550,11 +550,11 @@ def _format_mcp_tool_result(
         parts,
         label="stdout",
         stream=_final_attempt_stdout(stdout),
-        limit=_max_stdout_bytes(),
+        limit=max_stdout_bytes(),
         mark_truncation=True,
     )
     shown_stderr, stderr_truncated = _append_stream_section(
-        parts, label="stderr", stream=stderr, limit=_max_stderr_bytes(), mark_truncation=False
+        parts, label="stderr", stream=stderr, limit=max_stderr_bytes(), mark_truncation=False
     )
     _append_report_section(
         parts,

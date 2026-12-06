@@ -288,7 +288,7 @@ def _render_cov_waivers(raw: Sequence[object]) -> str:
         return _malformed_card("Waiver Candidates", "Waiver Candidates")
     shown = items[:_MAX_ROWS]
     has_screen = any(_s(r, "screening") or _s(r, "screening_reason") for r in shown)
-    headers: tuple[str, ...] = ("Point ID", "Reason", "Evidence", "Proof reference")
+    headers: tuple[str, ...] = ("Point ID", "Reason", "Evidence", "Source-line digest")
     headers = (*headers, "Screening") if has_screen else headers
     rows: list[tuple[str, Sequence[str]]] = []
     for r in shown:
@@ -302,7 +302,7 @@ def _render_cov_waivers(raw: Sequence[object]) -> str:
             _cell(r, "point_id", mono=True),
             _cell(r, "reason"),
             _cell(r, "evidence"),
-            _cell(r, "proof_reference", mono=True),
+            _cell(r, "source_lines_sha256", mono=True),
         ]
         if has_screen:
             tone = _COV_TONES["screening"].get(screen, "neutral")

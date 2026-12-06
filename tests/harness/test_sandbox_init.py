@@ -10,11 +10,11 @@ from pathlib import Path
 import pytest
 
 from booley.core import sandbox_detection
+from booley.core.booley_dir import init_booley_dir_scope, reset_cache
 from booley.harness import booley as cli
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.runtime import auth_token
-from booley.runtime.booley_dir import init_booley_dir_scope, reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.git_command_fake import GitCommandFake
 from tests.harness.test_project_initialization import HOST_PRIVATE_ENVIRONMENT, _repository_state
@@ -273,7 +273,6 @@ def test_sandbox_init_worktree_policy_follows_local_git(
     [
         ["--seed"],
         ["--force"],
-        ["--repin-booley-dir"],
         ["--scaffold", "uart"],
         ["--provider", "claude"],
         ["--auth", "subscription"],
@@ -304,15 +303,22 @@ def test_sandbox_init_check_only_writes_nothing(
     assert not (project / ".vscode").exists()
 
 
-def test_sandbox_init_stops_for_a_pending_directory_migration(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("leftover", ["directory", "selection"])
+def test_sandbox_init_refuses_a_0_3_leftover(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    leftover: str,
 ) -> None:
-    (project / ".booley").rename(project / ".booley_project")  # the retired layout
+    if leftover == "directory":
+        (project / ".booley").rename(project / ".booley_project")
+    else:
+        monkeypatch.setenv("BOOLEY_DIR", str(project / "old" / ".booley_project"))
     before = _repository_state(project)
 
     assert _booley_init(project, monkeypatch) == 2
 
-    assert "run `booley init` on the host" in capsys.readouterr().out
+    assert "upgrade through Booley 0.4.x" in capsys.readouterr().out
     assert _repository_state(project) == before
 
 

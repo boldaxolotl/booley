@@ -257,19 +257,6 @@ def test_unreadable_base_metrics_is_reported_and_amber(tmp_path: Path) -> None:
     assert header_amber(missing) == ()
 
 
-def test_unplaceable_base_booley_directory_is_reported(tmp_path: Path) -> None:
-    repo, keyed, base, _ = commit_pair(
-        tmp_path,
-        {".booley/metrics.toml": SYNTH + AREA, "booley.toml": '[project]\ndir = "../outside"\n'},
-        {"booley.toml": "[project]\n"},
-    )
-
-    diff = rules_diff(repo, keyed, base)
-
-    assert diff.unreadable is not None and diff.unreadable.startswith("base commit")
-    assert header_amber(diff) == (AmberReason.RULES_LOOSENED,)
-
-
 def test_respelled_key_is_a_removal_and_an_addition(tmp_path: Path) -> None:
     table = "[sim_core.sim]\n"
     diff = metrics_diff(

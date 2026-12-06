@@ -19,9 +19,9 @@ from booley.flows.sim.coverage_json import (
     freeze_coverage_mapping,
 )
 from booley.flows.sim.coverage_policy import (
-    ApprovedWaiverSet,
     CoverageCriterion,
     CoverageThreshold,
+    WaiverSet,
     coverage_metrics,
     evaluate_coverage_record,
 )
@@ -175,9 +175,7 @@ def _evaluated_coverage_record(
         coverage_record, collector=replace(coverage_record.collector, capabilities=capabilities)
     )
     criterion = CoverageCriterion(TARGET, (CoverageThreshold("line", minimum),), None)
-    waivers = ApprovedWaiverSet(
-        freeze_coverage_mapping({"status": "disabled"}), "sha256:empty", ()
-    )
+    waivers = WaiverSet(freeze_coverage_mapping({"status": "disabled"}), "sha256:empty")
     return evaluate_coverage_record(coverage_record, criterion, waivers)
 
 
@@ -562,36 +560,6 @@ def test_image_alias_store_readers_and_suffix_links(project_alias):
     ):
         with pytest.raises((ValueError, OSError), match=r"link|regular|unsafe"):
             read(alias / "linked/coverage.json")
-
-
-@pytest.mark.parametrize("linked", ["entry", "below"])
-def test_store_follows_only_the_booley_dir_entry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, linked: str
-) -> None:
-    """Publish and both readers cross the symlinked ``.booley`` entry, nothing else (#2192)."""
-    from tests.conftest import symlink_or_skip
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    project = tmp_path / "project"
-    (project / ".git").mkdir(parents=True)
-    external = symlinked_booley_dir(project, tmp_path / "external-booley")
-    if linked == "below":
-        (tmp_path / "elsewhere").mkdir()
-        symlink_or_skip(
-            external / "flow-reports", tmp_path / "elsewhere", target_is_directory=True
-        )
-    target_dir = project / ".booley/flow-reports/sim/1/targets/sim"
-
-    if linked == "below":
-        with pytest.raises(CoverageRecordStoreError, match="contains a link"):
-            publish_coverage_record(target_dir, _coverage_record())
-        return
-    paths = publish_coverage_record(target_dir, _coverage_record())
-    assert (
-        load_coverage_record(paths.coverage_record, TARGET).coverage_record == _coverage_record()
-    )
-    assert _load_bytes(paths.coverage_record, TARGET).coverage_record == _coverage_record()
 
 
 def _publish_coverage_record_as_written_by_booley_0_3_0(root: Path):

@@ -743,12 +743,12 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
         ),
         pytest.param(
             False,
-            '[agent]\nclis = ["claude"]\nauth = "subscription"\n',
+            '[agent]\nclis = ["codex"]\nauth = "api_key"\n',
             (),
             '[agent]\nclis = ["claude"]\nauth = "subscription"\n',
             0,
-            ["checked inside the Sandbox"],
-            ["cannot authenticate"],
+            ["claude: auth policy 'subscription'", "checked inside the Sandbox"],
+            ["codex", "api_key", "cannot authenticate"],
             id="host-external-booley-dir",
         ),
         pytest.param(
@@ -841,3 +841,47 @@ def test_auth_status_in_sandbox_mounted_booley_dir(clean_env, monkeypatch, capsy
     assert code == 1
     assert "Sign in to Claude" in output
     assert "revoke" not in output
+
+
+def test_auth_status_host_external_booley_dir_expands_tilde_bypasses_cache_and_rejects_retired(
+    clean_env, monkeypatch, capsys
+):
+    """Host auth --status expands ~, ignores a warmed cache, and surfaces retired-layout errors."""
+    import argparse
+
+    from booley.core import booley_dir
+    from booley.core.booley_layout import BooleyLayoutError
+    from booley.harness import auth_cmd
+
+    pin_venue(monkeypatch, inside=False)
+    root = clean_env / "project"
+    (root / ".booley").mkdir(parents=True)
+    (root / ".booley" / "booley.toml").write_bytes(
+        b'[agent]\nclis = ["codex"]\nauth = "api_key"\n'
+    )
+    home = clean_env / "home"
+    ext = home / "ext-booley"
+    ext.mkdir(parents=True)
+    (ext / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\nauth = "subscription"\n')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+    # Warm the module cache with the local .booley directory first.
+    booley_dir.reset_cache()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    assert booley_dir.resolve_booley_dir(root) == (root / ".booley").resolve()
+
+    # Tilde-prefixed external BOOLEY_DIR must still be expanded and read.
+    monkeypatch.setenv("BOOLEY_DIR", "~/ext-booley")
+    code = auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)
+    output = capsys.readouterr().out
+    assert code == 0
+    assert "claude: auth policy 'subscription'" in output
+    assert "codex" not in output
+
+    # A retired .booley_project path must raise instead of falling back to local .booley.
+    retired = clean_env / "legacy" / ".booley_project"
+    retired.mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(retired))
+    with pytest.raises(BooleyLayoutError):
+        auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)

@@ -15,11 +15,12 @@ import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 
+from booley.core.booley_dir import resolve_booley_dir
+
 # ---------------------------------------------------------------------------
 # Predefined configurations (single source of truth)
 # ---------------------------------------------------------------------------
 from booley.core.config_paths import main_repository_root, resolve_toml
-from booley.runtime.booley_dir import resolve_booley_dir
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +51,7 @@ _TOML_CACHE: dict | None = None
 def _load_toml_from_root(root: Path) -> dict | None:
     """Load booley.toml under the checkout's Booley Directory (legacy fallback included).
 
-    The directory is ``root``'s own ``[project].dir``, else ``root/.booley``.
+    The directory is ``root/.booley``.
 
     Returns the parsed dict, or None if no readable TOML is present. A file
     that exists but fails to parse/read is logged (not silently equated with
@@ -58,9 +59,9 @@ def _load_toml_from_root(root: Path) -> dict | None:
     quiet fallback to whatever the caller does when this returns None.
     Never touches the CWD-derived module cache — pure function over *root*.
     """
-    from booley.core.booley_dir import own_booley_dir
+    from booley.core.booley_dir import BOOLEY_DIR_NAME
 
-    booley_dir = own_booley_dir(root)
+    booley_dir = Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME
     candidates = (booley_dir / "booley.toml", booley_dir / "pipeline.toml")
     for path in candidates:
         if not path.is_file():

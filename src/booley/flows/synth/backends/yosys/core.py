@@ -20,8 +20,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
 from booley.core.boundary import BoundaryError, is_str_list, require_finite_number, require_opt_str
 from booley.flows.synth.backends.yosys.discovery import (
     DEFAULT_LIB_DIR,
@@ -72,6 +70,7 @@ __all__ = [
     "SYNTH_MODE_CHOICES",
     "StaTimingConfig",
     "area_to_kge",
+    "build_yosys_script",
     "detect_clock_port",
     "effective_params_filename",
     "enabled_define_names",
@@ -333,7 +332,84 @@ def _rtl_frontend_commands(
     return f"{read_src}; {hls}"
 
 
-def _build_yosys_script(
+def _yosys_synth_commands(spec: SynthSpec, out_dir: str) -> tuple[str, str]:
+    """Build coarse/fine synthesis and pre-mapping structural check commands.
+
+    ``synth`` runs its own ``opt``/``memory``/``fsm``/``techmap`` internally,
+    so nothing is hand-run around it — including the ``opt`` the slang path
+    used to need to stop read_slang's async-reset ``$_DFF_*`` primitives
+    reaching dfflibmap unmapped (which scored ZERO area, the undercount
+    scan_synth_logs hard-fails on).
+
+    No pre-mapping netlist is written here. Yosys's Verilog backend is not
+    read-only: an intermediate ``write_verilog`` between techmap and
+    dfflibmap perturbed the design enough to add 5.95 kGE, and nothing
+    consumed the file it produced.
+
+    The pre-mapping structural check runs on the generic netlist after
+    ``synth`` and before mapping. This pass is the main source of the
+    combinational-loop count (the larger of it and the final check wins): it
+    sees generic cells after ``synth``'s optimization, whereas the final check
+    only sees black-box library cells and cannot trace a loop through them.
+    ``check`` is read-only, so area and stat are unchanged.
+    """
+    design_name = spec.design_name
+    synth = f"synth -top {design_name}"
+    if not spec.generic_abc_before_mapping:
+        synth += " -noabc"
+    if spec.flatten:
+        synth += " -flatten"
+    premap_check_out = _quote_yosys_path(out_dir + "/premap_check_" + design_name + ".txt")
+    premap_check = f"tee -q -o {premap_check_out} check"
+    return synth, premap_check
+
+
+def _yosys_final_check_commands(lib_path: str, out_dir: str, design_name: str) -> str:
+    """Build the post-mapping structural check with tagged library black boxes.
+
+    Mapping consumes liberty data but does not load cell port directions into
+    the design, so import tagged library modules around the check. Reject the
+    reserved attribute up front and preserve a colliding existing module via
+    -nooverwrite; deleting only tagged imports keeps library black boxes out
+    of netlists and stats without reloading or perturbing the mapped design.
+    ``synth`` runs CHECK internally more than once, so its log can contain
+    repeated loop/driver warnings. Keeping this pass quiet and in its own
+    artifact gives result interpretation an exact final count without
+    duplicating it in yosys.log. The final check supplies multi-driven nets
+    and completeness after mapping; loops through mapped black-box cells are
+    invisible to it, so the pre-mapping check supplies the loop count. A
+    warning only ``synth``'s own checks report stays actionable: removed is
+    not reviewed.
+    """
+    check_out = _quote_yosys_path(out_dir + "/check_" + design_name + ".txt")
+    return (
+        "select -assert-none =A:booley_check_library=1; "
+        "read_liberty -lib -nooverwrite -setattr booley_check_library "
+        f"{lib_path}; "
+        f"tee -q -o {check_out} check; "
+        "delete =A:booley_check_library=1"
+    )
+
+
+def _yosys_output_commands(lib_path: str, out_dir: str, design_name: str) -> str:
+    """Build final netlist and statistics commands.
+
+    The sta_* netlist keeps OpenROAD on a plain structural dialect while the
+    regular netlist preserves the historical artifact name.
+    """
+    q = _quote_yosys_path
+    synth_out = q(out_dir + "/synth_" + design_name + ".v")
+    sta_out = q(out_dir + "/sta_" + design_name + ".v")
+    stat_out = q(out_dir + "/stat_" + design_name + ".txt")
+    return (
+        f"write_verilog {synth_out}; "
+        "setundef -zero; splitnets; clean; "
+        f"write_verilog -noattr -noexpr -nohex -nodec {sta_out}; "
+        f"tee -o {stat_out} stat -liberty {lib_path}"
+    )
+
+
+def build_yosys_script(
     spec: SynthSpec, *, sources: list[Path], inc_dirs: list[Path], work_dir: Path
 ) -> str:
     """Build the Yosys synthesis command script string for *spec*.
@@ -363,11 +439,9 @@ def _build_yosys_script(
     design_name = spec.design_name
     liberty = spec.liberty
     defines = list(spec.defines)
-    q = _quote_yosys_path
-    lib_path = q(liberty)
+    lib_path = _quote_yosys_path(liberty)
     out_dir = str(work_dir).replace("\\", "/")
 
-    # Step 1 + 2: read RTL and prepare the selected top for synthesis.
     hls = _rtl_frontend_commands(
         sources,
         design_name,
@@ -378,37 +452,8 @@ def _build_yosys_script(
         slang_options=list(spec.slang_options),
     )
     parameter_guard = _parameter_guard_commands(design_name, work_dir, defines)
-
-    # Step 3: coarse- and fine-grain synthesis. ``synth`` runs its own
-    # ``opt``/``memory``/``fsm``/``techmap`` internally, so nothing is hand-run
-    # around it — including the ``opt`` the slang path used to need to stop
-    # read_slang's async-reset ``$_DFF_*`` primitives reaching dfflibmap
-    # unmapped (which scored ZERO area, the undercount scan_synth_logs
-    # hard-fails on).
-    #
-    # No pre-mapping netlist is written here. Yosys's Verilog backend is not
-    # read-only: an intermediate ``write_verilog`` between techmap and
-    # dfflibmap perturbed the design enough to add 5.95 kGE, and nothing
-    # consumed the file it produced.
-    synth = f"synth -top {design_name}"
-    if not spec.generic_abc_before_mapping:
-        synth += " -noabc"
-    if spec.flatten:
-        synth += " -flatten"
-
-    # Step 3b: structural check on the generic netlist after ``synth`` and
-    # before mapping. This pass is the main source of the combinational-loop
-    # count (the larger of it and the final check wins): it sees
-    # generic cells after ``synth``'s optimization, whereas the final check
-    # below only sees black-box library cells and cannot trace a loop through
-    # them. ``check`` is read-only, so area and stat are unchanged.
-    premap_check_out = q(out_dir + "/premap_check_" + design_name + ".txt")
-    premap_check = f"tee -q -o {premap_check_out} check"
-
-    # Step 4: DFF library mapping
+    synth, premap_check = _yosys_synth_commands(spec, out_dir)
     dfflibmap = f"dfflibmap -liberty {lib_path}"
-
-    # Step 5: ABC technology mapping
     abc = _build_abc_command(
         lib_path,
         out_dir,
@@ -418,41 +463,8 @@ def _build_yosys_script(
         abc_script=spec.abc_script,
         abc_delay_ps=spec.abc_delay_ps,
     )
-
-    # Step 6: run one structural check on the final mapped netlist. Mapping
-    # consumes liberty data but does not load cell port directions into the
-    # design, so import tagged library modules around the check. Reject the
-    # reserved attribute up front and preserve a colliding existing module via
-    # -nooverwrite; deleting only tagged imports keeps library black boxes out
-    # of netlists and stats without reloading or perturbing the mapped design.
-    # ``synth`` runs CHECK internally more than once, so its log can contain
-    # repeated loop/driver warnings. Keeping this pass quiet and in its own
-    # artifact gives result interpretation an exact final count without
-    # duplicating it in yosys.log. The final check supplies multi-driven nets
-    # and completeness after mapping; loops through mapped black-box cells are
-    # invisible to it, so the pre-mapping check supplies the loop count. A warning
-    # only ``synth``'s own checks report stays actionable: removed is not reviewed.
-    check_out = q(out_dir + "/check_" + design_name + ".txt")
-    final_check = (
-        "select -assert-none =A:booley_check_library=1; "
-        "read_liberty -lib -nooverwrite -setattr booley_check_library "
-        f"{lib_path}; "
-        f"tee -q -o {check_out} check; "
-        "delete =A:booley_check_library=1"
-    )
-
-    # Step 7: Write final netlists and statistics. The sta_* netlist keeps
-    # OpenROAD on a plain structural dialect while the regular netlist preserves
-    # the historical artifact name.
-    synth_out = q(out_dir + "/synth_" + design_name + ".v")
-    sta_out = q(out_dir + "/sta_" + design_name + ".v")
-    stat_out = q(out_dir + "/stat_" + design_name + ".txt")
-    wout = (
-        f"write_verilog {synth_out}; "
-        "setundef -zero; splitnets; clean; "
-        f"write_verilog -noattr -noexpr -nohex -nodec {sta_out}; "
-        f"tee -o {stat_out} stat -liberty {lib_path}"
-    )
+    final_check = _yosys_final_check_commands(lib_path, out_dir, design_name)
+    wout = _yosys_output_commands(lib_path, out_dir, design_name)
 
     return f"{hls}; {parameter_guard}; {synth}; {premap_check}; {dfflibmap}; {abc}; {final_check}; {wout}"
 
@@ -746,11 +758,7 @@ def _resolve_sta_sdc_paths(sdc: list[str] | None, root: Path | None = None) -> l
     resolved_sdc: list[Path] = []
     for raw in sdc or []:
         sdc_path = Path(raw)
-        physical = sdc_path.resolve() if sdc_path.is_absolute() else (base / sdc_path).resolve()
-        # A stealth core's SDC behind a symlinked Booley Directory entry (a Codespace's
-        # /work/.booley) is named through the entry, as the Flow forwards it; any
-        # other link out of the checkout is still refused below.
-        resolved = lexical_booley_path(base / BOOLEY_DIR_NAME, physical)
+        resolved = sdc_path.resolve() if sdc_path.is_absolute() else (base / sdc_path).resolve()
         try:
             resolved.relative_to(base)
         except ValueError:

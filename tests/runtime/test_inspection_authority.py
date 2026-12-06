@@ -16,10 +16,10 @@ from tests.session_issuance_support import install_trusted_validator
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
+from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import authority
 from booley.runtime import devcontainer as dc
 from booley.runtime import inspection, session_issuance
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 
 
@@ -104,13 +104,6 @@ def _issue_runtime_request(project, *, active: bool):
         eda={"vivado": EdaConfig("vivado")},
         fpga_enabled=active,
     )
-
-
-@pytest.fixture(autouse=True)
-def headless_repair_owner(monkeypatch):
-    from booley.runtime import session_runtime
-
-    monkeypatch.setattr(session_runtime, "vscode_session_container", lambda _root: None)
 
 
 @pytest.fixture(params=[False, True], ids=["no-active-eda", "active-image-eda"])
@@ -199,7 +192,7 @@ def test_failed_live_enumeration_is_not_an_empty_success(issued_environment):
 
 @pytest.mark.parametrize("raw", ["[]", "null", "42", "{broken"])
 def test_malformed_spec_returns_independent_configuration_and_issuance_failures(
-    tmp_path, monkeypatch, raw, fake_sandbox_attachment
+    tmp_path, monkeypatch, raw
 ):
     place(monkeypatch, RuntimeLocation.HOST)
     path = dc.devcontainer_path(tmp_path)

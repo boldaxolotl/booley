@@ -54,10 +54,11 @@ simulation, synthesis, linting, and measurement workflows.
   reviewing docs. For a user doc or the cheatsheet, also read
   `docs/internals/USER_DOCS_PRINCIPLES.md`; its Scope lists those files.
 - Ruff findings are repository work: during Python work, fix every finding
-  reported for `src/` or `tests/`, including pre-existing or unrelated
-  findings. Before committing, run the complete Ruff command reported by
-  Agent Readiness and make it pass; a changed-files-only check is insufficient.
-- Keep project-specific content in the directory resolved by `booley.runtime.booley_dir`;
+  reported across the repository, including pre-existing or unrelated findings.
+  Before committing, run the complete Ruff lint command reported by Agent
+  Readiness (`ruff.ci-check`) and make it pass; a changed-files-only check is
+  insufficient.
+- Keep project-specific content in the directory resolved by `booley.core.booley_dir`;
   framework code must not hardcode project paths or names.
 - Keep implementation plans under `docs/plans/`. Plans are local-only artifacts
   and must not be committed to version control.

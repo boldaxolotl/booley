@@ -55,15 +55,14 @@ def _scale_point(index: int) -> CoveragePoint:
         {
             "kind": "waived",
             "reason": "unreachable",
-            "waiver_id": f"waiver:scale-{index}",
             "waiver_file": "coverage/waivers.toml",
             "waiver_fingerprint": "sha256:" + "8" * 64,
             "provenance": {
+                "waiver_file": "coverage/waivers.toml",
+                "point_id": f"cp1:scale-{index}",
+                "target": None,
+                "reason": "unreachable",
                 "justification": "Deterministic characterization fixture",
-                "approved_by": "fixture",
-                "approved_at": "2026-09-10T08:00:00Z",
-                "approval_ref": f"fixture:{index}",
-                "proof": {"kind": "formal", "reference": f"proof:{index}"},
             },
         }
         if index % 17 == 0

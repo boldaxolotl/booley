@@ -4,9 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime.booley_dir import reset_cache
+from booley.core.booley_dir import reset_cache
 from booley.runtime.worktree_paths import worktree_creation_config
-from tests.conftest import symlink_or_skip
 from tests.git_command_fake import answer_git_version
 
 ABSOLUTE = ("-c", "worktree.useRelativePaths=false")
@@ -56,20 +55,3 @@ def test_linked_root_or_external_state_keeps_absolute_metadata(
     monkeypatch.setenv("BOOLEY_DIR", str(external))
     reset_cache()
     assert worktree_creation_config(root) == ABSOLUTE
-
-
-@pytest.mark.parametrize("inside", [False, True], ids=["target_outside", "target_inside"])
-def test_symlinked_booley_dir_entry_uses_absolute_worktree_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: bool
-) -> None:
-    """Git writes relative metadata from physical paths, so only an in-root target is portable."""
-    root = tmp_path / "project"
-    root.mkdir()
-    target = root / "control" if inside else tmp_path / "booley-state"
-    target.mkdir()
-    symlink_or_skip(root / ".booley", target)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    answer_git_version(monkeypatch, SUPPORTED)
-    reset_cache()
-
-    assert worktree_creation_config(root) == (() if inside else ABSOLUTE)

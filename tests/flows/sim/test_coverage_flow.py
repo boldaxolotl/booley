@@ -9,6 +9,7 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+from booley.core.directories import safe_rmtree
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.coverage_record_store import load_coverage_record
@@ -21,7 +22,6 @@ from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.fusesoc import fusesoc_registry
 from booley.mcp.flow_adapter import flow_schema
-from booley.runtime.filesystem_utils import safe_rmtree
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
@@ -1084,9 +1084,9 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
     tmp_path, monkeypatch, old: str, infrastructure: bool, stage: str
 ):
     from booley.flows.sim.coverage_policy import (
-        ApprovedWaiverSet,
         CoverageCriterion,
         CoverageThreshold,
+        WaiverSet,
         evaluate_coverage_record,
     )
     from booley.flows.sim.coverage_record import DurableTargetIdentity
@@ -1117,7 +1117,7 @@ def test_coverage_record_with_pre_change_build_wording_loads_presents_and_evalua
         (CoverageThreshold("line", Fraction(50)),),
         None,
     )
-    waivers = ApprovedWaiverSet(MappingProxyType({"status": "disabled"}), "sha256:empty", ())
+    waivers = WaiverSet(MappingProxyType({"status": "disabled"}), "sha256:empty")
     assert evaluate_coverage_record(record, criterion, waivers).evaluation["status"] == "blocked"
 
 
@@ -1236,12 +1236,12 @@ def test_resume_reports_busy_origin_lock(tmp_path, monkeypatch):
 
 def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path):
     """The OOM requeue resumes the same origin again: this process must not refuse its own lock."""
+    from booley.core.file_lock import LockContentionError
     from booley.flows.sim.record.codec import (
         canonical_json_bytes,
         decode_simulation_record_manifest,
     )
     from booley.flows.sim.record.resume import ValidatedManifestNode, ValidatedResumeManifest
-    from booley.runtime.file_lock import LockContentionError
     from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
 
     origin = tmp_path / "sim/1"
@@ -1519,8 +1519,8 @@ def test_retention_failure_preserves_in_memory_simulation_record_truth(tmp_path,
 def test_coverage_lock_covers_final_flow_report_publication(tmp_path, monkeypatch):
     from pathlib import Path
 
+    from booley.core.file_lock import LockContentionError
     from booley.flows.sim.record_reports import simulation_record_invocation_lock
-    from booley.runtime.file_lock import LockContentionError
 
     _coverage_project(tmp_path, monkeypatch)
     replace = Path.replace
@@ -1651,7 +1651,7 @@ def test_absent_waiver_directory_is_evaluated_and_an_invalid_one_blocks(tmp_path
     absent = run("absent")
     assert absent.exit_code == 0
     assert _coverage_evaluation_status(tmp_path / "absent", "sim_0") == "not_requested"
-    assert "No approvals found" in absent.outcome.report_text
+    assert "No waivers found" in absent.outcome.report_text
     assert "missing-waivers" in absent.outcome.report_text
 
     _configure_waiver_directory(tmp_path, "booley.toml")
@@ -1941,38 +1941,6 @@ def test_job_report_coverage_metrics_match_coverage_record(tmp_path, monkeypatch
         assert detail["target"] == selector and detail["abort_remaining"] is False
         assert detail["coverage_record"] and "coverage_overall" not in detail
     assert report["detail"]["targets"]["sim_0"]["coverage_metrics"]["line"]["met"] is None
-
-
-def _linked_coverage_project(tmp_path, monkeypatch):
-    """A coverage Project whose ``.booley`` is a symlink outside the Project Root (#2192)."""
-    from tests.fusesoc_test_support import symlinked_booley_dir
-
-    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    _pin_revision(monkeypatch, "a" * 40)
-    root = tmp_path / "project"
-    (root / ".git").mkdir(parents=True)
-    project(root)
-    external = symlinked_booley_dir(root, tmp_path / "external-booley")
-    (external / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n')
-    return root, root / ".booley" / "flow-reports"
-
-
-def test_symlinked_booley_dir_publishes_and_analyses_coverage(tmp_path, monkeypatch):
-    from booley.flows.sim.coverage_analysis_input import read_coverage_record
-
-    root, reports = _linked_coverage_project(tmp_path, monkeypatch)
-
-    result = _coverage(root, report_dir=reports)
-
-    assert result.exit_code == 0
-    coverage_record_path = reports / "sim/1/targets/sim_0/coverage.json"
-    assert json.loads(coverage_record_path.read_text())["$schema"] == REFERENCE_SCHEMA
-    resolved = resolve_coverage_record_reference(coverage_record_path)
-    assert (
-        read_coverage_record(coverage_record_path).coverage_record
-        == resolved.loaded.coverage_record
-    )
 
 
 def test_coverage_analysis_refuses_a_coverage_record_written_by_booley_0_3_0(tmp_path):

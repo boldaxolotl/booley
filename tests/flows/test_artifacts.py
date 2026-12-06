@@ -109,7 +109,7 @@ def _touch(root: Path, *names: str) -> None:
         ((), lambda r: r / "nope.log", ".", None),
         ((), lambda _r: None, ".", None),
         ((), lambda _r: "", ".", None),
-        # A ``..`` form is legitimate (a baseline worktree lives beside the
+        # A ``..`` form is legitimate (a baseline export lives outside the
         # work dir), so it must not be dropped.
         (("outside.log", "project/"), lambda r: r / "outside.log", "project", "../outside.log"),
     ],

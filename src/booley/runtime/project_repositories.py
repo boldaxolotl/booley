@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.runtime import platform_paths
-from booley.runtime.booley_dir import (
-    BOOLEY_DIR_NAME,
-    BooleyDirOutsideCheckoutError,
-    own_booley_dir,
-    own_booley_dir_relative,
-    resolve_checkout_booley_dir,
-)
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import run_remembered
 
@@ -118,22 +113,10 @@ def paired_project_repository(checkout_root: Path) -> RepositoryCheckout | None:
 
 
 def _paired_checkout_location(checkout_root: Path) -> tuple[Path, str] | None:
-    """Locate the checkout's linked Booley Directory and its prefix in the composite.
-
-    The checkout's own (possibly relocated) directory comes first. A Paired
-    Checkout at the fixed ``.booley`` name still counts, because earlier Booley
-    versions created every worktree pairing there whatever ``[project].dir`` said.
-    """
-    candidates = [(checkout_root / BOOLEY_DIR_NAME, BOOLEY_DIR_NAME)]
-    try:
-        own = (own_booley_dir(checkout_root), own_booley_dir_relative(checkout_root).as_posix())
-    except BooleyDirOutsideCheckoutError:
-        pass  # A Booley Directory outside the checkout is never paired inside it.
-    else:
-        candidates.insert(0, own)
-    for nested, prefix in candidates:
-        if (nested / ".git").is_file():
-            return nested, prefix
+    """Locate the checkout's linked Booley Directory and its prefix in the composite."""
+    nested = Path(os.path.normpath(checkout_root.absolute())) / BOOLEY_DIR_NAME
+    if (nested / ".git").is_file():
+        return nested, BOOLEY_DIR_NAME
     return None
 
 

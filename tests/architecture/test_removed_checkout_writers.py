@@ -16,7 +16,7 @@ AUDITED = (
     "runtime/_codex_backend.py",
     "runtime/_codex_transcript_md.py",
     "core/atomic_files.py",
-    "runtime/booley_dir.py",
+    "core/booley_dir.py",
     "runtime/exception_diagnostics.py",
     "runtime/execution_records.py",
     "runtime/prompt_artifacts.py",
@@ -77,6 +77,4 @@ def test_audited_module_creates_no_parents_outside_the_allow_list(path):
         if (relative, function) not in ALLOWED
     ]
 
-    assert not offenders, "use make_directories (booley.runtime.filesystem_utils): " + ", ".join(
-        offenders
-    )
+    assert not offenders, "use make_directories (booley.core.directories): " + ", ".join(offenders)

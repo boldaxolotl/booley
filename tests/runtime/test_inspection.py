@@ -37,7 +37,6 @@ from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import Attachment
 
 
 @pytest.fixture(autouse=True)
@@ -48,8 +47,8 @@ def _isolate_active_inventory(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def _host_side(monkeypatch, fake_sandbox_attachment):
-    """Inspect as the host does, with an unknown Sandbox owner; in-runtime tests override it."""
+def _host_side(monkeypatch):
+    """Inspect as the host does; in-runtime tests override it."""
     place(monkeypatch, RuntimeLocation.HOST)
 
 
@@ -137,7 +136,7 @@ def test_host_doctor_rejects_full_live_runtime_state_drift(live_sandbox, drift, 
     assert "live Sandbox state differs from current host issuance" in failures, drift
 
 
-def test_host_doctor_names_rebuild_repair_for_running_old_vscode(live_sandbox) -> None:
+def test_host_doctor_ignores_a_devcontainers_container_in_drift(live_sandbox) -> None:
     state, root = live_sandbox.state, live_sandbox.root
     state["Image"] = "sha256:" + "d" * 64
     labels = live_sandbox.labels
@@ -148,42 +147,11 @@ def test_host_doctor_names_rebuild_repair_for_running_old_vscode(live_sandbox) -
         }
     )
     state["Config"]["Labels"] = labels
-    # Current, pinned Booley Directory mounts: the editor is stale, not outdated.
-    state["Mounts"] += [
-        {"Destination": target, "Source": str(root / ".booley"), "Type": "bind", "RW": True}
-        for target in ("/booley", "/work/.booley")
-    ]
-    fixes = [item.fix for item in _live_issuance(live_sandbox).findings if item.severity == "fail"]
-    assert any(
-        fix.startswith("for VS Code Sandbox(s) 'runtime-1', on the host run `booley init`, then ")
-        and "Dev Containers: Rebuild Container" in fix
-        and "stop" not in fix
-        for fix in fixes
-    )
-    inventory = next(argv for argv in live_sandbox.docker.calls if argv[:2] == ["ps", "-aq"])
-    assert inventory[-2:] == ["--format", "{{.Names}}"]
-
-
-def test_host_doctor_accepts_vscode_managed_runtime_state(live_sandbox) -> None:
-    state, spec = live_sandbox.state, live_sandbox.spec
-    spec["remoteEnv"] = {"BOOLEY_DIR": "/booley"}
-    _write_spec(live_sandbox.root, spec)
-    live_sandbox.labels["devcontainer.local_folder"] = str(live_sandbox.root)
-    state["Config"]["Labels"] = live_sandbox.labels
-    state["Mounts"].extend(
-        [
-            {"Destination": "/vscode", "Name": "vscode", "Type": "volume", "RW": True},
-            {
-                "Destination": "/tmp/vscode-wayland-1234-abcd.sock",
-                "Source": "/run/user/1000/wayland-0",
-                "Type": "bind",
-                "RW": True,
-            },
-        ]
-    )
     report = _live_issuance(live_sandbox)
     assert not _messages(report, "fail")
-    assert any("state matches" in message for message in _messages(report, "pass"))
+    assert "no stale live Sandbox resources for this Project" in _messages(report, "pass")
+    inventory = next(argv for argv in live_sandbox.docker.calls if argv[:2] == ["ps", "-aq"])
+    assert inventory[-2:] == ["--format", '{{.Names}}\t{{.Label "devcontainer.local_folder"}}']
 
 
 def test_in_runtime_doctor_does_not_require_vivado_for_disabled_fpga(
@@ -608,26 +576,11 @@ def test_spec_sharing_errors_are_retried(
         assert any("host issuance is invalid" in m and present in m for m in messages)
 
 
-_RELAY_HEADLESS = "run `booley session down`, then `booley session up --rebuild` on the host"
-_RELAY_VSCODE = (
-    f"close VS Code, then on the host run `docker stop {quote_arg('runtime-1')}` "
-    f"and `docker rm {quote_arg('runtime-1')}`, "
-    "run `booley session down` to remove the relay topology, "
-    "and reopen the folder in the container"
-)
+_RELAY_REPAIR = "run `booley session down`, then `booley session up --rebuild` on the host"
 
 
-@pytest.mark.parametrize(
-    ("case", "owner", "expected"),
-    [
-        ("missing", "headless", _RELAY_HEADLESS),
-        ("missing", "vscode", _RELAY_VSCODE),
-        ("missing", None, f"in VS Code, {_RELAY_VSCODE}; headless, {_RELAY_HEADLESS}"),
-        ("differs", "vscode", _RELAY_VSCODE),
-        ("differs", "docker-down", f"in VS Code, {_RELAY_VSCODE}; headless, {_RELAY_HEADLESS}"),
-    ],
-)
-def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case, owner, expected):
+@pytest.mark.parametrize("case", ["missing", "differs"])
+def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case):
     root, docker = live_sandbox.root, live_sandbox.docker
     issuance = replace(live_sandbox.issuance, relay_image_id="sha256:relay")
     profile = SimpleNamespace(
@@ -645,16 +598,8 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case, owne
     if case == "differs":
         docker.networks[resources_for_session(str(root.resolve())).private_network] = {}
 
-    def attachment(_root):
-        if owner == "docker-down":
-            raise session_runtime.SessionError("docker unavailable")
-        return {"vscode": Attachment.VSCODE, "headless": Attachment.HEADLESS}.get(owner)
-
-    # Each owner needs its own live Docker state; test_session_runtime.py covers that lookup.
-    monkeypatch.setattr(session_runtime, "sandbox_attachment", attachment)
-
     (failure,) = [i for i in _live_issuance(live_sandbox).findings if "relay" in i.message]
-    assert failure.fix == expected
+    assert failure.fix == _RELAY_REPAIR
 
 
 @pytest.mark.parametrize("spec", [None, "{"], ids=["missing", "unparsable"])

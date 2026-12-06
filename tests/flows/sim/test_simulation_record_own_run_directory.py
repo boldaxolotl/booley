@@ -253,14 +253,13 @@ def _write_flag_project(
 ) -> None:
     """Commit the Project the flag test runs: its files live below *run_cwd*, or at the root.
 
-    A *run_cwd* in ``tools/booley`` puts the Booley Directory there and a Pre-Sim Command
-    stages ``data/vec.hex`` into it.
+    A *run_cwd* in ``.booley`` puts a Pre-Sim Command to stage ``data/vec.hex`` into it.
     """
     if require_links:
         require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     init_repo(tmp_path)
-    nested = run_cwd is not None and run_cwd.startswith("tools/booley")
+    nested = run_cwd is not None and run_cwd.startswith(".booley")
     data = write_sim_preview_project(tmp_path, {"sim": ["t0", "t1"]})
     settings = '[flows.sim]\ntrace_files = ["waves/*.fst"]\n'
     settings += f'run_cwd = "{run_cwd}"\n' if run_cwd else ""
@@ -278,14 +277,11 @@ def _write_flag_project(
     if run_cwd == "tests/work":
         tracked["tests/fw/x.hex"] = "fw"
     if nested:
-        tracked = {
-            "tools/readme.txt": "readme",
-            "booley.toml": '[project]\ndir = "tools/booley"\n',
-        }
+        tracked = {"readme.txt": "readme"}
     for name, text in tracked.items():
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_bytes(text.encode() + b"\n")
-    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\ntools/booley/\n")
+    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\n")
     commit_all(tmp_path)
     if nested:
         (tmp_path / run_cwd).mkdir(parents=True)
@@ -327,16 +323,16 @@ def _spy_probe_symlinks(monkeypatch: pytest.MonkeyPatch, sim_runs: Path) -> list
         pytest.param(False, None, id="plain"),
         pytest.param(True, None, id="traced"),
         pytest.param(True, "tests/work", id="literal"),
-        pytest.param(False, "tools/booley/work", id="booley"),
+        pytest.param(False, ".booley/work", id="booley"),
     ],
 )
 def test_flag_runs_each_attempt_in_its_own_run_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, traced: bool, run_cwd: str | None
 ) -> None:
-    nested = run_cwd is not None and run_cwd.startswith("tools/booley")
+    nested = run_cwd is not None and run_cwd.startswith(".booley")
     base = tmp_path / (run_cwd or ".")
     _write_flag_project(tmp_path, monkeypatch, run_cwd)
-    sim_runs = tmp_path / ("tools/booley" if nested else ".booley") / ".runtime/sim-runs"
+    sim_runs = tmp_path / ".booley" / ".runtime/sim-runs"
     probes = _spy_probe_symlinks(monkeypatch, sim_runs)
     seen: list[tuple[Path, bytes]] = []
 
@@ -358,13 +354,7 @@ def test_flag_runs_each_attempt_in_its_own_run_directory(
         return SubprocessResult(returncode=0, stdout=output, duration_s=0.1)
 
     run = run_simulation_record_sim(
-        tmp_path,
-        monkeypatch,
-        {"sim": ["t0", "t1"]},
-        simulate,
-        target="sim",
-        trace=traced,
-        project_data=tmp_path / "tools/booley" if nested else None,
+        tmp_path, monkeypatch, {"sim": ["t0", "t1"]}, simulate, target="sim", trace=traced
     )
 
     assert run.result.exit_code == 0, run.result.outcome.report_text

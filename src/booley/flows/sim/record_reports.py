@@ -12,17 +12,15 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 from booley.bwave import view_url, waveform_store
-from booley.config.feature_flags import feature_enabled
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_dir import resolve_checkout_booley_dir
-from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.core.booley_dir_parts import RETIRED_GOALS_DIR
 from booley.core.booley_layout import DOCTOR_TMP_DIR, JOB_LOGS_DIR_NAME, BooleyLayoutError
 from booley.core.boundary import as_str, require_dict, require_list
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.file_lock import nonblocking_file_lock
 from booley.flows.base import ResultCardLink
 from booley.flows.sim import faults
-from booley.runtime.file_lock import nonblocking_file_lock
 from booley.runtime.session_paths import RUNTIME_DIR
 
 _MAX_PROJECTION_BYTES = 2 * 1024 * 1024
@@ -55,13 +53,7 @@ def write_compatibility_projection(
 
 
 def simulation_booley_dir(project_root: Path) -> Path | None:
-    """Return the checkout's lexical Booley Directory entry, or ``None`` without one.
-
-    This is the derivation a Simulation place that knows its Project Root uses to learn
-    which single symlinked component (#2191) it may follow; an invocation path, which has no
-    Project Root, goes through ``invocation_booley_dir``. A checkout with no Booley
-    Directory, or a layout the resolver refuses, has no entry to follow.
-    """
+    """Return the checkout's Booley Directory, or ``None`` without one."""
     try:
         return resolve_checkout_booley_dir(project_root)
     except (FileNotFoundError, BooleyLayoutError, SourceCheckoutProjectError):
@@ -74,14 +66,14 @@ _RUNTIME_OWNER_DIRS = frozenset({JOB_LOGS_DIR_NAME, RETIRED_GOALS_DIR})
 
 
 def invocation_booley_dir(root: Path) -> Path | None:
-    """Return the Booley Directory entry an invocation root lives under, if it is one.
+    """Return the Booley Directory an invocation root lives under, if it is one.
 
-    *root* is ``<reports_root>/sim/<N>``. The
-    reports root is ``<entry>/flow-reports``, ``<entry>/.runtime/flow-reports``, deep
-    Doctor's ``<entry>/tmp/doctor/flow-reports``, or a per-run runtime root
+    *root* is ``<reports_root>/sim/<N>``. The reports root is
+    ``<entry>/flow-reports``, ``<entry>/.runtime/flow-reports``, deep Doctor's
+    ``<entry>/tmp/doctor/flow-reports``, or a per-run runtime root
     ``<entry>/<owner>/<id>/.runtime/flow-reports`` (see :data:`_RUNTIME_OWNER_DIRS`);
-    the candidate counts only when it is exactly the configured Booley Directory of the
-    checkout containing it (#2191). Custom report roots get ``None`` and stay strict.
+    the candidate counts only when it is the configured Booley Directory of the
+    checkout containing it. Custom report roots return ``None``.
     """
     reports_root = root.parent.parent
     if reports_root.name != "flow-reports":
@@ -104,21 +96,19 @@ def _ends_with(path: Path, suffix: Path) -> bool:
     return path.parts[-len(suffix.parts) :] == suffix.parts
 
 
-def report_link_ancestor(path: Path, booley_dir: Path | None = None) -> Path | None:
-    """Return the first of *path* and its parents that is a link other than the entry."""
+def report_link_ancestor(path: Path) -> Path | None:
+    """Return the first of *path* and its parents that is a link."""
     for candidate in (path, *path.parents):
-        if is_report_link(candidate) and not is_booley_dir_entry(candidate, booley_dir):
+        if is_report_link(candidate):
             return candidate
     return None
 
 
 @contextmanager
-def simulation_record_invocation_lock(
-    invocation: Path, *, booley_dir: Path | None = None
-) -> Iterator[None]:
+def simulation_record_invocation_lock(invocation: Path) -> Iterator[None]:
     """Exclude a second producer or resume of this invocation; OS ownership ends automatically on interruption."""
     lock = invocation.with_name(f".invocation-{invocation.name}.lock")
-    if report_link_ancestor(lock, booley_dir) is not None:
+    if report_link_ancestor(lock) is not None:
         raise ValueError("Invocation lock paths must not contain symlinks")
     with lock.open("a+", encoding="utf-8") as handle, nonblocking_file_lock(handle):
         yield
@@ -213,11 +203,9 @@ def _waveform_labels(entries: Sequence[ProjectionTrace]) -> tuple[str, ...]:
     return tuple(f"Waveform ({e.path.name})" for e in entries)
 
 
-def sim_result_card_links(
-    worktree: Path, report_path: Path | None, *, features: frozenset[str] = frozenset()
-) -> tuple[ResultCardLink, ...]:
+def sim_result_card_links(worktree: Path, report_path: Path | None) -> tuple[ResultCardLink, ...]:
     """Waveform result-card links or unbuilt-store notes for one finished Simulation Job."""
-    if not feature_enabled("waveform-view", features) or report_path is None:
+    if report_path is None:
         return ()
     skip = (waveform_store.StoreStructure.MISSING, waveform_store.StoreStructure.NOT_REGULAR)
     items = [

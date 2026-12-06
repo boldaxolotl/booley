@@ -18,7 +18,7 @@ from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import issuance_invalidation, license_relay, session_argv
+from booley.runtime import issuance_invalidation, license_relay, session_argv, session_issuance
 from booley.runtime import session_runtime as sr
 from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
@@ -93,22 +93,6 @@ def _step(name: str, state: str | Callable[[], str], call: Callable[[], _T]) -> 
         ) from exc
 
 
-def _reject_existing_vscode(project: Path) -> None:
-    """Refuse before any change when VS Code owns the Sandbox."""
-    vscode = sr.vscode_session_container(project)
-    if vscode:
-        raise sr.SessionError(
-            f"VS Code owns the active Sandbox {vscode!r}; use "
-            "'Dev Containers: Rebuild Container' so the editor can replace it safely"
-        )
-
-
-def _reject_vscode_started(project: Path) -> None:
-    vscode = sr.vscode_session_container(project)
-    if vscode:
-        raise sr.SessionError(f"VS Code started Sandbox {vscode!r} during refresh")
-
-
 def _state_after(project: Path, describe: Callable[[sr.Sandbox | None, str], str]) -> str:
     """Describe the Project's Sandboxes after a failure; a failed lookup says so."""
     try:
@@ -122,7 +106,7 @@ def _replacement_state(project: Path) -> str:
 
     def describe(running: sr.Sandbox | None, canonical: str) -> str:
         prefix = "The Sandbox spec was reissued; "
-        if running is not None and (running.vscode or running.name != canonical):
+        if running is not None and running.name != canonical:
             return f"{prefix}Sandbox {running.name!r} is running and was not touched."
         if running is not None:
             return f"{prefix}the previous Sandbox {canonical!r} is still running."
@@ -148,8 +132,6 @@ def _start_state(project: Path) -> str:
     """State after a failure while starting the new Sandbox."""
 
     def describe(running: sr.Sandbox | None, canonical: str) -> str:
-        if running is not None and running.vscode:
-            return f"VS Code started Sandbox {running.name!r} during refresh; it was not touched."
         if running is not None and running.name != canonical:
             return f"Sandbox {running.name!r} is running and was not touched."
         if idk.container_exists(canonical):
@@ -179,11 +161,7 @@ def _verified_headless_container(workspace: Path, image: RefreshImage) -> str | 
     except runtime_spec.RuntimeSpecError:
         return None
     selected = sr.resolve_running_sandbox(workspace)
-    if (
-        selected is None
-        or selected.vscode
-        or selected.name != sr.session_container_name(workspace)
-    ):
+    if selected is None or selected.name != sr.session_container_name(workspace):
         return None
     if not sr.container_matches_issuance(
         selected.container_id,
@@ -220,9 +198,7 @@ def _require_only_canonical_sandbox(workspace: Path) -> sr.Sandbox | None:
     Return the running canonical Sandbox, or ``None`` when none runs.
     """
     selected = sr.resolve_running_sandbox(workspace)
-    if selected is not None and (
-        selected.vscode or selected.name != sr.session_container_name(workspace)
-    ):
+    if selected is not None and selected.name != sr.session_container_name(workspace):
         raise sr.SessionError(
             f"Sandbox {selected.name!r} is running and is not this Project's canonical "
             "headless Sandbox; stop it before refreshing"
@@ -248,10 +224,7 @@ def _remove_refresh_predecessor(workspace: Path) -> str | None:
     found = sandbox_up.probe_headless_container(workspace)
     if found is None:
         return None
-    if (
-        not found.is_project_sandbox(project_label_id(str(workspace.resolve())))
-        or docker_cli.DEVCONTAINER_FOLDER_LABEL in found.labels
-    ):
+    if not found.is_project_sandbox(project_label_id(str(workspace.resolve()))):
         raise sr.SessionError(
             f"container {name!r} is not this Project's headless Sandbox; it was not "
             "modified; inspect it, then remove or rename it"
@@ -270,11 +243,7 @@ def _remove_refresh_predecessor(workspace: Path) -> str | None:
 def _start_refreshed_sandbox(
     workspace: Path, request: sandbox_up.UpRequest, image: RefreshImage
 ) -> str:
-    """Start and verify the replacement Sandbox; return its immutable container ID.
-
-    Unlike ``session up`` this skips the stopped-VS-Code container cleanup, so a refresh
-    removes only the proven headless Sandbox.
-    """
+    """Start and verify the replacement Sandbox; return its immutable container ID."""
     from booley.runtime import sandbox_up
 
     running = sr.resolve_running_sandbox(workspace)
@@ -295,7 +264,6 @@ def _replace_sandbox(
     project: Path, before_stop: Callable[[sr.Sandbox], None] | None
 ) -> tuple[sandbox_up.UpRequest, str | None]:
     """Remove the old headless Sandbox once the reissued spec is proven startable."""
-    _reject_vscode_started(project)
     running = _require_only_canonical_sandbox(project)
     request = _check_refresh_start(project)
     if running is not None and before_stop is not None:
@@ -319,6 +287,10 @@ def refresh(
     ``before_stop`` is called before a running Sandbox is stopped for replacement.
     """
     project = project_root.resolve(strict=True)
+    try:
+        session_issuance.reject_external_booley_dir(project)
+    except session_issuance.RuntimeSpecError as exc:
+        raise sr.SessionError(str(exc)) from exc
     with host_lifecycle_lock("session refresh"):
         # A withdrawn stamp is what refresh repairs, so it completes pending invalidations
         # and continues instead of asking for a rerun.
@@ -327,7 +299,7 @@ def refresh(
             lambda: _invalidation_state(project),
             _complete_invalidations,
         )
-        _reject_existing_vscode(project)
+        sr.refuse_devcontainers_containers(project)
         images.inspect(project)
         image = _step(
             "reconciling Sandbox Images",
@@ -372,7 +344,6 @@ def _replace_and_start(
         lambda: _start_refreshed_sandbox(project, request, image),
     )
     running = f"The new Sandbox {container_id} is running."
-    _step("checking for a VS Code Sandbox", running, lambda: _reject_vscode_started(project))
     _step("reconciling Project files", running, lambda: images.finalize(project))
     _cleanup_owned_images(project)
     return RefreshResult(image, "replaced" if previous else "created", previous, container_id)
@@ -390,12 +361,11 @@ def _current_container(
 def finalize_project(project: Path) -> None:
     """Reconcile the ancillary Git excludes; safe to repeat."""
     from booley.commit_policy import stealth_enabled
-    from booley.runtime.git import add_git_excludes, stealth_exclude_names
+    from booley.core.booley_layout import BOOLEY_DIR_NAME
+    from booley.runtime.git import add_git_excludes
 
     names = (".devcontainer", ".claude")
-    add_git_excludes(
-        project, (*names, *stealth_exclude_names(project)) if stealth_enabled(project) else names
-    )
+    add_git_excludes(project, (*names, BOOLEY_DIR_NAME) if stealth_enabled(project) else names)
 
 
 def _cleanup_owned_images(project: Path) -> None:

@@ -19,21 +19,16 @@ from booley.flows.sim.coverage_record import (
     DurableTargetIdentity,
     apply_point_dispositions,
 )
-from booley.flows.sim.coverage_waivers import (
-    ApprovedWaiver,
-    ApprovedWaiverMatch,
-    ApprovedWaiverSet,
-    WaiverSet,
-)
+from booley.flows.sim.coverage_waivers import ApprovedWaiver, ApprovedWaiverMatch, WaiverSet
 
 __all__ = [
     "ApprovedWaiver",
-    "ApprovedWaiverSet",
     "CoverageCriterion",
     "CoverageThreshold",
     "EvaluatedCoverageRecord",
     "StoredEvaluationError",
     "ThresholdScore",
+    "WaiverSet",
     "coverage_metrics",
     "coverage_threshold",
     "criterion_from_evaluation",
@@ -316,21 +311,19 @@ def _evidence_diagnostics(
     return diagnostics
 
 
-def _ungated_coverage_record(
-    coverage_record: CoverageRecord, diagnostics: list[dict[str, str]]
-) -> EvaluatedCoverageRecord:
+def _ungated_coverage_record(coverage_record: CoverageRecord) -> EvaluatedCoverageRecord:
     """Report a Coverage Record with no Criterion.
 
-    Approved waivers have already been applied by the caller: they need no
-    Criterion, only thresholds do. Waiver match findings block evaluation.
+    Waivers have already been applied by the caller: they need no Criterion,
+    only thresholds do.
     """
     evaluation = {
-        "status": "blocked" if diagnostics else "not_requested",
+        "status": "not_requested",
         "criterion_fingerprint": None,
         "suite": {"status": "not_evaluated"},
         "thresholds": {},
         "metrics": [],
-        "diagnostics": diagnostics,
+        "diagnostics": [],
     }
     return replace(coverage_record, evaluation=freeze_coverage_mapping(evaluation))
 
@@ -367,7 +360,6 @@ def _waived_dispositions(waiver_match: ApprovedWaiverMatch) -> dict[str, dict[st
         waiver.point_id: {
             "kind": "waived",
             "reason": waiver.reason,
-            **({} if waiver.waiver_id is None else {"waiver_id": waiver.waiver_id}),
             "waiver_file": waiver.waiver_file,
             "waiver_fingerprint": waiver.waiver_fingerprint,
             "provenance": waiver.provenance,
@@ -387,13 +379,10 @@ def evaluate_coverage_record(
     coverage_record = replace(
         coverage_record, findings=(*coverage_record.findings, *waiver_match.warnings)
     )
-    diagnostics = [
-        _diagnostic(item.code, item.pointer, item.message) for item in waiver_match.findings
-    ]
     if criterion is None:
-        return _ungated_coverage_record(coverage_record, diagnostics)
+        return _ungated_coverage_record(coverage_record)
     required_tests = coverage_record.declared_tests if criterion.tests is None else criterion.tests
-    diagnostics.extend(_evidence_diagnostics(coverage_record, criterion, required_tests))
+    diagnostics = _evidence_diagnostics(coverage_record, criterion, required_tests)
     score = score_thresholds(coverage_record.rollups, criterion.thresholds)
     if (
         coverage_record.collection.get("status") == "complete"

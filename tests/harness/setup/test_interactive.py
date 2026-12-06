@@ -8,10 +8,10 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.harness import session_refresh
 from booley.harness.setup import interactive
 from booley.runtime import session_issuance
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.git import add_git_excludes
 from tests.fake_docker_executable import install_fake_docker
 from tests.git_support import repository
@@ -125,19 +125,3 @@ def test_refresh_preview_does_not_plan_or_apply_stopped_runtime_cleanup(tmp_path
         session_issuance.IssuanceRequest(tmp_path, "sha256:prepared", nangate_pdk_root=None)
     )
     forbidden.assert_not_called()
-
-
-def test_exclude_names_cover_relocated_booley_dir_in_stealth(tmp_path, monkeypatch):
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    (tmp_path / "tools/booley").mkdir(parents=True)
-    (tmp_path / "tools/booley/booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
-    reset_cache()
-
-    assert interactive.exclude_names(tmp_path) == (
-        ".devcontainer",
-        ".claude",
-        ".booley",
-        "tools/booley",
-    )
-    reset_cache()

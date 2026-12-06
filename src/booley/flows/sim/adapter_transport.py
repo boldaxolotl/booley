@@ -25,6 +25,7 @@ from booley.core.boundary import (
     require_int,
     require_list,
 )
+from booley.core.directories import make_directories
 from booley.flows.run_log import write_run_log
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.backends.shared import (
@@ -41,7 +42,6 @@ from booley.flows.sim.result import (
     parse_sim_verdict,
     write_result_json,
 )
-from booley.runtime.filesystem_utils import make_directories
 
 ADAPTER_RESULT_SCHEMA = 1
 AdapterVerdict = Literal["pass", "fail", "timeout", "inconclusive"]

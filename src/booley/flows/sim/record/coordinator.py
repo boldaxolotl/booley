@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
-from booley.core.booley_dir import main_booley_dir_of
+from booley.core.booley_dir import main_booley_dir_of, resolve_checkout_booley_dir
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.sim import faults
 from booley.flows.sim.build_session import SimulationBuildLeaseStoppedError
@@ -27,12 +27,10 @@ from booley.flows.sim.coverage_reference import (
 from booley.flows.sim.execution.contract import PreSimScopeStoppedError, SimulationOptions
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 from booley.flows.sim.record_reports import (
-    simulation_booley_dir,
     simulation_record_invocation_lock,
     target_report_directory,
 )
 from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.endpoint_execution import (
     note_final_work_item_oom_kill,
     work_item_attempt_requeues,
@@ -294,15 +292,13 @@ class SimulationRecord:
         Entering raises the lock's ``OSError`` (``LockContentionError`` when busy)
         or ``ValueError``.
         """
-        return simulation_record_invocation_lock(
-            validated.origin_invocation, booley_dir=validated.booley_dir
-        )
+        return simulation_record_invocation_lock(validated.origin_invocation)
 
     @staticmethod
     def _inspect_resume(
         validated: ValidatedResumeManifest,
     ) -> tuple[SimulationRecordRecovery, SimulationRecordRecoveryStatus]:
-        store = SimulationRecordStore(validated.path.parent, booley_dir=validated.booley_dir)
+        store = SimulationRecordStore(validated.path.parent)
         recovery = store.scan(validated.manifest, validated.sha256)
         return recovery, _recovery_status(validated.path, validated.sha256, recovery)
 
@@ -797,11 +793,7 @@ def _clean_up_earlier_runs(
 ) -> None:
     """Before scheduling, clean up after this record's interrupted attempts and older runs."""
     recover_interrupted_attempts(
-        manifest,
-        store.interrupted_attempts(recovery),
-        project_data,
-        booley_dir=project_data,
-        main_booley_dir=main_dir,
+        manifest, store.interrupted_attempts(recovery), project_data, main_booley_dir=main_dir
     )
     if keeps_run_directories(manifest, project_root):
         retire_kept_run_directories(manifest, project_root)
@@ -924,9 +916,7 @@ def _new_preview(request: NewSimulationRecordPreviewRequest) -> NewSimulationRec
 def _continued_store(request: NewSimulationRecordPreviewRequest) -> SimulationRecordStore | None:
     if request.record_directory is None:
         return None
-    return SimulationRecordStore(
-        request.record_directory, booley_dir=simulation_booley_dir(request.project_root)
-    )
+    return SimulationRecordStore(request.record_directory)
 
 
 def _stored_manifest(
@@ -958,7 +948,7 @@ def _new_store(request: NewSimulationRecordRunRequest) -> SimulationRecordStore:
     if target["role"] == "cycle_count_baseline":
         selector = f"{selector}@baseline-{target['revision'][:12]}"
     directory = target_report_directory(request.invocation_directory, selector) / RECORD_DIRECTORY
-    return SimulationRecordStore(directory, booley_dir=simulation_booley_dir(request.project_root))
+    return SimulationRecordStore(directory)
 
 
 def _outcome(
@@ -984,7 +974,7 @@ def _outcome(
         _acceptance_ready(manifest, observations, complete, grade),
         _recovery_status(store.manifest_path, manifest_digest(manifest), recovery),
         diagnostics=warnings,
-        pre_sim_firings=collect_pre_sim_firings(store.manifest_path, booley_dir=store.booley_dir),
+        pre_sim_firings=collect_pre_sim_firings(store.manifest_path),
     )
 
 

@@ -9,8 +9,8 @@ from typing import cast
 
 from booley.config.project_config import load_test_configuration, lookup_target_section
 from booley.config.tests_toml_rules import parse_test_variants
-from booley.core.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir_relative
-from booley.core.booley_dir_links import lexical_booley_path
+from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.config import (
     configured_run_cwd,
     own_run_cwd,
@@ -23,9 +23,7 @@ from booley.flows.sim.config import (
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import SimulationPreview
 from booley.flows.sim.record_files import document_digest
-from booley.flows.sim.record_reports import simulation_booley_dir
 from booley.flows.test_runs import TestRun, TestRunLimitError, test_run_document
-from booley.runtime.timefmt import utc_now_rfc3339
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 
 from .codec import (
@@ -367,12 +365,9 @@ def _variant_document(
 
 def _source_entries(root: Path, inputs: Sequence[TargetInput]) -> list[dict[str, object]]:
     entries = []
-    booley_dir = simulation_booley_dir(root)
     for item in inputs:
         path = Path(item.path)
         resolved = (path if path.is_absolute() else root / path).resolve()
-        # Inputs behind a symlinked Booley Directory stay project-relative (#2191).
-        resolved = lexical_booley_path(booley_dir, resolved)
         try:
             relative = resolved.relative_to(root).as_posix()
             raw = resolved.read_bytes()
@@ -423,13 +418,12 @@ def _required_suite(
         relative = ""
     else:
         try:
-            suite_file = own_booley_dir_relative(root) / "tests.toml"
-            raw = (root / suite_file).read_bytes()
-        except (OSError, BooleyDirOutsideCheckoutError) as exc:
+            raw = (root / BOOLEY_DIR_NAME / "tests.toml").read_bytes()
+        except OSError as exc:
             raise SimulationRecordIntegrityError(
                 "registered Required Simulation Suite has no readable tests.toml"
             ) from exc
-        relative = suite_file.as_posix()
+        relative = f"{BOOLEY_DIR_NAME}/tests.toml"
     return {
         "names": ordered,
         "default_invocation": not backed,

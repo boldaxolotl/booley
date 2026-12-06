@@ -32,12 +32,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.memory_admission import job_thread_count
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import current_job
 from booley.runtime.pid import is_pid_alive
 from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records
-from booley.runtime.timefmt import utc_now_rfc3339
 
 if TYPE_CHECKING:
     import resource
@@ -597,6 +597,17 @@ class _InProcessCommands:
 
 
 _IN_PROCESS = _InProcessCommands()
+_common_booley_dir: ContextVar[Path | None] = ContextVar("booley_common_booley_dir", default=None)
+
+
+@contextlib.contextmanager
+def common_booley_dir_scope(booley_dir: Path | None) -> Iterator[None]:
+    """Route slot observations and resource history to *booley_dir* for this scope."""
+    token = _common_booley_dir.set(booley_dir)
+    try:
+        yield
+    finally:
+        _common_booley_dir.reset(token)
 
 
 def _other_jobs_hold_slots() -> bool | None:
@@ -605,7 +616,7 @@ def _other_jobs_hold_slots() -> bool | None:
     This process's own slots, and the parent's slot that a baseline child
     inherits, are not other Jobs; a dead holder's stale entry is ignored.
     """
-    root = job_slots.slots_dir()
+    root = job_slots.slots_dir(_common_booley_dir.get())
     if root is None:
         return None
     store = job_slots.SlotStore(root)
@@ -1087,12 +1098,14 @@ def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None
     """Append what *make_records* builds; Doctor runs, an unresolved Project and write errors skip it."""
     if os.environ.get(DOCTOR_RUN_ENV):
         return
-    from booley.runtime.booley_dir import resolve_common_booley_dir
+    booley_dir = _common_booley_dir.get()
+    if booley_dir is None:
+        from booley.core.booley_dir import resolve_common_booley_dir
 
-    try:
-        booley_dir = resolve_common_booley_dir()
-    except (OSError, RuntimeError, ValueError):
-        return
+        try:
+            booley_dir = resolve_common_booley_dir()
+        except (OSError, RuntimeError, ValueError):
+            return
     try:
         append_records(booley_dir, make_records())
     except (OSError, ValueError) as exc:

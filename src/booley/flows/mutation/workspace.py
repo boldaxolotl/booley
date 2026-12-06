@@ -41,7 +41,7 @@ def mutation_dir(logs_dir: Path | str | None = None) -> Path:
             logs_dir = str(Path(logs_env) / ".runtime")
         else:
             try:
-                from booley.runtime.booley_dir import runtime_dir
+                from booley.core.booley_dir import runtime_dir
 
                 logs_dir = str(runtime_dir())
             except (FileNotFoundError, ImportError):

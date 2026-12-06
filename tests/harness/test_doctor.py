@@ -22,6 +22,7 @@ import pytest
 from booley.audit import design_size, eda_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.agent import AgentSettings
+from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
@@ -50,9 +51,8 @@ from booley.runtime import (
 )
 from booley.runtime import devcontainer as dc
 from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment
+from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import (
@@ -88,12 +88,7 @@ from tests.harness.doctor_run_support import (
     write_bad_overlay,
     write_project,
 )
-from tests.runtime.test_sandbox_remedy_workflows import (
-    EXTERNAL,
-    HEADLESS_REFRESH,
-    VSCODE_INIT,
-    VSCODE_SEED,
-)
+from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_REFRESH, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
 
@@ -104,7 +99,7 @@ def _docker_helper_uses_subprocess_run(monkeypatch):
     route_docker_helper_through_subprocess_run(monkeypatch)
 
 
-pytestmark = pytest.mark.usefixtures("isolated_git_attributes", "fake_sandbox_attachment")
+pytestmark = pytest.mark.usefixtures("isolated_git_attributes")
 
 
 project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
@@ -556,13 +551,10 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     assert not any("no .devcontainer/devcontainer.json" in f.message for f in result.findings)
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
     assert len(notes) == (checkout == "worktree")
-    # The drift remedy recreates the main checkout's Sandbox, so it names that checkout.
+    # The drift remedy recreates the main checkout's Sandbox via `booley session refresh`.
     [warning] = drift
-    named = f"booley init --project {quote_arg(str(main.resolve()))}"
-    if checkout == "worktree":
-        assert named in warning.message and "`booley init`" not in warning.message
-    else:
-        assert "`booley init`" in warning.message and "--project" not in warning.message
+    assert HEADLESS_REFRESH in warning.message
+    assert "VS Code" not in warning.message
 
 
 @pytest.mark.parametrize("image", ["absent", "stale"])
@@ -594,7 +586,8 @@ def test_doctor_remedies_for_the_main_checkout_name_it_from_a_linked_worktree(
 
     scope = f" --project {quote_arg(str(main.resolve()))}" if checkout == "worktree" else ""
     [marker] = findings(result, "sandbox.runtime-marker")
-    assert f"on the host run `booley init{scope}`, then" in marker.message
+    assert UNKNOWN_SANDBOX_STEPS in marker.message
+    assert "VS Code" not in marker.message
     [auth] = findings(result, "agent.credential-policy")
     assert auth.fix.endswith(f"in booley.toml, or re-run booley init{scope}")
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
@@ -604,13 +597,14 @@ def test_doctor_remedies_for_the_main_checkout_name_it_from_a_linked_worktree(
         assert missing.fix == f"booley init{scope} or build the configured sandbox image"
         return
     [stale] = findings(result, "sandbox.image-stale")
-    assert f"on the host run `booley init{scope}`, then" in stale.message
+    assert HEADLESS_REFRESH in stale.message
+    assert "VS Code" not in stale.message
 
 
 def _seed_remedy_naming(main: Path) -> str:
-    """The VS Code reseed steps for an external image, as a linked worktree reads them."""
+    """The reseed steps for an external image, as a linked worktree reads them."""
     seed = f"booley init --seed --project {quote_arg(str(main.resolve()))}"
-    return EXTERNAL + VSCODE_SEED.replace("booley init --seed", seed)
+    return EXTERNAL + HEADLESS_RESEED.replace("booley init --seed", seed)
 
 
 _CONTAINER_POINTERS = {
@@ -660,9 +654,7 @@ def _divergent_checkout(venue: str, tmp_path: Path, main: Path) -> Path:
     return root
 
 
-def _sandbox_boundaries(
-    monkeypatch, venue: str, main: Path, attach
-) -> tuple[list[Path], list[Path]]:
+def _sandbox_boundaries(monkeypatch, venue: str) -> tuple[list[Path], list[Path]]:
     """Record the Project Roots whose Sandbox Doctor starts and asks Docker about."""
     started: list[Path] = []
     inspected: list[Path] = []
@@ -677,7 +669,6 @@ def _sandbox_boundaries(
     monkeypatch.setattr(runtime, "up_without_recovery", start)  # boundary: starts the container
     # Records which Project Root Doctor asks Docker about; Doctor's fakes answer no inventory.
     monkeypatch.setattr(runtime, "resolve_running_sandbox", inspected.append)
-    attach(Attachment.VSCODE, main)
     return started, inspected
 
 
@@ -699,7 +690,7 @@ _SKIPPED = {
 
 @pytest.mark.parametrize("venue", [*_MOUNTED, *_SKIPPED, "start-failure", "sandbox"])
 def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_targets(
-    tmp_path, monkeypatch, fake_sandbox_attachment, venue
+    tmp_path, monkeypatch, venue
 ):
     isolate_git(tmp_path, monkeypatch)
     main = tmp_path / "main"
@@ -708,7 +699,7 @@ def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_target
     owner = main if venue == "unprepared" else root
     booley_dir = owner / ".booley"
     commands = patch_doctor_environment(monkeypatch, owner, booley_dir)
-    started, inspected = _sandbox_boundaries(monkeypatch, venue, main, fake_sandbox_attachment)
+    started, inspected = _sandbox_boundaries(monkeypatch, venue)
     if venue == "sandbox":
         enter_sandbox(monkeypatch)
         fake_sandbox_meminfo(monkeypatch, tmp_path)
@@ -1244,7 +1235,7 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
 @pytest.mark.parametrize(
     ("error", "fix"),
     [
-        ("bad issuance", VSCODE_INIT + ", then retry"),
+        ("bad issuance", HEADLESS_REFRESH + ", then retry"),
         (
             "Sandbox start refused: host is at capacity",
             "free Sandbox capacity using the command in the refusal, then retry",
@@ -1253,11 +1244,10 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
     ids=["entry-failure", "capacity"],
 )
 def test_doctor_deep_fails_hard_when_issued_runtime_cannot_start(
-    tmp_path, monkeypatch, fake_sandbox_attachment, error, fix
+    tmp_path, monkeypatch, error, fix
 ):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    fake_sandbox_attachment(Attachment.VSCODE)
 
     def fail_up(_root):
         raise doctor.session_runtime.SessionError(error)
@@ -1288,7 +1278,9 @@ def test_deep_check_skips_when_runtime_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(
         host_diagnostics,
         "inspect_host",
-        lambda _root: host_diagnostics.HostDiagnosticResult(DiagnosticReport(()), None),
+        lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
+            DiagnosticReport(()), None
+        ),
     )
 
     result = run_doctor(tmp_path, deep=True, record_clean=True)
@@ -2252,7 +2244,6 @@ targets:
 
 _OLD = "2000-01-01T00:00:00Z"
 _NEW = "2099-01-01T00:00:00Z"
-_REBUILD = "on the host run `booley init`, then use Dev Containers: Rebuild Container"
 _MISMATCH = doctor.image_identity.Comparison(
     doctor.image_identity.Status.MISMATCH, "revision old -> new"
 )
@@ -2266,7 +2257,6 @@ def _staleness_run(
     image: str | None = None,
     dockerfile_mtime: float | None = None,
     bakes: doctor.image_identity.Comparison | None = None,
-    owner: Attachment | None = None,
     managed: bool = True,
 ) -> doctor.DoctorRunResult:
     """Run Doctor on a Project whose Sandbox Images carry the given build times.
@@ -2289,7 +2279,6 @@ def _staleness_run(
         _write_project_dockerfile(tmp_path, dockerfile_mtime)
     if bakes is not None:
         monkeypatch.setattr(doctor.idk, "compare_issued_build", lambda *_a, **_k: bakes)
-    monkeypatch.setattr(doctor.session_runtime, "sandbox_attachment", lambda _root: owner)
     monkeypatch.setattr(doctor.session_runtime, "image_is_managed", lambda _root: managed)
     return run_doctor(tmp_path)
 
@@ -2341,14 +2330,7 @@ _STALENESS_ROWS = {
 @pytest.mark.parametrize("row", _STALENESS_ROWS)
 def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
     created, options, kind, text = _STALENESS_ROWS[row]
-    bound = kind == "warn"
-    result = _staleness_run(
-        tmp_path,
-        monkeypatch,
-        created=created,
-        owner=Attachment.VSCODE if bound else None,
-        **options,
-    )
+    result = _staleness_run(tmp_path, monkeypatch, created=created, **options)
 
     warns = finding_messages(result, Severity.WARN, check_id="sandbox.image-stale")
     passes = finding_messages(result, Severity.PASS)
@@ -2360,26 +2342,26 @@ def test_sandbox_image_staleness(row, tmp_path, monkeypatch):
     else:
         (warning,) = warns
         assert text in warning
-        assert _REBUILD in warning
-        assert not any(w in warning for w in ("--force", "session refresh", "will not rebuild"))
+        assert HEADLESS_REFRESH in warning
+        assert not any(
+            w in warning
+            for w in ("--force", "VS Code", "Rebuild Container", "headless,", "will not rebuild")
+        )
 
 
 @pytest.mark.parametrize(
-    ("owner", "managed", "steps"),
-    [
-        (Attachment.VSCODE, True, VSCODE_INIT),
-        (Attachment.HEADLESS, True, HEADLESS_REFRESH),
-        (Attachment.VSCODE, False, EXTERNAL + VSCODE_SEED),
-    ],
-    ids=["vscode", "headless", "own-image"],
+    ("managed", "steps"),
+    [(True, HEADLESS_REFRESH), (False, EXTERNAL + HEADLESS_RESEED)],
+    ids=["managed", "own-image"],
 )
-def test_image_stale_names_each_owner_workflow(owner, managed, steps, tmp_path, monkeypatch):
-    result = _staleness_run(
-        tmp_path, monkeypatch, created={}, bakes=_MISMATCH, owner=owner, managed=managed
-    )
+def test_image_stale_names_each_owner_workflow(managed, steps, tmp_path, monkeypatch):
+    result = _staleness_run(tmp_path, monkeypatch, created={}, bakes=_MISMATCH, managed=managed)
 
     (warning,) = finding_messages(result, Severity.WARN, check_id="sandbox.image-stale")
     assert warning.endswith(steps + ".")
+    assert "VS Code" not in warning
+    assert "Rebuild Container" not in warning
+    assert "headless," not in warning
 
 
 _UNADOPTED = "the selected image is built but this Project has not adopted it"
@@ -2414,7 +2396,7 @@ def test_doctor_reports_sandbox_image_provenance(kwargs, reason, outcome, tmp_pa
     if reason:
         assert reason in found[outcome][0]
     if outcome == "warn":
-        assert _REBUILD in found["warn"][0]
+        assert HEADLESS_REFRESH in found["warn"][0]
 
 
 # ---------------------------------------------------------------------------
@@ -3202,7 +3184,9 @@ def _prepare_row(monkeypatch, row):
         monkeypatch.setattr(
             host_diagnostics,
             "inspect_host",
-            lambda _root: host_diagnostics.HostDiagnosticResult(report, None),
+            lambda _root, *, sandbox_root=None: host_diagnostics.HostDiagnosticResult(
+                report, None
+            ),
         )
 
 
@@ -3266,7 +3250,8 @@ def test_runtime_location(row, tmp_path, monkeypatch):
     elif row == "inside-fallback":
         (warning,) = warns
         assert "/.dockerenv fallback" in warning
-        assert "recreate the Sandbox: in VS Code, " in warning
+        assert f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}" in warning
+        assert "VS Code" not in warning
         assert "--force" not in warning
         assert any("Memory Reservation store root writable" in m for m in passes)
     elif row == "inside-unwritable":
@@ -3281,7 +3266,8 @@ def test_runtime_location(row, tmp_path, monkeypatch):
         assert warns == []
     elif row in {"host-no-marker", "host-unreadable-env"}:
         (warning,) = warns
-        assert "recreate the Sandbox: in VS Code, " in warning
+        assert f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}" in warning
+        assert "VS Code" not in warning
         assert not any("runtime marker" in m for m in finding_messages(result, Severity.FAIL))
     elif row == "host-image-absent":
         assert any("runtime marker check skipped" in m for m in skips)
@@ -4947,52 +4933,64 @@ def test_stale_sim_output_name_that_is_not_utf8_is_printed_escaped(tmp_path, mon
     assert finding.message.endswith(", wave.ghw, z\\xe9.vcd")
 
 
-@pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
-def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
-    """An unpinned or retargeted linked entry is one FAIL; Doctor then stops."""
-    from booley.core import booley_dir_pin
+def _assert_symlink_refusal_text(text: str, entry: Path, target: Path) -> None:
+    for expected in (
+        str(entry),
+        str(target.resolve()),
+        "booley init",
+        "Versioned Booley Directory",
+        "recreate",
+    ):
+        assert expected in text
+
+
+def _assert_symlink_doctor_finding(result: doctor.DoctorRunResult, entry: Path, ext: Path) -> None:
+    assert result.exit_code == 1 and len(result.findings) == 1
+    finding = result.findings[0]
+    assert finding.severity is Severity.FAIL and finding.check_id == "project.booley-dir-link"
+    assert str(entry) in finding.message and str(ext.resolve()) in finding.message
+    assert all(s in finding.fix for s in ("booley init", "Versioned Booley Directory", "recreate"))
+    assert finding.fix not in finding.message
+
+
+def _assert_symlink_cli_and_flow_refusals(
+    project: Path, entry: Path, ext: Path, tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from booley.flows.lint.flow import LintFlow
     from booley.harness import booley as cli
+    from booley.harness import init_cmd
 
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    project = tmp_path / "project"
-    project.mkdir()
-    for name in ("ext-a", "ext-b"):
-        (tmp_path / name).mkdir()
-        (tmp_path / name / "booley.toml").write_text("[project]\n", encoding="utf-8")
-    entry = project / ".booley"
-    entry.symlink_to(tmp_path / "ext-a", target_is_directory=True)
-    args = argparse.Namespace(verbose=False, deep=False)
-
-    unpinned = doctor.run_doctor_result(args, project)
-    booley_dir_pin.write_pin(project, booley_dir_pin.current_target(entry))
-    entry.unlink()
-    entry.symlink_to(tmp_path / "ext-b", target_is_directory=True)
-    retargeted = doctor.run_doctor_result(args, project)
-
-    for result, remedy in ((unpinned, "booley init"), (retargeted, "--repin-booley-dir")):
-        assert len(result.findings) == 1
-        finding = result.findings[0]
-        assert finding.severity is Severity.FAIL
-        assert finding.check_id == "project.booley-dir-pin"
-        assert remedy in finding.fix
-        assert finding.fix not in finding.message  # the remedy is reported once, as the fix
-        assert result.exit_code == 1
-
-    def run_cli(*argv: str, cwd: Path) -> tuple[int, str]:
+    def run_cli(*argv: str, cwd: Path) -> tuple[int, str, str]:
         monkeypatch.chdir(cwd)
         monkeypatch.setattr(sys, "argv", ["booley", *argv])
         capsys.readouterr()
-        return cli.main(), capsys.readouterr().err
+        code = cli.main()
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
 
-    # Doctor is let past the guard to report the FAIL; every other command is refused.
-    assert run_cli("doctor", cwd=project)[0] == 1
-    for command in (("session", "status"), ("targets",)):
-        code, stderr = run_cli(*command, cwd=project)
-        assert code == 2
-        assert "ERROR:" in stderr and "--repin-booley-dir" in stderr
+    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+    code, stdout, stderr = run_cli("doctor", cwd=project)
+    assert code == 1 and "project.booley-dir-pin" not in (stdout + stderr)
+    assert str(entry) in stdout and str(ext.resolve()) in stdout
 
-    # An ancestor's untrusted link is not this checkout's FAIL to report.
+    for check_only in (True, False):
+        capsys.readouterr()
+        assert init_cmd.run_init(argparse.Namespace(check_only=check_only), project) == 2
+        captured = capsys.readouterr()
+        _assert_symlink_refusal_text(captured.out + captured.err, entry, ext)
+
+    code, _out, err = run_cli("flow", "lint", cwd=project)
+    assert code == 2
+    _assert_symlink_refusal_text(err, entry, ext)
+
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    result = LintFlow().execute(
+        LintFlow.request_type(target="lint_dut", work_dir=project, report_dir=tmp_path / "reports")
+    )
+    assert result.exit_code != 0
+    _assert_symlink_refusal_text(result.outcome.report_text, entry, ext)
+
+    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     inner = project / "inner"
     inner.mkdir()
     run_bounded_child(["git", "init", str(inner)], check=True)
@@ -5000,30 +4998,33 @@ def test_doctor_fails_on_booley_dir_pin_mismatch(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="directory symlink requires privilege")
-@pytest.mark.parametrize("case", ["host-linked", "host-directory", "sandbox-linked"])
-def test_doctor_warns_that_a_linked_booley_dir_is_deprecated(tmp_path, monkeypatch, case):
-    from booley.core import booley_dir_pin
-
-    venue, layout = case.split("-")
+def test_doctor_fails_on_symlinked_booley_dir(tmp_path, monkeypatch, capsys):
+    """Symlinked ``.booley`` fails Doctor (project.booley-dir-link), init, and Flows."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    write_project(tmp_path)
-    entry, ext = tmp_path / ".booley", tmp_path / "ext"
-    if layout == "linked":
-        entry.rename(ext)
-        entry.symlink_to(ext, target_is_directory=True)
-        booley_dir_pin.write_pin(tmp_path, booley_dir_pin.current_target(entry))
-    patch_doctor_environment(monkeypatch, tmp_path, entry)
-    if venue == "sandbox":
-        enter_sandbox(monkeypatch)
-        fake_sandbox_meminfo(monkeypatch, tmp_path)
-    got = {f.check_id: f for f in run_doctor(tmp_path).findings}
-    assert "project.booley-dir-pin" not in got
-    warn = got.get("project.booley-dir-link")
-    assert (warn is None) == (layout == "directory")
-    if warn:
-        assert warn.severity is Severity.WARN and str(entry) in warn.message
-        assert str(ext) in warn.message
-        assert all(s in warn.fix for s in ("booley init", "Versioned", "recreate"))
+    project, ext = tmp_path / "project", tmp_path / "ext"
+    project.mkdir()
+    ext.mkdir()
+    (ext / "booley.toml").write_bytes(b"[project]\n")
+    entry = project / ".booley"
+    entry.symlink_to(ext, target_is_directory=True)
+    args = argparse.Namespace(verbose=False, deep=False)
+
+    for in_sandbox in (False, True):
+        if in_sandbox:
+            monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+        else:
+            monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+        _assert_symlink_doctor_finding(doctor.run_doctor_result(args, project), entry, ext)
+
+    _assert_symlink_cli_and_flow_refusals(project, entry, ext, tmp_path, monkeypatch, capsys)
+
+    real = tmp_path / "real"
+    real.mkdir()
+    write_project(real)
+    patch_doctor_environment(monkeypatch, real, real / ".booley")
+    ids = {f.check_id for f in run_doctor(real).findings}
+    assert "project.booley-dir-pin" not in ids and "project.booley-dir-link" not in ids
 
 
 class TestDoctorCommonStateFromWorktree:
@@ -5089,58 +5090,22 @@ class TestDoctorCommonStateFromWorktree:
         assert stores and set(stores) == {common}
 
 
-# ---------------------------------------------------------------------------
-# Relocated Booley Directory ([project].dir = "tools/booley", issue #2919)
-# ---------------------------------------------------------------------------
-
-
-def _relocated_project(tmp_path: Path, *, stealth: bool = False) -> tuple[Path, Path]:
-    """Return ``(root, booley_dir)`` for a Git checkout whose Booley Directory is relocated."""
-
+@pytest.mark.parametrize("spelling", ["relative", "absolute"])
+def test_doctor_refuses_project_dir_key(tmp_path: Path, capsys, spelling: str) -> None:
     root = tmp_path / "rtl"
-    root.mkdir()
-    _history_git(root, "init", "-q", "-b", "main")
-    (root / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    project = root / "tools" / "booley"
-    project.mkdir(parents=True)
-    flag = "true" if stealth else "false"
-    (project / "booley.toml").write_bytes(f"[stealth]\nenabled = {flag}\n".encode())
+    (root / ".booley").mkdir(parents=True)
+    value = "tools/booley" if spelling == "relative" else (tmp_path / "ext").as_posix()
+    toml_path = root / "booley.toml"
+    toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
     reset_cache()
-    return root, project
 
-
-def test_stealth_exclude_check_requires_relocated_entry(tmp_path):
-    root, project = _relocated_project(tmp_path, stealth=True)
-    exclude = root / ".git/info/exclude"
-    exclude.write_bytes(b"/.devcontainer\n/.booley\n/tools/booley\n")
-    request = doctor.inspection.InteractiveGitRequest(root, project)
-    assert _findings(doctor.inspection.inspect_interactive_git(request), Severity.WARN) == []
-
-    # Only the default spelling present: the relocated entry is reported missing.
-    exclude.write_bytes(b"/.devcontainer\n/.booley\n")
-    findings = _findings(doctor.inspection.inspect_interactive_git(request), Severity.WARN)
-    assert [f.subject for f in findings] == ["tools/booley"]
-
-    # The writers also hide `.booley`, so Doctor requires it beside the relocated entry.
-    exclude.write_bytes(b"/.devcontainer\n/tools/booley\n")
-    findings = _findings(doctor.inspection.inspect_interactive_git(request), Severity.WARN)
-    assert [f.subject for f in findings] == [".booley"]
-
-
-def test_sandbox_commands_pass_relocated_booley_dir(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-
-    root, _project = _relocated_project(tmp_path)
-
-    # In-Sandbox Doctor sees the relocated directory at /work/tools/booley.
-    sandbox_dir = Path("/work/tools/booley")
-    in_sandbox = SimpleNamespace(booley_dir=sandbox_dir, project_root=root)
-    # `/work` exists only in the Sandbox, so stub the containment lookup. Resolve
-    # like the real lookup does: on Windows a drive-less path gains a drive, and
-    # the code compares against the resolved Booley Directory.
-    monkeypatch.setattr(doctor, "contains", lambda path, booley_dir: Path(path).resolve())
-    hint = doctor._display_report_dir(in_sandbox, sandbox_dir / "tmp" / "r")
-    assert hint == "tools/booley/tmp/r (under the Project Root)"
+    rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), root)
+    output = capsys.readouterr().out
+    assert rc == 2
+    assert "[project].dir" in output
+    assert str(toml_path) in output
+    assert ".booley" in output
+    assert "delete the key" in output
 
 
 # ---------------------------------------------------------------------------

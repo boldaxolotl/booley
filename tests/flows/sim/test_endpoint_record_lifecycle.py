@@ -1455,9 +1455,9 @@ def _kind_request(tmp_path, monkeypatch, kind):
 
 
 def test_resume_holds_its_origin_lock_through_final_publication(tmp_path, monkeypatch):
+    from booley.core.file_lock import LockContentionError
     from booley.flows.sim.record import SimulationRecord
     from booley.flows.sim.record.resume import validate_resume_manifest
-    from booley.runtime.file_lock import LockContentionError
 
     flow, request, manifest = _kind_request(tmp_path, monkeypatch, "resume")
     validated = validate_resume_manifest(manifest, project_root=request.work_dir)
@@ -1801,8 +1801,8 @@ def _spy_simulation_lifecycle(monkeypatch, events, terminal_phases, *, terminal_
                 raise OSError("injected terminal progress failure")
         return publish_checkpoint(path, payload)
 
-    def record(work_dir, outcomes):
-        projections(work_dir, outcomes)
+    def record(outcomes):
+        projections(outcomes)
         events.append("publish")
 
     def refresh_detail(self, result):

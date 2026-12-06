@@ -240,8 +240,8 @@ def test_signing_in_after_a_gateway_start_makes_the_stored_health_result_due(
     lands afterwards (an automatic Doctor still in flight).
     """
     from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+    from booley.core.booley_dir import reset_cache
     from booley.runtime import health
-    from booley.runtime.booley_dir import reset_cache
 
     booley_dir = sandbox.project / ".booley"
     booley_dir.mkdir(exist_ok=True)
@@ -393,7 +393,7 @@ def test_restart_after_the_choice_changes_leaves_no_breaking_registration(
 
 @pytest.mark.parametrize("kind", ["both", "gateway"])
 def test_doctor_reports_the_auto_choice_and_accepts_an_unpinned_auto_spec(
-    sandbox, monkeypatch, capsys, kind, fake_sandbox_attachment
+    sandbox, monkeypatch, capsys, kind
 ):
     _give(kind, sandbox.home, monkeypatch)
     _start(capsys)
@@ -449,9 +449,7 @@ def _auto_spec_report(sandbox, monkeypatch, *, declared_provider):
     return inspection.inspect_runtime(request).configuration
 
 
-def test_auto_spec_with_a_provider_pin_warns_instead_of_failing(
-    sandbox, monkeypatch, fake_sandbox_attachment
-):
+def test_auto_spec_with_a_provider_pin_warns_instead_of_failing(sandbox, monkeypatch):
     report = _auto_spec_report(sandbox, monkeypatch, declared_provider="codex")
 
     findings = report.findings

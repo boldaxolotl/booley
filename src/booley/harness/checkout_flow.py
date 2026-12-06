@@ -77,8 +77,10 @@ from typing import TYPE_CHECKING, Any
 
 from booley.config.flow_enablement import flow_enabled
 from booley.core import sandbox_layout
+from booley.core.booley_dir import BOOLEY_DIR_NAME, contains, resolve_authoritative_booley_dir
 from booley.core.booley_layout import validate_environment
 from booley.core.boundary import as_dict, as_float
+from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.implementation_publication import read_implementation_baseline
 from booley.flows.metric_declarations import FlowMetricValues, MetricsUnavailable
 from booley.flows.sim.metrics import coverage_run_sim_metric_values
@@ -92,7 +94,7 @@ from booley.harness.standalone_job import (
 from booley.measurement.environment import PDK_ROOT_ENV, measurement_environment, write_git_refusal
 from booley.measurement.flow_metrics import report_metric_values
 from booley.measurement.live_paths import LiveRoot, input_findings, resolved_findings
-from booley.runtime import booley_dir, job_records, runtime_context
+from booley.runtime import job_records, runtime_context
 from booley.runtime.handles import register_job
 from booley.runtime.process_group import (
     capture_process_group,
@@ -103,7 +105,6 @@ from booley.runtime.process_group import (
 )
 from booley.runtime.project_discovery import discover_project_root, has_git_worktree_marker
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
-from booley.runtime.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.targets.flow_names import canonical
 
 if TYPE_CHECKING:
@@ -235,9 +236,7 @@ def _refuse_unsafe(request: CheckoutFlowRequest) -> tuple[Path, Path, Path]:
         state_dirs.append(Path(os.environ["BOOLEY_DIR"]).resolve())
     for state_dir in state_dirs:
         # Identity too: the Sandbox mounts its Booley Directory under two spellings.
-        if checkout.is_relative_to(state_dir) or booley_dir.contains(
-            checkout, booley_dir=state_dir
-        ):
+        if checkout.is_relative_to(state_dir) or contains(checkout, booley_dir=state_dir):
             raise CheckoutFlowError(
                 f"checkout {checkout} is inside the Booley Directory {state_dir}"
             )
@@ -255,9 +254,7 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
     """Refuse a checkout whose Booley configuration would not come from inside it.
 
     The child reads every input from the checkout's own Booley Directory. A commit
-    without one would silently fall back to Main's (``BOOLEY_DIR``), and a
-    ``[project].dir`` in an ancestor ``booley.toml`` would select a directory
-    outside the checkout (or inside it, steered from outside). Either would make
+    without one would silently fall back to Main's (``BOOLEY_DIR``), which would make
     the run measure something other than the commit.
     """
     try:
@@ -265,8 +262,8 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
     except (OSError, RuntimeError, ValueError) as exc:  # the runner's own environment
         raise CheckoutFlowError(f"the runner's environment is unusable: {exc}") from exc
     try:
-        selected = booley_dir.resolve_authoritative_booley_dir(checkout)
-        own = booley_dir.own_booley_dir(checkout)
+        selected = resolve_authoritative_booley_dir(checkout)
+        own = checkout / BOOLEY_DIR_NAME
     except (OSError, RuntimeError, ValueError) as exc:  # includes BooleyLayoutError
         raise CheckoutFlowError(
             f"checkout {checkout} has an unusable Booley configuration: {exc}"
@@ -283,14 +280,10 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
             f"checkout {checkout} selects its own root as its Booley Directory; "
             "use a directory inside the checkout"
         )
-    # Only the checkout's own ``booley.toml`` may choose the directory: a selection
-    # from an ancestor, even one landing inside the checkout, is steered from outside.
     if not selected.is_relative_to(checkout) or selected != own.resolve():
         raise CheckoutFlowError(
             f"checkout {checkout} would read its Booley configuration from {selected}, "
-            "which its own booley.toml does not select inside it; commit a Booley "
-            "Directory inside the checkout, remove any [project].dir above it and fix a "
-            "[project].dir of its own that names a missing directory"
+            "which is outside the checkout; commit a Booley Directory at .booley inside the checkout"
         )
 
 
@@ -348,7 +341,7 @@ def _refuse_live_inputs(checkout: Path, roots: list[LiveRoot]) -> None:
     """Raise when the checkout sits in a live root or one of its inputs reads from one."""
     for root in roots:
         # ``_refuse_unsafe`` walks ``.git`` markers, which an empty mounted one escapes.
-        if booley_dir.contains(checkout, booley_dir=root.path) is not None:
+        if contains(checkout, booley_dir=root.path) is not None:
             raise CheckoutFlowError(f"checkout {checkout} is inside the {root.label} {root.path}")
     findings = input_findings(checkout, roots)
     if findings:
@@ -366,7 +359,7 @@ def _pdk_root(roots: list[LiveRoot]) -> Path | None:
         return None
     resolved = Path(value).resolve()
     for root in roots:
-        if booley_dir.contains(resolved, booley_dir=root.path) is not None:
+        if contains(resolved, booley_dir=root.path) is not None:
             raise CheckoutFlowError(
                 f"checkout run refused: {PDK_ROOT_ENV} names {resolved}, "
                 f"inside the {root.label} {root.path}"

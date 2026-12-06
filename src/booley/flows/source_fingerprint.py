@@ -19,15 +19,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from booley.core import boundary
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
     classified_sources,
     discover_cores,
     source_dirs_from_core,
 )
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.targets.catalog import TargetCatalog
 from booley.targets.declared_inputs import project_config_program_paths
 
@@ -147,9 +145,8 @@ def _campaign_core_files(root: Path, target: str | None) -> list[Path]:
 
 def _campaign_files(root: Path, target: str | None) -> list[tuple[str, Path]]:
     """Named configuration files that define a Target campaign's recipe."""
-    entry = root / BOOLEY_DIR_NAME
     files = [
-        (lexical_booley_path(entry, path.resolve()).relative_to(root).as_posix(), path.resolve())
+        (path.resolve().relative_to(root).as_posix(), path.resolve())
         for path in _campaign_core_files(root, target)
         if path.is_file()
     ]
@@ -159,7 +156,7 @@ def _campaign_files(root: Path, target: str | None) -> list[tuple[str, Path]]:
         return files
     if tests_toml.is_file():
         try:
-            label = lexical_booley_path(entry, tests_toml.resolve()).relative_to(root).as_posix()
+            label = tests_toml.resolve().relative_to(root).as_posix()
         except ValueError:
             label = "project-dir/tests.toml"
         files.append((label, tests_toml.resolve()))

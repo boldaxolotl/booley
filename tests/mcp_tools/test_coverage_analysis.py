@@ -164,33 +164,30 @@ def test_invalid_reference_diagnostics_aggregate_paths_and_categories():
 
 
 _NOT_AN_RTL_POINT = "Candidate must identify an exact RTL Coverage Point"
-_NOT_APPROVABLE = "Point is not eligible or reason is not an allowed approval reason"
-_NEEDS_EVIDENCE = "Verified sources and supporting evidence are required for human review"
+_NOT_WAIVABLE = "Point is not eligible or reason is not an allowed waiver reason"
+_NEEDS_EVIDENCE = (
+    "Verified sources and supporting evidence are required before writing a waiver entry"
+)
 
 
 @pytest.mark.parametrize(
-    "point,reason,evidence,proof,expected,expected_reason",
+    "point,reason,evidence,expected,expected_reason",
     [
-        ("known", "excluded", "Unused hardware", "", "investigate", _NEEDS_EVIDENCE),
-        ("unknown", "excluded", "Unused hardware", "", "forbidden", _NOT_AN_RTL_POINT),
-        ("known", "constant", "", "", "forbidden", _NOT_APPROVABLE),
-        ("known", "unreachable", "Hypothesis", "", "investigate", _NEEDS_EVIDENCE),
+        ("known", "excluded", "Unused hardware", "investigate", _NEEDS_EVIDENCE),
+        ("unknown", "excluded", "Unused hardware", "forbidden", _NOT_AN_RTL_POINT),
+        ("known", "constant", "", "forbidden", _NOT_WAIVABLE),
+        ("known", "unreachable", "Hypothesis", "investigate", _NEEDS_EVIDENCE),
     ],
 )
 def test_candidates_are_screened_and_never_approved(
-    point, reason, evidence, proof, expected, expected_reason
+    point, reason, evidence, expected, expected_reason
 ):
     document = _valid_document()
     point_id = document["points"][0]["id"] if point == "known" else "unknown"
     coverage_record = decode_document(
         document, DurableTargetIdentity(document["target"]["identity"])
     )
-    candidate = {
-        "point_id": point_id,
-        "reason": reason,
-        "evidence": evidence,
-        "proof_reference": proof,
-    }
+    candidate = {"point_id": point_id, "reason": reason, "evidence": evidence}
     response = {"hypotheses": [], "recommendations": [], "waiver_candidates": [candidate]}
     report = (
         CoverageAnalyzer(lambda prompt: response)
@@ -200,13 +197,13 @@ def test_candidates_are_screened_and_never_approved(
     screened = report["waiver_candidates"][0]
     assert screened["screening"] == expected
     assert screened["screening_reason"] == expected_reason
-    assert screened["approval"] == "not_approved"
+    assert screened["source_lines_sha256"] is None
+    assert "approval" not in screened
     assert report["observed_evidence"]["points"][0]["disposition"] == {"kind": "eligible"}
 
 
 @pytest.mark.parametrize(
-    "candidate",
-    [None, {}, {"point_id": 1, "reason": "excluded", "evidence": "", "proof_reference": ""}],
+    "candidate", [None, {}, {"point_id": 1, "reason": "excluded", "evidence": ""}]
 )
 def test_malformed_candidate_rejects_the_model_response(candidate):
     document = _valid_document()
@@ -229,7 +226,6 @@ def test_duplicate_exact_point_candidates_are_forbidden():
         "point_id": document["points"][0]["id"],
         "reason": "excluded",
         "evidence": "Project excludes this hardware",
-        "proof_reference": "",
     }
     response = {
         "hypotheses": [],
@@ -242,7 +238,7 @@ def test_duplicate_exact_point_candidates_are_forbidden():
     duplicate = report.to_dict()["waiver_candidates"][1]
     assert duplicate["screening"] == "forbidden"
     assert duplicate["screening_reason"] == "Duplicate candidate for the same exact point"
-    assert duplicate["approval"] == "not_approved"
+    assert duplicate["source_lines_sha256"] is None
 
 
 def test_forged_source_snapshot_cannot_be_supplied_to_model():
@@ -291,9 +287,9 @@ def test_closure_recommendations_use_persisted_policy_not_simulation(status, rec
 
     from booley.flows.sim.coverage_json import freeze_coverage_mapping
     from booley.flows.sim.coverage_policy import (
-        ApprovedWaiverSet,
         CoverageCriterion,
         CoverageThreshold,
+        WaiverSet,
         evaluate_coverage_record,
     )
     from booley.flows.sim.coverage_record import derive_coverage_rollups
@@ -321,7 +317,7 @@ def test_closure_recommendations_use_persisted_policy_not_simulation(status, rec
         )
     )
     coverage_record = evaluate_coverage_record(
-        coverage_record, criterion, ApprovedWaiverSet({}, "sha256:" + "a" * 64, ())
+        coverage_record, criterion, WaiverSet({}, "sha256:" + "a" * 64)
     )
     report = (
         CoverageAnalyzer(
@@ -335,7 +331,7 @@ def test_closure_recommendations_use_persisted_policy_not_simulation(status, rec
 
 
 @pytest.mark.parametrize(
-    ("kind", "expected_reason"), [("testbench", _NOT_AN_RTL_POINT), ("fsm", _NOT_APPROVABLE)]
+    ("kind", "expected_reason"), [("testbench", _NOT_AN_RTL_POINT), ("fsm", _NOT_WAIVABLE)]
 )
 def test_non_rtl_and_unscored_native_points_cannot_be_waiver_candidates(kind, expected_reason):
     from dataclasses import replace
@@ -387,12 +383,7 @@ def test_non_rtl_and_unscored_native_points_cannot_be_waiver_candidates(kind, ex
         "hypotheses": [],
         "recommendations": [],
         "waiver_candidates": [
-            {
-                "point_id": point["id"],
-                "reason": "excluded",
-                "evidence": "Claim",
-                "proof_reference": "",
-            }
+            {"point_id": point["id"], "reason": "excluded", "evidence": "Claim"}
         ],
     }
     report = (
@@ -407,13 +398,15 @@ def test_non_rtl_and_unscored_native_points_cannot_be_waiver_candidates(kind, ex
 @pytest.mark.parametrize(
     ("hits", "expected", "expected_reason"),
     [
-        ({}, "ready_for_human_review", "A human must accept or reject this candidate"),
+        (
+            {},
+            "ready_for_human_review",
+            "A person or the Developer Agent may write this waiver entry",
+        ),
         ({"run:smoke": 3}, "investigate", "Unreachability is contradicted by observed hits"),
     ],
 )
-def test_unreachable_needs_zero_hits_but_no_model_proof_reference(
-    hits, expected, expected_reason
-) -> None:
+def test_unreachable_needs_zero_hits_to_pass_screening(hits, expected, expected_reason) -> None:
     """Observed hits contradict unreachability."""
     from dataclasses import replace
     from types import MappingProxyType
@@ -428,7 +421,7 @@ def test_unreachable_needs_zero_hits_but_no_model_proof_reference(
     )
     point = replace(coverage_record.points[0], hits_by_run=MappingProxyType(hits))
     rtl = {point.identity.source: "sha256:" + "a" * 64}
-    item = {"reason": "unreachable", "evidence": "Tied off", "proof_reference": ""}
+    item = {"reason": "unreachable", "evidence": "Tied off"}
 
     # `object()` stands for the verified source closure; only its presence matters here.
     screening, reason = _candidate_screen(item, point, rtl, object())
@@ -460,7 +453,7 @@ def test_analysis_input_carries_recomputed_rollups_and_evaluation(tmp_path):
     assert report["closure_recommendation"] == "coverage_ready"
 
 
-def test_flag_on_candidates_carry_no_approval_or_proof_reference():
+def test_candidates_carry_no_approval_or_proof_reference():
     coverage_record = decode_document(
         _valid_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
     )
@@ -469,7 +462,7 @@ def test_flag_on_candidates_carry_no_approval_or_proof_reference():
 
     def analyze(*candidates):
         response = {"hypotheses": [], "recommendations": [], "waiver_candidates": list(candidates)}
-        analyzer = CoverageAnalyzer(lambda prompt: response, waiver_entries=True)
+        analyzer = CoverageAnalyzer(lambda prompt: response)
         return analyzer.analyze_coverage_record(coverage_record, None, "").to_dict()
 
     screened = analyze(candidate, unknown)["waiver_candidates"]

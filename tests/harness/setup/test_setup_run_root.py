@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.feedback import findings, render
 from booley.feedback.findings import Finding, append, log_path, read_log
 from booley.harness.setup import cleanup_cli
-from booley.runtime.booley_dir import reset_cache
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.conftest import symlink_or_skip
 from tests.time_budget import scaled
@@ -89,14 +89,9 @@ def test_apply_removes_only_the_run_root(tmp_path, capsys):
     )
 
 
-@pytest.mark.parametrize("entry", ["directory", "symlink"])
 @pytest.mark.parametrize("link", ["tmp", "tmp/setup", "tmp/setup/r"])
-def test_apply_refuses_symlinked_boundaries(tmp_path, capsys, link, entry):
-    """A link at ``tmp``, ``tmp/setup`` or the run root is refused and named.
-
-    ``entry`` is the Project's ``.booley``: a real directory, or itself a link to a
-    store (followed as the Booley Directory, so the link below it is still the one named).
-    """
+def test_apply_refuses_symlinked_boundaries(tmp_path, capsys, link):
+    """A link at ``tmp``, ``tmp/setup`` or the run root is refused and named."""
     real = tmp_path / "real"
     (real / "tmp" / "setup" / "r").mkdir(parents=True)
     (real / "tmp" / "setup" / "r" / MARKER).write_text("x", encoding="utf-8")
@@ -104,12 +99,7 @@ def test_apply_refuses_symlinked_boundaries(tmp_path, capsys, link, entry):
     project = tmp_path / "project"
     project.mkdir()
     booley_dir = project / ".booley"
-    if entry == "symlink":
-        store = tmp_path / "store"
-        store.mkdir()
-        symlink_or_skip(booley_dir, store, target_is_directory=True)
-    else:
-        booley_dir.mkdir()
+    booley_dir.mkdir()
     # Real directories down to the parent, then one symlink to the real tree.
     parts = Path(link).parts
     holder = booley_dir
@@ -125,40 +115,26 @@ def test_apply_refuses_symlinked_boundaries(tmp_path, capsys, link, entry):
     assert (real / "tmp" / "setup" / "r" / MARKER).exists()
 
 
-def test_symlinked_booley_directory_prepares_previews_and_removes_with_snapshot(
-    tmp_path, capsys, monkeypatch
-):
-    """A linked ``.booley`` is followed; attached evidence is still snapshotted first."""
+@pytest.mark.parametrize("operation", ["prepare", "preview", "apply"])
+def test_symlinked_booley_directory_is_refused(tmp_path, capsys, monkeypatch, operation):
+    """A symlinked ``.booley`` is refused before acting, naming the link and conversion steps."""
     project = tmp_path / "project"
     project.mkdir()
     store = tmp_path / "store"
     store.mkdir()
     booley_dir = project / ".booley"
     symlink_or_skip(booley_dir, store, target_is_directory=True)
-    monkeypatch.delenv("BOOLEY_DIR")  # host run: the Project's own entry is the selection
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     reset_cache()
-    run_root = booley_dir / "tmp" / "setup" / "r1"
-    code, out = _cli(project, capsys, "prepare", "--run-id", "r1")
-    assert (code, out.get("status")) == (0, "prepared"), out
-    source = run_root / "doctor.log"
-    source.write_text("evidence\n", encoding="utf-8")
-    append(Finding(title="doctor finding", attachments=[str(source)]), booley_dir)
 
-    code, out = _cli(project, capsys, "preview", "--run-id", "r1")
-    assert (code, out["status"]) == (0, "preview")
-    assert {row["path"]: row["attached"] for row in out["files"]} == {
-        MARKER: False,
-        "doctor.log": True,
-    }
+    code, out = _cli(project, capsys, operation, "--run-id", "r1")
 
-    code, out = _cli(project, capsys, "apply", "--run-id", "r1")
-
-    assert (code, out["status"], out["kept"]) == (0, "removed", [])
-    assert not run_root.exists() and not (store / "tmp" / "setup" / "r1").exists()
-    attachment = Path(read_log(booley_dir).entries[0].attachments[0])
-    assert "setup-evidence" in str(attachment) and attachment.is_file()
-    assert attachment.read_text(encoding="utf-8") == "evidence"
+    assert code == 2
+    assert str(booley_dir) in out["error"]
+    assert str(store.resolve()) in out["error"]
+    assert "booley init" in out["error"]
     assert booley_dir.is_symlink()
+    assert not (store / "tmp").exists()
 
 
 def test_apply_refuses_unowned_run_root(tmp_path, capsys):
@@ -402,38 +378,3 @@ def test_apply_from_worktree_materializes_into_main(
     attachment = Path(read_log(common).entries[0].attachments[0])
     assert attachment.is_relative_to(common / "setup-evidence") and attachment.is_file()
     assert not (worktree / ".booley" / "setup-evidence").exists()
-
-
-def test_relocated_booley_dir_run_root_round_trip(tmp_path, capsys, monkeypatch):
-    """A relative ``[project].dir`` hosts the setup run root."""
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    (tmp_path / "state").mkdir()
-    run_root = tmp_path / "state" / "tmp" / "setup" / "r1"
-
-    code, out = _cli(tmp_path, capsys, "prepare", "--run-id", "r1")
-    assert (code, out.get("status"), out.get("run_root")) == (0, "prepared", str(run_root))
-    assert (run_root / MARKER).is_file()
-
-    code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
-    assert (code, out["status"]) == (0, "removed")
-    assert not run_root.exists()
-    assert not (tmp_path / ".booley").exists()
-
-
-def test_absolute_booley_dir_run_root_is_still_refused(tmp_path, capsys, monkeypatch):
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / "booley.toml").write_text(
-        f'[project]\ndir = "{outside.as_posix()}"\n', encoding="utf-8"
-    )
-
-    code, out = _cli(project, capsys, "prepare", "--run-id", "r1")
-
-    assert code == 2 and "Booley Directory" in out["error"]
-    assert not (outside / "tmp").exists()

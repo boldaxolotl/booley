@@ -30,7 +30,7 @@ from booley.runtime import (
 )
 from booley.runtime import session_runtime as sr
 from booley.runtime.project_prepare import find_post_setup_hook
-from booley.runtime.sandbox_apply import Attachment, apply_steps, image_is_managed
+from booley.runtime.sandbox_apply import apply_steps, image_is_managed
 from booley.runtime.session_errors import SessionError
 
 if TYPE_CHECKING:
@@ -73,52 +73,36 @@ def _preflight(spec: dict, *, license_required: bool = False) -> None:
             )
 
 
-def _warn_on_image_drift(spec: dict, workspace: Path) -> None:
-    """Warn when the spec's image no longer matches ``[sandbox].image`` (F-6).
+def _warn_on_stale_sandbox_image(spec: dict, workspace: Path) -> None:
+    """Warn once when the issued Sandbox Image drifts from config or host Booley code.
 
-    The devcontainer spec is generated from ``[sandbox].image`` at `booley
-    init` time and left untracked, so editing the toml afterwards (say,
-    pointing it at a freshly baked project image) leaves the spec frozen on
-    the old image — the session then silently starts a container missing the
-    toolchain the toml promised, indistinguishable from a real failure.
-    `doctor` already WARNs on this drift; surface it here too, right where the
-    stale image is about to run. Advisory only: the spec is the user's to
-    regenerate (`booley init --seed`), never rewritten behind their back.
+    Advisory only: the devcontainer spec is the user's to regenerate, never
+    rewritten behind their back. Both checks prove mismatch before warning so
+    equivalent same-source rebuilds and unlabeled images stay silent.
     """
-    expected = project_image.project_sandbox_image(workspace)
     spec_image = spec.get("image")
     if not isinstance(spec_image, str) or not spec_image:
         return
-    if spec_image == expected:
-        return
-    comparison = idk.compare_issued_image(spec_image, expected, project_root=workspace)
-    if comparison.status is image_identity.Status.MATCH:
-        logger.debug(
-            "[sandbox].image tag %r moved to an equivalent Sandbox Image; "
-            "the issued immutable image remains current",
-            expected,
-        )
-    elif comparison.status is image_identity.Status.MISMATCH:
+    reasons: list[str] = []
+    expected = project_image.project_sandbox_image(workspace)
+    if spec_image != expected:
+        comparison = idk.compare_issued_image(spec_image, expected, project_root=workspace)
+        if comparison.status is image_identity.Status.MATCH:
+            logger.debug(
+                "[sandbox].image tag %r moved to an equivalent Sandbox Image; "
+                "the issued immutable image remains current",
+                expected,
+            )
+        elif comparison.status is image_identity.Status.MISMATCH:
+            reasons.append(f"devcontainer.json image != [sandbox].image '{expected}'")
+    build = idk.compare_issued_build(spec_image)
+    if build.status is image_identity.Status.MISMATCH:
+        reasons.append(f"it contains stale Booley code ({build.detail})")
+    if reasons:
         logger.warning(
-            "devcontainer.json image '%s' != [sandbox].image '%s' — this session "
-            "runs the stale spec image; %s",
+            "issued Sandbox Image '%s' is out of date: %s; %s",
             spec_image,
-            expected,
-            sr.sandbox_remedy(workspace),
-        )
-
-
-def _warn_on_stale_booley_bake(spec: dict, workspace: Path) -> None:
-    """Warn only when the issued immutable image proves code drift."""
-    image = spec.get("image")
-    if not isinstance(image, str) or not image:
-        return
-    result = idk.compare_issued_build(image)
-    if result.status is image_identity.Status.MISMATCH:
-        logger.warning(
-            "issued Sandbox Image '%s' contains stale Booley code (%s); %s",
-            image,
-            result.detail,
+            ", and ".join(reasons),
             sr.sandbox_remedy(workspace),
         )
 
@@ -139,7 +123,7 @@ def _warn_on_stale_session_containers(spec: dict, workspace: Path) -> None:
             "'%s'; to pick up the new image, %s.",
             name,
             image,
-            sr.stale_image_advice(workspace, name),
+            sr.stale_image_advice(workspace),
         )
 
 
@@ -172,7 +156,7 @@ class HeadlessContainer:
             raise SessionError("Sandbox inspection contains invalid labels") from exc
 
     def is_project_sandbox(self, project_id: str) -> bool:
-        """True when the labels name this Project's Sandbox, whichever app owns it."""
+        """True when the labels name this Project's Sandbox."""
         labels = self.labels
         return (
             labels.get(docker_cli.ROLE_LABEL) == "interactive"
@@ -273,7 +257,7 @@ def _park_session_for_rebuild(
     if request.profile is not None:
         raise SessionError(
             "`booley session up --rebuild` cannot preserve a licensed relay topology; "
-            "instead, " + apply_steps(Attachment.HEADLESS, managed=image_is_managed(workspace))
+            "instead, " + apply_steps(managed=image_is_managed(workspace))
         )
     backup = f"{name}{idk.REFRESH_BACKUP_SUFFIX}"
     if idk.container_exists(backup):
@@ -323,7 +307,8 @@ class UpRequest:
     ui: bool = True
 
 
-def prepare_up_request(workspace: Path) -> UpRequest:
+def validate_up_spec(workspace: Path) -> tuple[dict[str, Any], Any]:
+    """Load and validate the host-issued Sandbox spec without touching Docker."""
     from booley.runtime import session_issuance as runtime_spec
 
     spec = sr.load_spec(workspace)
@@ -333,10 +318,16 @@ def prepare_up_request(workspace: Path) -> UpRequest:
         raise SessionError(
             f"refusing Sandbox startup: {exc}; {sr.spec_refusal_remedy(workspace, exc)}"
         ) from exc
-    _warn_on_image_drift(spec, workspace)
+    return spec, issuance
+
+
+def prepare_up_request(workspace: Path) -> UpRequest:
+    from booley.runtime import session_issuance as runtime_spec
+
+    spec, issuance = validate_up_spec(workspace)
     profile = sr.requested_issued_license(workspace, issuance)
     _preflight(spec, license_required=profile is not None)
-    _warn_on_stale_booley_bake(spec, workspace)
+    _warn_on_stale_sandbox_image(spec, workspace)
     return UpRequest(
         spec,
         issuance,

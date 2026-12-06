@@ -21,7 +21,6 @@ from booley.harness import image_lifecycle as harness_image_lifecycle
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
 from booley.runtime import (
-    booley_dir_migration,
     docker_capacity,
     host_base_acquisition,
     host_docker,
@@ -104,7 +103,6 @@ HOST_DOCKER_MODULES = (
     sandbox_stop_warning,
     server_inspection,
     vivado_startup,
-    booley_dir_migration,
     docker_capacity,
     host_base_acquisition,
     image_lifecycle,

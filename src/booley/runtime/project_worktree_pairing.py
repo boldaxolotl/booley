@@ -9,10 +9,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.runtime.booley_dir import own_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.directories import safe_rmtree
+from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.runtime.docs_links import sandbox_doc_path
-from booley.runtime.file_lock import release_file_lock, wait_for_file_lock
-from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.incontainer_git_identity import (
     GitIdentityError,
     apply_git_identity,
@@ -54,7 +54,7 @@ def refuse_paired_checkout(booley_dir: Path) -> None:
 
 def project_pairing_source(project_root: Path) -> Path | None:
     """Select a Versioned Booley Directory; refuse creation from a Paired Checkout."""
-    source = own_booley_dir(project_root)
+    source = Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
     refuse_paired_checkout(source)
     if (source / ".git").is_dir():
         # Git skips an unusable .git directory and keeps searching upward, so a
@@ -133,7 +133,7 @@ def _project_lock(source: Path) -> Iterator[None]:
 
 
 def _remove_copy(worktree: Path) -> Path:
-    nested = own_booley_dir(worktree)
+    nested = Path(os.path.normpath(worktree.absolute())) / BOOLEY_DIR_NAME
     if nested.is_symlink() or not nested.resolve().is_relative_to(worktree.resolve()):
         raise ProjectPairingError(
             f"Worktree Booley Directory escapes its containing worktree: {nested}"
@@ -225,7 +225,7 @@ def pair_project_worktree(
     with _project_lock(source):
         base = _require_base(source, branch)
         left_out = _left_out_paths(source)
-        _refuse_registered(source, own_booley_dir(worktree))
+        _refuse_registered(source, Path(os.path.normpath(worktree.absolute())) / BOOLEY_DIR_NAME)
         nested = _remove_copy(worktree)
         try:
             _require_git(source, "config", "gc.worktreePruneExpire", "never")
@@ -267,7 +267,9 @@ def rollback_project_pairing(source: Path, worktree: Path, name: str) -> None:
     with _project_lock(source):
         recorded = run_git(source, "config", "--get", key)
         base = recorded.stdout.strip() if recorded.returncode == 0 else ""
-        _rollback_pair(source, own_booley_dir(worktree), branch, base)
+        _rollback_pair(
+            source, Path(os.path.normpath(worktree.absolute())) / BOOLEY_DIR_NAME, branch, base
+        )
         # Deleting the branch already dropped the key; a kept branch still carries it.
         run_git(source, "config", "--unset", key)
 

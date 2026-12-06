@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from booley.audit import target_matrix
+from booley.core.booley_dir import init_booley_dir_scope, reset_cache
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.fusesoc_registry import core_schema_errors, read_core
 from booley.harness import doctor, init_cmd
@@ -29,7 +30,6 @@ from booley.harness.setup.scaffold import (
     step_scaffold,
 )
 from booley.runtime import devcontainer as dc
-from booley.runtime.booley_dir import init_booley_dir_scope, reset_cache
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
 from tests.conftest import symlink_or_skip
@@ -500,17 +500,9 @@ def test_existing_design_files_finds_rtl_and_cores(tmp_path: Path) -> None:
     stealth = tmp_path / ".booley" / "cores"
     stealth.mkdir(parents=True)
     (stealth / "stealth.core").write_text("CAPI=2:\n")
-    # Linked worktrees under a visible relocated Booley Directory are not this checkout's.
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "state"\n')
-    for copy in ("t3-worktrees/work/t3-1/rtl/copy.core", "worktrees/s1/x.sv"):
-        (tmp_path / "state" / copy).parent.mkdir(parents=True)
-        (tmp_path / "state" / copy).write_text("copy\n")
 
     found = {p.as_posix() for p in existing_design_files(tmp_path)}
     assert found == {"rtl/old.v", "chip.core", ".booley/cores/stealth.core"}
-    # A [project].dir outside the checkout is allowed and skips nothing inside it.
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "../outside"\n')
-    assert Path("state/worktrees/s1/x.sv") in existing_design_files(tmp_path)
 
 
 def test_step_refuses_on_existing_design(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -612,9 +604,7 @@ def test_step_writes_everything_in_fresh_repo(tmp_path: Path, monkeypatch, capsy
     assert "target 'sim_my_ip'" in capsys.readouterr().out
 
 
-def test_step_writes_config_through_a_symlinked_booley_directory(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
+def test_step_refuses_symlinked_booley_directory(tmp_path: Path, monkeypatch, capsys) -> None:
     project = tmp_path / "project"
     project.mkdir()
     store = tmp_path / "store"
@@ -622,12 +612,10 @@ def test_step_writes_config_through_a_symlinked_booley_directory(
     symlink_or_skip(project / ".booley", store, target_is_directory=True)
     ctx = _ctx(project, monkeypatch)
 
-    assert step_scaffold(ctx, _args()) is True
+    with pytest.raises(ValueError, match="outside Project Root"):
+        step_scaffold(ctx, _args())
 
-    assert ctx.results[-1].status == "ok"
-    assert (store / "booley.toml").is_file() and (store / "tests.toml").is_file()
-    assert (project / "rtl" / "my_ip.sv").is_file()
-    assert (project / ".booley").is_symlink()
+    assert not (store / "booley.toml").exists()
     capsys.readouterr()
 
 

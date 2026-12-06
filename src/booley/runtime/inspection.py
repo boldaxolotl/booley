@@ -28,8 +28,9 @@ from booley.config import agent_app
 from booley.config.agent import RetiredAuthError
 from booley.config.eda import EdaConfig
 from booley.core import docker_cli, sandbox_layout
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import require_dict
-from booley.core.host_shell import quote_arg
+from booley.core.sharing_retry import read_file_bytes
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.eda.provisioning.policies.vivado import (
     CONTAINER_TARGET,
@@ -47,12 +48,10 @@ from booley.runtime import (
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import session_issuance as runtime_spec
-from booley.runtime.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.devcontainer import devcontainer_path
-from booley.runtime.filesystem_utils import read_file_bytes
-from booley.runtime.git import _git_common_dir, stealth_exclude_names
+from booley.runtime.git import _git_common_dir
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
-from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS, Attachment
+from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS
 
 
 @dataclass(frozen=True, slots=True)
@@ -514,7 +513,11 @@ def _inspect_live_runtime(
     except (OSError, subprocess.SubprocessError) as exc:
         report.fail(f"could not inspect issued Sandbox resources: {exc}", "start Docker")
         return
-    containers = [name for name in result.stdout.splitlines() if name]
+    containers = [
+        fields[0]
+        for line in result.stdout.splitlines()
+        if (fields := line.split("\t")) and fields[0] and (len(fields) < 2 or not fields[1])
+    ]
     drifted = [
         name
         for name in containers
@@ -528,7 +531,7 @@ def _inspect_live_runtime(
         report.fail(
             "live Sandbox state differs from current host issuance",
             session_runtime.issued_runtime_drift_fix(
-                request.project_root, issuance, drifted, checkout=request.checkout
+                request.project_root, drifted, checkout=request.checkout
             ),
         )
     elif containers:
@@ -556,7 +559,7 @@ def _list_issued_containers(
             "--filter",
             f"label={dc.INTERACTIVE_ROLE_LABEL}",
             "--format",
-            "{{.Names}}",
+            f'{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}',
         ],
         timeout=15,
     )
@@ -581,18 +584,19 @@ def _accepted_booley_dir(value: str, project_root: Path) -> bool:
     """Return whether ``value`` is an accepted in-Sandbox ``BOOLEY_DIR`` spelling (ADR 0073).
 
     Accepted spellings are the image alias ``/booley`` and the ``.booley``
-    entry directly under the inspected Project Root, either one resolving to an
-    existing directory. The entry may be a symlink; its parent must be the same
-    location as the Project Root, so aliased Project Root spellings are tolerated. Paths alone
-    decide: ambient platform variables such as ``CODESPACES`` are spoofable
-    (ADR 0077) and never widen the rule.
+    directory directly under the inspected Project Root, either one resolving to
+    an existing directory. The ``.booley`` entry must be a real directory, not a
+    symlink; its parent must be the same location as the Project Root, so
+    aliased Project Root spellings are tolerated. Paths alone decide: ambient
+    platform variables such as ``CODESPACES`` are spoofable (ADR 0077) and never
+    widen the rule.
     """
     selected = Path(value)
     if value == sandbox_layout.BOOLEY_DIR_TARGET:
         # Compared as text: a POSIX alias is not "absolute" to a Windows-flavoured Path.
         return selected.is_dir()
-    if not selected.is_absolute() or not selected.is_dir():
-        return False  # relative spellings depend on cwd; dangling entries are not directories
+    if not selected.is_absolute() or selected.is_symlink() or not selected.is_dir():
+        return False  # relative spellings depend on cwd; symlinks and dangling entries are refused
     if selected.name != BOOLEY_DIR_NAME:
         return False
     return same_host_path(selected.parent, project_root)
@@ -608,7 +612,7 @@ def _check_booley_dir_identity(project_root: Path, report: Findings) -> None:
     report.fail(
         f"Sandbox Booley Directory identity is not accepted: BOOLEY_DIR={value or '<unset>'} "
         f"is neither {sandbox_layout.BOOLEY_DIR_TARGET} nor {expected}",
-        f"set BOOLEY_DIR to {expected} (an existing directory or a symlink to one), "
+        f"set BOOLEY_DIR to {expected} (an existing directory), "
         "or open the Project through an issued Sandbox",
     )
 
@@ -683,32 +687,7 @@ def _runtime_path_exposed(path: Path) -> bool:
         return False
 
 
-def _relay_repair(project_root: Path, containers: list[str]) -> str:
-    """Name the repair that rebuilds the licensed relay topology for the Sandbox's owner.
-
-    ``booley session down`` removes the relay topology, but refuses a running
-    VS Code Sandbox. A VS Code owner therefore removes its container first, runs
-    ``session down`` for the relay, and reopens the folder. A headless owner
-    follows ``session down`` with ``session up --rebuild``.
-    """
-    try:
-        attachment = session_runtime.sandbox_attachment(project_root)
-    except session_runtime.SessionError:
-        attachment = None
-    headless = "run `booley session down`, then `booley session up --rebuild` on the host"
-    remove = ""
-    if containers:
-        names = " ".join(quote_arg(name) for name in containers)
-        remove = f"`docker stop {names}` and `docker rm {names}`, "
-    vscode = (
-        f"close VS Code, then on the host run {remove}run `booley session down` "
-        "to remove the relay topology, and reopen the folder in the container"
-    )
-    if attachment is Attachment.VSCODE:
-        return vscode
-    if attachment is Attachment.HEADLESS:
-        return headless
-    return f"in VS Code, {vscode}; headless, {headless}"
+_RELAY_REPAIR = "run `booley session down`, then `booley session up --rebuild` on the host"
 
 
 def _check_issued_license_relay(
@@ -735,9 +714,7 @@ def _check_issued_license_relay(
     relay = license_relay.resources(project_root)
     if not license_relay.exists(relay):
         if containers:
-            report.fail(
-                "licensed Sandbox has no relay topology", _relay_repair(project_root, containers)
-            )
+            report.fail("licensed Sandbox has no relay topology", _RELAY_REPAIR)
         return
     try:
         license_relay.validate(
@@ -749,8 +726,7 @@ def _check_issued_license_relay(
         )
     except RelayDockerError as exc:
         report.fail(
-            f"live FlexNet relay topology differs from host issuance: {exc}",
-            _relay_repair(project_root, containers),
+            f"live FlexNet relay topology differs from host issuance: {exc}", _RELAY_REPAIR
         )
         return
     report.pass_("live FlexNet relay bytes, hardening, endpoints, and aliases verified")
@@ -921,9 +897,7 @@ def _check_devcontainer_excludes(project_root: Path, report: Findings) -> None:
     exclude = (common / "info" / "exclude") if common else None
     body = exclude.read_text(encoding="utf-8") if exclude and exclude.is_file() else ""
     required = (
-        (".devcontainer", *stealth_exclude_names(project_root))
-        if stealth_enabled(project_root)
-        else (".devcontainer",)
+        (".devcontainer", BOOLEY_DIR_NAME) if stealth_enabled(project_root) else (".devcontainer",)
     )
     missing = [name for name in required if f"/{name}" not in body]
     if not missing:

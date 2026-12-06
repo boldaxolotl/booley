@@ -44,7 +44,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, NamedTuple, NoReturn
 
-from booley.bwave import gui_guidance, gui_view, view_url
+from booley.bwave import gui_view, view_url
 from booley.bwave.contract import (
     BEYOND_RANGE_MARKER,
     DID_YOU_MEAN_MARKER,
@@ -58,6 +58,7 @@ from booley.bwave.waveform_store import (
     waveform_cache_dir,
 )
 from booley.core.host_shell import quote_arg
+from booley.core.timefmt import parse_timestamp
 from booley.runtime import runtime_context
 
 # ---------------------------------------------------------------------------
@@ -65,7 +66,6 @@ from booley.runtime import runtime_context
 # ---------------------------------------------------------------------------
 from booley.runtime.paths import native_bwave_binary
 from booley.runtime.platform_paths import cargo_bin
-from booley.runtime.timefmt import parse_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -479,9 +479,6 @@ def cmd_query(args: argparse.Namespace) -> None:
     # an optional leading alias before deciding.
     meta_idx = 1 if (extra and extra[0].startswith("@")) else 0
     if len(extra) > meta_idx and extra[meta_idx] in _V02_DIRECT_SUBCOMMANDS:
-        handled = _run_meta_command(extra[meta_idx:])
-        if handled is not None:
-            sys.exit(handled)
         sys.exit(_run([*_bwave_cmd(), *extra[meta_idx:]]))
 
     # Determine alias for marker lookup (before _resolve_trace consumes it)
@@ -745,20 +742,11 @@ def _apply_limit_default(cmd_args: list[str]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Subcommand: gui (selection check; no viewer)
+# Subcommand: gui (scoped Waveform Viewer URL builder)
 # ---------------------------------------------------------------------------
 # Cap on the glob expansion of `gui --signals`. A selection of hundreds of
 # signals is a query bug, so overflow is a hard error, not a silent truncation.
 _GUI_SIGNAL_CAP = view_url.DEFAULT_SIGNAL_CAP
-
-# `gui --time` brackets the range with two markers; the plan keys them by name.
-_MAIN_MARKER = "markerTime"
-_ALT_MARKER = "altMarkerTime"
-
-_NO_VIEWER_MESSAGE = (
-    "ERROR: Booley has no waveform viewer until the web Dashboard's waveform "
-    "view ships. The text queries still work: see `bwave --help`."
-)
 
 
 def resolve_gui_target(
@@ -1250,13 +1238,6 @@ class TickResolver:
         return start, end
 
 
-class _GuiPlan(NamedTuple):
-    signals: list[_OpenSignal]
-    groups: list[_OpenGroup]
-    viewport: tuple[int, int] | None
-    markers: list[tuple[int, str, str]]
-
-
 def resolve_gui_selection_parts(
     trace_abs: str, args: argparse.Namespace
 ) -> tuple[list[_OpenSignal], list[_OpenGroup], dict | None]:
@@ -1273,7 +1254,7 @@ def resolve_gui_selection_parts(
     signals, groups = _merge_gui_signals(flat_signals, groups, cap)
     grouped_names = {signal.bwave_name for group in groups for signal in group.signals}
     flat = [signal for signal in signals if signal.bwave_name not in grouped_names]
-    clock = _clock_of(listing) if listing and not args.append and not args.no_clock else None
+    clock = _clock_of(listing) if listing and not args.no_clock else None
     if clock is not None:
         requested_clock = next(
             (signal for signal in signals if signal.bwave_name == clock.bwave_name), None
@@ -1291,45 +1272,12 @@ def resolve_gui_selection_parts(
     return flat, [group for group in groups if group.signals], listing
 
 
-def _resolve_gui_selection(
-    trace_abs: str, args: argparse.Namespace
-) -> tuple[list[_OpenSignal], list[_OpenGroup]]:
-    """Resolve flat/grouped globs and the implicit top-level clock."""
-    flat, groups, _listing = resolve_gui_selection_parts(trace_abs, args)
-    return [*flat, *(signal for group in groups for signal in group.signals)], groups
-
-
-def _build_gui_plan(trace_abs: str, alias: str, args: argparse.Namespace) -> _GuiPlan:
-    """Resolve the side-effect-free signal, viewport, and marker plan."""
-    signals, groups = _resolve_gui_selection(trace_abs, args)
-    resolver = TickResolver(trace_abs, alias)
-    viewport = resolver.range_to_ticks(args.time) if args.time else None
-    cursor_tick = resolver.to_tick(args.cursor, option="--cursor") if args.cursor else None
-    markers: list[tuple[int, str, str]] = []
-    if viewport is not None:
-        markers.append(
-            (cursor_tick if cursor_tick is not None else viewport[0], _MAIN_MARKER, "START")
-        )
-        markers.append((viewport[1], _ALT_MARKER, "END"))
-    elif cursor_tick is not None:
-        markers.append((cursor_tick, _MAIN_MARKER, "cursor"))
-    return _GuiPlan(signals, groups, viewport, markers)
-
-
 def cmd_gui(args: argparse.Namespace) -> None:
-    """Print a Dashboard waveform view URL when ``waveform-view`` is on; else report no viewer."""
+    """Print a Dashboard Waveform Viewer URL for T3 Code's preview panel."""
     worktree = gui_view.resolve_gui_worktree()
-    if worktree is not None and gui_view.waveform_view_enabled(worktree):
-        gui_view.run_gui_waveform_view(args, worktree)
-        return
-    trace_abs, alias = resolve_gui_target(args.target)
-    if args.signals or args.groups or args.time or args.cursor or args.append:
-        if args.append and not (args.signals or args.groups or args.time or args.cursor):
-            sys.exit(
-                "ERROR: --append needs something to add or move: --signals/--group/--time/--cursor"
-            )
-        _build_gui_plan(trace_abs, alias, args)
-    sys.exit(_NO_VIEWER_MESSAGE)
+    if worktree is None:
+        sys.exit("ERROR: bwave gui must run inside a Booley Project.")
+    gui_view.run_gui_view(args, worktree)
 
 
 # ---------------------------------------------------------------------------
@@ -1346,88 +1294,6 @@ def _run(cmd: list[str]) -> int:
     except FileNotFoundError:
         print(f"ERROR: Command not found: {cmd[0]}")
         return 1
-
-
-def _waveform_view_active() -> bool:
-    return gui_view.waveform_view_enabled(gui_view.resolve_gui_worktree())
-
-
-def _run_capture_text(cmd: list[str]) -> tuple[int, str, str]:
-    """Run a command and return ``(returncode, stdout, stderr)``."""
-    try:
-        result = subprocess.run(
-            cmd,
-            timeout=120,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-        )
-        return result.returncode, result.stdout, result.stderr
-    except subprocess.TimeoutExpired:
-        return 1, "ERROR: Command timed out (120s)\n", ""
-    except FileNotFoundError:
-        return 1, f"ERROR: Command not found: {cmd[0]}\n", ""
-
-
-def _capture_or_replay(tokens: list[str]) -> str | int:
-    rc, stdout, stderr = _run_capture_text([*_bwave_cmd(), *tokens])
-    if rc != 0:
-        if stdout:
-            sys.stdout.write(stdout)
-        if stderr:
-            sys.stderr.write(stderr)
-        return rc
-    return stdout
-
-
-def _single_positional(rest: list[str]) -> str | None:
-    if len(rest) == 1 and not rest[0].startswith("-"):
-        return rest[0]
-    if len(rest) == 2 and rest[0] == "--":
-        return rest[1]
-    return None
-
-
-def _run_meta_command(tokens: list[str]) -> int | None:
-    """Intercept agent-facing ``skill`` and ``docs`` commands when ``waveform-view`` is on."""
-    if not _waveform_view_active():
-        return None
-    if tokens in (["skill"], ["skill", "--"]):
-        out = _capture_or_replay(tokens)
-        if isinstance(out, int):
-            return out
-        _safe_print(gui_guidance.render_skill(out).rstrip("\n"))
-        return 0
-    if (
-        tokens[:2] == ["docs", "show"]
-        and (raw_topic := _single_positional(tokens[2:])) is not None
-    ):
-        topic = raw_topic.removesuffix(".md")
-        if topic == "commands/gui":
-            _safe_print(gui_guidance.COMMANDS_GUI_DOC_WAVEFORM_VIEW.rstrip("\n"))
-            return 0
-        if topic == "commands/overview":
-            out = _capture_or_replay(tokens)
-            if isinstance(out, int):
-                return out
-            _safe_print(gui_guidance.render_overview_doc(out).rstrip("\n"))
-            return 0
-    if tokens[:2] == ["docs", "search"] and (query := _single_positional(tokens[2:])) is not None:
-        out = _capture_or_replay(tokens)
-        if isinstance(out, int):
-            return out
-        overview_text: str | None = None
-        if gui_guidance.overview_search_needs_doc(out, query):
-            ov = _capture_or_replay(["docs", "show", "commands/overview"])
-            if isinstance(ov, int):
-                return ov
-            overview_text = ov
-        rendered = gui_guidance.render_docs_search(out, query, overview_text=overview_text)
-        _safe_print(rendered.rstrip("\n"))
-        return 0
-    return None
 
 
 # ---------------------------------------------------------------------------
@@ -1583,7 +1449,7 @@ Setup:
   register           Register a trace file or sim directory as @ALIAS
 
 Viewing:
-  gui                Check a waveform selection (no viewer for now)
+  gui                Build a scoped Waveform Viewer URL for T3 Code's preview panel
 
 Trace commands:
   list               Signal tree with bit widths
@@ -1643,9 +1509,7 @@ def version_line() -> str:
 
 def _show_top_help() -> None:
     """Print the real wrapper entrypoints instead of argparse's stale subset."""
-    _safe_print(
-        gui_guidance.render_top_help(_TOP_HELP_TEXT, waveform_view=_waveform_view_active())
-    )
+    _safe_print(_TOP_HELP_TEXT)
     sys.exit(0)
 
 
@@ -1661,11 +1525,20 @@ def _safe_print(text: str) -> None:
             print(encoded.decode(sys.stdout.encoding or "utf-8", errors="replace"))
 
 
-def _build_parser(*, waveform_view: bool = False) -> argparse.ArgumentParser:
+_GUI_SUMMARY = "Build a scoped Waveform Viewer URL for T3 Code's preview panel"
+_GUI_TIME_HELP = (
+    "Time range to bracket; same time tokens as query -t "
+    "(cycles, Nc/Nt/Nns..., markers); requires --signals or --group; "
+    "either end may be omitted"
+)
+_GUI_CURSOR_HELP = (
+    "Place the cursor at time T (same time tokens; requires --signals or --group); "
+    "an error when past the end of the trace"
+)
+
+
+def _build_parser() -> argparse.ArgumentParser:
     """Build the bwave CLI argument parser."""
-    gui_help = gui_guidance.gui_parser_help(
-        waveform_view=waveform_view, flag_off_epilog=_GUI_EPILOG
-    )
     parser = argparse.ArgumentParser(
         prog="bwave",
         description="RTL debug helper: query waveform stores (.fst format)",
@@ -1674,7 +1547,7 @@ def _build_parser(*, waveform_view: bool = False) -> argparse.ArgumentParser:
 Wrapper commands:
   register   Register a trace file/dir under an alias (for use as @ALIAS)
   markers    Manage named markers (cycles) on a registered trace
-  gui        {gui_help.summary}
+  gui        {_GUI_SUMMARY}
   query      Query a trace (default if first arg isn't a wrapper command)
 
 Query subcommands (forwarded to the bwave binary — see `bwave query --help`):
@@ -1734,9 +1607,9 @@ Quick start:
 
     p_gui = sub.add_parser(
         "gui",
-        help=gui_help.summary,
+        help=_GUI_SUMMARY,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=gui_help.epilog,
+        epilog=_GUI_EPILOG,
     )
     p_gui.add_argument(
         "target",
@@ -1763,9 +1636,8 @@ Quick start:
         help="Select GLOB as a named signal group (repeatable; "
         "repeat NAME to add patterns; optional %%b/%%h/%%d and @red/@blue/@green)",
     )
-    p_gui.add_argument("-t", "--time", metavar="START:END", help=gui_help.time)
-    p_gui.add_argument("--cursor", metavar="T", help=gui_help.cursor)
-    p_gui.add_argument("--append", action="store_true", help=gui_help.append)
+    p_gui.add_argument("-t", "--time", metavar="START:END", help=_GUI_TIME_HELP)
+    p_gui.add_argument("--cursor", metavar="T", help=_GUI_CURSOR_HELP)
     p_gui.add_argument(
         "--no-clock", action="store_true", help="Do not add the trace's clock to the selection"
     )
@@ -1829,20 +1701,24 @@ Examples:
 """
 
 _GUI_EPILOG = """
-Booley has no waveform viewer for now: `gui` resolves its target and its
-selection, reports any error in them, and then exits non-zero with that
-message. To read values, use `signal`/`find`/`value`/`stats`.
+`bwave gui` prints a Waveform Viewer URL served by the Sandbox's Dashboard.
+Open that URL with T3 Code's `preview_open` when that MCP tool is offered.
+Otherwise, give the engineer the link and say it opens only in
+T3 Code's preview panel, because the server listens on the Sandbox's loopback
+and the host's browser cannot reach it. To change a view, repeat the full selection.
+To read values directly, use `signal`/`find`/`value`/`stats`.
 
-The target resolves exactly like `query`: `@ALIAS` uses a registered
-session, an explicit path is used as-is, no argument means the latest
-registered trace. A sim directory is accepted like `register` (finds
-.fst, falls back to .vcd).
+The target resolves like `query`: `@ALIAS` uses a registered session, an
+explicit `.fst` path is used directly, an explicit `.vcd` path is converted to
+a cached `.fst` store, and no argument means the latest registered trace.
+A sim directory is accepted like `register` (finds `.fst`, falls back to `.vcd`).
 
-Selection: --signals / --group select signals by glob (GLOB[%RADIX][@COLOR]
-with %b, %h or %d and @red, @blue or @green), --time START:END and --cursor T
-take the same tokens as `query -t`. A glob that matches nothing is an error
-when nothing matches at all and a WARNING otherwise; a selection larger than
---max-signals is an error.
+Selection: omitting `--signals` and `--group` opens a default view of top-level
+signals. `--signals` / `--group` select signals by glob (`GLOB[%RADIX][@COLOR]`
+with `%b`, `%h`, or `%d` and `@red`, `@blue`, or `@green`). The detected clock is
+added automatically unless `--no-clock` is given; combined expansion is capped by
+`--max-signals` (and the 256-row ceiling). `--time START:END` and `--cursor T`
+take the same tokens as `query -t` and require `--signals` or `--group`.
 """
 
 _KNOWN_COMMANDS = ("register", "markers", "gui", "-h", "--help", "--version", "-V")
@@ -1908,7 +1784,7 @@ def main() -> None:
         cmd_query(ns)
         return
 
-    parser = _build_parser(waveform_view=_waveform_view_active())
+    parser = _build_parser()
     args = parser.parse_args()
     {"register": cmd_register, "markers": cmd_markers, "gui": cmd_gui, "query": cmd_query}[
         args.command

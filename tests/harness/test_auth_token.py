@@ -514,7 +514,7 @@ def test_uninitialized_nested_checkout_is_not_adopted_as_ancestor_project(tmp_pa
 
 @pytest.fixture
 def auth_project(home, monkeypatch):
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     (home / "config").mkdir(mode=0o700)
     project = home / "project"
@@ -717,25 +717,6 @@ class TestAuthReseed:
         assert rc == 0
         for text in expected:
             assert text in output
-        assert "can no longer revoke" not in output
-
-    def test_codex_store_reads_the_policy_of_the_trusted_booley_dir(
-        self, auth_project, isolated_home, monkeypatch, capsys
-    ):
-        (auth_project / ".booley" / "booley.toml").write_text(
-            '[agent]\ndefault = "codex"\nauth = "api_key"\n'
-        )
-        trusted = isolated_home / "trusted-data"
-        trusted.mkdir()
-        (trusted / "booley.toml").write_text('[agent]\ndefault = "codex"\nauth = "subscription"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(trusted))
-        _auth_reseed_boundaries(auth_project, monkeypatch)
-
-        rc = _auth_stdin(monkeypatch, auth_project, app=auth_token.APP_CODEX)
-
-        output = " ".join(capsys.readouterr().out.split())
-        assert rc == 0
-        assert "auth policy 'subscription' does not use the stored credential" in output
         assert "can no longer revoke" not in output
 
     def test_clear_never_runs_full_bootstrap(self, auth_project, monkeypatch, capsys):

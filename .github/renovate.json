@@ -23,8 +23,7 @@
     "booley-runtime-base",
     "booley-substrate",
     "booley-standard-substrate",
-    "booley-project-parent",
-    "booley-layout-parent"
+    "booley-project-parent"
   ],
   "lockFileMaintenance": {
     "enabled": false
@@ -334,7 +333,7 @@
       "enabled": false
     },
     {
-      "description": "Noise: the VS Code engines range is a compatibility floor, not a pin.",
+      "description": "Noise: an engines range is a compatibility floor, not a pin.",
       "matchDepTypes": ["engines"],
       "enabled": false
     },

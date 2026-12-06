@@ -61,19 +61,18 @@ def _point(
     }
 
 
-def _waiver(waiver_id: str) -> dict[str, object]:
+def _waiver(point_id: str) -> dict[str, object]:
     return {
         "kind": "waived",
         "reason": "unreachable",
-        "waiver_id": waiver_id,
         "waiver_file": "coverage/waivers.toml",
         "waiver_fingerprint": "sha256:" + "8" * 64,
         "provenance": {
+            "waiver_file": "coverage/waivers.toml",
+            "point_id": point_id,
+            "target": None,
+            "reason": "unreachable",
             "justification": "Reset prevents this state",
-            "approved_by": "reviewer",
-            "approved_at": "2026-09-10T08:00:00Z",
-            "approval_ref": "review:42",
-            "proof": {"kind": "formal", "reference": "proof:counter"},
         },
     }
 
@@ -92,7 +91,7 @@ def _mixed_points() -> list[dict[str, object]]:
         _point("rtl/b.sv", 1, "branch", {"outcome": "if"}),
         _point("rtl/b.sv", 6, "line", {"basic_block": ""}),
         _point("rtl/a.sv", 2, "line", {"basic_block": 9}, hits=hit),
-        _point("rtl/a.sv", 31, "line", {"basic_block": 4}, disposition=_waiver("waiver:a")),
+        _point("rtl/a.sv", 31, "line", {"basic_block": 4}, disposition=_waiver("cp1:waived")),
         _point("rtl/b.sv", 9, "branch", {"outcome": "if"}, disposition=_waiver("waiver:b")),
         _point("tb/tb.sv", 4, "line", {"basic_block": 2}, disposition={"kind": "unscored"}),
     ]
@@ -402,12 +401,11 @@ def _checkout(root: Path) -> None:
     (root / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
 
 
-def _flag_on_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A flag-on Project at *root* and a record collected from its ``rtl/a.sv``."""
+def _waiver_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A Project at *root* and a record collected from its ``rtl/a.sv``."""
     _checkout(root)
     (root / ".booley").mkdir()
-    # Written directly: the feature_flags fixture would hide a missing registration.
-    (root / ".booley/booley.toml").write_bytes(b'[features]\nenable = ["coverage-waivers-v2"]\n')
+    (root / ".booley/booley.toml").write_bytes(b"")
     (root / "rtl").mkdir()
     (root / "rtl/a.sv").write_bytes(_RTL)
     points = [
@@ -431,7 +429,7 @@ def test_waiver_entries_paste_into_a_waiver_file_the_reader_accepts(
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    path = _flag_on_project(project, monkeypatch)
+    path = _waiver_project(project, monkeypatch)
     if selection == "booley_dir_env":  # an unrelated checkout whose rtl/a.sv differs
         _checkout(tmp_path / "other")
         (tmp_path / "other/rtl").mkdir()
@@ -460,7 +458,7 @@ def test_waiver_entries_paste_into_a_waiver_file_the_reader_accepts(
 
 
 def test_waiver_entries_mark_a_changed_source_unavailable(tmp_path, monkeypatch, capsys) -> None:
-    path = _flag_on_project(tmp_path, monkeypatch)
+    path = _waiver_project(tmp_path, monkeypatch)
     (tmp_path / "rtl/a.sv").write_bytes(_RTL + b"// edited\n")
 
     code, out, err = _run(monkeypatch, capsys, str(path), "--waiver-entries")
@@ -475,22 +473,12 @@ def test_waiver_entries_mark_a_changed_source_unavailable(tmp_path, monkeypatch,
     assert (code, out.splitlines().count(unavailable)) == (0, 2)
 
 
-def test_waiver_entries_option_needs_the_flag(tmp_path, monkeypatch, capsys) -> None:
-    path = persist_record(tmp_path)
-    monkeypatch.chdir(tmp_path)
-
-    code, out, err = _run(monkeypatch, capsys, str(path), "--waiver-entries")
-
-    assert (code, out) == (2, "")
-    assert "unrecognized arguments: --waiver-entries" in err
-
-
 def test_waiver_entries_without_a_provable_project_is_an_error(
     tmp_path, monkeypatch, capsys
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
-    path = _flag_on_project(project, monkeypatch)
+    path = _waiver_project(project, monkeypatch)
     shared = tmp_path / "shared"
     (project / ".booley").rename(shared)
     monkeypatch.chdir(tmp_path)
@@ -502,102 +490,8 @@ def test_waiver_entries_without_a_provable_project_is_an_error(
     assert err.startswith("ERROR: Cannot determine Project Root from Booley Directory")
 
 
-def _approvals(source: str, source_sha256: str, point: dict[str, object]) -> bytes:
-    """One approval-record waiver file of *source* with one approval of *point*."""
-    return (
-        'schema = "booley.coverage-waivers/v1"\n'
-        f'source = "{source}"\nsource_sha256 = "{source_sha256}"\n\n'
-        f'[[approval]]\nid = "old-1"\ntarget = "acme:demo:counter:1#sim_0"\n'
-        f'point_id = "{point["id"]}"\nreason = "excluded"\njustification = "Reserved."\n'
-        'approved_by = "owner"\napproved_at = "2026-08-31T09:00:00Z"\napproval_ref = "CR-1"\n'
-    ).encode()
+def test_coverage_help_lists_waiver_commands_without_flags(tmp_path, monkeypatch, capsys) -> None:
+    _waiver_project(tmp_path, monkeypatch)
 
-
-def _approval_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A flag-on Project whose waiver directory holds ``rtl/a.sv.toml``; returns it."""
-    _flag_on_project(root, monkeypatch)
-    with (root / ".booley/booley.toml").open("ab") as config:
-        config.write(
-            b'[coverage.waivers]\nanchor = "project_data_repository"\n'
-            b'directory = "coverage-waivers"\n'
-        )
-    waivers = root / ".booley/coverage-waivers"
-    (waivers / "rtl").mkdir(parents=True)
-    point = _point("rtl/a.sv", 2, "line", {"basic_block": 0})
-    (waivers / "rtl/a.sv.toml").write_bytes(_approvals("rtl/a.sv", content_digest(_RTL), point))
-    return waivers
-
-
-@pytest.mark.parametrize("flag", ["on", "off"])
-def test_convert_waivers_exists_only_with_the_flag(
-    tmp_path, monkeypatch, capsys, flag: str
-) -> None:
-    _flag_on_project(tmp_path, monkeypatch)
-    # With the flag on first, so that its absence below cannot pass vacuously.
     assert "convert-waivers" in _booley(monkeypatch, capsys, "coverage", "--help")[1]
-    if flag == "on":
-        return
-    (tmp_path / ".booley/booley.toml").write_bytes(b"")
-
-    assert "convert-waivers" not in _booley(monkeypatch, capsys, "coverage", "--help")[1]
-    code, out, err = _booley(monkeypatch, capsys, "coverage", "convert-waivers")
-    assert (code, out) == (2, "")
-    assert "invalid choice: 'convert-waivers'" in err
-
-
-def test_convert_waivers_converts_once(tmp_path, monkeypatch, capsys) -> None:
-    waivers = _approval_project(tmp_path, monkeypatch)
-    point = _point("rtl/b.sv", 5, "line", {"basic_block": 3})
-    (waivers / "rtl/b.sv.toml").write_bytes(_approvals("rtl/b.sv", "sha256:" + "6" * 64, point))
-    (waivers / "proofs").mkdir()
-    (waivers / "proofs/a.md").write_bytes(b"argument\n")
-
-    code, out, err = _booley(monkeypatch, capsys, "coverage", "convert-waivers")
-
-    assert (code, err) == (0, ""), err
-    assert out.splitlines() == [
-        "converted rtl/a.sv.toml: 1 carried, 0 dropped",
-        "dropped rtl/b.sv.toml approval old-1: RTL file is missing",
-        f'  point_id = "{point["id"]}"',
-        '  target = "acme:demo:counter:1#sim_0"',
-        '  reason = "excluded"',
-        '  justification = "Reserved."',
-        "deleted rtl/b.sv.toml: no entry carried",
-        "proof file no longer used: proofs/a.md",
-        "1 waiver file rewritten and 1 deleted in coverage-waivers: 1 entry carried, 1 dropped.",
-    ]
-    converted = (waivers / "rtl/a.sv.toml").read_bytes()
-    assert _booley(monkeypatch, capsys, "coverage", "convert-waivers") == (
-        0,
-        "No approval-record waiver files to convert in coverage-waivers.\n"
-        "proof file no longer used: proofs/a.md\n",
-        "",
-    )
-    assert (waivers / "rtl/a.sv.toml").read_bytes() == converted
-
-
-@pytest.mark.parametrize("case", ["toml", "incomplete", "mirror", "directory"])
-def test_convert_waivers_writes_nothing_on_a_bad_input(
-    tmp_path, monkeypatch, capsys, case: str
-) -> None:
-    waivers = _approval_project(tmp_path, monkeypatch)
-    before = (waivers / "rtl/a.sv.toml").read_bytes()
-    named = "rtl/z.sv.toml"
-    if case == "toml":
-        (waivers / named).write_bytes(b"not = [toml")
-    elif case == "incomplete":
-        point = _point("rtl/z.sv", 1, "line", {"basic_block": 0})
-        document = _approvals("rtl/z.sv", content_digest(_RTL), point)
-        (waivers / named).write_bytes(document.replace(b'justification = "Reserved."\n', b""))
-    elif case == "mirror":
-        (waivers / named).write_bytes(before)
-    else:
-        config = tmp_path / ".booley/booley.toml"
-        config.write_bytes(config.read_bytes().replace(b'"coverage-waivers"', b'"absent"'))
-        named = "waiver directory absent (project_data_repository) is missing"
-
-    code, out, err = _booley(monkeypatch, capsys, "coverage", "convert-waivers")
-
-    assert named in err, err
-    assert (code, out) == (2, "")
-    assert (waivers / "rtl/a.sv.toml").read_bytes() == before
+    assert "--waiver-entries" in _booley(monkeypatch, capsys, "coverage", "uncovered", "--help")[1]

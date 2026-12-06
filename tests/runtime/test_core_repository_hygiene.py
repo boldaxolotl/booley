@@ -166,30 +166,6 @@ targets:
     _assert_state_repo_judges(tmp_path, tmp_path / ".booley")
 
 
-def test_core_files_tracked_judges_relocated_state_repo(tmp_path):
-    """#2917: files under a relocated (two-component) Booley Directory are judged by
-    that directory's own repo, not the host's."""
-    _git(tmp_path, "init", "-q")
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "tools/booley"\n', encoding="utf-8")
-    state_dir = tmp_path / "tools" / "booley"
-    state_cores = state_dir / "cores"
-    _write(state_cores / "fw" / "boot.hex", "00\n")
-    _write_core(
-        state_cores,
-        """\
-CAPI=2:
-name: ::demo-booley:0
-filesets:
-  fw:
-    files:
-      - fw/boot.hex: {file_type: user, copyto: boot.hex}
-targets:
-  sim: {flow: sim, filesets: [fw]}
-""",
-    )
-    _assert_state_repo_judges(tmp_path, state_dir)
-
-
 def _readmem_repo(root: Path) -> None:
     """A repo whose TB boots via $readmemh from a memory image NOT in any .core."""
     _git(root, "init", "-q")

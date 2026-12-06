@@ -50,6 +50,7 @@ from booley.audit.doctor_waivers import (
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
 from booley.config.feature_flags import feature_enabled, readable_features
+from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import (
     GATEWAY_AUTH,
     GATEWAY_EFFORT_ENV,
@@ -62,6 +63,14 @@ from booley.config.gateway import (
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
 from booley.core import docker_cli
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    contains,
+    is_main_checkout,
+    resolve_authoritative_booley_dir,
+    resolve_checkout_booley_dir,
+    resolve_common_booley_dir,
+)
 from booley.core.booley_dir_parts import (
     RETIRED_GOALS_DIR,
     RETIRED_GOALSETS_DIR,
@@ -77,9 +86,16 @@ from booley.core.boundary import (
     require_str,
     require_str_value,
 )
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.host_shell import quote_arg
-from booley.core.sandbox_layout import CHROME_VERSION_RECORD, T3_BROWSER_VERSION_RECORD, WORK_DIR
-from booley.flows import execution, runtime_reality, target_test_plan_inspection
+from booley.core.sandbox_layout import (
+    CHROME_VERSION_RECORD,
+    PROJECT_DATA_MOUNT_PATH,
+    T3_BROWSER_VERSION_RECORD,
+    WORK_DIR,
+)
+from booley.core.timefmt import format_duration
+from booley.flows import runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
 from booley.flows.invocation import default_timeout_ms
@@ -133,18 +149,6 @@ from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
 from booley.runtime import project_image as pi
 from booley.runtime.agent_errors import ModelUnavailableError
-from booley.runtime.booley_dir import (
-    BOOLEY_DIR_NAME,
-    contains,
-    is_main_checkout,
-    own_booley_dir,
-    own_booley_dir_repo_path,
-    resolve_authoritative_booley_dir,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-    sandbox_booley_dir,
-)
-from booley.runtime.checkout_role import SourceCheckoutProjectError
 from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
 from booley.runtime.image_lifecycle import ImageLifecycleError, ProjectImageScope
 from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
@@ -154,10 +158,9 @@ from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS, Attachment, unknown_sandbox_steps
+from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.session_argv import exec_argv
 from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
-from booley.runtime.timefmt import format_duration
 from booley.runtime.worktree_evidence import untracked_common_paths
 from booley.runtime.worktree_snapshot import unclassified_paths
 from booley.targets.catalog import TargetCatalog
@@ -781,23 +784,23 @@ def _create_reporter(
     return reporter
 
 
-def _booley_dir_pin_failure(
+def _booley_dir_link_failure(
     project_root: Path, profile: _DoctorProfile, *, verbose: bool, concise: bool
 ) -> DoctorRunResult | None:
-    """Report an untrusted linked Booley Directory entry as the only finding.
+    """Report a symlinked Booley Directory entry as the only finding.
 
     Every later check would follow the link, so Doctor stops after this FAIL.
     """
-    from booley.core.booley_dir_pin import BooleyDirPinError, require_pinned_entry
+    from booley.core.booley_layout import SymlinkedBooleyDirError
 
-    try:
-        require_pinned_entry(project_root)
-    except BooleyDirPinError as exc:
-        waivers = DoctorWaivers.empty(project_root / BOOLEY_DIR_NAME / WAIVER_FILENAME)
-        reporter = _Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
-        reporter.fail_(exc.detail, exc.remedy, check_id="project.booley-dir-pin")
-        return reporter.result(reporter.finish())
-    return None
+    entry = project_root / BOOLEY_DIR_NAME
+    if not entry.is_symlink():
+        return None
+    exc = SymlinkedBooleyDirError(entry)
+    waivers = DoctorWaivers.empty(entry / WAIVER_FILENAME)
+    reporter = _Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
+    reporter.fail_(exc.detail, exc.remedy, check_id="project.booley-dir-link")
+    return reporter.result(reporter.finish())
 
 
 def record_manual_result(
@@ -829,15 +832,19 @@ def record_manual_result(
 
 def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
     """Run setup health checks."""
+    from booley.core.booley_dir import require_supported_layout
     from booley.core.booley_layout import (
+        BOOLEY_DIR_NAME,
         BooleyLayoutError,
-        require_current_layout,
-        validate_environment,
+        SymlinkedBooleyDirError,
     )
 
     try:
-        validate_environment()
-        require_current_layout(project_root)
+        require_supported_layout(project_root)
+    except SymlinkedBooleyDirError as exc:
+        if not (project_root / BOOLEY_DIR_NAME).is_symlink():
+            print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
+            return 2
     except BooleyLayoutError as exc:
         print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
         return 2
@@ -872,9 +879,11 @@ def run_doctor_result(
     concise = getattr(args, "concise", False)
     deep = getattr(args, "deep", False)
     profile = _DoctorProfile.from_args(args)
-    pin_failure = _booley_dir_pin_failure(project_root, profile, verbose=verbose, concise=concise)
-    if pin_failure is not None:
-        return pin_failure
+    link_failure = _booley_dir_link_failure(
+        project_root, profile, verbose=verbose, concise=concise
+    )
+    if link_failure is not None:
+        return link_failure
     reporter = _create_reporter(project_root, profile=profile, verbose=verbose, concise=concise)
     _note_linked_worktree(project_root, reporter)
     report_progress = progress or (lambda _message: None)
@@ -1049,7 +1058,8 @@ def _run_project_phase(
 ) -> tuple[str | None, ProjectAudit | None]:
     """Run host, config, Git, and leftover-directory checks."""
     _section("Host checks")
-    host = host_diagnostics.inspect_host(project_root)
+    sandbox_root = runtime_context.linked_worktree_owner(project_root) or project_root
+    host = host_diagnostics.inspect_host(project_root, sandbox_root=sandbox_root)
     reporter.diagnostics(host.report)
     docker_exe = host.docker_exe
     loaded = readiness.load_project(project_root)
@@ -1061,7 +1071,6 @@ def _run_project_phase(
     _check_legacy_source_stashes(project_root, reporter)
     _check_goal_leftovers(common_dir, booley_dir, reporter)
     _check_job_logs_leftover(common_dir, reporter)
-    _check_booley_dir_link(project_root, reporter)
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
@@ -1152,17 +1161,17 @@ def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> N
     its commits read the copy's live files instead of versioned ones.
     """
     from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.directory_migration_git import primary_checkout
+    from booley.runtime.primary_checkout import primary_checkout
 
-    local = own_booley_dir(project_root)
-    is_copy = local.is_dir() and not local.is_symlink() and not (local / ".git").exists()
+    local = Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
+    is_copy = local.is_dir() and not (local / ".git").exists()
     if not (project_root / ".git").is_file() or not is_copy:
         return
     try:
         primary = primary_checkout(project_root)
     except (BooleyLayoutError, OSError, subprocess.TimeoutExpired):
         return  # Git layout problems are reported by the Git state checks.
-    versioned = own_booley_dir(primary)
+    versioned = primary / BOOLEY_DIR_NAME
     if primary == project_root.resolve() or not project_repositories.is_standalone_git_repository(
         versioned
     ):
@@ -1262,7 +1271,7 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
     it. Paths Git tracks there arrive by checkout and are not reported.
     """
     from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.directory_migration_git import primary_checkout
+    from booley.runtime.primary_checkout import primary_checkout
     from booley.runtime.worktrees import list_worktrees
 
     try:
@@ -1286,21 +1295,13 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
     scanned = 0
     warned = False
     for entry in linked:
-        try:
-            booley_dir = own_booley_dir(entry.path)
-        except BooleyLayoutError:
-            continue  # A retired layout in that worktree is not this scan's finding.
-        if (
-            not booley_dir.is_relative_to(entry.path)
-            or booley_dir.is_symlink()
-            or not booley_dir.is_dir()
-            or booley_dir.resolve() == main_dir
-        ):
+        booley_dir = entry.path / BOOLEY_DIR_NAME
+        if not booley_dir.is_dir() or booley_dir.resolve() == main_dir:
             continue
         try:
             untracked = untracked_common_paths(entry.path, booley_dir)
         except FileNotFoundError:
-            continue  # A baseline worktree removed while scanning.
+            continue  # A linked worktree removed while scanning.
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or "").strip() or f"git exited {exc.returncode}"
             reporter.skip_(f"Common Booley State in {booley_dir} skipped - {detail}")
@@ -1438,20 +1439,6 @@ def _check_job_logs_leftover(main_booley_dir: Path | None, reporter: _Reporter) 
     )
 
 
-def _check_booley_dir_link(project_root: Path, reporter: _Reporter) -> None:
-    """Warn that a symlinked Booley Directory entry is deprecated (#6372)."""
-    entry = project_root / BOOLEY_DIR_NAME
-    if not entry.is_symlink():
-        return
-    _warning_sink(reporter.warn_, "project.booley-dir-link")(
-        f"{entry} is a symlink to {os.path.realpath(entry)}; a symlinked "
-        f"{BOOLEY_DIR_NAME} is deprecated and a coming minor release refuses it",
-        "on the host, remove the link; move its target to .booley at the Project Root, or, "
-        "if the target is its own Git repository, clone that repository there as a "
-        "Versioned Booley Directory; rerun `booley init`; then recreate a running Sandbox",
-    )
-
-
 def _check_upgrade_review(booley_dir: Path | None, reporter: _Reporter) -> None:
     """Observe the running version and render its durable review status."""
     if booley_dir is None:
@@ -1488,13 +1475,7 @@ def _run_runtime_phase(
         )
         reporter.diagnostics(readiness.inspect_worktree_portability(request))
     _check_runtime_location(
-        docker_exe,
-        sandbox_image,
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        reporter.fail_,
-        checkout=checkout,
+        docker_exe, sandbox_image, reporter.pass_, reporter.warn_, reporter.skip_, reporter.fail_
     )
     _check_sandbox_memory(sandbox, reporter.pass_, reporter.warn_, reporter.skip_, reporter.note_)
     _check_sandbox_swap(
@@ -1791,7 +1772,8 @@ def _check_worktree_core_shadow_guard(
 ) -> None:
     """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of scan.
 
-    Goal / baseline git worktrees under ``.booley/`` are full
+    Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and leftover
+    ``worktrees/`` or ``.baseline-wt-*`` checkouts from older releases) are full
     checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
     stale copy shadows the source at the Project Root in FuseSoC's recursive
     ``--cores-root`` scan — silently building the worktree's RTL, not ``/work``'s.
@@ -1844,12 +1826,9 @@ def _check_worktree_core_shadow_guard(
 # Both runtime-marker failures share one fix: the marker is baked by
 # the sandbox image build, and the derived-image drift gotcha means the base
 # rebuild alone silently leaves per-project images stale.
-def _runtime_marker_fix(checkout: Path | None) -> str:
-    """The recreate steps for an image without the marker, as read from *checkout*."""
-    return (
-        "the image predates the Sandbox runtime marker; recreate the Sandbox: "
-        f"{unknown_sandbox_steps(checkout)}"
-    )
+_RUNTIME_MARKER_FIX = (
+    f"the image predates the Sandbox runtime marker; recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"
+)
 
 
 _HAND_WRITTEN_MARKER_FIX = (
@@ -2077,8 +2056,6 @@ def _check_runtime_location(
     _warn: Check,
     _skip: Check,
     _fail: Fail,
-    *,
-    checkout: Path | None,
 ) -> None:
     """ADR 0028: runtime detection must be authoritative on both sides.
 
@@ -2104,9 +2081,7 @@ def _check_runtime_location(
                 )
             )
         _check_host_agent_session(_pass)
-        _check_image_bakes_runtime_marker(
-            docker_exe, sandbox_image, _pass, _warn, _skip, checkout=checkout
-        )
+        _check_image_bakes_runtime_marker(docker_exe, sandbox_image, _pass, _warn, _skip)
         return
 
     if os.environ.get("BOOLEY_CONTAINER") == "1":
@@ -2115,7 +2090,7 @@ def _check_runtime_location(
         _warn(
             "container detected only via the /.dockerenv fallback — "
             f"BOOLEY_CONTAINER=1 is missing; "
-            f"{_HAND_WRITTEN_MARKER_FIX if runtime_context.in_hand_written_sandbox() else _runtime_marker_fix(None)}"
+            f"{_HAND_WRITTEN_MARKER_FIX if runtime_context.in_hand_written_sandbox() else _RUNTIME_MARKER_FIX}"
         )
     _check_slot_store_writable(_pass, _fail)
 
@@ -2163,13 +2138,7 @@ def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
 
 
 def _check_image_bakes_runtime_marker(
-    docker_exe: str | None,
-    sandbox_image: str,
-    _pass: Check,
-    _warn: Check,
-    _skip: Check,
-    *,
-    checkout: Path | None,
+    docker_exe: str | None, sandbox_image: str, _pass: Check, _warn: Check, _skip: Check
 ) -> None:
     """Host-side runtime check: the image must bake the marker."""
     _warn = _warning_sink(_warn, "sandbox.runtime-marker", subject=sandbox_image)
@@ -2191,9 +2160,7 @@ def _check_image_bakes_runtime_marker(
     if "BOOLEY_CONTAINER=1" in env_list:
         _pass(f"{sandbox_image} bakes BOOLEY_CONTAINER=1 (runtime marker)")
     else:
-        _warn(
-            f"{sandbox_image} does not bake BOOLEY_CONTAINER=1 — {_runtime_marker_fix(checkout)}"
-        )
+        _warn(f"{sandbox_image} does not bake BOOLEY_CONTAINER=1 — {_RUNTIME_MARKER_FIX}")
 
 
 # Shown wherever a Claude session cannot grade the gateway it was deliberately kept from.
@@ -3633,7 +3600,9 @@ def _run_project_checks(
 
     _check_ticket_leftovers(project.common_booley_dir, reporter.warn_)
     _check_unclassified_paths(project.booley_dir, project.common_booley_dir, reporter)
-    _check_handle_map_size(project.common_booley_dir, project.project_root, reporter.warn_)
+    _check_handle_map_size(
+        project.common_booley_dir, (sandbox or project).project_root, reporter.warn_
+    )
     _check_project_gitignore(
         project.booley_dir,
         project.common_booley_dir,
@@ -3771,37 +3740,20 @@ def _check_leftover_guidance(booley_dir: Path, _warn: Check) -> None:
         warning(f"leftover Ticket guidance in {path}", fix)
 
 
-_HANDLE_MAP_VSCODE = (
-    "stop the Sandbox through Dev Containers, then reopen the folder in the container"
-)
-
-
 def _handle_map_restart(project_root: Path) -> str:
     """Name the smallest step that restarts the MCP server, which prunes handles at start.
 
     The server starts from ``postStartCommand``, so stopping and resuming the
-    container restarts it. ``booley session down`` would remove a headless
-    container, and refuses a running VS Code one, so neither owner is told to
-    run it. Inside the Sandbox, or when the owner cannot be found, both steps
-    are named.
+    container restarts it without removing the Sandbox container (as
+    ``booley session down`` would).
     """
-    attachment = None
-    if not runtime_context.inside_session_runtime():
-        try:
-            attachment = session_runtime.sandbox_attachment(project_root)
-        except session_runtime.SessionError:
-            attachment = None
-    if attachment is Attachment.VSCODE:
-        return _HANDLE_MAP_VSCODE
-    if attachment is Attachment.HEADLESS:
-        name = quote_arg(session_runtime.session_container_name(project_root))
-        return f"run `docker stop {name}`, then `booley session up` on the host"
     if runtime_context.in_hand_written_sandbox():
         return "stop this Sandbox, then start it again"
-    return (
-        f"in VS Code, {_HANDLE_MAP_VSCODE}; headless, stop the Sandbox container "
-        "with `docker stop`, then run `booley session up` on the host"
-    )
+    if runtime_context.inside_session_runtime():
+        return "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
+    owner = runtime_context.linked_worktree_owner(project_root) or project_root
+    name = quote_arg(session_runtime.session_container_name(owner))
+    return f"run `docker stop {name}`, then `booley session up` on the host"
 
 
 def _check_handle_map_size(booley_dir: Path, project_root: Path, _warn: Check) -> None:
@@ -5666,7 +5618,7 @@ def _run_one_selftest(
 
 def _flow_enabled(project: ProjectAudit, flow_name: str) -> bool:
     """Return *flow_name*'s enablement from parsed booley.toml."""
-    return execution.flow_enabled_from_config(flow_name, project.booley_toml)
+    return flow_enabled_from_config(flow_name, project.booley_toml)
 
 
 def _fpga_doctor_applicable(project: ProjectAudit) -> bool:
@@ -5717,19 +5669,15 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     the FAIL hint is often read from the host (where the same files sit under
     ``<repo>/.booley/``). For that well-known mount, print the
     repo-relative rendering that resolves on both host and runtime; any other Booley Directory
-    (host default, or an explicit ``[project].dir`` override) is printed as-is.
+    (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
     """
-    if project.booley_dir.as_posix() not in {
-        dc.BOOLEY_DIR_TARGET,
-        sandbox_booley_dir(project.project_root),
-    }:
+    if project.booley_dir.as_posix() not in {dc.BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH}:
         return str(report_dir)
-    own_dir = own_booley_dir_repo_path(project.project_root)
     canonical = contains(report_dir, booley_dir=project.booley_dir)
     if canonical is None:
         return str(report_dir)
     rel = canonical.relative_to(project.booley_dir.resolve())
-    return f"{own_dir}/{rel.as_posix()} (under the Project Root)"
+    return f"{BOOLEY_DIR_NAME}/{rel.as_posix()} (under the Project Root)"
 
 
 def _run_flow_check_subprocess(

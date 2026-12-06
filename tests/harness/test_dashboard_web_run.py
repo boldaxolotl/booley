@@ -254,8 +254,10 @@ def test_run_routes_refuse_unknown_entries_and_missing_parameters(world, route, 
 def test_a_read_that_fails_is_the_problem_not_a_server_error(world, monkeypatch):
     with _client(world) as client:
         none_fit = _get(client, "targets", world.wt, flow="sim")
-        # A Booley Directory the layout rules refuse: the readers raise instead of listing a problem.
-        (world.wt / "booley.toml").write_bytes(b"[project]\ndir = '.booley_project'\n")
+        # Cross-root VLNV collision: both readers raise CoreCollisionError.
+        (world.wt / ".booley" / "cores").mkdir(parents=True, exist_ok=True)
+        for path in (world.wt / "a.core", world.wt / ".booley" / "cores" / "b.core"):
+            path.write_bytes(b"CAPI=2:\nname: acme:ip:dup:1.0\n")
         listing = _get(client, "targets", world.wt, flow="sim")
         tests = _get(client, "tests", world.wt, target="sim_fifo")
         monkeypatch.setattr(launch.Launcher, "form", _crash)

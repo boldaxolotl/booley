@@ -173,21 +173,16 @@ def test_grant_does_not_apply_to_a_copied_project(tmp_path: Path, private_state:
         authority.resolve_grant(copied, "vivado")
 
 
-_RELOCATED = b'[project]\ndir = "tools/booley"\n'
-_RETIRED = b'[project]\ndir = ".booley_project"\n'
-
-
 @pytest.mark.parametrize(
     "directories,config,error",
     [
         ([".git"], None, None),
         ([".booley"], None, None),
-        (["tools/booley"], _RELOCATED, None),
         ([], None, r"no canonical \.git or \.booley"),
-        # A retired directory name makes the Booley Directory lookup raise BooleyLayoutError.
-        ([], _RETIRED, "needs migration"),
+        # A retired directory makes the Booley Directory lookup raise BooleyLayoutError.
+        ([".booley_project"], None, r"Booley 0\.4\.x"),
     ],
-    ids=["git", "booley", "relocated", "unmarked", "retired"],
+    ids=["git", "booley", "unmarked", "retired"],
 )
 def test_grant_requires_a_project_marker(
     tmp_path: Path,

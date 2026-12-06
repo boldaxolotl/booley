@@ -2,7 +2,7 @@
 
 Leaf utilities extracted from :mod:`booley.flows.fpga.flow` (SRP, principle 8):
 the normalized :class:`FpgaMetrics` record plus the metric-detail, delta,
-display, vlogdefine, source-split, and CSV helpers it depends on. No behavior
+display, source-split, and CSV helpers it depends on. No behavior
 change — a pure move + re-export.
 """
 
@@ -136,7 +136,7 @@ class FpgaMetrics:
     failure_output: str = ""
     # Project-relative path of the persisted full run log (route reports + make
     # log/stderr), written on pass AND fail — including baseline runs, which
-    # persist under the Project's baseline work root before the worktree is removed.
+    # persist under the Project's baseline work root before the export is removed.
     log_path: str = ""
     # Work-dir-relative directories holding this run's artifacts (``build``,
     # ``impl``, ``synth``). The report names directories, not a file inventory
@@ -145,6 +145,7 @@ class FpgaMetrics:
     #: Normalized Target recipe used for this exact implementation run.
     recipe_snapshot: dict[str, Any] = field(default_factory=dict)
     recipe_fingerprint: str = ""
+    rtl_source_digest: str = ""
     #: Provenance for the run that produced these artifacts.
     run_evidence: dict[str, Any] = field(default_factory=dict)
     #: Current run consuming a prior producer's cached artifacts.
@@ -225,10 +226,10 @@ class FpgaMetrics:
         )
 
 
-def _metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str, Any]:
+def metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str, Any]:
     """Detail dict for one run's metrics; *baseline* suppresses the pointers.
 
-    A ``--baseline`` run happens inside a throwaway git worktree that is
+    A ``--baseline`` run happens inside a throwaway commit export that is
     deleted on context exit, and its report paths were relativized against
     THAT root — so the same relative string, read back against the real
     Project Root, lands on the CURRENT run's report files. Not a dangling
@@ -236,7 +237,7 @@ def _metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str
     comparison read two copies of the same numbers.
 
     ``log_path`` for baseline runs points at the log persisted under the
-    Project's baseline work root; ``dirs`` points inside the deleted worktree,
+    Project's baseline work root; ``dirs`` points inside the deleted export,
     so the artifact block is suppressed here instead of being filtered key by key.
     """
     pointers: dict[str, Any] = (
@@ -272,13 +273,13 @@ def _metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str
     }
 
 
-def _delta_pct(current: int | float | None, baseline: int | float | None) -> float | None:
+def delta_pct(current: int | float | None, baseline: int | float | None) -> float | None:
     if current is None or baseline is None or baseline == 0:
         return None
     return ((current - baseline) / baseline) * 100.0
 
 
-def _first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) -> list[str]:
+def first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) -> list[str]:
     for cfg in configs:
         metrics = results[cfg]
         if metrics.lut_count is not None and metrics.wns_ns is not None:
@@ -286,28 +287,7 @@ def _first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) ->
     return []
 
 
-def _vlogdefine_args(parameters: Any) -> list[str]:
-    """Map a resolved Target's ``vlogdefine`` params to Verilog define strings.
-
-    A bool-true define becomes a bare ``NAME``; any other concrete value becomes
-    ``NAME=value``; a false/absent default is left undefined (matching Verilog
-    ``ifdef`` semantics — an undefined macro, not ``NAME=0``). These feed
-    :func:`fpga_edam.build_fpga_edam`'s ``defines`` (decision 8), replacing the
-    legacy ``get_config_defines`` lookup.
-    """
-    defines: list[str] = []
-    for name, spec in (parameters or {}).items():
-        if not isinstance(spec, dict) or spec.get("paramtype") != "vlogdefine":
-            continue
-        default = spec.get("default")
-        if default is True:
-            defines.append(str(name))
-        elif default not in (False, None, ""):
-            defines.append(f"{name}={default}")
-    return defines
-
-
-def _resolved_sources(resolved: Any) -> tuple[list[EdamFile], list[Path]]:
+def resolved_sources(resolved: Any) -> tuple[list[EdamFile], list[Path]]:
     """Return a resolved Target's HDL sources and include dirs for Vivado.
 
     Shared by the real Vivado run and the dry-run preview. Sources keep the
@@ -321,7 +301,7 @@ def _resolved_sources(resolved: Any) -> tuple[list[EdamFile], list[Path]]:
     return sources, list(resolved.rtl_include_dirs)
 
 
-def _unique_strings(values: list[Any]) -> list[str]:
+def unique_strings(values: list[Any]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for value in values:

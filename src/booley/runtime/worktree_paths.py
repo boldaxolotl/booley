@@ -10,7 +10,6 @@ from pathlib import Path, PurePosixPath
 from booley.core import sandbox_layout
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
-    own_booley_dir_relative,
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
 )
@@ -22,7 +21,7 @@ class BooleyDirMismatchError(ValueError):
 
 
 def worktree_state_dir(project_root: Path, *, booley_dir: Path | None = None) -> Path:
-    """Return the Booley Directory for worktrees and baselines: *booley_dir*, else the Main one.
+    """Return the Booley Directory for linked worktrees: *booley_dir*, else the Main one.
 
     A checkout-local spelling is used only when it names that same directory.
     """
@@ -103,18 +102,11 @@ def worktree_booley_dir(project_root: Path) -> PurePosixPath:
     """Return the checkout's Booley Directory relative to its root, or refuse worktree creation.
 
     Raises:
-        BooleyDirOutsideCheckoutError: a configured ``[project].dir`` is outside
-            the checkout.
-        BooleyDirMismatchError: ``BOOLEY_DIR`` names any other directory, or a
-            configured ``[project].dir`` does not exist.
+        BooleyDirMismatchError: ``BOOLEY_DIR`` names any other directory.
     """
     root = Path(os.path.normpath(project_root.absolute()))
-    relative = own_booley_dir_relative(root)
+    relative = PurePosixPath(BOOLEY_DIR_NAME)
     own = root / relative
-    # A default ``.booley`` may be absent (creation then has nothing to copy);
-    # a configured one that is missing is a typo that would silently copy nothing.
-    if own != root / BOOLEY_DIR_NAME and not own.is_dir():
-        raise BooleyDirMismatchError(f"Booley Directory {own} does not exist")
     ambient = os.environ.get("BOOLEY_DIR")
     if ambient:
         _require_ambient_booley_dir(own, ambient)

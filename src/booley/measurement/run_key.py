@@ -19,12 +19,10 @@ the Paired Checkout's ``HEAD`` moved in between.
 
 from __future__ import annotations
 
-import tomllib
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from booley.core.booley_dir import BooleyDirOutsideCheckoutError, booley_dir_relative
-from booley.core.boundary import as_dict, as_str
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.runtime.commit_export import versioned_booley_dir
 from booley.runtime.pinned_history import FileCommitError, raw_git, validate_pin
 
@@ -60,36 +58,9 @@ def _in_tree(repository: Path, commit: str, path: str) -> bool:
     return True
 
 
-def _configured_dir_at(repository: Path, commit: str) -> str:
-    """``[project].dir`` from the commit's root ``booley.toml``; ``""`` when absent or unreadable."""
-    try:
-        raw = raw_git(repository, "cat-file", "blob", f"{commit}:booley.toml")
-        config = tomllib.loads(raw.decode("utf-8"))
-    except (FileCommitError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return ""
-    return as_str((as_dict(config.get("project")) or {}).get("dir")) or ""
-
-
-def booley_dir_at(repository: Path, commit: str) -> PurePosixPath:
-    """Where *commit* places the in-tree Booley Directory, relative to the checkout root.
-
-    Raises:
-        BooleyDirOutsideCheckoutError: the commit's ``[project].dir`` is absolute or
-            escapes the checkout.
-    """
-    return booley_dir_relative(_configured_dir_at(repository, commit))
-
-
 def _require_rules_in_commit(repository: Path, commit: str) -> None:
     """Fail unless the commit's own tree holds the Project's ``booley.toml``."""
-    try:
-        place = booley_dir_at(repository, commit)
-    except BooleyDirOutsideCheckoutError as exc:
-        raise RulesNotVersionedError(
-            "rules must be versioned: the Booley Directory is neither in the commit's "
-            f"tree nor its own Git repository ({exc})"
-        ) from exc
-    names = (f"{place.as_posix()}/booley.toml", f"{place.as_posix()}/pipeline.toml")
+    names = (f"{BOOLEY_DIR_NAME}/booley.toml", f"{BOOLEY_DIR_NAME}/pipeline.toml")
     if not any(_in_tree(repository, commit, name) for name in names):
         raise RulesNotVersionedError(
             f"rules must be versioned: {names[0]} is not in commit {commit[:12]}"

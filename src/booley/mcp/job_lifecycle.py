@@ -19,27 +19,27 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.progress_lifecycle import repair_progress_after_reap
 from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
 from booley.mcp.call_context import CallContext
 from booley.mcp.endpoint_process import (
-    _cancel_adopted_process_group,
-    _endpoint_subprocess_env,
-    _run_subprocess,
+    cancel_adopted_process_group,
     cancel_grace_seconds,
+    endpoint_subprocess_env,
+    run_subprocess,
     stop_grace_seconds,
 )
 from booley.mcp.job_ownership import Caller, owns
-from booley.mcp.job_results import _KNOWN_JOB_ROOTS, JobRepository, LocatedJob, read_record_or_none
+from booley.mcp.job_results import JobRepository, LocatedJob, read_record_or_none
 from booley.runtime import job_records as jobrec
 from booley.runtime import job_slots
 from booley.runtime.display_identity import DisplayScope
 from booley.runtime.handles import register_job
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.timefmt import compact_utc_now, utc_now_rfc3339
 
 logger = logging.getLogger(__name__)
-_DISK_POLL_TICK_SECONDS = 5.0
+DISK_POLL_TICK_SECONDS = 5.0
 
 
 class JobActivity(Protocol):
@@ -167,7 +167,7 @@ class JobLifecycle:
         # A deleted server cwd leaves nothing to record and must not stop the call.
         with contextlib.suppress(FileNotFoundError):
             rec.work_dir = str(context.work_dir)
-        from booley.runtime.booley_dir import resolve_common_booley_dir
+        from booley.core.booley_dir import resolve_common_booley_dir
 
         try:
             project = resolve_common_booley_dir()
@@ -210,14 +210,9 @@ class JobLifecycle:
         jobrec.write_record(rec, root=self._write_root(rec))
 
     def _repair_progress(self, rec: jobrec.JobRecord) -> None:
-        """Terminalize the Job's checkpoint, following the Booley Directory entry."""
+        """Terminalize the Job's checkpoint after reaping."""
         located = self._repository.locate(rec.run_id)
-        repair_progress_after_reap(
-            self._repository.report_dirs(located),
-            rec.endpoint,
-            rec.run_id,
-            booley_dir=self._repository.report_booley_dir(),
-        )
+        repair_progress_after_reap(self._repository.report_dirs(located), rec.endpoint, rec.run_id)
         if (booley_dir := self._repository.report_booley_dir()) is not None:
             sweep_cancelled_run_inputs(booley_dir)
 
@@ -268,7 +263,7 @@ class JobLifecycle:
         self._submitted[run_id] = rec
         self._stamp_context(rec, context)
         self._job_roots[run_id] = context.jobs_root
-        _KNOWN_JOB_ROOTS[run_id] = context.jobs_root
+        self._repository.remember_root(run_id, context.jobs_root)
         jobrec.write_record(rec, root=self._write_root(rec))
         # The submit CALL returns in seconds (mark_mcp_endpoint_end fires then), so hold
         # the lifetime busy independently or the server idle-exits mid-run.
@@ -283,7 +278,7 @@ class JobLifecycle:
         rec = self._new_record(uuid.uuid4().hex, name, cmd, timeout)
         self._stamp_context(rec, context)
         self._job_roots[rec.run_id] = context.jobs_root
-        _KNOWN_JOB_ROOTS[rec.run_id] = context.jobs_root
+        self._repository.remember_root(rec.run_id, context.jobs_root)
         jobrec.write_record(rec, root=self._write_root(rec))
         try:
             result = await self._execute_record(rec, context, publish_display_identity=True)
@@ -313,7 +308,7 @@ class JobLifecycle:
             rec.argv,
             timeout=rec.timeout_s,
             on_spawn=lambda pid: self._stamp_pid(rec, pid),
-            env=_endpoint_subprocess_env(context, pytest_scope=rec.endpoint, **overrides),
+            env=endpoint_subprocess_env(context, pytest_scope=rec.endpoint, **overrides),
             is_queued=lambda: self._child_is_queued(rec),
             is_requeued=lambda: self._child_requeued(rec),
             on_first_active=lambda: self._stamp_run_started(rec),
@@ -495,8 +490,8 @@ class JobLifecycle:
 
     _is_alive = staticmethod(is_pid_alive)
     _repository = JobRepository()
-    _run_process = staticmethod(_run_subprocess)
-    _cancel_process = staticmethod(_cancel_adopted_process_group)
+    _run_process = staticmethod(run_subprocess)
+    _cancel_process = staticmethod(cancel_adopted_process_group)
 
     def _report(self, rec: jobrec.JobRecord | None) -> tuple[dict[str, Any] | None, bool]:
         return self._repository.report(rec)
@@ -528,14 +523,21 @@ class JobLifecycle:
         )
         return JobSubmission(await self.poll(run_id, wait_seconds), attached is not None)
 
-    async def poll(
-        self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float = _DISK_POLL_TICK_SECONDS
+    async def poll_status(
+        self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float | None = None
     ) -> JobPoll:
-        """Wait without cancelling live work; adopted Jobs use the same bounded budget."""
-        state = await _poll_status(
+        """Wait for one Job and return its poll state without resolving terminal output."""
+        return await _poll_status(
             run_id, wait_seconds, self.wait, self._repository, self._is_alive, disk_tick=disk_tick
         )
-        return self._complete_poll(state)
+
+    async def poll(
+        self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float | None = None
+    ) -> JobPoll:
+        """Wait without cancelling live work; adopted Jobs use the same bounded budget."""
+        return self._complete_poll(
+            await self.poll_status(run_id, wait_seconds, disk_tick=disk_tick)
+        )
 
     def mark_read(self, run_id: str, caller: Caller) -> None:
         """Record that the owner has read *run_id*'s final result; a non-owner's read does not.
@@ -593,13 +595,14 @@ class JobLifecycle:
         return self._unread_of(self._owned_jobs(caller))
 
     async def poll_owned(
-        self, wait_seconds: float, caller: Caller, *, disk_tick: float = _DISK_POLL_TICK_SECONDS
+        self, wait_seconds: float, caller: Caller, *, disk_tick: float | None = None
     ) -> OwnedPoll:
         """Wait for the first of the caller's Jobs to finish; never blocks without a running Job.
 
         A finished Job whose result the caller has not read is returned at once,
         earliest first. Waiting never cancels a Job.
         """
+        resolved_tick = DISK_POLL_TICK_SECONDS if disk_tick is None else disk_tick
         deadline = time.monotonic() + max(0.0, wait_seconds)
         while True:
             owned = self._owned_jobs(caller)
@@ -614,7 +617,7 @@ class JobLifecycle:
             if not running or remaining <= 0:
                 return OwnedPoll(None, running)
             tasks = {self._tasks[rec.run_id] for rec in running if rec.run_id in self._tasks}
-            tick = min(disk_tick, remaining)
+            tick = min(resolved_tick, remaining)
             if tasks:
                 await asyncio.wait(tasks, timeout=tick, return_when=asyncio.FIRST_COMPLETED)
             else:
@@ -680,9 +683,9 @@ async def _poll_status(
     repository: JobRepository,
     alive: Callable[[int], bool],
     *,
-    disk_tick: float = _DISK_POLL_TICK_SECONDS,
+    disk_tick: float | None = None,
 ) -> JobPoll:
-    """Internal waiting seam retained for the adapter's historical waiter protocol."""
+    """Wait for one Job in memory or on disk without resolving terminal output."""
     finished = await wait(run_id, wait_seconds)
     if finished is None:
         return await _poll_disk_status(
@@ -697,8 +700,9 @@ async def _poll_disk_status(
     repository: JobRepository,
     alive: Callable[[int], bool],
     *,
-    disk_tick: float = _DISK_POLL_TICK_SECONDS,
+    disk_tick: float | None = None,
 ) -> JobPoll:
+    resolved_tick = DISK_POLL_TICK_SECONDS if disk_tick is None else disk_tick
     deadline = time.monotonic() + max(0.0, wait_seconds)
     while True:
         rec = repository.record(run_id)
@@ -709,7 +713,7 @@ async def _poll_disk_status(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return _poll_view(run_id, "running", False, repository)
-        await asyncio.sleep(min(disk_tick, remaining))
+        await asyncio.sleep(min(resolved_tick, remaining))
 
 
 def _poll_view(

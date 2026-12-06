@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import io
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -43,7 +45,7 @@ from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import canned_command
-from tests.flows.fpga.vivado_fake import FakeVivado
+from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
 from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -160,6 +162,7 @@ class _Resolution:
     seen: list[tuple[str, Path, Path]] = dataclasses.field(default_factory=list)
     edit: Callable[[ResolvedTarget], ResolvedTarget] = lambda resolved: resolved
     errors: dict[str, Exception] = dataclasses.field(default_factory=dict)
+    resolve: Callable[..., ResolvedTarget] | None = None
 
 
 def _with_options(**options: object) -> Callable[[ResolvedTarget], ResolvedTarget]:
@@ -180,16 +183,18 @@ def resolution(_adr0039_lenient_selection):
 
     Without it, preparation would shell out to a real ``fusesoc run --setup``
     against a project with no ``.core``. The stub resolves from the handle's
-    Project Root, so a baseline worktree resolves its own files; tests bend the
+    Project Root, so a baseline commit export resolves its own files; tests bend the
     answer through the yielded ``_Resolution``.
     """
     resolution = _Resolution()
 
-    def resolve(handle, *, build_root, **_kwargs):
+    def resolve(handle, *, build_root, **kwargs):
         root = Path(handle.project_root)
         resolution.seen.append((handle.selector, root, Path(build_root)))
         if handle.selector in resolution.errors:
             raise resolution.errors[handle.selector]
+        if resolution.resolve is not None:
+            return resolution.resolve(handle, build_root=build_root, **kwargs)
         return resolution.edit(_fake_fpga_resolved(root, config=handle.selector))
 
     with patch.object(fusesoc_registry, "resolve_target_handle", side_effect=resolve):
@@ -403,7 +408,7 @@ def _commit_project(tmp_path: Path) -> None:
         b".booley/.runtime/\nreports/\nruntime/\nfake_vivado.py\nrun*.json\nvivado_calls.jsonl\n"
     )
     _git(tmp_path, "init", "-q")
-    # Pin LF line endings so the baseline worktree matches the fixture bytes on Windows (core.autocrlf=true).
+    # Pin LF line endings so the baseline export matches the fixture bytes on Windows (core.autocrlf=true).
     _git(tmp_path, "config", "core.autocrlf", "false")
     _git(tmp_path, "config", "user.email", "t@example.com")
     _git(tmp_path, "config", "user.name", "Test")
@@ -428,7 +433,7 @@ def test_baseline_runs_the_candidate_target_at_the_baseline_revision(
         == ".booley/.runtime/edalize/fpga/default-baseline/run.log"
     )
     assert (tmp_path / report["baseline_metrics"]["log_path"]).is_file()
-    # Resolution saw the candidate Project, then the baseline worktree's copy.
+    # Resolution saw the candidate Project, then the baseline export's copy.
     roots = [root.resolve() for selector, root, _ in resolution.seen if selector == "default"]
     assert roots[0] == tmp_path.resolve()
     assert any(root != tmp_path.resolve() for root in roots)
@@ -470,7 +475,7 @@ def test_baseline_setup_records_keep_their_outcome_when_vivado_fails(
     for record in resource_history.load_records(tmp_path / ".booley"):
         outcomes.setdefault(record["key"]["phase"], []).append(record["outcome"])
     assert outcomes["fpga_prepare"] == ["exit_zero"] * len(outcomes["fpga_prepare"])
-    assert len(outcomes["fpga_prepare"]) == 3
+    assert len(outcomes["fpga_prepare"]) == 4
     assert set(outcomes["fpga_impl"]) == {"exit_nonzero"}
 
 
@@ -703,9 +708,11 @@ def test_resolution_forwards_sources_top_and_defines(
     outcome, _ = _run_fpga(tmp_path)
 
     assert outcome.exit_code == EXIT_SUCCESS
-    # The first resolution is the Flow's own: Target, Project Root and an
-    # isolated build dir distinct from the Vivado work root.
-    selector, root, build_root = resolution.seen[0]
+    assert len(resolution.seen) == 2
+    plan_sel, plan_root, plan_build_root = resolution.seen[0]
+    assert (plan_sel, plan_root) == ("default", tmp_path)
+    assert "/.plan-" in plan_build_root.as_posix()
+    selector, root, build_root = resolution.seen[1]
     assert (selector, root) == ("default", tmp_path)
     assert build_root.as_posix().endswith("fpga/default-fusesoc")
     # Sources keep Target order and declared types, whatever the suffix; the
@@ -1578,7 +1585,7 @@ def test_fpga_baseline_materializes_project_topologies(
     assert (report["baseline_target"], report["candidate_target"]) == ("fpga_core", "fpga_core")
     assert report["baseline_target_identity"] == report["candidate_target_identity"]
     assert report["candidate_target_identity"].endswith("#fpga_core")
-    # The candidate ran back in the Project, not in the baseline worktree.
+    # The candidate ran back in the Project, not in the baseline export.
     assert (root / report["metrics"]["artifacts"]["live_dirs"]["build"]).is_dir()
 
 
@@ -1757,7 +1764,7 @@ def test_baseline_summary_rows_notes_and_result(
     assert f"{_RED}CRITICAL\x1b[0m" in printed
     assert f"{_RED}ERROR\x1b[0m" in printed
     assert f"{_DIM}Δ +1.0%" in printed, "the delta sub-row is dimmed on the console"
-    # The baseline ran in a worktree that is gone: its report paths would point at the
+    # The baseline ran in an export that is gone: its report paths would point at the
     # current run's files.
     for target, snippet in (
         ("default", "ERROR: baseline broke"),
@@ -1897,24 +1904,71 @@ def test_fpga_workspace_lease_timeout_is_infra_error(tmp_path: Path, vivado: Fak
     work_root = work_root_for(tmp_path, "fpga", "default")
 
     with edam_layer.work_root_lease(work_root, timeout_s=hang_guard_s()):
-        outcome, _ = _run_fpga(tmp_path)
+        outcome, report = _run_fpga(tmp_path)
 
     assert outcome.exit_code == EXIT_ERROR
-    error = outcome.detail["default"]["infra_error"]
+    assert report is not None
+    error = report["infra_error"]
     assert "cannot lease" in error
     assert str(work_root) in error
 
 
-@pytest.mark.parametrize("case", ["identical", "recipe-changed", "non-stealth", "failing-current"])
-def test_fpga_baseline_self_compare_warning(
+def _multi_target_fpga_editor(
+    tmp_path: Path, case: str
+) -> Callable[[ResolvedTarget], ResolvedTarget]:
+    def edit_multi(resolved: ResolvedTarget) -> ResolvedTarget:
+        src = "rtl/a.sv" if resolved.name == "target_a" else "rtl/b.sv"
+        updated = dataclasses.replace(
+            resolved,
+            files=(
+                ResolvedFile(name=src, file_type="systemVerilogSource"),
+                ResolvedFile(name="constraints/timing.xdc", file_type="xdc"),
+            ),
+        )
+        if (
+            case in ("mixed-recipe-changed", "all-changed")
+            and resolved.name == "target_b"
+            and resolved.build_root.resolve() != tmp_path.resolve()
+        ):
+            updated = _with_options(out_of_context=True)(updated)
+        return updated
+
+    return edit_multi
+
+
+def _setup_fpga_self_compare_case(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, case: str
-) -> None:
+) -> str:
     _commit_project(tmp_path)
+    multi = case in (
+        "single-target-sibling-edited",
+        "mixed-rtl-changed",
+        "mixed-recipe-changed",
+        "all-changed",
+    )
+    if multi:
+        (tmp_path / "rtl" / "a.sv").write_bytes(b"module dut_top; endmodule\n")
+        (tmp_path / "rtl" / "b.sv").write_bytes(b"module dut_top; endmodule\n")
+        _git(tmp_path, "add", "rtl/a.sv", "rtl/b.sv")
+        _git(tmp_path, "commit", "-qm", "multi-target")
     if case != "non-stealth":
         cores = tmp_path / ".booley" / "cores"
         cores.mkdir(parents=True, exist_ok=True)
         (cores / "dut.core").write_bytes(b"CAPI=2:\nname: ::dut:0\n")
-    if case == "recipe-changed":
+        enabled = "false" if case == "stealth-disabled" else "true"
+        toml = tmp_path / ".booley" / "booley.toml"
+        toml.write_text(
+            toml.read_text(encoding="utf-8") + f"\n[stealth]\nenabled = {enabled}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    if case in ("single-target-sibling-edited", "mixed-rtl-changed"):
+        (tmp_path / "rtl" / "b.sv").write_bytes(b"module dut_top; wire x; endmodule\n")
+    if case == "all-changed":
+        (tmp_path / "rtl" / "a.sv").write_bytes(b"module dut_top; wire x; endmodule\n")
+    if multi:
+        resolution.edit = _multi_target_fpga_editor(tmp_path, case)
+    elif case == "recipe-changed":
         resolution.edit = lambda resolved: (
             _with_options(out_of_context=True)(resolved)
             if resolved.build_root.resolve() != tmp_path.resolve()
@@ -1922,22 +1976,205 @@ def test_fpga_baseline_self_compare_warning(
         )
     if case == "failing-current":
         vivado.answer(metrics=[{}, {"wns_ns": -0.5}])
+    return (
+        "target_a"
+        if case == "single-target-sibling-edited"
+        else ("target_a,target_b" if multi else "default")
+    )
 
-    outcome, _ = _run_fpga(tmp_path, "--baseline", "HEAD")
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "identical",
+        "recipe-changed",
+        "non-stealth",
+        "stealth-disabled",
+        "failing-current",
+        "single-target-sibling-edited",
+        "mixed-rtl-changed",
+        "mixed-recipe-changed",
+        "all-changed",
+    ],
+)
+def test_fpga_baseline_self_compare_warning(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, case: str
+) -> None:
+    targets = _setup_fpga_self_compare_case(tmp_path, vivado, resolution, case)
+    outcome, _ = _run_fpga(tmp_path, "--baseline", "HEAD", targets=targets)
 
     _, rows = _fpga_table(outcome.report_text)
-    default_row = next(row for row in rows if row.split()[0] == "default")
+    row_by_target = {
+        row.split()[0]: row
+        for row in rows
+        if row.split()[0] in ("default", "target_a", "target_b")
+    }
     result_line = _result_line(outcome.report_text)
-    if case == "identical":
-        assert outcome.exit_code == EXIT_SUCCESS
-        assert "no-op self-comparison" in outcome.report_text
-        assert "WARN (baseline)" in default_row
-        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
-    elif case == "failing-current":
+    warn_lines = [ln for ln in outcome.report_text.splitlines() if "no-op self-comparison" in ln]
+    if case == "failing-current":
         assert outcome.exit_code == EXIT_FAILURE
         assert result_line.startswith("RESULT: FAIL")
+        return
+    assert outcome.exit_code == EXIT_SUCCESS
+    if case in ("identical", "single-target-sibling-edited"):
+        tgt = "default" if case == "identical" else "target_a"
+        assert warn_lines and tgt in warn_lines[0]
+        assert "WARN (baseline)" in row_by_target[tgt]
+        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
+    elif case in ("mixed-rtl-changed", "mixed-recipe-changed"):
+        assert warn_lines and "target_a" in warn_lines[0] and "target_b" not in warn_lines[0]
+        assert "WARN (baseline)" in row_by_target["target_a"]
+        assert row_by_target["target_b"].rstrip().endswith("PASS")
+        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
     else:
-        assert outcome.exit_code == EXIT_SUCCESS
-        assert "no-op self-comparison" not in outcome.report_text
-        assert default_row.rstrip().endswith("PASS")
+        assert not warn_lines
+        assert all(row.rstrip().endswith("PASS") for row in row_by_target.values())
         assert result_line == "RESULT: PASS"
+
+
+def _init_fpga_git_project(tmp_path: Path) -> list[str]:
+    write_fpga_project(tmp_path)
+    (tmp_path / ".gitignore").write_bytes(
+        b".booley/.runtime/\nreports/\nruntime/\nfake_vivado.py\nrun*.json\nvivado_calls.jsonl\n"
+    )
+    for git_args in (
+        ("init", "-q"),
+        ("config", "core.autocrlf", "false"),
+        ("config", "user.email", "t@example.com"),
+        ("config", "user.name", "Test"),
+        ("add", "-A"),
+        ("commit", "-qm", "project"),
+    ):
+        _git(tmp_path, *git_args)
+    return (
+        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
+        if shutil.which("fusesoc")
+        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
+    )
+
+
+def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
+) -> None:
+    """Candidate execution re-stages fresh bytes even after a same-size/mtime overwrite."""
+    fusesoc_cmd = _init_fpga_git_project(tmp_path)
+    work_root = work_root_for(tmp_path, "fpga", "fpga")
+    fusesoc_root = work_root_for(tmp_path, "fpga", "fpga", variant="fusesoc")
+    staged_rtl = fusesoc_root / "demo_0" / "fpga" / "src" / "demo_0" / "rtl" / "top.sv"
+    v2_rtl = b"module top #(parameter WIDTH = 9); endmodule\n"
+    v2_xdc = b"create_clock -period 5 [get_ports clk]\n"
+    candidate_calls: list[tuple[Path, bool]] = []
+    corrupted = False
+
+    def resolve(handle, *, build_root, **kwargs):
+        nonlocal corrupted
+        if Path(handle.project_root).resolve() == tmp_path.resolve():
+            with edam_layer.try_work_root_lease(work_root) as probe:
+                candidate_calls.append((Path(build_root), probe is None))
+        elif not corrupted:
+            corrupted = True
+            (tmp_path / "rtl" / "top.sv").write_bytes(v2_rtl)
+            (tmp_path / "timing.xdc").write_bytes(v2_xdc)
+            staged_rtl.parent.mkdir(parents=True, exist_ok=True)
+            staged_rtl.write_bytes(b"module top #(parameter WIDTH = 0); endmodule\n")
+            st = (tmp_path / "rtl" / "top.sv").stat()
+            os.utime(staged_rtl, ns=(st.st_atime_ns, st.st_mtime_ns))
+        return _REAL_RESOLVE_HANDLE(
+            handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, **kwargs
+        )
+
+    resolution.resolve = resolve
+    outcome = _fpga_flow(tmp_path, "--baseline", "HEAD", targets="fpga").execute_prepared().outcome
+    assert outcome.exit_code == EXIT_SUCCESS
+    assert len(candidate_calls) == 2
+    assert "/.plan-" in candidate_calls[0][0].as_posix() and candidate_calls[0][1] is False
+    assert candidate_calls[1] == (fusesoc_root, True)
+    assert staged_rtl.read_bytes() == v2_rtl
+    report = json.loads((tmp_path / "reports" / "fpga_fpga.json").read_text(encoding="utf-8"))
+    expected_src = run_evidence.capture_flow_source_evidence(tmp_path, "fpga").source_sha256
+    assert report["run_evidence"]["source_sha256"] == expected_src
+    assert (
+        report["recipe_snapshot"]["constraints"][0]["sha256"] == hashlib.sha256(v2_xdc).hexdigest()
+    )
+
+
+@pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])
+def test_fpga_baseline_commit_export_topologies_and_delta(
+    tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, topology: str
+) -> None:
+    from booley.core.booley_dir import reset_cache
+    from tests.flows.test_baseline_worktree import (
+        _isolate_tmpdir,
+        _make_baseline_topology_project,
+        _worktree_count,
+    )
+
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    project, revision, rtl_rel = _make_baseline_topology_project(tmp_path, topology)
+    resolution.edit = lambda resolved: dataclasses.replace(
+        resolved,
+        files=(
+            ResolvedFile(rtl_rel.as_posix(), "verilogSource"),
+            ResolvedFile("constraints/timing.xdc", "xdc"),
+        ),
+    )
+    vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    reset_cache()
+    seen: list[tuple[Path, bool, int]] = []
+
+    def metrics(_work_root: Path, work_dir: Path) -> dict[str, int]:
+        seen.append((work_dir, (work_dir / ".git").exists(), _worktree_count(project)))
+        rtl = (work_dir / rtl_rel).read_text(encoding="utf-8")
+        return {"lut_count": 100 if "historical" in rtl else 125}
+
+    vivado.answer(metrics=metrics)
+    outcome, report = _run_fpga(project, "--baseline", revision)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert len(seen) == 2
+    baseline_dir, has_git, wt_count = seen[0]
+    assert baseline_dir.resolve().is_relative_to(temp_root.resolve())
+    assert not has_git
+    assert wt_count == 1
+    assert "no-op self-comparison" not in outcome.report_text
+    assert report is not None
+    assert report["implementation"]["comparison"]["deltas"]["lut_count"]["delta_pct"] == (
+        pytest.approx(25.0)
+    )
+    assert report["baseline_run_evidence"]["source_revision"] == revision
+    assert (work_root_for(project, "fpga", "default", variant="baseline") / "run.log").is_file()
+    assert resource_history.load_records(project / ".booley")
+    assert list(temp_root.iterdir()) == []
+    assert not list((project / ".booley").glob(".baseline-wt-*"))
+
+
+@pytest.mark.parametrize(
+    ("attr_line", "expected_cause"),
+    [
+        ("*.v filter=lfs diff=lfs merge=lfs -text\n", "Git LFS"),
+        ("*.v filter=custom\n", "filter"),
+        ("*.v working-tree-encoding=UTF-16\n", "working-tree-encoding"),
+    ],
+    ids=["lfs", "filter", "working-tree-encoding"],
+)
+def test_fpga_baseline_refuses_git_filter_before_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attr_line: str, expected_cause: str
+) -> None:
+    from tests.flows.test_baseline_worktree import _commit_attribute_repo, _isolate_tmpdir
+
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    project = tmp_path / "project"
+    project.mkdir()
+    head = _commit_attribute_repo(project, attr_line)
+    _write_project_config(project)
+    vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
+
+    outcome, _ = _run_fpga(project, "--baseline", head)
+
+    assert outcome.exit_code == EXIT_ERROR
+    assert "unsupported committed input transformation" in outcome.report_text
+    assert expected_cause in outcome.report_text
+    assert vivado.calls() == []
+    assert list(temp_root.iterdir()) == []

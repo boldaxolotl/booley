@@ -9,9 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_layout import SymlinkedBooleyDirError
+from booley.core.file_lock import LockTimeoutError
 from booley.flows.sim.record import run_directory as rd
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
-from booley.runtime.file_lock import LockTimeoutError
 from tests.conftest import symlink_or_skip
 from tests.fusesoc_test_support import symlinked_booley_dir
 from tests.mount_change_support import simulate_mount_change
@@ -217,21 +218,31 @@ def test_interrupted_cleanup_ignores_an_unowned_run(tmp_path: Path) -> None:
     assert marker.is_file()
 
 
-@pytest.mark.parametrize("linked", ["entry", "below"])
-def test_templated_run_directory_follows_only_the_booley_dir_entry(
-    tmp_path: Path, linked: str
-) -> None:
-    """#2191: a templated run_cwd under the Booley Directory crosses only the entry link."""
+def test_templated_run_directory_refuses_symlinked_booley_dir(tmp_path: Path) -> None:
+    """Expanding a templated run_cwd refuses a symlinked ``.booley`` entry."""
     project = tmp_path / "project"
     project.mkdir()
-    entry = project / ".booley"
     symlinked_booley_dir(project, tmp_path / "external")
-    if linked == "below":
-        # A link below the entry (.runtime/runs) stays refused.
-        outside = tmp_path / "outside"
-        outside.mkdir()
-        (entry / ".runtime").mkdir()
-        symlink_or_skip(entry / ".runtime" / "runs", outside, target_is_directory=True)
+
+    with pytest.raises(SymlinkedBooleyDirError):
+        rd.expand_run_directory(
+            ".booley/.runtime/runs/{attempt}",
+            project_root=project,
+            simulation_record_id="c",
+            target_key="sim",
+            work_item_key="t",
+            attempt_key="a1",
+        )
+
+
+def test_templated_run_directory_refuses_symlink_below_booley_dir(tmp_path: Path) -> None:
+    """A link below a real ``.booley`` directory stays refused when claiming the run."""
+    project = tmp_path / "project"
+    entry = project / ".booley"
+    (entry / ".runtime").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    symlink_or_skip(entry / ".runtime" / "runs", outside, target_is_directory=True)
     run = rd.expand_run_directory(
         ".booley/.runtime/runs/{attempt}",
         project_root=project,
@@ -242,15 +253,11 @@ def test_templated_run_directory_follows_only_the_booley_dir_entry(
     )
     identity = {"simulation_record_id": "c", "work_item_id": "t", "attempt_id": "a1"}
 
-    if linked == "below":
-        with (
-            pytest.raises(SimulationRecordIntegrityError, match="contains a link"),
-            rd.claimed_run_directory(run, identity=identity),
-        ):
-            pass
-        return
-    with rd.claimed_run_directory(run, identity=identity) as directory:
-        assert (directory / ".booley-simulation-attempt.json").is_file()
+    with (
+        pytest.raises(SimulationRecordIntegrityError, match="contains a link"),
+        rd.claimed_run_directory(run, identity=identity),
+    ):
+        pass
 
 
 def _former_mount_document(root: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:

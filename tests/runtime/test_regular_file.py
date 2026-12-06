@@ -23,7 +23,7 @@ def test_open_regular_nofollow_refuses(tmp_path: Path, relative: str, match: str
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor traversal contract")
-def test_open_regular_nofollow_follows_only_the_booley_directory_entry(tmp_path: Path) -> None:
+def test_open_regular_nofollow_rejects_booley_directory_entry(tmp_path: Path) -> None:
     project = tmp_path / "proj"
     project.mkdir()
     store = tmp_path / "store"
@@ -34,31 +34,8 @@ def test_open_regular_nofollow_follows_only_the_booley_directory_entry(tmp_path:
     entry = project / ".booley"
     through_entry = entry / "runtime" / "x.json"
 
-    # The entry is an ordinary link unless it is named as the Booley Directory.
     with pytest.raises(OSError):
         open_regular_nofollow(through_entry)
-    descriptor = open_regular_nofollow(through_entry, booley_dir=entry)
-    try:
-        assert os.read(descriptor, 6) == b"record"
-    finally:
+    with pytest.raises(TypeError):
+        descriptor = open_regular_nofollow(through_entry, booley_dir=entry)  # type: ignore[call-arg]
         os.close(descriptor)
-
-    # A link below the entry is still refused.
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "y.json").write_bytes(b"y")
-    symlink_or_skip(store / "runtime" / "link", elsewhere, target_is_directory=True)
-    with pytest.raises(OSError):
-        open_regular_nofollow(entry / "runtime" / "link" / "y.json", booley_dir=entry)
-    # A link as the final component is still refused.
-    symlink_or_skip(store / "runtime" / "final", record)
-    with pytest.raises(OSError):
-        open_regular_nofollow(entry / "runtime" / "final", booley_dir=entry)
-
-    # A link above the entry is still refused.
-    alias = tmp_path / "alias"
-    symlink_or_skip(alias, project, target_is_directory=True)
-    with pytest.raises(OSError):
-        open_regular_nofollow(
-            alias / ".booley" / "runtime" / "x.json", booley_dir=alias / ".booley"
-        )

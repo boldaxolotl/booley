@@ -963,7 +963,11 @@ def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_e
     assert _option(call.args, "--label") == "release"
     assert _option(call.args, "--title") == "chore: release 1.2.3"
     assert call.input == _NOTES
-    assert f"pull_request={_PR_URL}" in result.stdout.splitlines()
+    assert result.stdout.splitlines() == [
+        "branch=release/1.2.3",
+        f"candidate={head}",
+        f"pull_request={_PR_URL}",
+    ]
 
 
 def _branch_exists(publisher: _Publisher) -> None:
@@ -1057,6 +1061,36 @@ def test_open_release_pr_failure_after_the_scan_names_its_step(
             None,
             id="no-version",
         ),
+        pytest.param(
+            "validation",
+            "success",
+            "fail",
+            "1.2.3",
+            "[]",
+            "Release 1.2.3: validation failed",
+            None,
+            id="validation-fail",
+        ),
+        pytest.param(
+            "foreign-commits",
+            "success",
+            "foreign",
+            "1.2.3",
+            "[]",
+            "Release 1.2.3: foreign-commits failed",
+            None,
+            id="foreign-commits",
+        ),
+        pytest.param(
+            "foreign-commits",
+            "success",
+            "clean",
+            "1.2.3",
+            "[]",
+            None,
+            None,
+            id="foreign-commits-clean",
+        ),
     ],
 )
 def test_notify_reports_a_failure_or_skip_once_per_title(
@@ -1128,3 +1162,372 @@ def test_release_text_with_a_confidential_term_is_never_sent(
     assert result.returncode == 2
     assert not publisher.gh.calls()
     assert git(publisher.origin, "for-each-ref") == refs
+
+
+@_TOOLS_BY_NAME
+def test_dispatch_candidate_validation_verifies_branch_and_dispatches_all_workflows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = "a" * 40
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer(
+        "api",
+        "repos/boldaxolotl/booley/git/ref/heads/release/1.2.3",
+        stdout=json.dumps({"object": {"type": "commit", "sha": candidate}}),
+    )
+    for workflow, run_id in (
+        ("test.yml", 101),
+        ("confidential-content.yml", 102),
+        ("docker-publish.yml", 103),
+    ):
+        gh.answer(
+            "api",
+            f"repos/boldaxolotl/booley/actions/workflows/{workflow}/dispatches",
+            stdout=json.dumps({"workflow_run_id": run_id}),
+            reads_input=True,
+        )
+
+    result = _release(
+        "--repo",
+        str(tmp_path),
+        "dispatch-candidate-validation",
+        "--target",
+        "1.2.3",
+        "--candidate",
+        candidate,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "tests_run_id=101",
+        "confidential_content_run_id=102",
+        "docker_publish_run_id=103",
+    ]
+    calls = gh.calls()
+    assert len(calls) == 4
+    tests_payload = json.loads(calls[1].input or "")
+    assert tests_payload["ref"] == "release/1.2.3"
+    assert tests_payload["return_run_details"] is True
+    assert tests_payload["inputs"]["windows_shard_benchmark"] == "false"
+    assert tests_payload["inputs"]["linux_shard_benchmark"] == "false"
+    assert tests_payload["inputs"]["riscv_measurement"] == "automatic"
+    for call in calls[2:]:
+        payload = json.loads(call.input or "")
+        assert payload == {"ref": "release/1.2.3", "return_run_details": True}
+
+
+@_TOOLS_BY_NAME
+def test_dispatch_candidate_validation_refuses_wrong_commit_or_invalid_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate, other = "a" * 40, "b" * 40
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer(
+        "api",
+        "repos/boldaxolotl/booley/git/ref/heads/release/1.2.3",
+        stdout=json.dumps({"object": {"type": "commit", "sha": other}}),
+    )
+
+    mismatch = _release(
+        "--repo",
+        str(tmp_path),
+        "dispatch-candidate-validation",
+        "--target",
+        "1.2.3",
+        "--candidate",
+        candidate,
+    )
+    assert mismatch.returncode == 2
+    assert "dispatch-candidate-validation failed at verify the release branch: " in mismatch.stderr
+    assert len(gh.calls()) == 1
+
+    bad_sha = _release(
+        "--repo",
+        str(tmp_path),
+        "dispatch-candidate-validation",
+        "--target",
+        "1.2.3",
+        "--candidate",
+        "not-a-sha",
+    )
+    assert bad_sha.returncode == 2
+    assert "dispatch-candidate-validation failed at validate arguments: " in bad_sha.stderr
+    assert len(gh.calls()) == 1
+
+
+@_TOOLS_BY_NAME
+def test_set_candidate_status_posts_context_and_truncates_long_description(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = "a" * 40
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer(
+        "api", f"repos/boldaxolotl/booley/statuses/{candidate}", stdout="{}", reads_input=True
+    )
+
+    def post(
+        state: str, description: str, url: str = _RUN_URL
+    ) -> subprocess.CompletedProcess[str]:
+        return _release(
+            "--repo",
+            str(tmp_path),
+            "set-candidate-status",
+            "--candidate",
+            candidate,
+            "--state",
+            state,
+            "--description",
+            description,
+            "--target-url",
+            url,
+        )
+
+    ok = post("success", "all three validation runs succeeded")
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout.splitlines() == ["context=booley-release/candidate", "state=success"]
+
+    failed = post("failure", "failed:\n  " + ("x" * 180))
+    assert failed.returncode == 0, failed.stderr
+    assert failed.stdout.splitlines() == ["context=booley-release/candidate", "state=failure"]
+    first_body = json.loads(gh.calls()[0].input or "")
+    second_body = json.loads(gh.calls()[1].input or "")
+    assert first_body == {
+        "context": "booley-release/candidate",
+        "state": "success",
+        "description": "all three validation runs succeeded",
+        "target_url": _RUN_URL,
+    }
+    assert len(second_body["description"]) == 140
+    assert second_body["description"].endswith("...")
+    assert "\n" not in second_body["description"]
+
+    bad_url = post("failure", "bad", "http://example.com/run/1")
+    assert bad_url.returncode == 2
+    assert "set-candidate-status failed at validate arguments: " in bad_url.stderr
+    assert len(gh.calls()) == 2
+
+
+@_TOOLS_BY_NAME
+def test_invalidate_release_posts_branch_guard_and_approval_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cand, head = "c" * 40, "d" * 40
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    for sha in (cand, head):
+        gh.answer("api", f"repos/boldaxolotl/booley/statuses/{sha}", stdout="{}", reads_input=True)
+
+    result = _release(
+        "--repo",
+        str(tmp_path),
+        "invalidate-release",
+        "--commit",
+        "",
+        "--commit",
+        "0" * 40,
+        "--commit",
+        cand,
+        "--commit",
+        head,
+        "--commit",
+        cand,
+        "--description",
+        "foreign commit detected",
+        "--target-url",
+        _RUN_URL,
+    )
+    assert result.returncode == 0, result.stderr
+    calls = gh.calls()
+    assert len(calls) == 4
+    posted = [(c.args[3].rsplit("/", 1)[-1], json.loads(c.input or "")) for c in calls]
+    assert [(sha, body["context"], body["state"]) for sha, body in posted] == [
+        (cand, "booley-release/branch-guard", "failure"),
+        (cand, "booley-release/approval", "failure"),
+        (head, "booley-release/branch-guard", "failure"),
+        (head, "booley-release/approval", "failure"),
+    ]
+
+
+def _approval_guard_answers(
+    cand: str,
+    *,
+    state: str = "open",
+    draft: bool = False,
+    review_commit: str | None = None,
+    cand_status: str | None = "success",
+    timeline: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    from tests.ci.https_opener_fake import Answer
+
+    base = "https://api.github.com/repos/boldaxolotl/booley"
+    pull = {
+        "number": 77,
+        "state": state,
+        "merged": False,
+        "draft": draft,
+        "labels": [{"name": "release"}],
+        "commits": 1,
+        "user": {"login": "booley-release[bot]"},
+        "head": {
+            "ref": "release/1.2.10",
+            "sha": cand,
+            "repo": {"full_name": "boldaxolotl/booley"},
+        },
+    }
+    statuses: list[dict[str, Any]] = [
+        {
+            "id": 2,
+            "context": "confidential-content",
+            "state": "success",
+            "creator": {"login": "github-actions[bot]"},
+        }
+    ]
+    if cand_status:
+        statuses.append(
+            {
+                "id": 1,
+                "context": "booley-release/candidate",
+                "state": cand_status,
+                "creator": {"login": "booley-release[bot]"},
+            }
+        )
+    return {
+        f"{base}/pulls/77": Answer(pull),
+        f"{base}/pulls/77/reviews?per_page=100&page=1": Answer(
+            [
+                {
+                    "id": 1,
+                    "user": {"login": "boldaxolotl"},
+                    "author_association": "OWNER",
+                    "state": "APPROVED",
+                    "commit_id": review_commit or cand,
+                }
+            ]
+        ),
+        f"{base}/pulls/77/commits?per_page=100&page=1": Answer(
+            [
+                {
+                    "sha": cand,
+                    "author": {"login": "booley-release[bot]"},
+                    "committer": {"login": "booley-release[bot]"},
+                    "commit": {
+                        "message": "chore: release 1.2.10",
+                        "verification": {"verified": True, "reason": "valid"},
+                    },
+                }
+            ]
+        ),
+        f"{base}/commits/{cand}/statuses?per_page=100&page=1": Answer(statuses),
+        f"{base}/commits/{cand}/check-runs?per_page=100&page=1": Answer(
+            {
+                "total_count": 1,
+                "check_runs": [
+                    {
+                        "id": 1,
+                        "name": "ci-required",
+                        "app": {"slug": "github-actions"},
+                        "status": "completed",
+                        "conclusion": "success",
+                    }
+                ],
+            }
+        ),
+        f"{base}/issues/77/timeline?per_page=100&page=1": Answer(timeline or []),
+    }
+
+
+@_TOOLS_BY_NAME
+def test_publish_approval_revalidates_before_posting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from tests.ci.https_opener_fake import HttpsOpenerFake
+
+    cand, other = "c" * 40, "a" * 40
+    monkeypatch.setenv("GH_TOKEN", "ghs_write")
+    monkeypatch.setenv("READ_TOKEN", "ghs_read")
+    gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer("api", f"repos/boldaxolotl/booley/statuses/{cand}", stdout="{}", reads_input=True)
+
+    def run_publish(initial_fake: HttpsOpenerFake, fresh_fake: HttpsOpenerFake) -> str:
+        assert (
+            release.main(
+                ["gather-guard-evidence", "--pull-request", "77", "--version", "1.2.10"],
+                opener=initial_fake,
+            )
+            == 0
+        )
+        evidence = tmp_path / "initial.json"
+        evidence.write_bytes(capsys.readouterr().out.encode("utf-8"))
+        assert (
+            release.main(
+                [
+                    "--repo",
+                    str(tmp_path),
+                    "publish-approval",
+                    "--evidence",
+                    str(evidence),
+                    "--maintainer",
+                    "boldaxolotl",
+                    "--target-url",
+                    _RUN_URL,
+                ],
+                opener=fresh_fake,
+            )
+            == 0
+        )
+        capsys.readouterr()
+        return str(json.loads(gh.calls()[-1].input or "")["state"])
+
+    clean = HttpsOpenerFake(_approval_guard_answers(cand))
+    tampered = HttpsOpenerFake(
+        _approval_guard_answers(
+            cand,
+            timeline=[
+                {
+                    "event": "head_ref_force_pushed",
+                    "actor": {"login": "someone"},
+                    "commit_id": other,
+                }
+            ],
+        )
+    )
+    assert run_publish(clean, tampered) == "failure"
+
+    pending = HttpsOpenerFake(_approval_guard_answers(cand, cand_status=None))
+    assert run_publish(pending, clean) == "success"
+
+    draft_wrong_sha = HttpsOpenerFake(
+        _approval_guard_answers(cand, draft=True, review_commit=other)
+    )
+    assert run_publish(clean, draft_wrong_sha) == "failure"
+    ready_wrong_sha = HttpsOpenerFake(
+        _approval_guard_answers(cand, draft=False, review_commit=other)
+    )
+    assert run_publish(ready_wrong_sha, ready_wrong_sha) == "failure"
+
+    # Candidate changing between initial gather and revalidation posts failure on initial SHA.
+    changed_cand = HttpsOpenerFake(_approval_guard_answers(other))
+    assert run_publish(clean, changed_cand) == "failure"
+    assert "candidate changed" in json.loads(gh.calls()[-1].input or "")["description"]
+
+    # Closed PR during revalidation skips posting any status.
+    calls_before = len(gh.calls())
+    closed = HttpsOpenerFake(_approval_guard_answers(cand, state="closed"))
+    assert (
+        release.main(
+            [
+                "--repo",
+                str(tmp_path),
+                "publish-approval",
+                "--evidence",
+                str(tmp_path / "initial.json"),
+                "--maintainer",
+                "boldaxolotl",
+                "--target-url",
+                _RUN_URL,
+            ],
+            opener=closed,
+        )
+        == 0
+    )
+    assert "status=skipped" in capsys.readouterr().out
+    assert len(gh.calls()) == calls_before

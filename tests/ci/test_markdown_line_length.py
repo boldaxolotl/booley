@@ -171,3 +171,38 @@ def test_prose_past_a_closed_fence_or_short_token_fails() -> None:
         text = "\n".join(lines) + "\n"
         found = gate.long_lines(text, set(range(1, len(lines) + 1)))
         assert [number for number, _ in found] == [len(lines)], lines
+
+
+def test_untracked_markdown_checked_exempt_and_empty(repo: Path) -> None:
+    """Untracked Markdown is checked with exemptions, empty files, and staged diffs."""
+    _commit(repo, {"base.md": "first\n"}, "base")
+    git(repo, "switch", "-q", "-c", "codex/feature")
+    _write(repo, {"base.md": "first\nstaged\n"})
+    git(repo, "add", "base.md")
+    ok_md = f"short\n## {_LONG}\n{_FENCE}\n{_LONG}\n{_FENCE}"
+    _write(repo, {"docs/ok.md": ok_md, "empty.md": "", "notes.txt": _LONG + "\n"})
+    code, out, _ = _run(repo)
+    assert code == 0, out
+    assert "6 changed line(s) in 3 file(s)" in out
+    _write(repo, {"docs/long.md": f"ok\n{_LONG}\n"})
+    code, out, _ = _run(repo)
+    assert code == 1
+    assert "docs/long.md:2: 103 columns (limit 80)" in out
+    assert out.count("columns (limit 80)") == 1
+
+
+def test_untracked_ignored_and_skipped_markdown_not_checked(repo: Path) -> None:
+    """Ignored and skipped untracked Markdown stays excluded; changelog README fails."""
+    _commit(repo, {".gitignore": "ignored.md\nignored_dir/\n", "keep.md": "x\n"}, "base")
+    git(repo, "switch", "-q", "-c", "codex/feature")
+    excluded = ["ignored.md", "ignored_dir/doc.md", "CHANGELOG.md", "changelog.d/1.fix.md"]
+    excluded.append("tests/fixtures/ticket_guidance/x.md")
+    _write(repo, {**dict.fromkeys(excluded, _LONG + "\n"), "note.md": "short\n"})
+    code, out, _ = _run(repo)
+    assert code == 0, out
+    assert "1 changed line(s) in 1 file(s)" in out
+    _write(repo, {"changelog.d/README.md": _LONG + "\n"})
+    code, out, _ = _run(repo)
+    assert code == 1
+    assert "changelog.d/README.md:1: 103 columns (limit 80)" in out
+    assert out.count("columns (limit 80)") == 1

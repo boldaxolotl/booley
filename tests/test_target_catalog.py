@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.flows.baseline_worktree import baseline_worktree
 from booley.fusesoc import fusesoc_registry, selftest_overlay, target_inspection
 from booley.harness import doctor
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.project_repositories import paired_project_repository
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (
@@ -406,12 +406,14 @@ def test_paired_project_worktree_targets_belong_to_outer_checkout(tmp_path: Path
     assert handle.core_file == (paired.worktree / "cores" / "paired.core").resolve()
 
 
-def test_external_booley_directory_does_not_retarget_catalog_root(tmp_path: Path) -> None:
+def test_external_booley_directory_does_not_retarget_catalog_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     external = tmp_path / "project-data"
     external.mkdir()
-    (checkout / "booley.toml").write_text('[project]\ndir = "../project-data"\n', encoding="utf-8")
+    monkeypatch.setenv("BOOLEY_DIR", str(external))
     (checkout / "rtl").mkdir()
     (checkout / "rtl" / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
     _write_core(
@@ -742,16 +744,6 @@ targets:
     default_tool: yosys
     filesets: [undefined]
 """)
-
-
-def test_compile_inputs_optional_config_follows_relocated_booley_dir(tmp_path):
-    _category_sim_core(tmp_path)
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    catalog = TargetCatalog.build(tmp_path)
-
-    surface = catalog.compile_inputs(catalog.select("sim"))
-
-    assert surface.optional_paths == (tmp_path / "state" / "booley.toml",)
 
 
 def test_typed_sim_harness_roles_preserve_selected_compile_inputs(tmp_path):

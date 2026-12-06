@@ -26,7 +26,7 @@ from booley.flows.sim.record.codec import MANIFEST_MAX_BYTES, SimulationRecordIn
 from booley.flows.sim.record.model import ExecutionObservation
 from booley.flows.sim.record.test_run_files import simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import evidence_test_run_rows
-from booley.flows.sim.record_reports import simulation_booley_dir, write_compatibility_projection
+from booley.flows.sim.record_reports import write_compatibility_projection
 
 
 class AcceptanceRecordingError(RuntimeError):
@@ -43,25 +43,19 @@ class _PublicCoverage:
     sha256: str
 
 
-def publish_simulation_record_projections(
-    work_dir: Path | None, outcomes: tuple[object, ...]
-) -> None:
+def publish_simulation_record_projections(outcomes: tuple[object, ...]) -> None:
     """Write each outcome's ``simulation.json`` projection next to its Target's record."""
-    # A symlinked Booley Directory entry is followed when reading published artifacts back.
-    booley_dir = None if work_dir is None else simulation_booley_dir(Path(work_dir))
     for item in outcomes:
         if not isinstance(item, SimulationRecordOutcome):
             raise TypeError("invalid Simulation Record outcome")
-        projection = _simulation_record_projection(item, booley_dir=booley_dir)
+        projection = _simulation_record_projection(item)
         view = SimulationRecordOutcomeView(item)
         write_compatibility_projection(
             view.simulation_report_path, projection, acceptance_committed=True
         )
 
 
-def _simulation_record_projection(
-    outcome: SimulationRecordOutcome, *, booley_dir: Path | None = None
-) -> dict[str, object]:
+def _simulation_record_projection(outcome: SimulationRecordOutcome) -> dict[str, object]:
     view = SimulationRecordOutcomeView(outcome)
     target = view.target
     simulation_record_id = view.simulation_record_id
@@ -91,14 +85,11 @@ def _simulation_record_projection(
             kind="simulation_record_manifest",
             owner=simulation_record_id,
             maximum=MANIFEST_MAX_BYTES,
-            booley_dir=booley_dir,
         ),
     }
     if view.coverage_reference is not None:
         projection.update(
-            _coverage_projection_fields(
-                outcome, target_directory, simulation_record_id, booley_dir=booley_dir
-            )
+            _coverage_projection_fields(outcome, target_directory, simulation_record_id)
         )
     return projection
 
@@ -154,11 +145,7 @@ def _observation_error_tail(observation: OutcomeObservation) -> str:
 
 
 def _coverage_projection_fields(
-    outcome: SimulationRecordOutcome,
-    target_directory: Path,
-    simulation_record_id: str,
-    *,
-    booley_dir: Path | None = None,
+    outcome: SimulationRecordOutcome, target_directory: Path, simulation_record_id: str
 ) -> dict[str, object]:
     public = _resolve_facts_coverage(outcome)
     coverage = public.resolved.loaded.coverage_record
@@ -169,7 +156,6 @@ def _coverage_projection_fields(
             kind="coverage_record_reference",
             owner=simulation_record_id,
             maximum=MAX_REFERENCE_BYTES,
-            booley_dir=booley_dir,
         ),
         "collection": coverage.collection["status"],
         "evaluation": coverage.evaluation["status"],
@@ -177,16 +163,10 @@ def _coverage_projection_fields(
 
 
 def _artifact_document(
-    path: Path, *, base: Path, kind: str, owner: str, maximum: int, booley_dir: Path | None
+    path: Path, *, base: Path, kind: str, owner: str, maximum: int
 ) -> dict[str, object]:
     reference = build_artifact_reference(
-        path,
-        base_name="origin_target",
-        base=base,
-        kind=kind,
-        owner=owner,
-        maximum=maximum,
-        booley_dir=booley_dir,
+        path, base_name="origin_target", base=base, kind=kind, owner=owner, maximum=maximum
     )
     return encode_artifact_reference(reference)
 

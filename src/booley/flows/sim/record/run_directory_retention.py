@@ -19,13 +19,9 @@ from typing import cast
 
 from booley.config.feature_flags import feature_enabled, readable_features
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.flows.sim.record_reports import (
-    is_report_link,
-    simulation_booley_dir,
-    simulation_record_invocation_lock,
-)
-from booley.runtime.file_lock import LockContentionError
-from booley.runtime.filesystem_utils import make_directories
+from booley.core.directories import make_directories
+from booley.core.file_lock import LockContentionError
+from booley.flows.sim.record_reports import is_report_link, simulation_record_invocation_lock
 
 from .codec import SimulationRecordIntegrityError, canonical_json_bytes
 from .model import SimulationRecordManifest
@@ -180,14 +176,12 @@ def _kept_directories(
     return retire
 
 
-def _record_lock(project_root: Path, directories: list[_Kept]) -> AbstractContextManager[None]:
+def _record_lock(directories: list[_Kept]) -> AbstractContextManager[None]:
     """The invocation lock of the record that kept *directories*; none when it is gone."""
     invocation = stored_run_path({"resolved": directories[0].document["invocation"]})
     if not invocation.is_dir():
         return nullcontext()
-    return simulation_record_invocation_lock(
-        invocation, booley_dir=simulation_booley_dir(project_root)
-    )
+    return simulation_record_invocation_lock(invocation)
 
 
 def _retire_record(
@@ -195,7 +189,7 @@ def _retire_record(
 ) -> None:
     """Remove *directories* of one record unless a running producer or resume holds it."""
     try:
-        with _record_lock(project_root, directories):
+        with _record_lock(directories):
             for kept in directories:
                 _retire_one(manifest, project_root, kept)
     except LockContentionError:

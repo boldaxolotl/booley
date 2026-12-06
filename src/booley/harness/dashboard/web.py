@@ -28,8 +28,8 @@ so no other site can launch; errors are 403, 415, 400 (a bad body), 404 (an unkn
 Specialist), 422 (the form or the parser refuses; on submit, also the Agent CLI's sign-in check)
 and 500 (the argument check itself failed, or the Job record cannot be written).
 
-While the ``waveform-view`` Feature Flag is on, ``GET /waveform`` serves the scoped Waveform
-Viewer page (with ``Content-Security-Policy: default-src 'self'``),
+``GET /waveform`` serves the scoped Waveform Viewer page (with
+``Content-Security-Policy: default-src 'self'``),
 ``GET /waveform/open?worktree=&trace=`` redirects to ``/waveform`` with the trace's default view
 selection (spilling over to a view record when needed),
 ``GET /api/waveform/record?worktree=&record=<id>`` resolves a stored view record of the worktree
@@ -46,7 +46,10 @@ waveform routes accept at most 256 rows, and window/point routes cap engine outp
 process of that kind. The Host of these routes must be ``127.0.0.1`` or ``localhost``, as for the
 POST routes; errors are 400, 403, 404, 409 (no built store, or a superseded request), 413 (output
 over 16 MiB), 429 (too many engine processes running), 500 and 503 (no native B-Wave binary, or an
-engine process past its deadline). With the flag off they are unknown routes.
+engine process past its deadline). When the ``waveform-hierarchy-picker`` Feature Flag is enabled, ``GET /waveform`` enables the
+hierarchy browser and offered-link UI, ``GET /api/waveform/scope`` lists one scope's direct
+children with the same Host, named-trace, and load limits, and ``POST /api/waveform/link`` builds
+an inline or view-record URL behind the POST guard.
 """
 
 from __future__ import annotations
@@ -300,26 +303,26 @@ def _require_own_host(request: Request, refusal: str) -> str:
     return host
 
 
-async def _guarded_json(request: Request) -> dict[str, Any]:
-    """The JSON object of a launch request from this server's own page, else a refusal.
+async def _guarded_json(request: Request, *, noun: str = "a launch") -> tuple[str, dict[str, Any]]:
+    """The Host and JSON object of a guarded POST from this server's own page, else a refusal.
 
     Refused before any Git or disk read: 403 unless the ``Origin`` is ``http://`` and the
     Host, whose name is ``127.0.0.1`` (the address the server binds) or ``localhost`` (T3
     Code's preview panel's name for it), so a rebound name is refused too; 415 for another
     content type, 400 for a body that is not a JSON object.
     """
-    host = _require_own_host(request, "a launch must come from this Dashboard's own page")
+    host = _require_own_host(request, f"{noun} must come from this Dashboard's own page")
     if request.headers.get("origin") != f"http://{host}":
-        raise _RefusalError(403, "a launch must come from this Dashboard's own page")
+        raise _RefusalError(403, f"{noun} must come from this Dashboard's own page")
     if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
-        raise _RefusalError(415, "a launch takes a JSON body")
+        raise _RefusalError(415, f"{noun} takes a JSON body")
     try:
         body: object = await request.json()
     except ValueError as exc:
         raise _RefusalError(400, f"the body is not JSON: {exc}") from exc
     if not isinstance(body, dict):
         raise _RefusalError(400, "the body must be a JSON object")
-    return require_dict(body, field="body")
+    return host, require_dict(body, field="body")
 
 
 def _run_posts(
@@ -358,7 +361,7 @@ def _run_posts(
         work: Callable[[Path, web_run.RunRequest], dict[str, Any]],
     ) -> Callable[[Request], Awaitable[Response]]:
         async def route(request: Request) -> Response:
-            body = await _guarded_json(request)
+            _host, body = await _guarded_json(request)
 
             def answer() -> dict[str, Any]:
                 worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
@@ -437,20 +440,71 @@ def _waveform_open_route(
     return route
 
 
+def _waveform_link_route(
+    main: Path, recorded: web_waveform.RecordedTraces
+) -> Callable[[Request], Awaitable[Response]]:
+    async def route(request: Request) -> Response:
+        host, body = await _guarded_json(request, noun="a waveform link request")
+
+        def answer() -> dict[str, Any]:
+            worktree, _branch = _accepted_worktree(main, request.query_params.get("worktree"))
+            try:
+                return web_waveform.view_link(recorded, worktree, body, origin=f"http://{host}")
+            except web_waveform.WaveformRefusedError as exc:
+                raise _RefusalError(exc.status, str(exc)) from exc
+
+        return JSONResponse(await run_in_threadpool(answer))
+
+    return route
+
+
+def _waveform_picker_routes(
+    main: Path,
+    queries: web_waveform.EngineQueries,
+    recorded: web_waveform.RecordedTraces,
+    served: Callable[[Callable[[Path, QueryParams], Response]], Callable[[Request], Response]],
+    *,
+    picker_on: bool,
+) -> list[Route]:
+    if not picker_on:
+        return []
+    return [
+        Route(
+            "/api/waveform/scope",
+            served(
+                lambda wt, q: Response(
+                    web_waveform.scope(queries, recorded, wt, q), media_type="application/json"
+                )
+            ),
+        ),
+        Route("/api/waveform/link", _waveform_link_route(main, recorded), methods=["POST"]),
+    ]
+
+
+def _waveform_page_response(assets: Path, *, picker_on: bool) -> Response:
+    page = assets / "waveform.html"
+    if not picker_on:
+        return FileResponse(page, headers=_PAGE_HEADERS)
+    raw = page.read_text(encoding="utf-8")
+    marker = '<html lang="en">'
+    assert marker in raw, 'waveform.html must contain <html lang="en">'
+    rendered = raw.replace(marker, '<html lang="en" data-hierarchy-picker="1">', 1)
+    return HTMLResponse(rendered, headers=_PAGE_HEADERS)
+
+
 def _waveform_routes(
     main: Path, booley_dir: Path, slots: Path | None, proc_root: Path, features: frozenset[str]
 ) -> list[Route]:
-    """``GET /waveform``, ``/waveform/open``, and ``/api/waveform/*`` while flag is on."""
-    if not feature_enabled("waveform-view", features):
-        return []
+    """``GET /waveform``, ``/waveform/open``, and ``/api/waveform/*`` routes."""
     assets = package_data_dir() / "dashboard_web"
     queries = web_waveform.EngineQueries()
     recorded = web_waveform.RecordedTraces(
         JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
     )
+    picker_on = feature_enabled("waveform-hierarchy-picker", features)
 
     def waveform_page(_request: Request) -> Response:
-        return FileResponse(assets / "waveform.html", headers=_PAGE_HEADERS)
+        return _waveform_page_response(assets, picker_on=picker_on)
 
     def served(read: Callable[[Path, QueryParams], Response]) -> Callable[[Request], Response]:
         def route(request: Request) -> Response:
@@ -486,6 +540,7 @@ def _waveform_routes(
             "/api/waveform/point",
             served(lambda wt, q: JSONResponse(web_waveform.point(queries, recorded, wt, q))),
         ),
+        *_waveform_picker_routes(main, queries, recorded, served, picker_on=picker_on),
     ]
 
 

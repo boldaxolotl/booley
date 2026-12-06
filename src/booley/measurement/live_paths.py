@@ -33,9 +33,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import in_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, contains
 from booley.core.config_paths import resolve_toml
-from booley.runtime import booley_dir
 
 # Characters after which a path token may start: whitespace, quotes, and the separators of
 # shell words (``a&&/x``, ``@/x.f``), TOML/YAML values, ``+incdir+/x``, ``--opt=/x`` and URLs.
@@ -63,7 +62,7 @@ class LiveRoot:
 def _inside(path: Path, roots: Iterable[LiveRoot]) -> tuple[LiveRoot, Path] | None:
     """The first root that contains *path* (symlinks and ``..`` resolved) and its resolved path."""
     for root in roots:
-        found = booley_dir.contains(path, booley_dir=root.path)
+        found = contains(path, booley_dir=root.path)
         if found is not None:
             return root, found
     return None
@@ -103,7 +102,7 @@ def _read(path: Path) -> str:
 
 def input_findings(checkout: Path, roots: Sequence[LiveRoot]) -> list[str]:
     """Findings for committed symlinks and authored files of *checkout* that reach a live root."""
-    config_dir = in_checkout_booley_dir(checkout)
+    config_dir = checkout / BOOLEY_DIR_NAME
     # Of the Booley Directory, only what a checkout run reads: the Project configuration
     # in use, ``tests.toml`` and ``metrics.toml``. No Flow reads another file there, and a
     # Doctor waiver's subject (``doctor-waivers.toml``) may be a path in the live tree.

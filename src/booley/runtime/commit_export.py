@@ -23,14 +23,9 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list, require_dict
 from booley.core.config_paths import resolve_toml
-from booley.runtime.booley_dir import (
-    BooleyDirOutsideCheckoutError,
-    in_checkout_booley_dir,
-    own_booley_dir,
-    own_booley_dir_relative,
-)
 from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows, validate_pin
 from booley.runtime.project_repositories import (
     RepositoryCheckoutError,
@@ -214,13 +209,20 @@ def configured_submodule_paths(config: Path) -> tuple[str, ...] | None:
 
 
 def export_commit(
-    repository: Path, commit: str, destination: Path, *, booley_dir_commit: str | None = None
+    repository: Path,
+    commit: str,
+    destination: Path,
+    *,
+    booley_dir_commit: str | None = None,
+    export_booley_dir_submodules: bool = False,
 ) -> CommitExport:
     """Export *commit* of *repository* to a new *destination* directory, atomically.
 
     When *booley_dir_commit* (a full commit OID reachable from a ref of the Versioned
     Booley Directory) is named, that commit is exported instead of the Booley
     Directory's ``HEAD``; the result's ``paired_commit`` reports the exported commit.
+    When *export_booley_dir_submodules* is true, pinned submodules inside the exported
+    Versioned Booley Directory are exported at their pinned commits too.
 
     The destination is staged beside itself and renamed into place on success, so a
     failed or killed export never leaves a directory that looks complete.
@@ -229,7 +231,13 @@ def export_commit(
         CommitExportError: the commit cannot be exported as a clean checkout.
     """
     try:
-        return _export_commit(repository, commit, destination.absolute(), booley_dir_commit)
+        return _export_commit(
+            repository,
+            commit,
+            destination.absolute(),
+            booley_dir_commit,
+            export_booley_dir_submodules=export_booley_dir_submodules,
+        )
     except (FileCommitError, RepositoryCheckoutError) as exc:
         raise CommitExportError(str(exc) or "Git could not read the commit") from exc
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
@@ -237,7 +245,12 @@ def export_commit(
 
 
 def _export_commit(
-    repository: Path, commit: str, destination: Path, booley_dir_commit: str | None
+    repository: Path,
+    commit: str,
+    destination: Path,
+    booley_dir_commit: str | None,
+    *,
+    export_booley_dir_submodules: bool = False,
 ) -> CommitExport:
     validate_pin(repository, commit)
     bd_repository = versioned_booley_dir(repository)
@@ -246,7 +259,14 @@ def _export_commit(
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{destination.name}.export-"))
     try:
-        drift, paired_commit = _populate(repository, commit, bd_repository, paired, staging)
+        drift, paired_commit = _populate(
+            repository,
+            commit,
+            bd_repository,
+            paired,
+            staging,
+            export_booley_dir_submodules=export_booley_dir_submodules,
+        )
         staging.chmod(0o755)
         staging.rename(destination)
     except BaseException:
@@ -289,7 +309,7 @@ def versioned_booley_dir(repository: Path) -> Path | None:
     paired = paired_project_repository(repository)
     if paired is not None:
         return paired.worktree
-    own = own_booley_dir(repository)
+    own = Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME
     return own if is_standalone_git_repository(own) else None
 
 
@@ -299,7 +319,7 @@ def _require_new_destination(
     if os.path.lexists(destination):
         raise CommitExportError(f"export destination already exists: {destination}")
     target = destination.parent.resolve() / destination.name
-    live = [repository, own_booley_dir(repository)]
+    live = [repository, Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME]
     if bd_repository is not None:
         live.append(bd_repository)
     for path in live:
@@ -316,26 +336,33 @@ def _populate(
     bd_repository: Path | None,
     paired_commit: str | None,
     root: Path,
+    *,
+    export_booley_dir_submodules: bool = False,
 ) -> tuple[tuple[SubmoduleDrift, ...], str | None]:
     rows = _export_repository(repository, commit, root)
-    try:
-        place = root / own_booley_dir_relative(root)
-    except BooleyDirOutsideCheckoutError as exc:
-        raise CommitExportError(
-            f"{exc}; the export would resolve configuration from the live directory"
-        ) from exc
+    place = root / BOOLEY_DIR_NAME
     excluded: frozenset[str] = frozenset()
-    if bd_repository is not None and paired_commit is not None:
-        _require_real_placement(root, place)
-        _export_repository(bd_repository, paired_commit, place)
-        excluded = frozenset({own_booley_dir_relative(root).as_posix()})
-    selected = configured_submodule_paths(resolve_toml(in_checkout_booley_dir(root)))
     drift: list[SubmoduleDrift] = []
+    if bd_repository is not None and paired_commit is not None:
+        require_real_placement(root, place)
+        bd_rows = _export_repository(bd_repository, paired_commit, place)
+        if export_booley_dir_submodules:
+            _export_gitlinks(
+                bd_repository,
+                bd_rows,
+                place,
+                PurePosixPath(BOOLEY_DIR_NAME),
+                None,
+                frozenset(),
+                drift,
+            )
+        excluded = frozenset({BOOLEY_DIR_NAME})
+    selected = configured_submodule_paths(resolve_toml(place))
     _export_gitlinks(repository, rows, root, PurePosixPath(), selected, excluded, drift)
     return tuple(drift), paired_commit
 
 
-def _require_real_placement(root: Path, place: Path) -> None:
+def require_real_placement(root: Path, place: Path) -> None:
     """Refuse a Booley Directory placement that a committed symlink redirects elsewhere.
 
     The commit's own rows are written first, so a tracked symlink at (or above) the

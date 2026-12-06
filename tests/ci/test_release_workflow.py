@@ -2,26 +2,34 @@
 
 from __future__ import annotations
 
+import importlib
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
 import yaml
 
-_WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/release.yml"
+_REPO = Path(__file__).resolve().parents[2]
+_WORKFLOW = _REPO / ".github/workflows/release.yml"
+_RELEASE_WORKFLOWS = ("release.yml", "release-guard.yml", "release-review-relay.yml")
 _MAIN_ONLY = "github.ref == 'refs/heads/main'"
 _NOT_DRY_RUN = "inputs.dry_run != true"
 _BASE_REFS = ("main", "${{ needs.readiness.outputs.release_base }}")
+sys.path.insert(0, str(_REPO / ".github/scripts"))
 
 
-def _workflow() -> dict[Any, Any]:
-    return yaml.safe_load(_WORKFLOW.read_text(encoding="utf-8"))
+def _workflow(name: str = "release.yml") -> dict[Any, Any]:
+    path = _REPO / ".github/workflows" / name
+    assert path.is_file(), f"missing workflow {name}"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def _conjuncts(job: dict[str, Any]) -> list[str]:
-    """The top-level ``&&`` terms of the job's ``if``: each one alone can turn the job off."""
-    condition = str(job.get("if", "")).strip()
-    expression = condition.removeprefix("${{").removesuffix("}}")
+def _top_level_conjuncts(condition: str) -> list[str] | None:
+    """Top-level ``&&`` terms, or None when a top-level ``||`` makes no single term mandatory."""
+    expression = condition.strip().removeprefix("${{").removesuffix("}}").strip()
+    if not expression:
+        return []
     terms, depth, quoted, start = [], 0, False, 0
     for index, character in enumerate(expression):
         if character == "'":
@@ -30,11 +38,20 @@ def _conjuncts(job: dict[str, Any]) -> list[str]:
             depth += 1 if character == "(" else -1
         elif not quoted and depth == 0:
             pair = expression[index : index + 2]
-            assert pair != "||", f"a top-level || leaves no term in force: {condition}"
+            if pair == "||":
+                return None
             if pair == "&&":
                 terms.append(expression[start:index].strip())
                 start = index + 2
     return [*terms, expression[start:].strip()]
+
+
+def _conjuncts(job: dict[str, Any]) -> list[str]:
+    """The top-level ``&&`` terms of the job's ``if``: each one alone can turn the job off."""
+    condition = str(job.get("if", "")).strip()
+    terms = _top_level_conjuncts(condition)
+    assert terms is not None, f"a top-level || leaves no term in force: {condition}"
+    return terms
 
 
 def _can_mint(job: dict[str, Any]) -> bool:
@@ -60,33 +77,67 @@ def test_release_triggers_inputs_and_concurrency() -> None:
 
 
 def test_permissions_are_empty_and_no_job_token_writes() -> None:
-    workflow = _workflow()
+    for wf_name in _RELEASE_WORKFLOWS:
+        workflow = _workflow(wf_name)
+        assert workflow["permissions"] == {}, wf_name
+        for name, job in workflow["jobs"].items():
+            assert isinstance(job["permissions"], dict), f"{wf_name}:{name}"
+            assert "write" not in job["permissions"].values(), f"{wf_name}:{name}"
 
-    assert workflow["permissions"] == {}
-    for name, job in workflow["jobs"].items():
-        assert isinstance(job["permissions"], dict), name
-        assert "write" not in job["permissions"].values(), name
+
+def _app_token_permissions(job: dict[str, Any]) -> dict[str, str]:
+    steps = [
+        s for s in job["steps"] if s.get("uses", "").startswith("actions/create-github-app-token@")
+    ]
+    assert len(steps) == 1
+    return {k: v for k, v in steps[0]["with"].items() if k.startswith("permission-")}
+
+
+def _assert_minting_job_safe(wf_name: str, name: str, job: dict[str, Any]) -> None:
+    label = f"{wf_name}:{name}"
+    assert job.get("environment") == "release", label
+    assert _MAIN_ONLY in _conjuncts(job), label
+    for step in job["steps"]:
+        assert "${{" not in step.get("run", ""), label
+        if "uses" in step:
+            assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", step["uses"]), label
+        if step.get("uses", "").startswith("actions/checkout@"):
+            assert step["with"]["ref"] in _BASE_REFS, label
+            assert step["with"]["persist-credentials"] is False, label
 
 
 def test_app_token_only_in_release_environment_on_default_branch_code() -> None:
-    workflow = _workflow()
-    minting = {name: job for name, job in workflow["jobs"].items() if _can_mint(job)}
+    minting_by_wf: dict[str, dict[str, dict[str, Any]]] = {}
+    for wf_name in _RELEASE_WORKFLOWS:
+        workflow = _workflow(wf_name)
+        assert "secrets." not in yaml.safe_dump(workflow.get("env", {})), wf_name
+        minting = {name: job for name, job in workflow["jobs"].items() if _can_mint(job)}
+        minting_by_wf[wf_name] = minting
+        for name, job in workflow["jobs"].items():
+            if job.get("environment") != "release":
+                assert "secrets" not in yaml.safe_dump(job), f"{wf_name}:{name}"
+        for name, job in minting.items():
+            _assert_minting_job_safe(wf_name, name, job)
 
-    assert minting
-    assert "secrets." not in yaml.safe_dump(workflow.get("env", {}))
-    for name, job in workflow["jobs"].items():
-        if job.get("environment") != "release":
-            assert "secrets" not in yaml.safe_dump(job), name
-    for name, job in minting.items():
-        assert job.get("environment") == "release", name
-        assert _MAIN_ONLY in _conjuncts(job), name
-        for step in job["steps"]:
-            assert "${{" not in step.get("run", ""), name
-            if "uses" in step:
-                assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", step["uses"]), name
-            if step.get("uses", "").startswith("actions/checkout@"):
-                assert step["with"]["ref"] in _BASE_REFS, name
-                assert step["with"]["persist-credentials"] is False, name
+    release_minting = minting_by_wf["release.yml"]
+    assert {"prepare", "dispatch-validation", "candidate-status", "notify"} <= set(release_minting)
+    assert _app_token_permissions(release_minting["dispatch-validation"]) == {
+        "permission-actions": "write",
+        "permission-contents": "read",
+    }
+    assert _app_token_permissions(release_minting["candidate-status"]) == {
+        "permission-statuses": "write"
+    }
+    guard_minting = minting_by_wf["release-guard.yml"]
+    assert set(guard_minting) == {"fail-release", "approval-gate"}
+    assert _app_token_permissions(guard_minting["fail-release"]) == {
+        "permission-issues": "write",
+        "permission-statuses": "write",
+    }
+    assert _app_token_permissions(guard_minting["approval-gate"]) == {
+        "permission-statuses": "write"
+    }
+    assert minting_by_wf["release-review-relay.yml"] == {}
 
 
 def test_dry_run_turns_off_every_job_that_can_write() -> None:
@@ -101,5 +152,160 @@ def test_dry_run_turns_off_every_job_that_can_write() -> None:
 
 
 def test_notify_runs_after_a_failed_job() -> None:
-    """Without ``!cancelled()`` a failed need skips ``notify``, so no failure is reported (AC3)."""
-    assert "!cancelled()" in _conjuncts(_workflow()["jobs"]["notify"])
+    """Without ``!cancelled()`` a failed need skips ``candidate-status`` or ``notify`` (AC2)."""
+    jobs = _workflow()["jobs"]
+    assert {"wait-validation", "candidate-status", "notify"} <= set(jobs)
+    wait_job, status_job, notify_job = (
+        jobs["wait-validation"],
+        jobs["candidate-status"],
+        jobs["notify"],
+    )
+    assert "status" in wait_job.get("outputs", {})
+    assert "!cancelled()" in _conjuncts(status_job)
+    assert "!cancelled()" in _conjuncts(notify_job)
+    gather_step = next(
+        s for s in status_job["steps"] if "gather-candidate-evidence" in s.get("run", "")
+    )
+    assert gather_step["env"]["WAIT_RESULT"] == "${{ needs.wait-validation.result }}"
+    assert gather_step["env"]["WAIT_OUTPUT"] == "${{ needs.wait-validation.outputs.status }}"
+    token_step = next(
+        s for s in status_job["steps"] if "create-github-app-token@" in s.get("uses", "")
+    )
+    set_step = next(s for s in status_job["steps"] if "set-candidate-status" in s.get("run", ""))
+    assert "!cancelled()" in str(token_step.get("if", ""))
+    assert "!cancelled()" in str(set_step.get("if", ""))
+    assert "|| 'failure'" in set_step["env"]["STATE"]
+    assert "candidate-status" in notify_job["needs"]
+    notify_if = str(notify_job["if"])
+    assert "needs.candidate-status.result" in notify_if
+    assert "needs.candidate-status.outputs.outcome == 'fail'" in notify_if
+    assert any("notify --stage validation" in s.get("run", "") for s in notify_job["steps"])
+
+
+def _is_tag_push_only(job: dict[str, Any]) -> bool:
+    terms = _top_level_conjuncts(str(job.get("if", "")))
+    if terms is None:
+        return False
+    return (
+        "github.event_name == 'push'" in terms and "startsWith(github.ref, 'refs/tags/v')" in terms
+    )
+
+
+def test_candidate_path_never_publishes_version_or_latest_image_tag() -> None:
+    """No job reachable on candidate validation publishes a version or ``latest`` image tag (AC3)."""
+    release_candidate = importlib.import_module("release_candidate")
+    release_text = _WORKFLOW.read_text(encoding="utf-8")
+    assert "dispatch-candidate-validation" in release_text
+    assert "docker push" not in release_text and "imagetools create" not in release_text
+
+    for _, workflow_file, _ in release_candidate.VALIDATION_WORKFLOWS:
+        wf = yaml.safe_load(
+            (_REPO / ".github/workflows" / workflow_file).read_text(encoding="utf-8")
+        )
+        tag_only = {name for name, job in wf["jobs"].items() if _is_tag_push_only(job)}
+        if workflow_file == "docker-publish.yml":
+            assert tag_only == {"promote"}
+        for name, job in wf["jobs"].items():
+            if name in tag_only:
+                continue
+            assert "uses" not in job, f"{workflow_file}:{name} calls reusable workflow"
+            for step in job.get("steps", []):
+                uses = str(step.get("uses", ""))
+                assert not uses.startswith("docker/metadata-action@"), f"{workflow_file}:{name}"
+                if uses.startswith("docker/build-push-action@") and step.get("with", {}).get(
+                    "push"
+                ):
+                    tags = str(step["with"].get("tags", ""))
+                    for forbidden in (
+                        ":latest",
+                        ":main",
+                        ":contract-",
+                        "outputs.version",
+                        "${VERSION}",
+                    ):
+                        assert forbidden not in tags, f"{workflow_file}:{name} pushes {tags}"
+                run_text = str(step.get("run", ""))
+                assert "docker buildx imagetools create" not in run_text, f"{workflow_file}:{name}"
+                assert "docker push" not in run_text, f"{workflow_file}:{name}"
+                assert ":latest" not in run_text, f"{workflow_file}:{name}"
+
+
+def test_tests_dispatch_inputs_select_complete_suite() -> None:
+    """Dispatched ``test.yml`` inputs satisfy its schema and select the complete suite (AC1)."""
+    release_candidate = importlib.import_module("release_candidate")
+    ci_changes = importlib.import_module("ci_changes")
+    test_wf = yaml.safe_load((_REPO / ".github/workflows/test.yml").read_text(encoding="utf-8"))
+    schema = test_wf[True]["workflow_dispatch"]["inputs"]
+    sent = release_candidate.TESTS_DISPATCH_INPUTS
+
+    assert set(sent) <= set(schema)
+    for name, spec in schema.items():
+        if spec.get("required"):
+            assert name in sent
+        if name in sent:
+            if spec["type"] == "choice":
+                assert sent[name] in spec["options"]
+            elif spec["type"] == "boolean":
+                assert sent[name] in ("true", "false")
+    assert (sent["windows_shard_benchmark"], sent["linux_shard_benchmark"]) == ("false", "false")
+
+    main_push = ci_changes.is_main_push("workflow_dispatch", "refs/heads/release/1.2.3")
+    assert main_push is False
+    categories = ci_changes.classify(["docs/guide.md"], force_all=True)
+    jobs = ci_changes.required_jobs(categories, main_push=main_push)
+    assert jobs == set(ci_changes.ALL_JOBS) - {ci_changes.STRESS_JOB, ci_changes.RISCV_IMAGE_JOB}
+
+
+def test_release_guard_fails_and_notifies_on_non_mergify_commit() -> None:
+    guard = _workflow("release-guard.yml")
+    relay = _workflow("release-review-relay.yml")
+    assert set(relay[True]["pull_request_review"]["types"]) == {"submitted", "edited", "dismissed"}
+    triggers = guard[True]
+    assert set(triggers) == {"pull_request_target", "workflow_run"}
+    assert set(triggers["pull_request_target"]["types"]) == {
+        "synchronize",
+        "reopened",
+        "edited",
+        "ready_for_review",
+        "converted_to_draft",
+        "labeled",
+        "unlabeled",
+    }
+    assert set(triggers["workflow_run"]["workflows"]) == {
+        "Release PR review signal",
+        "Release",
+        "Tests",
+        "Confidential content",
+    }
+    assert "concurrency" not in guard
+    jobs = guard["jobs"]
+    assert set(jobs) == {"foreign-commits", "fail-release", "approval-gate"}
+    assert "concurrency" not in jobs["foreign-commits"]
+    assert "github.event.changes.base != null" in str(jobs["foreign-commits"]["if"])
+
+    fail_job = jobs["fail-release"]
+    assert "!cancelled()" in _conjuncts(fail_job)
+    assert "needs.foreign-commits.outputs.outcome == 'foreign'" in str(fail_job["if"])
+    notify_step = next(
+        s for s in fail_job["steps"] if "notify --stage foreign-commits" in s.get("run", "")
+    )
+    assert notify_step["env"]["BOOLEY_LEAK_GUARD_KEY_B64"] == (
+        "${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}"
+    )
+    inv_step = next(s for s in fail_job["steps"] if "invalidate-release" in s.get("run", ""))
+    assert str(inv_step.get("if", "")) == "${{ !cancelled() }}"
+    assert any("exit 1" in s.get("run", "") for s in fail_job["steps"])
+
+    gate_job = jobs["approval-gate"]
+    assert gate_job["concurrency"] == {
+        "group": "release-approval-gate",
+        "cancel-in-progress": False,
+    }
+    gate_if = str(gate_job["if"])
+    for action in ("reopened", "ready_for_review", "converted_to_draft", "labeled", "unlabeled"):
+        assert f'"{action}"' in gate_if, action
+    assert '["Release","Confidential content"]' in gate_if
+    check_step = next(s for s in gate_job["steps"] if s.get("id") == "check")
+    assert '--head-branch ""' in check_step["run"]
+    assert '--head-branch "${RUN_HEAD_BRANCH}"' in check_step["run"]
+    assert any("publish-approval" in s.get("run", "") for s in gate_job["steps"])

@@ -101,7 +101,7 @@ _Avoid_: connection, tab, MCP session, Sandbox session
 
 **Sandbox Attachment**:
 The connection method by which a human-facing app or a script uses a
-Sandbox, such as VS Code Dev Containers or `booley session` terminal attachment.
+Sandbox: **Booley UI** or `booley session` terminal attachment.
 _Avoid_: Runtime Attachment, remote, tunnel, app bridge
 
 **Doctor**:

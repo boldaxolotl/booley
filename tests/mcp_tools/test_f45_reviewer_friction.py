@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from booley.runtime.booley_dir import reset_cache
+from booley.core.booley_dir import reset_cache
 from booley.runtime.endpoint_execution import EndpointOutcome
 from tests.mcp_tools.reviewer_support import ScriptedAgent, install_agent, issue, run_review
 

@@ -1,7 +1,7 @@
 """booley init / booley doctor — project setup and health checks.
 
 Replaces bootstrap.py with package-aware logic. Uses booley.runtime.paths for all
-package data resolution and booley.runtime.booley_dir for Booley Directory discovery.
+package data resolution and booley.core.booley_dir for Booley Directory discovery.
 
 Idempotent — safe to re-run. Each step checks preconditions and skips if
 already satisfied. A first init defaults to Claude with automatic credential
@@ -68,7 +68,16 @@ from booley.config.agent import (
 )
 from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.host_config import retired_project_policy_message
-from booley.core.booley_dir_pin import BooleyDirPinError, EntryPin
+from booley.core.booley_dir import (
+    BOOLEY_DIR_NAME,
+    booley_dir_for_init,
+    init_booley_dir_scope,
+    require_supported_layout,
+    reset_cache,
+    resolve_booley_dir,
+    resolve_checkout_booley_dir,
+    resolve_common_booley_dir,
+)
 from booley.core.boundary import as_dict, as_str, require_dict
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.stealth_cores import (
@@ -117,7 +126,6 @@ from booley.harness.setup.line_endings import (
     pending_normalization_paths,
     sample_worktree_cleanliness,
 )
-from booley.harness.setup.plan import InitPlan, InitPreconditionError
 from booley.harness.setup.project_git_hook_reconcile import (
     step_project_git_hooks as _step_project_git_hooks,
 )
@@ -136,18 +144,9 @@ from booley.runtime import (
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
 from booley.runtime import project_image as pi
-from booley.runtime.booley_dir import (
-    booley_dir_for_init,
-    init_booley_dir_scope,
-    own_booley_dir,
-    reset_cache,
-    resolve_booley_dir,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-)
 from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.docs_links import docs_url, sandbox_doc_path
-from booley.runtime.git import add_git_excludes, stealth_exclude_names
+from booley.runtime.git import add_git_excludes
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
 from booley.runtime.image_lifecycle import (
     ImageLifecycleError,
@@ -159,6 +158,7 @@ from booley.runtime.image_lifecycle import (
 )
 from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
 from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
+from booley.runtime.init_plan import InitPlan, InitPreconditionError
 from booley.runtime.platform_paths import IS_WINDOWS
 from booley.runtime.project_gitignore import (
     PROJECT_GITIGNORE,
@@ -529,7 +529,7 @@ def _step_stealth_excludes(ctx: InitContext) -> None:
     # footprint holds even when the Interactive step returns early (offline).
     add_git_excludes(
         ctx.project_root,
-        [PROJECTED_CORE_GLOB, *stealth_exclude_names(ctx.project_root)]
+        [PROJECTED_CORE_GLOB, BOOLEY_DIR_NAME]
         if stealth_cores_enabled(ctx.project_root)
         else [PROJECTED_CORE_GLOB],
     )
@@ -988,7 +988,7 @@ def _warn_on_live_session_on_old_image(ctx: InitContext, image: str) -> None:
         warn(
             f"the running Sandbox '{name}' was created from the previous "
             f"{image} image and keeps serving it — this rebuild is invisible inside "
-            f"it. To restart it on the image just built, {sr.stale_image_advice(ctx.project_root, name)}."
+            f"it. To restart it on the image just built, {sr.stale_image_advice(ctx.project_root)}."
         )
 
 
@@ -1887,6 +1887,17 @@ def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> N
     ctx.record("guidance_links", "ok", f"{len(links)} link(s)")
 
 
+def _reject_seed_external_booley_dir(ctx: InitContext) -> bool:
+    """Refuse an external host ``BOOLEY_DIR`` before ``--seed`` does any image work."""
+    try:
+        session_issuance.reject_external_booley_dir(ctx.project_root)
+    except session_issuance.RuntimeSpecError as exc:
+        err(str(exc))
+        ctx.record("interactive", "err", str(exc))
+        return False
+    return True
+
+
 def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
     """Seed only the Sandbox devcontainer for this folder/worktree.
 
@@ -1907,7 +1918,10 @@ def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
     if not ctx.check_only and sys.stdout.isatty():
         print(section_header(f"Seeding the Sandbox for {ctx.project_root}"))
         print()
-    if "BOOLEY_DIR" not in os.environ and not own_booley_dir(ctx.project_root).is_dir():
+    if (
+        "BOOLEY_DIR" not in os.environ
+        and not (Path(os.path.normpath(ctx.project_root.absolute())) / BOOLEY_DIR_NAME).is_dir()
+    ):
         _step_sandbox(ctx, agent_app=selection.provider)
         return _print_summary(ctx)
     pdk_root = nangate_pdk.ready_cache_root()
@@ -2336,7 +2350,7 @@ def _reconcile_init_bootstrap(
 
 def _project_checkout_ready(ctx: InitContext) -> bool:
     """Reject Booley source before Host Bootstrap or Project mutation."""
-    from booley.runtime.checkout_role import SourceCheckoutProjectError, require_project_checkout
+    from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
 
     try:
         require_project_checkout(ctx.project_root)
@@ -2347,106 +2361,19 @@ def _project_checkout_ready(ctx: InitContext) -> bool:
     return True
 
 
-def _confirm_repin(old_target: str, new_target: str) -> bool:
-    """Ask whether to accept a retargeted entry; no answer means no."""
-    from booley.harness.setup.scaffold import _ask_yes_no
-
-    return _ask_yes_no(
-        f"Booley Directory entry was pinned to {old_target}; now {new_target}. Re-pin?",
-        default=False,
-    )
-
-
-def _reconcile_booley_dir_pin(ctx: InitContext, args: argparse.Namespace) -> bool:
-    """Pin (or, on explicit consent, re-pin) a symlinked ``.booley`` entry.
-
-    Only full init writes a pin. ``--seed`` and ``--check-only`` refuse an
-    unpinned or mismatched entry, since every later step would follow the link.
-    Returns False when init must stop.
-    """
-    from booley.core.booley_dir_pin import current_target, entry_needs_pin, require_pinned_entry
-    from booley.core.booley_layout import BOOLEY_DIR_NAME
-
-    root = ctx.project_root
-    if not entry_needs_pin(root):
-        return True
-    try:
-        require_pinned_entry(root)
-        return True
-    except BooleyDirPinError as exc:
-        refusal = exc
-    try:
-        current = current_target(root / BOOLEY_DIR_NAME)
-    except (OSError, RuntimeError) as exc:
-        err(str(exc))
-        ctx.record("booley_dir_pin", "err", str(exc))
-        return False
-    if getattr(args, "seed", False) or ctx.check_only:
-        err(str(refusal))
-        ctx.record("booley_dir_pin", "err", refusal.remedy)
-        return False
-    return _write_pin_with_consent(ctx, args, current, refusal)
-
-
-def _write_pin_with_consent(
-    ctx: InitContext, args: argparse.Namespace, current: EntryPin, refusal: BooleyDirPinError
-) -> bool:
-    """Write the pin for *current*; replacing an existing or unreadable pin needs consent."""
-    from booley.core.booley_dir_pin import read_pin, write_pin
-    from booley.core.booley_layout import BOOLEY_DIR_NAME
-
-    root = ctx.project_root
-    # An unreadable pin counts as an existing pin: replacing it needs the same consent.
-    try:
-        pinned = read_pin(root)
-        old_target = pinned.target if pinned is not None else ""
-    except BooleyDirPinError:
-        old_target = "an unreadable pin"
-    has_pin = bool(old_target)
-    if has_pin and not (
-        getattr(args, "repin_booley_dir", False)
-        or (ctx.interactive and _confirm_repin(old_target, current.target))
-    ):
-        outcome = (
-            "re-pin declined"
-            if ctx.interactive
-            else "a non-interactive run needs --repin-booley-dir"
-        )
-        err(f"{refusal.detail}; {outcome}")
-        ctx.record("booley_dir_pin", "err", "pin unchanged; pass --repin-booley-dir to re-pin")
-        return False
-    try:
-        write_pin(root, current)
-    except (OSError, BooleyDirPinError) as exc:
-        err(str(exc))
-        ctx.record("booley_dir_pin", "err", str(exc))
-        return False
-    if not has_pin:
-        ok(f"pinned {BOOLEY_DIR_NAME} -> {current.target}")
-    else:
-        from booley.runtime import session_runtime as sr
-
-        ok(
-            f"re-pinned {BOOLEY_DIR_NAME}: {old_target} -> {current.target}; "
-            f"to recreate a running Sandbox, {sr.sandbox_remedy(root)}"
-        )
-    ctx.record("booley_dir_pin", "ok", current.target)
-    return True
-
-
 def _run_init_unlocked(args: argparse.Namespace, project_root: Path) -> int:
     """Run the project initialization wizard."""
     configure_progress_output()
     ctx = _init_context(args, project_root)
     _print_init_banner(ctx)
 
-    if not _project_checkout_ready(ctx) or not _reconcile_booley_dir_pin(ctx, args):
+    seed = getattr(args, "seed", False)
+    if not _project_checkout_ready(ctx) or (seed and not _reject_seed_external_booley_dir(ctx)):
         return _print_summary(ctx)
 
     if _reconcile_init_bootstrap(ctx, args) is None:
         return _print_summary(ctx)
 
-    seed = getattr(args, "seed", False)
     agent_config_path = _agent_config_path(ctx.project_root, seed=seed)
     migration_ready = _project_config_migration_preflight(ctx, agent_config_path)
     if not migration_ready and not ctx.check_only:
@@ -2464,63 +2391,28 @@ def _run_init_unlocked(args: argparse.Namespace, project_root: Path) -> int:
         return _run_project_init_steps(ctx, args, selection, agent_config_path, guidance_plan)
 
 
-def _check_init_layout(args: argparse.Namespace, project_root: Path):
-    """Observe layout and report migration independently of host Bootstrap/recovery."""
-    from booley.core.booley_layout import BooleyLayoutError, Layout, classify_layout
+def _check_init_layout(project_root: Path) -> None:
+    """Refuse a Source Checkout, Booley 0.3.x leftover, or unsupported layout before writes."""
     from booley.core.checkout_role import require_project_checkout
-    from booley.harness.setup.directory_migration import inspect_migration
 
-    project_root = require_project_checkout(project_root)
-    if classify_layout(project_root) is Layout.RETIRED:
-        if getattr(args, "seed", False):
-            raise BooleyLayoutError(
-                "Run full `booley init` from the primary Project Root before --seed"
-            )
-        if getattr(args, "check_only", False):
-            info(
-                "Would rename the Booley Directory; required preflight checks follow, no changes made"
-            )
-    migration = inspect_migration(project_root)
-    if migration is not None:
-        info(f"Pending Booley Directory migration at {project_root}; run `booley init`")
-        if getattr(args, "seed", False):
-            raise BooleyLayoutError(
-                "Run full `booley init` from the primary Project Root before --seed"
-            )
-    return migration
+    require_supported_layout(require_project_checkout(project_root))
 
 
-def _check_init_only(args: argparse.Namespace, project_root: Path, migration) -> int:
+def _check_init_only(args: argparse.Namespace, project_root: Path) -> int:
     from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
 
-    pending = shared_recovery_blocks_command(read_only=True)
-    if migration is not None:
-        info("Would rename the Booley Directory and repair linked worktrees; no changes made")
-    if pending:
-        err("interrupted Sandbox host state also requires recovery")
-    if pending or migration is not None:
+    if shared_recovery_blocks_command(read_only=True):
+        err("interrupted Sandbox host state requires recovery")
         ctx = InitContext(project_root=project_root, check_only=True)
-        if pending:
-            ctx.record("recovery", "err", "interrupted Sandbox host state requires recovery")
-        if migration is not None:
-            ctx.record("migration", "err", "Booley Directory migration required")
+        ctx.record("recovery", "err", "interrupted Sandbox host state requires recovery")
         _print_check_verdict(ctx)
         return 2
     return _run_init_unlocked(args, project_root)
 
 
-def _init_with_migration(args: argparse.Namespace, project_root: Path, migration) -> int:
-    from booley.runtime.booley_dir_migration import apply_migration
+def _init_after_recovery(args: argparse.Namespace, project_root: Path) -> int:
     from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
 
-    if migration is not None:
-        apply_migration(migration)
-        reset_cache()
-        info(
-            "Booley Directory migrated; review tracked renames in every checkout. "
-            "Create a branch before committing a retained detached worktree; "
-            "migrate each existing clone before pulling a tracked rename."
-        )
     if shared_recovery_blocks_command(read_only=False):
         err("recovered interrupted Sandbox host state; run `booley init` again")
         return 2
@@ -2531,7 +2423,6 @@ def _init_with_migration(args: argparse.Namespace, project_root: Path, migration
 _SANDBOX_REFUSED_OPTIONS = (
     ("seed", "--seed"),
     ("force", "--force"),
-    ("repin_booley_dir", "--repin-booley-dir"),
     ("scaffold", "--scaffold"),
     ("provider", "--provider"),
     ("auth", "--auth"),
@@ -2590,25 +2481,11 @@ def _sandbox_init_refusal(args: argparse.Namespace) -> str | None:
     return None
 
 
-def _sandbox_needs_host_migration(project_root: Path) -> bool:
-    """Observe (never change) whether a Booley Directory migration is pending."""
-    from booley.core.booley_layout import Layout, classify_layout
-    from booley.harness.setup.directory_migration import inspect_migration
-
-    return classify_layout(project_root) is Layout.RETIRED or (
-        inspect_migration(project_root) is not None
-    )
-
-
 def _initialize_sandbox_project(ctx: InitContext) -> int:
     """Run Project Initialization with the Sandbox's own Git and Agent CLI facts."""
     if not _project_checkout_ready(ctx):
         return _print_summary(ctx)
-    if _sandbox_needs_host_migration(ctx.project_root):
-        err("this Project needs a Booley Directory migration, which runs on the host")
-        hint("run `booley init` on the host")
-        ctx.record("migration", "err", "Booley Directory migration required")
-        return _print_summary(ctx)
+    _check_init_layout(ctx.project_root)
     config_path = _agent_config_path(ctx.project_root, seed=False)
     if not _project_config_migration_preflight(ctx, config_path):
         return _print_summary(ctx)
@@ -2638,7 +2515,7 @@ def _initialize_sandbox_project(ctx: InitContext) -> int:
 def run_sandbox_init(args: argparse.Namespace, project_root: Path) -> int:
     """Project Initialization alone, for a hand-written Sandbox (issue 2751).
 
-    No Docker, Host Bootstrap, image work, Sandbox Issuance, pin, inventory or
+    No Docker, Host Bootstrap, image work, Sandbox Issuance, inventory or
     advisories. Idempotent, so a spec can call it from ``onCreateCommand``.
     Exits 2 only on a real failure or a refusal.
     """
@@ -2665,7 +2542,7 @@ def run_sandbox_init(args: argparse.Namespace, project_root: Path) -> int:
 
 
 def run_init(args: argparse.Namespace, project_root: Path) -> int:
-    """Refuse before writes, then migrate under host-wide lifecycle serialization.
+    """Refuse before writes, then initialize under host-wide lifecycle serialization.
 
     Inside a Sandbox only Project Initialization runs (:func:`run_sandbox_init`).
     """
@@ -2677,11 +2554,11 @@ def run_init(args: argparse.Namespace, project_root: Path) -> int:
     from booley.runtime.lifecycle_lock import host_lifecycle_lock
 
     try:
-        migration = _check_init_layout(args, project_root)
+        _check_init_layout(project_root)
         if getattr(args, "check_only", False):
-            return _check_init_only(args, project_root, migration)
+            return _check_init_only(args, project_root)
         with host_lifecycle_lock("project init"):
-            return _init_with_migration(args, project_root, migration)
+            return _init_after_recovery(args, project_root)
     except (
         BooleyLayoutError,
         SourceCheckoutProjectError,
@@ -2703,7 +2580,7 @@ def preflight_auth_reseed(project_root: Path) -> None:
     from booley.runtime import session_issuance
     from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
 
-    _check_init_layout(argparse.Namespace(seed=True), project_root)
+    _check_init_layout(project_root)
     shared_recovery_blocks_command(read_only=True)
     session_issuance.validate_auth_reseed_storage(project_root)
 

@@ -36,7 +36,6 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.prepared_group import run_prepared_group
-from tests.fusesoc_test_support import relocated_project
 from tests.time_budget import hang_guard_s
 
 pytestmark = pytest.mark.skipif(
@@ -247,22 +246,13 @@ def _write_core(project: Path, *, options: str, make_options: str = "") -> None:
     )
 
 
-def _isolate_native_cores(
-    project: Path, core: str = "demo.core", *, relocated: bool = False
-) -> None:
+def _isolate_native_cores(project: Path, core: str = "demo.core") -> None:
     """Move the Project's *core* into the Stealth core root and isolate native cores.
 
     A native core FuseSoC rejects stays at the Project Root, so every test
-    that builds the Project shows the core is never loaded. With *relocated*
-    the Booley Directory is ``state`` and takes over the ``.booley`` content.
+    that builds the Project shows the core is never loaded.
     """
     booley = project / ".booley"
-    if relocated:
-        state = relocated_project(project)
-        for entry in booley.iterdir():
-            entry.rename(state / entry.name)
-        booley.rmdir()
-        booley = state
     (project / "broken.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
     (booley / "booley.toml").write_text(
         "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"

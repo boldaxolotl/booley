@@ -6,12 +6,10 @@ import json
 import os
 import sys
 from pathlib import Path
-from unittest.mock import Mock
 
 import pytest
 from jsonschema.exceptions import SchemaError
 
-from booley.core.booley_layout import BooleyLayoutError
 from booley.mcp import server as mcp_server
 from tests.subprocess_budget import run_bounded_child
 
@@ -85,34 +83,3 @@ def test_probe_and_live_server_share_catalog_validation(
         mcp_server.build_mcp_probe_payload()
     with pytest.raises(error_type):
         mcp_server._build_server()
-
-
-def test_mcp_probe_accepts_relocated_job_logs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
-) -> None:
-    """Logs under the checkout's relocated Booley Directory are ok; the default is not."""
-    from booley.config.agent import set_agent_settings
-    from booley.runtime.booley_dir import reset_cache
-
-    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    # The probe loads this Project's [agent] settings process-wide; undo it even on failure.
-    request.addfinalizer(lambda: set_agent_settings(None))
-    request.addfinalizer(reset_cache)
-
-    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "tools/booley/job_logs/abc"))
-    assert mcp_server.build_mcp_probe_payload()["logs_dir_ok"] is True
-
-    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / ".booley/job_logs/abc"))
-    assert mcp_server.build_mcp_probe_payload()["logs_dir_ok"] is False
-
-    # A retired layout in the working directory reads as "not ok", never a traceback. A real
-    # retired layout also stops the catalog build, so only the layout lookup is replaced.
-    monkeypatch.setattr(
-        mcp_server,
-        "own_booley_dir_repo_path",
-        Mock(side_effect=BooleyLayoutError("retired layout")),
-    )
-    assert mcp_server.build_mcp_probe_payload()["logs_dir_ok"] is False

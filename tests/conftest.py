@@ -15,15 +15,12 @@ import tempfile
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import Any, BinaryIO
 
 import pytest
 
 from tests.memory_budget_support import measure_or_fall_back, pin_budget
 from tests.python_command_support import interpreter_first_path, python_path_entry
-
-if TYPE_CHECKING:
-    from booley.runtime.sandbox_apply import Attachment
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
 
@@ -220,24 +217,11 @@ def symlink_or_skip(link: Path, target: Path | str, **kwargs: object) -> None:
     Developer Mode / an elevated shell (``[WinError 1314] A required privilege
     is not held``). These code paths genuinely require symlinks, so skipping is
     honest — and lossless where they run in-container (Linux) in production.
-
-    A link named ``.booley`` is also pinned, modelling a host that ran ``booley init``;
-    tests of the pin itself (unpinned, retargeted, replaced) build the link with
-    ``Path.symlink_to`` so this helper cannot mask the refusal they exercise.
     """
     try:
         link.symlink_to(target, **kwargs)  # type: ignore[arg-type]
     except OSError as exc:  # WinError 1314: needs Developer Mode / admin
         pytest.skip(f"symlink creation unavailable on this host: {exc}")
-    if link.name == ".booley":
-        pin_linked_booley_dir(link.parent)
-
-
-def pin_linked_booley_dir(project: Path) -> None:
-    """Record the host pin ``booley init`` writes for a linked ``<project>/.booley``."""
-    from booley.core import booley_dir_pin
-
-    booley_dir_pin.write_pin(project, booley_dir_pin.current_target(project / ".booley"))
 
 
 def require_symlinks(tmp_path: Path) -> None:
@@ -658,7 +642,7 @@ def _isolate_host_lifecycle_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 @pytest.fixture(autouse=True)
 def _isolate_directory_layout_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-Git layout gates must not create coordination state in the real host config."""
+    """Non-Git coordination locks must not create state in the real host config."""
     from booley.core import booley_layout
 
     monkeypatch.setattr(booley_layout, "config_dir", lambda: tmp_path / "layout-config" / "booley")
@@ -689,17 +673,9 @@ def _isolate_bwave_sessions(
 
 
 @pytest.fixture(autouse=True)
-def _isolate_booley_dir_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Linked-entry pins must not be written to the real host config."""
-    from booley.core import booley_dir_pin
-
-    monkeypatch.setattr(booley_dir_pin, "config_dir", lambda: tmp_path / "pin-config" / "booley")
-
-
-@pytest.fixture(autouse=True)
 def _fresh_booley_dir_selection() -> Iterator[None]:
     """A cached selection names the previous test's tmp_path; clear it around every test (#5261)."""
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     reset_cache()
     yield
@@ -824,26 +800,6 @@ FST_HEADER_BYTES = bytes([0]) + (329).to_bytes(8, "big") + b"\x00" * 321
 FST_VCDATA_BYTES = bytes([1]) + (16).to_bytes(8, "big") + b"\x00" * 8
 #: Smallest byte string that reads as a real, queryable waveform store.
 MINIMAL_FST_BYTES = FST_HEADER_BYTES + FST_VCDATA_BYTES
-
-
-@pytest.fixture
-def fake_sandbox_attachment(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
-    """Fake the Sandbox owner inventory so remedy text never asks the host's Docker.
-
-    The owner starts unknown (``None``); call the returned function with an
-    ``Attachment`` to give the Sandbox one, and with a Project Root to give it
-    to that Project's Sandbox only.
-    """
-    from booley.runtime import session_runtime
-
-    def attach(owner: Attachment | None, root: Path | None = None) -> None:
-        def attachment(project_root: Path) -> Attachment | None:
-            return owner if root is None or project_root == root else None
-
-        monkeypatch.setattr(session_runtime, "sandbox_attachment", attachment)
-
-    attach(None)
-    return attach
 
 
 @pytest.fixture(autouse=True)

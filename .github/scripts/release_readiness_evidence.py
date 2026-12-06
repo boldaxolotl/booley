@@ -65,7 +65,7 @@ _MANIFEST_TYPES = ", ".join(
 # GitHub token bodies are opaque (a ``ghs_`` one may be a JWT): only require printable ASCII.
 _TOKEN = re.compile(r"(?:ghs|ghp|gho)_[!-~]+")
 PRINTABLE = re.compile(r"[!-~]+")  # Printable ASCII, so it is safe in a header.
-_RUN_STATUSES = ("completed", "in_progress", "queued", "requested", "waiting", "pending")
+RUN_STATUSES = ("completed", "in_progress", "queued", "requested", "waiting", "pending")
 _MAX_PAGES = 10
 _PAGE_SIZE = 100
 TIMEOUT = 60
@@ -125,6 +125,13 @@ class Http:
     def github(self, url: str) -> tuple[Any, Message]:
         headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
         return self.get_json(url, headers, self._token)
+
+    def github_optional(self, url: str) -> tuple[Any, Message] | None:
+        headers = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        status, body, answer_headers = self._fetch(url, headers, self._token, accepted=404)
+        if status == 404:
+            return None
+        return self._decode(url, body), answer_headers
 
     def get_json(
         self, url: str, headers: dict[str, str] | None = None, token: str | None = None
@@ -362,7 +369,7 @@ def _run_fields(value: object, workflow: str, event: str, branch: str) -> Run:
         if require_str_value(run.get(key), field=key) != expected:
             raise ValueError(f"{key} must be {expected!r}, got {run[key]!r}")
     status = require_str_value(run.get("status"), field="status")
-    if status not in _RUN_STATUSES:
+    if status not in RUN_STATUSES:
         raise ValueError(f"unknown status {status!r}")
     conclusion = None
     if status == "completed":

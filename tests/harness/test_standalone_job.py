@@ -18,7 +18,6 @@ from booley.harness.standalone_job import StandaloneJob, checkout_report_root
 from booley.runtime import job_records
 from booley.runtime.handles import job_handle_expired
 from booley.runtime.pid import DEAD, ProcessIdentity, ProcessObservation
-from tests.conftest import symlink_or_skip
 from tests.time_budget import hang_guard_s
 
 # Where the Dashboard already scans for Job records: the common Booley Directory's standalone log
@@ -408,19 +407,6 @@ def test_closed_standard_streams_do_not_fail_the_run(monkeypatch, project):
         job.discard()
     (rec,) = records(project)
     assert rec.status == "done"
-
-
-def test_report_root_is_the_resolved_booley_directory(monkeypatch, project, tmp_path):
-    """A symlinked ``.booley`` is recorded by its target: that is where the Dashboard looks."""
-    real = tmp_path / "elsewhere" / "booley-dir"
-    real.mkdir(parents=True)
-    root = tmp_path / "linked"
-    root.mkdir()
-    symlink_or_skip(root / ".booley", real, target_is_directory=True)
-    write_project(root, real)
-    assert booley(monkeypatch, "flow", "stub") == 0
-    (rec,) = job_records.list_records(real / JOBS_ROOT)
-    assert rec.report_root == str(real.resolve())
 
 
 @posix_only

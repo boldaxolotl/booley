@@ -242,8 +242,9 @@ def test_check_only_reports_missing_ensurepip_for_a_planned_wheel_build(
     assert status == 2
 
 
+@pytest.mark.parametrize("refuse", [False, True], ids=["passes", "mid-sequence-refusal"])
 def test_bootstrap_threads_aggregate_plan_through_every_build(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, refuse: bool
 ) -> None:
     _wire_current(monkeypatch)
     base = DockerBuildRequest("runtime base", "base")
@@ -257,6 +258,8 @@ def test_bootstrap_threads_aggregate_plan_through_every_build(
 
     def reconcile_images(_intent, *, capacity_plan, **_kwargs):
         observed.append(capacity_plan)
+        if refuse:
+            raise DockerCapacityError("capacity refused")
         return LifecycleResult("booley-sandbox", "sha256:base", Status.CURRENT)
 
     def reconcile_sidecars(_policy, _intent, **kwargs):
@@ -266,8 +269,13 @@ def test_bootstrap_threads_aggregate_plan_through_every_build(
     monkeypatch.setattr(bootstrap, "reconcile_images", reconcile_images)
     monkeypatch.setattr(bootstrap.host_sidecars, "reconcile_sidecars", reconcile_sidecars)
 
-    assert bootstrap.reconcile_bootstrap(Intent.ENSURE).exit_status == 0
-    assert [plan.requests for plan in observed] == [(base, proxy), (base, proxy)]
+    result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
+    assert result.exit_status == (2 if refuse else 0)
+    assert [plan.requests for plan in observed] == [(base, proxy)] * (1 if refuse else 2)
+    if refuse:
+        assert result.findings[-1] == bootstrap.BootstrapFinding(
+            "image-capacity", bootstrap.BootstrapState.ERROR, "capacity refused"
+        )
 
 
 def test_unproxied_capacity_plan_omits_proxy_image(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1347,6 +1355,7 @@ def test_cli_invalid_registration_never_prints_update_success(
     if failure == "empty-revision":
         assert "revision" in output
         assert "complete source checkout" in output
+        assert "python3 -P .github/scripts/build_development_wheel.py" in output
         assert state.read_bytes() == before
         assert host_install.load_host_installation(state) == identity
     else:

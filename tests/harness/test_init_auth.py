@@ -200,24 +200,14 @@ def test_check_only_exit_follows_required_clis(
     assert missing in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("external", [False, True])
-def test_issued_policy_uses_authorized_source_not_ambient_auth_handoff(
-    tmp_path, monkeypatch, external
-):
+def test_issued_policy_uses_authorized_source_not_ambient_auth_handoff(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "subscription")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_SECRET")
     data = tmp_path / "project" / ".booley"
     data.mkdir(parents=True)
     (data / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="api_key"\n')
-    selected = data
-    if external:
-        selected = tmp_path / "trusted-external-data"
-        selected.mkdir()
-        (selected / "booley.toml").write_text((data / "booley.toml").read_text())
-        (data / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="subscription"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(selected))
     sources = session_issuance.current_sandbox_spec_sources(data.parent, None, agent_app="claude")
-    assert sources.project_data_source == selected
+    assert sources.project_data_source == data
     (plan,) = sources.credential_plans
     assert plan.policy == "api_key"
     assert plan.selected.mode == auth_token.MODE_API_KEY

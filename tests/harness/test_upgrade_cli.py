@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.harness import incontainer_register, upgrade_cli, upgrade_review
 from booley.runtime import sandbox_apply
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.sandbox_venue_fake import place
@@ -113,8 +113,9 @@ def test_human_status_rendering_covers_actionable_conditions(
     stale_text = upgrade_cli.render_status(stale)
     assert stale_text.endswith("then invoke /booley-heal.")
     assert "Recreate the Sandbox first" in stale_text
-    assert "in VS Code, on the host run `booley init`" in stale_text
-    assert "headless, run `booley session refresh` on the host" in stale_text
+    assert "run `booley session refresh` on the host" in stale_text
+    assert "VS Code" not in stale_text
+    assert "headless," not in stale_text
     assert "corrupt: bad JSON" in upgrade_cli.render_status(corrupt)
 
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)

@@ -332,7 +332,7 @@ class LaneStepMachine(JobSlotStepMachine):
         self.booley_real = Path(self._temporary.name) / "booley"
         self.booley_dir = stepped_root(self.booley_real, self.scheduler)
         self._record_registry = ChildExecutionRegistry.from_project_data(
-            _manifest(), self.booley_dir, booley_dir=self.booley_dir
+            _manifest(), self.booley_dir
         )
         root = self.actors[0].root
         self.record = RecordProcess(
@@ -1499,11 +1499,7 @@ def test_resume_keeps_run_directories_of_an_unrecoverable_lane(
         patch.setattr(ChildExecutionRegistry, "cancel", lambda _registry, _execution_id: False)
         with pytest.raises(SimulationRecordIntegrityError, match="recovery is incomplete"):
             recover_interrupted_attempts(
-                machine.record.manifest,
-                attempts,
-                checkout,
-                booley_dir=checkout,
-                main_booley_dir=main_dir,
+                machine.record.manifest, attempts, checkout, main_booley_dir=main_dir
             )
     assert all(directory.exists() for directory in runs)
 

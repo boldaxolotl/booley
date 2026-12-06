@@ -15,6 +15,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from booley.core import docker_cli
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import (
     BoundaryError,
     is_str_list,
@@ -25,14 +26,13 @@ from booley.core.boundary import (
 )
 from booley.core.differences import format_differences
 from booley.core.private_store import PrivateStore
+from booley.core.sharing_retry import unlink_file
 from booley.core.user_paths import config_dir
 from booley.runtime import host_docker, project_image
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.runtime.build_stamp import (
     embedded_wheel_source_fingerprint,
     resolve_wheel_source_fingerprint,
 )
-from booley.runtime.filesystem_utils import unlink_file
 from booley.runtime.image_build_contracts import (
     ImageBuildContractMetadataError,
     ImageBuildContracts,
@@ -133,8 +133,10 @@ class ImageRole(StrEnum):
     PROJECT_SUBSTRATE = "project-substrate"
     PROJECT_OVERLAY = "project-overlay"
     WHEEL_OVERLAY = "wheel-overlay"
-    PROJECT_DATA_LAYOUT = "project-data-layout"
     EXTERNAL = "external"
+
+
+_MANAGED_ARTIFACT_ROLES = frozenset(r.value for r in ImageRole if r is not ImageRole.EXTERNAL)
 
 
 class PlanAction(StrEnum):
@@ -265,7 +267,6 @@ class LifecyclePlan:
     input_snapshot: InputSnapshot
     project_root: Path | None  # None marks the host plan
     acquisition_policy: ArtifactPolicy = ArtifactPolicy.LOCAL_ONLY
-    layout_topology: project_image.LayoutTopology | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -326,8 +327,6 @@ class ImageNode:
             labels.append((LABEL_PAYLOAD_FINGERPRINT, self.payload.fingerprint))
         if self.role is not None:
             labels.append((LABEL_ARTIFACT_ROLE, self.role.value))
-        if self.role is ImageRole.PROJECT_DATA_LAYOUT:
-            labels.append((project_image.LABEL_LAYOUT_REFERENCE, self.reference))
         if self.effective_inputs is not None:
             labels.append((LABEL_EFFECTIVE_INPUTS, self.effective_inputs))
         if self.wheel_source_fingerprint is not None:
@@ -1148,18 +1147,7 @@ def plan(
     nodes = _planned_nodes(root, selected, resolved_docker, artifact_policy)
     snapshot = _input_snapshot(nodes, resolved_docker)
     steps = _plan_steps(nodes, resolved_docker, intent)
-    parent_source = steps[-1].source_reference or nodes[-1].reference
-    parent_id = resolved_docker.image_id(parent_source)
-    topology = project_image.layout_topology(root)
-    if topology and parent_id and _layout_alias_capable(parent_id):
-        layout = _layout_node(topology, nodes[-1], parent_id)
-        nodes = (*nodes, layout)
-        selected = layout.reference
-        layout_steps = _plan_steps(
-            (replace(layout, parent=parent_source),), resolved_docker, intent
-        )
-        steps = (*steps, *layout_steps)
-    return LifecyclePlan(nodes, steps, selected, snapshot, root, artifact_policy, topology)
+    return LifecyclePlan(nodes, steps, selected, snapshot, root, artifact_policy)
 
 
 def _plan_host(docker: DockerPort, intent: Intent, policy: ArtifactPolicy) -> LifecyclePlan:
@@ -1204,6 +1192,12 @@ def _planned_nodes(root, selected, resolved_docker, artifact_policy):
             raise ImageLifecycleError(
                 f"externally managed Sandbox Image {selected!r} is missing; "
                 "build or pull it explicitly"
+            )
+        role = external.label(LABEL_ARTIFACT_ROLE)
+        if role is not None and role not in _MANAGED_ARTIFACT_ROLES:
+            raise ImageLifecycleError(
+                f"Sandbox Image {selected!r} carries retired or unsupported Booley artifact role "
+                f"{role!r}; select a supported Sandbox Image instead"
             )
         node = ImageNode(
             selected,
@@ -1290,8 +1284,6 @@ def _reuse_step(node, source=None):
 
 
 def _compatible_reference(node, docker):
-    if node.role is ImageRole.PROJECT_DATA_LAYOUT:
-        return None
     for artifact in sorted(docker.image_references(), key=lambda row: row.reference):
         if artifact.reference.startswith("booley-lifecycle-"):
             continue
@@ -1336,11 +1328,7 @@ def _verify_prepared_image(
             f"prepared candidate {reference!r} does not descend from its verified immutable parent"
         )
     wheel_sha256 = metadata.label(LABEL_WHEEL_SHA256)
-    if (
-        node.role
-        in {ImageRole.WHEEL_OVERLAY, ImageRole.PROJECT_DATA_LAYOUT, ImageRole.PROJECT_OVERLAY}
-        and not wheel_sha256
-    ):
+    if node.role in {ImageRole.WHEEL_OVERLAY, ImageRole.PROJECT_OVERLAY} and not wheel_sha256:
         raise ImageLifecycleError(f"prepared wheel overlay {reference!r} has no wheel SHA-256")
     return PreparedImage(
         node.reference, reference, metadata.image_id, parent_artifact, wheel_sha256
@@ -1371,8 +1359,6 @@ def _prepared_provenance(node: ImageNode, parent_artifact: str | None) -> dict[s
     if node.role is ImageRole.RUNTIME_BASE:
         required[LABEL_PARENT_ARTIFACT] = ""
         required[LABEL_PARENT_ARTIFACT_KIND] = ""
-    if node.role is ImageRole.PROJECT_DATA_LAYOUT:
-        required[project_image.LABEL_LAYOUT_REFERENCE] = node.reference
     required.update(_image_contract_labels(node))
     if parent_artifact is not None:
         required[LABEL_PARENT_ARTIFACT] = parent_artifact
@@ -1431,8 +1417,6 @@ def _prepare_upstream(lifecycle_plan, transaction_id, resolved_docker, resolved_
     candidate_references = []
     try:
         for node, step in zip(lifecycle_plan.nodes, lifecycle_plan.steps, strict=True):
-            if node.role is ImageRole.PROJECT_DATA_LAYOUT:
-                continue
             acquired, candidates = _prepare_node(
                 node, step, transaction_id, realized, resolved_docker, resolved_builder, owned
             )
@@ -1445,7 +1429,7 @@ def _prepare_upstream(lifecycle_plan, transaction_id, resolved_docker, resolved_
             candidate_references, resolved_docker, {**expected, **owned.refs}
         )
         raise
-    return prepared, realized, candidate_references
+    return prepared
 
 
 def _discard_candidate_references(references, docker, expected, *, checked=()) -> None:
@@ -1462,31 +1446,11 @@ def _prepare_graph(lifecycle_plan, transaction_id, resolved_docker, resolved_bui
     prior_tags = tuple(
         TagSnapshot(node.reference, resolved_docker.image_id(node.reference))
         for node in lifecycle_plan.nodes
-        if node.role
-        not in {ImageRole.PROJECT_DATA_LAYOUT, ImageRole.RUNTIME_BASE, ImageRole.EXTERNAL}
+        if node.role not in {ImageRole.RUNTIME_BASE, ImageRole.EXTERNAL}
     )
-    candidate_references: list[str] = []
-    try:
-        prepared, realized, candidate_references = _prepare_upstream(
-            lifecycle_plan, transaction_id, resolved_docker, resolved_builder, owned
-        )
-        lifecycle_plan, layout_image, layout_candidates, layout_prior = _prepare_layout_child(
-            lifecycle_plan,
-            prepared[-1],
-            transaction_id,
-            realized,
-            resolved_docker,
-            resolved_builder,
-            owned,
-        )
-        if layout_image is not None:
-            assert layout_prior is not None
-            prepared.append(layout_image)
-            candidate_references.extend(layout_candidates)
-            prior_tags = (*prior_tags, layout_prior)
-    except BaseException:
-        _discard_candidate_references(candidate_references, resolved_docker, owned.refs)
-        raise
+    prepared = _prepare_upstream(
+        lifecycle_plan, transaction_id, resolved_docker, resolved_builder, owned
+    )
     return PreparedConvergence(lifecycle_plan, tuple(prepared), prior_tags)
 
 
@@ -1558,10 +1522,6 @@ def validate(prepared: PreparedConvergence, *, docker: DockerPort | None = None)
                 _input_snapshot_mapping(current),
             )
         )
-    if root is not None and project_image.layout_topology(root) != prepared.plan.layout_topology:
-        raise ImageLifecycleError(
-            "Booley Directory topology or layout recipe changed while candidates were prepared"
-        )
     for image in prepared.candidates:
         if image.candidate_reference == image.reference:
             if resolved_docker.image_id(image.reference) != image.image_id:
@@ -1631,9 +1591,7 @@ def commit(prepared: PreparedConvergence, *, docker: DockerPort | None = None) -
         return _with_cleanup(
             result, _reconcile_release_tag_cleanup(BASE_IMAGE, Intent.ENSURE, resolved_docker)
         )
-    return _cleanup_layout_result(
-        prepared.plan.project_root, result, Intent.ENSURE, resolved_docker
-    )
+    return result
 
 
 def _node_artifact_source(metadata: ImageMetadata) -> ArtifactSource | None:
@@ -1965,150 +1923,8 @@ def _docker_adapter() -> DockerPort:
     return _DockerCli()
 
 
-def _layout_alias_capable(image_id: str) -> bool:
-    if not isinstance(image_id, str):
-        raise ImageLifecycleError(
-            "Sandbox image identity is unavailable for Booley Directory proof"
-        )
-    try:
-        return project_image.project_data_alias_capable(image_id)
-    except project_image.ImageLayoutMissingError:
-        # Only a prediction of whether a layout derivative applies. A stale managed
-        # image is rebuilt, an external one is refused at issuance with the fix.
-        return False
-    except project_image.DockerImageError as exc:
-        raise ImageLifecycleError(str(exc)) from exc
-
-
 def descends_from(parent: ImageMetadata | None, child: ImageMetadata | None) -> bool:
     """Whether the child's filesystem layers extend the parent's non-empty layers."""
     if parent is None or child is None:
         return False
     return bool(parent.layers) and child.layers[: len(parent.layers)] == parent.layers
-
-
-def _layout_node(
-    topology: project_image.LayoutTopology, parent: ImageNode, parent_id: str
-) -> ImageNode:
-    reference, identity = topology.identity(parent_id)
-    node = _graph_node(
-        reference=reference,
-        role=ImageRole.PROJECT_DATA_LAYOUT,
-        recipe=topology.recipe,
-        effective_inputs=identity,
-        parent=parent,
-        recipe_fingerprint=topology.recipe_fingerprint,
-        policy=ArtifactPolicy.LOCAL_ONLY,
-        wheel_source_fingerprint=parent.wheel_source_fingerprint,
-    )
-    return replace(
-        node,
-        payload=parent.payload,
-        logical_selection_fingerprint=parent.logical_selection_fingerprint,
-        runtime_base_contract=parent.runtime_base_contract,
-        standard_substrate_contract=parent.standard_substrate_contract,
-    )
-
-
-def _prepare_layout_child(
-    original: LifecyclePlan,
-    parent_image: PreparedImage,
-    transaction_id: str,
-    realized: dict[str, PreparedImage],
-    docker: DockerPort,
-    builder: TransactionBuildPort,
-    owned: OwnedImages,
-) -> tuple[LifecyclePlan, PreparedImage | None, tuple[str, ...], TagSnapshot | None]:
-    upstream = tuple(
-        node for node in original.nodes if node.role is not ImageRole.PROJECT_DATA_LAYOUT
-    )
-    topology = original.layout_topology
-    if topology is None or not _layout_alias_capable(parent_image.image_id):
-        steps = tuple(
-            step for step in original.steps if step.role is not ImageRole.PROJECT_DATA_LAYOUT
-        )
-        updated = replace(
-            original, nodes=upstream, steps=steps, selected_reference=upstream[-1].reference
-        )
-        return updated, None, (), None
-    node = _layout_node(topology, upstream[-1], parent_image.image_id)
-    reason = _planned_reason(node, docker, parent_invalid=False)
-    action = PlanAction.BUILD if reason else PlanAction.REUSE
-    assert node.role is ImageRole.PROJECT_DATA_LAYOUT
-    step = PlanStep(
-        node.reference, node.role, action, reason or Diagnostic("current", "verified layout")
-    )
-    acquired, candidates = _prepare_node(
-        node, step, transaction_id, realized, docker, builder, owned
-    )
-    nodes = (*upstream, node)
-    steps = (
-        *tuple(step for step in original.steps if step.role is not ImageRole.PROJECT_DATA_LAYOUT),
-        step,
-    )
-    updated = replace(original, nodes=nodes, steps=steps, selected_reference=node.reference)
-    return (
-        updated,
-        acquired,
-        candidates,
-        TagSnapshot(node.reference, docker.image_id(node.reference)),
-    )
-
-
-def _is_owned_layout_row(row: ImageReference, prefix: str, docker: DockerPort) -> bool:
-    """Whether one inspect of *row* proves it is a current-schema layout derivative tag."""
-    metadata = docker.inspect(row.reference)
-    return (
-        metadata is not None
-        and metadata.label(LABEL_ARTIFACT_ROLE) == ImageRole.PROJECT_DATA_LAYOUT.value
-        and metadata.label(LABEL_SCHEMA) == PROVENANCE_SCHEMA
-        and (metadata.label(LABEL_EFFECTIVE_INPUTS) or "")[:16]
-        == row.reference.removeprefix(prefix).removesuffix(":latest")
-    )
-
-
-def _reconcile_layout_tag_cleanup(
-    root: Path, selected: str, intent: Intent, docker: DockerPort
-) -> ImageCleanup:
-    """Remove obsolete owned derivative tags, preserving every live artifact tag."""
-    prefix = project_image.project_layout_prefix(root)
-    inventory = docker.image_references()
-    candidates = [
-        row
-        for row in inventory
-        if row.reference.removesuffix(":latest") != selected.removesuffix(":latest")
-        and row.reference.startswith(prefix)
-        and re.fullmatch(
-            r"[0-9a-f]{16}", row.reference.removeprefix(prefix).removesuffix(":latest")
-        )
-        is not None
-        and _is_owned_layout_row(row, prefix, docker)
-    ]
-    if not candidates:
-        return ImageCleanup()
-    used = docker.container_image_ids()
-    pending, removed, retained = [], [], []
-    for row in candidates:
-        if row.image_id in used:
-            retained.append(row.reference)
-        elif intent is Intent.CHECK:
-            pending.append(row.reference)
-        elif docker.image_id(row.reference) != row.image_id:
-            raise ImageLifecycleError(
-                f"obsolete layout tag changed before cleanup: {row.reference}"
-            )
-        else:
-            docker.remove_tag(row.reference)
-            removed.append(row.reference)
-    return ImageCleanup(tuple(pending), tuple(removed), tuple(retained))
-
-
-def _cleanup_layout_result(root, result, intent, docker) -> LifecycleResult:
-    try:
-        return _with_cleanup(
-            result, _reconcile_layout_tag_cleanup(root, result.selected_reference, intent, docker)
-        )
-    except (ImageLifecycleError, OSError, subprocess.SubprocessError) as exc:
-        return replace(
-            result, diagnostics=(*result.diagnostics, Diagnostic("cleanup-deferred", str(exc)))
-        )

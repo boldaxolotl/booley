@@ -23,6 +23,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from booley.core.booley_dir import reset_cache
 from booley.core.build_paths import work_root_for
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.flows import run_log
@@ -69,7 +70,6 @@ from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
 from booley.runtime import paths as runtime_paths
 from booley.runtime import resource_history
-from booley.runtime.booley_dir import reset_cache
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.bwave.native_binary import fake_native_binary
@@ -2307,18 +2307,13 @@ def _run_owned_main(
     config: str = 'run_cwd = "run"\n',
     detail: str = _BACKEND_TRACE_HINT,
     preexisting: tuple[str, ...] = (),
-    booley_dir: str = ".booley",
     eda_tool: str = "icarus",
     cocotb: bool = False,
 ) -> SimulationTargetOutcome:
     handle = _handle(tmp_path, eda_tool=eda_tool)
     prepared = _prepared(handle, cocotb=cocotb, eda_tool=eda_tool)
-    project = tmp_path / booley_dir
+    project = tmp_path / ".booley"
     project.mkdir(exist_ok=True)
-    if booley_dir != ".booley":
-        (tmp_path / "booley.toml").write_text(
-            f'[project]\ndir = "{booley_dir}"\n', encoding="utf-8"
-        )
     (project / "booley.toml").write_text(f"[flows.sim]\n{config}", encoding="utf-8")
     (tmp_path / "run").mkdir()
     for name in preexisting:
@@ -2386,18 +2381,6 @@ _UNQUERYABLE = "trace requested but the retained waveform is not queryable: bad 
             (),
             ("old.vcd", "attempt.vcd"),
             id="stale-owned-and-other-attempt-files-excluded",
-        ),
-        pytest.param(
-            ("run/new.vcd", "state/.runtime/other/attempt.vcd"),
-            {"booley_dir": "state"},
-            None,
-            None,
-            # run_cwd = "run" is read from the relocated state/booley.toml, so the
-            # candidate is named relative to it.
-            "listed, not adopted): new.vcd",
-            (),
-            ("attempt.vcd",),
-            id="relocated-runtime-ignored",
         ),
         pytest.param(
             ("run/dump.vcd",), {}, None, None, None, (), ("listed, not adopted",), id="icarus-dump"

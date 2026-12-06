@@ -45,7 +45,7 @@ def test_view_types_a_coverage_outcome_and_leaves_its_documents_unchanged(
     assert view.coverage_reference.document == outcome.coverage_reference
     assert [o.document for o in view.observations] == list(facts.document["observations"])
 
-    publish_simulation_record_projections(tmp_path, (outcome,))
+    publish_simulation_record_projections((outcome,))
     simulation_flow_metrics(outcome)
 
     assert {path: path.read_bytes() for path in target_root.rglob("*.json")} == stored

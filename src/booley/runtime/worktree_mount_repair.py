@@ -4,8 +4,8 @@ A Sandbox mount point change leaves the pointers Git wrote under the old mount
 (a checkout's ``.git`` file, a registration's ``gitdir``, ``core.worktree`` and
 ``core.hooksPath``) naming paths that no longer exist. ``repair_mount_registrations``
 rebases each such pointer onto the current mount, keeping its absolute or
-relative spelling, and drops only the registration of a disposable baseline
-scratch checkout whose directory is gone. Everything else it cannot repair is
+relative spelling, and drops only the registration of a leftover baseline
+worktree from an older release whose directory is gone. Everything else it cannot repair is
 reported and left as found, because Git's own prune would delete it.
 """
 
@@ -20,9 +20,8 @@ from pathlib import Path
 
 from booley.core import sandbox_layout
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.directories import safe_rmtree
 from booley.runtime import mount_history, platform_paths
-from booley.runtime.directory_migration_git import pointer_bytes
-from booley.runtime.filesystem_utils import safe_rmtree
 from booley.runtime.project_repositories import common_git_dir, resolve_inner_project_repo
 from booley.runtime.worktree_paths import worktree_state_dir
 
@@ -147,6 +146,11 @@ def _config_fixes(admin: Path, checkout: Path, former: tuple[str, ...]) -> list[
     return fixes
 
 
+def _pointer_bytes(target: Path, parent: Path, relative: bool, *, prefix: str = "") -> bytes:
+    spelling = os.path.relpath(target, parent) if relative else str(target)
+    return (prefix + spelling.replace(os.sep, "/") + "\n").encode()
+
+
 def _pointer_fix(
     raw: str, base: Path, candidates: list[Path], target: Path, *, prefix: str
 ) -> bytes | None:
@@ -154,14 +158,14 @@ def _pointer_fix(
     if candidates[0] == target:
         return None
     if Path(raw).is_absolute():
-        return pointer_bytes(target, base, False, prefix=prefix)
-    return pointer_bytes(target.resolve(), base.resolve(), True, prefix=prefix)
+        return _pointer_bytes(target, base, False, prefix=prefix)
+    return _pointer_bytes(target.resolve(), base.resolve(), True, prefix=prefix)
 
 
 def _is_disposable(admin: Path, checkout: Path, project_root: Path) -> bool:
-    """A detached, unlocked registration of a baseline scratch checkout of this Booley Directory.
+    """A detached, unlocked registration of a leftover baseline worktree of this Booley Directory.
 
-    The nested Paired Checkout baseline sits one level below its scratch checkout.
+    Older releases nested a Paired Checkout one level below a ``.baseline-wt-*`` checkout.
     """
     try:
         head = (admin / "HEAD").read_text(encoding="utf-8").strip()

@@ -20,6 +20,7 @@ from typing import Any
 
 from booley.agent_workspace.isolation import remove_shadow_package
 from booley.core.boundary import parse_positive_int_arg
+from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams
 from booley.flows import job_resources
 from booley.flows.cli_arguments import HumanParser, add_timeout_args
@@ -35,7 +36,6 @@ from booley.runtime.exception_diagnostics import (
     log_exception,
     write_exception_diagnostic,
 )
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.model_fallback import ModelRun, call_with_fallback
 from booley.runtime.nested_mcp_capabilities import nested_mcp_tools_for
 from booley.runtime.owned_scratch import sweep_stale_scratch
@@ -380,7 +380,7 @@ class Specialist(McpTool):
         if logs_dir and Path(logs_dir).is_dir():
             return Path(logs_dir) / f"{key}.session_id"
         try:
-            from booley.runtime.booley_dir import runtime_dir
+            from booley.core.booley_dir import runtime_dir
 
             return runtime_dir() / "sessions" / f"{key}.session_id"
         except (FileNotFoundError, ImportError, OSError):

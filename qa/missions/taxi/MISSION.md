@@ -174,11 +174,12 @@ Try:
 - Raw VCD, old `.bwave`, empty and truncated stores → actionable rejection; regenerate after. Also
   try `--version`, `schema`, `docs topics`/`search`/`show`, `skill`, the old v0.1 flag form
   (`--wave`, `--find`), a pattern miss, an ambiguous name, and a `--limit` output cap.
-- `bwave gui` reports a bad selection (unknown trace, no matching signal,
-  a time or cursor past the end) and exits non-zero without the no-viewer
-  message; a valid or absent selection exits 1 with the no-viewer message.
-  From an MCP client call status, targets, a Flow and a Specialist, and
-  read the MCP schemas.
+- `bwave gui` reports a bad selection (unknown trace, `--append`, no matching
+  signal, bare `--time`/`--cursor` without `-s`, or `-s` with a time or cursor
+  past the end) and exits non-zero; a valid or absent selection prints a
+  Dashboard Waveform Viewer URL on `127.0.0.1:8090/waveform` and exits 0. From
+  an MCP client call status, targets, a Flow and a Specialist, and read the MCP
+  schemas.
 Look for: exit 0 with wrong values, ignored options, off-by-one markers, dropped signals.
 
 ### 7. isolation — Sandbox security boundary (~15 min)

@@ -22,6 +22,7 @@ from typing import Any, Protocol, cast
 
 from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
 from booley.flows.artifact_durability import (
     durable_copy,
     durable_create,
@@ -64,7 +65,6 @@ from booley.flows.sim.runtime_inputs import (
 )
 from booley.flows.test_runs import TestRun
 from booley.runtime.endpoint_execution import work_item_attempt_requeues
-from booley.runtime.filesystem_utils import make_directories
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle
@@ -1213,7 +1213,7 @@ def publish_ready_build_result(
     document = _ready_result_document(
         request, build_directory, build_attempt, bundle, bundle_raw, execution_ref, elapsed
     )
-    # _freeze_json checks the values when the document is constructed.
+    # freeze_json checks the values when the document is constructed.
     result = BundleBuildResult(cast(Mapping[str, FrozenJson], document))
     request.store.publish_build_result(build_directory, result)
     return result, bundle

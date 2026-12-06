@@ -36,7 +36,7 @@ from booley.core.boundary import (
     require_list,
     require_str_value,
 )
-from booley.runtime.filesystem_utils import make_directories
+from booley.core.directories import make_directories
 
 _FST_HEADER_BLOCK = 0
 _FST_HEADER_LENGTH = 329
@@ -212,6 +212,17 @@ def window_options(
         raise ValueError(f"columns: must be a whole number from 1 to {max_columns}")
     signals = (f"--signals={row.name}%{row.radix}" for row in parsed)
     return (*signals, f"--time={start}t:{end}t", f"--columns={columns}")
+
+
+def scope_options(scope: str | None = None) -> tuple[str, ...]:
+    """The engine ``list --children`` options for the top level or one nested *scope*."""
+    if scope is None:
+        return ("--children",)
+    if not scope:
+        raise ValueError("scope: must not be empty")
+    if "\0" in scope:
+        raise ValueError("scope: must not contain a NUL character")
+    return ("--children", f"--scope={scope}")
 
 
 def rejected_caller_input(return_code: int) -> bool:

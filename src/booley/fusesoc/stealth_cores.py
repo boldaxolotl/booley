@@ -14,7 +14,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir import in_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 
 PROJECTED_CORE_PREFIX = ".booley-projected-"
 PROJECTED_CORE_GLOB = f"{PROJECTED_CORE_PREFIX}*.core"
@@ -39,7 +39,7 @@ def native_cores_ignored(project_root: Path | str) -> bool:
 
 
 def _stealth_config(project_root: Path | str) -> dict[str, Any]:
-    config = in_checkout_booley_dir(Path(project_root)) / "booley.toml"
+    config = Path(project_root) / BOOLEY_DIR_NAME / "booley.toml"
     try:
         with config.open("rb") as stream:
             stealth = tomllib.load(stream).get("stealth")
@@ -55,24 +55,21 @@ STATE_CORES_SUBDIR = "cores"
 def stealth_core_root(project_root: Path | str) -> Path:
     """Return the stealth authored-cores root, ``<Booley Directory>/cores`` (ADR 0036).
 
-    The Booley Directory is the checkout's own (``[project].dir``, else ``.booley``).
+    The Booley Directory is the checkout's own (``.booley``).
     Purely structural -- no ``BOOLEY_DIR`` or process cache -- so discovery stays a
     deterministic function of the tree it is handed.
     """
-    return in_checkout_booley_dir(Path(project_root)) / STATE_CORES_SUBDIR
+    return Path(project_root) / BOOLEY_DIR_NAME / STATE_CORES_SUBDIR
 
 
 def stealth_core_relative(project_root: Path | str, path: Path) -> str | None:
     """Return *path* below the stealth core root as POSIX text, or ``None``.
 
-    ``<root>/.booley`` may be a symlink to another directory, so the same core
-    is spelled ``<root>/.booley/cores/x.core`` by callers that walk the Project
-    and ``<target>/cores/x.core`` by those that hold a resolved path (the Target
-    catalog, the core-library plan).  Both spellings of the root are accepted;
-    the lexical one is tried first, so a stealth core in the plain layout costs
-    no ``resolve()`` (any other path pays one).
-    *path* itself is never resolved: a ``.core`` link inside the root that
-    points elsewhere stays outside it.
+    Both the lexical and resolved spellings of ``<root>/.booley/cores`` are
+    accepted so an aliased Project Root or a linked ``cores`` directory beneath
+    a real ``.booley`` matches callers that hold a resolved path (the Target
+    catalog, the core-library plan). *path* itself is never resolved: a
+    ``.core`` link inside the root that points elsewhere stays outside it.
     """
     core_root = stealth_core_root(project_root)
     for base in (core_root, core_root.resolve()):
@@ -110,7 +107,7 @@ def leftover_paths(project_root: Path | str) -> tuple[Path, ...]:
     record still claims a temporary. No link is followed: a path below a linked directory inside the Booley Directory is not listed.
     """
     root = Path(project_root)
-    booley_dir = in_checkout_booley_dir(root)
+    booley_dir = root / BOOLEY_DIR_NAME
     found = [path for path in root.glob(PROJECTED_CORE_GLOB) if _is_owned_projection(path)]
     candidates = [booley_dir / "tmp" / "fusesoc-isolated-cores", _publication_state(booley_dir)]
     for pattern in _LEFTOVER_MIRROR_GLOBS:
@@ -144,7 +141,7 @@ def sweep_leftovers(project_root: Path | str) -> tuple[Path, ...]:
     Raises OSError; callers treat a failure as best effort.
     """
     root = Path(project_root)
-    _drop_cancelled_publication(in_checkout_booley_dir(root))
+    _drop_cancelled_publication(root / BOOLEY_DIR_NAME)
     removed: list[Path] = []
     for path in leftover_paths(root):
         if path.is_dir():

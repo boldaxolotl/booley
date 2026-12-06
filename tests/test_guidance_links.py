@@ -63,31 +63,23 @@ def test_creates_both_links_readable_from_the_host_and_reruns_as_current(tmp_pat
     assert {action.ownership for action in rerun.actions} == expected
 
 
-@pytest.mark.parametrize("layout", ["repo-local", "sandbox-mount", "relocated", "outside"])
+@pytest.mark.parametrize("layout", ["repo-local", "sandbox-mount"])
 def test_links_name_the_checkouts_own_booley_directory(tmp_path: Path, layout: str):
     """Name ``<own Booley Directory>/AGENTS.md``, never ``../booley/AGENTS.md`` (F-13)."""
     project_root = tmp_path / "repo"
     (project_root / ".git" / "info").mkdir(parents=True)
-    own = project_root / ("state" if layout == "relocated" else ".booley")
-    if layout == "relocated":
-        (project_root / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    if layout == "outside":
-        own = tmp_path / "elsewhere"
-        (project_root / "booley.toml").write_text(
-            f'[project]\ndir = "{own.as_posix()}"\n', encoding="utf-8"
-        )
+    own = project_root / ".booley"
     own.mkdir(parents=True)
     (own / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
     selected = own
-    if layout in {"sandbox-mount", "relocated"}:
+    if layout == "sandbox-mount":
         selected = tmp_path / "booley"  # the directory as the Sandbox mounts it
         selected.mkdir()
         (selected / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
 
     plan = plan_guidance_links(project_root, selected)
 
-    expected = own.resolve() if layout == "outside" else own
-    assert {target.link_target for target in plan.request.targets} == {expected / CANON_NAME}
+    assert {target.link_target for target in plan.request.targets} == {own / CANON_NAME}
 
 
 @pytest.mark.parametrize("entry", ["hardlink", "copy", "absent"])

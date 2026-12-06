@@ -19,6 +19,12 @@ from typing import Any
 from booley.audit import agent_schema, config_common, flow_schema, project_schema
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
+from booley.core.booley_dir import (
+    linked_worktree_main,
+    resolve_checkout_booley_dir,
+    resolve_common_booley_dir,
+    resolve_main_checkout_root,
+)
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
@@ -43,12 +49,6 @@ from booley.harness.setup.line_endings import (
 from booley.harness.setup.project_origin import read_project_origin
 from booley.harness.setup.scaffold import is_scaffold_core_description
 from booley.runtime import runtime_context
-from booley.runtime.booley_dir import (
-    linked_worktree_main,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-    resolve_main_checkout_root,
-)
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.worktrees import list_worktrees
 from booley.targets.catalog import TargetCatalog

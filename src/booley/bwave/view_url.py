@@ -230,8 +230,8 @@ def parse_marker(value: str) -> ViewMarker:
     return ViewMarker(name, _parse_tick(raw_tick, "marker"))
 
 
-def parse_cursor(value: str) -> int:
-    return _parse_tick(value, "cursor")
+def parse_cursor(value: str, label: str = "cursor") -> int:
+    return _parse_tick(value, label)
 
 
 def _parse_rows_and_groups(

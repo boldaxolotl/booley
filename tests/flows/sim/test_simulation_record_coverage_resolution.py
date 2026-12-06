@@ -39,7 +39,7 @@ def test_one_outcome_resolves_its_coverage_reference_once_for_its_projection(
     ):
         monkeypatch.setattr(acceptance, attribute, counted(name, getattr(acceptance, attribute)))
 
-    publish_simulation_record_projections(tmp_path, (outcome,))
+    publish_simulation_record_projections((outcome,))
 
     public = outcome.manifest_path.parents[1] / "coverage.json"
     assert "coverage_record" in json.loads((public.parent / "simulation.json").read_bytes())

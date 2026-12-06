@@ -31,9 +31,7 @@ def _current_result(intent: Intent = Intent.ENSURE) -> bootstrap.BootstrapResult
     return bootstrap.BootstrapResult(intent, (finding,))
 
 
-def _sandbox(
-    name: str, egress: str, *, vscode: bool, root: Path | None = None
-) -> session_admission.Sandbox:
+def _sandbox(name: str, egress: str, *, root: Path | None = None) -> session_admission.Sandbox:
     now = datetime(2026, 1, 1, tzinfo=UTC)
     return session_admission.Sandbox(
         container_id=f"id-{name}",
@@ -43,7 +41,6 @@ def _sandbox(
         created_at=now,
         started_at=now,
         running=True,
-        vscode=vscode,
         egress=egress,
     )
 
@@ -218,25 +215,18 @@ def test_check_only_egress_already_recorded_is_current(
 def test_mode_change_names_running_sandboxes_on_old_mode(
     host: _Host, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    roots = {name: tmp_path / name for name in ("editor", "headless")}
-    for root in roots.values():
-        root.mkdir()
-    editor = _sandbox("editor", "proxy", vscode=True, root=roots["editor"])
-    headless = _sandbox("headless", "proxy", vscode=False, root=roots["headless"])
-    host.sandboxes = lambda: (editor, headless, _sandbox("current", "unproxied", vscode=False))
+    headless_root = tmp_path / "headless"
+    headless_root.mkdir()
+    headless = _sandbox("headless", "proxy", root=headless_root)
+    host.sandboxes = lambda: (headless, _sandbox("current", "unproxied"))
 
     assert host.run(egress="unproxied") == 0
 
     out = capsys.readouterr().out
-    assert f"Sandbox editor (Project {roots['editor']}) still runs with egress 'proxy'" in out
-    assert "Dev Containers: Rebuild Container" in out
-    assert f"Sandbox headless (Project {roots['headless']}) still runs with egress 'proxy'" in out
+    assert f"Sandbox headless (Project {headless_root}) still runs with egress 'proxy'" in out
     # The remedy quotes commands per host shell, so compare against its own rendering.
-    assert session_admission.recreate_remedy(editor) in out
     assert session_admission.recreate_remedy(headless) in out
-    editor_command = f"booley init --project {quote_arg(str(roots['editor']))}"
-    headless_command = f"booley session refresh --project {quote_arg(str(roots['headless']))}"
-    assert f"run `{editor_command}`, then use Dev Containers: Rebuild Container" in out
+    headless_command = f"booley session refresh --project {quote_arg(str(headless_root))}"
     assert f"recreate it: run `{headless_command}` on the host" in out
     assert "--seed" not in out
     assert "Sandbox current" not in out

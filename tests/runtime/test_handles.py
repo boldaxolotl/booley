@@ -89,7 +89,7 @@ def test_missing_read_and_symlink_refusal(tmp_path):
     assert external.read_text() == "{}"
 
 
-def test_handles_follow_a_symlinked_booley_directory(tmp_path):
+def test_handles_refuse_a_symlinked_booley_directory(tmp_path):
     store_dir = tmp_path / "store"
     store_dir.mkdir()
     booley_dir = tmp_path / "project" / ".booley"
@@ -98,15 +98,10 @@ def test_handles_follow_a_symlinked_booley_directory(tmp_path):
 
     handles.register_job(booley_dir, "run-1", "sim")
 
-    assert handles.HandleStore(booley_dir).snapshot() == ({"run-1": "J-SIM1"}, ())
-    assert (store_dir / "runtime/job-handles/map.json").is_file()
-
-    # A link below the Booley Directory is still refused.
-    moved = store_dir / "moved"
-    (store_dir / "runtime/job-handles").rename(moved)
-    symlink_or_skip(store_dir / "runtime/job-handles", moved, target_is_directory=True)
     labels, diagnostics = handles.HandleStore(booley_dir).snapshot()
-    assert labels == {} and "symlink" in diagnostics[0]
+    assert labels == {}
+    assert diagnostics and "symlink" in diagnostics[0]
+    assert not (store_dir / "runtime/job-handles/map.json").exists()
 
 
 @pytest.mark.parametrize(
@@ -220,7 +215,7 @@ def test_lasting_handle_map_sharing_error_is_a_snapshot_diagnostic(tmp_path, mon
 
 
 def test_dashboard_names_expired_unallocated_job_by_run_id(tmp_path):
-    from booley.runtime.timefmt import rfc3339_from_epoch
+    from booley.core.timefmt import rfc3339_from_epoch
 
     now = 1_800_000_000.0
     root = tmp_path / "job_logs/old/.runtime/jobs"

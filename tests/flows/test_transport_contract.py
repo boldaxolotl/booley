@@ -110,8 +110,8 @@ def test_flow_fails_naming_its_removed_root(
     case, publishes, dry_run, runtime, monkeypatch, capsys
 ):
     from booley.core.booley_dir import reset_cache
+    from booley.core.directories import safe_rmtree
     from booley.runtime.endpoint_execution import EndpointOutcome
-    from booley.runtime.filesystem_utils import safe_rmtree
     from booley.targets.selection import UnknownTargetError
 
     if case == "booley-dir-publishes":
@@ -152,8 +152,8 @@ def test_flow_fails_naming_its_removed_root(
 
 def _flow_removing(monkeypatch, removed, *, raises):
     """A lint Flow whose run deletes *removed* and then raises or returns."""
+    from booley.core.directories import safe_rmtree
     from booley.runtime.endpoint_execution import EndpointOutcome
-    from booley.runtime.filesystem_utils import safe_rmtree
     from booley.targets.selection import UnknownTargetError
 
     flow = LintFlow()
@@ -334,7 +334,7 @@ def test_direct_simulation_invocations_share_report_numbering(runtime, monkeypat
 
 
 def test_uninitialized_flow_fails_before_execution(runtime, monkeypatch):
-    from booley.runtime.booley_dir import reset_cache
+    from booley.core.booley_dir import reset_cache
 
     uninitialized = runtime / "uninitialized"
     uninitialized.mkdir()
@@ -404,7 +404,7 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
     # Private seam: the server dispatches a tool only from inside a live MCP session.
     async def dispatch():
         jobs = server._JobManager(Mock())
-        definition = catalog._mcp_tool_def_from_endpoint(
+        definition = catalog.mcp_tool_def_from_endpoint(
             LintFlow(), flow_schema(LintFlow()), "lint", module_path="booley.flows.lint"
         )
         content = await server._dispatch_booley_mcp_tool(
@@ -430,10 +430,9 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
 def test_project_endpoint_constructor_schema_loader_and_execution(base, runtime):
     import sys
 
-    # Private seam: the CLI and MCP loaders run only inside `booley tool` dispatch and the
-    # catalog worker process.
+    # Private seam: `_load_mcp_tool_class` runs only inside `booley tool` dispatch.
     from booley.harness.booley import _load_mcp_tool_class
-    from booley.mcp.catalog import _find_mcp_tool_class_in_module
+    from booley.mcp.catalog import find_mcp_tool_class_in_module
     from booley.mcp.registry import extract_mcp_tool_info
 
     extension = runtime / "project_endpoint.py"
@@ -467,7 +466,7 @@ class ProjectEndpoint(BASE):
     assert metadata is not None
     cls = _load_mcp_tool_class(metadata)
     assert cls is not None
-    loaded = _find_mcp_tool_class_in_module(sys.modules[cls.__module__], str(extension))
+    loaded = find_mcp_tool_class_in_module(sys.modules[cls.__module__], str(extension))
     assert loaded is not None
     _, endpoint, schema = loaded
     assert schema["x-project-schema"] is True

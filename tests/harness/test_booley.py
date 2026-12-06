@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
@@ -19,10 +20,10 @@ import pytest
 
 import booley
 from booley import __version__
+from booley.core.booley_dir import reset_cache
 from booley.harness import booley as tlr
 from booley.harness import bootstrap_cli, sandbox_stop_warning
 from booley.runtime import health, host_install, job_records
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
@@ -113,6 +114,11 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
         (["doctor", "--skip-agent-checks"], "--skip-agent-checks requires --deep"),
         (["init", "--sim-tool", "verilator"], "unrecognized arguments: --sim-tool verilator"),
         (["init", "--lint-tool", "verilator"], "unrecognized arguments: --lint-tool verilator"),
+        pytest.param(
+            ["init", "--repin-booley-dir"],
+            "unrecognized arguments: --repin-booley-dir",
+            id="repin-booley-dir",
+        ),
         (["init", "--provider", "codex", "--auth", "auto"], "choose subscription or api-key"),
         (["init", "--provider", "codex", "--auth", "visitor"], "choose subscription or api-key"),
         (["bootstrap", "--check-only", "--force"], "not allowed with argument"),
@@ -341,7 +347,7 @@ def stub_session(tmp_path, monkeypatch):
         events.append("up")
         if kw["rebuild"]:
             kw["before_stop"](SimpleNamespace(container_id="c1"))
-        return session_runtime.EnsureResult("s", False, True)
+        return session_runtime.EnsureResult("s", True)
 
     monkeypatch.setattr(session_runtime, "ensure", ensure)
     monkeypatch.setattr(
@@ -467,7 +473,7 @@ def mounted_health_project(tmp_path, monkeypatch, request):
         starts.append(started)
         if started:
             assert run("session-start") is not None
-        return session_runtime.EnsureResult("session", False, started)
+        return session_runtime.EnsureResult("session", started)
 
     monkeypatch.setattr(
         doctor, "run_doctor_result", lambda *_a, **_kw: _healthy_session_probe(calls)
@@ -662,7 +668,7 @@ class TestVersionCommitDate:
         (RuntimeLocation.HAND_WRITTEN_SANDBOX, False, "`booley init --seed` is host-side setup"),
         (RuntimeLocation.ISSUED_SANDBOX, False, "cannot run inside a Booley-issued Sandbox"),
         # BOOLEY_CONTAINER=0 makes a container the host (#5584), unless it is an issued Sandbox.
-        (RuntimeLocation.HOST, True, "from the primary Project Root before --seed"),
+        (RuntimeLocation.HOST, True, "upgrade through Booley 0.4.x"),
         (RuntimeLocation.ISSUED_SANDBOX, True, "cannot run inside a Booley-issued Sandbox"),
     ],
     ids=["hand-written", "issued", "container-host", "container-host-in-issued"],
@@ -672,7 +678,7 @@ def test_init_seed_follows_the_venue(
 ):
     from booley.harness import init_cmd
 
-    # An old-only layout: only host init gets far enough to refuse --seed on it.
+    # An old-only layout: host init refuses it with the 0.4.x upgrade guidance.
     (tmp_path / ".booley_project").mkdir()
     if container_host:
         place(monkeypatch, RuntimeLocation.HOST, container_host=True)
@@ -691,6 +697,10 @@ def test_top_level_help_drops_per_command_location_tags(monkeypatch, capsys):
     help_text = capsys.readouterr().out
     assert not re.search(r"\[(Sandbox|either|host|mixed)\]", help_text)
     assert "Locations:" not in help_text
+    assert "VS Code" not in help_text
+    probe = argparse.ArgumentParser().add_subparsers()
+    tlr._add_session_subparser(probe)
+    assert "VS Code" not in (probe._choices_actions[0].help or "")
 
 
 # ===========================================================================
@@ -1132,9 +1142,7 @@ def _checkout(path: Path, config: str | None = None) -> Path:
     [
         ("source", ["--status"], None),  # #1551: status keeps the source checkout's context
         ("subdirectory", ["--token-stdin"], "project"),  # #1571
-        ("external", ["--token-stdin"], "project"),  # #1571: [project] dir names the data
         ("nested", ["--token-stdin"], None),  # #1571: a nested checkout is not the ancestor's
-        ("nested-override", ["--token-stdin"], None),  # #1571: nor is its [project] dir
     ],
 )
 def test_auth_selects_only_the_owning_project(
@@ -1143,18 +1151,6 @@ def test_auth_selects_only_the_owning_project(
     project = tmp_path / "project"
     if layout == "source":
         cwd = _source_checkout(project)
-    elif layout == "external":
-        _checkout(project)
-        (tmp_path / "external").mkdir()
-        (project / "booley.toml").write_text('[project]\ndir="../external"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "external"))
-        cwd = project / "src"
-    elif layout == "nested-override":
-        _checkout(project)
-        (project / "external").mkdir()
-        (project / "booley.toml").write_text('[project]\ndir="external"\n')
-        monkeypatch.setenv("BOOLEY_DIR", str(project / "external"))
-        cwd = _checkout(project / "nested")
     else:
         _checkout(project, '[agent]\nprovider="claude"\nauth="subscription"\n')
         cwd = _checkout(project / "nested") if layout == "nested" else project / "src"

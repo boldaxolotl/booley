@@ -6,7 +6,7 @@ import runpy
 from pathlib import Path
 from unittest.mock import patch
 
-from booley.runtime.checkout_role import is_booley_source_checkout, source_checkout_root
+from booley.core.checkout_role import is_booley_source_checkout, source_checkout_root
 
 
 def _write_source_checkout(root: Path, *, marker: bool = True) -> None:

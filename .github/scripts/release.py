@@ -60,6 +60,7 @@ sys.path.insert(0, str(REPOSITORY_ROOT / "src"))
 # A dry run writes nothing in the checkout, not even the bytecode of these imports.
 sys.dont_write_bytecode = True
 
+import release_candidate
 import release_changelog
 import release_demo
 import release_github
@@ -481,10 +482,34 @@ def _parser() -> argparse.ArgumentParser:
     pins.add_argument("--commit", required=True, help="full demo commit SHA")
     _add_repin_parser(commands)
     _add_readiness_parser(commands)
+    _add_candidate_parser(commands)
     _add_tag_parser(commands)
     _add_publication_parser(commands)
     _add_github_parsers(commands)
     return parser
+
+
+def _parse_optional_run_id(value: str) -> int | None:
+    return None if not value.strip() else parse_positive_int_arg(value.strip())
+
+
+def _add_candidate_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    run_flags = ("--tests-run-id", "--confidential-content-run-id", "--docker-publish-run-id")
+    waiter = commands.add_parser("wait-candidate-validation", help="poll validation runs")
+    gatherer = commands.add_parser("gather-candidate-evidence", help="print candidate evidence")
+    decider = commands.add_parser(
+        "decide-candidate-validation", help="decide candidate validation"
+    )
+    for sub in (waiter, gatherer, decider):
+        sub.add_argument("--candidate", required=True)
+    for flag in run_flags:
+        waiter.add_argument(flag, type=parse_positive_int_arg, required=True)
+        gatherer.add_argument(flag, type=_parse_optional_run_id, default=None)
+    waiter.add_argument("--poll-interval", type=float, default=30.0)
+    waiter.add_argument("--timeout-seconds", type=float, default=13800.0)
+    gatherer.add_argument("--wait-result", default="success")
+    gatherer.add_argument("--wait-output", default="completed")
+    decider.add_argument("--evidence", type=Path, required=True, help="evidence record JSON file")
 
 
 def _add_publication_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -518,6 +543,32 @@ def _add_github_parsers(commands: argparse._SubParsersAction[argparse.ArgumentPa
     notifier.add_argument("--version", default="", help="release version, when one was decided")
     notifier.add_argument("--run-url", required=True)
     notifier.add_argument("--assignee", required=True, help="maintainer assigned to a new issue")
+    dispatcher = commands.add_parser(
+        "dispatch-candidate-validation",
+        help="verify release/<target> and dispatch validation runs",
+    )
+    dispatcher.add_argument("--target", required=True)
+    dispatcher.add_argument("--candidate", required=True)
+    status = commands.add_parser(
+        "set-candidate-status", help="set a booley-release/* commit status"
+    )
+    status.add_argument("--candidate", required=True)
+    status.add_argument("--state", required=True, choices=["success", "failure"])
+    status.add_argument("--description", required=True)
+    status.add_argument("--target-url", required=True)
+    status.add_argument("--context", default=release_tag.CANDIDATE_STATUS)
+    invalidator = commands.add_parser(
+        "invalidate-release", help="mark commits failed on branch-guard and approval"
+    )
+    invalidator.add_argument("--commit", action="append", default=[])
+    invalidator.add_argument("--description", required=True)
+    invalidator.add_argument("--target-url", required=True)
+    publisher = commands.add_parser(
+        "publish-approval", help="revalidate and publish booley-release/approval"
+    )
+    publisher.add_argument("--evidence", type=Path, required=True, help="guard evidence JSON file")
+    publisher.add_argument("--maintainer", required=True, help="login whose approval counts")
+    publisher.add_argument("--target-url", required=True)
 
 
 def _add_readiness_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
@@ -547,10 +598,23 @@ def _add_tag_parser(commands: argparse._SubParsersAction[argparse.ArgumentParser
     )
     gatherer.add_argument("--pull-request", type=parse_positive_int_arg, required=True)
     gatherer.add_argument("--version", required=True, help="the release version, X.Y.Z")
+    guard_gatherer = commands.add_parser(
+        "gather-guard-evidence", help="print the guard evidence record for an open release PR"
+    )
+    guard_gatherer.add_argument("--pull-request", type=parse_positive_int_arg, default=None)
+    guard_gatherer.add_argument("--version", default=None, help="the release version, X.Y.Z")
+    guard_gatherer.add_argument("--head-branch", default=None, help="release/<version> or empty")
+    guard_gatherer.add_argument("--event-commit", action="append", default=[])
     decider = commands.add_parser("decide-tag", help="decide whether a release may be tagged")
     decider.add_argument("--maintainer", required=True, help="login whose approval counts")
+    approval = commands.add_parser("decide-approval", help="decide booley-release/approval status")
+    approval.add_argument("--maintainer", required=True, help="login whose approval counts")
     checker = commands.add_parser("check-foreign-commits", help="report non-Mergify commits")
-    for reader in (decider, checker):
+    guard_checker = commands.add_parser(
+        "decide-foreign-commits",
+        help="decide foreign commits and branch tampering on a release PR",
+    )
+    for reader in (decider, approval, checker, guard_checker):
         reader.add_argument("--evidence", type=Path, required=True, help="evidence JSON file")
 
 
@@ -571,15 +635,38 @@ def _add_repin_parser(commands: argparse._SubParsersAction[argparse.ArgumentPars
     )
 
 
-def _write_command(args: argparse.Namespace) -> list[str]:
+def _write_command(
+    args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
+) -> list[str]:
     """Run a command that changes something and return the lines it reports."""
     if args.command == "repin-demo":
         identity = release_demo.Identity(args.git_name, args.git_email)
-        return release_demo.repin_demo(args.repo, args.target, identity, push=args.push)
-    if args.command == "open-release-pr":
-        return release_github.open_release_pr(args.repo, args.target)
-    if args.command == "notify":
-        return release_github.notify(
+        lines = release_demo.repin_demo(args.repo, args.target, identity, push=args.push)
+    elif args.command == "open-release-pr":
+        lines = release_github.open_release_pr(args.repo, args.target)
+    elif args.command == "dispatch-candidate-validation":
+        lines = release_github.dispatch_candidate_validation(
+            args.repo, args.target, args.candidate
+        )
+    elif args.command == "set-candidate-status":
+        lines = release_github.set_candidate_status(
+            args.repo,
+            args.candidate,
+            args.state,
+            args.description,
+            args.target_url,
+            context=args.context,
+        )
+    elif args.command == "invalidate-release":
+        lines = release_github.invalidate_release_commits(
+            args.repo, args.commit, args.description, args.target_url
+        )
+    elif args.command == "publish-approval":
+        lines = release_github.publish_approval(
+            args.repo, _read_record(args.evidence), args.maintainer, args.target_url, opener=opener
+        )
+    elif args.command == "notify":
+        lines = release_github.notify(
             args.repo,
             args.stage,
             args.job_result,
@@ -589,9 +676,11 @@ def _write_command(args: argparse.Namespace) -> list[str]:
             args.run_url,
             args.assignee,
         )
-    if args.command == "update-demo-pins":
-        return [f"set {path}" for path in update_demo_pins(args.repo, args.commit)]
-    return [f"set {path}" for path in set_version(args.repo, args.target)]
+    elif args.command == "update-demo-pins":
+        lines = [f"set {path}" for path in update_demo_pins(args.repo, args.commit)]
+    else:
+        lines = [f"set {path}" for path in set_version(args.repo, args.target)]
+    return lines
 
 
 def _run_prepare(args: argparse.Namespace) -> None:
@@ -651,8 +740,21 @@ def _tag_command(
     if args.command == "gather-tag-evidence":
         record = release_tag_evidence.gather(args.pull_request, args.version, opener)
         lines = [json.dumps(record, indent=2)]
+    elif args.command == "gather-guard-evidence":
+        record = release_tag_evidence.gather_guard(
+            args.pull_request,
+            args.version,
+            head_branch=args.head_branch,
+            event_commits=args.event_commit,
+            opener=opener,
+        )
+        lines = [json.dumps(record, indent=2)]
     elif args.command == "decide-tag":
         lines = release_tag.decide(_read_record(args.evidence), args.maintainer).lines()
+    elif args.command == "decide-approval":
+        lines = release_tag.decide_approval(_read_record(args.evidence), args.maintainer).lines()
+    elif args.command == "decide-foreign-commits":
+        lines = release_tag.decide_foreign_guard(_read_record(args.evidence))
     else:
         lines = release_tag.check_foreign(_read_record(args.evidence))
     print("\n".join(lines))
@@ -673,8 +775,53 @@ def _publication_command(
     return 0
 
 
-_TAG_COMMANDS = ("gather-tag-evidence", "decide-tag", "check-foreign-commits")
-_RECORD_COMMANDS = (*_TAG_COMMANDS, "gather-publication-evidence", "verify-publication")
+def _candidate_command(
+    args: argparse.Namespace, opener: release_readiness_evidence.Opener | None
+) -> int:
+    run_ids = {
+        "tests_run": getattr(args, "tests_run_id", None),
+        "confidential_content_run": getattr(args, "confidential_content_run_id", None),
+        "docker_publish_run": getattr(args, "docker_publish_run_id", None),
+    }
+    if args.command == "wait-candidate-validation":
+        lines = release_candidate.wait(
+            args.candidate,
+            run_ids,
+            poll_interval=args.poll_interval,
+            timeout_seconds=args.timeout_seconds,
+            opener=opener,
+        )
+    elif args.command == "gather-candidate-evidence":
+        wait_status = release_candidate.wait_status_from_job(args.wait_result, args.wait_output)
+        record = release_candidate.gather(
+            args.candidate, run_ids, wait_status=wait_status, opener=opener
+        )
+        lines = [json.dumps(record, indent=2)]
+    else:
+        lines = release_candidate.decide(_read_record(args.evidence), args.candidate).lines()
+    print("\n".join(lines))
+    return 0
+
+
+_CANDIDATE_COMMANDS = (
+    "wait-candidate-validation",
+    "gather-candidate-evidence",
+    "decide-candidate-validation",
+)
+_TAG_COMMANDS = (
+    "gather-tag-evidence",
+    "gather-guard-evidence",
+    "decide-tag",
+    "decide-approval",
+    "check-foreign-commits",
+    "decide-foreign-commits",
+)
+_RECORD_COMMANDS = (
+    *_CANDIDATE_COMMANDS,
+    *_TAG_COMMANDS,
+    "gather-publication-evidence",
+    "verify-publication",
+)
 
 
 def _record_command(
@@ -682,6 +829,8 @@ def _record_command(
     opener: release_readiness_evidence.Opener | None,
     run: release_publication_evidence.Runner | None,
 ) -> int:
+    if args.command in _CANDIDATE_COMMANDS:
+        return _candidate_command(args, opener)
     if args.command in _TAG_COMMANDS:
         return _tag_command(args, opener)
     return _publication_command(args, opener, run)
@@ -706,7 +855,7 @@ def main(
         if args.command == "prepare":
             _run_prepare(args)
         else:
-            for line in _write_command(args):
+            for line in _write_command(args, opener):
                 print(line)
     except (
         ChangelogError,

@@ -17,7 +17,6 @@ from typing import Any
 from booley.bwave import view_url
 from booley.core.atomic_files import atomic_write_json
 from booley.core.booley_dir import resolve_authoritative_booley_dir
-from booley.core.booley_dir_pin import BooleyDirPinError
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import (
     BoundaryError,
@@ -33,7 +32,7 @@ from booley.core.sharing_retry import unlink_file
 
 MAX_VIEW_ROWS = view_url.MAX_VIEW_ROWS
 SCHEMA_VERSION = 1
-_NO_STORE_ERRORS = (SourceCheckoutProjectError, BooleyLayoutError, BooleyDirPinError, OSError)
+_NO_STORE_ERRORS = (SourceCheckoutProjectError, BooleyLayoutError, OSError)
 
 
 class ViewRecordError(ValueError):
@@ -64,6 +63,14 @@ class ViewRecord:
     @property
     def url(self) -> str:
         return view_url.view_url(self.ref)
+
+
+@dataclass(frozen=True)
+class ViewLink:
+    """One built waveform view link: relative ``/waveform?...`` URL and optional view-record id."""
+
+    url: str
+    record_id: str | None = None
 
 
 def _views_dir(worktree: Path) -> Path | None:
@@ -99,19 +106,30 @@ def selection_payload(selection: view_url.ViewSelection) -> dict[str, Any]:
     }
 
 
+def _require_utf8(value: str, field: str) -> str:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise BoundaryError(f"{field}: must be valid UTF-8") from exc
+    return value
+
+
 def _parse_row(raw: Any) -> view_url.ViewRow:
     item = require_dict(raw, field="row")
     return view_url.ViewRow(
-        require_str(item, "name"), require_str(item, "radix"), require_opt_str(item, "color")
+        _require_utf8(require_str(item, "name"), "name"),
+        require_str(item, "radix"),
+        require_opt_str(item, "color"),
     )
 
 
-def _parse_selection(raw: Any) -> view_url.ViewSelection:
+def parse_selection(raw: Any) -> view_url.ViewSelection:
+    """Validate and decode a serialized waveform view selection object."""
     data = require_dict(raw, field="selection")
     rows = tuple(_parse_row(item) for item in require_list(data.get("rows"), field="rows"))
     groups = tuple(
         view_url.ViewGroup(
-            require_str(g, "name"),
+            _require_utf8(require_str(g, "name"), "group.name"),
             tuple(_parse_row(r) for r in require_list(g.get("rows"), field="rows")),
         )
         for g in (
@@ -120,7 +138,10 @@ def _parse_selection(raw: Any) -> view_url.ViewSelection:
         )
     )
     markers = tuple(
-        view_url.ViewMarker(require_str(m, "name"), view_url.parse_cursor(require_str(m, "tick")))
+        view_url.ViewMarker(
+            _require_utf8(require_str(m, "name"), "marker.name"),
+            view_url.parse_cursor(require_str(m, "tick"), "marker"),
+        )
         for m in (
             require_dict(x, field="marker")
             for x in require_list(data.get("markers"), field="markers")
@@ -130,24 +151,24 @@ def _parse_selection(raw: Any) -> view_url.ViewSelection:
     bracket = (
         view_url.ViewBracket(
             view_url.parse_cursor(
-                require_str(b := require_dict(raw_bracket, field="bracket"), "start")
+                require_str(b := require_dict(raw_bracket, field="bracket"), "start"), "bracket"
             ),
-            view_url.parse_cursor(require_str(b, "end")),
+            view_url.parse_cursor(require_str(b, "end"), "bracket"),
         )
         if raw_bracket is not None
         else None
     )
     raw_cursor = require_opt_str(data, "cursor")
     return view_url.ViewSelection(
-        require_str(data, "worktree"),
-        require_str(data, "trace"),
+        _require_utf8(require_str(data, "worktree"), "worktree"),
+        _require_utf8(require_str(data, "trace"), "trace"),
         rows,
-        view_url.parse_cursor(require_str(data, "start")),
-        view_url.parse_cursor(require_str(data, "end")),
+        view_url.parse_cursor(require_str(data, "start"), "start"),
+        view_url.parse_cursor(require_str(data, "end"), "end"),
         groups=groups,
         markers=markers,
         bracket=bracket,
-        cursor=view_url.parse_cursor(raw_cursor) if raw_cursor is not None else None,
+        cursor=view_url.parse_cursor(raw_cursor, "cursor") if raw_cursor is not None else None,
     )
 
 
@@ -204,6 +225,19 @@ def write_view_record(worktree: Path, selection: view_url.ViewSelection) -> View
     return ViewRecord(record_id, selection, st.st_size, st.st_mtime_ns)
 
 
+def build_view_link(
+    worktree: Path, selection: view_url.ViewSelection, *, origin: str, force_record: bool = False
+) -> ViewLink:
+    """Return an inline ``/waveform?...`` link, or write a fresh view record when long or forced."""
+    if len(selection.all_rows) > MAX_VIEW_ROWS:
+        raise ViewRecordLimitError(f"row: at most {MAX_VIEW_ROWS} rows per view")
+    target = view_url.view_url(selection)
+    if not force_record and len(origin + target) <= view_url.MAX_INLINE_URL_LENGTH:
+        return ViewLink(target)
+    record = write_view_record(worktree, selection)
+    return ViewLink(record.url, record.record_id)
+
+
 def load_view_record(worktree: Path, record_id: str) -> ViewRecord:
     """Load and validate *record_id* from *worktree*'s own view-record directory."""
     if not view_url.is_valid_record_id(record_id) or (views_dir := _views_dir(worktree)) is None:
@@ -214,7 +248,7 @@ def load_view_record(worktree: Path, record_id: str) -> ViewRecord:
         wt_str, trace_str = require_str(doc, "worktree"), require_str(doc, "trace")
         trace_size = require_int(doc.get("trace_size"), field="trace_size")
         trace_mtime_ns = require_int(doc.get("trace_mtime_ns"), field="trace_mtime_ns")
-        selection = _parse_selection(doc.get("selection"))
+        selection = parse_selection(doc.get("selection"))
         valid = (
             require_int(doc.get("schema_version"), field="schema_version") == SCHEMA_VERSION
             and require_str(doc, "id") == record_id

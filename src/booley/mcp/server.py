@@ -58,16 +58,18 @@ from mcp.types import Tool as McpSdkTool
 from booley import __version__
 from booley.config.feature_flags import FeatureConfigError, enabled_features, readable_features
 from booley.config.retired import RetiredConfigError, refuse_retired_config
-from booley.core.booley_layout import JOB_LOGS_DIR_NAME, BooleyLayoutError
+from booley.core.booley_dir import resolve_booley_dir, resolve_common_booley_dir
+from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME, BooleyLayoutError
 from booley.core.boundary import BoundaryError, require_finite_number
+from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.sandbox_layout import canonical_project_alias_path
+from booley.core.timefmt import format_human_datetime
 from booley.mcp import (
     call_context,
     caller_checkout,
     catalog,
     endpoint_process,
     handle_pruning,
-    job_lifecycle,
     job_ownership,
     job_results,
     measure_tool,
@@ -85,7 +87,7 @@ from booley.mcp.application import (
 )
 from booley.mcp.call_context import CallContext, resolve_call_context, resolve_work_dir
 from booley.mcp.caller_checkout import CallerCheckout
-from booley.mcp.job_lifecycle import JobLifecycle, JobPoll, JobResult, OwnedPoll, _poll_status
+from booley.mcp.job_lifecycle import JobLifecycle, JobPoll, JobResult, OwnedPoll
 from booley.mcp.job_notice import UnreadNotice, target_label
 from booley.mcp.job_ownership import Caller
 from booley.mcp.live_catalog import (
@@ -100,13 +102,7 @@ from booley.mcp.tool_changes import ChangingToolsServer, ToolChanges
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
 from booley.runtime import loopback_http, pid, runtime_context
-from booley.runtime.booley_dir import (
-    own_booley_dir_repo_path,
-    resolve_booley_dir,
-    resolve_common_booley_dir,
-)
 from booley.runtime.build_metadata import format_status_line
-from booley.runtime.checkout_role import SourceCheckoutProjectError
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON
 from booley.runtime.git import is_linked_worktree
 from booley.runtime.heartbeat import REAPER_HEARTBEAT_PATH, touch_reaper_heartbeat
@@ -121,7 +117,6 @@ from booley.runtime.mcp_config import (
 )
 from booley.runtime.owned_scratch import sweep_stale_scratch
 from booley.runtime.session_paths import logs_runtime_dir
-from booley.runtime.timefmt import format_human_datetime
 
 if TYPE_CHECKING:
     from mcp.server.context import ServerRequestContext
@@ -429,10 +424,8 @@ def _resolve_transcript_dir(
         # reviewer failure could not be inspected at all). Persist under the
         # project's own .runtime tree so the transcript survives and is
         # discoverable. Fall back to a tempdir only when no project exists.
-        from booley.runtime.checkout_role import SourceCheckoutProjectError
-
         try:
-            from booley.runtime.booley_dir import runtime_dir as _project_runtime_dir
+            from booley.core.booley_dir import runtime_dir as _project_runtime_dir
 
             runtime_dir = _project_runtime_dir()
             logger.info(
@@ -513,7 +506,7 @@ async def _run_subprocess(
     cwd: Path | None = None,
 ) -> tuple[int, str, str, bool]:
     """Delegate process supervision with adapter-configured diagnostic timings."""
-    return await endpoint_process._run_subprocess(
+    return await endpoint_process.run_subprocess(
         cmd,
         timeout=timeout,
         on_spawn=on_spawn,
@@ -521,7 +514,7 @@ async def _run_subprocess(
         is_queued=is_queued,
         on_first_active=on_first_active,
         is_requeued=is_requeued,
-        watchdog_tick=endpoint_process._WATCHDOG_TICK_SECONDS,
+        watchdog_tick=endpoint_process.WATCHDOG_TICK_SECONDS,
         cancel_grace=endpoint_process.CANCEL_GRACE_SECONDS,
         stop_grace=stop_grace,
         log_path=log_path,
@@ -578,10 +571,6 @@ def _try_read_report() -> dict[str, Any] | None:
     return _latest_report()
 
 
-def _available_report_endpoints(*, context: CallContext | None = None) -> list[str]:
-    return job_results._available_report_endpoints(context=context)
-
-
 # ---------------------------------------------------------------------------
 # MCP server
 # ---------------------------------------------------------------------------
@@ -610,9 +599,7 @@ def _build_mcp_tool_index(mcp_tools: list[dict[str, Any]]) -> dict[str, dict[str
     for t in mcp_tools:
         index[t["name"]] = t
     for t in [
-        tool
-        for tool in catalog._BWAVE_MCP_TOOLS
-        if catalog.tool_visible(tool["name"], _exposure())
+        tool for tool in catalog.BWAVE_MCP_TOOLS if catalog.tool_visible(tool["name"], _exposure())
     ]:
         index[t["name"]] = t
     return index
@@ -744,7 +731,7 @@ def _format_report_card(
     """Render a fetched run report (or a helpful not-found message)."""
     if report is None:
         which = f" for endpoint {endpoint!r}" if endpoint else ""
-        available = _available_report_endpoints(context=context)
+        available = _MCP_JOB_REPOSITORY.available_report_endpoints(context=context)
         hint = (
             f" Reports on disk: {', '.join(available)}."
             if available
@@ -819,7 +806,7 @@ def _job_inline_wait_seconds() -> float:
 def _job_poll_wait_seconds() -> float:
     """How long a single poll blocks waiting for the job (0 → return at once)."""
     val = _env_timeout_seconds(
-        "BOOLEY_MCP_JOB_POLL_WAIT_SECONDS", catalog._DEFAULT_JOB_POLL_WAIT_SECONDS
+        "BOOLEY_MCP_JOB_POLL_WAIT_SECONDS", catalog.DEFAULT_JOB_POLL_WAIT_SECONDS
     )
     return val if val is not None else 0.0
 
@@ -859,13 +846,8 @@ def job_roots() -> tuple[Path, ...]:
     return job_results.job_roots(container_root=call_context.container_jobs_root)
 
 
-def _locate_job(run_id: str) -> job_results.LocatedJob | None:
-    return job_results._locate_job(run_id, roots=job_roots())
-
-
 def _job_record(run_id: str) -> jobrec.JobRecord | None:
-    located = _locate_job(run_id)
-    return None if located is None else located.record
+    return _MCP_JOB_REPOSITORY.record(run_id)
 
 
 def _job_phase(run_id: str) -> str:
@@ -955,26 +937,11 @@ def _running_poll_content(run_id: str, caller: Caller | None = None) -> McpToolC
     return _with_structured_report(content, _running_progress(run_id))
 
 
-def _job_report(rec: jobrec.JobRecord | None) -> tuple[dict[str, Any] | None, bool]:
-    return job_results._job_report(rec, repository=_MCP_JOB_REPOSITORY)
-
-
 class _McpJobRepository(job_results.JobRepository):
-    """Wire the adapter's existing private substitution points to shared lookup."""
+    """Wire the adapter's ``job_roots`` substitution point to shared lookup."""
 
     def roots(self) -> tuple[Path, ...]:
         return job_roots()
-
-    def locate(self, run_id: str) -> job_results.LocatedJob | None:
-        return _locate_job(run_id)
-
-    def record(self, run_id: str) -> jobrec.JobRecord | None:
-        return _job_record(run_id)
-
-    def report_dirs(
-        self, located: job_results.LocatedJob | None = None, *, context: CallContext | None = None
-    ) -> tuple[Path, ...]:
-        return job_results._endpoint_report_dirs(located, context=context)
 
 
 _MCP_JOB_REPOSITORY = _McpJobRepository()
@@ -992,13 +959,6 @@ class _JobManager(JobLifecycle):
     @staticmethod
     async def _run_process(cmd: list[str], **kwargs: Any) -> tuple[int, str, str, bool]:
         return await _run_subprocess(cmd, **kwargs)
-
-    @staticmethod
-    async def _cancel_process(pid: int, grace_seconds: float) -> None:
-        await _cancel_adopted_process_group(pid, grace_seconds)
-
-    def _report(self, rec: jobrec.JobRecord | None) -> tuple[dict[str, Any] | None, bool]:
-        return _job_report(rec)
 
     def result_text(self, run_id: str) -> str:
         """Render a finished job's result exactly like the synchronous path."""
@@ -1019,7 +979,7 @@ class _JobManager(JobLifecycle):
         """``result_text`` as MCP content, with structuredContent attached.
 
         Only a *fresh* report (one that provably belongs to this run, see
-        ``_job_report``) is attached — the structured verdict must vouch for
+        ``JobRepository.report``) is attached — the structured verdict must vouch for
         the run's outcome, unlike the text card, which may show a non-fresh
         report with its caveats spelled out.
         """
@@ -1060,7 +1020,7 @@ def _job_listing(outcome: OwnedPoll) -> str:
 
     sections = []
     if outcome.running:
-        lines = [line(rec, job_results._phase_for_record(rec)) for rec in outcome.running]
+        lines = [line(rec, _MCP_JOB_REPOSITORY.phase_for_record(rec)) for rec in outcome.running]
         sections.append("Still running:\n" + "\n".join(lines))
     return "\n\n".join(sections)
 
@@ -1093,18 +1053,9 @@ async def _dispatch_poll_impl(
     wait_seconds = _requested_poll_wait_seconds(arguments)
     if not run_id:
         caller = caller or Caller("", None)
-        outcome = await jobs.poll_owned(
-            wait_seconds, caller, disk_tick=job_lifecycle._DISK_POLL_TICK_SECONDS
-        )
+        outcome = await jobs.poll_owned(wait_seconds, caller)
         return _render_owned_poll(outcome, jobs, caller)
-    state = await _poll_status(
-        run_id,
-        wait_seconds,
-        jobs.wait,
-        _MCP_JOB_REPOSITORY,
-        is_pid_alive,
-        disk_tick=job_lifecycle._DISK_POLL_TICK_SECONDS,
-    )
+    state = await jobs.poll_status(run_id, wait_seconds)
     return _render_job_poll(state, jobs, caller)
 
 
@@ -1168,11 +1119,6 @@ async def _dispatch_sleep(arguments: dict[str, Any]) -> list[TextContent]:
             ),
         )
     ]
-
-
-async def _cancel_adopted_process_group(pid: int, grace_seconds: float) -> None:
-    """Delegate disk-only process-group cancellation."""
-    await endpoint_process._cancel_adopted_process_group(pid, grace_seconds=grace_seconds)
 
 
 async def _dispatch_cancel_impl(arguments: dict[str, Any], jobs: _JobManager) -> list[TextContent]:
@@ -1257,9 +1203,7 @@ async def _dispatch_async_job(
 
 async def _attach_to_job(name: str, run_id: str, jobs: _JobManager) -> McpToolContent:
     """Compose an attached live Job after the lifecycle's inline wait."""
-    state = await jobs.poll(
-        run_id, _job_inline_wait_seconds(), disk_tick=job_lifecycle._DISK_POLL_TICK_SECONDS
-    )
+    state = await jobs.poll(run_id, _job_inline_wait_seconds())
     if state.status != "running" or not state.tracked:
         return _render_job_poll(state, jobs)
     return _running_handoff_content(_format_job_attached(name, run_id), run_id)
@@ -1334,7 +1278,7 @@ async def _run_inline_endpoint(
     return await _run_subprocess(
         cmd,
         timeout=timeout,
-        env=endpoint_process._endpoint_subprocess_env(
+        env=endpoint_process.endpoint_subprocess_env(
             context, pytest_scope=name, BOOLEY_DISPLAY_INVOCATION_ID=uuid.uuid4().hex
         ),
     )
@@ -1499,7 +1443,7 @@ async def _dispatch_command_or_cancel(
 ) -> McpToolContent | None:
     """Route a command Job tool and ``booley_cancel``; ``None`` when the tool is hidden."""
     exposure = _exposure()
-    if name == catalog._CANCEL_MCP_TOOL_NAME:
+    if name == catalog.CANCEL_MCP_TOOL_NAME:
         return (
             await _dispatch_cancel(arguments, jobs)
             if catalog.utilities_visible(exposure)
@@ -1527,19 +1471,19 @@ async def _dispatch_special_mcp_tool(
     # The synchronous meta MCP tools share one shape (visibility gate + handler);
     # a hidden-but-named MCP tool falls through to None like an unknown name.
     sync_meta: dict[str, tuple[Callable[[], bool], Callable[[], McpToolContent]]] = {
-        catalog._STATUS_MCP_TOOL_NAME: (
+        catalog.STATUS_MCP_TOOL_NAME: (
             lambda: catalog.status_visible(_exposure()),
             lambda: _dispatch_status(status_mcp_tool_names, request_context),
         ),
-        catalog._REPORT_MCP_TOOL_NAME: (
+        catalog.REPORT_MCP_TOOL_NAME: (
             lambda: catalog.report_visible(_exposure()),
             lambda: _dispatch_report(arguments),
         ),
-        catalog._TARGETS_MCP_TOOL_NAME: (
+        catalog.TARGETS_MCP_TOOL_NAME: (
             lambda: catalog.utilities_visible(_exposure()),
             lambda: _dispatch_targets(arguments),
         ),
-        catalog._COVERAGE_EVIDENCE_TOOL_NAME: (
+        catalog.COVERAGE_EVIDENCE_TOOL_NAME: (
             lambda: catalog.coverage_visible(_exposure()),
             lambda: _dispatch_coverage_evidence(arguments),
         ),
@@ -1550,9 +1494,9 @@ async def _dispatch_special_mcp_tool(
         return handler() if visible() else None
     if name == catalog.POLL_MCP_TOOL_NAME and catalog.utilities_visible(_exposure()):
         return await _dispatch_poll(arguments, jobs, caller)
-    if name in _COMMAND_TOOLS or name == catalog._CANCEL_MCP_TOOL_NAME:
+    if name in _COMMAND_TOOLS or name == catalog.CANCEL_MCP_TOOL_NAME:
         return await _dispatch_command_or_cancel(name, arguments, jobs, caller)
-    if name == catalog._SLEEP_MCP_TOOL_NAME and _exposure().debug:
+    if name == catalog.SLEEP_MCP_TOOL_NAME and _exposure().debug:
         return await _dispatch_sleep(arguments)
     return None
 
@@ -1754,17 +1698,8 @@ def _logs_dir_writable(logs_dir: str) -> bool:
 
 
 def _logs_dir_in_own_booley_dir(logs_dir: str) -> bool:
-    """Whether *logs_dir* sits under the probe's own Booley Directory.
-
-    Doctor runs the probe with the Project Root as the working directory, so the
-    directory spelling (``.booley`` by default, or the relocated ``[project].dir``)
-    comes from that checkout. An unusable layout reads as "not ok".
-    """
-    try:
-        booley_dir = own_booley_dir_repo_path(Path.cwd()).as_posix()
-    except BooleyLayoutError:
-        return False
-    return f"/{booley_dir}/{JOB_LOGS_DIR_NAME}/" in logs_dir.replace("\\", "/")
+    """Whether *logs_dir* sits under the checkout's own Booley Directory (``.booley``)."""
+    return f"/{BOOLEY_DIR_NAME}/{JOB_LOGS_DIR_NAME}/" in logs_dir.replace("\\", "/")
 
 
 def _sdk_tool_result(
@@ -2036,9 +1971,8 @@ def _load_agent_settings_from_toml() -> None:
     reads ``BOOLEY_DIR/booley.toml`` when the env hand-off is absent —
     so they no longer silently fall back to a default provider either.)
 
-    ``BOOLEY_DIR`` names the Booley Directory itself when set, wherever
-    ``[project].dir`` put it, so it is passed through as-is; the Project Root is
-    its parent (else CWD). A missing/unparseable booley.toml is handled inside
+    ``BOOLEY_DIR`` names the Booley Directory itself when set, so it is passed
+    through as-is; the Project Root is its parent (else CWD). A missing/unparseable booley.toml is handled inside
     ``load_agent_settings`` (defaults preserved); the broad guard only covers
     import-time surprises so a config hiccup never blocks server startup.
     """

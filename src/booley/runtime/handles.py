@@ -12,7 +12,7 @@ from pathlib import Path
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.boundary import require_dict, require_int, require_str_value
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
-from booley.runtime.filesystem_utils import open_with_sharing_retry
+from booley.core.sharing_retry import open_with_sharing_retry
 from booley.runtime.job_records import STATUS_RUNNING, JobRecord, parse_stamp
 from booley.runtime.safe_storage import refuse_symlinks
 
@@ -108,12 +108,11 @@ class HandleStore:
     """Atomic Job map I/O. Writes are serialized by a lock; readers never create files."""
 
     def __init__(self, booley_dir: Path) -> None:
-        self.booley_dir = booley_dir
         self.root = booley_dir / "runtime" / "job-handles"
         self.path = self.root / "map.json"
 
     def load(self) -> HandleMap:
-        refuse_symlinks(self.path, booley_dir=self.booley_dir)
+        refuse_symlinks(self.path)
         if not self.path.exists():
             return HandleMap()
         with open_with_sharing_retry(lambda: self.path.open("rb"), self.path) as stream:
@@ -133,14 +132,14 @@ class HandleStore:
         return HandleMap(entries, aliases, counter)
 
     def save(self, handles: HandleMap) -> None:
-        refuse_symlinks(self.path, booley_dir=self.booley_dir)
+        refuse_symlinks(self.path)
         payload = (json.dumps({"schema": 1, **handles.stored()}, sort_keys=True) + "\n").encode()
         if len(payload) > MAX_MAP_BYTES:
             raise ValueError("handle map exceeds 16 MiB")
         atomic_replace_bytes(self.path, payload)
 
     def reserve(self, key: str, prefix: str) -> str:
-        with _writer(self.root, wait_s=WRITER_WAIT_SECONDS, booley_dir=self.booley_dir):
+        with _writer(self.root, wait_s=WRITER_WAIT_SECONDS):
             handles = self.load()
             before = json.dumps(handles.stored(), sort_keys=True)
             label = handles.reserve(key, prefix)
@@ -154,7 +153,7 @@ class HandleStore:
         A map that cannot be loaded raises and stays untouched: corrupt maps are
         refused, never reset.
         """
-        with _writer(self.root, wait_s=wait_s, booley_dir=self.booley_dir):
+        with _writer(self.root, wait_s=wait_s):
             handles = self.load()
             expired = select(handles) & handles.entries.keys()
             if expired:
@@ -171,9 +170,9 @@ class HandleStore:
 
 
 @contextmanager
-def _writer(root: Path, *, wait_s: float, booley_dir: Path) -> Iterator[None]:
+def _writer(root: Path, *, wait_s: float) -> Iterator[None]:
     lock = root / ".lock"
-    refuse_symlinks(lock, booley_dir=booley_dir)
+    refuse_symlinks(lock)
     root.mkdir(parents=True, exist_ok=True)
     with lock.open("a+", encoding="utf-8", newline="") as handle:
         wait_for_file_lock(handle, timeout_s=wait_s)

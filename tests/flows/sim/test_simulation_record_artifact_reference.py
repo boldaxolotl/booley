@@ -10,6 +10,7 @@ from booley.flows.sim.record import (
     encode_artifact_reference,
     resolve_artifact_reference,
 )
+from tests.conftest import symlink_or_skip
 from tests.fusesoc_test_support import symlinked_booley_dir
 
 
@@ -129,42 +130,22 @@ def test_reference_rejects_missing_and_oversized_artifacts(tmp_path):
 
 
 @pytest.mark.parametrize("layout", ["entry", "below"])
-def test_reference_follows_only_the_booley_dir_entry(tmp_path, layout):
-    """#2191: a symlinked ``.booley`` entry is followed; a link below it stays refused."""
+def test_reference_refuses_any_symlink(tmp_path, layout):
     project = tmp_path / "project"
     project.mkdir()
-    external = symlinked_booley_dir(project, tmp_path / "external-booley")
     entry = project / ".booley"
     reports = entry / "flow-reports"
     if layout == "entry":
+        external = symlinked_booley_dir(project, tmp_path / "external-booley")
         (external / "flow-reports").mkdir()
     else:
-        # ``flow-reports`` itself is a link to a real directory: refused as today.
+        entry.mkdir()
         (tmp_path / "real-reports").mkdir()
-        (external / "flow-reports").symlink_to(tmp_path / "real-reports", target_is_directory=True)
+        symlink_or_skip(reports, tmp_path / "real-reports", target_is_directory=True)
     origin = reports / "sim/1/targets/sim/record/manifest.json"
     origin.parent.mkdir(parents=True, exist_ok=True)
     origin.write_bytes(b'{"record":true}\n')
     fields = {"kind": "simulation_record_manifest", "owner": "record-id", "maximum": 1024}
 
-    def follow() -> None:
-        reference = encode_artifact_reference(
-            build_artifact_reference(
-                origin, base_name="reports_root", base=reports, booley_dir=entry, **fields
-            )
-        )
-        resolved = resolve_artifact_reference(
-            reference,
-            bases={"reports_root": reports},
-            expected_kind=fields["kind"],
-            expected_owner=fields["owner"],
-            maximum=1024,
-            booley_dir=entry,
-        )
-        assert resolved.path == origin
-
-    if layout == "below":
-        with pytest.raises(ArtifactReferenceError, match=r"link|escapes"):
-            follow()
-    else:
-        follow()
+    with pytest.raises(ArtifactReferenceError, match=r"link|escapes"):
+        build_artifact_reference(origin, base_name="reports_root", base=reports, **fields)

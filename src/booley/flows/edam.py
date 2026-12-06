@@ -43,16 +43,14 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import IO, Any, NamedTuple
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
-from booley.flows.target_parameters import ParameterValue
-from booley.runtime.file_lock import (
+from booley.core.directories import make_directories
+from booley.core.file_lock import (
     LockContentionError,
     acquire_file_lock,
     release_file_lock,
     wait_for_file_lock,
 )
-from booley.runtime.filesystem_utils import make_directories
+from booley.flows.target_parameters import ParameterValue
 from booley.runtime.platform_paths import posix_relpath
 
 logger = logging.getLogger(__name__)
@@ -156,9 +154,7 @@ def _confined_path(path: Path, workspace_root: Path, relative_to: Path | None) -
     """
     resolved = Path(path).resolve()
     root = Path(workspace_root).resolve()
-    # A file behind a symlinked Booley Directory entry (a Codespace's /work/.booley)
-    # counts as inside when named through the entry; any other link out is refused.
-    if not lexical_booley_path(root / BOOLEY_DIR_NAME, resolved).is_relative_to(root):
+    if not resolved.is_relative_to(root):
         raise EdamSecurityError(f"file {resolved} is outside the workspace root {root}")
     if relative_to is not None:
         # This relative name lands in a .vc/Makefile consumed inside the Linux

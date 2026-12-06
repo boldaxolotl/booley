@@ -187,7 +187,7 @@ def _grade(
 _CORE_RESOLVE_SNIPPET = (
     "import json, os, sys\n"
     "from pathlib import Path\n"
-    "from booley.runtime.booley_dir import resolve_checkout_booley_dir\n"
+    "from booley.core.booley_dir import resolve_checkout_booley_dir\n"
     "from booley.fusesoc import fusesoc_registry as fr\n"
     "from booley.targets.catalog import TargetCatalog\n"
     "root = os.getcwd()\n"

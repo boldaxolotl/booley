@@ -15,8 +15,8 @@ from booley.config.gateway import (
     gateway_settings_from_env,
 )
 from booley.core import atomic_files
+from booley.core.booley_dir import resolve_booley_dir, resolve_common_booley_dir
 from booley.runtime import auth_token, health, incontainer_setup
-from booley.runtime.booley_dir import resolve_booley_dir, resolve_common_booley_dir
 
 
 def launch_auto_doctor(project_root: Path | None = None) -> str:
@@ -47,9 +47,9 @@ def sandbox_trust_paths(start: Path) -> tuple[str, ...]:
 
     The Project Root is *start*, the lifecycle hook's working directory: the
     workspace folder the Sandbox mounts, Git checkout or not. The Booley
-    Directory comes from its own resolution, from the literal ``$BOOLEY_DIR``
-    spelling, and from a ``.booley`` symlink. A resolution failure keeps the
-    Project Root keys: registration must still run.
+    Directory comes from its own resolution and from a non-symlink
+    ``$BOOLEY_DIR`` spelling (such as ``/booley``). A resolution failure keeps
+    the Project Root keys: registration must still run.
     """
     candidates = [start]
     try:
@@ -57,11 +57,11 @@ def sandbox_trust_paths(start: Path) -> tuple[str, ...]:
     except Exception as exc:  # noqa: BLE001 -- trust for the Booley Directory is fail-soft
         print(f"warning: workspace trust for the Booley Directory skipped: {exc}", file=sys.stderr)
     if env_dir := os.environ.get("BOOLEY_DIR"):
-        candidates.append(Path(env_dir))
-    if (start / ".booley").is_symlink():
-        candidates.append(start / ".booley")
+        env_path = Path(env_dir)
+        if not env_path.is_symlink():
+            candidates.append(env_path)
     # Claude trusts everything below a trusted directory: never trust the
-    # Project Root's own ancestors (a ``.booley`` link to ``/`` or the home).
+    # Project Root's own ancestors.
     root = start.resolve()
     candidates = [path for path in candidates if path == start or not _is_ancestor(path, root)]
     return incontainer_setup.trust_keys(candidates)

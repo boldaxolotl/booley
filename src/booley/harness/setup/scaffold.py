@@ -35,10 +35,13 @@ from pathlib import Path
 
 import tomlkit
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME, own_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, reset_cache
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.harness.setup.common import InitContext, err, info, ok, warn
-from booley.harness.setup.plan import (
+from booley.harness.setup.project_origin import record_scaffold_origin
+from booley.runtime.docs_links import docs_url, sandbox_doc_path
+from booley.runtime.git import git_exclude_entries, remove_git_excludes
+from booley.runtime.init_plan import (
     FilesystemMutation,
     InitFilesystemRequest,
     InitPlan,
@@ -48,10 +51,6 @@ from booley.harness.setup.plan import (
     apply_init_plan,
     plan_init_filesystem,
 )
-from booley.harness.setup.project_origin import record_scaffold_origin
-from booley.runtime.booley_dir import reset_cache
-from booley.runtime.docs_links import docs_url, sandbox_doc_path
-from booley.runtime.git import git_exclude_entries, remove_git_excludes
 from booley.runtime.project_repositories import is_standalone_git_repository, run_git
 
 # Choice vocabulary. `sv` = a plain self-checking SystemVerilog TB scored by
@@ -318,8 +317,8 @@ def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
     Booley Directory are skipped even when that directory is not hidden.
     """
     found: list[Path] = []
-    base = Path(os.path.normpath(root.absolute()))  # the spelling own_booley_dir returns
-    booley_dir = own_booley_dir(base)
+    base = Path(os.path.normpath(root.absolute()))
+    booley_dir = base / BOOLEY_DIR_NAME
     for path in sorted(base.rglob("*")):
         rel = path.relative_to(base)
         if path.is_relative_to(booley_dir) and in_linked_worktree(path.relative_to(booley_dir)):
@@ -1100,18 +1099,13 @@ def _inspect_hidden_footprint(
 ) -> _HiddenFootprint | None:
     """Find the footprint to remove, or ``None`` after refusing (nothing changed).
 
-    ``--stealth`` keeps the hidden layout. A symlinked (pinned) ``.booley``
-    belongs to the relocated Booley Directory family and is left alone.
+    ``--stealth`` keeps the hidden layout.
     """
     if choices.stealth:
         return _HiddenFootprint()
     booley_dir = ctx.project_root / BOOLEY_DIR_NAME
     exclude_entries = git_exclude_entries(ctx.project_root, (BOOLEY_DIR_NAME,))
     inner_git = booley_dir / ".git"
-    if booley_dir.is_symlink():
-        if exclude_entries or inner_git.exists():
-            warn(f"{booley_dir} is a symlink; leaving its hidden layout as is")
-        return _HiddenFootprint()
     if not inner_git.exists() and not inner_git.is_symlink():
         return _HiddenFootprint(None, exclude_entries)
     if inner_git.is_symlink() or _inner_repo_has_history(booley_dir):

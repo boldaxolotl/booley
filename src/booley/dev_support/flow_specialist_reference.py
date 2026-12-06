@@ -265,9 +265,9 @@ def _render_coverage_analyst_reference() -> list[str]:
         'Ask your Developer Agent to call the `coverage_analyst` Specialist with `record="<exact-coverage.json>"` '
         'and optional `instruction="<question>"`. The Analyst explains retained '
         "native evidence and proposes advisory next steps; its model only reads evidence. "
-        "It does not run Simulation, read waveforms, evaluate Criteria, or approve waivers. "
-        "Screened Waiver Candidates are advisory and need human approval; advisory "
-        "reports do not mark strict coverage met. "
+        "It does not run Simulation, read waveforms, evaluate Criteria, or write waivers. "
+        "Screened Waiver Candidates are advice with each point's source-line digest when "
+        "verified sources are available; advisory reports do not mark strict coverage met. "
         "Verified Target sources are optional; stale sources give report-only analysis.",
     ]
 

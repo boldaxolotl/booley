@@ -14,12 +14,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core.sharing_retry import is_transient_read_error, read_file_bytes
 from booley.flows.progress_lifecycle import read_progress_for_run
 from booley.mcp.call_context import CallContext, container_jobs_root, project_booley_dir
 from booley.measurement.mcp_job import COMMAND_ENDPOINTS, read_progress, read_result
 from booley.runtime import job_records as jobrec
 from booley.runtime import job_slots
-from booley.runtime.filesystem_utils import is_transient_read_error, read_file_bytes
 from booley.runtime.pid import is_pid_alive
 from booley.runtime.session_paths import logs_runtime_dir
 
@@ -161,18 +161,14 @@ def _report_for_run_id(
 
 
 def _progress_for_run_id(
-    endpoint: str,
-    run_id: str,
-    *,
-    report_dirs: tuple[Path, ...] | None = None,
-    booley_dir: Path | None = None,
+    endpoint: str, run_id: str, *, report_dirs: tuple[Path, ...] | None = None
 ) -> dict[str, Any] | None:
     """Newest run-scoped checkpoint when a killed matrix has no final report."""
     reports = _endpoint_report_dirs(_locate_job(run_id)) if report_dirs is None else report_dirs
     if not reports:
         return None
     try:
-        found = read_progress_for_run(reports, endpoint, run_id, booley_dir=booley_dir)
+        found = read_progress_for_run(reports, endpoint, run_id)
     except OSError as exc:
         raise jobrec.JobRecordError(f"Job progress for {run_id} unreadable: {exc}") from exc
     if found is None:
@@ -333,17 +329,6 @@ def _try_read_report() -> dict[str, Any] | None:
     return _latest_report(None)
 
 
-def _available_report_endpoints(*, context: CallContext | None = None) -> list[str]:
-    """Names of endpoints that have a flat report on disk."""
-    return sorted(
-        {
-            p.stem
-            for reports in _endpoint_report_dirs(context=context)
-            for p in reports.glob("*.json")
-        }
-    )
-
-
 def _strip_transcript_dir(argv: list[str]) -> list[str]:
     """*argv* minus any ``--transcript-dir <path>`` pair.
 
@@ -403,6 +388,10 @@ class JobRepository:
     def roots(self) -> tuple[Path, ...]:
         return job_roots()
 
+    def remember_root(self, run_id: str, root: Path | None) -> None:
+        """Record the root where *run_id* was written so later lookups find it."""
+        _KNOWN_JOB_ROOTS[run_id] = root
+
     def locate(self, run_id: str) -> LocatedJob | None:
         return _locate_job(run_id, roots=self.roots())
 
@@ -414,6 +403,16 @@ class JobRepository:
         self, located: LocatedJob | None = None, *, context: CallContext | None = None
     ) -> tuple[Path, ...]:
         return _endpoint_report_dirs(located, context=context)
+
+    def available_report_endpoints(self, *, context: CallContext | None = None) -> list[str]:
+        """Names of endpoints that have a flat report on disk."""
+        return sorted(
+            {
+                p.stem
+                for reports in self.report_dirs(context=context)
+                for p in reports.glob("*.json")
+            }
+        )
 
     def latest_report(
         self,
@@ -439,11 +438,7 @@ class JobRepository:
         )
 
     def report_booley_dir(self) -> Path | None:
-        """The Booley Directory entry the Job's report roots live under, if any.
-
-        Always the session's Booley Directory, so a linked entry stays refused
-        (fail closed), as it was before the entry was followed.
-        """
+        """The Booley Directory the Job's report roots live under, if any."""
         return project_booley_dir()
 
     def progress_for_run(self, endpoint: str, run_id: str) -> dict[str, Any] | None:
@@ -451,18 +446,16 @@ class JobRepository:
             job_dir = self._command_dir(run_id)
             return None if job_dir is None else read_progress(job_dir)
         located = self.locate(run_id)
-        return _progress_for_run_id(
-            endpoint,
-            run_id,
-            report_dirs=self.report_dirs(located),
-            booley_dir=self.report_booley_dir(),
-        )
+        return _progress_for_run_id(endpoint, run_id, report_dirs=self.report_dirs(located))
 
     def report(self, rec: jobrec.JobRecord | None) -> tuple[dict[str, Any] | None, bool]:
         return _job_report(rec, repository=self)
 
+    def phase_for_record(self, rec: jobrec.JobRecord | None) -> str:
+        return _phase_for_record(rec)
+
     def phase(self, run_id: str) -> str:
-        return _phase_for_record(self.record(run_id))
+        return self.phase_for_record(self.record(run_id))
 
     def progress(self, run_id: str) -> dict[str, Any] | None:
         return _running_progress(run_id, repository=self)

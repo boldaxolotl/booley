@@ -29,17 +29,17 @@ if TYPE_CHECKING:
     from booley.targets.domain import TargetHandle
 
 
-def _get_test_names(work_dir: Path | str) -> dict[str, list[str]]:
+def get_test_names(work_dir: Path | str) -> dict[str, list[str]]:
     """Load the per-target test names (tests.toml ``tests``)."""
     return load_test_configuration_field(work_dir, "tests")
 
 
-def _get_test_skips(work_dir: Path | str) -> dict[str, list[str]]:
+def get_test_skips(work_dir: Path | str) -> dict[str, list[str]]:
     """Load per-target known-hang skip lists (tests.toml ``skip``)."""
     return load_test_configuration_field(work_dir, "skip")
 
 
-def _get_test_envs(work_dir: Path | str) -> dict[str, dict[str, str]]:
+def get_test_envs(work_dir: Path | str) -> dict[str, dict[str, str]]:
     """Load per-Target simulator environment (tests.toml ``env``)."""
     return load_test_configuration_field(work_dir, "env")
 
@@ -91,7 +91,7 @@ class SimulationTestSelectionMixin:
         """Return Project-configured exact names excluded by default."""
         return set(
             lookup_target_section(
-                _get_test_skips(self.args.work_dir), self._target_identity(target)
+                get_test_skips(self.args.work_dir), self._target_identity(target)
             )
             or []
         )
@@ -185,7 +185,7 @@ class SimulationTestSelectionMixin:
         Cocotb Target, and ``default_seed`` on a Target that cannot be seeded.
         """
         if test_names_map is None:
-            test_names_map = _get_test_names(self.args.work_dir)
+            test_names_map = get_test_names(self.args.work_dir)
         for target in targets:
             try:
                 self._resolve_test_runs(target, test_names_map)
@@ -255,7 +255,7 @@ class SimulationTestSelectionMixin:
         suite = resolve_target_test_suite(
             identity=self._target_identity(target),
             test_names=test_names_map,
-            test_skips=_get_test_skips(self.args.work_dir),
+            test_skips=get_test_skips(self.args.work_dir),
         )
         return list(suite.tests)
 

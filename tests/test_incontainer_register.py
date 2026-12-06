@@ -18,11 +18,11 @@ from unittest.mock import Mock
 import pytest
 import tomli
 
-from booley.core import sandbox_layout
+from booley.core import booley_dir, sandbox_layout
 from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
-from booley.runtime import auth_token, booley_dir, mount_history, paths, worktree_mount_repair
+from booley.runtime import auth_token, mount_history, paths, worktree_mount_repair
 from booley.runtime import devcontainer as dc
 from booley.runtime import incontainer_setup as reg
 from booley.runtime.worktree_mount_repair import MountRepair, RegistrationProblem
@@ -1358,7 +1358,7 @@ def test_claude_legacy_theme_blocks_default_theme(first_run, monkeypatch):
     assert config["hasCompletedOnboarding"] is True
 
 
-def test_sandbox_trust_paths_cover_linked_booley_dir(tmp_path, monkeypatch):
+def test_sandbox_trust_paths_skip_symlinked_booley_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "unmounted"))
     real_root = tmp_path / "real-project"
     real_root.mkdir()
@@ -1372,9 +1372,15 @@ def test_sandbox_trust_paths_cover_linked_booley_dir(tmp_path, monkeypatch):
 
     assert str(real_root.resolve()) in keys
     assert str(spelled_root.absolute()) in keys
-    assert str(linked_target.resolve()) in keys
-    assert str(spelled_root / ".booley") in keys
+    assert str(linked_target.resolve()) not in keys
+    assert str(spelled_root / ".booley") not in keys
     assert str(tmp_path / "unmounted") not in keys
+
+    # A symlinked BOOLEY_DIR is also not trusted.
+    monkeypatch.setenv("BOOLEY_DIR", str(spelled_root / ".booley"))
+    env_keys = entry.sandbox_trust_paths(spelled_root)
+    assert str(linked_target.resolve()) not in env_keys
+    assert str(spelled_root / ".booley") not in env_keys
 
 
 def test_booley_directory_symlink_to_an_ancestor_is_not_trusted(tmp_path, monkeypatch):

@@ -4,8 +4,8 @@ Contract for the caller (``booley measure``, #3507; rendering and ``--json`` are
 call :func:`run_view` with a stored run and the full sha of the commit the user asked
 about. The result is the stored document, unchanged, plus a ``view`` block that holds
 everything derived at read time: the commit, its Base and changed files, the rules diff
-and what turns the header amber (and, while ``coverage-waivers-v2`` is on, the coverage
-waiver diff), Δ and base-run warnings, the run's place among the runs
+and what turns the header amber (including the coverage waiver diff), Δ and base-run
+warnings, the run's place among the runs
 of its key, verdict counts and excerpts, the Targets that no rules table names (from the run's stored Target list), and where
 the evidence is. Everything in it is JSON, and the result equals its own JSON round trip.
 
@@ -171,11 +171,9 @@ def _waiver_block(waivers: WaiverDiff | None) -> dict[str, Any] | None:
 
 
 def _amber_block(
-    repository: Path, keyed: KeyedCommit, base: str | None, diff: RulesDiff, entries: bool
+    repository: Path, keyed: KeyedCommit, base: str | None, diff: RulesDiff
 ) -> dict[str, Any]:
-    """``amber``, preceded by ``waiver_diff`` while waiver *entries* are on."""
-    if not entries:
-        return {"amber": list(header_amber(diff))}
+    """``waiver_diff`` and ``amber`` reasons for the view."""
     waivers = waiver_diff(repository, keyed, base, diff)
     amber = [*header_amber(diff), *waiver_amber(waivers)]
     return {"waiver_diff": _waiver_block(waivers), "amber": amber}
@@ -288,7 +286,6 @@ def _view(
     commit: str,
     base: str | None,
     target: str | None,
-    waiver_entries: bool,
 ) -> dict[str, Any]:
     document = run.document
     tree = _check_tree(repository, commit, run)
@@ -315,7 +312,7 @@ def _view(
             "booley_directory": list(paired_protected_edits(repository, keyed, diff, protected)),
         },
         "rules_diff": _rules_diff_block(diff, resolved),
-        **_amber_block(repository, keyed, resolved.commit, diff, waiver_entries),
+        **_amber_block(repository, keyed, resolved.commit, diff),
         "base_run": _base_run_block(
             repository, store, document, resolved, rules_base_tree(repository, keyed, diff)
         ),
@@ -339,7 +336,6 @@ def run_view(
     *,
     base: str | None,
     target: str | None = None,
-    waiver_entries: bool = False,
 ) -> dict[str, Any]:
     """The stored document of *run* plus a ``view`` block for the asked *commit*.
 
@@ -347,9 +343,7 @@ def run_view(
     user's ``--base`` or None. *target* is the identity of a ``--target`` run, which is
     kept outside *store* (the Project's store, still the source of Base runs): its
     ``history`` is None and the view's ``target`` names it; a full run's ``target`` is None.
-    *waiver_entries* is whether the Feature Flag ``coverage-waivers-v2`` is on: the view
-    then holds ``waiver_diff``. Everything is a deep copy in JSON types: ``run.document``
-    is never changed.
+    Everything is a deep copy in JSON types: ``run.document`` is never changed.
 
     Raises:
         TreeMismatchError: the tree of *commit* is not the run's.
@@ -359,7 +353,7 @@ def run_view(
         ValueError: the run's rules came from a Versioned Booley Directory that this
             checkout no longer has.
     """
-    view = _view(repository, store, run, commit, base, target, waiver_entries)
+    view = _view(repository, store, run, commit, base, target)
     result: dict[str, Any] = json.loads(
         json.dumps({**run.document, "view": view}, allow_nan=False)
     )

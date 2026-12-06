@@ -20,6 +20,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
+from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup.common import InitContext, current, info, note, ok, skip, warn
 from booley.harness.setup.line_endings import (
@@ -35,7 +36,6 @@ from booley.harness.setup.line_endings import (
     line_ending_repository_display,
     reconcile_project_line_endings,
 )
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 
 
 def _step_git_hooks(ctx: InitContext) -> None:

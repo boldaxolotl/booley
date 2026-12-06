@@ -226,29 +226,19 @@ def test_repair_after_reap_treats_lookup_error_as_best_effort(
     assert not repair_progress_after_reap((tmp_path,), "sim", "run-1")
 
 
-def test_progress_reader_follows_only_the_booley_dir_entry(tmp_path: Path) -> None:
+def test_progress_reader_refuses_symlinked_booley_dir_entry(tmp_path: Path) -> None:
     real = tmp_path / "real-booley-dir"
     entry = tmp_path / "project" / ".booley"
     entry.parent.mkdir()
-    real.mkdir()  # the pin needs an existing target
-    symlink_or_skip(entry, real)
+    real.mkdir()
+    symlink_or_skip(entry, real, target_is_directory=True)
     reports = entry / "runtime" / "flow-reports"
     path = real / "runtime" / "flow-reports" / "sim" / "1" / "progress.json"
     _write_progress(path)
 
-    found = read_progress_for_run((reports,), "sim", "run-1", booley_dir=entry)
-    assert found is not None
-    assert found[1]["run_id"] == "run-1"
-    assert repair_progress_after_reap((reports,), "sim", "run-1", booley_dir=entry)
-    assert json.loads(path.read_text(encoding="utf-8"))["phase"] == "aborted"
-
-    # A link below the entry stays refused even when the entry is named.
-    elsewhere = tmp_path / "elsewhere"
-    _write_progress(elsewhere / "sim" / "1" / "progress.json", run_id="run-2")
-    linked_reports = entry / "linked-reports"
-    symlink_or_skip(linked_reports, elsewhere)
-    assert read_progress_for_run((linked_reports,), "sim", "run-2", booley_dir=entry) is None
-    assert not repair_progress_after_reap((linked_reports,), "sim", "run-2", booley_dir=entry)
+    assert read_progress_for_run((reports,), "sim", "run-1") is None
+    assert not repair_progress_after_reap((reports,), "sim", "run-1")
+    assert json.loads(path.read_text(encoding="utf-8"))["phase"] == "running"
 
 
 def test_supervisor_repair_cannot_overwrite_concurrent_retirement(

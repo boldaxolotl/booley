@@ -27,6 +27,7 @@ try:
         source_checkout_policy_owner,
         stealth_enabled,
     )
+    from booley.dev_support.commit_msg_utils import RetiredProjectDirError
 
     from ..core.run_command import run_command
 except ImportError:
@@ -53,9 +54,11 @@ except ImportError:
             source_checkout_policy_owner,
             stealth_enabled,
         )
+        from booley.dev_support.commit_msg_utils import RetiredProjectDirError
     except ImportError:
         import booley_commit_validation as _shared_validation  # pyright: ignore[reportMissingImports]
         from booley_commit_policy import (  # pyright: ignore[reportMissingImports]
+            RetiredProjectDirError,
             checkout_booley_dir,
             find_banned,
             is_booley_dir_repository,
@@ -86,6 +89,7 @@ def _has_project_config(repo_root: Path) -> bool:
     """Whether *repo_root* is a configured RTL repository or Booley Directory's repository."""
     if source_checkout_policy_owner(repo_root):
         return False
+    stealth_enabled(repo_root)
 
     booley_dir = checkout_booley_dir(repo_root)
     if any((booley_dir / name).is_file() for name in _PROJECT_CONFIG_NAMES):
@@ -140,7 +144,7 @@ def validate_diff(project_root: Path | None = None) -> list[str]:
     return sorted(set(errors))
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(
@@ -151,22 +155,26 @@ def main() -> int:
     parser.add_argument(
         "--no-diff", action="store_true", help="skip scanning staged diff for banned words"
     )
-    parsed = parser.parse_args()
+    parsed = parser.parse_args(argv)
 
-    if not _configured_project_repo():
-        print(
-            "Commit message checks skipped: current repository is not a configured project.",
-            file=sys.stderr,
-        )
-        return 0
+    try:
+        if not _configured_project_repo():
+            print(
+                "Commit message checks skipped: current repository is not a configured project.",
+                file=sys.stderr,
+            )
+            return 0
 
-    project_root = _current_repo_root()
-    check_diff = not parsed.no_diff and stealth_enabled(project_root)
-    msg = parsed.message
-    errors = validate_message(msg, project_root=project_root)
+        project_root = _current_repo_root()
+        check_diff = not parsed.no_diff and stealth_enabled(project_root)
+        msg = parsed.message
+        errors = validate_message(msg, project_root=project_root)
 
-    if check_diff:
-        errors.extend(validate_diff(project_root))
+        if check_diff:
+            errors.extend(validate_diff(project_root))
+    except RetiredProjectDirError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
     if errors:
         print("Commit message validation FAILED:", file=sys.stderr)

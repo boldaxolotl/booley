@@ -23,6 +23,7 @@ from typing import Any
 
 from booley.core.atomic_files import atomic_write_json
 from booley.core.boundary import BoundaryError, as_float, as_str, require_int
+from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
     RELEASE_TOKEN_ENV,
@@ -39,7 +40,6 @@ from booley.runtime.execution_records import (
 from booley.runtime.heartbeat import reaper_heartbeat
 from booley.runtime.pid import ProcessIdentity, capture_process_identity
 from booley.runtime.process_tree import descendant_pids, environment_value, is_zombie_child_of
-from booley.runtime.timefmt import utc_now_rfc3339
 
 _PR_SET_CHILD_SUBREAPER = 36
 _POLL_SECONDS = 0.02

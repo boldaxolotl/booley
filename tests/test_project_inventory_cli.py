@@ -12,7 +12,6 @@ from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -32,14 +31,12 @@ from booley.runtime import (
     image_lifecycle,
     issuance_invalidation,
     project_image,
-    session_admission,
     session_issuance,
     session_runtime,
 )
 from booley.runtime import image_keepers as runtime_image_keepers
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import Attachment
 from booley.runtime.session_issuance import keeper_image
 from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
@@ -669,15 +666,9 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     assert session_issuance.stamp_is_absent(project)
     with pytest.raises(session_issuance.RuntimeSpecError, match="Sandbox issuance was withdrawn"):
         session_issuance.validate(project, spec, path)
-    # The Session takes the withdrawn-stamp path: an editor-owned Sandbox is told to rebuild
-    # from VS Code, which reissues the stamp that no longer exists.
-    # The attachment kind comes from `docker ps` labels, which the shared fake does not model,
-    # so the editor-owned answer is stubbed at the Booley seam.
+    # The Session takes the withdrawn-stamp path: `booley session refresh` reissues the stamp.
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(session_runtime, "sandbox_attachment", lambda _root: Attachment.VSCODE)
-    assert session_runtime.sandbox_remedy(project) == (
-        "on the host run `booley init`, then use Dev Containers: Rebuild Container"
-    )
+    assert session_runtime.sandbox_remedy(project) == "run `booley session refresh` on the host"
     session_issuance.issue(ask)
     assert session_issuance.validate(project, spec, path).image_id == _A
 
@@ -712,28 +703,13 @@ def test_main_wires_the_keeper_service_into_forget_and_prune(
     assert own not in docker.images and orphan not in docker.images
 
 
-def test_forget_after_an_editor_stop_refusal_retains_the_stopped_container(
-    tmp_path: Path,
-    docker: FakeDocker,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+def test_forget_retains_keeper_for_stopped_container(
+    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The CLI never stops an editor-owned Sandbox; once it stops, its container pins the keeper."""
+    """A stopped container pins the Project's keeper image during `projects forget`."""
     project = _remember(tmp_path)
     tag = keeper_image(project)
     docker.images[tag] = _A
-    docker.containers[_CONTAINER] = _A
-    editor = SimpleNamespace(container_id=_CONTAINER, name="editor", running=True, vscode=True)
-    # Listing running Sandboxes needs `docker ps` rows the shared fake does not serve.
-    monkeypatch.setattr(
-        session_admission,
-        "running_project_sandboxes",
-        lambda *args, **kwargs: (editor,) if editor.running else (),
-    )
-    with pytest.raises(session_runtime.SessionError, match="VS Code owns"):
-        session_runtime.down(project)
-    assert docker.removals() == [] and _CONTAINER in docker.containers
-    editor.running = False
     docker.containers[_CONTAINER] = {"Image": _A, "Running": False}
 
     assert _cli("projects", "forget", str(project), "--json") == 0

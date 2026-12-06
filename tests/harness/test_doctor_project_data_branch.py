@@ -12,9 +12,10 @@ import pytest
 
 from booley.core.host_shell import quote_arg
 from booley.harness import doctor
-from booley.runtime import directory_migration_git
+from booley.runtime import primary_checkout
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from booley.runtime.worktree_evidence import tracked_booley_paths
+from tests.conftest import symlink_or_skip
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
 from tests.harness.git_support import git_stdout as _git
@@ -226,13 +227,19 @@ def _plant(path: Path, text: str = "planted\n"):
     path.write_text(text, encoding="utf-8")
 
 
-def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch):
+@pytest.mark.parametrize("linked", [False, True], ids=["real", "symlinked-worktree-booley"])
+def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch, linked):
     worktree = _linked_worktree(tmp_path, versioned=False, paired=False)
     root = tmp_path / "project"
+    if linked:
+        external = tmp_path / "external-wt-booley"
+        (worktree / ".booley").rename(external)
+        symlink_or_skip(worktree / ".booley", external, target_is_directory=True)
     planted = worktree / ".booley" / "runtime" / "job-handles" / "a"
     _plant(planted)
     _plant(worktree / ".booley" / "measurements" / ("a" * 40) / "r.json")
     leftovers = [
+        worktree / ".booley" / ".baseline-wt-1-ab" / "rtl.sv",
         worktree / ".booley" / "goals" / "G1" / "record.json",
         worktree / ".booley" / "tickets" / "history" / "t.md",
     ]
@@ -250,9 +257,11 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch):
     assert "measurements" in warning.message
     assert "findings.jsonl" not in warning.message
     # Retired leftovers: Common ones are reported, versioned ones are not.
+    assert ".baseline-wt-1-ab" in warning.message
     assert "goals/G1" in warning.message
     assert "tickets/history" not in warning.message
     assert "git worktree remove" in warning.fix
+    assert ".baseline-wt-*" in warning.fix
     assert planted.is_file()  # Doctor reports; it never deletes.
     assert all(leftover.is_file() for leftover in leftovers)
     assert _messages(result, "pass", "Common Booley State") == []
@@ -413,7 +422,7 @@ def _git_failure(stderr):
         (_git_failure(""), "git exited 128"),
         (OSError("permission denied"), "permission denied"),
         (ValueError("bad utf-8"), "bad utf-8"),
-        (FileNotFoundError(), None),  # a baseline worktree removed while scanning
+        (FileNotFoundError(), None),  # a linked worktree removed while scanning
         ([f"common{index}" for index in range(7)], None),
     ],
     ids=["git-stderr", "git-exit-code", "os-error", "value-error", "removed", "many-paths"],
@@ -473,7 +482,7 @@ def test_common_state_check_skips_when_listing_worktrees_fails(
     def fail(_root: Path) -> Path:
         raise _git_failure(stderr)
 
-    monkeypatch.setattr(directory_migration_git, "primary_checkout", fail)
+    monkeypatch.setattr(primary_checkout, "primary_checkout", fail)
 
     result = _doctor(monkeypatch, tmp_path / "project")
 
@@ -489,52 +498,20 @@ def test_tracked_paths_lookup_raises_with_git_stderr_on_failure(tmp_path: Path):
     assert raised.value.stderr
 
 
-def _relocated_linked_worktree(tmp_path: Path, *, versioned: bool) -> Path:
-    """A primary checkout with ``[project].dir = "state"`` and a linked worktree copying it."""
+def test_common_state_scan_skips_a_worktree_with_a_retired_layout(tmp_path, monkeypatch):
     root = tmp_path / "project"
     root.mkdir()
     _git(root, "init", "-q")
     _identify(root)
-    booley_dir = write_project(root)
-    state = booley_dir.rename(root / "state")
-    (root / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    _git(root, "add", "booley.toml")
+    write_project(root)
+    (root / "rtl.v").write_text("module m; endmodule\n", encoding="utf-8")
+    _git(root, "add", "rtl.v")
     _git(root, "commit", "-qm", "base")
-    if versioned:
-        _git(state, "init", "-q")
-        _identify(state)
-        _git(state, "add", ".")
-        _git(state, "commit", "-qm", "project")
     worktree = tmp_path / "linked"
     _git(root, "worktree", "add", "--detach", str(worktree), "HEAD")
-    shutil.copytree(state, worktree / "state", ignore=shutil.ignore_patterns(".git", "tickets"))
-    return worktree
+    (worktree / ".booley_project").mkdir()
 
-
-def test_plain_copy_at_relocated_directory_warns(tmp_path, monkeypatch):
-    worktree = _relocated_linked_worktree(tmp_path, versioned=True)
-
-    [warning] = _warnings(_doctor(monkeypatch, worktree), "project-data.worktree-unpaired")
-
-    assert str(worktree / "state") in warning.message
-
-
-def test_common_state_scan_reads_the_relocated_directory(tmp_path, monkeypatch):
-    worktree = _relocated_linked_worktree(tmp_path, versioned=False)
-    _plant(worktree / "state" / "runtime" / "job-handles" / "a")
-    _plant(worktree / ".booley" / "runtime" / "job-handles" / "ignored")
-
-    result = _doctor(monkeypatch, tmp_path / "project")
-
-    warnings = _warnings(result, "project-data.common-state-in-worktree")
-    assert [f.subject for f in warnings] == [str(worktree / "state")]
-
-
-def test_common_state_scan_skips_a_worktree_with_a_retired_layout(tmp_path, monkeypatch):
-    worktree = _relocated_linked_worktree(tmp_path, versioned=False)
-    (worktree / "booley.toml").write_text('[project]\ndir = ".booley_project"\n', encoding="utf-8")
-
-    result = _doctor(monkeypatch, tmp_path / "project")
+    result = _doctor(monkeypatch, root)
 
     assert _warnings(result, "project-data.common-state-in-worktree") == []
     assert _messages(result, "pass", "Common Booley State") == [

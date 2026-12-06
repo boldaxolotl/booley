@@ -9,7 +9,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from booley.config.feature_flags import feature_enabled
 from booley.core.booley_dir import resolve_booley_dir
 from booley.core.exit_codes import EXIT_ERROR, EXIT_SUCCESS
 from booley.flows.sim.coverage_metrics import SCORED_METRICS
@@ -24,11 +23,9 @@ if TYPE_CHECKING:
 _RECORD_HINT = "Pass sim/<N>/targets/<target>/coverage.json of a retained coverage run."
 
 
-def add_subparser(sub: argparse._SubParsersAction, features: frozenset[str] = frozenset()) -> None:
-    from booley.flows.sim.coverage_waiver_entries import WAIVER_ENTRIES_FLAG
-
+def add_subparser(sub: argparse._SubParsersAction) -> None:
     parser = sub.add_parser(
-        "coverage", help="List uncovered coverage points of a finished coverage run"
+        "coverage", help="List uncovered coverage points or convert waiver files"
     )
     commands = parser.add_subparsers(dest="coverage_command", required=True, metavar="<command>")
     uncovered = commands.add_parser(
@@ -49,31 +46,20 @@ def add_subparser(sub: argparse._SubParsersAction, features: frozenset[str] = fr
     uncovered.add_argument(
         "--source", metavar="PATH", help="List only this Project-relative source (exact match)"
     )
-    _add_waiver_entries_option(uncovered, features)
-    if feature_enabled(WAIVER_ENTRIES_FLAG, features):
-        commands.add_parser(
-            "convert-waivers",
-            help="Convert approval-record waiver files to per-point entries",
-            description=(
-                "Rewrite each approval-record waiver file of the Project as per-point entries. "
-                "Only approvals of an RTL file unchanged since approval are carried; every "
-                "dropped approval is listed."
-            ),
-        )
-
-
-def _add_waiver_entries_option(
-    uncovered: argparse.ArgumentParser, features: frozenset[str]
-) -> None:
-    from booley.flows.sim.coverage_waiver_entries import WAIVER_ENTRIES_FLAG
-
-    uncovered.set_defaults(waiver_entries=False)
-    if feature_enabled(WAIVER_ENTRIES_FLAG, features):
-        uncovered.add_argument(
-            "--waiver-entries",
-            action="store_true",
-            help="Print each point as a waiver entry with its source-line digest",
-        )
+    uncovered.add_argument(
+        "--waiver-entries",
+        action="store_true",
+        help="Print each point as a waiver entry with its source-line digest",
+    )
+    commands.add_parser(
+        "convert-waivers",
+        help="Convert approval-record waiver files to per-point entries",
+        description=(
+            "Rewrite each approval-record waiver file of the Project as per-point entries. "
+            "Only approvals of an RTL file unchanged since approval are carried; every "
+            "dropped approval is listed."
+        ),
+    )
 
 
 def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€” _EARLY_COMMANDS handlers take (args, project_root)
@@ -87,7 +73,7 @@ def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€
     from booley.flows.sim.coverage_point_query import uncovered_points
 
     # `..` is normalized lexically so a typed relative path works; the shared reader
-    # still refuses every symlinked folder except the `.booley` entry.
+    # refuses every symlinked folder.
     record = Path(os.path.normpath(Path.cwd() / args.coverage_json))
     try:
         coverage_record = read_coverage_record(record).coverage_record
@@ -119,9 +105,9 @@ def _waiver_project() -> tuple[CoverageWaiverConfig, CoverageRepositoryRoots] | 
     import tomllib
 
     from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
+    from booley.core.booley_dir import resolve_checkout_booley_dir
     from booley.core.config_paths import resolve_toml
     from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
     from booley.runtime.project_discovery import discover_project_root
 
     project_root = discover_project_root(resolve_booley_dir(cache_result=False))
@@ -215,7 +201,7 @@ def _print_waiver_entries(coverage_record: CoverageRecord, selection: UncoveredP
     """Print the listing as the body of a waiver file; the listing text becomes comments."""
     from booley.runtime.project_discovery import ProjectRootDiscoveryError, discover_project_root
 
-    # RTL comes from the Project whose Booley Directory turned this option on.
+    # RTL comes from the current Project checkout.
     try:
         project_root = discover_project_root(resolve_booley_dir(cache_result=False))
     except ProjectRootDiscoveryError as exc:

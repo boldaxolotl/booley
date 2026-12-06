@@ -1,7 +1,7 @@
 """Generate the untracked ``.devcontainer/devcontainer.json`` for the Sandbox.
 
 The Sandbox is entered with ``booley session up``; the spec's host hook refuses
-VS Code's "Reopen in Container". The runtime is described by a single,
+external devcontainer launchers. The runtime is described by a single,
 Booley-generated ``.devcontainer/devcontainer.json`` that lives in the repo but
 is never tracked by git (hidden via ``.git/info/exclude``, not ``.gitignore``).
 
@@ -39,6 +39,7 @@ from booley.core.sandbox_layout import (
     T3_BASE_DIR_ENV,
     t3_project_base_dir,
 )
+from booley.core.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 from booley.runtime import auth_token
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.guarded_write import replace_regular_file
@@ -49,7 +50,6 @@ from booley.runtime.incontainer_git_identity import (
     load_git_identity,
 )
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
-from booley.runtime.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 
 # --- Supported agent apps (mirrors the init wizard's app selection) ---
 APP_CLAUDE = "claude"
@@ -96,10 +96,10 @@ AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfil
 BOOLEY_DIR_BASENAME = ".booley"
 
 # Default mount source for ``.booley``: the co-located common case.
-# The Dev Containers CLI does NOT support nested variable defaults
-# (``${localEnv:VAR:${localWorkspaceFolder}/...}`` is mis-parsed into an invalid
-# mount path), so for non-co-located projects ``booley init`` bakes the resolved
-# absolute host path instead of relying on env-var indirection here.
+# ``session_argv.substitute`` does not support nested variable defaults
+# (``${localEnv:VAR:${localWorkspaceFolder}/...}``), so for non-co-located
+# projects ``booley init`` bakes the resolved absolute host path instead of
+# relying on env-var indirection here.
 DEFAULT_BOOLEY_DIR_SOURCE = "${localWorkspaceFolder}/.booley"
 
 # Per-app home-state dir to persist across container rebuilds. The container's
@@ -236,8 +236,9 @@ def _parse_mount(mount: object) -> dict[str, str]:
     """Parse one devcontainer ``mounts`` entry into a ``{key: value}`` dict.
 
     Booley renders mounts as ``"source=..,target=..,type=.."`` strings (see
-    :func:`_bind_mount` / :func:`_volume_mount`); the Dev Containers schema also
-    permits the object form, which we accept defensively. Anything else -> ``{}``.
+    :func:`_bind_mount` / :func:`_volume_mount`); the ``devcontainer.json``
+    schema also permits the object form, which we accept defensively. Anything
+    else -> ``{}``.
     """
     if isinstance(mount, dict):
         return {str(k): str(v) for k, v in mount.items()}
@@ -321,7 +322,7 @@ def sandbox_visible_expectation(spec: dict) -> dict:
 def sandbox_visible(spec: dict) -> dict:
     """The host-independent content of *spec*: editor keys and state volumes.
 
-    Only a previous release issued the editor keys (VS Code customizations, attach hook).
+    Only a previous release issued the editor keys (``customizations``, ``postAttachCommand``).
     State-volume names carry the host Project ID, so only their container targets count.
     """
     return {
@@ -425,9 +426,8 @@ def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[str]:
     over-mount is the only per-path visibility control left. Two deliberate
     choices:
 
-    - A bind of an empty dir, NOT a tmpfs mount: the Dev Containers CLI mount
-      schema does not reliably support tmpfs entries, and an empty read-only
-      bind behaves identically for hiding purposes.
+    - A bind of an empty dir, NOT a tmpfs mount: an empty read-only bind works
+      uniformly in ``devcontainer.json`` and behaves identically for hiding purposes.
     - ``readonly``: the mask must also swallow writes — an agent writing into
       a masked subtree would otherwise scribble into the shared empty dir.
 
@@ -437,9 +437,9 @@ def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[str]:
     masking only one view leaves the same bytes readable through the other.
 
     Callers must place these AFTER the Booley Directory mount in the ``mounts``
-    list: the Dev Containers CLI and :func:`session_argv.docker_run_argv`
-    both emit workspaceMount first, then ``mounts`` in order, so a later mask
-    over-mounts its parent instead of being buried by it.
+    list: :func:`session_argv.docker_run_argv` emits workspaceMount first, then
+    ``mounts`` in order, so a later mask over-mounts its parent instead of being
+    buried by it.
     """
     mounts: list[str] = []
     for rel in mask_paths:
@@ -758,7 +758,7 @@ def build_devcontainer_spec(
             ``subscription`` keeps that volume.
 
     The spec uses only Booley's fixed ``initializeCommand``.  That host hook
-    refuses, which stops Dev Containers' Reopen in Container before Docker creates
+    refuses, which stops external devcontainer launchers before Docker creates
     anything.  No Project-controlled command or argument participates in it.
     """
     if app not in SUPPORTED_APPS:
@@ -800,15 +800,15 @@ def build_devcontainer_spec(
             "--project",
             "${localWorkspaceFolder}",
         ],
-        # Survive window close (ADR 0028 Decision 11): Jobs may still be
-        # running when the last VS Code window disconnects, so VS Code must
-        # never stop the container itself — the idle reaper is the sole
-        # lifecycle owner for idle shutdown. The initializeCommand above refuses, so
-        # Dev Containers starts no new Sandbox from this spec.
+        # Survive client disconnects (ADR 0028 Decision 11): Jobs may still be
+        # running when the last terminal or browser disconnects — the idle
+        # reaper is the sole lifecycle owner for idle shutdown. The
+        # initializeCommand above refuses, so external devcontainer launchers
+        # start no new Sandbox from this spec.
         "shutdownAction": "none",
-        # The issued image ID is immutable.  Letting Dev Containers synthesize
-        # an update-UID derivative would both fail for an ID-only FROM and run
-        # an image that the host did not inspect or stamp.
+        # The issued image ID is immutable; an external launcher must not
+        # synthesize an update-UID derivative that the host did not inspect or
+        # stamp.
         "updateRemoteUserUID": False,
     }
     spec["containerEnv"] = _build_container_env(

@@ -1016,22 +1016,6 @@ def test_project_style_overlay_is_inlined(
     )
 
 
-def test_style_overlay_reads_relocated_booley_dir(agent: ScriptedAgent, tmp_path: Path) -> None:
-    """A relative ``[project].dir`` moves the overlay with the Booley Directory."""
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    relocated = tmp_path / "state" / "rtl_style_guide.md"
-    relocated.parent.mkdir()
-    relocated.write_text("Relocated overlay rule.\n", encoding="utf-8")
-    stale = tmp_path / ".booley" / "rtl_style_guide.md"
-    stale.parent.mkdir()
-    stale.write_text("Default-location rule.\n", encoding="utf-8")
-
-    system, _ = prompts(agent, _argv("rtl", "code_style", None, "--work-dir", str(tmp_path)))
-
-    assert "Relocated overlay rule." in system
-    assert "Default-location rule." not in system
-
-
 @pytest.mark.parametrize(
     ("category", "focus", "overlay_authored"),
     [("rtl", "code_style", False), ("tb", "quality", False), ("rtl", "bugs", True)],
@@ -1544,8 +1528,8 @@ def test_goal_spec_arg_ignores_ticket_document(
 def test_unbound_done_findings_do_not_claim_goal_approval(
     agent: ScriptedAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: bool
 ) -> None:
+    from booley.core.booley_dir import reset_cache
     from booley.flows.cli_selection import CliInvocation
-    from booley.runtime.booley_dir import reset_cache
 
     directory = tmp_path / ".booley"
     directory.mkdir()

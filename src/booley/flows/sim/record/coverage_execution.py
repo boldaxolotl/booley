@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
@@ -33,7 +34,6 @@ from booley.flows.sim.verilator_coverage import (
     SimulationRunRequest,
     SimulationRunResult,
 )
-from booley.runtime.timefmt import utc_now_rfc3339
 
 from .codec import SimulationRecordIntegrityError
 from .coordinator import SerialWorkExecutor, WorkExecutionRequest, simulation_options_from_policy

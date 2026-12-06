@@ -227,7 +227,7 @@ def test_sigint_during_slot_queue_wait_withdraws_waiter(project: Path) -> None:
     command = (
         "import os\n"
         "from booley.runtime import job_slots\n"
-        "from booley.runtime.booley_dir import resolve_booley_dir\n"
+        "from booley.core.booley_dir import resolve_booley_dir\n"
         "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
@@ -249,7 +249,7 @@ def test_sigint_after_promotion_allows_repeated_slot_cleanup(
     command = (
         "import os,time\n"
         "from booley.runtime import job_slots\n"
-        "from booley.runtime.booley_dir import resolve_booley_dir\n"
+        "from booley.core.booley_dir import resolve_booley_dir\n"
         "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"

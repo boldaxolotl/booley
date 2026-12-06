@@ -218,19 +218,17 @@ def test_reviewer_gate_rejects_misspelled_setting_before_admission(tmp_path, san
     assert "reveiwer" in output.out + output.err
 
 
-@pytest.mark.parametrize("selection", ["override", "checkout_snapshot", "subdirectory"])
+@pytest.mark.parametrize("selection", ["checkout_snapshot", "subdirectory"])
 def test_disabled_gate_uses_selected_project_config(
     tmp_path, monkeypatch, sandbox, selection, capsys
 ):
     root = tmp_path / "checkout"
     root.mkdir()
-    data = root / ("project_data" if selection == "override" else ".booley")
+    data = root / ".booley"
     data.mkdir()
     register_project_specialist(data)
     (data / "booley.toml").write_text("[specialists.project_review]\nenabled = false\n")
-    if selection == "override":
-        (root / "booley.toml").write_text('[project]\ndir = "project_data"\n')
-    elif selection == "checkout_snapshot":
+    if selection == "checkout_snapshot":
         session_data = tmp_path / "session_data"
         session_data.mkdir()
         (session_data / "booley.toml").write_text("[specialists.project_review]\nenabled = true\n")
@@ -245,14 +243,13 @@ def test_disabled_gate_uses_selected_project_config(
 
 
 def test_listing_resolves_booley_directory_override(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    (tmp_path / "booley.toml").write_text('[project]\ndir = "project_data"\n')
     data = tmp_path / "project_data"
     (data / "mcp_tools").mkdir(parents=True)
     (data / "booley.toml").write_text("[specialists.reviewer]\nenabled = false\n")
     (data / "mcp_tools/project_review.py").write_text(
         'from booley.specialists.specialist import Specialist\nclass ProjectReview(Specialist):\n    name = "project_review"\n    description = "Project fixture"\n'
     )
+    monkeypatch.setenv("BOOLEY_DIR", str(data))
     assert specialist_command([], tmp_path) == 0
     output = capsys.readouterr().out
     assert "project_review" in output
@@ -323,7 +320,7 @@ def test_real_public_and_module_execution_preserve_reports(
     monkeypatch.setattr(ProjectSpecialist, "_invoke_agent", model)
     project_data = tmp_path / "durable"
     monkeypatch.setattr(
-        "booley.runtime.booley_dir.resolve_checkout_booley_dir", lambda _root: project_data
+        "booley.core.booley_dir.resolve_checkout_booley_dir", lambda _root: project_data
     )
     argv = ["--work-dir", str(tmp_path)]
     assert specialist_command([ProjectSpecialist.name, *argv], tmp_path) == verdict

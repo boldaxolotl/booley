@@ -122,7 +122,7 @@ def _bootstrap_state(name: str, flag: str) -> str:
 
 
 def _sandbox_probe_returncode() -> int:
-    box = Sandbox("cid", "n", "/p", None, datetime.now(UTC), None, True, False)
+    box = Sandbox("cid", "n", "/p", None, datetime.now(UTC), None, True)
     return sandbox_stop_warning._run_probe(box).returncode
 
 
@@ -189,7 +189,7 @@ def _container_uid_events(root: Path) -> list[tuple[str, str]]:
 def _runtime_marker_events() -> list[tuple[str, str]]:
     events = _Events()
     doctor._check_image_bakes_runtime_marker(
-        "docker", "img", events.pass_, events.warn, events.skip, checkout=None
+        "docker", "img", events.pass_, events.warn, events.skip
     )
     return events.log
 
@@ -592,7 +592,6 @@ def _observe(drive: Callable[[], Any]) -> str:
     return f"returned:{value!r}"
 
 
-@pytest.mark.usefixtures("fake_sandbox_attachment")
 def test_every_timed_docker_call_uses_the_bounded_helper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from booley.runtime.filesystem_utils import make_directories
+from booley.core.directories import make_directories
 
 
 def _claude_md_prompt_lines(entry: dict) -> list[str]:

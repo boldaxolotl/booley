@@ -2501,7 +2501,7 @@ def test_mutation_dir_falls_back_when_no_project_runtime_exists(monkeypatch) -> 
     def _no_project() -> Path:
         raise FileNotFoundError
 
-    monkeypatch.setattr("booley.runtime.booley_dir.runtime_dir", _no_project)
+    monkeypatch.setattr("booley.core.booley_dir.runtime_dir", _no_project)
     assert workspace.mutation_dir() == Path("mutation_runtime") / "mutation"
 
 

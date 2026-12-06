@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import BinaryIO, NotRequired, TypedDict
 
 from booley.core.boundary import as_str_list, require_dict, require_int, require_list, require_str
-from booley.runtime.timefmt import utc_now_rfc3339
+from booley.core.timefmt import utc_now_rfc3339
 
 try:  # Python >= 3.14 only; older interpreters fail closed on zstd layers.
     from compression import zstd as _zstd

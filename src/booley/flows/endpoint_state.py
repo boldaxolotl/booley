@@ -16,7 +16,8 @@ from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
-from booley.flows import endpoint_admission, endpoint_reporting, endpoint_session, execution
+from booley.config.flow_enablement import flow_enabled
+from booley.flows import endpoint_admission, endpoint_reporting, endpoint_session
 from booley.flows.cli_help import CliHelp, SurfaceHelp
 from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.job_estimates import JobRequest
@@ -36,16 +37,6 @@ if TYPE_CHECKING:
     from booley.flows.terminal_progress import TerminalProgress
 
 logger = logging.getLogger(__name__)
-
-
-def _booley_dir_or_none() -> Path | None:
-    """The Booley Directory entry the report roots may sit behind, or ``None`` without one."""
-    from booley.runtime.booley_dir import resolve_booley_dir
-
-    try:
-        return resolve_booley_dir()
-    except (OSError, RuntimeError, ValueError):
-        return None
 
 
 class EndpointState(ABC):
@@ -90,7 +81,7 @@ class EndpointState(ABC):
     def _flow_enabled(self) -> bool:
         """Return whether this Flow is enabled in the scoped config."""
         work_dir = Path(getattr(self.args, "work_dir", ".")) if self.args else None
-        return execution.flow_enabled(self.name, work_dir)
+        return flow_enabled(self.name, work_dir)
 
     @property
     def _selected_target(self) -> str:
@@ -127,7 +118,7 @@ class EndpointState(ABC):
         self._console_publication_requested = False
         # Set for the duration of _run(); console publication reads it to avoid
         # echoing a verdict block the endpoint already printed itself (F-28).
-        self._stdout_witness: endpoint_reporting._StdoutWitness | None = None
+        self._stdout_witness: endpoint_reporting.StdoutWitness | None = None
         # The underlying EDA tool that actually ran (e.g. "verilator",
         # "verible", "yosys", "vivado"). Endpoints set this at target-resolution
         # time; write_report() emits it as ``eda_tool`` so reports say which
@@ -207,7 +198,7 @@ class EndpointState(ABC):
     # --- Report ---
 
     def _next_invocation_dir(self, report_dir: Path) -> Path:
-        return endpoint_reporting._next_invocation_dir(self, report_dir)
+        return endpoint_reporting.next_invocation_dir(self, report_dir)
 
     def reserve_invocation_dir(self) -> Path | None:
         return endpoint_reporting.reserve_invocation_dir(self)
@@ -216,12 +207,12 @@ class EndpointState(ABC):
         return endpoint_reporting.write_report(self, result)
 
     def _warn_no_report_artifact(self) -> None:
-        return endpoint_reporting._warn_no_report_artifact(self)
+        return endpoint_reporting.warn_no_report_artifact(self)
 
     # --- Git helpers ---
 
     def _get_head_sha(self) -> str | None:
-        return endpoint_reporting._get_head_sha(self)
+        return endpoint_reporting.get_head_sha(self)
 
     # --- Pre-run guardrails ---
 
@@ -256,17 +247,17 @@ class EndpointState(ABC):
         """Execute the endpoint's core logic. Implemented by subclasses."""
 
     def _finalize_result(self, result: EndpointOutcome) -> None:
-        return endpoint_reporting._finalize_result(self, result)
+        return endpoint_reporting.finalize_result(self, result)
 
     def _stamp_git_diff_stats(self, result: EndpointOutcome) -> None:
-        return endpoint_reporting._stamp_git_diff_stats(self, result)
+        return endpoint_reporting.stamp_git_diff_stats(self, result)
 
     def _pre_state_gate(self) -> EndpointOutcome | None:
         """Reject before the Target is prepared and the run admitted; subclasses may override."""
         return None
 
     def _apply_pre_state_gate(self) -> EndpointOutcome | None:
-        return endpoint_session._apply_pre_state_gate(self)
+        return endpoint_session.apply_pre_state_gate(self)
 
     def admission(
         self, prepared: PreparedExecution, *, requeued: bool = False
@@ -306,7 +297,6 @@ class EndpointState(ABC):
                     killed_dir / "progress.json",
                     endpoint=self.name,
                     run_id=os.environ.get("BOOLEY_RUN_ID", ""),
-                    booley_dir=_booley_dir_or_none(),
                 )
             except (OSError, ValueError) as exc:
                 self._requeue_cleanup_errors.append(exc)
@@ -323,7 +313,7 @@ class EndpointState(ABC):
         return endpoint_session.finish_execution(self, prepared, outcome)
 
     def _finish_main(self, result: EndpointOutcome, *, persist_report: bool) -> int:
-        return endpoint_reporting._finish_main(self, result, persist_report=persist_report)
+        return endpoint_reporting.finish_main(self, result, persist_report=persist_report)
 
     # Admission class for this endpoint. None = quick endpoint, no admission.
     JOB_CLASS: ClassVar[str | None] = None
@@ -357,7 +347,7 @@ class EndpointState(ABC):
         return measure_memory_claim(project, requests)
 
     def _publish_console_report(self, result: EndpointOutcome) -> None:
-        return endpoint_reporting._publish_console_report(self, result)
+        return endpoint_reporting.publish_console_report(self, result)
 
     def execute_prepared(self) -> ExecutionResult:
         """Run configured input through the same gates and coordinator as CLI."""

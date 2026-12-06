@@ -33,7 +33,7 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.core.boundary import is_str_list
-from booley.runtime.booley_dir import sandbox_booley_dir
+from booley.core.sandbox_layout import PROJECT_DATA_MOUNT_PATH
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.platform_paths import docker_mount_path, run_captured_bounded
 from booley.targets.flow_names import config_section
@@ -98,7 +98,7 @@ def _probe_command(request: McpServerInspectionRequest) -> list[str]:
         "-w",
         "/work",
         "-e",
-        f"BOOLEY_DIR={sandbox_booley_dir(request.project_root)}",
+        f"BOOLEY_DIR={PROJECT_DATA_MOUNT_PATH}",
         "-e",
         f"{DEVELOPER_AGENT_ENV}=1",
         request.image,

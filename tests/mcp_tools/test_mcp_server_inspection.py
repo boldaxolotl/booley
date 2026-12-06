@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
-from booley.runtime.booley_dir import reset_cache
+from booley.core.booley_dir import reset_cache
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 
 _ALL_TOOLS = ["bwave", "lint", "mutation", "reviewer", "sim", "synth"]
@@ -226,14 +226,13 @@ def test_healthy_probe_passes_and_lists_tools_verbose_only(monkeypatch, tmp_path
     ]
 
 
-def test_probe_command_mounts_project_and_relocated_booley_dir(monkeypatch, tmp_path):
+def test_probe_command_mounts_project_and_booley_dir(monkeypatch, tmp_path):
     root = tmp_path / "rtl"
     root.mkdir()
     (root / ".git").mkdir()
-    (root / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
     reset_cache()
     probe = _Probe(monkeypatch, tmp_path, _completed(json.dumps(_payload())))
-    host_booley_dir = root / "tools" / "booley"
+    host_booley_dir = root / ".booley"
 
     probe.inspect(booley_dir=host_booley_dir)
 
@@ -242,7 +241,7 @@ def test_probe_command_mounts_project_and_relocated_booley_dir(monkeypatch, tmp_
     assert cmd[:5] == ["docker", "run", "--init", "--rm", "-v"]
     assert cmd[5].endswith(":/work")
     assert cmd[6:8] == ["-w", "/work"]
-    assert "BOOLEY_DIR=/work/tools/booley" in cmd
+    assert "BOOLEY_DIR=/work/.booley" in cmd
     assert "BOOLEY_MCP_DEVELOPER_AGENT=1" in cmd
     assert cmd[-4:] == ["booley:test", "python", "-m", "booley.mcp.probe"]
     assert "-c" not in cmd
@@ -250,8 +249,3 @@ def test_probe_command_mounts_project_and_relocated_booley_dir(monkeypatch, tmp_
     assert kwargs["timeout"] == 60
     assert kwargs["env"]["BOOLEY_DIR"] == str(host_booley_dir)
     assert kwargs["env"]["BOOLEY_MCP_DEVELOPER_AGENT"] == "1"
-
-    default = _Probe(monkeypatch, tmp_path / "plain", _completed(json.dumps(_payload())))
-    reset_cache()
-    default.inspect()
-    assert "BOOLEY_DIR=/work/.booley" in default.calls[0][0]

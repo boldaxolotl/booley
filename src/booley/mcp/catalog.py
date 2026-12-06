@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
-_DEFAULT_JOB_POLL_WAIT_SECONDS = 240.0
-_STATUS_MCP_TOOL_NAME = "booley_status"
-_COVERAGE_EVIDENCE_TOOL_NAME = "coverage_evidence"
-_REPORT_MCP_TOOL_NAME = "booley_report"
+DEFAULT_JOB_POLL_WAIT_SECONDS = 240.0
+STATUS_MCP_TOOL_NAME = "booley_status"
+COVERAGE_EVIDENCE_TOOL_NAME = "coverage_evidence"
+REPORT_MCP_TOOL_NAME = "booley_report"
 POLL_MCP_TOOL_NAME = "booley_poll"
 
 _POLL_MCP_TOOL_DESCRIPTION = (
@@ -33,12 +33,12 @@ _POLL_MCP_TOOL_DESCRIPTION = (
     "Safe to call across a server restart: Jobs are tracked on disk, so a poll always "
     "returns a definite answer."
 )
-_CANCEL_MCP_TOOL_NAME = "booley_cancel"
-_TARGETS_MCP_TOOL_NAME = "booley_targets"
-_SLEEP_MCP_TOOL_NAME = "booley_sleep"
+CANCEL_MCP_TOOL_NAME = "booley_cancel"
+TARGETS_MCP_TOOL_NAME = "booley_targets"
+SLEEP_MCP_TOOL_NAME = "booley_sleep"
 
 
-_BWAVE_MCP_TOOLS: list[dict[str, Any]] = [
+BWAVE_MCP_TOOLS: list[dict[str, Any]] = [
     {
         "name": "bwave",
         "description": (
@@ -51,9 +51,13 @@ _BWAVE_MCP_TOOLS: list[dict[str, Any]] = [
             "actually occurred. Confirm the mechanism in the trace before editing RTL. "
             "Prefer B-Wave over $display prints; use prints only if B-Wave cannot capture "
             "the evidence, and say why. Diagnose compile errors from compiler output. "
-            "Queries need no GUI; for humans, open a scoped, grouped view and relay "
-            "omitted-signal "
-            'warnings. First call extra_args=["skill"], then '
+            "Queries need no GUI; for humans, compose a scoped, grouped view and relay "
+            "omitted-signal warnings. `bwave gui` prints a Waveform Viewer URL served by "
+            "the Sandbox's Dashboard. Open that URL with T3 Code's `preview_open` when "
+            "that MCP tool is offered. Otherwise, give the engineer the link and say it "
+            "opens only in T3 Code's preview panel, because the server listens on the "
+            "Sandbox's loopback and the host's browser cannot reach it. To change a view, "
+            'repeat the full selection. First call extra_args=["skill"], then '
             'extra_args=["--help"] for syntax.'
         ),
         "schema": {
@@ -71,9 +75,9 @@ _BWAVE_MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def _find_mcp_tool_class_in_module(
+def find_mcp_tool_class_in_module(
     mod: object, source_label: str
-) -> tuple[type, object, dict] | None:
+) -> tuple[type, object, dict[str, Any]] | None:
     """Extract the first endpoint class, instance and schema, logging extraction failures."""
     from booley.flows.base import BooleyFlow, BuiltinFlow
     from booley.mcp.base import McpTool
@@ -101,8 +105,8 @@ def _find_mcp_tool_class_in_module(
     return None
 
 
-def _mcp_tool_def_from_endpoint(
-    endpoint: Any, schema: dict, module_name: str, **extra: Any
+def mcp_tool_def_from_endpoint(
+    endpoint: Any, schema: dict[str, Any], module_name: str, **extra: Any
 ) -> dict[str, Any]:
     """Build an MCP tool definition dict from an endpoint instance and extracted schema.
 
@@ -156,7 +160,7 @@ def _import_and_extract(
     if err is not None:
         return None, err
 
-    found = _find_mcp_tool_class_in_module(mod, module_name)
+    found = find_mcp_tool_class_in_module(mod, module_name)
     if found is None:
         msg = f"NO MCP ENDPOINT CLASS FOUND: {fqn} has no recognized MCP endpoint subclass"
         logger.warning(msg)
@@ -165,7 +169,7 @@ def _import_and_extract(
     cls, instance, schema = found
     is_custom = not import_prefix.startswith("booley.")
     return (
-        _mcp_tool_def_from_endpoint(
+        mcp_tool_def_from_endpoint(
             instance,
             schema,
             module_name,
@@ -181,7 +185,7 @@ def _import_and_extract(
 def _status_mcp_tool_def() -> dict[str, Any]:
     """Return the synthetic Sandbox status MCP tool definition."""
     return {
-        "name": _STATUS_MCP_TOOL_NAME,
+        "name": STATUS_MCP_TOOL_NAME,
         "description": (
             "Show whether Booley is ready, and the branch and checkout (main checkout or "
             "worktree) this caller's calls run in."
@@ -193,7 +197,7 @@ def _status_mcp_tool_def() -> dict[str, Any]:
 def _report_mcp_tool_def() -> dict[str, Any]:
     """Return the synthetic report-fetch MCP tool definition."""
     return {
-        "name": _REPORT_MCP_TOOL_NAME,
+        "name": REPORT_MCP_TOOL_NAME,
         "description": (
             "Fetch the most recent completed run report for a Booley endpoint (e.g. sim) from disk —"
             " including after a client-side timeout, when the inline MCP result was lost but the run"
@@ -246,7 +250,7 @@ def _poll_mcp_tool_def() -> dict[str, Any]:
                         "layer's ~300s cap). 0 answers with the current status immediately. "
                         "Omit to use the server default wait "
                         f"(BOOLEY_MCP_JOB_POLL_WAIT_SECONDS, "
-                        f"{_DEFAULT_JOB_POLL_WAIT_SECONDS:g}s)."
+                        f"{DEFAULT_JOB_POLL_WAIT_SECONDS:g}s)."
                     ),
                 },
             },
@@ -259,7 +263,7 @@ def _poll_mcp_tool_def() -> dict[str, Any]:
 def _cancel_mcp_tool_def() -> dict[str, Any]:
     """Return the job cancellation tool, exposed wherever polling is available."""
     return {
-        "name": _CANCEL_MCP_TOOL_NAME,
+        "name": CANCEL_MCP_TOOL_NAME,
         "description": (
             "Cancel a QUEUED or RUNNING background job (pass the run_id a submit or poll reported). "
             "Running process groups receive SIGTERM, then SIGKILL after a bounded grace period. "
@@ -284,7 +288,7 @@ def _targets_mcp_tool_def() -> dict[str, Any]:
     from booley.targets.target_surface import TARGET_AWARE_FLOWS
 
     return {
-        "name": _TARGETS_MCP_TOOL_NAME,
+        "name": TARGETS_MCP_TOOL_NAME,
         "description": (
             "List the project's FuseSoC .core Targets — the values a Booley Flow's 'target' argument"
             " accepts. Cheap .core-YAML enumeration, no fusesoc run: per Target it "
@@ -331,7 +335,7 @@ def _coverage_evidence_tool_def() -> dict[str, Any]:
     from booley.flows.sim.coverage_evidence import COVERAGE_POINT_REFERENCE_PATTERN
 
     return {
-        "name": _COVERAGE_EVIDENCE_TOOL_NAME,
+        "name": COVERAGE_EVIDENCE_TOOL_NAME,
         "description": (
             "Query bounded, read-only evidence from the validated Coverage Record bound to this "
             "Coverage Analyst. Start with view='overview'; use view='zero_point_sources' to page "
@@ -369,7 +373,7 @@ def _coverage_evidence_tool_def() -> dict[str, Any]:
 def _sleep_mcp_tool_def() -> dict[str, Any]:
     """Return the diagnostic sleep MCP tool definition."""
     return {
-        "name": _SLEEP_MCP_TOOL_NAME,
+        "name": SLEEP_MCP_TOOL_NAME,
         "description": (
             "Diagnostic MCP tool (exposed only when BOOLEY_MCP_DEBUG_TOOLS is set): hold this MCP "
             "tool call open for 'seconds' server-side, then return timing details. Exists to measure"
@@ -451,7 +455,7 @@ def tool_visible(name: str, exposure: Exposure) -> bool:
 
 
 def status_visible(exposure: Exposure) -> bool:
-    return _interactive_utility_visible(_STATUS_MCP_TOOL_NAME, exposure)
+    return _interactive_utility_visible(STATUS_MCP_TOOL_NAME, exposure)
 
 
 def measure_visible(exposure: Exposure) -> bool:
@@ -481,7 +485,7 @@ def _review_mcp_tool_def() -> dict[str, Any]:
 
 
 def report_visible(exposure: Exposure) -> bool:
-    return _interactive_utility_visible(_REPORT_MCP_TOOL_NAME, exposure)
+    return _interactive_utility_visible(REPORT_MCP_TOOL_NAME, exposure)
 
 
 def _interactive_utility_visible(name: str, exposure: Exposure) -> bool:
@@ -499,7 +503,7 @@ def utilities_visible(exposure: Exposure) -> bool:
 def coverage_visible(exposure: Exposure) -> bool:
     return (
         exposure.nested is not None
-        and _COVERAGE_EVIDENCE_TOOL_NAME in exposure.nested
+        and COVERAGE_EVIDENCE_TOOL_NAME in exposure.nested
         and exposure.coverage_record
         and exposure.project
     )
@@ -523,27 +527,13 @@ def discover_builtin_definitions(
     return definitions, errors
 
 
-def _bwave_tool_def(tool: dict[str, Any], features: frozenset[str]) -> dict[str, Any]:
-    from booley.config.feature_flags import feature_enabled
-
-    if not feature_enabled("waveform-view", features):
-        return tool
-    from booley.bwave.gui_guidance import bwave_mcp_description
-
-    return {**tool, "description": bwave_mcp_description(tool["description"])}
-
-
 def visible_definitions(
     exposure: Exposure, endpoint_definitions: Sequence[dict[str, Any]]
 ) -> list[dict[str, Any]]:
     """Assemble supplemental tools with already-filtered endpoints, preserving objects."""
     definitions = [
         *endpoint_definitions,
-        *(
-            _bwave_tool_def(tool, exposure.features)
-            for tool in _BWAVE_MCP_TOOLS
-            if tool_visible(tool["name"], exposure)
-        ),
+        *(tool for tool in BWAVE_MCP_TOOLS if tool_visible(tool["name"], exposure)),
     ]
     for visible, builder in (
         (status_visible(exposure), _status_mcp_tool_def),

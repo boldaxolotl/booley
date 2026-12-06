@@ -7,11 +7,10 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir_links import is_booley_dir_entry
 from booley.core.boundary import require_dict
 from booley.core.progress_shape import validate_progress_shape
+from booley.core.sharing_retry import is_transient_read_error, read_file_bytes
 from booley.runtime import job_records
-from booley.runtime.filesystem_utils import is_transient_read_error, read_file_bytes
 
 MAX_ARTIFACTS = 4096
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
@@ -93,9 +92,7 @@ class JobArtifactCache:
         for parent in reversed((path, *path.parents)):
             if not parent.is_relative_to(base) or parent in self._directories:
                 continue
-            # *base* is a Booley Directory (the cache is built from the Project's, and a
-            # caller names the others): the one component that may be a link.
-            info = parent.stat() if is_booley_dir_entry(parent, base) else parent.lstat()
+            info = parent.lstat()
             if stat.S_ISDIR(info.st_mode):
                 self._directories.add(parent)
             elif parent != path or directory or path == base:

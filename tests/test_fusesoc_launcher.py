@@ -70,7 +70,7 @@ class Project(NamedTuple):
         return run_bounded_child(command, cwd=self.tmp)
 
 
-@pytest.fixture(params=["plain", "symlinked", "relocated"])
+@pytest.fixture(params=["plain", "linked-cores", "relocated"])
 def project(tmp_path: Path, request: pytest.FixtureRequest) -> Project:
     root, core_root = tmp_path / "proj", tmp_path / "proj" / ".booley" / "cores"
     for name, text in {**_FILES, "probe.py": _PROBE}.items():
@@ -78,9 +78,10 @@ def project(tmp_path: Path, request: pytest.FixtureRequest) -> Project:
         (root / name).write_bytes(text.encode())
     if request.param == "relocated":
         core_root = tmp_path / "elsewhere" / "cores"
-    elif request.param == "symlinked":
-        (tmp_path / "real" / "cores").mkdir(parents=True)
-        symlink_or_skip(root / ".booley", tmp_path / "real", target_is_directory=True)
+    elif request.param == "linked-cores":
+        (root / ".booley").mkdir(parents=True)
+        (tmp_path / "real-cores").mkdir(parents=True)
+        symlink_or_skip(core_root, tmp_path / "real-cores", target_is_directory=True)
     core_root.mkdir(parents=True, exist_ok=True)
     (core_root / "toy.core").write_bytes(
         _CORE.replace("PROBE", (root / "probe.py").as_posix()).encode()

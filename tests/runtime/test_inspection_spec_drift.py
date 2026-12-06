@@ -52,9 +52,7 @@ _DRIFT_ID = "interactive.devcontainer-drift"
 
 
 @pytest.fixture
-def project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_sandbox_attachment: object
-) -> Path:
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A Project root on a disposable host: isolated home and config, logins, trusted launcher."""
     home = tmp_path / "home"
     home.mkdir()

@@ -15,7 +15,7 @@ from .execution import SimulationExecution
 
 
 @dataclass(frozen=True, slots=True)
-class _SimulationRecordSteps:
+class SimulationRecordSteps:
     """What one Simulation Record kind does inside the shared progress lifecycle."""
 
     terminal: Callable[[str], None]  # publishes the terminal progress phase
@@ -24,20 +24,20 @@ class _SimulationRecordSteps:
 
 
 @dataclass(frozen=True, slots=True)
-class _SimulationRecordRun:
+class SimulationRecordRun:
     """What distinguishes one Simulation Record kind in the shared execution scaffold."""
 
     refusal: str  # report text when no admission context was borrowed
     refusal_detail: Mapping[str, object]
     progress_operation: str  # completion-error operation when terminal progress fails
     start: Callable[
-        [AdmissionContext, Path, Callable[[Path], None]], _SimulationRecordSteps | EndpointOutcome
+        [AdmissionContext, Path, Callable[[Path], None]], SimulationRecordSteps | EndpointOutcome
     ]
     failure: Callable[[Exception, Path], EndpointOutcome]  # an error before any result exists
     paths_on_success: bool = False
 
 
-def _group_disclosures(
+def group_disclosures(
     execution: SimulationExecution,
     handle: TargetHandle,
     groups: Sequence[tuple[str, ...]],

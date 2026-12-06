@@ -16,6 +16,7 @@ import dataclasses
 import hashlib
 import json
 import logging
+import os
 import posixpath
 import time
 from collections import Counter
@@ -28,6 +29,7 @@ from typing import Any, ClassVar, cast
 from uuid import uuid4
 
 from booley.core.atomic_files import atomic_write_json
+from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_common_booley_dir
 from booley.core.boundary import as_dict, as_str_list
 from booley.core.models import AgentCallParams
 from booley.evidence.review_guides import REVIEW_GUIDES, ReviewGuide, review_guides_root
@@ -53,7 +55,6 @@ from booley.evidence.review_vocabulary import (
 from booley.flows.cli_help import CliHelp, SurfaceHelp
 from booley.flows.endpoint_diff import read_source_dirs_from_toml
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
-from booley.runtime.booley_dir import own_booley_dir, resolve_common_booley_dir
 from booley.runtime.exception_diagnostics import exception_report_text, log_exception
 from booley.runtime.model_fallback import ModelRun
 from booley.runtime.paths import refs_dir
@@ -1201,7 +1202,7 @@ class ReviewerSpecialist(Specialist):
         if not rel:
             return ""
         root = Path(self.args.work_dir) if self.args.work_dir else Path.cwd()
-        path = own_booley_dir(root) / rel
+        path = Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME / rel
         if not path.is_file():
             return ""
         logger.info("Applying project style guide overlay: %s", path)
