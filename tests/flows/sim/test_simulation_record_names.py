@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from booley.flows.sim.record import codec, read_durable_results
+from booley.flows.sim.record import authenticate_work_item, codec
 from booley.flows.sim.record.codec import (
     SimulationRecordIntegrityError,
     canonical_json_bytes,
@@ -158,9 +158,8 @@ def test_a_0_4_0_manifest_is_refused_naming_its_invocation(reports: Path) -> Non
     _at_record_layout(invocation)
     manifest = invocation / "targets" / "sim" / "record" / "manifest.json"
 
-    # The Dashboard reads it through this.
     with pytest.raises(ValueError) as refused:
-        read_durable_results(manifest, "sha256:" + "0" * 64)
+        authenticate_work_item(manifest, "item:0:0")
     _assert_unsupported_type(refused.value)
     _assert_refused(str(refused.value), _OLD_MANIFEST, invocation)
 
