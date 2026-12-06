@@ -10,24 +10,21 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-def extract_json(text: str) -> dict[str, Any] | None:
-    """Extract first JSON object from agent output text.
-
-    Tries markdown code fences first, then bare JSON objects.
-    """
-    # Fenced JSON block: ```json ... ```
+def _extract_fenced_json(text: str) -> dict[str, Any] | None:
     fence_match = re.search(r"```(?:json)?\s*\n([\s\S]*?)\n```", text)
-    if fence_match:
-        fenced = fence_match.group(1).strip()
-        if fenced.startswith("{"):
-            try:
-                obj, _ = json.JSONDecoder().raw_decode(fenced)
-                if isinstance(obj, dict):
-                    return obj
-            except json.JSONDecodeError:
-                pass
+    if not fence_match:
+        return None
+    fenced = fence_match.group(1).strip()
+    if not fenced.startswith("{"):
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(fenced)
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
 
-    # Bare JSON object
+
+def _extract_bare_json(text: str) -> dict[str, Any] | None:
     decoder = json.JSONDecoder()
     search_from = 0
     while search_from < len(text):
@@ -36,12 +33,26 @@ def extract_json(text: str) -> dict[str, Any] | None:
             break
         try:
             obj, _end_idx = decoder.raw_decode(text, start)
-            if isinstance(obj, dict):
-                return obj
         except json.JSONDecodeError:
             pass
+        else:
+            if isinstance(obj, dict):
+                return obj
         search_from = start + 1
+    return None
 
+
+def extract_json(text: str) -> dict[str, Any] | None:
+    """Extract first JSON object from agent output text.
+
+    Tries markdown code fences first, then bare JSON objects.
+    """
+    extracted = _extract_fenced_json(text)
+    if extracted is not None:
+        return extracted
+    extracted = _extract_bare_json(text)
+    if extracted is not None:
+        return extracted
     logger.warning("Could not extract JSON from agent output")
     return None
 
