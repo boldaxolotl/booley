@@ -72,18 +72,6 @@ def source_gap_paths(coverage_record: CoverageRecord) -> tuple[str, ...]:
     return tuple(sorted(paths))
 
 
-def source_gap_overview(
-    coverage_record: CoverageRecord, *, preview: int = 50
-) -> dict[str, object]:
-    paths = source_gap_paths(coverage_record)
-    return {
-        "total_sources": len(paths),
-        "paths": list(paths[:preview]),
-        "omitted": max(0, len(paths) - preview),
-        "query": {"view": "zero_point_sources", "limit": 50},
-    }
-
-
 def source_gap_report_lines(coverage_record: CoverageRecord) -> list[str]:
     paths = source_gap_paths(coverage_record)
     if not paths:
