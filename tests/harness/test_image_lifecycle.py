@@ -16,11 +16,11 @@ import booley
 from booley.core import timefmt
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup.docker_image import remote_tag
-from booley.runtime import host_base_acquisition, project_image
-from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime.docker_capacity import BuildEstimateClass, DockerBuildRequest
-from booley.runtime.image_identity import ImageMetadata
-from booley.runtime.image_provenance import ENV_SANDBOX_FLAVOR
+from booley.runtime.images import build_execution, host_base_acquisition, project_image
+from booley.runtime.images import image_lifecycle as lifecycle
+from booley.runtime.images.docker_capacity import BuildEstimateClass, DockerBuildRequest
+from booley.runtime.images.image_identity import ImageMetadata
+from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR
 from booley.runtime.version_attribution import VersionOrigin
 from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker as FakeDockerCli
@@ -145,7 +145,7 @@ def test_capacity_plan_projects_only_build_steps_by_role(tmp_path: Path) -> None
     )
     plan = SimpleNamespace(nodes=nodes, steps=steps, project_root=tmp_path)
 
-    projected = harness_lifecycle.capacity_plan(plan)
+    projected = build_execution.capacity_plan(plan)
 
     assert projected is not None
     assert [request.managed_image for request in projected.requests] == ["heavy", "thin"]
@@ -175,13 +175,15 @@ def stub_transaction(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         return tx.adopted
 
     planned = SimpleNamespace(nodes=(SimpleNamespace(role=lifecycle.ImageRole.WHEEL_OVERLAY),))
-    monkeypatch.setattr(harness_lifecycle, "plan", lambda *_args, **_kwargs: planned)
-    monkeypatch.setattr(harness_lifecycle, "prepare", lambda *_args, **_kwargs: tx.prepared)
-    monkeypatch.setattr(harness_lifecycle, "commit", commit)
-    monkeypatch.setattr(harness_lifecycle, "abort", tx.aborted.append)
-    # Private seam: ``reconcile_planned`` reads tag snapshots through the harness
+    monkeypatch.setattr(build_execution, "plan_project", lambda *_args, **_kwargs: planned)
+    monkeypatch.setattr(
+        build_execution, "prepare_convergence", lambda *_args, **_kwargs: tx.prepared
+    )
+    monkeypatch.setattr(build_execution, "commit_convergence", commit)
+    monkeypatch.setattr(build_execution, "abort_convergence", tx.aborted.append)
+    # Private seam: ``reconcile_planned`` reads tag snapshots through the runtime
     # Docker adapter; the transaction steps around it are stubbed.
-    monkeypatch.setattr(harness_lifecycle, "_docker_adapter", lambda: FakeDocker({}))
+    monkeypatch.setattr(build_execution, "_docker_adapter", lambda: FakeDocker({}))
     monkeypatch.setattr(harness_lifecycle, "own_tag_snapshot", lambda *_args: {})
     return tx
 
@@ -335,7 +337,7 @@ def _wire(
 ) -> None:
     # Private seam: the lifecycle reads its payload, wheel, version, Docker and
     # builders from the running installation; this is the one place a test replaces them.
-    from booley.runtime import docker_base_contract
+    from booley.runtime.images import docker_base_contract
 
     stable_id = "sha256:" + "9" * 64
     docker.images.setdefault(
@@ -486,9 +488,9 @@ def test_wheel_overlay_build_args_ignore_the_clock(
 
     monkeypatch.setattr(timefmt, "datetime", Clock)
     # private: the provenance arguments are the only part of the overlay build the clock could reach.
-    first = harness_lifecycle._image_build_metadata_args(tmp_path)
+    first = build_execution._image_build_metadata_args(tmp_path)
     Clock.moment = datetime(2027, 6, 7, tzinfo=UTC)
-    assert harness_lifecycle._image_build_metadata_args(tmp_path) == first
+    assert build_execution._image_build_metadata_args(tmp_path) == first
 
 
 @pytest.mark.parametrize("same_id", [True, False], ids=["same_id", "new_id"])
@@ -621,7 +623,7 @@ def test_host_bootstrap_adopts_a_compatible_image_a_project_built(
 def test_runtime_base_acquisition_is_refused_without_host_ownership_or_source(
     tmp_path: Path, project: bool, message: str
 ) -> None:
-    adapter = harness_lifecycle._IncrementalBuildAdapter(
+    adapter = build_execution._IncrementalBuildAdapter(
         tmp_path if project else None, FakeDocker({}), verbose=False
     )
     adapter.source_root = None
@@ -700,16 +702,18 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         labels={},
     )
 
-    def build_wheel(root: Path, *, verbose: bool, preserve_stamp: bool) -> None:
-        del verbose, preserve_stamp
+    def build_wheel(
+        root: Path, *, verbose: bool, preserve_stamp: bool, reporter: object = None
+    ) -> None:
+        del verbose, preserve_stamp, reporter
         if not env.wheel_built:
             raise lifecycle.ImageLifecycleError("wheel build failed: declined")
         (root / "dist").mkdir(exist_ok=True)
         for index in range(env.wheels):
             (root / "dist" / f"booley_rtl-0.2.{index}.whl").write_bytes(b"wheel")
 
-    def build_image(spec, *, verbose: bool) -> int:
-        del verbose
+    def build_image(spec, *, verbose: bool, reporter: object = None) -> int:
+        del verbose, reporter
         env.specs.append(spec)
         labels = dict(spec.labels)
         labels.update(env.labels)
@@ -726,10 +730,10 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         # Private seam for planning above the build: ``FakeDocker`` has no build port, and
         # the Docker commands themselves are tested on the shared fake.
         monkeypatch.setattr(  # boundary: the Docker wheel build
-            harness_lifecycle, "_docker_build_wheel", build_wheel
+            build_execution, "_docker_build_wheel", build_wheel
         )
         monkeypatch.setattr(  # boundary: the Docker image build
-            harness_lifecycle, "_docker_build_image", build_image
+            build_execution, "_docker_build_image", build_image
         )
         scope = lifecycle.ProjectImageScope(root)
         _install_planned_graph(docker, lifecycle.plan(scope, docker=docker).nodes[:1])
@@ -737,15 +741,15 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
 
     env.refresh_plan = refresh_plan
     monkeypatch.setattr(
-        harness_lifecycle,
+        build_execution,
         "ensure_docker_build_capacity",
         lambda *_args, **kwargs: env.capacity.append(kwargs["remaining_plan"].requests),
     )
     monkeypatch.setattr(
-        harness_lifecycle, "wheel_embedded_source_fingerprint", lambda _wheel: env.fingerprint
+        build_execution, "wheel_embedded_source_fingerprint", lambda _wheel: env.fingerprint
     )
     monkeypatch.setattr(
-        harness_lifecycle, "source_image_build_contracts", lambda _root: env.contracts
+        build_execution, "source_image_build_contracts", lambda _root: env.contracts
     )
     return env
 
@@ -768,7 +772,7 @@ def test_prepare_refuses_a_wheel_build_without_ensurepip_before_any_image_build(
     planned = docker_builds.refresh_plan(_project(tmp_path))
 
     with pytest.raises(lifecycle.ImageLifecycleError, match=r"apt install python\d+\.\d+-venv"):
-        harness_lifecycle.prepare(planned)
+        build_execution.prepare_convergence(planned)
 
     assert docker_builds.specs == []
     assert docker_builds.capacity == []
@@ -781,7 +785,7 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
     planned = docker_builds.refresh_plan(root)
     proxy = DockerBuildRequest("proxy", "proxy", BuildEstimateClass.THIN_OVERLAY)
 
-    prepared = harness_lifecycle.prepare(planned, future_requests=(proxy,))
+    prepared = build_execution.prepare_convergence(planned, future_requests=(proxy,))
 
     assert planned.selected_reference == lifecycle.project_image.project_image_name(root)
     assert [node.role for node in planned.nodes] == [
@@ -862,7 +866,7 @@ def test_prepare_refuses_inconsistent_build_output(
         setattr(docker_builds, name, value)
 
     with pytest.raises(lifecycle.ImageLifecycleError, match=message):
-        harness_lifecycle.prepare(planned)
+        build_execution.prepare_convergence(planned)
 
 
 def test_reconcile_planned_keeps_managed_tags_when_a_candidate_fails_verification(
@@ -887,14 +891,15 @@ def _release_puller(
 ) -> None:
     """Fake the registry pull: plant the remote tag with *labels*, or fail when None."""
 
-    def pull(version: str, image: str = lifecycle.BASE_IMAGE) -> bool:
+    def pull(version: str, image: str = lifecycle.BASE_IMAGE, *, reporter: object = None) -> bool:
+        del reporter
         if labels is not None:
             docker.images[remote_tag(image, version)] = ("sha256:" + "a" * 64, labels)
         return labels is not None
 
     # Private seam: the registry pull is the network boundary.
     monkeypatch.setattr(  # boundary: the registry pull
-        harness_lifecycle, "_try_pull_image", pull
+        build_execution, "_try_pull_image", pull
     )
 
 
@@ -937,9 +942,9 @@ def test_prepare_pulls_complete_release_and_refuses_other_roles(
 
     if message is not None:
         with pytest.raises(lifecycle.ImageLifecycleError, match=message):
-            harness_lifecycle.prepare(planned)
+            build_execution.prepare_convergence(planned)
         return
-    prepared = harness_lifecycle.prepare(planned)
+    prepared = build_execution.prepare_convergence(planned)
 
     assert prepared.candidates[-1].candidate_reference == remote_tag(lifecycle.BASE_IMAGE, "0.2.6")
 
@@ -1176,7 +1181,7 @@ def test_recipe_write_never_follows_a_planted_link(
     monkeypatch.setattr(project_image, "is_managed_generated_file", lambda _path: True)
 
     with pytest.raises(lifecycle.ImageLifecycleError, match="symlink"):
-        harness_lifecycle.prepare(planned)
+        build_execution.prepare_convergence(planned)
 
     assert destination.read_text(encoding="utf-8") == "user file"
     assert recipe.readlink() == planted_target
@@ -1344,7 +1349,7 @@ def test_official_release_artifact_policy_follows_embedding_and_overlay(
         "version_attribution",
         SimpleNamespace(origin=VersionOrigin.DISTRIBUTION, version="0.2.6", source_root=None),
     )
-    monkeypatch.setattr(harness_lifecycle, "embedded_official_release", lambda: embedded)
+    monkeypatch.setattr(build_execution, "embedded_official_release", lambda: embedded)
 
     planned = harness_lifecycle.plan(lifecycle.ProjectImageScope(root))
 
@@ -1651,7 +1656,7 @@ def _wire_distribution_pull(
     docker_dir = tmp_path / "site-packages" / "booley" / "data" / "docker"
     docker_dir.mkdir(parents=True)
     (docker_dir / "Dockerfile.wheel").write_text("FROM booley-substrate\n", encoding="utf-8")
-    monkeypatch.setattr(harness_lifecycle, "docker_data_dir", lambda: docker_dir)
+    monkeypatch.setattr(build_execution, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(
         booley,
@@ -1664,12 +1669,13 @@ def _wire_distribution_pull(
     if stamped:
         _wire_official_release(monkeypatch, docker)
         # boundary: official-release install attribution has no public entry point
-        monkeypatch.setattr(harness_lifecycle, "embedded_official_release", lambda: True)
+        monkeypatch.setattr(build_execution, "embedded_official_release", lambda: True)
     else:
         _wire(monkeypatch, docker)
     pulls: list[tuple[str, str]] = []
 
-    def pull(version: str, image: str = lifecycle.BASE_IMAGE) -> bool:
+    def pull(version: str, image: str = lifecycle.BASE_IMAGE, *, reporter: object = None) -> bool:
+        del reporter
         pulls.append((version, image))
         if outcome == "fails":
             return False
@@ -1681,7 +1687,7 @@ def _wire_distribution_pull(
 
     # Private seam: the registry pull is the network boundary.
     monkeypatch.setattr(  # boundary: the registry pull
-        harness_lifecycle, "_try_pull_image", pull
+        build_execution, "_try_pull_image", pull
     )
     return docker, pulls
 
@@ -1701,7 +1707,7 @@ def test_check_reports_selected_artifact_source_without_mutation(
         {"source_root": source_root} if origin == "source" else {"distribution_name": "booley-rtl"}
     )
     (docker_dir / "Dockerfile.wheel").write_text("FROM booley-substrate\n", encoding="utf-8")
-    monkeypatch.setattr(harness_lifecycle, "docker_data_dir", lambda: docker_dir)
+    monkeypatch.setattr(build_execution, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(
         booley,
@@ -1709,7 +1715,7 @@ def test_check_reports_selected_artifact_source_without_mutation(
         VersionAttribution(version="0.2.6", origin=VersionOrigin(origin), **attribution_kwargs),
     )
     monkeypatch.setattr(
-        harness_lifecycle,
+        build_execution,
         "embedded_official_release",
         lambda: origin == "distribution",
         raising=False,
@@ -1731,7 +1737,7 @@ def _set_source_installation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 
     source_root, docker_dir = _source_recipe_tree(tmp_path)
-    monkeypatch.setattr(harness_lifecycle, "docker_data_dir", lambda: docker_dir)
+    monkeypatch.setattr(build_execution, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(
         booley,
@@ -1749,7 +1755,7 @@ def test_explicit_external_image_receives_zero_mutations(tmp_path: Path, monkeyp
     def fail_prepare(*_args: object, **_kwargs: object) -> None:
         pytest.fail("an explicit external image must never be prepared")
 
-    monkeypatch.setattr(harness_lifecycle, "prepare", fail_prepare)
+    monkeypatch.setattr(build_execution, "prepare_convergence", fail_prepare)
 
     result = harness_lifecycle.reconcile_planned(
         lifecycle.ProjectImageScope(root), lifecycle.Intent.REFRESH
@@ -2186,13 +2192,13 @@ def test_real_project_overlay_build_labels_inherit_prepared_release_wheel(tmp_pa
             )
         }
     )
-    adapter = harness_lifecycle._IncrementalBuildAdapter(tmp_path, docker, verbose=False)
+    adapter = build_execution._IncrementalBuildAdapter(tmp_path, docker, verbose=False)
     captured = []
     monkeypatch.setattr(adapter, "_role_build_inputs", lambda *_args: (tmp_path, (), ()))
     monkeypatch.setattr(  # boundary: the Docker image build
-        harness_lifecycle,
+        build_execution,
         "_docker_build_image",
-        lambda spec, *, verbose: captured.append(spec) or 0,
+        lambda spec, *, verbose, reporter=None: captured.append(spec) or 0,
     )
     adapter._build_role(node, "candidate", "release", parent_id)
     assert adapter._wheel_sha256 is None
@@ -2479,7 +2485,7 @@ def runtime_image_stamp_environment(tmp_path, monkeypatch):
     stamp.STANDARD_SUBSTRATE_CONTRACT = "d" * 64
     stamp.OFFICIAL_RELEASE = False
     monkeypatch.setitem(sys.modules, "booley._build_commit", stamp)
-    from booley.runtime import image_build_contracts
+    from booley.runtime.images import image_build_contracts
 
     stamp_file = tmp_path / "_build_commit.py"
     stamp_file.write_text(
@@ -2487,7 +2493,7 @@ def runtime_image_stamp_environment(tmp_path, monkeypatch):
         f'STANDARD_SUBSTRATE_CONTRACT = "{stamp.STANDARD_SUBSTRATE_CONTRACT}"\n'
     )
     monkeypatch.setattr(image_build_contracts, "_embedded_stamp_path", lambda: stamp_file)
-    monkeypatch.setattr(harness_lifecycle, "capacity_plan", lambda _plan: None)
+    monkeypatch.setattr(build_execution, "capacity_plan", lambda _plan: None)
     plan = SimpleNamespace(
         project_root=tmp_path,
         steps=(),
@@ -2498,9 +2504,9 @@ def runtime_image_stamp_environment(tmp_path, monkeypatch):
             ),
         ),
     )
-    monkeypatch.setattr(harness_lifecycle, "plan", lambda *_args: plan)
+    monkeypatch.setattr(build_execution, "plan_project", lambda *_args: plan)
     monkeypatch.setattr(
-        harness_lifecycle,
+        build_execution,
         "_transaction_build_adapter",
         lambda *_a, **_kw: pytest.fail("must fail before building"),
     )
@@ -2520,7 +2526,7 @@ def test_runtime_image_stamp_recovery_reaches_consumers(
         monkeypatch.setattr(
             harness_lifecycle,
             "reconcile_planned",
-            lambda *_a, **_kw: harness_lifecycle.prepare(plan),
+            lambda *_a, **_kw: build_execution.prepare_convergence(plan),
         )
         ctx = init_cmd.InitContext(project_root=tmp_path)
         assert init_cmd._step_image_lifecycle(ctx) is None
@@ -2550,14 +2556,14 @@ def test_runtime_image_stamp_recovery_reaches_consumers(
                 monkeypatch.setattr(
                     harness_lifecycle,
                     "reconcile_planned",
-                    lambda *_a, **_kw: harness_lifecycle.prepare(plan),
+                    lambda *_a, **_kw: build_execution.prepare_convergence(plan),
                 )
                 monkeypatch.setattr(  # boundary: the requirements report queries Docker
                     init_cmd, "report_project_requirements", lambda *_a, **_k: None
                 )
                 harness_refresh._RuntimeImages().converge(tmp_path, verbose=False)
             else:
-                harness_lifecycle.prepare(plan)
+                build_execution.prepare_convergence(plan)
         message = str(caught.value)
         if consumer != "host":
             assert isinstance(caught.value.__cause__, ValueError)
@@ -2588,10 +2594,10 @@ def test_verified_source_context_preserves_builder_errors_and_cleanup(monkeypatc
         finally:
             closed.append(True)
 
-    monkeypatch.setattr(harness_lifecycle, "extracted_development_context", context)
+    monkeypatch.setattr(build_execution, "extracted_development_context", context)
     with (
         pytest.raises(ValueError, match="builder failure"),
-        harness_lifecycle._verified_source_context(True) as root,
+        build_execution._verified_source_context(True) as root,
     ):
         assert root == Path("verified-source")
         raise ValueError("builder failure")
@@ -2663,7 +2669,7 @@ def test_owned_gc_retries_record_in_fresh_process(tmp_path, monkeypatch):
     lifecycle.OwnedImages(tmp_path).record({}, (second,))  # a later refresh adds, never replaces
     code = """
 from pathlib import Path
-from booley.runtime import image_lifecycle as lifecycle
+from booley.runtime.images import image_lifecycle as lifecycle
 class Docker:  # DockerPort stand-in for owned-image cleanup: inventories and exact-ID removal
     def image_ids(self): return frozenset({IMAGE, SECOND})
     def image_references(self): return ()

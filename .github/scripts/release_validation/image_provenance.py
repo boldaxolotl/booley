@@ -59,7 +59,7 @@ def _runtime_wheel_source_fingerprint(image: str) -> str:
             image,
             "-I",
             "-c",
-            "from booley.runtime.build_stamp import embedded_wheel_source_fingerprint; "
+            "from booley.runtime.images.build_stamp import embedded_wheel_source_fingerprint; "
             "print(embedded_wheel_source_fingerprint() or '')",
         ]
     )

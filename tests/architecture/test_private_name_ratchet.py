@@ -187,7 +187,7 @@ def test_private_names_across_modules_stay_at_the_ceiling() -> None:
         ("booley.runtime._codex_transcript_md", None),
         ("booley.runtime._retry", None),
         ("booley.runtime.shared_infra", None),
-        ("booley.runtime.image_lifecycle", None),
+        ("booley.runtime.images.image_lifecycle", None),
         ("booley.runtime.host_docker", None),
         ("booley.runtime.job_records", None),
         ("booley.runtime.cpu_budget", None),

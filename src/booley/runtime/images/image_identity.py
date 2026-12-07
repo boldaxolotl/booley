@@ -18,7 +18,7 @@ from booley.core.boundary import (
     require_str_value,
 )
 from booley.core.differences import format_differences
-from booley.runtime.image_provenance import (
+from booley.runtime.images.image_provenance import (
     ENV_REVISION,
     ENV_SANDBOX_FLAVOR,
     ENV_VERSION,
@@ -148,11 +148,9 @@ def build_identity(metadata: ImageMetadata) -> BooleyBuildIdentity:
 
 def current_host_build_identity() -> BooleyBuildIdentity | None:
     """Return the recorded canonical host's comparable embedded wheel identity."""
-    from booley.runtime.build_stamp import (
-        embedded_payload_fingerprint,
-        embedded_wheel_source_fingerprint,
-    )
+    from booley.runtime.build_metadata import embedded_payload_fingerprint
     from booley.runtime.host_install import HostInstallationError, load_host_installation
+    from booley.runtime.images.build_stamp import embedded_wheel_source_fingerprint
 
     try:
         recorded = load_host_installation()

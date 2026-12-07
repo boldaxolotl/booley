@@ -5,8 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.runtime import docker_base_contract
-from booley.runtime.build_stamp import files_fingerprint, stamp_constants
+from booley.runtime.images import docker_base_contract
+from booley.runtime.images._stamp_primitives import files_fingerprint, stamp_constants
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 
 # The B-Wave crate entries stay here even though the binary is now built in the
@@ -117,7 +117,7 @@ def embedded_image_build_contracts() -> ImageBuildContracts:
 
 def _embedded_stamp_path() -> Path:
     """Return the generated provenance module beside the installed package."""
-    return Path(__file__).resolve().parents[1] / "_build_commit.py"
+    return Path(__file__).resolve().parents[2] / "_build_commit.py"
 
 
 def expected_image_build_contracts(attribution: VersionAttribution) -> ImageBuildContracts:

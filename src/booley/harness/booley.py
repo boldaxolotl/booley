@@ -286,7 +286,7 @@ def _baked_identity() -> tuple[str, str]:
     A wheel install has no adjacent ``.git``, so without the stamp every image
     would report a bare ``booley 0.1.0`` — leaving no way to confirm which
     commit was actually baked, which is exactly what the freshness check asks
-    you to verify (F-5). ``booley.runtime.build_stamp.write_build_stamp``
+    you to verify (F-5). ``booley.runtime.images.build_stamp.write_build_stamp``
     writes this module just before building the wheel; it is generated, not
     tracked. Unknown parts are ``""``: an older stamp has no ``COMMIT_TIME``.
     """
@@ -1481,7 +1481,7 @@ def _session_validate(_args: argparse.Namespace, project_root: Path) -> int:
 def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
     """Drive the Sandbox lifecycle (``booley session``)."""
     from booley.runtime import session_runtime as sr
-    from booley.runtime.docker_capacity import DockerCapacityError
+    from booley.runtime.images import DockerCapacityError
 
     handlers: dict[str, Callable[[argparse.Namespace, Path], int]] = {
         "up": _session_up,
@@ -1518,7 +1518,7 @@ def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
 def _set_shell_memory_swap(docker_cfg: DockerSandboxConfig, swap: str) -> str | None:
     """Set the shell container's ``--memory-swap``; return an error message when it cannot."""
     from booley.audit.resource_policy import memory_swap_limit
-    from booley.runtime.project_image import DockerImageError, probe_docker_host_memory
+    from booley.runtime.images import DockerImageError, probe_docker_host_memory
 
     try:
         host = probe_docker_host_memory(docker_cfg.image)
