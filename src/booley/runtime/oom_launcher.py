@@ -40,6 +40,8 @@ def _resolve_path_executable(exe: str, cwd: Path | None) -> str:
     exe_path = Path(exe)
     probe = exe_path if exe_path.is_absolute() or cwd is None else cwd / exe_path
     st = probe.stat()
+    if exe.endswith("/") and not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), exe)
     if stat.S_ISDIR(st.st_mode) or not os.access(probe, os.X_OK):
         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), exe)
     # Prefix leading '-' so bash's `exec` never parses the path as an option.
@@ -47,7 +49,8 @@ def _resolve_path_executable(exe: str, cwd: Path | None) -> str:
 
 
 def _resolve_on_path(exe: str, cwd: Path | None, env: Mapping[str, str] | None) -> str:
-    raw_path = os.environ.get("PATH", os.defpath) if env is None else env.get("PATH", os.defpath)
+    env_mapping = os.environ if env is None else env
+    raw_path = env_mapping.get("PATH", os.defpath)
     if not raw_path:
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), exe)
     saw_eacces = False
@@ -61,12 +64,14 @@ def _resolve_on_path(exe: str, cwd: Path | None, env: Mapping[str, str] | None) 
         except PermissionError:
             saw_eacces = True
             continue
-        except (FileNotFoundError, NotADirectoryError):
-            continue
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.ENAMETOOLONG):
+                continue
+            raise
         if stat.S_ISDIR(st.st_mode) or not os.access(probe, os.X_OK):
             saw_eacces = True
             continue
-        if (env is not None and "PATH" not in env) or exe.startswith("-"):
+        if "PATH" not in env_mapping or exe.startswith("-"):
             candidate = str(candidate_path)
             return f"./{candidate}" if candidate.startswith("-") else candidate
         return exe
@@ -75,15 +80,12 @@ def _resolve_on_path(exe: str, cwd: Path | None, env: Mapping[str, str] | None) 
     raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), exe)
 
 
-def _resolve_executable(
-    exe: str, *, cwd: str | os.PathLike[str] | None, env: Mapping[str, str] | None
-) -> str:
-    cwd_path = Path(os.fspath(cwd)) if cwd is not None else None
-    if cwd_path is not None and not cwd_path.is_dir():
+def _resolve_executable(exe: str, *, cwd: Path | None, env: Mapping[str, str] | None) -> str:
+    if cwd is not None and not cwd.is_dir():
         return exe
     if "/" in exe:
-        return _resolve_path_executable(exe, cwd_path)
-    return _resolve_on_path(exe, cwd_path, env)
+        return _resolve_path_executable(exe, cwd)
+    return _resolve_on_path(exe, cwd, env)
 
 
 def oom_launch_command(
@@ -99,12 +101,20 @@ def oom_launch_command(
         return command
     if shell or executable is not None:
         return command
+    cwd_path: Path | None = None
+    if cwd is not None:
+        if not isinstance(cwd, (str, os.PathLike)):
+            return command
+        raw_cwd = os.fspath(cwd)
+        if not isinstance(raw_cwd, str):
+            return command
+        cwd_path = Path(raw_cwd)
     argv = _normalize_argv(command)
     if argv is None:
         return command
-    argv[0] = _resolve_executable(argv[0], cwd=cwd, env=env)
+    argv[0] = _resolve_executable(argv[0], cwd=cwd_path, env=env)
     script = (
         f"2>/dev/null printf {EDA_OOM_SCORE_ADJ} "
-        f'>{shlex.quote(_OOM_SCORE_ADJ_PATH)} || :; exec "$@"'
+        f'>|{shlex.quote(_OOM_SCORE_ADJ_PATH)} || :; exec "$@"'
     )
     return [_SH_PATH, "-c", script, _LAUNCHER_ARGV0, *argv]

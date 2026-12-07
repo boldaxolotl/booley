@@ -148,28 +148,29 @@ read-only, and delegating it would loosen the hardening.
 
 ### Out-of-memory guard
 
-- On Linux, Booley launches EDA subprocesses through an exec-only `/bin/sh`
-  launcher (`booley.runtime.oom_launcher`) that writes static `oom_score_adj`
-  = `+500` to `/proc/self/oom_score_adj` before `exec`ing the tool. The score
-  is inherited by the tool and its descendants, while Job coordinators, the
-  Developer Agent, the MCP server, and `t3 serve` stay at `0`. Python
-  `preexec_fn` is never used, avoiding post-`fork()` deadlocks in
-  multi-threaded callers. On non-Linux hosts (Windows, macOS), the launcher
-  is omitted and commands run directly.
+- On Linux, Booley launches EDA subprocesses through an exec-only launcher
+  that raises `oom_score_adj` to `500` before `exec`ing the EDA subprocess.
+  The score is inherited by the EDA subprocess and its descendants, while
+  Job coordinators, the Developer Agent, the MCP server, and `t3 serve` stay
+  at `0`. The OOM launcher never uses Python `preexec_fn`, avoiding
+  post-`fork()` deadlocks in multi-threaded callers. On non-Linux hosts
+  (Windows, macOS), the launcher is omitted and commands run directly.
 - The score is a bound, not a guarantee. The kernel kills the highest
   `1000 x share + oom_score_adj`, share being a process's share of the
-  Sandbox's OOM limit, so an EDA subprocess at `+500` dies before a
+  Sandbox's OOM limit, so an EDA subprocess at `500` dies before a
   coordinator, Developer Agent, MCP server, or `t3 serve` at `0` while the
   latter's share exceeds the EDA process's by less than `50%` of the limit.
-  Among competing EDA subprocesses (all at `+500`), the kernel kills the
-  largest memory consumer first.
+  Among competing EDA subprocesses (all at `500`), the kernel kills the
+  largest memory consumer first. This assumes the container starts processes
+  at `0` (no non-zero starting `oom_score_adj`) and leaves `memory.oom.group`
+  off.
 - Raising `oom_score_adj` needs no privilege, so the Sandbox hardening is
   unchanged. Where `/proc/self/oom_score_adj` is absent or unwritable, the
   launcher silently ignores the write failure and still `exec`s the command.
 - Booley does not add a memory-pressure watcher: it is new always-on
-  machinery, and the kernel's `+500` vs `0` bias already protects
-  coordinators, the agent, and Booley services within that `50%` bound. It
-  would be added only if OOM kills turn out to be common.
+  machinery, and the kernel's `500` vs `0` bias already protects
+  coordinators, the Developer Agent, and Booley services within that `50%`
+  bound. It would be added only if OOM kills turn out to be common.
 - A Job killed by the OOM killer at the Sandbox's limit is requeued once, to
   run alone, with its estimate raised to at least its observed peak; a second
   kill while alone fails it. Results and evidence come only from the final
@@ -214,7 +215,7 @@ drops to zero, and admission decides how many items run at once. An item
 reserves the larger of its Pre-Sim Commands and simulation estimates, and its
 build too when it builds inside itself (a private build, a coverage aggregate
 or a shared build not yet settled). Each item's EDA subprocesses inherit the
-static `+500` `oom_score_adj` from the Linux launcher while coordinators stay
+static `500` `oom_score_adj` from the Linux launcher while coordinators stay
 at `0`. An item's own OOM kill at the Sandbox's limit stops only that item: it
 is requeued once,
 to run alone after the running items finish, and its second failure is its

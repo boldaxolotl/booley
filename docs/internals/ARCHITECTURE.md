@@ -247,7 +247,7 @@ CPU, but they fail by running out of memory.
 - **Running.** A running Job is never preempted. Its reservation shrinks as
   its phases finish and never grows, so it never waits partway through.
 - **Out of memory.** On Linux, Booley launches EDA subprocesses with static
-  `oom_score_adj = +500` while coordinators, the Developer Agent, the MCP
+  `oom_score_adj = 500` while coordinators, the Developer Agent, the MCP
   server, and `t3 serve` stay at `0`; the kernel also weighs each process's
   memory, so the bias holds within the `50%` share bound of
   [ADR 0087](../adr/0087-admit-jobs-against-a-measured-memory-budget.md).
