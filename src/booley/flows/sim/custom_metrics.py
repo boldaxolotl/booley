@@ -196,25 +196,6 @@ def parse_sim_metrics_section(
     return tuple(declarations), tuple(errors)
 
 
-def _booley_dir_cycle_sentinels(project_root: Path, booley_dir: Path) -> tuple[str, ...]:
-    configured = resolve_cycle_sentinels(project_root)
-    if configured:
-        return tuple(configured)
-    config_path = booley_dir / "booley.toml"
-    if not config_path.is_file():
-        return ()
-    try:
-        data = tomllib.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
-        return ()
-    flows = data.get("flows")
-    sim = flows.get("sim") if isinstance(flows, Mapping) else None
-    raw = sim.get("cycle_sentinels") if isinstance(sim, Mapping) else None
-    if not isinstance(raw, list):
-        return ()
-    return tuple(str(value) for value in raw if value)
-
-
 def load_custom_sim_metrics(project_root: Path) -> tuple[CustomSimMetric, ...]:
     """Load and validate ``[sim_metrics]`` from ``<booley_dir>/metrics.toml``."""
     booley_dir = simulation_booley_dir(project_root)
@@ -235,7 +216,7 @@ def load_custom_sim_metrics(project_root: Path) -> tuple[CustomSimMetric, ...]:
         raise CustomSimMetricsError(
             [SimMetricDeclarationError("", None, f"invalid TOML: {exc}")]
         ) from exc
-    cycle_sentinels = _booley_dir_cycle_sentinels(project_root, booley_dir)
+    cycle_sentinels = resolve_cycle_sentinels(project_root)
     declarations, errors = parse_sim_metrics_section(
         data.get("sim_metrics"), cycle_sentinels=cycle_sentinels
     )
@@ -279,7 +260,8 @@ def _record_default_line(
     elif len(parts) == 1 and parts[0] in default_names:
         records[parts[0]].append([])
     elif (
-        len(parts) > len(test_tokens)
+        test_tokens
+        and len(parts) > len(test_tokens)
         and parts[: len(test_tokens)] == test_tokens
         and parts[len(test_tokens)] in default_names
     ):
@@ -290,6 +272,25 @@ def _record_default_line(
         and _parse_numeric_value(parts[1]) is not None
     ):
         records[parts[0]].append([])
+
+
+def _record_custom_line(
+    parts: list[str], test_name: str, test_tokens: list[str], bucket: list[list[str]]
+) -> None:
+    if not parts:
+        bucket.append([])
+    elif len(parts) >= 2 and " ".join(parts[:-1]) == test_name:
+        bucket.append(parts)
+    elif (
+        test_tokens
+        and (
+            parts == test_tokens
+            or (len(parts) > len(test_tokens) + 1 and parts[: len(test_tokens)] == test_tokens)
+        )
+    ) or (len(parts) >= 2 and _parse_numeric_value(parts[0]) is not None):
+        bucket.append([])
+    else:
+        bucket.append(parts)
 
 
 def _classify_metric_records(
@@ -346,7 +347,7 @@ def extract_custom_metrics(
         if matched[1] == _DEFAULT_TAG:
             _record_default_line(parts, test_name, test_tokens, default_names, records)
         else:
-            records[matched[1]].append(parts)
+            _record_custom_line(parts, test_name, test_tokens, records[matched[1]])
     return {
         spec.name: _classify_metric_records(records[spec.name], test_name) for spec in declared
     }

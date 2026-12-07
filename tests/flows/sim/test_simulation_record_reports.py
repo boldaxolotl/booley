@@ -384,10 +384,10 @@ def _production_resume_flow(tmp_path, monkeypatch, original, invocation, counter
     # Each flow keeps its own counters: the executor is chosen by the flow that builds it.
     monkeypatch.setattr(
         "booley.flows.sim.flow.SimulationRecordExecutor",
-        lambda *, invoke: (
+        lambda *, invoke, **kwargs: (
             _executor(invocation / "build", counters)
             if invoke.__self__ is flow
-            else build(invoke=invoke)
+            else build(invoke=invoke, **kwargs)
         ),
     )
     return flow, PreparedSimulationEndpoint((), validated, ("sim",), {})

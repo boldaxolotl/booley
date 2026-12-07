@@ -1312,7 +1312,7 @@ class SimulationExecution:
             test_runs=test_runs,
             adapter=adapter,
         )
-        _adapter_invocation(work)
+        _adapter_invocation(work)  # fail unsupported adapters before any build starts
         return work
 
     def _prepare_attempt(
@@ -1327,7 +1327,13 @@ class SimulationExecution:
         coverage: CoverageRunStep | None = None,
         custom_metrics: tuple[CustomSimMetric, ...] | None = None,
     ) -> _Attempt:
-        """Prepare a fresh candidate, or rebind *prepared_override*'s retained image."""
+        """Prepare a fresh candidate, or rebind *prepared_override*'s retained image.
+
+        The override carries the candidate's resolved trace mode: a retained
+        image was built from the same trace recipe, so it must launch with it.
+        Without *open_log* the generation's preparation log is left alone: the
+        launch opens its own under the item's evidence.
+        """
         started = time.monotonic()
         observe_stage(handle.selector, "preparing", tests=test_names)
         prepared, trace_mode = prepared_override or self._prepare_build(handle)
@@ -2148,6 +2154,9 @@ def _resolve_test_verdict(
 ) -> SimulationVerdict:
     if item:
         return item.verdict
+    # A completed result with a trace incident and no per-test row is the
+    # pending partial of an unnamed invocation killed mid-conversion: keep
+    # the simulation verdict, never timeout or crash.
     sim_finished = (
         adapter is not None
         and adapter.termination == "completed"
@@ -2156,6 +2165,8 @@ def _resolve_test_verdict(
     )
     if sim_finished:
         return _adapter_verdict(adapter)
+    # A native adapter that times out writes no per-test entry; its termination
+    # (not the wrapper exit status) decides the timeout verdict then.
     if process.timed_out or (adapter is not None and adapter.termination == "timeout"):
         return "timeout"
     if process.returncode < 0:
@@ -2178,11 +2189,16 @@ def _test_outcomes(
         return (_build_failure_test(handle, attempt, process, build, _run_log_for(logs, name)),)
     names = _outcome_names(handle, attempt, adapter)
     by_name = {test.name: test for test in adapter.test_results} if adapter else {}
+    custom_sentinels = tuple(
+        spec.sentinel for spec in attempt.custom_metrics if spec.sentinel is not None
+    )
     results = []
     for index, name in enumerate(names):
         item = by_name.get(name)
         verdict = _resolve_test_verdict(item, adapter, process)
-        cycle = cycle_observation(output, name, attempt.cycle_sentinels)
+        cycle = cycle_observation(
+            output, name, attempt.cycle_sentinels, ignored_sentinels=custom_sentinels
+        )
         custom = extract_custom_metrics(
             output, name, attempt.custom_metrics, cycle_sentinels=attempt.cycle_sentinels
         )
@@ -2483,7 +2499,11 @@ def _with_trace_diagnosis(adapter: AdapterResult, clause: str) -> AdapterResult:
 
 
 def cycle_observation(
-    output: str, name: str, configured_sentinels: tuple[str, ...]
+    output: str,
+    name: str,
+    configured_sentinels: tuple[str, ...],
+    *,
+    ignored_sentinels: Sequence[str] = (),
 ) -> tuple[str, int | None]:
     """Classify the Cycle Count records of *output* for test *name*.
 
@@ -2496,7 +2516,7 @@ def cycle_observation(
     # A line matches the longest sentinel it contains, so a sentinel that is a
     # prefix of another cannot swallow its longer sibling.
     sentinels = sorted(configured_sentinels or (_DEFAULT_CYCLE_SENTINEL,), key=len, reverse=True)
-    records = _cycle_records(output, sentinels)
+    records = _cycle_records(output, sentinels, ignored_sentinels)
     named = [parts for parts in records if len(parts) >= 2 and " ".join(parts[:-1]) == name]
     legacy = [parts[0] for parts in records if len(parts) == 1]
     if len(named) == 1:
@@ -2517,12 +2537,17 @@ def _counted(status: str, count: str) -> tuple[str, int | None]:
     return status, int(count)
 
 
-def _cycle_records(output: str, sentinels: Sequence[str]) -> list[list[str]]:
+def _cycle_records(
+    output: str, sentinels: Sequence[str], ignored_sentinels: Sequence[str] = ()
+) -> list[list[str]]:
+    candidates: list[tuple[str, bool]] = [(value, True) for value in sentinels]
+    candidates.extend((value, False) for value in ignored_sentinels if value)
+    candidates.sort(key=lambda item: len(item[0]), reverse=True)
     records: list[list[str]] = []
     for line in output.splitlines():
-        sentinel = next((value for value in sentinels if value in line), None)
-        if sentinel is not None:
-            records.append(line.split(sentinel, 1)[1].strip().split())
+        matched = next(((value, keep) for value, keep in candidates if value in line), None)
+        if matched is not None and matched[1]:
+            records.append(line.split(matched[0], 1)[1].strip().split())
     return records
 
 

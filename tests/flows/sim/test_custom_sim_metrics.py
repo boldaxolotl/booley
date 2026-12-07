@@ -50,18 +50,21 @@ def test_load_custom_sim_metrics_valid_absent_and_ignores_unrelated_tables(
         ("ipc", Better.HIGHER, "", CostTier.MEDIUM, MetricKind.PER_TEST, None, None),
     ]
 
-    # External BOOLEY_DIR booley.toml cycle_sentinels are honored for collision checks.
+    # External BOOLEY_DIR booley.toml cycle_sentinels are honored and non-strings filtered.
     ext_root = tmp_path / "ext-project"
     ext_root.mkdir()
     ext_dir = tmp_path / "external-booley"
     ext_dir.mkdir()
     (ext_dir / "booley.toml").write_text(
-        '[flows.sim]\ncycle_sentinels = ["EXT_CYC:"]\n', encoding="utf-8", newline="\n"
+        '[flows.sim]\ncycle_sentinels = ["EXT_CYC:", 123]\n', encoding="utf-8", newline="\n"
     )
     (ext_dir / "metrics.toml").write_text(
         '[sim_metrics.ok]\nbetter = "lower"\nsentinel = "OK:"\n', encoding="utf-8", newline="\n"
     )
     monkeypatch.setenv("BOOLEY_DIR", str(ext_dir))
+    from booley.flows.sim.config import resolve_cycle_sentinels
+
+    assert resolve_cycle_sentinels(ext_root) == ["EXT_CYC:"]
     assert load_custom_sim_metrics(ext_root) == (
         CustomSimMetric(name="ok", better=Better.LOWER, unit="", sentinel="OK:"),
     )
@@ -186,6 +189,7 @@ def test_extract_custom_metrics_handles_values_sentinels_and_statuses() -> None:
         CustomSimMetric("short_s", Better.LOWER, sentinel="METRIC:"),
         CustomSimMetric("long_s", Better.LOWER, sentinel="METRIC:EXT:"),
         CustomSimMetric("cyc_guard", Better.LOWER, sentinel="CYCLES]"),
+        CustomSimMetric("cfg_cyc_guard", Better.LOWER, sentinel="completed in:"),
     )
     log = "\n".join(
         [
@@ -231,7 +235,57 @@ def test_extract_custom_metrics_handles_values_sentinels_and_statuses() -> None:
     assert obs["short_s"] == CustomMetricObservation("observed", 12)
     assert obs["long_s"] == CustomMetricObservation("unnamed", 3.5)
     assert obs["cyc_guard"] == CustomMetricObservation("missing", None)
+    assert obs["cfg_cyc_guard"] == CustomMetricObservation("missing", None)
     assert "undeclared" not in obs
+
+    # Custom-sentinel error paths (trailing tokens, malformed, duplicate, wrong_test, missing).
+    custom_err_decls = (
+        CustomSimMetric("trail_n", Better.LOWER, sentinel="TN:"),
+        CustomSimMetric("trail_u", Better.LOWER, sentinel="TU:"),
+        CustomSimMetric("bad_v", Better.LOWER, sentinel="BV:"),
+        CustomSimMetric("dup_v", Better.LOWER, sentinel="DV:"),
+        CustomSimMetric("wrong_v", Better.LOWER, sentinel="WV:"),
+        CustomSimMetric("miss_v", Better.LOWER, sentinel="MV:"),
+    )
+    custom_err_log = "\n".join(
+        [
+            "TN: smoke 1.25 extra",
+            "TU: 1.5 ops/cyc",
+            "BV: smoke NaN",
+            "DV: smoke 1",
+            "DV: smoke 2",
+            "WV: other 3",
+        ]
+    )
+    custom_err_obs = extract_custom_metrics(custom_err_log, "smoke", custom_err_decls)
+    assert custom_err_obs == {
+        "trail_n": CustomMetricObservation("malformed", None),
+        "trail_u": CustomMetricObservation("malformed", None),
+        "bad_v": CustomMetricObservation("malformed", None),
+        "dup_v": CustomMetricObservation("duplicate", None),
+        "wrong_v": CustomMetricObservation("wrong_test", None),
+        "miss_v": CustomMetricObservation("missing", None),
+    }
+
+    # Empty test_name (unnamed Cocotb runs) still ignores undeclared [SIM_METRIC] lines.
+    empty_name_obs = extract_custom_metrics(
+        "[SIM_METRIC] ipc undeclared 1.25\n", "", (CustomSimMetric("ipc", Better.HIGHER),)
+    )
+    assert empty_name_obs == {"ipc": CustomMetricObservation("missing", None)}
+
+    # Overlapping custom sentinel containing a cycle sentinel does not corrupt cycle_observation.
+    from booley.flows.sim.execution.engine import cycle_observation
+
+    overlap_log = "CYCLES: smoke 500\nLOOP_CYCLES: smoke 42\n"
+    assert cycle_observation(
+        overlap_log, "smoke", ("CYCLES:",), ignored_sentinels=("LOOP_CYCLES:",)
+    ) == ("observed", 500)
+    assert extract_custom_metrics(
+        overlap_log,
+        "smoke",
+        (CustomSimMetric("loop_cycles", Better.LOWER, sentinel="LOOP_CYCLES:"),),
+        cycle_sentinels=("CYCLES:",),
+    ) == {"loop_cycles": CustomMetricObservation("observed", 42)}
 
     # Named missing value checked before unnamed fallback even when test_name == metric name.
     tricky = extract_custom_metrics(

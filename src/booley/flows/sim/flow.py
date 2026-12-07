@@ -916,7 +916,9 @@ class SimulateFlow(
         prepared = self._coverage_prepared
         plans = {plan.handle.identity: plan for plan in prepared.targets}
         executor = CoverageAggregateExecutor(
-            plans=plans, execution_factory=self._coverage_simulation_record_execution
+            plans=plans,
+            execution_factory=self._coverage_simulation_record_execution,
+            custom_metrics=self._custom_sim_metrics,
         )
         simulation_record = SimulationRecord(
             executor,
@@ -1257,7 +1259,9 @@ class SimulateFlow(
             manifest_published: Callable[[Path], None],
         ) -> SimulationRecordSteps:
             simulation_record = SimulationRecord(
-                SimulationRecordExecutor(invoke=self._execute_boundary),
+                SimulationRecordExecutor(
+                    invoke=self._execute_boundary, custom_metrics=self._custom_sim_metrics
+                ),
                 manifest_published=manifest_published,
                 work_item_request=self.work_item_job_request,
             )

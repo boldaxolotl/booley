@@ -1204,6 +1204,15 @@ def test_coverage_run_reads_custom_sim_metrics_as_a_plain_run_does(
         "ipc": ("observed", 1.5),
     }
 
+    # Malformed metrics.toml during coverage build reports an infrastructure error, not elab_error.
+    (data / "metrics.toml").write_text(
+        '[sim_metrics.bad]\nbetter = "sideways"\n', encoding="utf-8", newline="\n"
+    )
+    with _built_coverage(execution, target) as bad_result:
+        assert not bad_result.success
+        assert bad_result.infrastructure_error
+        assert "sim_metrics.bad" in bad_result.output
+
 
 def test_timed_out_coverage_run_without_a_result_reads_the_cycle_count_as_a_plain_run_does(
     tmp_path: Path, monkeypatch

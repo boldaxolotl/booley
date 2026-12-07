@@ -202,9 +202,9 @@ class VerilatorCoverageExecution:
                 retained = self._retained_lease
                 stack = retained if retained is not None else local
                 return self._build_group(stack, request, identity)
-        except (SimulationBuildPreparationError, FuseSocError, CustomSimMetricsError) as exc:
+        except (SimulationBuildPreparationError, FuseSocError) as exc:
             return SimulationBuildResult(False, str(exc))
-        except SimulationBuildSlotError as exc:
+        except (SimulationBuildSlotError, CustomSimMetricsError) as exc:
             return SimulationBuildResult(False, str(exc), infrastructure_error=True)
 
     def _build_group(
