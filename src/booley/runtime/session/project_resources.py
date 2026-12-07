@@ -20,7 +20,6 @@ from booley.projects.image_keepers import Leftover, LeftoverKind, LeftoverReason
 from booley.runtime import host_docker
 from booley.runtime.images import ImageReference, OwnedImages, cleanup_owned_images
 from booley.runtime.session.devcontainer import state_volume_names
-from booley.runtime.session.session_issuance import keeper_image_for_identity
 
 # Docker prints a missing repository or tag as this placeholder.
 _UNTAGGED = "<none>"
@@ -45,14 +44,10 @@ def _is_tag(reference: str) -> bool:
 
 
 def _owns_tag(identity: str, reference: str) -> bool:
-    """Whether a reference's repository is this root's keeper or managed image family."""
+    """Whether a reference's repository belongs to this root's managed image family."""
     family = project_image_name_for_identity(identity)
     repository = reference.rpartition(":")[0]
-    return (
-        repository == keeper_image_for_identity(identity).rpartition(":")[0]
-        or repository == family
-        or repository.startswith(family + "-")
-    )
+    return repository == family or repository.startswith(family + "-")
 
 
 def _image_rows() -> list[_ImageRow]:
@@ -241,14 +236,11 @@ def purge(identity: str) -> PurgeResult:
 
 
 def own_tag_snapshot(identity: str, references: Iterable[ImageReference]) -> dict[str, str]:
-    """The Project's managed tags (keeper excluded) and the image IDs they name."""
-    keeper = keeper_image_for_identity(identity)
+    """The Project's managed tags and the image IDs they name."""
     return {
         row.reference: row.image_id
         for row in references
-        if _is_tag(row.reference)
-        and _owns_tag(identity, row.reference)
-        and row.reference != keeper
+        if _is_tag(row.reference) and _owns_tag(identity, row.reference)
     }
 
 

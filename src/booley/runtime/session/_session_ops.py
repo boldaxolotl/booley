@@ -183,6 +183,8 @@ def spec_refusal_remedy(workspace: Path, exc: Exception) -> str:
         return f"fix {exc.path} on the host, then start the Sandbox again"
     if isinstance(exc, runtime_spec.ProjectConfigError):
         return f"fix {exc.location}, then start the Sandbox again"
+    if isinstance(exc, runtime_spec.DockerUnavailableError):
+        return "check that Docker is running and responsive, then try again"
     return sandbox_remedy(workspace)
 
 

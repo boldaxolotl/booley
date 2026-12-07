@@ -295,7 +295,7 @@ class UpRequest:
 
 
 def validate_up_spec(workspace: Path) -> tuple[dict[str, Any], Any]:
-    """Load and validate the host-issued Sandbox spec without touching Docker."""
+    """Load and validate the host-issued Sandbox spec and its pinned image."""
     spec = ops.load_spec(workspace)
     try:
         issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
