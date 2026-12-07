@@ -33,17 +33,29 @@ APP_CODEX = "codex"
 APP_NONE = "none"
 SUPPORTED_APPS = (APP_CLAUDE, APP_CODEX, APP_NONE)
 
+# The Sandbox attaches to this --internal network; the dual-homed ``booley-proxy``
+# is its sole egress path. Versioned because the original ``booley-egress`` used
+# Docker's default internal-bridge gateway, which remained reachable from Sandboxes;
+# a distinct name lets ``booley init`` migrate without disrupting a running Session.
 EGRESS_NETWORK = "booley-egress-v2"
 PROXY_HOST = "booley-proxy"
 PROXY_PORT = 8080
 PROXY_URL = f"http://{PROXY_HOST}:{PROXY_PORT}"
+# User-defined routed network for ``[sandbox] egress = "unproxied"`` so it can sit
+# next to the internal license network, which Docker's default ``bridge`` cannot.
 UNPROXIED_NETWORK = "booley-unproxied-v1"
 
+# Label the idle reaper matches to find/own Sandboxes.
 INTERACTIVE_ROLE_LABEL = f"{docker_cli.ROLE_LABEL}=interactive"
+# Fork-bomb ceiling (ADR 0028), not a tuning knob; hosts editor, agent, and EDA tools.
 SESSION_PIDS_LIMIT = 4096
-AGENT_HOME = "/home/agent"
+AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfile.base)
+# Workspace-relative basename of the Booley Directory; needed by mask_paths because
+# ``.booley`` is visible through both ``/work/.booley`` and ``BOOLEY_DIR_TARGET``.
 BOOLEY_DIR_BASENAME = ".booley"
 
+# Per-app home-state dir persisted across container rebuilds via named Docker volume
+# so plans, session transcripts, and todos survive writable-layer discard.
 APP_STATE_DIR: Mapping[str, str] = MappingProxyType(
     {APP_CLAUDE: f"{AGENT_HOME}/.claude", APP_CODEX: f"{AGENT_HOME}/.codex"}
 )
@@ -99,7 +111,13 @@ def state_volume_names(project_id: str) -> frozenset[str]:
 
 
 def mask_paths_error(value: object) -> str | None:
-    """Validation error for a ``[sandbox].mask_paths`` value, or ``None``."""
+    """Validation error for a ``[sandbox].mask_paths`` value, or ``None``.
+
+    Only workspace-relative POSIX subpaths are accepted: an absolute path or ``..``
+    segment would turn a privacy knob into a container-layout editor. Masking
+    ``.booley`` itself is rejected because the session reads its config and worktrees
+    through that mount — mask subtrees of it instead.
+    """
     if value is None:
         return None
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
@@ -107,8 +125,14 @@ def mask_paths_error(value: object) -> str | None:
     bad: list[str] = []
     whole_booley_dir: list[str] = []
     for v in value:
+        # PurePosixPath normalizes "." and duplicate/trailing slashes ("." -> ()).
         parts = PurePosixPath(v).parts
-        if not parts or PurePosixPath(v).is_absolute() or "\\" in v or ".." in parts:
+        if (
+            not parts
+            or PurePosixPath(v).is_absolute()
+            or "\\" in v  # POSIX-only; a Windows path is a mistake
+            or ".." in parts
+        ):
             bad.append(v)
         elif parts == (BOOLEY_DIR_BASENAME,):
             whole_booley_dir.append(v)
@@ -135,7 +159,7 @@ def _require_exact_keys(data: Mapping[str, Any], expected: frozenset[str], *, fi
     keys = frozenset(data.keys())
     if keys != expected:
         missing = sorted(expected - keys)
-        extra = sorted(keys - expected)
+        extra = sorted(keys - expected, key=repr)
         raise BoundaryError(f"{field} key mismatch (missing={missing}, extra={extra})")
 
 
@@ -149,7 +173,7 @@ def _validate_key_str(key: object, *, field: str) -> str:
     if not isinstance(key, str):
         raise BoundaryError(f"{field} must be a string, got {type(key).__name__}")
     if not key or "=" in key or "\x00" in key:
-        raise BoundaryError(f"{field} must be non-empty without '=' or NUL bytes, got {key!r}")
+        raise BoundaryError(f"{field} must be non-empty without '=' or NUL bytes")
     return key
 
 
@@ -266,11 +290,7 @@ class BindMount:
     def from_dict(cls, raw: object) -> BindMount:
         data = require_dict(raw, field="BindMount")
         _require_exact_keys(data, _BIND_MOUNT_KEYS, field="BindMount")
-        return cls(
-            source=require_str_value(data["source"], field="BindMount.source"),
-            target=require_str_value(data["target"], field="BindMount.target"),
-            readonly=require_bool_value(data["readonly"], field="BindMount.readonly"),
-        )
+        return cls(source=data["source"], target=data["target"], readonly=data["readonly"])
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,13 +311,10 @@ class VolumeMount:
     def from_dict(cls, raw: object) -> VolumeMount:
         data = require_dict(raw, field="VolumeMount")
         _require_exact_keys(data, _VOLUME_MOUNT_KEYS, field="VolumeMount")
-        return cls(
-            source=require_str_value(data["source"], field="VolumeMount.source"),
-            target=require_str_value(data["target"], field="VolumeMount.target"),
-        )
+        return cls(source=data["source"], target=data["target"])
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class SandboxSpec:
     """Immutable, typed Sandbox runtime specification."""
 
@@ -369,9 +386,29 @@ class SandboxSpec:
         object.__setattr__(self, "env", frozen_env)
         object.__setattr__(self, "labels", frozen_labels)
 
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, SandboxSpec):
+            return NotImplemented
+        return all(
+            getattr(self, name) == getattr(other, name) for name in _SPEC_FIELD_ORDER
+        ) and tuple(self.cli_policies.items()) == tuple(other.cli_policies.items())
+
+    def __hash__(self) -> int:
+        return hash(
+            (
+                *(
+                    getattr(self, name)
+                    for name in _SPEC_FIELD_ORDER
+                    if name not in ("cli_policies", "env", "labels")
+                ),
+                tuple(self.cli_policies.items()),
+                tuple(sorted(self.env.items())),
+                tuple(sorted(self.labels.items())),
+            )
+        )
+
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a canonical JSON-compatible dictionary."""
-        _reject_forbidden_env_keys(self.env)
         return {
             "image": self.image,
             "workspace_folder": self.workspace_folder,
@@ -406,7 +443,7 @@ class SandboxSpec:
             workspace_folder=data["workspace_folder"],
             remote_user=data["remote_user"],
             agent_app=data["agent_app"],
-            cli_policies=require_dict(data["cli_policies"], field="cli_policies"),
+            cli_policies=data["cli_policies"],
             network=data["network"],
             extra_networks=tuple(require_list(data["extra_networks"], field="extra_networks")),
             egress=data["egress"],
@@ -424,17 +461,18 @@ class SandboxSpec:
                 VolumeMount.from_dict(item)
                 for item in require_list(data["volume_mounts"], field="volume_mounts")
             ),
-            env=require_dict(data["env"], field="env"),
+            env=data["env"],
             forwarded_env_keys=tuple(
                 require_list(data["forwarded_env_keys"], field="forwarded_env_keys")
             ),
-            labels=require_dict(data["labels"], field="labels"),
+            labels=data["labels"],
             post_create_command=data["post_create_command"],
             post_start_command=data["post_start_command"],
         )
 
 
-_SPEC_FIELD_NAMES = frozenset(item.name for item in fields(SandboxSpec))
+_SPEC_FIELD_ORDER = tuple(item.name for item in fields(SandboxSpec))
+_SPEC_FIELD_NAMES = frozenset(_SPEC_FIELD_ORDER)
 
 
 def spec_digest(spec: SandboxSpec) -> str:

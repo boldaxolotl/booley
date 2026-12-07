@@ -12,27 +12,20 @@ from booley.runtime import devcontainer
 
 
 def test_sandbox_spec_codec_round_trip_and_canonical_json() -> None:
-    """SandboxSpec round-trips through JSON, preserves CLI order, and sorts env/labels."""
+    """SandboxSpec round-trips through JSON, preserves CLI order, and isolates caller dicts."""
     from booley.runtime.sandbox_spec import BindMount, SandboxSpec, VolumeMount
 
-    cli_policies = {"codex": "api_key", "claude": "subscription"}
+    cli_policies = {"codex": "gateway", "claude": "subscription"}
     env = {"Z_VAR": "last", "A_VAR": "first"}
     labels = {"z.label": "2", "a.label": "1", "booley.role": "interactive"}
     spec = SandboxSpec(
         image="booley-sandbox:latest",
-        workspace_folder="/work",
-        remote_user="agent",
         agent_app="codex",
         cli_policies=cli_policies,
-        network="booley-egress-v2",
         extra_networks=("booley-lic-priv",),
-        egress="proxy",
         memory="8g",
         memory_swap="12g",
         pids_limit=2048,
-        init=True,
-        cap_drop=("ALL",),
-        security_opt=("no-new-privileges:true",),
         bind_mounts=(
             BindMount(source="/host/repo", target="/work"),
             BindMount(source="/host/empty", target="/work/secret", readonly=True),
@@ -46,49 +39,34 @@ def test_sandbox_spec_codec_round_trip_and_canonical_json() -> None:
         post_create_command="echo created",
         post_start_command="python -m booley.harness.incontainer_register",
     )
-
-    # Mutating caller dicts after construction must not affect the frozen spec.
     cli_policies["claude"] = "api_key"
     env["Z_VAR"] = "mutated"
     labels["a.label"] = "mutated"
 
     encoded = spec.to_dict()
     assert list(encoded["cli_policies"].items()) == [
-        ("codex", "api_key"),
+        ("codex", "gateway"),
         ("claude", "subscription"),
     ]
-    assert list(encoded["env"].keys()) == ["A_VAR", "Z_VAR"]
-    assert list(encoded["labels"].keys()) == ["a.label", "booley.role", "z.label"]
+    assert list(encoded["env"].items()) == [("A_VAR", "first"), ("Z_VAR", "last")]
+    assert list(encoded["labels"].items()) == [
+        ("a.label", "1"),
+        ("booley.role", "interactive"),
+        ("z.label", "2"),
+    ]
     assert spec.networks == ("booley-egress-v2", "booley-lic-priv")
-
-    payload = json.dumps(encoded)
-    loaded = SandboxSpec.from_dict(json.loads(payload))
+    loaded = SandboxSpec.from_dict(json.loads(json.dumps(encoded)))
     assert loaded == spec
-    assert list(loaded.cli_policies.items()) == [("codex", "api_key"), ("claude", "subscription")]
+    assert hash(loaded) == hash(spec)
+    assert spec != "not-a-spec"
     assert loaded.to_dict() == encoded
 
 
 def test_sandbox_spec_codec_rejects_malformed_inputs() -> None:
-    """Construction and from_dict reject invalid types, ranges, keys, and overlaps."""
-    from booley.runtime.sandbox_spec import BindMount, SandboxSpec, VolumeMount
+    """from_dict rejects invalid types, ranges, keys, and overlaps with BoundaryError."""
+    from booley.runtime.sandbox_spec import SandboxSpec
 
     base = SandboxSpec(image="booley-sandbox").to_dict()
-
-    with pytest.raises(BoundaryError):
-        SandboxSpec.from_dict("not-a-dict")
-    with pytest.raises(BoundaryError):
-        SandboxSpec.from_dict({**base, "unexpected": 1})
-    with pytest.raises(BoundaryError):
-        SandboxSpec.from_dict({k: v for k, v in base.items() if k != "image"})
-    with pytest.raises(BoundaryError):
-        BindMount.from_dict({"source": "/a", "target": "/b"})
-    with pytest.raises(BoundaryError):
-        VolumeMount.from_dict({"source": "vol", "target": "/t", "readonly": True})
-    with pytest.raises(BoundaryError):
-        BindMount(source="", target="/work")
-    with pytest.raises(BoundaryError):
-        BindMount(source="/a", target="/b", readonly="yes")  # type: ignore[arg-type]
-
     bad_overrides: list[dict[str, Any]] = [
         {"image": ""},
         {"agent_app": "unknown"},
@@ -116,15 +94,38 @@ def test_sandbox_spec_codec_rejects_malformed_inputs() -> None:
         with pytest.raises(BoundaryError):
             SandboxSpec.from_dict({**base, **override})
 
-    # Direct construction requires tuples for tuple fields and rejects mutable lists.
+
+def test_sandbox_spec_and_mounts_reject_structural_and_type_errors() -> None:
+    """Exact-key, mixed-type extra key, tuple, mount-item, and non-string key guards raise."""
+    from booley.runtime.sandbox_spec import BindMount, SandboxSpec, VolumeMount
+
+    base = SandboxSpec(image="booley-sandbox").to_dict()
+    with pytest.raises(BoundaryError):
+        SandboxSpec.from_dict("not-a-dict")
+    with pytest.raises(BoundaryError):
+        SandboxSpec.from_dict({**base, "unexpected": 1})
+    with pytest.raises(BoundaryError):
+        SandboxSpec.from_dict({k: v for k, v in base.items() if k != "image"})
+    with pytest.raises(BoundaryError):
+        BindMount.from_dict({"source": "/a", "target": "/b"})
+    with pytest.raises(BoundaryError):
+        BindMount.from_dict({"source": "/a", "target": "/b", "readonly": False, 1: "x", "e": "y"})
+    with pytest.raises(BoundaryError):
+        VolumeMount.from_dict({"source": "vol", "target": "/t", "readonly": True})
+    with pytest.raises(BoundaryError):
+        BindMount(source="", target="/work")
+    with pytest.raises(BoundaryError):
+        BindMount(source="/a", target="/b", readonly="yes")  # type: ignore[arg-type]
     with pytest.raises(BoundaryError):
         SandboxSpec(image="booley-sandbox", cap_drop=["ALL"])  # type: ignore[arg-type]
     with pytest.raises(BoundaryError):
-        SandboxSpec(image="booley-sandbox", bind_mounts=["bad"])  # type: ignore[arg-type]
+        SandboxSpec(image="booley-sandbox", bind_mounts=("bad",))  # type: ignore[arg-type]
+    with pytest.raises(BoundaryError):
+        SandboxSpec(image="booley-sandbox", env={123: "v"})  # type: ignore[dict-item]
 
 
 def test_codec_rejects_secret_credential_and_gateway_keys_in_literal_env() -> None:
-    """Forbidden credential/gateway env keys are rejected without echoing secret values."""
+    """Forbidden credential/gateway env keys and KEY=SECRET mistakes never echo secrets."""
     from booley.runtime.sandbox_spec import SandboxSpec
 
     secret_val = "sk-ant-super-secret-value-999"
@@ -141,22 +142,23 @@ def test_codec_rejects_secret_credential_and_gateway_keys_in_literal_env() -> No
         ("booley_gateway_token_command", "echo secret-cmd-token"),
     ]
     base = SandboxSpec(image="booley-sandbox").to_dict()
-
     for key, val in forbidden_cases:
-        with pytest.raises(BoundaryError) as direct_exc:
-            SandboxSpec(image="booley-sandbox", env={key: val})
-        assert key in str(direct_exc.value)
-        assert secret_val not in str(direct_exc.value)
-        assert "sk-secret-nonstring" not in str(direct_exc.value)
-        assert "secret-cmd-token" not in str(direct_exc.value)
+        for fn in (
+            lambda k=key, v=val: SandboxSpec(image="booley-sandbox", env={k: v}),
+            lambda k=key, v=val: SandboxSpec.from_dict({**base, "env": {k: v}}),
+        ):
+            with pytest.raises(BoundaryError) as exc:
+                fn()
+            msg = str(exc.value)
+            assert key in msg
+            assert secret_val not in msg
+            assert "sk-secret-nonstring" not in msg
+            assert "secret-cmd-token" not in msg
 
-        with pytest.raises(BoundaryError) as decode_exc:
-            SandboxSpec.from_dict({**base, "env": {key: val}})
-        assert key in str(decode_exc.value)
-        assert secret_val not in str(decode_exc.value)
-        assert "sk-secret-nonstring" not in str(decode_exc.value)
+    with pytest.raises(BoundaryError) as paste_exc:
+        SandboxSpec(image="booley-sandbox", env={"OPENAI_API_KEY=sk-ant-secret": "1"})
+    assert "sk-ant-secret" not in str(paste_exc.value)
 
-    # Forwarding those key names (by reference, not literal value) is permitted.
     spec = SandboxSpec(
         image="booley-sandbox",
         forwarded_env_keys=("OPENAI_API_KEY", "BOOLEY_GATEWAY_URL", "BOOLEY_GATEWAY_TOKEN"),
@@ -169,7 +171,7 @@ def test_codec_rejects_secret_credential_and_gateway_keys_in_literal_env() -> No
 
 
 def test_spec_digest_determinism_and_exclusions() -> None:
-    """spec_digest is deterministic, keeps ordinary labels/CLI order, excludes derived metadata."""
+    """spec_digest is deterministic and ignores only derived issuance labels and digest env."""
     from booley.runtime.sandbox_spec import (
         EDA_INSTALLATION_LABEL,
         EDA_POLICY_LABEL,
@@ -208,16 +210,25 @@ def test_spec_digest_determinism_and_exclusions() -> None:
     assert len(digest_a) == 64
     assert digest_a == spec_digest(spec_b)
 
-    # CLI insertion order changes the digest.
-    reordered_clis = SandboxSpec(
+
+def test_spec_digest_and_equality_detect_cli_order_and_ordinary_labels() -> None:
+    """Reordering cli_policies changes equality and digest; ordinary labels affect digest."""
+    from booley.runtime.sandbox_spec import SandboxSpec, spec_digest
+
+    labels = {"booley.role": "interactive", "booley.project-id": "proj-1"}
+    spec_a = SandboxSpec(
+        image="booley-sandbox",
+        cli_policies={"claude": "subscription", "codex": "api_key"},
+        labels=labels,
+    )
+    reordered = SandboxSpec(
         image="booley-sandbox",
         cli_policies={"codex": "api_key", "claude": "subscription"},
-        env={"A": "1", "B": "2"},
-        labels=dict(spec_a.labels),
+        labels=labels,
     )
-    assert spec_digest(reordered_clis) != digest_a
+    assert reordered != spec_a
+    assert spec_digest(reordered) != spec_digest(spec_a)
 
-    # Ordinary labels (including booley.role, booley.project-id, custom labels) affect digest.
     for extra_label in (
         {"booley.role": "batch"},
         {"booley.project-id": "proj-2"},
@@ -226,10 +237,9 @@ def test_spec_digest_determinism_and_exclusions() -> None:
         changed = SandboxSpec(
             image="booley-sandbox",
             cli_policies={"claude": "subscription", "codex": "api_key"},
-            env={"A": "1", "B": "2"},
-            labels={**spec_a.labels, **extra_label},
+            labels={**labels, **extra_label},
         )
-        assert spec_digest(changed) != digest_a
+        assert spec_digest(changed) != spec_digest(spec_a)
 
 
 def test_spec_differences_reports_structured_field_drift() -> None:
@@ -274,9 +284,7 @@ def test_spec_differences_reports_structured_field_drift() -> None:
 
 def test_shared_constants_and_helpers_reexported_from_devcontainer() -> None:
     """Moved Sandbox constants and helpers live in sandbox_spec and are re-exported identically."""
-    import booley.runtime.sandbox_spec
-
-    sandbox_spec = booley.runtime.sandbox_spec
+    from booley.runtime import sandbox_spec
 
     constants = (
         "APP_CLAUDE",
@@ -310,18 +318,15 @@ def test_shared_constants_and_helpers_reexported_from_devcontainer() -> None:
         assert getattr(devcontainer, name) is fn
         assert fn.__module__ == "booley.runtime.sandbox_spec"
 
-    assert (
-        sandbox_spec.state_volume_name("codex", "proj", "api_key")
-        == "booley-codex-state-proj-api_key"
+    assert sandbox_spec.state_volume_name("codex", "proj", "api_key") == (
+        "booley-codex-state-proj-api_key"
     )
     assert sandbox_spec.state_volume_name("none", "proj") is None
-    assert (
-        sandbox_spec.t3_state_volume_mount("proj")
-        == "source=booley-t3-state-proj,target=/home/agent/.t3,type=volume"
+    assert sandbox_spec.t3_state_volume_mount("proj") == (
+        "source=booley-t3-state-proj,target=/home/agent/.t3,type=volume"
     )
     assert "booley-t3-state-proj" in sandbox_spec.state_volume_names("proj")
     assert sandbox_spec.mask_paths_error(["../escape"]) is not None
-    assert (
-        sandbox_spec.spec_name(["claude", "codex"], "claude")
-        == "Booley Interactive (claude, codex)"
+    assert sandbox_spec.spec_name(["claude", "codex"], "claude") == (
+        "Booley Interactive (claude, codex)"
     )
