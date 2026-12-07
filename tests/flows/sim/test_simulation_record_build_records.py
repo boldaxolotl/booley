@@ -20,7 +20,8 @@ from typing import Any
 
 import pytest
 
-from booley.flows.sim.record import codec, serial_execution
+from booley.flows.sim.execution import record_executor
+from booley.flows.sim.record import codec, store_records
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.model import SimulationResult
 from booley.flows.sim.record.planning import finalize_manifest
@@ -64,9 +65,9 @@ def _execute_route(
     monkeypatch.setattr(uuid, "uuid4", lambda: uuid.UUID(int=next(sequence), version=4))
     # Private seams: the executor's clock and hook runner are frozen so the byte-pinned
     # records (the persisted format) do not vary; neither has a public injection point.
-    monkeypatch.setattr(serial_execution, "_now", lambda: "2026-09-21T10:00:00Z")
-    monkeypatch.setattr(serial_execution, "time", SimpleNamespace(monotonic=lambda: 0.0))
-    monkeypatch.setattr(serial_execution, "_run_hook", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(store_records, "_now", lambda: "2026-09-21T10:00:00Z")
+    monkeypatch.setattr(record_executor, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    monkeypatch.setattr(record_executor, "_run_hook", lambda *_args, **_kwargs: None)
     if route == "shared-design-failure":
         failed = _failed_shared_outcome()
         failed = replace(failed, tests=(replace(failed.tests[0], name="alpha"),))

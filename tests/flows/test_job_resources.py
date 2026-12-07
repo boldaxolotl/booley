@@ -1043,7 +1043,8 @@ def test_a_joinable_block_has_the_last_word_on_a_nested_judgment(tmp_path):
 
 def test_a_run_the_bundle_check_refuses_after_exit_records_a_failure(tmp_path, monkeypatch):
     """The simulator exited zero and passed, but its bundle changed: the Flow refuses the run (#4964)."""
-    from booley.flows.sim.record import serial_execution
+    from booley.flows.sim.execution import record_executor
+    from booley.flows.sim.record import store_records
 
     label = job_resources.ResourceLabel("test", "sim_run")
     process = SimpleNamespace(
@@ -1065,16 +1066,16 @@ def test_a_run_the_bundle_check_refuses_after_exit_records_a_failure(tmp_path, m
             raise RuntimeError("bundle artifact changed")
         return "digest"
 
-    monkeypatch.setattr(serial_execution, "verify_bundle_in_place", verify)
+    monkeypatch.setattr(store_records, "verify_bundle_in_place", verify)
     request = SimpleNamespace(attempt_directory=tmp_path / "attempt")
 
     with pytest.raises(RuntimeError, match="bundle artifact changed"):
-        serial_execution._launch_bundle(
+        record_executor.launch_bundle_attempt(
             request,  # type: ignore[arg-type]
             tmp_path,
             None,  # type: ignore[arg-type]
             None,  # type: ignore[arg-type]
-            _Group(),
+            _Group(),  # type: ignore[arg-type]
             tmp_path,
             (),
             0.0,
