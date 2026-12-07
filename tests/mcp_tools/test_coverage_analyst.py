@@ -1083,15 +1083,16 @@ def test_specialist_opens_and_closes_bounded_point_query(tmp_path: Path, monkeyp
     from booley.specialists import coverage_analyst as coverage_analyst_mod
 
     tree = ast.parse(Path(coverage_analyst_mod.__file__).read_text(encoding="utf-8"))
-    imported = {
-        alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom)
-        for alias in node.names
-    }
-    assert {"open_coverage_point_query", "CoveragePointQuery"} <= imported
-    assert "read_coverage_record" not in imported
-    assert "LoadedCoverageRecord" not in imported
+    referenced_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            referenced_names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Name):
+            referenced_names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            referenced_names.add(node.attr)
+    assert "read_coverage_record" not in referenced_names
+    assert "LoadedCoverageRecord" not in referenced_names
 
     path = persist_coverage_record(tmp_path)
     events = _track_point_query_lifecycle(monkeypatch)
