@@ -147,3 +147,17 @@ def committed_linked_worktree(
         commit_all(root)
         git(root, "worktree", "add", "-q", "--detach", str(location))
     return location
+
+
+def warm_legacy_booley_cache(
+    other: Path, monkeypatch: pytest.MonkeyPatch, booley_dir: Path | None = None
+) -> None:
+    """Warm legacy ``booley_dir._cache`` to *other*, then optionally set ``BOOLEY_DIR``."""
+    from booley.core.booley_dir import reset_cache, resolve_booley_dir
+
+    (other / ".booley").mkdir(parents=True, exist_ok=True)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    reset_cache()
+    assert resolve_booley_dir(other) == other / ".booley"
+    if booley_dir is not None:
+        monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))

@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.harness.checkout_flow import run_post_setup_hook
@@ -134,15 +135,14 @@ def failure_text(outcome: EndpointOutcome) -> str:
 
 
 def load_live_settings(project_root: Path) -> None:
-    """Read the agent settings from the live Project, before any Reviewer run moves the directory.
+    """Validate the live Project's ambient Booley Directory layout and prime agent settings.
 
-    Each Reviewer run selects the export with --project, which moves the process's Booley
-    Directory there; the model must be the Project's and not the reviewed commit's.
+    Runs before any Reviewer invocation exports the reviewed commit so layout errors fail
+    up front and cached agent settings come from the live Project rather than the export.
     """
     from booley.config.agent import get_agent_settings
-    from booley.core.booley_dir import resolve_booley_dir
 
-    resolve_booley_dir(project_root)
+    BooleyPaths.from_ambient(project_root)
     get_agent_settings()
 
 

@@ -31,7 +31,13 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session_paths import session_jobs_dir
 from booley.runtime.worktrees import untracked_common_paths
 from tests import mcp_runner_fake
-from tests.booley_checkouts_support import enter_worktree, isolate_git, main_project, snapshot
+from tests.booley_checkouts_support import (
+    enter_worktree,
+    isolate_git,
+    main_project,
+    snapshot,
+    warm_legacy_booley_cache,
+)
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import findings, run_doctor
 from tests.mcp_tools.reviewer_support import install_agent
@@ -94,13 +100,15 @@ def test_servers_of_different_checkouts_keep_separate_logs(worktree, tmp_path, m
 
 
 @pytest.mark.parametrize("sandbox_like", [False, True], ids=["host", "sandbox"])
-def test_reviewer_writes_evidence_to_main_and_no_review_state(worktree, monkeypatch, sandbox_like):
+def test_reviewer_writes_evidence_to_main_and_no_review_state(
+    worktree, tmp_path, monkeypatch, sandbox_like
+):
     from booley.specialists.reviewer import ReviewerSpecialist
 
     main, tree = worktree
-    if sandbox_like:
-        monkeypatch.setenv("BOOLEY_DIR", str(main))
-        reset_cache()
+    other, env_dir = tmp_path / "other-project", (main if sandbox_like else None)
+    (other / ".booley").mkdir(parents=True)
+    (other / ".booley" / "booley.toml").write_bytes(b"[project]\n")
     (tree / "rtl").mkdir()
     (tree / "rtl/dut.sv").write_bytes(b"module dut; endmodule\n")
     issue = {
@@ -114,17 +122,29 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(worktree, monkeypa
         "disposition": "current",
         "ticket_clause": "Reset clears output",
     }
-    argv = ["--work-dir", str(tree), "--scope", "rtl/dut.sv", "--category", "rtl"]
-    argv += ["--focus", "bugs"]
+    argv = ["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"]
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
-    install_agent(monkeypatch).answer({"issues": [issue]})
+    agent = install_agent(monkeypatch)
+    agent.answer({"issues": [issue]})
+    warm_legacy_booley_cache(other, monkeypatch, env_dir)
     for _ in range(2):
         result = ReviewerSpecialist().execute_cli(argv)
         assert result.exit_code == 0, result.outcome.report_text
         assert "RESULT: REVIEWED WITH FINDINGS" in result.outcome.report_text
     evidence = sorted((main / "reviewer-evidence").glob("*.json"))
     assert len(evidence) == 2
+    fid = result.outcome.detail["issue_list"][0]["finding_id"]
+    verdict = {
+        "finding_id": fid,
+        "verdict": "fixed",
+        "evidence": {"file": "rtl/dut.sv", "line": 1, "reason": "ok"},
+    }
+    agent.answer([{"verdicts": [verdict]}])
+    warm_legacy_booley_cache(other, monkeypatch, env_dir)
+    assert ReviewerSpecialist().execute_cli(["--recheck", str(evidence[0])]).exit_code == 0
+    assert len(sorted((main / "reviewer-evidence").glob("*.json"))) == 3
+    assert not (other / ".booley" / "reviewer-evidence").exists()
     assert not (main / "reviewer-state").exists()
 
 
