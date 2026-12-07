@@ -35,6 +35,7 @@ _SEED = Path("seed.py")
 _SIMULATION_RECORD_STORAGE_TYPES = frozenset(
     {
         "SimulationRecordStore",
+        "SimulatorBundleStore",
         "SimulationRecordRecovery",
         "WorkItemRecovery",
         "SharedBuildRecovery",
@@ -43,6 +44,7 @@ _SIMULATION_RECORD_STORAGE_TYPES = frozenset(
 _SIMULATION_RECORD_STORAGE_OWNERS = frozenset(
     {
         "booley.flows.sim.record.store",
+        "booley.flows.sim.record.bundle_store",
         "booley.flows.sim.record.coordinator",
         "booley.flows.sim.record.inspection",
         "booley.flows.sim.record.run_directory_sweep",
@@ -220,6 +222,12 @@ def test_every_simulation_record_storage_permission_is_a_current_exact_edge(
 def test_simulation_record_storage_types_do_not_escape_their_exact_owners(
     production_source: SourceTreeAnalysis,
 ) -> None:
+    production_modules = {module.name for module in production_source.modules}
+    missing_owners = sorted(_SIMULATION_RECORD_STORAGE_OWNERS - production_modules)
+    assert not missing_owners, (
+        "Simulation Record storage owners missing from production source:\n"
+        + "\n".join(missing_owners)
+    )
     violations = list(production_source.findings(_SIMULATION_RECORD_SCAN))
 
     assert not violations, "Simulation Record storage types escaped their owners:\n" + "\n".join(
@@ -294,6 +302,8 @@ def _resolved_import_from(module: str, is_package: bool, node: ast.ImportFrom) -
 _ESCAPE_SOURCES = (
     "from booley.flows.sim.record.coordinator import SimulationRecordStore\n",
     "from booley.flows.sim.record.coordinator import SimulationRecordStore as Store\n",
+    "from booley.flows.sim.record.bundle_store import SimulatorBundleStore\n",
+    "from booley.flows.sim.record.bundle_store import SharedBuildRecovery\n",
     "import booley.flows.sim.record.coordinator\n"
     "booley.flows.sim.record.coordinator.SimulationRecordRecovery\n",
     "import booley.flows.sim.record.coordinator as coordinator\ncoordinator.WorkItemRecovery\n",
