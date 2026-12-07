@@ -5035,3 +5035,145 @@ def test_synth_baseline_refuses_git_filter_before_build(
     assert expected_cause in outcome.report_text
     assert synth_cli.commands == []
     assert list(temp_root.iterdir()) == []
+
+
+def _setup_synth_reuse_project(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, stealth: bool = False
+) -> tuple[Path, Path, str, list[Path]]:
+    from booley.core.booley_dir import reset_cache
+    from tests.flows.baseline_reuse_helpers import (
+        install_stub_tool_versions,
+        make_versioned_baseline_project,
+    )
+    from tests.flows.test_baseline_worktree import _isolate_tmpdir, _make_baseline_topology_project
+
+    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
+    install_stub_tool_versions(tmp_path, monkeypatch, {"yosys": "Yosys 0.45"})
+    project, revision, rtl_rel = (
+        _make_baseline_topology_project(tmp_path, "stealth-versioned")
+        if stealth
+        else make_versioned_baseline_project(tmp_path)
+    )
+    synth_cli.project = project
+    monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
+    reset_cache()
+    runs: list[Path] = []
+
+    def run(_argv: list[str]) -> SubprocessResult:
+        assert synth_cli.flow is not None
+        active = Path(synth_cli.flow.args.work_dir)
+        runs.append(active)
+        rtl = (active / rtl_rel).read_text(encoding="utf-8")
+        area = 6400.0 if "historical" in rtl else 8000.0
+        cells = 100 if "historical" in rtl else 125
+        return _ok(f"Chip area for top module '\\dut': {area}\nNumber of cells: {cells}\n")
+
+    synth_cli.tool_output = run
+    return temp_root, project, revision, runs
+
+
+@pytest.mark.parametrize("verdict", ["met", "unmet"])
+def test_synth_baseline_reuses_stored_measurement_run(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: str
+) -> None:
+    from booley.measurement.run_document import Verdict
+    from tests.flows.baseline_reuse_helpers import (
+        baseline_payload_from_report,
+        write_stored_baseline_run,
+    )
+
+    temp_root, project, revision, runs = _setup_synth_reuse_project(
+        synth_cli, tmp_path, monkeypatch
+    )
+    fresh = synth_cli.run(
+        "--baseline", revision, "--no-cache", "--report-dir", str(project / "fresh-reports")
+    )
+    assert fresh.exit_code == EXIT_SUCCESS, fresh.report_text
+    assert len(runs) == 2
+    fresh_report = json.loads((project / "fresh-reports/synth_lite.json").read_text("utf-8"))
+    assert f"baseline: {revision[:7]} (fresh)" in fresh.report_text
+    assert fresh_report["baseline"]["reused"] is False
+
+    run_id = f"mrun-synth-{verdict}"
+    write_stored_baseline_run(
+        project,
+        revision,
+        flow="synth",
+        target="lite",
+        identity=fresh_report["baseline_target_identity"],
+        payload=baseline_payload_from_report(fresh_report, flow="synth"),
+        run_id=run_id,
+        verdict=Verdict.MET if verdict == "met" else Verdict.UNMET,
+    )
+
+    runs.clear()
+    dry = synth_cli.run("--baseline", revision, "--dry-run")
+    assert dry.exit_code == EXIT_SUCCESS, dry.report_text
+    assert len(dry.detail["work_units"]) == 1
+    assert any(
+        f"reused from Measurement Run {run_id}" in d for d in dry.detail["planning_disclosures"]
+    )
+    assert list(temp_root.iterdir()) == []
+
+    reused = synth_cli.run("--baseline", revision, "--report-dir", str(project / "reused-reports"))
+    assert reused.exit_code == EXIT_SUCCESS, reused.report_text
+    assert len(runs) == 1
+    assert runs[0].resolve() == project.resolve()
+    assert list(temp_root.iterdir()) == []
+    assert f"baseline: {revision[:7]} (reused from Measurement Run {run_id})" in reused.report_text
+
+    reused_report = json.loads((project / "reused-reports/synth_lite.json").read_text("utf-8"))
+    assert reused_report["baseline"]["reused"] is True
+    assert reused_report["baseline"]["measurement_run_id"] == run_id
+    assert reused_report["baseline"]["area_kge"] == fresh_report["baseline"]["area_kge"]
+    assert reused_report["delta_pct"] == fresh_report["delta_pct"]
+    comp = reused_report["implementation"]["comparison"]
+    assert comp["baseline_reused"] is True
+    assert comp["baseline_measurement_run_id"] == run_id
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "no_cache",
+        "cli_override",
+        "errored_latest",
+        "missing_payload",
+        "toolchain_mismatch",
+        "liberty_mismatch",
+        "corrupt_store",
+        "stealth_mode",
+    ],
+)
+def test_synth_baseline_falls_back_to_fresh_worktree(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    from tests.flows.baseline_reuse_helpers import baseline_payload_from_report, seed_fallback_case
+
+    _, project, revision, runs = _setup_synth_reuse_project(
+        synth_cli, tmp_path, monkeypatch, stealth=(reason == "stealth_mode")
+    )
+    seed = synth_cli.run(
+        "--baseline", revision, "--no-cache", "--report-dir", str(project / "seed")
+    )
+    assert seed.exit_code == EXIT_SUCCESS, seed.report_text
+    seed_report = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
+    extra = seed_fallback_case(
+        project,
+        tmp_path,
+        monkeypatch,
+        commit=revision,
+        flow="synth",
+        target="lite",
+        identity=seed_report["baseline_target_identity"],
+        payload=baseline_payload_from_report(seed_report, flow="synth"),
+        reason=reason,
+    )
+    runs.clear()
+    outcome = synth_cli.run("--baseline", revision, *extra, "--report-dir", str(project / "check"))
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert len(runs) == 2
+    assert f"baseline: {revision[:7]} (fresh)" in outcome.report_text
+    report = json.loads((project / "check/synth_lite.json").read_text("utf-8"))
+    assert report["baseline"]["reused"] is False
+    assert report["baseline"]["measurement_run_id"] is None
