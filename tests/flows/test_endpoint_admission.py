@@ -30,7 +30,7 @@ from booley.flows.endpoint_state import EndpointState
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.runtime import job_slots, resource_history
+from booley.runtime import admission_db, job_slots, resource_history
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EndpointOutcome,
@@ -1684,3 +1684,36 @@ def test_a_queued_job_is_planned_again_from_the_history(
                 reservation_mb is None,
             )
             assert context.memory_warning == warning
+
+
+def test_inherited_slot_env_bypasses_sizing_and_sqlite_admission(
+    memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC5: non-inherited run uses SQLite admission.db; INHERITED_SLOT_ENV bypasses sizing and admission."""
+    from booley.flows import memory_admission
+
+    # First prove a non-inherited run touches SQLite admission.db.
+    flow = AsicSynthesizeFlow()
+    db_path = admission_db.admission_db_path(memory_runtime)
+    with AdmissionGate(flow, _selection_prepared(flow, runtime)).enter() as context:
+        assert context is not None
+        assert db_path.is_file()
+
+    # Now use a fresh slots directory with INHERITED_SLOT_ENV set: neither sizing nor SlotStore runs.
+    fresh_slots = runtime / "inherited-slots"
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(fresh_slots))
+    monkeypatch.setenv(
+        job_slots.INHERITED_SLOT_ENV, "memory/h-p0-s0000000001-0000000001-0000000000000000001.json"
+    )
+    _forbid_slot_store(monkeypatch, "inherited slot must bypass SQLite admission")
+    monkeypatch.setattr(
+        memory_admission,
+        "measure_memory_claim",
+        lambda *_args, **_kwargs: pytest.fail("inherited slot must bypass memory sizing"),
+    )
+    with AdmissionGate(flow, _selection_prepared(flow, runtime)).enter() as context:
+        assert context.mode == "unmanaged"
+        assert context.slot_store is None
+        assert context.outer_token is None
+        assert context.memory_sizing is None
+    assert not (fresh_slots / admission_db.DB_FILENAME).exists()

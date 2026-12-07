@@ -1161,19 +1161,17 @@ def _wait_until(predicate, timeout: float = _PARALLEL_SYNC_TIMEOUT_S) -> None:
 
 
 def _remove_slot_entry(slots: SlotStore, token: SlotToken) -> None:
-    """Remove *token*'s entry the way a reaper does, one pass after another.
+    """Remove *token*'s row from the SQLite admission store as a reaper would."""
+    from booley.runtime import admission_db
 
-    Each pass takes the lease gate and removes through the store's own
-    bounded entry removal, so a concurrent reader's Windows sharing
-    violation is retried like a real reap (#3982). A pass that cannot take
-    the gate (a renewal holds it through its ~1.1 s read/replace retries)
-    or exhausts the removal bound is retried on the next pass, until
-    ``_PARALLEL_SYNC_TIMEOUT_S``.
-    """
+    db_path = admission_db.slots_db_path(slots.root)
 
     def removed() -> bool:
-        with slots._lease_gate(token) as acquired:  # Private: a real reap path, no public removal
-            return acquired and slots._unlink_entry(token.path)
+        if not db_path.is_file():
+            return True
+        with admission_db.open_write(db_path) as conn:
+            conn.execute("DELETE FROM claims WHERE lease_id = ?", (token.lease_id,))
+        return True
 
     _wait_until(removed, timeout=_PARALLEL_SYNC_TIMEOUT_S)
 

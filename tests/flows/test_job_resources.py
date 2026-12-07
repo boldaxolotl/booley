@@ -866,6 +866,15 @@ def test_other_jobs_are_holders_from_another_process(tmp_path, monkeypatch):
     monkeypatch.undo()
     store.release(token)
 
+    # Corrupt admission.db returns None (unknown) rather than falsely reporting solo=True.
+    from booley.runtime import admission_db
+
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "corrupt-slots"))
+    bad_db = admission_db.slots_db_path(tmp_path / "corrupt-slots")
+    bad_db.parent.mkdir(parents=True, exist_ok=True)
+    bad_db.write_bytes(b"not-a-sqlite-database")
+    assert holders() is None
+
 
 def _label_seen(flow_object, method: str, *args: Any) -> job_resources.ResourceLabel | None:
     # Private seam: a built-in Flow labels its command only inside its run step,
