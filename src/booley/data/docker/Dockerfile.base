@@ -631,8 +631,12 @@ RUN python -I /usr/local/libexec/booley/base_package_inventory.py validate \
         /usr/local/share/booley/base-package-inventory.json
 
 ARG BOOLEY_BASE_CONTRACT=unknown
+ARG BOOLEY_IMAGE_SCHEMA=unknown
+ARG BOOLEY_IMAGE_INPUT_HASH=unknown
 LABEL org.opencontainers.image.source=https://github.com/boldaxolotl/booley \
       io.booley.runtime-base.contract=${BOOLEY_BASE_CONTRACT} \
+      io.booley.image.schema=${BOOLEY_IMAGE_SCHEMA} \
+      io.booley.image.input-hash=${BOOLEY_IMAGE_INPUT_HASH} \
       io.booley.runtime-base.package-inventory=/usr/local/share/booley/base-package-inventory.json \
       io.booley.openroad.source-revision=${OPENROAD_SOURCE_REF} \
       io.booley.openroad.builder-artifact=docker.io/openroad/ubuntu26.04@sha256:c3185708e2f1cdb4fed9fb4d84d2882d36a1f1f6af90959ceb07dcb7416fe49d \

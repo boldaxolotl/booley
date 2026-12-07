@@ -329,6 +329,13 @@ RUN riscv-none-elf-gcc --version >/dev/null \
 # Marks the image variant so utility scripts and Doctor can detect the RISC-V flavour.
 ENV BOOLEY_SANDBOX_FLAVOR=riscv
 
+ARG BOOLEY_IMAGE_SCHEMA=unknown
+ARG BOOLEY_IMAGE_INPUT_HASH=unknown
+ARG BOOLEY_IMAGE_PARENT_ID=unknown
+LABEL io.booley.image.schema=${BOOLEY_IMAGE_SCHEMA} \
+      io.booley.image.input-hash=${BOOLEY_IMAGE_INPUT_HASH} \
+      io.booley.image.parent-id=${BOOLEY_IMAGE_PARENT_ID}
+
 # Restore the base image's runtime user/workdir.
 USER agent
 WORKDIR /work

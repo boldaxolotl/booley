@@ -149,9 +149,14 @@ echo ">>> Acquiring Bootstrap-owned EDA/runtime base..."
 PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.images.host_base_acquisition \
   --repo "$BOOLEY_ROOT" "${BASE_REFRESH[@]}" --required-gib 10
 RUNTIME_BASE_ID="$(docker image inspect booley-runtime-base:local --format '{{.Id}}')"
+STANDARD_INPUT_HASH="$(PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.images.image_contract \
+  --repo "$BOOLEY_ROOT" --layer standard-substrate --parent-id "$RUNTIME_BASE_ID")"
 
 echo ">>> Building standard tool substrate..."
 run_docker_build 10 booley-sandbox-standard-substrate:local docker build "$@" \
+  --build-arg "BOOLEY_IMAGE_SCHEMA=1" \
+  --build-arg "BOOLEY_IMAGE_INPUT_HASH=$STANDARD_INPUT_HASH" \
+  --build-arg "BOOLEY_IMAGE_PARENT_ID=$RUNTIME_BASE_ID" \
   --label "io.booley.provenance.schema=3" \
   --label "io.booley.artifact.role=standard-substrate" \
   --label "io.booley.artifact.effective-inputs=$STANDARD_INPUTS" \
@@ -159,13 +164,23 @@ run_docker_build 10 booley-sandbox-standard-substrate:local docker build "$@" \
   --label "io.booley.build.parent-artifact-kind=local-image-id" \
   --label "io.booley.build.parent-artifact=$RUNTIME_BASE_ID" \
   --label "io.booley.build.origin=local" \
+  --label "io.booley.image.schema=1" \
+  --label "io.booley.image.input-hash=$STANDARD_INPUT_HASH" \
+  --label "io.booley.image.parent-id=$RUNTIME_BASE_ID" \
   --build-context booley-runtime-base=docker-image://booley-runtime-base:local \
   -t booley-sandbox-standard-substrate:local \
   -f "$SCRIPT_DIR/Dockerfile.substrate" "$BOOLEY_ROOT"
 STANDARD_ID="$(docker image inspect booley-sandbox-standard-substrate:local --format '{{.Id}}')"
+OVERLAY_INPUT_HASH="$(PYTHONPATH="$BOOLEY_ROOT/src" "$PYBUILD" -P -m booley.runtime.images.image_contract \
+  --repo "$BOOLEY_ROOT" --layer wheel-overlay --flavor standard --parent-id "$STANDARD_ID" \
+  --wheel-source-fingerprint "$WHEEL_SOURCE_FINGERPRINT")"
 
 echo ">>> Building booley-sandbox wheel overlay..."
 run_docker_build 10 booley-sandbox docker build "${BUILD_METADATA_ARGS[@]}" "$@" \
+  --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=$WHEEL_SOURCE_FINGERPRINT" \
+  --build-arg "BOOLEY_IMAGE_SCHEMA=1" \
+  --build-arg "BOOLEY_IMAGE_INPUT_HASH=$OVERLAY_INPUT_HASH" \
+  --build-arg "BOOLEY_IMAGE_PARENT_ID=$STANDARD_ID" \
   --label "io.booley.provenance.schema=3" \
   --label "io.booley.artifact.role=wheel-overlay" \
   --label "io.booley.artifact.effective-inputs=$WHEEL_SOURCE_FINGERPRINT" \
@@ -178,6 +193,9 @@ run_docker_build 10 booley-sandbox docker build "${BUILD_METADATA_ARGS[@]}" "$@"
   --label "io.booley.build.parent-artifact-kind=local-image-id" \
   --label "io.booley.build.parent-artifact=$STANDARD_ID" \
   --label "io.booley.build.origin=local" \
+  --label "io.booley.image.schema=1" \
+  --label "io.booley.image.input-hash=$OVERLAY_INPUT_HASH" \
+  --label "io.booley.image.parent-id=$STANDARD_ID" \
   --build-context booley-substrate=docker-image://booley-sandbox-standard-substrate:local \
   -t booley-sandbox -f "$SCRIPT_DIR/Dockerfile.wheel" "$BOOLEY_ROOT"
 echo "✓ booley-sandbox image built successfully"

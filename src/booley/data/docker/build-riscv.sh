@@ -52,7 +52,12 @@ run_docker_build() {
 }
 
 echo ">>> Building RISC-V tool substrate..."
+RISCV_INPUT_HASH="$(PYTHONPATH="$BOOLEY_ROOT/src" "$FP_PY" -P -m booley.runtime.images.image_contract \
+  --repo "$BOOLEY_ROOT" --layer riscv-substrate --parent-id "$STANDARD_ID")"
 run_docker_build 10 booley-sandbox-riscv-substrate:local docker build "$@" \
+  --build-arg "BOOLEY_IMAGE_SCHEMA=1" \
+  --build-arg "BOOLEY_IMAGE_INPUT_HASH=$RISCV_INPUT_HASH" \
+  --build-arg "BOOLEY_IMAGE_PARENT_ID=$STANDARD_ID" \
   --label "io.booley.provenance.schema=3" \
   --label "io.booley.artifact.role=riscv-substrate" \
   --label "io.booley.artifact.effective-inputs=$RECIPE_FINGERPRINT" \
@@ -60,10 +65,16 @@ run_docker_build 10 booley-sandbox-riscv-substrate:local docker build "$@" \
   --label "io.booley.build.parent-artifact-kind=local-image-id" \
   --label "io.booley.build.parent-artifact=$STANDARD_ID" \
   --label "io.booley.build.origin=local" \
+  --label "io.booley.image.schema=1" \
+  --label "io.booley.image.input-hash=$RISCV_INPUT_HASH" \
+  --label "io.booley.image.parent-id=$STANDARD_ID" \
   --build-context booley-standard-substrate=docker-image://booley-sandbox-standard-substrate:local \
   -t booley-sandbox-riscv-substrate:local \
   -f "$SCRIPT_DIR/Dockerfile.riscv" "$SCRIPT_DIR"
 RISCV_ID="$(docker image inspect booley-sandbox-riscv-substrate:local --format '{{.Id}}')"
+OVERLAY_INPUT_HASH="$(PYTHONPATH="$BOOLEY_ROOT/src" "$FP_PY" -P -m booley.runtime.images.image_contract \
+  --repo "$BOOLEY_ROOT" --layer wheel-overlay --flavor riscv --parent-id "$RISCV_ID" \
+  --wheel-source-fingerprint "$WHEEL_SOURCE_FINGERPRINT")"
 OVERLAY_RECIPE="$(PYTHONPATH="$BOOLEY_ROOT/src" "$FP_PY" -P -c \
   'import sys; from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path(sys.argv[1]),)))' \
   "$SCRIPT_DIR/Dockerfile.wheel")"
@@ -85,7 +96,11 @@ run_docker_build 10 booley-sandbox-riscv docker build "$@" \
   --build-arg "BOOLEY_SOURCE_REVISION=$(git -C "$BOOLEY_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)" \
   --build-arg "BOOLEY_SOURCE_UPDATED_AT=$(git -C "$BOOLEY_ROOT" log -1 --format=%cI HEAD 2>/dev/null || echo unknown)" \
   --build-arg "BOOLEY_PAYLOAD_FINGERPRINT=$WHEEL_SOURCE_FINGERPRINT" \
+  --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=$WHEEL_SOURCE_FINGERPRINT" \
   --build-arg "BOOLEY_WHEEL_SHA256=$WHEEL_SHA256" \
+  --build-arg "BOOLEY_IMAGE_SCHEMA=1" \
+  --build-arg "BOOLEY_IMAGE_INPUT_HASH=$OVERLAY_INPUT_HASH" \
+  --build-arg "BOOLEY_IMAGE_PARENT_ID=$RISCV_ID" \
   --label "io.booley.provenance.schema=3" \
   --label "io.booley.artifact.role=wheel-overlay" \
   --label "io.booley.artifact.effective-inputs=$WHEEL_SOURCE_FINGERPRINT" \
@@ -98,6 +113,9 @@ run_docker_build 10 booley-sandbox-riscv docker build "$@" \
   --label "io.booley.build.parent-artifact-kind=local-image-id" \
   --label "io.booley.build.parent-artifact=$RISCV_ID" \
   --label "io.booley.build.origin=local" \
+  --label "io.booley.image.schema=1" \
+  --label "io.booley.image.input-hash=$OVERLAY_INPUT_HASH" \
+  --label "io.booley.image.parent-id=$RISCV_ID" \
   --build-context booley-substrate=docker-image://booley-sandbox-riscv-substrate:local \
   -t booley-sandbox-riscv -f "$SCRIPT_DIR/Dockerfile.wheel" "$BOOLEY_ROOT"
 echo "✓ booley-sandbox-riscv image built successfully"

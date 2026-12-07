@@ -788,9 +788,18 @@ def test_riscv_tooling_builds_on_the_runtime_base_ubuntu_digest() -> None:
 
 
 def test_no_workflow_overrides_a_riscv_tooling_build_argument() -> None:
-    """A --build-arg would change the tooling without changing its key."""
+    """A --build-arg on the riscv-tooling stage would change tooling without changing its key."""
     riscv = (_DOCKER_DIR / "Dockerfile.riscv").read_text(encoding="utf-8")
-    tooling_arguments = set(re.findall(r"^ARG ([A-Z0-9_]+)=", riscv, re.MULTILINE))
+    tooling_stage = next(
+        ref.stage
+        for ref in dockerfile_syntax.from_references(riscv)
+        if ref.alias == "riscv-tooling"
+    )
+    tooling_arguments = {
+        arg.name
+        for arg in dockerfile_syntax.build_arguments(riscv)
+        if arg.stage in {None, tooling_stage} and arg.default is not None
+    }
     assert tooling_arguments
 
     for path in [*Path(".github/workflows").glob("*.yml"), _DOCKER_DIR / "build-riscv.sh"]:
@@ -1258,3 +1267,55 @@ def test_riscv_xpack_install_aborts_on_missing_python_subdir_or_dangling_symlink
         tarball = case / "xpack.tar.gz"
         _write_xpack_fixture(tarball, gcc_version, **kwargs)
         assert _run_xpack_install(text, release, tarball, case / "opt", case / "dl.tar.gz") != 0
+
+
+def test_sandbox_dockerfiles_declare_schema_v1_labels() -> None:
+    """Each shipped Dockerfile declares schema-1 ARGs/LABELs in its final stage after the last RUN."""
+    for name, has_parent in (
+        ("Dockerfile.base", False),
+        ("Dockerfile.substrate", True),
+        ("Dockerfile.riscv", True),
+        ("Dockerfile.wheel", True),
+    ):
+        text = (_DOCKER_DIR / name).read_text(encoding="utf-8")
+        final_stage = dockerfile_syntax.from_references(text)[-1].stage
+        final_args = {
+            arg.name: arg.default
+            for arg in dockerfile_syntax.build_arguments(text)
+            if arg.stage == final_stage
+        }
+        assert final_args.get("BOOLEY_IMAGE_SCHEMA") == "unknown", name
+        assert final_args.get("BOOLEY_IMAGE_INPUT_HASH") == "unknown", name
+        assert ("BOOLEY_IMAGE_PARENT_ID" in final_args) is has_parent, name
+        if has_parent:
+            assert final_args["BOOLEY_IMAGE_PARENT_ID"] == "unknown", name
+        instructions = logical_instructions(text)
+        last_run = max(item.last_line for item in instructions if item.keyword == "RUN")
+        tail_labels = " ".join(
+            item.value for item in instructions if item.keyword == "LABEL" and item.line > last_run
+        )
+        assert "io.booley.image.schema=${BOOLEY_IMAGE_SCHEMA}" in tail_labels, name
+        assert "io.booley.image.input-hash=${BOOLEY_IMAGE_INPUT_HASH}" in tail_labels, name
+        assert ("io.booley.image.parent-id=" in tail_labels) is has_parent, name
+        if has_parent:
+            assert "io.booley.image.parent-id=${BOOLEY_IMAGE_PARENT_ID}" in tail_labels, name
+        if name == "Dockerfile.wheel":
+            assert final_args.get("BOOLEY_WHEEL_SOURCE_FINGERPRINT") == "unknown"
+            all_labels = " ".join(item.value for item in instructions if item.keyword == "LABEL")
+            assert (
+                "io.booley.wheel.source-fingerprint=${BOOLEY_WHEEL_SOURCE_FINGERPRINT}"
+                in all_labels
+            )
+            assert "io.booley.wheel.sha256=${BOOLEY_WHEEL_SHA256}" in all_labels
+        if name == "Dockerfile.riscv":
+            tooling_stage = next(
+                ref.stage
+                for ref in dockerfile_syntax.from_references(text)
+                if ref.alias == "riscv-tooling"
+            )
+            tooling_names = {
+                arg.name
+                for arg in dockerfile_syntax.build_arguments(text)
+                if arg.stage == tooling_stage
+            }
+            assert not any(arg.startswith("BOOLEY_IMAGE_") for arg in tooling_names)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
 import re
 import stat
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
@@ -685,3 +687,183 @@ def plan_project_purge(
         removable_volumes=tuple(rem_vols),
         retained_in_use_volumes=tuple(keep_vols),
     )
+
+
+_WHEEL_OVERLAY_CONTEXT_PATHS = (
+    ".github/scripts/validate_installed_artifact.py",
+    "crates/bwave/Cargo.toml",
+    "crates/bwave/Cargo.lock",
+    "crates/bwave/src",
+    "crates/bwave/schema",
+    "crates/bwave/docs",
+    "crates/bwave/vendor",
+)
+_SHIPPED_LAYER_RECIPES: Mapping[ImageLayer, tuple[str, SandboxFlavor, tuple[str, ...]]] = {
+    ImageLayer.RUNTIME_BASE: (
+        "src/booley/data/docker/Dockerfile.base",
+        SandboxFlavor.STANDARD,
+        (),
+    ),
+    ImageLayer.STANDARD_SUBSTRATE: (
+        "src/booley/data/docker/Dockerfile.substrate",
+        SandboxFlavor.STANDARD,
+        ("src/booley/data/edalize/verible.py",),
+    ),
+    ImageLayer.RISCV_SUBSTRATE: (
+        "src/booley/data/docker/Dockerfile.riscv",
+        SandboxFlavor.RISCV,
+        (),
+    ),
+    ImageLayer.WHEEL_OVERLAY: (
+        "src/booley/data/docker/Dockerfile.wheel",
+        SandboxFlavor.STANDARD,
+        _WHEEL_OVERLAY_CONTEXT_PATHS,
+    ),
+}
+
+
+def _repo_file_digest(repo: Path, resolved_root: Path, relative: str) -> str:
+    key = _context_key(relative)
+    path = repo.joinpath(*PurePosixPath(key).parts)
+    try:
+        st = path.lstat()
+        _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {path}")
+        _check(stat.S_ISREG(st.st_mode), f"non-regular entry not allowed: {path}")
+        _check(path.resolve(strict=True).is_relative_to(resolved_root), f"escapes root: {path}")
+        return file_sha256(path)
+    except OSError as exc:
+        raise ImageContractError(f"repo file error ({key}): {exc}") from exc
+
+
+def _repo_path_digests(
+    repo: Path, resolved_root: Path, relative_paths: Sequence[str]
+) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for relative in relative_paths:
+        key = _context_key(relative)
+        path = repo.joinpath(*PurePosixPath(key).parts)
+        try:
+            st = path.lstat()
+            _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {path}")
+            if stat.S_ISDIR(st.st_mode):
+                _walk_context_dir(path, repo, resolved_root, digests)
+            else:
+                digests[key] = _repo_file_digest(repo, resolved_root, key)
+        except OSError as exc:
+            raise ImageContractError(f"repo path error ({key}): {exc}") from exc
+    return dict(sorted(digests.items()))
+
+
+def _runtime_base_context_digests(repo: Path, resolved_root: Path) -> dict[str, str]:
+    from booley.runtime.images import docker_base_contract
+
+    digests: dict[str, str] = {}
+    try:
+        for path in docker_base_contract.input_paths(repo):
+            st = path.lstat()
+            _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {path}")
+            resolved = path.resolve(strict=True)
+            _check(resolved.is_relative_to(resolved_root), f"stable-base escapes root: {path}")
+            rel = _context_key(resolved.relative_to(resolved_root).as_posix())
+            if rel != "src/booley/data/docker/Dockerfile.base":
+                payload = docker_base_contract.contract_contents(rel, resolved.read_bytes())
+                digests[rel] = hashlib.sha256(payload).hexdigest()
+    except (OSError, ValueError) as exc:
+        raise ImageContractError(f"stable-base inputs error: {exc}") from exc
+    return dict(sorted(digests.items()))
+
+
+def _validate_shipped_tooling_pins(
+    layer: ImageLayer, tooling_pins: Mapping[str, str]
+) -> dict[str, str]:
+    if not tooling_pins:
+        return {}
+    _check(layer is ImageLayer.RISCV_SUBSTRATE, f"{layer.value} forbids tooling_pins")
+    for key, value in tooling_pins.items():
+        if key == "riscv-tooling":
+            _check(
+                parse_parent_id(value).kind is ParentIdKind.REGISTRY_DIGEST,
+                f"riscv-tooling pin must be a canonical registry digest: {value!r}",
+            )
+    return dict(sorted(tooling_pins.items()))
+
+
+def repo_layer_inputs(
+    repo: Path,
+    layer: ImageLayer,
+    *,
+    flavor: SandboxFlavor | None = None,
+    parent_id: str | None = None,
+    wheel_source_fingerprint: str | None = None,
+    tooling_pins: Mapping[str, str] | None = None,
+) -> LayerInputs:
+    """Build canonical schema-1 ``LayerInputs`` for one shipped Sandbox Image layer."""
+    try:
+        st = repo.lstat()
+        _check(not _is_link_or_junction(st) and stat.S_ISDIR(st.st_mode), f"invalid repo: {repo}")
+        resolved_root = repo.resolve(strict=True)
+    except OSError as exc:
+        raise ImageContractError(f"invalid repo path {repo}: {exc}") from exc
+    spec = _SHIPPED_LAYER_RECIPES.get(layer)
+    if spec is None:
+        raise ImageContractError(f"unsupported shipped layer: {layer.value}")
+    dockerfile_rel, default_flavor, context_paths = spec
+    pins = _validate_shipped_tooling_pins(layer, tooling_pins or {})
+    ctx = (
+        _runtime_base_context_digests(repo, resolved_root)
+        if layer is ImageLayer.RUNTIME_BASE
+        else _repo_path_digests(repo, resolved_root, context_paths)
+    )
+    inputs = LayerInputs(
+        layer=layer,
+        flavor=flavor or default_flavor,
+        dockerfile_sha256=_repo_file_digest(repo, resolved_root, dockerfile_rel),
+        context_file_digests=ctx,
+        parent_id=parent_id,
+        tooling_pins=pins,
+        wheel_source_fingerprint=wheel_source_fingerprint,
+    )
+    compute_input_hash(inputs)
+    return inputs
+
+
+def _parse_tooling_pins(raw: Sequence[str]) -> dict[str, str]:
+    pins: dict[str, str] = {}
+    for item in raw:
+        key, sep, value = item.partition("=")
+        ok = bool(sep and key and value) and key == key.strip() and value == value.strip()
+        _check(ok and key not in pins, f"invalid or duplicate --tooling-pin: {item!r}")
+        pins[key] = value
+    return pins
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint printing the canonical schema-1 ``io.booley.image.input-hash``."""
+    parser = argparse.ArgumentParser(description="Compute schema-1 Sandbox Image input hash.")
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument(
+        "--layer", choices=tuple(item.value for item in _SHIPPED_LAYER_RECIPES), required=True
+    )
+    parser.add_argument("--flavor", choices=tuple(item.value for item in SandboxFlavor))
+    parser.add_argument("--parent-id")
+    parser.add_argument("--wheel-source-fingerprint")
+    parser.add_argument("--tooling-pin", action="append", default=[])
+    args = parser.parse_args(argv)
+    try:
+        inputs = repo_layer_inputs(
+            args.repo,
+            ImageLayer(args.layer),
+            flavor=SandboxFlavor(args.flavor) if args.flavor else None,
+            parent_id=args.parent_id,
+            wheel_source_fingerprint=args.wheel_source_fingerprint,
+            tooling_pins=_parse_tooling_pins(args.tooling_pin),
+        )
+        print(compute_input_hash(inputs))
+    except ImageContractError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

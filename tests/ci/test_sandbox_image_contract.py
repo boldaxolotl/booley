@@ -615,3 +615,107 @@ def test_consumers_probe_contract_tag_before_main(
     assert refs[0] == c_ref and (m_ref in refs) is fb
     fail = rc != 0 and not any(x.startswith("image=") for x in lines)
     assert fail if bad else (rc == 0 and f"image={repo}@{want}" in lines)
+
+
+def _kv_lines(value: object) -> dict[str, str]:
+    pairs: dict[str, str] = {}
+    for line in _lines(value):
+        if "=" in line:
+            k, v = line.split("=", 1)
+            pairs[k] = v
+    return pairs
+
+
+def _assert_schema_v1_with(
+    step_with: dict[str, Any], *, has_parent: bool, is_wheel: bool = False
+) -> None:
+    args = _kv_lines(step_with.get("build-args"))
+    labels = _kv_lines(step_with.get("labels"))
+    assert args.get("BOOLEY_IMAGE_SCHEMA") == "1" and args.get("BOOLEY_IMAGE_INPUT_HASH")
+    assert ("BOOLEY_IMAGE_PARENT_ID" in args) is has_parent
+    assert labels.get("io.booley.provenance.schema") == "3"
+    assert labels.get("io.booley.image.schema") == "1"
+    assert labels.get("io.booley.image.input-hash") == args["BOOLEY_IMAGE_INPUT_HASH"]
+    assert ("io.booley.image.parent-id" in labels) is has_parent
+    if has_parent:
+        assert labels["io.booley.image.parent-id"] == args["BOOLEY_IMAGE_PARENT_ID"]
+    if is_wheel:
+        assert args.get("BOOLEY_WHEEL_SOURCE_FINGERPRINT")
+
+
+def test_publish_and_candidate_builds_emit_schema_v1_contract() -> None:
+    """Publish and candidate workflows emit schema-1 build args/labels and verify them."""
+    base_wf = _workflow("docker-base-publish.yml")
+    _assert_schema_v1_with(
+        _step_by_id(base_wf, "build-publish-smoke", "build")["with"], has_parent=False
+    )
+    verify_run = str(
+        _named_step(
+            "docker-base-publish.yml",
+            "build-publish-smoke",
+            "Verify exact published base compatibility and tools",
+        )["run"]
+    )
+    assert "decode_docker_image_contract" in verify_run
+
+    pub_wf = _workflow("docker-publish.yml")
+    _assert_schema_v1_with(
+        _step_by_id(pub_wf, "runtime-base", "candidate-build")["with"], has_parent=False
+    )
+    for job in ("build-and-push", "build-and-push-riscv"):
+        _assert_schema_v1_with(_step_by_id(pub_wf, job, "substrate")["with"], has_parent=True)
+        _assert_schema_v1_with(
+            _step_by_id(pub_wf, job, "build")["with"], has_parent=True, is_wheel=True
+        )
+
+    for job, step_name, flavor in (
+        (
+            "standard-image-contract",
+            "Validate provenance, runtime, size, and resources",
+            "standard",
+        ),
+        ("riscv-image-contract", "Validate exact RISC-V candidate", "riscv"),
+    ):
+        run_text = str(_named_step("docker-publish.yml", job, step_name)["run"])
+        for flag in ("--expected-input-hash", f"--expected-flavor {flavor}", "--expected-version"):
+            assert flag in run_text, (job, flag)
+
+    for wf_name, job in (
+        ("test.yml", "bwave-smoke"),
+        ("test.yml", "riscv-image"),
+        ("picorv32-demo.yml", "demo-contract"),
+    ):
+        local_base = _kv_lines(
+            _named_step(wf_name, job, "Build changed stable runtime base locally")["with"].get(
+                "build-args"
+            )
+        )
+        assert local_base.get("BOOLEY_IMAGE_SCHEMA") == "1" and local_base.get(
+            "BOOLEY_IMAGE_INPUT_HASH"
+        )
+        assert "BOOLEY_IMAGE_PARENT_ID" not in local_base
+        changed_sub = str(
+            _named_step(wf_name, job, "Build candidate from changed stable base")["run"]
+        )
+        for arg in (
+            "BOOLEY_IMAGE_SCHEMA=1",
+            "BOOLEY_IMAGE_INPUT_HASH=",
+            "BOOLEY_IMAGE_PARENT_ID=",
+        ):
+            assert arg in changed_sub, (wf_name, job, arg)
+        pub_sub = _kv_lines(
+            _named_step(wf_name, job, "Build candidate from published stable base")["with"].get(
+                "build-args"
+            )
+        )
+        assert pub_sub.get("BOOLEY_IMAGE_SCHEMA") == "1" and pub_sub.get("BOOLEY_IMAGE_INPUT_HASH")
+        assert pub_sub.get("BOOLEY_IMAGE_PARENT_ID")
+
+    wheel_run = str(_named_step("test.yml", "bwave-smoke", "Build standard wheel overlay")["run"])
+    for arg in (
+        "BOOLEY_WHEEL_SOURCE_FINGERPRINT=",
+        "BOOLEY_IMAGE_SCHEMA=1",
+        "BOOLEY_IMAGE_INPUT_HASH=",
+        "BOOLEY_IMAGE_PARENT_ID=",
+    ):
+        assert arg in wheel_run, arg

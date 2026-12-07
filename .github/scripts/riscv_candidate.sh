@@ -40,9 +40,25 @@ resolve_tooling() {
 # The substrate exports as zstd level 1: BuildKit gzips single-threaded, which
 # took 1-2 min for the tooling layer.
 build_tool_substrate() {
+  local tooling_context="$1"
+  local standard_id
+  standard_id="$(docker image inspect booley-standard-substrate:ci --format '{{.Id}}')"
+  local -a pin_args=()
+  local -a ctx_args=()
+  if [[ -n "${tooling_context}" ]]; then
+    local tooling_ref="${tooling_context#docker-image://}"
+    pin_args=(--tooling-pin "riscv-tooling=${tooling_ref}")
+    ctx_args=(--build-context "riscv-tooling=${tooling_context}")
+  fi
+  local input_hash
+  input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+    --repo . --layer riscv-substrate --parent-id "${standard_id}" "${pin_args[@]}")"
   docker buildx build --builder default \
     --output type=image,name=booley-riscv-substrate:ci,compression=zstd,compression-level=1 \
-    "$@" \
+    "${ctx_args[@]}" \
+    --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+    --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+    --build-arg "BOOLEY_IMAGE_PARENT_ID=${standard_id}" \
     --file src/booley/data/docker/Dockerfile.riscv \
     --build-context booley-standard-substrate=docker-image://booley-standard-substrate:ci .
 }
@@ -55,7 +71,7 @@ build_candidate() {
   if test "${TOOLING_SOURCE}" = registry; then
     # The published digest replaces the same-named stage.
     local build_status=0
-    build_tool_substrate --build-context "riscv-tooling=${TOOLING_CONTEXT}" || build_status=$?
+    build_tool_substrate "${TOOLING_CONTEXT}" || build_status=$?
     # Quick compatibility check of the published tooling against this
     # candidate's substrate: the contract's [riscv] probes, including the
     # shared-library closure of every host ELF.
@@ -79,13 +95,23 @@ build_candidate() {
       echo "::warning::Published RISC-V tooling ${TOOLING_CONTEXT} failed: ${detail}; building the tooling stage locally."
       python .github/scripts/riscv_tooling.py fallback \
         --record "${tooling_record}" --detail "${detail}"
-      build_tool_substrate
+      build_tool_substrate ""
     fi
   else
-    build_tool_substrate
+    build_tool_substrate ""
   fi
 
+  local riscv_id wheel_source overlay_input_hash
+  riscv_id="$(docker image inspect booley-riscv-substrate:ci --format '{{.Id}}')"
+  wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+  overlay_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+    --repo . --layer wheel-overlay --flavor riscv --parent-id "${riscv_id}" \
+    --wheel-source-fingerprint "${wheel_source}")"
   docker buildx build --builder default --load \
+    --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=${wheel_source}" \
+    --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+    --build-arg "BOOLEY_IMAGE_INPUT_HASH=${overlay_input_hash}" \
+    --build-arg "BOOLEY_IMAGE_PARENT_ID=${riscv_id}" \
     --file src/booley/data/docker/Dockerfile.wheel \
     --tag booley-riscv-test \
     --build-context booley-substrate=docker-image://booley-riscv-substrate:ci .

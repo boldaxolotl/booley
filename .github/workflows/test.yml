@@ -1254,7 +1254,10 @@ jobs:
         run: |
           python .github/scripts/docker_base_contract.py \
             --repo . --github-output "${GITHUB_OUTPUT}"
-          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+          {
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "image_input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Select compatible stable runtime base
         id: runtime-base
@@ -1283,6 +1286,8 @@ jobs:
             BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
             BOOLEY_BASE_CONTRACT=${{ steps.base-contract.outputs.contract }}
             BOOLEY_BASE_BUILT_AT=${{ steps.base-contract.outputs.built_at }}
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.base-contract.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
 
       # The default daemon-backed builder can consume the locally loaded base
@@ -1292,7 +1297,12 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
+          parent_id="$(docker image inspect booley-runtime-base:ci --format '{{.Id}}')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${parent_id}")"
           docker buildx build --builder default --load \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.substrate \
             --tag booley-standard-substrate:ci \
             --build-context booley-runtime-base=docker-image://booley-runtime-base:ci . \
@@ -1306,6 +1316,16 @@ jobs:
           path: ${{ runner.temp }}/stable-base-build.log
           if-no-files-found: warn
 
+      - name: Compute standard substrate schema-1 input hash
+        id: substrate-contract
+        if: steps.runtime-base.outputs.build != 'true'
+        shell: bash
+        env:
+          RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
+        run: >-
+          echo "input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract
+          --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")" >> "${GITHUB_OUTPUT}"
+
       # Load into the local docker store (not push) so `docker run` below works.
       # Every validation context may restore the trusted main-branch cache, but
       # only a push to main may replace that shared scope.
@@ -1317,6 +1337,10 @@ jobs:
           file: src/booley/data/docker/Dockerfile.substrate
           build-contexts: |
             booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
+          build-args: |
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.substrate-contract.outputs.input_hash }}
+            BOOLEY_IMAGE_PARENT_ID=${{ steps.runtime-base.outputs.image }}
           load: true
           tags: booley-standard-substrate:ci
           cache-from: type=gha,scope=sandbox-substrate
@@ -1327,7 +1351,14 @@ jobs:
       - name: Build standard wheel overlay
         shell: bash
         run: |
+          parent_id="$(docker image inspect booley-standard-substrate:ci --format '{{.Id}}')"
+          wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer wheel-overlay --flavor standard --parent-id "${parent_id}" --wheel-source-fingerprint "${wheel_source}")"
           docker buildx build --builder default --load \
+            --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=${wheel_source}" \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.wheel \
             --tag booley-test \
             --build-context booley-substrate=docker-image://booley-standard-substrate:ci .
@@ -1912,7 +1943,10 @@ jobs:
         run: |
           python .github/scripts/docker_base_contract.py \
             --repo . --github-output "${GITHUB_OUTPUT}"
-          echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
+          {
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "image_input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Select compatible stable runtime base
         id: runtime-base
@@ -1936,16 +1970,33 @@ jobs:
             BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
             BOOLEY_BASE_CONTRACT=${{ steps.base-contract.outputs.contract }}
             BOOLEY_BASE_BUILT_AT=${{ steps.base-contract.outputs.built_at }}
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.base-contract.outputs.image_input_hash }}
           cache-from: type=gha,scope=sandbox-runtime-base
 
       - name: Build candidate from changed stable base
         if: steps.runtime-base.outputs.build == 'true'
         shell: bash
         run: |
+          parent_id="$(docker image inspect booley-runtime-base:ci --format '{{.Id}}')"
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${parent_id}")"
           docker buildx build --builder default --load \
+            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
             --file src/booley/data/docker/Dockerfile.substrate \
             --tag booley-standard-substrate:ci \
             --build-context booley-runtime-base=docker-image://booley-runtime-base:ci .
+
+      - name: Compute standard substrate schema-1 input hash
+        id: substrate-contract
+        if: steps.runtime-base.outputs.build != 'true'
+        shell: bash
+        env:
+          RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
+        run: >-
+          echo "input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract
+          --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")" >> "${GITHUB_OUTPUT}"
 
       # Restores the trusted main-branch cache; bwave-smoke stays its only writer.
       - name: Build candidate from published stable base
@@ -1956,6 +2007,10 @@ jobs:
           file: src/booley/data/docker/Dockerfile.substrate
           build-contexts: |
             booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
+          build-args: |
+            BOOLEY_IMAGE_SCHEMA=1
+            BOOLEY_IMAGE_INPUT_HASH=${{ steps.substrate-contract.outputs.input_hash }}
+            BOOLEY_IMAGE_PARENT_ID=${{ steps.runtime-base.outputs.image }}
           load: true
           tags: booley-standard-substrate:ci
           cache-from: type=gha,scope=sandbox-substrate

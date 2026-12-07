@@ -15,6 +15,13 @@ from booley.runtime.images.docker_build import (
     run_docker_build,
 )
 from booley.runtime.images.image_build_contracts import source_image_build_contracts
+from booley.runtime.images.image_contract import (
+    LABEL_IMAGE_INPUT_HASH,
+    LABEL_IMAGE_SCHEMA,
+    ImageLayer,
+    build_contract_labels,
+    repo_layer_inputs,
+)
 from booley.runtime.images.image_inspection import inspect_image_metadata
 from booley.runtime.images.image_lifecycle import runtime_base_provenance_labels
 from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
@@ -24,9 +31,12 @@ REFERENCE = "booley-runtime-base:local"
 
 
 def _labels(root: Path) -> dict[str, str]:
-    return runtime_base_provenance_labels(
-        source_image_build_contracts(root), root / "src/booley/data/docker"
-    )
+    return {
+        **runtime_base_provenance_labels(
+            source_image_build_contracts(root), root / "src/booley/data/docker"
+        ),
+        **build_contract_labels(repo_layer_inputs(root, ImageLayer.RUNTIME_BASE)),
+    }
 
 
 class RuntimeBaseBuildError(RuntimeError):
@@ -60,6 +70,10 @@ def _build(
     command += [
         "--build-arg",
         f"BOOLEY_BASE_CONTRACT={labels[LABEL_RUNTIME_BASE_CONTRACT]}",
+        "--build-arg",
+        f"BOOLEY_IMAGE_SCHEMA={labels[LABEL_IMAGE_SCHEMA]}",
+        "--build-arg",
+        f"BOOLEY_IMAGE_INPUT_HASH={labels[LABEL_IMAGE_INPUT_HASH]}",
         "-t",
         REFERENCE,
         "-f",
