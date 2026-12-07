@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import tomllib
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from string import Formatter
@@ -12,10 +13,17 @@ from typing import Any, Final
 from booley.config import flow_knobs
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
-from booley.core.boundary import BoundaryError, require_bool, require_dict, require_str_value
+from booley.core.boundary import (
+    BoundaryError,
+    as_str_list,
+    require_bool,
+    require_dict,
+    require_str_value,
+)
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.config_paths import resolve_toml
 from booley.flows.invocation import default_timeout_ms, resolve_timeout_ms
-from booley.flows.sim.record_reports import is_report_link
+from booley.flows.sim.record_reports import is_report_link, simulation_booley_dir
 from booley.targets.flow_names import config_section
 
 DEFAULT_MAX_RUNDIR_BYTES = 5 * 1024**3
@@ -332,9 +340,30 @@ def resolve_sim_time_grace_s(work_dir: Path | str | None = None) -> float:
         return DEFAULT_SIM_TIME_GRACE_S
 
 
+def _booley_dir_sim_config(work_dir: Path | str | None) -> Mapping[str, Any] | None:
+    if work_dir is None:
+        return None
+    booley_dir = simulation_booley_dir(Path(work_dir))
+    if booley_dir is None:
+        return None
+    config_path = resolve_toml(booley_dir)
+    if not config_path.is_file():
+        return None
+    try:
+        with config_path.open("rb") as handle:
+            data = tomllib.load(handle)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    flows = data.get("flows")
+    return config_section(flows, "sim") if isinstance(flows, Mapping) else {}
+
+
 def resolve_cycle_sentinels(work_dir: Path | str | None = None) -> list[str]:
     """Return configured Cycle Count record prefixes."""
-    return [str(value) for value in (_sim_config(work_dir).get("cycle_sentinels") or []) if value]
+    sim = _booley_dir_sim_config(work_dir)
+    if sim is None:
+        sim = _sim_config(work_dir)
+    return [value for value in as_str_list(sim.get("cycle_sentinels")) if value]
 
 
 def resolve_sim_sentinels(work_dir: Path | str | None = None) -> tuple[list[str], list[str]]:
