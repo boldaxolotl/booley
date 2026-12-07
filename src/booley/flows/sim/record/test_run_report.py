@@ -253,6 +253,9 @@ def simulation_record_run_directory_lines(outcome: _EvidenceOutcome) -> list[str
 
 class _EvidenceOutcome(_Outcome, Protocol):
     @property
+    def target_root(self) -> Path | None: ...
+
+    @property
     def acceptance_facts(self) -> _Facts: ...
 
 

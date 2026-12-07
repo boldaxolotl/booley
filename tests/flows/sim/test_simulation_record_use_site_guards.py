@@ -179,7 +179,12 @@ def test_a_malformed_published_result_is_corrupt_storage(tmp_path: Path) -> None
 )
 def test_result_observations_refuses_a_malformed_observation(alter) -> None:
     document = json.loads(_simulation_result("completed"))
+    assert len(result_observations(document)) == 1
     alter(document)
+    with pytest.raises(SimulationRecordIntegrityError):
+        result_observations(document)
+    with pytest.raises(SimulationRecordIntegrityError):
+        result_observations({"observations": ["not-a-mapping"]})
     result = decode_simulation_result(canonical_json_bytes(document))
     with pytest.raises(SimulationRecordIntegrityError):
         result_observations(result)

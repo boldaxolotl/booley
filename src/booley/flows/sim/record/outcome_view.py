@@ -224,7 +224,9 @@ class SimulationRecordOutcomeView:
     @property
     def target_root(self) -> Path:
         """The Target's report directory, which holds the record directory."""
-        return self.outcome.manifest_path.parents[1]
+        if self.outcome.target_root is None:
+            raise SimulationRecordIntegrityError("Simulation Record outcome has no target root")
+        return self.outcome.target_root
 
     @property
     def simulation_report_path(self) -> Path:

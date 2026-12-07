@@ -196,8 +196,7 @@ def _resolve_facts_coverage(outcome: SimulationRecordOutcome) -> _PublicCoverage
     with open_coverage_record_reference_query(public_path) as resolved:
         raw = encode_coverage_record_reference(resolved.reference)
         digest = content_digest(raw)
-        invocation = outcome.manifest_path.parents[3]
-        expected_path = public_path.relative_to(invocation).as_posix()
+        expected_path = f"targets/{view.target_root.name}/coverage.json"
         if (
             resolved.reference.document != document
             or reference.document != document

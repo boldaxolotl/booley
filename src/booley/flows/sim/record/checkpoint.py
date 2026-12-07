@@ -446,12 +446,6 @@ class SimulationCheckpointWriter:
             {"state": "complete", "active_attempt": None, "result": _result_doc(result)},
         )
 
-    def has_active_attempt(self, work_item_id: str, attempt_id: str) -> bool:
-        with self._lock:
-            idx = self._index_by_id.get(work_item_id)
-            act = None if idx is None else boundary.as_dict(self._items[idx].get("active_attempt"))
-            return act is not None and act.get("attempt_id") == attempt_id
-
     def _update_item(self, work_item_id: str, ordinal: int, patch: Mapping[str, object]) -> None:
         with self._lock:
             if (idx := self._index_by_id.get(work_item_id)) is None:
