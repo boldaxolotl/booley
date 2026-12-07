@@ -11,8 +11,8 @@ A metric is a number a Flow reports for one Target:
 - **Simulation:** failing tests, total tests, and the cycle count of each test.
 - **Coverage:** line, branch, expression, toggle and cover-property coverage.
 - **ASIC synthesis:** area in μm² and kGE, cell count, register-to-register
-    Fmax (`reg2reg_fmax_mhz`), and per clock the Fmax, critical path, worst
-    negative slack and worst hold slack.
+    Fmax, and per clock the Fmax, critical path, worst negative slack and worst
+    hold slack.
 - **FPGA implementation:** LUTs, flip-flops, BRAM tiles, DSPs, and the same
     per-clock timing as ASIC synthesis.
 
