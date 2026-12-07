@@ -945,3 +945,46 @@ def test_legacy_gzip_only_coverage_records_are_refused_with_actionable_directory
     code, _out, err = _booley(monkeypatch, capsys, "coverage", "uncovered", str(ref_path))
     assert code != 0
     _assert_legacy_gzip_refused(err, nested_dir)
+
+
+def test_publish_refuses_destination_sidecar_and_rolls_back_on_fsync_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim import coverage_sqlite as cs
+
+    record = decode_document(_valid_document(), _TARGET)
+    sidecar_dir = tmp_path / "sidecar_dir"
+    sidecar_dir.mkdir()
+    (sidecar_dir / "coverage.sqlite-wal").mkdir()
+    with pytest.raises(_SE) as sidecar_exc:
+        cs.publish_coverage_sqlite_record(sidecar_dir, record)
+    assert sidecar_exc.value.code == "COV_POINT_FORMAT"
+    assert not (sidecar_dir / "coverage.sqlite").exists()
+    assert not (sidecar_dir / "coverage.json").exists()
+
+    direct_dir = tmp_path / "direct_sidecar"
+    direct_dir.mkdir()
+    (direct_dir / "coverage.sqlite-journal").write_bytes(b"stale")
+    with pytest.raises(_SE) as direct_exc:
+        cs.write_coverage_sqlite(direct_dir / "coverage.sqlite", record)
+    assert direct_exc.value.code == "COV_POINT_FORMAT"
+    assert not (direct_dir / "coverage.sqlite").exists()
+
+    fsync_dir = tmp_path / "fsync_fail"
+    fsync_dir.mkdir()
+    real_fsync = cs.fsync_directory
+
+    def fail_on_dest(directory: Path) -> None:
+        if directory.resolve() == fsync_dir.resolve():
+            raise OSError("simulated dir fsync failure")
+        real_fsync(directory)
+
+    monkeypatch.setattr(cs, "fsync_directory", fail_on_dest)
+    with pytest.raises(OSError, match="simulated dir fsync failure"):
+        cs.publish_coverage_sqlite_record(fsync_dir, record)
+    assert not (fsync_dir / "coverage.sqlite").exists()
+    assert not (fsync_dir / "coverage.json").exists()
+
+    monkeypatch.setattr(cs, "fsync_directory", real_fsync)
+    paths = cs.publish_coverage_sqlite_record(fsync_dir, record)
+    assert paths.coverage_record.is_file() and paths.points.is_file()

@@ -23,7 +23,7 @@ def require(condition: bool, message: str) -> None:
 
 
 def _read_sqlite_points(points_path: Path, manifest: dict, ref: dict) -> list[dict]:
-    conn = sqlite3.connect(f"{points_path.as_uri()}?mode=ro&immutable=1", uri=True)
+    conn = sqlite3.connect(f"{points_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
     try:
         meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
         require(meta.get("schema") == "booley.coverage-sqlite/v1", "point schema")
@@ -39,7 +39,8 @@ def _read_sqlite_points(points_path: Path, manifest: dict, ref: dict) -> list[di
             hits_by_ord.setdefault(ord_id, {})[run_id] = hits
         rows = conn.execute(
             "SELECT ordinal, point_id, metric, source, start_line, end_line, "
-            "subject_json, disposition_kind FROM points ORDER BY ordinal ASC"
+            "subject_json, collector_native_key, disposition_kind "
+            "FROM points ORDER BY ordinal ASC"
         ).fetchall()
     finally:
         conn.close()
@@ -54,11 +55,22 @@ def _read_sqlite_points(points_path: Path, manifest: dict, ref: dict) -> list[di
                     "end": {"line": end_line},
                 },
                 "subject": json.loads(subj_json),
+                "collector": {"native_key": native_key},
             },
             "disposition": {"kind": disp_kind},
             "hits_by_run": hits_by_ord.get(ord_id, {}),
         }
-        for ord_id, pid, metric, src, start_line, end_line, subj_json, disp_kind in rows
+        for (
+            ord_id,
+            pid,
+            metric,
+            src,
+            start_line,
+            end_line,
+            subj_json,
+            native_key,
+            disp_kind,
+        ) in rows
     ]
     require(len(points) == ref["point_count"], "point count mismatch")
     require(len({p["id"] for p in points}) == len(points), "duplicate points")

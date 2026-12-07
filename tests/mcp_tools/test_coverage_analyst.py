@@ -31,7 +31,7 @@ from booley.runtime.agents import (
 from booley.specialists.coverage_analysis import CoverageAnalysisError
 from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
 from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_duplicate_negative_point,
+    corrupt_coverage_record_with_invalid_thresholds,
     decode_document,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -80,7 +80,7 @@ class Model:
 
 def test_cli_reports_invalid_findings_before_calling_model(tmp_path: Path) -> None:
     path = persist_coverage_record(tmp_path)
-    corrupt_coverage_record_with_duplicate_negative_point(path)
+    corrupt_coverage_record_with_invalid_thresholds(path)
     model = Model()
 
     outcome = CoverageAnalystSpecialist(model=model).execute_cli(
@@ -98,8 +98,8 @@ def test_cli_reports_invalid_findings_before_calling_model(tmp_path: Path) -> No
 
 def test_cli_invalid_report_is_bounded_and_control_safe(tmp_path: Path) -> None:
     path = persist_coverage_record(tmp_path)
-    run_id = "run:bad\n\t\x1b[31m" + "x" * 2_000
-    corrupt_coverage_record_with_duplicate_negative_point(path, run_id=run_id)
+    threshold_key = "run:bad\n\t\x1b[31m" + "x" * 2_000
+    corrupt_coverage_record_with_invalid_thresholds(path, threshold_key=threshold_key)
     model = Model()
 
     outcome = CoverageAnalystSpecialist(model=model).execute_cli(

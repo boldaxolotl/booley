@@ -4,15 +4,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from booley.core.boundary import BoundaryError, require_dict
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.sim.coverage_json import FrozenJson, freeze_coverage_mapping
-from booley.flows.sim.coverage_record import CoveragePoint, CoverageTarget
-from booley.flows.sim.coverage_record_store import LoadedCoverageRecord
+from booley.flows.sim.coverage_record import CoverageTarget
+from booley.flows.sim.coverage_record_types import CoverageSourceClosure, LoadedCoverageRecord
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     REFERENCE_SCHEMA,
@@ -23,7 +22,6 @@ from booley.flows.sim.coverage_reference_owner import (
     AuthenticatedCoverageOwner,
     authenticate_coverage_record_owner,
 )
-from booley.flows.sim.coverage_waiver_entries import point_source_lines_sha256
 from booley.flows.sim.record import (
     SimulationProjection,
     SimulationRecordManifestView,
@@ -37,7 +35,7 @@ from booley.flows.sim.record.codec import (
 from booley.flows.sim.record_reports import report_link_ancestor, target_report_directory
 
 if TYPE_CHECKING:
-    from booley.flows.sim.coverage_point_query import CoverageRecordMetadata
+    from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
     from booley.flows.sim.coverage_sqlite import SqliteCoveragePointQuery
 
 
@@ -55,24 +53,6 @@ class CoverageSourceMetadata(Protocol):
     def fingerprints(self) -> Mapping[str, FrozenJson]: ...
     @property
     def source_closure(self) -> Mapping[str, FrozenJson]: ...
-
-
-@dataclass(frozen=True)
-class CoverageSourceClosure:
-    """Verified text snapshot of the producing Target's complete source closure."""
-
-    target_identity: str
-    files: Mapping[str, FrozenJson]
-
-    def point_source_lines_sha256(self, point: CoveragePoint) -> str | None:
-        """The waiver-entry digest of *point*'s source lines, or None outside this closure."""
-        item = self.files.get(point.identity.source)
-        if item is None:
-            return None
-        assert isinstance(item, Mapping)
-        text = item["text"]
-        assert isinstance(text, str)
-        return point_source_lines_sha256(point, text.encode("utf-8"))
 
 
 def _open_validated_target_query(path: Path) -> SqliteCoveragePointQuery:

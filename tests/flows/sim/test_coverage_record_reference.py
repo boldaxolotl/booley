@@ -23,7 +23,7 @@ from booley.flows.sim.coverage_reference import (
 )
 from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_duplicate_negative_point,
+    corrupt_coverage_record_with_invalid_thresholds,
     decode_document,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -242,7 +242,7 @@ def test_resolver_propagates_nested_coverage_record_validation_findings(tmp_path
     target = tmp_path / "targets" / _TARGET_SELECTOR
     nested = _nested_coverage_record(target)
     reference = _reference(target, nested)
-    corrupt_coverage_record_with_duplicate_negative_point(nested)
+    corrupt_coverage_record_with_invalid_thresholds(nested)
     nested_bytes = nested.read_bytes()
     reference = decode_coverage_record_reference(
         _rewrite_reference(reference, ("coverage_record", "bytes"), len(nested_bytes))

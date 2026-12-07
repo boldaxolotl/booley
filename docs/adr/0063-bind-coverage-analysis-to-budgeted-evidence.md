@@ -3,7 +3,7 @@
 Status: accepted (2026-12-07)
 
 The Coverage Analyst model receives a compact immutable Coverage Record
-reference and one record-scoped, read-only `coverage_evidence` tool. The tool
+reference and one record-scoped, read-only `coverage_evidence` MCP tool. It
 serves bounded `overview`, filtered/paged `points`, exact-point `source`, and
 `zero_point_sources` views from a validated `coverage.sqlite` database
 ([ADR 0103](0103-store-coverage-points-in-immutable-sqlite.md)); point responses
@@ -36,9 +36,10 @@ and point-store digest instead of duplicating every point; the in-memory
 compatibility seam produces `booley.coverage-analysis/v3`. Queries execute
 directly against indexed SQLite tables with bounded page sizes and encode only
 returned pages, keeping memory proportional to the requested page rather than
-total point count. The model has no general filesystem or execution tools. An
-exhausted evidence or model-context budget fails with an actionable diagnostic,
-while the audit makes partial analysis explicit rather than implying every point
-was inspected. The Analyst records nothing: its Waiver Candidates are advice, as
+total point count. The model has no general filesystem or execution MCP tools.
+An exhausted evidence or model-context budget fails with an actionable
+diagnostic, while the audit makes partial analysis explicit rather than implying
+every point was inspected. The Analyst records nothing: its Waiver Candidates
+are advice, as
 [ADR 0097](0097-record-coverage-waivers-as-per-point-entries-approved-by-merging.md)
 decides.

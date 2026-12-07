@@ -25,12 +25,15 @@ def rewrite_manifest_as_v4(manifest: dict) -> None:
             del run[field]
 
 
-def corrupt_coverage_record_with_duplicate_negative_point(
-    coverage_record_path: Path, *, run_id: str = "run:reset"
+def corrupt_coverage_record_with_invalid_thresholds(
+    coverage_record_path: Path, *, threshold_key: str = "run:reset"
 ) -> None:
     """Rewrite one Coverage Record manifest with invalid threshold-key validation findings."""
     manifest = json.loads(coverage_record_path.read_text(encoding="utf-8"))
-    manifest["evaluation"]["thresholds"] = {run_id: "invalid", "extra_bad_metric": "invalid"}
+    manifest["evaluation"]["thresholds"] = {
+        threshold_key: "invalid",
+        "extra_bad_metric": "invalid",
+    }
     coverage_record_path.write_text(
         json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )

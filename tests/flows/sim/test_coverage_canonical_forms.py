@@ -131,22 +131,16 @@ def _publish(tmp_path: Path):
     return publish_coverage_record(tmp_path / "record", coverage_record)
 
 
-def test_point_store_lines_golden() -> None:
-    from booley.flows.sim.coverage_json import POINT_STORE_LINE_JSON
-    from booley.flows.sim.coverage_record import encode_coverage_point
+def test_point_store_lines_golden(tmp_path: Path) -> None:
+    import gzip
+
+    from booley.flows.sim.coverage_record_store import _publish_legacy_gzip_record
 
     coverage_record = decode_document(
         _coverage_record_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
     )
-    header = {
-        "$schema": "booley.coverage-points/v2",
-        "coverage_record_id": coverage_record.coverage_record_id,
-        "target_identity": coverage_record.target.identity,
-    }
-    lines = POINT_STORE_LINE_JSON.encode(header) + b"".join(
-        POINT_STORE_LINE_JSON.encode(encode_coverage_point(point))
-        for point in coverage_record.points
-    )
+    paths = _publish_legacy_gzip_record(tmp_path / "legacy", coverage_record)
+    lines = gzip.decompress(paths.points.read_bytes())
 
     assert "zähler".encode() in lines
     assert lines.endswith(b"\n")

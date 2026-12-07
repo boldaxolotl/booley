@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -10,7 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, NoReturn, Self, TypeAlias
+from typing import NoReturn, Self, TypeAlias
 
 from booley.core.atomic_files import STAGED_SUFFIX, atomic_write_once
 from booley.core.boundary import (
@@ -26,7 +27,6 @@ from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.artifact_durability import durable_in_place, fsync_directory
 from booley.runtime.regular_file import open_regular_nofollow
 
-from . import coverage_record_store as _store
 from .coverage_json import (
     MANIFEST_JSON,
     SQLITE_TEXT_JSON,
@@ -35,7 +35,7 @@ from .coverage_json import (
     freeze_coverage_mapping,
 )
 from .coverage_metrics import SCORED_METRICS
-from .coverage_point_query import (
+from .coverage_point_query_contract import (
     COVERAGE_POINT_QUERY_CONTRACT,
     CoveragePointOrder,
     CoveragePointOverview,
@@ -65,19 +65,18 @@ from .coverage_record import (
     derive_coverage_source_rollups,
     encode_coverage_record,
 )
-from .coverage_record_store import (
+from .coverage_record_types import (
     COVERAGE_RECORD_SCHEMA,
+    MAX_MANIFEST_BYTES,
     CoveragePointStoreReference,
     CoverageRecordPaths,
     CoverageRecordStoreError,
     CoverageRecordSummary,
+    CoverageSourceClosure,
     LoadedCoverageRecord,
 )
 from .coverage_source_gaps import source_gap_paths
 from .record_reports import report_link_ancestor
-
-if TYPE_CHECKING:
-    from .coverage_analysis_input import CoverageSourceClosure
 
 SQLITE_POINT_STORE_SCHEMA = "booley.coverage-sqlite/v1"
 SQLITE_POINT_STORE_NAME = "coverage.sqlite"
@@ -459,8 +458,10 @@ def write_coverage_sqlite(path: Path, coverage_record: CoverageRecord) -> Covera
     dest = _canonical_path(path)
     if os.path.lexists(dest):
         raise CoverageRecordStoreError("Coverage Record publication cannot replace evidence")
+    _reject_sqlite_sidecars(dest)
     make_directories(dest.parent)
     staged = dest.parent / f".{dest.name}.{secrets.token_hex(8)}{STAGED_SUFFIX}"
+    linked = False
     try:
         try:
             _build_sqlite_file(staged, coverage_record)
@@ -473,11 +474,16 @@ def write_coverage_sqlite(path: Path, coverage_record: CoverageRecord) -> Covera
         digest, size = file_sha256_and_size(staged)
         try:
             os.link(staged, dest)
+            linked = True
         except FileExistsError as exc:
             raise CoverageRecordStoreError(
                 "Coverage Record publication cannot replace evidence"
             ) from exc
         fsync_directory(dest.parent)
+    except BaseException:
+        if linked:
+            _unlink_with_sidecars(dest)
+        raise
     finally:
         _unlink_with_sidecars(staged)
     return CoverageSqliteReference(
@@ -530,19 +536,21 @@ def _sqlite_manifest(record: CoverageRecord, ref: CoverageSqliteReference) -> di
 
 
 def publish_coverage_sqlite_record(
-    target_dir: Path, coverage_record: CoverageRecord
+    target_dir: Path, coverage_record: CoverageRecord, *, max_manifest_bytes: int | None = None
 ) -> CoverageRecordPaths:
     """Publish an additive ``coverage.sqlite`` + ``coverage.json`` Coverage Record atomically."""
+    limit = MAX_MANIFEST_BYTES if max_manifest_bytes is None else max_manifest_bytes
     dest_dir = _canonical_path(target_dir)
     make_directories(dest_dir)
     cjson, sqlite_path = dest_dir / "coverage.json", dest_dir / SQLITE_POINT_STORE_NAME
     if os.path.lexists(cjson) or os.path.lexists(sqlite_path):
         raise CoverageRecordStoreError("Coverage Record publication cannot replace evidence")
     cleanup_coverage_record_orphans(dest_dir)
+    _reject_sqlite_sidecars(sqlite_path)
     ref = write_coverage_sqlite(sqlite_path, coverage_record)
     try:
         manifest_bytes = MANIFEST_JSON.encode(_sqlite_manifest(coverage_record, ref))
-        if len(manifest_bytes) > _store.MAX_MANIFEST_BYTES:
+        if len(manifest_bytes) > limit:
             raise CoverageRecordStoreError(
                 "COV_MANIFEST_LIMIT", "Coverage Record manifest exceeds its size limit"
             )
@@ -611,8 +619,8 @@ def _check_retired_schema(path: Path, schema: object) -> None:
         raise (exc if inv is None else exc.located(inv)) from None
 
 
-def _read_manifest_bytes(path: Path) -> bytes:
-    limit = _store.MAX_MANIFEST_BYTES
+def _read_manifest_bytes(path: Path, *, max_manifest_bytes: int | None = None) -> bytes:
+    limit = MAX_MANIFEST_BYTES if max_manifest_bytes is None else max_manifest_bytes
     try:
         with os.fdopen(_open_regular(path), "rb") as stream:
             raw = stream.read(limit + 1)
@@ -628,11 +636,16 @@ def _read_manifest_bytes(path: Path) -> bytes:
 
 
 def _validate_manifest_bytes(
-    path: Path, raw: bytes, expected_target: DurableTargetIdentity | None
+    path: Path,
+    raw: bytes,
+    expected_target: DurableTargetIdentity | None,
+    *,
+    max_manifest_bytes: int | None = None,
 ) -> tuple[dict[str, object], CoverageSqliteReference, CoverageRecord]:
     from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 
-    if len(raw) > _store.MAX_MANIFEST_BYTES:
+    limit = MAX_MANIFEST_BYTES if max_manifest_bytes is None else max_manifest_bytes
+    if len(raw) > limit:
         raise CoverageRecordStoreError(
             "COV_MANIFEST_LIMIT", "Coverage Record manifest exceeds its size limit"
         )
@@ -674,23 +687,29 @@ def _authenticate_sqlite_file(sqlite_path: Path, ref: CoverageSqliteReference) -
             "COV_PATH_UNSAFE", f"SQLite store path contains a link: {sqlite_path}"
         )
     _reject_sqlite_sidecars(sqlite_path)
+    hasher = hashlib.sha256()
+    size = 0
     try:
         with os.fdopen(_open_regular(sqlite_path), "rb") as stream:
             header = stream.read(100)
-        if (
-            len(header) != 100
-            or header[:16] != b"SQLite format 3\x00"
-            or header[18:20] != b"\x01\x01"
-        ):
-            raise CoverageRecordStoreError(
-                "COV_POINT_FORMAT", "Invalid or non-rollback SQLite header"
-            )
-        digest, size = file_sha256_and_size(sqlite_path)
+            if (
+                len(header) != 100
+                or header[:16] != b"SQLite format 3\x00"
+                or header[18:20] != b"\x01\x01"
+            ):
+                raise CoverageRecordStoreError(
+                    "COV_POINT_FORMAT", "Invalid or non-rollback SQLite header"
+                )
+            hasher.update(header)
+            size = len(header)
+            while chunk := stream.read(1024 * 1024):
+                hasher.update(chunk)
+                size += len(chunk)
     except OSError as exc:
         raise CoverageRecordStoreError(
             "COV_PATH_UNSAFE", f"Cannot read SQLite point store: {sqlite_path}"
         ) from exc
-    if f"sha256:{digest}" != ref.sha256 or size != ref.bytes:
+    if f"sha256:{hasher.hexdigest()}" != ref.sha256 or size != ref.bytes:
         raise CoverageRecordStoreError(
             "COV_POINT_FORMAT", "SQLite point store digest or size mismatch"
         )
@@ -1159,9 +1178,15 @@ def _build_record_metadata(
 
 
 def _open_validated_sqlite(
-    cjson: Path, raw: bytes, expected_target: DurableTargetIdentity | None
+    cjson: Path,
+    raw: bytes,
+    expected_target: DurableTargetIdentity | None,
+    *,
+    max_manifest_bytes: int | None = None,
 ) -> SqliteCoveragePointQuery:
-    doc, ref, record = _validate_manifest_bytes(cjson, raw, expected_target)
+    doc, ref, record = _validate_manifest_bytes(
+        cjson, raw, expected_target, max_manifest_bytes=max_manifest_bytes
+    )
     sqlite_path = cjson.parent / SQLITE_POINT_STORE_NAME
     _authenticate_sqlite_file(sqlite_path, ref)
     try:
@@ -1185,18 +1210,30 @@ def _open_validated_sqlite(
 
 
 def open_coverage_sqlite_query(
-    path: Path, expected_target: DurableTargetIdentity | None = None
+    path: Path,
+    expected_target: DurableTargetIdentity | None = None,
+    *,
+    max_manifest_bytes: int | None = None,
 ) -> SqliteCoveragePointQuery:
     """Validate and open one ``coverage.sqlite`` Coverage Record for bounded queries."""
     cjson = _canonical_path(path)
-    return _open_validated_sqlite(cjson, _read_manifest_bytes(cjson), expected_target)
+    raw = _read_manifest_bytes(cjson, max_manifest_bytes=max_manifest_bytes)
+    return _open_validated_sqlite(
+        cjson, raw, expected_target, max_manifest_bytes=max_manifest_bytes
+    )
 
 
 def open_coverage_sqlite_query_bytes(
-    path: Path, raw: bytes, expected_target: DurableTargetIdentity | None = None
+    path: Path,
+    raw: bytes,
+    expected_target: DurableTargetIdentity | None = None,
+    *,
+    max_manifest_bytes: int | None = None,
 ) -> SqliteCoveragePointQuery:
     """Validate and open one ``coverage.sqlite`` Coverage Record from authenticated bytes."""
-    return _open_validated_sqlite(_canonical_path(path), raw, expected_target)
+    return _open_validated_sqlite(
+        _canonical_path(path), raw, expected_target, max_manifest_bytes=max_manifest_bytes
+    )
 
 
 def hydrate_coverage_sqlite_record(query: SqliteCoveragePointQuery) -> LoadedCoverageRecord:
@@ -1241,16 +1278,27 @@ def hydrate_coverage_sqlite_record(query: SqliteCoveragePointQuery) -> LoadedCov
 
 
 def load_coverage_sqlite_record(
-    path: Path, expected_target: DurableTargetIdentity | None = None
+    path: Path,
+    expected_target: DurableTargetIdentity | None = None,
+    *,
+    max_manifest_bytes: int | None = None,
 ) -> LoadedCoverageRecord:
     """Validate, hydrate, and close one ``coverage.sqlite`` Coverage Record."""
-    with open_coverage_sqlite_query(path, expected_target) as query:
+    with open_coverage_sqlite_query(
+        path, expected_target, max_manifest_bytes=max_manifest_bytes
+    ) as query:
         return hydrate_coverage_sqlite_record(query)
 
 
 def load_coverage_sqlite_record_bytes(
-    path: Path, raw: bytes, expected_target: DurableTargetIdentity | None = None
+    path: Path,
+    raw: bytes,
+    expected_target: DurableTargetIdentity | None = None,
+    *,
+    max_manifest_bytes: int | None = None,
 ) -> LoadedCoverageRecord:
     """Validate, hydrate, and close one ``coverage.sqlite`` Coverage Record from bytes."""
-    with open_coverage_sqlite_query_bytes(path, raw, expected_target) as query:
+    with open_coverage_sqlite_query_bytes(
+        path, raw, expected_target, max_manifest_bytes=max_manifest_bytes
+    ) as query:
         return hydrate_coverage_sqlite_record(query)

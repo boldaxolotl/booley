@@ -42,7 +42,7 @@ def select(points: list[dict], spec: dict) -> list[dict]:
 
 
 def _read_sqlite_points(points_path: Path) -> list[dict]:
-    conn = sqlite3.connect(f"{points_path.as_uri()}?mode=ro&immutable=1", uri=True)
+    conn = sqlite3.connect(f"{points_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)
     try:
         hits_by_ord: dict[int, dict[str, int]] = {}
         for ord_id, run_id, hits in conn.execute(

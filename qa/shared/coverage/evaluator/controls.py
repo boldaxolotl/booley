@@ -75,7 +75,7 @@ def _write_sqlite_specimen(db_path: Path, header: dict, points: list[dict]) -> b
                 "CREATE TABLE points (ordinal INTEGER PRIMARY KEY, point_id TEXT NOT NULL, "
                 "metric TEXT NOT NULL, source TEXT NOT NULL, start_line INTEGER NOT NULL, "
                 "end_line INTEGER NOT NULL, subject_json TEXT NOT NULL, "
-                "disposition_kind TEXT NOT NULL)"
+                "collector_native_key TEXT NOT NULL, disposition_kind TEXT NOT NULL)"
             )
             conn.execute(
                 "CREATE TABLE point_hits (ordinal INTEGER NOT NULL, run_id TEXT NOT NULL, "
@@ -92,8 +92,9 @@ def _write_sqlite_specimen(db_path: Path, header: dict, points: list[dict]) -> b
             for ordinal, point in enumerate(points, start=1):
                 ident = point["identity"]
                 line = ident["location"]["start"]["line"]
+                native_key = ident.get("collector", {}).get("native_key", point["id"])
                 conn.execute(
-                    "INSERT INTO points VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO points VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         ordinal,
                         point["id"],
@@ -102,6 +103,7 @@ def _write_sqlite_specimen(db_path: Path, header: dict, points: list[dict]) -> b
                         line,
                         line,
                         json.dumps(ident["subject"], sort_keys=True),
+                        native_key,
                         point["disposition"]["kind"],
                     ),
                 )

@@ -8,7 +8,7 @@ import json
 import os
 import zlib
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 
 from booley.core.atomic_files import atomic_write_once
@@ -20,7 +20,6 @@ from booley.runtime.regular_file import open_regular_nofollow
 from .coverage_json import (
     MANIFEST_JSON,
     POINT_STORE_LINE_JSON,
-    FrozenJson,
     content_digest,
     freeze_coverage_mapping,
 )
@@ -36,12 +35,17 @@ from .coverage_record import (
     encode_coverage_point,
     encode_coverage_record,
 )
+from .coverage_record_types import (
+    COVERAGE_RECORD_SCHEMA,
+    MAX_MANIFEST_BYTES,
+    CoveragePointStoreReference,
+    CoverageRecordPaths,
+    CoverageRecordStoreError,
+    CoverageRecordSummary,
+    LoadedCoverageRecord,
+)
 from .record_reports import report_link_ancestor
 
-#: The stored Coverage Record: every run names its Test Run and declared-inputs
-#: fingerprint (ADR 0072), and one selected Test may have several runs. Booley reads
-#: and writes only this schema; Booley 0.4.0's ``booley.coverage-campaign/v5`` is refused.
-COVERAGE_RECORD_SCHEMA = "booley.coverage-record/v1"
 #: The point store schema and filename (ADR 0103).
 POINT_STORE_SCHEMA = "booley.coverage-sqlite/v1"
 POINT_STORE_NAME = "coverage.sqlite"
@@ -50,7 +54,6 @@ _LEGACY_GZIP_POINT_STORE_SCHEMA = "booley.coverage-points/v2"
 _LEGACY_GZIP_POINT_STORE_NAME = "coverage-points.jsonl.gz"
 #: The one resource ceiling on a point store: its decompressed size, on write and read.
 MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
-MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 _MANIFEST_FIELDS = frozenset(
     {
         "$schema",
@@ -74,53 +77,6 @@ _MANIFEST_FIELDS = frozenset(
         "evaluation",
     }
 )
-
-
-@dataclass(frozen=True)
-class CoveragePointStoreReference:
-    """The point-store identity the writer recorded; readers do not re-check it."""
-
-    path: str
-    sha256: str
-    bytes: int
-    uncompressed_bytes: int
-    point_count: int
-
-
-@dataclass(frozen=True)
-class CoverageRecordSummary:
-    """The persisted envelope callers bind to; Coverage Record facts come from the codec."""
-
-    source_schema: str
-    document: Mapping[str, FrozenJson]
-    manifest_sha256: str
-    point_store: CoveragePointStoreReference | None
-
-
-@dataclass(frozen=True)
-class LoadedCoverageRecord:
-    """A complete Coverage Record together with its validated persisted envelope."""
-
-    summary: CoverageRecordSummary
-    coverage_record: CoverageRecord
-
-
-@dataclass(frozen=True)
-class CoverageRecordPaths:
-    """Canonical files published for one current Coverage Record."""
-
-    coverage_record: Path
-    points: Path
-
-
-class CoverageRecordStoreError(ValueError):
-    """Coverage Record persistence cannot produce or recover exact evidence."""
-
-    def __init__(self, code: str, message: str | None = None) -> None:
-        if message is None:
-            message, code = code, "COV_STORE_OPERATION"
-        self.code = code
-        super().__init__(f"{code}: {message}")
 
 
 def _write_line(stream: gzip.GzipFile, value: object, total: int) -> int:
@@ -237,7 +193,9 @@ def publish_coverage_record(
     """Publish a complete ``coverage.sqlite`` + ``coverage.json`` Coverage Record (ADR 0103)."""
     from .coverage_sqlite import publish_coverage_sqlite_record
 
-    return publish_coverage_sqlite_record(target_dir, coverage_record)
+    return publish_coverage_sqlite_record(
+        target_dir, coverage_record, max_manifest_bytes=MAX_MANIFEST_BYTES
+    )
 
 
 def _decode_reference(value: object) -> CoveragePointStoreReference:
@@ -465,7 +423,9 @@ def load_coverage_record(
     """Validate and hydrate one ``coverage.sqlite`` Coverage Record (ADR 0103)."""
     from .coverage_sqlite import load_coverage_sqlite_record
 
-    return load_coverage_sqlite_record(path, expected_target)
+    return load_coverage_sqlite_record(
+        path, expected_target, max_manifest_bytes=MAX_MANIFEST_BYTES
+    )
 
 
 def load_coverage_record_bytes(
@@ -474,4 +434,6 @@ def load_coverage_record_bytes(
     """Validate and hydrate one Coverage Record from authenticated manifest bytes (ADR 0103)."""
     from .coverage_sqlite import load_coverage_sqlite_record_bytes
 
-    return load_coverage_sqlite_record_bytes(path, raw, expected_target)
+    return load_coverage_sqlite_record_bytes(
+        path, raw, expected_target, max_manifest_bytes=MAX_MANIFEST_BYTES
+    )

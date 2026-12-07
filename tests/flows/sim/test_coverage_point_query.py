@@ -28,7 +28,7 @@ from booley.flows.sim.coverage_record import (
 from booley.flows.sim.coverage_record_store import publish_coverage_record
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
 from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_duplicate_negative_point,
+    corrupt_coverage_record_with_invalid_thresholds,
     decode_document,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -499,7 +499,7 @@ def test_open_lifecycle_context_manager_and_unwrapped_open_errors(tmp_path: Path
         )
     assert missing_exc.value.__cause__ is not None
 
-    corrupt_coverage_record_with_duplicate_negative_point(coverage_path)
+    corrupt_coverage_record_with_invalid_thresholds(coverage_path)
     with pytest.raises(CoverageAnalysisError) as corrupt_exc:
         cpq.open_coverage_point_query(coverage_path)
     assert corrupt_exc.value.__cause__ is not None
