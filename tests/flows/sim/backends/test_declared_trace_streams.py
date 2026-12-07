@@ -2,8 +2,7 @@
 
 Each case runs a real adapter (Verilator or Icarus) whose simulator is a small
 Python script acting on the declared path, with the native B-Wave binary fake
-standing in for the native ``bwave build``. #4233: every launch, traced or not,
-first sweeps the pipes a killed run's ownership record names; the Cocotb launch is covered too.
+standing in for the native ``bwave build``.
 """
 
 from __future__ import annotations
@@ -11,7 +10,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import stat
 import sys
 from pathlib import Path
 from typing import NamedTuple
@@ -19,7 +17,6 @@ from typing import NamedTuple
 import pytest
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.conftest import MINIMAL_FST_BYTES
-from tests.flows.sim.test_simulation_record_crash_matrix import _KILLED, _run_killed
 from tests.time_budget import hang_guard_s, scaled
 
 from booley.bwave import waveform_store
@@ -28,23 +25,9 @@ from booley.flows.sim.adapter_transport import AdapterTransportIdentity, read_ad
 from booley.flows.sim.backends import icarus as icarus_adapter
 from booley.flows.sim.backends import verilator as verilator_adapter
 from booley.flows.sim.backends.declared_streams import DeclaredTraceStreams
-from booley.flows.sim.staged_input_ledger import StagedInputLedger, sweep_cancelled_run_inputs
 from booley.flows.sim.trace_session import TraceSession
-from booley.runtime.pid import capture_process_identity
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="named pipes need POSIX")
-
-
-def _needs_kill(test):
-    test = pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")(test)
-    return pytest.mark.skipif(
-        capture_process_identity(os.getpid()) is None, reason="needs a process identity"
-    )(test)
-
-
-def _records(project: Path) -> list[Path]:
-    return list((project / ".booley/.runtime/staged-runtime-inputs").glob("*.json"))
-
 
 _RUN_TIMEOUT_S = hang_guard_s()
 _VCD = (
@@ -170,6 +153,7 @@ def _run(
     timeout: int = _RUN_TIMEOUT_S,
     trace_mode: verilator_adapter.TraceMode = verilator_adapter.TraceMode.NATIVE_FST,
     transport: AdapterTransportIdentity | None = None,
+    stream_declared_traces: bool = True,
 ) -> Outcome:
     """Run one traced simulation of *adapter* whose simulator performs *steps*."""
     dirs = _stage(adapter, tmp_path, monkeypatch, steps)
@@ -184,7 +168,7 @@ def _run(
             trace_files=entries,
             timeout=timeout,
             transport=transport,
-            booley_dir=tmp_path / ".booley",
+            stream_declared_traces=stream_declared_traces,
         )
     else:
         run = verilator_adapter.run_verilated_binary(
@@ -198,7 +182,7 @@ def _run(
             trace_files=entries,
             timeout=timeout,
             transport=transport,
-            booley_dir=tmp_path / ".booley",
+            stream_declared_traces=stream_declared_traces,
         )
     return Outcome(run.output, dirs)
 
@@ -372,8 +356,6 @@ def test_failed_supervision_still_releases_held_fifo_diagnostics(monkeypatch):
 
 def _no_pipe_left(run_dir: Path, name: str) -> None:
     assert not os.path.lexists(run_dir / name)
-    assert not [path for path in run_dir.iterdir() if path.name.endswith(".booley-pipe")]
-    assert not _records(run_dir.parent)
 
 
 @pytest.mark.parametrize("adapter", ["verilator", "icarus"])
@@ -457,7 +439,7 @@ def _finished_streams(tmp_path: Path, budget_s: float) -> DeclaredTraceStreams:
     run_dir.mkdir()
     session = TraceSession(tmp_path / "work")
     session.start_conversion_budget(budget_s)
-    streams = DeclaredTraceStreams.start(session, ("fpu.vcd",), run_dir, tmp_path / ".booley")
+    streams = DeclaredTraceStreams.start(session, ("fpu.vcd",), run_dir)
     streams.close_inputs()
     streams.finish()
     return streams
@@ -508,95 +490,6 @@ def test_pipe_removed_after_timeout_kill(tmp_path, monkeypatch):
     _no_pipe_left(out.dirs.run, "fpu.vcd")
 
 
-def _killed_stream(tmp_path: Path, *, name: str = "fpu.vcd", before_confirmation: bool = False):
-    """Leave the pipe of a run killed (like a SIGKILL) right after it made the pipe."""
-    (tmp_path / "run").mkdir(exist_ok=True)
-
-    def worker() -> None:
-        _refusing_bwave(tmp_path, pytest.MonkeyPatch())
-        if before_confirmation:
-
-            def dying(*_args: object) -> None:
-                # No public entry point stops between creating the pipe and confirming it.
-                os._exit(_KILLED)
-
-            StagedInputLedger.created = dying  # type: ignore[method-assign]
-        session = TraceSession(tmp_path / "killed-work")
-        DeclaredTraceStreams.start(session, (name,), tmp_path / "run", tmp_path / ".booley")
-        os._exit(_KILLED)
-
-    _run_killed(worker, tmp_path / "trace.txt")
-
-
-@_needs_kill
-@pytest.mark.parametrize("how", ["next-run", "recovery-sweep"])
-@pytest.mark.parametrize("stage", ["before-confirmation", "recorded"])
-def test_killed_runs_pipe_is_gone_once_the_next_run_starts(stage, how, tmp_path, monkeypatch):
-    """AC1: a killed run's pipe, before or after it was confirmed, is removed by the next sweep."""
-    _killed_stream(tmp_path, before_confirmation=stage == "before-confirmation")
-    run = tmp_path / "run"
-    left = [path.name for path in run.iterdir()]
-    assert left == (["fpu.vcd"] if stage == "recorded" else [left[0]])
-    assert stat.S_ISFIFO((run / left[0]).lstat().st_mode)
-    assert len(_records(tmp_path)) == 1
-
-    if how == "recovery-sweep":
-        sweep_cancelled_run_inputs(tmp_path / ".booley")
-        _no_pipe_left(run, "fpu.vcd")
-        assert not list(run.iterdir())
-        return
-    out = _run("verilator", tmp_path, monkeypatch, "record:fpu.vcd;write:fpu.vcd", ["fpu.vcd"])
-
-    assert [a["status"] for a in out.attempts("declared_stream")] == ["started", "success"]
-    _no_pipe_left(run, "fpu.vcd")
-
-
-@_needs_kill
-def test_interrupted_sweep_keeps_the_pipe_recorded(tmp_path):
-    """A sweep killed before it unlinks the pipe leaves it recorded, so the next sweep removes it."""
-    _killed_stream(tmp_path)
-    booley = tmp_path / ".booley"
-
-    def sweep() -> None:
-        def dying(*_args: object, **_kwargs: object) -> None:
-            # No public entry point stops a sweep before its unlink: the OS call is replaced.
-            os._exit(_KILLED)
-
-        Path.unlink = dying  # type: ignore[method-assign]
-        sweep_cancelled_run_inputs(booley)
-        os._exit(_KILLED)
-
-    _run_killed(sweep, tmp_path / "sweep-trace.txt")
-    assert stat.S_ISFIFO((tmp_path / "run" / "fpu.vcd").lstat().st_mode)
-    assert len(_records(tmp_path)) == 1
-
-    sweep_cancelled_run_inputs(booley)
-    _no_pipe_left(tmp_path / "run", "fpu.vcd")
-
-
-@_needs_kill
-def test_unremovable_staged_pipe_stays_recorded_for_the_next_sweep(tmp_path, monkeypatch):
-    """A pipe whose unlink fails keeps its record, so a later sweep still removes it."""
-    _killed_stream(tmp_path, before_confirmation=True)
-    run = tmp_path / "run"
-    real_unlink = Path.unlink
-
-    def refuse(self: Path, missing_ok: bool = False) -> None:
-        if self.name.endswith(".booley-pipe"):
-            raise PermissionError("run directory is read-only")
-        real_unlink(self, missing_ok=missing_ok)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(Path, "unlink", refuse)
-        sweep_cancelled_run_inputs(tmp_path / ".booley")
-    assert len(list(run.iterdir())) == 1
-    assert len(_records(tmp_path)) == 1
-
-    sweep_cancelled_run_inputs(tmp_path / ".booley")
-    assert not list(run.iterdir())
-    assert not _records(tmp_path)
-
-
 def test_failed_converter_start_leaves_no_pipe_and_no_descriptor(tmp_path, monkeypatch):
     """A failure after the pipe exists removes it and closes what was opened."""
     real_open, opened = os.open, []
@@ -608,7 +501,7 @@ def test_failed_converter_start_leaves_no_pipe_and_no_descriptor(tmp_path, monke
         return opened[0]
 
     monkeypatch.setattr(os, "open", open_once)
-    fifo = tmp_path / ".staged.booley-pipe"
+    fifo = tmp_path / "fpu.vcd"
     with pytest.raises(OSError, match="too many open files"):
         waveform_store.start_streaming_conversion(
             fifo, tmp_path / "t.fst", stderr_path=tmp_path / "t.stderr", replace_existing=False
@@ -617,26 +510,6 @@ def test_failed_converter_start_leaves_no_pipe_and_no_descriptor(tmp_path, monke
     assert not fifo.exists()
     with pytest.raises(OSError, match="Bad file descriptor"):
         os.fstat(opened[0])
-
-
-@_needs_kill
-def test_live_runs_pipe_survives_a_sweep(tmp_path):
-    """AC4: the pipe of a run that is still alive is left alone."""
-    run = tmp_path / "run"
-    run.mkdir()
-    streams = DeclaredTraceStreams.start(
-        TraceSession(tmp_path / "work"), ("fpu.vcd",), run, tmp_path / ".booley"
-    )
-    inode = (run / "fpu.vcd").lstat().st_ino
-
-    sweep_cancelled_run_inputs(tmp_path / ".booley")
-
-    assert stat.S_ISFIFO((run / "fpu.vcd").lstat().st_mode)
-    assert (run / "fpu.vcd").lstat().st_ino == inode
-    assert len(_records(tmp_path)) == 1
-    streams.close_inputs()
-    streams.finish()
-    _no_pipe_left(run, "fpu.vcd")
 
 
 def test_existing_user_file_is_kept_and_falls_back(tmp_path, monkeypatch):
@@ -655,23 +528,12 @@ def test_existing_user_file_is_kept_and_falls_back(tmp_path, monkeypatch):
     assert any("a.vcd" in a["detail"] for a in out.attempts("declared_stream"))
 
 
-@_needs_kill
-@pytest.mark.parametrize("case", ["never-recorded", "replaced-by-pipe", "replaced-by-file"])
-def test_foreign_fifo_is_kept(case, tmp_path, monkeypatch):
-    """AC2, AC3: what Booley did not create, or what replaced its pipe, is never removed."""
+def test_foreign_fifo_is_kept(tmp_path, monkeypatch):
+    """A pre-existing foreign FIFO is never removed or replaced."""
     run = tmp_path / "run"
+    run.mkdir()
     foreign = run / "a.vcd"
-    if case == "never-recorded":
-        run.mkdir()
-        os.mkfifo(foreign)
-    else:
-        _killed_stream(tmp_path, name="a.vcd")
-        other = run / "other"
-        if case == "replaced-by-pipe":
-            os.mkfifo(other)
-        else:
-            other.write_text("user data\n", encoding="utf-8")
-        other.replace(foreign)
+    os.mkfifo(foreign)
     status = foreign.lstat()
 
     out = _run(
@@ -681,95 +543,28 @@ def test_foreign_fifo_is_kept(case, tmp_path, monkeypatch):
     assert foreign.lstat().st_ino == status.st_ino
     assert foreign.lstat().st_mode == status.st_mode
     assert out.types()["b.vcd"] == "fifo"
-    assert not _records(tmp_path)
     assert [a["status"] for a in out.attempts("declared_stream") if "a.vcd" in a["detail"]] == [
         "skipped"
     ]
-    if case == "replaced-by-file":
-        assert foreign.read_text(encoding="utf-8") == "user data\n"
 
 
-def _plant_leftovers(tmp_path: Path) -> int:
-    """Leave a killed run's pipe, a foreign pipe and a user file; return the foreign inode."""
-    _killed_stream(tmp_path)
-    run_dir = tmp_path / "run"
-    os.mkfifo(run_dir / "a.vcd")
-    (run_dir / "b.vcd").write_text("user data\n", encoding="utf-8")
-    return os.lstat(run_dir / "a.vcd").st_ino
-
-
-@_needs_kill
-@pytest.mark.parametrize(
-    ("adapter", "trace"),
-    [
-        pytest.param("verilator", False, id="verilator-untraced"),
-        pytest.param("icarus", False, id="icarus-untraced"),
-        pytest.param("verilator", True, id="verilator-traced-no-streaming"),
-        pytest.param("icarus", True, id="icarus-traced-no-streaming"),
-    ],
-)
-def test_every_launch_clears_only_a_proven_stale_pipe_first(adapter, trace, tmp_path, monkeypatch):
-    """A launch that does not stream still removes the pipe a killed run left, and only that."""
-    from booley.flows.sim import run_guard
-    from booley.flows.sim.adapter_contract import PreparedSimulationWork, encode_simulation_work
-
-    monkeypatch.setattr(waveform_store, "can_stream_waveform", lambda: False)
-    monkeypatch.setattr(run_guard, "install_parent_death_guard", lambda: None)
-    dirs = _stage(adapter, tmp_path, monkeypatch, "record:fpu.vcd,a.vcd,b.vcd")
-    foreign_inode = _plant_leftovers(tmp_path)
-    fields = {"trace_mode": "native_fst", "trace_args": ("--trace={file}",)} if trace else {}
-    work = PreparedSimulationWork(
-        adapter=adapter,  # pyright: ignore[reportArgumentType]
-        top="tb_top",
-        build_dir=str(dirs.build),
-        run_cwd=str(dirs.run),
-        work_dir=str(dirs.work),
-        timeout_s=hang_guard_s(),
-        trace=trace,
-        trace_files=("fpu.vcd", "a.vcd", "b.vcd"),
-        booley_dir=str(tmp_path / ".booley"),
-        **fields,
-    )
-    main = icarus_adapter.main if adapter == "icarus" else verilator_adapter.main
-
-    main([encode_simulation_work(work)])
-
-    types = json.loads((dirs.run / "types.json").read_text(encoding="utf-8"))
-    assert types == {"fpu.vcd": "missing", "a.vcd": "fifo", "b.vcd": "file"}
-    assert os.lstat(dirs.run / "a.vcd").st_ino == foreign_inode
-    assert (dirs.run / "b.vcd").read_text(encoding="utf-8") == "user data\n"
-
-
-@_needs_kill
-def test_cocotb_launch_clears_a_stale_booley_pipe_first(tmp_path, monkeypatch):
-    """The Cocotb launch shares the run directory, so it clears the same leftovers first."""
-    from booley.flows.sim.adapter_contract import PreparedSimulationWork, encode_simulation_work
-    from booley.flows.sim.backends import cocotb as cocotb_adapter
-
-    run_dir = tmp_path / "run"
-    foreign_inode = _plant_leftovers(tmp_path)
-    seen: list[list[str]] = []
-
-    def record(**_kwargs: object) -> int:
-        seen.append(sorted(path.name for path in run_dir.iterdir()))
-        return 0
-
-    monkeypatch.setattr(cocotb_adapter, "run_cocotb_sim", record)
-    work = PreparedSimulationWork(
-        adapter="cocotb",
-        build_dir=str(tmp_path / "build"),
-        run_cwd=str(run_dir),
-        timeout_s=60,
-        eda_tool="icarus",
-        cocotb_module="m",
-        trace_files=("fpu.vcd", "a.vcd", "b.vcd"),
-        booley_dir=str(tmp_path / ".booley"),
+@pytest.mark.parametrize("adapter", ["verilator", "icarus"])
+def test_unowned_shared_directory_skips_fifo_streaming_and_converts_post_run(
+    adapter, tmp_path, monkeypatch
+):
+    """With stream_declared_traces=False no FIFO is created; post-run conversion handles it."""
+    out = _run(
+        adapter,
+        tmp_path,
+        monkeypatch,
+        "record:fpu.vcd;write:fpu.vcd",
+        ["fpu.vcd"],
+        stream_declared_traces=False,
     )
 
-    assert cocotb_adapter.main([encode_simulation_work(work)]) == 0
-
-    assert seen == [["a.vcd", "b.vcd"]]
-    assert os.lstat(run_dir / "a.vcd").st_ino == foreign_inode
+    assert out.types() == {"fpu.vcd": "missing"}
+    assert out.attempts("declared_stream") == []
+    assert f"TRACE_OK: {tmp_path / 'work' / 'trace.fst'}" in out.output
 
 
 def test_streamed_store_that_cannot_move_stays_the_trace(tmp_path):
