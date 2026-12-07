@@ -2501,17 +2501,16 @@ def test_mutation_preflight_alone_does_not_report_eda_tool(tmp_path, monkeypatch
     assert "eda_tools" not in report
 
 
-def test_mutation_dir_falls_back_when_no_project_runtime_exists(monkeypatch) -> None:
+def test_mutation_dir_falls_back_when_no_project_runtime_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Direct callers outside a Project get the relative scratch directory."""
     from booley.flows.mutation import workspace
 
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
-
-    def _no_project() -> Path:
-        raise FileNotFoundError
-
-    monkeypatch.setattr("booley.core.booley_dir.runtime_dir", _no_project)
+    monkeypatch.chdir(tmp_path)
     assert workspace.mutation_dir() == Path("mutation_runtime") / "mutation"
 
 

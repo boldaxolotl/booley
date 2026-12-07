@@ -180,14 +180,13 @@ def _assert_holds_reservation_through_run(
     kind: str, runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Custom Flow and lint hold one Memory Reservation while they run."""
-    from booley.flows import endpoint_admission
     from booley.runtime import job_slots
 
     booley_dir = runtime / ".booley"
     booley_dir.mkdir()
     pin_budget(monkeypatch, 1000)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", lambda: booley_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     _bind_logs(runtime, monkeypatch)
     if kind == "ordinary":
         flow, request = _ordinary(runtime)
