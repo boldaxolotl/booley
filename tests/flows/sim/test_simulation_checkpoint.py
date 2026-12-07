@@ -353,6 +353,7 @@ def test_checkpoint_fault_injection_before_and_after_atomic_replacement(tmp_path
             rec.publish_new(req)
             assert sim_json.is_file(), "initial simulation.json checkpoint must exist"
             from booley.flows.sim.record import recover_simulation_checkpoint
+
             seen = 0
 
             def crash_at(name: str, expected: str = boundary, target: int = hit_on) -> None:
