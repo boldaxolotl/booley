@@ -61,6 +61,7 @@ the root of a clean, complete checkout, with the editable environment active:
 python3 -m pip install build
 rm -rf build/ dist/
 (
+    set -e
     trap 'rm -f src/booley/_build_commit.py' EXIT
     PYTHONPATH=src python3 -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
     python3 -P -m build --wheel

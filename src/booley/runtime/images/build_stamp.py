@@ -301,7 +301,7 @@ def _is_sha256(value: object) -> bool:
 
 @contextlib.contextmanager
 def runtime_image_build_stamp(booley_root: Path) -> Iterator[str]:
-    """Stamp a wheel for a runtime image or candidate build and clean up on exit.
+    """Stamp a wheel for a Sandbox Image or candidate build and clean up on exit.
 
     The stamp only has to survive until the wheel is built. Leaving it behind
     makes the checkout report a baked commit it does not have (and fails
