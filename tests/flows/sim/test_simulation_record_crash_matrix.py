@@ -1072,7 +1072,7 @@ def test_baseline_disclosure_uses_exact_format_without_run_reopening_duplicates(
     simulation_record.publish_new(requests[0])
     assert paths[0].is_file()
     assert len(set(paths)) == 2
-    assert paths[0].parents[1].name == "sim%40baseline-abc123"
+    assert paths[0].parent.name == "sim%40baseline-abc123"
     assert capsys.readouterr().err == "".join(
         f"Simulation Record manifest: {path.resolve()}\n" for path in paths
     )

@@ -185,24 +185,37 @@ def test_result_observations_refuses_a_malformed_observation(alter) -> None:
         result_observations(result)
 
 
-def test_coverage_owner_refuses_malformed_result_evidence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> None:
     """A result whose evidence lacks a member the owner check reads is a reference error (#1744)."""
-    from booley.flows.sim import coverage_reference_owner, record
+    from booley.flows.sim import coverage_reference_owner
     from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
+    from booley.flows.sim.record.checkpoint import _build_payload
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+    from tests.flows.sim.simulation_record_test_support import _manifest_for
 
-    evidence = {"kind": "coverage_record_manifest"}
-    authenticated = SimpleNamespace(
-        manifest=SimpleNamespace(document={"target": {}}),
-        result=SimpleNamespace(document={"evidence": (evidence,)}),
+    manifest = _manifest_for(("smoke",))
+    cp = _build_payload(manifest, tmp_path)
+    cp["work_items"][0]["state"] = "complete"
+    cp["work_items"][0]["attempt_count"] = 1
+    cp["work_items"][0]["result"] = {"evidence": [{"kind": "coverage_record_manifest"}]}
+    wid = cp["work_items"][0]["work_item_id"]
+    (tmp_path / "simulation.json").write_bytes(
+        canonical_json_bytes(
+            {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": False, "checkpoint": cp}
+        )
     )
-    monkeypatch.setattr(record, "authenticate_work_item", lambda *_args, **_kwargs: authenticated)
     resolved = SimpleNamespace(
         reference=SimpleNamespace(
-            document={"coverage_record": {}, "simulation_work_item_id": "item"}
+            document={
+                "simulation_record_id": manifest.document["simulation_record_id"],
+                "coverage_record": {},
+                "simulation_work_item_id": wid,
+            }
         ),
-        reference_path=tmp_path / "reference.json",
+        reference_path=tmp_path / "coverage.json",
     )
     with pytest.raises(CoverageRecordReferenceError, match="evidence is malformed"):
-        coverage_reference_owner.authenticate_coverage_record_owner(resolved)  # type: ignore[arg-type]
+        coverage_reference_owner.authenticate_coverage_record_owner(
+            resolved,
+            require_complete=False,  # type: ignore[arg-type]
+        )

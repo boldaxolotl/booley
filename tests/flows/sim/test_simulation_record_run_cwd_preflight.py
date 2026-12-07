@@ -298,9 +298,7 @@ def test_iter_batch_publishes_all_manifests_before_executing_any_target(tmp_path
         )
         for selector in ("sim_a", "sim_b")
     ]
-    manifests = [
-        invocation / f"targets/{name}/record/manifest.json" for name in ("sim_a", "sim_b")
-    ]
+    manifests = [invocation / f"targets/{name}/simulation.json" for name in ("sim_a", "sim_b")]
     events: list[tuple[str, bool, bool]] = []
 
     class _RecordingExecutor(_NoEdaExecutor):
@@ -454,7 +452,7 @@ def test_dry_run_and_run_accept_usable_run_cwd(
         (tmp_path / "run").mkdir()
         done = _ordinary_runs(tmp_path, monkeypatch, "run")(False)
         assert done.exit_code == 0
-        manifest = tmp_path / "reports/sim/1/targets/sim_0/record/manifest.json"
+        manifest = tmp_path / "reports/sim/1/targets/sim_0/simulation.json"
         (tmp_path / "run").rmdir()
 
         def run(dry_run: bool):

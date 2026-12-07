@@ -15,7 +15,15 @@ from booley.flows.sim import faults
 from booley.flows.sim.record_files import read_json_object
 
 from .artifact_reference import build_artifact_reference, encode_artifact_reference
-from .codec import MANIFEST_MAX_BYTES, SimulationRecordIntegrityError, canonical_json_bytes
+from .codec import (
+    MANIFEST_MAX_BYTES,
+    MANIFEST_SCHEMA,
+    OlderBooleyRecordError,
+    SimulationRecordIntegrityError,
+    canonical_json_bytes,
+    decode_simulation_record_manifest,
+    raise_if_retired,
+)
 from .model import SimulationAttempt, SimulationRecordManifest, SimulationResult
 from .planning import manifest_digest
 from .projection import SIMULATION_CHECKPOINT_SCHEMA, SIMULATION_PROJECTION_SCHEMA
@@ -60,7 +68,7 @@ class CheckpointRecovery:
     @property
     def interrupted_attempts(self) -> dict[str, Mapping[str, object]]:
         return {
-            i.work_item_id: i.active_attempt
+            i.work_item_id: {"simulation_record_id": self.simulation_record_id, **i.active_attempt}
             for i in self.items
             if i.state == "interrupted" and i.active_attempt is not None
         }
@@ -153,12 +161,22 @@ def _decode_item(raw: object) -> CheckpointWorkItemRecovery:
     return CheckpointWorkItemRecovery(wid, st, n, act, res)
 
 
+_CHECKPOINT_ENVELOPE_KEYS = frozenset({"manifest_sha256", "checkout_root", "coverage_reference"})
+_CHECKPOINT_ITEM_KEYS = frozenset({"state", "attempt_count", "active_attempt", "result"})
+
+
 def decode_simulation_checkpoint(document: Mapping[str, object]) -> CheckpointRecovery:
     """Decode a ``simulation.json`` envelope containing a versioned checkpoint."""
     rstr = boundary.require_str_value
     try:
         env = boundary.require_dict(document, field="simulation.json")
-        cp = boundary.require_dict(env.get("checkpoint"), field="checkpoint")
+        raise_if_retired(env)
+        raw_cp = env.get("checkpoint")
+        if raw_cp is None:
+            raise SimulationRecordIntegrityError(
+                "simulation.json has no versioned checkpoint and cannot be resumed; start a fresh run"
+            )
+        cp = boundary.require_dict(raw_cp, field="checkpoint")
         if cp.get("$schema") != SIMULATION_CHECKPOINT_SCHEMA:
             raise SimulationRecordIntegrityError("unsupported simulation checkpoint schema")
         complete = boundary.require_bool_value(env.get("complete"), field="complete")
@@ -174,6 +192,27 @@ def decode_simulation_checkpoint(document: Mapping[str, object]) -> CheckpointRe
         )
     except boundary.BoundaryError as exc:
         raise SimulationRecordIntegrityError(str(exc)) from exc
+
+
+def checkpoint_manifest(recovery: CheckpointRecovery) -> SimulationRecordManifest:
+    """Reconstruct and verify the canonical manifest stored in *recovery*."""
+    doc = {k: _thaw(v) for k, v in recovery.document.items() if k not in _CHECKPOINT_ENVELOPE_KEYS}
+    doc["$schema"] = MANIFEST_SCHEMA
+    raw_items = doc.get("work_items")
+    if not isinstance(raw_items, list):
+        raise SimulationRecordIntegrityError("checkpoint work_items must be a list")
+    doc["work_items"] = [
+        {k: v for k, v in item.items() if k not in _CHECKPOINT_ITEM_KEYS}
+        if isinstance(item, Mapping)
+        else item
+        for item in raw_items
+    ]
+    manifest = decode_simulation_record_manifest(canonical_json_bytes(doc))
+    if manifest_digest(manifest) != recovery.manifest_sha256:
+        raise SimulationRecordIntegrityError(
+            "simulation.json checkpoint manifest digest disagrees"
+        )
+    return manifest
 
 
 def recover_simulation_checkpoint(path: Path) -> CheckpointRecovery:
@@ -206,7 +245,7 @@ def _extract_checkpoint_payload(
         return None
     try:
         rec = decode_simulation_checkpoint(doc)
-    except SimulationRecordIntegrityError as exc:
+    except (SimulationRecordIntegrityError, OlderBooleyRecordError) as exc:
         _LOGGER.warning("Ignoring invalid simulation.json checkpoint at %s: %s", path, exc)
         return None
     if rec.simulation_record_id != simulation_record_id or rec.manifest_sha256 != manifest_sha256:

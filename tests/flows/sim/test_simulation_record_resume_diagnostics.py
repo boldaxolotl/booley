@@ -81,13 +81,16 @@ def _interrupted_simulation_record(
             SimRequest(target="sim_0", work_dir=root, report_dir=reports)
         )
         pytest.fail(str(result.outcome))
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
-    assert list(manifest.parent.rglob("attempt.json"))
+    sim_json = reports / "sim/1/targets/sim_0/simulation.json"
+    record_dir = sim_json.parent / "record"
+    assert list(record_dir.rglob("attempt.json"))
     assert (
-        json.loads(manifest.read_text())["planning_disclosures"][0]["generated_files"][0]["path"]
+        json.loads(sim_json.read_text(encoding="utf-8"))["checkpoint"]["planning_disclosures"][0][
+            "generated_files"
+        ][0]["path"]
         == "src/acme_demo_counter_1/rtl/counter.sv"
     )
-    return reports, manifest, executions
+    return reports, sim_json, executions
 
 
 def _resume_until_execution(monkeypatch):
@@ -316,17 +319,39 @@ def test_resume_refuses_a_planning_failure_before_its_dry_run(tmp_path, monkeypa
     assert len(executions) == 1
 
 
-def _rewrite_manifest(manifest, edit):
-    """Rewrite the planned manifest through *edit* and re-bind the interrupted attempts."""
+def _rewrite_manifest(sim_json: Path, edit):
+    """Rewrite the planned manifest through *edit* and re-bind checkpoint and interrupted attempts."""
+    manifest = sim_json.parent / "record" / "manifest.json"
     document = json.loads(manifest.read_bytes())
     document.pop("fingerprints")
     edit(document)
     rewritten = finalize_manifest(document)
     manifest.write_bytes(rewritten.canonical_bytes())
+    digest = manifest_digest(rewritten)
+    # Keep simulation.json checkpoint in sync with the rewritten manifest.
+    envelope = json.loads(sim_json.read_bytes())
+    old_cp = envelope["checkpoint"]
+    old_by_id = {item["work_item_id"]: item for item in old_cp["work_items"]}
+    new_cp = {**json.loads(rewritten.canonical_bytes()), "$schema": old_cp["$schema"]}
+    new_cp["manifest_sha256"] = digest
+    new_cp["checkout_root"] = old_cp["checkout_root"]
+    new_cp["coverage_reference"] = old_cp["coverage_reference"]
+    new_cp["work_items"] = [
+        item
+        | {
+            k: old_by_id.get(item["work_item_id"], {}).get(
+                k, "pending" if k == "state" else (0 if k == "attempt_count" else None)
+            )
+            for k in ("state", "attempt_count", "active_attempt", "result")
+        }
+        for item in new_cp["work_items"]
+    ]
+    envelope["checkpoint"] = new_cp
+    sim_json.write_bytes(canonical_json_bytes(envelope))
     # The interrupted attempt names the manifest it started under; re-bind it to the rewrite.
     for attempt in manifest.parent.rglob("attempt.json"):
         record = json.loads(attempt.read_bytes())
-        record["manifest_sha256"] = manifest_digest(rewritten)
+        record["manifest_sha256"] = digest
         record["workload_sha256"] = rewritten.document["fingerprints"]["workload_sha256"]
         attempt.write_bytes(canonical_json_bytes(record))
 
@@ -345,7 +370,7 @@ def test_legacy_interrupted_simulation_record_new_source_mapping_refuses_before_
                 entry.pop("source_path", None)
 
     _rewrite_manifest(manifest, as_older_planner)
-    document = json.loads(manifest.read_bytes())
+    document = json.loads((manifest.parent / "record" / "manifest.json").read_bytes())
     assert document["$schema"] == "booley.simulation-record-manifest/v1"
     assert "source_path" not in document["planning_disclosures"][0]["generated_files"][0]
     before = _snapshot(manifest.parent)
@@ -393,10 +418,11 @@ def test_legacy_record_resumes_only_against_an_unchanged_suite(tmp_path, monkeyp
 
 def test_a_manifest_with_prerequisites_is_refused(tmp_path, monkeypatch):
     reports, manifest, executions = _interrupted_simulation_record(tmp_path, monkeypatch)
-    stored = decode_simulation_record_manifest(manifest.read_bytes())
+    record_manifest = manifest.parent / "record" / "manifest.json"
+    stored = decode_simulation_record_manifest(record_manifest.read_bytes())
     linked = Path("targets/sim_0@baseline/record/manifest.json")
     (reports / "sim/1" / linked).parent.mkdir(parents=True)
-    (reports / "sim/1" / linked).write_bytes(manifest.read_bytes())
+    (reports / "sim/1" / linked).write_bytes(record_manifest.read_bytes())
     entries = prerequisite_documents(SimpleNamespace(manifest=stored), linked)
     _rewrite_manifest(manifest, lambda document: document.update(prerequisites=entries))
     before = _snapshot(manifest.parent)
@@ -551,7 +577,7 @@ def test_resume_plans_with_the_recorded_run_directory_unless_run_cwd_is_set(
         run_simulation_record_sim(
             tmp_path, monkeypatch, targets, interrupt, flow=flow, files=files
         )
-    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    (manifest,) = (tmp_path / "reports").rglob("simulation.json")
     if resumed_toml is not None:
         (tmp_path / ".booley/booley.toml").write_text(resumed_toml, encoding="utf-8", newline="\n")
     default[0] = resumed_default
@@ -600,11 +626,11 @@ def test_resume_keeps_the_run_view(
         run_simulation_record_sim(
             tmp_path, monkeypatch, targets, interrupt, flow=flow, files=files
         )
-    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    (manifest,) = (tmp_path / "reports").rglob("simulation.json")
     resumed_toml = cwd_line if keep_run_cwd else ""
     (tmp_path / ".booley/booley.toml").write_text(resumed_toml, encoding="utf-8", newline="\n")
     sim_runs = tmp_path / ".booley/.runtime/sim-runs"
-    planned = json.loads(manifest.read_text())["workload"]["run_cwd"]
+    planned = json.loads(manifest.read_text(encoding="utf-8"))["checkpoint"]["workload"]["run_cwd"]
     assert planned["kind"] == "own"
     assert planned.get("cwd") == run_cwd
     assert not any(
@@ -653,8 +679,8 @@ def test_resume_keeps_shared_run_directory_frozen_by_symlink_fallback(
             flow=flow,
             files={".booley/booley.toml": toml},
         )
-    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
-    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"] == {
+    (manifest,) = (tmp_path / "reports").rglob("simulation.json")
+    assert json.loads(manifest.read_bytes())["checkpoint"]["workload"]["run_cwd"] == {
         "configured": run_cwd or ".",
         "kind": "literal",
         "placeholders": [],

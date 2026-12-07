@@ -239,6 +239,9 @@ def _seed_failed_simulation_record(store, manifest, project, build_root):
     request = _request(store, manifest, items[0], project, invocation=1)
     result = _failed_shared_executor(build_root, counters).execute(request)
     store.publish_result(items[0]["work_item_id"], result)
+    SimulationRecord._open_checkpoint_writer(
+        store, manifest, store.scan(manifest), project
+    ).publish_initial()
     return items, counters
 
 
@@ -983,7 +986,7 @@ def test_resume_configures_its_recovered_shared_build_once(tmp_path: Path, monke
     flow = SimulateFlow()
     with pytest.raises(KeyboardInterrupt, match="interrupted at t1"):
         run_simulation_record_sim(tmp_path, monkeypatch, targets, interrupt_at_t1, flow=flow)
-    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    (manifest,) = (tmp_path / "reports").rglob("simulation.json")
 
     resumed = run_simulation_record_sim(
         tmp_path, monkeypatch, targets, PASS_PROCESS, flow=flow, resume_from=manifest
