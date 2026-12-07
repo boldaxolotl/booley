@@ -221,6 +221,8 @@ def open_read(
     db_path: Path, *, busy_timeout_ms: int = BUSY_TIMEOUT_MS
 ) -> Iterator[sqlite3.Connection]:
     """Open *db_path* read-only inside a read transaction and close deterministically."""
+    if db_path.is_symlink():
+        raise OSError(f"{db_path}: refusing symlinked admission database")
     uri = f"{db_path.absolute().as_uri()}?mode=ro"
     try:
         conn = sqlite3.connect(
@@ -248,6 +250,10 @@ def open_write(
 ) -> Iterator[sqlite3.Connection]:
     """Open *db_path* in WAL mode with ``BEGIN IMMEDIATE`` and close deterministically."""
     make_directories(db_path.parent)
+    if db_path.is_symlink():
+        raise OSError(f"{db_path}: refusing symlinked admission database")
+    if db_path.exists() and not db_path.is_file():
+        raise OSError(f"{db_path}: admission database path is not a regular file")
     try:
         conn = sqlite3.connect(
             str(db_path), isolation_level=None, timeout=busy_timeout_ms / 1000.0

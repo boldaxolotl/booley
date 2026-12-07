@@ -2972,3 +2972,14 @@ def test_page_renders_result_card_link_bar_with_escaping(world, monkeypatch, tmp
     assert "javascript:" not in cards[0] and "onclick=" not in cards[0]
     assert 'failed"' in cards[1] and 'class="card-links"' in cards[1]
     assert "card-links" not in cards[2]
+
+
+def test_web_snapshot_memory_claims_degrades_on_corrupt_admission_db(tmp_path: Path) -> None:
+    from booley.harness.dashboard import web_snapshot
+    from booley.runtime import admission_db
+
+    booley_dir = tmp_path / ".booley"
+    db_path = admission_db.admission_db_path(booley_dir)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b"corrupt-admission-db")
+    assert web_snapshot._memory_claims(booley_dir, tmp_path / "proc") == (0, False)

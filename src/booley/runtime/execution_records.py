@@ -321,9 +321,11 @@ def force_cancellation_requested(paths: ExecutionPaths) -> bool:
 def _referenced_execution_ids(booley_dir: Path) -> set[str] | None:
     """Execution IDs pinned by live claims, or ``None`` when the admission DB is unreadable."""
     db_path = admission_db.admission_db_path(booley_dir)
-    if not db_path.exists():
-        return set()
     try:
+        if db_path.is_symlink():
+            return None
+        if not db_path.exists():
+            return set()
         with admission_db.open_read(db_path) as conn:
             meta = admission_db.read_store_meta(conn, db_path)
             if meta is None or "claims" not in admission_db.list_user_tables(conn):

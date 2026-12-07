@@ -2019,7 +2019,13 @@ def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
         return
     try:
         job_slots.SlotStore(root).probe_writable()
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
+        _fail(
+            f"Memory Reservation store database invalid: {root} ({exc})",
+            f"inspect or remove the corrupt admission database under {root} once no Jobs are running",
+        )
+        return
+    except OSError as exc:
         _fail(
             f"Memory Reservation store root not writable: {root} ({exc})",
             f"fix ownership/permissions on {root}",

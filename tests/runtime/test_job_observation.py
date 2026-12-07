@@ -81,53 +81,9 @@ def _non_shm_files(root: Path) -> dict[str, bytes]:
 def _seed_claims_db(db_path: Path, me: ProcessIdentity, entries) -> None:
     """Seed *entries* ``(kind, pid, payload)`` directly into SQLite ``claims``."""
     with admission_db.open_write(db_path) as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO store_meta (key, value) VALUES ('schema_version', '1')"
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS claims (
-                lease_id TEXT PRIMARY KEY,
-                job_class TEXT NOT NULL,
-                state TEXT NOT NULL,
-                priority INTEGER NOT NULL,
-                seq INTEGER NOT NULL,
-                pid INTEGER NOT NULL,
-                entry_n INTEGER NOT NULL,
-                role TEXT NOT NULL,
-                argv_json TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                promoted_at TEXT,
-                timeout_s REAL,
-                schema_version INTEGER NOT NULL,
-                execution_id TEXT,
-                owner_kind TEXT NOT NULL,
-                lease_state TEXT NOT NULL,
-                lease_generation INTEGER NOT NULL,
-                owner_pid INTEGER,
-                owner_identity_kind TEXT,
-                owner_identity_scope TEXT,
-                owner_start_token TEXT,
-                budget_mb REAL NOT NULL,
-                reservation_mb REAL,
-                run_alone INTEGER NOT NULL,
-                seats_json TEXT NOT NULL,
-                wall_s REAL,
-                companion INTEGER NOT NULL,
-                unmeasured TEXT,
-                queue_reason TEXT,
-                job_json TEXT,
-                admitted INTEGER
-            )
-            """
-        )
+        admission_db.ensure_claims_schema(conn, db_path)
         mine = {"owner_identity": me.to_payload()}
         for seq, (kind, other, entry) in enumerate(entries, 1):
-            if not isinstance(entry, dict):
-                continue
             pid, payload = (me.pid, {**mine, **entry}) if other is None else (other, entry)
             memory = payload.get("memory") or mem(100.0)
             ident = payload.get("owner_identity") or {}
@@ -371,17 +327,27 @@ def test_job_states_without_lifecycle_mutation(tmp_path, status, pid, identity, 
 
 
 @pytest.mark.parametrize("slot,state", [("w", "queued"), ("h", "running")])
-def test_observational_slot_state_and_corrupt_entry_isolation(tmp_path, me, slot, state):
+def test_observational_slot_state_without_reaping_dead_owners(tmp_path, me, slot, state):
     gone = ProcessIdentity(4_194_305, "fixture", 101).to_payload()
     entries = [
         (slot, None, own()),
-        ("h", 100, []),
         # A reaping read would delete this dead owner's entry.
         ("h", 4_194_305, {"owner_identity": gone}),
     ]
     view = claims(tmp_path, me, entries)
     assert view.state == state
     assert bool(view.queue) == (slot == "w")
+
+
+def test_observer_degrades_cleanly_on_corrupt_admission_db(tmp_path, me):
+    root = tmp_path / "jobs"
+    job_records.write_record(rec(pid=me.pid, process_identity=me.to_payload()), root)
+    db_path = admission_db.admission_db_path(tmp_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b"corrupt-admission-db")
+    snapshot = JobObserver(tmp_path).read((root,))
+    assert snapshot.jobs[0].state == "spawning"
+    assert snapshot.jobs[0].queue == ""
 
 
 @pytest.mark.parametrize(

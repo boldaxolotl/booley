@@ -258,10 +258,12 @@ CPU, but they fail by running out of memory.
   own, so free memory decides how many tests run at once, never more than the
   cores.
 
-Reservations are plain files (see [Why plain files](#why-plain-files)). Booley
-frees one only when the processes that used it are provably gone; otherwise a
-Job whose root process died could free its memory while its EDA tools still
-run, and the next Job would start on top of them.
+Reservations are rows in the local SQLite database
+(`.booley/runtime/jobs/slots/admission.db`; see
+[Why plain files](#why-plain-files)). Booley frees one only when the processes
+that used it are provably gone; otherwise a Job whose root process died could
+free its memory while its EDA tools still run, and the next Job would start on
+top of them.
 
 A `booley session` terminal command is supervised the same way: when it ends,
 every process it started ends with it, so none keeps running on memory that

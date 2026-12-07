@@ -46,7 +46,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
-from booley.core.boundary import as_int, require_finite_number
+from booley.core.boundary import as_int, as_positive_int, require_finite_number
 from booley.core.timefmt import rfc3339_from_epoch
 from booley.runtime import admission_db
 from booley.runtime.execution_records import (
@@ -637,11 +637,12 @@ class LeaseHealth:
 
 @dataclass
 class SlotToken:
-    """Handle for one admission request — one entry file, owned by one PID.
+    """Handle for one admission request — one SQLite ``claims`` row, owned by one PID.
 
-    ``path`` tracks the entry through its waiter→holder rename. Treat as
-    opaque outside this module; only the creating process should promote or
-    release it (reaping stale entries is the one sanctioned exception).
+    ``path`` is a synthetic ordering path that updates when the claim promotes
+    from waiter to holder. Treat as opaque outside this module; only the
+    creating process should promote or release it (reaping stale entries is the
+    one sanctioned exception).
     """
 
     job_class: str
@@ -654,9 +655,8 @@ class SlotToken:
     created_at: str
     timeout_s: float | None
     path: Path
-    # Stamped into the entry payload when the owner promotes itself to holder
-    # (None while waiting, or for a holder that crashed between the rename and
-    # the payload rewrite). The holder deadline anchors here, NOT at
+    # Stamped into the ``claims`` row when the owner promotes itself to holder
+    # (None while waiting). The holder deadline anchors here, NOT at
     # created_at: queue wait must never count against the run budget.
     promoted_at: str | None = None
     schema_version: int = 1
@@ -799,11 +799,12 @@ def _decode_seats(raw: object) -> tuple[tuple[str, int], ...]:
         return ()
     if not isinstance(parsed, dict):
         return ()
-    return tuple(
-        (str(tool), cap)
-        for tool, cap in parsed.items()
-        if isinstance(cap, int) and not isinstance(cap, bool) and cap >= 1
-    )
+    seats: list[tuple[str, int]] = []
+    for tool, raw_cap in parsed.items():
+        cap = as_positive_int(raw_cap, 0)
+        if cap > 0:
+            seats.append((str(tool), cap))
+    return tuple(seats)
 
 
 def _decode_owner_identity(
@@ -812,14 +813,12 @@ def _decode_owner_identity(
     if owner_pid is None or kind is None or scope is None or start_token is None:
         return None
     try:
-        return ProcessIdentity(
-            pid=int(cast("int | str", owner_pid)),
-            identity_scope=str(scope),
-            start_token=int(str(start_token)),
-            identity_kind=str(kind),
-        )
-    except (TypeError, ValueError):
+        token = int(str(start_token))
+    except ValueError:
         return None
+    return ProcessIdentity.from_payload(
+        {"pid": owner_pid, "identity_kind": kind, "identity_scope": scope, "start_token": token}
+    )
 
 
 def _decode_memory_row(
@@ -1011,12 +1010,21 @@ class SlotStore:
         """Verify the SQLite WAL admission store accepts write transactions."""
         admission_db.probe_writable(self._db_path)
 
-    def _db_usable(self) -> bool:
-        return (
-            not self.root.is_symlink()
-            and not self._db_path.is_symlink()
-            and self._db_path.is_file()
-        )
+    def _require_existing_db(self) -> bool:
+        """Return whether ``admission.db`` exists as a usable regular file.
+
+        Returns ``False`` only when ``admission.db`` is genuinely absent so
+        non-creating callers never synthesize an empty database. Raises
+        ``OSError`` if ``admission.db`` is a symlink or non-regular path (such
+        as a directory) so callers fail closed instead of mistaking it for empty.
+        """
+        if self._db_path.is_symlink():
+            raise OSError(f"{self._db_path}: refusing symlinked admission database")
+        if not self._db_path.exists():
+            return False
+        if not self._db_path.is_file():
+            raise OSError(f"{self._db_path}: admission database path is not a regular file")
+        return True
 
     # ---------------------------------------------------------------- submit
 
@@ -1154,7 +1162,7 @@ class SlotStore:
     def refresh(self, token: SlotToken) -> TokenState:
         """Re-derive *token*'s state, promoting it to holder atomically when its turn comes."""
         self.reap(token.job_class)
-        if not self._db_usable():
+        if not self._require_existing_db():
             return TokenState(LOST)
         with admission_db.open_write(self._db_path) as conn:
             if not _claims_table_ready(conn, self._db_path):
@@ -1298,7 +1306,7 @@ class SlotStore:
 
     def _resize_waiter(self, token: SlotToken, claim: MemoryClaim) -> bool:
         """Replace an active waiter's claim in SQLite; False when the waiter is gone."""
-        if not self._db_usable():
+        if not self._require_existing_db():
             return False
         with admission_db.open_write(self._db_path) as conn:
             if not _claims_table_ready(conn, self._db_path):
@@ -1324,7 +1332,7 @@ class SlotStore:
         return True
 
     def _claim_exists(self, token: SlotToken) -> bool:
-        if not self._db_usable():
+        if not self._require_existing_db():
             return False
         with admission_db.open_read(self._db_path) as conn:
             if not _claims_table_ready(conn, self._db_path):
@@ -1344,9 +1352,9 @@ class SlotStore:
                 return
             if deferred is not None:
                 self._deferred_releases.pop(token.lease_id, None)
-        if not self._db_usable():
-            return
         try:
+            if not self._require_existing_db():
+                return
             cancelling = self._release_active_or_load_cancelling(token)
             if cancelling is None:
                 return
@@ -1401,10 +1409,10 @@ class SlotStore:
 
     def renew(self, token: SlotToken) -> bool:
         """Confirm active holder state in SQLite without time-based lease expiry."""
-        if not self._db_usable():
-            token.lease_health.lost.set()
-            return False
         try:
+            if not self._require_existing_db():
+                token.lease_health.lost.set()
+                return False
             with admission_db.open_write(self._db_path) as conn:
                 if not _claims_table_ready(conn, self._db_path):
                     token.lease_health.lost.set()
@@ -1429,16 +1437,11 @@ class SlotStore:
 
     def shrink_reservation(self, token: SlotToken, reservation_mb: float) -> bool:
         """Lower an active holder's Memory Reservation; never raise it (ADR 0087)."""
-        if (
-            isinstance(reservation_mb, bool)
-            or not isinstance(reservation_mb, (int, float))
-            or not math.isfinite(reservation_mb)
-            or reservation_mb < 0
-            or not self._db_usable()
-        ):
-            return False
         try:
-            lowered = self._shrink_in_tx(token, float(reservation_mb))
+            target_mb = require_finite_number(reservation_mb, field="reservation_mb")
+            if target_mb < 0 or not self._require_existing_db():
+                return False
+            lowered = self._shrink_in_tx(token, target_mb)
         except (OSError, ValueError):
             return False
         if lowered is None:
@@ -1483,7 +1486,7 @@ class SlotStore:
         """Read slot entries in a read transaction without reaping or creating files."""
         holders: list[SlotToken] = []
         waiters: list[SlotToken] = []
-        if not self._db_usable():
+        if not self._require_existing_db():
             return holders, waiters
         with admission_db.open_read(self._db_path) as conn:
             if not _claims_table_ready(conn, self._db_path):
@@ -1501,7 +1504,7 @@ class SlotStore:
         """Prove no entry of *job_class* carries *execution_id*; fail closed on read error."""
         try:
             self.reap(job_class)
-            if not self._db_usable():
+            if not self._require_existing_db():
                 return True
             with admission_db.open_read(self._db_path) as conn:
                 if not _claims_table_ready(conn, self._db_path):
@@ -1517,7 +1520,7 @@ class SlotStore:
     def cancel_waiter(self, pid: int) -> bool:
         """Atomically withdraw the first active QUEUED entry owned by *pid*."""
         self.reap(CLASS_MEMORY)
-        if not self._db_usable():
+        if not self._require_existing_db():
             return False
         with admission_db.open_write(self._db_path) as conn:
             if not _claims_table_ready(conn, self._db_path):
@@ -1539,7 +1542,7 @@ class SlotStore:
 
     def cancel_waiter_token(self, token: SlotToken) -> bool:
         """Withdraw *token* while it is still an active waiter."""
-        if token.is_holder or not self._db_usable():
+        if token.is_holder or not self._require_existing_db():
             return False
         with admission_db.open_write(self._db_path) as conn:
             if not _claims_table_ready(conn, self._db_path):
@@ -1553,7 +1556,7 @@ class SlotStore:
 
     def begin_token_recovery(self, token: SlotToken) -> bool:
         """Transition *token* (execution- or process-owned) to ``cancelling`` without freeing capacity."""
-        if not self._db_usable():
+        if not self._require_existing_db():
             return False
         result = self._mark_token_cancelling(token.lease_id)
         if result is None:
@@ -1597,7 +1600,7 @@ class SlotStore:
         """Prove the exact lease ID is absent from its Job class; fail closed on read error."""
         try:
             self.reap(token.job_class)
-            if not self._db_usable():
+            if not self._require_existing_db():
                 return True
             with admission_db.open_read(self._db_path) as conn:
                 if not _claims_table_ready(conn, self._db_path):
@@ -1633,7 +1636,7 @@ class SlotStore:
 
     def reap(self, job_class: str) -> list[str]:
         """Remove provably-stale entries with external recovery outside SQLite write locks."""
-        if not self._db_usable():
+        if not self._require_existing_db():
             return []
         with admission_db.open_read(self._db_path) as conn:
             if not _claims_table_ready(conn, self._db_path):
@@ -1641,11 +1644,7 @@ class SlotStore:
             candidates = _select_class_tokens(conn, self.root, job_class)
         reaped: list[str] = []
         for tok in candidates:
-            if (
-                not isinstance(tok.schema_version, int)
-                or isinstance(tok.schema_version, bool)
-                or tok.schema_version > SLOT_SCHEMA_VERSION
-            ):
+            if tok.schema_version > SLOT_SCHEMA_VERSION:
                 continue
             removed = (
                 self._reap_execution_token(tok)
@@ -1658,7 +1657,7 @@ class SlotStore:
         return reaped
 
     def _claim_cancelling(self, lease_id: str) -> tuple[bool, bool]:
-        if not self._db_usable():
+        if not self._require_existing_db():
             return False, False
         with admission_db.open_write(self._db_path) as conn:
             if not _claims_table_ready(conn, self._db_path):
@@ -1679,7 +1678,7 @@ class SlotStore:
             return True, cur.rowcount == 1
 
     def _delete_claim_guarded(self, lease_id: str, *, require_cancelling: bool) -> bool:
-        if not self._db_usable():
+        if not self._require_existing_db():
             return False
         with admission_db.open_write(self._db_path) as conn:
             if not _claims_table_ready(conn, self._db_path):

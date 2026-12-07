@@ -1,14 +1,15 @@
 """Simulation Record lanes interleaved with Job slot claimants, one filesystem step at a time.
 
-This extends the machine of ``test_job_slot_step_machine.py`` with a fourth process, ``R``,
-that runs a real ``SimulationRecordCapacity`` over the same slots and a stepped Booley
-Directory: a lane's execution record, its execution-owned entry and every recovery are
-scheduling points that can fail as sharing violations. R has up to two lanes, each one
-thread that opens ``child_permit`` and takes commands (register or unregister a fake
-supervised process, shrink, renew, close), and a supervisor that runs one
-``recover_lost_children`` or ``cancel_waiters`` pass per operation. The standalone claimants'
-``reap`` is the independent reaper, recovering with the real ``recover_execution`` (its
-``/proc`` scan finds no process with a fresh marker, so it proves every lane tree empty).
+This exercises a process ``R`` running a real ``SimulationRecordCapacity`` over
+the shared SQLite ``SlotStore`` and a stepped Booley Directory: a lane's
+execution record, its execution-owned claim, and every recovery are scheduling
+points that can fail as sharing violations. R has up to two lanes, each one
+thread that opens ``child_permit`` and takes commands (register or unregister a
+fake supervised process, shrink, renew, close), and a supervisor that runs one
+``recover_lost_children`` or ``cancel_waiters`` pass per operation. The
+standalone claimants' ``reap`` is the independent reaper, recovering with the
+real ``recover_execution`` (its ``/proc`` scan finds no process with a fresh
+marker, so it proves every lane tree empty).
 Lock waits are scheduling points too: the record's file lock and the registry's lock.
 The rules never stop the pool after a failed recovery pass. A scenario may run the real lane
 scheduler: its lane threads, start turn, collision wait, supervisor and deadline are steps on
@@ -16,7 +17,7 @@ the machine clock.
 Execution recovery scans Linux ``/proc``, so the module runs on Linux only; its fake PIDs are
 above the kernel's PID limit, so no cancellation signal reaches a real process.
 
-Checks after every step, besides the base machine's I2, I3 and I5:
+Checks after every step, besides the base machine's I2:
 
 - I1 (override) the holders' Memory Reservations sum to at most the budget.
 - I4 (base, narrowed) process-owned entries only; I7 owns execution-owned ones.

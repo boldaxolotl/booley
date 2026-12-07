@@ -1063,3 +1063,29 @@ async def test_a_cancel_before_the_process_publishes_its_pid_stops_the_job(conte
         assert activity.starts == activity.ends == 1
     finally:
         await stop_jobs(jobs, run_id)
+
+
+def test_corrupt_admission_db_degrades_cleanly_in_job_lifecycle_and_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.mcp import job_results
+    from booley.runtime import admission_db
+
+    slots_root = tmp_path / "slots"
+    db_path = admission_db.slots_db_path(slots_root)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b"corrupt-admission-db")
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(slots_root))
+
+    rec = job_records.JobRecord(
+        run_id="r-corrupt",
+        endpoint="lint",
+        pid=os.getpid(),
+        status="running",
+        started_at=utc_now_rfc3339(),
+        timeout_s=60,
+    )
+    jobs = JobLifecycle()
+    assert jobs._child_slot_state(rec) is None
+    assert jobs._cancel_waiter(rec) is False
+    assert job_results._phase_for_record(rec) == "RUNNING"

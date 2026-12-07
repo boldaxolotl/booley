@@ -245,6 +245,41 @@ def test_gc_keeps_records_pinned_by_unreadable_slot_entry(tmp_path: Path) -> Non
     assert execution_paths(pinned, booley_dir=tmp_path).root.exists()
 
 
+def test_gc_treats_resource_history_only_db_without_claims_as_empty(tmp_path: Path) -> None:
+    from booley.runtime import admission_db, resource_history
+
+    unreferenced = "a" * 32
+    _old_terminal(tmp_path, unreferenced)
+    resource_history.append_records(
+        tmp_path,
+        [
+            {
+                "key": {"target": "core", "phase": "sim", "flags": [], "test_run": ""},
+                "peak_memory_mb": 64.0,
+                "wall_s": 1.0,
+                "finished_at": "2026-10-08T10:00:00Z",
+            }
+        ],
+    )
+    db_path = admission_db.admission_db_path(tmp_path)
+    assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == [unreferenced]
+    with admission_db.open_read(db_path) as conn:
+        assert "claims" not in admission_db.list_user_tables(conn)
+
+
+def test_gc_fails_closed_on_symlinked_admission_db(tmp_path: Path) -> None:
+    from booley.runtime import admission_db
+
+    pinned = "a" * 32
+    _old_terminal(tmp_path, pinned)
+    db_path = admission_db.admission_db_path(tmp_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.symlink_to(tmp_path / "missing-target.db")
+
+    assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == []
+    assert execution_paths(pinned, booley_dir=tmp_path).root.exists()
+
+
 # --- Windows sharing errors on protocol reads (#2187) -------------------------------
 
 _EXEC_ID = "d" * 32

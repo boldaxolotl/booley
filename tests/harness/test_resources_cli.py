@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 
 import pytest
 
@@ -71,7 +72,9 @@ def test_resources_cli_reads_alongside_active_admission_wal_transaction(
 
     store = job_slots.SlotStore(job_slots.project_slots_dir(booley_dir))
     token = store.submit(
-        job_slots.CLASS_MEMORY, pid=101, memory=job_slots.MemoryClaim(1000.0, reservation_mb=200.0)
+        job_slots.CLASS_MEMORY,
+        pid=os.getpid(),
+        memory=job_slots.MemoryClaim(1000.0, reservation_mb=200.0),
     )
     with admission_db.open_read(db_path) as conn:
         assert "claims" in admission_db.list_user_tables(conn)

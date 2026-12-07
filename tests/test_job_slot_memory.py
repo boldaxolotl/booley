@@ -208,56 +208,6 @@ def test_zero_budget_admits_only_run_alone_claims(root, world):
     assert store.refresh(alone).state == HOLDING
 
 
-LABEL = label("r", "sim", "a")
-GONE = object()  # the key is removed instead of set
-
-# id: (claim, job label, path of the key to edit, its new value, what the field then reads as).
-# A foreign or old writer's entry reads as no claim, no label or no reason, never an error.
-MALFORMED_FIELDS = {
-    "bad-budget": (
-        claim(100),
-        None,
-        ("memory",),
-        {"budget_mb": "lots", "reservation_mb": 1, "run_alone": False},
-        None,
-    ),
-    "missing-budget": (claim(100), None, ("memory",), {"reservation_mb": 1}, None),
-    "unconvertible-budget": (
-        claim(100),
-        None,
-        ("memory",),
-        {"budget_mb": 10**400, "reservation_mb": 1, "run_alone": False},
-        None,
-    ),
-    "bad-wall": (
-        claim(100),
-        None,
-        ("memory",),
-        {"budget_mb": 10, "reservation_mb": 1, "run_alone": False, "wall_s": "slow"},
-        None,
-    ),
-    "not-a-table": (claim(100), None, ("memory",), "junk", None),
-    **{
-        f"seats-{value!r}": (seated(100, 2), None, ("memory", "seats"), value, None)
-        for value in ({"vivado": 0}, {"vivado": True}, {"vivado": "two"}, ["vivado"])
-    },
-    "written-before-seats": (seated(100, 2), None, ("memory", "seats"), GONE, claim(100)),
-    **{
-        f"queue-reason-{value!r}": (claim(100), None, ("queue_reason",), value, None)
-        for value in (7, ["x"], {"a": 1}, True)
-    },
-    **{
-        f"label-{name}": (claim(100), LABEL, ("job",), value, None)
-        for name, value in {
-            "not-a-table": "run-1",
-            "bad-run-id": {"run_id": 1, "flow": "sim", "target": "a"},
-            "missing-fields": {"run_id": "r"},
-            "bad-work-item": {"run_id": "r", "flow": "sim", "target": "a", "work_item": "yes"},
-        }.items()
-    },
-}
-
-
 def test_only_the_first_waiter_promotes(root, world):
     store = make_store(root, world)
     holder = join(store, world, 101, claim(500))

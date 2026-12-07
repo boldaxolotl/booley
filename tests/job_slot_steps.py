@@ -1,16 +1,12 @@
-"""Filesystem-step scheduling for Job slot stores that simulate concurrent processes.
+"""Filesystem-step scheduling for Job slot and execution-record tests that simulate concurrent processes.
 
 Each simulated process (an ``Actor``) owns a ``SlotStore`` whose ``root`` is a
-``SteppedPath``. Every filesystem call the store makes through that path is a
-scheduling point: the calling thread parks until the ``StepScheduler`` grants it
-that one step, or fails it with an injected Windows sharing violation. The lease renewal
-wait of an actor that renews is a checkpoint too. Exactly
-one thread runs at a time, so a schedule is a pure function of the choices that
-produced it. The store's own code runs unchanged.
-
-The seam is the store's ``root``: a direct ``os.*`` call on a path in
-``job_slots.py`` would bypass it without failing anything, so a new filesystem
-call there should go through ``Path`` methods.
+``SteppedPath``. Filesystem calls routed through that path (and through stepped
+execution-record/run directories) are scheduling points: the calling thread
+parks until the ``StepScheduler`` grants it that one step, or fails it with an
+injected Windows sharing violation. Exactly one thread runs at a time, so a
+schedule is a pure function of the choices that produced it. The store's own
+code runs unchanged.
 
 It fakes process liveness, process identity and the clock for each store.
 """

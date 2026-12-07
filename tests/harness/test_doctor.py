@@ -6296,7 +6296,9 @@ def test_slot_store_probe_verifies_sqlite_wal_writability(
         meta = admission_db.read_store_meta(conn, db_path)
         assert meta is not None and "doctor_probe" not in meta
 
-    # Corrupt admission.db must fail the Doctor probe rather than pass silently.
+    # Corrupt admission.db must fail the Doctor probe with database-invalid guidance.
     db_path.write_bytes(b"not-a-sqlite-database")
     doctor._check_slot_store_writable(passes.append, lambda msg, fix: fails.append((msg, fix)))
     assert len(passes) == 1 and len(fails) == 1
+    assert "database invalid" in str(fails[0][0])
+    assert "corrupt admission database" in str(fails[0][1])

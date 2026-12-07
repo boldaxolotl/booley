@@ -881,16 +881,8 @@ def test_sqlite_wal_transitions_without_gates_or_lease_expiry(
     store = make_store(root, world)
     db_path = root / admission_db.DB_FILENAME
 
-    # Submit and promote through acquire with a real clock to verify no renewal thread spawns.
-    real_clock_store = SlotStore(
-        root,
-        is_pid_alive=world.is_pid_alive,
-        read_cmdline=world.read_cmdline,
-        capture_identity=world.capture_identity,
-        observe_identity=world.observe_identity,
-        getpid=lambda: 101,
-    )
-    holder = real_clock_store.acquire(
+    # Submit and promote through acquire on world.now so renewal runs on the same clock.
+    holder = store.acquire(
         CLASS_MEMORY, pid=101, memory=job_slots.MemoryClaim(1000.0, reservation_mb=400.0)
     )
     try:
@@ -902,10 +894,12 @@ def test_sqlite_wal_transitions_without_gates_or_lease_expiry(
         assert list(root.rglob("*.lock")) == []
         assert list(root.rglob("*.json")) == []
 
-        # renew() confirms active holder state without 30s time-based expiry.
+        # renew() confirms active holder state and bumps lease_generation without 30s expiry.
         world.clock += 3600.0
         assert store.renew(holder) is True
+        assert holder.lease_generation == 1
         assert not holder.lease_health.lost.is_set()
+        assert store.reap(CLASS_MEMORY) == []
 
         # shrink_reservation lowers active holder reservation in SQLite.
         assert store.shrink_reservation(holder, 200.0) is True
@@ -929,7 +923,7 @@ def test_sqlite_wal_transitions_without_gates_or_lease_expiry(
         assert store.reap(CLASS_MEMORY) == [third.path.name]
         assert store.token_absent(third) is True
     finally:
-        real_clock_store.release(holder)
+        store.release(holder)
     assert store.token_absent(holder) is True
     assert store.observe(CLASS_MEMORY) == ([], [])
     assert list(root.rglob("*.lock")) == []
@@ -986,25 +980,31 @@ def test_promoted_holder_cancel_race_terminates_outside_write_lock_and_waits_for
         CLASS_MEMORY,
         pid=201,
         execution_id=exec_id,
-        memory=job_slots.MemoryClaim(1000.0, reservation_mb=400.0),
+        memory=job_slots.MemoryClaim(1000.0, reservation_mb=400.0, seats=(("sim", 1),)),
     )
     assert db_path.is_file()
+    # Capture a stale pre-promotion waiter copy so cancel_waiter_token hits SQLite's state guard.
+    stale_waiter = store.observe(CLASS_MEMORY)[1][0]
+    assert stale_waiter.is_holder is False
     # Promotion wins the race against waiter cancellation.
     assert store.refresh(holder).state == HOLDING
-    assert store.cancel_waiter_token(holder) is False
+    assert store.cancel_waiter_token(stale_waiter) is False
+    assert store.cancel_waiter(201) is False
 
-    # Transition holder to cancelling; capacity stays held and external cancel runs outside write lock.
+    # Transition holder to cancelling; capacity and Seat Cap stay held; cancel runs outside write lock.
     assert store.begin_token_recovery(holder) is True
     assert holder.lease_state == job_slots.LEASE_CANCELLING
     assert holder.lease_health.lost.is_set()
     if owner_kind == "execution":
         assert "cancel_execution" in lock_free_checks
 
-    # Another waiter cannot take capacity while the cancelling holder lacks terminal proof.
-    alone = store.submit(
-        CLASS_MEMORY, pid=202, memory=job_slots.MemoryClaim(1000.0, run_alone=True)
+    # Both a seated waiter (small memory, same seat) and an exclusive waiter stay queued.
+    seated = store.submit(
+        CLASS_MEMORY,
+        pid=202,
+        memory=job_slots.MemoryClaim(1000.0, reservation_mb=100.0, seats=(("sim", 1),)),
     )
-    assert store.refresh(alone).state == QUEUED
+    assert store.refresh(seated).state == QUEUED
 
     # release() and reap() must keep the holder while terminal proof is False.
     store.release(holder)
@@ -1016,13 +1016,32 @@ def test_promoted_holder_cancel_race_terminates_outside_write_lock_and_waits_for
     assert expected_recover in lock_free_checks
     assert store.token_absent(holder) is False
 
-    # Once terminal proof is established, release() removes the holder and unblocks the waiter.
+    # Once terminal proof is established (even while PID 201 is still alive), reap() removes
+    # the cancelling holder and unblocks the seated waiter.
     terminal[0] = True
-    if owner_kind == "process":
-        del world.alive[201]
-    store.release(holder)
+    assert store.reap(CLASS_MEMORY) == [holder.path.name]
     assert store.token_absent(holder) is True
-    assert store.refresh(alone).state == HOLDING
+    assert store.refresh(seated).state == HOLDING
+
+
+def test_cancelling_waiter_is_not_withdrawn_by_cancel_waiter(root: Path, world: FakeWorld) -> None:
+    """cancel_waiter and cancel_waiter_token leave a cancelling waiter pinned until terminal proof."""
+    spawn(world, 211)
+    spawn(world, 212)
+    store = make_store(
+        root, world, recovery=job_slots.SlotRecovery(recover_process_owner=lambda _ident: False)
+    )
+    holder = store.submit(
+        CLASS_MEMORY, pid=211, memory=job_slots.MemoryClaim(1000.0, reservation_mb=800.0)
+    )
+    assert store.refresh(holder).state == HOLDING
+    waiter = store.submit(
+        CLASS_MEMORY, pid=212, memory=job_slots.MemoryClaim(1000.0, reservation_mb=500.0)
+    )
+    assert store.begin_token_recovery(waiter) is True
+    assert store.cancel_waiter_token(waiter) is False
+    assert store.cancel_waiter(212) is False
+    assert store.token_absent(waiter) is False
 
 
 def test_observe_read_only_missing_claims_table_and_process_identity_unknown(
@@ -1059,7 +1078,7 @@ def test_observe_read_only_missing_claims_table_and_process_identity_unknown(
     large_token = (1 << 63) + 42
     live_identity = ProcessIdentity(
         pid=301,
-        identity_scope="host-scope",
+        identity_scope="ps:host-scope",
         start_token=large_token,
         identity_kind="posix-ps-start",
     )
@@ -1099,10 +1118,83 @@ def test_observe_read_only_missing_claims_table_and_process_identity_unknown(
             "FROM claims WHERE lease_id = ?",
             (holder.lease_id,),
         ).fetchone()
-    assert row == (301, "posix-ps-start", "host-scope", str(large_token))
+    assert row == (301, "posix-ps-start", "ps:host-scope", str(large_token))
 
     # UNKNOWN observation must never reap the holder.
     observe_states[301] = UNKNOWN
     reaped = store.reap(CLASS_MEMORY)
     assert reaped == [dead_waiter.path.name]
+    assert store.token_absent(holder) is False
+
+
+def test_symlink_root_works_while_symlink_or_dir_db_fails_closed(
+    tmp_path: Path, world: FakeWorld
+) -> None:
+    """Symlinked slots_root works end-to-end; symlinked or directory admission.db fails closed."""
+    real_root = tmp_path / "real-slots"
+    real_root.mkdir()
+    link_root = tmp_path / "link-slots"
+    link_root.symlink_to(real_root, target_is_directory=True)
+    spawn(world, 401)
+    store = make_store(link_root, world)
+    holder = store.acquire(
+        CLASS_MEMORY, pid=401, memory=job_slots.MemoryClaim(1000.0, reservation_mb=200.0)
+    )
+    assert holder.is_holder
+    assert len(store.observe(CLASS_MEMORY)[0]) == 1
+    store.release(holder)
+    assert store.token_absent(holder) is True
+
+    # Directory at admission.db must raise on observe/submit/probe and fail closed on absence proofs.
+    dir_root = tmp_path / "dir-slots"
+    (dir_root / admission_db.DB_FILENAME).mkdir(parents=True)
+    dir_store = make_store(dir_root, world)
+    with pytest.raises(OSError):
+        dir_store.observe(CLASS_MEMORY)
+    with pytest.raises(OSError):
+        dir_store.probe_writable()
+    with pytest.raises(OSError):
+        dir_store.submit(
+            CLASS_MEMORY, pid=401, memory=job_slots.MemoryClaim(1000.0, reservation_mb=100.0)
+        )
+    assert dir_store.token_absent(holder) is False
+    assert dir_store.execution_token_absent(CLASS_MEMORY, "a" * 32) is False
+
+    # Symlinked admission.db must be refused consistently across writes and reads.
+    sym_root = tmp_path / "sym-slots"
+    sym_root.mkdir()
+    (sym_root / admission_db.DB_FILENAME).symlink_to(real_root / admission_db.DB_FILENAME)
+    sym_store = make_store(sym_root, world)
+    with pytest.raises(OSError):
+        sym_store.probe_writable()
+    with pytest.raises(OSError):
+        sym_store.submit(
+            CLASS_MEMORY, pid=401, memory=job_slots.MemoryClaim(1000.0, reservation_mb=100.0)
+        )
+    with pytest.raises(OSError):
+        sym_store.observe(CLASS_MEMORY)
+    assert sym_store.token_absent(holder) is False
+    assert sym_store.execution_token_absent(CLASS_MEMORY, "a" * 32) is False
+
+
+def test_malformed_owner_identity_decodes_to_none_instead_of_reaping_live_process(
+    root: Path, world: FakeWorld
+) -> None:
+    """Invalid persisted identity_kind/scope fails closed to None so live PIDs are not reaped."""
+    spawn(world, 402)
+    store = make_store(root, world)
+    holder = store.submit(
+        CLASS_MEMORY, pid=402, memory=job_slots.MemoryClaim(1000.0, reservation_mb=200.0)
+    )
+    assert store.refresh(holder).state == HOLDING
+    db_path = root / admission_db.DB_FILENAME
+    with admission_db.open_write(db_path) as conn:
+        conn.execute(
+            "UPDATE claims SET owner_identity_kind = 'unknown-kind', owner_identity_scope = 'bad' "
+            "WHERE lease_id = ?",
+            (holder.lease_id,),
+        )
+    holders, _ = store.observe(CLASS_MEMORY)
+    assert len(holders) == 1 and holders[0].owner_identity is None
+    assert store.reap(CLASS_MEMORY) == []
     assert store.token_absent(holder) is False
