@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from booley.harness.setup.common import err, hint, info, warn
 from booley.runtime.images import (
     DockerBuildPlan,
@@ -32,11 +34,19 @@ def plan(scope: ProjectImageScope, *, intent: Intent = Intent.ENSURE) -> Lifecyc
 
 
 def reconcile(
-    intent: Intent, *, verbose: bool = False, capacity_plan: DockerBuildPlan | None = None
+    intent: Intent,
+    *,
+    verbose: bool = False,
+    capacity_plan: DockerBuildPlan | None = None,
+    source_checkout: Path | None = None,
 ) -> LifecycleResult:
     """Plan, prepare, and commit the host chain under the installation's artifact policy."""
     return reconcile_host(
-        intent, verbose=verbose, capacity_plan=capacity_plan, reporter=_HARNESS_REPORTER
+        intent,
+        verbose=verbose,
+        capacity_plan=capacity_plan,
+        reporter=_HARNESS_REPORTER,
+        source_checkout=source_checkout,
     )
 
 

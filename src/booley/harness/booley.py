@@ -800,6 +800,12 @@ def _add_init_subparser(sub) -> None:
     _add_init_scaffold_arguments(init_p)
 
 
+def _non_empty_path_arg(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("source-checkout path must not be empty")
+    return Path(value)
+
+
 def _add_bootstrap_subparser(sub) -> None:
     """Add Project-independent Host Bootstrap."""
     parser = sub.add_parser("bootstrap", help="Prepare reusable Booley host resources")
@@ -836,6 +842,15 @@ def _add_bootstrap_subparser(sub) -> None:
         "--without-qa-skills",
         action="store_true",
         help="Disable QA skills and remove only Booley-managed QA links",
+    )
+    parser.add_argument(
+        "--source-checkout",
+        type=_non_empty_path_arg,
+        metavar="PATH",
+        help=(
+            "Clean Booley source checkout matching an unpublished installed wheel "
+            "for local Sandbox Image builds (or set BOOLEY_SOURCE_CHECKOUT)"
+        ),
     )
     parser.add_argument(
         "--verbose", "-v", action="store_true", help="Show detailed reconciliation output"
