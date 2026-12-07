@@ -64,16 +64,47 @@ def _tree(root: Path) -> dict[str, bytes]:
 # A new run writes the Record layout: see ``test_simulation_record_documents.py``.
 
 
+def test_resume_from_record_manifest_json_is_refused_with_migration_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.sim.record.codec import OlderBooleyRecordError
+
+    reports_root, sim_json, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
+    legacy_manifest = sim_json.parent / "record" / "manifest.json"
+
+    with pytest.raises(OlderBooleyRecordError, match=r"record/manifest\.json") as excinfo:
+        validate_resume_manifest(legacy_manifest, project_root=tmp_path)
+    assert not isinstance(excinfo.value, SimulationRecordIntegrityError)
+    assert str(sim_json) in str(excinfo.value)
+
+    result = SimulateFlow().execute(
+        SimRequest(resume_from=legacy_manifest, work_dir=tmp_path, report_dir=reports_root)
+    )
+    assert result.exit_code == 2
+    assert "record/manifest.json" in result.outcome.report_text
+    assert str(sim_json) in result.outcome.report_text
+
+    # Without sibling simulation.json, refusal points to fresh run / invocation directory.
+    sim_json.unlink()
+    without_sibling = SimulateFlow().execute(
+        SimRequest(resume_from=legacy_manifest, work_dir=tmp_path, report_dir=reports_root)
+    )
+    assert without_sibling.exit_code == 2
+    assert "record/manifest.json" in without_sibling.outcome.report_text
+    assert "simulation.json" in without_sibling.outcome.report_text
+    assert str(reports_root / "sim" / "1") in without_sibling.outcome.report_text
+
+
 def test_resume_from_a_record_with_an_executable_snapshot_is_refused_before_any_work(
     tmp_path: Path, monkeypatch
 ) -> None:
-    reports_root, manifest, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
-    (attempt, *_rest) = manifest.parent.glob("work-items/*/attempts/*")
-    snapshot = attempt / "snapshot" / "snapshot.json"
-    snapshot.parent.mkdir()
-    snapshot.write_bytes(
-        (Path(__file__).parents[1] / "fixtures/simulation_record/snapshot.json").read_bytes()
-    )
+    import json
+
+    reports_root, sim_json, _executions = _interrupted_simulation_record(tmp_path, monkeypatch)
+    # A retired booley.simulation-projection/v3 simulation.json is refused before any work.
+    doc = json.loads(sim_json.read_text(encoding="utf-8"))
+    doc["$schema"] = "booley.simulation-projection/v3"
+    sim_json.write_text(json.dumps(doc), encoding="utf-8")
     original = reports_root / "sim" / "1"
     before = _tree(original)
 
@@ -85,17 +116,17 @@ def test_resume_from_a_record_with_an_executable_snapshot_is_refused_before_any_
     )
 
     result = SimulateFlow().execute(
-        SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports_root)
+        SimRequest(resume_from=sim_json, work_dir=tmp_path, report_dir=reports_root)
     )
 
     assert result.exit_code == 2
     assert (
-        "Executable snapshot booley.executable-snapshot/v2 was written by an older Booley"
+        "Simulation projection booley.simulation-projection/v3 was written by an older Booley"
         in result.outcome.report_text
     )
     # The refusal reads the record only: it neither changes it nor starts a new one.
     assert _tree(original) == before
-    assert not list(reports_root.glob("sim/2/**/manifest.json"))
+    assert not list(reports_root.glob("sim/2/**/simulation.json"))
 
 
 # --- AC2: --resume-from an older layout is refused before any work ----------------------
@@ -192,5 +223,5 @@ def test_a_manifest_path_naming_no_older_record_is_not_called_one(
     with pytest.raises(SimulationRecordIntegrityError) as excinfo:
         validate_resume_manifest(path, project_root=tmp_path)
 
-    assert "must name one exact record/manifest.json" in str(excinfo.value)
+    assert "must name one exact targets/<Target>/simulation.json" in str(excinfo.value)
     assert "older Booley" not in str(excinfo.value)

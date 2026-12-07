@@ -295,7 +295,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
             return None
         assert recovered.bundle is not None and recovered.build_execution is not None
         # Reuse authenticates the bundle in place before runtime inputs are copied
-        # from it (ADR 0064).
+        # from it (ADR 0102).
         cache = BundleVerificationCache()
         verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory, cache)
         ready = _SharedReady(
