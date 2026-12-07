@@ -36,11 +36,11 @@ def has_pending(project_root: Path) -> bool:
 
 def invalidate(project_root: str) -> None:
     """Withdraw the Project's Sandbox issuance stamp."""
-    from booley.runtime.session.session_issuance import invalidate_project
+    from booley.runtime.session.session_issuance import RuntimeSpecError, invalidate_project
 
     try:
         invalidate_project(project_root)
-    except OSError as exc:
+    except (OSError, RuntimeSpecError) as exc:
         raise InvalidationError(
             f"cannot invalidate Sandbox issuance for {project_root}: {exc}"
         ) from exc
