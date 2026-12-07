@@ -2923,6 +2923,7 @@ def _candidate_checkout_env(
         path.write_bytes(f"# {path.name}\n".encode())
     for args in (
         ("init", checkout.name),
+        ("-C", str(checkout), "config", "core.autocrlf", "false"),
         ("-C", str(checkout), "config", "user.email", "t@example.com"),
         ("-C", str(checkout), "config", "user.name", "T"),
         ("-C", str(checkout), "add", "."),
