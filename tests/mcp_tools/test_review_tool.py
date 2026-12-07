@@ -20,9 +20,9 @@ from typing import Any
 
 import pytest
 
-from booley.mcp import server as mcp_server
+from booley.mcp import _protocol_handlers
+from booley.mcp._job_dispatch import JobManager
 from booley.mcp.review_tool import REVIEW_TOOL_NAME, review_tool_def
-from booley.mcp.server import _JobManager
 from booley.runtime import job_records as jobrec
 from booley.runtime.paths import skills_dir
 from booley.runtime.session_paths import session_jobs_dir
@@ -121,9 +121,9 @@ def test_review_returns_its_run_id_at_once_and_maps_every_option(
     }[case]
 
     async def scenario() -> tuple[Any, bool]:
-        jobs = _JobManager(_FakeLifetime())
+        jobs = JobManager(_FakeLifetime())
         result = await asyncio.wait_for(
-            mcp_server._dispatch_special_mcp_tool(
+            _protocol_handlers.dispatch_special_mcp_tool(
                 tool.REVIEW_TOOL_NAME, arguments, jobs, [], None, _caller()
             ),
             timeout=hang_guard_s(),
@@ -169,7 +169,7 @@ def poll_both_ways(seen: list[list[str]], run_id: str) -> Callable[[Any], None]:
     """
 
     async def poll() -> list[str]:
-        jobs = _JobManager(_FakeLifetime())
+        jobs = JobManager(_FakeLifetime())
         return [
             _all_text(await _poll(jobs, _caller(), wait=0, **arguments))
             for arguments in ({"run_id": run_id}, {})
@@ -191,7 +191,7 @@ def run_as_job(
 ) -> tuple[int, list[list[str]]]:
     """Run the tool's command as the Job *run_id*; return its exit code and each progress poll."""
     seen: list[list[str]] = []
-    mcp_job_environment(monkeypatch, run_id=run_id, endpoint="review")
+    mcp_job_environment(monkeypatch, run_id=run_id, endpoint="review", pid=os.getpid())
     agent.on_call = poll_both_ways(seen, run_id)
     return review(monkeypatch, root, *argv_of(arguments)), seen
 
@@ -229,7 +229,7 @@ def test_a_review_job_polls_progress_then_the_cli_result(
     assert all("1 of 2 reviews finished; running: rtl code_style" in text for text in code_style)
     assert "Still running" in bugs[0][1]  # the argument-free poll
     finalize("review-1", code, 1)
-    jobs = _JobManager(_FakeLifetime())
+    jobs = JobManager(_FakeLifetime())
     jobs._results["review-1"] = (code, captured.out, captured.err, False)  # as the server holds it
 
     final = _all_text(asyncio.run(_poll(jobs, _caller(), wait=0, run_id="review-1")))

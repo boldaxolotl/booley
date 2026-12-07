@@ -20,12 +20,10 @@ from tests import mcp_runner_fake
 from tests.sharing_error_support import hold_opens
 from tests.time_budget import hang_guard_s
 
-try:
-    from booley.mcp import server as mcp_server
-    from booley.mcp.application import McpApplication, McpToolPayload
-except ImportError:
-    pytest.skip("mcp package not installed", allow_module_level=True)
+pytest.importorskip("mcp", reason="mcp package not installed")
 
+from booley.mcp import _endpoint_dispatch, _job_dispatch
+from booley.mcp.application import McpApplication, McpToolPayload
 from tests.mcp_tools.test_mcp_dispatch import _run_id_from
 
 _CALL_ENV = ("BOOLEY_LOGS_DIR", "BOOLEY_RUNTIME_DIR")
@@ -105,7 +103,7 @@ def test_requested_timeout_budget_never_reads_cwd(
     definition = {"default_timeout": 10, "job_time_budget": flow.job_time_budget_s}
     context = resolve_call_context(arguments)
 
-    timeout = mcp_server._mcp_tool_timeout_seconds(arguments, definition, context=context)
+    timeout = _endpoint_dispatch.mcp_tool_timeout_seconds(arguments, definition, context=context)
 
     assert timeout == expected
 
@@ -271,4 +269,4 @@ def test_ordinary_call_and_job_roots_work_without_a_project(
     reset_cache()
     context = resolve_call_context({"work_dir": str(bare_env)})
     assert context.work_dir == bare_env
-    assert mcp_server.job_roots() == ()
+    assert _job_dispatch.job_roots() == ()

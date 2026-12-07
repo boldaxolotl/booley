@@ -192,7 +192,7 @@ def test_large_persisted_count_mapping_survives_actual_readers(tmp_path, monkeyp
     from dataclasses import replace
 
     from booley.flows.endpoint_reporting import write_report
-    from booley.mcp.server import _structured_from_report
+    from booley.mcp._subprocess_runner import structured_from_report
     from tests.flows.sim.test_endpoint_record_lifecycle import _public_cycle_simulation_record
 
     simulation_record = _public_cycle_simulation_record(tmp_path, monkeypatch)
@@ -225,7 +225,7 @@ def test_large_persisted_count_mapping_survives_actual_readers(tmp_path, monkeyp
     )
     assert sum(map(len, report["cycle_counts"].values())) == 4000
     assert report["cycle_counts"]["one"][0] == {"test": None, "cycle_count": 0}
-    assert len(json.dumps(_structured_from_report(report)).encode()) < 65536
+    assert len(json.dumps(structured_from_report(report)).encode()) < 65536
     assert "cycle_counts" not in report["detail"]
 
 

@@ -21,7 +21,7 @@ from booley.core.booley_dir import reset_cache
 from booley.flows import progress_lifecycle
 from booley.flows.sim.flow import SimulateFlow
 from booley.mcp import catalog, catalog_worker, endpoint_process, job_lifecycle
-from booley.mcp.application import McpApplication, McpToolPayload
+from booley.mcp.application import McpApplication, McpDispatchResult, McpToolPayload
 from booley.mcp.base import McpTool
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.job_lifecycle import JobPoll
@@ -45,11 +45,9 @@ _SHORT_POLL_S = scaled(0.05)
 # mcp_server.py lives at src/ root, outside the endpoints package
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-try:
-    from booley.mcp import server as mcp_server
-except ImportError:
-    pytest.skip("mcp package not installed", allow_module_level=True)
+pytest.importorskip("mcp", reason="mcp package not installed")
 
+from booley.mcp import server as mcp_server
 from booley.mcp.call_context import CallContext, resolve_call_context
 from booley.runtime import job_records as jobrec
 from booley.runtime import job_slots
@@ -432,7 +430,7 @@ def _text(result) -> str:
     """First text block of an MCP tool call's payload or of a dispatch result."""
     if isinstance(result, McpToolPayload):
         return result.content[0].text
-    if isinstance(result, mcp_server.McpDispatchResult):
+    if isinstance(result, McpDispatchResult):
         result = result.value
     return (result[0] if isinstance(result, tuple) else result)[0].text
 
@@ -886,10 +884,12 @@ def test_memory_admitted_wait_seconds_controls_inline_wait_and_strips_argv(
     assert _text(asyncio.run(detach_short())).startswith("RUNNING:")
 
 
-def test_wait_seconds_validation_and_clamping(app, monkeypatch):
+def test_wait_seconds_validation_and_clamping(monkeypatch, tmp_path):
     """Schema rejects out-of-range/non-numeric wait_seconds; clamping helper bounds direct calls."""
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
     calls = mcp_runner_fake.install(monkeypatch, (0, "OK", "", False))
+    app = mcp_runner_fake.application(monkeypatch, tmp_path)
 
     for bad in (-1, 271, True, "5"):
         res = mcp_runner_fake.call(app, "sim", {"target": "a", "wait_seconds": bad})
@@ -902,13 +902,15 @@ def test_wait_seconds_validation_and_clamping(app, monkeypatch):
     nan_ok = mcp_runner_fake.call(app, "sim", {"target": "a", "wait_seconds": float("nan")})
     assert not nan_ok.is_error and "EXIT_CODE: 0" in _text(nan_ok)
 
+    from booley.mcp import _job_dispatch
+
     # private: Draft202012Validator rejects <0/>270 before dispatch reaches the helper.
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "42")
-    assert mcp_server._requested_inline_wait_seconds({"wait_seconds": -5}) == 0.0
-    assert mcp_server._requested_inline_wait_seconds({"wait_seconds": 300}) == 270.0
-    assert mcp_server._requested_inline_wait_seconds({"wait_seconds": 12.5}) == 12.5
+    assert _job_dispatch.requested_inline_wait_seconds({"wait_seconds": -5}) == 0.0
+    assert _job_dispatch.requested_inline_wait_seconds({"wait_seconds": 300}) == 270.0
+    assert _job_dispatch.requested_inline_wait_seconds({"wait_seconds": 12.5}) == 12.5
     for fallback in (True, float("nan"), None):
-        assert mcp_server._requested_inline_wait_seconds({"wait_seconds": fallback}) == 42.0
+        assert _job_dispatch.requested_inline_wait_seconds({"wait_seconds": fallback}) == 42.0
 
 
 def _write_direct_custom_flow(tmp_path: Path) -> Path:
@@ -1337,10 +1339,12 @@ def test_late_interactive_logging_and_job_completion_keep_the_selected_root(tmp_
     monkeypatch.setenv("BOOLEY_LOGS_DIR", logs)
     polled = mcp_runner_fake.call(restarted, "booley_poll", {"run_id": record.run_id})
     assert "EXIT_CODE: 0" in _text(polled)
+    from booley.mcp import _job_dispatch
+
     # private: every application call passes its caller; only the caller-less path
-    # (used by the unused `server._attach_to_job`) reaches this branch.
-    jobs = mcp_server._JobManager(_FakeLifetime())
-    callerless = asyncio.run(mcp_server._dispatch_poll({"run_id": record.run_id}, jobs))
+    # (used by the unused `_job_dispatch.attach_to_job`) reaches this branch.
+    jobs = _job_dispatch.JobManager(_FakeLifetime())
+    callerless = asyncio.run(_job_dispatch.dispatch_poll({"run_id": record.run_id}, jobs))
     assert "EXIT_CODE: 0" in _text(callerless)
 
 
@@ -1431,9 +1435,11 @@ def test_mcp_simulation_dispatch_reaches_alias_normalization(
         "test": ["first"],
     }
     definition = {"module": "sim", "module_path": "booley.flows.sim"}
+    from booley.mcp import _endpoint_dispatch
+
     # private: `report_dir` is not a tool argument, so the tool's schema rejects it.
     asyncio.run(
-        mcp_server._dispatch_booley_mcp_tool("sim", arguments, definition, {}, MagicMock())
+        _endpoint_dispatch.dispatch_booley_mcp_tool("sim", arguments, definition, {}, MagicMock())
     )
 
     assert len(results) == 1
@@ -1543,13 +1549,15 @@ def test_attached_untracked_poll_with_held_progress_is_an_error_result(monkeypat
     def unreadable(_run_id):
         raise jobrec.JobRecordError("Job progress for run-1 unreadable: held")
 
+    from booley.mcp import _job_dispatch
+
     # private: the poll card reads progress through this one function.
-    monkeypatch.setattr(mcp_server, "_running_progress", unreadable)
+    monkeypatch.setattr(_job_dispatch, "running_progress", unreadable)
     # private: no public call reaches an untracked attach (see above).
     result = asyncio.run(
-        mcp_server._dispatch_async_job("sim", [], 60, jobs, context=_call_ctx())  # type: ignore[arg-type]
+        _job_dispatch.dispatch_async_job("sim", [], 60, jobs, context=_call_ctx())  # type: ignore[arg-type]
     )
-    assert isinstance(result, mcp_server.McpDispatchResult) and result.is_error
+    assert isinstance(result, McpDispatchResult) and result.is_error
     assert "run-1" in result.value[0].text
 
 
@@ -1558,10 +1566,12 @@ def test_server_supervisor_writes_job_log(tmp_path, logged):
     """The production wrapper forwards ``log_path`` so every MCP Job tees its output."""
     log = tmp_path / "run-1" / "job.log" if logged else None
     cmd = [sys.executable, "-c", "print('to-agent')"]
+    from booley.mcp import _subprocess_runner
+
     # private: the shared endpoint-child fake replaces this wrapper, so only a direct
     # call shows that it forwards ``log_path``.
     exit_code, stdout, _stderr, timed_out = asyncio.run(
-        mcp_server._run_subprocess(cmd, timeout=hang_guard_s(), log_path=log)
+        _subprocess_runner.run_subprocess(cmd, timeout=hang_guard_s(), log_path=log)
     )
     assert (exit_code, stdout.splitlines(), timed_out) == (0, ["to-agent"], False)
     if log is None:

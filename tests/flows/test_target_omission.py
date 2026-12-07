@@ -22,7 +22,8 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc.fusesoc_registry import FuseSocError
-from booley.mcp import server
+from booley.mcp import _endpoint_dispatch, _job_dispatch, _protocol_handlers, server
+from booley.mcp.application import McpDispatchResult
 from booley.mcp.flow_adapter import flow_schema
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
@@ -170,7 +171,7 @@ def invoke(entry, name, project, arguments=None):
         with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
             try:
                 # Builds the argv the MCP server builds, so both routes agree.
-                result = execute_cli(FLOWS[name](), server._params_to_argv(params))
+                result = execute_cli(FLOWS[name](), _endpoint_dispatch.params_to_argv(params))
                 code = result.exit_code
             except SystemExit as exc:
                 code = exc.code
@@ -187,8 +188,8 @@ def invoke(entry, name, project, arguments=None):
     async def scenario():
         # The dispatchers are the closest seam that keeps schema, argv, sizing, Job
         # handling and polling real without a live SDK session.
-        jobs = server._JobManager(server._McpLifetime(None, None))
-        result = await server._dispatch_booley_mcp_tool(
+        jobs = _job_dispatch.JobManager(server._McpLifetime(None, None))
+        result = await _endpoint_dispatch.dispatch_booley_mcp_tool(
             name,
             params,
             {"module": name, "is_flow": True, "memory_admitted": True},
@@ -199,11 +200,11 @@ def invoke(entry, name, project, arguments=None):
         # The call returns at once with the Job's run id; poll it to the result.
         run_id = re.search(r"run_id=([\w-]+)", started)
         assert run_id, started
-        result = await server._dispatch_special_mcp_tool(
+        result = await _protocol_handlers.dispatch_special_mcp_tool(
             "booley_poll", {"run_id": run_id[1]}, jobs, []
         )
-        error = isinstance(result, server.McpDispatchResult) and result.is_error
-        raw = result.value if isinstance(result, server.McpDispatchResult) else result
+        error = isinstance(result, McpDispatchResult) and result.is_error
+        raw = result.value if isinstance(result, McpDispatchResult) else result
         blocks = raw[0] if isinstance(raw, tuple) else raw
         text = "\n".join(block.text for block in blocks)
         return (2 if error else 0), text
@@ -592,7 +593,7 @@ def test_the_run_preamble_refuses_in_one_order(shape, case, project, executed, m
     if case.startswith("dry-run"):
         params["dry_run"] = True
 
-    outcome = execute_cli(FLOWS[flow](), server._params_to_argv(params)).outcome
+    outcome = execute_cli(FLOWS[flow](), _endpoint_dispatch.params_to_argv(params)).outcome
 
     text = outcome.report_text
     assert (outcome.exit_code, executed) == (2, []), text

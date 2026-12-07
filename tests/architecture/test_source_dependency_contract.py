@@ -487,7 +487,7 @@ def test_shared_health_has_no_transitive_command_or_sdk_dependency(
 def test_health_consumers_reach_shared_health_without_the_doctor_worker(
     production_source: SourceTreeAnalysis,
 ) -> None:
-    consumers = {"booley.mcp.server"}
+    consumers = {"booley.mcp._protocol_handlers"}
     shared = {"booley.runtime.health", "booley.runtime.health_presentation"}
     worker = "booley.harness.auto_doctor"
     targets: dict[str, set[str]] = {consumer: set() for consumer in consumers}
@@ -498,7 +498,42 @@ def test_health_consumers_reach_shared_health_without_the_doctor_worker(
         # Proves the analyzer saw this consumer's health imports, deferred ones included.
         assert imported & shared, consumer
         assert worker not in imported, consumer
+    server_imports = {
+        edge.target
+        for edge in production_source.dependencies
+        if edge.source == "booley.mcp.server"
+    }
+    assert "booley.runtime.health_presentation" not in server_imports
     assert (_SOURCE_ROOT / "harness" / "auto_doctor.py").is_file()
+
+
+def test_mcp_server_modules_form_acyclic_layers(production_source: SourceTreeAnalysis) -> None:
+    """The six split MCP server modules form strict downward acyclic layers."""
+    layers = {
+        "booley.mcp._subprocess_runner": 0,
+        "booley.mcp._job_dispatch": 1,
+        "booley.mcp._endpoint_dispatch": 2,
+        "booley.mcp._protocol_handlers": 3,
+        "booley.mcp._bootstrap": 4,
+        "booley.mcp.server": 5,
+    }
+    present = {module.name for module in production_source.modules}
+    missing = sorted(set(layers) - present)
+    assert not missing, f"Missing MCP server modules: {missing}"
+    upward = sorted(
+        (edge.source, edge.target)
+        for edge in production_source.dependencies
+        if edge.source in layers
+        and edge.target in layers
+        and layers[edge.source] <= layers[edge.target]
+    )
+    assert not upward, f"Non-downward MCP server module edges: {upward}"
+    cyclic = [
+        scc
+        for scc in import_graph.module_sccs(production_source.dependencies)
+        if len(scc) > 1 and (set(scc) & set(layers))
+    ]
+    assert not cyclic, f"MCP server modules participate in cycles: {cyclic}"
 
 
 @pytest.mark.parametrize(
