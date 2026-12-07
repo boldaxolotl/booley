@@ -10,7 +10,6 @@ import subprocess
 import sys
 import threading
 import time
-import tomllib
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,7 +23,7 @@ from booley.flows.sim import verilator_coverage_execution
 from booley.flows.sim.build_session import SimulationBuildSlotError, resolve_target_compile_surface
 from booley.flows.sim.execution.contract import PreSimEvidence
 from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
-from booley.flows.sim.record import serial_execution
+from booley.flows.sim.execution.record_executor import compile_surface_guard
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.targets.domain import TargetHandle
 from tests.flows.sim.test_verilator_coverage_execution import (
@@ -46,7 +45,10 @@ def _handle(root: Path) -> TargetHandle:
         'run_cwd = "util/sim"\n',
         encoding="utf-8",
     )
-    return cast(TargetHandle, SimpleNamespace(project_root=root.resolve(), selector="lite"))
+    return cast(
+        TargetHandle,
+        SimpleNamespace(project_root=root.resolve(), selector="lite", identity="lite-id"),
+    )
 
 
 class _HookProcess:
@@ -196,7 +198,10 @@ def test_uninitialized_checkout_uses_build_cache_fallback(
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     reset_cache()
-    handle = cast(TargetHandle, SimpleNamespace(project_root=tmp_path.resolve(), selector="lite"))
+    handle = cast(
+        TargetHandle,
+        SimpleNamespace(project_root=tmp_path.resolve(), selector="lite", identity="lite-id"),
+    )
     build_root = tmp_path / "build" / "lite"
 
     evidence, run = _fire(handle, commands=("true",))
@@ -235,7 +240,7 @@ def test_immutable_step_coverage_guard_changes_only_coverage_firings(
     execution, target, raw_path, _ = _execution_fixture(tmp_path, monkeypatch)
     handle = execution._handle
     surface = resolve_target_compile_surface(handle)
-    plain_guard = partial(serial_execution._compile_surface_guard, surface)
+    plain_guard = partial(compile_surface_guard, surface)
     raw_path.parent.mkdir(parents=True)
     published: list[PreSimEvidence] = []
 
@@ -324,7 +329,10 @@ def test_pre_sim_process_outcomes_become_evidence(
 
 def _booley_dir_seen_by_pre_sim(root: Path, tmp_path: Path) -> dict[str, str]:
     """Run one Pre-Sim Command for *root* with a mocked subprocess; return its environment."""
-    handle = cast(TargetHandle, SimpleNamespace(project_root=root.resolve(), selector="lite"))
+    handle = cast(
+        TargetHandle,
+        SimpleNamespace(project_root=root.resolve(), selector="lite", identity="lite-id"),
+    )
     evidence, run = _fire(
         handle, build_root=tmp_path / "build", eda_tool="verilator", commands=("true",)
     )
@@ -615,7 +623,12 @@ def test_a_firing_records_the_peak_of_a_child_that_exited_between_samples(
 
     with patch("booley.flows.sim.execution.pre_sim.record_command") as record:
         evidence = run_pre_sim_commands(
-            cast(TargetHandle, SimpleNamespace(project_root=tmp_path.resolve(), selector="lite")),
+            cast(
+                TargetHandle,
+                SimpleNamespace(
+                    project_root=tmp_path.resolve(), selector="lite", identity="lite-id"
+                ),
+            ),
             test_names=("smoke",),
             build_root=tmp_path / "build",
             eda_tool="icarus",
@@ -651,23 +664,20 @@ sys.exit(0 if evidence is not None and evidence.status == "passed" else 1)
 """
 
 
-def _turn_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str, *, flag: bool = True
-) -> Path:
-    """A Project with ``pre_sim_concurrency = setting``, ``sim-run-view`` on or off."""
+def _turn_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, setting: str) -> Path:
+    """A Project with ``pre_sim_concurrency = setting``."""
     from booley.core.booley_dir import reset_cache
 
     root = tmp_path / "project"
     (root / ".booley").mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))
     reset_cache()
-    _write_turn_setting(root, setting, flag=flag)
+    _write_turn_setting(root, setting)
     return root
 
 
-def _write_turn_setting(root: Path, setting: str, *, flag: bool = True) -> None:
-    flags = '[features]\nenable = ["sim-run-view"]\n' if flag else ""
-    text = f'{flags}[flows.sim]\npre_sim_concurrency = "{setting}"\n'
+def _write_turn_setting(root: Path, setting: str) -> None:
+    text = f'[flows.sim]\npre_sim_concurrency = "{setting}"\n'
     (root / ".booley" / "booley.toml").write_bytes(text.encode())
 
 
@@ -817,29 +827,24 @@ def test_a_second_firing_waits_for_the_turn_then_runs(
 
 
 @pytest.mark.parametrize(
-    ("flag", "setting", "second_target", "second_test"),
+    ("setting", "second_target", "second_test"),
     [
-        pytest.param(True, "per-target", "other", "t1", id="other-target"),
-        pytest.param(True, "per-test", "lite", "t2", id="other-test"),
-        pytest.param(False, "per-target", "lite", "t1", id="flag-off"),
+        pytest.param("per-target", "other", "t1", id="other-target"),
+        pytest.param("per-test", "lite", "t2", id="other-test"),
     ],
 )
 def test_firings_that_need_no_turn_overlap(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    flag: bool,
     setting: str,
     second_target: str,
     second_test: str,
 ) -> None:
-    from booley.audit.flow_schema import audit_flow_tables
-
-    root = _turn_project(tmp_path, monkeypatch, setting, flag=flag)
+    root = _turn_project(tmp_path, monkeypatch, setting)
     holder = _hold_turn(root, "t1", "thread")
     # The control shares the holder's key, so it proves the turn exists where the others skip it.
-    control = _Firing(root, "t1", "true", timeout_s=hang_guard_s()) if flag else None
-    if control is not None:
-        _wait_for(lambda: control.waiting("t1"), "the control's waiting line")
+    control = _Firing(root, "t1", "true", timeout_s=hang_guard_s())
+    _wait_for(lambda: control.waiting("t1"), "the control's waiting line")
 
     other = _Firing(
         root, second_test, "touch release", selector=second_target, timeout_s=hang_guard_s()
@@ -848,14 +853,7 @@ def test_firings_that_need_no_turn_overlap(
     assert other.result().status == "passed"  # the holder is still holding when this hook runs
     assert not other.waiting(second_test, second_target)
     assert holder.result().status == "passed"
-    assert control is None or control.result().status == "passed"
-    if not flag:  # the key is ignored without the flag, and Doctor says so
-        config = tomllib.loads((root / ".booley" / "booley.toml").read_text(encoding="utf-8"))
-        (finding,) = audit_flow_tables(config, ()).findings
-        assert finding.check_id == "config.flow-knob-ignored"
-        from booley.core.booley_dir import checkout_runtime_dir
-
-        assert not (checkout_runtime_dir(root) / "simulation-run-locks" / "pre-sim").exists()
+    assert control.result().status == "passed"
 
 
 def test_a_waiting_firing_stops_with_its_scope_without_running(

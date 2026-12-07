@@ -154,13 +154,42 @@ def _release_pr(**overrides: Any) -> dict[str, Any]:
     return {**base, **overrides}
 
 
-def _release_queue_rule(config: dict[str, Any]) -> dict[str, Any]:
+def _queue_rules_by_name(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
     rules = config.get("pull_request_rules") or []
     matching = [r for r in rules if "queue" in (r.get("actions") or {})]
-    assert len(matching) == 1, (
-        f"expected one release queue rule in pull_request_rules, got {rules}"
+    assert len(matching) == 2, (
+        f"expected release and demo-pins queue rules in pull_request_rules, got {rules}"
     )
-    return matching[0]
+    return {str(rule["name"]): rule for rule in matching}
+
+
+def _release_queue_rule(config: dict[str, Any]) -> dict[str, Any]:
+    rules = _queue_rules_by_name(config)
+    assert "queue approved release pull request" in rules
+    return rules["queue approved release pull request"]
+
+
+def _demo_pins_queue_rule(config: dict[str, Any]) -> dict[str, Any]:
+    rules = _queue_rules_by_name(config)
+    assert "queue demo-pins pull request" in rules
+    return rules["queue demo-pins pull request"]
+
+
+def _demo_pins_pr(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "base": "main",
+        "author": "booley-release[bot]",
+        "labels": [],
+        "from-fork": False,
+        "head": "demo-pins/booley-1.2.10",
+        "draft": False,
+        "approved_by": [],
+        "checks": {
+            "@github-actions/ci-required": "success",
+            "@github-actions/confidential-content": "success",
+        },
+    }
+    return {**base, **overrides}
 
 
 def test_mergify_queues_only_approved_validated_release_pr_at_ordinary_priority() -> None:
@@ -268,11 +297,42 @@ def test_mergify_refuses_release_pr_when_any_condition_is_missing(
 ) -> None:
     config = _mergify_config()
     queue_rule = _release_queue_rule(config)
+    demo_pins_rule = _demo_pins_queue_rule(config)
     default_queue = config["queue_rules"][0]
     assert _eval_mergify(queue_rule["conditions"], _release_pr())
     assert _eval_mergify(default_queue["queue_conditions"], _release_pr())
 
     broken = _release_pr(**overrides)
     assert not _eval_mergify(queue_rule["conditions"], broken), case_id
+    assert not _eval_mergify(demo_pins_rule["conditions"], broken), case_id
     if case_id != "draft-pr":
         assert not _eval_mergify(default_queue["queue_conditions"], broken), case_id
+
+
+def test_mergify_queues_only_valid_demo_pins_pr_without_weakening_release_gate() -> None:
+    config = _mergify_config()
+    demo_rule = _demo_pins_queue_rule(config)
+    release_rule = _release_queue_rule(config)
+    default_queue = config["queue_rules"][0]
+    assert demo_rule["actions"]["queue"] == {"name": "default"}
+
+    valid = _demo_pins_pr()
+    assert _eval_mergify(demo_rule["conditions"], valid)
+    assert _eval_mergify(default_queue["queue_conditions"], valid)
+    assert not _eval_mergify(release_rule["conditions"], valid)
+    assert not _eval_mergify(demo_rule["conditions"], _release_pr())
+
+    invalid_cases: list[tuple[str, dict[str, Any]]] = [
+        ("wrong-base", {"base": "develop"}),
+        ("wrong-author", {"author": "someone-else"}),
+        ("release-label", {"labels": ["release"]}),
+        ("from-fork", {"from-fork": True}),
+        ("release-branch", {"head": "release/1.2.10"}),
+        ("v-prefixed-branch", {"head": "demo-pins/booley-v1.2.10"}),
+        ("other-branch", {"head": "demo-pins/other-1.2.10"}),
+        ("draft-pr", {"draft": True}),
+        ("missing-ci-required", {"checks": {"@github-actions/confidential-content": "success"}}),
+        ("missing-confidential-content", {"checks": {"@github-actions/ci-required": "success"}}),
+    ]
+    for case_id, overrides in invalid_cases:
+        assert not _eval_mergify(demo_rule["conditions"], _demo_pins_pr(**overrides)), case_id

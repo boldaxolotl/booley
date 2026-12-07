@@ -899,11 +899,9 @@ def test_prepared_children_drop_their_scratch_when_the_slot_store_cannot_open(
     assert prepared.discarded
 
 
-@pytest.mark.parametrize(
-    "booley_toml", ["", '[flows.sim]\nrun_cwd = ".booley/runs/sim"\n'], ids=["unset", "relative"]
-)
+@pytest.mark.parametrize("deny_symlinks", [False, True], ids=["absolute", "symlink-fallback"])
 def test_literal_run_cwd_serializes_sim_and_coverage_while_other_flows_run_concurrently(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld, booley_toml: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld, deny_symlinks: bool
 ) -> None:
     reported: list[tuple[int, int, tuple[str, ...]]] = []
     tables = [
@@ -913,15 +911,23 @@ def test_literal_run_cwd_serializes_sim_and_coverage_while_other_flows_run_concu
         sim_table("c"),
         table("s", "synth", bounded=False),
     ]
-    fleet, scheduler = _fleet_scheduler(
-        tmp_path,
-        monkeypatch,
-        world,
-        tables,
-        booley_toml=booley_toml,
-        all_tables=True,
-        progress=lambda *report: reported.append(report),
+    booley_toml = (
+        "" if deny_symlinks else f"[flows.sim]\nrun_cwd = {json.dumps(str(tmp_path / 'shared'))}\n"
     )
+    with monkeypatch.context() as mp:
+        if deny_symlinks:
+            mp.setattr(
+                Path, "symlink_to", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("no"))
+            )
+        fleet, scheduler = _fleet_scheduler(
+            tmp_path,
+            mp,
+            world,
+            tables,
+            booley_toml=booley_toml,
+            all_tables=True,
+            progress=lambda *report: reported.append(report),
+        )
     assert scheduler.step(cancel=False) and fleet.started == ["l", "a", "s"]
     assert scheduler.step(cancel=False) and reported[-1] == (0, 5, ("l.lint", "a.sim", "s.synth"))
     fleet.child("l").finish(MET)
@@ -941,11 +947,10 @@ def test_run_cwd_isolation_keeps_sim_concurrent_except_absolute_literal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, world: FakeWorld
 ) -> None:
     require_symlinks(tmp_path)
-    sim_view = '[features]\nenable = ["sim-run-view"]\n'
     abs_cwd, tables = json.dumps(str(tmp_path / "shared")), [sim_table("a"), coverage_table("b")]
     for name, toml in (
-        ("view-unset", sim_view),
-        ("view-rel", f'{sim_view}[flows.sim]\nrun_cwd = "tests/work"\n'),
+        ("view-unset", ""),
+        ("view-rel", '[flows.sim]\nrun_cwd = "tests/work"\n'),
         ("templated", '[flows.sim]\nrun_cwd = "runs/{attempt}"\n'),
         ("invalid-template", '[flows.sim]\nrun_cwd = "runs/{unknown}"\n'),
     ):
@@ -955,8 +960,8 @@ def test_run_cwd_isolation_keeps_sim_concurrent_except_absolute_literal(
         assert scheduler.step(cancel=False) and fleet.started == ["a", "b"], name
         scheduler.close()
     for name, toml, deny_symlinks in (
-        ("view-abs", f"{sim_view}[flows.sim]\nrun_cwd = {abs_cwd}\n", False),
-        ("symlink-fallback", sim_view, True),
+        ("view-abs", f"[flows.sim]\nrun_cwd = {abs_cwd}\n", False),
+        ("symlink-fallback", "", True),
     ):
         with monkeypatch.context() as mp:
             if deny_symlinks:
@@ -981,7 +986,10 @@ def test_failing_verdict_stops_held_contending_children_and_discards_scratch(
     from booley.harness.measure_children import STOPPED_REASON
 
     tables = [table("l", "lint"), sim_table("a"), coverage_table("b")]
-    fleet, scheduler = _fleet_scheduler(tmp_path, monkeypatch, world, tables, all_tables=False)
+    shared_toml = f"[flows.sim]\nrun_cwd = {json.dumps(str(tmp_path / 'shared'))}\n"
+    fleet, scheduler = _fleet_scheduler(
+        tmp_path, monkeypatch, world, tables, booley_toml=shared_toml, all_tables=False
+    )
     assert scheduler.step(cancel=False) and fleet.started == ["l", "a"]
     held = fleet.children["b"]
     assert not held.started and not held.discarded
@@ -1013,7 +1021,10 @@ def test_cancel_prevents_held_contending_children_from_starting_and_discards_scr
     from booley.harness.measure_children import CANCELLED_REASON
 
     tables = [sim_table("a"), coverage_table("b")]
-    fleet, scheduler = _fleet_scheduler(tmp_path, monkeypatch, world, tables, all_tables=False)
+    shared_toml = f"[flows.sim]\nrun_cwd = {json.dumps(str(tmp_path / 'shared'))}\n"
+    fleet, scheduler = _fleet_scheduler(
+        tmp_path, monkeypatch, world, tables, booley_toml=shared_toml, all_tables=False
+    )
     assert scheduler.step(cancel=False) and fleet.started == ["a"]
     first, held = fleet.child("a"), fleet.children["b"]
     assert first.token is not None and fleet.store.refresh(first.token).state == job_slots.HOLDING

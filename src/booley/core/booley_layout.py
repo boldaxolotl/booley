@@ -11,7 +11,6 @@ from pathlib import Path
 
 from booley.core.boundary import as_dict
 from booley.core.checkout_role import is_booley_source_checkout
-from booley.core.private_store import PrivateStore
 from booley.core.user_paths import config_dir
 
 BOOLEY_DIR_NAME = ".booley"
@@ -181,25 +180,20 @@ def git_common_directory(root: Path) -> Path | None:
     return marker.resolve() if marker.is_dir() else None
 
 
-def layout_metadata(root: Path) -> Path:
-    """Stable Project coordination state outside the Booley Directory and non-Git RTL trees."""
+def layout_metadata_location(root: Path) -> tuple[Path, Path | None]:
+    """Return the coordination directory and its private-store anchor outside Git."""
     common = git_common_directory(root)
     if common is not None:
-        return common / "booley"
+        return common / "booley", None
+    base = config_dir()
     key = hashlib.sha256(str(root.resolve()).encode()).hexdigest()
     # Keep the 0.4.x directory name so a leftover non-Git migration journal is still found.
-    return config_dir() / "directory-migrations" / key
+    return base / "directory-migrations" / key, base.parent
 
 
-def ensure_layout_metadata(root: Path) -> Path:
-    """Create coordination storage without weakening host-private config directories."""
-    directory = layout_metadata(root)
-    if git_common_directory(root) is None:
-        return PrivateStore(
-            directory, config_dir().parent, "Project coordination", BooleyLayoutError
-        ).ensure_directory()
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory
+def layout_metadata(root: Path) -> Path:
+    """Stable Project coordination state outside the Booley Directory and non-Git RTL trees."""
+    return layout_metadata_location(root)[0]
 
 
 def pending_journal(root: Path) -> Path | None:

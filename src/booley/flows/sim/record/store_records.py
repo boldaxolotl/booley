@@ -1,36 +1,26 @@
-"""Production bridge from durable record work to one legacy HDL execution.
-
-This Phase-2 adapter deliberately preserves the existing leaf execution path.
-It adds the manifest-first attempt protocol around one ordinary-HDL work item
-and captures the engine-authorized private image as attempt-owned evidence.
-"""
+"""Existing-store persistence, bundle verification, and document builders for Simulation Records."""
 
 from __future__ import annotations
 
-import functools
 import json
 import os
 import stat
 import threading
-import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
-from booley.flows.base import DEFAULT_TIMEOUT_S
-from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.sim import faults
 from booley.flows.sim.backends.cocotb_results import decode_results_payload, reconcile
-from booley.flows.sim.build import BuildOutcome
-from booley.flows.sim.build_session import project_compile_surface
+from booley.flows.sim.build import build_output_tail
 from booley.flows.sim.config import resolve_trace_files
 from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.execution.contract import (
@@ -38,18 +28,10 @@ from booley.flows.sim.execution.contract import (
     PreSimScopeStoppedError,
     SimulationArtifactEvidence,
     SimulationInfrastructureFailure,
-    SimulationOptions,
     SimulationTargetOutcome,
     SimulationTestOutcome,
     pre_sim_failure_message,
 )
-from booley.flows.sim.execution.engine import (
-    ProcessInvoker,
-    SimulationExecution,
-    simulation_target_environment,
-)
-from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
-from booley.flows.sim.live_progress import attempt_scope, end_phase
 from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
 from booley.flows.sim.record_files import document_digest
 from booley.flows.sim.runtime_inputs import (
@@ -58,13 +40,8 @@ from booley.flows.sim.runtime_inputs import (
     materialize_simulation_record_runtime_inputs,
     safe_runtime_relative,
 )
-from booley.flows.test_runs import TestRun
-from booley.runtime.endpoint_execution import work_item_attempt_requeues
 from booley.runtime.supervised_execution import current_supervised_execution
-from booley.targets.catalog import TargetCatalog, TargetCompileSurface
-from booley.targets.domain import TargetHandle
 
-from ..build import build_output_tail
 from .codec import (
     MAX_COMMAND_BYTES,
     MAX_DETAIL_BYTES,
@@ -77,7 +54,7 @@ from .codec import (
     encode_simulator_bundle,
     reads_simulation_record_documents,
 )
-from .coordinator import SerialWorkExecutor, WorkExecutionRequest, simulation_options_from_policy
+from .coordinator import WorkExecutionRequest
 from .model import (
     AssertionObservation,
     BundleBuildAttempt,
@@ -90,18 +67,16 @@ from .model import (
     SimulationResult,
     SimulatorBundle,
     frozen_pre_sim_commands,
-    frozen_resource_flags,
     grade_observations,
 )
 from .own_run_directory import (
     OwnRunDirectory,
     OwnRunDirectoryError,
     declared_trace_pattern,
+    own_run_directory,
     plans_own_run_directory,
-    written_paths,
 )
 from .planning import manifest_digest
-from .pre_sim_evidence import publish_pre_sim_firing
 from .run_directory import (
     RunDirectory,
     claimed_run_directory,
@@ -109,7 +84,7 @@ from .run_directory import (
     require_run_directory_outside,
     target_run_key,
 )
-from .test_run_binding import observation_test_runs, work_item_test_runs
+from .test_run_binding import observation_test_runs
 from .test_run_files import TRACE_WARNING_CODE
 
 #: The failure text of a build that reported neither a reason nor any output.
@@ -127,51 +102,13 @@ _ARTIFACT_MODES = {
 
 
 @dataclass(frozen=True, slots=True)
-class _ReadyLaunch:
-    build: tuple[BundleBuildResult, SimulatorBundle, object]
-    simulation: tuple[object, tuple[str, ...], SimulationOptions]
-    policy: tuple[str, RunDirectory, float]
-    verification_cache: BundleVerificationCache | None = None
+class SharedBuildFailure:
+    """Cached or recovered failure of a shared variant build."""
 
-
-@dataclass(frozen=True, slots=True)
-class _SharedReady:
-    directory: Path
-    result: BundleBuildResult
-    bundle: SimulatorBundle
-    build_execution: Mapping[str, object]
-    # The retained launch preparation every other lane of this build derives from.
-    preparation: _OrdinaryGroup | None = None
-    verification_cache: BundleVerificationCache | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class _SharedFailure:
     directory: Path
     result: BundleBuildResult
     failure_class: FailureClass
     detail: str
-
-
-@dataclass(frozen=True, slots=True)
-class _GroupInputs:
-    handle: TargetHandle
-    names: tuple[str, ...]
-    #: The work item's concrete Test Runs; ``None`` for a manifest older than v4.
-    test_runs: tuple[TestRun, ...] | None
-    options: SimulationOptions
-    execution: SimulationExecution
-    workload: Mapping[str, object]
-    access: str
-
-
-@dataclass(frozen=True, slots=True)
-class _CapturedBuild:
-    """A compiled build's image inventory and compiler evidence."""
-
-    artifacts: list[dict[str, object]]
-    execution_ref: dict[str, object]
-    build_execution: Mapping[str, object]
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +167,33 @@ class PreparedAttempts:
             with self._gate:
                 run_directory = self._run_directories.pop(request.attempt_directory)
         return run_directory
+
+
+def request_manifest_target(request: WorkExecutionRequest) -> Mapping[str, str]:
+    """Return the manifest's target section for *request*."""
+    return cast(Mapping[str, str], request.manifest.document["target"])
+
+
+def request_workload(request: WorkExecutionRequest) -> Mapping[str, object]:
+    """Return the manifest's workload section for *request*."""
+    return cast(Mapping[str, object], request.manifest.document["workload"])
+
+
+def authenticate_planning_disclosure(
+    request: WorkExecutionRequest, disclosure: Callable[[], Mapping[str, object]]
+) -> None:
+    """Verify *disclosure* matches the manifest's recorded planning disclosure."""
+    disclosures = cast(
+        tuple[Mapping[str, object], ...], request.manifest.document["planning_disclosures"]
+    )
+    ordinal = cast(int, request.work_item["ordinal"])
+    if disclosures and (
+        ordinal >= len(disclosures)
+        or canonical_json_bytes(disclosure()) != canonical_json_bytes(disclosures[ordinal])
+    ):
+        raise SimulationRecordIntegrityError(
+            "prepared generator source closure disagrees with record plan"
+        )
 
 
 def refuse_stopped_pre_sim_scope(request: WorkExecutionRequest) -> None:
@@ -343,22 +307,17 @@ def claimed_attempt_run_directory(
 
 
 def _own_view(request: WorkExecutionRequest, run_cwd: Path) -> OwnRunDirectory | None:
-    """The own run directory claimed at *run_cwd* when the record plans one (``sim-run-view``)."""
+    """The Run View claimed at *run_cwd* when the record plans one."""
     if not plans_own_run_directory(request.manifest):
         return None
     workload = cast(Mapping[str, object], request.manifest.document["workload"])
     cwd = PurePosixPath(cast(Mapping[str, str], workload["run_cwd"]).get("cwd", "."))
-    root = request.project_root.resolve()
     destinations = [
         declaration["destination"]
         for declaration in cast(tuple[dict[str, str], ...], workload["runtime_inputs"])
     ]
-    return OwnRunDirectory(
-        directory=run_cwd,
-        project_root=root,
-        booley_dir=resolve_checkout_booley_dir(request.project_root),
-        written=written_paths(root / cwd, destinations, resolve_trace_files(request.project_root)),
-        cwd=cwd,
+    return own_run_directory(
+        run_cwd, request.project_root, destinations, resolve_trace_files(request.project_root), cwd
     )
 
 
@@ -428,573 +387,6 @@ def verified_before_launch(
     return VerifiedBundle(directory, result, bundle, pre_launch, active_cache)
 
 
-class _OrdinaryGroup(Protocol):
-    @property
-    def build_root(self) -> Path: ...
-    @property
-    def artifact_paths(self) -> tuple[Path, ...]: ...
-
-    def planning_disclosure(self) -> dict[str, object]: ...
-    def for_work_item(
-        self, test_names: tuple[str, ...], test_runs: tuple[TestRun, ...] | None
-    ) -> _OrdinaryGroup: ...
-    def compile(self) -> BuildOutcome: ...
-    def finish_build_failure(self) -> SimulationTargetOutcome: ...
-    def build_recovery_document(self) -> dict[str, object]: ...
-    def bind_authenticated_bundle(self, evidence: Mapping[str, object]) -> None: ...
-    def launch_bundle(
-        self, bundle_root: Path, evidence_root: Path, run_cwd: Path
-    ) -> SimulationTargetOutcome: ...
-
-
-class OrdinaryHdlSerialExecutor(SerialWorkExecutor):
-    """Execute one ordinary-HDL item through :class:`SimulationExecution`."""
-
-    def __init__(
-        self,
-        *,
-        invoke: ProcessInvoker,
-        execution_factory: Callable[[SimulationOptions], SimulationExecution] | None = None,
-    ) -> None:
-        self._invoke = invoke
-        self._execution_factory = execution_factory
-        self._shared_ready: dict[tuple[Path, str, int], _SharedReady] = {}
-        self._shared_failure: dict[tuple[Path, str, int], _SharedFailure] = {}
-        self._shared_locks: dict[tuple[Path, str, int], threading.Lock] = {}
-        self._shared_locks_gate = threading.Lock()
-        self._attempts = PreparedAttempts()
-
-    def prepare_attempt(self, request: WorkExecutionRequest) -> None:
-        """Publish the child-bound attempt before its slot waiter becomes visible."""
-        self._attempts.prepare(request)
-
-    def execute(self, request: WorkExecutionRequest) -> SimulationResult:
-        """Bind lifecycle observations to this durable work item's attempt."""
-        target = cast(Mapping[str, str], request.manifest.document["target"])
-        with attempt_scope(
-            target["selector"],
-            identity=f"{target['vlnv']}#{target['name']}",
-            attempt_id=request.attempt_id,
-        ):
-            return self._execute_observed(request)
-
-    def _execute_observed(self, request: WorkExecutionRequest) -> SimulationResult:
-        refuse_stopped_pre_sim_scope(request)
-        item = request.work_item
-        if item["kind"] not in {"ordinary_hdl", "cocotb_batch"}:
-            raise SimulationRecordIntegrityError(
-                "HDL record executor supports only ordinary or Cocotb work items"
-            )
-        run_directory = self._attempts.take(request)
-        workload = cast(Mapping[str, object], request.manifest.document["workload"])
-        if workload["pre_sim_build_access"] == "immutable":
-            return self._execute_shared(request, run_directory)
-        build_directory, build_attempt = publish_private_build_attempt(request)
-        return self._execute_group(request, build_directory, build_attempt, run_directory)
-
-    def _execute_shared(
-        self, request: WorkExecutionRequest, run_directory: RunDirectory
-    ) -> SimulationResult:
-        """Compile one record/invocation variant and launch one isolated item."""
-        key = (
-            request.store.root,
-            cast(str, request.work_item["build_variant_id"]),
-            request.producer_invocation_id,
-        )
-        started = time.monotonic()
-        inputs = self._group_inputs(request)
-        handle = inputs.handle
-        try:
-            with self._shared_lock(key):
-                settled = self._settle_shared(request, key, inputs, started)
-                if isinstance(settled, SimulationResult):
-                    return settled
-                ready, launch_group = settled
-        finally:
-            # The shared build is settled (built, reused, recovered or failed). Pre-Sim
-            # Commands are a phase of their own, so the build's estimate ends here.
-            end_phase(handle.selector, "sim_build")
-        # A ready build lets the item take a claim of its own before it runs Pre-Sim
-        # Commands and simulates; waiting for it holds no lock of the variant.
-        if request.build_settled is not None:
-            request.build_settled()
-        return self._launch_shared(request, run_directory, ready, launch_group, inputs, started)
-
-    def _settle_shared(
-        self, request, key, inputs, started
-    ) -> SimulationResult | tuple[_SharedReady, _OrdinaryGroup | None]:
-        """Settle the build under the shared lock; the one lane that configures gets its group.
-
-        A lane that finds the retained preparation already made gets ``None``
-        and derives its launch from it without the Target slot lease.
-        """
-        failed = self._shared_failure.get(key)
-        if failed is not None:
-            return _blocked_shared_result(request, failed, time.monotonic() - started)
-        ready = self._recover_shared(request, key)
-        recovered_failure = self._shared_failure.get(key)
-        if recovered_failure is not None:
-            return _blocked_shared_result(request, recovered_failure, time.monotonic() - started)
-        if ready is None:
-            return self._build_shared(
-                request,
-                key,
-                inputs.handle,
-                inputs.names,
-                inputs.execution,
-                inputs.workload,
-                started,
-            )
-        if ready.preparation is not None:
-            return ready, None
-        # A recovered build is configured once here, by the first lane that needs it.
-        group = self._prepare_shared_launch(
-            request, ready, inputs.execution, inputs.handle, inputs.names
-        )
-        self._shared_ready[key] = replace(ready, preparation=group)
-        return self._shared_ready[key], group
-
-    def _launch_shared(self, request, run_directory, ready, launch_group, inputs, started):
-        if launch_group is None:
-            assert ready.preparation is not None
-            launch_group = ready.preparation.for_work_item(
-                inputs.names, work_item_test_runs(request.work_item)
-            )
-            _authenticate_planning_disclosure(request, launch_group)
-        return self._claim_and_launch(
-            request,
-            run_directory,
-            ready.directory,
-            (ready.result, ready.bundle, launch_group),
-            inputs,
-            started,
-            verification_cache=ready.verification_cache,
-        )
-
-    def _claim_and_launch(
-        self,
-        request,
-        run_directory,
-        build_directory,
-        build,
-        inputs,
-        started,
-        claimed=None,
-        *,
-        verification_cache: BundleVerificationCache | None = None,
-    ) -> SimulationResult:
-        """Launch *build* (a ``(result, bundle, group)``) in the run directory.
-
-        The directory is claimed here unless the caller already holds *claimed*.
-        """
-        ready = _ReadyLaunch(
-            build,
-            (inputs.handle, inputs.names, inputs.options),
-            (inputs.access, run_directory, started),
-            verification_cache=verification_cache,
-        )
-        if claimed is not None:
-            return self._run_ready_group(request, build_directory, claimed, ready)
-        with claimed_attempt_run_directory(request, run_directory) as run_cwd:
-            return self._run_ready_group(request, build_directory, run_cwd, ready)
-
-    def _shared_lock(self, key: tuple[Path, str, int]) -> threading.Lock:
-        with self._shared_locks_gate:
-            return self._shared_locks.setdefault(key, threading.Lock())
-
-    def _recover_shared(self, request, key) -> _SharedReady | None:
-        ready = self._shared_ready.get(key)
-        if ready is not None:
-            return ready
-        recovered = request.store.recover_shared_build(key[1], key[2])
-        if recovered is None:
-            return None
-        if recovered.result.document["state"] == "design_failure":
-            self._shared_failure[key] = _recovered_shared_failure(
-                recovered.directory, recovered.result
-            )
-            return None
-        assert recovered.bundle is not None and recovered.build_execution is not None
-        # Reuse authenticates the bundle in place before runtime inputs are copied
-        # from it (ADR 0064).
-        cache = BundleVerificationCache()
-        verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory, cache)
-        ready = _SharedReady(
-            recovered.directory,
-            recovered.result,
-            recovered.bundle,
-            recovered.build_execution,
-            verification_cache=cache,
-        )
-        self._shared_ready[key] = ready
-        return ready
-
-    def _build_shared(
-        self, request, key, handle, names, execution, workload, started
-    ) -> tuple[_SharedReady, _OrdinaryGroup] | SimulationResult:
-        build_id = str(uuid.uuid4())
-        ordinal, directory = request.store.allocate_build_attempt_directory(key[1], build_id)
-        attempt = publish_build_attempt(request, directory, BuildScope.shared(build_id, ordinal))
-        with execution.ordinary_group(
-            handle, names, work_item_test_runs(request.work_item)
-        ) as group:
-            _authenticate_planning_disclosure(request, group)
-            captured = self._compile_and_capture(directory, attempt, group, workload)
-            if captured is None:
-                return self._shared_build_failure(request, key, directory, attempt, group, started)
-        result, bundle = publish_ready(
-            request,
-            directory,
-            attempt,
-            captured.artifacts,
-            captured.execution_ref,
-            time.monotonic() - started,
-        )
-        cache = BundleVerificationCache()
-        verify_bundle_in_place(bundle, result, directory, cache)
-        ready = _SharedReady(
-            directory, result, bundle, captured.build_execution, group, verification_cache=cache
-        )
-        self._shared_ready[key] = ready
-        return ready, group
-
-    def _compile_and_capture(
-        self,
-        directory: Path,
-        attempt: BundleBuildAttempt,
-        group: _OrdinaryGroup,
-        workload: Mapping[str, object],
-    ) -> _CapturedBuild | None:
-        """Compile *group* and capture its evidence; ``None`` when the compile failed."""
-        if not group.compile().passed:
-            return None
-        build_execution = group.build_recovery_document()
-        execution_ref = _capture_build_execution(
-            directory, cast(str, attempt.document["build_attempt_id"]), build_execution
-        )
-        artifacts = capture_bundle_evidence(
-            group.artifact_paths, group.build_root, directory, workload
-        )
-        return _CapturedBuild(artifacts, execution_ref, build_execution)
-
-    def _shared_build_failure(
-        self, request, key, directory, attempt, group, started
-    ) -> SimulationResult:
-        outcome = group.finish_build_failure()
-        infrastructure = outcome.infrastructure_failure is not None
-        result = publish_failed_build_result(
-            request,
-            directory,
-            attempt,
-            outcome,
-            time.monotonic() - started,
-            infrastructure=infrastructure,
-        )
-        failure = _fresh_shared_failure(directory, result, outcome)
-        if not work_item_attempt_requeues(passed=False):
-            # An OOM-killed work item attempt is run again: its killed build must not block it.
-            self._shared_failure[key] = failure
-        return _blocked_shared_result(request, failure, time.monotonic() - started)
-
-    @staticmethod
-    def _prepare_shared_launch(request, ready, execution, handle, names):
-        with execution.ordinary_group(
-            handle, names, work_item_test_runs(request.work_item)
-        ) as group:
-            _authenticate_planning_disclosure(request, group)
-            group.bind_authenticated_bundle(ready.build_execution)
-        return group
-
-    def _execute_group(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        build_attempt: BundleBuildAttempt,
-        run_directory: RunDirectory,
-    ) -> SimulationResult:
-        """Build one work item privately and launch it; an owned run directory spans both.
-
-        The Pre-Sim Command writes into the run directory, so an owned one is claimed before
-        it runs. A literal one is only claimed around the launch.
-        """
-        if not run_directory.owned:
-            return self._execute_claimed_group(
-                request, build_directory, build_attempt, run_directory, None
-            )
-        with claimed_attempt_run_directory(request, run_directory) as run_cwd:
-            return self._execute_claimed_group(
-                request, build_directory, build_attempt, run_directory, run_cwd
-            )
-
-    def _execute_claimed_group(
-        self, request, build_directory, build_attempt, run_directory, claimed_run_cwd
-    ) -> SimulationResult:
-        """Build and launch; *claimed_run_cwd* is the claimed owned directory, else ``None``."""
-        started = time.monotonic()
-        inputs = self._group_inputs(request)
-        runs = work_item_test_runs(request.work_item)
-        with inputs.execution.ordinary_group(inputs.handle, inputs.names, runs) as group:
-            prepared = self._prepare_bundle_artifacts(
-                request,
-                build_directory,
-                build_attempt,
-                group,
-                inputs,
-                started,
-                claimed_run_cwd or run_directory.path,
-            )
-            if isinstance(prepared, SimulationResult):
-                return prepared
-        build_result, bundle = publish_ready(
-            request,
-            build_directory,
-            build_attempt,
-            prepared.artifacts,
-            prepared.execution_ref,
-            time.monotonic() - started,
-        )
-        return self._claim_and_launch(
-            request,
-            run_directory,
-            build_directory,
-            (build_result, bundle, group),
-            inputs,
-            started,
-            claimed_run_cwd,
-        )
-
-    def _prepare_bundle_artifacts(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        build_attempt: BundleBuildAttempt,
-        group: _OrdinaryGroup,
-        inputs: _GroupInputs,
-        started: float,
-        run_cwd: Path,
-    ) -> _CapturedBuild | SimulationResult:
-        """Compile the private build; return its captured evidence or the terminal failure."""
-        _authenticate_planning_disclosure(request, group)
-        if inputs.access == "legacy-per-test":
-            failure = self._legacy_hook_failure(
-                request,
-                build_directory,
-                build_attempt,
-                inputs.handle,
-                group,
-                inputs.names,
-                inputs.options,
-                started,
-                run_cwd,
-            )
-            if failure is not None:
-                return failure
-        captured = self._compile_and_capture(
-            build_directory, build_attempt, group, inputs.workload
-        )
-        if captured is None:
-            return self._compile_failure(request, build_directory, build_attempt, group, started)
-        return captured
-
-    def _group_inputs(self, request: WorkExecutionRequest):
-        target = cast(Mapping[str, str], request.manifest.document["target"])
-        handle = request.target_handle or TargetCatalog.build(request.project_root).select(
-            target["selector"], for_flow="sim"
-        )
-        if handle.identity != f"{target['vlnv']}#{target['name']}":
-            raise SimulationRecordIntegrityError(
-                "current Target identity disagrees with record manifest"
-            )
-        selection = cast(Mapping[str, object], request.work_item["selection"])
-        names = cast(tuple[str, ...], selection["names"])
-        workload = cast(Mapping[str, object], request.manifest.document["workload"])
-        options = simulation_options_from_policy(
-            request.policy, trace=cast(bool, workload["trace"])
-        )
-        # Build and launch commands name paths relative to the record's Project Root,
-        # so they run there.
-        execution = (
-            self._execution_factory(options)
-            if self._execution_factory
-            else SimulationExecution(
-                invoke=functools.partial(self._invoke, cwd=request.project_root), options=options
-            )
-        )
-        return _GroupInputs(
-            handle,
-            names,
-            work_item_test_runs(request.work_item),
-            options,
-            execution,
-            workload,
-            cast(str, workload["pre_sim_build_access"]),
-        )
-
-    def _legacy_hook_failure(
-        self,
-        request,
-        build_directory,
-        build_attempt,
-        handle,
-        group,
-        names,
-        options,
-        started,
-        run_cwd,
-    ) -> SimulationResult | None:
-        pre_sim = _run_hook(
-            handle,
-            group.build_root,
-            names,
-            options,
-            run_cwd,
-            True,
-            commands=frozen_pre_sim_commands(request.manifest),
-            test_runs=work_item_test_runs(request.work_item),
-            resource_flags=frozen_resource_flags(request.manifest),
-        )
-        if pre_sim is not None:
-            publish_pre_sim_firing(request, pre_sim)
-        if pre_sim is None or pre_sim.status == "passed":
-            return None
-        outcome = _hook_failure_outcome(handle.selector, names, pre_sim)
-        elapsed = time.monotonic() - started
-        if pre_sim.status == "spawn_error":
-            outcome = _hook_infrastructure_outcome(outcome, pre_sim.detail)
-        return publish_build_failure(request, build_directory, build_attempt, outcome, elapsed)
-
-    def _compile_failure(
-        self, request, build_directory, build_attempt, group, started
-    ) -> SimulationResult:
-        outcome = group.finish_build_failure()
-        elapsed = time.monotonic() - started
-        return publish_build_failure(request, build_directory, build_attempt, outcome, elapsed)
-
-    def _run_ready_group(
-        self, request, build_directory, run_cwd, ready: _ReadyLaunch
-    ) -> SimulationResult:
-        token = request.attempt_id.replace("-", "")
-        # Only a group that owns a runtime view has this method (the engine's PreparedOrdinaryGroup).
-        runtime_view: Callable[[Path, str], AbstractContextManager[Path]] | None = getattr(
-            ready.build[2], "runtime_view", None
-        )
-        view = runtime_view(run_cwd, token) if runtime_view is not None else nullcontext(run_cwd)
-        with view as effective_cwd:
-            return self._run_ready_group_in_view(request, build_directory, effective_cwd, ready)
-
-    def _run_ready_group_in_view(
-        self, request, build_directory, run_cwd, ready: _ReadyLaunch
-    ) -> SimulationResult:
-        build_result, bundle, group = ready.build
-        handle, names, options = ready.simulation
-        access, run_directory, started = ready.policy
-        with staged_runtime_inputs(request, build_directory, run_cwd, run_directory) as bindings:
-            failure = _immutable_hook_failure(
-                request,
-                build_directory,
-                build_result,
-                bundle,
-                handle,
-                group,
-                names,
-                options,
-                run_cwd,
-                bindings,
-                access,
-                started,
-            )
-            if failure is not None:
-                return failure
-            link_hook_entries(request, run_directory.path)
-            return _launch_bundle(
-                request,
-                build_directory,
-                build_result,
-                bundle,
-                group,
-                run_cwd,
-                bindings,
-                started,
-                cache=ready.verification_cache,
-            )
-
-
-def _authenticate_planning_disclosure(request: WorkExecutionRequest, group: object) -> None:
-    disclosures = cast(
-        tuple[Mapping[str, object], ...], request.manifest.document["planning_disclosures"]
-    )
-    ordinal = cast(int, request.work_item["ordinal"])
-    if disclosures and (
-        ordinal >= len(disclosures)
-        or canonical_json_bytes(group.planning_disclosure())  # type: ignore[attr-defined]
-        != canonical_json_bytes(disclosures[ordinal])
-    ):
-        raise SimulationRecordIntegrityError(
-            "prepared generator source closure disagrees with record plan"
-        )
-
-
-def _immutable_hook_failure(
-    request,
-    build_directory,
-    build_result,
-    bundle,
-    handle,
-    group,
-    names,
-    options,
-    run_cwd,
-    bindings,
-    access,
-    started,
-) -> SimulationResult | None:
-    if access != "immutable":
-        return None
-    fire = functools.partial(
-        _run_hook,
-        handle,
-        group.build_root,
-        names,
-        options,
-        run_cwd,
-        commands=frozen_pre_sim_commands(request.manifest),
-        test_runs=work_item_test_runs(request.work_item),
-        resource_flags=frozen_resource_flags(request.manifest),
-    )
-    pre_sim = run_immutable_pre_sim(
-        fire,
-        publish=functools.partial(publish_pre_sim_firing, request),
-        guard=functools.partial(_compile_surface_guard, group.compile_surface),
-    )
-    if pre_sim is None or pre_sim.status == "passed":
-        return None
-    if pre_sim.status == "spawn_error":
-        raise SimulationRecordIntegrityError(pre_sim.detail or "Pre-Sim Commands could not start")
-    return _setup_result(
-        request,
-        build_directory,
-        build_result,
-        bundle,
-        names,
-        bindings,
-        pre_sim.detail,
-        time.monotonic() - started,
-    )
-
-
-def _compile_surface_guard(surface: TargetCompileSurface) -> Callable[[], None]:
-    """Snapshot the compile inputs an immutable firing must leave unchanged."""
-    before = project_compile_surface(surface)
-
-    def check() -> None:
-        if project_compile_surface(surface) != before:
-            raise SimulationRecordIntegrityError(
-                "Project compile inputs changed during immutable Pre-Sim Commands"
-            )
-
-    return check
-
-
 def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt, RunDirectory]:
     """Return the Simulation Attempt record for *request* and its run directory."""
     workload = cast(Mapping[str, object], request.manifest.document["workload"])
@@ -1013,7 +405,7 @@ def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt
     )
     document = {
         "$schema": "booley.simulation-attempt/v2",
-        **_common(request),
+        **common_record_fields(request),
         "attempt_id": request.attempt_id,
         "attempt_ordinal": request.attempt_ordinal,
         "producer_invocation_id": request.producer_invocation_id,
@@ -1041,36 +433,10 @@ def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt
     return SimulationAttempt(document), run
 
 
-def _run_hook(
-    handle: object,
-    build_root: Path,
-    names: tuple[str, ...],
-    _options: SimulationOptions,
-    run_cwd: Path,
-    expose_build_root: bool,
-    *,
-    resource_flags: tuple[str, ...],
-    commands: tuple[str, ...] | None = None,
-    test_runs: tuple[TestRun, ...] = (),
-):
-    return run_pre_sim_commands(
-        handle,  # type: ignore[arg-type]
-        test_names=names,
-        build_root=build_root,
-        eda_tool=cast(str, getattr(handle, "eda_tool", "")),
-        timeout_s=DEFAULT_TIMEOUT_S,
-        simulator_environment=simulation_target_environment(handle),  # type: ignore[arg-type]
-        run_cwd=run_cwd,
-        expose_build_root=expose_build_root,
-        commands=commands,
-        test_runs=test_runs,
-        resource_flags=resource_flags,
-    )
-
-
-def _hook_failure_outcome(
+def pre_sim_failure_outcome(
     target: str, names: tuple[str, ...], evidence: PreSimEvidence
 ) -> SimulationTargetOutcome:
+    """Normalize a failed Pre-Sim Command firing into a target outcome."""
     tests = tuple(
         SimulationTestOutcome(
             name=name or target,
@@ -1081,49 +447,43 @@ def _hook_failure_outcome(
         )
         for name in (names or (target,))
     )
+    spawn_error = evidence.status == "spawn_error"
     return SimulationTargetOutcome(
         target=target,
         target_identity="",
         toplevel="",
         eda_tool="",
         passed=False,
-        verdict="fail",
+        verdict="error" if spawn_error else "fail",
         elapsed_s=cast(float, getattr(evidence, "elapsed_s", 0.0)),
         tests=tests,
-    )
-
-
-def _hook_infrastructure_outcome(
-    outcome: SimulationTargetOutcome, detail: str
-) -> SimulationTargetOutcome:
-    return SimulationTargetOutcome(
-        target=outcome.target,
-        target_identity=outcome.target_identity,
-        toplevel=outcome.toplevel,
-        eda_tool=outcome.eda_tool,
-        passed=False,
-        verdict="error",
-        elapsed_s=outcome.elapsed_s,
-        tests=outcome.tests,
-        infrastructure_failure=SimulationInfrastructureFailure(
-            "pre_sim_spawn", "Pre-Sim Commands could not start", detail=detail
+        infrastructure_failure=(
+            SimulationInfrastructureFailure(
+                "pre_sim_spawn", "Pre-Sim Commands could not start", detail=evidence.detail
+            )
+            if spawn_error
+            else None
         ),
     )
 
 
 @reads_simulation_record_documents
-def _recovered_shared_failure(directory: Path, result: BundleBuildResult) -> _SharedFailure:
+def recovered_shared_failure(directory: Path, result: BundleBuildResult) -> SharedBuildFailure:
+    """Decode a persisted shared build failure into a cached :class:`SharedBuildFailure`."""
     observation = cast(Mapping[str, object], result.document["observation"])
     detail = cast(Mapping[str, object], observation["detail"])
     text = detail.get("text", observation["message"])
     if not isinstance(text, str):
         raise SimulationRecordIntegrityError("shared build failure text must be a string")
-    return _SharedFailure(directory, result, FailureClass(cast(str, observation["class"])), text)
+    return SharedBuildFailure(
+        directory, result, FailureClass(cast(str, observation["class"])), text
+    )
 
 
-def _fresh_shared_failure(
+def fresh_shared_failure(
     directory: Path, result: BundleBuildResult, outcome: SimulationTargetOutcome
-) -> _SharedFailure:
+) -> SharedBuildFailure:
+    """Build a :class:`SharedBuildFailure` from a fresh failed build outcome."""
     detail = next(
         (
             test.reason or test.error_tail
@@ -1132,7 +492,7 @@ def _fresh_shared_failure(
         ),
         BUILD_FAILED_REASON,
     )
-    return _SharedFailure(
+    return SharedBuildFailure(
         directory,
         result,
         FailureClass.INFRASTRUCTURE if outcome.infrastructure_failure else FailureClass.DESIGN,
@@ -1140,7 +500,7 @@ def _fresh_shared_failure(
     )
 
 
-def _setup_result(
+def setup_result(
     request: WorkExecutionRequest,
     build_directory: Path,
     build_result: BundleBuildResult,
@@ -1150,6 +510,7 @@ def _setup_result(
     detail: str,
     elapsed: float,
 ) -> SimulationResult:
+    """Build the terminal result for a failed immutable Pre-Sim Command firing."""
     selection = cast(Mapping[str, object], request.work_item["selection"])
     target = cast(Mapping[str, str], request.manifest.document["target"])
     fallback = "" if selection["kind"] == "unfiltered" else target["selector"]
@@ -1194,7 +555,7 @@ def bundle_build_attempt(request: WorkExecutionRequest, scope: BuildScope) -> Bu
     eda = cast(Mapping[str, str], workload["eda"])
     document = {
         "$schema": "booley.bundle-build-attempt/v2",
-        **_common(request, include_work_item=False),
+        **common_record_fields(request, include_work_item=False),
         "build_variant_id": request.work_item["build_variant_id"],
         "build_attempt_id": scope.build_attempt_id,
         "build_attempt_ordinal": scope.ordinal,
@@ -1211,7 +572,10 @@ def bundle_build_attempt(request: WorkExecutionRequest, scope: BuildScope) -> Bu
     return BundleBuildAttempt(document)
 
 
-def _common(request: WorkExecutionRequest, *, include_work_item: bool = True) -> dict[str, object]:
+def common_record_fields(
+    request: WorkExecutionRequest, *, include_work_item: bool = True
+) -> dict[str, object]:
+    """Return the manifest/workload identity fields shared across record documents."""
     fingerprints = cast(Mapping[str, str], request.manifest.document["fingerprints"])
     common: dict[str, object] = {
         "simulation_record_id": request.manifest.document["simulation_record_id"],
@@ -1257,7 +621,7 @@ def _simulator_bundle(
     attempt = build_attempt.document
     document = {
         "$schema": "booley.simulator-bundle/v3",
-        **_common(request, include_work_item=False),
+        **common_record_fields(request, include_work_item=False),
         "build_variant_id": request.work_item["build_variant_id"],
         "build_attempt_id": attempt["build_attempt_id"],
         "bundle_id": str(uuid.uuid4()),
@@ -1285,7 +649,7 @@ def _ready_result_document(
     bundle_artifacts = cast(tuple[Mapping[str, FrozenJson], ...], bundle.document["artifacts"])
     return {
         "$schema": "booley.bundle-build-result/v2",
-        **_common(request, include_work_item=False),
+        **common_record_fields(request, include_work_item=False),
         "build_variant_id": request.work_item["build_variant_id"],
         "build_attempt": record_reference(
             build_directory / "build-attempt.json",
@@ -1361,9 +725,10 @@ def _head_and_tail(text: str) -> str:
     return text[:head_chars] + marker + text[-tail_chars:]
 
 
-def _capture_build_execution(
+def capture_build_execution(
     directory: Path, build_attempt_id: str, document: Mapping[str, object]
 ) -> dict[str, object]:
+    """Persist bounded compiler execution evidence for *build_attempt_id*."""
     raw = canonical_json_bytes(bounded_build_execution_document(document))
     if len(raw) > RECORD_MAX_BYTES:
         # Only the scalar fields remain unbounded; refuse to publish a record
@@ -1386,6 +751,7 @@ def publish_failed_build_result(
     *,
     infrastructure: bool,
 ) -> BundleBuildResult:
+    """Publish a failed build result between its publication boundaries."""
     faults.fault_point("before:build_result")
     result = _failed_build_result(
         request, build_directory, build_attempt, outcome, elapsed, infrastructure=infrastructure
@@ -1393,6 +759,27 @@ def publish_failed_build_result(
     request.store.publish_build_result(build_directory, result)
     faults.fault_point("after:build_result")
     return result
+
+
+def _failed_build_observation(
+    outcome: SimulationTargetOutcome, *, infrastructure: bool
+) -> dict[str, object]:
+    failure = outcome.infrastructure_failure
+    detail = (
+        failure.detail or failure.message
+        if failure is not None
+        else next((t.error_tail for t in outcome.tests if t.error_tail), BUILD_FAILED_REASON)
+    )
+    return {
+        "class": "infrastructure" if infrastructure else "design",
+        "code": failure.kind if failure is not None else "elaboration",
+        "message": (
+            _bounded_message(failure.message) if failure is not None else "Simulation build failed"
+        ),
+        "detail": (
+            _build_failure_detail(outcome, detail) if infrastructure else {"text": detail[:1536]}
+        ),
+    }
 
 
 def _failed_build_result(
@@ -1406,15 +793,9 @@ def _failed_build_result(
 ) -> BundleBuildResult:
     build_attempt_id = cast(str, build_attempt.document["build_attempt_id"])
     failure = outcome.infrastructure_failure
-    detail = (
-        failure.detail or failure.message
-        if failure is not None
-        else next((t.error_tail for t in outcome.tests if t.error_tail), BUILD_FAILED_REASON)
-    )
-    state = "infrastructure_error" if infrastructure else "design_failure"
     document = {
         "$schema": "booley.bundle-build-result/v2",
-        **_common(request, include_work_item=False),
+        **common_record_fields(request, include_work_item=False),
         "build_variant_id": request.work_item["build_variant_id"],
         "build_attempt": record_reference(
             build_directory / "build-attempt.json",
@@ -1424,25 +805,14 @@ def _failed_build_result(
             build_attempt_id,
         )
         | {"build_attempt_id": build_attempt_id},
-        "state": state,
-        "phase": "pre_sim"
-        if failure is not None and failure.kind == "pre_sim_spawn"
-        else "elaboration",
+        "state": "infrastructure_error" if infrastructure else "design_failure",
+        "phase": (
+            "pre_sim" if failure is not None and failure.kind == "pre_sim_spawn" else "elaboration"
+        ),
         "finished_at": _now(),
         "elapsed_seconds": elapsed,
         "bundle": None,
-        "observation": {
-            "class": "infrastructure" if infrastructure else "design",
-            "code": failure.kind if failure is not None else "elaboration",
-            "message": (
-                _bounded_message(failure.message)
-                if failure is not None
-                else "Simulation build failed"
-            ),
-            "detail": _build_failure_detail(outcome, detail)
-            if infrastructure
-            else {"text": detail[:1536]},
-        },
+        "observation": _failed_build_observation(outcome, infrastructure=infrastructure),
         "evidence": [],
     }
     return BundleBuildResult(document)
@@ -1493,9 +863,34 @@ def blocked_result(
     )
 
 
-def _blocked_shared_result(
-    request: WorkExecutionRequest, failure: _SharedFailure, elapsed: float
+def _blocked_shared_observation(
+    identity: str | None, failure: SharedBuildFailure, detail_count: int
+) -> dict[str, object]:
+    is_infra = failure.failure_class == FailureClass.INFRASTRUCTURE
+    test = SimulationTestOutcome(
+        name=identity or "",
+        verdict="elab_error",
+        passed=False,
+        elab_failed=True,
+        error_tail=failure.detail,
+    )
+    observation = observation_document(
+        test, execution="aborted" if is_infra else "blocked_by_build"
+    )
+    if is_infra:
+        observation["functional"] = observation["assertions"] = "not_observed"
+        # The persisted build detail object has open-ended keys, so `Any` is the honest type.
+        observation["detail"] = _compact_build_detail(
+            cast(Mapping[str, Any], failure.result.document["observation"])["detail"], detail_count
+        )
+    observation["failure_class"] = failure.failure_class.value
+    return observation
+
+
+def blocked_shared_result(
+    request: WorkExecutionRequest, failure: SharedBuildFailure, elapsed: float
 ) -> SimulationResult:
+    """Build the terminal result for a work item blocked by a failed shared variant build."""
     selection = cast(Mapping[str, object], request.work_item["selection"])
     names = cast(tuple[str, ...], selection["names"])
     if selection["kind"] == "unfiltered":
@@ -1506,75 +901,24 @@ def _blocked_shared_result(
         # The default selection's name is the Target selector; Test Run binding
         # (discovered_test_run) maps it back to the unnamed invocation.
         identities = (cast(Mapping[str, str], request.manifest.document["target"])["selector"],)
-    observations = []
-    for index, identity in enumerate(identities):
-        test = SimulationTestOutcome(
-            name=identity or "",
-            verdict="elab_error",
-            passed=False,
-            elab_failed=True,
-            error_tail=failure.detail,
-        )
-        observation = observation_document(
-            test,
-            execution="aborted"
-            if failure.failure_class == FailureClass.INFRASTRUCTURE
-            else "blocked_by_build",
-        )
-        if failure.failure_class == FailureClass.INFRASTRUCTURE:
-            observation["functional"] = observation["assertions"] = "not_observed"
-            # The persisted build detail object has open-ended keys, so `Any` is the honest type.
-            observation["detail"] = _compact_build_detail(
-                cast(Mapping[str, Any], failure.result.document["observation"])["detail"],
-                1 if index == 0 else len(identities),
-            )
-        observation["failure_class"] = failure.failure_class.value
-        observations.append(observation)
+    observations = [
+        _blocked_shared_observation(identity, failure, 1 if index == 0 else len(identities))
+        for index, identity in enumerate(identities)
+    ]
     return simulation_result(
         request,
         failure.directory,
         failure.result,
-        state="aborted"
-        if failure.failure_class == FailureClass.INFRASTRUCTURE
-        else "blocked_by_build",
+        state=(
+            "aborted"
+            if failure.failure_class == FailureClass.INFRASTRUCTURE
+            else "blocked_by_build"
+        ),
         bundle_id=None,
         verification=None,
         observations=observations,
         elapsed=elapsed,
         evidence=[],
-    )
-
-
-def _launch_bundle(
-    request: WorkExecutionRequest,
-    build_directory: Path,
-    build_result: BundleBuildResult,
-    bundle: SimulatorBundle,
-    group: object,
-    run_cwd: Path,
-    bindings: tuple[RuntimeInputBinding, ...],
-    started: float,
-    *,
-    cache: BundleVerificationCache | None = None,
-) -> SimulationResult:
-    """Launch the record's bundle in place, verifying it before launch and after exit."""
-    checked = verified_before_launch(build_directory, build_result, bundle, cache)
-    evidence_root = request.attempt_directory / "execution-evidence"
-    # The run's recorded outcome waits for the post-exit check: a bundle changed
-    # by the run is refused there, after the run's own verdict.
-    with judged_commands_failing_on_error(joinable=True):
-        outcome = group.launch_bundle(build_directory, evidence_root, run_cwd)  # type: ignore[attr-defined]
-        verification = checked.after_exit()
-    return _bundle_result(
-        request,
-        build_directory,
-        build_result,
-        bundle,
-        verification,
-        outcome,
-        bindings,
-        started,
-        run_cwd,
     )
 
 
@@ -1592,17 +936,18 @@ def bundle_verification(
     }
 
 
-def _bundle_result(
-    request,
-    build_directory,
-    build_result,
-    bundle,
-    verification,
-    outcome,
-    bindings,
-    started,
-    run_cwd,
+def bundle_result(
+    request: WorkExecutionRequest,
+    build_directory: Path,
+    build_result: BundleBuildResult,
+    bundle: SimulatorBundle,
+    verification: dict[str, object],
+    outcome: SimulationTargetOutcome,
+    bindings: tuple[RuntimeInputBinding, ...],
+    elapsed: float,
+    run_cwd: Path,
 ) -> SimulationResult:
+    """Capture outcome evidence and build the terminal Simulation Result for a bundle launch."""
     observations = (
         _infrastructure_observations(request, outcome)
         if outcome.infrastructure_failure is not None
@@ -1620,7 +965,7 @@ def _bundle_result(
         bundle_id=bundle.document["bundle_id"],
         verification=verification,
         observations=observations,
-        elapsed=time.monotonic() - started,
+        elapsed=elapsed,
         evidence=evidence,
         runtime_inputs=runtime_input_documents(request, bindings),
         diagnostics=tuple(
@@ -1665,7 +1010,7 @@ def simulation_result(
     observations = _named_observations(request.work_item, observations)
     document = {
         "$schema": RESULT_SCHEMA,
-        **_common(request),
+        **common_record_fields(request),
         "attempt_id": request.attempt_id,
         "attempt_ordinal": request.attempt_ordinal,
         "producer_invocation_id": request.producer_invocation_id,
@@ -1715,22 +1060,17 @@ def _result_grade(observations: list[dict[str, object]]) -> str:
     return max(grades, key=lambda item: precedence[item.value]).value
 
 
-def observation_document(
-    test: SimulationTestOutcome, *, execution: str | None = None, reason_limit: int = 768
-) -> dict[str, object]:
-    """Render one test outcome as an observation record document."""
-    observed_execution = execution or (
-        "aborted"
-        if test.failure_kind == "infrastructure"
-        else "timeout"
-        if test.timed_out
-        else "crash"
-        if test.crashed
-        else "aborted"
-        if test.termination != "completed"
-        else "completed"
-    )
+def _observation_verdict_fields(
+    test: SimulationTestOutcome, observed_execution: str
+) -> tuple[str | None, str, str]:
     blocked = observed_execution in {"blocked_by_build", "setup_error", "not_run"}
+    failure_class = (
+        "infrastructure"
+        if test.failure_kind == "infrastructure"
+        else "design"
+        if blocked or observed_execution in {"timeout", "aborted"} or not test.passed
+        else None
+    )
     functional = (
         "not_observed"
         if blocked
@@ -1749,29 +1089,43 @@ def observation_document(
         if test.sva_errors
         else "clean"
     )
+    return failure_class, functional, assertions
+
+
+def observation_document(
+    test: SimulationTestOutcome, *, execution: str | None = None, reason_limit: int = 768
+) -> dict[str, object]:
+    """Render one test outcome as an observation record document."""
+    observed_execution = execution or (
+        "aborted"
+        if test.failure_kind == "infrastructure"
+        else "timeout"
+        if test.timed_out
+        else "crash"
+        if test.crashed
+        else "aborted"
+        if test.termination != "completed"
+        else "completed"
+    )
+    failure_class, functional, assertions = _observation_verdict_fields(test, observed_execution)
+    detail: dict[str, object] = (
+        {
+            "reason": _bounded_reason(test.reason or test.error_tail, reason_limit),
+            "termination": test.termination,
+            "code": test.failure_kind,
+            "simulator_returncode": test.simulator_returncode,
+        }
+        if test.failure_kind == "infrastructure"
+        else {"reason": (test.reason or test.error_tail)[-1536:]}
+    )
     return {
         "test": test.name or None,
         "execution": observed_execution,
-        "failure_class": (
-            "infrastructure"
-            if test.failure_kind == "infrastructure"
-            else "design"
-            if blocked or observed_execution in {"timeout", "aborted"} or not test.passed
-            else None
-        ),
+        "failure_class": failure_class,
         "functional": functional,
         "assertions": assertions,
         "assertion_count": test.sva_errors,
-        "detail": (
-            {
-                "reason": _bounded_reason(test.reason or test.error_tail, reason_limit),
-                "termination": test.termination,
-                "code": test.failure_kind,
-                "simulator_returncode": test.simulator_returncode,
-            }
-            if test.failure_kind == "infrastructure"
-            else {"reason": (test.reason or test.error_tail)[-1536:]}
-        ),
+        "detail": detail,
         "cycle_count": test.cycles if observed_execution == "completed" else None,
     }
 
@@ -1871,7 +1225,7 @@ def _observed_infrastructure_tests(
 
 
 def _infrastructure_observations(
-    request, outcome: SimulationTargetOutcome, *, build_failure: bool = False
+    request: WorkExecutionRequest, outcome: SimulationTargetOutcome, *, build_failure: bool = False
 ) -> list[dict[str, object]]:
     if outcome.tests:
         return _observed_infrastructure_tests(outcome, build_failure=build_failure)
@@ -1881,7 +1235,9 @@ def _infrastructure_observations(
     failure = outcome.infrastructure_failure
     assert failure is not None
     if build_failure:
-        detail = _build_failure_detail(outcome, failure.detail or failure.message)
+        detail: dict[str, object] = _build_failure_detail(
+            outcome, failure.detail or failure.message
+        )
     else:
         detail = {
             "reason": _bounded_reason(failure.detail or failure.message),
@@ -1902,9 +1258,11 @@ def _infrastructure_observations(
             "functional": "not_observed",
             "assertions": "not_observed",
             "assertion_count": 0,
-            "detail": _compact_build_detail(detail, len(identities))
-            if build_failure and index > 0
-            else detail,
+            "detail": (
+                _compact_build_detail(detail, len(identities))
+                if build_failure and index > 0
+                else detail
+            ),
             "cycle_count": None,
         }
         for index, name in enumerate(identities)
@@ -1998,7 +1356,7 @@ def _capture_outcome_evidence(
     evidence_root = request.attempt_directory / "evidence"
     make_directories(evidence_root)
     evidence_root.chmod(0o700)
-    references = []
+    references: list[dict[str, object]] = []
     seen: set[Path] = set()
     for artifact in outcome.artifacts:
         source = Path(artifact.path)
@@ -2216,22 +1574,43 @@ def _now() -> str:
 
 
 __all__ = [
+    "BUILD_EXECUTION_TEXT_HEAD_CHARS",
+    "BUILD_EXECUTION_TEXT_TAIL_CHARS",
     "BUILD_FAILED_REASON",
-    "OrdinaryHdlSerialExecutor",
+    "BuildScope",
     "PreparedAttempts",
+    "SharedBuildFailure",
     "VerifiedBundle",
+    "authenticate_planning_disclosure",
+    "blocked_result",
+    "blocked_shared_result",
+    "bounded_build_execution_document",
+    "bundle_build_attempt",
+    "bundle_result",
+    "bundle_verification",
+    "capture_build_execution",
     "capture_bundle_evidence",
     "capture_private_image",
     "claimed_attempt_run_directory",
+    "common_record_fields",
+    "fresh_shared_failure",
     "link_hook_entries",
     "observation_document",
+    "pre_sim_failure_outcome",
+    "publish_build_attempt",
     "publish_build_failure",
+    "publish_failed_build_result",
     "publish_private_build_attempt",
     "publish_ready",
+    "publish_ready_build_result",
     "record_reference",
+    "recovered_shared_failure",
     "refuse_stopped_pre_sim_scope",
+    "request_manifest_target",
+    "request_workload",
     "runtime_input_documents",
     "settled_state",
+    "setup_result",
     "simulation_attempt",
     "simulation_result",
     "staged_runtime_inputs",

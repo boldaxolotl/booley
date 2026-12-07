@@ -36,10 +36,8 @@ from booley.core.project_identity import project_label_id
 from booley.runtime import devcontainer as dc
 from booley.runtime import (
     health,
-    image_identity,
     issuance_invalidation,
     platform_paths,
-    project_image,
     sandbox_up,
     session_argv,
     session_refresh,
@@ -47,6 +45,7 @@ from booley.runtime import (
 from booley.runtime import session_admission as _session_admission_mod
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
+from booley.runtime.images import image_identity, project_image
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session_admission import (
     running_project_sandboxes as real_running_project_sandboxes,
@@ -258,7 +257,7 @@ _NO_JOBS = '{"running": [], "unreadable": []}'  # the Standalone Job probe findi
 
 def _answer_layouts(fake: FakeDocker, layouts: dict[str, str]) -> None:
     """Answer the real Booley Directory layout probe per image from *layouts*."""
-    from booley.runtime import project_image
+    from booley.runtime.images import project_image
 
     project_image.project_data_alias_capable.cache_clear()
     for image, layout in layouts.items():

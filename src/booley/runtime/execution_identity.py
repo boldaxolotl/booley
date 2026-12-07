@@ -8,7 +8,7 @@ instead of using a partial identity.
 
 ``booley_build_identity`` is the installed-content identity of the ``booley``,
 ``fusesoc`` and ``edalize`` distributions. It is not the image identity of
-``booley.runtime.image_identity`` (``BooleyBuildIdentity`` there describes a
+``booley.runtime.images.image_identity`` (``BooleyBuildIdentity`` there describes a
 Sandbox Image). Everything else on the import path (Jinja2, PyYAML,
 entry-point plugins of other distributions, ``sys.pycache_prefix``
 redirection, the interpreter) belongs to the ownership and import-path gate of

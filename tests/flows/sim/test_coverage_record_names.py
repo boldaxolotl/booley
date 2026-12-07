@@ -27,10 +27,10 @@ from booley.flows.sim.coverage_record_store import (
 )
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReferenceError,
-    authenticate_coverage_record_owner,
     decode_coverage_record_reference,
     resolve_coverage_record_reference,
 )
+from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.coverage_analysis import CoverageAnalysisError as AnalystError

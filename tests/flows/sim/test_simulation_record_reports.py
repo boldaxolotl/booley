@@ -368,10 +368,10 @@ def _production_resume_flow(tmp_path, monkeypatch, original, invocation, counter
         "_ordinary_simulation_record_plan",
         lambda *args, **kwargs: create_simulation_record_plan(manifest),
     )
-    build = sim_flow.OrdinaryHdlSerialExecutor
+    build = sim_flow.SimulationRecordExecutor
     # Each flow keeps its own counters: the executor is chosen by the flow that builds it.
     monkeypatch.setattr(
-        "booley.flows.sim.flow.OrdinaryHdlSerialExecutor",
+        "booley.flows.sim.flow.SimulationRecordExecutor",
         lambda *, invoke: (
             _executor(invocation / "build", counters)
             if invoke.__self__ is flow
@@ -527,7 +527,7 @@ def _observed_hook_request(tmp_path, observer):
 
 @pytest.mark.parametrize("stop", ["before", "after", "observer"])
 def test_actual_publication_observer_checkpoint_and_exception_semantics(tmp_path, stop):
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
 
     events = []
 

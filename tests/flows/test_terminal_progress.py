@@ -560,6 +560,8 @@ def test_pre_sim_observed_without_changing_evidence(tmp_path):
     from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
     from tests.target_test_support import make_target_handle
 
+    (tmp_path / ".booley").mkdir(exist_ok=True)
+
     def fire():
         evidence = run_pre_sim_commands(
             make_target_handle(tmp_path, "sim_demo"),

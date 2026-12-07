@@ -25,14 +25,9 @@ from typing import Any
 
 import pytest
 
-from booley.runtime import (
-    docker_capacity,
-    host_base_acquisition,
-    image_lifecycle,
-    inspection,
-    project_image,
-    session_issuance,
-)
+from booley.runtime import inspection, session_issuance
+from booley.runtime.images import _capacity as docker_capacity
+from booley.runtime.images import host_base_acquisition, image_lifecycle, project_image
 
 _IMAGE_ID = "sha256:" + "a" * 64
 _OUTCOMES = ("ok", "nonzero", "missing", "timeout")

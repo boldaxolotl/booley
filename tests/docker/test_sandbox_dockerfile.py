@@ -21,8 +21,8 @@ import pytest
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 
-from booley.runtime import dockerfile_syntax
-from booley.runtime.dockerfile_syntax import logical_instructions
+from booley.runtime.images import dockerfile_syntax
+from booley.runtime.images.dockerfile_syntax import logical_instructions
 
 _DOCKER_DIR = Path("src/booley/data/docker")
 _BASE_DOCKERFILE = _DOCKER_DIR / "Dockerfile.base"

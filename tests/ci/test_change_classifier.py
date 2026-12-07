@@ -823,7 +823,7 @@ def test_rename_classifies_both_old_and_new_paths(tmp_path: Path) -> None:
             # RISC-V candidate composes, so they must run the full lane.
             ".github/scripts/riscv_tooling.py",
             ".github/workflows/riscv-tooling-publish.yml",
-            "src/booley/runtime/dockerfile_syntax.py",
+            "src/booley/runtime/images/dockerfile_syntax.py",
             ".github/actions/prepare-picorv32-demo/action.yml",
             "demo/picorv32.core",
             # The demo evidence input needs no git to select the RISC-V validation.
@@ -886,7 +886,7 @@ def test_release_regression_paths_request_focused_image_smoke(path: str, riscv: 
                 "src/booley/data/docker/Dockerfile.reaper",
                 "src/booley/docker/egress_proxy.py",
                 "src/booley/eda/provisioning/licensing/relay.py",
-                "src/booley/runtime/dockerfile_syntax.py",
+                "src/booley/runtime/images/dockerfile_syntax.py",
                 "tests/docker/test_sidecar_image_helpers.py",
                 "tests/sidecar_image_helpers.py",
                 "tests/docker/test_egress_proxy.py",

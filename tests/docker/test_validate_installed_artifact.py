@@ -41,7 +41,7 @@ def test_invalid_wheel_metadata_raises_explicit_validation_error(validator, tmp_
 
 def test_packaged_docs_are_expected_resources(validator):
     """The image build asserts every shipped doc copy is in the installed wheel."""
-    from booley.runtime import packaged_docs
+    from booley.runtime.images import packaged_docs
 
     expected = {f"booley/data/docs/{Path(source).name}" for source in packaged_docs.SHIPPED_DOCS}
     assert expected <= validator.EXPECTED_RESOURCES

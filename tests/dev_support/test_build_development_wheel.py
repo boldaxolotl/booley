@@ -15,8 +15,8 @@ from tests.conftest import reset_git_command_config
 from tests.source_checkout_support import copy_source_checkout
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
-from booley.runtime import build_stamp
-from booley.runtime.packaged_docs import PACKAGED_DOCS_RELATIVE_DIR, SHIPPED_DOCS
+from booley.runtime.images import build_stamp
+from booley.runtime.images.packaged_docs import PACKAGED_DOCS_RELATIVE_DIR, SHIPPED_DOCS
 
 ROOT = Path(__file__).resolve().parents[2]
 WHEEL = "booley_rtl-0.2.15-py3-none-any.whl"
@@ -84,7 +84,7 @@ def checkout(tmp_path, monkeypatch):
     (root / "VERSION").write_text("0.2.15\n")
     # The real ignore rules, so build output (the rendered docs) is ignored as in a checkout.
     shutil.copyfile(ROOT / ".gitignore", root / ".gitignore")
-    from booley.runtime import image_build_contracts
+    from booley.runtime.images import image_build_contracts
 
     monkeypatch.setattr(
         image_build_contracts,
@@ -194,7 +194,7 @@ def test_failures_report_no_success_path_and_clean_generated_provenance(
             build_stamp.development_context_path(root).write_bytes(b"partial")
             raise OSError("stamp failed")
 
-        monkeypatch.setattr(module, "write_build_stamp", partial_stamp)
+        monkeypatch.setattr(build_stamp, "write_build_stamp", partial_stamp)
     elif failure == "publish":
         original_replace = Path.replace
 
@@ -354,13 +354,13 @@ def test_unresolved_stamp_return_prevents_frontend(checkout, monkeypatch, capsys
         prior.write_bytes(b"previous")
     calls = []
     module = wire_frontend(monkeypatch, lambda *args: calls.append(args))
-    original = module.write_build_stamp
+    original = build_stamp.write_build_stamp
 
     def stamp(root, **kwargs):
         original(root, **kwargs)
         return ""
 
-    monkeypatch.setattr(module, "write_build_stamp", stamp)
+    monkeypatch.setattr(build_stamp, "write_build_stamp", stamp)
     assert module.main(checkout) != 0
     assert capsys.readouterr().out == ""
     assert not calls

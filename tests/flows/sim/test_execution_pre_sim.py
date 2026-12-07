@@ -22,7 +22,10 @@ def _project(root: Path, marker: str, command: str | None = None) -> TargetHandl
     (project / "booley.toml").write_text(
         f'[flows.sim]\npre_run_commands = ["{command}"]\nrun_cwd = "."\n', encoding="utf-8"
     )
-    return cast(TargetHandle, SimpleNamespace(project_root=root.resolve(), selector="sim"))
+    return cast(
+        TargetHandle,
+        SimpleNamespace(project_root=root.resolve(), selector="sim", identity="sim-id"),
+    )
 
 
 def test_each_target_handle_resolves_its_own_project_configuration(tmp_path: Path) -> None:

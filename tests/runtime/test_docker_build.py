@@ -15,9 +15,9 @@ import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.time_budget import hang_guard_s, scaled
 
-from booley.runtime import docker_build, docker_capacity
-from booley.runtime.docker_build import DockerBuildResult, run_docker_build
-from booley.runtime.docker_capacity import (
+from booley.runtime.images import docker_build, docker_capacity
+from booley.runtime.images.docker_build import DockerBuildResult, run_docker_build
+from booley.runtime.images.docker_capacity import (
     BuildEstimateClass,
     DockerBuildPlan,
     DockerBuildRequest,

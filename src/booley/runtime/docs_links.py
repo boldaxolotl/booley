@@ -8,7 +8,7 @@ contributor docs from ``docs/internals/`` (:data:`CONTRIBUTOR_DOCS`).
 Agent-facing text (skills, the cheatsheet, generated config comments) cannot
 assume a repository checkout. It cites the docs the Sandbox ships at
 ``/booley-docs/<FILE>`` (:func:`sandbox_doc_path`; the allowlist and renderer live
-in ``booley.runtime.packaged_docs``; the build renders them, ``booley.runtime.build_stamp``)
+in ``booley.runtime.images.packaged_docs``; the build renders them, ``booley.runtime.images.build_stamp``)
 and names any other doc only with the ``(host doc, not shipped)`` marker. ``tests/docs/test_sandbox_doc_citations.py``
 enforces this.
 

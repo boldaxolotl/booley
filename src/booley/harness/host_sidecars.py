@@ -28,14 +28,14 @@ from booley.core.differences import format_differences
 from booley.core.egress_modes import EGRESS_MODES
 from booley.runtime import host_docker as legacy
 from booley.runtime.devcontainer import PROXY_PORT
-from booley.runtime.docker_capacity import (
+from booley.runtime.images import (
     BuildEstimateClass,
     DockerBuildPlan,
     DockerBuildRequest,
     DockerCacheEvidence,
+    Intent,
     ensure_docker_build_capacity,
 )
-from booley.runtime.image_lifecycle import Intent
 from booley.runtime.platform_paths import host_path_from_docker_mount
 
 IMAGE_SCHEMA = "1"

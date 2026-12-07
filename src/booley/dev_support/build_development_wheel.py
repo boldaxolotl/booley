@@ -6,17 +6,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from contextlib import ExitStack
 from pathlib import Path
 
-from booley.runtime import image_build_contracts
-from booley.runtime.build_stamp import (
-    BuildProfile,
-    development_context_path,
-    iter_development_context_files,
+from booley.runtime.images import (
+    development_wheel_build_stamp,
     resolve_build_commit,
-    stamp_path,
-    write_build_stamp,
+    validate_development_wheel_inputs,
 )
 
 
@@ -26,13 +21,7 @@ def _validate_checkout(checkout: Path) -> None:
             raise ValueError(f"refusing generated directory symlink: {generated}")
         if generated.exists() and not generated.is_dir():
             raise ValueError(f"generated directory is not a directory: {generated}")
-    for source in iter_development_context_files(checkout):
-        for parent in source.parents:
-            if parent == checkout:
-                break
-            if parent.is_symlink():
-                raise ValueError(f"checkout source directory is a symlink: {parent}")
-    image_build_contracts.source_image_build_contracts(checkout)
+    validate_development_wheel_inputs(checkout)
 
 
 def _require_checkout_revision(checkout: Path) -> None:
@@ -83,12 +72,7 @@ def build_development_wheel(checkout: Path) -> Path:
     dist = checkout / "dist"
     dist.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dist, prefix=".development-wheel-") as temporary:
-        with ExitStack() as cleanup:
-            cleanup.callback(stamp_path(checkout).unlink, missing_ok=True)
-            cleanup.callback(development_context_path(checkout).unlink, missing_ok=True)
-            commit = write_build_stamp(checkout, profile=BuildProfile.DEVELOPMENT_WHEEL)
-            if not commit:
-                raise ValueError("cannot resolve source revision/commit while stamping")
+        with development_wheel_build_stamp(checkout):
             subprocess.run(
                 [sys.executable, "-P", "-m", "build", "--wheel", "--outdir", temporary],
                 cwd=checkout,

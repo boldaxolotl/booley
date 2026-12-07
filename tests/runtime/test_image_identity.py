@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 
 from booley.core.boundary import BoundaryError
-from booley.runtime import image_identity as identity
-from booley.runtime.image_identity import Status
+from booley.runtime.images import image_identity as identity
+from booley.runtime.images.image_identity import Status
 
 
 def _metadata(

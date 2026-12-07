@@ -55,6 +55,7 @@ from tests.canned_process_support import canned_command
 from tests.conftest import require_symlinks, symlink_or_skip
 from tests.flows.sim.launched_work import launched_environment, launched_work
 from tests.sandbox_venue_fake import place
+from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import write_two_core_sim_project
 
 # The parameters the fake ``.core`` Target declares; a test may add plusargs.
@@ -81,6 +82,12 @@ def _write_tests_toml(root: Path, text: str) -> None:
     (project / "tests.toml").write_text(text, encoding="utf-8")
 
 
+def _ensure_git_repo(root: Path) -> None:
+    """Give a test Project Root minimal Git metadata so Run Views can list untracked files."""
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
+
+
 def _make_endpoint(
     tmp_path: Path,
     monkeypatch=None,
@@ -101,6 +108,7 @@ def _make_endpoint(
     When *monkeypatch* is supplied, the BOOLEY_LOGS_DIR env var is set for
     the lifetime of the test so the run's scratch files land in tmp_path.
     """
+    _ensure_git_repo(tmp_path)
     state_path = tmp_path / "state.json"
     if state_file:
         state_path.write_bytes(b'{"opaque": true}\n')
