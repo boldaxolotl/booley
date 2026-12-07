@@ -57,14 +57,20 @@ booley flow <name> --help                     # every option of one Flow
 ### Background Jobs
 
 When a Flow or Specialist started through an MCP tool outlives the inline wait,
-it keeps running as a background Job and the call returns a `run_id`. With
-several Jobs running, call `booley_poll` with no `run_id`: it returns the
-result of whichever Job you started finishes first and says which others are
-still running, or that there is nothing to wait for. Pass a `run_id` to wait for
-one specific Job. Jobs started by another Booley UI thread, another Codex
-conversation, or a nested Specialist are not included. Every Booley MCP tool
-response ends with one line for each finished Job you started but have not
-polled yet (up to ten, then a count of the rest; input prompts carry none).
+it keeps running as a background Job and the call returns a `run_id`. Pass
+optional `wait_seconds` (`0`–`270`) on a Flow, Specialist, or Custom Flow call
+to bound its inline wait: `0` returns the `run_id` immediately, and omitting it
+uses the server default inline wait. Submitting an identical live Job still
+attaches to the running Job and returns its `run_id`. `QUEUED`, `RUNNING`,
+attached, and running `booley_poll` handoffs include the effective `work_dir`,
+any supplied Target(s), and the effective report root. With several Jobs
+running, call `booley_poll` with no `run_id`: it returns the result of whichever
+Job you started finishes first and says which others are still running, or that
+there is nothing to wait for. Pass a `run_id` to wait for one specific Job. Jobs
+started by another Booley UI thread, another Codex conversation, or a nested
+Specialist are not included. Every Booley MCP tool response ends with one line
+for each finished Job you started but have not polled yet (up to ten, then a
+count of the rest; input prompts carry none).
 
 ### Resource use
 

@@ -524,9 +524,12 @@ class JobLifecycle:
         self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float | None = None
     ) -> JobPoll:
         """Wait for one Job and return its poll state without resolving terminal output."""
-        return await _poll_status(
+        state = await _poll_status(
             run_id, wait_seconds, self.wait, self._repository, self._is_alive, disk_tick=disk_tick
         )
+        if state.record is None and run_id in self._submitted:
+            return replace(state, record=self._submitted[run_id])
+        return state
 
     async def poll(
         self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float | None = None

@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.mcp.schema_extractor import WAIT_SECONDS_MAX
+
 logger = logging.getLogger(__name__)
 DEFAULT_JOB_POLL_WAIT_SECONDS = 240.0
 STATUS_MCP_TOOL_NAME = "booley_status"
@@ -242,7 +244,7 @@ def _poll_mcp_tool_def() -> dict[str, Any]:
                 "wait_seconds": {
                     "type": "integer",
                     "minimum": 0,
-                    "maximum": 270,
+                    "maximum": WAIT_SECONDS_MAX,
                     "description": (
                         "Long-poll: block up to this many seconds for the run to finish "
                         "before answering (clamped to 0-270; longer would die at the HTTP "

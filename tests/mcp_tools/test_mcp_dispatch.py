@@ -22,6 +22,8 @@ from booley.flows import progress_lifecycle
 from booley.flows.sim.flow import SimulateFlow
 from booley.mcp import catalog, catalog_worker, endpoint_process, job_lifecycle
 from booley.mcp.application import McpApplication, McpToolPayload
+from booley.mcp.base import McpTool
+from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.job_lifecycle import JobPoll
 from booley.mcp.registry import discover_mcp_tools
 from booley.mcp.report_encoding import ReportEncoder
@@ -675,34 +677,101 @@ def test_detached_job_is_polled_to_its_result(
 
 
 @pytest.mark.parametrize(
-    ("tool", "first_args", "again_args", "attached"),
+    ("tool", "first_args", "again_args", "attached", "inline_wait_large", "concurrent_first"),
     [
-        pytest.param("sim", {"target": "a"}, {"target": "a"}, True, id="same"),
-        pytest.param("sim", {"target": "a"}, {"target": "b"}, False, id="other-target"),
+        pytest.param("sim", {"target": "a"}, {"target": "a"}, True, False, False, id="same"),
+        pytest.param(
+            "sim", {"target": "a"}, {"target": "b"}, False, False, False, id="other-target"
+        ),
         # Each specialist call gets a fresh numbered --transcript-dir.
-        pytest.param("reviewer", {}, {}, True, id="specialist"),
-        pytest.param("reviewer", {}, {"scope": "b.v"}, False, id="specialist-other-scope"),
+        pytest.param("reviewer", {}, {}, True, False, False, id="specialist"),
+        pytest.param(
+            "reviewer", {}, {"scope": "b.v"}, False, False, False, id="specialist-other-scope"
+        ),
+        pytest.param(
+            "sim",
+            {"target": "a", "wait_seconds": 0},
+            {"target": "a", "wait_seconds": 0},
+            True,
+            True,
+            False,
+            id="same-wait-zero",
+        ),
+        pytest.param(
+            "sim",
+            {"target": "a"},
+            {"target": "a", "wait_seconds": 0},
+            True,
+            True,
+            True,
+            id="same-omitted-then-wait-zero",
+        ),
+        pytest.param(
+            "reviewer",
+            {"wait_seconds": 0},
+            {"wait_seconds": 0},
+            True,
+            True,
+            False,
+            id="specialist-wait-zero",
+        ),
     ],
 )
 def test_resubmit_joins_only_an_identical_live_job(
-    app, monkeypatch, tool, first_args, again_args, attached
+    app,
+    monkeypatch,
+    tmp_path,
+    tool,
+    first_args,
+    again_args,
+    attached,
+    inline_wait_large,
+    concurrent_first,
 ):
     """The server never refuses a memory-admitted call; it joins only an identical live Job."""
-    release = asyncio.Event()
-    calls = mcp_runner_fake.install(monkeypatch, gate=release)
+    if inline_wait_large:
+        monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = mcp_runner_fake.install(monkeypatch, started=started, gate=release)
 
     async def scenario():
-        first = _text(await app.call_tool(tool, first_args))
-        again = _text(await app.call_tool(tool, again_args))
+        if concurrent_first:
+            first_task = asyncio.create_task(app.call_tool(tool, first_args))
+            await asyncio.wait_for(started.wait(), hang_guard_s())
+            again_payload = await asyncio.wait_for(app.call_tool(tool, again_args), hang_guard_s())
+            release.set()
+            first_payload = await asyncio.wait_for(first_task, hang_guard_s())
+            return first_payload, again_payload
+        first_payload = await asyncio.wait_for(app.call_tool(tool, first_args), hang_guard_s())
+        again_payload = await asyncio.wait_for(app.call_tool(tool, again_args), hang_guard_s())
         release.set()
-        for text in (first, again):
-            await _poll(app, _run_id_from(text), hang_guard_s())
-        return first, again
+        for payload in (first_payload, again_payload):
+            await _poll(app, _run_id_from(_text(payload)), hang_guard_s())
+        return first_payload, again_payload
 
-    first, again = asyncio.run(scenario())
+    first_payload, again_payload = asyncio.run(scenario())
+    first, again = _text(first_payload), _text(again_payload)
+    assert not first_payload.is_error and not again_payload.is_error
+    assert again_payload.structured_content is None
     assert ("attached to it instead of starting a duplicate" in again) is attached
-    assert (_run_id_from(again) == _run_id_from(first)) is attached
     assert len(calls) == (1 if attached else 2)
+    report_leaf = "mcp-tool-reports" if tool == "reviewer" else "flow-reports"
+    expected_root = f"report_root: {tmp_path / 'runtime' / report_leaf}"
+    expected_work_dir = f"work_dir: {Path.cwd()}"
+    if concurrent_first:
+        assert "EXIT_CODE: 0" in first
+        assert expected_work_dir in again and expected_root in again
+        assert "Target: a" in again and f"/{tool}/1" not in again
+        return
+    assert first_payload.structured_content is None
+    assert (_run_id_from(again) == _run_id_from(first)) is attached
+    for text, args in ((first, first_args), (again, again_args)):
+        assert expected_work_dir in text and expected_root in text
+        assert f"/{tool}/1" not in text
+        if "target" in args:
+            assert f"Target: {args['target']}" in text
+        else:
+            assert "Target:" not in text
 
 
 @pytest.mark.parametrize("status", [jobrec.STATUS_RUNNING, jobrec.STATUS_DONE])
@@ -871,7 +940,7 @@ def test_poll_and_cancel_are_offered_under_a_tool_allowlist(monkeypatch):
     assert {"booley_poll", "booley_cancel"} <= names
 
 
-def test_every_builtin_endpoint_is_memory_admitted():
+def test_every_builtin_endpoint_is_memory_admitted(tmp_path):
     """The audit: each built-in endpoint memory admission can queue runs as a Job."""
     definitions, errors = catalog.discover_builtin_definitions(
         discover_mcp_tools(), catalog.Exposure()
@@ -882,6 +951,126 @@ def test_every_builtin_endpoint_is_memory_admitted():
     offered = {d["name"]: d for d in catalog.visible_definitions(catalog.Exposure(), [])}
     for name in admitted:
         assert name in offered["booley_poll"]["description"]
+    for definition in (
+        *[d for d in definitions if d["memory_admitted"]],
+        _custom_flow_definition(tmp_path),
+    ):
+        schema = definition["schema"]
+        assert "wait_seconds" in schema["properties"]
+        prop = schema["properties"]["wait_seconds"]
+        assert (prop["type"], prop["minimum"], prop["maximum"]) == ("number", 0, 270)
+        assert "wait_seconds" not in schema.get("required", [])
+
+    class _DirectTool(McpTool):
+        name = "direct_probe"
+        description = "Direct tool"
+
+        def _add_args(self, parser) -> None:
+            pass
+
+        def _run(self):
+            raise NotImplementedError
+
+    assert "wait_seconds" not in flow_schema(_DirectTool())["properties"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "base_args", "report_leaf", "expected_target"),
+    [
+        pytest.param("sim", {"target": "a"}, "flow-reports", "Target: a", id="sim"),
+        pytest.param("reviewer", {}, "mcp-tool-reports", None, id="reviewer"),
+        pytest.param(
+            "custom_flow", {"target": "a"}, "flow-reports", "Target: a", id="custom_flow"
+        ),
+    ],
+)
+def test_memory_admitted_wait_seconds_controls_inline_wait_and_strips_argv(
+    monkeypatch, tmp_path, kind, base_args, report_leaf, expected_target
+):
+    """wait_seconds controls inline wait on memory_admitted endpoints and never leaks to argv."""
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    definitions = [_custom_flow_definition(tmp_path)] if kind == "custom_flow" else None
+    name = definitions[0]["name"] if definitions is not None else kind
+    app = mcp_runner_fake.application(monkeypatch, tmp_path, definitions=definitions)
+    gate = asyncio.Event()
+    calls = mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False), gate=gate)
+
+    async def detach_zero():
+        payload = await asyncio.wait_for(
+            app.call_tool(name, {**base_args, "wait_seconds": 0}), hang_guard_s()
+        )
+        assert not payload.is_error
+        run_id = _run_id_from(_text(payload))
+        gate.set()
+        await _poll(app, run_id, hang_guard_s())
+        return payload
+
+    handoff = asyncio.run(detach_zero())
+    text = _text(handoff)
+    assert handoff.structured_content is None
+    assert f"work_dir: {Path.cwd()}" in text
+    assert f"report_root: {tmp_path / 'runtime' / report_leaf}" in text
+    assert (expected_target in text) if expected_target else ("Target:" not in text)
+    assert not any(arg.startswith("--wait-seconds") for arg in calls[0].cmd)
+
+    if kind != "sim":
+        return
+
+    async def delayed(_cmd, **_kwargs):
+        await asyncio.sleep(_SHORT_POLL_S)
+        return (0, "INLINE DONE", "", False)
+
+    mcp_runner_fake.install(monkeypatch, delayed)
+    omitted = mcp_runner_fake.call(app, "sim", {"target": "a"})
+    assert not omitted.is_error and "EXIT_CODE: 0" in _text(omitted)
+
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
+    override_inline = mcp_runner_fake.call(
+        app, "sim", {"target": "a", "wait_seconds": min(float(hang_guard_s()), 270.0)}
+    )
+    assert not override_inline.is_error and "EXIT_CODE: 0" in _text(override_inline)
+
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    short_gate = asyncio.Event()
+    mcp_runner_fake.install(monkeypatch, (0, "LATE", "", False), gate=short_gate)
+
+    async def detach_short():
+        payload = await asyncio.wait_for(
+            app.call_tool("sim", {"target": "a", "wait_seconds": _SHORT_POLL_S}), hang_guard_s()
+        )
+        run_id = _run_id_from(_text(payload))
+        short_gate.set()
+        await _poll(app, run_id, hang_guard_s())
+        return payload
+
+    short_handoff = asyncio.run(detach_short())
+    assert not short_handoff.is_error and _text(short_handoff).startswith("RUNNING:")
+
+
+def test_wait_seconds_validation_and_clamping(app, monkeypatch):
+    """Schema rejects out-of-range/non-numeric wait_seconds; clamping helper bounds direct calls."""
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    calls = mcp_runner_fake.install(monkeypatch, (0, "OK", "", False))
+
+    for bad in (-1, 271, True, "5"):
+        res = mcp_runner_fake.call(app, "sim", {"target": "a", "wait_seconds": bad})
+        assert res.is_error
+    assert calls == []
+
+    ok = mcp_runner_fake.call(app, "sim", {"target": "a", "wait_seconds": 270})
+    assert not ok.is_error and "EXIT_CODE: 0" in _text(ok)
+
+    nan_ok = mcp_runner_fake.call(app, "sim", {"target": "a", "wait_seconds": float("nan")})
+    assert not nan_ok.is_error and "EXIT_CODE: 0" in _text(nan_ok)
+
+    # private: Draft202012Validator rejects <0/>270 before dispatch reaches the helper.
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "42")
+    assert mcp_server._requested_inline_wait_seconds({"wait_seconds": -5}) == 0.0
+    assert mcp_server._requested_inline_wait_seconds({"wait_seconds": 300}) == 270.0
+    assert mcp_server._requested_inline_wait_seconds({"wait_seconds": 12.5}) == 12.5
+    for fallback in (True, float("nan"), None):
+        assert mcp_server._requested_inline_wait_seconds({"wait_seconds": fallback}) == 42.0
 
 
 def _write_direct_custom_flow(tmp_path: Path) -> Path:
@@ -971,6 +1160,13 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(
     assert "call 'booley_poll' with no run_id" in handoff
     assert "Keep polling until you have its EXIT_CODE" in handoff
     assert "running in the background" not in handoff and "slot" not in handoff
+    expected_work_dir = f"work_dir: {Path.cwd()}"
+    expected_root = f"report_root: {tmp_path / 'runtime' / 'flow-reports'}"
+    for text in (handoff, first, second):
+        assert expected_work_dir in text
+        assert "Target: a" in text
+        assert expected_root in text
+        assert f"/{name}/1" not in text
     assert first.startswith(queued)
     # A requeued holder keeps its reason: "RUNNING (requeued ...): job ...".
     assert second.startswith("RUNNING") and f": job {run_id} " in second
@@ -1080,8 +1276,41 @@ _PARTIAL = {"partial": True, "completed_targets": ["a"]}
         ),
     ],
 )
-def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, files, shown):
+def test_poll_shows_only_this_runs_report_or_checkpoint(
+    app, monkeypatch, tmp_path, record, files, shown
+):
     """Reports are matched to a Job by run_id, with a time window for legacy writers."""
+    if "pid" in record:
+        gate = asyncio.Event()
+        mcp_runner_fake.install(monkeypatch, gate=gate)
+
+        async def running_scenario():
+            handoff = _text(await app.call_tool("sim", {"target": "a,b"}))
+            run_id = _run_id_from(handoff)
+            rec = jobrec.read_record(run_id, root=session_jobs_dir())
+            assert rec is not None
+            rec.work_dir = str(tmp_path / "wt")
+            jobrec.write_record(rec, root=session_jobs_dir())
+            checkpoint = {**_CHECKPOINT, "run_id": run_id}
+            _write_report_files(
+                tmp_path / "runtime" / "flow-reports", {"sim/2/progress.json": checkpoint}
+            )
+            payload = await _poll(app, run_id, 0)
+            gate.set()
+            await _poll(app, run_id, hang_guard_s())
+            return payload
+
+        payload = asyncio.run(running_scenario())
+        assert shown.items() <= payload.structured_content["reports"][0].items()
+        text = _text(payload)
+        assert "completed targets ['a']; pending targets ['b']" in text
+        assert "EXIT_CODE:" not in text
+        assert f"work_dir: {tmp_path / 'wt'}" in text
+        assert "Target: a,b" in text
+        assert f"report_root: {tmp_path / 'runtime' / 'flow-reports'}" in text
+        assert set(payload.structured_content) == {"reports"}
+        return
+
     fields = dict(record)
     if "run_started_s" in fields:
         fields["run_started_at"] = _utc_stamp(fields.pop("run_started_s"))
@@ -1094,9 +1323,73 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
         assert payload.structured_content is None
         return
     assert shown.items() <= payload.structured_content["reports"][0].items()
-    if "pid" in record:
-        assert "completed targets ['a']; pending targets ['b']" in _text(payload)
-        assert "EXIT_CODE:" not in _text(payload)
+
+
+def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypatch, tmp_path):
+    """Handoff context respects explicit report roots, Flow args, and linked worktrees with no Git."""
+    isolate_git(tmp_path, monkeypatch)
+    wt = snapshot(main_project(tmp_path))
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    app = mcp_runner_fake.application(monkeypatch, tmp_path)
+
+    # No git binary on PATH during submit/poll: proves zero Git subprocess calls.
+    monkeypatch.setenv("PATH", "")
+    gate = asyncio.Event()
+    mcp_runner_fake.install(monkeypatch, (0, "WT DONE", "", False), gate=gate)
+    explicit_dir = tmp_path / "custom-reports"
+    rec_root = tmp_path / "rec-root"
+
+    async def scenario():
+        handoff = await asyncio.wait_for(
+            app.call_tool("sim", {"work_dir": str(wt), "target": "a,b", "wait_seconds": 0}),
+            hang_guard_s(),
+        )
+        assert not handoff.is_error
+        sim_id = _run_id_from(_text(handoff))
+        polled = _text(await _poll(app, sim_id, 0))
+
+        # Mutate the live Job record on disk to exercise last-flag-wins --report-dir.
+        sim_rec = jobrec.read_record(sim_id, root=session_jobs_dir())
+        assert sim_rec is not None
+        sim_rec.argv = [
+            *sim_rec.argv,
+            "--report-dir",
+            str(tmp_path / "ignored"),
+            "--report-dir",
+            str(explicit_dir),
+        ]
+        jobrec.write_record(sim_rec, root=session_jobs_dir())
+        rep_text = _text(await _poll(app, sim_id, 0))
+
+        lint_handoff = await asyncio.wait_for(
+            app.call_tool(
+                "lint", {"work_dir": str(wt), "scope": "booley.specialists.foo", "wait_seconds": 0}
+            ),
+            hang_guard_s(),
+        )
+        assert not lint_handoff.is_error
+        lint_id = _run_id_from(_text(lint_handoff))
+        lint_rec = jobrec.read_record(lint_id, root=session_jobs_dir())
+        assert lint_rec is not None
+        lint_rec.report_root = str(rec_root)
+        jobrec.write_record(lint_rec, root=session_jobs_dir())
+        lint_text = _text(await _poll(app, lint_id, 0))
+
+        gate.set()
+        await _poll(app, sim_id, hang_guard_s())
+        await _poll(app, lint_id, hang_guard_s())
+        return _text(handoff), polled, rep_text, lint_text
+
+    handoff_text, polled_text, rep_text, lint_text = asyncio.run(scenario())
+    expected_root = f"report_root: {tmp_path / 'runtime' / 'flow-reports'}"
+    for text in (handoff_text, polled_text):
+        assert f"work_dir: {wt}" in text
+        assert "Target: a,b" in text
+        assert expected_root in text
+        assert "/sim/1" not in text
+    assert f"report_root: {explicit_dir}" in rep_text
+    assert f"report_root: {rec_root / 'flow-reports'}" in lint_text
 
 
 def test_poll_of_an_adopted_job_returns_when_it_finishes_mid_wait(app, monkeypatch):

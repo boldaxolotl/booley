@@ -134,6 +134,14 @@ reaches both the CLI and MCP without extra code. An endpoint may supply its
 own schema with an `mcp_schema()` method; keep `work_dir` in it: an endpoint whose
 schema drops it is unusable from a linked worktree.
 
+Every `memory_admitted` Flow, Specialist, and Custom Flow schema also exposes an
+MCP-only optional numeric `wait_seconds` (`0`–`270`). The MCP server consumes
+and strips `wait_seconds` before building subprocess argv: `0` returns `run_id`
+immediately, omission uses the server default inline wait, and duplicate live
+calls still attach. `QUEUED`, `RUNNING`, attached, and running `booley_poll`
+handoff text includes effective `work_dir`, supplied Target(s), and effective
+report root, while `structuredContent` stays report/progress-only.
+
 Put `booley flow` options such as `-C` before the endpoint name
 (`booley flow -C ../other drc_check`): once the CLI reaches an option it does
 not know, it stops looking for its own. An option your endpoint defines under
