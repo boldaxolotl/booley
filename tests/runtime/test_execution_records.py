@@ -483,9 +483,14 @@ def test_execution_paths_and_runtime_callers_ignore_warm_cache(
     )
     assert not (main / ".booley" / ".runtime").exists()
     assert worktree_state_dir(worktree).resolve() == (main / ".booley").resolve()
-    assert (other / ".booley").resolve() not in {
-        p.resolve() for p in isolation.owned_copy_roots(worktree)
-    }
+    sub = worktree / "sub"
+    sub.mkdir()
+    other_booley = (other / ".booley").resolve()
+    worktree_runtime = (worktree / ".booley" / ".runtime").resolve()
+    for target in (worktree, sub):
+        roots = {p.resolve() for p in isolation.owned_copy_roots(target)}
+        assert not any(p.is_relative_to(other_booley) for p in roots)
+        assert worktree_runtime in roots
 
     script = (
         "import os, sys\n"

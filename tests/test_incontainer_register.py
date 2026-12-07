@@ -1972,6 +1972,8 @@ def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
     monkeypatch.setenv("BOOLEY_DIR", str(removed))
     shutil.rmtree(removed)
     t3.dashboard_running = False
+    t3.running = False
     with run_roots(removed), pytest.warns(UserWarning, match="does not exist"):
         assert reg.ensure_dashboard_server(project) == "failed"
+        assert reg.ensure_t3_server(project) == "failed"
     assert not removed.exists()

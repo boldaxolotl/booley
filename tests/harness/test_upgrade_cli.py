@@ -205,18 +205,14 @@ def test_acknowledge_from_worktree_clears_main_review(
     assert not (worktree / ".booley" / "runtime" / "upgrade_review.json").exists()
 
 
-def test_harness_common_and_checkout_callers_ignore_warm_cache(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    request: pytest.FixtureRequest,
-) -> None:
+def _seed_warm_cache_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, Path, Path]:
     import booley
     from booley.core.booley_dir import resolve_booley_dir
-    from booley.harness import doctor_deep, resources_cli, standalone_job
+    from booley.harness import doctor_deep
     from booley.runtime import resource_history
 
-    request.addfinalizer(reset_cache)
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=LAYOUTS[0], runtime="host")
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     other = tmp_path / "other"
@@ -249,9 +245,21 @@ def test_harness_common_and_checkout_callers_ignore_warm_cache(
             doctor_deep.DeepOutcome.SUCCESS,
         ),
     )
-
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     resolve_booley_dir(other)
+    return common, worktree, other
+
+
+def test_harness_common_and_checkout_callers_ignore_warm_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
+) -> None:
+    from booley.harness import doctor_deep, resources_cli, standalone_job
+
+    request.addfinalizer(reset_cache)
+    common, worktree, other = _seed_warm_cache_worktree(tmp_path, monkeypatch)
 
     assert _upgrade(worktree, "status", "--json") == 0
     payload = json.loads(capsys.readouterr().out)

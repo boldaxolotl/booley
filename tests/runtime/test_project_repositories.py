@@ -86,6 +86,8 @@ def test_paired_projection_never_resolves_ambient_project(
     def forbidden(_cls, _root):
         raise AssertionError("paired selection consulted configured Project")
 
+    # Private seam: asserts paired_project_repository never consults BooleyPaths.for_checkout;
+    # no public output distinguishes a skipped lookup from a lookup that returned None.
     monkeypatch.setattr(project_repositories.BooleyPaths, "for_checkout", classmethod(forbidden))
     assert project_repositories.paired_project_repository(outer) is None
     git(outer, "config", "core.worktree", str(outer))
