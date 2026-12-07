@@ -28,9 +28,8 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   `core.resources`, `core.docker_cli`, and `core.user_paths`; D25 keeps these mechanisms free of
   caller policy. `runtime.paths.package_data_dir` only re-exports; new code imports the owner.
 - Targets and FuseSoC (D12, D13, D27, D28): `core.build_paths.work_root_for` owns the Edalize
-  build directory name and `core.scope_matching` owns pure Scope matching, so neither package
-  needs Runtime or Flows. Runtime keeps glob expansion and Git staging. These two packages are the
-  one approved cyclic group.
+  build directory name, so neither package needs Runtime or Flows. Runtime keeps glob expansion
+  and Git staging. These two packages are the one approved cyclic group.
 - Flows (D8-D11, D16, D38): `booley.evidence` holds the values that cross from an evidence
   producer into Criteria, so both depend downward. Source scanning and fingerprints stay in Flows
   (`flows.source_fingerprint`).
@@ -240,7 +239,7 @@ DIRECTION_RULES = (
         "D28",
         (prefix("booley.fusesoc"),),
         (prefix("booley.runtime"),),
-        "FuseSoC provenance consumes pure Scope matching without Runtime or Git execution",
+        "FuseSoC inspection and validation stay independent of Runtime and Git execution",
     ),
     DirectionRule(
         "D23",
@@ -517,7 +516,7 @@ APPROVED_LEGACY_SCCS = (frozenset(("booley.fusesoc", "booley.targets")),)
 
 # See "Interface widths" above before changing a ceiling.
 INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
-    "booley.agent_workspace": InterfaceCeiling(6, 2),
+    "booley.agent_workspace": InterfaceCeiling(4, 1),
     "booley.audit": InterfaceCeiling(33, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
     "booley.commit_policy": InterfaceCeiling(3, 2),

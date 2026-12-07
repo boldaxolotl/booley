@@ -26,7 +26,6 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, urlsplit
 
 import booley
-from booley.agent_workspace.isolation import get_category_dirs
 from booley.audit import (
     core_tree_inspection,
     design_size,
@@ -3912,9 +3911,7 @@ def _run_core_audit(
         )
     _diagnostics(
         core_tree_inspection.inspect_core_security(
-            core_tree_inspection.CoreSecurityInspectionRequest(
-                project.project_root, tuple(_project_write_scope(project.project_root))
-            )
+            core_tree_inspection.CoreSecurityInspectionRequest(project.project_root)
         )
     )
     _diagnostics(
@@ -4494,32 +4491,6 @@ def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> Non
         )
         return
     _pass(f"sim run_cwd {configured} is committed")
-
-
-def _project_write_scope(root: Path) -> list[str]:
-    """The agent's project-wide writable Scope as glob patterns (category dirs).
-
-    Doctor has no Goal-specific Scope, so the ``.core`` security audit treats the union
-    of the writable category dirs (``rtl/``, ``tb/``, …) as the agent's Scope: an
-    imperative ``.core`` script under one of them is agent-mutable, hence not
-    confined (decision 21). A script under, say, ``scripts/`` is out-of-Scope and
-    passes.
-    """
-    dirs: set[str] = set()
-    try:
-        category_dirs = get_category_dirs(root)
-    except fusesoc_registry.FuseSocError:
-        # No .core at all — the core audit already hard-FAILs that (ADR
-        # 0039); don't crash the audit deriving a Scope from nothing.
-        return []
-    for prefixes in category_dirs.values():
-        for prefix in prefixes:
-            if prefix.endswith(("/", "\\")):
-                stem = prefix.rstrip("/\\")
-                dirs.add(f"{stem}/*")
-            else:
-                dirs.add(prefix)
-    return sorted(dirs)
 
 
 def _load_tests_toml_normalized(project: ProjectAudit) -> dict[str, dict]:

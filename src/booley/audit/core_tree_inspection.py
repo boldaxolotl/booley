@@ -42,10 +42,9 @@ class CoreTreeInspectionRequest:
 
 @dataclass(frozen=True, slots=True)
 class CoreSecurityInspectionRequest:
-    """Inputs of the provenance and confinement audit of one ``.core`` tree."""
+    """Inputs of the structural security audit of one ``.core`` tree."""
 
     project_root: Path  # the Project Root whose .core tree is audited
-    write_scope: tuple[str, ...]  # writable Scope globs the caller derives
 
 
 def inspect_core_tree(request: CoreTreeInspectionRequest) -> DiagnosticReport:
@@ -58,7 +57,7 @@ def inspect_core_tree(request: CoreTreeInspectionRequest) -> DiagnosticReport:
 
 
 def inspect_core_security(request: CoreSecurityInspectionRequest) -> DiagnosticReport:
-    """Report authored-core provenance and confinement violations (decision 21)."""
+    """Report structural ``.core`` security violations (fpga hooks and expr-params)."""
     findings = Findings()
     catalog = TargetCatalog.build(request.project_root)
     # The first handle per name, exactly as Doctor's Target enumeration keeps it;
@@ -67,9 +66,7 @@ def inspect_core_security(request: CoreSecurityInspectionRequest) -> DiagnosticR
     for handle in catalog.list():
         refs.setdefault(handle.name, handle)
     violations = core_security.validate_project_cores(
-        request.project_root,
-        scope=list(request.write_scope),
-        audit_scope=catalog.core_closure(tuple(refs.values())),
+        request.project_root, audit_scope=catalog.core_closure(tuple(refs.values()))
     )
     for violation in violations:
         target = f" target '{violation.target}'" if violation.target else ""
@@ -77,30 +74,10 @@ def inspect_core_security(request: CoreSecurityInspectionRequest) -> DiagnosticR
             f".core security [{violation.kind}] {violation.core_file.name}"
             f"{target}: {violation.message}"
         )
-        if violation.kind in _SCOPE_DEPENDENT_VIOLATIONS:
-            findings.warn(
-                f"{line} (advisory: doctor audits the union of writable "
-                "category dirs, without a change-specific scope — the binding "
-                "check runs at commit time)",
-                violation.fix,
-                check_id="core.security-scope-advisory",
-                subject=f"{violation.core_file.name}:{violation.target or '-'}",
-            )
-        else:
-            findings.fail(line, violation.fix)
+        findings.fail(line, violation.fix)
     if not violations and refs:
-        findings.pass_(
-            ".core security validation passed (no fpga hooks / expr-params / in-scope scripts)"
-        )
+        findings.pass_(".core security validation passed (no fpga hooks / expr-params)")
     return findings.report()
-
-
-#: ``.core`` security violations whose verdict depends on the agent's write
-#: Scope. doctor only has a synthetic project-wide Scope, so these are
-#: advisory there; the execution Scope check at commit time is the real gate.
-#: Everything else (``fpga_hook``, ``expr_param``) is a property of the
-#: ``.core`` itself and stays a hard FAIL.
-_SCOPE_DEPENDENT_VIOLATIONS = frozenset({"in_scope_script", "unconfinable_script"})
 
 
 def owned_core_files(project_root: Path, seed_targets: Iterable[str]) -> set[Path]:

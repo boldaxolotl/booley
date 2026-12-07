@@ -1955,6 +1955,48 @@ class TestCoreAudit:
             messages = [f.message for f in result.findings]
             assert messages[messages.index(rows[0].message) - 1].startswith("tests.toml not")
 
+    def test_core_security_structural_failures_and_retired_waiver(self, tmp_path, monkeypatch):
+        waiver = (
+            'version = 1\n\n[[waiver]]\ncheck = "core.security-scope-advisory"\n'
+            'subject = "design.core:-"\nreason = "existing project waiver"\npermanent = true\n'
+        )
+        clean_core = (
+            _core("design", _target("sim_gen", filesets="rtl, tb"))
+            + "generators:\n  gen:\n    command: rtl/gen.py\n"
+        )
+        clean_root = tmp_path / "clean"
+        clean_root.mkdir()
+        files = {
+            "design.core": clean_core,
+            "rtl/gen.py": "print('generated')\n",
+            ".booley/doctor-waivers.toml": waiver,
+        }
+        _core_project(clean_root, monkeypatch, files)
+        clean_result = run_doctor(clean_root, verbose=True)
+        assert clean_result.exit_code == 0 and clean_result.counts["waived"] == 0
+        assert not any(f.check_id == "core.security-scope-advisory" for f in clean_result.findings)
+        pass_msg = ".core security validation passed (no fpga hooks / expr-params)"
+        assert _rows(clean_result, Severity.PASS, pass_msg)
+        note_msg = (
+            "Doctor waiver did not match an active warning: "
+            "core.security-scope-advisory subject='design.core:-'"
+        )
+        assert _rows(clean_result, Severity.NOTE, note_msg)
+
+        failing_core = (
+            f"CAPI=2:\nname: ::design:0\nfilesets:\n{_RTL_TB}"
+            "parameters:\n  width:\n    datatype: expression\n    paramtype: vlogparam\n"
+            "targets:\n  fpga_impl:\n    flow: generic\n    flow_options: {tool: vivado}\n"
+            "    filesets: [rtl]\n    toplevel: dut\n    hooks:\n      post_build: [run_bitstream]\n"
+        )
+        failing_root = tmp_path / "failing"
+        failing_root.mkdir()
+        _core_project(failing_root, monkeypatch, {"design.core": failing_core})
+        failing_result = run_doctor(failing_root)
+        assert failing_result.exit_code == 1
+        assert _rows(failing_result, Severity.FAIL, ".core security [fpga_hook]")
+        assert _rows(failing_result, Severity.FAIL, ".core security [expr_param]")
+
     def test_each_root_target_partition_is_read_once(self, tmp_path, monkeypatch):
         core = _core(
             "design",
