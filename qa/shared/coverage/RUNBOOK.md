@@ -116,7 +116,7 @@ python3 -c 'import json,sys,pathlib; r=pathlib.Path(sys.argv[1]); print(r.parent
 `path_base` is `origin_target`: the path resolves against the Target directory
 that wrote the reference. The result is
 `.../record/work-items/<item>/attempts/<attempt>/coverage-record/coverage.json`.
-That Coverage Record directory holds `coverage-points.jsonl.gz`, `native/raw/`,
+That Coverage Record directory holds `coverage.sqlite`, `native/raw/`,
 `native/merged/` and `hooks/`. Run IDs are the manifest's `tests.runs[].id`: the
 run ordinal plus the [Test Run](../../../docs/GLOSSARY.md) name, not the bare
 test name. Every Verilator Target here uses Default Seed 1, so test `half` is
@@ -375,10 +375,10 @@ numbered invocation into a new owned reports root, keeping the
 python3 <asset>/faults/record.py <mode> <copied-target>/coverage.json --owned <copy-root>
 ```
 
-Modes: `missing-points`, `truncated-gzip`, `trailing-data`,
-`duplicate-point`, `invalid-final-record`, `resource-ceiling`, `v1`, `v2`,
-`v3`, `v4`, `v5`, `older-layout`, `symlink` and `wrong-evaluation` (the last
-needs a blocked or not-requested evaluation). `v1` to `v5` are the
+Modes: `missing-points`, `truncated-sqlite`, `trailing-data`, `wal-sidecar`,
+`legacy-gzip`, `v1`, `v2`, `v3`, `v4`, `v5`, `older-layout`, `symlink` and
+`wrong-evaluation` (the last needs a blocked or not-requested evaluation).
+`v1` to `v5` are the
 `booley.coverage-campaign/` schemas Booley 0.4.0 and earlier wrote.
 `older-layout` renames the Target's `record/` directory to 0.4.0's
 `campaign/` and repoints the Target reference, leaving the manifest bytes
@@ -396,7 +396,7 @@ from the original, and analyzing the valid pair successfully.
 
 Analyst path faults use the exact invalid form in their name: missing-argument
 omits `--record`; target-name passes `sim_hdl`; latest passes the literal
-`latest`; point-store and waveform pass the actual owned gzip and VCD paths;
+`latest`; point-store and waveform pass the actual owned SQLite and VCD paths;
 legacy-flat-report passes a real run-owned JSON file named
 `coverage_report.json` that is not a Coverage Record reference. Wrong-Target and
 wrong-invocation cases move the valid

@@ -226,15 +226,25 @@ def test_native_record_omitted_from_normalized_inventory_is_rejected(tmp_path, h
         oracle.verify_native(points, {"r1": raw})
 
 
-def test_oracle_reads_coverage_record_the_product_publishes(tmp_path):
+def test_oracle_reads_coverage_record_the_product_publishes(tmp_path, monkeypatch):
     """The oracle's accepted schema must be the one the product writes."""
     from tests.flows.sim.test_coverage_record_reference import _nested_coverage_record
 
     published = _nested_coverage_record(tmp_path / "target")
-    manifest, points = oracle.read_record(published)
+    monkeypatch.chdir(tmp_path)
+    manifest, points = oracle.read_record(published.relative_to(tmp_path))
     document = json.loads(published.read_text())
     assert manifest["coverage_record_id"] == document["coverage_record_id"]
     assert len(points) == document["point_store"]["point_count"]
+    run_id = manifest["tests"]["runs"][0]["id"]
+    raw = tmp_path / "native.dat"
+    raw.write_text(
+        "".join(
+            f"C '{p['identity']['collector']['native_key']}' {p['hits_by_run'].get(run_id, 0)}\n"
+            for p in points
+        )
+    )
+    oracle.verify_native(points, {run_id: raw})
 
 
 @pytest.mark.parametrize("mode", ["positive", "hit-count", "source-grouping", "digest"])

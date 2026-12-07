@@ -1474,7 +1474,9 @@ def test_unreadable_publication_evidence_preserves_simulation_truth(tmp_path, mo
     def unreadable(*_args, **_kwargs):
         raise OSError("nested coverage evidence unreadable")
 
-    monkeypatch.setattr("booley.flows.sim.record_presentation.load_coverage_record", unreadable)
+    monkeypatch.setattr(
+        "booley.flows.sim.record_presentation.open_coverage_sqlite_query", unreadable
+    )
     _public, result = _crash_coverage_publication(tmp_path, monkeypatch, "after:simulation_result")
 
     assert "targets" in result.outcome.detail
@@ -1488,17 +1490,19 @@ def test_unreadable_publication_evidence_preserves_simulation_truth(tmp_path, mo
 
 
 def _run_with_retention_reference_failure(monkeypatch, request):
+    from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
+
     calls = []
 
     def fail_once(public):
         calls.append(public)
         if len(calls) == 1:
             raise OSError("injected retention reference failure")
-        return resolve_coverage_record_reference(public)
+        return open_coverage_record_reference_query(public)
 
     with monkeypatch.context() as patch:
         patch.setattr(
-            "booley.flows.sim.record_presentation.resolve_coverage_record_reference", fail_once
+            "booley.flows.sim.record_presentation.open_coverage_record_reference_query", fail_once
         )
         return SimulateFlow(coverage_execution=lambda *_args: NativeExecution()).execute(request)
 

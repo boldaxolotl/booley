@@ -10,12 +10,21 @@ import json
 import re
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Protocol
 
 from booley.core.hdl import declares_module
 from booley.targets.domain import TargetInspection
 
 from .coverage_json import FrozenJson
-from .coverage_record import CoverageFinding, CoverageRecord
+from .coverage_record import CoverageFinding
+
+
+class _SourceGapInput(Protocol):
+    @property
+    def source_closure(self) -> Mapping[str, FrozenJson]: ...
+    @property
+    def findings(self) -> tuple[CoverageFinding, ...]: ...
+
 
 GAP_CODE = "COV_RTL_SOURCE_WITHOUT_POINTS"
 _POINTER = re.compile(r"^/source_closure/rtl/(0|[1-9][0-9]*)/path$")
@@ -58,7 +67,7 @@ def source_gap_findings(
     )
 
 
-def source_gap_paths(coverage_record: CoverageRecord) -> tuple[str, ...]:
+def source_gap_paths(coverage_record: _SourceGapInput) -> tuple[str, ...]:
     """Sorted source-closure paths named by published gap findings."""
     records = coverage_record.source_closure.get("rtl", ())
     assert isinstance(records, tuple)
@@ -72,7 +81,7 @@ def source_gap_paths(coverage_record: CoverageRecord) -> tuple[str, ...]:
     return tuple(sorted(paths))
 
 
-def source_gap_report_lines(coverage_record: CoverageRecord) -> list[str]:
+def source_gap_report_lines(coverage_record: _SourceGapInput) -> list[str]:
     paths = source_gap_paths(coverage_record)
     if not paths:
         return []

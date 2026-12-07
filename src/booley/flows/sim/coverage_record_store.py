@@ -8,7 +8,7 @@ import json
 import os
 import zlib
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 
 from booley.core.atomic_files import atomic_write_once
@@ -20,7 +20,6 @@ from booley.runtime.regular_file import open_regular_nofollow
 from .coverage_json import (
     MANIFEST_JSON,
     POINT_STORE_LINE_JSON,
-    FrozenJson,
     content_digest,
     freeze_coverage_mapping,
 )
@@ -36,19 +35,25 @@ from .coverage_record import (
     encode_coverage_point,
     encode_coverage_record,
 )
+from .coverage_record_types import (
+    COVERAGE_RECORD_SCHEMA,
+    MAX_MANIFEST_BYTES,
+    CoveragePointStoreReference,
+    CoverageRecordPaths,
+    CoverageRecordStoreError,
+    CoverageRecordSummary,
+    LoadedCoverageRecord,
+)
 from .record_reports import report_link_ancestor
 
-#: The stored Coverage Record: every run names its Test Run and declared-inputs
-#: fingerprint (ADR 0072), and one selected Test may have several runs. Booley reads
-#: and writes only this schema; Booley 0.4.0's ``booley.coverage-campaign/v5`` is refused.
-COVERAGE_RECORD_SCHEMA = "booley.coverage-record/v1"
-#: The point store header and the manifest's ``point_store`` document; v2 names the
-#: Coverage Record identity ``coverage_record_id``.
-POINT_STORE_SCHEMA = "booley.coverage-points/v2"
-POINT_STORE_NAME = "coverage-points.jsonl.gz"
+#: The point store schema and filename (ADR 0103).
+POINT_STORE_SCHEMA = "booley.coverage-sqlite/v1"
+POINT_STORE_NAME = "coverage.sqlite"
+# Legacy gzip JSONL point-store constants retained for follow-up cleanup (#6734).
+_LEGACY_GZIP_POINT_STORE_SCHEMA = "booley.coverage-points/v2"
+_LEGACY_GZIP_POINT_STORE_NAME = "coverage-points.jsonl.gz"
 #: The one resource ceiling on a point store: its decompressed size, on write and read.
 MAX_UNCOMPRESSED_BYTES = 512 * 1024 * 1024
-MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 _MANIFEST_FIELDS = frozenset(
     {
         "$schema",
@@ -74,53 +79,6 @@ _MANIFEST_FIELDS = frozenset(
 )
 
 
-@dataclass(frozen=True)
-class CoveragePointStoreReference:
-    """The point-store identity the writer recorded; readers do not re-check it."""
-
-    path: str
-    sha256: str
-    bytes: int
-    uncompressed_bytes: int
-    point_count: int
-
-
-@dataclass(frozen=True)
-class CoverageRecordSummary:
-    """The persisted envelope callers bind to; Coverage Record facts come from the codec."""
-
-    source_schema: str
-    document: Mapping[str, FrozenJson]
-    manifest_sha256: str
-    point_store: CoveragePointStoreReference | None
-
-
-@dataclass(frozen=True)
-class LoadedCoverageRecord:
-    """A complete Coverage Record together with its validated persisted envelope."""
-
-    summary: CoverageRecordSummary
-    coverage_record: CoverageRecord
-
-
-@dataclass(frozen=True)
-class CoverageRecordPaths:
-    """Canonical files published for one current Coverage Record."""
-
-    coverage_record: Path
-    points: Path
-
-
-class CoverageRecordStoreError(ValueError):
-    """Coverage Record persistence cannot produce or recover exact evidence."""
-
-    def __init__(self, code: str, message: str | None = None) -> None:
-        if message is None:
-            message, code = code, "COV_STORE_OPERATION"
-        self.code = code
-        super().__init__(f"{code}: {message}")
-
-
 def _write_line(stream: gzip.GzipFile, value: object, total: int) -> int:
     line = POINT_STORE_LINE_JSON.encode(value)
     total += len(line)
@@ -140,7 +98,7 @@ def _point_store_bytes(
     uncompressed_bytes = 0
     with gzip.GzipFile(fileobj=buffer, mode="wb", filename="", mtime=0) as compressed:
         header = {
-            "$schema": POINT_STORE_SCHEMA,
+            "$schema": _LEGACY_GZIP_POINT_STORE_SCHEMA,
             "coverage_record_id": coverage_record.coverage_record_id,
             "target_identity": coverage_record.target.identity,
         }
@@ -151,7 +109,7 @@ def _point_store_bytes(
             )
     data = buffer.getvalue()
     return data, CoveragePointStoreReference(
-        path=POINT_STORE_NAME,
+        path=_LEGACY_GZIP_POINT_STORE_NAME,
         sha256=content_digest(data),
         bytes=len(data),
         uncompressed_bytes=uncompressed_bytes,
@@ -161,7 +119,7 @@ def _point_store_bytes(
 
 def _point_store_document(reference: CoveragePointStoreReference) -> dict[str, object]:
     return {
-        "$schema": POINT_STORE_SCHEMA,
+        "$schema": _LEGACY_GZIP_POINT_STORE_SCHEMA,
         "path": reference.path,
         "encoding": "jsonl+gzip",
         "sha256": reference.sha256,
@@ -203,15 +161,15 @@ def _rollup_document(rollup: CoverageRollup) -> dict[str, object]:
     }
 
 
-def publish_coverage_record(
+def _publish_legacy_gzip_record(
     target_dir: Path, coverage_record: CoverageRecord
 ) -> CoverageRecordPaths:
-    """Publish a complete Coverage Record without replacing existing final files."""
+    """Publish a legacy gzip Coverage Record (retained for #6734 cleanup)."""
     if _contains_link(target_dir):
         raise CoverageRecordStoreError("Coverage Record path contains a link")
     make_directories(target_dir)
     coverage_record_path = target_dir / "coverage.json"
-    points_path = target_dir / POINT_STORE_NAME
+    points_path = target_dir / _LEGACY_GZIP_POINT_STORE_NAME
     if coverage_record_path.exists() or points_path.exists():
         raise CoverageRecordStoreError("Coverage Record publication cannot replace evidence")
     points_bytes, reference = _point_store_bytes(coverage_record)
@@ -221,8 +179,6 @@ def publish_coverage_record(
             "COV_MANIFEST_LIMIT", "Coverage Record manifest exceeds its size limit"
         )
     atomic_write_once(points_path, points_bytes)
-    # The manifest is the commit marker: link it last, and drop the point store
-    # this call wrote when the manifest never appears.
     try:
         atomic_write_once(coverage_record_path, manifest_bytes)
     finally:
@@ -231,16 +187,27 @@ def publish_coverage_record(
     return CoverageRecordPaths(coverage_record_path, points_path)
 
 
+def publish_coverage_record(
+    target_dir: Path, coverage_record: CoverageRecord
+) -> CoverageRecordPaths:
+    """Publish a complete ``coverage.sqlite`` + ``coverage.json`` Coverage Record (ADR 0103)."""
+    from .coverage_sqlite import publish_coverage_sqlite_record
+
+    return publish_coverage_sqlite_record(
+        target_dir, coverage_record, max_manifest_bytes=MAX_MANIFEST_BYTES
+    )
+
+
 def _decode_reference(value: object) -> CoveragePointStoreReference:
-    """Decode the recorded identity; readers trust the published pair (ADR 0062)."""
+    """Decode the recorded legacy gzip point-store identity (retained for #6734)."""
     record = require_dict(value, field="point_store")
-    # No alias: a point store document of an earlier schema is not this Record's.
-    if record.get("$schema") != POINT_STORE_SCHEMA:
+    if record.get("$schema") != _LEGACY_GZIP_POINT_STORE_SCHEMA:
         raise CoverageRecordStoreError(
-            "COV_MANIFEST_FORMAT", f"Coverage Record point store is not {POINT_STORE_SCHEMA}"
+            "COV_MANIFEST_FORMAT",
+            f"Coverage Record point store is not {_LEGACY_GZIP_POINT_STORE_SCHEMA}",
         )
     return CoveragePointStoreReference(
-        POINT_STORE_NAME,
+        _LEGACY_GZIP_POINT_STORE_NAME,
         require_str(record, "sha256"),
         require_int(record.get("bytes"), field="bytes"),
         require_int(record.get("uncompressed_bytes"), field="uncompressed_bytes"),
@@ -311,11 +278,12 @@ def _point_documents(path: Path, coverage_record_id: object) -> list[dict[str, o
         ) from exc
     if (
         set(header) != {"$schema", "coverage_record_id", "target_identity"}
-        or header["$schema"] != POINT_STORE_SCHEMA
+        or header["$schema"] != _LEGACY_GZIP_POINT_STORE_SCHEMA
         or header["coverage_record_id"] != coverage_record_id
     ):
         raise CoverageRecordStoreError(
-            "COV_POINT_FORMAT", f"Coverage Point storage header is not {POINT_STORE_SCHEMA}"
+            "COV_POINT_FORMAT",
+            f"Coverage Point storage header is not {_LEGACY_GZIP_POINT_STORE_SCHEMA}",
         )
     return rows
 
@@ -409,11 +377,10 @@ def _load_manifest(
         if expected_target is None:
             target = require_dict(document.get("target"), field="target")
             expected_target = DurableTargetIdentity(require_str(target, "identity"))
-        coverage_record = decode_coverage_record(
-            document,
-            _point_documents(path.parent / POINT_STORE_NAME, document["coverage_record_id"]),
-            expected_target,
+        points = _point_documents(
+            path.parent / _LEGACY_GZIP_POINT_STORE_NAME, document["coverage_record_id"]
         )
+        coverage_record = decode_coverage_record(document, points, expected_target)
     except (CoverageRecordValidationError, CoverageRecordStoreError):
         raise
     except (UnicodeError, BoundaryError) as exc:
@@ -422,7 +389,7 @@ def _load_manifest(
         ) from exc
     summary = CoverageRecordSummary(
         source_schema=schema,
-        # Source rollups and scoring are writer-derived content passed through (ADR 0062);
+        # Source rollups and scoring are writer-derived content passed through;
         # the overall rollups and evaluation are the recomputed ones.
         document=freeze_coverage_mapping(
             {
@@ -437,10 +404,10 @@ def _load_manifest(
     return LoadedCoverageRecord(summary, coverage_record)
 
 
-def load_coverage_record(
+def _load_legacy_gzip_record(
     path: Path, expected_target: DurableTargetIdentity | None = None
 ) -> LoadedCoverageRecord:
-    """Deep-load one Coverage Record; the codec validates it once, after the points are read."""
+    """Deep-load one legacy gzip Coverage Record (retained for #6734 cleanup)."""
     path = _canonical_coverage_record_path(path)
     try:
         return _load_manifest(path, _read_manifest_bytes(path), expected_target)
@@ -450,8 +417,23 @@ def load_coverage_record(
         ) from exc
 
 
+def load_coverage_record(
+    path: Path, expected_target: DurableTargetIdentity | None = None
+) -> LoadedCoverageRecord:
+    """Validate and hydrate one ``coverage.sqlite`` Coverage Record (ADR 0103)."""
+    from .coverage_sqlite import load_coverage_sqlite_record
+
+    return load_coverage_sqlite_record(
+        path, expected_target, max_manifest_bytes=MAX_MANIFEST_BYTES
+    )
+
+
 def load_coverage_record_bytes(
     path: Path, raw: bytes, expected_target: DurableTargetIdentity | None = None
 ) -> LoadedCoverageRecord:
-    """Deep-load a Coverage Record from exact manifest bytes already authenticated."""
-    return _load_manifest(_canonical_coverage_record_path(path), raw, expected_target)
+    """Validate and hydrate one Coverage Record from authenticated manifest bytes (ADR 0103)."""
+    from .coverage_sqlite import load_coverage_sqlite_record_bytes
+
+    return load_coverage_sqlite_record_bytes(
+        path, raw, expected_target, max_manifest_bytes=MAX_MANIFEST_BYTES
+    )
