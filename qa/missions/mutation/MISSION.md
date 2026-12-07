@@ -157,8 +157,7 @@ Try:
 - `[models] mutation_tester` and `[specialists.mutation_tester]` in the
   Project config are each reported with their fix hint.
 - A leftover lock file and a `mutation_tester` scratch directory in the
-  Booley Directory are ignored, and a real (non-dry) run removes the scratch
-  directory.
+  Booley Directory are ignored and left untouched by a real (non-dry) run.
 Look for: a retired flag that is silently accepted, a hint that names a surface
 that does not exist.
 

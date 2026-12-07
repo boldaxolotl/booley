@@ -167,19 +167,23 @@ cap. Each Specialist run that calls its Agent CLI is measured too (the Agent
 CLI's processes, not Booley's own, and not their temporary files) and kept 20
 per Specialist; Specialist runs do not change the figures of any Target. An
 entry with no run in the last 90 days is deleted the next time any Job records.
-Peak memory counts the Job's temporary files only when `TMPDIR` is on tmpfs;
-runs recorded before that rule keep their earlier peak. `booley resources`
-prints the run count, which counts each Job once, and the minimum, median, and
-maximum peak memory and wall-clock time for each, and the peak swap of an entry
-that swapped, with one line per Specialist after the Targets (`--json` for
-scripts). Use it to choose `[sandbox].memory`. Each Test Variant of a simulation
-has its own entry (`tests=first+slow`; the default Variant keeps the bare Test
-name), and the seeds of one Variant share it. A synthesis run also has an
-entry for each tool (`sv2v`, `yosys`, `openroad`). Flow runs that `booley doctor`
-starts are not recorded. If the history is not valid JSON or was written by
-another Booley version, the next Job keeps it as
-`.booley/runtime/resources/history.json.unreadable-<time>` and starts a new
-one.
+Peak memory counts the Job's temporary files only when `TMPDIR` is on tmpfs.
+`booley resources` prints the run count, which counts each Job once, and the
+minimum, median, and maximum peak memory and wall-clock time for each, and the
+peak swap of an entry that swapped, with one line per Specialist after the
+Targets (`--json` for scripts). Use it to choose `[sandbox].memory`. Each Test
+Variant of a simulation has its own entry (`tests=first+slow`; the default
+Variant keeps the bare Test name), and the seeds of one Variant share it. A
+synthesis run also has an entry for each tool (`sv2v`, `yosys`, `openroad`).
+Flow runs that `booley doctor` starts are not recorded. Booley stores the
+history in `.booley/runtime/jobs/slots/admission.db` (a SQLite write-ahead log
+database in the main checkout's `.booley` directory). When the first Job
+records into that database, an existing `.booley/runtime/resources/history.json`
+is imported once, or kept as
+`.booley/runtime/resources/history.json.unreadable-<time>` if it is not valid
+JSON or was written by another Booley version. If the history is unreadable,
+`booley resources` exits with an error and Flow Jobs treat the history as
+unknown and run alone.
 
 ## Agent CLIs (`[agent]`)
 

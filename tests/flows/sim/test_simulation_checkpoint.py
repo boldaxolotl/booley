@@ -762,7 +762,7 @@ def test_checkpoint_decode_and_projection_guards(
         "tests": [],
         "test_runs": [],
         "simulation_record_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-        "simulation_record_manifest": {},
+        "simulation_record_manifest": {"kind": "simulation_record_manifest"},
         "complete": True,
         "checkpoint": {"$schema": "bad"},
     }
@@ -977,3 +977,145 @@ def test_checkpoint_writer_ceiling_rollback_and_incomplete_acceptance_projection
     incomplete_outcome = replace(outcome, complete=False)
     acceptance.publish_simulation_record_projections((incomplete_outcome,))
     assert _read_json(sim_json)["complete"] is False
+
+
+def test_resume_from_simulation_json_locks_finalizes_verifies_and_skips_completed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC1: --resume-from reads simulation.json, locks origin, verifies workload, and skips completed."""
+    from booley.core.file_lock import LockContentionError
+    from booley.flows.sim.flow import SimulateFlow
+    from booley.flows.sim.record import resume as resume_mod
+    from booley.flows.sim.request import SimRequest
+    from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+    from tests.flows.sim.simulation_record_boundary import (
+        PASS_PROCESS,
+        Launch,
+        run_simulation_record_sim,
+    )
+
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "tracked.txt").write_bytes(b"x\n")
+    commit_all(tmp_path)
+    flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
+
+    def interrupt(launch: Launch):
+        if launch.tests == ("t1",):
+            raise KeyboardInterrupt("stop on second test")
+        return PASS_PROCESS
+
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(tmp_path, monkeypatch, targets, interrupt, flow=flow)
+
+    (sim_json,) = (tmp_path / "reports").rglob("simulation.json")
+    assert _read_json(sim_json)["complete"] is False
+
+    # Frozen workload mismatch is refused before running any pending item.
+    tests_toml = tmp_path / ".booley/tests.toml"
+    saved_toml = tests_toml.read_bytes()
+    tests_toml.write_bytes(b'[sim]\ntests = ["t0", "t1", "t2"]\n')
+    try:
+        mismatch = SimulateFlow().execute(
+            SimRequest(resume_from=sim_json, work_dir=tmp_path, report_dir=tmp_path / "reports")
+        )
+    finally:
+        tests_toml.write_bytes(saved_toml)
+    assert mismatch.exit_code == 2
+    assert "test suite" in mismatch.outcome.detail.get("mismatches", [])
+
+    # Holding the origin invocation lock blocks a concurrent resume.
+    validated = resume_mod.validate_resume_manifest(sim_json, project_root=tmp_path)
+    with (
+        coordinator.SimulationRecord().resume_origin_lock(validated),
+        pytest.raises(LockContentionError),
+        coordinator.SimulationRecord().resume_origin_lock(validated),
+    ):
+        raise AssertionError("origin lock must be exclusive")
+
+    # Resuming from simulation.json skips completed t0 and runs only pending t1.
+    resumed = run_simulation_record_sim(
+        tmp_path, monkeypatch, targets, PASS_PROCESS, flow=SimulateFlow(), resume_from=sim_json
+    )
+    assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
+    assert resumed.launched == [("sim", ("t1",))]
+    assert _read_json(sim_json)["complete"] is True
+
+
+def _resume_traced_plain_run(plain_root: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from dataclasses import replace
+
+    from booley.flows.sim.flow import SimulateFlow
+    from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+    from tests.flows.sim.simulation_record_boundary import (
+        PASS_PROCESS,
+        Launch,
+        run_simulation_record_sim,
+    )
+
+    plain_root.mkdir()
+    isolate_git(plain_root, monkeypatch)
+    init_repo(plain_root)
+    (plain_root / "tracked.txt").write_bytes(b"x\n")
+    commit_all(plain_root)
+    targets = {"sim": ["t0", "t1"]}
+
+    def traced_pass(launch: Launch):
+        trace_path = Path(launch.work.work_dir) / "trace.fst"
+        trace_path.write_bytes(b"fst")
+        return replace(PASS_PROCESS, stdout=f"{PASS_PROCESS.stdout}TRACE_OK: {trace_path}\n")
+
+    def traced_interrupt(launch: Launch):
+        if launch.tests == ("t1",):
+            raise KeyboardInterrupt("stop before t1")
+        return traced_pass(launch)
+
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(
+            plain_root, monkeypatch, targets, traced_interrupt, flow=SimulateFlow(), trace=True
+        )
+    (sim_json,) = (plain_root / "reports").rglob("simulation.json")
+    resumed = run_simulation_record_sim(
+        plain_root, monkeypatch, targets, traced_pass, flow=SimulateFlow(), resume_from=sim_json
+    )
+    assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
+    return sim_json
+
+
+def test_dashboard_and_measurement_preserve_fields_after_simulation_json_cutover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC4: Dashboard waveform/specialist views and Measurement metrics preserve fields and fractions."""
+    from booley.flows.metric_declarations import MetricsUnavailableError
+    from booley.flows.sim.flow import SimulateFlow
+    from booley.flows.sim.metrics import sim_table_metrics, simulation_flow_metrics
+    from booley.flows.sim.request import SimRequest
+    from tests.flows.sim.test_sim_flow_metrics import _coverage_outcome, _MixedCoverageExecution
+
+    sim_json = _resume_traced_plain_run(tmp_path / "plain", monkeypatch)
+    assert sorted(t.test for t in record_reports.projection_traces(sim_json)) == ["t0", "t1"]
+
+    cov_root = tmp_path / "cov"
+    cov_root.mkdir()
+    outcome, _detail = _coverage_outcome(cov_root, monkeypatch, _MixedCoverageExecution(cycles=40))
+    cov_inv = cov_root / "reports/sim/1"
+    run = SimRun(invocation=cov_inv, ended_at="2026-09-01T10:30:05Z")
+    assert len(finished_coverage_records(cov_root, (run,))) == 1
+    assert simulation_flow_metrics(outcome).plain["toggle_coverage"] == 200 / 3
+    assert sim_table_metrics(outcome).per_test == {"cycle_count": {"reset@1": 40, "wrap@1": 40}}
+
+    cov_sim = cov_inv / "targets/sim_0/simulation.json"
+    doc = _read_json(cov_sim)
+    doc["complete"] = False
+    cov_sim.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
+        simulation_flow_metrics(outcome)
+    assert finished_coverage_records(cov_root, (run,)) == ()
+    assert (
+        SimulateFlow()
+        .execute(
+            SimRequest(resume_from=cov_sim, work_dir=cov_root, report_dir=cov_root / "reports")
+        )
+        .exit_code
+        == 2
+    )

@@ -177,6 +177,7 @@ def test_delta_for_every_reported_metric_with_a_value_in_both_runs(world: World)
             "synth",
             (
                 Entry("cell_count_max", "cell_count", 90, bound=100),
+                Entry("reg2reg_fmax_mhz_min", "reg2reg_fmax_mhz", 250.0, bound=200.0),
                 Entry("area_um2", "area_um2", 12.5),
                 Entry("clk_i.fmax_mhz_min", "fmax_mhz", 210.0, bound=100, prefix="clk_i"),
                 Entry("critical_path_ps", "critical_path_ps", 900),  # bare, one clock in base
@@ -194,7 +195,7 @@ def test_delta_for_every_reported_metric_with_a_value_in_both_runs(world: World)
         Table(
             "synth",
             values=values(
-                plain={"cell_count": 100, "area_um2": 10.0},
+                plain={"cell_count": 100, "area_um2": 10.0, "reg2reg_fmax_mhz": 265.0},
                 per_clock={
                     "fmax_mhz": {"clk_i": 200.0, "clk_j": 1.0},
                     "critical_path_ps": {"only": 1000},
@@ -204,6 +205,7 @@ def test_delta_for_every_reported_metric_with_a_value_in_both_runs(world: World)
             identity="acme:core:1.0#top",
             entries=(
                 Entry("cell_count_max", "cell_count", 100, bound=100),
+                Entry("reg2reg_fmax_mhz_min", "reg2reg_fmax_mhz", 265.0, bound=200.0),
                 Entry("area_um2", "area_um2", 10.0),
                 Entry("clk_i.fmax_mhz_min", "fmax_mhz", 200.0, bound=100, prefix="clk_i"),
                 Entry("critical_path_ps", "critical_path_ps", 1000),
@@ -227,6 +229,7 @@ def test_delta_for_every_reported_metric_with_a_value_in_both_runs(world: World)
 
     expected: dict[tuple[str, str], tuple[Any, Any]] = {
         ("synth", "cell_count_max"): (-10, None),
+        ("synth", "reg2reg_fmax_mhz_min"): (-15.0, None),
         ("synth", "area_um2"): (2.5, None),
         ("synth", "clk_i.fmax_mhz_min"): (10.0, None),
         ("synth", "critical_path_ps"): (-100, None),

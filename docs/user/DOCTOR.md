@@ -77,13 +77,6 @@ to.
 
 To fix a problem yourself, follow the `→` hint under it.
 
-### Goal Mode leftovers
-
-| Check ID | Level | Meaning and fix |
-|---|---|---|
-| `config.retired-goals` | `✗` | `booley.toml` has a `[goals]` section. Delete its tables, or ask the Developer Agent to run `/booley-heal`. |
-| `goals.leftover` | `!` | A `goals/` or `goalsets/` directory is still there. Booley does not read or delete it; delete it once you do not need its records. |
-
 ### Stealth Mode core files
 
 | Check ID | Level | Meaning and fix |

@@ -32,6 +32,14 @@
     "connect": false,
     "telemetry": false,
     "updates": { "mode": "off" },
-    "providers": { "allowedDrivers": ["claudeAgent", "codex"] }
+    "providers": {
+      "allowedDrivers": ["claudeAgent", "codex"],
+      "instances": {
+        "codex": {
+          "locked": true,
+          "binaryPath": "/usr/local/libexec/booley/t3code_codex_launcher.py"
+        }
+      }
+    }
   }
 }

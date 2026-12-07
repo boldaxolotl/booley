@@ -207,15 +207,14 @@ def _discover_under(search_root: Path) -> set[Path]:
 
 
 def _is_initialized_checkout(path: Path) -> bool:
-    from booley.core.booley_layout import BooleyLayoutError, Layout, require_current_layout
+    from booley.core.booley_layout import BooleyLayoutError, Layout, classify_layout
 
     if not (path / ".git").exists():
         return False
     try:
-        layout = require_current_layout(path)
+        return classify_layout(path) is Layout.CURRENT
     except BooleyLayoutError:
         return False
-    return layout is Layout.CURRENT or _has_booley_dir(path)
 
 
 def _child_directories(path: Path) -> list[Path]:
@@ -223,9 +222,7 @@ def _child_directories(path: Path) -> list[Path]:
     try:
         with os.scandir(path) as entries:
             for entry in entries:
-                from booley.core.booley_layout import RETIRED_DIR_NAME
-
-                if entry.name in {".git", ".booley", RETIRED_DIR_NAME}:
+                if entry.name in {".git", ".booley"}:
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     children.append(Path(entry.path))

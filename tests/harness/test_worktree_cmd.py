@@ -169,8 +169,13 @@ def test_pairing_failure_rolls_back_both_repositories(
 
 
 def test_canonical_transient_classifier_matches_git_including_reincludes(versioned_project):
-    from booley.runtime.project_gitignore import is_project_transient_path
+    from booley.runtime.project_gitignore import (
+        PROJECT_GITIGNORE_PATTERNS,
+        is_project_transient_path,
+    )
 
+    assert "/.baseline-wt-*/" not in PROJECT_GITIGNORE_PATTERNS
+    assert not is_project_transient_path(".baseline-wt-old/state")
     paths = [
         *NEW_RUNTIME_PATHS,
         *(f"{prefix}/{path}" for prefix in ("cores", "selftest") for path in NEW_RUNTIME_PATHS),
@@ -342,33 +347,6 @@ def test_worktree_changes_of_one_project_wait_for_each_other(
             assert not future.done()
         code = future.result(timeout=hang_guard_s())
     assert code == 1
-    assert not (worktree / ".booley").exists()
-
-
-@pytest.mark.parametrize(
-    "leftover", ["beside-current", "directory-only", "journal", "environment", "selection"]
-)
-def test_prepare_refuses_a_0_3_leftover(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys, leftover: str
-) -> None:
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("BOOLEY_PROJECT_DIR", raising=False)
-    worktree = _git_worktree(project, f"t3-{leftover}")
-    if leftover == "beside-current":
-        (project / ".booley_project").mkdir()
-    elif leftover == "directory-only":
-        (project / ".booley").rename(project / ".booley_project")
-    elif leftover == "journal":
-        journal = project / ".git" / "booley" / "directory-migration.json"
-        journal.parent.mkdir(parents=True, exist_ok=True)
-        journal.write_bytes(b"{}\n")
-    elif leftover == "environment":
-        monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
-    else:
-        monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley_project"))
-
-    assert _prepare(worktree) == 1
-    assert "upgrade through Booley 0.4.x" in capsys.readouterr().err
     assert not (worktree / ".booley").exists()
 
 

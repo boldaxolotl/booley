@@ -326,7 +326,7 @@ def _simulation_record_report_blocks(
             ]
         report_lines = [
             line,
-            f"  manifest: {outcome.manifest_path.resolve()}",
+            f"  manifest: {view.simulation_report_path.resolve()}",
             *([f"  report: {report_path.resolve()}"] if report_path is not None else []),
             *_simulation_record_run_directory_lines(outcome),
             *coverage_lines,

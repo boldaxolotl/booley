@@ -2,7 +2,7 @@
 
 Exposes four cohesive surfaces:
 
-1. Issuance, invalidation, keepers, and per-Project Docker resources.
+1. Issuance, invalidation, project cleanup, and per-Project Docker resources.
 2. Session startup, refresh, admission, reconciliation, and attachment.
 3. Attachment argv, UI relay, and in-Sandbox registration/UI control.
 4. Runtime, interactive Git, retained resource, UI, and HTTP inspection.
@@ -105,13 +105,7 @@ if TYPE_CHECKING:
 
     from booley.audit.diagnostic_results import DiagnosticReport
     from booley.core import docker_cli
-    from booley.projects.image_keepers import (
-        KeeperRelease,
-        Leftover,
-        PruneResult,
-        PurgeResult,
-        StampPrune,
-    )
+    from booley.projects.image_keepers import Leftover, PurgeResult, StampPrune
     from booley.runtime.session.session_issuance import IssuedSandbox
     from booley.runtime.session.session_refresh import RuntimeImageOperations
     from booley.runtime.session.session_runtime import (
@@ -122,18 +116,15 @@ if TYPE_CHECKING:
 
 
 class _KeeperOperations:
-    """Facade object delegating host keeper operations to :mod:`image_keepers`."""
+    """Facade object delegating host project cleanup operations to :mod:`image_keepers`."""
 
     def forget_project(
         self, project: Path, *, purge: bool = False
-    ) -> tuple[Path, KeeperRelease, PurgeResult | None]:
+    ) -> tuple[Path, PurgeResult | None]:
         return image_keepers.forget_project(project, purge=purge)
 
     def project_leftovers(self, project: Path) -> tuple[Leftover, ...]:
         return image_keepers.project_leftovers(project)
-
-    def prune_keepers(self, confirm: str | None = None) -> PruneResult:
-        return image_keepers.prune_keepers(confirm)
 
     def prune_stamps(self, roots: tuple[str, ...]) -> StampPrune:
         return image_keepers.prune_stamps(roots)

@@ -401,7 +401,7 @@ def test_cli_discloses_committed_manifest_before_executor(
         f"  report: {(tmp_path / 'reports with spaces/sim/1/report.json').resolve()}" in output.out
     )
     assert output.out.count("  manifest:") == target_count
-    assert [path.parents[1].name for path in observed] == [
+    assert [path.parent.name for path in observed] == [
         f"sim_{index}" for index in range(target_count)
     ]
     # The typed request runs the same Targets and discloses the manifests on the card only.
@@ -684,7 +684,7 @@ def test_partial_publication_discloses_only_committed_target(
             if line.startswith("  manifest: ")
         )
     )
-    assert manifest.parts[-4:] == ("targets", "sim_0", "record", "manifest.json")
+    assert manifest.parts[-3:] == ("targets", "sim_0", "simulation.json")
     assert manifest.is_absolute() and manifest.is_file()
 
 
@@ -1445,12 +1445,12 @@ def _kind_request(tmp_path, monkeypatch, kind):
         reports = _prepare_coverage_origin(tmp_path, monkeypatch)
         flow = SimulateFlow(coverage_execution=lambda *_args: NativeExecution())
         request = SimRequest(target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports)
-        manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
+        manifest = reports / "sim/1/targets/sim_0/simulation.json"
     else:
         project, flow = _ordinary_public_hook_fixture(tmp_path, monkeypatch)
         reports = tmp_path / "reports"
         request = SimRequest(target="sim_a", work_dir=project, report_dir=reports)
-        manifest = reports / "sim/1/targets/sim_a/record/manifest.json"
+        manifest = reports / "sim/1/targets/sim_a/simulation.json"
         if kind == "resume":
             for name in (
                 "booley.flows.sim.flow.git_full_sha",

@@ -441,7 +441,9 @@ Booley UI runs under a managed policy:
 - Telemetry, remote connections and update checks are off.
 - Threads run only with Claude or Codex, and only with those listed in
   [`[agent] clis`](#agent-cli-logins-in-the-sandbox).
-- A thread's runtime mode is capped at `auto`, below **Full access**.
+- A thread's runtime mode is capped at `auto`, below **Full access**. In Codex
+  threads, the Sandbox itself provides filesystem and network isolation instead
+  of Codex's nested sandbox, while approval checks remain active.
 - **Start from remote** is off by default for a new thread you start, but not
   for a scheduled task; see
   [Starting a worktree from the remote](#starting-a-worktree-from-the-remote).

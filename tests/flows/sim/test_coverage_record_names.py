@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import gzip
 import json
-import types
 from pathlib import Path
 from typing import Any
 
@@ -401,30 +400,30 @@ def _reference_alias_refusals(reference: dict[str, Any]) -> list[str]:
     return refusals
 
 
-def _evidence_kind_refusal(run: CoverageInvocation, monkeypatch: pytest.MonkeyPatch) -> str:
+def _evidence_kind_refusal(run: CoverageInvocation) -> str:
     """The refusal when the enclosing result names the nested record by the old evidence kind."""
     resolved = resolve_coverage_record_reference(run.public)
     genuine = authenticate_coverage_record_owner(resolved)
-    evidence = genuine.result.document["evidence"]
+    evidence = genuine.result["evidence"]
+    assert isinstance(evidence, list)
     assert any(item["kind"] == "coverage_record_manifest" for item in evidence)
-    forged = types.SimpleNamespace(
-        manifest=genuine.manifest,
-        manifest_sha256=genuine.manifest_sha256,
-        result=types.SimpleNamespace(
-            document={
-                **genuine.result.document,
-                "evidence": [
-                    {**item, "kind": "coverage_campaign_manifest"}
-                    if item["kind"] == "coverage_record_manifest"
-                    else item
-                    for item in evidence
-                ],
-            }
-        ),
-    )
-    monkeypatch.setattr("booley.flows.sim.record.authenticate_work_item", lambda *_a, **_k: forged)
-    with pytest.raises(CoverageRecordReferenceError, match="disagrees with reference") as kind:
-        authenticate_coverage_record_owner(resolved)
+    sim_path = genuine.simulation_path
+    original = sim_path.read_bytes()
+    doc = json.loads(original)
+    for item in doc["checkpoint"]["work_items"]:
+        if item["work_item_id"] == genuine.work_item_id:
+            item["result"]["evidence"] = [
+                {**ev, "kind": "coverage_campaign_manifest"}
+                if ev["kind"] == "coverage_record_manifest"
+                else ev
+                for ev in item["result"]["evidence"]
+            ]
+    sim_path.write_text(json.dumps(doc), encoding="utf-8")
+    try:
+        with pytest.raises(CoverageRecordReferenceError, match="disagrees with reference") as kind:
+            authenticate_coverage_record_owner(resolved)
+    finally:
+        sim_path.write_bytes(original)
     return str(kind.value)
 
 
@@ -436,7 +435,7 @@ def test_old_coverage_record_names_are_not_aliases(
     refusals = [
         *_record_alias_refusals(run),
         *_reference_alias_refusals(reference),
-        _evidence_kind_refusal(run, monkeypatch),
+        _evidence_kind_refusal(run),
     ]
 
     assert refusals

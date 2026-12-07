@@ -13,11 +13,7 @@ from time import monotonic
 from typing import TextIO
 
 from booley.core.timefmt import format_duration
-from booley.runtime.images._capacity import (
-    DockerBuildPlan,
-    DockerBuildRequest,
-    ensure_docker_build_capacity,
-)
+from booley.runtime.images._capacity import HEAVY_BUILD_REQUIRED_GIB, ensure_docker_build_capacity
 
 HEARTBEAT_INTERVAL_S = 60.0
 _QUEUE_SIZE = 256
@@ -246,12 +242,9 @@ def run_docker_build(
     verbose: bool,
     timeout: float,
     output: TextIO | None = None,
-    current_request: DockerBuildRequest | None = None,
-    remaining_plan: DockerBuildPlan | None = None,
+    required_gib: int = HEAVY_BUILD_REQUIRED_GIB,
 ) -> DockerBuildResult:
     """Run one Docker build while keeping useful progress observable."""
-    ensure_docker_build_capacity(
-        command, image=image, current_request=current_request, remaining_plan=remaining_plan
-    )
+    ensure_docker_build_capacity(required_gib, command=command, image=image)
     sink = sys.stdout if output is None else output
     return _run_captured(command, image=image, verbose=verbose, timeout=timeout, output=sink)
