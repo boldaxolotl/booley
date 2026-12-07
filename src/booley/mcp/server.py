@@ -1080,17 +1080,14 @@ class _JobManager(JobLifecycle):
 
     _repository = _MCP_JOB_REPOSITORY
 
-    def __init__(
-        self,
-        lifetime: JobActivity | None = None,
-        mcp_tool_index: Mapping[str, Mapping[str, Any]] | None = None,
-    ) -> None:
+    def __init__(self, lifetime: JobActivity | None = None) -> None:
         super().__init__(lifetime)
-        self._endpoint_is_flow: dict[str, bool] = {
-            name: bool(defn["is_flow"])
-            for name, defn in (mcp_tool_index or {}).items()
-            if "is_flow" in defn
-        }
+        self._endpoint_is_flow: dict[str, bool] = {}
+
+    def seed_endpoint_kinds(self, mcp_tool_index: Mapping[str, Mapping[str, Any]]) -> None:
+        for name, defn in mcp_tool_index.items():
+            if "is_flow" in defn:
+                self._endpoint_is_flow[name] = bool(defn["is_flow"])
 
     def remember_endpoint_kind(self, endpoint: str, is_flow: bool) -> None:
         self._endpoint_is_flow[endpoint] = is_flow
@@ -1677,6 +1674,14 @@ async def _dispatch_application_tool(
     return _prepend_changed_health_alert(result)
 
 
+def _create_job_manager(
+    lifetime: _McpLifetime, mcp_tool_index: Mapping[str, Mapping[str, Any]]
+) -> _JobManager:
+    jobs = _JobManager(lifetime)
+    jobs.seed_endpoint_kinds(mcp_tool_index)
+    return jobs
+
+
 def _build_mcp_application(
     mcp_tools: list[dict[str, Any]],
     discovery_errors: list[str],
@@ -1695,7 +1700,7 @@ def _build_mcp_application(
 
     mcp_tool_index = _build_mcp_tool_index(mcp_tools)
     status_mcp_tool_names: list[str] = []
-    jobs = _JobManager(lifetime, mcp_tool_index)
+    jobs = _create_job_manager(lifetime, mcp_tool_index)
     mcp_tool_call_counts: dict[str, int] = collections.defaultdict(int)
 
     async def dispatch(
