@@ -1184,8 +1184,6 @@ def _validate_t3_policy_artifact(path: Path, expected: bytes) -> None:
     digest = hashlib.sha256(expected).hexdigest()
     if path.parent != store.root or path.name != f"{digest}.json":
         raise RuntimeSpecError(f"T3 Code policy path is not digest-addressed: {path}")
-    if path.is_symlink():
-        raise RuntimeSpecError(f"T3 Code policy file must not be a symlink: {path}")
     flags = (
         os.O_RDONLY
         | getattr(os, "O_CLOEXEC", 0)
@@ -1194,6 +1192,12 @@ def _validate_t3_policy_artifact(path: Path, expected: bytes) -> None:
     )
     descriptor = -1
     try:
+        # Windows raises EACCES from os.open on a directory before fstat can inspect it.
+        lstat_info = path.lstat()
+        if stat.S_ISLNK(lstat_info.st_mode):
+            raise RuntimeSpecError(f"T3 Code policy file must not be a symlink: {path}")
+        if not stat.S_ISREG(lstat_info.st_mode):
+            raise RuntimeSpecError(f"T3 Code policy must be a regular file: {path}")
         descriptor = open_with_sharing_retry(lambda: os.open(path, flags), path)
         info = os.fstat(descriptor)
         if not stat.S_ISREG(info.st_mode):
