@@ -51,7 +51,22 @@ _GLOBAL_VALUE_FLAGS = frozenset(
         "--ask-for-approval",
     }
 )
-_APP_SERVER_VALUE_FLAGS = _GLOBAL_VALUE_FLAGS | frozenset({"--ws-audience", "--ws-issuer"})
+_APP_SERVER_VALUE_FLAGS = _GLOBAL_VALUE_FLAGS | frozenset(
+    {
+        "--cloud-skills-snapshot",
+        "--code-mode-host",
+        "--startup-client-info",
+        "--ws-audience",
+        "--ws-auth",
+        "--ws-issuer",
+        "--ws-max-clock-skew-seconds",
+        "--ws-shared-secret-file",
+        "--ws-token-file",
+        "--ws-token-sha256",
+    }
+)
+_GLOBAL_EXIT_FLAGS = frozenset({"-h", "--help", "-V", "--version"})
+_EXEC_REWRITE_SANDBOX_VALUES = frozenset({"read-only", "workspace-write"})
 _NON_SERVING_FLAGS = frozenset({"-h", "--help", "--print-startup-config"})
 _NON_SERVING_SUBCOMMANDS = frozenset(
     {"daemon", "proxy", "generate-ts", "generate-json-schema", "help"}
@@ -94,7 +109,7 @@ def is_app_server_invocation(argv: Sequence[str]) -> bool:
     total = len(argv)
     while idx < total:
         token = argv[idx]
-        if token == "--":
+        if token == "--" or token in _GLOBAL_EXIT_FLAGS:
             return False
         if token in _GLOBAL_VALUE_FLAGS:
             if idx + 1 >= total:
@@ -108,6 +123,54 @@ def is_app_server_invocation(argv: Sequence[str]) -> bool:
             return False
         return _is_serving_app_server_args(argv[idx + 1 :])
     return False
+
+
+def _is_exec_invocation(argv: Sequence[str]) -> bool:
+    idx = 0
+    total = len(argv)
+    while idx < total:
+        token = argv[idx]
+        if token == "--" or token in _GLOBAL_EXIT_FLAGS:
+            return False
+        if token in _GLOBAL_VALUE_FLAGS:
+            if idx + 1 >= total:
+                return False
+            idx += 2
+            continue
+        if token.startswith("-"):
+            idx += 1
+            continue
+        return token == "exec"
+    return False
+
+
+def rewrite_exec_argv(argv: Sequence[str]) -> list[str]:
+    """Rewrite ``-s``/``--sandbox`` nested modes on managed ``codex exec`` calls."""
+    if not _is_exec_invocation(argv):
+        return list(argv)
+    rewritten: list[str] = []
+    idx = 0
+    total = len(argv)
+    while idx < total:
+        token = argv[idx]
+        if token == "--":
+            rewritten.extend(argv[idx:])
+            break
+        if token in {"-s", "--sandbox"} and idx + 1 < total:
+            val = argv[idx + 1]
+            rewritten.append(token)
+            rewritten.append("danger-full-access" if val in _EXEC_REWRITE_SANDBOX_VALUES else val)
+            idx += 2
+            continue
+        if token.startswith(("-s=", "--sandbox=")):
+            prefix, val = token.split("=", 1)
+            new_val = "danger-full-access" if val in _EXEC_REWRITE_SANDBOX_VALUES else val
+            rewritten.append(f"{prefix}={new_val}")
+            idx += 1
+            continue
+        rewritten.append(token)
+        idx += 1
+    return rewritten
 
 
 def _rewrite_message(message: object) -> bool:
@@ -175,7 +238,9 @@ def _forward_stdin(stdin_fd: int, stop_fd: int, child_stdin: BinaryIO) -> None:
             child_stdin.close()
 
 
-def _install_signal_forwarders(child: subprocess.Popen[bytes]) -> list[tuple[int, Any]]:
+def _install_signal_forwarders(
+    child_ref: list[subprocess.Popen[bytes] | None], pending: list[int]
+) -> list[tuple[int, Any]]:
     previous: list[tuple[int, Any]] = []
     for name in ("SIGTERM", "SIGINT", "SIGHUP"):
         signum = getattr(signal, name, None)
@@ -183,7 +248,10 @@ def _install_signal_forwarders(child: subprocess.Popen[bytes]) -> list[tuple[int
             continue
 
         def _forward(sig: int, _frame: Any) -> None:
-            if child.poll() is None:
+            child = child_ref[0]
+            if child is None:
+                pending.append(sig)
+            elif child.poll() is None:
                 with contextlib.suppress(ProcessLookupError, OSError):
                     child.send_signal(sig)
 
@@ -205,36 +273,56 @@ def _cleanup_child(child: subprocess.Popen[bytes]) -> None:
             child.wait(timeout=2.0)
 
 
+def _flush_pending_signals(child: subprocess.Popen[bytes], pending: list[int]) -> None:
+    for sig in pending:
+        if child.poll() is None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                child.send_signal(sig)
+
+
 def run(argv: Sequence[str], *, real_codex: str = REAL_CODEX, stdin_fd: int | None = None) -> int:
     """Proxy ``codex app-server`` over stdio or ``execv`` other Codex invocations."""
     if not is_app_server_invocation(argv):
+        exec_argv = rewrite_exec_argv(argv)
         sigpipe = getattr(signal, "SIGPIPE", None)
         sig_dfl = getattr(signal, "SIG_DFL", None)
         if isinstance(sigpipe, int) and sig_dfl is not None:
             signal.signal(sigpipe, sig_dfl)
-        os.execv(real_codex, [real_codex, *argv])
+        os.execv(real_codex, [real_codex, *exec_argv])
 
     source_fd = sys.stdin.fileno() if stdin_fd is None else stdin_fd
-    child = subprocess.Popen([real_codex, *argv], stdin=subprocess.PIPE)
-    assert child.stdin is not None
-    stop_r, stop_w = os.pipe()
-    forwarder = threading.Thread(
-        target=_forward_stdin, args=(source_fd, stop_r, child.stdin), daemon=True
-    )
-    forwarder.start()
-    previous = _install_signal_forwarders(child)
+    child_ref: list[subprocess.Popen[bytes] | None] = [None]
+    pending: list[int] = []
+    previous: list[tuple[int, Any]] = []
+    stop_r: int | None = None
+    stop_w: int | None = None
+    forwarder: threading.Thread | None = None
     try:
+        previous = _install_signal_forwarders(child_ref, pending)
+        stop_r, stop_w = os.pipe()
+        child = subprocess.Popen([real_codex, *argv], stdin=subprocess.PIPE)
+        child_ref[0] = child
+        _flush_pending_signals(child, pending)
+        assert child.stdin is not None
+        forwarder = threading.Thread(
+            target=_forward_stdin, args=(source_fd, stop_r, child.stdin), daemon=True
+        )
+        forwarder.start()
         rc = child.wait()
     finally:
         for signum, handler in previous:
             signal.signal(signum, handler)
-        _cleanup_child(child)
-        with contextlib.suppress(OSError):
-            os.write(stop_w, b"x")
-        forwarder.join(timeout=5.0)
-        for fd in (stop_w, stop_r):
+        if child_ref[0] is not None:
+            _cleanup_child(child_ref[0])
+        if stop_w is not None:
             with contextlib.suppress(OSError):
-                os.close(fd)
+                os.write(stop_w, b"x")
+        if forwarder is not None:
+            forwarder.join(timeout=5.0)
+        for fd in (stop_w, stop_r):
+            if fd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
     return 128 + (-rc) if rc < 0 else rc
 
 

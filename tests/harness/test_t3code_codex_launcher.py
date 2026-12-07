@@ -19,7 +19,6 @@ from tests.time_budget import scaled
 
 DATA = Path(__file__).parents[2] / "src/booley/data/docker"
 SCRIPT = DATA / "t3code_codex_launcher.py"
-LAUNCHER_PATH = "/usr/local/libexec/booley/t3code_codex_launcher.py"
 
 
 def _load_launcher() -> ModuleType:
@@ -40,6 +39,7 @@ def test_is_app_server_invocation() -> None:
         ["--config", "k=v", "app-server", "--listen", "stdio://"],
         ["app-server", "--listen=stdio://"],
         ["-m", "gpt-6.1-sol", "-p", "prod", "app-server", "-p", "proxy", "--ws-audience", "help"],
+        ["app-server", "--ws-auth", "daemon", "--startup-client-info", "help"],
         ["--no-alt-screen", "app-server", "--analytics-default-enabled"],
     ]
     for argv in serving:
@@ -48,7 +48,9 @@ def test_is_app_server_invocation() -> None:
     non_serving = [
         [],
         ["--version"],
+        ["-V", "app-server"],
         ["-h"],
+        ["--help", "app-server"],
         ["-c"],
         ["exec", "hi"],
         ["login", "--device-auth"],
@@ -67,6 +69,28 @@ def test_is_app_server_invocation() -> None:
     ]
     for argv in non_serving:
         assert mod.is_app_server_invocation(argv) is False, argv
+
+    assert mod.rewrite_exec_argv(
+        ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "hi"]
+    ) == ["exec", "--ephemeral", "--skip-git-repo-check", "-s", "danger-full-access", "hi"]
+    assert mod.rewrite_exec_argv(
+        ["-s", "workspace-write", "exec", "--sandbox=read-only", "--", "-s", "read-only"]
+    ) == [
+        "-s",
+        "danger-full-access",
+        "exec",
+        "--sandbox=danger-full-access",
+        "--",
+        "-s",
+        "read-only",
+    ]
+    assert mod.rewrite_exec_argv(["-s", "read-only", "login"]) == ["-s", "read-only", "login"]
+    assert mod.rewrite_exec_argv(["--help", "exec", "-s", "read-only"]) == [
+        "--help",
+        "exec",
+        "-s",
+        "read-only",
+    ]
 
 
 def _line(payload: object) -> bytes:
@@ -166,36 +190,51 @@ def _write_fake_codex(path: Path, body: str) -> str:
     return str(path)
 
 
-def _send_sigterm_when_ready(ready_file: Path, pid: int) -> None:
+def _send_sigterm_when_ready(ready_file: Path, pid: int, stop: threading.Event) -> None:
     deadline = time.monotonic() + scaled(10)
-    while not ready_file.exists() and time.monotonic() < deadline:
-        time.sleep(0.02)
-    os.kill(pid, signal.SIGTERM)
+    while not stop.is_set() and not ready_file.exists() and time.monotonic() < deadline:
+        stop.wait(0.02)
+    if ready_file.exists() and not stop.is_set():
+        os.kill(pid, signal.SIGTERM)
 
 
 def _assert_execv_resets_sigpipe(tmp_path: Path) -> None:
     fake_ver = tmp_path / "fake-ver"
-    fake_ver.write_text(
-        "#!/bin/sh\n"
-        'printf "ver:%s:sigign=%s\\n" "$*" "$(awk \'/^SigIgn:/{print $2}\' /proc/self/status)"\n',
-        encoding="utf-8",
-        newline="\n",
-    )
+    fake_ver.write_text("#!/bin/sh\nprintf 'args:%s\\n' \"$*\"\n", encoding="utf-8", newline="\n")
     fake_ver.chmod(0o755)
     exec_script = (
-        "import importlib.util, signal, sys\n"
+        "import importlib.util, os, signal, sys\n"
         "signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n"
         "spec = importlib.util.spec_from_file_location('launcher', sys.argv[1])\n"
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
-        "mod.run(['--version'], real_codex=sys.argv[2])\n"
+        "if sys.argv[3] == 'broken-pipe':\n"
+        "    r, w = os.pipe()\n"
+        "    os.close(r)\n"
+        "    os.dup2(w, 1)\n"
+        "    os.close(w)\n"
+        "mod.run(sys.argv[4:], real_codex=sys.argv[2])\n"
     )
-    res = run_bounded_child([sys.executable, "-c", exec_script, str(SCRIPT), str(fake_ver)])
+    res = run_bounded_child(
+        [
+            sys.executable,
+            "-c",
+            exec_script,
+            str(SCRIPT),
+            str(fake_ver),
+            "normal",
+            "exec",
+            "-s",
+            "read-only",
+        ]
+    )
     assert res.returncode == 0, res.stderr
-    ver_out = res.stdout.strip()
-    assert ver_out.startswith("ver:--version:sigign="), ver_out
-    sigign_hex = ver_out.split("sigign=", 1)[1]
-    assert int(sigign_hex, 16) & (1 << (int(signal.SIGPIPE) - 1)) == 0
+    assert res.stdout.strip() == "args:exec -s danger-full-access"
+
+    pipe_res = run_bounded_child(
+        [sys.executable, "-c", exec_script, str(SCRIPT), str(fake_ver), "broken-pipe", "--version"]
+    )
+    assert pipe_res.returncode == -int(signal.SIGPIPE), pipe_res.stderr
 
 
 @pytest.mark.skipif(
@@ -262,13 +301,15 @@ def test_launcher_proxies_app_server_forwards_sigterm_and_execs_other_subcommand
         ),
     )
     sig_r, sig_w = os.pipe()
+    stop_sender = threading.Event()
     sender = threading.Thread(
-        target=_send_sigterm_when_ready, args=(ready_file, os.getpid()), daemon=True
+        target=_send_sigterm_when_ready, args=(ready_file, os.getpid(), stop_sender), daemon=True
     )
     sender.start()
     try:
         sig_rc = mod.run(["app-server"], real_codex=fake_sig, stdin_fd=sig_r)
     finally:
+        stop_sender.set()
         sender.join(timeout=scaled(5))
         os.close(sig_w)
         os.close(sig_r)

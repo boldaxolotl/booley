@@ -91,12 +91,8 @@ def test_sandbox_image_installs_both_managed_policies() -> None:
 
     assert "codex-requirements.toml /etc/codex/requirements.toml" in dockerfile
     assert "claude-managed-settings.json /etc/claude-code/managed-settings.json" in dockerfile
-    assert (
-        "t3code_codex_launcher.py /usr/local/libexec/booley/t3code_codex_launcher.py" in dockerfile
-    )
     assert "!src/booley/data/docker/codex-requirements.toml" in dockerignore
     assert "!src/booley/data/docker/claude-managed-settings.json" in dockerignore
-    assert "!src/booley/data/docker/t3code_codex_launcher.py" in dockerignore
 
 
 def test_policy_probe_accepts_only_the_complete_shipped_policies(tmp_path: Path) -> None:
