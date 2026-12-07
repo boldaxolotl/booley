@@ -209,7 +209,7 @@ class SimulationRecordStore:
         _require_safe_parents(path, self.root)
         with path.open("a+", encoding="utf-8") as stream, nonblocking_file_lock(stream):
             discard_staged_files(self.root.parent)
-            _discard_staged_temp_files(self.root)
+            _discard_staged_temp_files(self.root.parent)
             yield
 
     def work_item_directory(self, work_item_id: str) -> Path:

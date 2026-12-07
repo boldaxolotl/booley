@@ -23,7 +23,7 @@ from booley.flows.base import ResultCardLink
 from booley.flows.sim import faults
 from booley.runtime.session_paths import RUNTIME_DIR
 
-_MAX_PROJECTION_BYTES = 2 * 1024 * 1024
+_MAX_PROJECTION_BYTES = 64 * 1024 * 1024
 
 
 def target_report_directory(invocation: Path, selector: str) -> Path:
@@ -33,7 +33,7 @@ def target_report_directory(invocation: Path, selector: str) -> Path:
 
 def write_simulation_record_json(path: Path, document: dict[str, object]) -> None:
     """Publish a complete JSON document, never a partially written report."""
-    text = json.dumps(document, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    text = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
     atomic_replace_bytes(path, text.encode("utf-8"))
 
 

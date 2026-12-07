@@ -893,7 +893,9 @@ def test_ordinary_partial_failure_keeps_report_counts_separate(tmp_path, monkeyp
     report = json.loads((tmp_path / "reports/sim.json").read_text())
     assert list(report["cycle_counts"]) == ["sim_a"]
     published = (tmp_path / "reports").glob("sim/*/targets/*/simulation.json")
-    assert [path.parent.name for path in published] == ["sim_a"]
+    assert [
+        path.parent.name for path in published if json.loads(path.read_text())["complete"] is True
+    ] == ["sim_a"]
 
 
 @pytest.mark.parametrize("unnamed", [False, True])
@@ -1030,8 +1032,12 @@ def _assert_coverage_fault(fault, result, reports, returned, terminal_phases, mo
         assert report["detail"]["pending_targets"] == (
             [] if fault == "terminal_progress" else ["sim_1", "sim_2"]
         )
-    # Only the Targets the flow retains for publication get a Simulation projection.
-    published = {path.parent.name for path in reports.glob("sim/1/targets/*/simulation.json")}
+    # Only the Targets the flow retains for publication get a complete Simulation projection.
+    published = {
+        path.parent.name
+        for path in reports.glob("sim/1/targets/*/simulation.json")
+        if json.loads(path.read_text())["complete"] is True
+    }
     retained = {
         "progress": {"sim_0"},
         "terminal_progress": {"sim_0", "sim_1", "sim_2"},

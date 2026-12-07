@@ -936,7 +936,11 @@ def test_projection_publication_failure_returns_structured_report_with_target_fa
     assert "acceptance" not in result.outcome.detail
     report = json.loads((tmp_path / "reports/sim/1/report.json").read_text())
     assert report["detail"] == result.outcome.detail
-    assert not (tmp_path / "reports/sim/1/targets/sim_custom/simulation.json").exists()
+    sim_json = tmp_path / "reports/sim/1/targets/sim_custom/simulation.json"
+    assert sim_json.is_file()
+    sim_doc = json.loads(sim_json.read_text(encoding="utf-8"))
+    assert sim_doc["complete"] is False
+    assert "coverage_record" not in sim_doc
     assert "Traceback" not in capsys.readouterr().err
 
 
@@ -1513,7 +1517,11 @@ def test_retention_failure_preserves_in_memory_simulation_record_truth(tmp_path,
     assert detail["error"] == "injected retention reference failure"
     assert "coverage_record" not in detail
     assert [(test["name"], test["verdict"]) for test in detail["tests"]] == [("reset", "pass")]
-    assert not list(tmp_path.rglob("simulation.json"))  # no projection is published
+    sim_files = list(tmp_path.rglob("simulation.json"))
+    assert len(sim_files) == 1
+    sim_doc = json.loads(sim_files[0].read_text(encoding="utf-8"))
+    assert sim_doc["complete"] is False
+    assert "coverage_record" not in sim_doc
 
 
 def test_coverage_lock_covers_final_flow_report_publication(tmp_path, monkeypatch):
