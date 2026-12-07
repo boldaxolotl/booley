@@ -776,12 +776,15 @@ def _relocated_attempt(
         attempt.identity,
         result_path=evidence_root / f"adapter-{attempt.identity.attempt_token}.json",
     )
+    from booley.flows.sim.record.run_directory import is_owned_run_directory
+
     work = replace(
         attempt.work,
         build_dir=str(bundle_root),
         run_cwd=str(run_cwd),
         work_dir=str(evidence_root),
         adapter_result_path=str(identity.result_path),
+        stream_declared_traces=is_owned_run_directory(run_cwd),
     )
     log = prepare_attempt_log(
         evidence_root, handle.selector, identity.attempt_token, handle.project_root
@@ -1075,7 +1078,13 @@ class SimulationExecution:
                     handle, attempt, build._build, "run_directory", str(exc), started
                 )
             )
-        work = replace(attempt.work, run_cwd=str(run_cwd))
+        from booley.flows.sim.record.run_directory import is_owned_run_directory
+
+        work = replace(
+            attempt.work,
+            run_cwd=str(run_cwd),
+            stream_declared_traces=is_owned_run_directory(run_cwd),
+        )
         launch: SimulationLaunch | None = None
         try:
             with stack:
@@ -1098,10 +1107,7 @@ class SimulationExecution:
         policies = _artifact_policies(handle, attempt)
         try:
             with materialize_runtime_inputs(
-                build._prepared.build_root,
-                Path(attempt.work.run_cwd),
-                attempt.work.runtime_inputs,
-                booley_dir=resolve_checkout_booley_dir(handle.project_root),
+                build._prepared.build_root, Path(attempt.work.run_cwd), attempt.work.runtime_inputs
             ):
                 executed = self._launch_attempt(handle, attempt, in_place=True)
         except RuntimeInputError as exc:
@@ -1816,7 +1822,6 @@ def _project_run_fields(root: Path) -> dict[str, Any]:
         "max_rundir_bytes": resolve_max_rundir_bytes(root),
         "trace_args": tuple(resolve_trace_args(root)),
         "trace_files": tuple(resolve_trace_files(root)),
-        "booley_dir": str(resolve_checkout_booley_dir(root)),
         "pass_sentinels": tuple(passes),
         "fail_sentinels": tuple(fails),
         "sim_time_grace_s": resolve_sim_time_grace_s(root),

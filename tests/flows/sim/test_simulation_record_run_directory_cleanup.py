@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
@@ -661,3 +662,45 @@ def test_sweep_leaves_a_record_without_interrupted_attempts_alone(
     sweep_module.sweep_dead_run_directories(current, tmp_path)
 
     assert (leftover / "out.log").read_bytes() == b"partial"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_cleanup_interrupted_run_directory_removes_leftover_fifo(tmp_path: Path) -> None:
+    """Cleanup removes an interrupted owned run directory holding a leftover trace FIFO."""
+    run, identity = _run(tmp_path, "rec", "t")
+    run.path.mkdir(parents=True)
+    (run.path / ATTEMPT_MARKER).write_bytes(canonical_json_bytes(identity))
+    os.mkfifo(run.path / "declared.vcd")
+
+    cleanup_interrupted_run_directory(run, identity=identity)
+
+    assert not run.path.exists()
+
+
+def test_is_owned_run_directory_checks_markers_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owned directories (and subdirs) return True; unowned, symlinked, or unreadable ones do not."""
+    unowned = tmp_path / "unowned"
+    unowned.mkdir()
+    assert run_directory_module.is_owned_run_directory(unowned) is False
+
+    run, identity = _run(tmp_path, "rec", "t")
+    with claimed_run_directory(run, identity=identity):
+        nested = run.path / "tests" / "work"
+        nested.mkdir(parents=True)
+        assert run_directory_module.is_owned_run_directory(run.path) is True
+        assert run_directory_module.is_owned_run_directory(nested) is True
+
+    real_marker = tmp_path / "real-marker.json"
+    real_marker.write_bytes(b"{}")
+    spoofed = tmp_path / "spoofed"
+    spoofed.mkdir()
+    symlink_or_skip(spoofed / ATTEMPT_MARKER, real_marker)
+    assert run_directory_module.is_owned_run_directory(spoofed) is False
+
+    def deny_link_check(_path: Path) -> bool:
+        raise PermissionError("ancestor unreadable")
+
+    monkeypatch.setattr(run_directory_module, "is_report_link", deny_link_check)
+    assert run_directory_module.is_owned_run_directory(unowned) is False
