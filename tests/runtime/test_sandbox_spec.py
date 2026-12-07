@@ -284,7 +284,9 @@ def test_spec_differences_reports_structured_field_drift() -> None:
 
 def test_shared_constants_and_helpers_reexported_from_devcontainer() -> None:
     """Moved Sandbox constants and helpers live in sandbox_spec and are re-exported identically."""
-    from booley.runtime import sandbox_spec
+    import booley.runtime.sandbox_spec
+
+    sandbox_spec = booley.runtime.sandbox_spec
 
     constants = (
         "APP_CLAUDE",
