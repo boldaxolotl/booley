@@ -67,7 +67,7 @@ from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
-from booley.runtime import auth_token, host_docker, mount_history, platform_paths
+from booley.runtime import auth_token, host_docker, platform_paths
 from booley.runtime import devcontainer as dc
 from booley.runtime.auth_token import WORKSPACE_ID_ENV
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
@@ -818,12 +818,6 @@ def _persist_prepared(
         if previous_issuance is not None
         else _current_keeper_id(project)
     )
-    try:
-        mount_history.record_former_mount(
-            project_data, snapshots[path][0], BOOLEY_DIR_TARGET, path
-        )
-    except mount_history.MountHistoryError as exc:
-        raise RuntimeSpecError(str(exc)) from exc
     _create_mask_source(prepared.spec)
     try:
         written = devcontainer.write_devcontainer(project, prepared.spec)

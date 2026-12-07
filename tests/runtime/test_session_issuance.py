@@ -3187,25 +3187,28 @@ def test_init_path_refuses_a_forbidden_cli(issued, monkeypatch, request):
         _init_path_spec(project, "codex")
 
 
-def _with_previous_mount(path: Path, mount: str) -> None:
-    spec = json.loads(path.read_text(encoding="utf-8"))
-    spec["remoteEnv"]["BOOLEY_DIR"] = mount
-    path.write_bytes(json.dumps(spec).encode("utf-8"))
-
-
-def test_reissue_records_the_former_mount_once(issued) -> None:
+@pytest.mark.parametrize(
+    "previous",
+    [
+        pytest.param("/former-mount", id="former-mount"),
+        pytest.param("/work", id="unusable-mount"),
+        pytest.param(None, id="non-json"),
+    ],
+)
+def test_reissue_ignores_previous_mount(issued, previous: str | None) -> None:
     project, _spec, path, _stamp = issued
-    _with_previous_mount(path, "/former-mount")
+    if previous is None:
+        path.write_bytes(b"not json")
+    else:
+        spec = json.loads(path.read_text(encoding="utf-8"))
+        spec["remoteEnv"]["BOOLEY_DIR"] = previous
+        path.write_bytes(json.dumps(spec).encode("utf-8"))
 
     issue_project(project)
 
     assert json.loads(path.read_bytes())["remoteEnv"]["BOOLEY_DIR"] == "/booley"
     source = runtime_spec.authorized_project_data_source(project)
-    history = source / ".runtime" / "sandbox-mounts.json"
-    recorded = {"schema": 1, "mounts": ["/former-mount"]}
-    assert json.loads(history.read_bytes()) == recorded
-    issue_project(project)
-    assert json.loads(history.read_bytes()) == recorded
+    assert not (source / ".runtime").exists()
 
 
 def test_issuance_refuses_external_image_without_booley_mount_point(
@@ -3225,44 +3228,6 @@ def test_issuance_refuses_external_image_without_booley_mount_point(
 
     assert "rebuild or pull" in str(caught.value)
     assert path.read_bytes() == before
-
-
-_FORMER_OVERLAP = r"devcontainer\.json.*booley init"
-
-
-@pytest.mark.parametrize(
-    ("former", "history_blocked", "match"),
-    [
-        pytest.param("/work", False, _FORMER_OVERLAP, id="work"),
-        pytest.param("/work/.booley", False, _FORMER_OVERLAP, id="work-booley"),
-        pytest.param("/", False, _FORMER_OVERLAP, id="root"),
-        pytest.param("/former-mount", True, None, id="unwritable-history"),
-    ],
-)
-def test_reissue_refuses_an_unusable_former_mount_before_writing(
-    issued, former: str, history_blocked: bool, match: str | None
-) -> None:
-    project, _spec, path, _stamp = issued
-    _with_previous_mount(path, former)
-    before = path.read_bytes()
-    if history_blocked:
-        source = runtime_spec.authorized_project_data_source(project)
-        (source / ".runtime").write_bytes(b"not a directory")
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
-        issue_project(project)
-
-    assert path.read_bytes() == before
-
-
-def test_reissue_ignores_previous_spec_without_a_mount(issued) -> None:
-    project, _spec, path, _stamp = issued
-    path.write_bytes(b"not json")
-
-    issue_project(project)
-
-    source = runtime_spec.authorized_project_data_source(project)
-    assert not (source / ".runtime" / "sandbox-mounts.json").exists()
 
 
 _CLAUDE_SUBSCRIPTION = _CLAUDE_ONLY + '\n[agent.auth]\nclaude = "subscription"\n'

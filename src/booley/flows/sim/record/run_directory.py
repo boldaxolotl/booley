@@ -26,7 +26,6 @@ from booley.core.file_lock import (
 )
 from booley.flows.sim.config import literal_run_cwd_error
 from booley.flows.sim.record_reports import is_report_link, report_link_ancestor
-from booley.runtime.mount_history import MountHistoryError, translate_stored_path
 
 from .codec import SimulationRecordIntegrityError, canonical_json_bytes
 
@@ -399,32 +398,15 @@ def restore_run_directory_from_project_data(
     return _restore_run_directory(document, project_data / ".runtime")
 
 
-def _current_spelling(value: str) -> str:
-    """Rebase *value* from a former Booley Directory mount onto the current one."""
-    try:
-        return translate_stored_path(value, record="Simulation Record attempt run directory")
-    except MountHistoryError as exc:
-        raise SimulationRecordIntegrityError(str(exc)) from exc
-
-
 def stored_run_path(document: Mapping[str, object]) -> Path:
-    """The persisted run directory, rebased from a former Booley Directory mount."""
-    return Path(_current_spelling(str(document["resolved"])))
-
-
-def _stored_collision_key(document: Mapping[str, object]) -> str:
-    """The persisted collision key, canonicalized as the writer did after a mount rebase."""
-    stored = str(document["collision_key"])
-    current = _current_spelling(stored)
-    if current == stored:
-        return stored
-    return os.path.normcase(str(Path(current).resolve(strict=False)))
+    """The persisted run directory."""
+    return Path(str(document["resolved"]))
 
 
 def _restore_run_directory(document: Mapping[str, object], runtime: Path) -> RunDirectory:
     path = stored_run_path(document)
     collision_key = os.path.normcase(str(path.resolve(strict=False)))
-    if collision_key != _stored_collision_key(document):
+    if collision_key != str(document["collision_key"]):
         raise SimulationRecordIntegrityError(
             "persisted run-directory collision key disagrees with resolved path"
         )
