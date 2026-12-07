@@ -90,12 +90,10 @@ To choose a Specialist's model, see [`[models]`](#model-selection-models).
 ## Jobs & concurrency (`[jobs]`)
 
 Every Flow or Specialist run is a **Job**. Every Job is admitted against a
-**Memory Budget**: a Job starts when its Memory Reservation fits in what the
+**Memory Budget**: a Job starts when its memory reservation fits in what the
 budget has left, and otherwise waits in a queue instead of failing. The queue
-has no limit: a Job waits until it runs or you cancel it. Specialists reserve a
-fixed amount per concurrent Agent CLI call, and mutation campaigns reserve
-memory for each build and simulation; a Specialist waits when the budget is
-full. Running Jobs are never interrupted. For example:
+has no limit: a Job waits until it runs or you cancel it. Running Jobs are
+never interrupted. For example:
 
 ```toml
 [sandbox]
@@ -114,10 +112,10 @@ Sandbox has no limit, so Booley starts from the machine's installed memory;
 
 Booley Flow Jobs reserve what they used on earlier runs
 ([resource history](#job-resource-history)), memory and swap together, plus a
-margin. Specialists reserve a fixed amount per concurrent Agent CLI call instead
-of reading resource history. With no record of its own, a Flow Job borrows from
-the same step on the same Target, then anywhere in the Project. ASIC synthesis
-and FPGA
+margin. Specialists reserve a fixed amount, and a Mutation Flow reserves memory
+for each build and simulation. With no record of its own, a Flow Job borrows
+from the same step on the same Target, then anywhere in the Project. ASIC
+synthesis and FPGA
 implementation borrow only from the same Target, because their memory grows
 with the design: the first run of such a Target runs alone, and Booley says
 it has no measurement yet. A step with no record at all also runs alone. A

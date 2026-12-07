@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from booley.core.boundary import require_positive_int
 from booley.flows.job_estimates import (
     ESTIMATE_MARGIN,
     Fit,
@@ -173,12 +174,7 @@ def plan_specialist_claim(
     is unavailable or the fixed reservation exceeds the budget, the Specialist
     runs alone with a warning (ADR 0087).
     """
-    if (
-        isinstance(concurrent_calls, bool)
-        or not isinstance(concurrent_calls, int)
-        or concurrent_calls < 1
-    ):
-        raise ValueError(f"concurrent_calls must be a positive int, got {concurrent_calls!r}")
+    concurrent_calls = require_positive_int(concurrent_calls, field="concurrent_calls")
     if budget_mb is None:
         return MemoryAdmissionPlan(
             MemoryClaim(budget_mb=0.0, run_alone=True),

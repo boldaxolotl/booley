@@ -984,12 +984,13 @@ class ReviewerSpecialist(Specialist):
         self._sampled_contract: dict[str, Any] | None = None
         self._recheck_input: RecheckInput | None = None
         self._recheck_of: str | None = None
+        self._recheck_sample: dict[str, Any] | None = None
 
     def reset_report_metadata(self) -> None:
         super().reset_report_metadata()
         self._scope_contract = None
         self._resolved_scope = None
-        self._recheck_sample: dict[str, Any] | None = None
+        self._recheck_sample = None
 
     def _on_agent_workspace(self, workspace_cwd: Path) -> None:
         """Re-hash recheck scope files from the immutable snapshot actually inspected."""

@@ -140,18 +140,21 @@ read-only, and delegating it would loosen the hardening.
   queue position and the running Jobs holding the most memory. It promises no
   start time, because wall-clock estimates can be off by large factors.
 - Specialists hold ordinary Memory Reservations equal to a fixed per-call
-  constant (`512 MiB`) times their concurrent Agent CLI call count (derived
-  before admission by the same guide-grouping helper that bounds Reviewer's
-  executor). Specialists neither read nor write Resource History. When a
-  Specialist's fixed reservation exceeds the Memory Budget or the budget is
-  unavailable, it runs alone with a warning like any other Job. Reserving
-  Specialists count uniformly as reserving holders in queue ordering,
-  `run_alone` exclusion, and EDA core division; Specialists themselves compute
-  no EDA thread count because they run no EDA tools.
-- The Mutation Flow's coordinating Job holds a `0 MiB` ordinary claim
-  (`claim.reserves` is false): it reserves nothing, does not block `run_alone`
-  or ordinary Jobs, is excluded from EDA core division, reports `queued` when
-  its work item waits with no holding work item, and is never requeued.
+  constant (`512 MiB`) times their concurrent Agent CLI call count, derived
+  before admission by the same guide-grouping logic that bounds Reviewer's
+  executor. Agent CLI memory is bounded by the CLI and nested MCP process tree
+  rather than design size, so fixed per-call ordinary claims replace noisy
+  per-Specialist Resource History and remove `companion` starvation rules.
+  Specialists neither read nor write Resource History. When a Specialist's
+  fixed reservation exceeds the Memory Budget or the budget is unavailable, it
+  runs alone with a warning like any other Job. Reserving Specialists count
+  uniformly as reserving holders in queue ordering, `run_alone` exclusion, and
+  EDA core division; Specialists themselves compute no EDA thread count because
+  they run no EDA tools.
+- The Mutation Flow's coordinating Job holds a `0 MiB` ordinary claim: it
+  reserves nothing, does not block `run_alone` or ordinary Jobs, is excluded
+  from EDA core division, reports `queued` when its work item waits with no
+  holding work item, and is never requeued.
 
 ### Out-of-memory guard
 

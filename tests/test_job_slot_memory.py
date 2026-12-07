@@ -818,11 +818,13 @@ def test_zero_mib_coordinator_does_not_block_run_alone_or_ordinary_claims(
     # Even with budget_mb=0.0, a 0 MiB ordinary coordinator fits beside non-run_alone holders.
     zero_budget_coord = join(store, world, 107, claim(0, budget_mb=0.0))
     assert store.refresh(zero_budget_coord).state == QUEUED  # behind front spec3
-    store.release(spec1)
     store.release(spec2)
     store.release(spec3)
     store.release(alone2)
+    # spec1 (512 MiB) is still holding; zero_budget_coord holds beside it despite budget_mb=0.0.
+    assert store.refresh(spec1).state == HOLDING
     assert store.refresh(zero_budget_coord).state == HOLDING
+    store.release(spec1)
     assert job_slots.MemoryClaim.from_payload(coord.memory.to_payload()) == coord.memory
 
 
