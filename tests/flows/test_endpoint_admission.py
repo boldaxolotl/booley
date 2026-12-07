@@ -1720,7 +1720,7 @@ def test_inherited_slot_env_bypasses_sizing_and_sqlite_admission(
 
 
 def test_admission_and_history_resolve_linked_worktree_common_state_ignoring_warm_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pin_memory_budget: Callable[[int], None]
 ) -> None:
     from booley.core.booley_dir import reset_cache, resolve_booley_dir
     from booley.flows import job_resources
@@ -1738,6 +1738,7 @@ def test_admission_and_history_resolve_linked_worktree_common_state_ignoring_war
     ):
         run_bounded_child(args, cwd=project_b, check=True)
     (wt / ".booley").mkdir()
+    pin_memory_budget(1000)
     for name in (
         "BOOLEY_DIR",
         "BOOLEY_SLOTS_DIR",
@@ -1750,8 +1751,12 @@ def test_admission_and_history_resolve_linked_worktree_common_state_ignoring_war
         monkeypatch.chdir(project_a)
         assert resolve_booley_dir() == (project_a / ".booley").resolve()
         monkeypatch.chdir(wt)
-        resolved = endpoint_admission._admission_root(AsicSynthesizeFlow())
-        assert resolved is not None and resolved[0] == (project_b / ".booley").resolve()
+        with AdmissionGate(AsicSynthesizeFlow()).enter() as context:
+            assert context.slot_store is not None
+            assert (
+                context.slot_store.root.resolve()
+                == job_slots.slots_dir(project_b / ".booley").resolve()
+            )
         job_resources.record_specialist("reviewer", [], 0)
         assert len(resource_history.load_records(project_b / ".booley")) == 1
         assert resource_history.load_records(project_a / ".booley") == []

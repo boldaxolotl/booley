@@ -44,10 +44,11 @@ def mutation_dir(logs_dir: Path | str | None = None) -> Path:
                 from booley.core.directories import make_directories
 
                 runtime = BooleyPaths.from_ambient().checkout_runtime_dir
-                make_directories(runtime)
-                logs_dir = str(runtime)
             except (FileNotFoundError, ImportError):
                 logs_dir = "mutation_runtime"
+            else:
+                make_directories(runtime)
+                logs_dir = str(runtime)
     return Path(logs_dir) / "mutation"
 
 
