@@ -29,13 +29,7 @@ from booley.runtime.images import host_base_acquisition as owner
 from booley.runtime.images import image_lifecycle as runtime_lifecycle
 from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint
 from booley.runtime.images.docker_build import DockerBuildResult
-from booley.runtime.images.docker_capacity import (
-    SKIP_PREFLIGHT_ENV,
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCapacityError,
-)
+from booley.runtime.images.docker_capacity import SKIP_PREFLIGHT_ENV, DockerCapacityError
 from booley.runtime.images.image_lifecycle import (
     BASE_IMAGE,
     ArtifactPolicy,
@@ -166,12 +160,7 @@ def _use_checkout(monkeypatch: pytest.MonkeyPatch, root: Path) -> None:
 
 
 def _host_build(
-    monkeypatch: pytest.MonkeyPatch,
-    root: Path,
-    *,
-    verbose: bool = False,
-    force: bool = False,
-    capacity_plan: DockerBuildPlan | None = None,
+    monkeypatch: pytest.MonkeyPatch, root: Path, *, verbose: bool = False, force: bool = False
 ) -> LifecycleResult:
     """Build the Sandbox Image of the Booley tree at *root* through Host Bootstrap."""
     requested = verbose
@@ -187,9 +176,7 @@ def _host_build(
     monkeypatch.setattr(  # boundary: the Docker build
         build_execution, "_docker_build_image", spy
     )
-    return harness_lifecycle.reconcile(
-        Intent.REFRESH if force else Intent.ENSURE, verbose=verbose, capacity_plan=capacity_plan
-    )
+    return harness_lifecycle.reconcile(Intent.REFRESH if force else Intent.ENSURE, verbose=verbose)
 
 
 def _failure(call: Callable[[], object]) -> str | None:
@@ -413,14 +400,11 @@ def test_bootstrap_check_predicts_the_run_and_a_rerun_builds_nothing(
 
     checked = harness_lifecycle.reconcile(Intent.CHECK)
     predicted = {item.message.split(": ", 1)[0] for item in checked.diagnostics}
-    # As Bootstrap does: the host requests, then the sidecar builds that follow them.
-    requests = harness_lifecycle.host_capacity_requests(Intent.ENSURE)
-    sidecar = DockerBuildRequest("sidecar", "sidecar:local", BuildEstimateClass.THIN_OVERLAY)
-    ran = _host_build(
-        monkeypatch, source_checkout, capacity_plan=DockerBuildPlan((*requests, sidecar))
-    )
+    required = harness_lifecycle.host_required_capacity_gib(Intent.ENSURE)
+    ran = _host_build(monkeypatch, source_checkout)
 
-    assert predicted == set(ran.changed_images) == {r.output_tag for r in requests} == expected
+    assert (required is not None) is bool(expected)
+    assert predicted == set(ran.changed_images) == expected
     assert (BASE in _build_tags(docker, first)) is (BASE in expected)
     calls = len(docker.calls)
     assert harness_lifecycle.reconcile(Intent.CHECK).status is Status.CURRENT
@@ -676,6 +660,10 @@ def test_manual_image_build_scripts_run_shared_capacity_preflight() -> None:
         text = script.read_text(encoding="utf-8")
         assert "booley.runtime.images.docker_capacity" in text
         assert "run_docker_build " in text
+        assert "--required-gib" in text
+        assert "--plan-file" not in text
+        assert "--current-index" not in text
+        assert "BOOLEY_IMAGE_BUILD_PLAN" not in text
 
 
 def _seed_riscv_script_tree(tmp_path: Path) -> Path:
@@ -698,31 +686,28 @@ def _seed_riscv_script_tree(tmp_path: Path) -> Path:
     return docker_dir
 
 
-def _fake_riscv_build_tools(tmp_path: Path, *, build_marker: Path, plan_marker: Path) -> Path:
+def _fake_script_build_tools(
+    tmp_path: Path, *, build_log: Path, capacity_log: Path, refuse_first: bool
+) -> Path:
     fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
+    fake_bin.mkdir(parents=True, exist_ok=True)
     fake_python = fake_bin / "python"
+    exit_code = "9" if refuse_first else "0"
     fake_python.write_text(
-        """#!/bin/bash
+        f"""#!/bin/bash
 set -e
 case "$*" in
-  *"import build"*) exit 0 ;;
+  *"import build"*|*"import booley.runtime.images.docker_capacity"*) exit 0 ;;
   *"sys.executable"*) echo "$0" ;;
   *"-m build"*)
     while [ "$#" -gt 0 ]; do
-      if [ "$1" = "--outdir" ]; then shift; mkdir -p "$1"; touch "$1/booley_rtl-0.whl"; exit 0; fi
+      if [ "$1" = "--outdir" ]; then shift; mkdir -p "$1"; touch -d '+2 seconds' "$1/booley_rtl-0.whl"; exit 0; fi
       shift
     done
     exit 2 ;;
   *"booley.runtime.images.docker_capacity"*|*"booley.runtime.images.host_base_acquisition"*)
-    while [ "$#" -gt 0 ]; do
-      if [ "$1" = "--plan-file" ]; then shift; plan="$1"; break; fi
-      shift
-    done
-    count=$(grep -o managed_image "$plan" | wc -l)
-    printf '%s' "$count" >"$PLAN_MARKER"
-    [ "$count" -eq 5 ] || exit 8
-    exit 9 ;;
+    printf '%s\\n' "$*" >>"{capacity_log}"
+    exit {exit_code} ;;
   *) echo fingerprint ;;
 esac
 """,
@@ -730,33 +715,74 @@ esac
     )
     fake_python.chmod(0o755)
     fake_docker = fake_bin / "docker"
-    fake_docker.write_text(f"#!/bin/bash\ntouch {build_marker}\nexit 0\n", encoding="utf-8")
+    fake_docker.write_text(
+        f"""#!/bin/bash
+printf '%s\\n' "$*" >>"{build_log}"
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+  echo "sha256:fake"
+fi
+exit 0
+""",
+        encoding="utf-8",
+    )
     fake_docker.chmod(0o755)
     return fake_bin
 
 
+@pytest.mark.docker_cli
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell-script execution")
-def test_riscv_script_refuses_five_image_plan_before_first_docker_build(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("script_name", "expected_upfront", "expected_inner"),
+    [("build.sh", "40", 3), ("build-riscv.sh", "47", 5)],
+)
+def test_build_scripts_enforce_capacity_floors_and_cli_args(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script_name: str,
+    expected_upfront: str,
+    expected_inner: int,
 ) -> None:
     docker_dir = _seed_riscv_script_tree(tmp_path)
-    build_marker = tmp_path / "docker-build-ran"
-    plan_marker = tmp_path / "plan-count"
-    fake_bin = _fake_riscv_build_tools(
-        tmp_path, build_marker=build_marker, plan_marker=plan_marker
+    refuse_dir = tmp_path / "refuse"
+    refuse_build_log = refuse_dir / "docker.log"
+    refuse_cap_log = refuse_dir / "capacity.log"
+    refuse_bin = _fake_script_build_tools(
+        refuse_dir, build_log=refuse_build_log, capacity_log=refuse_cap_log, refuse_first=True
     )
-    fake_python = fake_bin / "python"
-    monkeypatch.setenv("PYTHON", str(fake_python))
-    monkeypatch.setenv("PLAN_MARKER", str(plan_marker))
-    monkeypatch.setenv("PATH", f"{fake_bin}:/usr/bin:/bin")
+    monkeypatch.setenv("PYTHON", str(refuse_bin / "python"))
+    monkeypatch.setenv("PATH", f"{refuse_bin}:/usr/bin:/bin")
 
-    result = subprocess.run(
-        [str(docker_dir / "build-riscv.sh")], capture_output=True, text=True, check=False
+    refused = run_bounded_child([str(docker_dir / script_name)])
+
+    assert refused.returncode == 9
+    assert not refuse_build_log.exists()
+    first_call = refuse_cap_log.read_text(encoding="utf-8").splitlines()[0]
+    assert f"--required-gib {expected_upfront}" in first_call
+
+    pass_dir = tmp_path / "pass"
+    pass_build_log = pass_dir / "docker.log"
+    pass_cap_log = pass_dir / "capacity.log"
+    pass_bin = _fake_script_build_tools(
+        pass_dir, build_log=pass_build_log, capacity_log=pass_cap_log, refuse_first=False
     )
+    monkeypatch.setenv("PYTHON", str(pass_bin / "python"))
+    monkeypatch.setenv("PATH", f"{pass_bin}:/usr/bin:/bin")
 
-    assert result.returncode == 9
-    assert plan_marker.read_text(encoding="utf-8") == "5"
-    assert not build_marker.exists()
+    passed = run_bounded_child([str(docker_dir / script_name), "--refresh-base", "--no-cache"])
+
+    assert passed.returncode == 0, passed.stderr
+    cap_lines = pass_cap_log.read_text(encoding="utf-8").splitlines()
+    assert len(cap_lines) == 1 + expected_inner
+    assert f"--required-gib {expected_upfront}" in cap_lines[0]
+    assert all("--required-gib 10" in line for line in cap_lines[1:])
+    assert any("host_base_acquisition" in line and "--refresh" in line for line in cap_lines[1:])
+    build_lines = [
+        line
+        for line in pass_build_log.read_text(encoding="utf-8").splitlines()
+        if line.startswith("build ")
+    ]
+    assert build_lines
+    assert all("--no-cache" in line and "--refresh-base" not in line for line in build_lines)
 
 
 # ---------------------------------------------------------------------------

@@ -17,7 +17,7 @@ from booley.config.host_config import (
 )
 from booley.core import docker_cli
 from booley.harness import host_sidecars, nangate_pdk
-from booley.harness.image_lifecycle import host_capacity_requests
+from booley.harness.image_lifecycle import host_required_capacity_gib
 from booley.harness.image_lifecycle import reconcile as reconcile_images
 from booley.harness.setup.docker_image import wheel_build_environment_error
 from booley.harness.setup.skills import (
@@ -27,7 +27,7 @@ from booley.harness.setup.skills import (
 )
 from booley.runtime.host_install import host_install_error, inspect_host_installation
 from booley.runtime.images import (
-    DockerBuildPlan,
+    THIN_OVERLAY_REQUIRED_GIB,
     DockerCapacityError,
     ImageLifecycleError,
     Intent,
@@ -291,7 +291,7 @@ def _load_bootstrap_policy(findings: list[BootstrapFinding]) -> SandboxHostPolic
 def _wheel_build_findings(intent: Intent) -> tuple[BootstrapFinding, ...]:
     """Report a Python that cannot build the wheel a planned local build needs."""
     error = wheel_build_environment_error()
-    if error is None or not host_capacity_requests(intent):
+    if error is None or host_required_capacity_gib(intent) is None:
         return ()
     return (BootstrapFinding("python-venv", BootstrapState.ERROR, error, remedy=""),)
 
@@ -305,36 +305,32 @@ def _reconcile_bootstrap_images(
     source_checkout: Path | None = None,
 ) -> BootstrapResult:
     """Reconcile image-bearing Host Bootstrap resources after prerequisites."""
-    plan = None
     if intent is not Intent.CHECK:
         try:
             if blocked := _wheel_build_findings(intent):
                 findings.extend(blocked)
                 return BootstrapResult(intent, tuple(findings), policy)
-            requests = (
-                *host_capacity_requests(intent),
-                *host_sidecars.plan_image_builds(intent, egress=policy.egress),
+            host_floor = host_required_capacity_gib(intent)
+            sidecar_floor = (
+                THIN_OVERLAY_REQUIRED_GIB
+                if host_sidecars.plan_image_builds(intent, egress=policy.egress)
+                else None
             )
-            if requests:
-                plan = DockerBuildPlan(requests)
-                ensure_docker_build_capacity(
-                    ("docker", "build"),
-                    image=plan.current.output_tag,
-                    current_request=plan.current,
-                    remaining_plan=plan,
-                )
+            floors = [floor for floor in (host_floor, sidecar_floor) if floor is not None]
+            if floors:
+                ensure_docker_build_capacity(max(floors))
         except (ImageLifecycleError, host_sidecars.SidecarError, OSError, ValueError) as exc:
             findings.append(BootstrapFinding("image-capacity", BootstrapState.ERROR, str(exc)))
             return BootstrapResult(intent, tuple(findings), policy)
 
     base_result, base_finding = _reconcile_base_image(
-        intent, verbose=verbose, capacity_plan=plan, source_checkout=source_checkout
+        intent, verbose=verbose, source_checkout=source_checkout
     )
     findings.append(base_finding)
     if base_finding.state is BootstrapState.ERROR:
         return BootstrapResult(intent, tuple(findings), policy)
 
-    sidecars = host_sidecars.reconcile_sidecars(policy, intent, capacity_plan=plan)
+    sidecars = host_sidecars.reconcile_sidecars(policy, intent)
     findings.extend(_sidecar_finding(finding) for finding in sidecars.findings)
     return BootstrapResult(intent, tuple(findings), policy, base_result)
 
@@ -583,16 +579,10 @@ def _nangate_license_notice() -> str:
 
 
 def _reconcile_base_image(
-    intent: Intent,
-    *,
-    verbose: bool,
-    capacity_plan: DockerBuildPlan | None = None,
-    source_checkout: Path | None = None,
+    intent: Intent, *, verbose: bool, source_checkout: Path | None = None
 ) -> tuple[LifecycleResult | None, BootstrapFinding]:
     try:
-        result = reconcile_images(
-            intent, verbose=verbose, capacity_plan=capacity_plan, source_checkout=source_checkout
-        )
+        result = reconcile_images(intent, verbose=verbose, source_checkout=source_checkout)
     except DockerCapacityError as exc:
         return None, BootstrapFinding("image-capacity", BootstrapState.ERROR, str(exc))
     except ImageLifecycleError as exc:
