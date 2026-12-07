@@ -18,9 +18,11 @@ starting point.
 The scaffold refuses to run when the repo already contains design files
 (``.core``/RTL) or a populated config — scaffolding into a live project is a
 porting job, and ``docs/user/SETUP.md`` owns that path. What a completed plain
-``booley init`` wrote (the ``[agent]`` table, the Stealth footprint) does not
-count: the scaffold keeps ``[agent]`` and, for an open scaffold, removes the
-still-empty hidden layout so ``.booley/`` can be committed normally.
+``booley init`` wrote (the ``[agent]`` table) does not count: the scaffold keeps
+``[agent]`` and, for an open scaffold without ``.booley/.git``, removes a stray
+``/.booley`` git exclusion so ``.booley/`` can be committed normally. If
+``.booley/.git`` exists (even without commits), an open scaffold stops without
+changing anything.
 """
 
 from __future__ import annotations
@@ -28,7 +30,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import shutil
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,7 +52,6 @@ from booley.runtime.init_plan import (
     apply_init_plan,
     plan_init_filesystem,
 )
-from booley.runtime.project_repositories import is_standalone_git_repository, run_git
 
 # Choice vocabulary. `sv` = a plain self-checking SystemVerilog TB scored by
 # stdout sentinels; `cocotb` = a Python TB per ADR 0034 (verdict from
@@ -880,20 +880,15 @@ targets:
 
 
 def _stealth_toml_lines(c: ScaffoldChoices) -> list[str]:
-    """The ``[stealth]`` comment and switch: off by default, on for ``--stealth``."""
-    if c.stealth:
-        return [
-            "# Requested with `--stealth`: Booley-authored cores live under .booley/cores/",
-            "# (outside the RTL repository) and commit messages with banned terms are rejected.",
-            "enabled = true",
-        ]
+    """The optional ``[stealth]`` table: emitted only for ``--stealth``."""
+    if not c.stealth:
+        return []
     return [
-        "# Off for a scaffolded project: this repo exists to exercise Booley, so the",
-        "# commit-message policy (which rejects messages naming protected terms and",
-        "# machine-attribution footers) would only get in the way of honest history. Set this",
-        "# to true if the repo grows into IP whose commit log must not reveal agent",
-        "# involvement (a missing key also means off).",
-        "enabled = false",
+        "",
+        "[stealth]",
+        "# Requested with `--stealth`: Booley-authored cores live under .booley/cores/",
+        "# (outside the RTL repository) and commit messages with banned terms are rejected.",
+        "enabled = true",
     ]
 
 
@@ -906,8 +901,6 @@ def _booley_toml(c: ScaffoldChoices) -> str:
         "",
         "[project]",
         f'name = "{c.name}"',
-        "",
-        "[stealth]",
         *_stealth_toml_lines(c),
         "",
         "[sandbox]",
@@ -1066,65 +1059,61 @@ def scaffold_files(c: ScaffoldChoices) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Hidden layout — what a default plain `booley init` left for an open scaffold
+# Hidden layout — stray `/.booley` exclusions and non-destructive `.booley/.git` refusal
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class _HiddenFootprint:
-    """The Stealth footprint an open scaffold removes: ``.booley/.git`` and exclusions."""
+    """The stray ``/.booley`` git exclusions an open scaffold removes."""
 
-    inner_repo: Path | None = None  # the empty inner repository's .git directory
     exclude_entries: tuple[str, ...] = ()  # `/.booley` lines in the honored info/exclude
 
     @property
     def present(self) -> bool:
-        return self.inner_repo is not None or bool(self.exclude_entries)
+        return bool(self.exclude_entries)
 
 
-def _inner_repo_has_history(booley_dir: Path) -> bool:
-    """True unless ``booley_dir`` is a standalone repository with no commits.
-
-    An unreadable or non-standalone repository counts as history: removing it
-    could destroy something this code cannot see.
-    """
-    if not is_standalone_git_repository(booley_dir):
+def _has_entry(path: Path) -> bool:
+    """Whether *path* names any directory entry (file, dir, symlink, or junction)."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
         return True
-    heads = run_git(booley_dir, "rev-list", "-n", "1", "--all")
-    return heads.returncode != 0 or bool(heads.stdout.strip())
+    return True
 
 
 def _inspect_hidden_footprint(
     ctx: InitContext, choices: ScaffoldChoices
 ) -> _HiddenFootprint | None:
-    """Find the footprint to remove, or ``None`` after refusing (nothing changed).
+    """Find stray exclusions to remove, or ``None`` after refusing (nothing changed).
 
-    ``--stealth`` keeps the hidden layout.
+    ``--stealth`` keeps the hidden layout. An open scaffold never deletes
+    ``.booley/.git`` (even when empty) and refuses with a non-destructive
+    diagnostic whenever it is present.
     """
     if choices.stealth:
         return _HiddenFootprint()
     booley_dir = ctx.project_root / BOOLEY_DIR_NAME
     exclude_entries = git_exclude_entries(ctx.project_root, (BOOLEY_DIR_NAME,))
     inner_git = booley_dir / ".git"
-    if not inner_git.exists() and not inner_git.is_symlink():
-        return _HiddenFootprint(None, exclude_entries)
-    if inner_git.is_symlink() or _inner_repo_has_history(booley_dir):
+    if _has_entry(inner_git):
         err(
-            f"{booley_dir} is its own git repository with history, so an open scaffold "
-            "would commit an embedded repository. Rerun with `--stealth` to keep the "
-            f"hidden layout, or move or remove {inner_git} and rerun."
+            f"{inner_git} is present, and Booley never deletes `.booley/.git` "
+            "automatically (even when it has no commits). Inspect it and either "
+            f"remove {inner_git} manually and rerun, or rerun with `--stealth` to "
+            "preserve the hidden layout."
         )
-        ctx.record("scaffold", "err", "inner repository has history")
+        ctx.record("scaffold", "err", "inner git repository present")
         return None
-    return _HiddenFootprint(inner_git, exclude_entries)
+    return _HiddenFootprint(exclude_entries)
 
 
 def _remove_hidden_footprint(ctx: InitContext, footprint: _HiddenFootprint) -> bool:
-    """Remove the footprint (inner repo first, so a failure keeps the exclusion); report each part."""
+    """Remove stray ``/.booley`` exclusions; report the change."""
     try:
-        if footprint.inner_repo is not None:
-            shutil.rmtree(footprint.inner_repo)
-            ok(f"removed empty inner git repository {footprint.inner_repo}")
         if footprint.exclude_entries:
             remove_git_excludes(ctx.project_root, footprint.exclude_entries)
             ok("removed /.booley from git info/exclude")
@@ -1136,8 +1125,6 @@ def _remove_hidden_footprint(ctx: InitContext, footprint: _HiddenFootprint) -> b
 
 
 def _report_hidden_footprint(footprint: _HiddenFootprint) -> None:
-    if footprint.inner_repo is not None:
-        warn(f"would remove empty inner git repository {footprint.inner_repo}")
     if footprint.exclude_entries:
         warn("would remove /.booley from git info/exclude")
 

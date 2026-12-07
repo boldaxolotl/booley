@@ -194,10 +194,9 @@ def test_default_combo_files_and_shapes() -> None:
 
     cfg = tomllib.loads(files[".booley/booley.toml"])
     assert cfg["project"]["name"] == "my_ip"
-    # Stealth is OFF in a scaffolded repo: it exists to exercise Booley, so
-    # the commit-msg hook would reject its own MCP tool name in subjects for no
-    # privacy gain.
-    assert cfg["stealth"] == {"enabled": False}
+    # Stealth is omitted in a default non-Stealth scaffold (missing key means off).
+    assert "stealth" not in cfg
+    assert "[stealth]" not in files[".booley/booley.toml"]
     # Target selection lives beside each Target in the .core file.
     assert cfg["flows"]["sim"] == {"trace_files": ["dump.vcd"]}
     assert cfg["flows"]["lint"] == {}
