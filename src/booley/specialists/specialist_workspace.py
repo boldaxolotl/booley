@@ -33,6 +33,18 @@ class MergeBaseSnapshot:
     paths: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class _SnapshotIsolation:
+    """Snapshot layout and category-isolation context shared across preparation steps."""
+
+    snapshot: WorkspaceSnapshot
+    relative_cwd: Path
+    category: str | None
+    category_files: dict[str, tuple[str, ...]] | None
+    scope: tuple[str, ...]
+    excluded_roots: tuple[Path, ...]
+
+
 def _run_git(args: list[str], cwd: Path, *, text: bool = True) -> str | bytes:
     """Run a bounded git plumbing command or fail with its diagnostic."""
     result = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=text)
@@ -164,8 +176,8 @@ def _project_category_paths(
     )
 
 
-def _normalize_merge_base_path(project_root: Path, raw_path: str) -> str:
-    """Validate and normalize one project-relative merge-base path."""
+def _normalize_merge_base_path(raw_path: str) -> str:
+    """Validate and lexically normalize one project-relative merge-base path."""
     if not raw_path or "\x00" in raw_path:
         raise ValueError(f"merge-base path escapes Project Root: {raw_path!r}")
     win = PureWindowsPath(raw_path)
@@ -173,48 +185,40 @@ def _normalize_merge_base_path(project_root: Path, raw_path: str) -> str:
     posix = PurePosixPath(cleaned)
     if win.drive or win.is_absolute() or posix.is_absolute() or ".." in posix.parts:
         raise ValueError(f"merge-base path escapes Project Root: {raw_path}")
-    root = project_root.resolve()
-    resolved = (root / cleaned).resolve()
-    if resolved == root or not resolved.is_relative_to(root):
+    parts = [part for part in posix.parts if part not in ("", ".")]
+    if not parts:
         raise ValueError(f"merge-base path escapes Project Root: {raw_path}")
-    return resolved.relative_to(root).as_posix()
+    return PurePosixPath(*parts).as_posix()
 
 
 def _authorize_merge_base_paths(
-    merge_base: MergeBaseSnapshot,
-    *,
-    real_root: Path,
-    relative_cwd: Path,
-    source_prefix: Path,
-    category: str | None,
-    category_files: dict[str, tuple[str, ...]] | None,
-    scope: tuple[str, ...],
-    excluded_roots: tuple[Path, ...],
+    merge_base: MergeBaseSnapshot, isolation: _SnapshotIsolation, source_prefix: Path
 ) -> dict[str, str]:
     """Validate category, scope, and excluded-root bounds before any Git read."""
+    real_root = isolation.snapshot.real_root
     excluded = [
         PurePosixPath(resolved.relative_to(real_root).as_posix())
-        for path in excluded_roots
+        for path in isolation.excluded_roots
         if (
             resolved := (path if path.is_absolute() else real_root / path).resolve()
         ).is_relative_to(real_root)
     ]
     opposite: set[str] = set()
     own: set[str] = set()
-    if category is not None:
-        assert category_files is not None
-        opposite = set(category_files["tb" if category == "rtl" else "rtl"])
-        own = set(category_files[category]) | set(scope)
+    if isolation.category is not None:
+        assert isolation.category_files is not None
+        opposite = set(isolation.category_files["tb" if isolation.category == "rtl" else "rtl"])
+        own = set(isolation.category_files[isolation.category]) | set(isolation.scope)
     authorized: dict[str, str] = {}
     for raw in merge_base.paths:
-        project_rel = _normalize_merge_base_path(merge_base.source_root, raw)
-        snapshot_rel = (relative_cwd / project_rel).as_posix()
-        if category is not None:
+        project_rel = _normalize_merge_base_path(raw)
+        snapshot_rel = (isolation.relative_cwd / project_rel).as_posix()
+        if isolation.category is not None:
             if snapshot_rel in opposite:
                 raise ValueError(f"merge-base path is opposite-category source: {project_rel}")
             if snapshot_rel not in own:
                 raise ValueError(
-                    f"merge-base path is not authorized for {category} review: {project_rel}"
+                    f"merge-base path is not authorized for {isolation.category} review: {project_rel}"
                 )
         snapshot_posix = PurePosixPath(snapshot_rel)
         if any(snapshot_posix.is_relative_to(root) for root in excluded):
@@ -267,33 +271,17 @@ def _exclude_snapshot_path(snapshot_root: Path, relative_dir: Path) -> None:
     )
 
 
-def _materialize_merge_base(
-    merge_base: MergeBaseSnapshot,
-    *,
-    snapshot_root: Path,
-    real_root: Path,
-    relative_cwd: Path,
-    category: str | None,
-    category_files: dict[str, tuple[str, ...]] | None,
-    scope: tuple[str, ...],
-    excluded_roots: tuple[Path, ...],
-) -> None:
+def _materialize_merge_base(merge_base: MergeBaseSnapshot, isolation: _SnapshotIsolation) -> None:
     """Materialize read-only merge-base copies for authorized in-scope paths."""
     if not merge_base.paths:
         return
     source_root = merge_base.source_root.resolve()
     source_repo_root = _git_root(source_root)
     authorized = _authorize_merge_base_paths(
-        merge_base,
-        real_root=real_root,
-        relative_cwd=relative_cwd,
-        source_prefix=source_root.relative_to(source_repo_root),
-        category=category,
-        category_files=category_files,
-        scope=scope,
-        excluded_roots=excluded_roots,
+        merge_base, isolation, source_root.relative_to(source_repo_root)
     )
-    merge_base_root = snapshot_root / relative_cwd / MERGE_BASE_DIR_NAME
+    snapshot_root = isolation.snapshot.snapshot_root
+    merge_base_root = snapshot_root / isolation.relative_cwd / MERGE_BASE_DIR_NAME
     if merge_base_root.exists() or merge_base_root.is_symlink():
         raise ValueError(
             f"merge-base destination already exists in snapshot: {MERGE_BASE_DIR_NAME}"
@@ -302,56 +290,38 @@ def _materialize_merge_base(
     if not blobs:
         return
     merge_base_root.mkdir()
-    resolved_base = merge_base_root.resolve()
     for source_rel, blob_sha in blobs:
         project_rel = authorized[source_rel]
         dest = merge_base_root / project_rel
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.parent.resolve().is_relative_to(resolved_base):
-            raise ValueError(f"merge-base destination escapes snapshot: {project_rel}")
-        if dest.exists() or dest.is_symlink():
+        if dest.exists():
             raise ValueError(f"merge-base file collision: {project_rel}")
         content = _run_git(["cat-file", "blob", blob_sha], source_repo_root, text=False)
         assert isinstance(content, bytes)
         dest.write_bytes(content)
         dest.chmod(0o444)
-    _exclude_snapshot_path(snapshot_root, relative_cwd / MERGE_BASE_DIR_NAME)
+    _exclude_snapshot_path(snapshot_root, isolation.relative_cwd / MERGE_BASE_DIR_NAME)
 
 
 def _prepare_snapshot_workspace(
-    snapshot: WorkspaceSnapshot,
-    *,
-    relative_cwd: Path,
-    category: str | None,
-    category_files: dict[str, tuple[str, ...]] | None,
-    scope: tuple[str, ...],
-    excluded_roots: tuple[Path, ...],
-    merge_base: MergeBaseSnapshot | None,
+    isolation: _SnapshotIsolation, merge_base: MergeBaseSnapshot | None
 ) -> None:
     """Populate, isolate, initialize Git, and optionally add read-only merge-base copies."""
+    snapshot = isolation.snapshot
     _populate_snapshot(snapshot.real_root, snapshot.snapshot_root)
-    if category is not None:
-        assert category_files is not None
+    if isolation.category is not None:
+        assert isolation.category_files is not None
         hide_opposite_sources(
             snapshot,
-            category,
-            category_files=category_files,
-            scope=scope,
-            excluded_roots=excluded_roots,
-            cwd=snapshot.snapshot_root / relative_cwd,
+            isolation.category,
+            category_files=isolation.category_files,
+            scope=isolation.scope,
+            excluded_roots=isolation.excluded_roots,
+            cwd=snapshot.snapshot_root / isolation.relative_cwd,
         )
     initialize_snapshot_git(snapshot.snapshot_root)
     if merge_base is not None:
-        _materialize_merge_base(
-            merge_base,
-            snapshot_root=snapshot.snapshot_root,
-            real_root=snapshot.real_root,
-            relative_cwd=relative_cwd,
-            category=category,
-            category_files=category_files,
-            scope=scope,
-            excluded_roots=excluded_roots,
-        )
+        _materialize_merge_base(merge_base, isolation)
 
 
 @contextmanager
@@ -384,13 +354,15 @@ def isolated_agent_workspace(
         snapshot_root.mkdir()
         snapshot = WorkspaceSnapshot(real_root, snapshot_root)
         _prepare_snapshot_workspace(
-            snapshot,
-            relative_cwd=relative_cwd,
-            category=category,
-            category_files=category_files,
-            scope=scope,
-            excluded_roots=excluded_roots,
-            merge_base=merge_base,
+            _SnapshotIsolation(
+                snapshot=snapshot,
+                relative_cwd=relative_cwd,
+                category=category,
+                category_files=category_files,
+                scope=scope,
+                excluded_roots=excluded_roots,
+            ),
+            merge_base,
         )
         old = str(real_root)
         new = str(snapshot.snapshot_root)

@@ -193,6 +193,31 @@ def test_review_runs_needed_reviews_in_the_export_and_keeps_every_run(
     assert run["run_id"] in {kept["run_id"] for kept in stored_runs(root, commit)}
 
 
+def test_review_older_commit_ignores_live_worktree_symlink_for_merge_base(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,
+) -> None:
+    from tests.conftest import symlink_or_skip
+
+    root = project_on_main(tmp_path, feature_flags, TABLE)
+    write(root / "rtl" / "a.sv", A_V2)
+    commit = commit_all(root, "Edit a")
+    outside = tmp_path / "outside.sv"
+    outside.write_text("// outside\n", encoding="utf-8", newline="\n")
+    (root / "rtl" / "a.sv").unlink()
+    symlink_or_skip(root / "rtl" / "a.sv", outside)
+    seen: list[tuple[Path, str, str | None, bool]] = []
+    agent.on_call = lambda params: seen.append(_capture_review_snapshot(params))
+
+    assert review(monkeypatch, root, commit) == 0
+
+    assert len(seen) == 1
+    _cwd, text, base_text, base_read_only = seen[0]
+    assert (text, base_text, base_read_only) == (A_V2, A_V1, True)
+
+
 @pytest.mark.parametrize(
     ("answer", "resolve", "exit_code", "introduced", "pre_existing", "outcome"),
     [
