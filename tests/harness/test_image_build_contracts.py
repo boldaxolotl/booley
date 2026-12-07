@@ -359,6 +359,7 @@ from booley.runtime.images import build_execution
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.images.image_build_contracts import expected_image_build_contracts
 from booley.runtime.images.image_identity import ImageMetadata
+from booley.runtime.images.image_provenance import LABEL_PAYLOAD_FINGERPRINT
 
 # DockerPort and TransactionBuildPort stand-ins: the logic above them under test is planning and
 # preparing the hybrid image graph from an installed wheel.
@@ -381,10 +382,27 @@ class Docker:
     def tag(self, source, target): self.images[target] = self.images[source]
     def remove_tag(self, ref): self.images.pop(ref, None)
 
+def _node_labels(node):
+    labels = {
+        lifecycle.LABEL_SCHEMA: node.payload.schema,
+        lifecycle.LABEL_VERSION: node.payload.version,
+        lifecycle.LABEL_RECIPE_FINGERPRINT: node.build.recipe_fingerprint,
+    }
+    if node.payload.fingerprint: labels[LABEL_PAYLOAD_FINGERPRINT] = node.payload.fingerprint
+    if node.role is not None: labels[lifecycle.LABEL_ARTIFACT_ROLE] = node.role.value
+    if node.effective_inputs is not None: labels[lifecycle.LABEL_EFFECTIVE_INPUTS] = node.effective_inputs
+    if node.wheel_source_fingerprint is not None: labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
+    if node.runtime_base_contract is not None: labels[lifecycle.LABEL_RUNTIME_BASE_CONTRACT] = node.runtime_base_contract
+    if node.standard_substrate_contract is not None: labels[lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT] = node.standard_substrate_contract
+    if node.logical_selection_fingerprint is not None: labels[lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT] = node.logical_selection_fingerprint
+    if node.build.parent_artifact: labels[lifecycle.LABEL_PARENT_ARTIFACT] = node.build.parent_artifact
+    elif node.parent is not None: labels[lifecycle.LABEL_PARENT_ARTIFACT] = ""
+    return labels
+
 class Builder:
     def __init__(self, docker): self.docker = docker
     def prepare(self, node, *, candidate_reference, parent_reference):
-        labels = dict(node.expected_labels)
+        labels = _node_labels(node)
         if node.acquisition_policy is lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             labels.update({
                 lifecycle.LABEL_BUILD_ORIGIN: "registry",

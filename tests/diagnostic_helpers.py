@@ -99,7 +99,7 @@ class _Rec:
 
 
 def _issued_runtime_state(tmp_path: Path):
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     image = "sha256:" + "a" * 64
     issuance = runtime_spec.Issuance(

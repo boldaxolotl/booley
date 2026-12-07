@@ -24,17 +24,17 @@ from booley.presentation.terminal_table import render_table
 from booley.projects import cli as project_inventory_cli
 from booley.projects import image_keepers as project_image_keepers
 from booley.projects import inventory as project_inventory
-from booley.runtime import (
+from booley.runtime import host_install
+from booley.runtime.images import image_lifecycle, project_image
+from booley.runtime.lifecycle_lock import LifecycleLockError
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import (
     devcontainer,
-    host_install,
     issuance_invalidation,
     session_issuance,
     session_runtime,
 )
-from booley.runtime import image_keepers as runtime_image_keepers
-from booley.runtime.images import image_lifecycle, project_image
-from booley.runtime.lifecycle_lock import LifecycleLockError
-from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import image_keepers as runtime_image_keepers
 from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place
@@ -142,10 +142,8 @@ def test_forget_output_omits_keeper_and_keeps_schema_v1(
     assert project_inventory.project_inventory() == ()
 
 
-def test_prune_keepers_subcommand_is_removed(
-    docker: FakeDocker, capsys: pytest.CaptureFixture[str]
-) -> None:
-    del docker
+@pytest.mark.usefixtures("docker")
+def test_prune_keepers_subcommand_is_removed(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         _cli("projects", "prune-keepers")
     assert caught.value.code == 2
@@ -334,15 +332,19 @@ def test_purge_accepts_a_forgotten_root_unless_a_grant_holds_it(
     assert _session_files_remain(str(deleted)) is grant
 
 
+@pytest.mark.parametrize("owned_image", [False, True], ids=["no-owned", "with-owned"])
 def test_forget_reports_leftover_listing_failure_after_forgetting(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], owned_image: bool
 ) -> None:
     project = _remember(tmp_path)
+    if owned_image:
+        image_lifecycle.OwnedImages(project).record({}, (_B,))
     docker.answer("image", "ls", "--all", code=1, stderr="daemon went away")
 
     assert _cli("projects", "forget", str(project)) == 2
 
     error = capsys.readouterr().err
+    assert f"forgot {project.resolve()}" in error
     assert "could not list its leftover Docker resources" in error
     assert "daemon went away" in error
     assert project_inventory.project_inventory() == ()
@@ -449,14 +451,11 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     assert session_issuance.validate(project, spec, path).image_id == _A
 
 
+@pytest.mark.usefixtures("docker")
 def test_main_wires_the_keeper_service_into_forget_and_prune(
-    tmp_path: Path,
-    docker: FakeDocker,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """`booley.main` hands host cleanup operations to `projects` (#1112)."""
-    del docker
     monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     # `main` refuses a host without a Booley install; the test host has none, and the install
     # check reads the host's real directories, which the shared fake does not cover.

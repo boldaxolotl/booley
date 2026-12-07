@@ -40,8 +40,8 @@ _ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(_ROOT / "src"))
 
 from booley.core.boundary import as_dict
+from booley.dev_support.dockerfile_syntax import Instruction, logical_instructions
 from booley.runtime.images.docker_base_contract import RemoteImage, resolve_labeled_image_remote
-from booley.runtime.images.dockerfile_syntax import Instruction, logical_instructions
 from booley.runtime.images.image_provenance import ImageProvenanceError, resolve_recipe_fingerprint
 
 STAGE = "riscv-tooling"

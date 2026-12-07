@@ -23,8 +23,8 @@ from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
 from booley.runtime import auth_token, paths
-from booley.runtime import devcontainer as dc
-from booley.runtime import incontainer_setup as reg
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import incontainer_setup as reg
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
@@ -1926,3 +1926,18 @@ def test_post_signin_applies_claude_first_run_settings_without_overwriting_exist
     assert incontainer_t3.main(["post-signin"]) == 1
     assert "error:" in capsys.readouterr().err
     assert reg.claude_config_path(home).read_bytes() == b"{not json"
+
+
+def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from booley.runtime import session
+
+    def fail_start_dir() -> Path:
+        raise AssertionError("start directory must not be resolved when UI is skipped or off")
+
+    monkeypatch.delenv(reg.NO_UI_ENV, raising=False)
+    assert session.start_incontainer_ui(fail_start_dir, ()) == "t3:skipped dashboard:skipped"
+
+    monkeypatch.setenv(reg.NO_UI_ENV, "1")
+    assert session.start_incontainer_ui(fail_start_dir, ("claude",)) == "t3:off dashboard:off"

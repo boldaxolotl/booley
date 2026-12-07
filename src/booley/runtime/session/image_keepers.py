@@ -9,12 +9,12 @@ from pathlib import Path
 from booley.core.private_store import ProjectStoreEntry
 from booley.projects import inventory
 from booley.projects.image_keepers import Leftover, PurgeResult, StampPrune
-from booley.runtime import project_resources
 from booley.runtime.images import sweep_absent_owned_images
-from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
-from booley.runtime.path_absence import path_is_gone
-from booley.runtime.session_issuance import invalidate_project, stamp_store
+from booley.runtime.session import project_resources
+from booley.runtime.session.issuance_invalidation import shared_recovery_blocks_command
+from booley.runtime.session.path_absence import path_is_gone
+from booley.runtime.session.session_issuance import invalidate_project, stamp_store
 
 logger = logging.getLogger(__name__)
 
@@ -47,12 +47,21 @@ def forget_project(project: Path, *, purge: bool = False) -> tuple[Path, PurgeRe
                 with inventory.locked_protected_roots() as roots:
                     sweep_absent_owned_images(roots())
                 return forgotten, purged
-            from booley.runtime.images import TAG_RETAINED, cleanup_owned_images
+            from booley.runtime.images import (
+                TAG_RETAINED,
+                ImageLifecycleError,
+                cleanup_owned_images,
+            )
 
-            for line in cleanup_owned_images(forgotten):
-                # A still-tagged image is already in forget's leftover table.
-                if not line.endswith(TAG_RETAINED):
-                    logger.warning("forget image cleanup: %s", line)
+            try:
+                retained_images = cleanup_owned_images(forgotten)
+            except ImageLifecycleError as exc:
+                logger.warning("forget image cleanup deferred: %s", exc)
+            else:
+                for line in retained_images:
+                    # A still-tagged image is already in forget's leftover table.
+                    if not line.endswith(TAG_RETAINED):
+                        logger.warning("forget image cleanup: %s", line)
     except (RuntimeError, OSError) as exc:
         raise inventory.ProjectInventoryError(str(exc)) from exc
     return forgotten, None

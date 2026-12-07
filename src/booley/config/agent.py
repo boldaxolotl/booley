@@ -750,7 +750,7 @@ def _read_toml(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _parse_sandbox_config(data: dict) -> SandboxConfig:
+def parse_sandbox_config(data: dict) -> SandboxConfig:
     """Parse [sandbox] from booley.toml (single container memory limit).
 
     Legacy pre-ADR-0028 memory tier knobs are warned about and ignored; the
@@ -829,7 +829,7 @@ def load_agent_settings(project_root: Path, *, booley_dir: Path | None = None) -
     if data is not None:
         try:
             sandbox = replace(
-                _parse_sandbox_config(data), image=project_sandbox_image(project_root)
+                parse_sandbox_config(data), image=project_sandbox_image(project_root)
             )
             settings = replace(settings, sandbox=sandbox)
         except (OSError, KeyError, TypeError, ValueError) as e:

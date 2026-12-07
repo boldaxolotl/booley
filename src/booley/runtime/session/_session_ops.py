@@ -18,21 +18,22 @@ from booley.core import docker_cli
 from booley.core.boundary import require_str_value
 from booley.core.differences import format_differences
 from booley.core.sharing_retry import read_file_bytes
-from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import runtime_context, sandbox_apply, session_admission, session_argv
-from booley.runtime import session_issuance as runtime_spec
+from booley.runtime import runtime_context, sandbox_apply
 from booley.runtime.platform_paths import (
     docker_mount_path,
     host_path_from_docker_mount,
     run_captured_bounded,
 )
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_admission, session_argv
+from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session_errors import SessionError
 
 if TYPE_CHECKING:
     from booley.eda.provisioning.authority import LicenseProfile
-    from booley.runtime.session_admission import Sandbox
-    from booley.runtime.session_issuance import Issuance
+    from booley.runtime.session.session_admission import Sandbox
+    from booley.runtime.session.session_issuance import Issuance
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +140,7 @@ def load_spec(workspace: Path) -> dict[str, Any]:
 
 def stale_image_advice(workspace: Path) -> str:
     """Steps that restart the live Sandbox on the image just built."""
-    return sandbox_apply.apply_steps(managed=sandbox_apply.image_is_managed(workspace))
+    return sandbox_apply.apply_steps(managed=session_admission.image_is_managed(workspace))
 
 
 def run_argv(
@@ -502,7 +503,7 @@ def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
         # A stamp that is merely absent (withdrawn by an EDA Grant change) is what
         # refresh repairs; a corrupt or misnamed one still needs the reseed workflow.
         refreshable = runtime_spec.stamp_is_absent(workspace)
-    managed = sandbox_apply.image_is_managed(workspace)
+    managed = session_admission.image_is_managed(workspace)
     prefix = "" if managed else "rebuild/pull the selected external image, then "
     if not refreshable:
         prefix = _misnamed_stamp_prefix(workspace) + prefix

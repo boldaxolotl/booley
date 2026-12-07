@@ -23,6 +23,7 @@ import pytest
 from booley.audit import design_size, eda_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.agent import AgentSettings
+from booley.core import sandbox_layout
 from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
@@ -41,20 +42,18 @@ from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
-from booley.runtime import (
-    auth_token,
-    doctor_stamp,
-    incontainer_setup,
-    issuance_invalidation,
-    project_gitignore,
-    sandbox_apply,
-    session_runtime,
-)
-from booley.runtime import devcontainer as dc
+from booley.runtime import auth_token, doctor_stamp, project_gitignore, sandbox_apply
 from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import (
+    incontainer_setup,
+    issuance_invalidation,
+    session_admission,
+    session_runtime,
+)
 from booley.targets.catalog import TargetCatalog
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import (
@@ -252,7 +251,7 @@ def test_doctor_default_reports_unsafe_private_store_as_flow_failure(
     issuance_invalidation.cancel(str(tmp_path.resolve()))
     booley_config = config_root / "booley"
     booley_config.chmod(0o755)
-    monkeypatch.setattr(doctor.session_runtime, "up_without_recovery", real_up)
+    monkeypatch.setattr(session_runtime, "up_without_recovery", real_up)
 
     result = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
 
@@ -664,10 +663,10 @@ def _sandbox_boundaries(monkeypatch, venue: str) -> tuple[list[Path], list[Path]
     def start(project_root):
         started.append(project_root)
         if venue == "start-failure":
-            raise doctor.session_runtime.SessionError("sandbox did not start")
+            raise session_runtime.SessionError("sandbox did not start")
         return "booley-session-test"
 
-    runtime = doctor.session_runtime
+    runtime = session_runtime
     monkeypatch.setattr(runtime, "up_without_recovery", start)  # boundary: starts the container
     # Records which Project Root Doctor asks Docker about; Doctor's fakes answer no inventory.
     monkeypatch.setattr(runtime, "resolve_running_sandbox", inspected.append)
@@ -941,9 +940,9 @@ def test_doctor_deep_runs_first_config_without_dry_run(tmp_path, monkeypatch):
     calls = patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     _deep_synth_writes_complete_report(monkeypatch, booley_dir)
     starts: list[Path] = []
-    issue_session = doctor.session_runtime.up_without_recovery
+    issue_session = session_runtime.up_without_recovery
     monkeypatch.setattr(
-        doctor.session_runtime,
+        session_runtime,
         "up_without_recovery",
         lambda root: starts.append(root) or issue_session(root),
     )
@@ -1076,7 +1075,7 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
 
 @pytest.mark.parametrize("row", ["inside", "host", "unresolved"])
 def test_sandbox_mcp_server_check_runs_only_inside_sandbox(row, tmp_path, monkeypatch, capsys):
-    from booley.runtime import incontainer_setup
+    from booley.runtime.session import incontainer_setup
 
     runtime_setup(tmp_path, monkeypatch, inside=row != "host")
     monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
@@ -1190,7 +1189,7 @@ def test_deep_check_outcomes_are_graded_per_target(tmp_path, monkeypatch, capsys
     )
     _deep_synth_writes_complete_report(monkeypatch, booley_dir)
     if mounted:
-        monkeypatch.setattr(doctor.dc, "BOOLEY_DIR_TARGET", booley_dir.as_posix())
+        monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", booley_dir.as_posix())
 
     def answer(argv, _env):
         target = _flow_argv_target(argv)
@@ -1252,9 +1251,9 @@ def test_doctor_deep_fails_hard_when_issued_runtime_cannot_start(
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
     def fail_up(_root):
-        raise doctor.session_runtime.SessionError(error)
+        raise session_runtime.SessionError(error)
 
-    monkeypatch.setattr(doctor.session_runtime, "up_without_recovery", fail_up)
+    monkeypatch.setattr(session_runtime, "up_without_recovery", fail_up)
 
     result = run_doctor(tmp_path, deep=True)
 
@@ -2256,7 +2255,7 @@ def _staleness_run(
         _write_project_dockerfile(tmp_path, dockerfile_mtime)
     if bakes is not None:
         monkeypatch.setattr(image_inspection, "compare_issued_build", lambda *_a, **_k: bakes)
-    monkeypatch.setattr(sandbox_apply, "image_is_managed", lambda _root: managed)
+    monkeypatch.setattr(session_admission, "image_is_managed", lambda _root: managed)
     return run_doctor(tmp_path)
 
 
@@ -4263,7 +4262,7 @@ def test_containment_report_alias_and_symlinks(tmp_path, monkeypatch):
     root, alias = tmp_path / "selected", tmp_path / "alias"
     for directory in (root, alias):
         (directory / "reports").mkdir(parents=True)
-    monkeypatch.setattr(doctor.dc, "BOOLEY_DIR_TARGET", root.as_posix())
+    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", root.as_posix())
     original = Path.samefile
     calls = []
 
@@ -4303,7 +4302,7 @@ def test_containment_report_rebased_alias_child_symlink(tmp_path, monkeypatch):
     monkeypatch.setattr(
         Path, "samefile", lambda p, q: {p, Path(q)} == {root, alias} or original(p, q)
     )
-    monkeypatch.setattr(doctor.dc, "BOOLEY_DIR_TARGET", root.as_posix())
+    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", root.as_posix())
     project = SimpleNamespace(booley_dir=root, project_root=tmp_path)
 
     def hint(path):
@@ -4557,7 +4556,7 @@ def test_seed_mount_policy_unavailable_fails_without_comparing(tmp_path, monkeyp
 
 
 def _assert_unavailable_policy_fails_without_comparing(tmp_path, monkeypatch, damage):
-    from booley.runtime import inspection
+    from booley.runtime.session import inspection
 
     data = _seed_mount_policy_project(tmp_path, monkeypatch, "claude", "subscription")
     if damage == "non-default-ambiguous-seed":
@@ -4597,7 +4596,7 @@ def _assert_unavailable_policy_fails_without_comparing(tmp_path, monkeypatch, da
 
 @pytest.mark.parametrize("app", ["none", "unknown"])
 def test_seed_mount_policy_no_app_does_not_inspect_invalid_policy(tmp_path, monkeypatch, app):
-    from booley.runtime import inspection
+    from booley.runtime.session import inspection
 
     data = _seed_mount_policy_project(tmp_path, monkeypatch, "claude", "invalid")
     spec = {"remoteEnv": {"BOOLEY_AGENT_APP": app}}
@@ -4613,7 +4612,7 @@ def test_seed_mount_policy_no_app_does_not_inspect_invalid_policy(tmp_path, monk
 
 @pytest.mark.parametrize("policy", ["subscription", "api_key"])
 def test_seed_mount_policy_state_partitions_belong_to_same_project(tmp_path, monkeypatch, policy):
-    from booley.runtime import inspection
+    from booley.runtime.session import inspection
 
     own = dc.state_volume_name("claude", dc.canonical_project_id(tmp_path), policy)
     foreign = "booley-claude-state-foreign-project"
@@ -6157,7 +6156,7 @@ def test_doctor_checks_the_pinned_t3_code_version(
 
 
 def test_a_missing_t3_binary_fails_the_install_check(tmp_path: Path) -> None:
-    from booley.runtime import t3_inspection
+    from booley.runtime.session import t3_inspection
 
     command = [str(tmp_path / "t3"), "--version"]
     (finding,) = t3_inspection.inspect_install(command, lambda: "steps").findings

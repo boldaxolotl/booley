@@ -279,7 +279,7 @@ def sealed_host(trusted_validator):
 
 
 def _issue_spec(clean_env, app, policy) -> dict:
-    from booley.runtime import session_issuance
+    from booley.runtime.session import session_issuance
 
     root = clean_env / "project"
     project_data = root / ".booley"
@@ -350,7 +350,7 @@ def test_workspace_id_is_forwarded_as_a_host_reference_only_under_api_key(
 )
 @pytest.mark.usefixtures("sealed_host")
 def test_malformed_workspace_id_refuses_issuance_naming_it(clean_env, monkeypatch, value):
-    from booley.runtime.session_issuance import RuntimeSpecError
+    from booley.runtime.session.session_issuance import RuntimeSpecError
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
     monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", value)
@@ -538,8 +538,8 @@ async def test_registrar_and_child_policy_matrix(
     clean_env, monkeypatch, app, policy, key, stored, login
 ):
     """Registrar results and captured native child env cannot bypass pinned billing."""
-    from booley.runtime import incontainer_setup
     from booley.runtime.agents import _claude_backend
+    from booley.runtime.session import incontainer_setup
 
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
     pin_venue(monkeypatch, inside=False)

@@ -3,7 +3,8 @@
 from pathlib import Path
 from unittest.mock import Mock
 
-from booley.runtime import image_keepers, images
+from booley.runtime import images
+from booley.runtime.session import image_keepers
 
 
 def test_forget_cleans_images_of_the_forgotten_root(tmp_path: Path, monkeypatch, caplog):

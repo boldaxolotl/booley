@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from booley.harness.setup.common import err, hint, info, warn
 from booley.runtime.images import (
     DockerBuildPlan,
@@ -16,7 +18,7 @@ from booley.runtime.images import (
     reconcile_project,
 )
 from booley.runtime.images import host_capacity_requests as _host_capacity_requests
-from booley.runtime.project_resources import own_tag_snapshot, record_superseded_images
+from booley.runtime.session import own_tag_snapshot, record_superseded_images
 
 _HARNESS_REPORTER = ImageBuildReporter(info=info, warning=warn, err=err, hint=hint)
 
@@ -32,11 +34,19 @@ def plan(scope: ProjectImageScope, *, intent: Intent = Intent.ENSURE) -> Lifecyc
 
 
 def reconcile(
-    intent: Intent, *, verbose: bool = False, capacity_plan: DockerBuildPlan | None = None
+    intent: Intent,
+    *,
+    verbose: bool = False,
+    capacity_plan: DockerBuildPlan | None = None,
+    source_checkout: Path | None = None,
 ) -> LifecycleResult:
     """Plan, prepare, and commit the host chain under the installation's artifact policy."""
     return reconcile_host(
-        intent, verbose=verbose, capacity_plan=capacity_plan, reporter=_HARNESS_REPORTER
+        intent,
+        verbose=verbose,
+        capacity_plan=capacity_plan,
+        reporter=_HARNESS_REPORTER,
+        source_checkout=source_checkout,
     )
 
 

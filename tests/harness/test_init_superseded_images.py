@@ -9,8 +9,8 @@ import pytest
 from booley.config.sandbox import project_image_name
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime import project_resources
 from booley.runtime.images import image_lifecycle as lifecycle
+from booley.runtime.session import project_resources
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 
 

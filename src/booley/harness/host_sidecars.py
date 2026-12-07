@@ -27,7 +27,7 @@ from booley.core.boundary import (
 from booley.core.differences import format_differences
 from booley.core.egress_modes import EGRESS_MODES
 from booley.runtime import host_docker as legacy
-from booley.runtime.devcontainer import PROXY_PORT
+from booley.runtime.host_docker import PROXY_PORT
 from booley.runtime.images import (
     BuildEstimateClass,
     DockerBuildPlan,

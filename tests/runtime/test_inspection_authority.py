@@ -18,10 +18,10 @@ from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
 from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import authority
-from booley.runtime import devcontainer as dc
-from booley.runtime import inspection, session_issuance
 from booley.runtime.images import image_identity
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import inspection, session_issuance
 
 
 @pytest.fixture(autouse=True)

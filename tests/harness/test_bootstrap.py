@@ -15,13 +15,13 @@ import pytest
 from booley.config.host_config import HostConfigError, SandboxHostPolicy
 from booley.harness import bootstrap, bootstrap_cli, init_cmd
 from booley.harness.setup.skills import HostSkillReconciliation
-from booley.runtime import issuance_invalidation
 from booley.runtime.images.docker_capacity import (
     BuildEstimateClass,
     DockerBuildRequest,
     DockerCapacityError,
 )
 from booley.runtime.images.image_lifecycle import ImageCleanup, Intent, LifecycleResult, Status
+from booley.runtime.session import issuance_invalidation
 from booley.runtime.skill_links import Outcome, SkillLinkEvent, SkillLinkReport
 from tests.conftest import require_symlinks
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
@@ -56,7 +56,9 @@ def _prepare_empty_invalidation_store(config_root: Path, project: Path) -> Path:
     return config_root / "booley"
 
 
-def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+def _wire_current(
+    monkeypatch: pytest.MonkeyPatch, *, image_kwargs: list[dict[str, object]] | None = None
+) -> list[str]:
     """Fake each collaborator as current so the real steps run; return the consulted ones."""
     calls: list[str] = []
     set_importable(monkeypatch, ensurepip=True)
@@ -102,9 +104,14 @@ def _wire_current(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         lambda _source: SimpleNamespace(error=None, pending=False),
     )
     base = LifecycleResult("booley-sandbox", "sha256:base", Status.CURRENT)
-    monkeypatch.setattr(
-        bootstrap, "reconcile_images", lambda *_args, **_kwargs: calls.append("base-image") or base
-    )
+
+    def _reconcile_images(*_args, **kwargs):
+        calls.append("base-image")
+        if image_kwargs is not None:
+            image_kwargs.append(kwargs)
+        return base
+
+    monkeypatch.setattr(bootstrap, "reconcile_images", _reconcile_images)
     monkeypatch.setattr(
         bootstrap.host_sidecars,
         "reconcile_sidecars",
@@ -630,9 +637,16 @@ def test_public_adapter_recovers_before_registering_installation(
     assert "Recovered interrupted Sandbox host state" in capsys.readouterr().out
 
 
-def test_public_adapter_rejects_update_in_check_only(capsys):
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"update": True}, id="update"),
+        pytest.param({"source_checkout": Path("candidate-src")}, id="source-checkout"),
+    ],
+)
+def test_public_adapter_rejects_update_in_check_only(capsys, extra):
     status = bootstrap_cli.run_bootstrap(
-        SimpleNamespace(force=False, check_only=True, verbose=False, update=True)
+        SimpleNamespace(force=False, check_only=True, verbose=False, **extra)
     )
 
     assert status == 2
@@ -1266,10 +1280,13 @@ def test_cli_bootstrap_registers_persistent_wheel_venv(tmp_path, monkeypatch, up
     monkeypatch.setattr(
         issuance_invalidation, "shared_recovery_blocks_command", lambda **_kwargs: False
     )
+    reconcile_kwargs: list[dict[str, object]] = []
     monkeypatch.setattr(
         bootstrap_cli,
         "reconcile_bootstrap",
-        lambda intent, **_kwargs: bootstrap.BootstrapResult(intent, ()),
+        lambda intent, **kwargs: (
+            reconcile_kwargs.append(kwargs) or bootstrap.BootstrapResult(intent, ())
+        ),
     )
     if update:
         from dataclasses import replace
@@ -1278,9 +1295,24 @@ def test_cli_bootstrap_registers_persistent_wheel_venv(tmp_path, monkeypatch, up
         host_install._write_identity(
             replace(identity, revision="old"), host_install.host_installation_path()
         )
-    assert bootstrap_cli.run_bootstrap(SimpleNamespace(update=update)) == 0
+    checkout = tmp_path / "src"
+    assert (
+        bootstrap_cli.run_bootstrap(SimpleNamespace(update=update, source_checkout=checkout)) == 0
+    )
+    assert reconcile_kwargs[-1].get("source_checkout") == checkout
+    assert bootstrap_cli.run_bootstrap(SimpleNamespace(update=update, source_checkout="")) == 2
     assert host_install.load_host_installation() == identity
     assert host_install.host_install_error(source) is None
+
+
+def test_reconcile_bootstrap_forwards_source_checkout_to_image_reconcile(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    image_kwargs: list[dict[str, object]] = []
+    _wire_current(monkeypatch, image_kwargs=image_kwargs)
+    result = bootstrap.reconcile_bootstrap(Intent.ENSURE, source_checkout=tmp_path)
+    assert result.exit_status == 0
+    assert image_kwargs == [{"verbose": False, "capacity_plan": None, "source_checkout": tmp_path}]
 
 
 @pytest.mark.parametrize("intent", [Intent.CHECK, Intent.ENSURE])
@@ -1640,7 +1672,7 @@ def test_check_only_pending_recovery_lists_resources_without_recovering(
 
 
 def test_check_only_recovery_error_preserves_other_findings(monkeypatch, tmp_path, capsys):
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     _inspection_environment(monkeypatch, tmp_path)
 

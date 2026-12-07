@@ -20,19 +20,24 @@ from booley.config.sandbox import project_sandbox_image
 from booley.core import docker_cli
 from booley.core.boundary import BoundaryError
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
-from booley.runtime import _session_ops as ops
-from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import incontainer_setup, license_relay, session_admission, session_argv
-from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.images import IdentityStatus, compare_issued_build, compare_issued_image
 from booley.runtime.project_prepare import find_post_setup_hook
-from booley.runtime.sandbox_apply import apply_steps, image_is_managed
+from booley.runtime.sandbox_apply import apply_steps
+from booley.runtime.session import _session_ops as ops
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import (
+    incontainer_setup,
+    license_relay,
+    session_admission,
+    session_argv,
+)
+from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session_errors import SessionError
 
 if TYPE_CHECKING:
     from booley.eda.provisioning.licensing.flexnet_docker import RelayResources
-    from booley.runtime.session_admission import Sandbox
+    from booley.runtime.session.session_admission import Sandbox
 
 logger = logging.getLogger(__name__)
 
@@ -254,7 +259,7 @@ def _park_session_for_rebuild(
     if request.profile is not None:
         raise SessionError(
             "`booley session up --rebuild` cannot preserve a licensed relay topology; "
-            "instead, " + apply_steps(managed=image_is_managed(workspace))
+            "instead, " + apply_steps(managed=session_admission.image_is_managed(workspace))
         )
     backup = f"{name}{idk.REFRESH_BACKUP_SUFFIX}"
     if idk.container_exists(backup):

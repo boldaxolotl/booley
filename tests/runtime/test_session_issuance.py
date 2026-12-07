@@ -53,19 +53,19 @@ from booley.harness import booley, eda_grants, init_cmd
 
 # private: see `_HeldImages`.
 from booley.harness.session_refresh import _RuntimeImages
-from booley.runtime import (
-    auth_token,
+from booley.runtime import auth_token
+from booley.runtime import host_docker as idk
+from booley.runtime.images import project_image
+from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import (
     inspection,
     issuance_invalidation,
     session_argv,
     session_refresh,
     session_runtime,
 )
-from booley.runtime import devcontainer as dc
-from booley.runtime import host_docker as idk
-from booley.runtime import session_issuance as runtime_spec
-from booley.runtime.images import project_image
-from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.session import session_issuance as runtime_spec
 
 # Issuance fixtures replace PATH with a synthetic launcher directory.
 _HOST_PATH = os.environ.get("PATH", os.defpath)
@@ -347,17 +347,11 @@ def _skill_mounts_enabled(project: Path, tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize(
-    ("operation", "paused_at", "change", "match"),
+    ("operation", "change", "match"),
     [
-        pytest.param(
-            "preview",
-            "sha256:image",
-            "agent-config",
-            "not in the Project.s Agent CLIs",
-            id="seal-time",
-        ),
-        pytest.param("issue", "sha256:image", "egress", "egress mode", id="persist-egress"),
-        pytest.param("issue", "sha256:image", "skill", "generated bind source", id="persist-bind"),
+        pytest.param("preview", "agent-config", "not in the Project.s Agent CLIs", id="seal-time"),
+        pytest.param("issue", "egress", "egress mode", id="persist-egress"),
+        pytest.param("issue", "skill", "generated bind source", id="persist-bind"),
     ],
 )
 def test_issuance_revalidates_what_changed_while_it_ran(
@@ -366,13 +360,12 @@ def test_issuance_revalidates_what_changed_while_it_ran(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
-    paused_at: str,
     change: str,
     match: str,
 ) -> None:
     project = issuable_project
     skill = _skill_mounts_enabled(project, tmp_path, monkeypatch)
-    docker.pause_after("image", "inspect", paused_at)
+    docker.pause_after("image", "inspect", "sha256:image")
     ask = runtime_spec.IssuanceRequest(project, None, agent_app="claude")
     run = runtime_spec.preview_issuance if operation == "preview" else runtime_spec.issue
     errors: list[BaseException] = []
@@ -2238,7 +2231,7 @@ def test_real_git_issued_environment_preserves_host_identity(issued) -> None:
         HOME=str(project.parent),
         GIT_CONFIG_GLOBAL=str(project.parent / "global.gitconfig"),
         GIT_CONFIG_NOSYSTEM="1",
-        PYTHONPATH=str(Path(dc.__file__).resolve().parents[2]),
+        PYTHONPATH=str(Path(dc.__file__).resolve().parents[3]),
     )
 
     def git(*args, env=environment):

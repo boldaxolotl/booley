@@ -10,9 +10,9 @@ import pytest
 from booley.fusesoc.stealth_cores import PROJECTED_CORE_GLOB
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
-from booley.runtime import session_refresh as runtime_refresh
 from booley.runtime.lifecycle_lock import LifecycleLockError
-from booley.runtime.session_runtime import SessionError
+from booley.runtime.session import session_refresh as runtime_refresh
+from booley.runtime.session.session_runtime import SessionError
 from tests.harness import test_init_rerun as init_fixtures
 from tests.subprocess_budget import run_bounded_child
 
@@ -31,7 +31,7 @@ def _refresh(root: Path) -> runtime_refresh.RefreshResult:
     """Run Session refresh with the runtime (Docker) half replaced by a fixed outcome."""
     image = runtime_refresh.RefreshImage("sha256:fresh", "payload", None, False)
     outcome = runtime_refresh.RefreshResult(image, "kept", None, "container-1")
-    with patch.object(harness_refresh.runtime_refresh, "refresh", return_value=outcome):
+    with patch.object(harness_refresh.session, "refresh", return_value=outcome):
         return harness_refresh.refresh(root)
 
 

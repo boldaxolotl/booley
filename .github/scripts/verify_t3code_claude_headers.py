@@ -44,8 +44,8 @@ from verify_t3code_runtime import (
     wait_until_ready,
 )
 
-from booley.runtime.incontainer_setup import claude_config_path, upsert_claude
 from booley.runtime.mcp_config import CHECKOUT_HEADER, HTTP_PORT_ENV, T3_THREAD_HEADER
+from booley.runtime.session.incontainer_setup import claude_config_path, upsert_claude
 
 _MODEL = "claude-haiku-5-5"
 _THREAD_TIMEOUT_S = 300

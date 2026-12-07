@@ -21,8 +21,8 @@ import pytest
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 
-from booley.runtime.images import dockerfile_syntax
-from booley.runtime.images.dockerfile_syntax import logical_instructions
+from booley.dev_support import dockerfile_syntax
+from booley.dev_support.dockerfile_syntax import logical_instructions
 
 _DOCKER_DIR = Path("src/booley/data/docker")
 _BASE_DOCKERFILE = _DOCKER_DIR / "Dockerfile.base"
@@ -145,7 +145,7 @@ def test_claude_code_mcp_limits_outlast_booley_wait_windows() -> None:
     server-side wait (inline wait and the booley_poll ``wait_seconds`` cap).
     """
     from booley.mcp import catalog, server
-    from booley.runtime import incontainer_setup
+    from booley.runtime.session import incontainer_setup
 
     longest_wait_ms = 1000 * max(
         server._DEFAULT_JOB_INLINE_WAIT_SECONDS,

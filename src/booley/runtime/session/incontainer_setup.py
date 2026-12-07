@@ -71,7 +71,7 @@ from booley.core.sandbox_layout import (
     T3_BROWSER_VERSION_RECORD,
     T3_POLICY_TARGET,
 )
-from booley.runtime import auth_token
+from booley.runtime import auth_token, runtime_context
 from booley.runtime.mcp_config import (
     CLAUDE_CALLER_HEADERS,
     DEVELOPER_AGENT_ENV,
@@ -85,7 +85,6 @@ from booley.runtime.mcp_config import (
     http_port,
 )
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.runtime_context import in_hand_written_sandbox
 
 MCP_SERVER_NAME = "booley"
 _TOOL_TIMEOUT_SEC = 7200
@@ -170,7 +169,7 @@ class HttpServerInspectionRequest:
 
 def _not_serving_fix() -> str:
     """Name how to get the server started: a hand-written spec must run the registration itself."""
-    if in_hand_written_sandbox():
+    if runtime_context.in_hand_written_sandbox():
         return (
             "make this Sandbox's devcontainer spec run `python -m booley.harness.incontainer_register` "
             "in postStartCommand, then rebuild or reopen the Sandbox"
@@ -1130,20 +1129,6 @@ def _apply_claude_custom_headers(headers: str | None, home: Path | None = None) 
         _write_private_json(path, data)
 
 
-def is_registrar_codex_key_file(path: Path) -> bool:
-    """Whether *path* is exactly the single-key ``auth.json`` this module writes.
-
-    Such a file is a copy of a stored or exported API key, not a Codex login,
-    so it must not count as the visitor's credential on a later start.
-    """
-    try:
-        existing = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    var = auth_token.CREDENTIALS[auth_token.APP_CODEX].env_var
-    return isinstance(existing, dict) and set(existing) == {var}
-
-
 def _apply_codex_credential(token: str | None, home: Path | None = None) -> str:
     """Sync ``~/.codex/auth.json`` with the stored API key *token*.
 
@@ -1763,3 +1748,36 @@ def register(app: str, *, home: Path | None = None, trust_paths: Sequence[str] =
             f"cred:{cred} perm:{perm} first-run:{first} gateway:{gateway}"
         )
     return "none"
+
+
+def start_incontainer_ui(start: Path | Callable[[], Path], clis: tuple[str, ...]) -> str:
+    """Start T3 Code and the web Dashboard; return ``t3:<status> dashboard:<status>``.
+
+    Neither starts when this start has no UI (both ``off``) or no Agent CLI (``skipped``).
+    The Dashboard starts whatever T3 Code's own outcome is.
+    """
+    if os.environ.get(NO_UI_ENV) == "1":
+        return "t3:off dashboard:off"
+    if not clis:
+        return "t3:skipped dashboard:skipped"
+    resolved_start = start() if callable(start) else start
+    t3 = ensure_t3_server(resolved_start)
+    return f"t3:{t3} dashboard:{ensure_dashboard_server(resolved_start)}"
+
+
+def t3_ui_state(has_agent_clis: bool) -> str:
+    """Return ``<t3> <dashboard>`` status tokens for ``incontainer_t3 state``."""
+    dashboard = dashboard_state()
+    if dashboard == "off" and not has_agent_clis:
+        dashboard = "skipped"  # the start step starts none here
+    return f"{t3_state()} {dashboard}"
+
+
+def pair_t3_ui(port: int) -> tuple[int, str, str]:
+    """Run ``incontainer_t3 pair <port>``; return ``(exit_code, stdout, stderr)``."""
+    if t3_state() == T3_PORT_TAKEN:
+        return 1, T3_PORT_TAKEN, ""
+    pairing = create_t3_pairing(f"http://127.0.0.1:{port}")
+    if pairing.returncode:
+        return 1, "", f"t3 auth pairing create failed (exit {pairing.returncode})"
+    return 0, json.dumps(json.loads(pairing.stdout)), ""

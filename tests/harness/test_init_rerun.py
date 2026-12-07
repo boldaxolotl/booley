@@ -35,15 +35,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from booley.core.booley_dir import reset_cache
 from booley.harness import init_cmd
-from booley.harness.setup import interactive as interactive_init
 from booley.harness.setup.common import InitContext
-from booley.runtime import session_issuance as runtime_spec
-from booley.runtime import session_runtime as sr
 from booley.runtime.git import add_git_excludes
 from booley.runtime.images import project_image as pi
 from booley.runtime.images.image_lifecycle import LifecycleResult
 from booley.runtime.images.image_lifecycle import Status as ImageLifecycleStatus
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session import session_runtime as sr
 from tests.conftest import symlink_or_skip, use_terminal_stdin
 from tests.docker_host_support import fake_docker_host
 from tests.git_support import git
@@ -134,15 +133,11 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
         init_cmd, "_step_auth", lambda ctx, *_a, **_k: ctx.record("auth", "skip", "current")
     )
     monkeypatch.setattr(
-        interactive_init.session_runtime,
+        sr,
         "plan_stopped_headless_runtime_reconciliation",
         lambda *_args: type("Plan", (), {"pending": False})(),
     )
-    monkeypatch.setattr(
-        interactive_init.session_runtime,
-        "reconcile_stopped_headless_runtime",
-        lambda *_args: False,
-    )
+    monkeypatch.setattr(sr, "reconcile_stopped_headless_runtime", lambda *_args: False)
     pdk_root = tmp_path / "pdk"
     pdk_root.mkdir()
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: pdk_root)
@@ -278,7 +273,7 @@ class TestFullInitRerun:
             lambda *_args, **_kwargs: pytest.fail("check-only issued Runtime state"),
         )
         monkeypatch.setattr(
-            interactive_init.session_runtime,
+            sr,
             "reconcile_stopped_headless_runtime",
             lambda *_args: pytest.fail("check-only reconciled Runtime state"),
         )

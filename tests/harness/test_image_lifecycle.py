@@ -20,7 +20,7 @@ from booley.runtime.images import build_execution, host_base_acquisition, projec
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.images.docker_capacity import BuildEstimateClass, DockerBuildRequest
 from booley.runtime.images.image_identity import ImageMetadata
-from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR
+from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR, LABEL_PAYLOAD_FINGERPRINT
 from booley.runtime.version_attribution import VersionOrigin
 from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker as FakeDockerCli
@@ -235,10 +235,37 @@ def test_reconcile_planned_aborts_failed_commit(stub_transaction: SimpleNamespac
     assert stub_transaction.aborted == [stub_transaction.prepared]
 
 
+def _node_labels(node: lifecycle.ImageNode) -> dict[str, str]:
+    labels: dict[str, str] = {
+        lifecycle.LABEL_SCHEMA: node.payload.schema,
+        lifecycle.LABEL_VERSION: node.payload.version,
+        lifecycle.LABEL_RECIPE_FINGERPRINT: node.build.recipe_fingerprint,
+    }
+    if node.payload.fingerprint:
+        labels[LABEL_PAYLOAD_FINGERPRINT] = node.payload.fingerprint
+    if node.role is not None:
+        labels[lifecycle.LABEL_ARTIFACT_ROLE] = node.role.value
+    if node.effective_inputs is not None:
+        labels[lifecycle.LABEL_EFFECTIVE_INPUTS] = node.effective_inputs
+    if node.wheel_source_fingerprint is not None:
+        labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
+    if node.runtime_base_contract is not None:
+        labels[lifecycle.LABEL_RUNTIME_BASE_CONTRACT] = node.runtime_base_contract
+    if node.standard_substrate_contract is not None:
+        labels[lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT] = node.standard_substrate_contract
+    if node.logical_selection_fingerprint is not None:
+        labels[lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT] = node.logical_selection_fingerprint
+    if node.build.parent_artifact:
+        labels[lifecycle.LABEL_PARENT_ARTIFACT] = node.build.parent_artifact
+    elif node.parent is not None:
+        labels[lifecycle.LABEL_PARENT_ARTIFACT] = ""
+    return labels
+
+
 def _install_planned_graph(docker: FakeDocker, nodes: tuple[lifecycle.ImageNode, ...]) -> None:
     for index, node in enumerate(nodes, start=1):
         image_id = f"sha256:{index:064x}"
-        labels = dict(node.expected_labels)
+        labels = _node_labels(node)
         labels[lifecycle.LABEL_BUILD_ORIGIN] = "local"
         if node.parent is not None:
             labels[lifecycle.LABEL_PARENT_ARTIFACT] = docker.image_id(node.parent) or ""
@@ -257,7 +284,7 @@ class TransactionBuilder:
     def prepare(self, node, *, candidate_reference: str, parent_reference: str | None) -> str:
         parent_id = self.docker.image_id(parent_reference) if parent_reference else None
         image_id = f"sha256:{len(self.built) + 20:064x}"
-        labels = dict(node.expected_labels)
+        labels = _node_labels(node)
         labels[lifecycle.LABEL_BUILD_ORIGIN] = "local"
         if parent_id is not None:
             labels[lifecycle.LABEL_PARENT_ARTIFACT] = parent_id
@@ -354,11 +381,6 @@ def _wire(
                 lifecycle.LABEL_PARENT_ARTIFACT_KIND, lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID
             )
     monkeypatch.setattr(lifecycle, "_expected_wheel_source_fingerprint", lambda: "wheel")
-    monkeypatch.setattr(
-        lifecycle,
-        "_transaction_build_adapter",
-        lambda *_args, **_kwargs: TransactionBuilder(docker),
-    )
     monkeypatch.setattr(lifecycle, "_expected_version", lambda: "0.2.6")
     monkeypatch.setattr(docker_base_contract, "contract", lambda _root: "stable-contract")
     monkeypatch.setattr(lifecycle, "docker_adapter", lambda: docker)
@@ -382,7 +404,7 @@ def _wire(
     )
     docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = (
         stable_id,
-        dict(base.expected_labels) | {lifecycle.LABEL_BUILD_ORIGIN: "local"},
+        _node_labels(base) | {lifecycle.LABEL_BUILD_ORIGIN: "local"},
     )
 
 
@@ -390,6 +412,8 @@ def _reconcile_host(
     docker: FakeDocker,
     intent: lifecycle.Intent,
     artifact_policy: lifecycle.ArtifactPolicy = lifecycle.ArtifactPolicy.LOCAL_ONLY,
+    *,
+    builder: lifecycle.TransactionBuildPort | None = None,
 ) -> lifecycle.LifecycleResult:
     """Plan the host chain, then report it (CHECK) or build or pull and adopt it."""
     observed = lifecycle.plan(
@@ -397,7 +421,10 @@ def _reconcile_host(
     )
     if intent is lifecycle.Intent.CHECK:
         return lifecycle.planned_result(observed, docker)
-    return lifecycle.commit(lifecycle.prepare(observed, docker=docker), docker=docker)
+    return lifecycle.commit(
+        lifecycle.prepare(observed, docker=docker, builder=builder or TransactionBuilder(docker)),
+        docker=docker,
+    )
 
 
 def test_incremental_plan_builds_only_wheel_overlay_for_python_change(
@@ -441,10 +468,6 @@ def test_source_and_release_final_images_share_selection_fingerprint(
     assert source.nodes[-1].logical_selection_fingerprint
     assert (
         source.nodes[-1].logical_selection_fingerprint
-        == release.nodes[-1].logical_selection_fingerprint
-    )
-    assert (
-        dict(release.nodes[-1].expected_labels)[lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT]
         == release.nodes[-1].logical_selection_fingerprint
     )
 
@@ -597,14 +620,12 @@ def test_host_bootstrap_adopts_a_compatible_image_a_project_built(
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
     builder = TransactionBuilder(docker)
-    # private: no public entry point takes a builder; the host reconcile reads this adapter.
-    monkeypatch.setattr(lifecycle, "_transaction_build_adapter", lambda *_a, **_k: builder)
     project = lifecycle.plan(lifecycle.ProjectImageScope(_project(tmp_path)), docker=docker)
     lifecycle.commit(lifecycle.prepare(project, docker=docker, builder=builder), docker=docker)
     built = len(builder.built)
 
     checked = _reconcile_host(docker, lifecycle.Intent.CHECK)
-    result = _reconcile_host(docker, lifecycle.Intent.ENSURE)
+    result = _reconcile_host(docker, lifecycle.Intent.ENSURE, builder=builder)
 
     assert [item.message.split(": ")[0] for item in checked.diagnostics] == [
         lifecycle.STANDARD_SUBSTRATE_IMAGE,
@@ -723,10 +744,7 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         docker.images[spec.image] = (f"sha256:{len(env.specs) + 40:064x}", labels)
         return env.results.get(lifecycle.ImageRole(labels[lifecycle.LABEL_ARTIFACT_ROLE]), 0)
 
-    def refresh_plan(root: Path) -> lifecycle.LifecyclePlan:
-        """Plan a REFRESH of *root* with only the runtime base installed.
-
-        Installs the Docker build stand-ins first, because the planned graph is built from them."""
+    def install_build_stubs() -> None:
         # Private seam for planning above the build: ``FakeDocker`` has no build port, and
         # the Docker commands themselves are tested on the shared fake.
         monkeypatch.setattr(  # boundary: the Docker wheel build
@@ -735,10 +753,17 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
         monkeypatch.setattr(  # boundary: the Docker image build
             build_execution, "_docker_build_image", build_image
         )
+
+    def refresh_plan(root: Path) -> lifecycle.LifecyclePlan:
+        """Plan a REFRESH of *root* with only the runtime base installed.
+
+        Installs the Docker build stand-ins first, because the planned graph is built from them."""
+        install_build_stubs()
         scope = lifecycle.ProjectImageScope(root)
         _install_planned_graph(docker, lifecycle.plan(scope, docker=docker).nodes[:1])
         return lifecycle.plan(scope, docker=docker, intent=lifecycle.Intent.REFRESH)
 
+    env.install_build_stubs = install_build_stubs
     env.refresh_plan = refresh_plan
     monkeypatch.setattr(
         build_execution,
@@ -1095,8 +1120,10 @@ def test_plan_and_prepare_reject_wrong_provenance(
 
 
 def test_runtime_mutation_requires_an_orchestrator_adapter(tmp_path: Path) -> None:
+    assert not hasattr(lifecycle.ImageNode, "expected_labels")
+    assert not hasattr(lifecycle, "_transaction_build_adapter")
     docker = FakeDocker({})
-    with pytest.raises(TypeError, match="transaction build adapter"):
+    with pytest.raises(TypeError, match="builder"):
         lifecycle.prepare(SimpleNamespace(project_root=tmp_path), docker=docker)
 
 
@@ -1198,7 +1225,7 @@ def test_official_release_plan_observes_only_selected_complete_image(
     # Private seam: the expected node is the planner's own release node; the
     # assertion below pins that the plan uses it unchanged.
     node = lifecycle._complete_release_node("booley-sandbox-riscv", contracts)
-    labels = dict(node.expected_labels)
+    labels = _node_labels(node)
     labels.update(
         {
             lifecycle.LABEL_BUILD_ORIGIN: "registry",
@@ -1368,7 +1395,7 @@ def test_official_release_artifact_policy_follows_embedding_and_overlay(
 def _labels(*, payload: str, recipe: str, parent: str | None = None) -> dict[str, str]:
     values = {
         lifecycle.LABEL_SCHEMA: lifecycle.PROVENANCE_SCHEMA,
-        lifecycle.LABEL_PAYLOAD_FINGERPRINT: payload,
+        LABEL_PAYLOAD_FINGERPRINT: payload,
         lifecycle.LABEL_RECIPE_FINGERPRINT: recipe,
         lifecycle.LABEL_VERSION: "0.2.6",
         lifecycle.LABEL_BUILD_ORIGIN: "local",
@@ -1382,7 +1409,7 @@ def _labels(*, payload: str, recipe: str, parent: str | None = None) -> dict[str
 def _registry_labels(
     node: lifecycle.ImageNode, parent: str, *, overrides: dict[str, str] | None = None
 ) -> dict[str, str]:
-    labels = dict(node.expected_labels)
+    labels = _node_labels(node)
     labels.update(
         {
             lifecycle.LABEL_BUILD_ORIGIN: "registry",
@@ -1649,12 +1676,13 @@ def _wire_distribution_pull(
     *,
     stamped: bool = True,
     outcome: str = "published",
+    docker: FakeDocker | None = None,
 ) -> tuple[FakeDocker, list[tuple[str, str]]]:
     import booley
     from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 
     docker_dir = tmp_path / "site-packages" / "booley" / "data" / "docker"
-    docker_dir.mkdir(parents=True)
+    docker_dir.mkdir(parents=True, exist_ok=True)
     (docker_dir / "Dockerfile.wheel").write_text("FROM booley-substrate\n", encoding="utf-8")
     monkeypatch.setattr(build_execution, "docker_data_dir", lambda: docker_dir)
     monkeypatch.setattr(lifecycle, "docker_data_dir", lambda: docker_dir)
@@ -1665,7 +1693,7 @@ def _wire_distribution_pull(
             version="0.2.6", origin=VersionOrigin.DISTRIBUTION, distribution_name="booley-rtl"
         ),
     )
-    docker = FakeDocker({})
+    docker = FakeDocker({}) if docker is None else docker
     if stamped:
         _wire_official_release(monkeypatch, docker)
         # boundary: official-release install attribution has no public entry point
@@ -2099,7 +2127,7 @@ def test_missing_parent_artifact_is_a_parent_change(tmp_path):
         _incremental_node(tmp_path, lifecycle.ImageRole.STANDARD_SUBSTRATE),
         parent="missing-parent",
     )
-    docker = FakeDocker({node.reference: ("sha256:" + "a" * 64, dict(node.expected_labels))})
+    docker = FakeDocker({node.reference: ("sha256:" + "a" * 64, _node_labels(node))})
 
     # Private seam: `plan` marks a node stale when its parent step is, so a parent that
     # vanishes after the parent step reused it is reachable only here.
@@ -2477,6 +2505,8 @@ def runtime_image_stamp_environment(tmp_path, monkeypatch):
     from types import ModuleType
 
     docker, _pulls = _wire_distribution_pull(tmp_path, monkeypatch, stamped=False)
+    set_importable(monkeypatch, ensurepip=True)
+    monkeypatch.delenv("BOOLEY_SOURCE_CHECKOUT", raising=False)
     stamp = ModuleType("booley._build_commit")
     stamp.DEVELOPMENT_CONTEXT_SHA256 = ""
     stamp.PAYLOAD_FINGERPRINT = "a" * 64
@@ -2496,7 +2526,13 @@ def runtime_image_stamp_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(build_execution, "capacity_plan", lambda _plan: None)
     plan = SimpleNamespace(
         project_root=tmp_path,
-        steps=(),
+        steps=(
+            SimpleNamespace(
+                role=lifecycle.ImageRole.WHEEL_OVERLAY,
+                action=lifecycle.PlanAction.BUILD,
+                reason=SimpleNamespace(code="missing"),
+            ),
+        ),
         nodes=(
             SimpleNamespace(
                 role=lifecycle.ImageRole.WHEEL_OVERLAY,
@@ -2568,6 +2604,8 @@ def test_runtime_image_stamp_recovery_reaches_consumers(
         if consumer != "host":
             assert isinstance(caught.value.__cause__, ValueError)
     assert "runtime-image-style" in message
+    assert "--source-checkout" in message
+    assert "BOOLEY_SOURCE_CHECKOUT" in message
     assert "BuildProfile.DEVELOPMENT_WHEEL" in message
     assert "python3 -P -m build --wheel" in message
     assert "python3 -P .github/scripts/build_development_wheel.py" in message
@@ -2578,6 +2616,7 @@ def test_verified_source_context_preserves_builder_errors_and_cleanup(monkeypatc
     # Private seam: a distribution `prepare` is the only public caller of this context.
     from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 
+    monkeypatch.delenv("BOOLEY_SOURCE_CHECKOUT", raising=False)
     monkeypatch.setattr(
         booley,
         "version_attribution",
@@ -2862,3 +2901,182 @@ def test_empty_ownership_removal_retries_a_sharing_error(tmp_path, monkeypatch, 
         owned.record({})
         assert attempts[record] == 2
         assert not record.exists()
+
+
+def _candidate_checkout_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_builds: SimpleNamespace
+) -> tuple[Path, Path, str]:
+    """Create a clean candidate Git checkout and install its runtime-image stamp."""
+    import shutil
+
+    from booley.runtime.images.build_stamp import BuildProfile, stamp_path, write_build_stamp
+    from booley.runtime.images.packaged_docs import SHIPPED_DOCS
+    from tests.installed_wheel_support import install_package
+
+    checkout = tmp_path / "candidate-src"
+    (checkout / "src" / "booley" / "data" / "docker").mkdir(parents=True)
+    (checkout / "src" / "booley" / "data" / "edalize").mkdir(parents=True)
+    (checkout / "crates" / "bwave" / "src").mkdir(parents=True)
+    (checkout / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
+    (checkout / "VERSION").write_bytes(b"0.2.6\n")
+    (checkout / "CHANGELOG.md").write_bytes(b"# Changelog\n")
+    (checkout / "src" / "booley" / "__init__.py").write_bytes(b'__version__ = "0.2.6"\n')
+    (checkout / "src" / "booley" / "data" / "docker" / "stable-base-inputs.txt").write_bytes(
+        b"VERSION\n"
+    )
+    (checkout / "src" / "booley" / "data" / "edalize" / "verible.py").write_bytes(b"# ok\n")
+    (checkout / "crates" / "bwave" / "Cargo.toml").write_bytes(b"[package]\nname='bwave'\n")
+    (checkout / "crates" / "bwave" / "Cargo.lock").write_bytes(b"# lock\n")
+    for rel in ("src/lib.rs", "schema/query.json", "docs/README.md"):
+        p = checkout / "crates" / "bwave" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(f"{rel}\n".encode())
+    (checkout / ".gitignore").write_bytes(
+        b"src/booley/_build_commit.py\n"
+        b"src/booley/data/docs/\n"
+        b"src/booley/data/refs/CHANGELOG.md\n"
+        b"src/booley/data/development-build-context.tar.gz\n"
+    )
+    for doc in SHIPPED_DOCS:
+        path = checkout / doc
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"# {path.name}\n".encode())
+    for args in (
+        ("init", checkout.name),
+        ("-C", str(checkout), "config", "core.autocrlf", "false"),
+        ("-C", str(checkout), "config", "user.email", "t@example.com"),
+        ("-C", str(checkout), "config", "user.name", "T"),
+        ("-C", str(checkout), "add", "."),
+        ("-C", str(checkout), "commit", "-m", "candidate"),
+    ):
+        base = checkout.parent if args[0] == "init" else checkout
+        cmd = ["git", *args] if args[0] == "-C" else ["git", "-C", str(base), *args]
+        run_bounded_child(cmd, check=True)
+    commit = write_build_stamp(checkout, profile=BuildProfile.RUNTIME_IMAGE)
+    installed = tmp_path / "installed" / "booley"
+    installed.mkdir(parents=True)
+    shutil.copyfile(stamp_path(checkout), installed / "_build_commit.py")
+    stamp_path(checkout).unlink()
+    _wire_distribution_pull(tmp_path, monkeypatch, stamped=False, docker=docker_builds.docker)
+    docker_builds.install_build_stubs()
+    original_path = os.environ.get("PATH", "")
+    docker_bin = tmp_path / "docker-bin"
+    install_fake_docker(docker_bin, monkeypatch, {}, images={})
+    monkeypatch.setenv("PATH", f"{docker_bin}{os.pathsep}{original_path}")
+    install_package(monkeypatch, installed)
+    monkeypatch.delenv("BOOLEY_SOURCE_CHECKOUT", raising=False)
+    return checkout, installed, commit
+
+
+def test_candidate_wheel_uses_verified_source_checkout_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_builds: SimpleNamespace
+) -> None:
+    checkout, _installed, commit = _candidate_checkout_env(tmp_path, monkeypatch, docker_builds)
+    host_plan = lifecycle.plan(
+        lifecycle.HostImageScope(),
+        docker=docker_builds.docker,
+        artifact_policy=lifecycle.ArtifactPolicy.LOCAL_ONLY,
+    )
+    _install_planned_graph(docker_builds.docker, host_plan.nodes[:1])
+
+    with pytest.raises(lifecycle.ImageLifecycleError, match="--source-checkout"):
+        harness_lifecycle.reconcile(lifecycle.Intent.ENSURE)
+    assert docker_builds.specs == []
+
+    monkeypatch.setenv("BOOLEY_SOURCE_CHECKOUT", "")
+    with pytest.raises(lifecycle.ImageLifecycleError, match="--source-checkout"):
+        harness_lifecycle.reconcile(lifecycle.Intent.ENSURE)
+    assert docker_builds.specs == []
+
+    monkeypatch.setenv("BOOLEY_SOURCE_CHECKOUT", str(checkout))
+    result = harness_lifecycle.reconcile(lifecycle.Intent.ENSURE)
+    assert result.status is lifecycle.Status.CHANGED
+    assert lifecycle.BASE_IMAGE in docker_builds.docker.images
+    wheel_spec = docker_builds.specs[-1]
+    assert f"BOOLEY_SOURCE_REVISION={commit}" in wheel_spec.build_args
+    updated_args = [
+        arg for arg in wheel_spec.build_args if arg.startswith("BOOLEY_SOURCE_UPDATED_AT=")
+    ]
+    assert len(updated_args) == 1
+    assert updated_args[0] != "BOOLEY_SOURCE_UPDATED_AT=unknown"
+
+    docker_builds.docker.images.pop(lifecycle.BASE_IMAGE)
+    monkeypatch.setenv("BOOLEY_SOURCE_CHECKOUT", str(tmp_path / "nonexistent"))
+    result = harness_lifecycle.reconcile(lifecycle.Intent.ENSURE, source_checkout=checkout)
+    assert result.status is lifecycle.Status.CHANGED
+    assert lifecycle.BASE_IMAGE in docker_builds.docker.images
+
+    # Dirty explicit pointer fails closed without starting any build.
+    before_dirty = len(docker_builds.specs)
+    docker_builds.docker.images.pop(lifecycle.BASE_IMAGE)
+    (checkout / "dirty.txt").write_bytes(b"dirty\n")
+    with pytest.raises(lifecycle.ImageLifecycleError, match=r"dirty|uncommitted|clean"):
+        harness_lifecycle.reconcile(lifecycle.Intent.ENSURE, source_checkout=checkout)
+    assert len(docker_builds.specs) == before_dirty
+
+
+def test_prepare_reuses_built_sandbox_without_source_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_builds: SimpleNamespace
+) -> None:
+    _candidate_checkout_env(tmp_path, monkeypatch, docker_builds)
+    host_plan = lifecycle.plan(
+        lifecycle.HostImageScope(),
+        docker=docker_builds.docker,
+        artifact_policy=lifecycle.ArtifactPolicy.LOCAL_ONLY,
+    )
+    _install_planned_graph(docker_builds.docker, host_plan.nodes)
+
+    proj_a = _project(tmp_path / "proj-a")
+    monkeypatch.setenv("BOOLEY_SOURCE_CHECKOUT", "")
+    res_a = harness_lifecycle.reconcile_planned(
+        lifecycle.ProjectImageScope(proj_a), lifecycle.Intent.ENSURE
+    )
+    assert res_a.selected_id == docker_builds.docker.image_id(lifecycle.BASE_IMAGE)
+    assert docker_builds.specs == []
+    assert (
+        harness_lifecycle.reconcile_planned(
+            lifecycle.ProjectImageScope(proj_a), lifecycle.Intent.ENSURE
+        ).status
+        is lifecycle.Status.CURRENT
+    )
+
+    proj_b = _project(tmp_path / "proj-b")
+    proj_docker = proj_b / ".booley" / "docker"
+    proj_docker.mkdir()
+    (proj_docker / "Dockerfile").write_bytes(b"FROM booley-sandbox\nRUN true\n")
+    res_b = harness_lifecycle.reconcile_planned(
+        lifecycle.ProjectImageScope(proj_b), lifecycle.Intent.ENSURE
+    )
+    assert res_b.status is lifecycle.Status.CHANGED
+    assert len(docker_builds.specs) == 1
+    assert docker_builds.specs[0].labels
+    assert (
+        lifecycle.LABEL_ARTIFACT_ROLE,
+        lifecycle.ImageRole.PROJECT_OVERLAY.value,
+    ) in docker_builds.specs[0].labels
+
+    with pytest.raises(lifecycle.ImageLifecycleError, match="--source-checkout"):
+        harness_lifecycle.reconcile_planned(
+            lifecycle.ProjectImageScope(proj_a), lifecycle.Intent.REFRESH
+        )
+
+
+def test_candidate_wheel_incremental_update_reuses_substrates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_builds: SimpleNamespace
+) -> None:
+    checkout, _installed, _commit = _candidate_checkout_env(tmp_path, monkeypatch, docker_builds)
+    host_plan = lifecycle.plan(
+        lifecycle.HostImageScope(),
+        docker=docker_builds.docker,
+        artifact_policy=lifecycle.ArtifactPolicy.LOCAL_ONLY,
+    )
+    _install_planned_graph(docker_builds.docker, host_plan.nodes[:2])
+
+    result = harness_lifecycle.reconcile(lifecycle.Intent.ENSURE, source_checkout=checkout)
+    assert result.status is lifecycle.Status.CHANGED
+    assert len(docker_builds.specs) == 1
+    assert (
+        lifecycle.LABEL_ARTIFACT_ROLE,
+        lifecycle.ImageRole.WHEEL_OVERLAY.value,
+    ) in docker_builds.specs[0].labels
+    assert lifecycle.BASE_IMAGE in docker_builds.docker.images

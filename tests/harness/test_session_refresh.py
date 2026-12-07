@@ -20,18 +20,6 @@ import pytest
 from booley.core import docker_cli
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
-from booley.runtime import (
-    _session_ops,
-    issuance_invalidation,
-    license_relay,
-    sandbox_apply,
-    sandbox_up,
-    session_admission,
-    session_refresh,
-)
-from booley.runtime import devcontainer as dc
-from booley.runtime import session_issuance as runtime_spec
-from booley.runtime import session_runtime as sr
 from booley.runtime.images.image_lifecycle import (
     ImageLifecycleError,
     Intent,
@@ -40,6 +28,17 @@ from booley.runtime.images.image_lifecycle import (
     Status,
 )
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import (
+    _session_ops,
+    issuance_invalidation,
+    license_relay,
+    sandbox_up,
+    session_admission,
+    session_refresh,
+)
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session import session_runtime as sr
 from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.git_support import repository
@@ -710,7 +709,7 @@ def test_refresh_refuses_external_image_with_owner_steps(
     plan = SimpleNamespace(nodes=(SimpleNamespace(role=ImageRole.EXTERNAL),))
     # Not Docker: the host image plan and issuance files; the refusal text is logic above them.
     monkeypatch.setattr(init_cmd.image_lifecycle, "plan", lambda *_args: plan)
-    monkeypatch.setattr(sandbox_apply, "image_is_managed", lambda _root: False)
+    monkeypatch.setattr(session_admission, "image_is_managed", lambda _root: False)
     place(monkeypatch, RuntimeLocation.HOST)
     monkeypatch.setattr(runtime_spec, "load_issued_snapshot", lambda _root: object())
 
@@ -735,7 +734,7 @@ def test_harness_refresh_reinitializes_project_after_replacement(
     outcome = session_refresh.RefreshResult(_image(), "replaced", "old-id", "new-id")
     docker = install_fake_docker(tmp_path, monkeypatch, {"run": (0, "git version 2.50.0")})
     refresh = Mock(return_value=outcome)
-    monkeypatch.setattr(harness_refresh.runtime_refresh, "refresh", refresh)
+    monkeypatch.setattr(session_refresh, "refresh", refresh)
     reinitialize = Mock(return_value=[])
     monkeypatch.setattr(init_cmd, "reinitialize_project", reinitialize)
 
