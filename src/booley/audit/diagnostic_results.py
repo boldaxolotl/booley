@@ -101,8 +101,8 @@ class Findings:
     _findings: list[DiagnosticFinding] = field(default_factory=list)
     _details: list[DiagnosticDetail] = field(default_factory=list)
 
-    def pass_(self, message: str) -> None:
-        self._findings.append(DiagnosticFinding(Severity.PASS, message))
+    def pass_(self, message: str, *, check_id: str | None = None) -> None:
+        self._findings.append(DiagnosticFinding(Severity.PASS, message, check_id=check_id))
 
     def note(self, message: str, fix: str = "") -> None:
         self._findings.append(DiagnosticFinding(Severity.NOTE, message, fix))
@@ -110,8 +110,10 @@ class Findings:
     def skip(self, message: str) -> None:
         self._findings.append(DiagnosticFinding(Severity.SKIP, message))
 
-    def fail(self, message: str, fix: str) -> None:
-        self._findings.append(DiagnosticFinding(Severity.FAIL, message, fix))
+    def fail(
+        self, message: str, fix: str, *, check_id: str | None = None, subject: str | None = None
+    ) -> None:
+        self._findings.append(DiagnosticFinding(Severity.FAIL, message, fix, check_id, subject))
 
     def warn(
         self,

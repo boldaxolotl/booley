@@ -23,6 +23,7 @@ import pytest
 from booley.audit import design_size, eda_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.agent import AgentSettings
+from booley.config.sandbox import project_image_name
 from booley.core import sandbox_layout
 from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.core.host_shell import quote_arg
@@ -35,6 +36,7 @@ from booley.harness import (
     doctor,
     doctor_deep,
     host_diagnostics,
+    host_doctor,
     web_isolation,
     worktree_cmd,
 )
@@ -67,7 +69,7 @@ from tests.booley_checkouts_support import (
 from tests.conftest import add_git_command_config
 from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _Rec
-from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
+from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_docker_host, fake_sandbox_meminfo
 from tests.git_command_fake import REAL_RUN
 from tests.harness import test_session_runtime as resolution_fixtures
@@ -2242,7 +2244,7 @@ def _staleness_run(
     """
     booley_dir = write_project(tmp_path, sandbox_image=image)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    names = {"base": doctor.DOCKER_IMAGE, "derived": doctor.project_image_name(tmp_path)}
+    names = {"base": doctor.DOCKER_IMAGE, "derived": project_image_name(tmp_path)}
     for role, stamp in created.items():
         name = names.get(role, role)
         _answer_command(
@@ -3058,7 +3060,7 @@ def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
     elif row == "host-unknown":
 
         def unreadable(_image):
-            raise doctor.DockerImageError("probe failed")
+            raise project_image.DockerImageError("probe failed")
 
         monkeypatch.setattr(project_image, "probe_docker_host_memory", unreadable, raising=False)
 
@@ -4994,13 +4996,15 @@ class TestDoctorCommonStateFromWorktree:
     def test_project_dockerfile_is_read_from_main(self, worktree_project, monkeypatch):
         common, project = worktree_project
         _write_project_dockerfile(common.parent, mtime=2000.0)
-        # Private: reaches the custom-image check from a linked worktree, a layout the whole-run fixture does not model (not yet moved onto the public run).
-        monkeypatch.setattr(doctor, "_image_created_epoch", lambda _exe, _img: 1000.0)
-        warns: list[str] = []
-
-        doctor._check_custom_image_freshness(
-            project, "docker", "custom", lambda _m: None, warns.append, checkout=None
+        docker_cli_answers(monkeypatch, '"1970-01-01T00:16:40Z"\n')
+        answer_image_check(
+            monkeypatch, lifecycle.Status.CURRENT, selected_id="1970-01-01T00:16:40Z"
         )
+
+        result = host_doctor.inspect_sandbox_image_freshness(
+            project, "docker", "custom", checkout=None
+        )
+        warns = [f.message for f in result.report.findings if f.severity is Severity.WARN]
 
         assert warns and "predates" in warns[0]
 

@@ -34,7 +34,14 @@ from booley.dev_support import agent_readiness
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
 from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
-from booley.harness import bootstrap, doctor, doctor_deep, sandbox, sandbox_stop_warning
+from booley.harness import (
+    bootstrap,
+    doctor,
+    doctor_deep,
+    host_doctor,
+    sandbox,
+    sandbox_stop_warning,
+)
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
 from booley.runtime import host_docker
@@ -186,11 +193,8 @@ def _container_uid_events(root: Path) -> list[tuple[str, str]]:
 
 
 def _runtime_marker_events() -> list[tuple[str, str]]:
-    events = _Events()
-    doctor._check_image_bakes_runtime_marker(
-        "docker", "img", events.pass_, events.warn, events.skip
-    )
-    return events.log
+    report = host_doctor.inspect_image_runtime_marker("docker", "img")
+    return [(finding.severity.value, finding.message) for finding in report.findings]
 
 
 def _container_check_events() -> list[tuple[str, str]]:
@@ -327,16 +331,16 @@ def _sites() -> list[_Site]:
         ),
         _Site(
             "doctor image env value",
-            doctor,
+            host_doctor,
             ["docker", "image", "inspect", "img"],
             10,
-            lambda _root: doctor._image_env_value("docker", "img", "KEY"),
+            lambda _root: host_doctor.image_env_value("docker", "img", "KEY"),
             '["KEY=value"]',
             {"ok": "returned:'value'"} | _same("returned:None"),
         ),
         _Site(
             "doctor runtime marker",
-            doctor,
+            host_doctor,
             ["docker", "image", "inspect", "img"],
             10,
             lambda _root: _runtime_marker_events(),
@@ -359,10 +363,10 @@ def _sites() -> list[_Site]:
         ),
         _Site(
             "doctor image created epoch",
-            doctor,
+            host_doctor,
             ["docker", "image", "inspect", "img"],
             10,
-            lambda _root: doctor._image_created_epoch("docker", "img"),
+            lambda _root: host_doctor.image_created_epoch("docker", "img"),
             '"2024-01-01T00:00:00Z"',
             {"ok": "returned:1704067200.0"} | _same("returned:None"),
         ),
