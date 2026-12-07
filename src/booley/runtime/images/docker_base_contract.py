@@ -14,7 +14,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, TypeVar
 
 from booley.core import docker_cli
-from booley.core.boundary import BoundaryError, is_str_list
 from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 
 DEFAULT_MANIFEST = "src/booley/data/docker/stable-base-inputs.txt"
@@ -338,63 +337,6 @@ def resolve_labeled_image_remote(
     return RemoteImage(f"{repository}@{top_digest}", image_digest)
 
 
-def _digest_list(value: object, *, field: str) -> list[str]:
-    if not is_str_list(value) or not value:
-        raise BoundaryError(f"{field} must be a non-empty list of strings, got {value!r}")
-    return value
-
-
-def _pulled_repo_digests(reference: str) -> list[str]:
-    return _checked(
-        lambda: docker_cli.inspect_value(
-            _docker,
-            "image",
-            reference,
-            timeout=_CI_TIMEOUT,
-            template="{{ json .RepoDigests }}",
-            require=_digest_list,
-        ),
-        f"invalid Docker RepoDigests response for {reference}",
-    )
-
-
-def _pulled_contract_label(reference: str) -> str | None:
-    return _checked(
-        lambda: docker_cli.inspect_label(
-            _docker, "image", reference, LABEL_RUNTIME_BASE_CONTRACT, timeout=_CI_TIMEOUT
-        ),
-        f"invalid {LABEL_RUNTIME_BASE_CONTRACT} label response for {reference}",
-    )
-
-
-def resolve_image_pull(reference: str, expected_contract: str) -> str:
-    """Resolve and validate an image by pulling it into the Docker daemon."""
-    subprocess.run(["docker", "pull", reference], check=True)
-    digests = _pulled_repo_digests(reference)
-    repository = _repository(reference)
-    digest_pattern = re.compile(rf"{re.escape(repository)}@sha256:[0-9a-f]{{64}}")
-    immutable = next((value for value in digests if digest_pattern.fullmatch(value)), None)
-    if immutable is None:
-        raise ValueError(f"image did not resolve to an immutable digest: {reference}")
-    label = _pulled_contract_label(immutable)
-    if label != expected_contract:
-        raise ValueError(
-            f"stable-base contract mismatch: expected {expected_contract}, image has {label or '<none>'}"
-        )
-    return immutable
-
-
-def resolve_image(reference: str, expected_contract: str) -> str:
-    """Shadow-compare remote metadata resolution with the pull-based result."""
-    remote = resolve_image_remote(reference, expected_contract)
-    pulled = resolve_image_pull(reference, expected_contract)
-    if remote != pulled:
-        raise ValueError(
-            f"remote and pull resolvers disagree for {reference}: remote {remote}, pull {pulled}"
-        )
-    return remote
-
-
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", type=Path, default=Path.cwd())
@@ -407,7 +349,7 @@ def _parse_args() -> argparse.Namespace:
         metavar="REFERENCE",
         help="write publish=true|false: whether REFERENCE lacks this contract",
     )
-    parser.add_argument("--resolver", choices=("shadow", "remote", "pull"), default="shadow")
+    parser.add_argument("--resolver", choices=("remote",), default="remote")
     parser.add_argument(
         "--try-contract-tag",
         action="store_true",
@@ -421,17 +363,6 @@ def _validate_try_contract_tag(args: argparse.Namespace) -> None:
         return
     if not args.resolve_image and not args.publish_decision:
         raise ValueError("--try-contract-tag requires --resolve-image or --publish-decision")
-    if args.resolve_image and args.resolver != "remote":
-        raise ValueError("--try-contract-tag with --resolve-image requires --resolver remote")
-
-
-def _resolve_cli_image(args: argparse.Namespace, expected_contract: str) -> str:
-    if args.resolver == "remote":
-        return resolve_image_remote(
-            args.resolve_image, expected_contract, try_contract_tag=args.try_contract_tag
-        )
-    resolvers = {"shadow": resolve_image, "pull": resolve_image_pull}
-    return resolvers[args.resolver](args.resolve_image, expected_contract)
 
 
 def main() -> int:
@@ -439,7 +370,11 @@ def main() -> int:
     try:
         _validate_try_contract_tag(args)
         value = contract(args.repo.resolve(), args.manifest)
-        image = _resolve_cli_image(args, value) if args.resolve_image else None
+        image = (
+            resolve_image_remote(args.resolve_image, value, try_contract_tag=args.try_contract_tag)
+            if args.resolve_image
+            else None
+        )
         publish = (
             publish_needed(args.publish_decision, value, try_contract_tag=args.try_contract_tag)
             if args.publish_decision
