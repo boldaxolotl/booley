@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import TracebackType
@@ -85,20 +85,31 @@ def call_outputs(body: dict[str, Any]) -> list[dict[str, Any]]:
     return [item for item in body.get("input", []) if item["type"].endswith("_call_output")]
 
 
-def _responses_reply(items: Sequence[dict[str, Any]], done: int) -> bytes:
-    if done < len(items):
-        item = {**items[done], "id": f"item_probe_{done}", "call_id": f"call_probe_{done}"}
-    else:
+def _responses_reply_item(item: dict[str, Any] | None, index: int) -> bytes:
+    if item is None:
         text = {"type": "output_text", "text": "OK"}
-        item = {"type": "message", "id": "msg_probe", "role": "assistant", "content": [text]}
-    response = {"id": f"resp_probe_{done}"}
+        output_item: dict[str, Any] = {
+            "type": "message",
+            "id": f"msg_probe_{index}",
+            "role": "assistant",
+            "content": [text],
+        }
+    elif item.get("type") == "message":
+        output_item = {"id": f"msg_probe_{index}", **item}
+    else:
+        output_item = {"id": f"item_probe_{index}", "call_id": f"call_probe_{index}", **item}
+    response = {"id": f"resp_probe_{index}"}
     usage = {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
     events = [
         {"type": "response.created", "response": response},
-        {"type": "response.output_item.done", "output_index": 0, "item": item},
+        {"type": "response.output_item.done", "output_index": 0, "item": output_item},
         {"type": "response.completed", "response": {**response, "usage": usage}},
     ]
     return b"".join(_sse_event(event["type"], event) for event in events)
+
+
+def _responses_reply(items: Sequence[dict[str, Any]], done: int) -> bytes:
+    return _responses_reply_item(items[done] if done < len(items) else None, done)
 
 
 class _Server(ThreadingHTTPServer):
@@ -106,10 +117,12 @@ class _Server(ThreadingHTTPServer):
         self,
         calls: Sequence[tuple[str, dict[str, Any]]],
         responses_calls: Sequence[dict[str, Any]],
+        responses_responder: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     ) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.calls = calls
         self.responses_calls = responses_calls
+        self.responses_responder = responses_responder
         self.requests: list[dict[str, Any]] = []
         self.responses_requests: list[dict[str, Any]] = []
 
@@ -124,8 +137,12 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(b'{"input_tokens":1}', "application/json")
             return
         if self.path.rstrip("/").endswith("/responses"):
+            index = len(self.server.responses_requests)
             self.server.responses_requests.append(body)
-            reply = _responses_reply(self.server.responses_calls, len(call_outputs(body)))
+            if self.server.responses_responder is not None:
+                reply = _responses_reply_item(self.server.responses_responder(body), index)
+            else:
+                reply = _responses_reply(self.server.responses_calls, len(call_outputs(body)))
             self._send(reply, "text/event-stream")
             return
         self.server.requests.append(body)
@@ -158,8 +175,9 @@ class FakeModelApi:
         self,
         calls: Sequence[tuple[str, dict[str, Any]]],
         responses_calls: Sequence[dict[str, Any]] = (),
+        responses_responder: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
     ) -> None:
-        self._server = _Server(calls, responses_calls)
+        self._server = _Server(calls, responses_calls, responses_responder)
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
     @property

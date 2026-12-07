@@ -454,6 +454,10 @@ RUN chmod 0755 /etc/t3code \
 # Codex's requirements run this hook to block the T3 Code tools the list names.
 COPY src/booley/data/docker/t3code_tool_deny_hook.py /usr/local/libexec/booley/t3code_tool_deny_hook.py
 COPY src/booley/data/docker/t3code-denied-tools.txt /usr/local/libexec/booley/t3code-denied-tools.txt
+# Managed Codex app-server launcher for Booley UI (uses outer Docker Sandbox instead of nested bwrap).
+COPY src/booley/data/docker/t3code_codex_launcher.py /usr/local/libexec/booley/t3code_codex_launcher.py
+RUN chmod 0755 /usr/local/libexec/booley /usr/local/libexec/booley/t3code_codex_launcher.py \
+    && test "$(/usr/local/libexec/booley/t3code_codex_launcher.py --version)" = "$(codex --version)"
 
 # Non-root user for agent execution.
 # Pin agent to uid/gid 1000 so it matches the typical first host user on native
