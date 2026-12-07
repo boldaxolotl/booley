@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.agent_workspace.isolation import remove_shadow_package
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import parse_positive_int_arg
 from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams
@@ -394,10 +395,10 @@ class Specialist(McpTool):
         if logs_dir and Path(logs_dir).is_dir():
             return Path(logs_dir) / f"{key}.session_id"
         try:
-            from booley.core.booley_dir import runtime_dir
-
-            return runtime_dir() / "sessions" / f"{key}.session_id"
-        except (FileNotFoundError, ImportError, OSError):
+            return (
+                BooleyPaths.from_ambient().checkout_runtime_dir / "sessions" / f"{key}.session_id"
+            )
+        except (FileNotFoundError, OSError):
             logger.debug("No project runtime dir for session persistence (key=%s)", key)
             return None
 

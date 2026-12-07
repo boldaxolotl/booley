@@ -10,6 +10,10 @@ from urllib.parse import parse_qs, urlparse
 
 import pytest
 
+from booley.harness.dashboard.jobs import JobReader
+from booley.harness.dashboard.measurement import read_measurement_status, stored_measurement_status
+from booley.harness.dashboard.reviewed_commit import read_review_status
+from booley.harness.dashboard.web_snapshot import worktree_jobs
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.measurement.run_document import SCHEMA
 from booley.measurement.run_key import resolve_measurement_key
@@ -22,12 +26,14 @@ from booley.review.review_run import (
     store_review_run,
 )
 from booley.runtime import job_records
+from tests.booley_checkouts_support import warm_legacy_booley_cache
 from tests.git_support import git
 from tests.harness import test_dashboard_web as web_tests
 from tests.harness.test_dashboard_web import (
     STARTED,
     World,
     _client,
+    _job,
     _live_process,
     _page_js,
     _reply,
@@ -466,3 +472,33 @@ def test_snapshot_omits_status_on_missing_invalid_or_corrupt_inputs(world, monke
     from booley.harness.dashboard.measurement import read_measurement_status
 
     assert read_measurement_status(unborn, (), 0.0, main_booley_dir=unborn / ".booley") is None
+
+
+def test_dashboard_status_and_jobs_ignore_warm_cache_in_linked_worktree(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    head = _commit_metrics(world.wt, REVIEW_FLAG_TOML)
+    _write_measurement(world.booley, world.wt, head, "m-pass", [("met", 0)])
+    _write_review(world.booley, head, "r-pass", PASS)
+    short = head[:7]
+
+    def _check_status(wt: Path) -> None:
+        statuses = (stored_measurement_status(wt), read_measurement_status(wt, (), 0.0))
+        assert [s.text for s in statuses if s] == [f"Measured {short}"] * 2
+        assert (rev := read_review_status(wt)) is not None and rev.text == f"Reviewed {short}"
+
+    _check_status(world.wt)
+    (world.booley / "metrics.toml").write_bytes(METRICS_TOML)
+    (world.booley / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
+    no_local, other, ext = tmp_path / "no-local", tmp_path / "other", tmp_path / "ext-booley"
+    git(world.main, "worktree", "add", "-q", "-b", "no-local", str(no_local), head)
+    shutil.rmtree(no_local / ".booley")
+    (other / ".booley").mkdir(parents=True)
+    (other / ".booley" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
+    ext.mkdir()
+    _job(world, "ext-1", no_local, session=None, report={"ok": True}, standalone_report_root=ext)
+    warm_legacy_booley_cache(other, monkeypatch, world.booley)
+    _check_status(no_local)
+    warm_legacy_booley_cache(other, monkeypatch, ext)
+    (found,) = worktree_jobs(JobReader(world.booley, proc_root=world.proc), no_local.resolve())
+    assert found.report_path is not None and found.report_path.is_relative_to(ext.resolve())

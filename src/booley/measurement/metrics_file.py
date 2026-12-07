@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from booley.config.feature_flags import readable_features
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import is_str_list, require_finite_number_value, require_int
 from booley.flows.metric_declarations import FlowSetting, MetricDeclaration, MetricKind
 from booley.flows.target_test_plan import TargetTestPlan
@@ -784,7 +784,7 @@ def load_metrics_rules(checkout: Path) -> MetricsRules:
     every load error, and ``OSError`` when the file exists but cannot be read.
     The Feature Flags of that ``booley.toml`` apply; none when it cannot be read.
     """
-    path = resolve_checkout_booley_dir(checkout) / METRICS_FILE
+    path = BooleyPaths.for_checkout(checkout).checkout_dir / METRICS_FILE
     try:
         raw = path.read_bytes()
     except FileNotFoundError:

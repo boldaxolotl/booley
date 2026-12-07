@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.harness.checkout_flow import run_post_setup_hook
@@ -140,9 +141,8 @@ def load_live_settings(project_root: Path) -> None:
     Directory there; the model must be the Project's and not the reviewed commit's.
     """
     from booley.config.agent import get_agent_settings
-    from booley.core.booley_dir import resolve_booley_dir
 
-    resolve_booley_dir(project_root)
+    BooleyPaths.from_ambient(project_root)
     get_agent_settings()
 
 
