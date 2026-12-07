@@ -25,6 +25,7 @@ from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
 from booley.fusesoc import fusesoc_registry, stealth_cores
+from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_PREFIX
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup.git_repo_policy import (
     WORKTREE_RELATIVE_KEY,
@@ -766,7 +767,7 @@ def _check_scaffold_root_cores(project_root: Path, booley_dir: Path, report: Fin
     flagged = False
     for relative in tracked:
         core = project_root / relative
-        if Path(relative).name.startswith(stealth_cores.PROJECTED_CORE_PREFIX):
+        if Path(relative).name.startswith(PROJECTED_CORE_PREFIX):
             continue  # a copy older versions wrote, not an authored core
         if stealth_cores.stealth_core_relative(project_root, core) is not None:
             continue

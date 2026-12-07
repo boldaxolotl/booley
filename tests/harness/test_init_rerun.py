@@ -1136,24 +1136,53 @@ def _never_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("builtins.input", no_prompt)
 
 
+def test_default_scaffold_omits_stealth_and_second_init_is_clean(repo, capsys):
+    assert init_cmd.run_init(_scaffold_args(), repo) == 0
+    config = repo / ".booley/booley.toml"
+    initial_bytes = config.read_bytes()
+    text = initial_bytes.decode("utf-8")
+    assert "[stealth]" not in text
+    assert "stealth" not in tomllib.loads(text)
+
+    before = _filesystem_snapshot(repo)
+    capsys.readouterr()
+    reset_cache()
+    check_args = _init_args()
+    check_args.check_only = True
+    assert init_cmd.run_init(check_args, repo) == 0
+    check_captured = capsys.readouterr()
+    assert check_captured.err == ""
+    assert "  !  " not in check_captured.out
+    assert "Checked initialization: nothing pending" in check_captured.out
+    assert _filesystem_snapshot(repo) == before
+
+    assert _run_full_init(repo) == 0
+    rerun_captured = capsys.readouterr()
+    assert rerun_captured.err == ""
+    assert "  !  " not in rerun_captured.out
+    assert config.read_bytes() == initial_bytes
+    assert _filesystem_snapshot(repo) == before
+
+
 def test_scaffold_after_plain_init_opens_hidden_layout(repo, monkeypatch, capsys):
     from booley.harness import doctor
 
-    _plain_init_with_legacy_hidden_layout(repo)
+    assert _run_full_init(repo) == 0
+    add_git_excludes(repo, [".booley"])
+    assert "/.booley" in _exclude_lines(repo)
     config = repo / ".booley/booley.toml"
     assert "[agent]" in config.read_text(encoding="utf-8")
     _never_prompt(monkeypatch)
     capsys.readouterr()
 
-    # A check-only pass reports the removal and changes nothing.
+    # A check-only pass reports the exclusion removal and changes nothing.
     before = _filesystem_snapshot(repo)
     check = _after_init_scaffold_args(check_only=True)
     assert init_cmd.run_init(check, repo) == 1
     output = capsys.readouterr().out
-    assert "would remove empty inner git repository" in output
+    assert "would remove empty inner git repository" not in output
     assert "would remove /.booley from git info/exclude" in output
     assert _filesystem_snapshot(repo) == before
-    assert (repo / ".booley/.git").is_dir()
 
     reset_cache()
     assert init_cmd.run_init(_after_init_scaffold_args(), repo) == 0
@@ -1161,12 +1190,14 @@ def test_scaffold_after_plain_init_opens_hidden_layout(repo, monkeypatch, capsys
     text = config.read_text(encoding="utf-8")
     parsed = tomllib.loads(text)
     assert parsed["agent"] == {"default": "claude", "auth": "subscription"}, "[agent] kept"
-    assert parsed["stealth"]["enabled"] is False
+    assert "stealth" not in parsed
+    assert "[stealth]" not in text
     assert "# booley-init-origin: scaffold" in text
     assert not (repo / ".booley/.git").exists(), "no inner repository for an open scaffold"
     assert "/.booley" not in _exclude_lines(repo)
     assert "?? .booley/" in _git(repo, "status", "--porcelain"), "`.booley/` must be trackable"
     assert (repo / "rtl/starter.sv").is_file()
+    assert _run_full_init(repo) == 0
 
     # The result passes the same Doctor core audit as a fresh scaffold.
     _git(repo, "add", "-A")
@@ -1206,59 +1237,40 @@ def test_stealth_scaffold_after_plain_init_keeps_hidden_layout(repo, monkeypatch
     assert (repo / ".booley/cores/starter.core").is_file()
 
 
-def test_scaffold_refuses_inner_repo_with_commits(repo, monkeypatch, capsys):
+@pytest.mark.parametrize("mode", ["empty", "empty-check-only", "with-commits", "symlink"])
+def test_scaffold_refuses_inner_git_repository(repo, capsys, tmp_path, mode):
+    """No scaffold path deletes `.booley/.git`; every inner git repo produces a refusal."""
     _plain_init_with_legacy_hidden_layout(repo)
-    inner = repo / ".booley"
-    _git(inner, "add", "booley.toml")
-    _git(inner, "commit", "-qm", "history")
+    inner_git = repo / ".booley" / ".git"
+    if mode == "with-commits":
+        inner = repo / ".booley"
+        _git(inner, "add", "booley.toml")
+        _git(inner, "commit", "-qm", "history")
+    elif mode == "symlink":
+        real_git = tmp_path / "elsewhere.git"
+        inner_git.rename(real_git)
+        symlink_or_skip(inner_git, real_git)
     capsys.readouterr()
     before = _filesystem_snapshot(repo)
+    check_only = mode == "empty-check-only"
 
-    assert init_cmd.run_init(_after_init_scaffold_args(), repo) == 2
+    assert init_cmd.run_init(_after_init_scaffold_args(check_only=check_only), repo) == 2
 
     output = capsys.readouterr().out
-    assert "own git repository with history" in output
+    assert str(inner_git) in output
+    assert "never deletes" in output
     assert "--stealth" in output, "the refusal says how to resolve it"
+    assert "with history" not in output
     assert _filesystem_snapshot(repo) == before, "a refused scaffold changes nothing"
+    assert inner_git.exists() or inner_git.is_symlink()
     assert "/.booley" in _exclude_lines(repo)
 
 
-def test_scaffold_refuses_symlinked_inner_git(repo, monkeypatch, capsys, tmp_path):
-    """A symlinked `.booley/.git` cannot be removed with rmtree: refuse before any change."""
-    _plain_init_with_legacy_hidden_layout(repo)
-    real_git = tmp_path / "elsewhere.git"
-    (repo / ".booley/.git").rename(real_git)
-    symlink_or_skip(repo / ".booley/.git", real_git)
-    capsys.readouterr()
-    before = _filesystem_snapshot(repo)
-
-    assert init_cmd.run_init(_after_init_scaffold_args(), repo) == 2
-
-    assert "own git repository with history" in capsys.readouterr().out
-    assert _filesystem_snapshot(repo) == before
+def test_scaffold_ownership_conflict_keeps_hidden_layout(repo, capsys):
+    """Refusals precede the destructive step: a blocked write leaves the exclusion."""
+    assert _run_full_init(repo) == 0
+    add_git_excludes(repo, [".booley"])
     assert "/.booley" in _exclude_lines(repo)
-
-
-def test_scaffold_removal_failure_keeps_the_exclusion(repo, monkeypatch, capsys):
-    """If the inner repository cannot be removed, the exclusion stays and the run stops."""
-    _plain_init_with_legacy_hidden_layout(repo)
-
-    def failing_rmtree(path, *args, **kwargs):
-        raise OSError("simulated rmtree failure")
-
-    monkeypatch.setattr("booley.harness.setup.scaffold.shutil.rmtree", failing_rmtree)
-    capsys.readouterr()
-
-    assert init_cmd.run_init(_after_init_scaffold_args(), repo) == 2
-
-    assert "could not remove the hidden layout" in capsys.readouterr().out
-    assert "/.booley" in _exclude_lines(repo)
-    assert (repo / ".booley/.git").is_dir()
-
-
-def test_scaffold_ownership_conflict_keeps_hidden_layout(repo, monkeypatch, capsys):
-    """Refusals precede the destructive step: a blocked write leaves the footprint."""
-    _plain_init_with_legacy_hidden_layout(repo)
     constraints = repo / "constraints"
     constraints.mkdir()
     sdc = constraints / "starter.sdc"
@@ -1270,7 +1282,6 @@ def test_scaffold_ownership_conflict_keeps_hidden_layout(repo, monkeypatch, caps
     assert init_cmd.run_init(args, repo) == 2
 
     assert "user-owned path" in capsys.readouterr().out
-    assert (repo / ".booley/.git").is_dir()
     assert "/.booley" in _exclude_lines(repo)
     assert sdc.read_text(encoding="utf-8") == "# user-owned\n"
 
