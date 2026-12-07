@@ -41,6 +41,8 @@
   "run_evidence": null,
   "cache_consumer_run_id": null,
   "baseline_ref": "abc1234",
+  "baseline_reused": false,
+  "baseline_measurement_run_id": null,
   "baseline_metrics": {
     "lut_count": 12000,
     "ff_count": 8000,
@@ -143,6 +145,8 @@
     "comparison": {
       "requested_ref": "v1.0",
       "resolved_ref": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "baseline_reused": false,
+      "baseline_measurement_run_id": null,
       "baseline_target": "default",
       "candidate_target": "default",
       "baseline_target_identity": "::test:0#default",
@@ -341,6 +345,8 @@
               "warning_reasons": []
             }
           },
+          "baseline_measurement_run_id": null,
+          "baseline_reused": false,
           "baseline_target": "default",
           "baseline_target_identity": "::test:0#default",
           "basis_errors": [],
