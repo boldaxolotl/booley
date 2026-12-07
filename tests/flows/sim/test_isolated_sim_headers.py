@@ -240,7 +240,7 @@ def test_isolated_traced_verilator_sim_resolves_in_place(tmp_path: Path) -> None
 def test_isolated_absolute_include_keeps_reuse_off(tmp_path: Path) -> None:
     """An author-written absolute include keeps its real folder, so Verilator reuse declines."""
     root = _write_project(tmp_path / "proj")
-    assert stock_verilator_recipe(_prepare(root, "sim_verilator").build_root) is not None
+    assert stock_verilator_recipe(_prepare(root, "sim_verilator").build_root)
     outside = root.resolve() / "ext"
     outside.mkdir()
     (outside / "abs.vh").write_text("// abs\n", encoding="utf-8")
@@ -248,7 +248,7 @@ def test_isolated_absolute_include_keeps_reuse_off(tmp_path: Path) -> None:
     _write_project_core(root, absolute_include=outside / "abs.vh")
     prepared = _prepare(root, "sim_verilator", name="absolute")
     assert _holds(_recipe_incdirs(prepared), "other.vh")
-    assert stock_verilator_recipe(prepared.build_root) is None
+    assert not stock_verilator_recipe(prepared.build_root)
 
 
 def _write_project_core(root: Path, **core_options: Any) -> None:

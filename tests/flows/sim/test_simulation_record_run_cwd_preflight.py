@@ -9,8 +9,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.flows.sim.execution import record_executor
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import coordinator, serial_execution
+from booley.flows.sim.record import coordinator
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -121,12 +122,12 @@ class _Harness:
         # Private seam: the legacy per-test hook runs inside the serial executor
         # and no public result reports whether it was invoked.
         monkeypatch.setattr(
-            serial_execution,
+            record_executor,
             "_run_hook",
             lambda _handle, _root, names, *_args, **_kwargs: self.hooks.append(names),
         )
         monkeypatch.setattr(
-            serial_execution.TargetCatalog,
+            record_executor.TargetCatalog,
             "build",
             lambda _root: SimpleNamespace(select=lambda *_a, **_k: _handle(self.project)),
         )

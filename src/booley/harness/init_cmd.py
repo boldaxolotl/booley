@@ -143,21 +143,22 @@ from booley.runtime import (
 )
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import project_image as pi
-from booley.runtime.docker_capacity import DockerCapacityError
 from booley.runtime.docs_links import docs_url, sandbox_doc_path
 from booley.runtime.git import add_git_excludes
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
-from booley.runtime.image_lifecycle import (
+from booley.runtime.images import (
+    DockerCapacityError,
     ImageLifecycleError,
     ImageRole,
     LifecycleResult,
     PlanAction,
     ProjectImageScope,
     baked_project_requirements,
+    base_image_packages,
+    curated_overrides,
 )
-from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
-from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
+from booley.runtime.images import Intent as ImageLifecycleIntent
+from booley.runtime.images import Status as ImageLifecycleStatus
 from booley.runtime.init_plan import InitPlan, InitPreconditionError
 from booley.runtime.platform_paths import IS_WINDOWS
 from booley.runtime.project_gitignore import (
@@ -963,10 +964,10 @@ def _report_curated_overrides(kept: list[str]) -> None:
     Advisory by contract: if the base image can't be queried (not built yet,
     docker unavailable) there is simply nothing to say.
     """
-    base_versions = pi.base_image_packages()
+    base_versions = base_image_packages()
     if not base_versions:
         return
-    for req, name, base_version in pi.curated_overrides(kept, base_versions):
+    for req, name, base_version in curated_overrides(kept, base_versions):
         info(f"pin '{req}' overrides the base image's {name}=={base_version} (project wins)")
 
 
@@ -2109,7 +2110,7 @@ def _step_retire_superseded_images(ctx: InitContext, result: LifecycleResult | N
     """Remove images this init superseded, now that the reissued keeper no longer pins them."""
     if result is None or not result.superseded:
         return
-    from booley.runtime.image_lifecycle import cleanup_owned_images
+    from booley.runtime.images import cleanup_owned_images
 
     try:
         retained = cleanup_owned_images(ctx.project_root)

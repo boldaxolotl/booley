@@ -11,19 +11,23 @@ from pathlib import Path
 from uuid import uuid4
 
 from booley.core import docker_cli
-from booley.runtime.docker_build import SANDBOX_IMAGE_BUILD, DockerBuildResult, run_docker_build
-from booley.runtime.docker_capacity import (
+from booley.runtime.images._capacity import (
     BuildEstimateClass,
     DockerBuildPlan,
     DockerBuildRequest,
     DockerCapacityError,
     plan_from_file,
 )
-from booley.runtime.host_docker import inspect_image_metadata
-from booley.runtime.image_build_contracts import source_image_build_contracts
-from booley.runtime.image_identity import ImageMetadata
-from booley.runtime.image_lifecycle import runtime_base_provenance_labels
-from booley.runtime.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
+from booley.runtime.images.docker_build import (
+    SANDBOX_IMAGE_BUILD,
+    DockerBuildResult,
+    run_docker_build,
+)
+from booley.runtime.images.image_build_contracts import source_image_build_contracts
+from booley.runtime.images.image_identity import ImageMetadata
+from booley.runtime.images.image_inspection import inspect_image_metadata
+from booley.runtime.images.image_lifecycle import runtime_base_provenance_labels
+from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
 from booley.runtime.platform_paths import run_captured_bounded
 

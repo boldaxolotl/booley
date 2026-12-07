@@ -4,7 +4,7 @@ Stdlib + booley only (no pytest import), like ``prepared_group``, so every test
 module can share it without importing another test module.
 
 Production reaches ordinary simulation through ``SimulateFlow.execute``: the
-endpoint prepares the record, ``OrdinaryHdlSerialExecutor`` plans and runs one
+endpoint prepares the record, ``SimulationRecordExecutor`` plans and runs one
 work item per test and the acceptance coordinator records Criteria. Only the
 edges that need a real toolchain are faked here: the build preparation, the
 leased build session's input capture and image authorization, and

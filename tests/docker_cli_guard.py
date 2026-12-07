@@ -17,18 +17,15 @@ import pytest
 from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
-from booley.harness import image_lifecycle as harness_image_lifecycle
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
-from booley.runtime import (
-    docker_capacity,
+from booley.runtime import host_docker, inspection, platform_paths, session_runtime
+from booley.runtime.images import (
+    _capacity,
+    build_execution,
     host_base_acquisition,
-    host_docker,
     image_lifecycle,
-    inspection,
-    platform_paths,
     project_image,
-    session_runtime,
 )
 
 
@@ -95,14 +92,14 @@ def route_docker_helper_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) 
 HOST_DOCKER_MODULES = (
     bootstrap,
     doctor,
-    harness_image_lifecycle,
+    build_execution,
     readiness,
     runtime_reality,
     sandbox,
     sandbox_stop_warning,
     server_inspection,
     vivado_startup,
-    docker_capacity,
+    _capacity,
     host_base_acquisition,
     image_lifecycle,
     inspection,

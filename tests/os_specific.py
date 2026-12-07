@@ -19,7 +19,6 @@ import pytest
 
 # Repository-relative test modules.
 OS_SPECIFIC_TESTS: tuple[str, ...] = (
-    "tests/agent_workspace/test_legacy_stashes.py",
     "tests/agent_workspace/test_snapshot_sources.py",
     "tests/architecture/test_compare_report.py",
     "tests/audit/test_core_tree_inspection.py",

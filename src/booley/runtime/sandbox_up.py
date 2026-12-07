@@ -16,19 +16,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from booley.config.sandbox import project_sandbox_image
 from booley.core import docker_cli
 from booley.core.boundary import BoundaryError
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import (
-    image_identity,
-    incontainer_setup,
-    license_relay,
-    project_image,
-    session_argv,
-)
+from booley.runtime import incontainer_setup, license_relay, session_argv
 from booley.runtime import session_runtime as sr
+from booley.runtime.images import IdentityStatus, compare_issued_build, compare_issued_image
 from booley.runtime.project_prepare import find_post_setup_hook
 from booley.runtime.sandbox_apply import apply_steps, image_is_managed
 from booley.runtime.session_errors import SessionError
@@ -84,19 +80,19 @@ def _warn_on_stale_sandbox_image(spec: dict, workspace: Path) -> None:
     if not isinstance(spec_image, str) or not spec_image:
         return
     reasons: list[str] = []
-    expected = project_image.project_sandbox_image(workspace)
+    expected = project_sandbox_image(workspace)
     if spec_image != expected:
-        comparison = idk.compare_issued_image(spec_image, expected, project_root=workspace)
-        if comparison.status is image_identity.Status.MATCH:
+        comparison = compare_issued_image(spec_image, expected, project_root=workspace)
+        if comparison.status is IdentityStatus.MATCH:
             logger.debug(
                 "[sandbox].image tag %r moved to an equivalent Sandbox Image; "
                 "the issued immutable image remains current",
                 expected,
             )
-        elif comparison.status is image_identity.Status.MISMATCH:
+        elif comparison.status is IdentityStatus.MISMATCH:
             reasons.append(f"devcontainer.json image != [sandbox].image '{expected}'")
-    build = idk.compare_issued_build(spec_image)
-    if build.status is image_identity.Status.MISMATCH:
+    build = compare_issued_build(spec_image)
+    if build.status is IdentityStatus.MISMATCH:
         reasons.append(f"it contains stale Booley code ({build.detail})")
     if reasons:
         logger.warning(

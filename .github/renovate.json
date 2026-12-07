@@ -17,7 +17,7 @@
     "**/test/**",
     "**/tests/**",
     "**/__fixtures__/**",
-    "src/booley/runtime/dockerfile_syntax.py"
+    "src/booley/runtime/images/dockerfile_syntax.py"
   ],
   "ignoreDeps": [
     "booley-runtime-base",
@@ -527,7 +527,7 @@
       "description": "PR note: cocotb provenance comments.",
       "matchDepNames": ["cocotb"],
       "prBodyNotes": [
-        "Re-verify these places, which cite cocotb releases: the frozen results parser in `src/booley/flows/sim/backends/cocotb_results.py` and the example versions in `src/booley/harness/init_cmd.py` and `src/booley/runtime/project_image.py`."
+        "Re-verify these places, which cite cocotb releases: the frozen results parser in `src/booley/flows/sim/backends/cocotb_results.py` and the example versions in `src/booley/harness/init_cmd.py` and `src/booley/runtime/images/project_image.py`."
       ]
     },
     {

@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".github/scripts"))
 from fake_model_api import FakeModelApi
 from tests.time_budget import hang_guard_s
 
-from booley.runtime import dockerfile_syntax
+from booley.runtime.images import dockerfile_syntax
 
 # Hang guard for every wait here: nothing asserts a command or thread expires.
 _HANG_S = hang_guard_s()

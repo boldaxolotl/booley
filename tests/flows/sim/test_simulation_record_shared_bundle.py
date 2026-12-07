@@ -15,10 +15,11 @@ from typing import Any
 import pytest
 
 from booley.flows.base import SubprocessResult
+from booley.flows.sim.execution import record_executor
 from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, SimulationBuildSlotError
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import serial_execution
 from booley.flows.sim.record.codec import (
     MANIFEST_SCHEMA,
     RESULT_SCHEMA,
@@ -32,11 +33,8 @@ from booley.flows.sim.record.coordinator import (
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
-from booley.flows.sim.record.serial_execution import (
-    OrdinaryHdlSerialExecutor,
-    capture_private_image,
-)
 from booley.flows.sim.record.store import SimulationRecordStore
+from booley.flows.sim.record.store_records import capture_private_image
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputError,
     materialize_simulation_record_runtime_inputs,
@@ -123,7 +121,7 @@ def _run_new_simulation_record(
         (project / "run").mkdir()  # a literal run_cwd must exist before any build (#881)
     handle = _handle(project)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     invocation = tmp_path / "reports" / "000001"
@@ -345,12 +343,12 @@ def test_literal_runtime_input_refuses_symlinked_parent(tmp_path: Path) -> None:
 
 def _recording_executor(
     build_root: Path, seen: list[SimulationOptions]
-) -> OrdinaryHdlSerialExecutor:
+) -> SimulationRecordExecutor:
     def factory(options: SimulationOptions) -> _TestExecution:
         seen.append(options)
         return _TestExecution(build_root)
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=factory,  # type: ignore[arg-type]
     )
@@ -603,8 +601,8 @@ def test_legacy_mode_builds_and_discloses_each_work_item_privately(
         assert [test_run_document(run) for run in test_runs] == _selection_test_runs(test_names)
         hooks.append((test_names, expose_build_root, run_cwd))
 
-    monkeypatch.setattr(serial_execution, "run_pre_sim_commands", record_hook)
-    monkeypatch.setattr(serial_execution, "simulation_target_environment", lambda _handle: {})
+    monkeypatch.setattr(record_executor, "run_pre_sim_commands", record_hook)
+    monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _handle: {})
     outcome, store = _run_new_simulation_record(
         tmp_path,
         monkeypatch,
@@ -678,11 +676,11 @@ def _bundle_run(
     hooks: list[dict[str, object]] = []
     if observe_hooks:
         monkeypatch.setattr(
-            serial_execution, "run_pre_sim_commands", lambda *_args, **kwargs: hooks.append(kwargs)
+            record_executor, "run_pre_sim_commands", lambda *_args, **kwargs: hooks.append(kwargs)
         )
-        monkeypatch.setattr(serial_execution, "simulation_target_environment", lambda _h: {})
+        monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _h: {})
     monkeypatch.setattr(
-        serial_execution.TargetCatalog,
+        record_executor.TargetCatalog,
         "build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(project)),
     )

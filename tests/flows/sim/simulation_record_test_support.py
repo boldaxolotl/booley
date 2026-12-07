@@ -38,6 +38,7 @@ from booley.flows.sim.execution.contract import (
     SimulationTargetOutcome,
     SimulationTestOutcome,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import capacity as simulation_record_capacity
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
 from booley.flows.sim.record.codec import (
@@ -67,7 +68,6 @@ from booley.flows.sim.record.model import (
 )
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.test_runs import TestRun, build_test_run, discovered_test_run
@@ -447,7 +447,7 @@ def _failed_shared_executor(
     on_compile: Callable[[], None] | None = None,
     *,
     infrastructure: bool = False,
-) -> OrdinaryHdlSerialExecutor:
+) -> SimulationRecordExecutor:
     build_root.mkdir()
 
     class FailedGroup:
@@ -485,7 +485,7 @@ def _failed_shared_executor(
         def ordinary_group(self, _handle, _names, _test_runs=None):
             yield FailedGroup()
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: FailedExecution(),  # type: ignore[arg-type,return-value]
     )
@@ -568,7 +568,7 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
         def ordinary_group(self, _handle, names, _test_runs=None):
             yield FakeGroup(names)
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: FakeExecution(),  # type: ignore[arg-type,return-value]
     )
@@ -684,8 +684,8 @@ class _TestExecution:
         yield _TestGroup(self._build_root, names[0])
 
 
-def _recovery_executor(build_root: Path) -> OrdinaryHdlSerialExecutor:
-    return OrdinaryHdlSerialExecutor(
+def _recovery_executor(build_root: Path) -> SimulationRecordExecutor:
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _TestExecution(build_root),  # type: ignore[arg-type,return-value]
     )
@@ -887,8 +887,8 @@ def _executor(
     mutate_bundle: str = "",
     disclosures: dict[str, object] | None = None,
     launched_bundles: list[Path] | None = None,
-) -> OrdinaryHdlSerialExecutor:
-    return OrdinaryHdlSerialExecutor(
+) -> SimulationRecordExecutor:
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _Execution(
             build_root,
@@ -1295,7 +1295,7 @@ def _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id):
     project, state = _parallel_environment(tmp_path)
     _write_cocotb_core(project)
     state.handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _ParallelExecution(state),  # type: ignore[arg-type,return-value]
     )

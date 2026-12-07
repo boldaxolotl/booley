@@ -13,7 +13,7 @@ from time import monotonic
 from typing import TextIO
 
 from booley.core.timefmt import format_duration
-from booley.runtime.docker_capacity import (
+from booley.runtime.images._capacity import (
     DockerBuildPlan,
     DockerBuildRequest,
     ensure_docker_build_capacity,

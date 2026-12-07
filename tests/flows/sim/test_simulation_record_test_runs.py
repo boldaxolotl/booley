@@ -277,12 +277,12 @@ def test_an_observation_without_a_test_run_in_its_work_item_is_refused():
 
 def _stored_result(tmp_path: Path):
     """Run a Cocotb batch record through the real result writer."""
+    from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
     from booley.flows.sim.record import (
         NewSimulationRecordRunRequest,
         SimulationRecord,
         SimulationRecordPolicy,
     )
-    from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
     from booley.flows.sim.record.store import SimulationRecordStore
     from tests.flows.sim.simulation_record_test_support import _admission, _plan
     from tests.flows.sim.test_simulation_record_characterization import (
@@ -294,7 +294,7 @@ def _stored_result(tmp_path: Path):
     execution = _without_verdict(_AdapterAbortExecution, "界" * 4000)(
         eda_tool="verilator", cocotb=True
     )
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None, execution_factory=lambda _options: execution
     )
     invocation = tmp_path / "reports/1"

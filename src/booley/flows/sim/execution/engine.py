@@ -613,26 +613,23 @@ class PreparedOrdinaryGroup:
     def _build_fresh_image(self, attempt: _Attempt) -> BuildOutcome:
         """Compile the candidate generation and retain it when its key is proven."""
         inputs = attempt.build_inputs or self._session.capture_inputs(attempt.prepared)
-        script = simulation_build_script(attempt.prepared, attempt.identity.attempt_token)
-        timeout_s = self._execution._build_timeout_s()
-        announce_unit("build/elaboration", target=self._handle.selector)
-        observe_stage(
-            self._handle.selector,
-            "building",
-            evidence_root=attempt.prepared.build_root,
-            attempt_token=attempt.identity.attempt_token,
-            source_bytes=attempt.source_bytes,
-        )
-        with judged_commands_failing_on_error() as commands:
-            process = self._execution._invoke(["sh", "-c", script], timeout=timeout_s)
-            build = _fresh_build_outcome(attempt, process, timeout_s)
+
+        def _record_compiled(process: SubprocessResult, build: BuildOutcome) -> None:
             self._build_process = process
             self._build = build
             if build.passed and process.returncode == 0 and not process.timed_out:
                 self._artifact_paths = self._session.authorize_fresh_image(
                     attempt.prepared, inputs, attempt.cache_key
                 )
-            commands.judge(build.passed)
+
+        _, build = self._execution._compile_prepared(
+            self._handle,
+            attempt.prepared,
+            attempt.identity.attempt_token,
+            source_bytes=attempt.source_bytes,
+            cache_decision=attempt.cache_decision,
+            on_compiled=_record_compiled,
+        )
         return build
 
     def finish_build_failure(self) -> SimulationTargetOutcome:
@@ -747,7 +744,7 @@ class PreparedOrdinaryGroup:
             self._handle, self._attempt, bundle_root, evidence_root, run_cwd
         )
         policies = _artifact_policies(self._handle, attempt)
-        executed = self._execution._launch_attempt(self._handle, attempt)
+        executed = self._execution._launch_attempt(self._handle, attempt, in_place=False)
         process = replace(
             executed.process,
             stdout=build_process.stdout + "\n" + executed.process.stdout,
@@ -817,16 +814,6 @@ def _reused_build_outcome(attempt: _Attempt) -> BuildOutcome:
         failure_kind=None,
         returncode=0,
         reason=_REUSE_REASON,
-        cache_decision=attempt.cache_decision,
-    )
-
-
-def _fresh_build_outcome(
-    attempt: _Attempt, process: SubprocessResult, timeout_s: int
-) -> BuildOutcome:
-    """Classify a real compiler run and stamp the cache decision that caused it."""
-    return replace(
-        classify_build_outcome(process, attempt.identity.attempt_token, timeout_s=timeout_s),
         cache_decision=attempt.cache_decision,
     )
 
@@ -1012,10 +999,16 @@ class SimulationExecution:
             return result, None
         return result, self.launch(result.handle, test_runs)
 
-    def _compile_private(
-        self, handle: TargetHandle, prepared: PreparedSimulationBuild
-    ) -> BuildOutcome:
-        token = new_attempt_token()
+    def _compile_prepared(
+        self,
+        handle: TargetHandle,
+        prepared: PreparedSimulationBuild,
+        token: str,
+        *,
+        source_bytes: int | None = None,
+        cache_decision: str = "",
+        on_compiled: Callable[[SubprocessResult, BuildOutcome], None] | None = None,
+    ) -> tuple[SubprocessResult, BuildOutcome]:
         script = simulation_build_script(prepared, token)
         timeout_s = self._build_timeout_s()
         announce_unit("build/elaboration", target=handle.selector)
@@ -1024,12 +1017,27 @@ class SimulationExecution:
             "building",
             evidence_root=prepared.build_root,
             attempt_token=token,
-            source_bytes=resolved_source_bytes(prepared.resolved),
+            source_bytes=source_bytes,
         )
         with judged_commands_failing_on_error() as commands:
             process = self._invoke(["sh", "-c", script], timeout=timeout_s)
             build = classify_build_outcome(process, token, timeout_s=timeout_s)
+            if cache_decision:
+                build = replace(build, cache_decision=cache_decision)
+            if on_compiled is not None:
+                on_compiled(process, build)
             commands.judge(build.passed)
+        return process, build
+
+    def _compile_private(
+        self, handle: TargetHandle, prepared: PreparedSimulationBuild
+    ) -> BuildOutcome:
+        _, build = self._compile_prepared(
+            handle,
+            prepared,
+            new_attempt_token(),
+            source_bytes=resolved_source_bytes(prepared.resolved),
+        )
         return build
 
     def _private_attempt(
@@ -1673,6 +1681,21 @@ def _unfilled_view_run_cwd(root: Path) -> str:
     return f"{shown}/{view}" if view else shown
 
 
+def _private_run_view_fallback(root: Path) -> Path | None:
+    """Return the shared run directory when Run View symlinks fail; ``None`` otherwise."""
+    from booley.flows.sim.record.own_run_directory import (
+        probe_run_view_symlinks,
+        run_view_fallback_warning,
+    )
+
+    reason = probe_run_view_symlinks(root)
+    if reason is None:
+        return None
+    shared = configured_run_cwd(root) or "."
+    logger.warning("%s", run_view_fallback_warning(shared, reason))
+    return root / shared
+
+
 @contextmanager
 def private_run_directory(
     handle: TargetHandle, work: PreparedSimulationWork, attempt_token: str
@@ -1688,16 +1711,9 @@ def private_run_directory(
         return
     own = own_run_cwd(root)
     if own is not None:
-        from booley.flows.sim.record.own_run_directory import (
-            probe_run_view_symlinks,
-            run_view_fallback_warning,
-        )
-
-        reason = probe_run_view_symlinks(root)
-        if reason is not None:
-            shared = configured_run_cwd(root) or "."
-            logger.warning("%s", run_view_fallback_warning(shared, reason))
-            yield root / shared
+        fallback = _private_run_view_fallback(root)
+        if fallback is not None:
+            yield fallback
             return
     configured = own or resolve_run_cwd(root)
     if not parse_run_cwd_template(configured):
@@ -1736,20 +1752,9 @@ def _build_own_run_directory(
     handle: TargetHandle, work: PreparedSimulationWork, path: Path, cwd: PurePosixPath
 ) -> None:
     """Fill the claimed Run View of a private launch (#6424, #6413)."""
-    from booley.flows.sim.record.own_run_directory import (
-        OwnRunDirectory,
-        OwnRunDirectoryError,
-        written_paths,
-    )
+    from booley.flows.sim.record.own_run_directory import OwnRunDirectoryError, own_run_directory
 
-    root = handle.project_root.resolve()
-    view = OwnRunDirectory(
-        directory=path,
-        project_root=root,
-        booley_dir=resolve_checkout_booley_dir(handle.project_root),
-        written=written_paths(root / cwd, work.runtime_inputs, work.trace_files),
-        cwd=cwd,
-    )
+    view = own_run_directory(path, handle.project_root, work.runtime_inputs, work.trace_files, cwd)
     try:
         view.build()
     except OwnRunDirectoryError as exc:

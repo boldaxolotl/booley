@@ -24,19 +24,19 @@ import booley
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness import init_cmd
 from booley.harness.setup import docker_image as init_docker_image
-from booley.runtime import host_base_acquisition as owner
-from booley.runtime import image_lifecycle as runtime_lifecycle
-from booley.runtime import project_image
-from booley.runtime.build_stamp import resolve_wheel_source_fingerprint
-from booley.runtime.docker_build import DockerBuildResult
-from booley.runtime.docker_capacity import (
+from booley.runtime.images import build_execution, project_image
+from booley.runtime.images import host_base_acquisition as owner
+from booley.runtime.images import image_lifecycle as runtime_lifecycle
+from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint
+from booley.runtime.images.docker_build import DockerBuildResult
+from booley.runtime.images.docker_capacity import (
     SKIP_PREFLIGHT_ENV,
     BuildEstimateClass,
     DockerBuildPlan,
     DockerBuildRequest,
     DockerCapacityError,
 )
-from booley.runtime.image_lifecycle import (
+from booley.runtime.images.image_lifecycle import (
     BASE_IMAGE,
     ArtifactPolicy,
     BuildProvenance,
@@ -49,7 +49,7 @@ from booley.runtime.image_lifecycle import (
     ProjectImageScope,
     Status,
 )
-from booley.runtime.image_provenance import (
+from booley.runtime.images.image_provenance import (
     LABEL_ARTIFACT_ROLE,
     LABEL_BUILD_ORIGIN,
     LABEL_PARENT_ARTIFACT,
@@ -60,7 +60,7 @@ from booley.runtime.image_provenance import (
     PARENT_ARTIFACT_LOCAL_IMAGE_ID,
     PROVENANCE_SCHEMA,
 )
-from booley.runtime.packaged_docs import SHIPPED_DOCS
+from booley.runtime.images.packaged_docs import SHIPPED_DOCS
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.subprocess_budget import run_bounded_child
@@ -80,7 +80,7 @@ _CHECKOUT_FILES = (
     "pyproject.toml",
     "src/booley/data/docker",
     "src/booley/data/edalize/verible.py",
-    "src/booley/runtime/docker_base_contract.py",
+    "src/booley/runtime/images/docker_base_contract.py",
     "crates/bwave/Cargo.toml",
     "crates/bwave/Cargo.lock",
     "crates/bwave/src",
@@ -145,8 +145,11 @@ def _host_pull(monkeypatch: pytest.MonkeyPatch, root: Path) -> str | None:
         acquisition_policy=ArtifactPolicy.VERIFIED_RELEASE_ONLY,
     )
     # The pull deadline's public path needs an official-release install, so reach its adapter.
-    adapter = harness_lifecycle._transaction_build_adapter(
-        None, runtime_lifecycle.docker_adapter(), verbose=False
+    adapter = build_execution._transaction_build_adapter(
+        None,
+        runtime_lifecycle.docker_adapter(),
+        verbose=False,
+        reporter=harness_lifecycle._HARNESS_REPORTER,
     )
     return adapter.prepare(node, candidate_reference=BASE_IMAGE, parent_reference=None)
 
@@ -173,16 +176,16 @@ def _host_build(
     """Build the Sandbox Image of the Booley tree at *root* through Host Bootstrap."""
     requested = verbose
     _use_checkout(monkeypatch, root)
-    build_image = harness_lifecycle._docker_build_image
+    build_image = build_execution._docker_build_image
 
-    def spy(spec: object, *, verbose: bool) -> int:
+    def spy(spec: object, *, verbose: bool, reporter: object = None) -> int:
         assert verbose is requested
-        return build_image(spec, verbose=verbose)
+        return build_image(spec, verbose=verbose, reporter=reporter)
 
     # private: the spy passes every build through; it shows Bootstrap's verbosity reaches
     # the Docker build with no initialization context to carry it.
     monkeypatch.setattr(  # boundary: the Docker build
-        harness_lifecycle, "_docker_build_image", spy
+        build_execution, "_docker_build_image", spy
     )
     return harness_lifecycle.reconcile(
         Intent.REFRESH if force else Intent.ENSURE, verbose=verbose, capacity_plan=capacity_plan
@@ -238,10 +241,10 @@ def _build_tags(docker: FakeDocker, since: int = 0) -> list[str]:
 def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, expected) -> None:
     fields = {"image": "project-image", **fields}
     # private: the command is built from the spec directly; each field comes from a plan node.
-    spec = harness_lifecycle._DockerBuildSpec(
+    spec = build_execution._DockerBuildSpec(
         dockerfile=tmp_path / "Dockerfile", context=tmp_path, exists=False, **fields
     )
-    command = harness_lifecycle._docker_build_command(spec)
+    command = build_execution._docker_build_command(spec)
 
     pairs = [command[i : i + 2] for i in range(len(command) - 1)]
     for fragment in expected:
@@ -263,7 +266,7 @@ def test_registry_pull_timeout(tmp_path, monkeypatch, capsys, docker, override, 
         monkeypatch.setenv("BOOLEY_IMAGE_PULL_TIMEOUT", override)
     if override != "1":  # the override case keeps the real default, so ignoring it hangs
         monkeypatch.setattr(  # boundary: the pull deadline; a 7200 s wait is out of reach
-            harness_lifecycle, "DEFAULT_IMAGE_PULL_TIMEOUT_S", 1
+            build_execution, "DEFAULT_IMAGE_PULL_TIMEOUT_S", 1
         )
     docker.pause_after("pull")
 
@@ -281,7 +284,7 @@ def test_registry_pull_timeout(tmp_path, monkeypatch, capsys, docker, override, 
 def test_expected_version_falls_back_to_the_distribution_version(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(booley, "__version__", "9.9.9")
 
-    assert harness_lifecycle._expected_version(tmp_path) == "9.9.9"
+    assert build_execution._expected_version(tmp_path) == "9.9.9"
 
 
 def test_staged_pull_leaves_canonical_adoption_to_lifecycle(tmp_path, monkeypatch, docker) -> None:
@@ -610,7 +613,7 @@ def test_runtime_base_build_timeout_names_the_override(
     def acquire(*_args, **_kwargs):
         raise DockerCapacityError("capacity refused") if capacity else failure
 
-    monkeypatch.setattr(harness_lifecycle, "acquire", acquire)
+    monkeypatch.setattr(owner, "acquire", acquire)
 
     expected = DockerCapacityError if capacity else ImageLifecycleError
     with pytest.raises(expected, match="capacity refused" if capacity else "build timed out"):
@@ -671,7 +674,7 @@ def test_manual_image_build_scripts_run_shared_capacity_preflight() -> None:
     scripts = (_BUILD_SH, _BUILD_SH.with_name("build-riscv.sh"))
     for script in scripts:
         text = script.read_text(encoding="utf-8")
-        assert "booley.runtime.docker_capacity" in text
+        assert "booley.runtime.images.docker_capacity" in text
         assert "run_docker_build " in text
 
 
@@ -711,7 +714,7 @@ case "$*" in
       shift
     done
     exit 2 ;;
-  *"booley.runtime.docker_capacity"*|*"booley.runtime.host_base_acquisition"*)
+  *"booley.runtime.images.docker_capacity"*|*"booley.runtime.images.host_base_acquisition"*)
     while [ "$#" -gt 0 ]; do
       if [ "$1" = "--plan-file" ]; then shift; plan="$1"; break; fi
       shift
@@ -793,13 +796,15 @@ def test_build_timeout_uses_human_duration(monkeypatch, tmp_path, capsys, raises
 
     monkeypatch.setenv("BOOLEY_IMAGE_BUILD_TIMEOUT", "3661")
     monkeypatch.setattr(  # boundary: the Docker build runner
-        harness_lifecycle, "run_docker_build", build
+        build_execution, "run_docker_build", build
     )
-    spec = harness_lifecycle._DockerBuildSpec(
+    spec = build_execution._DockerBuildSpec(
         dockerfile=tmp_path / "Dockerfile", context=tmp_path, exists=False
     )
     with pytest.raises(ImageLifecycleError, match="build timed out"):
-        harness_lifecycle._docker_build_image(spec, verbose=False)
+        build_execution._docker_build_image(
+            spec, verbose=False, reporter=harness_lifecycle._HARNESS_REPORTER
+        )
     output = capsys.readouterr().out
     assert "timed out after 1h 01m" in output
     assert ("last build output" in output) is not raises

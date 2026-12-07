@@ -54,11 +54,7 @@ def findings(result: doctor.DoctorRunResult, check_id: str) -> list[DiagnosticFi
 
 
 def write_project(
-    root: Path,
-    *,
-    sandbox_image: str | None = None,
-    seed_interactive: bool = True,
-    write_tickets: bool = True,
+    root: Path, *, sandbox_image: str | None = None, seed_interactive: bool = True
 ) -> Path:
     (root / "rtl").mkdir()
     (root / "tb").mkdir()
@@ -119,9 +115,6 @@ auth = "subscription"
     (root / "tb" / "tb.sv").write_text(
         'module tb; initial $display("[SIM_RESULT] PASSED"); endmodule\n', encoding="utf-8"
     )
-    if write_tickets:
-        for name in ("board", "state", "logs", "locks"):
-            (booley_dir / "tickets" / name).mkdir(parents=True, exist_ok=True)
     if seed_interactive:
         seed_sandbox_files(root)
     return booley_dir
@@ -130,7 +123,7 @@ auth = "subscription"
 def seed_sandbox_files(root: Path) -> None:
     """Seed the ADR-0018 artifacts a healthy interactive setup has: an untracked
     devcontainer spec and the git info/exclude entries."""
-    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=doctor.pi.project_image_name(root)))
+    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=doctor.project_image_name(root)))
     info_dir = root / ".git" / "info"
     info_dir.mkdir(parents=True, exist_ok=True)
     (info_dir / "exclude").write_text("/.devcontainer\n/.booley\n", encoding="utf-8")
