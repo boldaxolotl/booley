@@ -502,26 +502,20 @@ and that the selected cell/library data supports the claimed metastability use.
 
 #### Security & confinement
 
-The generated config must pass Booley's `.core` validator (`booley doctor`
-runs it). "Validated" means **provenance + confinement**, not a content scan.
-Author within these limits:
+The generated config must pass Booley's structural `.core` validator (`booley
+doctor` runs it). Author within these limits:
 
 - **No `fpga` hooks.** A Target classified by its `fpga` name axis (or an
   unprefixed vendored Target using the `tool: vivado` fallback) must not declare
   a `hooks:` block. Commercial provisioning is a fixed, reviewed Booley policy;
   Project-supplied imperative hooks are not part of that policy.
-  Resolution-time `generators` are fine for `fpga` (they run inside the Session
-  Runtime).
+  Resolution-time `generators` are fine for `fpga` (they run inside the
+  Sandbox).
 - **No expr-params.** Every `parameters:` entry must use a CAPI2 literal
   `datatype` (`bool`/`file`/`int`/`real`/`str`). An HDL expression cannot be
   a faithful `-G` vlogparam and Booley ships no evaluator, so
   resolve it to a literal, or express it as a `vlogdefine` whose value is the
   expression text.
-- **Imperative scripts stay out of the Developer Agent's write Scope.** Any
-  `generators`/`hooks` script files must live **outside** the writable
-  category dirs (`rtl/`, `tb/`, …) — e.g. under `scripts/` — so the Scope
-  pre-commit hook makes them agent-immutable. Scripts the Developer Agent could edit
-  are rejected.
 
 #### Data files & built artifacts
 
@@ -907,8 +901,8 @@ Before writing:
 - Parse the `.core` as YAML and `tests.toml`/`booley.toml` as TOML.
 - Confirm referenced source/include files and category dirs exist.
 - Confirm every sim target has a `tags: [tb]` fileset, target names are
-  project-unique, parameters use literal datatypes, and no `fpga` hooks
-  / in-Scope imperative scripts are present (the security rules in 2a).
+  project-unique, parameters use literal datatypes, and no `fpga` hooks are
+  present (the security rules in 2a).
 - Confirm `tests.toml` `select` templates are single well-formed option tokens.
 - Confirm Doctor's `tests.toml` lines: the file is valid, and each sim Target
   is reported as seeded through the mechanism you intended, or as unseeded
