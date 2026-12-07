@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,8 +22,7 @@ from booley.core.booley_dir import resolve_common_booley_dir
 from booley.core.models import AgentCallParams
 from booley.mcp.base import McpToolResult
 from booley.mcp.server import _params_to_argv
-from booley.runtime import model_fallback
-from booley.runtime.agent_errors import model_unavailable_error
+from booley.runtime.agents import model_unavailable_error
 from booley.specialists.reviewer import ReviewerSpecialist
 from tests.agent_call_fake import install_agent
 from tests.runtime.test_commit_export import commit_all, git
@@ -849,9 +849,10 @@ def test_recheck_hashes_immutable_snapshot_after_fallback(
     head_v2 = commit_all(project, "v2")
 
     seen_bytes: list[bytes] = []
+    first_model = f"claude-refused-recheck-{uuid.uuid4().hex[:8]}"
 
     def respond(params: AgentCallParams) -> dict[str, Any]:
-        if params.model == "claude-sonnet-5-5":
+        if params.model == first_model:
             (project / "rtl/dut.sv").write_bytes(V3_BYTES)
             raise model_unavailable_error(params.model, "claude", "refused")
         seen_bytes.append((Path(params.cwd) / "rtl/dut.sv").read_bytes())
@@ -865,17 +866,15 @@ def test_recheck_hashes_immutable_snapshot_after_fallback(
             default_cli="claude",
             clis=("claude",),
             auth={"claude": "api_key"},
-            specialist_models={"reviewer": ("claude-sonnet-5-5", "claude-opus-5-5")},
+            specialist_models={"reviewer": (first_model, "claude-opus-5-5")},
         )
     )
-    model_fallback._REFUSED.clear()
     try:
         reviewer = ReviewerSpecialist()
         reviewer.parse_args(["--work-dir", str(project), "--recheck", str(evidence)])
         result = reviewer._run()
     finally:
         set_agent_settings(None)
-        model_fallback._REFUSED.clear()
 
     assert result.exit_code == 0, result.report_text
     assert seen_bytes == [V3_BYTES]
