@@ -29,9 +29,6 @@ def _parse_source_checkout(raw: object) -> tuple[Path | None, bool]:
     if raw is None:
         return None, False
     if isinstance(raw, Path):
-        if not str(raw).strip():
-            print(red("source-checkout path must not be empty"))
-            return None, True
         return raw, False
     if isinstance(raw, str):
         if not raw.strip():

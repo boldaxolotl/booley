@@ -2950,7 +2950,7 @@ def _candidate_checkout_env(
 def test_candidate_wheel_uses_verified_source_checkout_and_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_builds: SimpleNamespace
 ) -> None:
-    checkout, installed, commit = _candidate_checkout_env(tmp_path, monkeypatch, docker_builds)
+    checkout, _installed, commit = _candidate_checkout_env(tmp_path, monkeypatch, docker_builds)
     host_plan = lifecycle.plan(
         lifecycle.HostImageScope(),
         docker=docker_builds.docker,
@@ -2962,12 +2962,22 @@ def test_candidate_wheel_uses_verified_source_checkout_and_fails_closed(
         harness_lifecycle.reconcile(lifecycle.Intent.ENSURE)
     assert docker_builds.specs == []
 
+    monkeypatch.setenv("BOOLEY_SOURCE_CHECKOUT", "")
+    with pytest.raises(lifecycle.ImageLifecycleError, match="--source-checkout"):
+        harness_lifecycle.reconcile(lifecycle.Intent.ENSURE)
+    assert docker_builds.specs == []
+
     monkeypatch.setenv("BOOLEY_SOURCE_CHECKOUT", str(checkout))
     result = harness_lifecycle.reconcile(lifecycle.Intent.ENSURE)
     assert result.status is lifecycle.Status.CHANGED
     assert lifecycle.BASE_IMAGE in docker_builds.docker.images
     wheel_spec = docker_builds.specs[-1]
     assert f"BOOLEY_SOURCE_REVISION={commit}" in wheel_spec.build_args
+    updated_args = [
+        arg for arg in wheel_spec.build_args if arg.startswith("BOOLEY_SOURCE_UPDATED_AT=")
+    ]
+    assert len(updated_args) == 1
+    assert updated_args[0] != "BOOLEY_SOURCE_UPDATED_AT=unknown"
 
     docker_builds.docker.images.pop(lifecycle.BASE_IMAGE)
     monkeypatch.setenv("BOOLEY_SOURCE_CHECKOUT", str(tmp_path / "nonexistent"))
@@ -2975,12 +2985,10 @@ def test_candidate_wheel_uses_verified_source_checkout_and_fails_closed(
     assert result.status is lifecycle.Status.CHANGED
     assert lifecycle.BASE_IMAGE in docker_builds.docker.images
 
-    # Dirty explicit pointer fails closed even when an embedded tarball is present.
+    # Dirty explicit pointer fails closed without starting any build.
     before_dirty = len(docker_builds.specs)
     docker_builds.docker.images.pop(lifecycle.BASE_IMAGE)
     (checkout / "dirty.txt").write_bytes(b"dirty\n")
-    (installed / "data").mkdir(parents=True, exist_ok=True)
-    (installed / "data" / "development-build-context.tar.gz").write_bytes(b"not-used")
     with pytest.raises(lifecycle.ImageLifecycleError, match=r"dirty|uncommitted|clean"):
         harness_lifecycle.reconcile(lifecycle.Intent.ENSURE, source_checkout=checkout)
     assert len(docker_builds.specs) == before_dirty
@@ -2998,6 +3006,7 @@ def test_prepare_reuses_built_sandbox_without_source_pointer(
     _install_planned_graph(docker_builds.docker, host_plan.nodes)
 
     proj_a = _project(tmp_path / "proj-a")
+    monkeypatch.setenv("BOOLEY_SOURCE_CHECKOUT", "")
     res_a = harness_lifecycle.reconcile_planned(
         lifecycle.ProjectImageScope(proj_a), lifecycle.Intent.ENSURE
     )

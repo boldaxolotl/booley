@@ -103,7 +103,7 @@ host.
 2. Make a detached worktree of `<sha>` outside `.worktrees` and the run
    directory, stamp and build a `BuildProfile.RUNTIME_IMAGE` candidate wheel
    from it (preserving the 9-character `<short>`), and prepare a clean shallow
-   clone of `<sha>` as QA Host step 1.3 says.
+   clone of `<sha>` using absolute paths as QA Host step 1.3 says.
 3. Start the QA Host, or reuse it. Its image tag is the last commit that
    changed the image's inputs, read in the source checkout:
    `git log -1 --format=%h --abbrev=9 -- qa/shared/qa-host ':!*.md'`.

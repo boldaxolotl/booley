@@ -118,24 +118,23 @@ def repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     (root / "src" / "booley").mkdir(parents=True)
     _git(root.parent, "init", root.name)
+    _git(root, "config", "core.autocrlf", "false")
     _git(root, "config", "user.email", "t@example.com")
     _git(root, "config", "user.name", "T")
-    (root / "README").write_text("hi\n", encoding="utf-8")
-    (root / "src" / "booley" / "payload.py").write_text("VALUE = 1\n", encoding="utf-8")
+    (root / "README").write_bytes(b"hi\n")
+    (root / "src" / "booley" / "payload.py").write_bytes(b"VALUE = 1\n")
     docker_dir = root / "src" / "booley" / "data" / "docker"
     docker_dir.mkdir(parents=True)
-    (docker_dir / "stable-base-inputs.txt").write_text("README\n", encoding="utf-8")
+    (docker_dir / "stable-base-inputs.txt").write_bytes(b"README\n")
     (root / "src" / "booley" / "data" / "edalize").mkdir(parents=True)
-    (root / "src" / "booley" / "data" / "edalize" / "verible.py").write_text(
-        "# adapter\n", encoding="utf-8"
-    )
+    (root / "src" / "booley" / "data" / "edalize" / "verible.py").write_bytes(b"# adapter\n")
     bwave = root / "crates" / "bwave"
     for relative in ("src/lib.rs", "schema/query.json", "docs/README.md"):
         path = bwave / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(relative + "\n", encoding="utf-8")
-    (bwave / "Cargo.toml").write_text("[package]\nname='bwave'\n", encoding="utf-8")
-    (bwave / "Cargo.lock").write_text("# lock\n", encoding="utf-8")
+        path.write_bytes((relative + "\n").encode("utf-8"))
+    (bwave / "Cargo.toml").write_bytes(b"[package]\nname='bwave'\n")
+    (bwave / "Cargo.lock").write_bytes(b"# lock\n")
     _write_doc_sources(root)
     _git(root, "add", ".")
     _git(root, "commit", "-m", "init")
@@ -809,7 +808,15 @@ def _mutate_invalid_checkout(
         shutil.copytree(repo, plain, ignore=shutil.ignore_patterns(".git"))
         return plain, "git"
     if case == "subdirectory":
-        return repo / "src", r"Booley source checkout|top-level|root"
+        nested = repo / "nested"
+        nested.mkdir()
+        (nested / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
+        other_git = tmp_path / "other.git"
+        _git(tmp_path, "init", "--bare", other_git.name)
+        _git(other_git, "config", "core.bare", "false")
+        _git(other_git, "config", "core.worktree", str(repo))
+        (nested / ".git").write_bytes(f"gitdir: {other_git}\n".encode())
+        return nested, "top-level git checkout root"
     if case in {"wrong-commit", "wrong-fingerprint", "dirty-stamp", "missing-stamp"}:
         return _mutate_stamp_case(case, repo, installed)
     return _mutate_dirty_or_symlink_case(case, repo, installed, tmp_path, monkeypatch)

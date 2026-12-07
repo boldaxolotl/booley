@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.boundary import as_str
 from booley.core.timefmt import format_duration
 from booley.runtime.build_metadata import embedded_payload_fingerprint
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
@@ -159,8 +160,8 @@ def _image_build_metadata_args(booley_root: Path) -> list[str]:
     """Docker build args that make image provenance visible in-container."""
     is_checkout = (booley_root / ".git").exists()
     stamp = {} if is_checkout else _snapshot_stamp_values(booley_root)
-    stamp_commit = stamp.get("COMMIT") if isinstance(stamp.get("COMMIT"), str) else ""
-    stamp_time = stamp.get("COMMIT_TIME") if isinstance(stamp.get("COMMIT_TIME"), str) else ""
+    stamp_commit = as_str(stamp.get("COMMIT"), "") or ""
+    stamp_time = as_str(stamp.get("COMMIT_TIME"), "") or ""
     values = {
         "BOOLEY_PAYLOAD_FINGERPRINT": (
             resolve_payload_fingerprint(booley_root) or embedded_payload_fingerprint() or "unknown"
@@ -931,8 +932,6 @@ def host_capacity_requests(intent: Intent) -> tuple[DockerBuildRequest, ...]:
 def _resolve_source_checkout_pointer(source_checkout: Path | None) -> Path | None:
     """Resolve an explicit source-checkout pointer or its environment fallback."""
     if source_checkout is not None:
-        if not str(source_checkout).strip():
-            raise ImageLifecycleError("source-checkout pointer must not be empty")
         return source_checkout
     raw = os.environ.get(SOURCE_CHECKOUT_ENV, "").strip()
     return Path(raw) if raw else None

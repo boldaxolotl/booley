@@ -61,15 +61,17 @@ runs.
 3. From a clean detached worktree `<wt>` of candidate commit `<sha>`, stamp and
    build a `BuildProfile.RUNTIME_IMAGE` wheel (preserving the 9-character short
    commit), prepare a clean shallow clone `<clone>` of `<sha>`, copy both into
-   the QA Host, and install the wheel:
+   the QA Host, and install the wheel. Use absolute paths for `<wt>`, `<dist>`,
+   and `<clone>`, and a `python3` interpreter with `build` installed (for
+   example the repo dev environment or `python3 -m pip install build`):
 
    ```bash
    PYTHONPATH=<wt>/src python3 -P -c \
      'import sys; from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path(sys.argv[1]), profile=BuildProfile.RUNTIME_IMAGE)' \
      <wt>
-   (cd <wt> && python3 -P -m build --wheel --outdir <dist>)
+   python3 -P -m build --wheel --outdir <dist> <wt>
    rm -f <wt>/src/booley/_build_commit.py
-   git clone --depth 1 --no-local "file://<wt>" <clone>
+   git init <clone> && git -C <clone> fetch --depth 1 "file://<wt>" HEAD && git -C <clone> checkout --detach FETCH_HEAD
    docker cp <dist>/<wheel-file> qa-host:/home/qa/
    docker exec qa-host rm -rf /home/qa/booley-source
    docker cp <clone> qa-host:/home/qa/booley-source
@@ -145,9 +147,9 @@ Each is a Booley behavior that the QA Host works around:
 
 - **`/.dockerenv`:** Booley treats any process that sees it as inside a
   Sandbox and refuses host commands, so the entrypoint deletes it (#5584).
-- **`python3-venv`:** an unpublished wheel builds itself in a venv while
-  building the Sandbox Image; without `ensurepip` Bootstrap fails only after
-  building the runtime base (#5585).
+- **`python3-venv`:** an unpublished wheel builds itself in a venv during
+  Sandbox Image builds, and Host Bootstrap refuses to start without `ensurepip`
+  or `virtualenv` (#5585).
 - **Relay port:** the relay listens on the container's loopback. The
   entrypoint forwards ports 3780-3784 from the container's interface with
   `socat`.
