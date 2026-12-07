@@ -294,7 +294,7 @@ def test_invalid_candidate_preserves_state(tmp_path, running, existing, field) -
     with pytest.raises(HostInstallationError) as caught:
         host_install.register_host_installation(_SOURCE, path=state, update=True)
 
-    remedy = "python3 -P .github/scripts/build_development_wheel.py"
+    remedy = "CONTRIBUTING.md#building-a-candidate-wheel"
     inspection = host_install.inspect_host_installation(_SOURCE)
     for message in (str(caught.value), inspection.error or ""):
         assert ("schema" if field == "schema_version" else field) in message
@@ -420,7 +420,7 @@ def test_read_only_inspection_distinguishes_registration_work(monkeypatch, runni
     if condition == "conflict":
         assert "--update" in result.error
     if condition == "invalid":
-        assert "python3 -P .github/scripts/build_development_wheel.py" in result.error
+        assert "CONTRIBUTING.md#building-a-candidate-wheel" in result.error
     if condition == "inaccessible":
         assert str(source) in result.error
         assert "restore package read access" in result.error

@@ -1020,7 +1020,6 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "ci/test_picorv32_demo_contract.py",
         "ci/test_riscv_tooling.py",
         "ci/test_sandbox_image_contract.py",
-        "dev_support/test_build_development_wheel.py",
         "docker/test_export_project_dependencies.py",
         "docker/test_validate_installed_artifact.py",
         "docker/test_worktree_mount_paths_e2e.py",

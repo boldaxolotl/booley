@@ -83,8 +83,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/core/test_scope_matching.py",
     "tests/core/test_worktree_lock.py",
     "tests/core/test_worktree_snapshot_links.py",
-    "tests/dev_support/test_build_development_wheel.py",
-    "tests/dev_support/test_build_development_wheel_stall.py",
     "tests/dev_support/test_flow_specialist_reference.py",
     "tests/dev_support/test_mutation_build_sources.py",
     "tests/dev_support/test_mutation_variants.py",

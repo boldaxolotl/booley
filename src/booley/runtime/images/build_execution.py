@@ -36,7 +36,6 @@ from booley.runtime.images._capacity import (
 from booley.runtime.images._stamp_primitives import stamp_constants
 from booley.runtime.images.build_stamp import (
     embedded_official_release,
-    extracted_development_context,
     resolve_build_commit,
     resolve_payload_fingerprint,
     resolve_source_updated_at,
@@ -947,21 +946,19 @@ def _verified_source_context(
         yield booley.version_attribution.source_root
         return
     pointer = _resolve_source_checkout_pointer(source_checkout)
+    if pointer is None:
+        raise ImageLifecycleError(
+            "local Sandbox Image builds from an unpublished installed wheel require a "
+            "verified source checkout. Pass --source-checkout <path> to `booley bootstrap` "
+            f"or set {SOURCE_CHECKOUT_ENV}=<path> to a clean matching Booley checkout."
+        )
     with ExitStack() as stack:
-        if pointer is not None:
-            try:
-                root = stack.enter_context(verified_source_checkout_context(pointer))
-            except (OSError, ValueError) as error:
-                raise ImageLifecycleError(
-                    f"cannot verify the candidate Sandbox Image source checkout: {error}"
-                ) from error
-        else:
-            try:
-                root = stack.enter_context(extracted_development_context())
-            except (OSError, ValueError) as error:
-                raise ImageLifecycleError(
-                    f"cannot verify the development Sandbox Image build context: {error}"
-                ) from error
+        try:
+            root = stack.enter_context(verified_source_checkout_context(pointer))
+        except (OSError, ValueError) as error:
+            raise ImageLifecycleError(
+                f"cannot verify the candidate Sandbox Image source checkout: {error}"
+            ) from error
         yield root
 
 

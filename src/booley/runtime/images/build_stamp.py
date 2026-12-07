@@ -22,8 +22,6 @@ sources here, so no builder can pack a stale or missing copy.
 from __future__ import annotations
 
 import contextlib
-import gzip
-import hashlib
 import shutil
 import subprocess
 import tarfile
@@ -48,7 +46,6 @@ from booley.runtime.images.packaged_docs import (
 
 #: Generated stamp module, relative to the Booley repository root. Gitignored.
 STAMP_RELPATH = "src/booley/_build_commit.py"
-DEVELOPMENT_CONTEXT_RELPATH = "src/booley/data/development-build-context.tar.gz"
 
 _PAYLOAD_TREES = ("src/booley", "crates/bwave/src")
 _PAYLOAD_FILES = (
@@ -60,7 +57,7 @@ _PAYLOAD_FILES = (
     CHANGELOG_SOURCE,
     *SHIPPED_DOCS,
 )
-_PAYLOAD_EXCLUDED = frozenset({STAMP_RELPATH, DEVELOPMENT_CONTEXT_RELPATH})
+_PAYLOAD_EXCLUDED = frozenset({STAMP_RELPATH})
 # Rendered doc copies are derived from SHIPPED_DOCS, which the fingerprints hash,
 # so hashing them too would let a stale copy change the identity of a build.
 _RENDERED_DOCS_PREFIX = f"{PACKAGED_DOCS_RELATIVE_DIR}/"
@@ -76,41 +73,12 @@ _RENDERED_DOCS_PREFIX = f"{PACKAGED_DOCS_RELATIVE_DIR}/"
 _WHEEL_SOURCE_TREES = ("src/booley",)
 _WHEEL_SOURCE_FILES = ("pyproject.toml", "VERSION", CHANGELOG_SOURCE, *SHIPPED_DOCS)
 
-# Keep every non-generated tree read by the B-Wave Cargo build. Cargo validates
-# declared bench paths while parsing the manifest, and the binary embeds docs
-# at compile time. The schema is generated from the output structs; its
-# committed copy stays an input because a test compares it with that output.
-_DEVELOPMENT_CONTEXT_TREES = (
-    "src/booley",
-    "crates/bwave/src",
-    "crates/bwave/benches",
-    "crates/bwave/docs",
-    "crates/bwave/schema",
-    "crates/bwave/vendor",
-)
-_DEVELOPMENT_CONTEXT_FILES = (
-    ".dockerignore",
-    ".github/scripts/validate_installed_artifact.py",
-    "LICENSE",
-    "README.md",
-    "THIRD_PARTY_NOTICES.md",
-    "VERSION",
-    "crates/bwave/Cargo.lock",
-    "crates/bwave/Cargo.toml",
-    "pyproject.toml",
-    CHANGELOG_SOURCE,
-    *SHIPPED_DOCS,
-)
-_MAX_CONTEXT_MEMBERS = 5_000
-_MAX_CONTEXT_BYTES = 64 * 1024 * 1024
-
 _GIT_TIMEOUT_S = 15
 
 
 class BuildProfile(Enum):
-    """Artifact purpose controlling release attestation and embedded inputs."""
+    """Artifact purpose controlling release attestation."""
 
-    DEVELOPMENT_WHEEL = "development-wheel"
     OFFICIAL_RELEASE = "official-release"
     RUNTIME_IMAGE = "runtime-image"
 
@@ -118,17 +86,6 @@ class BuildProfile(Enum):
 def stamp_path(booley_root: Path) -> Path:
     """Where :func:`write_build_stamp` writes the generated stamp module."""
     return booley_root / STAMP_RELPATH
-
-
-def development_context_path(booley_root: Path) -> Path:
-    """Return the generated local-build context path for *booley_root*."""
-    return booley_root / DEVELOPMENT_CONTEXT_RELPATH
-
-
-def embedded_development_context_path() -> Path:
-    """Return the development context shipped beside this installed module."""
-    package_root = Path(__file__).resolve().parents[2]
-    return package_root / "data" / Path(DEVELOPMENT_CONTEXT_RELPATH).name
 
 
 def _git_output(booley_root: Path, *args: str) -> str:
@@ -172,7 +129,7 @@ def _iter_tree_files(
 ) -> Iterator[Path]:
     """Yield every source file under *trees* plus the listed *files* that exist.
 
-    Bytecode, ``__pycache__`` and the generated stamp/context artefacts are
+    Bytecode, ``__pycache__`` and the generated stamp artifact are
     skipped so the selection depends only on authored inputs.
     """
     for relative in trees:
@@ -276,66 +233,6 @@ def embedded_official_release() -> bool:
     return OFFICIAL_RELEASE is True
 
 
-def iter_development_context_files(booley_root: Path) -> Iterator[Path]:
-    for relative in _DEVELOPMENT_CONTEXT_TREES:
-        root = booley_root / relative
-        if not root.is_dir():
-            raise FileNotFoundError(f"development build context is missing {relative}")
-        for path in root.rglob("*"):
-            if not path.is_file() or "__pycache__" in path.parts or path.suffix == ".pyc":
-                continue
-            name = path.relative_to(booley_root).as_posix()
-            if name in _PAYLOAD_EXCLUDED:
-                continue
-            if path.is_symlink():
-                raise ValueError(f"development build context contains a symlink: {name}")
-            yield path
-    for relative in _DEVELOPMENT_CONTEXT_FILES:
-        path = booley_root / relative
-        if not path.is_file() or path.is_symlink():
-            raise FileNotFoundError(f"development build context is missing {relative}")
-        yield path
-
-
-def _write_development_context(booley_root: Path, target: Path) -> str:
-    files = sorted(set(iter_development_context_files(booley_root)))
-    if len(files) > _MAX_CONTEXT_MEMBERS:
-        raise ValueError("development build context has too many files")
-    total = sum(path.stat().st_size for path in files)
-    if total > _MAX_CONTEXT_BYTES:
-        raise ValueError("development build context is too large")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False
-    ) as handle:
-        temporary = Path(handle.name)
-    completed = False
-    try:
-        with (
-            temporary.open("wb") as raw,
-            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed,
-            tarfile.open(fileobj=compressed, mode="w") as archive,
-        ):
-            for path in files:
-                name = path.relative_to(booley_root).as_posix()
-                info = tarfile.TarInfo(name)
-                info.size = path.stat().st_size
-                info.mtime = 0
-                info.mode = 0o755 if path.stat().st_mode & 0o111 else 0o644
-                info.uid = 0
-                info.gid = 0
-                info.uname = ""
-                info.gname = ""
-                with path.open("rb") as source:
-                    archive.addfile(info, source)
-        temporary.replace(target)
-        completed = True
-    finally:
-        if not completed:
-            temporary.unlink(missing_ok=True)
-    return hashlib.sha256(target.read_bytes()).hexdigest()
-
-
 def _render_packaged_copies(booley_root: Path) -> None:
     """Render the packaged user docs and copy the changelog, both Git-ignored build output."""
     write_packaged_docs(booley_root)
@@ -343,7 +240,7 @@ def _render_packaged_copies(booley_root: Path) -> None:
 
 
 def write_build_stamp(
-    booley_root: Path, *, profile: BuildProfile = BuildProfile.DEVELOPMENT_WHEEL
+    booley_root: Path, *, profile: BuildProfile = BuildProfile.RUNTIME_IMAGE
 ) -> str:
     """Generate the stamp module for *booley_root*; return the stamped commit.
 
@@ -355,9 +252,7 @@ def write_build_stamp(
     if not isinstance(profile, BuildProfile):
         raise TypeError("build profile must be a BuildProfile")
     target = stamp_path(booley_root)
-    context = development_context_path(booley_root)
     target.unlink(missing_ok=True)
-    context.unlink(missing_ok=True)
     # Stamp the commit (and its +dirty marker) first, then render so no builder packs a
     # stale or missing doc or changelog. The copies are Git-ignored, so this never dirties the tree.
     commit = resolve_build_commit(booley_root)
@@ -377,11 +272,6 @@ def write_build_stamp(
     wheel_source_fingerprint = resolve_wheel_source_fingerprint(booley_root) or ""
     completed = False
     try:
-        context_sha256 = (
-            _write_development_context(booley_root, context)
-            if profile is BuildProfile.DEVELOPMENT_WHEEL
-            else ""
-        )
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
             '"""Source commit baked in at wheel-build time (generated — do not edit)."""\n\n'
@@ -391,81 +281,14 @@ def write_build_stamp(
             f'WHEEL_SOURCE_FINGERPRINT = "{wheel_source_fingerprint}"\n'
             f'RUNTIME_BASE_CONTRACT = "{image_contracts.runtime_base}"\n'
             f'STANDARD_SUBSTRATE_CONTRACT = "{image_contracts.standard_substrate}"\n'
-            f"OFFICIAL_RELEASE = {profile is BuildProfile.OFFICIAL_RELEASE!r}\n"
-            f'DEVELOPMENT_CONTEXT_SHA256 = "{context_sha256}"\n',
+            f"OFFICIAL_RELEASE = {profile is BuildProfile.OFFICIAL_RELEASE!r}\n",
             encoding="utf-8",
         )
         completed = True
     finally:
         if not completed:
             target.unlink(missing_ok=True)
-            context.unlink(missing_ok=True)
     return commit
-
-
-def _validate_context_members(members: list[tarfile.TarInfo]) -> tuple[tarfile.TarInfo, ...]:
-    if len(members) > _MAX_CONTEXT_MEMBERS:
-        raise ValueError("development build context has too many members")
-    validated: list[tarfile.TarInfo] = []
-    names: set[str] = set()
-    total = 0
-    for member in members:
-        name = member.name
-        pure = PurePosixPath(name)
-        canonical = pure.as_posix()
-        if (
-            not name
-            or name in {".", ".."}
-            or "\\" in name
-            or pure.is_absolute()
-            or ".." in pure.parts
-            or canonical != name
-            or name in names
-            or not member.isfile()
-            or member.size < 0
-        ):
-            raise ValueError(f"unsafe development build context member: {name!r}")
-        names.add(name)
-        total += member.size
-        if total > _MAX_CONTEXT_BYTES:
-            raise ValueError("development build context is too large")
-        validated.append(member)
-    if not validated:
-        raise ValueError("development build context is empty")
-    return tuple(validated)
-
-
-def _extract_development_context(
-    archive_path: Path,
-    destination: Path,
-    *,
-    expected_sha256: str,
-    expected_payload_fingerprint: str,
-    stamp_source: Path,
-) -> None:
-    if archive_path.stat().st_size > _MAX_CONTEXT_BYTES:
-        raise ValueError("development build context archive is too large")
-    actual_sha256 = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    if actual_sha256 != expected_sha256:
-        raise ValueError("development build context hash does not match the wheel stamp")
-    with tarfile.open(archive_path, mode="r:gz") as archive:
-        members = _validate_context_members(archive.getmembers())
-        for member in members:
-            source = archive.extractfile(member)
-            if source is None:
-                raise ValueError(f"could not read development build context member {member.name}")
-            target = destination.joinpath(*PurePosixPath(member.name).parts)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("wb") as output:
-                shutil.copyfileobj(source, output)
-            target.chmod(0o755 if member.mode & 0o111 else 0o644)
-    actual_payload = resolve_payload_fingerprint(destination)
-    if actual_payload != expected_payload_fingerprint:
-        raise ValueError("development build context payload does not match the wheel stamp")
-    target_stamp = stamp_path(destination)
-    target_stamp.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(stamp_source, target_stamp)
-    shutil.copyfile(archive_path, development_context_path(destination))
 
 
 def _is_sha256(value: object) -> bool:
@@ -477,45 +300,8 @@ def _is_sha256(value: object) -> bool:
 
 
 @contextlib.contextmanager
-def extracted_development_context() -> Iterator[Path]:
-    """Yield a verified repository-shaped build context from an installed wheel."""
-    try:
-        from booley._build_commit import DEVELOPMENT_CONTEXT_SHA256, PAYLOAD_FINGERPRINT  # pyright: ignore[reportMissingImports]
-    except (ImportError, AttributeError) as exc:
-        raise ValueError("development wheel has no embedded Sandbox Image build context") from exc
-    if DEVELOPMENT_CONTEXT_SHA256 == "" and not embedded_official_release():
-        raise ValueError(
-            "wheel has a runtime-image-style stamp without development context. "
-            "Pass --source-checkout <path> to `booley bootstrap` or set "
-            "BOOLEY_SOURCE_CHECKOUT=<path> to a clean matching Booley checkout. "
-            "Alternatively, from a complete source checkout, run "
-            "python3 -P .github/scripts/build_development_wheel.py. The script uses "
-            "write_build_stamp(root, profile=BuildProfile.DEVELOPMENT_WHEEL), then "
-            "python3 -P -m build --wheel with fresh output staging, and removes "
-            "src/booley/_build_commit.py and "
-            "src/booley/data/development-build-context.tar.gz even on failure. See "
-            "docs/internals/CONTRIBUTING.md#building-a-development-wheel for the safe recipe."
-        )
-    if not _is_sha256(DEVELOPMENT_CONTEXT_SHA256) or not _is_sha256(PAYLOAD_FINGERPRINT):
-        raise ValueError("development wheel has invalid build-context provenance")
-    package_root = Path(__file__).resolve().parents[2]
-    archive_path = embedded_development_context_path()
-    stamp_source = package_root / "_build_commit.py"
-    with tempfile.TemporaryDirectory(prefix="booley-image-source-") as temporary:
-        root = Path(temporary)
-        _extract_development_context(
-            archive_path,
-            root,
-            expected_sha256=DEVELOPMENT_CONTEXT_SHA256,
-            expected_payload_fingerprint=PAYLOAD_FINGERPRINT,
-            stamp_source=stamp_source,
-        )
-        yield root
-
-
-@contextlib.contextmanager
 def runtime_image_build_stamp(booley_root: Path) -> Iterator[str]:
-    """Stamp a wheel intended inside a Sandbox Image, without development context.
+    """Stamp a wheel for a Sandbox Image or candidate build and clean up on exit.
 
     The stamp only has to survive until the wheel is built. Leaving it behind
     makes the checkout report a baked commit it does not have (and fails
@@ -526,32 +312,6 @@ def runtime_image_build_stamp(booley_root: Path) -> Iterator[str]:
         yield commit
     finally:
         stamp_path(booley_root).unlink(missing_ok=True)
-        development_context_path(booley_root).unlink(missing_ok=True)
-
-
-def validate_development_wheel_inputs(checkout: Path) -> None:
-    """Validate development-wheel source inputs and image build contracts for *checkout*."""
-    from booley.runtime.images.image_build_contracts import source_image_build_contracts
-
-    for source in iter_development_context_files(checkout):
-        for parent in source.parents:
-            if parent == checkout:
-                break
-            if parent.is_symlink():
-                raise ValueError(f"checkout source directory is a symlink: {parent}")
-    source_image_build_contracts(checkout)
-
-
-@contextlib.contextmanager
-def development_wheel_build_stamp(checkout: Path) -> Iterator[str]:
-    """Stamp *checkout* for a development wheel and unconditionally clean up generated files."""
-    with contextlib.ExitStack() as cleanup:
-        cleanup.callback(stamp_path(checkout).unlink, missing_ok=True)
-        cleanup.callback(development_context_path(checkout).unlink, missing_ok=True)
-        commit = write_build_stamp(checkout, profile=BuildProfile.DEVELOPMENT_WHEEL)
-        if not commit:
-            raise ValueError("cannot resolve source revision/commit while stamping")
-        yield commit
 
 
 def _embedded_stamp_identity() -> tuple[Path, str, str]:
