@@ -443,7 +443,9 @@ def test_review_and_verify_store_in_main_and_ignore_warm_cache(
         (ReviewRequest(commit, None, None, False, status=True), None, 0),
     )
     for req, ans, code in steps:
+        (other / ".booley" / "booley.toml").unlink(missing_ok=True)
         warm_legacy_booley_cache(other, monkeypatch, root / ".booley")
+        (other / ".booley" / "booley.toml").write_bytes(b'[project]\ndir = "x"\n')
         load_live_settings(linked)
         if ans is not None:
             agent.answer(ans)
