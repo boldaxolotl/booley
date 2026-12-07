@@ -45,7 +45,7 @@ from booley.flows.synth.timing import SynthMode
 from booley.fusesoc.fusesoc_registry import core_schema_errors
 from booley.mcp.endpoint_config import parse_endpoint_config
 from booley.mcp.endpoint_validation import validate_custom_endpoints
-from booley.mcp.live_catalog import custom_directory
+from booley.mcp.registry import custom_directory
 from booley.targets.flow_names import LEGACY_TO_CANONICAL, RETIRED_SPECIALIST_TO_FLOW
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -722,7 +722,7 @@ CASES: list[Refusal] = [
     ),
     Refusal(
         "mcp-tools-directory",
-        ("src/booley/mcp/live_catalog.py::custom_directory",),
+        ("src/booley/mcp/registry.py::custom_directory",),
         "tools",
         "mcp_tools",
         _mcp_tools_directory,
