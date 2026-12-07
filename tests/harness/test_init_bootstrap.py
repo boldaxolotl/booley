@@ -509,7 +509,9 @@ def test_auth_reseed_names_the_command_that_repairs_each_dependency(
     from booley.runtime.images import ImageRole, PlanAction
 
     empty_host(tmp_path, monkeypatch)
-    project_config(tmp_path, b'[agent]\ndefault = "claude"\n')
+    project = tmp_path / "project"
+    project.mkdir()
+    project_config(project, b'[agent]\ndefault = "claude"\n')
     full: list[bool] = []
     monkeypatch.setattr(init_cmd, "reconcile_bootstrap", lambda *a, **k: full.append(True))
     state = host_sidecars.SidecarState(sidecar) if sidecar else None
@@ -523,7 +525,7 @@ def test_auth_reseed_names_the_command_that_repairs_each_dependency(
     )
     monkeypatch.setattr(image_lifecycle, "plan", lambda *a, **k: SimpleNamespace(steps=steps))
 
-    assert init_cmd.reseed_auth_spec(tmp_path) == 2
+    assert init_cmd.reseed_auth_spec(project) == 2
 
     output = capsys.readouterr().out
     assert not full

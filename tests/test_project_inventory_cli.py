@@ -17,8 +17,10 @@ from typing import Any
 import pytest
 
 from booley.config.sandbox import project_image_name, project_image_name_for_identity
+from booley.core.booley_dir import reset_cache
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import accepted_project_labels, project_name_id
+from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.policies.vivado import Inspection
 from booley.harness import booley, projects_view
@@ -40,7 +42,7 @@ from booley.runtime.session.session_issuance import keeper_image
 from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import install_trusted_validator
+from tests.session_issuance_support import install_trusted_validator, sandbox_image
 from tests.time_budget import hang_guard_s
 
 _A, _B, _C = ("sha256:" + digit * 64 for digit in "abc")
@@ -645,16 +647,25 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     docker: FakeDocker,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    request: pytest.FixtureRequest,
 ) -> None:
     """Forget retains a keeper a Session container uses, yet the Sandbox must be reissued (#1112)."""
+    reset_cache()
+    request.addfinalizer(reset_cache)
     validator = install_trusted_validator(tmp_path, monkeypatch)
     monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
     project = _remember(tmp_path)
-    docker.images[project_image_name(project)] = _A
+    (project / ".booley" / "booley.toml").write_text(
+        '[agent]\nclis = ["claude"]\n', encoding="utf-8"
+    )
+    docker.images[project_image_name(project)] = sandbox_image(_A)
     docker.answer("run", stdout="directory\n")  # the Booley Directory layout probe
     project_image.project_data_alias_capable.cache_clear()
-    ask = session_issuance.IssuanceRequest(project, None)
+    ask = session_issuance.IssuanceRequest(project, None, agent_app="claude")
     session_issuance.issue(ask)
+    policy_dir = config_dir() / "t3code-policies"
+    policies = sorted(policy_dir.glob("*.json")) if policy_dir.is_dir() else []
+    assert len(policies) == 1, "issuance must publish a digest-addressed T3 Code policy"
     path = devcontainer.devcontainer_path(project)
     spec = json.loads(path.read_text(encoding="utf-8"))
     docker.containers[_CONTAINER] = _A
@@ -663,12 +674,14 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
 
     assert json.loads(capsys.readouterr().out)["keeper"]["status"] == "retained-in-use"
     assert session_issuance.stamp_is_absent(project)
+    assert list(policy_dir.glob("*.json")) == []
     with pytest.raises(session_issuance.RuntimeSpecError, match="Sandbox issuance was withdrawn"):
         session_issuance.validate(project, spec, path)
     # The Session takes the withdrawn-stamp path: `booley session refresh` reissues the stamp.
     place(monkeypatch, RuntimeLocation.HOST)
     assert session_runtime.sandbox_remedy(project) == "run `booley session refresh` on the host"
     session_issuance.issue(ask)
+    assert sorted(policy_dir.glob("*.json")) == policies
     assert session_issuance.validate(project, spec, path).image_id == _A
 
 

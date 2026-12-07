@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import sysconfig
 import threading
@@ -53,10 +54,10 @@ from booley.harness import booley, eda_grants, init_cmd
 
 # private: see `_HeldImages`.
 from booley.harness.session_refresh import _RuntimeImages
-from booley.runtime import auth_token
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime import host_docker as idk
 from booley.runtime.images import project_image
-from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     inspection,
@@ -847,7 +848,7 @@ def test_recovery_snapshot_uses_sealed_issuance_without_current_authority(
 
 @pytest.mark.parametrize(
     ("field", "match"),
-    [("project_root", "different Project"), ("keeper_image", "keeper differs from this Project")],
+    [("project_root", "identity mismatch"), ("keeper_image", "keeper differs from this Project")],
     ids=["project_root", "keeper_image"],
 )
 def test_recovery_snapshot_rejects_a_foreign_stamp(issued, field: str, match: str) -> None:
@@ -2091,8 +2092,9 @@ def test_previewed_spec_issues_for_every_project_data_layout(
     # The persisted document carries the current version and an explicit layout,
     # and a "legacy" layout at the current version still validates.
     document = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))
-    assert document["version"] == runtime_spec.STAMP_VERSION == 5
+    assert document["version"] == runtime_spec.STAMP_VERSION == 6
     assert document["project_data_layout"] == expected_layout
+    assert document["sandbox_spec"]["env"]["BOOLEY_SPEC_DIGEST"] == stamp.spec_sha256
     assert runtime_spec.validate(project, preview.spec, dc.devcontainer_path(project)) == stamp
     if expected_layout == "canonical-alias":
         mounts = preview.spec["mounts"]
@@ -2700,6 +2702,17 @@ _CLAUDE_AND_CODEX = '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n'
 _CLAUDE_ONLY = '[agent]\nclis = ["claude"]\n'
 
 
+def _issued_t3_policy_file(spec: Mapping[str, object]) -> Path:
+    mounts = spec["mounts"]
+    assert isinstance(mounts, list)
+    matches = [m for m in mounts if isinstance(m, str) and ",target=/etc/t3code/policy.json," in m]
+    assert len(matches) == 1, f"expected one T3 policy mount, got {matches!r}"
+    source = matches[0].split(",", 1)[0].removeprefix("source=")
+    resolved = host_path_from_docker_mount(source)
+    assert resolved is not None
+    return resolved
+
+
 def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
     issued, docker: FakeDocker, monkeypatch, request
 ):
@@ -2711,13 +2724,20 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
     project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
     docker.images = dict.fromkeys(docker.images, sandbox_image("sha256:image", image_policy))
     issued_spec, _path, _ = issue_project(project, agent_app="claude")
-    policy_file = project.resolve() / ".devcontainer" / "t3code-policy.json"
+    policy_dir = config_dir() / "t3code-policies"
+    assert not (project.resolve() / ".devcontainer" / "t3code-policy.json").exists()
+    policy_file = _issued_t3_policy_file(issued_spec)
+    assert policy_file.parent == policy_dir
+    narrowed = policy_file.read_bytes()
+    assert policy_file.name == f"{hashlib.sha256(narrowed).hexdigest()}.json"
+    if os.name != "nt":
+        assert stat.S_IMODE(policy_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(policy_file.stat().st_mode) == 0o644
     mount = (
         f"source={docker_mount_path(policy_file)},"
         "target=/etc/t3code/policy.json,type=bind,readonly"
     )
     assert mount in issued_spec["mounts"]
-    narrowed = policy_file.read_bytes()
     limits = json.loads(narrowed)["limits"]
     assert limits["providers"]["allowedDrivers"] == ["claudeAgent"]
     assert limits["maxRuntimeMode"] == "approval"
@@ -2732,7 +2752,11 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
     _multi_cli_host(issued, monkeypatch, request, _CLAUDE_AND_CODEX)
     reissued, _, _ = issue_project(project, agent_app="claude")
     assert reissued["image"] == issued_spec["image"]
-    reissued_policy = json.loads(policy_file.read_bytes())
+    reissued_file = _issued_t3_policy_file(reissued)
+    assert reissued_file != policy_file
+    assert not policy_file.exists()
+    assert not (project.resolve() / ".devcontainer" / "t3code-policy.json").exists()
+    reissued_policy = json.loads(reissued_file.read_bytes())
     assert reissued_policy["limits"]["providers"] == {
         "allowedDrivers": ["claudeAgent", "codex"],
         "instances": {"codex": {"locked": True}},
@@ -2742,9 +2766,14 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
 @pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs a Windows privilege")
 def test_issuance_refuses_a_symlinked_t3_code_policy(issued, monkeypatch, request):
     project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
-    link = project / ".devcontainer" / "t3code-policy.json"
+    preview = runtime_spec.preview_issuance(
+        runtime_spec.IssuanceRequest(project, None, agent_app="claude")
+    )
+    link = _issued_t3_policy_file(preview.spec)
+    link.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    link.parent.chmod(0o700)
     link.symlink_to(project / "elsewhere.json")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="refusing to write through symlinked"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
         issue_project(project, agent_app="claude")
     assert link.is_symlink()
 
@@ -2814,7 +2843,7 @@ def test_validate_refuses_a_t3_code_policy_changed_since_issuance(
     project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
     issued_spec, path, _ = issue_project(project, agent_app="claude")
     runtime_spec.validate(project, issued_spec, path)
-    tamper(runtime_spec.t3_policy_path(project), project)
+    tamper(_issued_t3_policy_file(issued_spec), project)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
         runtime_spec.validate(project, issued_spec, path)
 
@@ -3423,7 +3452,7 @@ def test_subscription_sandbox_never_reads_mounts_or_copies_host_login_or_claude_
     assert forbidden_targets.isdisjoint(_targets(spec))
     assert not any(t in _hooks(spec) for t in forbidden_targets)
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in spec["remoteEnv"]
-    policy_bytes = runtime_spec.t3_policy_path(project).read_bytes()
+    policy_bytes = _issued_t3_policy_file(spec).read_bytes()
     policy = json.loads(policy_bytes)
     assert policy["limits"]["providers"] == {
         "allowedDrivers": ["claudeAgent", "codex"],
@@ -3473,8 +3502,179 @@ def test_validate_rejects_mismatched_t3_policy_digest_label(
     stamp_data["spec_sha256"] = new_digest
     stamp_data["file_sha256"] = hashlib.sha256(on_path.read_bytes()).hexdigest()
     stamp_file.write_text(json.dumps(stamp_data), encoding="utf-8")
-    assert runtime_spec.t3_policy_path(project).is_file()
+    assert _issued_t3_policy_file(on_spec).is_file()
     with pytest.raises(
         runtime_spec.RuntimeSpecError, match="T3 Code policy digest label has drifted"
     ):
         runtime_spec.validate(project, tampered, on_path)
+
+
+def test_v6_persistence_reads_exclusively_via_project_store(issued) -> None:
+    project, _spec, _path, stamp = issued
+    stamp_file = runtime_spec.stamp_path(project)
+    raw = json.loads(stamp_file.read_text(encoding="utf-8"))
+    assert raw["version"] == 6
+    assert "sandbox_spec" in raw
+    assert runtime_spec.stamp_store().read(str(project.resolve())) == raw
+    if os.name != "nt":
+        assert stat.S_IMODE(stamp_file.stat().st_mode) == 0o600
+
+    validate_issued = getattr(runtime_spec, "validate_issued", None)
+    assert validate_issued is not None
+    record = validate_issued(project)
+    assert record.issuance == stamp
+    assert record.spec.image == stamp.image_id
+
+    saved = stamp_file.read_bytes()
+    rewrite_stamp(project, lambda doc: doc.__setitem__("project_root", str(project.parent / "x")))
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="identity mismatch"):
+        validate_issued(project)
+
+    stamp_file.write_bytes(saved)
+    if os.name != "nt":
+        stamp_file.chmod(0o644)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 600"):
+            validate_issued(project)
+        stamp_file.chmod(0o600)
+
+    rewrite_stamp(project, lambda doc: doc.pop("sandbox_spec", None))
+    with pytest.raises(runtime_spec.IssuanceUnavailableError, match="corrupt"):
+        validate_issued(project)
+
+    stamp_file.unlink()
+    with pytest.raises(runtime_spec.IssuanceUnavailableError, match="withdrawn") as exc_info:
+        validate_issued(project)
+    assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+
+
+def test_t3_policy_publish_order_retry_withdrawal_and_orphan_pruning(
+    issued, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project1, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project2 = project1.parent / "project2"
+    (project2 / ".booley").mkdir(parents=True)
+    (project2 / ".booley" / "booley.toml").write_bytes(_CLAUDE_ONLY.encode("utf-8"))
+    docker.images[project_image_name(project2)] = sandbox_image("sha256:image")
+
+    spec1, _, _ = issue_project(project1, agent_app="claude")
+    policy1 = _issued_t3_policy_file(spec1)
+    assert policy1.parent == config_dir() / "t3code-policies"
+    ino_before = policy1.stat().st_ino
+    issue_project(project1, agent_app="claude")
+    assert policy1.stat().st_ino == ino_before
+
+    spec2, _, _ = issue_project(project2, agent_app="claude")
+    assert _issued_t3_policy_file(spec2) == policy1
+
+    orphan = policy1.parent / ("f" * 64 + ".json")
+    orphan.write_bytes(b"{}\n")
+    _set_toml(project1, request, _CLAUDE_AND_CODEX)
+    spec1_new, _, _ = issue_project(project1, agent_app="claude")
+    policy2 = _issued_t3_policy_file(spec1_new)
+    assert policy2 != policy1 and policy2.is_file()
+    assert policy1.is_file()  # still referenced by project2
+    assert not orphan.exists()
+
+    runtime_spec.invalidate_project(str(project2.resolve()))
+    assert not policy1.exists() and policy2.is_file()
+    runtime_spec.invalidate_project(str(project1.resolve()))
+    assert not policy2.exists()
+
+    if os.name != "nt":
+        # Unsafe stamp directory fails commit after policy publish; rollback prunes orphan policy.
+        stamp_dir = runtime_spec.stamp_store().private.root
+        stamp_dir.chmod(0o755)
+        try:
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 0755"):
+                issue_project(project1, agent_app="claude")
+            assert list(policy1.parent.glob("*.json")) == []
+        finally:
+            stamp_dir.chmod(0o700)
+
+
+def test_physical_disjointness_refuses_private_store_and_t3_policy_overlap(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, _spec, _path, _stamp = issued
+    inside_cfg = project / ".host-cfg"
+    inside_cfg.mkdir()
+    with monkeypatch.context() as ctx:
+        ctx.setenv("XDG_CONFIG_HOME", str(inside_cfg))
+        ask = runtime_spec.IssuanceRequest(project, None)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
+            runtime_spec.preview_issuance(ask)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
+            runtime_spec.issue(ask)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
+            runtime_spec.validate_auth_reseed_storage(project)
+
+    validate_issued = getattr(runtime_spec, "validate_issued", None)
+    assert validate_issued is not None
+    # Live Project-data symlink check is preserved on validate_issued.
+    if os.name != "nt":
+        project_2 = project.parent / "symlinked-proj"
+        (project_2 / ".booley").mkdir(parents=True)
+        shutil.copytree(project / ".booley", project_2 / "real-booley")
+        shutil.rmtree(project_2 / ".booley")
+        (project_2 / ".booley").symlink_to(project_2 / "real-booley", target_is_directory=True)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
+            runtime_spec.validate_auth_reseed_storage(project_2)
+
+
+def test_validate_issued_returns_typed_spec_with_digest_env(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    spec, path, stamp = issue_project(project, agent_app="claude")
+
+    validate_issued = getattr(runtime_spec, "validate_issued", None)
+    issued_type = getattr(runtime_spec, "IssuedSandboxSpec", None)
+    assert validate_issued is not None and issued_type is not None
+
+    record = validate_issued(project)
+    assert isinstance(record, issued_type)
+    assert record.issuance == stamp
+    assert record.spec.env[sandbox_spec.SPEC_DIGEST_ENV] == stamp.spec_sha256
+    assert record.spec.labels[sandbox_spec.SPEC_DIGEST_LABEL] == stamp.spec_sha256
+    assert sandbox_spec.spec_digest(record.spec) == stamp.spec_sha256
+    argv = session_argv.docker_run_argv_from_spec(record.spec, "booley-test-sandbox")
+    assert f"{sandbox_spec.SPEC_DIGEST_ENV}={stamp.spec_sha256}" in argv
+
+    # Legacy validate() and refusing .devcontainer/devcontainer.json remain intact.
+    assert runtime_spec.validate(project, spec, path) == stamp
+    assert spec["initializeCommand"][1:] == runtime_spec.initialize_command()[1:]
+    assert spec["mounts"][-1] == runtime_spec.expected_devcontainer_mount(project)
+
+
+def test_atomic_t3_policy_publication_0644_readable_by_container_agent(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    previous_umask = os.umask(0o077)
+    try:
+        spec, path, _stamp = issue_project(project, agent_app="claude")
+    finally:
+        os.umask(previous_umask)
+
+    policy_file = _issued_t3_policy_file(spec)
+    policy_dir = config_dir() / "t3code-policies"
+    assert policy_file.parent == policy_dir
+    assert not policy_file.is_symlink()
+    if os.name != "nt":
+        assert stat.S_IMODE(policy_dir.stat().st_mode) == 0o700
+        mode = stat.S_IMODE(policy_file.stat().st_mode)
+        assert mode == 0o644
+        # Other-read bit allows container user `agent` (UID 1000) to read host-owned file.
+        assert mode & stat.S_IROTH
+        assert not (mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+        validate_issued = getattr(runtime_spec, "validate_issued", None)
+        assert validate_issued is not None
+        for bad_mode in (0o600, 0o664):
+            policy_file.chmod(bad_mode)
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
+                runtime_spec.validate(project, spec, path)
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
+                validate_issued(project)
+        policy_file.chmod(0o644)
+        assert validate_issued(project).spec.image == spec["image"]
