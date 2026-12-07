@@ -140,10 +140,12 @@ def test_booley_dir_fallback_uses_hook_parent_when_runtime_is_unavailable(tmp_pa
     monkeypatch.setattr(pre_push_hook, "__file__", str(hook_dir / "pre-push"))
     runtime_module = types.ModuleType("booley.core.booley_dir")
 
-    def unavailable(_repository_root: Path) -> Path:
-        raise FileNotFoundError
+    class _UnavailableBooleyPaths:
+        @classmethod
+        def for_checkout(cls, _repository_root: Path) -> Path:
+            raise FileNotFoundError
 
-    runtime_module.resolve_checkout_booley_dir = unavailable
+    runtime_module.BooleyPaths = _UnavailableBooleyPaths
     monkeypatch.setitem(sys.modules, "booley.core.booley_dir", runtime_module)
 
     assert pre_push_hook._guard_booley_dir(tmp_path / "repo") == tmp_path

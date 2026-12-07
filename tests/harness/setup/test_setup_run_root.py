@@ -336,10 +336,12 @@ def test_apply_refuses_unreadable_findings_log_without_deleting(tmp_path, capsys
 def test_apply_refuses_when_booley_directory_cannot_be_resolved(tmp_path, capsys, monkeypatch):
     _, run_root = _prepared(tmp_path, capsys)
 
-    def fail(_root: Path) -> Path:
+    def fail(_cls, _root: Path) -> Path:
         raise RuntimeError("layout is ambiguous")
 
-    monkeypatch.setattr(cleanup_cli.run_root_cleanup, "resolve_checkout_booley_dir", fail)
+    monkeypatch.setattr(
+        cleanup_cli.run_root_cleanup.BooleyPaths, "for_checkout", classmethod(fail)
+    )
     code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
     assert code == 2 and "cannot resolve" in out["error"] and (run_root / MARKER).exists()
 

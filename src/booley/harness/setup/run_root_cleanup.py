@@ -14,11 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.feedback import findings, materialize
 
 MARKER = ".booley-setup-run"
@@ -53,7 +49,7 @@ def _locate(project_root: Path, run_id: str) -> tuple[Path, Path]:
         raise CleanupRefusedError("run_id must be one safe ASCII path component")
     root = project_root.resolve()
     try:
-        selected = resolve_checkout_booley_dir(root)
+        selected = BooleyPaths.for_checkout(root).checkout_dir
         booley_dir = root / BOOLEY_DIR_NAME
     except (OSError, RuntimeError, ValueError) as exc:
         raise CleanupRefusedError(f"cannot resolve the Booley Directory: {exc}") from exc
@@ -85,7 +81,7 @@ def _attached(booley_dir: Path, project_root: Path, run_root: Path) -> tuple[set
     The run root belongs to this checkout (*booley_dir*), the Findings Log to the
     Main Booley Directory (Common Booley State).
     """
-    common_dir = resolve_common_booley_dir(project_root)
+    common_dir = BooleyPaths.from_ambient(project_root).common_dir
     log = findings.read_log(common_dir)
     raw = (a for finding in log.entries for a in finding.attachments)
     paths = {
@@ -123,7 +119,7 @@ def apply(project_root: Path, run_id: str) -> dict[str, Any]:
         raise CleanupRefusedError(f"{run_root} has no {MARKER} marker; remove it by hand")
     attached, corrupt = _attached(booley_dir, project_root, run_root)
     report = _report("removed", run_root, _inventory(run_root, attached))
-    common_dir = resolve_common_booley_dir(project_root)
+    common_dir = BooleyPaths.from_ambient(project_root).common_dir
     blockers = attached or {findings.log_path(common_dir)}
     if corrupt:
         return _keep(report, f"{corrupt} corrupt Findings Log line(s)", blockers)

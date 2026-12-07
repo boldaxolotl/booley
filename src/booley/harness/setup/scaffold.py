@@ -35,7 +35,7 @@ from pathlib import Path
 
 import tomlkit
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME, reset_cache
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.harness.setup.common import InitContext, err, info, ok, warn
 from booley.harness.setup.project_origin import record_scaffold_origin
@@ -1230,7 +1230,6 @@ def step_scaffold(ctx: InitContext, args) -> bool:
         return False
     if not _apply_scaffold_files(ctx, plan) or not _publish_scaffold_origin(ctx):
         return False
-    reset_cache()  # .booley may have just come into existence
 
     lint_summary = "verilator+verible" if choices.style_lint else choices.lint_eda_tool
     summary = (

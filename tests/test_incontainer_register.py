@@ -1941,3 +1941,37 @@ def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(
 
     monkeypatch.setenv(reg.NO_UI_ENV, "1")
     assert session.start_incontainer_ui(fail_start_dir, ("claude",)) == "t3:off dashboard:off"
+
+
+def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    import shutil
+
+    from booley.core.directories import run_roots
+
+    request.addfinalizer(booley_dir.reset_cache)
+    other, project = tmp_path / "other", tmp_path / "target"
+    (other / ".booley").mkdir(parents=True)
+    (project / ".booley").mkdir(parents=True)
+    (other / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "other"\n')
+    (project / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "target"\n')
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    booley_dir.resolve_booley_dir(other)
+    t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
+
+    assert reg.ensure_dashboard_server(project) == "started"
+    assert reg.ensure_t3_server(project) == "started"
+    assert (project / ".booley" / ".runtime" / "dashboard.log").is_file()
+    assert (project / ".booley" / ".runtime" / "t3-serve.log").is_file()
+    assert not (other / ".booley" / ".runtime").exists()
+    assert t3.projects[str(project)] == "target"
+
+    removed = project / ".booley"
+    monkeypatch.setenv("BOOLEY_DIR", str(removed))
+    shutil.rmtree(removed)
+    t3.dashboard_running = False
+    with run_roots(removed), pytest.warns(UserWarning, match="does not exist"):
+        assert reg.ensure_dashboard_server(project) == "failed"
+    assert not removed.exists()

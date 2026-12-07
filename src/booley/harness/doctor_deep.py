@@ -19,7 +19,7 @@ from pathlib import Path
 
 import booley
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_dir import resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import require_dict, require_list
 from booley.core.timefmt import format_human_date, parse_timestamp, utc_now_rfc3339
 from booley.runtime import runtime_context, session
@@ -247,6 +247,6 @@ def observe_deep_status(
     """Read and report currency without starting checks or modifying evidence."""
     record = None
     with contextlib.suppress(FileNotFoundError, OSError):
-        record = load_deep_record(resolve_common_booley_dir(project_root))
+        record = load_deep_record(BooleyPaths.from_ambient(project_root).common_dir)
     image_id, version = observe_sandbox_identity(sandbox_root or project_root, container)
     return evaluate_deep_status(record, version=version, image_id=image_id)

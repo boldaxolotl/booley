@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.config import flow_knobs
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError, as_dict
 from booley.core.config_paths import (
     BooleyTomlError,
@@ -79,7 +79,7 @@ def retired_config_errors(raw: Mapping[str, Any]) -> list[str]:
 def _load_config(work_dir: Path | None) -> tuple[Path | None, dict[str, Any]]:
     try:
         if work_dir is None:
-            path = resolve_toml(resolve_booley_dir())
+            path = resolve_toml(BooleyPaths.from_ambient().checkout_dir)
             return _parsed(path, _read_toml(path))
         root = work_dir.resolve()
         path = resolve_booley_toml(root)

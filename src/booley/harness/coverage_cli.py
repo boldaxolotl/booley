@@ -9,7 +9,7 @@ from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.exit_codes import EXIT_ERROR, EXIT_SUCCESS
 from booley.flows.sim.coverage_metrics import SCORED_METRICS
 
@@ -108,13 +108,12 @@ def _waiver_project() -> tuple[CoverageWaiverConfig, CoverageRepositoryRoots] | 
     import tomllib
 
     from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
-    from booley.core.booley_dir import resolve_checkout_booley_dir
     from booley.core.config_paths import resolve_toml
     from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots
     from booley.runtime.project_discovery import discover_project_root
 
-    project_root = discover_project_root(resolve_booley_dir(cache_result=False))
-    data = resolve_checkout_booley_dir(project_root)
+    project_root = discover_project_root(BooleyPaths.from_ambient().checkout_dir)
+    data = BooleyPaths.for_checkout(project_root).checkout_dir
     path = resolve_toml(data)
     document = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     config = parse_coverage_waiver_config(document)
@@ -248,7 +247,7 @@ def _print_waiver_entries(
 
     # RTL comes from the current Project checkout.
     try:
-        project_root = discover_project_root(resolve_booley_dir(cache_result=False))
+        project_root = discover_project_root(BooleyPaths.from_ambient().checkout_dir)
     except ProjectRootDiscoveryError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return EXIT_ERROR

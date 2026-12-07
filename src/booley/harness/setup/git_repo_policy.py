@@ -18,7 +18,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup.common import InitContext, current, info, note, ok, skip, warn
 from booley.harness.setup.line_endings import (
@@ -293,7 +293,7 @@ def worktree_policy_repositories(
     repositories = [project_root]
     if booley_dir is None:
         try:
-            booley_dir = resolve_checkout_booley_dir(project_root)
+            booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
         except FileNotFoundError:
             return tuple(repositories)
     if booley_dir != project_root and _policy_standalone_repository(booley_dir):

@@ -83,10 +83,10 @@ def test_paired_projection_never_resolves_ambient_project(
 
     outer = _repository(tmp_path)
 
-    def forbidden(_root):
+    def forbidden(_cls, _root):
         raise AssertionError("paired selection consulted configured Project")
 
-    monkeypatch.setattr(project_repositories, "resolve_checkout_booley_dir", forbidden)
+    monkeypatch.setattr(project_repositories.BooleyPaths, "for_checkout", classmethod(forbidden))
     assert project_repositories.paired_project_repository(outer) is None
     git(outer, "config", "core.worktree", str(outer))
     (outer / ".booley").mkdir()

@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.runtime import platform_paths
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import run_remembered
@@ -93,7 +93,7 @@ def project_topology(
     standalone = None
     if discover_standalone:
         try:
-            booley_dir = resolve_checkout_booley_dir(checkout_root).resolve()
+            booley_dir = BooleyPaths.for_checkout(checkout_root).checkout_dir.resolve()
         except FileNotFoundError:
             pass
         else:
