@@ -1016,7 +1016,6 @@ _IMAGES_FORBIDDEN_ISSUANCE_MODULES = frozenset(
 )
 _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
     {
-        "ci/test_build_development_wheel.py",
         "ci/test_docker_base_contract.py",
         "ci/test_picorv32_demo_contract.py",
         "ci/test_riscv_tooling.py",
@@ -1265,7 +1264,6 @@ _STALE_DEV_SUPPORT_PATTERN = re.compile(
 
 _RELOCATED_CI_SCRIPTS = (
     "agent_readiness.py",
-    "build_development_wheel.py",
     "changed_line_coverage.py",
     "check_function_length.py",
     "demo_contract_codec.py",

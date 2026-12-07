@@ -62,7 +62,7 @@ def _sites() -> list[_Site]:
     # Private drive: no public route builds the Docker CLI wrapper without running Docker.
     cli = image_lifecycle._DockerCli()
     return [
-        # Private drive: the capacity preflight runs three probes and disk checks around one, so the public route cannot show this call alone.
+        # Private drive: the capacity preflight runs a probe and disk check, so the public route cannot show this call alone.
         _Site(
             "docker_capacity probe",
             docker_capacity,

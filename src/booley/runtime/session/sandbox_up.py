@@ -1,10 +1,10 @@
 """The headless Sandbox up transaction.
 
-One request (:func:`prepare_up_request`), the transaction with rebuild parking and
-candidate rollback (:func:`run_up_transaction`), and the strict probe of the
-canonical headless container (:func:`probe_headless_container`). The Docker and
-spec helpers it shares with the rest of the Session runtime are reached as
-``_session_ops`` attributes.
+One request (:func:`prepare_up_request`), the transaction with roll-forward
+rebuild and unverified-candidate cleanup (:func:`run_up_transaction`), and the
+strict probe of the canonical headless container (:func:`probe_headless_container`).
+The Docker and spec helpers it shares with the rest of the Session runtime are
+reached as ``_session_ops`` attributes.
 """
 
 from __future__ import annotations
@@ -14,16 +14,16 @@ import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from booley.config.sandbox import project_sandbox_image
 from booley.core import docker_cli
 from booley.core.boundary import BoundaryError
+from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import host_docker as idk
 from booley.runtime.images import IdentityStatus, compare_issued_build, compare_issued_image
 from booley.runtime.project_prepare import find_post_setup_hook
-from booley.runtime.sandbox_apply import apply_steps
 from booley.runtime.session import _session_ops as ops
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
@@ -42,6 +42,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MAIN_CHECKOUT_SETUP = "python -m booley.harness.incontainer_post_setup"
+_T = TypeVar("_T")
+_REBUILD_RERUN = "Run `booley session up --rebuild` again once the cause is fixed."
 
 
 def _preflight(spec: dict, *, license_required: bool = False) -> None:
@@ -135,15 +137,6 @@ def _unbounded_docker_runner(args: list[str], _timeout: int) -> subprocess.Compl
 
 
 @dataclass(frozen=True)
-class _ParkedSession:
-    """One retained Sandbox that can be restored or discarded."""
-
-    name: str
-    backup: str
-    was_running: bool
-
-
-@dataclass(frozen=True)
 class HeadlessContainer:
     """The inspected canonical headless Sandbox container and what it says about its owner."""
 
@@ -203,37 +196,38 @@ def probe_headless_container(workspace: Path) -> HeadlessContainer | None:
     return HeadlessContainer(state)
 
 
-def _park_session_container(parked: _ParkedSession) -> None:
-    """Stop and rename one Session using its deterministic recovery name."""
-    if parked.was_running:
-        stopped = ops.run_argv(["docker", "stop", parked.name])
-        if stopped.returncode:
-            raise SessionError(
-                f"could not stop existing Sandbox: {docker_cli.failure_detail(stopped)}"
-            )
-    renamed = ops.run_argv(["docker", "rename", parked.name, parked.backup])
-    if renamed.returncode:
-        restart_detail = ""
-        if parked.was_running:
-            restarted = ops.run_argv(["docker", "start", parked.name])
-            if restarted.returncode:
-                restart_detail = (
-                    f"; recovery restart also failed: {docker_cli.failure_detail(restarted)}"
-                )
-        detail = docker_cli.failure_detail(renamed)
-        raise SessionError(f"could not park existing Sandbox: {detail}{restart_detail}")
-
-
-def _restore_parked_name(parked: _ParkedSession) -> None:
-    """Restore a retained container's original name and running state."""
-    renamed = ops.run_argv(["docker", "rename", parked.backup, parked.name])
-    if renamed.returncode:
+def remove_headless_container(
+    workspace: Path, *, before_stop: Callable[[Sandbox], None] | None = None
+) -> str | None:
+    """Verify ownership, stop if running, and remove this Project's canonical headless Sandbox."""
+    name = dc.session_container_name(workspace)
+    found = probe_headless_container(workspace)
+    if found is None:
+        return None
+    if not found.is_project_sandbox(project_label_id(str(workspace.resolve()))):
         raise SessionError(
-            f"could not restore recovery Session name {parked.name!r}: "
-            f"{docker_cli.failure_detail(renamed)}"
+            f"container {name!r} is not this Project's headless Sandbox; it was not "
+            "modified; inspect it, then remove or rename it"
         )
-    if parked.was_running:
-        _start_session_container(parked.name)
+    container_id = found.state.get("Id")
+    if not isinstance(container_id, str) or not container_id:
+        raise SessionError(f"Sandbox {name!r} has no immutable container identity")
+    was_running = bool(found.state["State"]["Running"])
+    if was_running and before_stop is not None:
+        selected = ops.resolve_running_sandbox(workspace)
+        if selected is not None and selected.name == name:
+            before_stop(selected)
+    commands = (
+        (["docker", "stop", container_id], ["docker", "rm", "-f", container_id])
+        if was_running
+        else (["docker", "rm", "-f", container_id],)
+    )
+    for argv in commands:
+        result = ops.run_argv(argv)
+        if result.returncode:
+            detail = docker_cli.failure_detail(result, f"docker {argv[1]} failed")
+            raise SessionError(f"cannot remove headless Sandbox {name!r}: {detail}")
+    return container_id
 
 
 def _remove_session_candidate(name: str) -> None:
@@ -245,52 +239,40 @@ def _remove_session_candidate(name: str) -> None:
         )
 
 
-def _park_session_for_rebuild(
+def _rebuild_step(name: str, state: Callable[[], str], call: Callable[[], _T]) -> _T:
+    """Run one rebuild step; a failure names the step and what the Sandbox looks like now."""
+    try:
+        return call()
+    except (RuntimeError, OSError) as exc:
+        raise SessionError(
+            f"session rebuild failed while {name}: {exc}. {state()} {_REBUILD_RERUN}"
+        ) from exc
+
+
+def _rebuild_state(workspace: Path, canonical: str, *, replacing: bool) -> str:
+    """Describe the Project's Sandbox state after a rebuild step fails."""
+    try:
+        running = ops.resolve_running_sandbox(workspace)
+    except SessionError as exc:
+        return f"The Sandbox state could not be read: {exc}."
+    if running is not None or idk.container_running(canonical):
+        active = running.name if running is not None else canonical
+        if replacing:
+            return f"An unverified replacement Sandbox {active!r} is running."
+        return f"Sandbox {active!r} is still running."
+    if idk.container_exists(canonical):
+        label = "An unverified Sandbox container" if replacing else "Container"
+        return f"{label} {canonical!r} was left in place; no Sandbox is running."
+    return "No Sandbox is running."
+
+
+def _remove_for_rebuild(
     workspace: Path, request: UpRequest, before_stop: Callable[[Sandbox], None] | None
-) -> _ParkedSession | None:
-    """Stop and rename an unlicensed Session so a failed rebuild can restore it.
-
-    ``before_stop`` runs with the running Sandbox, if any, after every refusal and before
-    the stop. Return ``None`` when there is no container to park.
-    """
-    name = request.name
-    if not idk.container_exists(name):
-        return None
-    if request.profile is not None:
-        raise SessionError(
-            "`booley session up --rebuild` cannot preserve a licensed relay topology; "
-            "instead, " + apply_steps(managed=session_admission.image_is_managed(workspace))
-        )
-    backup = f"{name}{idk.REFRESH_BACKUP_SUFFIX}"
-    if idk.container_exists(backup):
-        raise SessionError(
-            f"cannot rebuild while recovery container {backup!r} exists; inspect it first"
-        )
-    if (
-        before_stop is not None
-        and (selected := ops.resolve_running_sandbox(workspace)) is not None
-    ):
-        before_stop(selected)
-    parked = _ParkedSession(name, backup, idk.container_running(name))
-    _park_session_container(parked)
-    return parked
-
-
-def _restore_parked_session(parked: _ParkedSession) -> None:
-    """Restore the pre-rebuild Session after replacement failed."""
-    if idk.container_exists(parked.name):
-        ops.run_argv(["docker", "rm", "-f", parked.name])
-    _restore_parked_name(parked)
-
-
-def _discard_parked_session(parked: _ParkedSession) -> None:
-    result = ops.run_argv(["docker", "rm", "-f", parked.backup])
-    if result.returncode != 0:
-        logger.warning(
-            "replacement succeeded but old recovery Session %r could not be removed: %s",
-            parked.backup,
-            docker_cli.failure_detail(result, "docker rm failed"),
-        )
+) -> None:
+    """Prove startability before removing the canonical headless Sandbox."""
+    # Built and discarded: it checks gateway exports and credential policy with no Docker call.
+    session_argv.docker_run_argv(request.spec, workspace, request.name)
+    remove_headless_container(workspace, before_stop=before_stop)
 
 
 def _remove_failed_candidate(request: UpRequest, *, relay_created: bool) -> None:
@@ -418,17 +400,14 @@ def _require_resumable(workspace: Path, request: UpRequest) -> None:
         )
 
 
-def run_up_transaction(
+def _start_and_verify(
     workspace: Path,
     request: UpRequest,
     *,
-    rebuild: bool,
     expected_image_id: str | None,
-    expected_wheel_source_fingerprint: str | None = None,
-    expected_wheel_sha256: str | None = None,
-    before_stop: Callable[[Sandbox], None] | None = None,
+    expected_wheel_source_fingerprint: str | None,
+    expected_wheel_sha256: str | None,
 ) -> None:
-    parked = _park_session_for_rebuild(workspace, request, before_stop) if rebuild else None
     exists = idk.container_exists(request.name)
     if exists:
         _require_resumable(workspace, request)
@@ -452,13 +431,51 @@ def run_up_transaction(
                 expected_wheel_sha256=expected_wheel_sha256,
             )
     except BaseException:
-        if parked is not None:
-            _restore_parked_session(parked)
-        elif not exists and candidate_ready:
+        if not exists and candidate_ready:
             _remove_failed_candidate(request, relay_created=relay_created)
         raise
-    if parked is not None:
-        _discard_parked_session(parked)
+
+
+def run_up_transaction(
+    workspace: Path,
+    request: UpRequest,
+    *,
+    rebuild: bool,
+    expected_image_id: str | None,
+    expected_wheel_source_fingerprint: str | None = None,
+    expected_wheel_sha256: str | None = None,
+    before_stop: Callable[[Sandbox], None] | None = None,
+) -> None:
+    if rebuild:
+        _rebuild_step(
+            "removing the previous Sandbox",
+            lambda: _rebuild_state(workspace, request.name, replacing=False),
+            lambda: _remove_for_rebuild(workspace, request, before_stop),
+        )
+        _rebuild_step(
+            "removing the license relay",
+            lambda: _rebuild_state(workspace, request.name, replacing=True),
+            lambda: license_relay.remove(request.relay),
+        )
+        _rebuild_step(
+            "starting the replacement Sandbox",
+            lambda: _rebuild_state(workspace, request.name, replacing=True),
+            lambda: _start_and_verify(
+                workspace,
+                request,
+                expected_image_id=expected_image_id,
+                expected_wheel_source_fingerprint=expected_wheel_source_fingerprint,
+                expected_wheel_sha256=expected_wheel_sha256,
+            ),
+        )
+    else:
+        _start_and_verify(
+            workspace,
+            request,
+            expected_image_id=expected_image_id,
+            expected_wheel_source_fingerprint=expected_wheel_source_fingerprint,
+            expected_wheel_sha256=expected_wheel_sha256,
+        )
     # Last, so it judges the container that actually ended up running (a
     # just-created one trivially matches its image and stays silent).
     _warn_on_stale_session_containers(request.spec, workspace)

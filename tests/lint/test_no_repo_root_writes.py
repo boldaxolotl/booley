@@ -45,7 +45,6 @@ _SCRIPTS_DIR = _REPO_ROOT / ".github" / "scripts"
 _EXPECTED_MOVED_SCRIPTS = frozenset(
     {
         "agent_readiness.py",
-        "build_development_wheel.py",
         "changed_line_coverage.py",
         "check_function_length.py",
         "flow_specialist_reference.py",

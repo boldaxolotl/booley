@@ -168,9 +168,8 @@ def _validated_candidate(package_resource: Path) -> HostInstallationIdentity:
         return _parse_identity(asdict(current_host_installation(package_resource)))
     except BoundaryError as exc:
         remedy = (
-            "install a build made from a complete source checkout "
-            "(build a development wheel with "
-            "`python3 -P .github/scripts/build_development_wheel.py`)"
+            "install a stamped build made from a complete source checkout "
+            "(see `docs/internals/CONTRIBUTING.md#building-a-candidate-wheel`)"
             if str(exc).startswith("revision ")
             else "reinstall a valid build"
         )
