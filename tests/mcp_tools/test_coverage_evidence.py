@@ -465,7 +465,7 @@ def test_bound_tool_exposes_nothing_when_final_point_storage_is_corrupt(
     from tests.mcp_tools.test_coverage_analyst import source_project
 
     coverage_record_path = source_project(tmp_path)
-    point_path = coverage_record_path.with_name("coverage-points.jsonl.gz")
+    point_path = coverage_record_path.with_name("coverage.sqlite")
     stored = bytearray(point_path.read_bytes())
     stored[-1] ^= 1
     point_path.write_bytes(stored)
@@ -905,7 +905,7 @@ def test_mcp_dispatch_points_page_stays_within_response_budget(
     record = replace(base_record, points=tuple(points), rollups=rollups)
     target_dir = record_path.parent
     record_path.unlink()
-    (target_dir / "coverage-points.jsonl.gz").unlink()
+    (target_dir / "coverage.sqlite").unlink()
     record_path = publish_coverage_record(target_dir, record).coverage_record
     audit_path = tmp_path / "audit.json"
     monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(record_path))

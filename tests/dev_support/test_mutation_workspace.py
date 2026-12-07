@@ -59,3 +59,18 @@ class TestDirectoryResolution:
     def test_variant_build_dir_rejects_zero_index(self, tmp_path: Path):
         with pytest.raises(ValueError):
             ws.variant_build_dir(0, tmp_path)
+
+    def test_removed_run_root_propagates_instead_of_falling_back(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.core.directories import RemovedDirectoryError, run_roots
+
+        booley_dir = tmp_path / ".booley"
+        booley_dir.mkdir()
+        monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
+        monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
+        monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
+        with run_roots(booley_dir):
+            booley_dir.rmdir()
+            with pytest.raises(RemovedDirectoryError):
+                ws.mutation_dir()

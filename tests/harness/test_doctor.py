@@ -23,6 +23,7 @@ import pytest
 from booley.audit import design_size, eda_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.agent import AgentSettings
+from booley.config.sandbox import project_image_name
 from booley.core import sandbox_layout
 from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.core.host_shell import quote_arg
@@ -35,6 +36,7 @@ from booley.harness import (
     doctor,
     doctor_deep,
     host_diagnostics,
+    host_doctor,
     web_isolation,
     worktree_cmd,
 )
@@ -67,7 +69,7 @@ from tests.booley_checkouts_support import (
 from tests.conftest import add_git_command_config
 from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _Rec
-from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
+from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_docker_host, fake_sandbox_meminfo
 from tests.git_command_fake import REAL_RUN
 from tests.harness import test_session_runtime as resolution_fixtures
@@ -2242,7 +2244,7 @@ def _staleness_run(
     """
     booley_dir = write_project(tmp_path, sandbox_image=image)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    names = {"base": doctor.DOCKER_IMAGE, "derived": doctor.project_image_name(tmp_path)}
+    names = {"base": doctor.DOCKER_IMAGE, "derived": project_image_name(tmp_path)}
     for role, stamp in created.items():
         name = names.get(role, role)
         _answer_command(
@@ -2397,10 +2399,6 @@ def _write_project_dockerfile(proj: Path, mtime: float) -> Path:
 # ---------------------------------------------------------------------------
 # Worktree prune guard (ADR 0028 Decision 10) — _check_worktree_prune_guard
 # ---------------------------------------------------------------------------
-
-
-def _raise_file_not_found(*_args: object) -> None:
-    raise FileNotFoundError
 
 
 @pytest.mark.parametrize("row", ["never", "unset", "wrong-value", "not-a-repo"])
@@ -2850,21 +2848,23 @@ class TestWorktreePortability:
         ["absolute", "relative", "unreadable", "worktree-config", "config-unreadable", "paired"],
     )
     def test_live_worktree_metadata(self, tmp_path, monkeypatch, row):
-        git_init(tmp_path)
-        project = self._project(tmp_path)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        git_init(repo)
+        project = self._project(repo)
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
         # Git's registry decides what is a worktree, wherever T3 Code put it.
         outer = tmp_path / "t3" / "ticket"
         (project.booley_dir / "worktrees" / "not-a-worktree").mkdir(parents=True)
-        administration = tmp_path / ".git" / "worktrees" / "ticket"
+        administration = repo / ".git" / "worktrees" / "ticket"
         _register_worktree(outer, administration, absolute=row == "absolute")
         if row == "unreadable":
             (outer / ".git").write_text("", encoding="utf-8")
-            monkeypatch.setattr(readiness, "resolve_checkout_booley_dir", _raise_file_not_found)
         if row in ("worktree-config", "config-unreadable"):
             _git_file_config(
                 administration / "config.worktree",
                 "core.worktree",
-                "../../../" + outer.relative_to(tmp_path).as_posix(),
+                "../../../../" + outer.relative_to(tmp_path).as_posix(),
             )
         if row == "config-unreadable":
             real_run = subprocess.run
@@ -3058,7 +3058,7 @@ def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
     elif row == "host-unknown":
 
         def unreadable(_image):
-            raise doctor.DockerImageError("probe failed")
+            raise project_image.DockerImageError("probe failed")
 
         monkeypatch.setattr(project_image, "probe_docker_host_memory", unreadable, raising=False)
 
@@ -4385,7 +4385,7 @@ def _probed_binaries(project_root, target, flow_name) -> list[str]:
             "delete the table",
             "FAIL",
         ),
-        ('[feedback]\nmode = "off"\n', "[feedback].mode", "delete [feedback].mode", "FAIL"),
+        ('[feedback]\nmode = "off"\n', "[feedback]", "delete [feedback] from booley.toml", "WARN"),
         ('[interactive]\napp = "codex"\n', "[interactive].app", "[agent].default", "FAIL"),
     ],
 )
@@ -4424,6 +4424,34 @@ def test_doctor_warns_on_unused_sources_and_preflight_checks(tmp_path, monkeypat
     assert result == 0
     assert any("[sources]" in line and ".core" in line for line in warn_lines)
     assert any("[project].preflight_checks" in line for line in warn_lines)
+
+
+@pytest.mark.parametrize(
+    "toml_text",
+    [
+        '[project]\nname = "unit"\n[agent]\nauth = "subscription"\n[feedback]\nmode = "off"\n',
+        'feedback = "off"\n[project]\nname = "unit"\n[agent]\nauth = "subscription"\n',
+    ],
+    ids=["table", "scalar"],
+)
+def test_doctor_warns_once_on_feedback_table_or_scalar(tmp_path, monkeypatch, capsys, toml_text):
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    (booley_dir / "booley.toml").write_text(toml_text, encoding="utf-8")
+
+    result = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
+
+    output = colors.strip_ansi(capsys.readouterr().out)
+    feedback_warns = [
+        line
+        for line in output.splitlines()
+        if line.startswith("  !  ") and "feedback" in line.lower()
+    ]
+    assert result == 0
+    assert len(feedback_warns) == 1
+    assert "[feedback]" in feedback_warns[0]
+    assert "config.ignored-table:feedback" in feedback_warns[0]
+    assert "delete [feedback] from booley.toml" in output
 
 
 @pytest.mark.parametrize("key", ["idle_timeout_seconds", "max_sessions", "egress_allowlist"])
@@ -4994,13 +5022,15 @@ class TestDoctorCommonStateFromWorktree:
     def test_project_dockerfile_is_read_from_main(self, worktree_project, monkeypatch):
         common, project = worktree_project
         _write_project_dockerfile(common.parent, mtime=2000.0)
-        # Private: reaches the custom-image check from a linked worktree, a layout the whole-run fixture does not model (not yet moved onto the public run).
-        monkeypatch.setattr(doctor, "_image_created_epoch", lambda _exe, _img: 1000.0)
-        warns: list[str] = []
-
-        doctor._check_custom_image_freshness(
-            project, "docker", "custom", lambda _m: None, warns.append, checkout=None
+        docker_cli_answers(monkeypatch, '"1970-01-01T00:16:40Z"\n')
+        answer_image_check(
+            monkeypatch, lifecycle.Status.CURRENT, selected_id="1970-01-01T00:16:40Z"
         )
+
+        result = host_doctor.inspect_sandbox_image_freshness(
+            project, "docker", "custom", checkout=None
+        )
+        warns = [f.message for f in result.report.findings if f.severity is Severity.WARN]
 
         assert warns and "predates" in warns[0]
 
@@ -5148,14 +5178,7 @@ def test_doctor_ignores_files_older_versions_left(
     assert len(unreadable) == (case == "non-utf8")
 
 
-_FIXED_EVIDENCE_PATTERNS = (
-    "/reviewer-evidence/",
-    "/findings.jsonl",
-    "/findings.jsonl.tmp",
-    "/BOOLEY-FEEDBACK.md",
-    "/setup-evidence/",
-    "/PARITY-REPORT.md",
-)
+_FIXED_EVIDENCE_PATTERNS = ("/reviewer-evidence/", "/setup-evidence/", "/PARITY-REPORT.md")
 
 
 def test_project_gitignore_names_each_missing_pattern(
@@ -5175,7 +5198,7 @@ def test_project_gitignore_names_each_missing_pattern(
 
     (message,) = _warnings(result, "project.gitignore").values()
     expected = project_gitignore.missing_gitignore_patterns(original)
-    assert len(expected) == 8
+    assert len(expected) == 5
     assert all(pattern in message for pattern in expected)
     assert _fixes(result, "pattern(s)") == ["booley init"]
     assert (booley_dir / ".gitignore").read_text(encoding="utf-8") == original
@@ -6275,3 +6298,33 @@ def test_doctor_ignores_retired_ticket_leftovers_and_legacy_stashes(
         (f.check_id, f.subject) for f in result.findings
     }
     assert importlib.util.find_spec("booley.agent_workspace.legacy_stashes") is None
+
+
+def test_slot_store_probe_verifies_sqlite_wal_writability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC5: Doctor's slot store probe verifies SQLite WAL writability and fails on corrupt DB."""
+    from booley.runtime import admission_db
+
+    slots_root = tmp_path / "slots"
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(slots_root))
+    passes: list[object] = []
+    fails: list[tuple[object, object]] = []
+
+    doctor._check_slot_store_writable(passes.append, lambda msg, fix: fails.append((msg, fix)))
+
+    db_path = slots_root / admission_db.DB_FILENAME
+    assert len(passes) == 1 and fails == []
+    assert db_path.is_file()
+    with admission_db.open_read(db_path) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()
+        assert mode is not None and str(mode[0]).lower() == "wal"
+        meta = admission_db.read_store_meta(conn, db_path)
+        assert meta is not None and "doctor_probe" not in meta
+
+    # Corrupt admission.db must fail the Doctor probe with database-invalid guidance.
+    db_path.write_bytes(b"not-a-sqlite-database")
+    doctor._check_slot_store_writable(passes.append, lambda msg, fix: fails.append((msg, fix)))
+    assert len(passes) == 1 and len(fails) == 1
+    assert "database invalid" in str(fails[0][0])
+    assert "corrupt admission database" in str(fails[0][1])

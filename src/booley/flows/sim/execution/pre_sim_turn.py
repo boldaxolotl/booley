@@ -8,7 +8,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import IO
 
-from booley.core.booley_dir import checkout_runtime_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.directories import make_directories
@@ -53,7 +53,7 @@ def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[
     from booley.flows.terminal_progress import announce_unit
 
     try:
-        runtime_dir = checkout_runtime_dir(handle.project_root)
+        runtime_dir = BooleyPaths.for_checkout(handle.project_root).checkout_runtime_dir
     except (BooleyLayoutError, FileNotFoundError, SourceCheckoutProjectError):
         yield ()
         return

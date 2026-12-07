@@ -19,7 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from booley.core import boundary
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
     classified_sources,
@@ -119,7 +119,7 @@ def _source_group_files(work_dir: Path, source_dirs: list[str]) -> list[str]:
 def _declared_program_files(root: Path) -> list[str]:
     """Return committed programs directly referenced by Project configuration."""
     try:
-        config_path = resolve_checkout_booley_dir(root) / "booley.toml"
+        config_path = BooleyPaths.for_checkout(root).checkout_dir / "booley.toml"
     except FileNotFoundError:
         return []
     if not config_path.is_file():
@@ -151,7 +151,7 @@ def _campaign_files(root: Path, target: str | None) -> list[tuple[str, Path]]:
         if path.is_file()
     ]
     try:
-        tests_toml = resolve_checkout_booley_dir(root) / "tests.toml"
+        tests_toml = BooleyPaths.for_checkout(root).checkout_dir / "tests.toml"
     except FileNotFoundError:
         return files
     if tests_toml.is_file():

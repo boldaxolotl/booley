@@ -12,11 +12,7 @@ import os
 from enum import Enum
 from pathlib import Path
 
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    linked_worktree_main,
-    resolve_authoritative_booley_dir,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, linked_worktree_main
 from booley.core.egress_modes import EGRESS_MODES
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_detection import inside_session_runtime, issued_mount_points
@@ -57,7 +53,7 @@ def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path
         own = Path(os.path.normpath(candidate.absolute())) / BOOLEY_DIR_NAME
         if (
             any(checkout.parent == (own / name).resolve() for name in directories)
-            and resolve_authoritative_booley_dir(candidate).is_dir()
+            and BooleyPaths.for_authoritative_root(candidate).checkout_dir.is_dir()
         ):
             return candidate
     return None
@@ -101,7 +97,10 @@ def booley_dir_init_checkout(directory: Path, checkout: Path) -> Path | None:
     the worktree's own included, it is ``None`` and the remedy stays bare.
     """
     main = linked_worktree_owner(checkout)
-    if main is None or resolve_authoritative_booley_dir(main).resolve() != directory.resolve():
+    if (
+        main is None
+        or BooleyPaths.for_authoritative_root(main).checkout_dir.resolve() != directory.resolve()
+    ):
         return None
     return checkout
 

@@ -20,7 +20,7 @@ from booley.core.booley_dir_parts import BooleyDirClass, booley_dir_class
 # correct for every project. ``flow-reports/`` is durable Flow evidence that is
 # transient to Git. ``/logs/`` holds root-level pre-intake diagnostics.
 # ``.runtime/`` (dotted) is the scratch/EDA build root
-# (``resolve_booley_dir()/".runtime"``, holds the multi-GB edalize tree);
+# (``BooleyPaths.checkout_runtime_dir``, holds the multi-GB edalize tree);
 # ``runtime/`` (no dot) is the container-lifetime bookkeeping dir — the doctor
 # stamp (``runtime/doctor_stamp.json``), the developer probe, and the job-slot
 # store all live there (F-6: it is a distinct dir from ``.runtime/``, not a
@@ -48,12 +48,8 @@ PROJECT_GITIGNORE_PATTERNS = (
     "__pycache__/",
     "*.pyc",
     "SETUP-REPORT.md",
-    "FEEDBACK-REPORT.md",
     # Durable local evidence is transient to Git, including interrupted rewrites.
     "/reviewer-evidence/",
-    "/findings.jsonl",
-    "/findings.jsonl.tmp",
-    "/BOOLEY-FEEDBACK.md",
     "/setup-evidence/",
     "/PARITY-REPORT.md",
     # Measurement Runs (Common Booley State): local results, never committed.

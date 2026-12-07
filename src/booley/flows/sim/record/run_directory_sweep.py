@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
-from booley.core.booley_dir import main_booley_dir_of, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.file_lock import LockContentionError
 from booley.flows.sim.record_reports import (
     invocation_booley_dir,
@@ -41,8 +41,9 @@ def sweep_dead_run_directories(invocation: Path, project_root: Path) -> None:
         entry = simulation_booley_dir(project_root)
         if entry is None or invocation_booley_dir(invocation) != entry:
             return
-        project_data = resolve_checkout_booley_dir(project_root)
-        main_dir = main_booley_dir_of(project_root)
+        paths = BooleyPaths.for_checkout(project_root)
+        project_data = paths.checkout_dir
+        main_dir = paths.common_dir
         others = sorted(
             path
             for path in invocation.parent.iterdir()

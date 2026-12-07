@@ -602,7 +602,7 @@ def publish_ready_build_result(
     """
     bundle = _simulator_bundle(request, build_attempt, artifacts)
     bundle_raw = encode_simulator_bundle(bundle)
-    _create_immutable(build_directory / _BUNDLE_MANIFEST_PATH, bundle_raw)
+    request.store.publish_bundle_manifest(build_directory, bundle)
     document = _ready_result_document(
         request, build_directory, build_attempt, bundle, bundle_raw, execution_ref, elapsed
     )

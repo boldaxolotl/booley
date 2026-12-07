@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import cast
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
@@ -33,10 +33,10 @@ def _is_commit_export(project_root: Path) -> bool:
     if runtime_override and (Path(runtime_override) / _COMMIT_EXPORT_MARKER).is_file():
         return True
     try:
-        booley_dir = resolve_checkout_booley_dir(project_root)
+        runtime = BooleyPaths.for_checkout(project_root).checkout_runtime_dir
     except (BooleyLayoutError, FileNotFoundError, SourceCheckoutProjectError):
         return False
-    return (booley_dir / ".runtime" / _COMMIT_EXPORT_MARKER).is_file()
+    return (runtime / _COMMIT_EXPORT_MARKER).is_file()
 
 
 def _ensure_probe_directory(directory: Path, created: list[Path]) -> None:
@@ -285,7 +285,7 @@ def own_run_directory(
     return OwnRunDirectory(
         directory=directory,
         project_root=root,
-        booley_dir=resolve_checkout_booley_dir(project_root),
+        booley_dir=BooleyPaths.for_checkout(project_root).checkout_dir,
         written=written_paths(root / cwd, destinations, trace_files),
         cwd=cwd,
     )

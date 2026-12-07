@@ -65,12 +65,14 @@ from booley.runtime.session.session_issuance import (
     Issuance,
     IssuancePreview,
     IssuanceRequest,
+    IssuedSandboxSpec,
     RuntimeSpecError,
     SandboxMounts,
     devcontainer_tracked,
     reject_external_booley_dir,
     stamp_store,
     validate_auth_reseed_storage,
+    validate_issued,
 )
 from booley.runtime.session.session_refresh import RefreshImage, RefreshResult, finalize_project
 from booley.runtime.session.session_runtime import (
@@ -295,6 +297,7 @@ __all__ = [
     "Issuance",
     "IssuancePreview",
     "IssuanceRequest",
+    "IssuedSandboxSpec",
     "PairingLink",
     "RecoveryPendingError",
     "RefreshImage",
@@ -367,4 +370,5 @@ __all__ = [
     "up_without_recovery",
     "validate",
     "validate_auth_reseed_storage",
+    "validate_issued",
 ]

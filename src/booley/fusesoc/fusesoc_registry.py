@@ -51,7 +51,7 @@ from fusesoc.utils import yaml_read as fusesoc_yaml_read
 from fusesoc.vlnv import Vlnv
 
 from booley.core.atomic_files import Durability, atomic_write_text
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
@@ -2545,7 +2545,7 @@ def _run_setup_command(
         # Generators and core hooks read this checkout's inputs (ADR 0082); a failed
         # lookup keeps the inherited value. A caller that passes its own *env* owns it.
         with contextlib.suppress(OSError, RuntimeError, ValueError):
-            child_env["BOOLEY_DIR"] = str(resolve_checkout_booley_dir(project_root))
+            child_env["BOOLEY_DIR"] = str(BooleyPaths.for_checkout(project_root).checkout_dir)
     try:
         proc = runner(cmd, cwd=str(project_root), env=child_env, capture_output=True, text=True)
     except OSError as exc:

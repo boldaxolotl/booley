@@ -451,10 +451,10 @@ def test_common_state_scan_outcomes(tmp_path, monkeypatch, outcome, skip_text):
 
 
 def test_common_state_check_skips_when_the_project_is_the_booley_source(tmp_path, monkeypatch):
-    def refuse(_root: Path) -> Path:
-        raise doctor.SourceCheckoutProjectError("Booley's own source")
-
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", refuse)
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.booley]\nsource_checkout = true\n", encoding="utf-8"
+    )
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     # private: a whole run resolves the main Booley Directory unguarded in
     # `_run_project_phase` before this check, so this fault never reaches it there.
     reporter = doctor._Reporter.create()
@@ -463,7 +463,7 @@ def test_common_state_check_skips_when_the_project_is_the_booley_source(tmp_path
 
     [skipped] = reporter.findings or ()
     assert skipped.severity == "skip"
-    assert "Booley's own source" in skipped.message
+    assert "Booley's own Source Checkout" in skipped.message
 
 
 @pytest.mark.parametrize(

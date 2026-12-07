@@ -648,7 +648,7 @@ def test_target_transaction_never_resumes_existing_native_state(tmp_path):
 
 def persistence_fault(boundary):
     original_replace, original_link = Path.replace, os.link
-    filenames = {"point_store": "coverage-points.jsonl.gz", "coverage_record": "coverage.json"}
+    filenames = {"point_store": "coverage.sqlite", "coverage_record": "coverage.json"}
 
     def replace_file(source, destination):
         if Path(destination).name == filenames.get(boundary):

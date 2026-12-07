@@ -893,16 +893,11 @@ def test_real_qualification_applies_warning_waiver_without_inventing_execution(
     assert commands == ["smoke", "good", "bad", "core"]
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
-def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
-    tmp_path, monkeypatch, layout
-):
-    """The in-Sandbox snippet keeps per-checkout build roots even when ``BOOLEY_DIR`` names main."""
+def _run_core_resolve_snippet(worktree, monkeypatch) -> list:
     from booley.fusesoc import fusesoc_registry
     from booley.runtime import core_resolution
     from booley.targets.catalog import TargetCatalog
 
-    _main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime="sandbox")
     build_roots = []
     monkeypatch.chdir(worktree)
     monkeypatch.setattr(
@@ -918,5 +913,33 @@ def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
 
     # Private: the snippet is source the Sandbox runs; no host entry executes it in-process.
     exec(compile(core_resolution._CORE_RESOLVE_SNIPPET, "<snippet>", "exec"), {})
+    return build_roots
 
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
+    tmp_path, monkeypatch, layout
+):
+    """The in-Sandbox snippet keeps per-checkout build roots even when ``BOOLEY_DIR`` names main."""
+    _main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime="sandbox")
+    build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
     assert build_roots == [worktree / ".booley" / "runtime/doctor/core-resolve" / "key"]
+
+
+def test_core_resolve_snippet_ignores_warm_legacy_cache(tmp_path, monkeypatch, request):
+    from booley.core.booley_dir import reset_cache, resolve_booley_dir
+
+    request.addfinalizer(reset_cache)
+    other, external, worktree = tmp_path / "other", tmp_path / "external", tmp_path / "worktree"
+    (other / ".booley").mkdir(parents=True)
+    (external / ".booley").mkdir(parents=True)
+    worktree.mkdir()
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    resolve_booley_dir(other)
+    monkeypatch.setenv("BOOLEY_DIR", str(external / ".booley"))
+
+    build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
+    assert build_roots == [
+        (external / ".booley").resolve() / "runtime/doctor/core-resolve" / "key"
+    ]

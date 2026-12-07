@@ -92,7 +92,10 @@ class JobObserver:
         memory: tuple[list[job_slots.SlotToken], list[job_slots.SlotToken]] = ([], [])
         if self._slots_root is not None:
             store = job_slots.SlotStore(self._slots_root)
-            holders, waiters = store.observe(job_slots.CLASS_MEMORY)
+            try:
+                holders, waiters = store.observe(job_slots.CLASS_MEMORY)
+            except (OSError, ValueError):
+                holders, waiters = [], []
             tokens.extend((*holders, *waiters))
             memory = (holders, waiters)
         return tokens, memory

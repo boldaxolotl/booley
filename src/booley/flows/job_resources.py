@@ -640,7 +640,7 @@ def _other_jobs_hold_slots() -> bool | None:
     store = job_slots.SlotStore(root)
     try:
         holders = store.observe(job_slots.CLASS_MEMORY)[0]
-    except OSError:
+    except (OSError, ValueError):
         return None
     own = {os.getpid(), os.getppid()}
     return any(token.pid not in own and is_pid_alive(token.pid) for token in holders)
@@ -1118,10 +1118,10 @@ def _append_to_history(make_records: Callable[[], list[dict[str, Any]]]) -> None
         return
     booley_dir = _common_booley_dir.get()
     if booley_dir is None:
-        from booley.core.booley_dir import resolve_common_booley_dir
+        from booley.core.booley_dir import BooleyPaths
 
         try:
-            booley_dir = resolve_common_booley_dir()
+            booley_dir = BooleyPaths.from_ambient().common_dir
         except (OSError, RuntimeError, ValueError):
             return
     try:

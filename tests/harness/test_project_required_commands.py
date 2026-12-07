@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
+from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.harness import booley as cli
 from booley.runtime.docs_links import SITE_URL
 from booley.runtime.runtime_context import RuntimeLocation
@@ -136,7 +136,7 @@ def test_init_accepts_uninitialized_folder(git_checkout, tmp_path, monkeypatch):
     assert roots == [tmp_path]
 
 
-@pytest.mark.parametrize("selection", ["explicit", "stale-env", "source-env"])
+@pytest.mark.parametrize("selection", ["explicit", "stale-env", "source-env", "warm-cache"])
 def test_invalid_project_selection_is_a_clean_cli_error(selection, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -148,10 +148,17 @@ def test_invalid_project_selection_is_a_clean_cli_error(selection, tmp_path, mon
         argv += ["--project", str(target)]
     elif selection == "stale-env":
         monkeypatch.setenv("BOOLEY_DIR", str(target / "missing"))
-    else:
+    elif selection == "source-env":
         (target / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
         monkeypatch.setenv("BOOLEY_DIR", str(target / ".booley"))
     reset_cache()
+    if selection == "warm-cache":
+        other = tmp_path / "other"
+        (other / ".booley").mkdir(parents=True)
+        resolve_booley_dir(other)
+        monkeypatch.chdir(target)
+        # Private on purpose: prevent a base-red pass from running real Doctor probes.
+        monkeypatch.setitem(cli._EARLY_COMMANDS, "doctor", lambda _args, _root: 0)
     monkeypatch.setattr(sys, "argv", argv)
     assert cli.main() == 2
     captured = capsys.readouterr()
@@ -167,10 +174,11 @@ def test_project_selection_permission_error_is_clean(tmp_path, monkeypatch, caps
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
     monkeypatch.setattr(sys, "argv", ["booley", "doctor"])
 
-    def refuse(_root):
+    def refuse(_cls, _root):
         raise PermissionError("Booley Directory is not readable")
 
-    monkeypatch.setattr("booley.core.booley_dir.resolve_checkout_booley_dir", refuse)
+    # Patch Booley boundary: chmod cannot reliably trigger PermissionError on Windows or as root.
+    monkeypatch.setattr("booley.core.booley_dir.BooleyPaths.for_checkout", classmethod(refuse))
     assert cli.main() == 2
     assert capsys.readouterr().err == (
         "ERROR: cannot access Booley Directory: Booley Directory is not readable\n"

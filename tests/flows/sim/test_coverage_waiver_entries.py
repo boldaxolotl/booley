@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import gzip
 import hashlib
-import json
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import replace
@@ -369,22 +367,19 @@ def test_entries_waive_and_stale_entries_only_warn(
     assert "1 more stale coverage waiver; see coverage.json" in report
     assert any("not a known Target" in item for item in _stale_messages(record))
     # Every published file: the Coverage Record, its point store, and the reports.
+    from booley.flows.sim.coverage_record_store import load_coverage_record
+
     files = [item for item in (tmp_path / "waived").rglob("*") if item.is_file()]
-    assert {"coverage.json", "coverage-points.jsonl.gz"} <= {item.name for item in files}
-    store_path = next(item for item in files if item.name == "coverage-points.jsonl.gz")
+    assert {"coverage.json", "coverage.sqlite"} <= {item.name for item in files}
+    store_path = next(item for item in files if item.name == "coverage.sqlite")
+    loaded = load_coverage_record(store_path.with_name("coverage.json"))
     waived_points = [
-        row
-        for line in gzip.decompress(store_path.read_bytes()).decode("utf-8").splitlines()
-        if (row := json.loads(line)).get("disposition", {}).get("kind") == "waived"
+        point for point in loaded.coverage_record.points if point.disposition["kind"] == "waived"
     ]
     assert len(waived_points) == 1
-    assert set(waived_points[0]["disposition"]["provenance"]) == {
-        "waiver_file",
-        "point_id",
-        "target",
-        "reason",
-        "justification",
-    }
+    provenance = waived_points[0].disposition["provenance"]
+    assert isinstance(provenance, dict | Mapping)
+    assert set(provenance) == {"waiver_file", "point_id", "target", "reason", "justification"}
 
 
 _VALID = _document(_line_entry())

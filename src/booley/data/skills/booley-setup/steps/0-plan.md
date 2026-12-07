@@ -977,9 +977,9 @@ Fill `../SETUP_PLAN_TEMPLATE.md` and write it to
 
 The standard decision rows also include setup-artifact retention. `minimal` is
 the recommended default: remove the run's scratch root, keeping configuration,
-authored integrations, reports, and Findings evidence. `diagnostic` keeps the
-scratch root. Unattended planning writes that default without a late approval
-gate.
+authored integrations, reports, and `.booley/setup-evidence/`. `diagnostic`
+keeps the scratch root. Unattended planning writes that default without a late
+approval gate.
 
 **Interactive:** show the user the complete plan and ask for exactly one
 action: `approve`, `edit`, or `cancel` (default `cancel` on ambiguity). On

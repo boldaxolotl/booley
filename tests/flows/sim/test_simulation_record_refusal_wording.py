@@ -71,10 +71,10 @@ def test_a_memory_admitted_record_must_hold_a_flow_token(tmp_path: Path) -> None
 
 
 def test_store_refusals(tmp_path: Path) -> None:
-    # Private seam: the escape check has no public caller that passes a path
-    # outside the store.
+    from booley.flows.sim.record.bundle_store import require_safe_parents
+
     with pytest.raises(SimulationRecordIntegrityError, match="record path escapes store"):
-        store._require_safe_parents(tmp_path / "a", tmp_path / "b")
+        require_safe_parents(tmp_path / "a", tmp_path / "b")
     with pytest.raises(SimulationRecordIntegrityError, match="expected exact Simulation Record"):
         store.collect_pre_sim_firings(tmp_path / "x" / "other.json")
     with pytest.raises(SimulationRecordIntegrityError, match="expected exact record/manifest"):
@@ -159,8 +159,8 @@ def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.Monke
         reference=SimpleNamespace(
             document={"simulation_record_id": "owner", "simulation_manifest_sha256": "sha"}
         ),
-        loaded=SimpleNamespace(
-            coverage_record=SimpleNamespace(
+        query=SimpleNamespace(
+            metadata=SimpleNamespace(
                 target=SimpleNamespace(selector="sim", identity="a:b:c:1#sim")
             )
         ),

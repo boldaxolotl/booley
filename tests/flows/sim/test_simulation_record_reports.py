@@ -882,7 +882,7 @@ def test_alias_normalization_precedes_simulation_preparation(
     from booley.flows.sim.mode import SimulationMode
 
     alias, data = project_alias
-    monkeypatch.setattr("booley.core.booley_dir.resolve_checkout_booley_dir", lambda _root: alias)
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(alias))
     flow = SimulateFlow()
     result = flow.execute(
         SimRequest(

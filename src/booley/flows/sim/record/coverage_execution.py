@@ -9,9 +9,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
+from booley.core.file_hash import file_sha256_and_size
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
+from booley.flows.sim.coverage_sqlite import SQLITE_POINT_STORE_NAME
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
 from booley.flows.sim.custom_metrics import CustomSimMetric, deserialize_custom_metrics
 from booley.flows.sim.execution.contract import (
@@ -450,23 +452,27 @@ def _coverage_evidence(
     request: WorkExecutionRequest, outcome: CoverageTargetOutcome
 ) -> list[dict[str, object]]:
     root = request.attempt_directory / COVERAGE_RECORD_DIRECTORY
-    paths = [outcome.coverage_record_path]
-    points = root / "coverage-points.jsonl.gz"
+    manifest_raw = outcome.coverage_record_path.read_bytes()
+    references: list[dict[str, object]] = [
+        record_reference(
+            outcome.coverage_record_path,
+            request.attempt_directory,
+            manifest_raw,
+            "coverage_record_manifest",
+            request.attempt_id,
+        )
+    ]
+    points = root / SQLITE_POINT_STORE_NAME
     if points.is_file():
-        paths.append(points)
-    references = []
-    for path in paths:
-        raw = path.read_bytes()
+        digest, size = file_sha256_and_size(points)
         references.append(
-            record_reference(
-                path,
-                request.attempt_directory,
-                raw,
-                "coverage_record_manifest"
-                if path.name == "coverage.json"
-                else "coverage_point_store",
-                request.attempt_id,
-            )
+            {
+                "path": points.relative_to(request.attempt_directory).as_posix(),
+                "bytes": size,
+                "sha256": f"sha256:{digest}",
+                "kind": "coverage_point_store",
+                "owner": request.attempt_id,
+            }
         )
     return references
 

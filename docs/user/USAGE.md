@@ -317,16 +317,17 @@ external viewer such as GTKWave or Surfer.
 
 Maybe a Flow failed with no useful message, a doc describes a setting that
 doesn't exist, or a message looks like a crash when nothing crashed. Type
-**`/booley-feedback`** in the Developer Agent chat while the problem is still on screen.
-It records how to reproduce it, checks Booley's own code before blaming it,
-and saves it to a local report. Booley never sends it anywhere.
+**`/booley-feedback`** in the Developer Agent chat while the problem is still
+on screen. It collects Booley version, OS, and Sandbox details, checks Booley's
+own code before blaming it, omits private project names and paths, and drafts a
+GitHub issue for you to review. Booley never submits or sends feedback
+automatically.
 
-To send it, ask the skill for a shareable copy (it strips your project's
-names), then either
+Review and edit the draft, then either
 [open a Booley issue on GitHub](https://github.com/boldaxolotl/Booley/issues/new),
 which is public, or email it privately to the maintainer at
 [boldaxolotl@proton.me](mailto:boldaxolotl@proton.me).
 
 It doesn't have to be a bug. Confusing behavior, praise, complaints, wishes, or
 "this wasn't worth the setup cost" are all worth one sentence to
-`/booley-feedback`. See [CONFIG.md](CONFIG.md#feedback-feedback).
+`/booley-feedback`.

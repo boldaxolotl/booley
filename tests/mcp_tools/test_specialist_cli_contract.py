@@ -318,10 +318,8 @@ def test_real_public_and_module_execution_preserve_reports(
 
     # Replaced so no Agent CLI runs; the rest of the endpoint machinery is real.
     monkeypatch.setattr(ProjectSpecialist, "_invoke_agent", model)
-    project_data = tmp_path / "durable"
-    monkeypatch.setattr(
-        "booley.core.booley_dir.resolve_checkout_booley_dir", lambda _root: project_data
-    )
+    project_data = tmp_path / ".booley"
+    project_data.mkdir()
     argv = ["--work-dir", str(tmp_path)]
     assert specialist_command([ProjectSpecialist.name, *argv], tmp_path) == verdict
     endpoint = ProjectSpecialist()

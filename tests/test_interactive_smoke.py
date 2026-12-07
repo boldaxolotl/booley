@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -19,7 +20,7 @@ import pytest
 
 from booley.config.host_config import host_config_path
 from booley.config.sandbox import project_image_name
-from booley.core.booley_dir import reset_cache
+from booley.core.booley_dir import BooleyPaths, reset_cache
 from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.flows.implementation_comparison import target_pair_plans_for_handles
@@ -148,7 +149,11 @@ def test_probe_reports_no_log_location_without_a_usable_booley_directory(
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "gone"))
     elif layout == "unresolvable":
         # An unreadable Booley Directory also stops the catalog build: only the lookup fails.
-        monkeypatch.setattr(mcp_server, "resolve_booley_dir", Mock(side_effect=OSError("denied")))
+        monkeypatch.setattr(
+            mcp_server,
+            "BooleyPaths",
+            SimpleNamespace(from_ambient=Mock(side_effect=OSError("denied"))),
+        )
 
     payload = mcp_server.build_mcp_probe_payload()
 
@@ -444,7 +449,7 @@ def test_missing_project_data_is_pending_only_when_full_init_creates_it(
     host, tmp_path, monkeypatch, entry, override, creates, owned
 ):
     project = repository(tmp_path / "project")
-    target = init_cmd.booley_dir_for_init(project)
+    target = BooleyPaths.for_init(project).checkout_dir
     if override is not None:
         monkeypatch.setenv("BOOLEY_DIR", str(target) if override == "<own>" else override)
     if entry == "file":
@@ -529,7 +534,7 @@ def test_seed_without_project_data_fails_closed(
     host, tmp_path, monkeypatch, capsys, explicit_override, check_only
 ):
     project = repository(tmp_path / "project")
-    booley_dir = init_cmd.booley_dir_for_init(project)
+    booley_dir = BooleyPaths.for_init(project).checkout_dir
     if explicit_override:
         monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     monkeypatch.setattr(init_cmd.nangate_pdk, "is_ready", lambda: True)

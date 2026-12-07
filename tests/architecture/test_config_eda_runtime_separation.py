@@ -59,7 +59,6 @@ SEPARATED_PACKAGES = (
     "docker",
     "eda",
     "evidence",
-    "feedback",
     "presentation",
     "projects",
     "review",
