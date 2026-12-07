@@ -52,7 +52,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime.images import dockerfile_syntax
+from booley.dev_support import dockerfile_syntax
 
 _DOCKER_DIR = Path("src/booley/data/docker")
 

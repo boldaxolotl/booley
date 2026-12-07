@@ -982,16 +982,11 @@ _IMAGES_FORBIDDEN_ISSUANCE_MODULES = frozenset(
 _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
     {
         "ci/test_docker_base_contract.py",
-        "ci/test_image_contract.py",
         "ci/test_picorv32_demo_contract.py",
         "ci/test_riscv_tooling.py",
         "ci/test_sandbox_image_contract.py",
         "dev_support/test_build_development_wheel.py",
-        "docker/agent_policy_probe.py",
-        "docker/test_dockerfile_pins.py",
         "docker/test_export_project_dependencies.py",
-        "docker/test_sandbox_dockerfile.py",
-        "docker/test_sandbox_headless_chrome_e2e.py",
         "docker/test_validate_installed_artifact.py",
         "docker/test_worktree_mount_paths_e2e.py",
         "docker_cli_guard.py",
@@ -1021,7 +1016,6 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "installed_wheel_support.py",
         "runtime/test_bounded_docker_calls.py",
         "runtime/test_docker_build.py",
-        "runtime/test_dockerfile_syntax.py",
         "runtime/test_docs_links.py",
         "runtime/test_host_base_acquisition.py",
         "runtime/test_image_identity.py",
@@ -1034,7 +1028,6 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "runtime/test_project_resources.py",
         "runtime/test_session_issuance.py",
         "shipped_docs_support.py",
-        "sidecar_image_helpers.py",
         "test_project_inventory_cli.py",
     }
 )
@@ -1223,6 +1216,37 @@ def test_retired_simulation_record_results_reader_is_deleted() -> None:
                         f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
                     )
     assert not hits, "References to retired results reader remain:\n" + "\n".join(hits)
+
+
+_STALE_DOCKERFILE_SYNTAX_PATTERN = re.compile(
+    r"booley\.runtime\.images(?:\.dockerfile_syntax\b|[^\n]*\bimport\b[^\n]*\bdockerfile_syntax\b)"
+    r"|src/booley/runtime/images/dockerfile_syntax\.py"
+)
+
+
+def test_dockerfile_syntax_relocated_to_dev_support() -> None:
+    """``dockerfile_syntax`` lives in ``booley.dev_support`` with zero stale runtime references."""
+    assert importlib.util.find_spec("booley.dev_support.dockerfile_syntax") is not None
+    assert importlib.util.find_spec("booley.runtime.images.dockerfile_syntax") is None
+    assert not (_SOURCE_ROOT / "runtime" / "images" / "dockerfile_syntax.py").exists()
+
+    this_file = Path(__file__).resolve()
+    repo_root = _SOURCE_ROOT.parents[1]
+    hits: list[str] = []
+    for root in (_SOURCE_ROOT, _TESTS_ROOT, repo_root / ".github"):
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.resolve() == this_file:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if _STALE_DOCKERFILE_SYNTAX_PATTERN.search(line):
+                    hits.append(
+                        f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
+                    )
+    assert not hits, "Stale dockerfile_syntax runtime references remain:\n" + "\n".join(hits)
 
 
 _RETIRED_AGENT_RUNTIME_MODULES = (

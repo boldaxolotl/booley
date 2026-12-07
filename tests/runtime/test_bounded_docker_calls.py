@@ -8,7 +8,7 @@ This test pins that each audited call site uses it and keeps its caller-visible 
 ``tests/test_platform_paths.py`` proves the helper kills a hung tree.
 
 Some sites drive a ``_private`` function. The public route to each one (``booley init``,
-the capacity preflight, a Bootstrap base upgrade, image upkeep, runtime inspection, layout
+the capacity preflight, image upkeep, runtime inspection, layout
 verification) runs other Docker commands and checks around that call, so it cannot
 show this one call's helper, timeout and per-outcome result.
 """
@@ -27,7 +27,7 @@ import pytest
 
 from booley.runtime import inspection, session_issuance
 from booley.runtime.images import _capacity as docker_capacity
-from booley.runtime.images import host_base_acquisition, image_lifecycle, project_image
+from booley.runtime.images import image_lifecycle, project_image
 
 _IMAGE_ID = "sha256:" + "a" * 64
 _OUTCOMES = ("ok", "nonzero", "missing", "timeout")
@@ -72,26 +72,6 @@ def _sites() -> list[_Site]:
             "",
             {"ok": "returned:0", "nonzero": "returned:1"}
             | {"missing": "DockerCapacityError", "timeout": "DockerCapacityError"},
-        ),
-        # Private drive: a Bootstrap base upgrade pulls and builds before and after this tag, so the public route cannot show this call alone.
-        _Site(
-            "host_base_acquisition tag",
-            host_base_acquisition,
-            ["docker", "tag"],
-            30,
-            lambda _root: host_base_acquisition._tag("src", "dst"),
-            "",
-            {"ok": "returned:None"} | _same("RuntimeError"),
-        ),
-        # Private drive: a Bootstrap base upgrade reaches this cleanup only after other failures, so the public route cannot show this call alone.
-        _Site(
-            "host_base_acquisition image rm",
-            host_base_acquisition,
-            ["docker", "image", "rm"],
-            30,
-            lambda _root: host_base_acquisition._cleanup_migration(("img",), None),
-            "",
-            {"ok": "returned:None"} | _same("RuntimeError"),
         ),
         _Site(
             "image_lifecycle repo_digests",

@@ -981,9 +981,7 @@ def prepare_convergence(
         builder.preserve_stamp = (
             needs_source and booley.version_attribution.origin is VersionOrigin.DISTRIBUTION
         )
-        return runtime_lifecycle.prepare(
-            lifecycle_plan, docker=docker, builder=builder, verbose=verbose
-        )
+        return runtime_lifecycle.prepare(lifecycle_plan, docker=docker, builder=builder)
 
 
 def commit_convergence(prepared: PreparedConvergence) -> LifecycleResult:

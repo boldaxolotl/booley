@@ -4,32 +4,20 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
-from uuid import uuid4
 
-from booley.core import docker_cli
-from booley.runtime.images._capacity import (
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCapacityError,
-    plan_from_file,
-)
+from booley.runtime.images._capacity import DockerBuildPlan, DockerCapacityError, plan_from_file
 from booley.runtime.images.docker_build import (
     SANDBOX_IMAGE_BUILD,
     DockerBuildResult,
     run_docker_build,
 )
 from booley.runtime.images.image_build_contracts import source_image_build_contracts
-from booley.runtime.images.image_identity import ImageMetadata
 from booley.runtime.images.image_inspection import inspect_image_metadata
 from booley.runtime.images.image_lifecycle import runtime_base_provenance_labels
 from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
-from booley.runtime.platform_paths import run_captured_bounded
 
 REFERENCE = "booley-runtime-base:local"
 
@@ -58,9 +46,14 @@ def build_timeout() -> int:
 
 
 def _build(
-    root: Path, recipe: Path, output: str, plan: DockerBuildPlan | None, *, verbose: bool = True
+    root: Path,
+    recipe: Path,
+    output: str,
+    labels: dict[str, str],
+    plan: DockerBuildPlan | None,
+    *,
+    verbose: bool = True,
 ) -> DockerBuildResult:
-    labels = _labels(root)
     command = [*SANDBOX_IMAGE_BUILD]
     for key, value in labels.items():
         command += ["--label", f"{key}={value}"]
@@ -83,80 +76,6 @@ def _build(
     )
 
 
-def _upgrade(root: Path, installed: ImageMetadata, plan: DockerBuildPlan | None) -> str:
-    labels = _labels(root)
-    image_id = installed.image_id
-    if all(installed.labels.get(key) == value for key, value in labels.items()):
-        return image_id
-    transaction = f"booley-bootstrap-base-{os.getpid()}-{uuid4().hex}"
-    candidate, parent = f"{transaction}:candidate", f"{transaction}:parent"
-    migration_plan = DockerBuildPlan(
-        (
-            DockerBuildRequest(REFERENCE, candidate, BuildEstimateClass.THIN_OVERLAY),
-            *(
-                (request for request in plan.requests if request.output_tag != REFERENCE)
-                if plan
-                else ()
-            ),
-        )
-    )
-    try:
-        _tag(image_id, parent)
-        pinned = inspect_image_metadata(parent)
-        if pinned is None or pinned.image_id != image_id:
-            raise RuntimeError("Bootstrap metadata migration parent alias changed")
-        with tempfile.TemporaryDirectory(prefix="booley-base-metadata-") as directory:
-            recipe = Path(directory) / "Dockerfile"
-            recipe.write_text(f"FROM {parent}\n", encoding="utf-8")
-            migration = _build(root, recipe, candidate, migration_plan)
-            if migration.returncode != 0 or migration.timed_out:
-                raise RuntimeError("Bootstrap metadata migration failed")
-        changed = _verified_upgrade(installed, candidate, labels)
-        current = inspect_image_metadata(REFERENCE)
-        if current is None or current.image_id != image_id:
-            raise RuntimeError("Bootstrap runtime-base identity changed before migration adoption")
-        _tag(changed.image_id, REFERENCE)
-        return changed.image_id
-    finally:
-        _cleanup_migration((candidate, parent), sys.exception())
-
-
-def _verified_upgrade(
-    installed: ImageMetadata, candidate: str, labels: dict[str, str]
-) -> ImageMetadata:
-    changed = inspect_image_metadata(candidate)
-    layers = installed.layers
-    if changed is None or not layers or changed.layers != layers:
-        raise RuntimeError("Bootstrap metadata migration changed filesystem layers")
-    if any(changed.labels.get(k) != v for k, v in labels.items()):
-        raise RuntimeError("Bootstrap metadata migration did not preserve expected provenance")
-    return changed
-
-
-def _tag(source: str, target: str) -> None:
-    try:
-        run_captured_bounded(["docker", "tag", source, target], timeout=30).check_returncode()
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise RuntimeError(f"cannot tag Bootstrap image {source!r} as {target!r}: {exc}") from exc
-
-
-def _cleanup_migration(references: tuple[str, ...], primary: BaseException | None) -> None:
-    failures = []
-    for reference in references:
-        try:
-            result = run_captured_bounded(["docker", "image", "rm", reference], timeout=30)
-            if result.returncode and "no such image" not in (result.stderr or "").lower():
-                failures.append(f"{reference}: {docker_cli.failure_detail(result)}")
-        except (OSError, subprocess.SubprocessError) as exc:
-            failures.append(f"{reference}: {exc}")
-    if failures:
-        message = "Bootstrap migration cleanup failed: " + "; ".join(failures)
-        if primary is not None:
-            primary.add_note(message)
-        else:
-            raise RuntimeError(message)
-
-
 def acquire(
     root: Path,
     *,
@@ -169,13 +88,13 @@ def acquire(
     Raise ``RuntimeBaseBuildError`` when a required build fails.
     """
     installed = inspect_image_metadata(REFERENCE)
-    expected = source_image_build_contracts(root).runtime_base
+    expected_labels = _labels(root)
     if (
         installed is not None
         and not rebuild
-        and installed.labels.get(LABEL_RUNTIME_BASE_CONTRACT) == expected
+        and all(installed.labels.get(key) == value for key, value in expected_labels.items())
     ):
-        return _upgrade(root, installed, capacity_plan)
+        return installed.image_id
     action = "Rebuilding" if installed is not None else "Building"
     print(
         f"{action} {REFERENCE} image — reusing layers when runtime-base "
@@ -186,6 +105,7 @@ def acquire(
             root,
             root / "src/booley/data/docker/Dockerfile.base",
             REFERENCE,
+            expected_labels,
             capacity_plan,
             verbose=verbose,
         )
@@ -197,7 +117,7 @@ def acquire(
         raise RuntimeBaseBuildError("runtime-base docker build failed", outcome)
     result = inspect_image_metadata(REFERENCE)
     if result is None or any(
-        result.labels.get(key) != value for key, value in _labels(root).items()
+        result.labels.get(key) != value for key, value in expected_labels.items()
     ):
         raise RuntimeError("Bootstrap runtime-base build has incomplete provenance")
     return result.image_id
@@ -217,8 +137,6 @@ def main() -> int:
             acquire(args.repo.resolve(), rebuild=args.refresh, capacity_plan=plan)
     except (RuntimeError, OSError, ValueError) as exc:
         print(f"Bootstrap runtime-base acquisition failed: {exc}", file=sys.stderr)
-        for note in getattr(exc, "__notes__", ()):
-            print(note, file=sys.stderr)
         return 2
     return 0
 
