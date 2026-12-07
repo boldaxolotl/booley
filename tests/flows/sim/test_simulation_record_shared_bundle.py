@@ -39,6 +39,7 @@ from booley.flows.sim.runtime_inputs import (
     RuntimeInputError,
     materialize_simulation_record_runtime_inputs,
 )
+from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_boundary import (
     PASS_PROCESS,
@@ -319,7 +320,7 @@ def test_literal_runtime_input_refuses_symlinked_parent(tmp_path: Path) -> None:
     user = tmp_path / "user"
     user.mkdir()
     (user / "input.bin").write_bytes(b"runtime input")
-    (run / "generated").symlink_to(user, target_is_directory=True)
+    symlink_or_skip(run / "generated", user, target_is_directory=True)
     declaration = {
         "declaration_id": "sha256:" + "2" * 64,
         "source_artifact_path": "input.bin",

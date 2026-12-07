@@ -15,7 +15,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from booley.core.atomic_files import Durability, atomic_replace_bytes
-from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
 from booley.flows.sim import faults

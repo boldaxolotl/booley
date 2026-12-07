@@ -36,7 +36,6 @@ import pytest
         # Paths Booley writes in normal use (#5625).
         (".runtime/dashboard.log", "source-tied"),
         (".runtime/t3-serve.log", "source-tied"),
-        (".runtime/staged-runtime-inputs/0a1b.json", "source-tied"),
         (".runtime/sim-runs/r1/t1/1/attempt.json", "source-tied"),
         (".runtime/pre-sim/fw-cache/fw.hex", "source-tied"),
         (".runtime/commit-export", "source-tied"),
@@ -48,6 +47,7 @@ import pytest
         ("tickets/history/t.md", "versioned"),
         ("goalsets/g.md", "common"),
         (".runtime/mutation_tester/x", "source-tied"),
+        (".runtime/staged-runtime-inputs/0a1b.json", "source-tied"),
     ],
 )
 def test_paths_are_classified(path: str | PurePath, expected: str) -> None:

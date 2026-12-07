@@ -79,13 +79,9 @@ Points worth knowing in that example:
 - **`tags: [tb]`** is how Booley tells testbench files from RTL; reviews and
   change tracking rely on it, so tag every testbench fileset.
 - **`file_type: user` with `copyto:`** puts a data file (a `$readmemh` image,
-  a vectors file) at the path the testbench opens. Booley copies it into the
-  simulation's working directory
-  ([`run_cwd`](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd), private in
-  each attempt's Run View or templated directory) for the run and removes it
-  afterwards. When a run uses a shared working directory and a *different* file
-  already sits at that path, the run fails rather than overwrite it: rename the
-  `copyto` destination or remove the checked-in copy.
+  a vectors file) at that path in the simulation's working directory
+  ([`run_cwd`](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd)) for the run
+  without modifying your checkout.
 
 ### Fileset file types
 

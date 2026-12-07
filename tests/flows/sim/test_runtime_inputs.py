@@ -1,11 +1,13 @@
 """Runtime-input materialization at the Simulation adapter seam."""
 
 import importlib.util
+import shutil
 from pathlib import Path
 
 import pytest
 
 from booley.flows.sim.runtime_inputs import RuntimeInputError, materialize_runtime_inputs
+from tests.conftest import symlink_or_skip
 
 
 @pytest.fixture
@@ -70,7 +72,7 @@ def test_matching_project_symlink_is_preserved(firmware: tuple[Path, Path]) -> N
     build, run = firmware
     source = build / "firmware.hex"
     existing = run / "firmware.hex"
-    existing.symlink_to(source)
+    symlink_or_skip(existing, source)
 
     with materialize_runtime_inputs(build, run, ("firmware.hex",)):
         assert existing.read_text(encoding="utf-8") == "01\n"
@@ -86,7 +88,7 @@ def test_intermediate_project_symlink_cannot_redirect_staging(roots: tuple[Path,
     source.parent.mkdir(parents=True)
     source.write_text("01\n", encoding="utf-8")
     outside.mkdir()
-    (run / "vectors").symlink_to(outside, target_is_directory=True)
+    symlink_or_skip(run / "vectors", outside, target_is_directory=True)
 
     with (
         pytest.raises(RuntimeInputError, match="contains a symlink"),
@@ -165,3 +167,27 @@ def test_runtime_input_cannot_escape_its_roots(roots: tuple[Path, Path], relativ
         materialize_runtime_inputs(build, run, (relative,)),
     ):
         pass
+
+
+def test_partial_copy_failure_cleans_up_destination_and_created_parents(
+    roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    build, run = roots
+    source = build / "vectors" / "input.hex"
+    source.parent.mkdir(parents=True)
+    source.write_text("01\n", encoding="utf-8")
+
+    def fail_mid_copy(_src: Path, dst: Path, *, follow_symlinks: bool = True) -> None:
+        del follow_symlinks
+        Path(dst).write_bytes(b"partial")
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(shutil, "copyfile", fail_mid_copy)
+    with (
+        pytest.raises(RuntimeInputError, match="could not expose runtime input"),
+        materialize_runtime_inputs(build, run, ("vectors/input.hex",)),
+    ):
+        pass
+
+    assert not (run / "vectors" / "input.hex").exists()
+    assert not (run / "vectors").exists()

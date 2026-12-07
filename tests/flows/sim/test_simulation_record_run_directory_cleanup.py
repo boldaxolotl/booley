@@ -675,3 +675,32 @@ def test_cleanup_interrupted_run_directory_removes_leftover_fifo(tmp_path: Path)
     cleanup_interrupted_run_directory(run, identity=identity)
 
     assert not run.path.exists()
+
+
+def test_is_owned_run_directory_checks_markers_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owned directories (and subdirs) return True; unowned, symlinked, or unreadable ones do not."""
+    unowned = tmp_path / "unowned"
+    unowned.mkdir()
+    assert run_directory_module.is_owned_run_directory(unowned) is False
+
+    run, identity = _run(tmp_path, "rec", "t")
+    with claimed_run_directory(run, identity=identity):
+        nested = run.path / "tests" / "work"
+        nested.mkdir(parents=True)
+        assert run_directory_module.is_owned_run_directory(run.path) is True
+        assert run_directory_module.is_owned_run_directory(nested) is True
+
+    real_marker = tmp_path / "real-marker.json"
+    real_marker.write_bytes(b"{}")
+    spoofed = tmp_path / "spoofed"
+    spoofed.mkdir()
+    symlink_or_skip(spoofed / ATTEMPT_MARKER, real_marker)
+    assert run_directory_module.is_owned_run_directory(spoofed) is False
+
+    def deny_link_check(_path: Path) -> bool:
+        raise PermissionError("ancestor unreadable")
+
+    monkeypatch.setattr(run_directory_module, "is_report_link", deny_link_check)
+    assert run_directory_module.is_owned_run_directory(unowned) is False

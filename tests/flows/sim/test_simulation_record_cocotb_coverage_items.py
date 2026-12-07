@@ -487,8 +487,8 @@ def test_coverage_timeout_before_design_abort_publishes_aborted_fail(tmp_path: P
 
 @pytest.mark.parametrize(
     ("own", "run_cwd"),
-    [(False, "abs"), (True, None), (True, "tests/work")],
-    ids=["absolute", "own", "view"],
+    [(False, "abs"), (True, None), (True, "tests/work"), (False, "runs/{attempt}")],
+    ids=["absolute", "own", "view", "placeholder"],
 )
 def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: bool, run_cwd: str | None

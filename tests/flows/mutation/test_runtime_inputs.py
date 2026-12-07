@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 import os
-import stat
+import socket
 import subprocess
 import sys
 from dataclasses import replace
@@ -247,14 +247,21 @@ def test_unusable_templated_run_directory_is_an_infrastructure_failure(
     assert list(locks.glob("*.lock")) == []
 
 
-@pytest.mark.skipif(not hasattr(os, "mknod"), reason="needs mknod for a socket entry")
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs AF_UNIX for a socket entry")
 def test_unremovable_templated_run_directory_keeps_the_launch_an_infrastructure_failure(
     tmp_path: Path, monkeypatch
 ) -> None:
     """A launch that leaves a socket in its run directory cannot be cleaned: not a Target verdict."""
 
     def _launch(cmd):
-        os.mknod(Path(launched_work(cmd).run_cwd) / "sock", stat.S_IFSOCK | 0o600)
+        run_dir = Path(launched_work(cmd).run_cwd)
+        previous = Path.cwd()
+        os.chdir(run_dir)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind("sock")
+        finally:
+            os.chdir(previous)
         return _fake_proc(rc=0, stdout="passed")
 
     result, _ = _copyto_run(tmp_path, monkeypatch, launch=_launch, run_cwd="runs/{attempt}")

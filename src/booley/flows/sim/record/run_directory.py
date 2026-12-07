@@ -624,8 +624,11 @@ def is_owned_run_directory(run_cwd: Path) -> bool:
     resolved = run_cwd.resolve(strict=False)
     for directory in (resolved, *resolved.parents):
         marker = directory / _MARKER
-        if not marker.is_symlink() and marker.is_file():
-            return True
+        try:
+            if not is_report_link(marker) and marker.is_file():
+                return True
+        except OSError:
+            continue
     return False
 
 
