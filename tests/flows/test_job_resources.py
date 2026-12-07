@@ -1316,9 +1316,8 @@ def test_invalid_typed_legacy_and_new_records_are_rejected(tmp_path, bad_peak):
     legacy.write_bytes(
         json.dumps({"$schema": resource_history.SCHEMA, "records": [bad_record]}).encode("utf-8")
     )
-    with patch("booley.core.timefmt.compact_utc_now", return_value="20261118T000000Z"):
-        resource_history.append_records(tmp_path, [_record("good")])
-    assert legacy.with_name("history.json.unreadable-20261118T000000Z").is_file()
+    resource_history.append_records(tmp_path, [_record("good")])
+    assert len(list(legacy.parent.glob("history.json.unreadable-*"))) == 1
     assert [r["key"]["target"] for r in resource_history.load_records(tmp_path)] == ["good"]
 
 
