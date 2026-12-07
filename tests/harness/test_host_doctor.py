@@ -1,0 +1,357 @@
+"""Host-side Doctor diagnostic producers and module-boundary tests."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import os
+from collections import deque
+from pathlib import Path
+
+import pytest
+
+from booley.audit.diagnostic_results import Findings, Severity
+from booley.config.sandbox import project_image_name
+from booley.harness import doctor
+from booley.harness.setup import readiness
+from booley.runtime import images, session
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.architecture.import_graph import analyze_imports
+from tests.docker_cli_guard import docker_cli_answers
+from tests.harness.doctor_environment_support import answer_image_check, patch_doctor_environment
+from tests.harness.doctor_run_support import finding_messages, runtime_setup, write_project
+from tests.sandbox_venue_fake import place
+
+_EXTRACTED_DOCTOR_NAMES = (
+    "_check_sandbox_recovery",
+    "_check_host_agent_session",
+    "_check_image_bakes_runtime_marker",
+    "_image_env",
+    "_image_env_value",
+    "_docker_image_exists_by_name",
+    "_parse_docker_created",
+    "_image_created_epoch",
+    "_image_stale_remedy",
+    "_check_sandbox_image_provenance",
+    "_check_custom_image_freshness",
+    "_check_image_bakes_current_booley",
+    "_expected_sandbox_spec",
+    "_warn_ignored_gateway_handoff",
+    "_sandbox_subscription_host_note",
+)
+
+
+def _freshness_case_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> tuple[readiness.ProjectAudit, str | None, str, list[images.Intent]]:
+    image = "custom-img" if case == "custom-dockerfile-stale" else "booley-sandbox"
+    booley_dir = write_project(tmp_path, sandbox_image=image if image == "custom-img" else None)
+    patch_doctor_environment(
+        monkeypatch,
+        tmp_path,
+        booley_dir,
+        image_exists=case != "missing-image",
+        bakes_mismatch_detail="revision old -> new" if case == "baked-booley-mismatch" else None,
+    )
+    intents = answer_image_check(monkeypatch, images.Status.CURRENT)
+    if case == "stale":
+        intents = answer_image_check(
+            monkeypatch, images.Status.STALE, diagnostics=("base changed",)
+        )
+    elif case == "unadopted":
+        intents = answer_image_check(
+            monkeypatch, images.Status.CURRENT, selected_id="sha256:other"
+        )
+    elif case == "lifecycle-error":
+        intents = answer_image_check(monkeypatch, raises=images.ImageLifecycleError("boom"))
+    elif case == "custom-dockerfile-stale":
+        dockerfile = booley_dir / "docker" / "Dockerfile"
+        dockerfile.parent.mkdir(parents=True, exist_ok=True)
+        dockerfile.write_bytes(b"FROM booley-sandbox\n")
+        os.utime(dockerfile, (2000.0, 2000.0))
+        docker_cli_answers(monkeypatch, '"1970-01-01T00:16:40Z"\n')
+        intents = answer_image_check(
+            monkeypatch, images.Status.CURRENT, selected_id="booley-sandbox"
+        )
+    project = readiness.load_project(tmp_path).project
+    assert project is not None
+    return project, (None if case == "no-docker" else "docker"), image, intents
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "current",
+        "stale",
+        "unadopted",
+        "lifecycle-error",
+        "missing-image",
+        "no-docker",
+        "custom-dockerfile-stale",
+        "baked-booley-mismatch",
+    ],
+)
+def test_host_doctor_image_freshness_uses_readonly_lifecycle_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Host freshness checks use read-only Intent.CHECK and preserve check_id/subject/dedupe."""
+    from booley.harness import host_doctor
+
+    project, docker_exe, image, intents = _freshness_case_setup(tmp_path, monkeypatch, case)
+    result = host_doctor.inspect_sandbox_image_freshness(
+        project, docker_exe, image, checkout=tmp_path
+    )
+    findings = result.report.findings
+    if case == "no-docker":
+        assert not result.image_present
+        assert any(
+            f.severity is Severity.SKIP and "no Docker/Podman" in f.message for f in findings
+        )
+        return
+    if case == "missing-image":
+        assert not result.image_present
+        assert any(
+            f.severity is Severity.FAIL and f"{image} image missing" in f.message for f in findings
+        )
+        return
+    assert result.image_present
+    assert intents == [images.Intent.CHECK]
+    warns = [f for f in findings if f.severity is Severity.WARN]
+    if case == "current":
+        assert warns == []
+    elif case == "lifecycle-error":
+        assert any(f.severity is Severity.SKIP and "boom" in f.message for f in findings)
+    else:
+        assert len(warns) == 1
+        assert warns[0].check_id == "sandbox.image-stale"
+        assert warns[0].subject == image
+        assert warns[0].dedupe == image
+
+
+def _assert_recovery_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from booley.harness import host_doctor
+
+    xdg = tmp_path / "xdg"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    place(monkeypatch, RuntimeLocation.HOST)
+    assert host_doctor.inspect_sandbox_recovery().startup_error is None
+
+    session.prepare_invalidation(str(tmp_path))
+    pending = host_doctor.inspect_sandbox_recovery()
+    assert isinstance(pending.startup_error, session.RecoveryPendingError)
+    assert any(f.check_id == "host.sandbox-recovery-pending" for f in pending.report.findings)
+
+    for journal in xdg.rglob("*.json"):
+        journal.write_bytes(b"{not-json\n")
+    corrupt = host_doctor.inspect_sandbox_recovery()
+    assert isinstance(corrupt.startup_error, session.SessionError)
+    assert corrupt.report.findings == ()
+
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    in_sandbox = host_doctor.inspect_sandbox_recovery()
+    assert in_sandbox.startup_error is None
+    assert in_sandbox.report.findings == ()
+    place(monkeypatch, RuntimeLocation.HOST)
+
+
+def _assert_runtime_marker_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    from booley.harness import host_doctor
+
+    runtime_report = host_doctor.inspect_host_runtime_location("docker", "booley-sandbox")
+    assert any(f.check_id == "session.agent-on-host" for f in runtime_report.findings)
+    assert any("bakes BOOLEY_CONTAINER=1" in f.message for f in runtime_report.findings)
+
+    with monkeypatch.context() as mp:
+        place(mp, RuntimeLocation.HOST, container_host=True)
+        override = host_doctor.inspect_host_runtime_location("docker", "booley-sandbox")
+        assert any(
+            f.severity is Severity.PASS and f.check_id == "sandbox.runtime-marker"
+            for f in override.findings
+        )
+
+    for payload in ("[]\n", "not-json\n"):
+        with monkeypatch.context() as mp:
+            docker_cli_answers(mp, payload)
+            missing = host_doctor.inspect_image_runtime_marker("docker", "booley-sandbox")
+            warns = [f for f in missing.findings if f.severity is Severity.WARN]
+            assert len(warns) == 1
+            assert warns[0].check_id == "sandbox.runtime-marker"
+            assert warns[0].subject is None
+
+    assert any(
+        f.severity is Severity.SKIP
+        for f in host_doctor.inspect_image_runtime_marker(None, "booley-sandbox").findings
+    )
+
+
+def test_host_doctor_prerequisites_recovery_runtime_and_issuance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host-side prerequisites, recovery, runtime marker, issuance, relay, and notes work."""
+    from booley.harness import host_doctor
+
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    project = readiness.load_project(tmp_path).project
+    assert project is not None
+
+    prereqs = host_doctor.inspect_host_prerequisites(tmp_path)
+    assert prereqs.docker_exe == "docker"
+    assert prereqs.report.health.clean
+    assert any(f.severity is Severity.PASS for f in prereqs.report.findings)
+
+    _assert_recovery_cases(tmp_path, monkeypatch)
+    _assert_runtime_marker_cases(monkeypatch)
+
+    portability = host_doctor.inspect_host_worktree_portability(
+        project, "docker", "booley-sandbox"
+    )
+    assert portability.health.clean
+    assert any(f.severity is Severity.PASS for f in portability.findings)
+
+    req = host_doctor.HostSandboxIssuanceRequest(
+        project=project,
+        sandbox=project,
+        docker_exe="docker",
+        image=project_image_name(tmp_path),
+        declared_provider=None,
+        declared_clis=None,
+        fpga_enabled=False,
+    )
+    issuance = host_doctor.inspect_host_sandbox_issuance(req)
+    assert issuance.health.clean
+    assert any(f.severity is Severity.PASS for f in issuance.findings)
+
+    retained = host_doctor.inspect_host_retained_resources(tmp_path, "docker")
+    assert retained.health.clean
+    assert any(f.severity is Severity.PASS for f in retained.findings)
+
+    relay = host_doctor.inspect_host_t3_relay(tmp_path)
+    assert relay.health.clean
+    assert any(f.severity is Severity.SKIP and "T3 Code" in f.message for f in relay.findings)
+
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
+    handoff = host_doctor.inspect_host_gateway_handoff()
+    assert any(f.check_id == "agent.credential-policy" for f in handoff.findings)
+    sub_note = host_doctor.inspect_host_subscription_note("claude")
+    assert any(
+        f.severity is Severity.NOTE and "Claude Code" in f.message for f in sub_note.findings
+    )
+
+
+def test_host_doctor_merge_reports_and_check_id_validation() -> None:
+    """_merge_reports shifts positive detail offsets without misattaching zero-offset details."""
+    from booley.harness import host_doctor
+
+    first = Findings()
+    first.pass_("first pass", check_id="sandbox.runtime-marker")
+    first.detail("after first")
+    second = Findings()
+    second.detail("leading detail")
+    second.pass_("second pass")
+    second.detail("after second")
+
+    merged = host_doctor._merge_reports(first.report(), second.report())
+    assert [f.message for f in merged.findings] == ["first pass", "second pass"]
+    assert [(d.after_finding, d.message) for d in merged.details] == [
+        (1, "after first"),
+        (0, "leading detail"),
+        (2, "after second"),
+    ]
+
+    with pytest.raises(ValueError, match="stable check ID"):
+        Findings().pass_("bad id", check_id="INVALID ID")
+
+
+def test_host_doctor_and_doctor_module_boundaries() -> None:
+    """host_doctor is acyclic from doctor; doctor drops host-only imports and helpers."""
+    from booley.harness import host_doctor
+
+    src_root = Path(__file__).resolve().parents[2] / "src" / "booley"
+    deps = analyze_imports(src_root)
+    edges: dict[str, set[str]] = {}
+    for dep in deps:
+        edges.setdefault(dep.source, set()).add(dep.target)
+
+    host_direct = edges.get("booley.harness.host_doctor", set())
+    assert not host_direct.intersection(
+        {"booley.harness.booley", "booley.presentation.colors", "booley.harness.setup.common"}
+    )
+
+    seen: set[str] = set()
+    queue: deque[str] = deque(["booley.harness.host_doctor"])
+    while queue:
+        mod = queue.popleft()
+        for nxt in edges.get(mod, ()):
+            if nxt not in seen:
+                seen.add(nxt)
+                queue.append(nxt)
+    assert "booley.harness.doctor" not in seen
+
+    doctor_direct = edges.get("booley.harness.doctor", set())
+    assert not doctor_direct.intersection(
+        {
+            "booley.harness.host_diagnostics",
+            "booley.harness.image_lifecycle",
+            "booley.core.docker_cli",
+            "booley.core.sandbox_detection",
+        }
+    )
+
+    for name in _EXTRACTED_DOCTOR_NAMES:
+        assert not hasattr(doctor, name), f"extracted host helper still on doctor: {name}"
+
+    tree = ast.parse((src_root / "harness" / "doctor.py").read_text(encoding="utf-8"))
+    referenced = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "host_doctor"
+    }
+    for name in dir(host_doctor):
+        if name.startswith(("inspect_host_", "inspect_sandbox_")):
+            assert name in referenced, f"unused host_doctor producer: {name}"
+
+
+@pytest.mark.parametrize(
+    "location", [RuntimeLocation.HOST, RuntimeLocation.ISSUED_SANDBOX], ids=["host", "sandbox"]
+)
+def test_booley_doctor_dispatches_to_host_and_sandbox_producers_preserving_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    location: RuntimeLocation,
+) -> None:
+    """booley doctor preserves section order, check IDs, and exit codes across venues."""
+    runtime_setup(
+        tmp_path, monkeypatch, inside=location is RuntimeLocation.ISSUED_SANDBOX, sandbox=location
+    )
+    args = argparse.Namespace(verbose=False, deep=False, concise=False)
+    result = doctor.run_doctor_result(args, tmp_path, record_clean=False)
+    out = capsys.readouterr().out
+
+    sections = [
+        "Host checks",
+        "Container checks",
+        "Sandbox setup checks",
+        "T3 Code checks",
+        "Booley Flow setup checks",
+    ]
+    positions = [out.index(sec) for sec in sections]
+    assert positions == sorted(positions)
+
+    if location is RuntimeLocation.HOST:
+        assert finding_messages(result, Severity.PASS, check_id="session.agent-on-host")
+        assert doctor.run_doctor(args, tmp_path) == 0
+
+        answer_image_check(monkeypatch, images.Status.STALE, diagnostics=("base drifted",))
+        stale = doctor.run_doctor_result(args, tmp_path, record_clean=False)
+        assert finding_messages(stale, Severity.WARN, check_id="sandbox.image-stale")
+
+        patch_doctor_environment(monkeypatch, tmp_path, tmp_path / ".booley", image_exists=False)
+        assert doctor.run_doctor(args, tmp_path) == 1
+    else:
+        assert any("BOOLEY_CONTAINER=1" in m for m in finding_messages(result, Severity.PASS))
+        assert not finding_messages(result, check_id="session.agent-on-host")
+        assert not finding_messages(result, check_id="sandbox.image-stale")

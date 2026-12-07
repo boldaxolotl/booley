@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import RECORD_MAX_BYTES, canonical_json_bytes
 from booley.flows.sim.record.store_records import (
     BUILD_EXECUTION_TEXT_HEAD_CHARS,
@@ -117,6 +118,13 @@ def test_flow_sim_with_build_output_over_record_ceiling_passes(
     logs = [path for path in run.rglob("run.log") if "NOISE-MIDDLE" in path.read_text("utf-8")]
     assert logs, "no run.log kept the full compiler output"
     assert all(path.stat().st_size > 2 * _NOISE_BYTES for path in logs)
+
+    if not access:
+        attempt = json.loads((record_path.parents[1] / "build-attempt.json").read_bytes())
+        recovered = SimulatorBundleStore(run / "targets/sim/record").recover_shared_build(
+            attempt["build_variant_id"], attempt["producer_invocation_id"]
+        )
+        assert recovered is not None and recovered.build_execution == document
 
 
 def _record_with(text: str) -> dict[str, object]:
