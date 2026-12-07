@@ -19,7 +19,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.build_paths import work_root_for
 from booley.flows import job_resources
 from booley.flows.eda_failures import classify_eda_failure
@@ -326,7 +326,7 @@ def _stage_doctor_overlay(project_root: Path, build_root: Path) -> None:
 
     if os.environ.get(selftest_overlay.INTERNAL_KIND_ENV) != selftest_overlay.BAD_KIND:
         return
-    booley_dir = resolve_checkout_booley_dir(project_root)
+    booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     copied = selftest_overlay.stage_bad_overlay(booley_dir, "sim", build_root)
     if copied == 0:
         raise selftest_overlay.SelftestOverlayError(

@@ -662,7 +662,6 @@ def test_unsized_memory_admitted_simulation_record_runs_work_items_without_child
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Flow admitted by memory whose Simulation Record sizes no items runs them in series (#3701)."""
-    from booley.flows import endpoint_admission
     from booley.flows.endpoint_admission import AdmissionGate
     from booley.flows.synth.flow import AsicSynthesizeFlow
     from booley.runtime.job_slots import CLASS_MEMORY
@@ -676,7 +675,7 @@ def test_unsized_memory_admitted_simulation_record_runs_work_items_without_child
     monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", "a" * 32)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     monkeypatch.delenv(INHERITED_SLOT_ENV, raising=False)
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", lambda: booley_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     invocation = tmp_path / "reports" / "000001"
     invocation.mkdir(parents=True)
 

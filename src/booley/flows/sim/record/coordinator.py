@@ -11,7 +11,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, cast
 
-from booley.core.booley_dir import main_booley_dir_of, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.sim import faults
 from booley.flows.sim.build_session import SimulationBuildLeaseStoppedError
@@ -649,8 +649,9 @@ class SimulationRecord:
         request: NewSimulationRecordRunRequest,
     ) -> tuple[str, ...]:
         project_root = request.project_root
-        project_data = resolve_checkout_booley_dir(project_root)
-        main_dir = main_booley_dir_of(project_root)  # records are Common Booley State
+        paths = BooleyPaths.for_checkout(project_root)
+        project_data = paths.checkout_dir
+        main_dir = paths.common_dir  # records are Common Booley State
         _clean_up_earlier_runs(store, manifest, recovery, project_root, project_data, main_dir)
         items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
         by_id = {cast(str, item["work_item_id"]): item for item in items}
