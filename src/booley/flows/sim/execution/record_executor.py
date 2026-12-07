@@ -15,6 +15,7 @@ from typing import cast
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.sim.build_session import project_compile_surface
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.flows.sim.live_progress import attempt_scope, end_phase
 from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
@@ -130,9 +131,11 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         *,
         invoke: ProcessInvoker,
         execution_factory: Callable[[SimulationOptions], SimulationExecution] | None = None,
+        custom_metrics: tuple[CustomSimMetric, ...] | None = None,
     ) -> None:
         self._invoke = invoke
         self._execution_factory = execution_factory
+        self._custom_metrics = custom_metrics
         self._shared_ready: dict[tuple[Path, str, int], _SharedReady] = {}
         self._shared_failure: dict[tuple[Path, str, int], SharedBuildFailure] = {}
         self._shared_locks: dict[tuple[Path, str, int], threading.Lock] = {}
@@ -514,8 +517,9 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         selection = cast(Mapping[str, object], request.work_item["selection"])
         names = cast(tuple[str, ...], selection["names"])
         workload = request_workload(request)
-        options = simulation_options_from_policy(
-            request.policy, trace=cast(bool, workload["trace"])
+        options = replace(
+            simulation_options_from_policy(request.policy, trace=cast(bool, workload["trace"])),
+            custom_metrics=self._custom_metrics or None,
         )
         # Build and launch commands name paths relative to the record's Project Root,
         # so they run there.

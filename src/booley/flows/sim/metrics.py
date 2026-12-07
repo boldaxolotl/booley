@@ -228,19 +228,33 @@ def _with_failing_tests(
     return dataclasses.replace(values, counted_items={"tests_failed": failing} if failing else {})
 
 
-def _sim_table_values(grades: Sequence[tuple[OutcomeObservation, str]]) -> FlowMetricValues:
-    cycles: dict[str, MetricValue | None] = {}
+def _sim_table_values(
+    grades: Sequence[tuple[OutcomeObservation, str]],
+    custom_declarations: Sequence[MetricDeclaration] = (),
+) -> FlowMetricValues:
+    declarations = (*SIM_METRIC_DECLARATIONS, *custom_declarations)
+    custom_names = tuple(d.name for d in custom_declarations if d.kind is MetricKind.PER_TEST)
+    per_test: dict[str, dict[str, MetricValue | None]] = {"cycle_count": {}}
+    for name in custom_names:
+        per_test[name] = {}
     for row, grade in grades:
-        count = row.cycle_count
-        if grade == "pass" and count is not None:
-            cycles[row.test_run] = count
-    values = metric_values(
-        SIM_METRIC_DECLARATIONS, _test_counts(grades), per_test={"cycle_count": cycles}
-    )
+        if grade != "pass":
+            continue
+        if row.cycle_count is not None:
+            per_test["cycle_count"][row.test_run] = row.cycle_count
+        if custom_names:
+            observed = row.custom_metrics
+            for name in custom_names:
+                obs = observed.get(name)
+                if obs is not None and obs.value is not None:
+                    per_test[name][row.test_run] = obs.value
+    values = metric_values(declarations, _test_counts(grades), per_test=per_test)
     return _with_failing_tests(values, grades)
 
 
-def sim_table_metrics(outcome: SimulationRecordOutcome) -> FlowMetricValues:
+def sim_table_metrics(
+    outcome: SimulationRecordOutcome, *, custom_declarations: Sequence[MetricDeclaration] = ()
+) -> FlowMetricValues:
     """The ``sim`` table's values of a plain or coverage run, from its Test Run verdicts alone.
 
     The Coverage Record's collection status does not enter. Raises
@@ -257,19 +271,22 @@ def sim_table_metrics(outcome: SimulationRecordOutcome) -> FlowMetricValues:
                     "the coverage-instrumented build failed, so no Test Run ran: "
                     f"{_observation_reason(row)}"
                 )
-    return _sim_table_values(grades)
+    return _sim_table_values(grades, custom_declarations=custom_declarations)
 
 
-def simulation_flow_metrics(outcome: SimulationRecordOutcome) -> FlowMetricValues:
+def simulation_flow_metrics(
+    outcome: SimulationRecordOutcome, *, custom_declarations: Sequence[MetricDeclaration] = ()
+) -> FlowMetricValues:
     """Return the typed metrics of one Target's simulation or coverage run.
 
     ``tests_failed`` counts every Test Run that did not pass (failed, timed out,
     crashed, not run or inconclusive).
-    For a plain run, ``cycle_count`` is keyed by Test Run name and only for a Test Run
-    that passed with a count. A coverage run adds the five coverage percentages, omitted
-    when the coverage collection did not complete (a failing test is still a value).
-    A collector failure or a blocked coverage evaluation raises instead. ``counted_items``
-    names the first failing Test Runs, each with one line of its reason.
+    For a plain run, ``cycle_count`` and declared custom metrics are keyed by Test Run name
+    and only for a Test Run that passed with an observed value. A coverage run adds the five
+    coverage percentages, omitted when the coverage collection did not complete (a failing
+    test is still a value). A collector failure or a blocked coverage evaluation raises
+    instead. ``counted_items`` names the first failing Test Runs, each with one line of its
+    reason.
 
     Raises :class:`MetricsUnavailableError` when the run produced no verdict for every
     Test Run: the Simulation Record did not finish, a Test Run ended in infrastructure error, or
@@ -278,7 +295,7 @@ def simulation_flow_metrics(outcome: SimulationRecordOutcome) -> FlowMetricValue
     grades = _graded_test_runs(outcome)
     view = SimulationRecordOutcomeView(outcome)
     if view.coverage_reference is None:
-        return _sim_table_values(grades)
+        return _sim_table_values(grades, custom_declarations=custom_declarations)
     plain = _test_counts(grades) | _coverage_percents(outcome)
     values = metric_values(COVERAGE_METRIC_DECLARATIONS, plain, per_test={})
     return _with_failing_tests(values, grades)

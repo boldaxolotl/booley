@@ -222,6 +222,7 @@ def test_flow_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
 
     flow = sim_flow.SimulateFlow.__new__(sim_flow.SimulateFlow)
     flow._reserved_invocation_dir = Invocation()  # type: ignore[assignment]
+    flow._custom_sim_metrics = ()
     seen: list[BaseException] = []
 
     def retain(result: object, exc: BaseException) -> object:
@@ -235,7 +236,7 @@ def test_flow_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(flow, "reserve_invocation_dir", Path, raising=False)
     monkeypatch.setattr(sim_flow, "progress_document", lambda **_kwargs: {"complete": True})
     monkeypatch.setattr(
-        sim_flow, "simulation_record_detail", lambda *_a: {}
+        sim_flow, "simulation_record_detail", lambda *_a, **_kw: {}
     )  # boundary: unreachable detail shape
     monkeypatch.setattr(
         sim_flow.SimulateFlow, "_mode", property(lambda _self: SimpleNamespace(value="run"))
