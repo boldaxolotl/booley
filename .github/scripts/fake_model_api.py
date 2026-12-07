@@ -112,17 +112,25 @@ def _responses_reply(items: Sequence[dict[str, Any]], done: int) -> bytes:
     return _responses_reply_item(items[done] if done < len(items) else None, done)
 
 
+RequestGate = Callable[[str, int, dict[str, Any], threading.Event], None]
+
+
 class _Server(ThreadingHTTPServer):
     def __init__(
         self,
         calls: Sequence[tuple[str, dict[str, Any]]],
         responses_calls: Sequence[dict[str, Any]],
         responses_responder: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+        *,
+        request_gate: RequestGate | None = None,
     ) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
+        self.lock = threading.Lock()
+        self.closing = threading.Event()
         self.calls = calls
         self.responses_calls = responses_calls
         self.responses_responder = responses_responder
+        self.request_gate = request_gate
         self.requests: list[dict[str, Any]] = []
         self.responses_requests: list[dict[str, Any]] = []
 
@@ -136,19 +144,34 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/").endswith("count_tokens"):
             self._send(b'{"input_tokens":1}', "application/json")
             return
-        if self.path.rstrip("/").endswith("/responses"):
-            index = len(self.server.responses_requests)
-            self.server.responses_requests.append(body)
-            if self.server.responses_responder is not None:
-                reply = _responses_reply_item(self.server.responses_responder(body), index)
+        is_responses = self.path.rstrip("/").endswith("/responses")
+        with self.server.lock:
+            gate = self.server.request_gate
+            responses_responder = self.server.responses_responder if is_responses else None
+            if is_responses:
+                index = len(self.server.responses_requests)
+                self.server.responses_requests.append(body)
+                responses_calls = self.server.responses_calls
+                calls: Sequence[tuple[str, dict[str, Any]]] = ()
             else:
-                reply = _responses_reply(self.server.responses_calls, len(call_outputs(body)))
+                index = len(self.server.requests)
+                self.server.requests.append(body)
+                calls = self.server.calls
+                responses_calls = ()
+        if gate is not None:
+            gate("responses" if is_responses else "messages", index, body, self.server.closing)
+        if self.server.closing.is_set():
+            return
+        if is_responses:
+            if responses_responder is not None:
+                reply = _responses_reply_item(responses_responder(body), index)
+            else:
+                reply = _responses_reply(responses_calls, len(call_outputs(body)))
             self._send(reply, "text/event-stream")
             return
-        self.server.requests.append(body)
         done = len(tool_results(body))
-        if body.get("tools") and done < len(self.server.calls):
-            name, arguments = self.server.calls[done]
+        if body.get("tools") and done < len(calls):
+            name, arguments = calls[done]
             self._send(_tool_response(done, name, arguments), "text/event-stream")
         else:
             self._send(_final_response(), "text/event-stream")
@@ -157,11 +180,14 @@ class _Handler(BaseHTTPRequestHandler):
         return
 
     def _send(self, body: bytes, content_type: str) -> None:
-        self.send_response(200)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            return
 
 
 class FakeModelApi:
@@ -176,9 +202,28 @@ class FakeModelApi:
         calls: Sequence[tuple[str, dict[str, Any]]],
         responses_calls: Sequence[dict[str, Any]] = (),
         responses_responder: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+        *,
+        request_gate: RequestGate | None = None,
     ) -> None:
-        self._server = _Server(calls, responses_calls, responses_responder)
+        self._server = _Server(
+            calls, responses_calls, responses_responder, request_gate=request_gate
+        )
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def set_script(
+        self,
+        *,
+        calls: Sequence[tuple[str, dict[str, Any]]] | None = None,
+        responses_calls: Sequence[dict[str, Any]] | None = None,
+        request_gate: RequestGate | None = None,
+    ) -> None:
+        """Replace the active scripts and request gate between probe phases."""
+        with self._server.lock:
+            if calls is not None:
+                self._server.calls = calls
+            if responses_calls is not None:
+                self._server.responses_calls = responses_calls
+            self._server.request_gate = request_gate
 
     @property
     def requests(self) -> list[dict[str, Any]]:
@@ -216,6 +261,7 @@ class FakeModelApi:
         exc: BaseException | None,
         traceback: TracebackType | None,
     ) -> None:
+        self._server.closing.set()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()
