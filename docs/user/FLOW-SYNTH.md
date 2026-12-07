@@ -57,11 +57,11 @@ The run prints one row per Target. Example (Yosys and OpenROAD), with
 
 ```text
 baseline: main
-  Target       Area       Δ       Crit path   Δ       Fmax      Setup slack   Time    Status
-  ──────────   ────────   ─────   ─────────   ─────   ───────   ───────────   ─────   ──────
-  synth_core   45.2 kGE   +2.7%   2,380 ps    +3.5%   420 MHz   +0.120 ns     61.0s   PASS
+  Target       Area                      Δ       Crit path   Δ       Fmax          Setup slack   Time    Status
+  ──────────   ───────────────────────   ─────   ─────────   ─────   ───────────   ───────────   ─────   ──────
+  synth_core   45.2 kGE (36,069.6 µm²)   +2.7%   2,380 ps    +3.5%   420.168 MHz   +0.120 ns     61.0s   PASS
 
-  synth_core: 12,345 cells, hold slack +0.020 ns, reg2reg Fmax 420 MHz
+  synth_core: 12,345 cells, hold slack +0.020 ns, reg2reg Fmax 420.168 MHz
   synth_core: log: .booley/flow-reports/synth/3/artifacts/synth_synth_core/run.log
 
 RESULT: PASS
@@ -69,7 +69,7 @@ RESULT: PASS
 
 | Column | Meaning |
 |---|---|
-| Area | Cell area in kGE: thousands of NAND2 gates of the same area. |
+| Area | Cell area in kGE (thousands of NAND2 gates of the same area) and µm². |
 | Crit path | Delay of the worst path on the slowest clock that has one, in ps. |
 | Fmax | Highest frequency that clock's worst path would meet; the clock is named when there are several. |
 | Setup slack | Worst setup slack across clocks; negative means the constraints are not met. |
