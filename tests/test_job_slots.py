@@ -1113,6 +1113,7 @@ def test_observe_read_only_missing_claims_table_and_process_identity_unknown(
 
     # Verify full ProcessIdentity columns persisted in SQLite claims table.
     with admission_db.open_read(db_path) as conn:
+        assert "claims" in admission_db.list_user_tables(conn)
         row = conn.execute(
             "SELECT owner_pid, owner_identity_kind, owner_identity_scope, owner_start_token "
             "FROM claims WHERE lease_id = ?",

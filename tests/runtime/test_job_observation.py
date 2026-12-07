@@ -80,8 +80,10 @@ def _non_shm_files(root: Path) -> dict[str, bytes]:
 
 def _seed_claims_db(db_path: Path, me: ProcessIdentity, entries) -> None:
     """Seed *entries* ``(kind, pid, payload)`` directly into SQLite ``claims``."""
+    ensure_claims = getattr(admission_db, "ensure_claims_schema", None)
+    assert ensure_claims is not None, "claims schema helper missing from admission_db"
     with admission_db.open_write(db_path) as conn:
-        admission_db.ensure_claims_schema(conn, db_path)
+        ensure_claims(conn, db_path)
         mine = {"owner_identity": me.to_payload()}
         for seq, (kind, other, entry) in enumerate(entries, 1):
             pid, payload = (me.pid, {**mine, **entry}) if other is None else (other, entry)
