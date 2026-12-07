@@ -145,7 +145,7 @@ def test_claude_code_mcp_limits_outlast_booley_wait_windows() -> None:
     server-side wait (inline wait and the booley_poll ``wait_seconds`` cap).
     """
     from booley.mcp import catalog, server
-    from booley.runtime import incontainer_setup
+    from booley.runtime.session import incontainer_setup
 
     longest_wait_ms = 1000 * max(
         server._DEFAULT_JOB_INLINE_WAIT_SECONDS,

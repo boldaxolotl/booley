@@ -29,7 +29,7 @@ from booley.harness.setup.scaffold import (
     scaffold_files,
     step_scaffold,
 )
-from booley.runtime import devcontainer as dc
+from booley.runtime.session import devcontainer as dc
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
 from tests.conftest import symlink_or_skip

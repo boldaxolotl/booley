@@ -1,6 +1,6 @@
 """Host-loopback relay into the Sandbox's T3 Code server.
 
-``start`` spawns a detached process (``python -m booley.runtime.t3_relay``) that listens
+``start`` spawns a detached process (``python -m booley.runtime.session.t3_relay``) that listens
 on ``127.0.0.1`` and splices each connection into the Sandbox through ``docker exec``
 stdio. A per-Project record keeps its port stable across ``stop`` and ``start``;
 ``start`` drops the records of Projects that are gone.
@@ -24,14 +24,15 @@ from booley.core.boundary import BoundaryError, require_int, require_str
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.process_identity import ProcessIdentity
 from booley.core.user_paths import config_dir
-from booley.runtime.incontainer_setup import T3_PORT
-from booley.runtime.path_absence import path_is_gone
 from booley.runtime.pid import ProcessState, capture_process_identity, observe_process
 from booley.runtime.process_group import (
     ProcessGroup,
     new_group_kwargs,
     terminate_adopted_process_group,
 )
+from booley.runtime.session._relay_types import RelayStart
+from booley.runtime.session.incontainer_setup import T3_PORT
+from booley.runtime.session.path_absence import path_is_gone
 
 PORTS = range(3780, 3880)
 _START_TIMEOUT_S = 30.0
@@ -57,14 +58,6 @@ while data := sock.recv(65536):
 
 class T3RelayError(RuntimeError):
     """The T3 Code relay cannot start, or its record is unusable."""
-
-
-@dataclass(frozen=True, slots=True)
-class RelayStart:
-    """The relay's port, and the port it left when that port was held."""
-
-    port: int
-    moved_from: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,7 +251,14 @@ def _spawn(container: str, candidates: list[str]) -> tuple[int, ProcessIdentity]
     if sys.platform == "win32":  # pragma: no cover - the Windows console detaches only there
         kwargs["creationflags"] = kwargs.get("creationflags", 0) | subprocess.CREATE_NO_WINDOW
     # `-P` keeps the working directory, a Project that the Sandbox can write to, off sys.path.
-    command = [sys.executable, "-P", "-m", "booley.runtime.t3_relay", container, str(T3_PORT)]
+    command = [
+        sys.executable,
+        "-P",
+        "-m",
+        "booley.runtime.session.t3_relay",
+        container,
+        str(T3_PORT),
+    ]
     # stderr goes nowhere: the relay carries T3 Code's HTTP traffic, pairing tokens included.
     process = subprocess.Popen(
         [*command, *candidates],

@@ -15,13 +15,13 @@ import pytest
 from booley.config.host_config import HostConfigError, SandboxHostPolicy
 from booley.harness import bootstrap, bootstrap_cli, init_cmd
 from booley.harness.setup.skills import HostSkillReconciliation
-from booley.runtime import issuance_invalidation
 from booley.runtime.images.docker_capacity import (
     BuildEstimateClass,
     DockerBuildRequest,
     DockerCapacityError,
 )
 from booley.runtime.images.image_lifecycle import ImageCleanup, Intent, LifecycleResult, Status
+from booley.runtime.session import issuance_invalidation
 from booley.runtime.skill_links import Outcome, SkillLinkEvent, SkillLinkReport
 from tests.conftest import require_symlinks
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
@@ -1672,7 +1672,7 @@ def test_check_only_pending_recovery_lists_resources_without_recovering(
 
 
 def test_check_only_recovery_error_preserves_other_findings(monkeypatch, tmp_path, capsys):
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     _inspection_environment(monkeypatch, tmp_path)
 

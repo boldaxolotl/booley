@@ -65,7 +65,8 @@ class BlockTomlkit(importlib.abc.MetaPathFinder):
                 raise AssertionError("Booley eagerly imported tomlkit: " + importer)
             raise ImportError("blocked tomlkit import")
 sys.meta_path.insert(0, BlockTomlkit())
-from booley.runtime import mcp_config, incontainer_setup
+from booley.runtime import mcp_config
+from booley.runtime.session import incontainer_setup
 from booley.harness import incontainer_register
 import booley.mcp.server
 assert isinstance(mcp_config.http_port(), int)

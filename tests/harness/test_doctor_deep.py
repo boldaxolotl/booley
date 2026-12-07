@@ -22,8 +22,9 @@ from booley.harness import auto_doctor, doctor
 from booley.harness import booley as cli
 from booley.harness import doctor_deep as deep
 from booley.harness.setup import readiness
-from booley.runtime import doctor_stamp, health, health_presentation, session_runtime
+from booley.runtime import doctor_stamp, health, health_presentation
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import session_runtime
 from tests.architecture.import_graph import analyze_imports
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
@@ -615,7 +616,7 @@ _DECOUPLED_SESSION_UP_PROBE = """
 import argparse, sys
 from pathlib import Path
 import pytest
-from booley.runtime import session_runtime
+from booley.runtime.session import session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place_child

@@ -13,7 +13,8 @@ import pytest
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.runtime import auth_token, host_docker, session_argv, session_issuance
+from booley.runtime import auth_token, host_docker
+from booley.runtime.session import session_argv, session_issuance
 
 pytestmark = pytest.mark.docker_cli  # a real Docker integration test
 
@@ -195,7 +196,7 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
             name,
             "python3",
             "-c",
-            f'from pathlib import Path;from booley.runtime.incontainer_setup import apply_stored_credential;print(apply_stored_credential({app!r},Path("/home/agent")))',
+            f'from pathlib import Path;from booley.runtime.session.incontainer_setup import apply_stored_credential;print(apply_stored_credential({app!r},Path("/home/agent")))',
         )
         if app == "claude" and policy != "subscription":
             auth = json.loads(_exec(name, "claude", "auth", "status", "--json"))
@@ -220,7 +221,7 @@ def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
             name,
             "python3",
             "-c",
-            'from pathlib import Path;from booley.runtime.incontainer_setup import apply_stored_credential;apply_stored_credential("claude",Path("/home/agent"))',
+            'from pathlib import Path;from booley.runtime.session.incontainer_setup import apply_stored_credential;apply_stored_credential("claude",Path("/home/agent"))',
         )
         result = run_bounded_child(["docker", "exec", name, "claude", "auth", "status", "--json"])
         assert not json.loads(result.stdout)["loggedIn"]

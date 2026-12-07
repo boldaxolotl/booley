@@ -33,9 +33,14 @@ from booley.config.gateway import VISITOR_AUTH
 from booley.core import sandbox_layout
 from booley.core.credential_mask import mask_credentials
 from booley.core.project_identity import project_name_id
-from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, T3_BASE_DIR_ENV, t3_project_base_dir
+from booley.core.sandbox_layout import (
+    BOOLEY_DIR_TARGET,
+    T3_BASE_DIR_ENV,
+    devcontainer_path,
+    t3_project_base_dir,
+)
 from booley.core.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
-from booley.runtime import auth_token
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.guarded_write import replace_regular_file
 from booley.runtime.incontainer_git_identity import (
@@ -45,28 +50,28 @@ from booley.runtime.incontainer_git_identity import (
     load_git_identity,
 )
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
-from booley.runtime.sandbox_spec import (
-    AGENT_HOME,
-    APP_CLAUDE,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    APP_CODEX,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    APP_NONE,
-    APP_STATE_DIR,
-    BOOLEY_DIR_BASENAME,
-    EGRESS_NETWORK,
-    INTERACTIVE_ROLE_LABEL,
-    PROXY_HOST,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    PROXY_PORT,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    PROXY_URL,
-    SESSION_PIDS_LIMIT,
-    SUPPORTED_APPS,
-    UNPROXIED_NETWORK,
-    mask_paths_error,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    spec_name,
-    state_volume_name,
-    state_volume_names,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    t3_state_volume_mount,
-    t3_state_volume_name,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-)
+
+# Strangler re-exports for legacy devcontainer callers (owned by booley.runtime.sandbox_spec).
+AGENT_HOME = sandbox_spec.AGENT_HOME
+APP_CLAUDE = sandbox_spec.APP_CLAUDE
+APP_CODEX = sandbox_spec.APP_CODEX
+APP_NONE = sandbox_spec.APP_NONE
+APP_STATE_DIR = sandbox_spec.APP_STATE_DIR
+BOOLEY_DIR_BASENAME = sandbox_spec.BOOLEY_DIR_BASENAME
+EGRESS_NETWORK = sandbox_spec.EGRESS_NETWORK
+INTERACTIVE_ROLE_LABEL = sandbox_spec.INTERACTIVE_ROLE_LABEL
+PROXY_HOST = sandbox_spec.PROXY_HOST
+PROXY_PORT = sandbox_spec.PROXY_PORT
+PROXY_URL = sandbox_spec.PROXY_URL
+SESSION_PIDS_LIMIT = sandbox_spec.SESSION_PIDS_LIMIT
+SUPPORTED_APPS = sandbox_spec.SUPPORTED_APPS
+UNPROXIED_NETWORK = sandbox_spec.UNPROXIED_NETWORK
+mask_paths_error = sandbox_spec.mask_paths_error
+spec_name = sandbox_spec.spec_name
+state_volume_name = sandbox_spec.state_volume_name
+state_volume_names = sandbox_spec.state_volume_names
+t3_state_volume_mount = sandbox_spec.t3_state_volume_mount
+t3_state_volume_name = sandbox_spec.t3_state_volume_name
 
 # Default mount source for ``.booley``: the co-located common case.
 # ``session_argv.substitute`` does not support nested variable defaults
@@ -77,7 +82,7 @@ DEFAULT_BOOLEY_DIR_SOURCE = "${localWorkspaceFolder}/.booley"
 
 # Sidecar for the stored Codex API key written by ``booley auth --cli codex``.
 # Mounted read-only so ``incontainer_register`` applies it container-side on
-# every start (see :func:`booley.runtime.incontainer_setup.apply_stored_credential`).
+# every start (see :func:`booley.runtime.session.incontainer_setup.apply_stored_credential`).
 # Kept outside ``~/.codex`` to dodge state-volume nesting.
 APP_TOKEN_SEED_TARGET = {
     app: f"{AGENT_HOME}/{name}" for app, name in auth_token.TOKEN_SEED_BASENAME.items()
@@ -566,6 +571,81 @@ def _policy_remote_environment(remote: dict[str, str], app: str, seeds: Sequence
     remote.update({key: f"${{localEnv:{key}}}" for seed in seeds for key in seed.env_keys})
 
 
+def _build_spec_environments(
+    *,
+    app: str,
+    seeds: Sequence[_Seed],
+    booley_dir_source: str,
+    fixed_container_env: dict[str, str] | None,
+    project_id: str,
+    local_timezone: str,
+    egress: str,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build ``(remote_env, container_env)`` for :func:`build_devcontainer_spec`."""
+    identity_env = _git_environment(booley_dir_source, fixed_container_env)
+    remote_env = _build_remote_env(app, local_timezone, egress)
+    _policy_remote_environment(remote_env, app, seeds)
+    remote_env.update(identity_env)
+    container_env = _build_container_env(
+        fixed_container_env, identity_env, egress, seeds, project_id, local_timezone
+    )
+    return remote_env, container_env
+
+
+def _assemble_devcontainer_spec(
+    *,
+    name: str,
+    image: str,
+    mounts: list[str],
+    run_args: list[str],
+    remote_env: dict[str, str],
+    container_env: dict[str, str],
+    mcp_start_command: str | None,
+) -> dict:
+    """Assemble the final ``devcontainer.json`` dictionary from prepared parts."""
+    start_tail = _runtime_start_tail(mcp_start_command)
+    return {
+        "name": name,
+        "image": image,
+        "workspaceMount": _bind_mount("${localWorkspaceFolder}", sandbox_layout.WORK_DIR),
+        "workspaceFolder": sandbox_layout.WORK_DIR,
+        "remoteUser": "agent",
+        "runArgs": run_args,
+        "mounts": mounts,
+        "remoteEnv": remote_env,
+        "initializeCommand": [
+            "booley",
+            "session",
+            "prepare",
+            "--project",
+            "${localWorkspaceFolder}",
+        ],
+        # Survive client disconnects (ADR 0028 Decision 11): Jobs may still be
+        # running when the last terminal or browser disconnects — the idle
+        # reaper is the sole lifecycle owner for idle shutdown. The
+        # initializeCommand above refuses, so external devcontainer launchers
+        # start no new Sandbox from this spec.
+        "shutdownAction": "none",
+        # The issued image ID is immutable; an external launcher must not
+        # synthesize an update-UID derivative that the host did not inspect or
+        # stamp.
+        "updateRemoteUserUID": False,
+        "containerEnv": container_env,
+        "postCreateCommand": start_tail,
+        "postStartCommand": start_tail,
+    }
+
+
+def _validate_spec_inputs(app: str, mask_paths: Sequence[str], mask_source: str) -> None:
+    """Validate required inputs for :func:`build_devcontainer_spec`."""
+    if app not in SUPPORTED_APPS:
+        raise ValueError(f"unknown app {app!r}; expected one of {SUPPORTED_APPS}")
+    if mask_paths and not mask_source:
+        # Loud, not silent: dropping the masks here would hand the agent the
+        # exact visibility the project configured away.
+        raise ValueError("mask_paths given without mask_source (the empty host dir to bind)")
+
+
 def build_devcontainer_spec(
     app: str = APP_NONE,
     *,
@@ -646,15 +726,18 @@ def build_devcontainer_spec(
     refuses, which stops external devcontainer launchers before Docker creates
     anything.  No Project-controlled command or argument participates in it.
     """
-    if app not in SUPPORTED_APPS:
-        raise ValueError(f"unknown app {app!r}; expected one of {SUPPORTED_APPS}")
-    if mask_paths and not mask_source:
-        # Loud, not silent: dropping the masks here would hand the agent the
-        # exact visibility the project configured away.
-        raise ValueError("mask_paths given without mask_source (the empty host dir to bind)")
-
+    _validate_spec_inputs(app, mask_paths, mask_source)
     seeds = _planned_seeds(app, cli_seeds)
 
+    remote_env, container_env = _build_spec_environments(
+        app=app,
+        seeds=seeds,
+        booley_dir_source=booley_dir_source,
+        fixed_container_env=fixed_container_env,
+        project_id=project_id,
+        local_timezone=local_timezone,
+        egress=egress,
+    )
     mounts = _build_mounts(
         _cli_seed_mounts(seeds, project_id, legacy_clis),
         booley_dir_source,
@@ -664,57 +747,20 @@ def build_devcontainer_spec(
         mask_paths,
         mask_source,
     )
-    identity_env = _git_environment(booley_dir_source, fixed_container_env)
-    remote_env = _build_remote_env(app, local_timezone, egress)
-    _policy_remote_environment(remote_env, app, seeds)
-    remote_env.update(identity_env)
-
-    spec: dict = {
-        "name": spec_name([seed.app for seed in seeds], app),
-        "image": image,
-        "workspaceMount": _bind_mount("${localWorkspaceFolder}", sandbox_layout.WORK_DIR),
-        "workspaceFolder": sandbox_layout.WORK_DIR,
-        "remoteUser": "agent",
-        "runArgs": _build_run_args(memory, memory_swap, egress),
-        "mounts": mounts,
-        "remoteEnv": remote_env,
-        "initializeCommand": [
-            "booley",
-            "session",
-            "prepare",
-            "--project",
-            "${localWorkspaceFolder}",
-        ],
-        # Survive client disconnects (ADR 0028 Decision 11): Jobs may still be
-        # running when the last terminal or browser disconnects — the idle
-        # reaper is the sole lifecycle owner for idle shutdown. The
-        # initializeCommand above refuses, so external devcontainer launchers
-        # start no new Sandbox from this spec.
-        "shutdownAction": "none",
-        # The issued image ID is immutable; an external launcher must not
-        # synthesize an update-UID derivative that the host did not inspect or
-        # stamp.
-        "updateRemoteUserUID": False,
-    }
-    spec["containerEnv"] = _build_container_env(
-        fixed_container_env, identity_env, egress, seeds, project_id, local_timezone
+    return _assemble_devcontainer_spec(
+        name=spec_name([seed.app for seed in seeds], app),
+        image=image,
+        mounts=mounts,
+        run_args=_build_run_args(memory, memory_swap, egress),
+        remote_env=remote_env,
+        container_env=container_env,
+        mcp_start_command=mcp_start_command,
     )
-
-    start_tail = _runtime_start_tail(mcp_start_command)
-    spec["postCreateCommand"] = start_tail
-    spec["postStartCommand"] = start_tail
-
-    return spec
 
 
 def render_devcontainer_json(spec: dict) -> str:
     """Render *spec* as the on-disk ``devcontainer.json`` text (2-space, newline)."""
     return json.dumps(spec, indent=2) + "\n"
-
-
-def devcontainer_path(folder: Path) -> Path:
-    """Return the ``.devcontainer/devcontainer.json`` path under *folder*."""
-    return folder / ".devcontainer" / "devcontainer.json"
 
 
 def write_devcontainer(folder: Path, spec: dict) -> Path:
