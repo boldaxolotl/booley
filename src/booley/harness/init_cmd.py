@@ -27,7 +27,7 @@ contiguous; identity lives in the ``record`` key, not the number.
     - Pinned Nangate45 download into the per-user cache
     - Docker image build
     - Project sandbox image (bakes repo Python deps) — ADR 0018
-    - Git hooks: repo hooks, project commit-msg, worktree prune guard,
+    - Git hooks: project commit-msg, worktree prune guard,
       line endings, guidance links
     - Sandbox: untracked devcontainer + egress/reaper objects — ADR 0018
     - Post-setup advisories
@@ -93,7 +93,7 @@ from booley.harness.bootstrap import (
     parse_git_version,
     reconcile_bootstrap,
 )
-from booley.harness.setup import git_hooks
+from booley.harness.setup import git_repo_policy
 from booley.harness.setup import interactive as interactive_init
 from booley.harness.setup.common import (
     InitContext,
@@ -110,8 +110,7 @@ from booley.harness.setup.common import (
     skip,
     warn,
 )
-from booley.harness.setup.git_hooks import (
-    _step_git_hooks,
+from booley.harness.setup.git_repo_policy import (
     _step_line_endings,
     _step_worktree_link_policy,
     _step_worktree_prune_guard,
@@ -2219,7 +2218,6 @@ def initialize_project(ctx: InitContext, request: ProjectInitialization) -> bool
         return False
     _step_stealth_excludes(ctx)
     facts = request.host_facts()
-    _step_git_hooks(ctx)
     _step_project_git_hooks(ctx)
     _step_worktree_policies(ctx, facts)
     _step_line_endings_and_guidance(ctx, request.guidance_plan, request.line_ending_baseline)
@@ -2499,7 +2497,7 @@ def _initialize_sandbox_project(ctx: InitContext) -> int:
     guidance_plan, may_proceed = _plan_existing_guidance(ctx)
     if not may_proceed:
         return _print_summary(ctx)
-    local_git = git_hooks._host_git_version()
+    local_git = git_repo_policy._host_git_version()
     request = ProjectInitialization(
         selection,
         config_path,

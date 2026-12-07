@@ -16,10 +16,10 @@ import pytest
 from booley.core.booley_dir import init_booley_dir_scope, reset_cache, resolve_booley_dir
 from booley.core.host_shell import quote_arg
 from booley.harness import init_cmd
-from booley.harness.setup import git_hooks, line_endings
+from booley.harness.setup import git_repo_policy, line_endings
 from booley.harness.setup import project_git_hook_reconcile as reconcile
 from booley.harness.setup.common import InitContext, StepResult
-from booley.harness.setup.git_hooks import (
+from booley.harness.setup.git_repo_policy import (
     WORKTREE_PRUNE_KEY,
     WORKTREE_PRUNE_VALUE,
     WORKTREE_RELATIVE_KEY,
@@ -96,7 +96,7 @@ def _initialize(
     """Run one Project Initialization and return its step results by name."""
     # Private seam: the host Git version is the real `git --version`; no Project
     # Initialization input sets it.
-    monkeypatch.setattr(git_hooks, "_host_git_version", lambda: host)
+    monkeypatch.setattr(git_repo_policy, "_host_git_version", lambda: host)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     reset_cache()
     ctx = InitContext(
@@ -147,7 +147,7 @@ def test_check_only_reports_worktree_policies_without_writing(
     assert results["worktree_link_policy"].detail == "would set true"
     for repository in (tmp_path, data):
         assert read_worktree_prune_expire(repository) is None
-        assert git_hooks.read_local_config(repository, WORKTREE_RELATIVE_KEY) is None
+        assert git_repo_policy.read_local_config(repository, WORKTREE_RELATIVE_KEY) is None
 
 
 def test_prune_guard_skips_a_project_root_outside_git(
@@ -185,7 +185,7 @@ def test_link_policy_follows_the_older_git(
     link = results["worktree_link_policy"]
     assert (link.status, link.detail) == (status, detail)
     for repository in (tmp_path, data):
-        assert git_hooks.read_local_config(repository, WORKTREE_RELATIVE_KEY) == relative
+        assert git_repo_policy.read_local_config(repository, WORKTREE_RELATIVE_KEY) == relative
 
 
 def test_link_policy_keeps_relative_worktrees_after_a_git_downgrade(
@@ -200,7 +200,7 @@ def test_link_policy_keeps_relative_worktrees_after_a_git_downgrade(
 
     link = results["worktree_link_policy"]
     assert (link.status, link.detail) == ("warn", "incompatible Git downgrade")
-    assert git_hooks.read_local_config(tmp_path, WORKTREE_RELATIVE_KEY) == "true"
+    assert git_repo_policy.read_local_config(tmp_path, WORKTREE_RELATIVE_KEY) == "true"
 
 
 def test_config_write_failure_rolls_back_the_link_policy(
@@ -214,7 +214,7 @@ def test_config_write_failure_rolls_back_the_link_policy(
 
     assert results["worktree_prune_guard"].detail == "git config failed"
     assert results["worktree_link_policy"].detail == "git config failed"
-    assert git_hooks.read_local_config(tmp_path, WORKTREE_RELATIVE_KEY) is None
+    assert git_repo_policy.read_local_config(tmp_path, WORKTREE_RELATIVE_KEY) is None
 
 
 @pytest.mark.parametrize("project_data", ["custom", "missing"])
@@ -231,9 +231,9 @@ def test_policy_repositories_follow_the_resolved_booley_directory(
             raise FileNotFoundError
         return custom
 
-    monkeypatch.setattr(git_hooks, "resolve_checkout_booley_dir", resolve)
+    monkeypatch.setattr(git_repo_policy, "resolve_checkout_booley_dir", resolve)
 
-    repositories = git_hooks.worktree_policy_repositories(tmp_path)
+    repositories = git_repo_policy.worktree_policy_repositories(tmp_path)
 
     assert repositories == ((tmp_path, custom) if project_data == "custom" else (tmp_path,))
 
@@ -242,14 +242,14 @@ def test_policy_repositories_follow_the_resolved_booley_directory(
 # Initialization runs Git in every step.
 def test_git_probe_errors_are_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(
-        git_hooks.subprocess,
+        git_repo_policy.subprocess,
         "run",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(OSError("unavailable")),
     )
 
-    assert git_hooks.read_local_config(tmp_path, WORKTREE_RELATIVE_KEY) is None
-    assert git_hooks._host_git_version() is None
-    assert git_hooks._set_local_config(tmp_path, "true") == "unavailable"
+    assert git_repo_policy.read_local_config(tmp_path, WORKTREE_RELATIVE_KEY) is None
+    assert git_repo_policy._host_git_version() is None
+    assert git_repo_policy._set_local_config(tmp_path, "true") == "unavailable"
 
 
 # Private seam: a rollback write failing after its forward write succeeded needs a
@@ -258,7 +258,7 @@ def test_rollback_failure_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ):
     data = _policy_project(tmp_path)
-    original = git_hooks._set_local_config
+    original = git_repo_policy._set_local_config
     calls: list[tuple[Path, str | None]] = []
 
     def fail_second_and_rollback(repository: Path, value: str | None) -> str | None:
@@ -269,7 +269,7 @@ def test_rollback_failure_is_reported(
             return "rollback failed"
         return original(repository, value)
 
-    monkeypatch.setattr(git_hooks, "_set_local_config", fail_second_and_rollback)
+    monkeypatch.setattr(git_repo_policy, "_set_local_config", fail_second_and_rollback)
 
     results = _initialize(tmp_path, monkeypatch)
 
@@ -947,7 +947,9 @@ def _initialize_with_report(
     root: Path, monkeypatch: pytest.MonkeyPatch, report: LineEndingReport
 ) -> dict[str, StepResult]:
     """Run Project Initialization with the line-ending reconciliation returning *report*."""
-    monkeypatch.setattr(git_hooks, "reconcile_project_line_endings", lambda *_a, **_k: report)
+    monkeypatch.setattr(
+        git_repo_policy, "reconcile_project_line_endings", lambda *_a, **_k: report
+    )
     return _init(root, monkeypatch)
 
 
@@ -1015,7 +1017,7 @@ def test_dirty_tree_blocks_the_repair(tmp_path, monkeypatch, capsys, dirt):
     # The pin is withheld: flipping autocrlf over a CRLF checkout would create phantom diffs.
     assert "would set core.autocrlf=false and core.eol=lf" in out
     assert (tmp_path / "a.v").read_bytes() == CRLF
-    assert git_hooks.read_local_config(tmp_path, "core.autocrlf") == "true"
+    assert git_repo_policy.read_local_config(tmp_path, "core.autocrlf") == "true"
 
 
 def test_failed_autocrlf_update_blocks_readiness(tmp_path, monkeypatch, capsys):
@@ -1042,7 +1044,7 @@ def test_repair_pins_autocrlf_false_in_both_repositories(tmp_path, value):
 
     assert report.status is LineEndingStatus.SAFE
     for repository in (tmp_path, data):
-        assert git_hooks.read_local_config(repository, "core.autocrlf") == "false"
+        assert git_repo_policy.read_local_config(repository, "core.autocrlf") == "false"
 
 
 def test_not_a_git_repository_skips_the_step(tmp_path, monkeypatch):
@@ -1074,7 +1076,7 @@ def test_separate_project_data_repository_is_normalized(tmp_path, monkeypatch):
     assert report.status is LineEndingStatus.SAFE
     assert hook.read_bytes() == b"#!/bin/sh\nset -u\n"
     for repository in (tmp_path, data):
-        assert git_hooks.read_local_config(repository, "core.autocrlf") == "false"
+        assert git_repo_policy.read_local_config(repository, "core.autocrlf") == "false"
         assert _tracked_clean(repository)
 
 
@@ -1151,7 +1153,7 @@ def test_check_only_previews_without_touching_either_repository(tmp_path, monkey
     assert "·  detected" not in out
     assert (tmp_path / "a.v").read_bytes() == CRLF
     for repository in (tmp_path, data):
-        assert git_hooks.read_local_config(repository, "core.autocrlf") == "true"
+        assert git_repo_policy.read_local_config(repository, "core.autocrlf") == "true"
         assert _tracked_clean(repository)
 
 
@@ -1171,7 +1173,7 @@ def test_user_dirty_project_data_is_refused_while_outer_is_repaired(tmp_path, mo
         "project-data: dirty tree",
     )
     assert (data / "notes.md").read_bytes() == b"notes\r\nuser work\r\n"
-    assert git_hooks.read_local_config(tmp_path, "core.autocrlf") == "false"
+    assert git_repo_policy.read_local_config(tmp_path, "core.autocrlf") == "false"
     assert _tracked_clean(tmp_path)
 
 
@@ -1181,7 +1183,7 @@ def test_clean_crlf_checkout_is_auto_fixed_in_one_run(tmp_path, monkeypatch, cap
     results = _init(tmp_path, monkeypatch)
 
     assert results["line_endings"].status == "ok"
-    assert git_hooks.read_local_config(tmp_path, "core.autocrlf") == "false"
+    assert git_repo_policy.read_local_config(tmp_path, "core.autocrlf") == "false"
     assert (tmp_path / "a.v").read_bytes() == LF
     assert _tracked_clean(tmp_path)
     out = capsys.readouterr().out
@@ -1571,15 +1573,17 @@ def test_link_policy_ignores_ambient_git_repository_selectors(
         ambient.setenv("GIT_DIR", str(foreign / ".git"))
         ambient.setenv("GIT_COMMON_DIR", str(foreign / ".git"))
         ambient.setenv("GIT_WORK_TREE", str(foreign))
-        git_hooks._step_worktree_link_policy(
+        git_repo_policy._step_worktree_link_policy(
             ctx, host_git_version=(2, 53, 0), sandbox_git_version=(2, 53, 0), booley_dir=data
         )
 
     assert ctx.results[-1].status == ("warn" if locked else "ok")
-    assert git_hooks.read_local_config(root, WORKTREE_RELATIVE_KEY) == (
+    assert git_repo_policy.read_local_config(root, WORKTREE_RELATIVE_KEY) == (
         "false" if locked else "true"
     )
-    assert git_hooks.read_local_config(data, WORKTREE_RELATIVE_KEY) == (None if locked else "true")
+    assert git_repo_policy.read_local_config(data, WORKTREE_RELATIVE_KEY) == (
+        None if locked else "true"
+    )
     assert (foreign / ".git" / "config").read_bytes() == foreign_before
 
 
@@ -1594,7 +1598,7 @@ def test_link_policy_set_by_init_is_read_from_a_linked_checkout(
 
     _initialize(root, monkeypatch)
 
-    assert git_hooks.read_local_config(linked, WORKTREE_RELATIVE_KEY) == "true"
+    assert git_repo_policy.read_local_config(linked, WORKTREE_RELATIVE_KEY) == "true"
 
 
 @pytest.mark.parametrize("failure", ["empty", "resolve"])
@@ -1606,7 +1610,7 @@ def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypa
     if failure == "empty":
         monkeypatch.chdir(data)
         monkeypatch.setattr(
-            git_hooks.subprocess,
+            git_repo_policy.subprocess,
             "run",
             lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, "", ""),
         )
@@ -1619,7 +1623,7 @@ def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypa
             return real_resolve(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "resolve", resolve)
-    assert git_hooks.worktree_policy_repositories(root, booley_dir=data) == (root,)
+    assert git_repo_policy.worktree_policy_repositories(root, booley_dir=data) == (root,)
 
 
 @pytest.mark.parametrize("stealth", [False, True])
@@ -1636,7 +1640,7 @@ def test_init_writes_no_attributes_file(tmp_path, monkeypatch, capsys, stealth):
         assert results["line_endings"].status == ("warn" if check_only else "ok")
         out = capsys.readouterr().out
         assert "text=auto" not in out and "added '" not in out
-        assert git_hooks.read_local_config(tmp_path, "core.autocrlf") == autocrlf
+        assert git_repo_policy.read_local_config(tmp_path, "core.autocrlf") == autocrlf
         assert not any(path.exists() for path in attribute_files)
 
 

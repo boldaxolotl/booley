@@ -4,7 +4,7 @@ Holds the console output helpers, the per-step result record, the mutable
 :class:`InitContext` threaded through every init step, and the single
 clobber-guarded file writer (:func:`guarded_write`) every scaffolding step
 uses. Extracted from ``init_cmd.py`` so the sibling step modules
-(``init_git_hooks``, ``init_skills``) can build on this
+(``git_repo_policy``, ``skills``) can build on this
 foundation without importing back from the coordinator, which would be a
 circular import.
 

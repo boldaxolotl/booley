@@ -1663,7 +1663,7 @@ def _check_worktree_prune_guard(
     project_root: Path, _pass: Check, _skip: Check, _fail: Fail
 ) -> None:
     """Keep automatic pruning disabled for legacy and fallback worktrees."""
-    from booley.harness.setup.git_hooks import (
+    from booley.harness.setup.git_repo_policy import (
         WORKTREE_PRUNE_KEY,
         WORKTREE_PRUNE_VALUE,
         worktree_policy_repositories,
