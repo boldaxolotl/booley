@@ -952,17 +952,33 @@ def _persist_prepared(
 
 
 def _issued_file_snapshots(project: Path, path: Path) -> dict[Path, tuple[bytes | None, int]]:
-    """Snapshot the workspace file issuance rewrites, refusing symlinked targets first."""
+    """Snapshot the files issuance rewrites, refusing symlinked or unsafe targets first."""
     if (project / ".devcontainer").is_symlink():
         raise RuntimeSpecError(
             f"cannot protect .devcontainer: {project / '.devcontainer'} is a symlink"
         )
+    stamp_store().private.validate_existing_directory()
     stamp = stamp_path_for_identity(str(project))
     for target in (path, stamp):
         if target.is_symlink():
             # Checked before the snapshot so rollback never replaces or unlinks the link.
             raise RuntimeSpecError(f"refusing to write through symlinked {target}")
-    return {path: _file_snapshot(path, default_mode=0o644)}
+    snapshots: dict[Path, tuple[bytes | None, int]] = {
+        path: _file_snapshot(path, default_mode=0o644)
+    }
+    try:
+        prior_doc = stamp_store().read(str(project))
+    except RuntimeSpecError as exc:
+        if isinstance(
+            exc.__cause__, (UnicodeDecodeError, json.JSONDecodeError)
+        ) or "does not name a Project Root" in str(exc):
+            return snapshots
+        raise
+    stamp_bytes = (
+        (json.dumps(prior_doc, indent=2) + "\n").encode("utf-8") if prior_doc is not None else None
+    )
+    snapshots[stamp] = (stamp_bytes, 0o600)
+    return snapshots
 
 
 def _narrowed_t3_policy_for_record(
