@@ -27,7 +27,6 @@ from booley.runtime.runtime_context import RuntimeLocation
 from tests.architecture.import_graph import analyze_imports
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
-from tests.fake_docker_executable import install_fake_docker
 from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_run_support import run_doctor, runtime_setup, script_flow
 from tests.sandbox_venue_fake import place
@@ -615,28 +614,32 @@ def test_observe_sandbox_identity_probes_and_validates_bounds(tmp_path, monkeypa
 _DECOUPLED_SESSION_UP_PROBE = """
 import argparse, sys
 from pathlib import Path
+import pytest
 from booley.runtime import session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place_child
 
-project_root = Path(sys.argv[1])
+project_root, bin_dir, image_id = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 place_child(RuntimeLocation.HOST)
-# Sandbox start needs a full issued container lifecycle; FakeDocker on PATH guards every CLI call.
-session_runtime.ensure = lambda *_a, **_kw: session_runtime.EnsureResult("sandbox", True)
+with pytest.MonkeyPatch.context() as mp:
+    install_fake_docker(bin_dir, mp, {"exec": (0, f"{image_id}\\nvalidated")})
+    # Sandbox start needs a full issued container lifecycle; FakeDocker guards every CLI call.
+    session_runtime.ensure = lambda *_a, **_kw: session_runtime.EnsureResult("sandbox", True)
 
-from booley.harness import booley as cli
+    from booley.harness import booley as cli
 
-assert "booley.harness.doctor_deep" not in sys.modules
-assert "booley.harness.doctor" not in sys.modules
-# Private: main() resolves host Session context through Docker first; enter the session step directly.
-code = cli._session_up(argparse.Namespace(), project_root)
-assert code == 0
-assert "booley.harness.doctor_deep" in sys.modules
-assert "booley.harness.doctor" not in sys.modules
+    assert "booley.harness.doctor_deep" not in sys.modules
+    assert "booley.harness.doctor" not in sys.modules
+    # Private: main() resolves host Session context through Docker first; enter the session step directly.
+    code = cli._session_up(argparse.Namespace(), project_root)
+    assert code == 0
+    assert "booley.harness.doctor_deep" in sys.modules
+    assert "booley.harness.doctor" not in sys.modules
 """
 
 
-def test_doctor_deep_is_decoupled_from_doctor_module(tmp_path, monkeypatch):
+def test_doctor_deep_is_decoupled_from_doctor_module(tmp_path):
     """`doctor_deep` does not depend on `doctor`, and `session up` does not import `doctor`."""
     assert not hasattr(doctor, "observe_deep_status")
     assert not hasattr(doctor, "_observe_sandbox_identity")
@@ -659,13 +662,19 @@ def test_doctor_deep_is_decoupled_from_doctor_module(tmp_path, monkeypatch):
     project_booley.mkdir(parents=True)
     assert deep.record_deep_attempt(project_booley, _record(version="validated"))
 
-    install_fake_docker(tmp_path / "bin", monkeypatch, {"exec": (0, f"{IMAGE}\nvalidated")})
     env = {k: v for k, v in os.environ.items() if k != "BOOLEY_DIR"}
     env["HOME"] = str(tmp_path / "home")
     env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg")
     env["PYTHONPATH"] = os.pathsep.join(sys.path)
     result = run_bounded_child(
-        [sys.executable, "-c", _DECOUPLED_SESSION_UP_PROBE, str(project_root)],
+        [
+            sys.executable,
+            "-c",
+            _DECOUPLED_SESSION_UP_PROBE,
+            str(project_root),
+            str(tmp_path / "bin"),
+            IMAGE,
+        ],
         env=env,
         cwd=project_root,
     )
