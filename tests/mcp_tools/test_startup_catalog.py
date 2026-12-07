@@ -15,7 +15,7 @@ from mcp import Client, MCPError
 from booley.core.booley_dir import reset_cache
 from booley.mcp import server
 from tests import mcp_runner_fake
-from tests.time_budget import scaled
+from tests.time_budget import hang_guard_s, scaled
 
 
 @pytest.fixture
@@ -104,15 +104,17 @@ def _extract_run_id(result) -> str | None:
     if isinstance(structured, dict) and isinstance(structured.get("run_id"), str):
         return structured["run_id"]
     text = "\n".join(getattr(block, "text", "") for block in result.content)
-    match = re.search(r"run_id:\s*([A-Za-z0-9_-]+)", text)
+    match = re.search(r"run_id=([A-Za-z0-9_-]+)", text)
     return match.group(1) if match else None
 
 
-async def _settle_if_background(client, result) -> None:
+async def _settle_background_job(client, result) -> None:
     run_id = _extract_run_id(result)
-    if run_id is not None:
-        polled = await client.call_tool("booley_poll", {"run_id": run_id, "wait_seconds": 5})
-        assert polled.content
+    assert run_id is not None, f"expected background job run_id in {result.content!r}"
+    polled = await client.call_tool(
+        "booley_poll", {"run_id": run_id, "wait_seconds": min(hang_guard_s(), 270)}
+    )
+    assert polled.content
 
 
 def test_worker_timeout_reaps_importer_and_descendants(project: Path, monkeypatch) -> None:
@@ -317,13 +319,13 @@ async def _assert_server_one(client, calls: list[mcp_runner_fake.RunnerCall]) ->
     with pytest.raises(MCPError, match="Unknown MCP tool"):
         await client.call_tool("booley_review", {})
 
-    ok_initial = await client.call_tool("initial_flow", {"first": "ok"})
+    ok_initial = await client.call_tool("initial_flow", {"target": "smoke", "first": "ok"})
     assert not ok_initial.is_error
     assert "--first" in calls[-1].cmd and "ok" in calls[-1].cmd
-    bad_initial = await client.call_tool("initial_flow", {"second": "ok"})
+    bad_initial = await client.call_tool("initial_flow", {"target": "smoke", "second": "ok"})
     assert bad_initial.is_error
 
-    ok_removed = await client.call_tool("removed_flow", {})
+    ok_removed = await client.call_tool("removed_flow", {"target": "smoke"})
     assert not ok_removed.is_error
     ok_sim = await client.call_tool("sim", {"target": "smoke", "verbose": True})
     assert not ok_sim.is_error
@@ -343,9 +345,11 @@ async def _assert_server_two(
     assert "reviewer" not in listed
     assert "booley_review" in listed
 
-    assert not (await client.call_tool("added_flow", {})).is_error
-    assert not (await client.call_tool("initial_flow", {"second": "ok"})).is_error
-    assert (await client.call_tool("initial_flow", {"first": "ok"})).is_error
+    assert not (await client.call_tool("added_flow", {"target": "smoke"})).is_error
+    assert not (
+        await client.call_tool("initial_flow", {"target": "smoke", "second": "ok"})
+    ).is_error
+    assert (await client.call_tool("initial_flow", {"target": "smoke", "first": "ok"})).is_error
     for missing in ("removed_flow", "sim", "reviewer"):
         with pytest.raises(MCPError, match="Unknown MCP tool"):
             await client.call_tool(missing, {})
@@ -353,7 +357,7 @@ async def _assert_server_two(
     before = len(calls)
     review_result = await client.call_tool("booley_review", {})
     assert not review_result.is_error
-    await _settle_if_background(client, review_result)
+    await _settle_background_job(client, review_result)
     assert len(calls) > before and "review" in calls[-1].cmd
 
     # Turning reviewed-commits off while running must not hide or break booley_review until restart.
@@ -362,9 +366,11 @@ async def _assert_server_two(
         b'[features]\nenable = ["sim-verbose-removal"]\n'
     )
     assert "booley_review" in await tools(client)
+    before = len(calls)
     still_review = await client.call_tool("booley_review", {})
     assert not still_review.is_error
-    await _settle_if_background(client, still_review)
+    await _settle_background_job(client, still_review)
+    assert len(calls) > before and "review" in calls[-1].cmd
 
 
 async def _assert_server_three(client, config: Path) -> None:
@@ -389,15 +395,17 @@ def test_running_server_keeps_startup_catalog_until_restart(
     calls = mcp_runner_fake.install(monkeypatch)
     config = project / "booley.toml"
     config.write_bytes(b"[flows.sim]\nenabled = true\n[specialists.reviewer]\nenabled = true\n")
-    write_endpoint(project, "initial_flow", option="first", required=True)
-    removed_path = write_endpoint(project, "removed_flow", option="first")
+    write_endpoint(project, "initial_flow", family="BooleyFlow", option="first", required=True)
+    removed_path = write_endpoint(project, "removed_flow", family="BooleyFlow", option="first")
 
     sdk1, _ = build_server()
 
     async def exercise() -> None:
         async with live_client(sdk1) as client1:
-            write_endpoint(project, "added_flow", option="first")
-            write_endpoint(project, "initial_flow", option="second", required=True)
+            write_endpoint(project, "added_flow", family="BooleyFlow", option="first")
+            write_endpoint(
+                project, "initial_flow", family="BooleyFlow", option="second", required=True
+            )
             removed_path.unlink()
             config.write_bytes(
                 b"[flows.sim]\nenabled = false\n"

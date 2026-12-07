@@ -98,10 +98,13 @@ with an error that says where each setting goes. Doctor and discovery also
 reject a `[specialists.<name>]` table that names no discovered Specialist.
 
 Endpoint names must be unique. The MCP server evaluates discovery,
-`[flows.*]` / `[specialists.*]` / `[features].enable` visibility, and endpoint
-schemas at startup. Discovery refuses a catalog with two enabled endpoints of
-the same name, so a custom endpoint that reuses a built-in name blocks server
-startup until it is renamed and the server restarts.
+`[flows.*]` / `[specialists.*]` / `[features].enable`
+([Feature Flags](../GLOSSARY.md#configuration)) visibility, and endpoint
+schemas once at startup so each server instance validates and serves one fixed
+tool catalog without mid-session catalog churn. Discovery refuses a catalog
+with two enabled endpoints of the same name, so a custom endpoint that reuses a
+built-in name blocks server startup until it is renamed and the server
+restarts.
 
 ## The Python contract
 
@@ -323,11 +326,11 @@ shared paths stay visible and the real worktree keeps every file.
 
 ### Try it
 
-Restart the MCP server or Sandbox so startup discovery registers the new
-endpoint, picks up visibility (`[flows.*]`, `[specialists.*]`,
-`[features].enable`), and extracts its schema. Edits to an already-registered
-Custom Flow's Python body execute from disk against its startup schema. Then
-ask the Developer Agent to run it as you would a built-in:
+Restart the MCP server or Sandbox so
+[startup discovery](#discovery-and-visibility) registers the new endpoint,
+applies visibility rules, and extracts its schema. Edits to an
+already-registered custom endpoint's Python body execute from disk against its
+startup schema. Then ask the Developer Agent to run it as you would a built-in:
 
 - *"Run `drc_check` on the `variant_a` Target with the signoff rule set."*
 - *"Ask `protocol_reviewer` to check `rtl/axi_slave.sv`."*

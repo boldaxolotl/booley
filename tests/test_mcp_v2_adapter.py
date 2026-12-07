@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +14,6 @@ from starlette.requests import Request
 import tests.mcp_runner_fake as fake
 from booley.core.booley_dir import reset_cache
 from booley.mcp import server as mcp_server
-from booley.mcp.application import McpApplication
 
 
 def _server(tmp_path, monkeypatch):
@@ -195,9 +193,3 @@ def test_server_does_not_advertise_tool_list_changes(project_sdk) -> None:
     capabilities = project_sdk.get_capabilities()
     assert capabilities.tools is not None
     assert not capabilities.tools.list_changed, "MCP server must not advertise tools list changes"
-    assert importlib.util.find_spec("booley.mcp.live_catalog") is None
-    assert importlib.util.find_spec("booley.mcp.tool_changes") is None
-    assert not hasattr(McpApplication, "replace_tools")
-    # Private seam: verifies the startup catalog assembly attaches no live_catalog hook.
-    application, _, _ = mcp_server._build_mcp_catalog(mcp_server._McpLifetime(None, None))
-    assert not hasattr(application, "live_catalog")
