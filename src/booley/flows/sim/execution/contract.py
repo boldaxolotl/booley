@@ -8,6 +8,7 @@ from typing import Literal
 
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
 from booley.flows.sim.build import BuildOutcome
+from booley.flows.sim.custom_metrics import CustomMetricObservation, CustomSimMetric
 from booley.flows.test_runs import TestRun, build_test_run
 
 SimulationVerdict = Literal["pass", "fail", "elab_error", "timeout", "crash", "inconclusive"]
@@ -68,6 +69,7 @@ class SimulationOptions:
     trace: bool = False
     timeout_ms: int | None = None
     build_timeout_ms: int | None = None
+    custom_metrics: tuple[CustomSimMetric, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.timeout_ms is not None and self.timeout_ms <= 0:
@@ -157,6 +159,7 @@ class SimulationTestOutcome:
     build_s: float = 0.0
     cycles: int | None = None
     cycle_status: str = "missing"
+    custom_metrics: Mapping[str, CustomMetricObservation] = field(default_factory=dict)
     inconclusive: bool = False
     termination: RunTerminationKind = "completed"
     failure_kind: SimulationFailureKind = ""
