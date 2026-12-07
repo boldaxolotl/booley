@@ -23,7 +23,7 @@ from booley.flows.sim.coverage_reference import (
 )
 from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_duplicate_negative_point,
+    corrupt_coverage_record_with_invalid_thresholds,
     decode_document,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -242,7 +242,7 @@ def test_resolver_propagates_nested_coverage_record_validation_findings(tmp_path
     target = tmp_path / "targets" / _TARGET_SELECTOR
     nested = _nested_coverage_record(target)
     reference = _reference(target, nested)
-    corrupt_coverage_record_with_duplicate_negative_point(nested)
+    corrupt_coverage_record_with_invalid_thresholds(nested)
     nested_bytes = nested.read_bytes()
     reference = decode_coverage_record_reference(
         _rewrite_reference(reference, ("coverage_record", "bytes"), len(nested_bytes))
@@ -261,8 +261,8 @@ def test_resolver_propagates_nested_coverage_record_validation_findings(tmp_path
         resolve_coverage_record_reference(path)
 
     message = str(caught.value)
-    assert "COV_POINT_ID_DUPLICATE at /points/1/id" in message
-    assert "COV_POINT_HIT_NONPOSITIVE at /points/1/hits_by_run/run:reset" in message
+    assert "COV_FIELD_TYPE at /evaluation/thresholds/run:reset" in message
+    assert "COV_FIELD_TYPE at /evaluation/thresholds/extra_bad_metric" in message
 
 
 def test_resolver_decodes_authenticated_reference_bytes_during_path_swap(
@@ -338,8 +338,8 @@ def test_resolver_rejects_attempt_identity_as_unrelated_path_substring(tmp_path:
     )
     misleading.parent.mkdir(parents=True)
     misleading.write_bytes(honest.read_bytes())
-    (misleading.parent / "coverage-points.jsonl.gz").write_bytes(
-        (honest.parent / "coverage-points.jsonl.gz").read_bytes()
+    (misleading.parent / "coverage.sqlite").write_bytes(
+        (honest.parent / "coverage.sqlite").read_bytes()
     )
     value = _reference(target, misleading)
     path = target / "coverage.json"

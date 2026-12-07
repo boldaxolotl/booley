@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import Any, TypeAlias, cast
+from typing import Any, Protocol, TypeAlias, cast
 
 from booley.flows.sim.coverage_json import (
     CRITERION_FINGERPRINT_JSON,
+    FrozenJson,
     content_digest,
     coverage_mapping_document,
     freeze_coverage_mapping,
@@ -20,6 +21,14 @@ from booley.flows.sim.coverage_record import (
     apply_point_dispositions,
 )
 from booley.flows.sim.coverage_waivers import ApprovedWaiver, ApprovedWaiverMatch, WaiverSet
+
+
+class _CoverageMetricsInput(Protocol):
+    @property
+    def evaluation(self) -> Mapping[str, FrozenJson]: ...
+    @property
+    def rollups(self) -> tuple[CoverageRollup, ...]: ...
+
 
 __all__ = [
     "ApprovedWaiver",
@@ -186,7 +195,7 @@ def score_thresholds(
     return ThresholdScore(tuple(rows), tuple(empty), "pass" if passed else "fail")
 
 
-def coverage_metrics(coverage_record: CoverageRecord) -> dict[str, dict[str, object]]:
+def coverage_metrics(coverage_record: _CoverageMetricsInput) -> dict[str, dict[str, object]]:
     """Report per-metric threshold results for the Job report.
 
     Independent of the aggregate Criterion verdict, so blocked evaluations keep

@@ -12,8 +12,9 @@ from typing import cast
 
 from booley.flows.metric_declarations import metrics_document
 from booley.flows.sim.coverage_json import FrozenJson
+from booley.flows.sim.coverage_point_query import CoverageRecordMetadata
 from booley.flows.sim.coverage_policy import coverage_metrics
-from booley.flows.sim.coverage_record import CoverageRecord, CoverageRollup
+from booley.flows.sim.coverage_record import CoverageRollup
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome
 from booley.flows.sim.coverage_waiver_entries import UNCONVERTED_CODE
 from booley.flows.sim.coverage_waivers import WAIVER_DIRECTORY_ABSENT_CODE, WAIVER_ENTRY_STALE_CODE
@@ -34,9 +35,9 @@ from booley.runtime.endpoint_execution import (
 )
 
 from .. import output_budget
-from .coverage_record_store import load_coverage_record
-from .coverage_reference import MAX_REFERENCE_BYTES, resolve_coverage_record_reference
+from .coverage_reference import MAX_REFERENCE_BYTES, open_coverage_record_reference_query
 from .coverage_source_gaps import source_gap_report_lines
+from .coverage_sqlite import open_coverage_sqlite_query
 from .metrics import sim_table_metrics, simulation_flow_metrics
 from .pre_sim_presentation import pre_sim_lines, pre_sim_projection
 from .record import (
@@ -97,7 +98,7 @@ def _failed_metric_detail(metrics: FrozenJson) -> str | None:
     )
 
 
-def _coverage_report_suffix(coverage_record: CoverageRecord) -> str:
+def _coverage_report_suffix(coverage_record: CoverageRecordMetadata) -> str:
     collection = coverage_record.collection
     evaluation = coverage_record.evaluation
     collection_status = str(collection["status"]).upper()
@@ -142,7 +143,7 @@ def _coverage_metric_part(rollup: CoverageRollup, threshold: object, met: object
     return f"{rollup.metric} {value}{suffix}"
 
 
-def _coverage_metrics_line(coverage_record: CoverageRecord) -> str | None:
+def _coverage_metrics_line(coverage_record: CoverageRecordMetadata) -> str | None:
     """Return the card's ``coverage:`` line, or ``None`` unless collection is complete."""
     if coverage_record.collection["status"] != "complete" or not coverage_record.rollups:
         return None
@@ -165,7 +166,7 @@ def _coverage_record_lines(outcomes: Sequence[SimulationRecordOutcome]) -> list[
     ]
 
 
-def _waiver_block_hint_lines(coverage_record: CoverageRecord) -> list[str]:
+def _waiver_block_hint_lines(coverage_record: CoverageRecordMetadata) -> list[str]:
     """Suggest raw numbers when approved waivers, not the evidence, blocked evaluation."""
     evaluation = coverage_record.evaluation
     if evaluation["status"] != "blocked":
@@ -186,7 +187,7 @@ def _waiver_block_hint_lines(coverage_record: CoverageRecord) -> list[str]:
     ]
 
 
-def _absent_waiver_directory_lines(coverage_record: CoverageRecord) -> list[str]:
+def _absent_waiver_directory_lines(coverage_record: CoverageRecordMetadata) -> list[str]:
     return [
         f"  {finding.message}"
         for finding in coverage_record.findings
@@ -194,7 +195,7 @@ def _absent_waiver_directory_lines(coverage_record: CoverageRecord) -> list[str]
     ]
 
 
-def _stale_waiver_lines(coverage_record: CoverageRecord) -> list[str]:
+def _stale_waiver_lines(coverage_record: CoverageRecordMetadata) -> list[str]:
     stale = [
         finding.message
         for finding in coverage_record.findings
@@ -209,20 +210,19 @@ def _stale_waiver_lines(coverage_record: CoverageRecord) -> list[str]:
 
 def _resolved_coverage_records(
     outcomes: Sequence[SimulationRecordOutcome],
-) -> dict[str, CoverageRecord]:
-    coverage_records: dict[str, CoverageRecord] = {}
+) -> dict[str, CoverageRecordMetadata]:
+    coverage_records: dict[str, CoverageRecordMetadata] = {}
     for view in map(SimulationRecordOutcomeView, outcomes):
         if view.coverage_reference is None:
             continue
-        coverage_records[view.target.selector] = resolve_coverage_record_reference(
-            view.coverage_report_path
-        ).loaded.coverage_record
+        with open_coverage_record_reference_query(view.coverage_report_path) as resolved:
+            coverage_records[view.target.selector] = resolved.query.metadata
     return coverage_records
 
 
 def _simulation_record_report_lines(
     outcomes: Sequence[SimulationRecordOutcome],
-    coverage_records: Mapping[str, CoverageRecord] | None = None,
+    coverage_records: Mapping[str, CoverageRecordMetadata] | None = None,
     trailing_lines: Sequence[str] | None = (),
     *,
     report_path: Path | None = None,
@@ -299,7 +299,7 @@ def _observation_reasons(view: SimulationRecordOutcomeView) -> list[str]:
 
 def _simulation_record_report_blocks(
     outcomes: Sequence[SimulationRecordOutcome],
-    coverage_records: Mapping[str, CoverageRecord],
+    coverage_records: Mapping[str, CoverageRecordMetadata],
     report_path: Path | None,
     default_seeds: Mapping[str, int | None] | None,
 ) -> list[tuple[list[str], list[str]]]:
@@ -590,7 +590,7 @@ def _structured_json(value: object) -> object:
 def _coverage_compatibility_targets(
     outcomes: Sequence[SimulationRecordOutcome],
     report_invocation: Path | None = None,
-    coverage_records: Mapping[str, CoverageRecord] | None = None,
+    coverage_records: Mapping[str, CoverageRecordMetadata] | None = None,
 ) -> dict[str, object]:
     """Preserve bounded coverage endpoint fields while authority stays referenced."""
     resolved = (
@@ -677,7 +677,8 @@ def _publication_failure_detail(
     )
     if failure.nested_coverage_record is not None:
         try:
-            coverage_record = load_coverage_record(failure.nested_coverage_record).coverage_record
+            with open_coverage_sqlite_query(failure.nested_coverage_record) as query:
+                coverage_record = query.metadata
         except (OSError, ValueError):
             pass  # No committed nested Coverage Record: keep infrastructure_error and the prepared policy.
         else:
@@ -768,7 +769,7 @@ def _coverage_failure_outcome(
 
 def _coverage_record_exit_code(
     outcomes: Sequence[SimulationRecordOutcome],
-    coverage_records: Mapping[str, CoverageRecord] | None = None,
+    coverage_records: Mapping[str, CoverageRecordMetadata] | None = None,
 ) -> int:
     """Untrusted coverage forces exit 2; a threshold miss never changes the exit code."""
     resolved = (
@@ -867,7 +868,8 @@ def coverage_target_outcome(outcome: SimulationRecordOutcome) -> CoverageTargetO
     """Authenticate one completed Target's ``coverage.json`` and build its progress entry."""
     view = SimulationRecordOutcomeView(outcome)
     public = view.coverage_report_path
-    coverage_record = resolve_coverage_record_reference(public).loaded.coverage_record
+    with open_coverage_record_reference_query(public) as resolved:
+        coverage_record = resolved.query.metadata
     return CoverageTargetOutcome(
         view.target.selector,
         _coverage_record_exit_code([outcome], {view.target.selector: coverage_record})

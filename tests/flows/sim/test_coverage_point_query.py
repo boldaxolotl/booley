@@ -28,7 +28,7 @@ from booley.flows.sim.coverage_record import (
 from booley.flows.sim.coverage_record_store import publish_coverage_record
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
 from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_duplicate_negative_point,
+    corrupt_coverage_record_with_invalid_thresholds,
     decode_document,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -468,10 +468,13 @@ def test_query_validation_rejects_booleans_and_out_of_bound_arguments() -> None:
 
 
 def test_open_lifecycle_context_manager_and_unwrapped_open_errors(tmp_path: Path) -> None:
+    from booley.flows.sim.coverage_sqlite import SqliteCoveragePointQuery
+
     record = decode_document(_valid_document(), _TARGET_ID)
     coverage_path = _persist_record(tmp_path, record)
 
     with cpq.open_coverage_point_query(coverage_path) as query:
+        assert isinstance(query, SqliteCoveragePointQuery)
         assert query.metadata.coverage_record_id == record.coverage_record_id
         assert query.metadata.total_points == len(record.points)
         assert query.metadata.summary is not None
@@ -496,7 +499,7 @@ def test_open_lifecycle_context_manager_and_unwrapped_open_errors(tmp_path: Path
         )
     assert missing_exc.value.__cause__ is not None
 
-    corrupt_coverage_record_with_duplicate_negative_point(coverage_path)
+    corrupt_coverage_record_with_invalid_thresholds(coverage_path)
     with pytest.raises(CoverageAnalysisError) as corrupt_exc:
         cpq.open_coverage_point_query(coverage_path)
     assert corrupt_exc.value.__cause__ is not None

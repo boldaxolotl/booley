@@ -159,8 +159,8 @@ def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.Monke
         reference=SimpleNamespace(
             document={"simulation_record_id": "owner", "simulation_manifest_sha256": "sha"}
         ),
-        loaded=SimpleNamespace(
-            coverage_record=SimpleNamespace(
+        query=SimpleNamespace(
+            metadata=SimpleNamespace(
                 target=SimpleNamespace(selector="sim", identity="a:b:c:1#sim")
             )
         ),
