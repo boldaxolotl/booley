@@ -14,6 +14,7 @@
       "mcp__t3-code__t3_environment_links",
       "mcp__t3-code__t3_environment_unlink",
       "mcp__t3-code__t3_thread_transfer",
+      "mcp__t3-code__t3_thread_handoff",
       "mcp__t3-code__t3_project_create",
       "mcp__t3-code__t3_project_delete",
       "mcp__t3-code__t3_project_clone",
@@ -21,7 +22,10 @@
       "mcp__t3-code__device_close",
       "mcp__t3-code__device_list",
       "mcp__t3-code__device_screenshot",
-      "mcp__t3-code__request_secret"
+      "mcp__t3-code__request_secret",
+      "mcp__t3-code__t3_mcp_servers_read",
+      "mcp__t3-code__t3_mcp_server_update",
+      "mcp__t3-code__t3_feedback"
     ]
   },
   "hooks": {
