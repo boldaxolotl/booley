@@ -244,6 +244,9 @@ def test_commit_messages_and_diff_are_in_prompt(repo: Path, agent: ScriptedAgent
     assert "Second commit" in prompt
     assert "+// introduced marker" in prompt
     assert "+// second" in prompt
+    assert "single-commit synthetic snapshot without Git history" in prompt
+    assert "git diff" in prompt and "git show" in prompt
+    assert ".booley-merge-base/<path>" in prompt
 
 
 def test_untracked_only_change_says_no_commits(repo: Path, agent: ScriptedAgent) -> None:

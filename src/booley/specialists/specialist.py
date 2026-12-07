@@ -40,7 +40,12 @@ from booley.runtime.nested_mcp_capabilities import nested_mcp_tools_for
 from booley.runtime.owned_scratch import sweep_stale_scratch
 from booley.runtime.process_tree import descendant_pids as _descendant_pids
 
-from .specialist_workspace import WorkspaceAccess, isolated_agent_workspace, restore_result_paths
+from .specialist_workspace import (
+    MergeBaseSnapshot,
+    WorkspaceAccess,
+    isolated_agent_workspace,
+    restore_result_paths,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -267,6 +272,10 @@ class Specialist(McpTool):
             if part.strip()
         )
 
+    def _workspace_merge_base(self) -> MergeBaseSnapshot | None:
+        """Optional read-only merge-base copies to materialize in a read-only snapshot."""
+        return None
+
     @abstractmethod
     def _build_prompt(self) -> str:
         """Build the agent prompt. Implemented by subclasses."""
@@ -343,6 +352,7 @@ class Specialist(McpTool):
                 if getattr(self.args, "report_dir", None)
                 else ()
             ),
+            merge_base=self._workspace_merge_base(),
         ) as (call_params, snapshot):
             with (
                 parent_death_watchdog(self.name),
