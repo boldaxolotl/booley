@@ -107,20 +107,26 @@ def _configured_outputs(value: object, table: tuple[str, ...] = ()) -> list[Path
 
 def _booley_copy_roots(directory: Path) -> list[Path]:
     """Known disposable copies in one authoritative or checkout Booley Directory."""
-    from booley.core.booley_layout import JOB_LOGS_DIR_NAME
+    from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 
-    return [
+    roots = [
         directory / name
         for name in (
             ".runtime",
             "runtime",
             "selftest",
             "worktrees",
+            "t3-worktrees",
             "flow-reports",
             "logs",
             JOB_LOGS_DIR_NAME,
         )
     ]
+    if directory.name == BOOLEY_DIR_NAME and directory.is_dir():
+        for child in directory.iterdir():
+            if not child.is_symlink() and child.is_dir() and (child / ".git").exists():
+                roots.append(child)
+    return roots
 
 
 def owned_copy_roots(real_root: Path) -> tuple[Path, ...]:

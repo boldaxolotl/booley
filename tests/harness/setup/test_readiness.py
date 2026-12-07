@@ -82,6 +82,12 @@ def _core(name: str) -> str:
         # Targets silently vanish.
         pytest.param({".booley/stranded.core": "s"}, False, "stranded.core", id="stranded"),
         pytest.param(
+            {".booley/.git": "gitdir: ../.git/worktrees/vbd\n", ".booley/stranded.core": "s"},
+            False,
+            "stranded.core",
+            id="versioned-booley-dir-still-fails-stranded",
+        ),
+        pytest.param(
             {
                 ".booley/worktrees/t1/copy.core": "c",
                 ".booley/.baseline-wt-7-abc/.git": "gitdir: ../../.git/worktrees/old\n",

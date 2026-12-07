@@ -707,3 +707,17 @@ def test_no_pin_files_read_or_written_for_symlinked_booley_dir(
         resolve_booley_dir(project)
     assert "unreadable" not in str(raised.value)
     _assert_symlink_refusal(str(raised.value), entry, external)
+
+
+def test_embedded_booley_source_checkout_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Booley source checkout embedded at ``.booley/`` is still refused."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    project = tmp_path / "project"
+    embedded = project / ".booley"
+    embedded.mkdir(parents=True)
+    (embedded / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
+
+    with pytest.raises(BooleyLayoutError, match="unsupported Booley source checkout"):
+        resolve_booley_dir(project)

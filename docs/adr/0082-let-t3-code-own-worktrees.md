@@ -25,10 +25,10 @@ post-setup hook, or pass a Codex thread's worktree via cwd (Codex shares one
   worktree prepare` before the thread starts (failure blocks launch). Outside a
   Project it is a no-op; it refuses a Booley Directory outside the checkout.
   Otherwise it creates the worktree's Booley Directory (nothing if tracked in
-  the RTL repo, a Paired Checkout for a Versioned Booley Directory on a branch
-  named after the worktree folder, or a Snapshot otherwise), runs `post-setup`,
-  and prunes deleted Paired Checkout registrations.
-- **Routing.** Tool calls without `work_dir` target the caller's linked
+  the RTL repository, a Paired Checkout for a Versioned Booley Directory on a
+  branch named after the worktree folder, or a Snapshot otherwise), runs
+  `post-setup`, and prunes deleted Paired Checkout registrations.
+- **Routing.** MCP tool calls without `work_dir` target the caller's linked
   worktree when present, else the server cwd; explicit `work_dir` wins.
   Project-defined endpoints without `work_dir` are refused for routed callers.
   Claude sends the checkout and T3 thread id in MCP headers; Codex passes the
@@ -61,7 +61,7 @@ generically during core scanning.
 - **Share one Booley Directory across worktrees.** Config edits could not be
   tested in one worktree alone.
 - **Prepare lazily on first routed call.** Adds a prepared marker and delays
-  setup cost to the first tool call.
+  setup cost to the first MCP tool call.
 - **Route Codex via a cwd header or session-start hook.** Codex shares one MCP
   connection across threads; a session-start hook keeps retired machinery for a
   rare first-call case.

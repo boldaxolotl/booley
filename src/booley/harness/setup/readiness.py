@@ -669,16 +669,13 @@ def _scope_warning(canon: Path, report: Findings, message: str, fix: str = "") -
     report.warn(message, fix, check_id="guidance.session-runtime-scope", subject=str(canon))
 
 
-def _in_nested_git_checkout(path: Path, booley_dir: Path) -> bool:
-    """Whether *path* sits inside a strict descendant of *booley_dir* with a ``.git`` entry."""
-    current = path.parent
-    while current != booley_dir:
-        if (current / ".git").exists():
-            return True
-        if current == current.parent:
-            break
-        current = current.parent
-    return False
+def _in_nested_git_checkout(relative: Path, booley_dir: Path) -> bool:
+    """Whether *relative* sits inside a strict descendant of *booley_dir* with a ``.git`` entry."""
+    return any(
+        (booley_dir / ancestor / ".git").exists()
+        for ancestor in (relative.parent, *relative.parent.parents)
+        if ancestor != Path()
+    )
 
 
 def _check_stealth_cores(
@@ -700,9 +697,10 @@ def _check_stealth_cores(
         p
         for p in booley_dir.rglob("*.core")
         if not p.is_relative_to(stealth_root)
-        and not _STATE_TRANSIENT_DIR_NAMES.intersection(p.relative_to(booley_dir).parts)
-        and not in_linked_worktree(p.relative_to(booley_dir))
-        and not _in_nested_git_checkout(p, booley_dir)
+        and (rel := p.relative_to(booley_dir))
+        and not _STATE_TRANSIENT_DIR_NAMES.intersection(rel.parts)
+        and not in_linked_worktree(rel)
+        and not _in_nested_git_checkout(rel, booley_dir)
     ]
     if stranded:
         names = ", ".join(str(p.relative_to(booley_dir)) for p in sorted(stranded))

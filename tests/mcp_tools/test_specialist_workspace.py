@@ -509,6 +509,29 @@ def test_snapshot_sanitizes_retired_leftover_dirs_without_hiding_as_owned_copy(
     reset_cache()
 
 
+def test_snapshot_hides_non_hdl_opposite_sources_in_nested_git_checkout_under_booley(
+    tmp_path, monkeypatch
+):
+    from booley.core.booley_dir import reset_cache
+    from tests.test_target_catalog import _category_sim_core
+
+    repo = _repo(tmp_path)
+    _category_sim_core(repo)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    reset_cache()
+    nested = repo / ".booley" / ".baseline-wt-old"
+    (nested / "tb").mkdir(parents=True)
+    (nested / ".git").write_text("gitdir: ../../.git/worktrees/old\n")
+    (nested / "tb" / "test_dut.py").write_text("def test_secret(): pass\n")
+    _git(["add", "--force", ".booley/.baseline-wt-old/tb/test_dut.py"], repo)
+
+    params = AgentCallParams(prompt="review", model="test", cwd=repo)
+    with isolated_agent_workspace(params, "read_only", "rtl") as (isolated, _):
+        assert not (Path(isolated.cwd) / ".booley" / ".baseline-wt-old").exists()
+    assert (nested / "tb" / "test_dut.py").is_file()
+    reset_cache()
+
+
 _CPP_REVIEW_CORE = """CAPI=2:
 name: ::snapshot:0
 filesets:

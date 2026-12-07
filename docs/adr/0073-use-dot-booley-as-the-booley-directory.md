@@ -13,10 +13,11 @@ Project Root with the directory holding Booley inputs and local state (#1361).
 
 - **Fixed checkout location.** A checkout's Booley Directory is always
   `<Project Root>/.booley`. `.booley` must be a real directory; a symlinked
-  `.booley` entry or non-directory at the Project Root is refused on both the
-  host and inside the Sandbox (discovery, `booley init`, Flows, and Sandbox
-  Issuance), naming the link, its target, and host conversion steps. `booley
-  doctor` reports a symlinked `.booley` as a single `FAIL` under
+  `.booley` entry at the Project Root is refused on both the host and inside
+  the Sandbox (discovery, `booley init`, Flows, and Sandbox Issuance), naming
+  the link, its target, and host conversion steps, and any other non-directory
+  `.booley` entry is refused as an unsafe Booley Directory. `booley doctor`
+  reports a symlinked `.booley` as a single `FAIL` under
   `project.booley-dir-link` and stops before running later checks.
 - **Refuse `[project].dir` in `booley.toml`.** Project-authored configuration
   must not relocate the Booley Directory across discovery, Git hooks, and
@@ -42,7 +43,6 @@ Project Root with the directory holding Booley inputs and local state (#1361).
   ignored (ADR 0077). The identity check does not gate isolation checks.
 - **No pre-0.5 migration shims (0.6.0 retirement).** Booley 0.6.0 retires the
   pre-0.5 layout refusal shims (`.booley_project`, `BOOLEY_PROJECT_DIR`,
-  `directory-migration.json`, and `.booley/project`). Projects still on pre-0.5
-  layouts must upgrade through Booley 0.4.x first; current releases carry no
-  migrator or pre-0.5 refusal code, keeping only the narrow per-Project
+  `directory-migration.json`, and `.booley/project`). Current releases carry no
+  layout migrator or pre-0.5 refusal code, keeping only the narrow per-Project
   worktree mutation lock under `layout_metadata`.
