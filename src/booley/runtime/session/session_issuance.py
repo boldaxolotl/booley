@@ -1237,14 +1237,15 @@ def _publish_t3_policy(policy_bytes: bytes) -> tuple[Path, bool]:
 
 
 def _entry_t3_policy_digests(document: Mapping[str, object]) -> set[str] | None:
-    version = document.get("version")
-    if not isinstance(version, int) or isinstance(version, bool) or version > STAMP_VERSION:
+    try:
+        version = require_int(document.get("version"), field="stamp version")
+    except BoundaryError:
         return None
     if version < STAMP_VERSION:
         return set()
     raw_spec = document.get("sandbox_spec")
     bind_mounts = raw_spec.get("bind_mounts") if isinstance(raw_spec, dict) else None
-    if not isinstance(bind_mounts, list):
+    if version > STAMP_VERSION or not isinstance(bind_mounts, list):
         return None
     digests: set[str] = set()
     for mount in bind_mounts:

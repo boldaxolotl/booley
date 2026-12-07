@@ -3738,3 +3738,33 @@ def test_atomic_t3_policy_publication_0644_readable_by_container_agent(
                 runtime_spec.validate_issued(project)
         policy_file.chmod(0o644)
         assert runtime_spec.validate_issued(project).spec.image == spec["image"]
+
+
+def test_orphan_t3_policy_pruning_validates_stamp_versions(
+    issued, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project1, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project2 = project1.parent / "project2"
+    (project2 / ".booley").mkdir(parents=True)
+    (project2 / ".booley" / "booley.toml").write_bytes(_CLAUDE_ONLY.encode("utf-8"))
+    docker.images[project_image_name(project2)] = sandbox_image("sha256:image")
+
+    spec1, _, _ = issue_project(project1, agent_app="claude")
+    policy1 = _issued_t3_policy_file(spec1)
+    issue_project(project2, agent_app="claude")
+    stamp2 = runtime_spec.stamp_path(project2)
+    saved_stamp2 = stamp2.read_bytes()
+
+    orphan = policy1.parent / ("e" * 64 + ".json")
+    orphan.write_bytes(b"{}\n")
+
+    for bad_version in (True, False, "6", 6.0, None, runtime_spec.STAMP_VERSION + 1):
+        stamp2.write_bytes(saved_stamp2)
+        rewrite_stamp(project2, lambda d, v=bad_version: d.__setitem__("version", v))
+        assert runtime_spec.prune_orphan_t3_policies() == ()
+        assert orphan.is_file() and policy1.is_file()
+
+    stamp2.write_bytes(saved_stamp2)
+    rewrite_stamp(project2, lambda d: d.__setitem__("version", runtime_spec.STAMP_VERSION - 1))
+    assert runtime_spec.prune_orphan_t3_policies() == (orphan,)
+    assert not orphan.exists() and policy1.is_file()
