@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 from booley.core import timefmt
-from booley.core.booley_layout import reject_retired_path
 from booley.core.directories import make_directories
 from booley.core.sharing_retry import replace_file, unlink_file
 
@@ -47,7 +46,6 @@ def fsync_directory(directory: Path) -> None:
 
 
 def _staged_bytes(path: Path, content: bytes, *, mode: int | None, durability: Durability) -> Path:
-    reject_retired_path(path.absolute())
     make_directories(path.parent)
     # with_name keeps *path*'s own path class, so the replace and cleanup are calls on
     # that type, which a test can schedule step by step.

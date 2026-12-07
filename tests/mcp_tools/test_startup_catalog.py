@@ -273,21 +273,13 @@ def test_request_time_project_boundary_validation_without_catalog_refresh(
             retired.rmdir()
             assert "sim" in await tools(client)
 
-            marker = project.parent / ".booley_project"
-            marker.mkdir()
+            retired_config = project.parent / "booley.toml"
+            retired_config.write_bytes(b'[project]\ndir = "legacy"\n')
             with pytest.raises(MCPError):
                 await client.list_tools()
             with pytest.raises(MCPError):
                 await client.call_tool("sim", {"target": "smoke"})
-            marker.rmdir()
-            assert "sim" in await tools(client)
-
-            monkeypatch.setenv("BOOLEY_PROJECT_DIR", str(project))
-            with pytest.raises(MCPError):
-                await client.list_tools()
-            with pytest.raises(MCPError):
-                await client.call_tool("sim", {"target": "smoke"})
-            monkeypatch.delenv("BOOLEY_PROJECT_DIR")
+            retired_config.unlink()
             assert "sim" in await tools(client)
 
             write_endpoint(project, "later_flow")

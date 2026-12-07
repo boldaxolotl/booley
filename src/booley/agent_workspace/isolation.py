@@ -107,13 +107,7 @@ def _configured_outputs(value: object, table: tuple[str, ...] = ()) -> list[Path
 
 def _booley_copy_roots(directory: Path) -> list[Path]:
     """Known disposable copies in one authoritative or checkout Booley Directory."""
-    from booley.core.booley_dir_parts import RETIRED_BASELINE_WORKTREE_DIR, RETIRED_GOALS_DIR
-    from booley.core.booley_layout import (
-        GOAL_RECORD_LOGS_DIR,
-        JOB_LOGS_DIR_NAME,
-        is_goal_record_name,
-    )
-    from booley.runtime.session_paths import RUNTIME_DIR
+    from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 
     roots = [
         directory / name
@@ -122,17 +116,16 @@ def _booley_copy_roots(directory: Path) -> list[Path]:
             "runtime",
             "selftest",
             "worktrees",
+            "t3-worktrees",
             "flow-reports",
             "logs",
             JOB_LOGS_DIR_NAME,
         )
     ]
-    roots.extend(directory.glob(RETIRED_BASELINE_WORKTREE_DIR))
-    goals = directory / RETIRED_GOALS_DIR
-    for child in goals.iterdir() if goals.is_dir() else ():
-        if not is_goal_record_name(child.name):
-            continue  # history and locks are not per-Goal artifact trees
-        roots.extend((child / RUNTIME_DIR, child / GOAL_RECORD_LOGS_DIR))
+    if directory.name == BOOLEY_DIR_NAME and directory.is_dir():
+        for child in directory.iterdir():
+            if not child.is_symlink() and child.is_dir() and (child / ".git").exists():
+                roots.append(child)
     return roots
 
 

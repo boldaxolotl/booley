@@ -21,7 +21,6 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from booley.core.booley_dir_parts import RETIRED_MUTATION_SCRATCH_DIR
 from booley.core.file_hash import file_sha256
 
 
@@ -47,14 +46,6 @@ def mutation_dir(logs_dir: Path | str | None = None) -> Path:
             except (FileNotFoundError, ImportError):
                 logs_dir = "mutation_runtime"
     return Path(logs_dir) / "mutation"
-
-
-def legacy_runtime_dir(logs_dir: Path | str | None = None) -> Path:
-    """Return the scratch directory of earlier releases; nothing reads it.
-
-    A run removes it so an upgraded checkout keeps no stale tree of the retired Specialist.
-    """
-    return mutation_dir(logs_dir).parent / RETIRED_MUTATION_SCRATCH_DIR
 
 
 def workspace_dir(logs_dir: Path | str | None = None) -> Path:

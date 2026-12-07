@@ -1340,8 +1340,6 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
 
     def _run_campaign(self, plan: MutationRunPlan) -> EndpointOutcome:
         """Generate the Mutants, build and run the baseline, then sweep every Mutant."""
-        # The retired Specialist kept its scratch tree under its own name; nothing reads it.
-        shutil.rmtree(workspace.legacy_runtime_dir(), ignore_errors=True)
         # A smaller --count than the last run must not leave its extra builds behind.
         shutil.rmtree(workspace.builds_dir(), ignore_errors=True)
         self._builds = {}
