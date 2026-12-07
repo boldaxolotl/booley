@@ -45,9 +45,9 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   inspection module touch the store; an AST check keeps `SimulationRecordStore`,
   `SimulationRecordRecovery`, `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
 - Commit policy and Feedback (D32-D34): `booley.commit_policy` is the one commit-policy
-  implementation, Project Git hooks included; `booley.dev_support` keeps only command and hook
-  adapters. Feedback renders reports from an `Environment` value the commands build, so it never
-  imports them.
+  implementation, Project Git hook modules included; `booley.dev_support` keeps only contributor
+  and CI helpers. Feedback renders reports from an `Environment` value the commands build, so it
+  never imports them.
 - Presentation (D40): terminal colors, tables, and the heartbeat sit below every owner.
 
 Interface widths. A unit is a top-level package of `src/booley`, or a package directly beneath one;
@@ -513,7 +513,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.agent_workspace": InterfaceCeiling(6, 2),
     "booley.audit": InterfaceCeiling(34, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
-    "booley.commit_policy": InterfaceCeiling(13, 2),
+    "booley.commit_policy": InterfaceCeiling(5, 2),
     "booley.config": InterfaceCeiling(147, 17),
     "booley.core": InterfaceCeiling(177, 33),
     "booley.data": InterfaceCeiling(0, 0),
@@ -534,7 +534,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.fusesoc": InterfaceCeiling(27, 6),
     "booley.harness": InterfaceCeiling(7, 4),
     "booley.harness.dashboard": InterfaceCeiling(1, 1),
-    "booley.harness.setup": InterfaceCeiling(44, 12),
+    "booley.harness.setup": InterfaceCeiling(42, 12),
     "booley.mcp": InterfaceCeiling(17, 5),
     "booley.measurement": InterfaceCeiling(59, 15),
     "booley.presentation": InterfaceCeiling(32, 6),

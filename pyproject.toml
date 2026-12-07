@@ -138,10 +138,6 @@ include = ["booley*"]
 [tool.setuptools.package-data]
 booley = [
     "data/**/*",
-    # Runtime resources resolved relative to the installed package (__file__),
-    # not just present in the dev tree — omitting these ships a wheel/image that
-    # blocks at runtime: pre-commit-ruff.sh (git hook).
-    "dev_support/*.sh",
 ]
 
 [tool.setuptools.exclude-package-data]

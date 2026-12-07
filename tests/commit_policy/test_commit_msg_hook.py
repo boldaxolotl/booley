@@ -14,9 +14,9 @@ from unittest.mock import patch
 import pytest
 from tests.subprocess_budget import run_bounded_child
 
+from booley.commit_policy import commit_msg_hook
+from booley.commit_policy.commit_msg_hook import main, message_lines
 from booley.core.host_shell import quote_arg
-from booley.dev_support import commit_msg_hook
-from booley.dev_support.commit_msg_hook import main, message_lines
 
 RETRY_HINT = "-v -e -F"
 EMPTY_WORDS = "[stealth]\nenabled = true\nbanned_words = []\n"
@@ -69,7 +69,7 @@ def _run_hook(
     msg_file.write_bytes(raw if isinstance(raw, bytes) else raw.encode("utf-8"))
     err = io.StringIO()
     with (
-        patch("booley.dev_support.commit_msg_hook.sys.argv", ["commit-msg", str(msg_file)]),
+        patch("booley.commit_policy.commit_msg_hook.sys.argv", ["commit-msg", str(msg_file)]),
         redirect_stderr(err),
     ):
         rc = main()
@@ -314,7 +314,7 @@ def test_body_cap_errors_are_listed_with_banned_terms_unless_skipped(
 
 @pytest.mark.parametrize("argv", [["commit-msg"], ["commit-msg", "no_such_file"]])
 def test_missing_argument_or_file_fails(argv: list[str]) -> None:
-    with patch("booley.dev_support.commit_msg_hook.sys.argv", argv):
+    with patch("booley.commit_policy.commit_msg_hook.sys.argv", argv):
         assert main() == 1
 
 
@@ -352,7 +352,7 @@ def test_standalone_hook_leaves_source_checkout_message_unchanged(tmp_path: Path
     )
     init = run_bounded_child(["git", "init", "-q", str(root)])
     assert init.returncode == 0, init.stderr
-    support = Path(__file__).resolve().parents[2] / "src" / "booley" / "dev_support"
+    support = Path(__file__).resolve().parents[2] / "src" / "booley" / "commit_policy"
     for name in ("commit_msg_hook.py", "commit_msg_utils.py", "validate_commit_msg.py"):
         shutil.copy2(support / name, hooks / name)
     package = support.parent

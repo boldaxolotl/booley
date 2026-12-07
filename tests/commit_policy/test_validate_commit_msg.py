@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from tests.subprocess_budget import run_bounded_child
+from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
-from booley.dev_support.validate_commit_msg import main, validate_diff, validate_message
-from booley.runtime.paths import dev_support_dir
+from booley.commit_policy.validate_commit_msg import main, validate_diff, validate_message
+from booley.runtime.platform_paths import run_captured_bounded
 
 
 def _run_checked(argv: list[str]) -> None:
@@ -256,14 +257,41 @@ def test_main_validates_only_configured_repositories(
 
 def test_absolute_source_script_recovers_canonical_package_under_isolation(tmp_path: Path) -> None:
     _init_repo(tmp_path)
-    script = Path(__file__).resolve().parents[2] / "src/booley/dev_support/validate_commit_msg.py"
+    commit_policy_dir = Path(__file__).resolve().parents[2] / "src/booley/commit_policy"
 
-    result = run_bounded_child(
-        [sys.executable, "-I", "-S", str(script), "Update ALU"], cwd=tmp_path
+    validate = run_bounded_child(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            str(commit_policy_dir / "validate_commit_msg.py"),
+            "Update ALU",
+        ],
+        cwd=tmp_path,
     )
+    assert validate.returncode == 0, validate.stderr
+    assert "Commit message OK." in validate.stderr
 
-    assert result.returncode == 0, result.stderr
-    assert "Commit message OK." in result.stderr
+    utils = run_bounded_child(
+        [sys.executable, "-I", "-S", str(commit_policy_dir / "commit_msg_utils.py")], cwd=tmp_path
+    )
+    assert utils.returncode == 0, utils.stderr
+
+    msg_file = tmp_path / "COMMIT_EDITMSG"
+    msg_file.write_bytes(b"Update ALU\n")
+    commit_msg = run_bounded_child(
+        [sys.executable, "-I", "-S", str(commit_policy_dir / "commit_msg_hook.py"), str(msg_file)],
+        cwd=tmp_path,
+    )
+    assert commit_msg.returncode == 0, commit_msg.stderr
+
+    pre_push = run_captured_bounded(
+        [sys.executable, "-I", "-S", str(commit_policy_dir / "pre_push_hook.py")],
+        timeout=SUBPROCESS_TIMEOUT_S,
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+    )
+    assert pre_push.returncode == 0, pre_push.stderr
 
 
 # ---------------------------------------------------------------------------
@@ -275,12 +303,11 @@ def test_absolute_source_script_recovers_canonical_package_under_isolation(tmp_p
 
 def _vendor(dst: Path, *, include_runner: bool) -> None:
     """Copy the standalone hook files flat into *dst*, as init vendors them."""
-    src = dev_support_dir()
-    core = src.parent / "core"
-    policy = src.parent / "commit_policy"
+    package = Path(__file__).resolve().parents[2] / "src" / "booley"
+    core = package / "core"
+    policy = package / "commit_policy"
     dst.mkdir(parents=True, exist_ok=True)
-    for name in ("validate_commit_msg.py", "commit_msg_utils.py"):
-        shutil.copy2(src / name, dst / name)
+    shutil.copy2(policy / "validate_commit_msg.py", dst / "validate_commit_msg.py")
     shutil.copy2(policy / "policy.py", dst / "booley_commit_policy.py")
     shutil.copy2(policy / "validation.py", dst / "booley_commit_validation.py")
     shutil.copy2(core / "boundary.py", dst / "boundary.py")

@@ -2732,12 +2732,14 @@ class TestWorktreePortability:
     def test_runtime_nonlocal_true_is_not_host_evidence(
         self, tmp_path, monkeypatch, git_versions, source
     ):
-        from booley.harness.setup import git_hooks
+        from booley.harness.setup import git_repo_policy
 
         git_init(tmp_path)
         project = self._nonlocal_policy_project(tmp_path, monkeypatch, source)
         assert (
-            git_hooks.read_local_config(project.project_root, git_hooks.WORKTREE_RELATIVE_KEY)
+            git_repo_policy.read_local_config(
+                project.project_root, git_repo_policy.WORKTREE_RELATIVE_KEY
+            )
             is None
         )
         git_versions((2, 53, 0))
@@ -2745,20 +2747,23 @@ class TestWorktreePortability:
         assert any("host Git capability is unknown" in item.message for item in findings)
 
     def test_runtime_stale_manual_policy_is_historical_evidence(self, tmp_path, git_versions):
-        from booley.harness.setup import git_hooks
-        from tests.harness.setup.test_git_hooks import _ctx
+        from booley.harness.setup import git_repo_policy
+        from tests.harness.setup.test_git_repo_policy import _ctx
 
         git_init(tmp_path)
         _git_config(tmp_path, _RELATIVE, "true")
         _git_configs(tmp_path, _OPT_IN)
         ctx = _ctx(tmp_path)
         # Reaching the refused-downgrade state through `booley init` needs two installed Git
-        # versions; this call covers git_hooks arcs no other test reaches.
-        git_hooks._step_worktree_link_policy(
+        # versions; this call covers git_repo_policy arcs no other test reaches.
+        git_repo_policy._step_worktree_link_policy(
             ctx, host_git_version=(2, 47, 9), sandbox_git_version=(2, 53, 0)
         )
         assert ctx.results[-1].detail == "incompatible Git downgrade"
-        assert git_hooks.read_local_config(tmp_path, git_hooks.WORKTREE_RELATIVE_KEY) == "true"
+        assert (
+            git_repo_policy.read_local_config(tmp_path, git_repo_policy.WORKTREE_RELATIVE_KEY)
+            == "true"
+        )
         git_versions((2, 53, 0))
         findings = self._inspect(self._project(tmp_path), None, True)
         assert any(item.severity is Severity.NOTE for item in findings)
@@ -2768,7 +2773,7 @@ class TestWorktreePortability:
     def test_runtime_version_failure_keeps_real_local_evidence(
         self, tmp_path, monkeypatch, failure
     ):
-        from booley.harness.setup import git_hooks
+        from booley.harness.setup import git_repo_policy
 
         git_init(tmp_path)
         _git_config(tmp_path, _RELATIVE, "true")
@@ -2787,7 +2792,10 @@ class TestWorktreePortability:
 
         monkeypatch.setattr(readiness.subprocess, "run", run)
         findings = self._inspect(self._project(tmp_path), None, True)
-        assert git_hooks.read_local_config(tmp_path, git_hooks.WORKTREE_RELATIVE_KEY) == "true"
+        assert (
+            git_repo_policy.read_local_config(tmp_path, git_repo_policy.WORKTREE_RELATIVE_KEY)
+            == "true"
+        )
         assert any(item.severity is Severity.NOTE for item in findings)
         assert any("Sandbox Git could not be verified" in item.message for item in findings)
 
