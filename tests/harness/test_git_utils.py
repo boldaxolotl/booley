@@ -10,9 +10,9 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime.agent_errors import BlockingError
 from booley.runtime.git import (
     BOOLEY_EXCLUDE_HEADER,
+    BlockingError,
     add_git_excludes,
     commit_scope,
     git_common_dir,

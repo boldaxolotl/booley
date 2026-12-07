@@ -21,7 +21,7 @@ except ModuleNotFoundError:
 from booley.core.models import AgentResult
 from booley.flows.sim.coverage_record import DurableTargetIdentity
 from booley.flows.sim.coverage_record_store import publish_coverage_record
-from booley.runtime.agent_errors import (
+from booley.runtime.agents import (
     AgentProviderError,
     AgentTimeoutError,
     ModelUnavailableError,
@@ -856,7 +856,7 @@ def test_cli_does_not_misclassify_internal_runtime_error_as_provider_failure(tmp
 
 
 def test_cli_reports_backend_input_limit_as_actionable_error(tmp_path):
-    from booley.runtime.agent_errors import ContextExhaustedError
+    from booley.runtime.agents import ContextExhaustedError
 
     path = persist_coverage_record(tmp_path)
 
@@ -954,9 +954,8 @@ def test_relative_coverage_record_resolves_against_selected_work_dir(tmp_path):
 
 def test_default_wrapper_keeps_role_usage_and_exposes_only_evidence_tool(tmp_path, monkeypatch):
     from booley.config.agent import AgentSettings
-    from booley.runtime import _claude_backend
-    from booley.runtime.agent_backend import ClaudeSDKBackend
-    from booley.runtime.agent_config import BackendConfig, set_backend_config
+    from booley.runtime.agents import BackendConfig, _claude_backend, set_backend_config
+    from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 
     path = persist_coverage_record(tmp_path)
     options_seen = []

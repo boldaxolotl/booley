@@ -17,15 +17,18 @@ from booley.config import agent_app
 from booley.config.agent import AgentSettings, set_agent_settings
 from booley.config.settings import BackendConfigError
 from booley.core.models import AgentCallParams
-from booley.runtime._retry import MAX_API_RETRIES
-from booley.runtime.agent_backend import ClaudeSDKBackend, CodexBackend
-from booley.runtime.agent_config import (
+from booley.runtime.agents import (
+    AgentProviderError,
     BackendConfig,
+    TransientAPIError,
+    UsageLimitError,
     get_backend_config,
     load_backend_config,
     set_backend_config,
 )
-from booley.runtime.agent_errors import AgentProviderError, TransientAPIError, UsageLimitError
+from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+from booley.runtime.agents._codex_backend import CodexBackend
+from booley.runtime.agents._retry import MAX_API_RETRIES
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.claude_cli_fake import record_sdk_options, replay_sdk_stream, sdk_message, sdk_result
 from tests.codex_cli_fake import (
@@ -489,7 +492,7 @@ def _codex_events(*, source: str, detail: str, partial_output: bool = False) -> 
 async def test_codex_usage_limit_propagates_without_retry(
     tmp_path, monkeypatch, label, partial_output, source, detail
 ):
-    from booley.runtime.agent_execution import configure_agent_call
+    from booley.runtime.agents import configure_agent_call
 
     stderr = detail if source.startswith("stderr") else ""
     if source == "stderr-preamble":
@@ -765,7 +768,7 @@ async def test_subscription_codex_pins_relative_cli_home_before_changing_cwd(
     # `codex` is a POSIX script, so no public entry point reaches the spawn there.
     import asyncio
 
-    from booley.runtime import _codex_backend
+    from booley.runtime.agents import _codex_backend
 
     parent = tmp_path / "parent"
     child = tmp_path / "child"

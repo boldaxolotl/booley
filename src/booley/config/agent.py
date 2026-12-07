@@ -242,7 +242,7 @@ class AgentSettings:
 
         For a fallback list this is the first entry: the configured first choice, used
         for logging and the initial call parameters. The launch picks the entry that
-        really runs (``booley.runtime.model_fallback``).
+        really runs (``booley.runtime.agents``).
         """
         if self.model_pin and self.cli_for_specialist(name) == "codex":
             return self.model_pin

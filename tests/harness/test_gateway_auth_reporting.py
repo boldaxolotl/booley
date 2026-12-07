@@ -13,7 +13,7 @@ from booley.config import agent as agent_config
 from booley.core.models import AgentCallParams
 from booley.harness import auth_cmd, doctor
 from booley.runtime import auth_token
-from booley.runtime._claude_backend import ClaudeSDKBackend
+from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.claude_cli_fake import record_sdk_options
 from tests.codex_cli_fake import codex_report, install_fake_codex, write_codex_login

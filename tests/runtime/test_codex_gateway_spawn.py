@@ -18,8 +18,9 @@ from tests.codex_cli_fake import STALE_TOKEN, codex_report, install_fake_codex, 
 from tests.gateway_command_support import count_runs, write_token_command
 
 from booley.config import agent as agent_config
-from booley.runtime import _codex_backend as cb
-from booley.runtime import agent_errors, gateway_token
+from booley.runtime import agents as agent_errors
+from booley.runtime import gateway_token
+from booley.runtime.agents import _codex_backend as cb
 from booley.specialists.coverage_analysis_schema import coverage_analysis_model_schema
 
 _URL = "https://gateway.example/v1"

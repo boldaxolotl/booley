@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from booley.runtime._codex_live_usage import CodexLiveUsage
+from booley.runtime.agents._codex_live_usage import CodexLiveUsage
 from tests.time_budget import hang_guard_s
 
 

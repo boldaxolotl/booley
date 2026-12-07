@@ -26,7 +26,8 @@ from typing import Any, TypeVar
 
 from booley.config.agent import AgentSettings
 from booley.runtime import auth_token
-from booley.runtime.agent_errors import ModelUnavailableError
+
+from ._errors import ModelUnavailableError
 
 logger = logging.getLogger(__name__)
 

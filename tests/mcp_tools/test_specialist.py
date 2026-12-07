@@ -13,7 +13,7 @@ import pytest
 
 from booley.core.models import AgentCallParams
 from booley.mcp.base import EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
-from booley.runtime.agent_errors import (
+from booley.runtime.agents import (
     AgentAuthError,
     AgentTimeoutError,
     TransientAPIError,
@@ -145,7 +145,7 @@ def per_cli_backends(monkeypatch):
     ``respond(params)`` replaces the default approving reply (it may raise).
     """
     from booley.core.models import AgentResult
-    from booley.runtime import agent_config
+    from booley.runtime.agents import _config as agent_config
 
     built: list[tuple[str, str]] = []
     calls: list[tuple[str, AgentCallParams]] = []
@@ -248,7 +248,7 @@ def test_refused_model_raises_refusal_and_tries_no_other_model(
     tmp_path: Path, per_cli_backends, pinned: bool
 ) -> None:
     from booley.config.agent import AgentSettings
-    from booley.runtime.agent_errors import model_unavailable_error
+    from booley.runtime.agents import model_unavailable_error
 
     refused = "gpt-6-luna" if pinned else "gpt-built-in"  # no `[models]` key selects the latter
 
@@ -298,7 +298,7 @@ def _refusal_memory() -> dict:
     fixture setup, on a base that predates the list form.
     """
     try:
-        from booley.runtime import model_fallback
+        from booley.runtime.agents import _fallback as model_fallback
     except ImportError:
         return {}
     # The module-global refusal memory has no public reset; each test must start it empty.
@@ -334,7 +334,7 @@ def _list_settings(models=_OPUS_THEN_LUNA, *, clis=("claude", "codex"), default=
 def _refuse_model(refused: str):
     """A backend reply that refuses *refused* as the real backends do, else approves."""
     from booley.core.models import AgentResult
-    from booley.runtime.agent_errors import model_unavailable_error
+    from booley.runtime.agents import model_unavailable_error
 
     def respond(params: AgentCallParams):
         if params.model == refused:
