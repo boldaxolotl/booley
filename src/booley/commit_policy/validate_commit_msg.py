@@ -21,13 +21,13 @@ from pathlib import Path
 try:
     from booley import commit_policy as _shared_validation
     from booley.commit_policy.policy import (
+        RetiredProjectDirError,
         checkout_booley_dir,
         find_banned,
         is_booley_dir_repository,
         source_checkout_policy_owner,
         stealth_enabled,
     )
-    from booley.dev_support.commit_msg_utils import RetiredProjectDirError
 
     from ..core.run_command import run_command
 except ImportError:
@@ -48,13 +48,13 @@ except ImportError:
     try:
         from booley import commit_policy as _shared_validation
         from booley.commit_policy.policy import (
+            RetiredProjectDirError,
             checkout_booley_dir,
             find_banned,
             is_booley_dir_repository,
             source_checkout_policy_owner,
             stealth_enabled,
         )
-        from booley.dev_support.commit_msg_utils import RetiredProjectDirError
     except ImportError:
         import booley_commit_validation as _shared_validation  # pyright: ignore[reportMissingImports]
         from booley_commit_policy import (  # pyright: ignore[reportMissingImports]

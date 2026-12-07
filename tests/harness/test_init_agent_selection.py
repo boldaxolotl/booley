@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from booley.harness import init_cmd
-from booley.harness.setup import git_hooks
+from booley.harness.setup import git_repo_policy
 from booley.harness.setup.common import InitContext
 from booley.projects import inventory
 from booley.runtime.images.image_lifecycle import Diagnostic, ImageCleanup
@@ -192,7 +192,7 @@ def test_check_only_predicts_the_link_policy_only_from_a_known_git(
     _stub_nested_init_services(tmp_path, monkeypatch, image)
     docker_cli_answers(monkeypatch, sandbox_answer)
     # Private seam: the host Git version is the real `git --version`; no run_init input sets it.
-    monkeypatch.setattr(git_hooks, "_host_git_version", lambda: host_git)
+    monkeypatch.setattr(git_repo_policy, "_host_git_version", lambda: host_git)
     args = argparse.Namespace(
         seed=False, check_only=True, provider="claude", auth="subscription", skip_credentials=True
     )

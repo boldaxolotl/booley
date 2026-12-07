@@ -18,7 +18,11 @@ from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
 
-def test_bundle_is_deterministic_and_has_fixed_archive_metadata() -> None:
+def test_bundle_is_deterministic_and_has_fixed_archive_metadata(
+    source_copy: tuple[Path, tuple[tuple[str, Path], ...]],
+) -> None:
+    copy, _inventory = source_copy
+    assert not (copy / "dev_support").exists()
     first = build_project_git_hook_bundle()
     second = build_project_git_hook_bundle()
 

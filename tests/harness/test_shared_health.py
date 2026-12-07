@@ -91,7 +91,7 @@ def test_same_observations_reach_doctor_and_mcp(project, monkeypatch, severity, 
     _isolate_mcp(monkeypatch, root)
     # private: the status card's only public route, `McpApplication.call_tool("booley_status")`,
     # needs an application that only the private `server._build_mcp_catalog` assembles (see
-    # `tests/mcp_tools/test_live_catalog.py::build_catalog`), which adds private names.
+    # `tests/mcp_tools/test_startup_catalog.py::build_catalog`), which adds private names.
     assert "Health: " + message in server._format_status_card([], None)
     content = [server.TextContent(type="text", text="Flow result")]
     # private: `call_tool` reaches the alert only after dispatching a Flow or bwave tool, on

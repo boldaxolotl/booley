@@ -9,7 +9,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from booley.harness.setup.git_hooks import worktree_policy_repositories
+from booley.harness.setup.git_repo_policy import worktree_policy_repositories
 from release_validation.host_doctor import doctor_reports_no_failures
 
 _GOOD = re.compile(r"sim self-test good case .* passes")

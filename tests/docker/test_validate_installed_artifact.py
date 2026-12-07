@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import tomllib
 import zipfile
 from pathlib import Path
 
@@ -45,3 +46,12 @@ def test_packaged_docs_are_expected_resources(validator):
 
     expected = {f"booley/data/docs/{Path(source).name}" for source in packaged_docs.SHIPPED_DOCS}
     assert expected <= validator.EXPECTED_RESOURCES
+
+
+def test_expected_resources_and_package_data_stay_under_data(validator) -> None:
+    repo_root = Path(__file__).parents[2]
+    assert all(resource.startswith("booley/data/") for resource in validator.EXPECTED_RESOURCES)
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    package_data = pyproject["tool"]["setuptools"]["package-data"]["booley"]
+    assert all(pattern.startswith("data/") for pattern in package_data)
+    assert not (repo_root / "src/booley/dev_support/pre-commit-ruff.sh").exists()
