@@ -449,7 +449,7 @@ targets:
 
 
 def test_expression_parameter_fails_security(tmp_path):
-    """Scope-independent violations are properties of the .core itself."""
+    """Expression-typed parameters fail structural .core security validation."""
     _write_core(tmp_path, _EXPRESSION_PARAMETER_CORE)
     (failure,) = _security_report(tmp_path).active_findings
     assert failure.severity is Severity.FAIL

@@ -110,15 +110,13 @@ override it. Untyped files count as `user`. Spell the types exactly as shown:
 
 ### What Doctor rejects in a `.core`
 
-Doctor checks the `.core` files your Targets use against two structural rules:
+Doctor rejects two constructs in the `.core` files your Targets use:
 
 - **No `hooks:` on an fpga Target.** Run an extra step from a `generators:`
   entry or outside the `.core`.
 - **Parameters hold literal values.** A parameter's `datatype` is `bool`,
   `file`, `int`, `real`, or `str`. Booley can't pass an HDL expression such
   as `WIDTH*2` to the EDA tool as a parameter, so write out its value.
-
-Both rules fail Doctor. Each finding names the change to make.
 
 ### Target authoring
 

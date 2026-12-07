@@ -92,9 +92,9 @@ def test_clean_core_passes(tmp_path: Path):
 
     validate_core_any: Any = validate_core
     with pytest.raises(TypeError):
-        validate_core_any(
-            _doc(_CLEAN), core_file=tmp_path / "d.core", project_root=tmp_path, scope=["rtl/*"]
-        )
+        validate_core_any(_doc(_CLEAN), core_file=tmp_path / "d.core", project_root=tmp_path)
+    with pytest.raises(TypeError):
+        validate_core_any(_doc(_CLEAN), core_file=tmp_path / "d.core", scope=["rtl/*"])
     validate_project_cores_any: Any = validate_project_cores
     with pytest.raises(TypeError):
         validate_project_cores_any(tmp_path, scope=["rtl/*"])
@@ -145,7 +145,7 @@ def _target(name: str, **fields: Any) -> dict[str, Any]:
             set(),
             id="fpga-generator",
         ),
-        # An in-sandbox Target hook is only governed by provenance, not the fpga check.
+        # Non-fpga Target hooks are allowed by the fpga_hook structural check.
         pytest.param(
             "sim",
             {

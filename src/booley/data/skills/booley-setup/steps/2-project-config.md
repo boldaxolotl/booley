@@ -500,7 +500,7 @@ For CDC or synchronizer replacement, also verify exact stage count and reset
 semantics, preservation or `dont_touch` intent, applicable timing exceptions,
 and that the selected cell/library data supports the claimed metastability use.
 
-#### Security & confinement
+#### .core security rules
 
 The generated config must pass Booley's structural `.core` validator (`booley
 doctor` runs it). Author within these limits:
