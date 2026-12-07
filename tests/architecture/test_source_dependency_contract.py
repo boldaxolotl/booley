@@ -14,7 +14,10 @@ from booley.flows.sim import record
 from booley.flows.sim.record import codec
 from tests.architecture import booley_contract, import_graph, test_private_name_ratchet
 from tests.architecture import contract as contract_module
-from tests.architecture.booley_contract import BOOLEY_SOURCE_DEPENDENCY_CONTRACT
+from tests.architecture.booley_contract import (
+    BOOLEY_SOURCE_DEPENDENCY_CONTRACT,
+    MCP_SERVER_ADAPTER_MODULES,
+)
 from tests.architecture.contract import evaluate_contract, format_problems
 from tests.architecture.import_graph import (
     Dependency,
@@ -194,7 +197,9 @@ def test_job_and_report_owners_have_no_dependency_path_to_mcp_adapter(
             module = pending.pop()
             if module in visited:
                 continue
-            assert module != "booley.mcp.server", f"{owner} depends on the MCP adapter"
+            assert module not in MCP_SERVER_ADAPTER_MODULES, (
+                f"{owner} depends on the MCP adapter ({module})"
+            )
             visited.add(module)
             pending.extend(edges.get(module, set()) - visited)
 
@@ -509,14 +514,7 @@ def test_health_consumers_reach_shared_health_without_the_doctor_worker(
 
 def test_mcp_server_modules_form_acyclic_layers(production_source: SourceTreeAnalysis) -> None:
     """The six split MCP server modules form strict downward acyclic layers."""
-    layers = {
-        "booley.mcp._subprocess_runner": 0,
-        "booley.mcp._job_dispatch": 1,
-        "booley.mcp._endpoint_dispatch": 2,
-        "booley.mcp._protocol_handlers": 3,
-        "booley.mcp._bootstrap": 4,
-        "booley.mcp.server": 5,
-    }
+    layers = {name: index for index, name in enumerate(MCP_SERVER_ADAPTER_MODULES)}
     present = {module.name for module in production_source.modules}
     missing = sorted(set(layers) - present)
     assert not missing, f"Missing MCP server modules: {missing}"

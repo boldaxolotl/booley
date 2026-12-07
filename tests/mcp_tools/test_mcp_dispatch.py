@@ -1341,8 +1341,8 @@ def test_late_interactive_logging_and_job_completion_keep_the_selected_root(tmp_
     assert "EXIT_CODE: 0" in _text(polled)
     from booley.mcp import _job_dispatch
 
-    # private: every application call passes its caller; only the caller-less path
-    # (used by the unused `_job_dispatch.attach_to_job`) reaches this branch.
+    # private: every application call passes its caller; direct `dispatch_poll`
+    # covers the caller-less fallback branch.
     jobs = _job_dispatch.JobManager(_FakeLifetime())
     callerless = asyncio.run(_job_dispatch.dispatch_poll({"run_id": record.run_id}, jobs))
     assert "EXIT_CODE: 0" in _text(callerless)

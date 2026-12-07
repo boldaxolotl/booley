@@ -597,16 +597,3 @@ async def dispatch_async_job(
         else format_job_running(name, state.run_id, record=state.record, is_flow=is_flow)
     )
     return _running_handoff_content(text, state.run_id)
-
-
-async def attach_to_job(name: str, run_id: str, jobs: JobManager) -> McpToolContent:
-    """Compose an attached live Job after the lifecycle's inline wait."""
-    state = await jobs.poll(run_id, job_inline_wait_seconds())
-    if state.status != "running" or not state.tracked:
-        return _render_job_poll(state, jobs)
-    return _running_handoff_content(
-        format_job_attached(
-            name, run_id, record=state.record, is_flow=jobs.is_flow_endpoint(name)
-        ),
-        run_id,
-    )
