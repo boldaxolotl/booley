@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.boundary import as_str
 from booley.core.timefmt import format_duration
 from booley.runtime.build_metadata import embedded_payload_fingerprint
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
@@ -40,6 +41,8 @@ from booley.runtime.images.build_stamp import (
     resolve_payload_fingerprint,
     resolve_source_updated_at,
     runtime_image_build_stamp,
+    stamp_path,
+    verified_source_checkout_context,
     wheel_embedded_commit,
     wheel_embedded_source_fingerprint,
 )
@@ -83,6 +86,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_IMAGE_PULL_TIMEOUT_S = 7200
+SOURCE_CHECKOUT_ENV = "BOOLEY_SOURCE_CHECKOUT"
 _WHEEL_GLOB = "booley_rtl-*.whl"
 
 
@@ -143,18 +147,30 @@ def _expected_version(booley_root: Path) -> str:
     return booley.__version__
 
 
+def _snapshot_stamp_values(booley_root: Path) -> dict[str, object]:
+    """Read COMMIT and COMMIT_TIME from a snapshot's baked stamp, or ``{}``."""
+    try:
+        source = stamp_path(booley_root).read_text(encoding="utf-8")
+        return stamp_constants(source, {"COMMIT", "COMMIT_TIME"})
+    except (OSError, UnicodeDecodeError, ValueError):
+        return {}
+
+
 def _image_build_metadata_args(booley_root: Path) -> list[str]:
     """Docker build args that make image provenance visible in-container."""
     is_checkout = (booley_root / ".git").exists()
+    stamp = {} if is_checkout else _snapshot_stamp_values(booley_root)
+    stamp_commit = as_str(stamp.get("COMMIT"), "") or ""
+    stamp_time = as_str(stamp.get("COMMIT_TIME"), "") or ""
     values = {
         "BOOLEY_PAYLOAD_FINGERPRINT": (
             resolve_payload_fingerprint(booley_root) or embedded_payload_fingerprint() or "unknown"
         ),
         "BOOLEY_SOURCE_REVISION": (
-            resolve_build_commit(booley_root) if is_checkout else "unknown"
+            resolve_build_commit(booley_root) if is_checkout else (stamp_commit or "unknown")
         ),
         "BOOLEY_SOURCE_UPDATED_AT": (
-            resolve_source_updated_at(booley_root) if is_checkout else "unknown"
+            resolve_source_updated_at(booley_root) if is_checkout else (stamp_time or "unknown")
         ),
         "BOOLEY_VERSION": _expected_version(booley_root),
     }
@@ -858,6 +874,7 @@ def reconcile_host(
     verbose: bool = False,
     capacity_plan: DockerBuildPlan | None = None,
     reporter: ImageBuildReporter | None = None,
+    source_checkout: Path | None = None,
 ) -> LifecycleResult:
     """Plan, prepare, and commit the host chain under the installation's artifact policy."""
     docker = _docker_adapter()
@@ -876,7 +893,11 @@ def reconcile_host(
     if not builds:
         future = ()
     prepared = prepare_convergence(
-        observed, verbose=verbose, future_requests=future, reporter=reporter
+        observed,
+        verbose=verbose,
+        future_requests=future,
+        reporter=reporter,
+        source_checkout=source_checkout,
     )
     try:
         result = commit_convergence(prepared)
@@ -908,20 +929,39 @@ def host_capacity_requests(intent: Intent) -> tuple[DockerBuildRequest, ...]:
     return planned.requests if planned is not None else ()
 
 
+def _resolve_source_checkout_pointer(source_checkout: Path | None) -> Path | None:
+    """Resolve an explicit source-checkout pointer or its environment fallback."""
+    if source_checkout is not None:
+        return source_checkout
+    raw = os.environ.get(SOURCE_CHECKOUT_ENV, "").strip()
+    return Path(raw) if raw else None
+
+
 @contextmanager
-def _verified_source_context(needs_source: bool) -> Iterator[Path | None]:
+def _verified_source_context(
+    needs_source: bool, *, source_checkout: Path | None = None
+) -> Iterator[Path | None]:
     import booley
 
     if not needs_source or booley.version_attribution.origin is not VersionOrigin.DISTRIBUTION:
         yield booley.version_attribution.source_root
         return
+    pointer = _resolve_source_checkout_pointer(source_checkout)
     with ExitStack() as stack:
-        try:
-            root = stack.enter_context(extracted_development_context())
-        except (OSError, ValueError) as error:
-            raise ImageLifecycleError(
-                f"cannot verify the development Sandbox Image build context: {error}"
-            ) from error
+        if pointer is not None:
+            try:
+                root = stack.enter_context(verified_source_checkout_context(pointer))
+            except (OSError, ValueError) as error:
+                raise ImageLifecycleError(
+                    f"cannot verify the candidate Sandbox Image source checkout: {error}"
+                ) from error
+        else:
+            try:
+                root = stack.enter_context(extracted_development_context())
+            except (OSError, ValueError) as error:
+                raise ImageLifecycleError(
+                    f"cannot verify the development Sandbox Image build context: {error}"
+                ) from error
         yield root
 
 
@@ -940,6 +980,7 @@ def prepare_convergence(
     verbose: bool = False,
     future_requests: tuple[DockerBuildRequest, ...] = (),
     reporter: ImageBuildReporter | None = None,
+    source_checkout: Path | None = None,
 ) -> PreparedConvergence:
     """Build and verify candidates while leaving managed tags unchanged."""
     _refuse_unbuildable_wheel(lifecycle_plan)
@@ -960,12 +1001,13 @@ def prepare_convergence(
     import booley
 
     needs_source = any(
-        node.role
+        step.action is PlanAction.BUILD
+        and node.role
         in {ImageRole.RUNTIME_BASE, ImageRole.STANDARD_SUBSTRATE, ImageRole.WHEEL_OVERLAY}
         and node.acquisition_policy is not ArtifactPolicy.VERIFIED_RELEASE_ONLY
-        for node in lifecycle_plan.nodes
+        for node, step in zip(lifecycle_plan.nodes, lifecycle_plan.steps, strict=True)
     )
-    with _verified_source_context(needs_source) as source_root:
+    with _verified_source_context(needs_source, source_checkout=source_checkout) as source_root:
         builder = _transaction_build_adapter(
             lifecycle_plan.project_root,
             docker,

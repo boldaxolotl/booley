@@ -101,9 +101,9 @@ host.
    `qa/shared/qa-host/primary-ids.sh > <run-dir>/evidence/qa-host/before.txt`.
    Record the outer host's `booley --version` in `log.md`.
 2. Make a detached worktree of `<sha>` outside `.worktrees` and the run
-   directory, and build a development wheel from it, as "Building a
-   development wheel" in
-   [CONTRIBUTING.md](../../../docs/internals/CONTRIBUTING.md) says.
+   directory, stamp and build a `BuildProfile.RUNTIME_IMAGE` candidate wheel
+   from it (preserving the 9-character `<short>`), and prepare a clean shallow
+   clone of `<sha>` using absolute paths as QA Host step 1.3 says.
 3. Start the QA Host, or reuse it. Its image tag is the last commit that
    changed the image's inputs, read in the source checkout:
    `git log -1 --format=%h --abbrev=9 -- qa/shared/qa-host ':!*.md'`.
@@ -117,11 +117,14 @@ host.
    - Unless you reuse one, start the container with QA Host step 1.2's
      `docker run` (with the `qa-host-docker` and `qa-host-home` volumes,
      existing or new). Done when `docker exec qa-host docker info` succeeds.
-4. Install the wheel as QA Host step 1.3 says, then update Host Bootstrap:
-   `qa$ booley bootstrap --update` on a reused `qa-host-home` volume, plain
-   `qa$ booley bootstrap` on a new one. A new `qa-host-docker` volume builds
-   the base Sandbox Image from scratch (about 20 minutes); a reused one
-   rebuilds only the changed layers (about 1 minute). Note the time.
+4. Replace `/home/qa/booley-source` and install the wheel as QA Host step 1.3
+   says, then update Host Bootstrap:
+   `qa$ booley bootstrap --update --source-checkout /home/qa/booley-source` on
+   a reused `qa-host-home` volume, or
+   `qa$ booley bootstrap --source-checkout /home/qa/booley-source` on a new
+   one. A new `qa-host-docker` volume builds the base Sandbox Image from
+   scratch (about 20 minutes); a reused one rebuilds only the changed layers
+   (about 1 minute). Note the time.
 
 Worked when `qa$ booley --version` reads `booley <version> (<short>, <date>)`
 and `qa$ booley bootstrap --check-only` reports Host Bootstrap current. A
@@ -177,13 +180,15 @@ egress_allowlist = ["github.com"]
 Then, in `$QA_PROJECT`:
 
 ```sh
-qa$ booley init
+qa$ BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley init
 qa$ umask 077; mkdir -p ~/scratch; booley session up > ~/scratch/session-up.txt 2>&1
 qa$ grep -v 'pair a browser' ~/scratch/session-up.txt
 ```
 
-`booley init` builds the Project's Sandbox Image (about 4 minutes); note its
-time.
+`booley init` builds the Project's `booley-sandbox-riscv` Sandbox Image (about
+4 minutes), which requires `BOOLEY_SOURCE_CHECKOUT` for its planned build
+steps; note its time. Egress-only `booley bootstrap` refreshes reuse
+`booley-sandbox` without a source pointer.
 
 Worked when the filtered output shows `Sandbox ready: <name>` and
 `T3 Code relay: 127.0.0.1:<port>` with `<port>` in 3780-3784, and the
@@ -393,10 +398,10 @@ gap in `log.md` the first time you meet it.
    egress.
 4. `qa$ rm -rf $QA_PROJECT`, and remove any link files left in
    `/home/qa/scratch/` and `<run-dir>/scratch/`.
-5. Remove the candidate wheel, inside the QA Host
-   (`qa$ rm /home/qa/<wheel-file>`) and on the outer host, and its detached
-   worktree. The candidate stays installed in the QA Host; the next run
-   replaces it.
+5. Remove the candidate wheel and source checkout inside the QA Host
+   (`qa$ rm -rf /home/qa/<wheel-file> /home/qa/booley-source`) and on the outer
+   host, along with the detached worktree and shallow clone. The candidate
+   stays installed in the QA Host; the next run replaces it.
 6. `docker rm -f qa-host`. Keep its volumes and image for the next run.
 7. Save `qa/shared/qa-host/primary-ids.sh` output to
    `<run-dir>/evidence/qa-host/after.txt` and `diff` it with `before.txt`

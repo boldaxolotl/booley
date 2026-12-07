@@ -33,7 +33,9 @@ from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path, PurePosixPath
 
+from booley.core.checkout_role import is_booley_source_checkout
 from booley.runtime import platform_paths
+from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.images._stamp_primitives import files_fingerprint, stamp_constants
 from booley.runtime.images.packaged_docs import (
     CHANGELOG_SOURCE,
@@ -484,7 +486,9 @@ def extracted_development_context() -> Iterator[Path]:
     if DEVELOPMENT_CONTEXT_SHA256 == "" and not embedded_official_release():
         raise ValueError(
             "wheel has a runtime-image-style stamp without development context. "
-            "From a complete source checkout, run "
+            "Pass --source-checkout <path> to `booley bootstrap` or set "
+            "BOOLEY_SOURCE_CHECKOUT=<path> to a clean matching Booley checkout. "
+            "Alternatively, from a complete source checkout, run "
             "python3 -P .github/scripts/build_development_wheel.py. The script uses "
             "write_build_stamp(root, profile=BuildProfile.DEVELOPMENT_WHEEL), then "
             "python3 -P -m build --wheel with fresh output staging, and removes "
@@ -548,3 +552,150 @@ def development_wheel_build_stamp(checkout: Path) -> Iterator[str]:
         if not commit:
             raise ValueError("cannot resolve source revision/commit while stamping")
         yield commit
+
+
+def _embedded_stamp_identity() -> tuple[Path, str, str]:
+    """Read and validate COMMIT and PAYLOAD_FINGERPRINT from the installed stamp."""
+    stamp_source = Path(__file__).resolve().parents[2] / "_build_commit.py"
+    try:
+        source = stamp_source.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"installed wheel has no readable build stamp: {exc}") from exc
+    try:
+        values = stamp_constants(source, {"COMMIT", "PAYLOAD_FINGERPRINT"})
+    except ValueError as exc:
+        raise ValueError("installed wheel has an invalid build stamp") from exc
+    commit = values.get("COMMIT")
+    payload = values.get("PAYLOAD_FINGERPRINT")
+    if not isinstance(commit, str) or not commit:
+        raise ValueError("installed wheel build stamp is missing COMMIT")
+    if commit.endswith("+dirty"):
+        raise ValueError(f"installed wheel build stamp is dirty: {commit}")
+    if not _is_sha256(payload) or not isinstance(payload, str):
+        raise ValueError("installed wheel build stamp has an invalid PAYLOAD_FINGERPRINT")
+    return stamp_source, commit, payload
+
+
+def _strict_git_output(root: Path, *args: str, timeout: int = _GIT_TIMEOUT_S) -> str:
+    """Run ``git -C <root> <args>`` with a clean Git environment, failing closed."""
+    try:
+        result = platform_paths.run_captured_bounded(
+            ["git", "-C", str(root), *args],
+            timeout=timeout,
+            env=inherited_git_environment(),
+            errors="strict",
+        )
+    except (subprocess.SubprocessError, OSError) as exc:
+        raise ValueError(f"git command failed for {root}: {exc}") from exc
+    if result.returncode != 0:
+        detail = result.stderr.strip() or f"exit {result.returncode}"
+        raise ValueError(f"git {' '.join(args)} failed for {root}: {detail}")
+    return result.stdout
+
+
+def _is_commit_prefix(value: str) -> bool:
+    return 7 <= len(value) <= 40 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _verify_clean_checkout_commit(checkout: Path, expected_commit: str) -> tuple[Path, str]:
+    """Verify *checkout* is a clean Booley Git root matching *expected_commit*."""
+    if not checkout.is_dir():
+        raise ValueError(f"source checkout is not a directory: {checkout}")
+    resolved = checkout.resolve(strict=True)
+    if not is_booley_source_checkout(resolved):
+        raise ValueError(f"path is not a Booley source checkout: {resolved}")
+    git_marker = resolved / ".git"
+    if not git_marker.exists():
+        raise ValueError(f"source checkout is not a git repository root: {resolved}")
+    rev_lines = _strict_git_output(
+        resolved, "rev-parse", "--show-toplevel", "--absolute-git-dir"
+    ).splitlines()
+    if len(rev_lines) != 2:
+        raise ValueError(f"unexpected git rev-parse output for {resolved}")
+    toplevel, abs_git_dir = rev_lines[0].strip(), rev_lines[1].strip()
+    resolved_git_dir = _strict_git_output(
+        resolved, "rev-parse", "--resolve-git-dir", str(git_marker)
+    ).strip()
+    if not platform_paths.same_host_path(toplevel, resolved) or not platform_paths.same_host_path(
+        abs_git_dir, resolved_git_dir
+    ):
+        raise ValueError(f"source checkout is not a top-level git checkout root: {resolved}")
+    if _strict_git_output(resolved, "status", "--porcelain", "--untracked-files=all").strip():
+        raise ValueError(
+            f"source checkout is dirty (uncommitted or untracked changes): {resolved}"
+        )
+    full_head = _strict_git_output(resolved, "rev-parse", "--verify", "HEAD").strip()
+    short_head = _strict_git_output(resolved, "rev-parse", "--short", "HEAD").strip()
+    if not (
+        short_head == expected_commit
+        or (_is_commit_prefix(expected_commit) and full_head.startswith(expected_commit))
+    ):
+        raise ValueError(
+            f"source checkout commit {short_head} ({full_head[:12]}) does not match "
+            f"installed wheel commit {expected_commit}"
+        )
+    return resolved, full_head
+
+
+def _extract_snapshot_archive(archive_path: Path, destination: Path) -> None:
+    """Safely extract regular files and directories from a ``git archive`` tar."""
+    with tarfile.open(archive_path, mode="r") as archive:
+        for member in archive.getmembers():
+            name = member.name.rstrip("/")
+            pure = PurePosixPath(name)
+            if (
+                not name
+                or name in {".", ".."}
+                or "\\" in name
+                or pure.is_absolute()
+                or ".." in pure.parts
+                or pure.as_posix() != name
+            ):
+                raise ValueError(f"unsafe snapshot archive member: {member.name!r}")
+            target = destination.joinpath(*pure.parts)
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isfile():
+                raise ValueError(f"unsafe non-regular snapshot archive member: {member.name!r}")
+            source = archive.extractfile(member)
+            if source is None:
+                raise ValueError(f"could not read snapshot archive member: {member.name!r}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with source, target.open("wb") as output:
+                shutil.copyfileobj(source, output)
+            target.chmod(0o755 if member.mode & 0o111 else 0o644)
+
+
+def _export_commit_snapshot(checkout: Path, commit: str, destination: Path) -> None:
+    """Export *commit* from *checkout* into *destination* without mutating *checkout*."""
+    archive_path = destination.parent / "snapshot.tar"
+    destination.mkdir(parents=True, exist_ok=True)
+    try:
+        _strict_git_output(
+            checkout, "archive", "--format=tar", "--output", str(archive_path), commit, timeout=60
+        )
+        _extract_snapshot_archive(archive_path, destination)
+    finally:
+        archive_path.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def verified_source_checkout_context(checkout: Path) -> Iterator[Path]:
+    """Yield a clean verified snapshot of *checkout* matching the installed wheel stamp."""
+    stamp_source, expected_commit, expected_payload = _embedded_stamp_identity()
+    resolved, full_head = _verify_clean_checkout_commit(checkout, expected_commit)
+    with tempfile.TemporaryDirectory(prefix="booley-image-source-") as temporary:
+        snapshot = Path(temporary) / "source"
+        _export_commit_snapshot(resolved, full_head, snapshot)
+        actual_payload = resolve_payload_fingerprint(snapshot)
+        if actual_payload != expected_payload:
+            raise ValueError(
+                f"source checkout payload fingerprint {actual_payload or 'missing'} does not match "
+                f"installed wheel {expected_payload}"
+            )
+        _render_packaged_copies(snapshot)
+        target_stamp = stamp_path(snapshot)
+        target_stamp.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(stamp_source, target_stamp)
+        yield snapshot
