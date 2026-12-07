@@ -94,7 +94,6 @@ def test_second_project_initialization_changes_nothing(project: Path) -> None:
     assert [(result.name, result.status) for result in second if result.status != "current"] == [
         ("agent_config", "skip"),
         ("stealth_excludes", "ok"),
-        ("git_hooks", "skip"),
         ("line_endings", "ok"),
         ("guidance_links", "ok"),
     ]

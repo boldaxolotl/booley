@@ -29,8 +29,8 @@ from tests.git_command_fake import GitCommandFake, with_stdout
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.dev_support import pre_push_hook
-from booley.dev_support.pre_push_hook import main
+from booley.commit_policy import pre_push_hook
+from booley.commit_policy.pre_push_hook import main
 
 _ZERO_SHA = "0" * 40
 

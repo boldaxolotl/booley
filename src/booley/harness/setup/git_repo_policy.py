@@ -1,14 +1,12 @@
-"""Git commit-msg hook generation and installation for ``booley init``.
+"""Line-ending and worktree Git policy steps for ``booley init``.
 
-Extracted from ``init_cmd.py`` (Single Responsibility): the ``git_hooks`` step
-installs the leak guard into the project-agnostic ``.booley/`` repo. The
-``project_git_hooks`` step lives in ``project_git_hook_reconcile``.
-``.booley/hooks/`` remains reserved for Project-authored lifecycle hooks.
-Steps are named by their
-record key, never by a display number — the banner numbers are allocated at
-print time from the steps that actually run (see :meth:`InitContext.step_banner`),
-so a hardcoded display number in a comment drifts the moment a step is
-added or skipped (fpu F-12).
+Extracted from ``init_cmd.py`` (Single Responsibility): reconciles Project line
+endings and worktree Git configuration (``gc.worktreePruneExpire``,
+``worktree.useRelativePaths``). The ``project_git_hooks`` step lives in
+``project_git_hook_reconcile``. Steps are named by their record key, never by a
+display number — the banner numbers are allocated at print time from the steps
+that actually run (see :meth:`InitContext.step_banner`), so a hardcoded display
+number in a comment drifts the moment a step is added or skipped (fpu F-12).
 
 It never imports back from ``init_cmd``.
 """
@@ -36,12 +34,6 @@ from booley.harness.setup.line_endings import (
     line_ending_repository_display,
     reconcile_project_line_endings,
 )
-
-
-def _step_git_hooks(ctx: InitContext) -> None:
-    """Embedded Booley source checkouts are retired; Project hooks reconcile separately."""
-    ctx.record("git_hooks", "skip", "Project policy bundle is reconciled separately")
-
 
 _OBSERVATION_MESSAGES = {
     LineEndingObservationCode.CRLF_MISMATCH: (

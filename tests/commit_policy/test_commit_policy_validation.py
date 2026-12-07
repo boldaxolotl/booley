@@ -1,5 +1,8 @@
 """Behavior and identity contracts for the shared commit-policy owner."""
 
+from __future__ import annotations
+
+import importlib
 from pathlib import Path
 
 import pytest
@@ -88,3 +91,12 @@ def test_bundle_import_falls_back_to_flat_commit_policy_module(
     # The flat module's cap of one body line is what the bundled copy enforces.
     assert bundled.body_length_errors("Update ALU\n\none\ntwo\n")
     assert bundled.body_length_errors("Update ALU\n\none\n") == []
+
+
+@pytest.mark.parametrize(
+    "module_name", ["commit_msg_utils", "validate_commit_msg", "commit_msg_hook", "pre_push_hook"]
+)
+def test_stealth_hook_modules_live_in_commit_policy_package(module_name: str) -> None:
+    module = importlib.import_module(f"booley.commit_policy.{module_name}")
+    assert module.__file__ is not None and policy.__file__ is not None
+    assert Path(module.__file__).resolve().parent == Path(policy.__file__).resolve().parent
