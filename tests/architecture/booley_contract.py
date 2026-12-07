@@ -42,9 +42,10 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   manifests, publication, and the decision that a store is a Trace Artifact.
 - Simulation Record storage (D31): callers use the public `booley.flows.sim.record` package
   (`authenticate_work_item()`, `collect_pre_sim_firings()`), which
-  return immutable results and hide store layout and recovery. Only the coordinator and the
-  inspection module touch the store; an AST check keeps `SimulationRecordStore`,
-  `SimulationRecordRecovery`, `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
+  return immutable results and hide store layout and recovery. Only the coordinator, the
+  inspection module, and the dedicated `bundle_store` touch the store; an AST check keeps
+  `SimulationRecordStore`, `SimulatorBundleStore`, `SimulationRecordRecovery`,
+  `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
 - Commit policy and Feedback (D32-D34): `booley.commit_policy` is the one commit-policy
   implementation, Project Git hook modules included; `booley.dev_support` keeps only contributor
   and CI helpers. Feedback renders reports from an `Environment` value the commands build, so it
@@ -222,7 +223,11 @@ DIRECTION_RULES = (
     DirectionRule(
         "D31",
         (prefix("booley"),),
-        (exact("booley.flows.sim.record.store"), exact("booley.flows.sim.record.inspection")),
+        (
+            exact("booley.flows.sim.record.store"),
+            exact("booley.flows.sim.record.bundle_store"),
+            exact("booley.flows.sim.record.inspection"),
+        ),
         "Simulation Record durable storage is private implementation behind the "
         "public Simulation Record interface",
     ),
@@ -474,6 +479,13 @@ DIRECTION_RULES = (
 )
 
 COMPOSITION_PERMISSIONS = (
+    CompositionPermission(
+        "C15",
+        "D31",
+        "booley.flows.sim.record.store",
+        "booley.flows.sim.record.bundle_store",
+        "Legacy Simulation Record store delegates bundle and attempt storage to the dedicated bundle store.",
+    ),
     CompositionPermission(
         "C10",
         "D31",
