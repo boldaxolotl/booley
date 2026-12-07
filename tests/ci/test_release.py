@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -946,30 +947,19 @@ class _Publisher(NamedTuple):
     gh: PathToolFake
 
 
-def _graphql_script(
-    *,
-    digest_issues: list[dict[str, Any]] | None = None,
-    release_prs: list[dict[str, Any]] | None = None,
-    docs_postreview_prs: list[dict[str, Any]] | None = None,
-) -> str:
-    data = json.dumps(
-        {
-            "issues": digest_issues or [],
-            "releases": release_prs or [],
-            "prs": docs_postreview_prs or [],
-        }
-    )
+def _graphql_script(docs_postreview_prs: list[dict[str, Any]] | None = None) -> str:
+    data = json.dumps(docs_postreview_prs or [])
     return (
         "import json\n"
-        f"fixtures = json.loads({data!r})\n"
+        f"prs = json.loads({data!r})\n"
         "q = json.loads(text)['query']\n"
         "page = {'hasNextPage': False, 'endCursor': None}\n"
         "if 'docs-postreview-digest' in q:\n"
-        "    rep = {'issues': {'nodes': fixtures['issues'], 'pageInfo': page}}\n"
+        "    rep = {'issues': {'nodes': [], 'pageInfo': page}}\n"
         "elif '\"release\"' in q:\n"
-        "    rep = {'pullRequests': {'nodes': fixtures['releases'], 'pageInfo': page}}\n"
+        "    rep = {'pullRequests': {'nodes': [], 'pageInfo': page}}\n"
         "else:\n"
-        "    rep = {'pullRequests': {'nodes': fixtures['prs'], 'pageInfo': page}}\n"
+        "    rep = {'pullRequests': {'nodes': prs, 'pageInfo': page}}\n"
         "stdout = json.dumps({'data': {'repository': rep}})\n"
     )
 
@@ -982,9 +972,6 @@ def _publisher(
     issues: str = "[]",
     pr_code: int = 0,
     term: str = _TERM,
-    docs_postreview_prs: list[dict[str, Any]] | None = None,
-    digest_issues: list[dict[str, Any]] | None = None,
-    release_prs: list[dict[str, Any]] | None = None,
 ) -> _Publisher:
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -1002,16 +989,7 @@ def _publisher(
     git(repo, "push", "-q", "origin", "main")
     commit_files(repo, {"released.txt": "release\n"})
     gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
-    gh.answer(
-        "api",
-        "graphql",
-        reads_input=True,
-        script=_graphql_script(
-            digest_issues=digest_issues,
-            release_prs=release_prs,
-            docs_postreview_prs=docs_postreview_prs,
-        ),
-    )
+    gh.answer("api", "graphql", reads_input=True, script=_graphql_script())
     gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code, reads_input=True)
     gh.answer("issue", "list", stdout=issues)
     gh.answer("issue", "create", stdout=f"{_NEW_URL}\n", reads_input=True)
@@ -1052,9 +1030,14 @@ def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_e
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     publisher = _publisher(tmp_path, monkeypatch)
-    git(publisher.repo, "checkout", "-b", "doc-pr", "HEAD~1")
+    commit_files(publisher.repo, {"docs/user/USAGE.md": "# Usage\n\n## Commands\n"})
+    git(publisher.repo, "checkout", "-b", "doc-pr", "HEAD")
     commit_files(
-        publisher.repo, {"docs/internals/ARCHITECTURE.md": "# Architecture\n\nUpdated.\n"}
+        publisher.repo,
+        {
+            "docs/internals/ARCHITECTURE.md": "# Architecture\n\nUpdated.\n",
+            "docs/user/USAGE.md": "# Usage\n\n## Commands\n\nUpdated.\n",
+        },
     )
     git(publisher.repo, "checkout", "main")
     git(publisher.repo, "merge", "--no-ff", "doc-pr", "-m", "Merge pull request #42")
@@ -1069,13 +1052,33 @@ def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_e
     publisher.gh.rules[0]["script"] = _graphql_script(docs_postreview_prs=[pr_record])
     publisher.gh.save()
 
+    real_git = shutil.which("git")
+    assert real_git is not None
+    git_spy = PathToolFake.install(tmp_path / "git-spy", "git", monkeypatch)
+    git_spy.answer(
+        script=(
+            "import subprocess\n"
+            f"res = subprocess.run([{real_git!r}, *args], capture_output=True)\n"
+            "stdout = res.stdout.decode('utf-8', errors='replace')\n"
+            "stderr = res.stderr.decode('utf-8', errors='replace')\n"
+            "returncode = res.returncode\n"
+        )
+    )
+
     result = _open_release_pr(publisher, cutoff="2026-11-16T06:00:00Z")
+    git_calls = git_spy.calls()
 
     assert result.returncode == 0, result.stderr
     head = git(publisher.repo, "rev-parse", "HEAD")
     assert git(publisher.origin, "rev-parse", _RELEASE_REF) == head
     calls = publisher.gh.calls()
-    assert not any("BOOLEY_LEAK_GUARD_KEY_B64" in c.env for c in calls)
+    # Exclude `git -C <repo> ...` invoked inside the confidential-content scanner itself.
+    tool_git_calls = [c for c in git_calls if c.args and c.args[0] != "-C"]
+    assert {"merge-base", "diff", "show", "rev-parse"} <= {c.args[0] for c in tool_git_calls}
+    assert any("push" in c.args for c in tool_git_calls)
+    for tool_call in [*calls, *tool_git_calls]:
+        assert "BOOLEY_LEAK_GUARD_KEY_B64" not in tool_call.env
+        assert "BOOLEY_LEAK_GUARD_KEY_DIR" not in tool_call.env
     (call,) = [c for c in calls if c.args[:2] == ["pr", "create"]]
     assert _option(call.args, "--head") == "release/1.2.3"
     assert _option(call.args, "--base") == "main"
@@ -1086,6 +1089,7 @@ def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_e
     assert "<!-- docs-postreview cutoff=2026-11-16T06:00:00Z -->" in call.input
     assert "#### #42 Document architecture update" in call.input
     assert "- `docs/internals/ARCHITECTURE.md`: `default`" in call.input
+    assert "- `docs/user/USAGE.md`: `default`" in call.input
     assert "- [ ] reviewed" in call.input
     assert "- [ ] needed edits" in call.input
     assert "### Edit rate" in call.input

@@ -26,6 +26,7 @@ _RELEASE2_CUTOFF = "2026-11-23T06:00:00Z"
 
 
 def _postreview() -> Any:
+    # Deferred import so red-proof runs against base fail each criterion test rather than collection.
     try:
         return importlib.import_module("release_docs_postreview")
     except ModuleNotFoundError as exc:
@@ -48,8 +49,23 @@ def _issue(number: int, state: str, body: str) -> dict[str, Any]:
     return {"number": number, "state": state, "body": body}
 
 
-def _release_pr(number: int, state: str, body: str) -> dict[str, Any]:
-    return {"number": number, "state": state, "body": body}
+def _release_pr(
+    number: int,
+    state: str,
+    body: str,
+    *,
+    author: str | None = "booley-release",
+    head_ref: str = "release/1.2.3",
+    head_repo: str | None = "o/r",
+) -> dict[str, Any]:
+    return {
+        "number": number,
+        "state": state,
+        "body": body,
+        "author": {"login": author} if author is not None else None,
+        "headRefName": head_ref,
+        "headRepository": {"nameWithOwner": head_repo} if head_repo is not None else None,
+    }
 
 
 def _digest_body(cutoff: str, entries: list[tuple[int, str, str, str]]) -> str:
@@ -273,6 +289,24 @@ def test_closed_unmerged_release_pr_and_regression_cutoff_handling() -> None:
     with pytest.raises(mod.PostReviewError, match="earlier than previous cut-off"):
         mod.build_section(gh_reg, _DEFAULT, "o/r", mod.parse_cutoff(_RELEASE1_CUTOFF))
 
+    untrusted = [
+        _release_pr(20, "MERGED", _release_body(_RELEASE2_CUTOFF, []), author="contributor"),
+        _release_pr(
+            21, "MERGED", "<!-- docs-postreview cutoff=broken -->", head_ref="codex/issue-6004"
+        ),
+        _release_pr(
+            22, "MERGED", _release_body(_RELEASE2_CUTOFF, []), head_ref="release/not-a-version"
+        ),
+        _release_pr(23, "MERGED", _release_body(_RELEASE2_CUTOFF, []), head_repo="fork/r"),
+    ]
+    gh_untrusted = FakeGh(
+        prs=[[_pr(3, "2026-11-10T00:00:00Z")]], issues=digests, releases=untrusted
+    )
+    trusted_sec = mod.build_section(
+        gh_untrusted, _DEFAULT, "o/r", mod.parse_cutoff(_RELEASE1_CUTOFF)
+    )
+    assert "#### #3 " in trusted_sec
+
 
 @pytest.mark.parametrize(
     ("issues", "expected"),
@@ -353,6 +387,8 @@ def test_edit_rate_reads_closed_digests_and_merged_releases() -> None:
                 "<!-- docs-postreview-entry pr=1 kinds=a -->\n", ""
             ),
         ),
+        ("pull_request", "### Added\n\n- Entry\n\n## Docs post-review\n\nNo marker left.\n"),
+        ("pull_request", "<!-- docs-postreview cutoff=2026-02-30T00:00:00Z -->"),
     ],
     ids=[
         "bad-digest",
@@ -362,12 +398,39 @@ def test_edit_rate_reads_closed_digests_and_merged_releases() -> None:
         "missing-box",
         "bad-kinds",
         "orphan-box",
+        "heading-without-cutoff",
+        "invalid-calendar-date",
     ],
 )
 def test_parse_record_rejects_malformed_markers(kind: str, body: str) -> None:
     mod = _postreview()
+    state = "CLOSED" if kind == "issue" else "MERGED"
     with pytest.raises(mod.PostReviewError, match="#7"):
-        mod.parse_record({"number": 7, "state": "MERGED", "body": body}, kind=kind)
+        mod.parse_record({"number": 7, "state": state, "body": body}, kind=kind)
+
+
+def test_parse_record_scopes_release_pr_to_section_and_validates_state() -> None:
+    mod = _postreview()
+    body = _release_body(
+        _RELEASE1_CUTOFF,
+        [(1, "default", "x", " ")],
+        prefix="### Changed\n\n- Quote `<!-- docs-postreview cutoff=example -->` in changelog.\n\n",
+    )
+    record = mod.parse_record({"number": 7, "state": "MERGED", "body": body}, kind="pull_request")
+    assert record is not None
+    assert record.settled is True
+    assert record.cutoff == datetime(2026, 11, 16, 6, 0, 0, tzinfo=UTC)
+    assert len(record.entries) == 1
+
+    with pytest.raises(mod.PostReviewError, match="issue state"):
+        mod.parse_record({"number": 7, "body": _digest_body(_DIGEST_CUTOFF, [])}, kind="issue")
+    with pytest.raises(mod.PostReviewError, match="unexpected state"):
+        mod.parse_record(
+            {"number": 7, "state": "MERGED", "body": _digest_body(_DIGEST_CUTOFF, [])},
+            kind="issue",
+        )
+    with pytest.raises(mod.PostReviewError, match="unexpected state"):
+        mod.parse_record({"number": 7, "state": "DRAFT", "body": body}, kind="pull_request")
 
 
 @pytest.mark.parametrize(
@@ -376,9 +439,20 @@ def test_parse_record_rejects_malformed_markers(kind: str, body: str) -> None:
         "not json",
         '{"errors": [{"message": "rate limited"}]}',
         '{"data": null}',
-        '{"data": {"repository": {"pullRequests": {"nodes": 1}}}}',
+        '{"data": {"repository": {"issues": {"nodes": 1}}}}',
+        '{"data": {"repository": {"issues": {"nodes": [], "pageInfo": {"endCursor": null}}}}}',
+        '{"data": {"repository": {"issues": {"nodes": [], "pageInfo": {"hasNextPage": "true", "endCursor": "c1"}}}}}',
+        '{"data": {"repository": {"issues": {"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": ""}}}}}',
     ],
-    ids=["not-json", "graphql-errors", "null-data", "bad-nodes"],
+    ids=[
+        "not-json",
+        "graphql-errors",
+        "null-data",
+        "bad-nodes",
+        "missing-has-next-page",
+        "non-bool-has-next-page",
+        "empty-end-cursor",
+    ],
 )
 def test_malformed_graphql_response_and_paging_bound_fail(response: str) -> None:
     mod = _postreview()
@@ -432,14 +506,15 @@ def test_default_classifier_strips_leak_guard_keys_from_git(
     monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(tmp_path / "keys"))
     fake_git = PathToolFake.install(tmp_path / "bin", "git", monkeypatch)
     fake_git.answer("merge-base", stdout="abc123\n")
-    fake_git.answer("diff", stdout="M\0docs/internals/ARCHITECTURE.md\0")
-    fake_git.answer("show", stdout="# Architecture\n")
+    fake_git.answer("diff", stdout="M\0docs/user/USAGE.md\0")
+    fake_git.answer("show", stdout="# Usage\n\n## Commands\n")
 
     result = mod.default_classifier(tmp_path, env=release_github._child_env())("def456")
 
     assert result["class"] == "postreview"
     calls = fake_git.calls()
-    assert len(calls) >= 2
+    subcommands = {c.args[0] for c in calls if c.args}
+    assert {"merge-base", "diff", "show"} <= subcommands
     for call in calls:
         assert "BOOLEY_LEAK_GUARD_KEY_B64" not in call.env
         assert "BOOLEY_LEAK_GUARD_KEY_DIR" not in call.env

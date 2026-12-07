@@ -19,10 +19,22 @@ from typing import Any
 
 from doc_change_class import ClassifierError, Rules, classify, load_rules
 
-from booley.core.boundary import require_dict, require_int, require_list, require_str
+from booley.core.boundary import (
+    require_bool_value,
+    require_dict,
+    require_int,
+    require_list,
+    require_str,
+    require_str_value,
+)
 from booley.core.timefmt import parse_timestamp, rfc3339_from_datetime
+from booley.runtime.changelog import parse_stable_version
 
 MAX_PAGES = 100  # 100 nodes per page: far above any real count, so a loop cannot run away
+_RELEASE_APP_LOGINS = frozenset({"booley-release", "booley-release[bot]"})
+_ISSUE_STATES = frozenset({"OPEN", "CLOSED"})
+_PR_STATES = frozenset({"OPEN", "CLOSED", "MERGED"})
+_SECTION_HEADING = re.compile(r"^## Docs post-review$", re.MULTILINE)
 _CUTOFF = re.compile(
     r"<!-- docs-postreview(?:-digest)? cutoff=(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) -->"
 )
@@ -56,7 +68,14 @@ query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: MERGED, labels: ["release"], baseRefName: "main", first: 100,
         after: $cursor, orderBy: {field: CREATED_AT, direction: ASC}) {
-      nodes { number state body }
+      nodes {
+        number
+        state
+        body
+        author { login }
+        headRefName
+        headRepository { nameWithOwner }
+      }
       pageInfo { hasNextPage endCursor }
     }
   }
@@ -136,9 +155,12 @@ def _nodes(gh: Gh, repo: str, query: str, field: str) -> list[dict[str, Any]]:
                 for n in require_list(connection.get("nodes"))
             ]
             page = require_dict(connection.get("pageInfo"), field="pageInfo")
-            more, cursor = page.get("hasNextPage") is True, page.get("endCursor")
-            if more and not isinstance(cursor, str):
-                raise ValueError("pageInfo.endCursor must be a string while hasNextPage")
+            more = require_bool_value(page.get("hasNextPage"), field="pageInfo.hasNextPage")
+            cursor = (
+                require_str_value(page.get("endCursor"), field="pageInfo.endCursor")
+                if more
+                else None
+            )
         except ValueError as error:
             raise PostReviewError(f"unreadable GitHub {field} response: {error}") from error
         if not more:
@@ -169,6 +191,38 @@ def _parse_entries(section: str, bad: Callable[[str], PostReviewError]) -> tuple
     return tuple(entries)
 
 
+def _require_state(node: dict[str, Any], *, kind: str) -> str:
+    label = "issue" if kind == "issue" else "pull request"
+    allowed = _ISSUE_STATES if kind == "issue" else _PR_STATES
+    try:
+        state = require_str_value(node.get("state"), field=f"{label} state")
+    except ValueError as error:
+        raise PostReviewError(f"unreadable {label} node: {error}") from error
+    if state not in allowed:
+        raise PostReviewError(f"unreadable {label} node: unexpected state {state!r}")
+    return state
+
+
+def _is_trusted_release_pr(node: dict[str, Any], repo: str) -> bool:
+    """True when *node* is a release PR opened by the release App from *repo*."""
+    author = node.get("author")
+    login = author.get("login") if isinstance(author, dict) else None
+    if login not in _RELEASE_APP_LOGINS:
+        return False
+    head_repo = node.get("headRepository")
+    head_name = head_repo.get("nameWithOwner") if isinstance(head_repo, dict) else None
+    if not isinstance(head_name, str) or head_name.casefold() != repo.casefold():
+        return False
+    head_ref = node.get("headRefName")
+    if not isinstance(head_ref, str) or not head_ref.startswith("release/"):
+        return False
+    try:
+        parse_stable_version(head_ref.removeprefix("release/"))
+    except ValueError:
+        return False
+    return True
+
+
 def parse_record(node: dict[str, Any], *, kind: str) -> PostReviewRecord | None:
     """Read an earlier digest issue or release PR; return None for pre-#6004 release PRs."""
     label = "issue" if kind == "issue" else "pull request"
@@ -176,15 +230,21 @@ def parse_record(node: dict[str, Any], *, kind: str) -> PostReviewRecord | None:
         number = require_int(node.get("number"), field=f"{label} number")
     except ValueError as error:
         raise PostReviewError(f"unreadable {label} node: {error}") from error
+    state = _require_state(node, kind=kind)
     body = str(node.get("body") or "").replace("\r\n", "\n").replace("\r", "\n")
 
     def bad(message: str) -> PostReviewError:
         return PostReviewError(f"{label} #{number}: {message}")
 
-    if kind == "pull_request" and "<!-- docs-postreview" not in body:
-        return None
-    cutoffs = list(_CUTOFF.finditer(body))
-    raw_cutoffs = body.count("<!-- docs-postreview cutoff=") + body.count(
+    if kind == "pull_request":
+        headings = list(_SECTION_HEADING.finditer(body))
+        if not headings and "<!-- docs-postreview" not in body:
+            return None
+        scope = body[headings[-1].end() :] if headings else body
+    else:
+        scope = body
+    cutoffs = list(_CUTOFF.finditer(scope))
+    raw_cutoffs = scope.count("<!-- docs-postreview cutoff=") + scope.count(
         "<!-- docs-postreview-digest cutoff="
     )
     if len(cutoffs) == 0:
@@ -192,12 +252,16 @@ def parse_record(node: dict[str, Any], *, kind: str) -> PostReviewRecord | None:
     if len(cutoffs) > 1 or len(cutoffs) != raw_cutoffs:
         raise bad("multiple or malformed docs post-review cut-off markers")
     cutoff_match = cutoffs[0]
-    before = body[: cutoff_match.start()]
+    before = scope[: cutoff_match.start()]
     if "<!-- docs-postreview-entry" in before or "<!-- docs-postreview-digest-entry" in before:
         raise bad("an entry marker appears before the cut-off marker")
-    entries = _parse_entries(body[cutoff_match.end() :], bad)
-    settled = node.get("state") == ("CLOSED" if kind == "issue" else "MERGED")
-    return PostReviewRecord(kind, number, settled, parse_timestamp(cutoff_match.group(1)), entries)
+    entries = _parse_entries(scope[cutoff_match.end() :], bad)
+    try:
+        cutoff_dt = parse_timestamp(cutoff_match.group(1))
+    except ValueError as error:
+        raise bad(f"invalid docs post-review cut-off timestamp: {error}") from error
+    settled = state == ("CLOSED" if kind == "issue" else "MERGED")
+    return PostReviewRecord(kind, number, settled, cutoff_dt, entries)
 
 
 def edit_rates(records: list[PostReviewRecord]) -> dict[str, tuple[int, int]]:
@@ -347,12 +411,14 @@ def build_section(gh: Gh, classify_pr: ClassifyPr, repo: str, cutoff: datetime) 
         for node in _nodes(gh, repo, _ISSUE_QUERY, "issues")
         if (record := parse_record(node, kind="issue")) is not None
     ]
-    releases = [
-        record
-        for node in _nodes(gh, repo, _RELEASE_PR_QUERY, "pullRequests")
-        if node.get("state") == "MERGED"
-        and (record := parse_record(node, kind="pull_request")) is not None
-    ]
+    releases: list[PostReviewRecord] = []
+    for node in _nodes(gh, repo, _RELEASE_PR_QUERY, "pullRequests"):
+        if _require_state(node, kind="pull_request") != "MERGED":
+            continue
+        if not _is_trusted_release_pr(node, repo):
+            continue
+        if (record := parse_record(node, kind="pull_request")) is not None:
+            releases.append(record)
     previous = (
         max(r.cutoff for r in releases)
         if releases
