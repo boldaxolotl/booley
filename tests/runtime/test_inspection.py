@@ -25,18 +25,13 @@ from booley.eda.provisioning.licensing.flexnet_docker import (
     resources_for_session,
 )
 from booley.harness import doctor
-from booley.runtime import (
-    auth_token,
-    inspection,
-    license_relay,
-    session_admission,
-    session_runtime,
-)
-from booley.runtime import devcontainer as dc
+from booley.runtime import auth_token
 from booley.runtime import host_docker as idk
-from booley.runtime import session_issuance as runtime_spec
 from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import inspection, license_relay, session_admission, session_runtime
+from booley.runtime.session import session_issuance as runtime_spec
 
 
 @pytest.fixture(autouse=True)

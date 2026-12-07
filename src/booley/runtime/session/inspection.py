@@ -37,21 +37,16 @@ from booley.eda.provisioning.policies.vivado import (
     SUPPORTED_VERSION,
     wrapper_sha256,
 )
-from booley.runtime import (
-    auth_token,
-    license_relay,
-    platform_paths,
-    runtime_context,
-    session_runtime,
-)
-from booley.runtime import devcontainer as dc
+from booley.runtime import auth_token, platform_paths, runtime_context
 from booley.runtime import host_docker as idk
-from booley.runtime import session_issuance as runtime_spec
-from booley.runtime.devcontainer import devcontainer_path
 from booley.runtime.git import find_git_common_dir
 from booley.runtime.images import IdentityStatus, compare_issued_build, compare_issued_image
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
 from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import license_relay, session_runtime
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session.devcontainer import devcontainer_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,7 +425,7 @@ def _check_issued_session_runtime(request: RuntimeInspectionRequest, report: Fin
     if runtime_context.inside_session_runtime():
         _inspect_current_runtime(request, report)
         return
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     path = devcontainer_path(request.project_root)
     try:
@@ -875,7 +870,7 @@ def _check_issued_image_keepers(
         report.pass_("no retained Sandbox Image keepers")
         return
 
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     mine = runtime_spec.keeper_image(project_root)
     others = [tag for tag in tags if tag != mine]

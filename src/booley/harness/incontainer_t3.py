@@ -12,12 +12,11 @@ first-run settings after an in-Sandbox sign-in).
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 
 from booley.config import agent
 from booley.harness import incontainer_register
-from booley.runtime import incontainer_setup
+from booley.runtime import session
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -36,25 +35,20 @@ def main(argv: list[str]) -> int:
     if args.verb == "start":
         print(incontainer_register.start_ui(agent.sandbox_agent_clis()))
     elif args.verb == "state":
-        dashboard = incontainer_setup.dashboard_state()
-        if dashboard == "off" and not agent.sandbox_agent_clis():
-            dashboard = "skipped"  # the start step starts none here
-        print(f"{incontainer_setup.t3_state()} {dashboard}")
+        print(session.t3_ui_state(bool(agent.sandbox_agent_clis())))
     elif args.verb == "post-signin":
         try:
-            incontainer_setup.apply_claude_post_signin()
+            session.apply_claude_post_signin()
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
     else:
-        if incontainer_setup.t3_state() == incontainer_setup.T3_PORT_TAKEN:
-            print(incontainer_setup.T3_PORT_TAKEN)
-            return 1
-        pairing = incontainer_setup.create_t3_pairing(f"http://127.0.0.1:{args.port}")
-        if pairing.returncode:
-            print(f"t3 auth pairing create failed (exit {pairing.returncode})", file=sys.stderr)
-            return 1
-        print(json.dumps(json.loads(pairing.stdout)))
+        code, stdout, stderr = session.pair_t3_ui(args.port)
+        if stdout:
+            print(stdout)
+        if stderr:
+            print(stderr, file=sys.stderr)
+        return code
     return 0
 
 

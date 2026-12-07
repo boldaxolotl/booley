@@ -53,19 +53,19 @@ from booley.harness import booley, eda_grants, init_cmd
 
 # private: see `_HeldImages`.
 from booley.harness.session_refresh import _RuntimeImages
-from booley.runtime import (
-    auth_token,
+from booley.runtime import auth_token
+from booley.runtime import host_docker as idk
+from booley.runtime.images import project_image
+from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import (
     inspection,
     issuance_invalidation,
     session_argv,
     session_refresh,
     session_runtime,
 )
-from booley.runtime import devcontainer as dc
-from booley.runtime import host_docker as idk
-from booley.runtime import session_issuance as runtime_spec
-from booley.runtime.images import project_image
-from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.session import session_issuance as runtime_spec
 
 # Issuance fixtures replace PATH with a synthetic launcher directory.
 _HOST_PATH = os.environ.get("PATH", os.defpath)
@@ -2226,7 +2226,7 @@ def test_real_git_issued_environment_preserves_host_identity(issued) -> None:
         HOME=str(project.parent),
         GIT_CONFIG_GLOBAL=str(project.parent / "global.gitconfig"),
         GIT_CONFIG_NOSYSTEM="1",
-        PYTHONPATH=str(Path(dc.__file__).resolve().parents[2]),
+        PYTHONPATH=str(Path(dc.__file__).resolve().parents[3]),
     )
 
     def git(*args, env=environment):

@@ -15,7 +15,7 @@ from tests.vivado_release_fake import fake_vivado_release, requires_linux_x86_64
 from booley.eda import cli
 from booley.eda.provisioning import authority
 from booley.harness import eda_grants, eda_view
-from booley.runtime import issuance_invalidation
+from booley.runtime.session import issuance_invalidation
 
 _LICENSE = (
     "--server-ipv4",

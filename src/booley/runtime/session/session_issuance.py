@@ -68,17 +68,7 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
 from booley.runtime import auth_token, host_docker, mount_history, platform_paths
-from booley.runtime import devcontainer as dc
-from booley.runtime.auth_token import WORKSPACE_ID_ENV
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
-from booley.runtime.devcontainer import (
-    BOOLEY_DIR_TARGET,
-    EGRESS_NETWORK,
-    INTERACTIVE_ROLE_LABEL,
-    UNPROXIED_NETWORK,
-    devcontainer_path,
-    render_devcontainer_json,
-)
 from booley.runtime.guarded_write import replace_regular_file
 from booley.runtime.images import DockerImageError, probe_docker_host_memory
 from booley.runtime.incontainer_git_identity import (
@@ -90,7 +80,16 @@ from booley.runtime.incontainer_git_identity import (
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
-from booley.runtime.private_store import session_store_repair
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session.devcontainer import (
+    BOOLEY_DIR_TARGET,
+    EGRESS_NETWORK,
+    INTERACTIVE_ROLE_LABEL,
+    UNPROXIED_NETWORK,
+    devcontainer_path,
+    render_devcontainer_json,
+)
+from booley.runtime.session.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy_with_status
 
 _IS_WINDOWS = os.name == "nt"
@@ -165,7 +164,7 @@ _ALLOWED_REMOTE_ENV = (
         "BOOLEY_CREDENTIAL_SCHEMA",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "OPENAI_API_KEY",
-        WORKSPACE_ID_ENV,
+        auth_token.WORKSPACE_ID_ENV,
         LOCAL_TIMEZONE_ENV,
     }
 )
@@ -797,7 +796,7 @@ def _persist_prepared(
     requirements: eda_requirements.SessionEdaRequirements,
 ) -> Issuance:
     """Persist and issue one prepared spec, restoring its predecessor on failure."""
-    from booley.runtime import devcontainer
+    from booley.runtime.session import devcontainer
 
     project = project_root.resolve(strict=True)
     project_data = authorized_project_data_source(project)
@@ -1273,7 +1272,7 @@ def _validate_spec_identity(spec: dict[str, Any]) -> str:
             "devcontainer.json Sandbox identity has drifted: "
             + format_differences({"app": sorted(_AGENT_APPS)}, {"app": app})
         )
-    from booley.runtime import devcontainer as dc
+    from booley.runtime.session import devcontainer as dc
 
     expected_name = dc.spec_name(list(_spec_cli_record(spec)), app)
     if spec.get("name") != expected_name:
@@ -1286,7 +1285,7 @@ def _validate_spec_identity(spec: dict[str, Any]) -> str:
 
 def _spec_cli_record(spec: dict[str, Any]) -> dict[str, str]:
     """The spec's allowed Agent CLIs and policies; a malformed record is a refusal."""
-    from booley.runtime import devcontainer as dc
+    from booley.runtime.session import devcontainer as dc
 
     try:
         return dc.spec_cli_policies(spec)
@@ -1608,7 +1607,7 @@ def _validate_credential_policy(
 def _validate_seed_targets(spec: dict[str, Any], record: dict[str, str]) -> None:
     """Refuse any bind mount under ``AGENT_HOME`` except host skills and Codex's API-key seed."""
     from booley.runtime import auth_token
-    from booley.runtime import devcontainer as dc
+    from booley.runtime.session import devcontainer as dc
 
     codex_token_allowed = auth_token.APP_CODEX in record and auth_token.uses_stored_credential(
         auth_token.APP_CODEX, record[auth_token.APP_CODEX]
@@ -1634,7 +1633,7 @@ def _validate_seed_targets(spec: dict[str, Any], record: dict[str, str]) -> None
 
 def _validate_t3_base_dir(container: dict[str, Any], project: Path) -> None:
     """T3 Code's base directory spelling is the one of this Project."""
-    from booley.runtime import devcontainer as dc
+    from booley.runtime.session import devcontainer as dc
 
     if container.get(T3_BASE_DIR_ENV) != t3_project_base_dir(dc.canonical_project_id(project)):
         raise RuntimeSpecError("T3 Code base directory environment differs from the Project's")
@@ -1825,10 +1824,10 @@ def _project_sandbox_config(
 ) -> SandboxConfig:
     """Return the project's parsed ``[sandbox]`` table (defaults when absent).
 
-    Parsed through ``_parse_sandbox_config`` so legacy tier tables /
+    Parsed through ``parse_sandbox_config`` so legacy tier tables /
     ``memory_tiers`` keys get their retirement warning here too.
     """
-    from booley.config.agent import _parse_sandbox_config
+    from booley.config.agent import parse_sandbox_config
 
     toml_path = resolve_toml(project_data_source or authorized_project_data_source(project_root))
     if not toml_path.is_file():
@@ -1838,7 +1837,7 @@ def _project_sandbox_config(
             data = tomllib.load(f)
     except (OSError, tomllib.TOMLDecodeError):
         return SandboxConfig()
-    return _parse_sandbox_config(data)
+    return parse_sandbox_config(data)
 
 
 def _project_mask_paths(
@@ -1850,7 +1849,7 @@ def _project_mask_paths(
     (oracle artifacts, competing lanes, private notes): each becomes a
     read-only bind of an always-empty host dir over the path's container view
     (both views, for a ``.booley/`` subtree — see
-    :func:`booley.runtime.devcontainer._mask_mounts`). An invalid knob is
+    :func:`booley.runtime.session.devcontainer._mask_mounts`). An invalid knob is
     reported (as the returned warning) and ignored AS A WHOLE. A partially applied
     mask list would leave the user believing a path is hidden when it is not,
     which is worse than masking nothing loudly.
@@ -2467,7 +2466,7 @@ def _validate_state_volume(mounts: list[str], record: dict[str, str], project: P
 
     No other volume is mounted, and nothing else at or under a state dir.
     """
-    from booley.runtime import devcontainer as dc
+    from booley.runtime.session import devcontainer as dc
 
     project_id = dc.canonical_project_id(project)
     legacy = dc.legacy_subscription_clis(mounts, project_id)

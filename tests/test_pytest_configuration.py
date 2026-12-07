@@ -727,7 +727,7 @@ def test_isolated_git_excludes_keeps_auto_maintenance_off_and_strips_other_comma
 
 
 def test_issuance_journal_store_resolves_under_the_test_tmp_path(tmp_path: Path) -> None:
-    from booley.runtime import issuance_invalidation
+    from booley.runtime.session import issuance_invalidation
 
     journal = issuance_invalidation.journal_store().path(str((tmp_path / "project").resolve()))
     assert journal.is_relative_to(tmp_path)

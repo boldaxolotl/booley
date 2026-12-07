@@ -13,8 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import execution_records, job_slots, runtime_attachment
+from booley.runtime import execution_records, job_slots
 from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
+from booley.runtime.session import runtime_attachment
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sharing_error_support import hold_opens
 from tests.time_budget import hang_guard_s

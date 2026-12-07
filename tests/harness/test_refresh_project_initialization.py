@@ -10,9 +10,9 @@ import pytest
 from booley.fusesoc.stealth_cores import PROJECTED_CORE_GLOB
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
-from booley.runtime import session_refresh as runtime_refresh
 from booley.runtime.lifecycle_lock import LifecycleLockError
-from booley.runtime.session_runtime import SessionError
+from booley.runtime.session import session_refresh as runtime_refresh
+from booley.runtime.session.session_runtime import SessionError
 from tests.harness import test_init_rerun as init_fixtures
 from tests.subprocess_budget import run_bounded_child
 

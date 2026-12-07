@@ -117,8 +117,7 @@ def _run_host_doctor(
     real_lazy_start: bool = False,
 ):
     """Run the real Doctor reporter on the host with a fixture Sandbox inventory."""
-    from booley.harness import doctor
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     booley_dir = write_project(root) if setup_project else root / ".booley"
     bootstrap = host_diagnostics.bootstrap
@@ -130,7 +129,7 @@ def _run_host_doctor(
     real_up = session_runtime.up_without_recovery
     _use_real_host_checks(monkeypatch, root, booley_dir, result)
     if real_lazy_start:
-        monkeypatch.setattr(doctor.session_runtime, "up_without_recovery", real_up)
+        monkeypatch.setattr(session_runtime, "up_without_recovery", real_up)
     fixture_run = subprocess.run
     inventory_calls = []
     devc_argv = [
@@ -306,7 +305,7 @@ def test_host_doctor_notes_orphan_stamps_until_prune_stamps(tmp_path, monkeypatc
     """Orphan stamps of deleted Projects are a NOTE, and the stamp-only remedy clears it."""
     from booley.projects import cli as projects_cli
     from booley.projects import inventory
-    from booley.runtime import image_keepers, session_issuance
+    from booley.runtime.session import image_keepers, session_issuance
 
     xdg_home = tmp_path / "config"
     xdg_home.mkdir(mode=0o700)

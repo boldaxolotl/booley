@@ -17,12 +17,16 @@ from typing import TypeVar
 
 from booley.core import docker_cli
 from booley.core.boundary import require_bool_value, require_str_value
-from booley.runtime.devcontainer import EGRESS_NETWORK, UNPROXIED_NETWORK
 from booley.runtime.platform_paths import run_captured_bounded
 
 logger = logging.getLogger(__name__)
 
-# --- Object names / labels (the network name is shared with devcontainer.py) ---
+# --- Object names / labels (network and proxy names shared with devcontainer.py) ---
+EGRESS_NETWORK = "booley-egress-v2"
+PROXY_HOST = "booley-proxy"
+PROXY_PORT = 8080
+PROXY_URL = f"http://{PROXY_HOST}:{PROXY_PORT}"
+UNPROXIED_NETWORK = "booley-unproxied-v1"
 PROXY_CONTAINER = "booley-proxy"
 PROXY_IMAGE = "booley-egress-proxy"
 REAPER_CONTAINER = "booley-reaper"

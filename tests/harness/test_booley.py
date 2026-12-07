@@ -27,7 +27,7 @@ from booley.runtime import health, host_install, job_records
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.session_runtime import SessionError
+from booley.runtime.session.session_runtime import SessionError
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place, point_mounts
@@ -208,7 +208,7 @@ def test_bootstrap_dispatch_precedes_project_discovery(host_main, monkeypatch):
 def test_projects_dispatch_precedes_active_project_discovery(host_main, monkeypatch):
     from booley.harness import projects_view
     from booley.projects import cli as project_inventory_cli
-    from booley.runtime import image_keepers
+    from booley.runtime.session import keeper_operations
 
     seen = {}
     monkeypatch.setattr(project_inventory_cli, "run", lambda _args, **kw: seen.update(kw) or 19)
@@ -216,7 +216,7 @@ def test_projects_dispatch_precedes_active_project_discovery(host_main, monkeypa
 
     assert host_main("projects", "--json") == 19
     assert seen == {
-        "keeper_operations": image_keepers,
+        "keeper_operations": keeper_operations,
         "leftovers_view": projects_view.render_leftovers,
     }
 
@@ -251,7 +251,7 @@ def _fail_init(monkeypatch, failure):
 
 def _fail_doctor(monkeypatch, failure):
     from booley.harness import doctor
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     def exercise_runtime(*_args, **_kwargs):
         # Kept private: only Doctor's own flow runtime starts the Sandbox, and through Docker.
@@ -334,7 +334,7 @@ def _serve_one_standalone_job(fake, monkeypatch):
 def stub_session(tmp_path, monkeypatch):
     """`session up` against a stub Sandbox; records upgrade observation and Sandbox start."""
     from booley.harness import doctor, upgrade_review
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     (tmp_path / ".booley").mkdir()
     events = []
@@ -440,7 +440,7 @@ def _fix_session_health_clock(monkeypatch):
 @pytest.fixture
 def mounted_health_project(tmp_path, monkeypatch, request):
     from booley.harness import auto_doctor, doctor
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     reset_cache()
@@ -909,7 +909,7 @@ def test_session_start_failure_is_one_error_line(
     session_main, monkeypatch, capsys, command, failure
 ):
     """At the cap (#728) or on a runtime failure (#785): exit 2, one line, no `Sandbox ready`."""
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     def fail(*_args, **_kwargs):
         raise failure
@@ -925,7 +925,7 @@ def test_session_start_failure_is_one_error_line(
 
 def test_session_leaves_lifecycle_timeout_to_the_main_boundary(session_main, monkeypatch):
     """#785: `session` re-raises lock contention instead of its RuntimeError handling."""
-    from booley.runtime import session_runtime
+    from booley.runtime.session import session_runtime
 
     def contend(*_args, **_kwargs):
         raise LifecycleLockError("host Docker lifecycle timed out")
@@ -999,7 +999,7 @@ def test_refresh_reports_the_verified_container_outcome(
 ):
     """`session refresh` reports what happened to the container, not a fixed success (#1552)."""
     from booley.harness import session_refresh
-    from booley.runtime.session_refresh import RefreshImage, RefreshResult
+    from booley.runtime.session.session_refresh import RefreshImage, RefreshResult
 
     result = RefreshResult(
         RefreshImage("sha256:image", None, None, False),

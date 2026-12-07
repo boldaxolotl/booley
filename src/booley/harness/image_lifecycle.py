@@ -16,7 +16,7 @@ from booley.runtime.images import (
     reconcile_project,
 )
 from booley.runtime.images import host_capacity_requests as _host_capacity_requests
-from booley.runtime.project_resources import own_tag_snapshot, record_superseded_images
+from booley.runtime.session import own_tag_snapshot, record_superseded_images
 
 _HARNESS_REPORTER = ImageBuildReporter(info=info, warning=warn, err=err, hint=hint)
 

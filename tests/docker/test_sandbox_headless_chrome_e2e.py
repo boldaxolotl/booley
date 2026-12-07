@@ -17,9 +17,9 @@ from tests.docker.isolation.container_names import next_ci_container_name
 from tests.subprocess_budget import run_bounded_child
 
 from booley.core.resources import package_data_dir
-from booley.runtime.devcontainer import EGRESS_NETWORK
 from booley.runtime.images import dockerfile_syntax
-from booley.runtime.session_issuance import _FIXED_RUN_ARGS
+from booley.runtime.session.devcontainer import EGRESS_NETWORK
+from booley.runtime.session.session_issuance import _FIXED_RUN_ARGS
 
 _IMAGE = os.environ.get("BOOLEY_CHROME_E2E_IMAGE", "booley-sandbox")
 _CHROME = "/opt/chrome-headless-shell/chrome-headless-shell"
@@ -35,7 +35,7 @@ printf '%s' '<p id="m">static</p><script>document.getElementById("m").textConten
 # Link as Sandbox start does, then look where T3 Code looks: tools/<browser>/<platform>/<version>.
 _PREVIEW_SCRIPT = """set -eu
 base="$(mktemp -d)"
-python3 -c 'import sys, pathlib; from booley.runtime.incontainer_setup import link_t3_preview_browser as link; link(pathlib.Path(sys.argv[1]))' "$base"
+python3 -c 'import sys, pathlib; from booley.runtime.session.incontainer_setup import link_t3_preview_browser as link; link(pathlib.Path(sys.argv[1]))' "$base"
 version="$(cat /opt/t3code/preview-browser-version)"
 echo "$version"
 readlink -e "$base/tools/chrome-headless-shell/linux64/$version/chrome-headless-shell"

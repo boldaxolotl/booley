@@ -68,6 +68,7 @@ from booley.config.agent import (
 )
 from booley.config.feature_flags import directory_features, feature_enabled
 from booley.config.host_config import retired_project_policy_message
+from booley.core import sandbox_layout
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     booley_dir_for_init,
@@ -134,14 +135,7 @@ from booley.harness.setup.scaffold import existing_design_files, step_scaffold
 from booley.harness.terminal_status import LineStatus, section_header, status_line
 from booley.presentation.colors import bold_amber, green, red, yellow
 from booley.projects.inventory import ProjectInventoryError, remember_project
-from booley.runtime import (
-    auth_token,
-    doctor_stamp,
-    project_repositories,
-    runtime_context,
-    session_issuance,
-)
-from booley.runtime import devcontainer as dc
+from booley.runtime import auth_token, doctor_stamp, project_repositories, runtime_context, session
 from booley.runtime import host_docker as idk
 from booley.runtime.docs_links import docs_url, sandbox_doc_path
 from booley.runtime.git import add_git_excludes
@@ -166,7 +160,7 @@ from booley.runtime.project_gitignore import (
     PROJECT_GITIGNORE_PATTERNS,
     missing_gitignore_patterns,
 )
-from booley.runtime.session_issuance import RuntimeSpecError, devcontainer_tracked
+from booley.runtime.session import RuntimeSpecError, devcontainer_tracked
 
 # ---------------------------------------------------------------------------
 # Layout constants
@@ -983,7 +977,7 @@ def _warn_on_live_session_on_old_image(ctx: InitContext, image: str) -> None:
     """
     # Deferred import: session_runtime is the container-lifecycle module and it
     # imports back into init_cmd (project_sandbox_image), so keep it lazy.
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     for name in sr.sessions_on_stale_image(ctx.project_root, image):
         warn(
@@ -1076,7 +1070,7 @@ def inspect_refreshable_runtime_image(project_root: Path) -> None:
     lifecycle_plan = image_lifecycle.plan(ProjectImageScope(project_root))
     if lifecycle_plan.nodes[0].role is ImageRole.EXTERNAL:
         # Deferred import: session_runtime imports back into init_cmd.
-        from booley.runtime import session_runtime as sr
+        from booley.runtime import session as sr
 
         raise RuntimeError(
             "the selected Sandbox Image cannot use managed refresh: it is externally managed; "
@@ -1084,7 +1078,7 @@ def inspect_refreshable_runtime_image(project_root: Path) -> None:
         )
 
 
-def _report_seeded_mounts(mounts: session_issuance.SandboxMounts) -> None:
+def _report_seeded_mounts(mounts: session.SandboxMounts) -> None:
     """Print the ``ok`` lines for what the seeded devcontainer spec mounts."""
     if mounts.host_skills:
         ok(
@@ -1095,11 +1089,11 @@ def _report_seeded_mounts(mounts: session_issuance.SandboxMounts) -> None:
         ok(
             f"masking {len(mounts.mask_paths)} path(s) from the container: "
             f"{', '.join(mounts.mask_paths)} (read-only empty binds over /work — and "
-            f"over {dc.BOOLEY_DIR_TARGET} for .booley subtrees)"
+            f"over {sandbox_layout.BOOLEY_DIR_TARGET} for .booley subtrees)"
         )
 
 
-def report_mask_paths_warning(mounts: session_issuance.SandboxMounts) -> None:
+def report_mask_paths_warning(mounts: session.SandboxMounts) -> None:
     """Report an ignored ``mask_paths`` knob."""
     if mounts.mask_paths_warning:
         err(mounts.mask_paths_warning)
@@ -1113,8 +1107,8 @@ def current_interactive_spec(project_root: Path, image_id: str | None) -> dict:
     is reported as ``RuntimeSpecError``.
     """
     try:
-        preview = session_issuance.preview_issuance(
-            session_issuance.IssuanceRequest(
+        preview = session.preview_issuance(
+            session.IssuanceRequest(
                 project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
             )
         )
@@ -1145,7 +1139,7 @@ def _report_sandbox_changes(
         return
     mounts = changes.mounts
     if changes.issued:
-        path = dc.devcontainer_path(ctx.project_root)
+        path = sandbox_layout.devcontainer_path(ctx.project_root)
         ok(f"wrote {path.relative_to(ctx.project_root)} (app={mounts.agent_app})")
         _report_seeded_mounts(mounts)
     if changes.relay_removed:
@@ -1203,17 +1197,17 @@ def _init_owned_booley_dir_missing(ctx: InitContext, *, init_will_create_booley_
 
 
 def _inspect_sandbox_plan(
-    ctx: InitContext, request: session_issuance.IssuanceRequest
+    ctx: InitContext, request: session.IssuanceRequest
 ) -> interactive_init.InteractiveInitPlan | None:
     from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
-    from booley.runtime import session_issuance, session_runtime
+    from booley.runtime import session
 
     try:
         return interactive_init.inspect(request)
-    except (session_issuance.RuntimeSpecError, RelayDockerError) as exc:
+    except (session.RuntimeSpecError, RelayDockerError) as exc:
         detail = str(exc)
         err(f"Sandbox authorization failed closed: {detail}")
-    except session_runtime.SessionError as exc:
+    except session.SessionError as exc:
         detail = str(exc)
         err(f"could not reconcile the Sandbox: {detail}")
     ctx.record("interactive", "err", detail)
@@ -1223,14 +1217,14 @@ def _inspect_sandbox_plan(
 def _apply_sandbox_plan(
     ctx: InitContext, plan: interactive_init.InteractiveInitPlan
 ) -> interactive_init.InteractiveInitChanges | None:
-    from booley.runtime import session_issuance, session_runtime
+    from booley.runtime import session
 
     try:
         return interactive_init.apply(plan, force=ctx.force)
-    except session_issuance.RuntimeSpecError as exc:
+    except session.RuntimeSpecError as exc:
         detail = str(exc)
         err(f"could not issue Sandbox specification: {detail}")
-    except session_runtime.SessionError as exc:
+    except session.SessionError as exc:
         detail = str(exc)
         err(f"could not reconcile the Sandbox: {detail}")
     ctx.record("interactive", "err", detail)
@@ -1252,7 +1246,7 @@ def _step_sandbox(
     ):
         return
 
-    request = session_issuance.IssuanceRequest(
+    request = session.IssuanceRequest(
         ctx.project_root,
         runtime_image_id,
         nangate_pdk_root=nangate_pdk_root if isinstance(nangate_pdk_root, Path) else None,
@@ -1891,8 +1885,8 @@ def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> N
 def _reject_seed_external_booley_dir(ctx: InitContext) -> bool:
     """Refuse an external host ``BOOLEY_DIR`` before ``--seed`` does any image work."""
     try:
-        session_issuance.reject_external_booley_dir(ctx.project_root)
-    except session_issuance.RuntimeSpecError as exc:
+        session.reject_external_booley_dir(ctx.project_root)
+    except session.RuntimeSpecError as exc:
         err(str(exc))
         ctx.record("interactive", "err", str(exc))
         return False
@@ -2400,7 +2394,7 @@ def _check_init_layout(project_root: Path) -> None:
 
 
 def _check_init_only(args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime.session import shared_recovery_blocks_command
 
     if shared_recovery_blocks_command(read_only=True):
         err("interrupted Sandbox host state requires recovery")
@@ -2412,7 +2406,7 @@ def _check_init_only(args: argparse.Namespace, project_root: Path) -> int:
 
 
 def _init_after_recovery(args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime.session import shared_recovery_blocks_command
 
     if shared_recovery_blocks_command(read_only=False):
         err("recovered interrupted Sandbox host state; run `booley init` again")
@@ -2551,7 +2545,7 @@ def run_init(args: argparse.Namespace, project_root: Path) -> int:
         return run_sandbox_init(args, project_root)
     from booley.core.booley_layout import BooleyLayoutError
     from booley.core.checkout_role import SourceCheckoutProjectError
-    from booley.runtime import issuance_invalidation, session_runtime
+    from booley.runtime import session
     from booley.runtime.lifecycle_lock import host_lifecycle_lock
 
     try:
@@ -2565,8 +2559,8 @@ def run_init(args: argparse.Namespace, project_root: Path) -> int:
         SourceCheckoutProjectError,
         OSError,
         subprocess.SubprocessError,
-        issuance_invalidation.InvalidationError,
-        session_runtime.SessionError,
+        session.InvalidationError,
+        session.SessionError,
     ) as exc:
         err(f"{exc}; run `booley init` after resolving this condition")
         if getattr(args, "check_only", False):
@@ -2578,12 +2572,12 @@ def run_init(args: argparse.Namespace, project_root: Path) -> int:
 
 def preflight_auth_reseed(project_root: Path) -> None:
     """Validate existing Project/recovery storage before a credential mutation."""
-    from booley.runtime import session_issuance
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime import session
+    from booley.runtime.session import shared_recovery_blocks_command
 
     _check_init_layout(project_root)
     shared_recovery_blocks_command(read_only=True)
-    session_issuance.validate_auth_reseed_storage(project_root)
+    session.validate_auth_reseed_storage(project_root)
 
 
 def _auth_reseed_dependencies(project_root: Path) -> bool:
@@ -2610,7 +2604,7 @@ def _auth_reseed_dependencies(project_root: Path) -> bool:
 
 
 def _reseed_auth_unlocked(project_root: Path) -> int:
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime.session import shared_recovery_blocks_command
 
     if shared_recovery_blocks_command(read_only=False):
         err("Recovered interrupted Sandbox host state; retry `booley init --seed`.")
@@ -2634,7 +2628,7 @@ def reseed_auth_spec(project_root: Path) -> int:
     from booley.core.booley_layout import BooleyLayoutError
     from booley.core.checkout_role import SourceCheckoutProjectError
     from booley.harness.host_sidecars import SidecarError
-    from booley.runtime import issuance_invalidation, session_runtime
+    from booley.runtime import session
     from booley.runtime.lifecycle_lock import host_lifecycle_lock
 
     try:
@@ -2646,8 +2640,8 @@ def reseed_auth_spec(project_root: Path) -> int:
         SourceCheckoutProjectError,
         OSError,
         subprocess.SubprocessError,
-        issuance_invalidation.InvalidationError,
-        session_runtime.SessionError,
+        session.InvalidationError,
+        session.SessionError,
         RuntimeSpecError,
         ImageLifecycleError,
         SidecarError,

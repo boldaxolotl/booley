@@ -20,6 +20,7 @@ from booley.harness import doctor_deep as deep
 from booley.harness.setup import readiness
 from booley.runtime import doctor_stamp, health, health_presentation
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import session_runtime
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.git_command_fake import GitCommandFake
@@ -401,7 +402,7 @@ BOTH_UNKNOWN = ["version-unavailable", "image-identity-unavailable"]
         pytest.param(SELECTED, None, "", BOTH_UNKNOWN, id="unreadable"),
         pytest.param(None, None, "", BOTH_UNKNOWN, id="absent"),
         pytest.param(
-            doctor.session_runtime.SessionError("multiple running Sandboxes"),
+            session_runtime.SessionError("multiple running Sandboxes"),
             None,
             "",
             BOTH_UNKNOWN,
@@ -425,7 +426,7 @@ def test_host_currency_reads_identity_inside_the_selected_sandbox(
 
     # Booley's Session lookup stays replaced: staging each outcome would need a whole fake
     # Session on Docker, and the Session's own tests cover the lookup.
-    monkeypatch.setattr(doctor.session_runtime, "resolve_running_sandbox", resolve)
+    monkeypatch.setattr(session_runtime, "resolve_running_sandbox", resolve)
     route_bounded_capture_through_subprocess_run(monkeypatch, doctor)
     fake = GitCommandFake.install(monkeypatch)
     fake.others = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout, "")

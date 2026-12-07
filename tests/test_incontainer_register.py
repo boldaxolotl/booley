@@ -23,8 +23,8 @@ from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
 from booley.runtime import auth_token, mount_history, paths, worktrees
-from booley.runtime import devcontainer as dc
-from booley.runtime import incontainer_setup as reg
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import incontainer_setup as reg
 from booley.runtime.worktrees import MountRepair, RegistrationProblem
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue

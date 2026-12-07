@@ -39,6 +39,11 @@ CHROME_VERSION_RECORD = f"{HEADLESS_CHROME_DIR}/VERSION"
 T3_BROWSER_VERSION_RECORD = "/opt/t3code/preview-browser-version"
 
 
+def devcontainer_path(folder: Path) -> Path:
+    """Return the ``.devcontainer/devcontainer.json`` path under *folder*."""
+    return folder / ".devcontainer" / "devcontainer.json"
+
+
 def t3_project_base_dir(project_id: str) -> str:
     """The base directory T3 Code runs on for *project_id*: a link to ``T3_BASE_DIR``.
 

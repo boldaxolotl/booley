@@ -25,8 +25,8 @@ from booley.harness.setup.guidance_links import (
     guidance_entry_current,
     plan_guidance_links,
 )
-from booley.runtime.devcontainer import devcontainer_path
 from booley.runtime.init_plan import Ownership
+from booley.runtime.session.devcontainer import devcontainer_path
 from tests.conftest import symlink_or_skip
 
 

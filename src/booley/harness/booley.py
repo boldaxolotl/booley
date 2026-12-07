@@ -62,9 +62,7 @@ if TYPE_CHECKING:
     # Type-only: keep the MCP tool registry (and endpoint packages it leads to) out
     # of the import path of every `booley` invocation.
     from booley.mcp.registry import McpToolInfo
-    from booley.runtime.session_admission import Sandbox
-    from booley.runtime.session_runtime import PairingLink
-    from booley.runtime.t3_relay import RelayStart
+    from booley.runtime.session import PairingLink, RelayStart, Sandbox
     from booley.targets.target_surface import TargetDetailPayload
 
 # --- Constants ---
@@ -1325,7 +1323,7 @@ def _report_session_health(
 def _session_up(args: argparse.Namespace, project_root: Path) -> int:
     """Create or resume the headless Sandbox."""
     from booley.runtime import health
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     _report_upgrade_before_session(project_root)
     startup_due_reason = health.due_reason(project_root)
@@ -1356,14 +1354,14 @@ def _session_up(args: argparse.Namespace, project_root: Path) -> int:
 
 def _print_pairing(link: PairingLink) -> None:
     """Print a pairing link, which holds a one-time token."""
-    from booley.runtime.incontainer_setup import PAIRING_TTL
+    from booley.runtime.session import PAIRING_TTL
 
     print(f"  pair a browser (link valid {PAIRING_TTL}): {link.url}")
 
 
 def _report_pairing(name: str, port: int) -> None:
     """Print a pairing link; the Sandbox is up either way, so a failure only warns."""
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     try:
         _print_pairing(sr.create_pairing_link(name, port))
@@ -1413,7 +1411,7 @@ def _session_refresh(args: argparse.Namespace, project_root: Path) -> int:
 
 
 def _session_enter(args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     raw = list(getattr(args, "exec_cmd", []) or [])
     if raw and raw[0] == "--":
@@ -1439,7 +1437,7 @@ def _warn_standalone_jobs(sandbox: Sandbox | None) -> None:
 
 
 def _session_down(_args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     result = sr.down(project_root, before_stop=_warn_standalone_jobs)
     if result:
@@ -1455,7 +1453,7 @@ def _session_down(_args: argparse.Namespace, project_root: Path) -> int:
 
 
 def _session_status(_args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     print(sr.status(project_root))
     ui = sr.ui_status(project_root)
@@ -1465,14 +1463,14 @@ def _session_status(_args: argparse.Namespace, project_root: Path) -> int:
 
 
 def _session_pair(_args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     _print_pairing(sr.pairing_link(project_root))
     return 0
 
 
 def _session_validate(_args: argparse.Namespace, project_root: Path) -> int:
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
 
     print(sr.validate(project_root))
     return 0
@@ -1480,7 +1478,7 @@ def _session_validate(_args: argparse.Namespace, project_root: Path) -> int:
 
 def _cmd_session(args: argparse.Namespace, project_root: Path) -> int:
     """Drive the Sandbox lifecycle (``booley session``)."""
-    from booley.runtime import session_runtime as sr
+    from booley.runtime import session as sr
     from booley.runtime.images import DockerCapacityError
 
     handlers: dict[str, Callable[[argparse.Namespace, Path], int]] = {
@@ -2481,11 +2479,11 @@ def _dispatch_selected(args: argparse.Namespace, command: str, project_root: Pat
         return run_bootstrap(args)
     if command == "projects":
         from booley.harness import projects_view
-        from booley.runtime import image_keepers as runtime_image_keepers
+        from booley.runtime.session import keeper_operations
 
         return project_inventory_cli.run(
             args,
-            keeper_operations=runtime_image_keepers,
+            keeper_operations=keeper_operations,
             leftovers_view=projects_view.render_leftovers,
         )
 

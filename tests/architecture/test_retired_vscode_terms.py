@@ -7,7 +7,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 from booley.presentation import colors
-from booley.runtime import sandbox_apply, session_runtime
+from booley.runtime import sandbox_apply
+from booley.runtime.session import session_runtime
 from tests.source_checkout_support import source_checkout_files
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -44,14 +45,17 @@ _ALLOWLIST: dict[str, _AllowEntry] = {
     "src/booley/presentation/colors.py": _AllowEntry(
         1, "Comment listing Windows terminals with ANSI support (WT, ConEmu, VSCode)."
     ),
-    "src/booley/runtime/session_admission.py": _AllowEntry(
+    "src/booley/runtime/session/__init__.py": _AllowEntry(
+        7, "Re-exports leftover Dev Containers detection helpers from session_admission (#6099)."
+    ),
+    "src/booley/runtime/session/session_admission.py": _AllowEntry(
         9, "Detects and refuses leftover Dev Containers containers (#6099)."
     ),
-    "src/booley/runtime/session_refresh.py": _AllowEntry(
+    "src/booley/runtime/session/session_refresh.py": _AllowEntry(
         1,
         "Calls refuse_devcontainers_containers to block refresh while leftover Dev Containers containers run (#6099).",
     ),
-    "src/booley/runtime/session_runtime.py": _AllowEntry(
+    "src/booley/runtime/session/session_runtime.py": _AllowEntry(
         10,
         "DevContainersContainerError and refuse_devcontainers_containers leftover-container refusal (#6099).",
     ),

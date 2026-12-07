@@ -8,7 +8,7 @@ from pathlib import Path
 
 from booley.commit_policy import stealth_enabled
 from booley.core.booley_layout import BOOLEY_DIR_NAME
-from booley.runtime import license_relay, session_issuance, session_runtime
+from booley.runtime import session
 from booley.runtime.git import add_git_excludes, git_excludes_pending
 
 
@@ -22,8 +22,8 @@ def exclude_names(root: Path) -> tuple[str, ...]:
 class InteractiveInitPlan:
     """One shared desired-versus-actual Sandbox decision."""
 
-    request: session_issuance.IssuanceRequest
-    preview: session_issuance.IssuancePreview
+    request: session.IssuanceRequest
+    preview: session.IssuancePreview
     exclusions_pending: bool = False
     relay_cleanup_pending: bool = False
     runtime_cleanup_pending: bool = False
@@ -47,8 +47,8 @@ class InteractiveInitPlan:
 class InteractiveInitChanges:
     """Effects produced while applying an :class:`InteractiveInitPlan`."""
 
-    issuance: session_issuance.Issuance
-    mounts: session_issuance.SandboxMounts
+    issuance: session.Issuance
+    mounts: session.SandboxMounts
     issued: bool
     relay_removed: bool
     runtime_reconciled: bool
@@ -61,17 +61,17 @@ class InteractiveInitChanges:
         )
 
 
-def inspect(request: session_issuance.IssuanceRequest) -> InteractiveInitPlan:
+def inspect(request: session.IssuanceRequest) -> InteractiveInitPlan:
     """Prepare desired state and compare every managed Sandbox output."""
-    preview = session_issuance.preview_issuance(request)
+    preview = session.preview_issuance(request)
     licensed = preview.prospective_issuance.license_profile is not None
     relay_pending = bool(
         not licensed
         and shutil.which("docker")
-        and license_relay.exists(license_relay.resources(request.project_root))
+        and session.license_relay_exists(request.project_root)
     )
     desired_issuance = preview.issued or preview.prospective_issuance
-    runtime_pending = session_runtime.plan_stopped_headless_runtime_reconciliation(
+    runtime_pending = session.plan_stopped_headless_runtime_reconciliation(
         request.project_root, desired_issuance
     ).pending
     return InteractiveInitPlan(
@@ -91,15 +91,15 @@ def apply(plan: InteractiveInitPlan, *, force: bool = False) -> InteractiveInitC
     issuance = plan.preview.issued
     mounts = plan.preview.mounts
     if issued:
-        outcome = session_issuance.issue(plan.request, force=force)
+        outcome = session.issue(plan.request, force=force)
         issuance, mounts = outcome.issuance, outcome.mounts
     assert issuance is not None
     relay_removed = bool(
         issuance.license_profile is None
         and shutil.which("docker")
-        and license_relay.remove(license_relay.resources(plan.request.project_root))
+        and session.remove_license_relay(plan.request.project_root)
     )
-    runtime_reconciled = session_runtime.reconcile_stopped_headless_runtime(
+    runtime_reconciled = session.reconcile_stopped_headless_runtime(
         plan.request.project_root, issuance
     )
     exclusions_changed = add_git_excludes(

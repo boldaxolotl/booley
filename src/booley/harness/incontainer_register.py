@@ -16,7 +16,7 @@ from booley.config.gateway import (
 )
 from booley.core import atomic_files
 from booley.core.booley_dir import resolve_booley_dir, resolve_common_booley_dir
-from booley.runtime import auth_token, health, incontainer_setup
+from booley.runtime import auth_token, health, session
 
 
 def launch_auto_doctor(project_root: Path | None = None) -> str:
@@ -64,7 +64,7 @@ def sandbox_trust_paths(start: Path) -> tuple[str, ...]:
     # Project Root's own ancestors.
     root = start.resolve()
     candidates = [path for path in candidates if path == start or not _is_ancestor(path, root)]
-    return incontainer_setup.trust_keys(candidates)
+    return session.trust_keys(candidates)
 
 
 def _is_ancestor(path: Path, descendant: Path) -> bool:
@@ -87,13 +87,7 @@ def start_ui(clis: tuple[str, ...]) -> str:
     Neither starts when this start has no UI (both ``off``) or no Agent CLI (``skipped``).
     The Dashboard starts whatever T3 Code's own outcome is.
     """
-    if os.environ.get(incontainer_setup.NO_UI_ENV) == "1":
-        return "t3:off dashboard:off"
-    if not clis:
-        return "t3:skipped dashboard:skipped"
-    start = hook_start_directory()
-    t3 = incontainer_setup.ensure_t3_server(start)
-    return f"t3:{t3} dashboard:{incontainer_setup.ensure_dashboard_server(start)}"
+    return session.start_incontainer_ui(hook_start_directory(), clis)
 
 
 _LABELS = {auth_token.APP_CLAUDE: "Claude", auth_token.APP_CODEX: "Codex"}
@@ -117,7 +111,7 @@ def resolve_auto_choice() -> agent_app.AgentAppChoice:
     lookups = {app: policy or agent.unrecorded_cli_policy(app, start) for app in _LABELS}
     # Look where registration looks ($HOME), so the published reason names a
     # credential the registered app will really use.
-    home = incontainer_setup.agent_home()
+    home = session.agent_home()
     logged_in = {
         app: credential
         for app in _LABELS
@@ -234,11 +228,11 @@ def _register_clis(clis: tuple[str, ...], trust: tuple[str, ...]) -> str:
     unreadable user config is left untouched), or ``none`` when no CLI is allowed.
     """
     if not clis:
-        return incontainer_setup.register("none")
+        return session.register_incontainer_cli("none")
     statuses: list[str] = []
     for cli in clis:
         try:
-            statuses.append(incontainer_setup.register(cli, trust_paths=trust))
+            statuses.append(session.register_incontainer_cli(cli, trust_paths=trust))
         except ValueError as exc:
             # The rest of the hook (the other CLIs, upgrade note, auto-doctor) must
             # still run to help diagnose it.
@@ -254,9 +248,7 @@ def _hide_issued_gateway(status: str) -> str:
     gateway provider needs no step here: an issued Sandbox lists Codex whenever its
     record routes it through the gateway, so its registration writes the provider.
     """
-    return (
-        f"{status} {_guarded_step('claude-gateway', incontainer_setup.hide_gateway_from_claude)}"
-    )
+    return f"{status} {_guarded_step('claude-gateway', session.hide_gateway_from_claude)}"
 
 
 def _drop_unchosen_gateway(status: str, choice: agent_app.AgentAppChoice | None) -> str:
@@ -268,7 +260,7 @@ def _drop_unchosen_gateway(status: str, choice: agent_app.AgentAppChoice | None)
     if choice is None or auth_token.APP_CODEX in choice.clis:
         return status
     try:
-        return f"{status} codex-gateway:{incontainer_setup.drop_codex_gateway()}"
+        return f"{status} codex-gateway:{session.drop_codex_gateway()}"
     except ValueError:
         # Codex is not chosen, so an unparsable config of it must not fail this start.
         return f"{status} codex-gateway:unreadable"
@@ -291,7 +283,7 @@ def main() -> None:
     invalidation = _invalidate_health() if choice_changed else ""
     worktrees = _repair_worktrees()
     clis = agent.sandbox_agent_clis()
-    server = incontainer_setup.ensure_http_server() if clis else "skipped"
+    server = session.ensure_http_server() if clis else "skipped"
     ui = start_ui(clis)
     trust = sandbox_trust_paths(hook_start_directory()) if clis else ()
     status = _hide_issued_gateway(_register_clis(clis, trust))

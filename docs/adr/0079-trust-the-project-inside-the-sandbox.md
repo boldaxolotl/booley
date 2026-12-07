@@ -11,7 +11,7 @@ trust this folder?" dialog
 
 ## Decision
 
-On every Sandbox start the registrar (`booley.runtime.incontainer_setup`)
+On every Sandbox start the registrar (`booley.runtime.session.incontainer_setup`)
 merges first-run state into the per-Sandbox agent home, set-if-absent:
 
 - **Workspace trust, always.** The Project Root (the lifecycle hook's working

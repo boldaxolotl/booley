@@ -19,7 +19,7 @@ from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
-from booley.runtime import _session_ops, host_docker, inspection, platform_paths
+from booley.runtime import host_docker, platform_paths
 from booley.runtime.images import (
     _capacity,
     build_execution,
@@ -27,6 +27,7 @@ from booley.runtime.images import (
     image_lifecycle,
     project_image,
 )
+from booley.runtime.session import _session_ops, inspection
 
 
 def _record_run_docker(
