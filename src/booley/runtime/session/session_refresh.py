@@ -13,8 +13,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol, TypeVar
 
-from booley.core import docker_cli
-from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import host_docker as idk
 from booley.runtime.images import DockerCapacityError
@@ -220,24 +218,7 @@ def _check_refresh_start(workspace: Path) -> sandbox_up.UpRequest:
 
 def _remove_refresh_predecessor(workspace: Path) -> str | None:
     """Stop and remove this Project's headless Sandbox; return its container ID, or None."""
-    name = dc.session_container_name(workspace)
-    found = sandbox_up.probe_headless_container(workspace)
-    if found is None:
-        return None
-    if not found.is_project_sandbox(project_label_id(str(workspace.resolve()))):
-        raise sr.SessionError(
-            f"container {name!r} is not this Project's headless Sandbox; it was not "
-            "modified; inspect it, then remove or rename it"
-        )
-    container_id = found.state.get("Id")
-    if not isinstance(container_id, str) or not container_id:
-        raise sr.SessionError(f"Sandbox {name!r} has no immutable container identity")
-    for argv in (["docker", "stop", container_id], ["docker", "rm", "-f", container_id]):
-        result = sr.run_argv(argv)
-        if result.returncode:
-            detail = docker_cli.failure_detail(result, f"docker {argv[1]} failed")
-            raise sr.SessionError(f"cannot remove headless Sandbox {name!r}: {detail}")
-    return container_id
+    return sandbox_up.remove_headless_container(workspace)
 
 
 def _start_refreshed_sandbox(
