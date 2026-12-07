@@ -22,8 +22,9 @@ from .coverage_record import (
     CoverageTarget,
     derive_coverage_rollups,
 )
-from .coverage_record_store import POINT_STORE_NAME, publish_coverage_record
+from .coverage_record_store import publish_coverage_record
 from .coverage_source_gaps import source_gap_findings
+from .coverage_sqlite import SQLITE_POINT_STORE_NAME
 from .coverage_waivers import CoverageWaiverValidationError, load_approved_waiver_set
 from .execution.contract import PreSimStatus, pre_sim_failure_message
 from .verilator_coverage import CoverageCollectionResult, SimulationExecutionPort, collect
@@ -190,7 +191,9 @@ def _execute_coverage_transaction(
 
 
 def _start_target(root: Path) -> None:
-    if any((root / name).exists() for name in ("coverage.json", POINT_STORE_NAME, "native")):
+    if any(
+        (root / name).exists() for name in ("coverage.json", SQLITE_POINT_STORE_NAME, "native")
+    ):
         raise ValueError("Coverage attempts cannot resume; allocate a new invocation")
     make_directories(root)
     # Exclusive creation also rejects an interrupted build with no native output.

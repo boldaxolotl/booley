@@ -205,18 +205,18 @@ Depends on: baseline.waiver.
 Intent: the stored Coverage Record must be complete, lossless, and never
 half-published.
 Try:
-- Two-Target invocation: report, progress, per-Target `coverage.json`, point store, `simulation.json`,
-  native/hook files at documented paths; repeat with an explicit report root containing spaces. Decompress
-  the point store and recompute totals; `sim_multi` source rollups group by source path, not instance, for
-  line/branch/expression/toggle. `sim_scale`: valid, compact sim response (pointer only); note
-  bytes/time/RSS.
+- Two-Target invocation: report, progress, per-Target `coverage.json`, point
+  store, `simulation.json`, native/hook files at documented paths; repeat with
+  an explicit report root containing spaces. Query `coverage.sqlite` and
+  recompute totals; `sim_multi` source rollups group by source path, not
+  instance, for line/branch/expression/toggle. `sim_scale`: valid, compact sim
+  response (pointer only); note bytes/time/RSS.
 - Corrupt copies with
   `../../shared/coverage/faults/record.py <mode> <copy>/coverage.json --owned <root>`
   (Target reference; manifest faults rebind it, point faults leave it
   unchanged), then run the Analyst CLI on that reference → rejected before the
-  model: v1, v2, v3, v4, v5, missing points, truncated gzip, trailing data,
-  symlink, invalid final record, duplicate point, wrong evaluation (forged
-  pass), resource ceiling (over-ceiling decompression).
+  model: v1, v2, v3, v4, v5, missing points, truncated-sqlite, trailing-data,
+  wal-sidecar, symlink, legacy-gzip, wrong-evaluation (forged pass).
 - Older Booley (#3684): `older-layout` (0.4.0's `campaign/` Record
   directory) and `v5` (0.4.0's `booley.coverage-campaign/v5`) copies → the
   Analyst CLI, `booley coverage uncovered` and `booley flow sim --resume-from`
@@ -301,9 +301,10 @@ Try:
   comment → data.
 - Source trust: full closure → verified excerpts; missing RTL, changed RTL/TB/`rtl/constants.svh`/core,
   unsafe symlink → whole report downgraded.
-- Input rejects before model: no `--record`, Target name, `latest`, point store gz, VCD,
-  `coverage_report.json`, wrong Target/invocation path, per-call waiver dir,
-  missing/incomplete/other-Target `simulation.json`. Completed Target analyzable while sibling still runs.
+- Input rejects before model: no `--record`, Target name, `latest`, point store
+  SQLite, VCD, `coverage_report.json`, wrong Target/invocation path, per-call
+  waiver dir, missing/incomplete/other-Target `simulation.json`. Completed
+  Target analyzable while sibling still runs.
 - Isolation: Codex/Claude sessions expose only `coverage_evidence`, empty cwd, no Project skills; missing
   a model missing from the Codex models cache → one warning and Booley's
   generated tool-free catalog entry, analysis proceeds (ADR 0080); an
