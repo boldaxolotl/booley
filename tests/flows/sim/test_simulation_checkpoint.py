@@ -1,0 +1,979 @@
+"""Versioned ``simulation.json`` checkpoint publication, fault tolerance, recovery parity, and ceiling benchmark."""
+
+from __future__ import annotations
+
+import json
+import statistics
+import threading
+import time
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from booley.flows.sim import acceptance, record_reports
+from booley.flows.sim.record import (
+    codec,
+    coordinator,
+    coverage_execution,
+    model,
+    planning,
+    projection,
+    store,
+    store_records,
+)
+from booley.flows.test_runs import build_test_run, discovered_test_run, test_run_document
+from booley.harness.dashboard.specialist_form import SimRun, finished_coverage_records
+from booley.runtime.job_slots import SlotStore
+from tests.flows.sim import fault_point_support, test_coverage_transaction
+from tests.flows.sim import simulation_record_test_support as support
+from tests.flows.sim import test_simulation_record_manifest_codec as codec_support
+from tests.time_budget import hang_guard_s, scaled
+
+
+class _InjectedCrash(BaseException):
+    """Distinct from RuntimeError so coordinator does not wrap it as publication error."""
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(path.read_text(encoding="utf-8")))
+
+
+def _req(root: Path, inv: Path, manifest, *, admission=None):
+    (root / ".booley").mkdir(parents=True, exist_ok=True)
+    adm = support._admission() if admission is None else admission
+    return coordinator.NewSimulationRecordRunRequest(
+        model.create_simulation_record_plan(manifest),
+        root,
+        inv.parent.parent,
+        coordinator.SimulationRecordPolicy(),
+        inv,
+        adm,
+    )
+
+
+def _sim_path(inv: Path, manifest) -> Path:
+    sel = cast(str, manifest.document["target"]["selector"])
+    return record_reports.target_report_directory(inv, sel) / "simulation.json"
+
+
+def _obs(
+    test: str | None,
+    run_name: str,
+    ex: str = "completed",
+    fc: str | None = None,
+    fn: str = "pass",
+    asrt: str = "clean",
+    reason: str = "",
+) -> dict[str, object]:
+    return {
+        "test": test,
+        "test_run": run_name,
+        "execution": ex,
+        "failure_class": fc,
+        "functional": fn,
+        "assertions": asrt,
+        "assertion_count": 1 if asrt == "dirty" else 0,
+        "detail": {"reason": reason},
+        "cycle_count": 42 if ex == "completed" else None,
+    }
+
+
+def _make_result(req: coordinator.WorkExecutionRequest, observations, *, state: str = "completed"):
+    bdir = req.attempt_directory / "private-build"
+    bdir.mkdir(exist_ok=True)
+    _, batt, bres, res = support._NoEdaExecutor().documents(req)
+    req.store.publish_build_attempt(bdir, batt)
+    req.store.publish_build_result(bdir, bres)
+    m = model
+    grades = [
+        m.grade_observations(
+            m.ExecutionObservation(cast(str, o["execution"])),
+            m.FailureClass(cast(str, o["failure_class"])) if o["failure_class"] else None,
+            m.FunctionalObservation(cast(str, o["functional"])),
+            m.AssertionObservation(cast(str, o["assertions"])),
+        ).value
+        for o in observations
+    ]
+    grade = next((g for g in ("error", "fail", "inconclusive") if g in grades), "pass")
+    doc = {**res.document, "state": state, "observations": observations, "grade": grade}
+    return codec.decode_simulation_result(codec.canonical_json_bytes(doc))
+
+
+def _item(ordinal: int, target, vid: str, kind: str, sel, runs, rdir) -> dict[str, Any]:
+    ident = {
+        "ordinal": ordinal,
+        "kind": kind,
+        "role": "candidate",
+        "revision": target["revision"],
+        "target": target,
+        "selection": sel,
+        "test_runs": runs,
+        "arguments": [],
+        "build_variant_id": vid,
+        "run_directory": rdir,
+    }
+    fp = codec_support._sha(ident)
+    wid = f"item:{ordinal:04d}:{fp.removeprefix('sha256:')[:16]}"
+    return {"work_item_id": wid, **ident, "fingerprint_sha256": fp}
+
+
+class _CallbackExecutor:
+    def __init__(self, make, *, on_execute=None) -> None:
+        self._prepared, self._make, self._on_execute = (
+            store_records.PreparedAttempts(),
+            make,
+            on_execute,
+        )
+
+    def prepare_attempt(self, request: coordinator.WorkExecutionRequest) -> None:
+        self._prepared.prepare(request)
+
+    def execute(self, request: coordinator.WorkExecutionRequest) -> model.SimulationResult:
+        self._prepared.take(request)
+        if self._on_execute is not None:
+            self._on_execute(request)
+        return self._make(request)
+
+
+def _pass(req: coordinator.WorkExecutionRequest) -> model.SimulationResult:
+    runs = cast(tuple[Mapping[str, object], ...], req.work_item["test_runs"])
+    return _make_result(
+        req, [_obs(cast(str | None, r["test"]), cast(str, r["name"])) for r in runs]
+    )
+
+
+def test_initial_plan_and_active_child_ownership_published_before_execution(
+    tmp_path: Path,
+) -> None:
+    """AC1: initial plan published before launch; active child ownership recorded before execution."""
+    checkout, inv = tmp_path / "repo", tmp_path / "reports/sim/1"
+    manifest = support._manifest_for(("reset", "count"))
+    sim_json = _sim_path(inv, manifest)
+    snaps: list[tuple[str, str | None, dict[str, Any]]] = []
+    slots = SlotStore(tmp_path / "slots")
+    outer = support._outer_claim(slots)
+    try:
+        cb = _CallbackExecutor(
+            _pass,
+            on_execute=lambda r: snaps.append(
+                (
+                    cast(str, r.work_item["work_item_id"]),
+                    r.child_execution_id,
+                    _read_json(sim_json),
+                )
+            ),
+        )
+        rec = coordinator.SimulationRecord(cb, work_item_request=lambda *_a: None)
+        req = _req(checkout, inv, manifest, admission=support._managed(slots, outer, holders=2))
+        rec.publish_new(req)
+        assert sim_json.is_file(), "simulation.json must be published before launch"
+        init = _read_json(sim_json)
+        cp = init["checkpoint"]
+        assert init["complete"] is False and cp["$schema"] == "booley.simulation-checkpoint/v1"
+        assert cp["checkout_root"] == str(checkout.resolve())
+        assert [i["state"] for i in cp["work_items"]] == ["pending", "pending"]
+        assert all(i["active_attempt"] is None for i in cp["work_items"])
+        rec.run(req)
+    finally:
+        slots.release(outer)
+
+    assert len(snaps) == 2
+    for wid, cid, doc in snaps:
+        assert doc["complete"] is False and isinstance(cid, str) and cid
+        (entry,) = [i for i in doc["checkpoint"]["work_items"] if i["work_item_id"] == wid]
+        assert (
+            entry["state"],
+            entry["attempt_count"],
+            entry["active_attempt"]["child_execution_id"],
+        ) == ("running", 1, cid)
+    final_items = _read_json(sim_json)["checkpoint"]["work_items"]
+    assert [i["state"] for i in final_items] == ["complete", "complete"] and all(
+        i["active_attempt"] is None for i in final_items
+    )
+
+
+def _mixed_manifest():
+    doc = codec_support._manifest()
+    doc.pop("fingerprints")
+    wl = cast(dict[str, Any], doc["workload"])
+    wl["trace"] = True
+    wl["run_cwd"] = {"kind": "own", "configured": "work", "cwd": "sub"}
+    wl["runtime_inputs"] = [{"path": "stim.hex", "sha256": "sha256:" + "b" * 64}]
+    wl["source_recipe"]["sources"] = [{"path": "rtl/dut.sv", "sha256": "sha256:" + "c" * 64}]
+    wl["source_recipe"]["pre_sim_commands"] = ["echo pre_sim_setup"]
+    tgt = cast(dict[str, Any], doc["target"])
+    vid = cast(list[dict[str, Any]], doc["build_variants"])[0]["build_variant_id"]
+    rdir = {"configured": "work", "kind": "own", "collision_template": "work"}
+    unfiltered, vrun = build_test_run(None), build_test_run("alpha", variant="fast", seed=42)
+    sel_runs = codec_support._selection_test_runs
+    specs = (
+        ("ordinary_hdl", {"kind": "named", "names": ["alpha"]}, [test_run_document(vrun)]),
+        ("ordinary_hdl", {"kind": "named", "names": ["beta"]}, sel_runs(("beta",))),
+        ("ordinary_hdl", {"kind": "named", "names": ["gamma"]}, sel_runs(("gamma",))),
+        ("ordinary_hdl", {"kind": "named", "names": ["delta"]}, sel_runs(("delta",))),
+        ("ordinary_hdl", {"kind": "named", "names": ["epsilon"]}, sel_runs(("epsilon",))),
+        ("cocotb_batch", {"kind": "unfiltered"}, [test_run_document(unfiltered)]),
+    )
+    doc["work_items"] = [_item(i, tgt, vid, k, s, r, rdir) for i, (k, s, r) in enumerate(specs)]
+    return planning.finalize_manifest(doc), unfiltered
+
+
+def _mixed_result(req: coordinator.WorkExecutionRequest, unfiltered, sel: str):
+    idx = cast(int, req.work_item["ordinal"])
+    rn = cast(str, cast(tuple[Mapping[str, Any], ...], req.work_item["test_runs"])[0]["name"])
+    cases = {
+        0: ("completed", _obs("alpha", rn)),
+        1: (
+            "timeout",
+            _obs("beta", rn, "timeout", "design", "not_observed", "not_observed", "to"),
+        ),
+        2: ("crash", _obs("gamma", rn, "crash", "infrastructure", "not_observed", "not_observed")),
+        3: ("completed", _obs("delta", rn, "completed", None, "inconclusive", "clean", "inc")),
+        4: (
+            "setup_error",
+            _obs("epsilon", rn, "setup_error", "infrastructure", "not_observed", "dirty", "setup"),
+        ),
+    }
+    if idx in cases:
+        return _make_result(req, [cases[idx][1]], state=cases[idx][0])
+    d0 = discovered_test_run("cocotb_a", unfiltered, target=sel)
+    d1 = discovered_test_run("cocotb_b", unfiltered, target=sel)
+    o1 = _obs("cocotb_b", d1.name, "completed", "design", "fail", "clean", "fail")
+    return _make_result(req, [_obs("cocotb_a", d0.name), o1])
+
+
+def test_whole_work_items_checkpoint_all_terminal_outcomes_and_frozen_identity(
+    tmp_path: Path,
+) -> None:
+    """AC2: HDL runs and whole Cocotb batches checkpoint all terminal outcomes and frozen identity."""
+    checkout, inv = tmp_path / "repo", tmp_path / "reports/sim/1"
+    (checkout / "sub").mkdir(parents=True)
+    manifest, unfiltered = _mixed_manifest()
+    sel = cast(str, manifest.document["target"]["selector"])
+    sim_json = _sim_path(inv, manifest)
+    cb = _CallbackExecutor(lambda r: _mixed_result(r, unfiltered, sel))
+    coordinator.SimulationRecord(cb).run(_req(checkout, inv, manifest))
+    assert sim_json.is_file(), "simulation.json checkpoint must exist after run"
+    from booley.flows.sim.record import (
+        SIMULATION_CHECKPOINT_SCHEMA,
+        CheckpointRecovery,
+        decode_simulation_checkpoint,
+        recover_simulation_checkpoint,
+    )
+
+    rec: CheckpointRecovery = recover_simulation_checkpoint(sim_json)
+    assert decode_simulation_checkpoint(_read_json(sim_json)).completed == rec.completed
+    cp = rec.document
+    wl = cast(dict[str, Any], cp["workload"])
+    assert cp["$schema"] == SIMULATION_CHECKPOINT_SCHEMA
+    assert cp["checkout_root"] == str(checkout.resolve())
+    assert cp["target"]["project_identity"] == manifest.document["target"]["project_identity"]
+    assert cp["target"]["revision"] == manifest.document["target"]["revision"]
+    assert wl["run_cwd"] == {"kind": "own", "configured": "work", "cwd": "sub"}
+    assert wl["trace"] is True and wl["eda"] == {"kind": "icarus", "version": "12"}
+    assert wl["runtime_inputs"] == [{"path": "stim.hex", "sha256": "sha256:" + "b" * 64}]
+    assert wl["source_recipe"]["sources"] == [
+        {"path": "rtl/dut.sv", "sha256": "sha256:" + "c" * 64}
+    ]
+    assert wl["source_recipe"]["pre_sim_commands"] == ["echo pre_sim_setup"]
+    assert wl["build_recipe"]["eda_tool"] == "icarus"
+    items = cast(list[dict[str, Any]], cp["work_items"])
+    assert items[0]["selection"] == {"kind": "named", "names": ["alpha"]}
+    assert (items[0]["test_runs"][0]["variant"], items[0]["test_runs"][0]["seed"]) == ("fast", 42)
+    assert [i["result"]["state"] for i in items] == [
+        "completed",
+        "timeout",
+        "crash",
+        "completed",
+        "setup_error",
+        "completed",
+    ]
+    assert [i["result"]["grade"] for i in items] == [
+        "pass",
+        "fail",
+        "error",
+        "inconclusive",
+        "error",
+        "fail",
+    ]
+    obs5 = [(o["test"], o["functional"]) for o in items[5]["result"]["observations"]]
+    assert obs5 == [("cocotb_a", "pass"), ("cocotb_b", "fail")]
+
+
+def test_dashboard_complete_remains_false_until_final_publication(tmp_path: Path) -> None:
+    """AC3: Dashboard ``complete`` stays false through execution until final projection + coverage reference."""
+    plan, target = support._coverage_simulation_record_plan(tmp_path)
+    inv = tmp_path / "reports/sim/1"
+    tdir = record_reports.target_report_directory(inv, "sim_0")
+    sim_json = tdir / "simulation.json"
+    exec_ = coverage_execution.CoverageAggregateExecutor(
+        plans={target.handle.identity: target},
+        execution_factory=lambda _p, _o, _c, _a: test_coverage_transaction.NativeExecution(),
+    )
+    req = _req(tmp_path, inv, plan.manifest)
+    run = SimRun(invocation=inv, ended_at="2026-09-01T10:30:05Z")
+    rec = coordinator.SimulationRecord(exec_)
+
+    rec.publish_new(req)
+    assert sim_json.is_file(), "simulation.json must be published before launch"
+    assert _read_json(sim_json)["complete"] is False
+    assert finished_coverage_records(tmp_path, (run,)) == ()
+
+    outcome = rec.run(req)
+    mid = _read_json(sim_json)
+    assert (tdir / "coverage.json").is_file() and mid["complete"] is False
+    assert mid["checkpoint"]["coverage_reference"] is None
+    assert finished_coverage_records(tmp_path, (run,)) == ()
+
+    acceptance.publish_simulation_record_projections((outcome,))
+    final = _read_json(sim_json)
+    assert final["complete"] is True
+    assert final["coverage_record"]["kind"] == "coverage_record_reference"
+    assert final["checkpoint"]["coverage_reference"] == final["coverage_record"]
+    assert projection.decode_simulation_projection(final, coverage_expected=True).document[
+        "complete"
+    ]
+    assert len(finished_coverage_records(tmp_path, (run,))) == 1
+
+
+def test_checkpoint_fault_injection_before_and_after_atomic_replacement(tmp_path: Path) -> None:
+    """AC4: Interruption before or after atomic checkpoint replacement leaves a valid checkpoint and resumes."""
+    for boundary in ("before:simulation_checkpoint", "after:simulation_checkpoint"):
+        for hit_on in (1, 2):  # 1 = record_active_attempt, 2 = record_result
+            root = tmp_path / f"{boundary.replace(':', '_')}_{hit_on}"
+            checkout, inv = root / "repo", root / "reports/sim/1"
+            manifest = support._manifest_for(("reset", "count"))
+            sim_json = _sim_path(inv, manifest)
+            rec = coordinator.SimulationRecord(
+                _CallbackExecutor(_pass), work_item_request=lambda *_a: None
+            )
+            req = _req(checkout, inv, manifest)
+            rec.publish_new(req)
+            assert sim_json.is_file(), "initial simulation.json checkpoint must exist"
+            from booley.flows.sim.record import recover_simulation_checkpoint
+
+            seen = 0
+
+            def crash_at(name: str, expected: str = boundary, target: int = hit_on) -> None:
+                nonlocal seen
+                if name == expected:
+                    seen += 1
+                    if seen == target:
+                        raise _InjectedCrash(expected)
+
+            with fault_point_support.inject_faults(crash_at), pytest.raises(_InjectedCrash):
+                rec.run(req)
+            after = recover_simulation_checkpoint(sim_json)
+            assert after.complete is False
+            if hit_on == 1:
+                assert (
+                    (after.interrupted == () and len(after.pending) == 2)
+                    if boundary.startswith("before")
+                    else len(after.interrupted) == 1
+                )
+            else:
+                assert (
+                    (len(after.completed) == 0 and len(after.interrupted) == 1)
+                    if boundary.startswith("before")
+                    else len(after.completed) == 1
+                )
+            assert rec.run(req).complete is True
+            done = recover_simulation_checkpoint(sim_json)
+            assert len(done.completed) == 2 and done.interrupted == () and done.pending == ()
+
+
+def _stress_writer_concurrency(
+    sdir: Path, manifest, manifest_bytes: bytes, checkout: Path, srec
+) -> None:
+    from booley.flows.sim.record import SimulationCheckpointWriter, recover_simulation_checkpoint
+
+    (sdir / "record").mkdir(parents=True)
+    mpath = sdir / "record/manifest.json"
+    mpath.write_bytes(manifest_bytes)
+    writer = SimulationCheckpointWriter.open(
+        sdir, manifest, manifest_path=mpath, checkout_root=checkout
+    )
+    writer.publish_initial()
+    results = [(i.work_item_id, i.result) for i in srec.items if i.result is not None]
+    barrier = threading.Barrier(len(results), timeout=hang_guard_s())
+    errors: list[Exception] = []
+
+    def worker(wid: str, res: model.SimulationResult) -> None:
+        try:
+            barrier.wait()
+            writer.record_result(wid, res)
+        except (OSError, ValueError, RuntimeError, threading.BrokenBarrierError) as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=pair) for pair in results]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=hang_guard_s())
+        assert not t.is_alive()
+    assert not errors
+    assert recover_simulation_checkpoint(sdir / "simulation.json").completed == srec.complete
+
+
+def test_concurrent_work_item_completions_preserve_every_checkpoint(tmp_path: Path) -> None:
+    """AC4: Concurrent work-item completions serialize through one writer without losing any checkpoint."""
+    checkout, inv = tmp_path / "repo", tmp_path / "reports/sim/1"
+    names = ("t0", "t1", "t2", "t3")
+    manifest = support._manifest_for(names)
+    sim_json = _sim_path(inv, manifest)
+    tdir = sim_json.parent
+    slots = SlotStore(tmp_path / "slots")
+    outer = support._outer_claim(slots)
+    try:
+        rec = coordinator.SimulationRecord(
+            _CallbackExecutor(_pass), work_item_request=lambda *_a: None
+        )
+        outcome = rec.run(
+            _req(checkout, inv, manifest, admission=support._managed(slots, outer, holders=4))
+        )
+    finally:
+        slots.release(outer)
+
+    assert outcome.complete is True and sim_json.is_file(), "simulation.json must exist after run"
+    from booley.flows.sim.record import recover_simulation_checkpoint
+
+    st = store.SimulationRecordStore(tdir / "record")
+    srec = st.scan(manifest)
+    recovered = recover_simulation_checkpoint(sim_json)
+    assert recovered.completed == srec.complete and len(recovered.completed) == len(names)
+    assert recovered.interrupted == () and recovered.pending == ()
+    assert not list(tdir.glob(".*.tmp"))
+    _stress_writer_concurrency(
+        tmp_path / "stress", manifest, st.manifest_path.read_bytes(), checkout, srec
+    )
+
+
+def test_recovery_parity_between_simulation_json_and_existing_store(tmp_path: Path) -> None:
+    """AC5: ``simulation.json`` checkpoint recovery matches ``SimulationRecordStore.scan`` across states."""
+    checkout, inv = tmp_path / "repo", tmp_path / "reports/sim/1"
+    manifest = support._manifest_for(("done", "interrupted", "pending"))
+    sim_json = _sim_path(inv, manifest)
+
+    def crash_second(r: coordinator.WorkExecutionRequest) -> model.SimulationResult:
+        if r.work_item["ordinal"] == 1:
+            raise _InjectedCrash("mid-attempt crash")
+        return _pass(r)
+
+    with pytest.raises(_InjectedCrash):
+        coordinator.SimulationRecord(_CallbackExecutor(crash_second)).run(
+            _req(checkout, inv, manifest)
+        )
+    assert sim_json.is_file(), "simulation.json must exist for recovery parity check"
+    from booley.flows.sim.record import recover_simulation_checkpoint
+
+    st = store.SimulationRecordStore(sim_json.parent / "record")
+    srec = st.scan(manifest)
+    sint, crec = st.interrupted_attempts(srec), recover_simulation_checkpoint(sim_json)
+    assert (crec.completed, crec.interrupted, crec.pending) == (
+        srec.complete,
+        srec.interrupted,
+        srec.pending,
+    )
+    assert set(crec.interrupted_attempts) == set(sint)
+    for wid, satt in sint.items():
+        for k in ("attempt_id", "attempt_ordinal", "child_execution_id"):
+            assert crec.interrupted_attempts[wid][k] == satt[k]
+    for ci, si in zip(crec.items, srec.items, strict=True):
+        assert (ci.work_item_id, ci.state, ci.attempt_count) == (
+            si.work_item_id,
+            si.state,
+            si.attempt_count,
+        )
+        if si.result is not None:
+            assert ci.result is not None
+            assert (ci.result["grade"], ci.result["state"]) == (
+                si.result.document["grade"],
+                si.result.document["state"],
+            )
+            assert len(cast(list[object], ci.result["observations"])) == len(
+                cast(tuple[object, ...], si.result.document["observations"])
+            )
+
+
+def test_full_rewrite_latency_benchmark_at_workload_ceiling(tmp_path: Path) -> None:
+    """AC6: Measure full-rewrite latency at (MAX_WORK_ITEMS=1_000, MAX_OBSERVATIONS=4_000) and near MANIFEST_MAX_BYTES."""
+    checkout, inv = tmp_path / "repo", tmp_path / "reports/sim/1"
+    doc = codec_support._manifest()
+    doc.pop("fingerprints")
+    tgt = cast(dict[str, Any], doc["target"])
+    vid = cast(list[dict[str, Any]], doc["build_variants"])[0]["build_variant_id"]
+    rdir = {
+        "configured": "runs/{test}/{attempt}",
+        "kind": "templated",
+        "collision_template": "runs/test/attempt",
+    }
+    per = codec.MAX_OBSERVATIONS // codec.MAX_WORK_ITEMS
+    sel_runs = codec_support._selection_test_runs
+    doc["planning_disclosures"] = [f"d{i:04d}:" + "x" * 1000 for i in range(12_000)]
+    doc["work_items"] = [
+        _item(
+            i, tgt, vid, "ordinary_hdl", {"kind": "named", "names": list(ns)}, sel_runs(ns), rdir
+        )
+        for i in range(codec.MAX_WORK_ITEMS)
+        for ns in (tuple(f"t{i}_{j}" for j in range(per)),)
+    ]
+    manifest = planning.finalize_manifest(doc)
+    manifest_size = len(codec.canonical_json_bytes(manifest.document))
+    assert 12 * 1024 * 1024 < manifest_size < codec.MANIFEST_MAX_BYTES
+    sim_json = _sim_path(inv, manifest)
+    coordinator.SimulationRecord().publish_new(_req(checkout, inv, manifest))
+    assert sim_json.is_file(), "initial simulation.json checkpoint must be published at ceiling"
+
+    from booley.flows.sim.record import (
+        CHECKPOINT_MAX_BYTES,
+        CheckpointWorkItemRecovery,
+        SimulationCheckpointWriter,
+        recover_simulation_checkpoint,
+    )
+
+    st = store.SimulationRecordStore(sim_json.parent / "record")
+    items = cast(tuple[Mapping[str, Any], ...], manifest.document["work_items"])
+    aid = "11111111-1111-4111-8111-111111111111"
+    w_sha = cast(Mapping[str, str], manifest.document["fingerprints"])["workload_sha256"]
+    base: dict[str, object] = {
+        "$schema": codec.RESULT_SCHEMA,
+        "simulation_record_id": manifest.document["simulation_record_id"],
+        "manifest_sha256": planning.manifest_digest(manifest),
+        "workload_sha256": w_sha,
+        "attempt_id": aid,
+        "attempt_ordinal": 1,
+        "producer_invocation_id": 1,
+        "state": "completed",
+        "build_result": {
+            "path": "a/b.json",
+            "bytes": 1,
+            "sha256": "sha256:" + "a" * 64,
+            "kind": "bundle_build_result",
+            "owner": aid,
+            "build_attempt_id": aid,
+        },
+        "bundle_id": None,
+        "finished_at": "2026-09-01T10:30:01Z",
+        "elapsed_seconds": 0.01,
+        "bundle_verification": None,
+        "runtime_inputs": [],
+        "grade": "pass",
+        "diagnostics": [],
+        "evidence": [],
+    }
+
+    def synth(it: Mapping[str, Any]) -> model.SimulationResult:
+        obs = [
+            _obs(r["test"], r["name"])
+            for r in cast(tuple[Mapping[str, Any], ...], it["test_runs"])
+        ]
+        return codec.decode_simulation_result(
+            codec.canonical_json_bytes(
+                base | {"work_item_id": it["work_item_id"], "observations": obs}
+            )
+        )
+
+    pre = tuple(
+        CheckpointWorkItemRecovery(
+            cast(str, i["work_item_id"]), "complete", 1, result=synth(i).document
+        )
+        for i in items[:-5]
+    )
+    writer = SimulationCheckpointWriter.open(
+        sim_json.parent,
+        manifest,
+        manifest_path=st.manifest_path,
+        checkout_root=checkout,
+        recovery_items=pre,
+    )
+    latencies: list[float] = []
+    for it in items[-5:]:
+        res, t0 = synth(it), time.perf_counter()
+        writer.record_result(cast(str, it["work_item_id"]), res)
+        latencies.append((time.perf_counter() - t0) * 1000.0)
+
+    size = sim_json.stat().st_size
+    rec = recover_simulation_checkpoint(sim_json)
+    obs_total = sum(
+        len(cast(list[object], i.result["observations"])) for i in rec.items if i.result
+    )
+    assert size <= CHECKPOINT_MAX_BYTES and max(latencies) < scaled(5000.0)
+    assert len(rec.completed) == codec.MAX_WORK_ITEMS and obs_total == codec.MAX_OBSERVATIONS
+    print(
+        f"ceiling rewrite ({size / 1024:.1f} KiB): min={min(latencies):.2f}ms med={statistics.median(latencies):.2f}ms max={max(latencies):.2f}ms"
+    )
+    _verify_ceiling_final_projection(sim_json, per, CHECKPOINT_MAX_BYTES)
+
+
+def _verify_ceiling_final_projection(sim_json: Path, per: int, limit: int) -> None:
+    final_doc = _read_json(sim_json)
+    final_doc["tests"] = [
+        {
+            "name": f"t{i // per}_{i % per}",
+            "test_run": f"tr_{i}",
+            "variant": None,
+            "seed": None,
+            "fingerprint": "sha256:" + "a" * 64,
+            "passed": True,
+            "cycles": 42,
+            "sva_errors": 0,
+            "timed_out": False,
+            "execution": "completed",
+            "failure_kind": "",
+            "error_tail": "αβγ" if i == 0 else "",
+            "log": "a.log",
+            "trace": "wave.fst" if i == 0 else None,
+        }
+        for i in range(codec.MAX_OBSERVATIONS)
+    ]
+    final_doc["test_runs"] = [
+        {
+            "name": f"tr_{i}",
+            "test": f"t{i // per}_{i % per}",
+            "variant": None,
+            "seed": None,
+            "arguments": [],
+            "env": {},
+            "fingerprint": "sha256:" + "a" * 64,
+            "grade": "pass",
+        }
+        for i in range(codec.MAX_OBSERVATIONS)
+    ]
+    record_reports.write_compatibility_projection(sim_json, final_doc, acceptance_committed=True)
+    assert sim_json.stat().st_size <= limit
+    traces = record_reports.projection_traces(sim_json)
+    assert len(traces) == 1 and traces[0].path.name == "wave.fst"
+
+
+def test_checkpoint_reconciliation_legacy_resume_and_retry(tmp_path: Path) -> None:
+    """Missing legacy checkpoints reconcile completed items; retry without attempt.json clears stale owner."""
+    from booley.flows.sim.record import recover_simulation_checkpoint
+
+    checkout, inv = tmp_path / "legacy/repo", tmp_path / "legacy/reports/sim/1"
+    manifest = support._manifest_for(("a", "b"))
+    sim_json = _sim_path(inv, manifest)
+    rec = coordinator.SimulationRecord(_CallbackExecutor(_pass))
+    req = _req(checkout, inv, manifest)
+    assert rec.run(req).complete is True
+    sim_json.unlink()
+    assert rec.run(req).complete is True
+    assert len(recover_simulation_checkpoint(sim_json).completed) == 2
+
+    c2, i2 = tmp_path / "retry/repo", tmp_path / "retry/reports/sim/1"
+    m2 = support._manifest_for(("only",))
+    sim2, req2 = _sim_path(i2, m2), _req(c2, i2, m2)
+
+    def fail_exec(_r: coordinator.WorkExecutionRequest) -> model.SimulationResult:
+        raise _InjectedCrash("attempt 1")
+
+    with pytest.raises(_InjectedCrash):
+        coordinator.SimulationRecord(_CallbackExecutor(fail_exec)).run(req2)
+    assert len(recover_simulation_checkpoint(sim2).interrupted_attempts) == 1
+
+    def fail_before_attempt(name: str) -> None:
+        if name == "before:simulation_attempt":
+            raise _InjectedCrash(name)
+
+    with fault_point_support.inject_faults(fail_before_attempt), pytest.raises(_InjectedCrash):
+        coordinator.SimulationRecord(_CallbackExecutor(_pass)).run(req2)
+    st2 = store.SimulationRecordStore(sim2.parent / "record")
+    srec2 = st2.scan(m2)
+    writer2 = coordinator.SimulationRecord._open_checkpoint_writer(st2, m2, srec2, c2)
+    assert writer2.needs_sync is True
+    writer2.publish_initial()
+    crec2 = recover_simulation_checkpoint(sim2)
+    assert crec2.items[0].attempt_count == 2 and crec2.interrupted_attempts == {}
+    assert st2.interrupted_attempts(srec2) == {}
+
+
+def test_publish_new_retry_and_mutation_lock_temp_cleanup(tmp_path: Path) -> None:
+    """publish_new retry repairs a missing checkpoint; mutation_lock cleans target and record staged temps."""
+    c3, i3 = tmp_path / "pub/repo", tmp_path / "pub/reports/sim/1"
+    m3 = support._manifest_for(("x",))
+    sim3, req3 = _sim_path(i3, m3), _req(c3, i3, m3)
+
+    def fail_cp(name: str) -> None:
+        if name == "before:simulation_checkpoint":
+            raise _InjectedCrash(name)
+
+    with fault_point_support.inject_faults(fail_cp), pytest.raises(_InjectedCrash):
+        coordinator.SimulationRecord().publish_new(req3)
+    assert not sim3.exists()
+    coordinator.SimulationRecord().publish_new(req3)
+    assert sim3.is_file()
+    stale_sim = sim3.parent / ".simulation.json.0123456789abcdef.tmp"
+    stale_sum = sim3.parent / "record" / ".summary.json.stale.tmp"
+    stale_sim.write_text("x", encoding="utf-8")
+    stale_sum.write_text("x", encoding="utf-8")
+    with store.SimulationRecordStore(sim3.parent / "record").mutation_lock():
+        pass
+    assert not stale_sim.exists() and not stale_sum.exists()
+
+
+def test_checkpoint_decode_and_projection_guards(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Decode/projection guards, corruption warning logs, Unicode output, and byte-ceiling checks hold."""
+    from booley.flows.sim.record import (
+        CHECKPOINT_MAX_BYTES,
+        decode_simulation_checkpoint,
+        read_existing_checkpoint_payload,
+    )
+
+    assert (
+        read_existing_checkpoint_payload(
+            tmp_path / "missing.json", simulation_record_id="a", manifest_sha256="b"
+        )
+        is None
+    )
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text('{"$schema":"booley.simulation-projection/v4"}\n', encoding="utf-8")
+    assert (
+        read_existing_checkpoint_payload(legacy, simulation_record_id="a", manifest_sha256="b")
+        is None
+    )
+    corrupt = tmp_path / "corrupt.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert (
+            read_existing_checkpoint_payload(
+                corrupt, simulation_record_id="a", manifest_sha256="b"
+            )
+            is None
+        )
+    assert "unreadable simulation.json checkpoint" in caplog.text
+
+    with pytest.raises(codec.SimulationRecordIntegrityError):
+        decode_simulation_checkpoint({"checkpoint": {"$schema": "wrong"}, "complete": False})
+    with pytest.raises(codec.SimulationRecordIntegrityError):
+        decode_simulation_checkpoint(
+            {"checkpoint": {"$schema": projection.SIMULATION_CHECKPOINT_SCHEMA}, "complete": "no"}
+        )
+    valid_proj = {
+        "$schema": projection.SIMULATION_PROJECTION_SCHEMA,
+        "flow": "sim",
+        "mode": "simulate",
+        "target": "sim",
+        "target_identity": "a:b:c:1#sim",
+        "passed": True,
+        "inconclusive": False,
+        "tests": [],
+        "test_runs": [],
+        "simulation_record_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+        "simulation_record_manifest": {},
+        "complete": True,
+        "checkpoint": {"$schema": "bad"},
+    }
+    with pytest.raises(ValueError, match="checkpoint schema is invalid"):
+        projection.decode_simulation_projection(valid_proj, coverage_expected=False)
+    uni = tmp_path / "uni.json"
+    record_reports.write_simulation_record_json(uni, {"label": "αβγ"})
+    assert "αβγ" in uni.read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="exceeds"):
+        record_reports.write_simulation_record_json(
+            tmp_path / "huge.json", {"blob": "x" * (CHECKPOINT_MAX_BYTES + 1)}
+        )
+
+
+def test_checkpoint_writer_rollback_and_evidence_bounds(tmp_path: Path) -> None:
+    """Writer rejects unknown work items, rolls back on write failure, and bounds bulky declared_output evidence."""
+    from booley.flows.sim.record import SimulationCheckpointWriter
+    from booley.flows.sim.record.checkpoint import _result_doc
+
+    checkout, inv = tmp_path / "w/repo", tmp_path / "w/reports/sim/1"
+    manifest = support._manifest_for(("only",))
+    sim_json = _sim_path(inv, manifest)
+    coordinator.SimulationRecord().publish_new(_req(checkout, inv, manifest))
+    st = store.SimulationRecordStore(sim_json.parent / "record")
+    writer = SimulationCheckpointWriter.open(
+        sim_json.parent, manifest, manifest_path=st.manifest_path, checkout_root=checkout
+    )
+    with pytest.raises(codec.SimulationRecordIntegrityError, match="unknown work item"):
+        writer._update_item("item:9999:missing", 1, {"state": "running"})
+
+    wid = cast(str, manifest.document["work_items"][0]["work_item_id"])
+
+    def fail_write(name: str) -> None:
+        if name == "before:simulation_checkpoint":
+            raise _InjectedCrash(name)
+
+    with fault_point_support.inject_faults(fail_write), pytest.raises(_InjectedCrash):
+        writer._update_item(wid, 1, {"state": "running"})
+    assert writer._items[0]["state"] == "pending" and writer._items[0]["attempt_count"] == 0
+
+    core_ev = {
+        "base": "attempt",
+        "path": "sim.log",
+        "bytes": 10,
+        "sha256": "sha256:" + "a" * 64,
+        "kind": "simulator_log",
+        "owner": "11111111-1111-4111-8111-111111111111",
+    }
+    bulky = [core_ev] + [
+        {**core_ev, "path": f"out_{i:04d}.bin", "kind": "declared_output"} for i in range(1_000)
+    ]
+    bounded = _result_doc(
+        {"state": "completed", "grade": "pass", "evidence": bulky, "diagnostics": []}
+    )
+    assert bounded["evidence"] == [core_ev] and bounded["evidence_omitted"] == 1_000
+
+
+def test_publish_new_continued_acquires_lock_and_preserves_complete_legacy_v4(
+    tmp_path: Path,
+) -> None:
+    """Continued publish_new acquires mutation_lock and never downgrades a complete legacy v4 projection."""
+    from booley.core.file_lock import LockContentionError
+
+    checkout, inv = tmp_path / "w/repo", tmp_path / "w/reports/sim/1"
+    manifest = support._manifest_for(("only",))
+    sim_json = _sim_path(inv, manifest)
+    req = _req(checkout, inv, manifest)
+    coordinator.SimulationRecord().publish_new(req)
+    st = store.SimulationRecordStore(sim_json.parent / "record")
+
+    # A1: concurrent continued publish_new must fail with LockContentionError instead of writing unlocked.
+    sim_json.unlink()
+    with st.mutation_lock(), pytest.raises(LockContentionError):
+        coordinator.SimulationRecord().publish_new(req)
+    assert not sim_json.exists()
+
+    # A2: once all work items are complete, a legacy v4 complete simulation.json (no checkpoint key) is preserved.
+    coordinator.SimulationRecord(support._NoEdaExecutor()).run(req)
+    legacy_complete = {
+        "$schema": projection.SIMULATION_PROJECTION_SCHEMA,
+        "flow": "sim",
+        "mode": "simulate",
+        "target": "sim",
+        "target_identity": "a:b:c:1#sim",
+        "passed": True,
+        "inconclusive": False,
+        "tests": [{"name": "only", "passed": True}],
+        "test_runs": [{"test_run_id": "tr-1", "grade": "pass"}],
+        "simulation_record_id": manifest.document["simulation_record_id"],
+        "simulation_record_manifest": {},
+        "complete": True,
+    }
+    sim_json.write_text(json.dumps(legacy_complete) + "\n", encoding="utf-8")
+    coordinator.SimulationRecord().publish_new(req)
+    after = _read_json(sim_json)
+    assert after["complete"] is True and after["tests"] == legacy_complete["tests"]
+    assert "checkpoint" not in after
+
+
+def test_checkpoint_decode_validation_and_warning_paths(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Decoder rejects malformed item/checkpoint fields; reader warns on invalid schema or identity mismatch."""
+    from booley.flows.sim.record import checkpoint as cp_mod
+
+    def _env(
+        items: list[dict[str, object]],
+        *,
+        coverage_ref: object = None,
+        rid: str = "11111111-1111-4111-8111-111111111111",
+        digest: str = "sha256:" + "a" * 64,
+    ) -> dict[str, object]:
+        return {
+            "complete": False,
+            "checkpoint": {
+                "$schema": projection.SIMULATION_CHECKPOINT_SCHEMA,
+                "simulation_record_id": rid,
+                "manifest_sha256": digest,
+                "checkout_root": str(tmp_path),
+                "coverage_reference": coverage_ref,
+                "work_items": items,
+            },
+        }
+
+    bad_items: list[dict[str, object]] = [
+        {"work_item_id": "w1", "state": "bogus", "attempt_count": 0},
+        {"work_item_id": "w1", "state": "pending", "attempt_count": -1},
+        {"work_item_id": "w1", "state": "running", "attempt_count": 1, "active_attempt": "bad"},
+        {"work_item_id": "w1", "state": "complete", "attempt_count": 1, "result": None},
+        {"work_item_id": "w1", "state": "complete", "attempt_count": 1, "result": "bad"},
+    ]
+    for item in bad_items:
+        with pytest.raises(codec.SimulationRecordIntegrityError):
+            cp_mod.decode_simulation_checkpoint(_env([item]))
+    with pytest.raises(codec.SimulationRecordIntegrityError):
+        cp_mod.decode_simulation_checkpoint(_env([], coverage_ref="bad"))
+
+    # _reconcile_items must reconcile a state=="complete" entry whose result is missing.
+    items_mut: list[dict[str, object]] = [
+        {
+            "work_item_id": "w1",
+            "state": "complete",
+            "attempt_count": 1,
+            "active_attempt": None,
+            "result": None,
+        }
+    ]
+    rec_item = cp_mod.CheckpointWorkItemRecovery(
+        "w1",
+        "complete",
+        1,
+        None,
+        {"state": "completed", "grade": "pass", "evidence": [], "diagnostics": []},
+    )
+    assert cp_mod._reconcile_items(items_mut, (rec_item,)) is True
+    assert isinstance(items_mut[0]["result"], Mapping)
+
+    # read_existing_checkpoint_payload warns on invalid schema and on record/digest mismatch.
+    bad_schema = tmp_path / "bad_schema.json"
+    bad_schema.write_text(
+        json.dumps({"complete": False, "checkpoint": {"$schema": "wrong"}}), encoding="utf-8"
+    )
+    mismatch = tmp_path / "mismatch.json"
+    mismatch.write_text(json.dumps(_env([])), encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert (
+            cp_mod.read_existing_checkpoint_payload(
+                bad_schema, simulation_record_id="r", manifest_sha256="d"
+            )
+            is None
+        )
+        assert (
+            cp_mod.read_existing_checkpoint_payload(
+                mismatch, simulation_record_id="other-id", manifest_sha256="other-digest"
+            )
+            is None
+        )
+    assert "Ignoring invalid simulation.json checkpoint" in caplog.text
+    assert "Ignoring mismatched simulation.json checkpoint" in caplog.text
+
+
+def test_checkpoint_writer_ceiling_rollback_and_incomplete_acceptance_projection(
+    tmp_path: Path,
+) -> None:
+    """Writer enforces CHECKPOINT_MAX_BYTES with rollback; acceptance keeps complete=False for incomplete outcomes."""
+    from dataclasses import replace
+
+    from booley.flows.sim.record import SimulationCheckpointWriter
+    from booley.flows.sim.record import checkpoint as cp_mod
+
+    checkout, inv = tmp_path / "w/repo", tmp_path / "w/reports/sim/1"
+    manifest = support._manifest_for(("a", "b"))
+    sim_json = _sim_path(inv, manifest)
+    req = _req(checkout, inv, manifest)
+    coordinator.SimulationRecord().publish_new(req)
+    st = store.SimulationRecordStore(sim_json.parent / "record")
+    writer = SimulationCheckpointWriter.open(
+        sim_json.parent, manifest, manifest_path=st.manifest_path, checkout_root=checkout
+    )
+    wid = cast(str, manifest.document["work_items"][0]["work_item_id"])
+
+    with pytest.raises(codec.SimulationRecordIntegrityError, match="byte ceiling"):
+        writer._update_item(
+            wid,
+            1,
+            {"state": "running", "active_attempt": {"pad": "x" * cp_mod.CHECKPOINT_MAX_BYTES}},
+        )
+    assert writer._items[0]["state"] == "pending" and writer._items[0]["attempt_count"] == 0
+
+    # Incomplete SimulationRecordOutcome publishes complete=False via acceptance.
+    outcome = coordinator.SimulationRecord(support._NoEdaExecutor()).run(req)
+    incomplete_outcome = replace(outcome, complete=False)
+    acceptance.publish_simulation_record_projections((incomplete_outcome,))
+    assert _read_json(sim_json)["complete"] is False

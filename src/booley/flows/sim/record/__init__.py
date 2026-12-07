@@ -6,6 +6,16 @@ from .artifact_reference import (
     encode_artifact_reference,
     resolve_artifact_reference,
 )
+from .checkpoint import (
+    CHECKPOINT_MAX_BYTES,
+    SIMULATION_CHECKPOINT_SCHEMA,
+    CheckpointRecovery,
+    CheckpointWorkItemRecovery,
+    SimulationCheckpointWriter,
+    decode_simulation_checkpoint,
+    read_existing_checkpoint_payload,
+    recover_simulation_checkpoint,
+)
 from .codec import (
     SimulationRecordIntegrityError,
     decode_simulation_record_manifest,
@@ -40,14 +50,19 @@ from .projection import (
 from .resume import ValidatedResumeManifest, validate_resume_manifest
 
 __all__ = [
+    "CHECKPOINT_MAX_BYTES",
+    "SIMULATION_CHECKPOINT_SCHEMA",
     "SIMULATION_PROJECTION_SCHEMA",
     "AcceptanceFacts",
     "ArtifactReferenceError",
+    "CheckpointRecovery",
+    "CheckpointWorkItemRecovery",
     "ManifestTarget",
     "NewSimulationRecordPreview",
     "NewSimulationRecordPreviewRequest",
     "NewSimulationRecordRunRequest",
     "OutcomeObservation",
+    "SimulationCheckpointWriter",
     "SimulationProjection",
     "SimulationRecord",
     "SimulationRecordBatchError",
@@ -66,10 +81,13 @@ __all__ = [
     "authenticate_work_item",
     "build_artifact_reference",
     "collect_pre_sim_firings",
+    "decode_simulation_checkpoint",
     "decode_simulation_projection",
     "decode_simulation_record_manifest",
     "encode_artifact_reference",
     "encode_simulation_record_manifest",
+    "read_existing_checkpoint_payload",
+    "recover_simulation_checkpoint",
     "resolve_artifact_reference",
     "validate_resume_manifest",
 ]
