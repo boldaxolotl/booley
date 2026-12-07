@@ -18,6 +18,7 @@ hold its commands' records until it has judged them (``judged_commands``, or
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 import re
@@ -36,6 +37,7 @@ from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.memory_admission import job_thread_count
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import current_job
+from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.pid import is_pid_alive
 from booley.runtime.resource_history import DOCTOR_RUN_ENV, append_records
 
@@ -346,12 +348,28 @@ class MeasuredPopen(subprocess.Popen[str]):
     reaped_peak_bytes: int | None = None
     _spawner_peak_bytes: int | None = None
 
-    if hasattr(os, "wait4"):
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
+    def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
+        bound = (
+            inspect.signature(subprocess.Popen.__init__)
+            .bind_partial(self, args, *rest, **kwargs)
+            .arguments
+            if rest
+            else kwargs
+        )
+        launch_args = oom_launch_command(
+            args,
+            cwd=bound.get("cwd"),
+            env=bound.get("env"),
+            shell=bool(bound.get("shell", False)),
+            executable=bound.get("executable"),
+        )
+        super().__init__(launch_args, *rest, **kwargs)
+        self.args = args
+        if hasattr(os, "wait4"):
             # The child's peak includes its parent's at exec; see ``_beyond``.
             self._spawner_peak_bytes = _own_peak_bytes()
+
+    if hasattr(os, "wait4"):
 
         def _try_wait(self, wait_flags: int) -> tuple[int, int]:
             try:
