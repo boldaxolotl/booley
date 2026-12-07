@@ -678,6 +678,7 @@ def spec_name(clis: Sequence[str], app: str) -> str:
 
 
 def _build_spec_environments(
+    *,
     app: str,
     seeds: Sequence[_Seed],
     booley_dir_source: str,
@@ -698,26 +699,24 @@ def _build_spec_environments(
 
 
 def _assemble_devcontainer_spec(
-    app: str,
-    seeds: Sequence[_Seed],
+    *,
+    name: str,
     image: str,
     mounts: list[str],
+    run_args: list[str],
     remote_env: dict[str, str],
     container_env: dict[str, str],
-    memory: str,
-    memory_swap: str,
-    egress: str,
     mcp_start_command: str | None,
 ) -> dict:
     """Assemble the final ``devcontainer.json`` dictionary from prepared parts."""
     start_tail = _runtime_start_tail(mcp_start_command)
     return {
-        "name": spec_name([seed.app for seed in seeds], app),
+        "name": name,
         "image": image,
         "workspaceMount": _bind_mount("${localWorkspaceFolder}", sandbox_layout.WORK_DIR),
         "workspaceFolder": sandbox_layout.WORK_DIR,
         "remoteUser": "agent",
-        "runArgs": _build_run_args(memory, memory_swap, egress),
+        "runArgs": run_args,
         "mounts": mounts,
         "remoteEnv": remote_env,
         "initializeCommand": [
@@ -837,7 +836,13 @@ def build_devcontainer_spec(
     seeds = _planned_seeds(app, cli_seeds)
 
     remote_env, container_env = _build_spec_environments(
-        app, seeds, booley_dir_source, fixed_container_env, project_id, local_timezone, egress
+        app=app,
+        seeds=seeds,
+        booley_dir_source=booley_dir_source,
+        fixed_container_env=fixed_container_env,
+        project_id=project_id,
+        local_timezone=local_timezone,
+        egress=egress,
     )
     mounts = _build_mounts(
         _cli_seed_mounts(seeds, project_id, legacy_clis),
@@ -849,16 +854,13 @@ def build_devcontainer_spec(
         mask_source,
     )
     return _assemble_devcontainer_spec(
-        app,
-        seeds,
-        image,
-        mounts,
-        remote_env,
-        container_env,
-        memory,
-        memory_swap,
-        egress,
-        mcp_start_command,
+        name=spec_name([seed.app for seed in seeds], app),
+        image=image,
+        mounts=mounts,
+        run_args=_build_run_args(memory, memory_swap, egress),
+        remote_env=remote_env,
+        container_env=container_env,
+        mcp_start_command=mcp_start_command,
     )
 
 

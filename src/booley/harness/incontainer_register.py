@@ -87,7 +87,7 @@ def start_ui(clis: tuple[str, ...]) -> str:
     Neither starts when this start has no UI (both ``off``) or no Agent CLI (``skipped``).
     The Dashboard starts whatever T3 Code's own outcome is.
     """
-    return session.start_incontainer_ui(hook_start_directory(), clis)
+    return session.start_incontainer_ui(hook_start_directory, clis)
 
 
 _LABELS = {auth_token.APP_CLAUDE: "Claude", auth_token.APP_CODEX: "Codex"}

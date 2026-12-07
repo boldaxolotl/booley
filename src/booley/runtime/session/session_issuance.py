@@ -59,6 +59,7 @@ from booley.core.sandbox_layout import (
     T3_BASE_DIR,
     T3_BASE_DIR_ENV,
     T3_POLICY_TARGET,
+    devcontainer_path,
     t3_project_base_dir,
 )
 from booley.core.sharing_retry import open_with_sharing_retry, replace_file, unlink_file
@@ -83,10 +84,7 @@ from booley.runtime.platform_paths import docker_mount_path, host_path_from_dock
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session.devcontainer import (
     BOOLEY_DIR_TARGET,
-    EGRESS_NETWORK,
     INTERACTIVE_ROLE_LABEL,
-    UNPROXIED_NETWORK,
-    devcontainer_path,
     render_devcontainer_json,
 )
 from booley.runtime.session.private_store import session_store_repair
@@ -127,7 +125,7 @@ _T3_POLICY_DIGEST_LABEL = "io.booley.t3-policy-sha256"
 _FIXED_RUN_ARGS = (
     "--init",
     "--network",
-    EGRESS_NETWORK,
+    host_docker.EGRESS_NETWORK,
     "--label",
     INTERACTIVE_ROLE_LABEL,
     "--cap-drop",
@@ -139,7 +137,8 @@ _FIXED_RUN_ARGS = (
 )
 # Host ``[sandbox] egress = "unproxied"``: the routed network takes the slot.
 _UNPROXIED_RUN_ARGS = tuple(
-    UNPROXIED_NETWORK if item == EGRESS_NETWORK else item for item in _FIXED_RUN_ARGS
+    host_docker.UNPROXIED_NETWORK if item == host_docker.EGRESS_NETWORK else item
+    for item in _FIXED_RUN_ARGS
 )
 _AGENT_APPS = frozenset({"claude", "codex", "none"})
 # Proxy environment: required and fixed under host egress "proxy", absent unproxied.

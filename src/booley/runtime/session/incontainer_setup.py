@@ -1750,7 +1750,7 @@ def register(app: str, *, home: Path | None = None, trust_paths: Sequence[str] =
     return "none"
 
 
-def start_incontainer_ui(start: Path, clis: tuple[str, ...]) -> str:
+def start_incontainer_ui(start: Path | Callable[[], Path], clis: tuple[str, ...]) -> str:
     """Start T3 Code and the web Dashboard; return ``t3:<status> dashboard:<status>``.
 
     Neither starts when this start has no UI (both ``off``) or no Agent CLI (``skipped``).
@@ -1760,8 +1760,9 @@ def start_incontainer_ui(start: Path, clis: tuple[str, ...]) -> str:
         return "t3:off dashboard:off"
     if not clis:
         return "t3:skipped dashboard:skipped"
-    t3 = ensure_t3_server(start)
-    return f"t3:{t3} dashboard:{ensure_dashboard_server(start)}"
+    resolved_start = start() if callable(start) else start
+    t3 = ensure_t3_server(resolved_start)
+    return f"t3:{t3} dashboard:{ensure_dashboard_server(resolved_start)}"
 
 
 def t3_ui_state(has_agent_clis: bool) -> str:

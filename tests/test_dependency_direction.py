@@ -11,7 +11,10 @@ _PACKAGE = _ROOT / "src/booley"
 def test_session_issuance_is_one_deep_boundary_for_independent_callers() -> None:
     """Deleting the facade breaks three callers with distinct policy needs."""
     consumers = {
-        "harness/setup/interactive.py": ("booley.runtime", {"preview_issuance", "issue"}),
+        "harness/setup/interactive.py": (
+            "from booley.runtime import session",
+            {"preview_issuance", "issue"},
+        ),
         "runtime/session/inspection.py": (
             "session_issuance",
             {"validate", "requested_license", "keeper_image"},

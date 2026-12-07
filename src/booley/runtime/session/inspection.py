@@ -30,6 +30,7 @@ from booley.config.eda import EdaConfig
 from booley.core import docker_cli, sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import require_dict
+from booley.core.sandbox_layout import devcontainer_path
 from booley.core.sharing_retry import read_file_bytes
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.eda.provisioning.policies.vivado import (
@@ -46,7 +47,6 @@ from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import license_relay, session_runtime
 from booley.runtime.session import session_issuance as runtime_spec
-from booley.runtime.session.devcontainer import devcontainer_path
 
 
 @dataclass(frozen=True, slots=True)

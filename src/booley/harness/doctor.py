@@ -2436,8 +2436,6 @@ def _image_created_epoch(docker_exe: str, image: str) -> float | None:
 
 def _image_stale_remedy(project: ProjectAudit | None, checkout: Path | None) -> str:
     """Name the documented steps that recreate the Sandbox on a fresh image."""
-    from booley.runtime import session
-
     if project is None:
         return UNKNOWN_SANDBOX_STEPS
     return session.sandbox_remedy(project.project_root, checkout=checkout)

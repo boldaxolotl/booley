@@ -26,6 +26,7 @@ from booley.runtime.session import (
     session_refresh,
     session_runtime,
 )
+from booley.runtime.session._relay_types import RelayStart
 from booley.runtime.session.image_keepers import orphan_stamp_roots
 from booley.runtime.session.incontainer_setup import (
     PAIRING_TTL,
@@ -90,7 +91,6 @@ from booley.runtime.session.t3_inspection import (
     inspect_ui,
     inspect_ui_in_sandbox,
 )
-from booley.runtime.session.t3_relay import RelayStart
 from booley.runtime.session_errors import (
     RecoveryPendingError,
     SandboxEntrySkippedError,

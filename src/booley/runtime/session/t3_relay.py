@@ -30,6 +30,7 @@ from booley.runtime.process_group import (
     new_group_kwargs,
     terminate_adopted_process_group,
 )
+from booley.runtime.session._relay_types import RelayStart
 from booley.runtime.session.incontainer_setup import T3_PORT
 from booley.runtime.session.path_absence import path_is_gone
 
@@ -57,14 +58,6 @@ while data := sock.recv(65536):
 
 class T3RelayError(RuntimeError):
     """The T3 Code relay cannot start, or its record is unusable."""
-
-
-@dataclass(frozen=True, slots=True)
-class RelayStart:
-    """The relay's port, and the port it left when that port was held."""
-
-    port: int
-    moved_from: int | None
 
 
 @dataclass(frozen=True, slots=True)

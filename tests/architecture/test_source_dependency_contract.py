@@ -1464,11 +1464,9 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_session_stores.py",
         "session_issuance_support.py",
         "t3code_fake.py",
-        "test_guidance_links.py",
         "test_incontainer_register.py",
         "test_interactive_smoke.py",
         "test_project_inventory_cli.py",
-        "test_pytest_configuration.py",
     }
 )
 

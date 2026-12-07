@@ -975,15 +975,11 @@ def _warn_on_live_session_on_old_image(ctx: InitContext, image: str) -> None:
     (the devcontainer-image-drift trap, one door over). Advisory only: killing a
     live session out from under the user is not init's call.
     """
-    # Deferred import: session_runtime is the container-lifecycle module and it
-    # imports back into init_cmd (project_sandbox_image), so keep it lazy.
-    from booley.runtime import session as sr
-
-    for name in sr.sessions_on_stale_image(ctx.project_root, image):
+    for name in session.sessions_on_stale_image(ctx.project_root, image):
         warn(
             f"the running Sandbox '{name}' was created from the previous "
             f"{image} image and keeps serving it — this rebuild is invisible inside "
-            f"it. To restart it on the image just built, {sr.stale_image_advice(ctx.project_root)}."
+            f"it. To restart it on the image just built, {session.stale_image_advice(ctx.project_root)}."
         )
 
 
@@ -1069,12 +1065,9 @@ def inspect_refreshable_runtime_image(project_root: Path) -> None:
     """Reject a user-managed Sandbox Image before refresh causes downtime."""
     lifecycle_plan = image_lifecycle.plan(ProjectImageScope(project_root))
     if lifecycle_plan.nodes[0].role is ImageRole.EXTERNAL:
-        # Deferred import: session_runtime imports back into init_cmd.
-        from booley.runtime import session as sr
-
         raise RuntimeError(
             "the selected Sandbox Image cannot use managed refresh: it is externally managed; "
-            + sr.sandbox_remedy(project_root)
+            + session.sandbox_remedy(project_root)
         )
 
 

@@ -1634,6 +1634,34 @@ class TestT3CodeRelay:
 
         assert not marker.exists()
 
+    def test_relay_starts_cleanly_under_pythonwarnings_error(
+        self, workspace: Path, relay_ports: range, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Importing booley.runtime.session must not pre-load t3_relay before runpy runs it."""
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-W",
+                "error",
+                "-c",
+                "import sys, booley.runtime.session; "
+                "assert 'booley.runtime.session.t3_relay' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert probe.returncode == 0, probe.stderr
+
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        monkeypatch.setenv("PYTHONWARNINGS", "error")
+        try:
+            started = t3_relay.start(workspace, "one")
+            assert started.port in relay_ports
+        finally:
+            t3_relay.stop(workspace)
+
     def test_start_reuses_a_running_relay_and_replaces_one_for_another_container(
         self, workspace: Path, relay_ports: range, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -110,6 +110,7 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D13", "booley.fusesoc.registry", "booley.flows.lint.flow", "seed.py"),
         ("D41", "booley.runtime.agents", "booley.flows.sim.flow", "seed.py"),
         ("D19", "booley.eda.policy", "booley.flows.base", "seed.py"),
+        ("D20", "booley.eda.policy", "booley.runtime.session", "seed.py"),
         ("D20", "booley.eda.policy", "booley.runtime.session.session_issuance", "seed.py"),
         ("D20", "booley.eda.policy", "booley.runtime.session.issuance_invalidation", "seed.py"),
         ("D25", "booley.core.atomic_files", "booley.runtime.platform_paths", "seed.py"),
@@ -150,6 +151,7 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D26", "booley.mcp.server_inspection", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.flows.runtime_reality", "booley.harness.init_cmd", "seed.py"),
         ("D26", "booley.flows.fpga.vivado_startup", "booley.harness.booley", "seed.py"),
+        ("D43", "booley.runtime.images.image_lifecycle", "booley.runtime.session", "seed.py"),
         (
             "D43",
             "booley.runtime.images.image_lifecycle",

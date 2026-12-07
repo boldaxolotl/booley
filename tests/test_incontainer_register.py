@@ -1969,3 +1969,18 @@ def test_post_signin_applies_claude_first_run_settings_without_overwriting_exist
     assert incontainer_t3.main(["post-signin"]) == 1
     assert "error:" in capsys.readouterr().err
     assert reg.claude_config_path(home).read_bytes() == b"{not json"
+
+
+def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from booley.runtime import session
+
+    def fail_start_dir() -> Path:
+        raise AssertionError("start directory must not be resolved when UI is skipped or off")
+
+    monkeypatch.delenv(reg.NO_UI_ENV, raising=False)
+    assert session.start_incontainer_ui(fail_start_dir, ()) == "t3:skipped dashboard:skipped"
+
+    monkeypatch.setenv(reg.NO_UI_ENV, "1")
+    assert session.start_incontainer_ui(fail_start_dir, ("claude",)) == "t3:off dashboard:off"
