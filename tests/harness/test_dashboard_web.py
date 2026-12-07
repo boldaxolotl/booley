@@ -2982,4 +2982,5 @@ def test_web_snapshot_memory_claims_degrades_on_corrupt_admission_db(tmp_path: P
     db_path = admission_db.admission_db_path(booley_dir)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     db_path.write_bytes(b"corrupt-admission-db")
-    assert web_snapshot._memory_claims(booley_dir, tmp_path / "proc") == (0, False)
+    assert web_snapshot._memory_claims(None, tmp_path / "proc") == (0, False)
+    assert web_snapshot._memory_claims(db_path.parent, tmp_path / "proc") == (0, False)
