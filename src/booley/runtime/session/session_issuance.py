@@ -504,16 +504,8 @@ def validate_auth_reseed_storage(project_root: Path) -> None:
         raise RuntimeSpecError(str(exc)) from exc
 
 
-def stamp_is_absent(project_root: Path) -> bool:
-    """True when no stamp exists (never issued or withdrawn); a misnamed stamp is not absent."""
-    try:
-        return stamp_store().locate(str(project_root.resolve())) is None
-    except RuntimeSpecError:
-        return False
-
-
 def stamp_is_refreshable(project_root: Path) -> bool:
-    """True when the stamp is absent or a well-formed immediately-prior version for this Project."""
+    """True when the stamp is absent or a supported immediately-prior version for this Project."""
     root = str(project_root.resolve())
     try:
         raw = stamp_store().read(root)
@@ -521,7 +513,7 @@ def stamp_is_refreshable(project_root: Path) -> bool:
         return False
     if raw is None:
         return True
-    if not isinstance(raw, dict) or raw.get("project_root") != root:
+    if raw.get("project_root") != root:
         return False
     try:
         version = require_int(raw.get("version"), field="stamp version")

@@ -366,7 +366,7 @@ def _dict_to_sandbox_spec(spec: dict, workspace: Path) -> sandbox_spec.SandboxSp
                 vols.append(sandbox_spec.VolumeMount(f["source"], f["target"]))
     args = spec.get("runArgs") or []
     nets = _flag_values(args, "--network") or [dc.EGRESS_NETWORK]
-    raw_env = {**(spec.get("containerEnv") or {}), **(spec.get("remoteEnv") or {})}
+    raw_env = {**(spec.get("remoteEnv") or {}), **(spec.get("containerEnv") or {})}
     env = {
         k: session_argv.substitute(str(v), workspace)
         for k, v in raw_env.items()
@@ -381,6 +381,8 @@ def _dict_to_sandbox_spec(spec: dict, workspace: Path) -> sandbox_spec.SandboxSp
     }
     return sandbox_spec.SandboxSpec(
         image=str(spec["image"]),
+        workspace_folder=str(spec.get("workspaceFolder") or "/work"),
+        remote_user=str(spec.get("remoteUser") or "agent"),
         agent_app=app,
         cli_policies=pol or ({app: "subscription"} if app != dc.APP_NONE else {}),
         network=nets[0],
@@ -4460,7 +4462,7 @@ def _real_issued_project(
     docker.networks[dc.EGRESS_NETWORK] = {}
     executable = install_trusted_validator(tmp_path, monkeypatch)
     monkeypatch.setenv("PATH", os.pathsep.join((str(executable.parent), str(docker.path.parent))))
-    # boundary: restores real Docker container selection over autouse stub
+    # Restores real Docker container selection over the autouse stub.
     monkeypatch.setattr(
         _session_admission_mod, "running_project_sandboxes", real_running_project_sandboxes
     )
@@ -4500,6 +4502,10 @@ def test_runtime_and_refresh_execute_from_private_store_sandbox_spec(
     )
     digest = runtime_spec.validate_issued(project).issuance.spec_sha256
     assert f"BOOLEY_SPEC_DIGEST={digest}" in docker.containers[name]["Env"]
+    with pytest.raises(TypeError, match="workspace is required"):
+        sr.container_matches_issuance(
+            name, runtime_spec.validate_issued(project).issuance, spec={}
+        )  # type: ignore[call-overload]
 
 
 def _refuse(match: str, *calls: Callable[[], object]) -> None:
@@ -4563,23 +4569,31 @@ def _check_wrong_container_id_case(
     from booley.core import docker_cli
 
     cid = docker.containers[name].get("Id", name)
-    doc = docker_cli.inspect(_session_ops.docker_runner, "container", cid, timeout=10)
+    doc = docker_cli.inspect(_session_ops.docker_runner, "container", cid, timeout=hang_guard_s())
     issued = runtime_spec.validate_issued(project)
     assert not sr.container_matches_issuance(
         cid, issued.issuance, spec=issued.spec, expected_id="wrong-id"
     )
-    doc["Id"] = "wrong-id"
-    docker.answer("container inspect", "{{json .}}", stdout=json.dumps(doc))
-    _refuse(
-        r"Sandbox identity changed while inspecting|does not match the current host issuance",
-        lambda: sr.ensure(project, ui=False),
-        lambda: sr.enter(project, ["true"], tty=False),
-        lambda: sr.validate(project),
-    )
-    _refuse(
-        r"Sandbox identity changed while inspecting|reissue-attempted",
-        lambda: session_refresh.refresh(project, _keep_guard_images(image_id)),
-    )
+    changed = copy.deepcopy(doc)
+    changed["Id"] = "wrong-id"
+    for match, call in (
+        ("does not match the current host issuance", lambda: sr.ensure(project, ui=False)),
+        (
+            "does not match the current host issuance",
+            lambda: sr.enter(project, ["true"], tty=False),
+        ),
+        ("does not match the current host issuance", lambda: sr.validate(project)),
+        (
+            "reissue-attempted",
+            lambda: session_refresh.refresh(project, _keep_guard_images(image_id)),
+        ),
+    ):
+        docker.answer_in_turn(
+            "container inspect",
+            "{{json .}}",
+            answers=[(0, json.dumps(d), "") for d in (doc, doc, changed)],
+        )
+        _refuse(match, call)
 
 
 @pytest.mark.parametrize(

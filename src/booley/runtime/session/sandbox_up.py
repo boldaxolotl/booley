@@ -65,7 +65,7 @@ def _preflight(spec: sandbox_spec.SandboxSpec, *, license_required: bool = False
             idk.ensure_unproxied_network()
         except RuntimeError as exc:
             raise SessionError(f"cannot prepare {dc.UNPROXIED_NETWORK}: {exc}") from exc
-    if spec.image and not idk.image_exists(spec.image):
+    if not idk.image_exists(spec.image):
         raise SessionError(f"the sandbox image '{spec.image}' is not built — run `booley init`")
     if license_required:
         from booley.eda.provisioning.licensing.flexnet_docker import RELAY_IMAGE
@@ -85,8 +85,6 @@ def _warn_on_stale_sandbox_image(spec: sandbox_spec.SandboxSpec, workspace: Path
     equivalent same-source rebuilds and unlabeled images stay silent.
     """
     spec_image = spec.image
-    if not spec_image:
-        return
     reasons: list[str] = []
     expected = project_sandbox_image(workspace)
     if spec_image != expected:
@@ -118,8 +116,6 @@ def _warn_on_stale_session_containers(spec: sandbox_spec.SandboxSpec, workspace:
     build is silently not what the open session executes. Uses
     :func:`sessions_on_stale_image`, which compares resolved image IDs.
     """
-    if not spec.image:
-        return
     for name in ops.sessions_on_stale_image(workspace, spec.image):
         logger.warning(
             "container '%s' is running an image superseded by a rebuild of "

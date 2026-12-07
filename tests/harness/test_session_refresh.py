@@ -6,6 +6,7 @@ primitives, so a rerun after a failed step sees the state the failure left behin
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sys
@@ -46,7 +47,7 @@ from booley.runtime.session import session_runtime as sr
 from tests import eda_grant_support
 from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
-from tests.flexnet_relay_topology import healthy_topology
+from tests.flexnet_relay_topology import relay_inspect
 from tests.git_support import repository
 from tests.runtime import test_session_issuance as issuance_fixtures
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED
@@ -836,19 +837,47 @@ def test_refresh_prepares_spec_in_host_egress_mode(project_local_booley_dir, iss
     assert not images.spec_is_current(project)
 
 
-def _to_v5_stamp(doc: dict[str, object]) -> None:
-    doc["version"] = 5
-    doc.pop("sandbox_spec", None)
-    doc.pop("keeper_image", None)
+def _to_v5_stamp(v5_digest: str) -> Callable[[dict[str, object]], None]:
+    def mutate(doc: dict[str, object]) -> None:
+        doc["version"] = 5
+        doc["spec_sha256"] = v5_digest
+        doc.pop("sandbox_spec", None)
+        doc.pop("keeper_image", None)
+
+    return mutate
 
 
-def _answer_healthy_relay(
-    docker: FakeDocker, relay: license_relay.RelayResources, canonical: str, stamp
+def _assert_live_relay(
+    docker: FakeDocker, relay: license_relay.RelayResources, issuance: runtime_spec.Issuance
+) -> dict[str, object]:
+    assert relay.relay_container in docker.containers
+    rec = docker.containers[relay.relay_container]
+    expected = dict(item.split("=", 1) for item in runtime_spec.labels(issuance)) | {
+        "booley.role": "license-relay",
+        "booley.session-id": relay.session_id,
+    }
+    assert rec["Image"] == issuance.relay_image_id
+    assert expected.items() <= rec["Labels"].items()
+    assert set(rec["Networks"]) == {relay.outbound_network, relay.private_network}
+    assert relay.private_network in docker.networks and relay.outbound_network in docker.networks
+    return rec
+
+
+def _answer_relay_health_and_spec(
+    docker: FakeDocker, relay: license_relay.RelayResources, image_id: str
 ) -> None:
-    for words, (_code, text) in healthy_topology(
-        relay, canonical, stamp.relay_image_id, runtime_spec.labels(stamp)
-    ).items():
-        docker.answer(words, stdout=text)
+    """Answer only health/hardening fields FakeDocker does not synthesize; labels/networks stay live."""
+    doc = relay_inspect(
+        relay,
+        image_id,
+        config_overrides={"Labels": {"booley.role": "license-relay"}},
+        state_overrides={"Id": relay.relay_container, "Name": f"/{relay.relay_container}"},
+    )
+    docker.answer("inspect", relay.relay_container, "{{.State.Status}}", stdout="running healthy")
+    docker.answer("inspect", relay.relay_container, "{{.State.Health.Status}}", stdout="healthy")
+    docker.answer(
+        "container", "inspect", relay.relay_container, "{{json .}}", stdout=json.dumps(doc)
+    )
 
 
 def _setup_licensed_v5_project(project: Path, docker: FakeDocker):
@@ -863,17 +892,24 @@ def _setup_licensed_v5_project(project: Path, docker: FakeDocker):
     docker.images[flexnet_docker.RELAY_IMAGE] = issuance_fixtures._RELAY_ID
     docker.networks[dc.EGRESS_NETWORK] = {}
     eda_grant_support.add_grant(project, "vivado", license_profile="site")
-    stamp = issue_project(project)[2]
-    rewrite_stamp(project, _to_v5_stamp)
+    _, spec_path, stamp = issue_project(project)
+    v5_digest = hashlib.sha256(spec_path.read_bytes()).hexdigest()
+    assert v5_digest != stamp.spec_sha256
+    rewrite_stamp(project, _to_v5_stamp(v5_digest))
     canonical, relay = sr.session_container_name(project), license_relay.resources(project)
+    v5_labels = dict(item.split("=", 1) for item in runtime_spec.labels(stamp)) | {
+        "booley.spec-digest": v5_digest
+    }
     docker.add_headless_session(project, running=True)
+    docker.containers[canonical]["Labels"].update(v5_labels)
     docker.containers[relay.relay_container] = {
         "Id": "v5-relay-id",
         "Running": True,
         "Image": issuance_fixtures._RELAY_ID,
-        "Labels": {},
+        "Labels": v5_labels
+        | {"booley.role": "license-relay", "booley.session-id": relay.session_id},
     }
-    return stamp, canonical, relay
+    return stamp, v5_digest, canonical, relay
 
 
 def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
@@ -885,7 +921,7 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     """Real v5-to-v6 stamp upgrade emits documented recovery, preserves relay, and is idempotent."""
     request.addfinalizer(reset_cache)
     project = issuable_project
-    stamp, canonical, relay = _setup_licensed_v5_project(project, docker)
+    stamp, v5_digest, canonical, relay = _setup_licensed_v5_project(project, docker)
     mutating = {"run", "stop", "rm", "start"}
     before = len(docker.calls)
     for call in (lambda: sr.validate(project), lambda: sr.up(project)):
@@ -895,18 +931,17 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
         c[0] in mutating or c[:2] == ["container", "run"] for c in docker.calls[before:]
     )
 
-    docker.answer("container run", relay.relay_container)
-    docker.answer("network connect --alias")
-    docker.answer("inspect", relay.relay_container, "{{.State.Status}}", stdout="running healthy")
-    _answer_healthy_relay(docker, relay, canonical, stamp)
+    _answer_relay_health_and_spec(docker, relay, stamp.relay_image_id or "")
     replaced = session_refresh.refresh(project, issuance_fixtures._HeldImages(stamp.image_id))
     raw_v6 = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))
     v6 = runtime_spec.validate_issued(project).issuance
     assert replaced.outcome == "replaced" and raw_v6["version"] == runtime_spec.STAMP_VERSION
-    assert isinstance(raw_v6.get("sandbox_spec"), dict) and "keeper_image" not in raw_v6
+    assert v6.spec_sha256 != v5_digest and isinstance(raw_v6.get("sandbox_spec"), dict)
+    assert "keeper_image" not in raw_v6
     assert f"BOOLEY_SPEC_DIGEST={v6.spec_sha256}" in docker.containers[canonical]["Env"]
+    assert docker.containers[canonical]["Labels"]["booley.spec-digest"] == v6.spec_sha256
+    _assert_live_relay(docker, relay, v6)
     assert sr.validate(project) == v6.spec_sha256
-    assert any(c[:2] == ["container", "run"] for c in docker.calls)
 
     before_second = len(docker.calls)
     kept = session_refresh.refresh(project, issuance_fixtures._HeldImages(stamp.image_id))
@@ -914,6 +949,7 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     assert not any(
         c[0] in mutating or c[:2] == ["container", "run"] for c in docker.calls[before_second:]
     )
+    _assert_live_relay(docker, relay, v6)
 
     (project / ".booley" / "booley.toml").write_bytes(
         b'[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n'
@@ -921,14 +957,15 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
     )
     reset_cache()
     docker.images["own:1"] = sandbox_image("sha256:own1")
-    issue_project(project)
-    rewrite_stamp(project, _to_v5_stamp)
+    _, ext_spec_path, ext_v6 = issue_project(project)
+    rewrite_stamp(project, _to_v5_stamp(hashlib.sha256(ext_spec_path.read_bytes()).hexdigest()))
     with pytest.raises(sr.SessionError) as caught:
         sr.up(project)
     assert (EXTERNAL + HEADLESS_RESEED) in str(caught.value)
     sr.down(project)
-    _answer_healthy_relay(docker, relay, canonical, issue_project(project)[2])
+    ext_v6 = issue_project(project)[2]
     sr.up(project)
+    _assert_live_relay(docker, relay, ext_v6)
     raw_ext = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))
     assert raw_ext["version"] == runtime_spec.STAMP_VERSION
     assert (

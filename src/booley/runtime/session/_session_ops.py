@@ -12,7 +12,7 @@ import re
 import subprocess
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from booley.core import docker_cli
 from booley.core.boundary import require_str_value
@@ -187,6 +187,28 @@ def _docker_swap_limit_supported() -> bool:
     return docker_stdout(["docker", "info", "--format", "{{.SwapLimit}}"]) != "false"
 
 
+@overload
+def container_matches_issuance(
+    name: str,
+    issuance: Issuance,
+    *,
+    spec: sandbox_spec.SandboxSpec,
+    workspace: None = None,
+    expected_id: str | None = None,
+) -> bool: ...
+
+
+@overload
+def container_matches_issuance(
+    name: str,
+    issuance: Issuance,
+    *,
+    spec: dict[str, Any],
+    workspace: Path,
+    expected_id: str | None = None,
+) -> bool: ...
+
+
 def container_matches_issuance(
     name: str,
     issuance: Issuance,
@@ -219,7 +241,7 @@ def container_matches_issuance(
             swap_limit_supported=_docker_swap_limit_supported,
         )
     if workspace is None:
-        return False
+        raise TypeError("workspace is required for legacy dict specs")
     return _container_matches_dict_spec(state, issuance, spec, workspace, expected_id)
 
 

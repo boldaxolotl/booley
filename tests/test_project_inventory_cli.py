@@ -452,7 +452,7 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
 
     payload = json.loads(capsys.readouterr().out)
     assert "keeper" not in payload
-    assert session_issuance.stamp_is_absent(project)
+    assert not session_issuance.stamp_path(project).exists()
     assert list(policy_dir.glob("*.json")) == []
     with pytest.raises(session_issuance.RuntimeSpecError, match="Sandbox issuance was withdrawn"):
         session_issuance.validate(project, spec, path)

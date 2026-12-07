@@ -219,7 +219,7 @@ def test_issue_refuses_authority_drift_since_its_preview(
 
     assert not any(flexnet_docker.RELAY_IMAGE in call for call in docker.calls)
     assert not dc.devcontainer_path(project).exists()
-    assert runtime_spec.stamp_is_absent(project)
+    assert not runtime_spec.stamp_path(project).exists()
 
 
 def _fail_directory_sync(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
@@ -290,7 +290,7 @@ def test_failed_issuance_restores_the_prior_issuance(
         assert (path.read_bytes(), stamp.read_bytes()) == before
     else:
         assert not path.exists()
-        assert runtime_spec.stamp_is_absent(project)
+        assert not runtime_spec.stamp_path(project).exists()
 
 
 def test_issuance_serializes_with_concurrent_grant_revoke(
@@ -1576,7 +1576,7 @@ def test_issue_refuses_an_image_id_docker_resolves_elsewhere(
         issue_project(project)
 
     assert not dc.devcontainer_path(project).exists()
-    assert runtime_spec.stamp_is_absent(project)
+    assert not runtime_spec.stamp_path(project).exists()
 
 
 @pytest.mark.parametrize(
@@ -3336,7 +3336,7 @@ def test_issue_never_issues_the_previews_copy(
         with pytest.raises(runtime_spec.RuntimeSpecError, match="inputs changed after"):
             runtime_spec.issue(ask, expected=before)
         assert not dc.devcontainer_path(project).exists()
-        assert runtime_spec.stamp_is_absent(project)
+        assert not runtime_spec.stamp_path(project).exists()
         return
     outcome = runtime_spec.issue(ask)
 
@@ -3599,7 +3599,7 @@ def test_t3_policy_publish_order_retry_withdrawal_and_orphan_pruning(
         policy1.parent.chmod(0o755)
         try:
             runtime_spec.invalidate_project(str(project1.resolve()))
-            assert runtime_spec.stamp_is_absent(project1) and policy2.is_file()
+            assert not runtime_spec.stamp_path(project1).exists() and policy2.is_file()
         finally:
             policy1.parent.chmod(0o700)
     runtime_spec.invalidate_project(str(project1.resolve()))
