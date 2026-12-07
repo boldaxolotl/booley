@@ -466,17 +466,22 @@ def test_other_unraisable_exceptions_still_fail_the_suite() -> None:
             )
 
 
+_SQLITE_ALLOWED_FILES = frozenset(
+    {"src/booley/flows/sim/coverage_sqlite.py", "tests/flows/sim/test_coverage_sqlite.py"}
+)
+
+
 def test_booley_never_uses_sqlite() -> None:
-    """The SQLite unraisable ignore is safe only while Booley owns no connections."""
-    offenders = [
-        str(path.relative_to(REPOSITORY_ROOT))
+    """The SQLite unraisable ignore is safe only while SQLite stays confined to coverage_sqlite."""
+    importers = {
+        path.relative_to(REPOSITORY_ROOT).as_posix()
         for root in ("src", "tests")
         for path in (REPOSITORY_ROOT / root).rglob("*.py")
         if not path.is_relative_to(REPOSITORY_ROOT / "tests/goals")  # not run in CI (#3329)
         if re.search(r"^\s*(import|from)\s+sqlite3\b", path.read_text(encoding="utf-8"), re.M)
-    ]
+    }
 
-    assert offenders == []
+    assert importers == _SQLITE_ALLOWED_FILES
 
 
 @pytest.mark.parametrize(

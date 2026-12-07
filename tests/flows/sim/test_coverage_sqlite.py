@@ -1,0 +1,686 @@
+"""Storage, validation, format-parity, and latency tests for ``coverage.sqlite``."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import sqlite3
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from booley.flows.sim import coverage_point_query as cpq
+from booley.flows.sim.coverage_analysis_input import CoverageSourceClosure
+from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
+from booley.flows.sim.coverage_json import content_digest, freeze_coverage_mapping
+from booley.flows.sim.coverage_policy import (
+    CoverageCriterion,
+    CoverageThreshold,
+    evaluate_coverage_record,
+    score_thresholds,
+)
+from booley.flows.sim.coverage_record import (
+    CoverageCapability,
+    CoverageFinding,
+    CoveragePoint,
+    CoveragePointIdentity,
+    CoverageRecord,
+    CoverageRecordValidationError,
+    DurableTargetIdentity,
+    derive_coverage_rollups,
+    encode_coverage_point_id,
+)
+from booley.flows.sim.coverage_record_store import (
+    MAX_MANIFEST_BYTES,
+    CoverageRecordStoreError,
+    load_coverage_record,
+    publish_coverage_record,
+)
+from booley.flows.sim.coverage_source_gaps import GAP_CODE
+from booley.flows.sim.coverage_waiver_entries import source_lines_sha256
+from booley.flows.sim.coverage_waivers import (
+    CoverageRepositoryRoots,
+    CoverageWaiverConfig,
+    load_approved_waiver_set,
+)
+from tests.flows.sim.coverage_record_test_support import decode_document
+from tests.flows.sim.coverage_scale_fixture import scale_coverage_record
+from tests.flows.sim.test_coverage_point_query import _INVALID_QUERY_CASES
+from tests.flows.sim.test_coverage_record import _valid_document
+from tests.time_budget import scaled
+
+_TARGET = DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
+_RTL = "\n".join(f"  logic sig_{i}; // zähler" for i in range(1, 13)) + "\n"
+_AUX = "module aux;\n  logic b;\nendmodule\n"
+_TB = "module tb;\n  logic t;\nendmodule\n"
+_WCFG = CoverageWaiverConfig("project_data_repository", "coverage-waivers")
+_CRIT50 = CoverageCriterion(_TARGET, (CoverageThreshold("line", Fraction(50)),), None)
+_SE, _VE = CoverageRecordStoreError, CoverageRecordValidationError
+
+
+def _sq() -> Any:
+    return importlib.import_module("booley.flows.sim.coverage_sqlite")
+
+
+def _ew(tmp_path: Path) -> Any:
+    er, ed = tmp_path / "_er", tmp_path / "_ed"
+    er.mkdir(exist_ok=True)
+    ed.mkdir(exist_ok=True)
+    return load_approved_waiver_set(
+        _WCFG, CoverageRepositoryRoots(er, ed), known_targets=(_TARGET,)
+    )
+
+
+def _pt(
+    src: str,
+    line: int,
+    metric: str = "line",
+    *,
+    end: int | None = None,
+    cols: tuple[int, int] = (1, 9),
+    subj: dict[str, object] | None = None,
+    extra: dict[str, object] | None = None,
+    hits: dict[str, int] | None = None,
+    disp: dict[str, object] | None = None,
+) -> CoveragePoint:
+    col: dict[str, object] = {"record_type": f"v_{metric}", "native_key": f"{line}:{metric}"}
+    if extra:
+        col.update(extra)
+    loc = {
+        "source": src,
+        "start": {"line": line, "column": cols[0]},
+        "end": {"line": line if end is None else end, "column": cols[1]},
+    }
+    sub = {"basic_block": line} if subj is None else subj
+    ident = {
+        "metric": metric,
+        "location": loc,
+        "hierarchy": "TOP.c",
+        "subject": sub,
+        "collector": col,
+    }
+    return CoveragePoint(
+        encode_coverage_point_id(ident),
+        CoveragePointIdentity(
+            metric,
+            freeze_coverage_mapping(loc),
+            "TOP.c",
+            freeze_coverage_mapping(sub),
+            freeze_coverage_mapping(col),
+        ),
+        dict(hits or {}),
+        freeze_coverage_mapping(disp or {"kind": "eligible"}),
+    )
+
+
+def _rec(
+    pts: tuple[CoveragePoint, ...],
+    *,
+    rtl: tuple[str, ...] = ("rtl/counter.sv", "rtl/aux.sv", "rtl/gap_a.sv", "rtl/gap_z.sv"),
+    rtl_shas: Mapping[str, str] | None = None,
+    findings: tuple[CoverageFinding, ...] = (),
+    col_status: str = "complete",
+    selected: tuple[str, ...] = ("reset", "count"),
+) -> CoverageRecord:
+    base = decode_document(_valid_document(), _TARGET)
+    scored_attrs = freeze_coverage_mapping({"collection": "supported", "scoring": "scored_v1"})
+    ro_attrs = freeze_coverage_mapping({"collection": "supported", "scoring": "reported_only"})
+    caps = tuple(
+        CoverageCapability(m, "reported", ro_attrs if m == "fsm" else scored_attrs)
+        for m in ("line", "branch", "expression", "toggle", "cover_property", "fsm")
+    )
+    run2 = replace(base.runs[0], id="run:count", test="count", test_run="count")
+    shas = rtl_shas or {}
+    rtl_docs = [{"path": p, "sha256": shas.get(p, f"sha256:{'6' * 64}")} for p in rtl]
+    closure = freeze_coverage_mapping(
+        {"rtl": rtl_docs, "testbench": base.source_closure["testbench"]}
+    )
+    return replace(
+        base,
+        collector=replace(base.collector, capabilities=caps),
+        source_closure=closure,
+        declared_tests=("reset", "count"),
+        selected_tests=selected,
+        runs=(base.runs[0], run2),
+        points=pts,
+        rollups=derive_coverage_rollups(pts) if col_status == "complete" else (),
+        collection=freeze_coverage_mapping(
+            {**base.collection, "status": col_status, "diagnostics": []}
+        ),
+        findings=findings,
+    )
+
+
+def _rich(tmp_path: Path) -> tuple[CoverageRecord, CoverageSourceClosure]:
+    pts = (
+        _pt(
+            "rtl/counter.sv",
+            2,
+            end=4,
+            cols=(3, 14),
+            hits={"run:reset": 2, "run:count": 5},
+            extra={"note": "zähler"},
+        ),
+        _pt("rtl/counter.sv", 5, "branch", subj={"outcome": "if"}),
+        _pt("rtl/counter.sv", 6, "expression", subj={"term": "a && b"}),
+        _pt("rtl/counter.sv", 7, "toggle", subj={"bit": "q[0]:0->1"}),
+        _pt("rtl/aux.sv", 2, "cover_property", subj={"p": "ok"}, hits={"run:reset": 1}),
+        _pt(
+            "rtl/counter.sv",
+            8,
+            "fsm",
+            subj={"s": "IDLE"},
+            disp={"kind": "unscored", "reason": "reported_only"},
+        ),
+        _pt("tb/counter_tb.sv", 2, disp={"kind": "unscored", "reason": "outside_rtl"}),
+    )
+    findings = (
+        CoverageFinding("warning", GAP_CODE, "/source_closure/rtl/3/path", "gap z"),
+        CoverageFinding("warning", GAP_CODE, "/source_closure/rtl/2/path", "gap a"),
+        CoverageFinding("warning", GAP_CODE, "/source_closure/rtl/2/path", "gap dup"),
+        CoverageFinding("warning", GAP_CODE, "/source_closure/rtl/99/path", "oob"),
+        CoverageFinding("warning", "OTHER_NOTE", "/source_closure/rtl/1/path", "other"),
+    )
+    rtl_b = _RTL.encode()
+    raw = _rec(
+        pts,
+        rtl=("rtl/counter.sv", "rtl/aux.sv", "rtl/gap_a.sv", "rtl/gap_z.sv", "rtl/unflagged.sv"),
+        rtl_shas={"rtl/counter.sv": content_digest(rtl_b)},
+        findings=findings,
+    )
+    roots = CoverageRepositoryRoots(tmp_path / "rtl_repo", tmp_path / "data_repo")
+    (roots.rtl_repository / "rtl").mkdir(parents=True)
+    (roots.rtl_repository / "rtl" / "counter.sv").write_bytes(rtl_b)
+    d5, d6 = source_lines_sha256(rtl_b, 5, 5), source_lines_sha256(rtl_b, 6, 6)
+    assert d5 is not None and d6 is not None
+    wfile = roots.project_data_repository / "coverage-waivers" / "rtl" / "counter.sv.toml"
+    wfile.parent.mkdir(parents=True)
+    wfile.write_bytes(
+        (
+            'schema = "booley.coverage-waivers/v2"\n\n'
+            f'[[waiver]]\ntarget = "{_TARGET}"\npoint_id = "{pts[1].id}"\n'
+            f'reason = "unreachable"\njustification = "Targeted zähler"\nsource_lines_sha256 = "{d5}"\n\n'
+            f'[[waiver]]\npoint_id = "{pts[2].id}"\n'
+            f'reason = "excluded"\njustification = "Untargeted"\nsource_lines_sha256 = "{d6}"\n\n'
+            f'[[waiver]]\ntarget = "{_TARGET}"\npoint_id = "{pts[3].id}"\n'
+            f'reason = "unreachable"\njustification = "Stale"\nsource_lines_sha256 = "sha256:{"0" * 64}"\n'
+        ).encode()
+    )
+    waivers = load_approved_waiver_set(_WCFG, roots, known_targets=(_TARGET,))
+    files = {
+        "rtl/counter.sv": {"category": "rtl", "sha256": content_digest(rtl_b), "text": _RTL},
+        "rtl/aux.sv": {"category": "rtl", "sha256": content_digest(_AUX.encode()), "text": _AUX},
+        "tb/counter_tb.sv": {
+            "category": "testbench",
+            "sha256": content_digest(_TB.encode()),
+            "text": _TB,
+        },
+    }
+    return evaluate_coverage_record(raw, _CRIT50, waivers), CoverageSourceClosure(
+        str(_TARGET), freeze_coverage_mapping(files)
+    )
+
+
+def _rewrite(cjson: Path, mut: Callable[[dict[str, Any]], None] | None = None) -> None:
+    raw = (cjson.parent / "coverage.sqlite").read_bytes()
+    doc = json.loads(cjson.read_text(encoding="utf-8"))
+    doc["point_store"]["sha256"] = f"sha256:{hashlib.sha256(raw).hexdigest()}"
+    doc["point_store"]["bytes"] = len(raw)
+    if mut is not None:
+        mut(doc)
+    cjson.write_bytes((json.dumps(doc, sort_keys=True) + "\n").encode())
+
+
+def _sql(cjson: Path, stmt: str) -> None:
+    conn = sqlite3.connect(cjson.parent / "coverage.sqlite")
+    try:
+        conn.executescript(stmt)
+        conn.commit()
+    finally:
+        conn.close()
+    _rewrite(cjson)
+
+
+def test_sqlite_schema_stores_lossless_points_waivers_staleness_and_gaps(tmp_path: Path) -> None:
+    sq = _sq()
+    record, _ = _rich(tmp_path / "fixture")
+    out = tmp_path / "published"
+    paths = sq.publish_coverage_sqlite_record(out, record)
+
+    assert sorted(p.name for p in out.iterdir()) == ["coverage.json", "coverage.sqlite"]
+    hdr = paths.points.read_bytes()[:100]
+    assert hdr[:16] == b"SQLite format 3\x00" and hdr[18:20] == b"\x01\x01"
+
+    conn = sqlite3.connect(f"{paths.points.as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        assert conn.execute("PRAGMA application_id").fetchone() == (sq.SQLITE_APPLICATION_ID,)
+        assert conn.execute("PRAGMA user_version").fetchone() == (sq.SQLITE_SCHEMA_VERSION,)
+        tbls = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert tbls == {
+            "meta",
+            "runs",
+            "points",
+            "point_hits",
+            "point_waivers",
+            "findings",
+            "zero_point_sources",
+        }
+        assert conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('view','trigger')"
+        ).fetchone() == (0,)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM point_waivers WHERE justification IS NOT NULL"
+        ).fetchone() == (2,)
+        assert conn.execute(
+            "SELECT code FROM findings WHERE code='COV_WAIVER_ENTRY_STALE'"
+        ).fetchone() == ("COV_WAIVER_ENTRY_STALE",)
+        assert [
+            r[0] for r in conn.execute("SELECT path FROM zero_point_sources ORDER BY path")
+        ] == ["rtl/gap_a.sv", "rtl/gap_z.sv"]
+    finally:
+        conn.close()
+
+    with sq.open_coverage_sqlite_query(paths.coverage_record) as query:
+        loaded = [item.point for item in query.points(limit=100).items]
+        assert loaded == sorted(record.points, key=lambda p: p.id)
+        for pt in loaded:
+            if pt.disposition["kind"] == "waived":
+                assert "justification" not in pt.disposition
+                assert isinstance(pt.disposition["provenance"], Mapping)
+                assert "justification" in pt.disposition["provenance"]
+
+    with pytest.raises(_SE, match="cannot replace"):
+        sq.publish_coverage_sqlite_record(out, record)
+    bad = replace(record, points=(replace(record.points[0], hits_by_run={"run:reset": True}),))
+    with pytest.raises(_SE, match="COV_POINT_FORMAT"):
+        sq.write_coverage_sqlite(tmp_path / "bad.sqlite", bad)
+    huge = CoverageFinding("warning", "BIG", "/x", "x" * (MAX_MANIFEST_BYTES + 16))
+    rb = tmp_path / "rollback"
+    with pytest.raises(_SE, match="COV_MANIFEST_LIMIT"):
+        sq.publish_coverage_sqlite_record(rb, replace(record, findings=(huge,)))
+    assert not (rb / "coverage.sqlite").exists() and not (rb / "coverage.json").exists()
+
+
+def _refused(
+    tmp: Path,
+    name: str,
+    rec: CoverageRecord,
+    fn: Callable[[Path], None],
+    exc: type[Exception],
+    code: str,
+) -> None:
+    sq = _sq()
+    paths = sq.publish_coverage_sqlite_record(tmp / name, rec)
+    fn(paths.coverage_record)
+    with pytest.raises(exc, match=code):
+        sq.open_coverage_sqlite_query(paths.coverage_record)
+    paths.points.unlink()
+
+
+def _check_tampers(tmp: Path, rec: CoverageRecord, rich: CoverageRecord) -> None:
+    def _wal(p: Path) -> None:
+        db = bytearray((p.parent / "coverage.sqlite").read_bytes())
+        db[18:20] = b"\x02\x02"
+        (p.parent / "coverage.sqlite").write_bytes(bytes(db))
+        _rewrite(p)
+
+    def _raw(p: Path) -> None:
+        (p.parent / "coverage.sqlite").write_bytes(b"not-sqlite" * 20)
+        _rewrite(p)
+
+    def _dig(p: Path) -> None:
+        _rewrite(p, lambda d: d["point_store"].update(sha256="sha256:" + "0" * 64))
+
+    _refused(tmp, "raw", rec, _raw, _SE, "COV_POINT_FORMAT")
+    _refused(tmp, "wal", rec, _wal, _SE, "COV_POINT_FORMAT")
+    _refused(tmp, "dig", rec, _dig, _SE, "COV_POINT_FORMAT")
+    sql_cases: tuple[tuple[str, CoverageRecord, str, type[Exception], str], ...] = (
+        ("ver", rec, "PRAGMA user_version=99;", _SE, "COV_SCHEMA_VERSION_UNSUPPORTED"),
+        (
+            "ddl",
+            rec,
+            "DROP TABLE point_hits; CREATE TABLE point_hits (ordinal INT, run_id TEXT, hits INT); INSERT INTO point_hits VALUES (1,'x',0);",
+            _SE,
+            "COV_POINT_FORMAT",
+        ),
+        ("tbl", rec, "CREATE TABLE rogue(x INT);", _SE, "COV_POINT_FORMAT"),
+        (
+            "trg",
+            rec,
+            "CREATE TRIGGER tr AFTER INSERT ON runs BEGIN SELECT 1; END;",
+            _SE,
+            "COV_POINT_FORMAT",
+        ),
+        (
+            "ord",
+            rec,
+            "UPDATE points SET ordinal=99 WHERE ordinal=1; UPDATE points SET ordinal=1 WHERE ordinal=2; UPDATE points SET ordinal=2 WHERE ordinal=99;",
+            _SE,
+            "COV_POINT_FORMAT",
+        ),
+        (
+            "orp",
+            rec,
+            "INSERT INTO point_waivers VALUES (1,'f','sha256:0',NULL,NULL,NULL,NULL);",
+            _SE,
+            "COV_POINT_FORMAT",
+        ),
+        ("msw", rich, "DELETE FROM point_waivers;", _VE, "COV_WAIVER_REFERENCE_INCOMPLETE"),
+        (
+            "fsm",
+            rich,
+            "UPDATE points SET disposition_kind='eligible' WHERE metric='fsm';",
+            _VE,
+            "COV_REPORTED_ONLY_POINT_SCORED",
+        ),
+        (
+            "tb",
+            rich,
+            "UPDATE points SET disposition_kind='eligible' WHERE source='tb/counter_tb.sv';",
+            _VE,
+            "COV_SCORED_POINT_OUTSIDE_RTL",
+        ),
+    )
+    for name, r, stmt, exc, code in sql_cases:
+        _refused(tmp, name, r, lambda p, s=stmt: _sql(p, s), exc, code)
+    assert not (tmp / "wal" / "coverage.sqlite-shm").exists()
+
+
+def test_sqlite_validation_and_single_rescoring_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sq, ew = _sq(), _ew(tmp_path)
+    p1, p2, p3 = (
+        _pt("rtl/counter.sv", 1, hits={"run:reset": 1}),
+        _pt("rtl/counter.sv", 2),
+        _pt("rtl/counter.sv", 3),
+    )
+    c33 = CoverageCriterion(_TARGET, (CoverageThreshold("line", Fraction("33.33")),), None)
+    rec = evaluate_coverage_record(_rec((p1, p2, p3), rtl=("rtl/counter.sv",)), c33, ew)
+    paths = sq.publish_coverage_sqlite_record(tmp_path / "rel", rec)
+    _rewrite(
+        paths.coverage_record,
+        lambda d: d.update(
+            rollups=[], evaluation={**d["evaluation"], "status": "fail", "metrics": []}
+        ),
+    )
+
+    calls = 0
+
+    def _count(*a: Any, **kw: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return score_thresholds(*a, **kw)
+
+    monkeypatch.setattr(
+        sq, "score_thresholds", _count
+    )  # boundary: observe single re-scoring invocation at policy seam
+    monkeypatch.chdir(tmp_path)
+    with sq.open_coverage_sqlite_query(Path("rel/coverage.json")) as q:
+        assert (
+            calls == 1
+            and q.metadata.evaluation["status"] == "pass"
+            and q.metadata.rollups[0].percent == 33.33
+        )
+        q.overview()
+        q.points(limit=10)
+        q.source([p1.id], None)
+        q.zero_point_sources()
+        assert calls == 1
+
+    for name, n, h, thr, exp in (
+        ("e23", 3, 2, Fraction("66.67"), "fail"),
+        ("e1k", 1000, 1, Fraction("0.1"), "pass"),
+    ):
+        pts = tuple(
+            _pt("rtl/counter.sv", i + 1, hits={"run:reset": 1} if i < h else {}) for i in range(n)
+        )
+        er = evaluate_coverage_record(
+            _rec(pts, rtl=("rtl/counter.sv",)),
+            CoverageCriterion(_TARGET, (CoverageThreshold("line", thr),), None),
+            ew,
+        )
+        ep = sq.publish_coverage_sqlite_record(tmp_path / name, er)
+        _rewrite(
+            ep.coverage_record,
+            lambda d, e=exp: d["evaluation"].update(
+                status="pass" if e == "fail" else "fail", metrics=[]
+            ),
+        )
+        with sq.open_coverage_sqlite_query(ep.coverage_record) as eq:
+            assert eq.metadata.evaluation["status"] == exp
+
+    def _forge(p: Path) -> None:
+        _rewrite(p, lambda d: d["evaluation"].update(status="pass", diagnostics=[]))
+
+    inc = evaluate_coverage_record(
+        _rec((p1,), rtl=("rtl/counter.sv",), col_status="collector_error"), _CRIT50, ew
+    )
+    with sq.open_coverage_sqlite_query(
+        sq.publish_coverage_sqlite_record(tmp_path / "inc", inc).coverage_record
+    ) as iq:
+        assert iq.metadata.rollups == () and iq.metadata.evaluation["status"] == "blocked"
+    _refused(tmp_path, "inc_f", inc, _forge, _VE, "COV_INCOMPLETE_EVALUATED")
+    mis = evaluate_coverage_record(
+        _rec((p1,), rtl=("rtl/counter.sv",), selected=("reset",)), _CRIT50, ew
+    )
+    _refused(tmp_path, "suite_f", mis, _forge, _VE, "COV_EVALUATION_MISMATCH")
+    rich, _ = _rich(tmp_path / "t_src")
+    w_only = replace(p2, disposition=rich.points[1].disposition)
+    _refused(
+        tmp_path,
+        "empty_f",
+        replace(rec, points=(w_only,), rollups=derive_coverage_rollups((w_only,))),
+        _forge,
+        _VE,
+        "COV_EVALUATION_MISMATCH",
+    )
+    _check_tampers(tmp_path, rec, rich)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows symlink setup requires host privileges")
+def test_sqlite_rejects_symlink_paths_on_posix(tmp_path: Path) -> None:
+    sq = _sq()
+    paths = sq.publish_coverage_sqlite_record(
+        tmp_path / "real", _rec((_pt("rtl/counter.sv", 1),), rtl=("rtl/counter.sv",))
+    )
+    (tmp_path / "ldir").symlink_to(tmp_path / "real")
+    with pytest.raises(_SE, match="COV_PATH_UNSAFE"):
+        sq.open_coverage_sqlite_query(tmp_path / "ldir" / "coverage.json")
+    swap = tmp_path / "swap"
+    swap.mkdir()
+    (swap / "coverage.json").write_bytes(paths.coverage_record.read_bytes())
+    (swap / "coverage.sqlite").symlink_to(paths.points)
+    with pytest.raises(_SE, match="COV_PATH_UNSAFE"):
+        sq.open_coverage_sqlite_query(swap / "coverage.json")
+
+
+def _parity_case(tmp_path: Path, name: str) -> tuple[CoverageRecord, CoverageSourceClosure]:
+    rich, sources = _rich(tmp_path / f"src_{name}")
+    ew = _ew(tmp_path)
+    if name in {"rich_waived_and_stale", "scored_pass_and_tampered_derived"}:
+        return rich, sources
+    if name == "incomplete_collection":
+        return evaluate_coverage_record(
+            _rec(
+                rich.points[:2], rtl=("rtl/counter.sv", "rtl/aux.sv"), col_status="collector_error"
+            ),
+            _CRIT50,
+            ew,
+        ), sources
+    if name == "empty_denominator":
+        w = replace(rich.points[0], disposition=rich.points[1].disposition)
+        return evaluate_coverage_record(_rec((w,), rtl=("rtl/counter.sv",)), _CRIT50, ew), sources
+    if name == "suite_mismatch":
+        return evaluate_coverage_record(
+            _rec(rich.points[:2], rtl=("rtl/counter.sv",), selected=("reset",)), _CRIT50, ew
+        ), sources
+    return _rec(
+        rich.points,
+        rtl=("rtl/counter.sv", "rtl/aux.sv", "rtl/gap_a.sv", "rtl/gap_z.sv"),
+        findings=rich.findings,
+    ), sources
+
+
+@pytest.mark.parametrize(
+    "fixture_name",
+    [
+        "rich_waived_and_stale",
+        "scored_pass_and_tampered_derived",
+        "incomplete_collection",
+        "empty_denominator",
+        "suite_mismatch",
+        "not_requested",
+    ],
+)
+def test_sqlite_and_gzip_format_parity_across_all_views_and_evidence_session(
+    tmp_path: Path, fixture_name: str
+) -> None:
+    sq = _sq()
+    record, sources = _parity_case(tmp_path, fixture_name)
+    gz_p = publish_coverage_record(tmp_path / f"gz_{fixture_name}", record)
+    sq_p = sq.publish_coverage_sqlite_record(tmp_path / f"sq_{fixture_name}", record)
+    if fixture_name == "scored_pass_and_tampered_derived":
+        _rewrite(
+            sq_p.coverage_record,
+            lambda d: d.update(rollups=[], evaluation={**d["evaluation"], "status": "fail"}),
+        )
+        doc = json.loads(gz_p.coverage_record.read_text(encoding="utf-8"))
+        doc["rollups"], doc["evaluation"]["status"] = [], "fail"
+        gz_p.coverage_record.write_bytes((json.dumps(doc, sort_keys=True) + "\n").encode())
+
+    lgz = load_coverage_record(gz_p.coverage_record)
+    with (
+        cpq.coverage_point_query_from_record(lgz.coverage_record, summary=lgz.summary) as gz_q,
+        sq.open_coverage_sqlite_query(sq_p.coverage_record) as sq_q,
+    ):
+        assert sq_q.metadata.rollups == gz_q.metadata.rollups
+        assert sq_q.metadata.evaluation == gz_q.metadata.evaluation
+        assert sq_q.metadata.findings == gz_q.metadata.findings
+        assert sq_q.metadata.total_points == gz_q.metadata.total_points
+        for mg, gp in ((100, 50), (1, 1), (0, 0)):
+            assert sq_q.overview(max_source_groups=mg, gap_preview=gp) == gz_q.overview(
+                max_source_groups=mg, gap_preview=gp
+            )
+        for off, lim in ((0, 1), (1, 5), (0, 0), (10, 5), (2**63, 5)):
+            assert sq_q.zero_point_sources(offset=off, limit=lim) == gz_q.zero_point_sources(
+                offset=off, limit=lim
+            )
+        ids = [i.point.id for i in gz_q.points(limit=100).items]
+        for kw in (
+            {"order": "id", "limit": 100},
+            {"order": "listing", "limit": 100},
+            {"metric": "line", "covered": True, "disposition": "eligible"},
+            {"covered": False, "disposition": "waived"},
+            {"source": "rtl/counter.sv", "offset": 1, "limit": 2},
+            {"limit": 0},
+            {"offset": 2**63, "limit": 10},
+            {"point_ids": ()},
+            {"point_ids": (ids[-1], "cp1:missing", ids[-1], ids[0]), "order": "listing"},
+        ):
+            assert sq_q.points(**kw) == gz_q.points(**kw)  # type: ignore[arg-type]
+        sample = [ids[0], ids[-1], ids[0]]
+        assert sq_q.source(sample, None) == gz_q.source(sample, None)
+        assert sq_q.source(sample, sources, context_lines=0) == gz_q.source(
+            sample, sources, context_lines=0
+        )
+        assert sq_q.source([ids[0]], sources, context_lines=20) == gz_q.source(
+            [ids[0]], sources, context_lines=20
+        )
+        gs, ss = CoverageEvidenceSession(gz_q, sources), CoverageEvidenceSession(sq_q, sources)
+        for req in (
+            {"view": "overview"},
+            {"view": "points", "limit": 2},
+            {"view": "source", "point_refs": ["point:1"], "context_lines": 2},
+            {"view": "zero_point_sources", "limit": 10},
+        ):
+            assert ss.query(req) == gs.query(req)
+        assert ss.analysis_scope() == gs.analysis_scope()
+        if fixture_name == "rich_waived_and_stale":
+            for method, args, kwargs in _INVALID_QUERY_CASES:
+                with pytest.raises(cpq.CoveragePointQueryError):
+                    getattr(sq_q, method)(*args, **kwargs)
+    sq_q.close()
+    assert sq_q.metadata.coverage_record_id == record.coverage_record_id
+    with pytest.raises(cpq.CoveragePointQueryError, match="closed"):
+        sq_q.points()
+
+
+def test_sqlite_large_record_query_latency_benchmark(tmp_path: Path) -> None:
+    sq = _sq()
+    base = scale_coverage_record(20_000)
+    rtl = [
+        {"path": "rtl/counter.sv", "sha256": f"sha256:{'6' * 64}"},
+        {"path": "rtl/gap_0.sv", "sha256": f"sha256:{'7' * 64}"},
+        {"path": "rtl/gap_1.sv", "sha256": f"sha256:{'8' * 64}"},
+    ]
+    gaps_f = (
+        CoverageFinding("warning", GAP_CODE, "/source_closure/rtl/1/path", "gap 0"),
+        CoverageFinding("warning", GAP_CODE, "/source_closure/rtl/2/path", "gap 1"),
+    )
+    record = replace(
+        base,
+        source_closure=freeze_coverage_mapping(
+            {"rtl": rtl, "testbench": base.source_closure["testbench"]}
+        ),
+        findings=gaps_f,
+    )
+    paths = sq.publish_coverage_sqlite_record(tmp_path / "bench", record)
+    big = "\n".join(f"logic s_{i};" for i in range(20_005)) + "\n"
+    sources = CoverageSourceClosure(
+        record.target.identity,
+        freeze_coverage_mapping(
+            {
+                "rtl/counter.sv": {
+                    "category": "rtl",
+                    "sha256": content_digest(big.encode()),
+                    "text": big,
+                }
+            }
+        ),
+    )
+
+    t0 = time.perf_counter()
+    with sq.open_coverage_sqlite_query(paths.coverage_record) as q:
+        t_open = time.perf_counter() - t0
+        t1 = time.perf_counter()
+        ov = q.overview()
+        t_ov = time.perf_counter() - t1
+        sid = record.points[10_000].id
+        t2 = time.perf_counter()
+        exact = q.points(point_ids=[sid])
+        t_exact = time.perf_counter() - t2
+        t3 = time.perf_counter()
+        p_id = q.points(
+            metric="branch", covered=False, disposition="eligible", order="id", offset=50, limit=50
+        )
+        p_ls = q.points(
+            metric="branch",
+            covered=False,
+            disposition="eligible",
+            order="listing",
+            offset=50,
+            limit=50,
+        )
+        t_page = time.perf_counter() - t3
+        t4 = time.perf_counter()
+        src = q.source([sid], sources, context_lines=4)
+        t_src = time.perf_counter() - t4
+        t5 = time.perf_counter()
+        gaps = q.zero_point_sources()
+        t_gaps = time.perf_counter() - t5
+
+    assert ov.point_counts["eligible"] + ov.point_counts["waived"] == 20_000
+    assert exact.matched_points == 1 and exact.items[0].point.id == sid
+    assert len(p_id.items) == 50 and len(p_ls.items) == 50
+    assert src.source_access == "verified" and len(src.excerpts) == 1
+    assert gaps.paths == ("rtl/gap_0.sv", "rtl/gap_1.sv")
+    assert t_open < scaled(2.0) and t_ov < scaled(1.0) and t_exact < scaled(0.25)
+    assert t_page < scaled(0.5) and t_src < scaled(0.25) and t_gaps < scaled(0.25)
