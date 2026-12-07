@@ -13,6 +13,7 @@ from starlette.requests import Request
 
 import tests.mcp_runner_fake as fake
 from booley.core.booley_dir import reset_cache
+from booley.mcp import _bootstrap
 from booley.mcp import server as mcp_server
 
 
@@ -44,7 +45,7 @@ def source_sdk(tmp_path, monkeypatch):
     )
     # Private seam: real discovery refuses a Source Checkout; schema-only adapters serve the
     # built-in tools without selecting a Project, and no public entry builds that server.
-    monkeypatch.setattr(mcp_server, "_discover_booley_mcp_tools", lambda: ([], []))
+    monkeypatch.setattr(_bootstrap, "discover_booley_mcp_tools", lambda: ([], []))
     yield _server(tmp_path, monkeypatch)
     reset_cache()
 

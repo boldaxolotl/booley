@@ -33,7 +33,6 @@ from booley.core.booley_layout import (
     git_common_directory,
     reject_project_dir_config,
     require_current_layout,
-    validate_environment,
     validate_selection,
 )
 from booley.core.checkout_role import require_project_checkout
@@ -51,7 +50,6 @@ def booley_dir_for_init(project_root: Path) -> Path:
     ancestor Project, an environment override, or a cached result. The directory
     may not exist yet; this is the path initialization will create.
     """
-    validate_environment()
     root = require_project_checkout(project_root)
     reject_project_dir_config(root)
     return root / BOOLEY_DIR_NAME
@@ -90,7 +88,7 @@ def _is_non_project_home_entry(candidate: Path) -> bool:
 
 
 def _validate_walkup_layout(current: Path, *, allow_symlink: bool = False) -> None:
-    """Local retired layouts outrank ancestor selections, including warmed caches."""
+    """Local unsupported layouts outrank ancestor selections, including warmed caches."""
     for parent in (current, *current.parents):
         candidate = parent / BOOLEY_DIR_NAME
         if not (candidate.is_symlink() and _is_non_project_home_entry(candidate)):
@@ -121,8 +119,7 @@ def _environment_selection() -> Path | None:
 
 
 def require_supported_layout(checkout_root: Path) -> None:
-    """Refuse a 0.3.x leftover or unsupported layout at the root or in a selection."""
-    validate_environment()
+    """Refuse an unsupported layout at the root or in a selection."""
     # Checked here because a root with its own `.booley/` never resolves BOOLEY_DIR.
     if selection := os.environ.get("BOOLEY_DIR"):
         validate_selection(Path(selection))
@@ -137,7 +134,6 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
         cache_result: Cache a newly discovered selection; existing cache reads remain valid.
     """
     global _cache
-    validate_environment()
     # An explicit start selects a checkout and must never reinterpret Booley's
     # own source as a Project.  With the implicit cwd, however, an explicit
     # environment override may select a separate Project (CI, Docker, tests,
@@ -217,7 +213,6 @@ def resolve_checkout_booley_dir(project_root: Path) -> Path:
     cache so config and design sources come from the same checkout. Projects
     without a local snapshot retain the normal resolution chain.
     """
-    validate_environment()
     root = require_project_checkout(project_root)
     captured = (_input_projects.get() or {}).get(root.resolve())
     if captured is not None:
@@ -234,7 +229,6 @@ def resolve_authoritative_booley_dir(project_root: Path) -> Path:
     This resolver never consults ambient Project selection or the process cache.
     Use it only when the caller's explicit root is itself the authority boundary.
     """
-    validate_environment()
     root = require_project_checkout(project_root)
     explicit = _resolve_explicit_booley_dir(root)
     if explicit is not None:
@@ -258,8 +252,7 @@ def _main_checkout_root(checkout: Path) -> Path | None:
     """Return the main checkout of *checkout*'s repository, or ``None`` if unreadable.
 
     A bare repository, submodule or separate git dir has no ``.git`` directory
-    to take the main checkout from. A malformed marker or retired Git
-    pointer raises ``BooleyLayoutError``.
+    to take the main checkout from. A malformed marker raises ``BooleyLayoutError``.
     """
     try:
         common = git_common_directory(checkout)
@@ -363,7 +356,7 @@ def is_main_checkout(project_root: Path) -> bool:
         # A selection outside every checkout is the host's own choice for this one.
         return owning_checkout(selected.resolve()) is None
     except (OSError, RuntimeError, ValueError):
-        # Unclassifiable: no Project, a retired layout or an unreadable marker.
+        # Unclassifiable: no Project, an unsupported layout or an unreadable marker.
         return False
 
 

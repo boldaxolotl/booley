@@ -884,7 +884,7 @@ def test_mcp_dispatch_points_page_stays_within_response_budget(
         load_coverage_record,
         publish_coverage_record,
     )
-    from booley.mcp.server import _dispatch_coverage_evidence
+    from booley.mcp._protocol_handlers import dispatch_coverage_evidence
 
     record_path = source_project(tmp_path, TEN_LINE_RTL)
     base_record = load_coverage_record(record_path).coverage_record
@@ -912,7 +912,7 @@ def test_mcp_dispatch_points_page_stays_within_response_budget(
     monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
     monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(audit_path))
 
-    content = _dispatch_coverage_evidence({"view": "points", "limit": 100})
+    content = dispatch_coverage_evidence({"view": "points", "limit": 100})
     wire_bytes = len(content[0].text.encode("utf-8"))
     parsed = json.loads(content[0].text)
     audit = json.loads(audit_path.read_text(encoding="utf-8"))

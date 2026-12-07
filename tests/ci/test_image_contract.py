@@ -697,7 +697,9 @@ def test_package_inventory_probe_changes_contract_status(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the probe runs in bash")
-@pytest.mark.parametrize("missing", [None, "rg", "transcribe", "cursor", "wasm", "font"])
+@pytest.mark.parametrize(
+    "missing", [None, "launcher", "rg", "transcribe", "cursor", "wasm", "font"]
+)
 def test_retained_helpers_probe_enforces_assets(tmp_path: Path, missing: str | None) -> None:
     contract = image_contract.load_contract(CONTRACT, "standard")
     probe = next(
@@ -712,6 +714,11 @@ def test_retained_helpers_probe_enforces_assets(tmp_path: Path, missing: str | N
     t3_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8", newline="\n")
     t3_stub.chmod(0o755)
     assets = {
+        "launcher": (
+            root / "usr/local/libexec/booley/t3code_codex_launcher.py",
+            "#!/bin/sh\nexit 0\n",
+            0o755,
+        ),
         "rg": (
             root
             / "opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg",
@@ -728,7 +735,11 @@ def test_retained_helpers_probe_enforces_assets(tmp_path: Path, missing: str | N
         if key != missing:
             path.write_text(text, encoding="utf-8", newline="\n")
             path.chmod(mode)
-    command = probe["command"].replace("/opt/", f"{root}/opt/")
+    command = (
+        probe["command"]
+        .replace("/opt/", f"{root}/opt/")
+        .replace("/usr/local/libexec/booley/", f"{root}/usr/local/libexec/booley/")
+    )
     env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
     result = run_bounded_child(["bash", "-euo", "pipefail", "-c", command], env=env, check=False)
     assert (result.returncode == 0) is (missing is None), result.stderr

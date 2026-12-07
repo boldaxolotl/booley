@@ -143,13 +143,13 @@ def test_claude_code_mcp_limits_outlast_booley_wait_windows() -> None:
     stops the 120s move to a background task. Both must outlast the longest
     server-side wait (inline wait and the booley_poll ``wait_seconds`` cap).
     """
-    from booley.mcp import catalog, server
+    from booley.mcp import _job_dispatch, catalog
     from booley.runtime.session import incontainer_setup
 
     longest_wait_ms = 1000 * max(
-        server._DEFAULT_JOB_INLINE_WAIT_SECONDS,
+        _job_dispatch.DEFAULT_JOB_INLINE_WAIT_SECONDS,
         catalog.DEFAULT_JOB_POLL_WAIT_SECONDS,
-        server._POLL_WAIT_SECONDS_MAX,
+        _job_dispatch.POLL_WAIT_SECONDS_MAX,
     )
     # One 2h client cap everywhere: image ENVs and the registrar's per-server timeout.
     registrar_timeout_ms = incontainer_setup.desired_claude_entry()["timeout"]

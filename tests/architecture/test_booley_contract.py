@@ -47,6 +47,7 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D1", "booley.targets.registry", "booley.harness.cli", "seed.py"),
         ("D3", "booley.specialists.reviewer", "booley.harness.cli", "seed.py"),
         ("D3", "booley.specialists.reviewer", "booley.mcp.server", "seed.py"),
+        ("D3", "booley.specialists.reviewer", "booley.mcp._subprocess_runner", "seed.py"),
         ("D4", "booley.mcp.registry", "booley.harness.cli", "seed.py"),
         ("D4", "booley.mcp.registry", "booley.specialists.reviewer", "seed.py"),
         ("D5", "booley.runtime.agents", "booley.mcp.registry", "seed.py"),

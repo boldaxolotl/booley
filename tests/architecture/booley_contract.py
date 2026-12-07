@@ -19,7 +19,8 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   the roots its caller passes; `harness.dashboard.jobs.JobReader` picks those roots and adds Goal
   and Target meaning. `runtime.project_repositories` owns repository discovery and bounded Git
   inspection. The MCP Job owners (`mcp.job_lifecycle`, `mcp.job_results`, `mcp.endpoint_process`,
-  `mcp.report_encoding`) never reach `mcp.server`, so Job behavior does not depend on the MCP SDK.
+  `mcp.report_encoding`) never reach `mcp.server` or its internal adapter modules, so Job behavior
+  does not depend on the MCP SDK.
 - Config, EDA, and Runtime (D18-D20, D23-D25): Config parses declarative values and builds nothing.
   EDA owns installation, License Profile registration, Project Grants, and host validation.
   Runtime builds the agent backend from `AgentSettings` and owns Sandbox Issuance. Both use the
@@ -97,6 +98,15 @@ _D1_REASON = (
     "environment/configuration analysis and Target policy must not know Harness, MCP, "
     "or Specialist mechanisms"
 )
+MCP_SERVER_ADAPTER_MODULES: tuple[str, ...] = (
+    "booley.mcp._subprocess_runner",
+    "booley.mcp._job_dispatch",
+    "booley.mcp._endpoint_dispatch",
+    "booley.mcp._protocol_handlers",
+    "booley.mcp._bootstrap",
+    "booley.mcp.server",
+)
+
 _D3_REASON = (
     "a Specialist returns evidence without depending on its Harness or MCP composition mechanism"
 )
@@ -370,7 +380,7 @@ DIRECTION_RULES = (
     DirectionRule(
         "D3",
         (prefix("booley.specialists"),),
-        (prefix("booley.harness"), exact("booley.mcp.server")),
+        (prefix("booley.harness"), *(exact(name) for name in MCP_SERVER_ADAPTER_MODULES)),
         _D3_REASON,
     ),
     DirectionRule(
@@ -506,8 +516,8 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.audit": InterfaceCeiling(34, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
     "booley.commit_policy": InterfaceCeiling(5, 2),
-    "booley.config": InterfaceCeiling(147, 17),
-    "booley.core": InterfaceCeiling(177, 33),
+    "booley.config": InterfaceCeiling(143, 17),
+    "booley.core": InterfaceCeiling(168, 33),
     "booley.data": InterfaceCeiling(0, 0),
     "booley.data.docker": InterfaceCeiling(1, 1),
     "booley.data.edalize": InterfaceCeiling(0, 0),
@@ -529,7 +539,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.mcp": InterfaceCeiling(17, 5),
     "booley.measurement": InterfaceCeiling(59, 15),
     "booley.presentation": InterfaceCeiling(32, 6),
-    "booley.projects": InterfaceCeiling(12, 3),
+    "booley.projects": InterfaceCeiling(9, 3),
     "booley.review": InterfaceCeiling(30, 4),
     "booley.runtime": InterfaceCeiling(314, 66),
     "booley.runtime.agents": InterfaceCeiling(14, 1),

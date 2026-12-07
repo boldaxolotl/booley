@@ -14,7 +14,7 @@ import pytest
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import TextContent
 
-from booley.mcp import server
+from booley.mcp import _bootstrap, _endpoint_dispatch, server
 from booley.mcp.application import McpApplication, McpDispatchResult, McpRequestContext
 from tests.conftest import symlink_or_skip
 from tests.git_support import git
@@ -226,8 +226,8 @@ async def test_routed_caller_is_refused_by_an_endpoint_without_work_dir(
     repos: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = AsyncMock(return_value=(0, "done", "", False))
-    monkeypatch.setattr(server, "_run_inline_endpoint", runner)
-    application = server._build_mcp_application(
+    monkeypatch.setattr(_endpoint_dispatch, "run_inline_endpoint", runner)
+    application = _bootstrap.build_mcp_application(
         [CUSTOM_DEFINITION], [], server._McpLifetime(None, None)
     )
     routed = McpRequestContext(checkout=repos.main_wt)
@@ -320,8 +320,8 @@ async def test_flow_call_without_work_dir_runs_on_the_callers_worktree(
     repos: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = AsyncMock(return_value=(0, "done", "", False))
-    monkeypatch.setattr(server, "_run_inline_endpoint", runner)
-    application = server._build_mcp_application(
+    monkeypatch.setattr(_endpoint_dispatch, "run_inline_endpoint", runner)
+    application = _bootstrap.build_mcp_application(
         [LINT_DEFINITION], [], server._McpLifetime(None, None)
     )
     async with sdk_calls(application) as call:
@@ -345,8 +345,8 @@ async def test_codex_call_routes_by_the_workspace_in_its_turn_metadata(
     repos: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner = AsyncMock(return_value=(0, "done", "", False))
-    monkeypatch.setattr(server, "_run_inline_endpoint", runner)
-    application = server._build_mcp_application(
+    monkeypatch.setattr(_endpoint_dispatch, "run_inline_endpoint", runner)
+    application = _bootstrap.build_mcp_application(
         [LINT_DEFINITION, CUSTOM_DEFINITION], [], server._McpLifetime(None, None)
     )
 
@@ -389,7 +389,7 @@ async def test_status_card_names_the_routed_checkout(
     common.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(common))
     monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-    application = server._build_mcp_application([], [], server._McpLifetime(None, None))
+    application = _bootstrap.build_mcp_application([], [], server._McpLifetime(None, None))
     cards: dict[str, str] = {}
     async with sdk_calls(application) as call:
         for name, checkout in (("main", repos.main), ("worktree", repos.main_wt)):

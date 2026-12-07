@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
 import sys
 from collections.abc import Iterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -24,6 +22,7 @@ from booley.eda.provisioning.policies.vivado import Inspection
 from booley.harness import booley, projects_view
 from booley.presentation.terminal_table import render_table
 from booley.projects import cli as project_inventory_cli
+from booley.projects import image_keepers as project_image_keepers
 from booley.projects import inventory as project_inventory
 from booley.runtime import host_install
 from booley.runtime.images import image_lifecycle, project_image
@@ -36,12 +35,10 @@ from booley.runtime.session import (
     session_runtime,
 )
 from booley.runtime.session import image_keepers as runtime_image_keepers
-from booley.runtime.session.session_issuance import keeper_image
 from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import install_trusted_validator
-from tests.time_budget import hang_guard_s
 
 _A, _B, _C = ("sha256:" + digit * 64 for digit in "abc")
 _CONTAINER = "c" * 64
@@ -85,14 +82,6 @@ def _grant(root: Path) -> None:
     eda_grant_support.add_grant(root, license_profile="registered")
 
 
-def _prune(capsys: pytest.CaptureFixture[str], confirm: str | None = None) -> tuple[int, Any]:
-    argv = ["projects", "prune-keepers", "--json"]
-    if confirm is not None:
-        argv.extend(["--confirm", confirm])
-    status = _cli(*argv)
-    return status, json.loads(capsys.readouterr().out)
-
-
 def _write_session_files(project_root: str) -> None:
     """Give a Project root a Sandbox issuance stamp."""
     document = json.dumps({"project_root": project_root})
@@ -127,52 +116,45 @@ def test_discover_and_list_need_no_keeper_operations(
 
 
 @pytest.mark.parametrize("output", ["json", "human"])
-def test_forget_releases_only_the_own_unused_keeper(
+def test_forget_output_omits_keeper_and_keeps_schema_v1(
     tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], output: str
 ) -> None:
     project = _remember(tmp_path)
-    own, other = keeper_image(project), keeper_image(tmp_path / "other")
-    docker.images.update({own: _A, other: _B, "unrelated:latest": _A})
 
     assert _cli("projects", "forget", str(project), *(["--json"] if output == "json" else [])) == 0
 
     printed = capsys.readouterr().out
     if output == "json":
-        assert json.loads(printed) == {
+        payload = json.loads(printed)
+        assert "keeper" not in payload
+        assert payload == {
             "schema": 1,
             "forgotten": str(project.resolve()),
-            "keeper": {"status": "released", "tag": own, "image_id": _A},
             "purge": None,
             "leftovers": [],
         }
     else:
         assert printed.splitlines() == [
             f"Forgot Project path: {project.resolve()}",
-            f"Keeper released: {own} ({_A})",
             "No Docker resources left behind for this Project.",
         ]
-    assert own not in docker.images
-    assert other in docker.images and "unrelated:latest" in docker.images
-    # A release is one exact, non-force, no-prune tag removal.
-    assert docker.removals() == [["image", "rm", "--no-prune", own]]
+    assert docker.removals() == []
     assert project_inventory.project_inventory() == ()
 
 
-def test_forget_json_reports_an_absent_keeper_with_a_null_image_id(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
-) -> None:
-    project = _remember(tmp_path)
+@pytest.mark.usefixtures("docker")
+def test_prune_keepers_subcommand_is_removed(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        _cli("projects", "prune-keepers")
+    assert caught.value.code == 2
+    assert "invalid choice: 'prune-keepers'" in capsys.readouterr().err
 
-    assert _cli("projects", "forget", str(project), "--json") == 0
-
-    assert json.loads(capsys.readouterr().out) == {
-        "schema": 1,
-        "forgotten": str(project.resolve()),
-        "keeper": {"status": "absent", "tag": keeper_image(project), "image_id": None},
-        "purge": None,
-        "leftovers": [],
-    }
-    assert docker.removals() == []
+    assert _parser().parse_args(["projects", "prune-stamps"]).projects_action == "prune-stamps"
+    forget = _parser().parse_args(["projects", "forget", "project", "--purge"])
+    assert forget.projects_action == "forget" and forget.purge is True
+    for removed in ("KeeperRelease", "Candidate", "PruneResult"):
+        assert not hasattr(project_image_keepers, removed)
+    assert not hasattr(runtime_image_keepers, "prune_keepers")
 
 
 def test_projects_human_output_lists_status_and_grants(
@@ -350,170 +332,22 @@ def test_purge_accepts_a_forgotten_root_unless_a_grant_holds_it(
     assert _session_files_remain(str(deleted)) is grant
 
 
+@pytest.mark.parametrize("owned_image", [False, True], ids=["no-owned", "with-owned"])
 def test_forget_reports_leftover_listing_failure_after_forgetting(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], owned_image: bool
 ) -> None:
     project = _remember(tmp_path)
+    if owned_image:
+        image_lifecycle.OwnedImages(project).record({}, (_B,))
     docker.answer("image", "ls", "--all", code=1, stderr="daemon went away")
 
     assert _cli("projects", "forget", str(project)) == 2
 
     error = capsys.readouterr().err
+    assert f"forgot {project.resolve()}" in error
     assert "could not list its leftover Docker resources" in error
     assert "daemon went away" in error
-    assert f"(keeper absent: {keeper_image(project)})" in error
     assert project_inventory.project_inventory() == ()
-
-
-@pytest.mark.parametrize(
-    "flags", [["projects", "--json", "prune-keepers"], ["projects", "prune-keepers", "--json"]]
-)
-def test_public_prune_preview_then_digest_confirmation(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], flags: list[str]
-) -> None:
-    project = _remember(tmp_path)
-    own, orphan = keeper_image(project), keeper_image(tmp_path / "legacy")
-    docker.images.update({own: _A, orphan: _B})
-    assert _cli(*flags) == 0
-    preview = json.loads(capsys.readouterr().out)
-    assert preview["released"] == [] and orphan in docker.images
-
-    assert _cli(*flags, "--confirm", preview["digest"]) == 0
-
-    assert orphan not in docker.images and own in docker.images
-    assert docker.removals() == [["image", "rm", "--no-prune", orphan]]
-
-
-@pytest.mark.parametrize("state", ["running", "stopped"])
-def test_forget_retains_an_image_any_container_uses(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], state: str
-) -> None:
-    """A stopped container still pins the keeper, and the Session authority goes either way."""
-    project = _remember(tmp_path)
-    tag = keeper_image(project)
-    docker.images[tag] = _A
-    docker.containers[_CONTAINER] = _A  # .Image stays immutable whatever tag created it
-    if state == "stopped":
-        docker.containers[_CONTAINER] = {"Image": _A, "Running": False}
-    _write_session_files(str(project.resolve()))
-
-    assert _cli("projects", "forget", str(project)) == 0
-
-    assert f"Keeper retained-in-use: {tag} ({_A})" in capsys.readouterr().out
-    assert tag in docker.images and docker.removals() == []
-    assert project_inventory.project_inventory() == ()
-    assert not _session_files_remain(str(project.resolve()))
-    project_inventory.remember_project(project)
-    assert _cli("projects", "forget", str(project), "--json") == 0
-    assert json.loads(capsys.readouterr().out)["keeper"]["status"] == "retained-in-use"
-
-
-def test_forget_removal_failure_preserves_inventory(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
-) -> None:
-    project = _remember(tmp_path)
-    tag = keeper_image(project)
-    docker.images[tag] = _A
-    docker.answer("image", "rm", tag, code=1, stderr="removal denied")
-
-    assert _cli("projects", "forget", str(project)) == 2
-
-    assert "removal denied" in capsys.readouterr().err
-    assert project_inventory.project_inventory()[0].remembered
-
-
-@pytest.mark.parametrize("change", ["container", "remember"])
-def test_prune_confirmation_goes_stale_when_protection_changes(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], change: str
-) -> None:
-    orphan = keeper_image(tmp_path / ("orphan" if change == "container" else "project"))
-    docker.images[orphan] = _A
-    status, preview = _prune(capsys)
-    assert status == 0
-    if change == "container":
-        docker.containers[_CONTAINER] = _A
-    else:
-        _remember(tmp_path)
-
-    status, result = _prune(capsys, preview["digest"])
-
-    assert status == 2 and result["released"] == [] and orphan in docker.images
-
-
-def test_prune_digest_ignores_unrelated_observations(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
-) -> None:
-    docker.images[keeper_image(tmp_path / "orphan")] = _A
-    _, first = _prune(capsys)
-    docker.images["unrelated:latest"] = _B
-    docker.containers[_CONTAINER] = _B
-    _, second = _prune(capsys)
-    assert first["digest"] == second["digest"]
-
-
-def test_prune_with_nothing_eligible_offers_no_confirmation_and_refuses_one(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Two keepers, both protected: one inventoried, one orphan used by a container (#1576)."""
-    project = _remember(tmp_path)
-    in_use = keeper_image(tmp_path / "orphan")
-    docker.images.update({keeper_image(project): _A, in_use: _B})
-    docker.containers[_CONTAINER] = _B
-
-    assert _cli("projects", "prune-keepers") == 0
-
-    human = capsys.readouterr().out
-    assert "Nothing to release." in human
-    assert "Preview digest" not in human and "--confirm" not in human
-    for tag in (keeper_image(project), in_use):
-        assert f"Keeper tag retained or unresolved: {tag}" in human
-    status, preview = _prune(capsys)
-    assert status == 0
-    assert preview["digest"] is None and preview["schema"] == 1
-    assert preview["candidates"] and not any(item["eligible"] for item in preview["candidates"])
-    assert set(preview) == {"digest", "candidates", "released", "retained", "errors", "schema"}
-    images_before = dict(docker.images)
-    # Deliberately mirrors the digest algorithm in runtime.image_keepers: it is the digest an
-    # older preview would have printed here.
-    copied = hashlib.sha256(
-        json.dumps(preview["candidates"], sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    for confirm in (copied, "0" * 64):
-        status, result = _prune(capsys, confirm)
-        assert status == 2, confirm
-        assert any("nothing to release" in error for error in result["errors"])
-        assert result["released"] == []
-    assert docker.images == images_before and docker.removals() == []
-
-
-def test_prune_partial_failure_accounts_for_prior_releases(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
-) -> None:
-    tags = sorted([keeper_image(tmp_path / "one"), keeper_image(tmp_path / "two")])
-    docker.images.update(dict.fromkeys(tags, _A))
-    docker.answer("image", "rm", tags[1], code=1, stderr="removal denied")
-    _, preview = _prune(capsys)
-    status, result = _prune(capsys, preview["digest"])
-    assert status == 2 and result["released"] == [tags[0]]
-    assert result["retained"] == [tags[1]] and result["errors"]
-    docker.replies.clear()
-    _, preview = _prune(capsys)
-    assert _cli("projects", "prune-keepers", "--confirm", preview["digest"]) == 0
-    assert f"Keeper tag released: {tags[1]}\n" in capsys.readouterr().out
-
-
-@pytest.mark.parametrize("stamp", ["runtime-issuance.json", "session-spec.json"])
-def test_prune_inventory_absence_authorizes_historical_stamps(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], stamp: str
-) -> None:
-    project = tmp_path / "old"
-    (project / ".booley").mkdir(parents=True)
-    (project / ".booley" / stamp).write_text(json.dumps({"project_root": str(project)}))
-    tag = keeper_image(project)
-    docker.images[tag] = _A
-    _, preview = _prune(capsys)
-    assert preview["candidates"][0]["reason"] == "inventory-absent"
-    assert _prune(capsys, preview["digest"])[0] == 0 and tag not in docker.images
 
 
 @pytest.mark.parametrize("change", ["missing", "uninitialized", "replacement-symlink"])
@@ -521,8 +355,7 @@ def test_forget_uses_exact_stored_identity(
     tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], change: str
 ) -> None:
     project = _remember(tmp_path)
-    own = keeper_image(project)
-    docker.images[own] = _A
+    expected = str(project.resolve())
     if change == "uninitialized":
         shutil.rmtree(project / ".booley")
     else:
@@ -534,33 +367,10 @@ def test_forget_uses_exact_stored_identity(
 
     assert _cli("projects", "forget", str(project), "--json") == 0
 
-    assert json.loads(capsys.readouterr().out)["keeper"]["tag"] == own
-    assert own not in docker.images
+    payload = json.loads(capsys.readouterr().out)
+    assert "keeper" not in payload
+    assert payload["forgotten"] == expected
     assert project_inventory.project_inventory() == ()
-
-
-def test_prune_protects_missing_uninitialized_and_grant_only_roots(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
-) -> None:
-    base = tmp_path.resolve()
-    project = _remember(base)
-    missing = base / "missing"
-    (missing / ".booley").mkdir(parents=True)
-    project_inventory.remember_project(missing)
-    shutil.rmtree(missing)
-    shutil.rmtree(project / ".booley")
-    grant_only = base / "grant-only"
-    (grant_only / ".git").mkdir(parents=True)
-    _grant(grant_only)
-    tags = [keeper_image(project), keeper_image(missing), keeper_image(grant_only)]
-    docker.images.update(dict.fromkeys(tags, _A))
-    docker.images["booley-issued-BAD:session"] = _A
-
-    _, preview = _prune(capsys)
-
-    assert all(item["reason"] == "inventoried" for item in preview["candidates"])
-    assert preview["digest"] is None and _prune(capsys, "0" * 64)[0] == 2
-    assert len(docker.images) == 4
 
 
 def test_lifecycle_contention_becomes_cli_error(
@@ -580,41 +390,9 @@ def test_lifecycle_contention_becomes_cli_error(
         yield
 
     monkeypatch.setattr(runtime_image_keepers, "host_lifecycle_lock", busy)
-    for operation in ("forget", "prune-keepers", "prune-stamps"):
-        argv = (
-            ["projects", operation, str(project)]
-            if operation != "prune-keepers"
-            else ["projects", operation, "--confirm", "digest"]
-        )
-        assert _cli(*argv) == 2
+    for operation in ("forget", "prune-stamps"):
+        assert _cli("projects", operation, str(project)) == 2
         assert "lifecycle busy" in capsys.readouterr().err and docker.calls == []
-
-
-@pytest.mark.parametrize("mutation", ["retag", "container", "grant"])
-def test_apply_rechecks_before_deletion(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], mutation: str
-) -> None:
-    orphan = tmp_path.resolve() / "orphan"
-    tag = keeper_image(orphan)
-    docker.images[tag] = _A
-    _, preview = _prune(capsys)
-    docker.pause_after("image", "inspect")  # the first inspect of the confirming run
-
-    with ThreadPoolExecutor(1) as pool:
-        confirming = pool.submit(_prune, capsys, preview["digest"])
-        docker.wait_until_paused()
-        if mutation == "retag":
-            docker.images[tag] = _B
-        elif mutation == "container":
-            docker.containers[_CONTAINER] = _A
-        else:
-            (orphan / ".git").mkdir(parents=True)
-            _grant(orphan)
-        docker.resume()
-        status, result = confirming.result(timeout=hang_guard_s())
-
-    assert status == 0 and result["released"] == [] and result["retained"] == [tag]
-    assert tag in docker.images and docker.removals() == []
 
 
 def test_forget_withdraws_issuance_stamp(
@@ -646,7 +424,7 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Forget retains a keeper a Session container uses, yet the Sandbox must be reissued (#1112)."""
+    """Forget withdraws the Project's Sandbox issuance so it must be reissued (#1112)."""
     validator = install_trusted_validator(tmp_path, monkeypatch)
     monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
     project = _remember(tmp_path)
@@ -661,7 +439,8 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
 
     assert _cli("projects", "forget", str(project), "--json") == 0
 
-    assert json.loads(capsys.readouterr().out)["keeper"]["status"] == "retained-in-use"
+    payload = json.loads(capsys.readouterr().out)
+    assert "keeper" not in payload
     assert session_issuance.stamp_is_absent(project)
     with pytest.raises(session_issuance.RuntimeSpecError, match="Sandbox issuance was withdrawn"):
         session_issuance.validate(project, spec, path)
@@ -672,70 +451,31 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     assert session_issuance.validate(project, spec, path).image_id == _A
 
 
+@pytest.mark.usefixtures("docker")
 def test_main_wires_the_keeper_service_into_forget_and_prune(
-    tmp_path: Path,
-    docker: FakeDocker,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """`booley.main` hands the keeper operations to `projects`; a missing one refuses (#1112)."""
+    """`booley.main` hands host cleanup operations to `projects` (#1112)."""
     monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     # `main` refuses a host without a Booley install; the test host has none, and the install
     # check reads the host's real directories, which the shared fake does not cover.
     place(monkeypatch, RuntimeLocation.HOST)
     monkeypatch.setattr(host_install, "host_install_error", lambda _directory: None)
     project = _remember(tmp_path)
-    own, orphan = keeper_image(project), keeper_image(tmp_path / "orphan")
-    docker.images.update({own: _A, orphan: _B})
+    orphan = str(tmp_path / "orphan")
+    _write_session_files(orphan)
 
     def invoke(*argv: str) -> Any:
         monkeypatch.setattr(sys, "argv", ["booley", *argv])
         assert booley.main() == 0
         return json.loads(capsys.readouterr().out)
 
-    assert invoke("projects", "forget", str(project), "--json")["keeper"]["status"] == "released"
-    preview = invoke("projects", "prune-keepers", "--json")
-    assert preview["released"] == [] and orphan in docker.images
-    assert invoke("projects", "prune-keepers", "--json", "--confirm", preview["digest"])[
-        "released"
-    ] == [orphan]
-    assert own not in docker.images and orphan not in docker.images
-
-
-def test_forget_retains_keeper_for_stopped_container(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A stopped container pins the Project's keeper image during `projects forget`."""
-    project = _remember(tmp_path)
-    tag = keeper_image(project)
-    docker.images[tag] = _A
-    docker.containers[_CONTAINER] = {"Image": _A, "Running": False}
-
-    assert _cli("projects", "forget", str(project), "--json") == 0
-
-    assert json.loads(capsys.readouterr().out)["keeper"]["status"] == "retained-in-use"
-    assert tag in docker.images
-
-
-@pytest.mark.parametrize("failure", ["invalid-image", "invalid-container", "daemon"])
-def test_forget_incomplete_observation_preserves_inventory(
-    tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], failure: str
-) -> None:
-    project = _remember(tmp_path)
-    _write_session_files(str(project.resolve()))
-    tag = keeper_image(project)
-    docker.images[tag] = "not-an-image" if failure == "invalid-image" else _A
-    if failure == "invalid-container":
-        docker.containers["bad-container"] = _A
-    if failure == "daemon":
-        docker.answer(code=1, stderr="daemon unavailable")  # every command fails
-
-    assert _cli("projects", "forget", str(project)) == 2
-
-    assert capsys.readouterr().err and project_inventory.project_inventory()[0].remembered
-    assert tag in docker.images
-    # A release that did not complete leaves the Project's Session authority alone.
-    assert _session_files_remain(str(project.resolve()))
+    forgotten = invoke("projects", "forget", str(project), "--json")
+    assert "keeper" not in forgotten
+    assert forgotten["forgotten"] == str(project.resolve())
+    pruned = invoke("projects", "prune-stamps", orphan, "--json")
+    assert pruned["withdrawn"] == [orphan]
+    assert not _session_files_remain(orphan)
 
 
 def test_prune_stamps_withdraws_only_orphan_session_files(
@@ -746,8 +486,6 @@ def test_prune_stamps_withdraws_only_orphan_session_files(
     remembered_gone = _remember(tmp_path, "remembered-gone")
     existing = tmp_path / "existing"
     existing.mkdir()
-    keeper = keeper_image(Path(orphan))
-    docker.images[keeper] = _A
     roots = [orphan, str(remembered_gone.resolve()), str(existing)]
     for root in roots:
         _write_session_files(root)
@@ -769,7 +507,7 @@ def test_prune_stamps_withdraws_only_orphan_session_files(
     assert _session_files_remain(str(remembered_gone.resolve()))
     assert _session_files_remain(str(existing))
     # No Docker command ran, so no image or state volume was removed.
-    assert docker.calls == [] and keeper in docker.images
+    assert docker.calls == []
     assert project_inventory.project_inventory() == inventory_before
 
 
@@ -797,9 +535,9 @@ def test_prune_stamps_human_output_names_the_exact_command(
     assert docker.calls == []
 
 
-@pytest.mark.parametrize("operation", ["forget", "prune-keepers", "prune-stamps"])
+@pytest.mark.parametrize("operation", ["forget", "prune-stamps"])
 @pytest.mark.parametrize("journal_kind", ["invalidation", "malformed-invalidation"])
-def test_real_pending_journal_preserves_keeper_and_inventory(
+def test_real_pending_journal_preserves_inventory(
     tmp_path: Path,
     docker: FakeDocker,
     capsys: pytest.CaptureFixture[str],
@@ -807,75 +545,52 @@ def test_real_pending_journal_preserves_keeper_and_inventory(
     journal_kind: str,
 ) -> None:
     project = _remember(tmp_path)
-    tag = keeper_image(project)
-    docker.images[tag] = _A
-    if operation == "prune-keepers":
-        project_inventory.forget_project(project)
-        _, preview = _prune(capsys)
     issuance_invalidation.prepare(str(project))
     journal = issuance_invalidation.journal_store().path(str(project))
     if journal_kind == "malformed-invalidation":
         journal.write_text("{invalid")
     before_journal = journal.read_bytes()
     before_inventory = project_inventory.state_path().read_bytes()
-    seen = len(docker.calls)
-    argv = {
-        "forget": ["projects", "forget", str(project)],
-        "prune-stamps": ["projects", "prune-stamps", str(project)],
-    }.get(operation) or ["projects", "prune-keepers", "--confirm", preview["digest"]]
+    argv = ["projects", operation, str(project)]
 
     assert _cli(*argv) == 2
 
     captured = capsys.readouterr()
     assert captured.err and captured.out == ""
-    assert docker.calls[seen:] == [] and tag in docker.images
+    assert docker.calls == []
     assert journal.read_bytes() == before_journal
     assert project_inventory.state_path().read_bytes() == before_inventory
 
 
-@pytest.mark.parametrize("action", ["forget", "preview", "confirm"])
+@pytest.mark.parametrize("action", ["forget", "prune-stamps"])
 def test_missing_keeper_adapter_refuses_before_observation(
     tmp_path: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str], action: str
 ) -> None:
     project = _remember(tmp_path)
-    tag = keeper_image(project)
-    docker.images[tag] = _A
     issuance_invalidation.prepare(str(project))
     journal = issuance_invalidation.journal_store().path(str(project))
     before = (project_inventory.state_path().read_bytes(), journal.read_bytes())
-    argv = (
-        ["projects", "forget", str(project)]
-        if action == "forget"
-        else ["projects", "prune-keepers"]
-    )
-    if action == "confirm":
-        argv.extend(["--confirm", "digest"])
+    argv = ["projects", action, str(project)]
 
     assert _run_without_keepers(*argv) == 2
 
     assert capsys.readouterr().err.strip() == (
-        "ERROR: Project keeper access requires host lifecycle coordination"
+        "ERROR: Project lifecycle cleanup requires host lifecycle coordination"
     )
-    assert docker.calls == [] and tag in docker.images
+    assert docker.calls == []
     assert (project_inventory.state_path().read_bytes(), journal.read_bytes()) == before
 
 
-@pytest.mark.parametrize("command", ["purge", "refused-prune"])
-def test_purge_and_refused_prune_sweep_records_of_absent_images(
-    tmp_path: Path, docker: FakeDocker, command: str
-) -> None:
+def test_purge_sweeps_records_of_absent_images(tmp_path: Path, docker: FakeDocker) -> None:
     gone = "sha256:" + "d" * 64
-    project = _remember(tmp_path)
-    docker.images.update({keeper_image(project): _A, "present:latest": _A})
+    _remember(tmp_path)
+    docker.images.update({"present:latest": _A})
     registered = image_lifecycle.OwnedImages(tmp_path / "project")
     registered.record({}, (gone,))
     stale = image_lifecycle.OwnedImages(str(tmp_path / "unregistered"))
     stale.record({"booley-lifecycle-x:candidate": gone}, (gone, _A))
 
-    if command == "purge":
-        assert _cli("projects", "forget", "--purge", str(tmp_path / "unrelated")) == 0
-    else:
-        assert _cli("projects", "prune-keepers", "--confirm", "0" * 64) == 2
+    assert _cli("projects", "forget", "--purge", str(tmp_path / "unrelated")) == 0
 
     assert image_lifecycle.OwnedImages(tmp_path / "project").ids == [gone]
     swept = image_lifecycle.OwnedImages(str(tmp_path / "unregistered"))

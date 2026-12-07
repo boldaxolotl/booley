@@ -71,6 +71,9 @@ def decode_simulation_projection(
         fields.update({"coverage_record", "collection", "evaluation"})
     if (set(value) - {"checkpoint"}) != fields:
         raise ValueError("Simulation projection fields are not exact")
+    manifest_ref = as_dict(value["simulation_record_manifest"])
+    if manifest_ref is None or manifest_ref.get("kind") != "simulation_record_manifest":
+        raise ValueError("Simulation projection manifest reference kind is invalid")
     if "checkpoint" in value:
         checkpoint = as_dict(value["checkpoint"])
         if checkpoint is None or checkpoint.get("$schema") != SIMULATION_CHECKPOINT_SCHEMA:

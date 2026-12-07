@@ -24,6 +24,12 @@
         "type": "string",
         "description": "Comma-separated file paths to filter warnings",
         "default": ""
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
       }
     },
     "additionalProperties": false
@@ -96,7 +102,7 @@
       },
       "resume_from": {
         "type": "string",
-        "description": "Resume one exact Simulation Record manifest.json"
+        "description": "Resume one exact Simulation Record simulation.json"
       },
       "verbose": {
         "type": "boolean",
@@ -112,6 +118,12 @@
         "type": "boolean",
         "default": false,
         "description": "Skip zombie process cleanup"
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
       }
     },
     "additionalProperties": false
@@ -215,6 +227,12 @@
       "repair_tns_percent": {
         "type": "number",
         "description": "Expert OpenROAD violating-endpoint repair percentage"
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
       }
     },
     "additionalProperties": false
@@ -257,6 +275,12 @@
           "max_frequency"
         ],
         "description": "Override the Target's portable FPGA optimization profile for this call"
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
       }
     },
     "additionalProperties": false
@@ -298,6 +322,12 @@
         "type": "integer",
         "description": "Non-negative integer that selects the Mutants (default: 0). The same RTL, --count and --seed give the same Mutants.",
         "default": 0
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
       }
     },
     "required": [

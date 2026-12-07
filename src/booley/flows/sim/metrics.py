@@ -34,6 +34,8 @@ from booley.flows.sim.coverage_reference import (
     CoverageRecordReferenceError,
     resolve_coverage_record_reference,
 )
+from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
+from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 from booley.flows.sim.record.coordinator import SimulationRecordOutcome
 from booley.flows.sim.record.model import ExecutionObservation
 from booley.flows.sim.record.outcome_view import OutcomeObservation, SimulationRecordOutcomeView
@@ -105,10 +107,10 @@ def _coverage_percents(outcome: SimulationRecordOutcome) -> dict[str, MetricValu
     exact fraction.
     """
     try:
-        coverage_record = resolve_coverage_record_reference(
-            coverage_record_path(outcome)
-        ).loaded.coverage_record
-    except CoverageRecordReferenceError as error:
+        resolved = resolve_coverage_record_reference(coverage_record_path(outcome))
+        authenticate_coverage_record_owner(resolved)
+        coverage_record = resolved.loaded.coverage_record
+    except (CoverageRecordReferenceError, UnsupportedSimulationRecordFormatError) as error:
         raise MetricsUnavailableError(f"the Coverage Record could not be read: {error}") from error
     collection = coverage_record.collection
     if collection["status"] != "complete":

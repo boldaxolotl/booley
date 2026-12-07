@@ -72,13 +72,20 @@ def test_discovery_remembers_projects_and_prunes_their_subtrees(tmp_path: Path) 
     ]
 
 
-def test_discovery_skips_checkout_with_retired_leftover(tmp_path: Path) -> None:
+def test_discovery_accepts_checkout_beside_booley_project_and_skips_unsupported_layout(
+    tmp_path: Path,
+) -> None:
     search_root = tmp_path / "workplace"
     clean = _project(search_root / "clean")
-    retired = _project(search_root / "retired")
-    (retired / ".booley_project").mkdir()
+    beside = _project(search_root / "beside")
+    (beside / ".booley_project").mkdir()
+    unsupported = _project(search_root / "unsupported")
+    (unsupported / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
 
-    assert project_inventory.discover_projects((search_root,)) == (clean.resolve(),)
+    assert project_inventory.discover_projects((search_root,)) == (
+        beside.resolve(),
+        clean.resolve(),
+    )
 
 
 def test_inventory_rejects_a_symlinked_state_file(tmp_path: Path) -> None:

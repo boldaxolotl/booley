@@ -9,7 +9,6 @@ from pathlib import Path
 
 from booley.commit_policy import stealth_choice_unset
 from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
-from booley.core.booley_dir_parts import RETIRED_TICKET_HISTORY_DIR
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_gitignore import project_transient_pattern
@@ -17,15 +16,7 @@ from booley.runtime.project_repositories import is_git_worktree_root, run_git
 
 _SEEDS = (".gitignore", "booley.toml", "tests.toml", "FUSESOC_IGNORE")
 _OPTIONAL = ("AGENTS.md", "doctor-waivers.toml", "SETUP-PLAN.md", "pipeline.toml")
-_INPUT_TREES = (
-    "cores",
-    "selftest",
-    "hooks",
-    "generators",
-    "mcp_tools",
-    "docker",
-    RETIRED_TICKET_HISTORY_DIR,  # An upgraded Project's leftover Ticket History.
-)
+_INPUT_TREES = ("cores", "selftest", "hooks", "generators", "mcp_tools", "docker")
 
 
 def fix(checkout: Path | None = None) -> str:
@@ -79,7 +70,6 @@ class IgnoredInputs:
     line: int
     pattern: str
     paths: tuple[str, ...]
-    history: bool
     source_identity: str
 
     @property
@@ -254,23 +244,16 @@ def _candidates(selected: Path, owners: set[Path], errors: list[str]) -> list[Pa
     return paths
 
 
-def _groups(
-    owner: Path, role: str, selected: Path, matches: tuple[IgnoreMatch, ...], embedded: bool
-) -> list[IgnoredInputs]:
+def _groups(owner: Path, role: str, matches: tuple[IgnoreMatch, ...]) -> list[IgnoredInputs]:
     if not matches:
         return []
-    grouped: dict[tuple[str, int, str, str], list[str]] = {}
+    grouped: dict[tuple[str, int, str], list[str]] = {}
     info_exclude = Path(
         os.fsdecode(_git(owner, ["rev-parse", "--git-path", "info/exclude"])).removesuffix("\n")
     )
     info_exclude = (owner / info_exclude).resolve()
     for match in matches:
-        path = owner / match.path
-        family = ""
-        if embedded:
-            history = selected / RETIRED_TICKET_HISTORY_DIR
-            family = RETIRED_TICKET_HISTORY_DIR if path.is_relative_to(history) else ""
-        key = (match.source, match.line, match.pattern, family)
+        key = (match.source, match.line, match.pattern)
         grouped.setdefault(key, []).append(match.path)
     return [
         IgnoredInputs(
@@ -280,10 +263,9 @@ def _groups(
             line,
             pattern,
             tuple(paths),
-            bool(family),
             _source_identity(owner, source, info_exclude),
         )
-        for (source, line, pattern, family), paths in grouped.items()
+        for (source, line, pattern), paths in grouped.items()
     ]
 
 
@@ -347,7 +329,6 @@ def inspect_project_trackability(
         paths = _candidates(selected, owners, errors)
         rtl_owner = _owner(root)
         owners.add(rtl_owner)
-        embedded = primary == rtl_owner
         batches: dict[Path, list[str]] = {owner: [] for owner in sorted(owners)}
         for path in sorted(set(paths)):
             owner = max((o for o in owners if path.is_relative_to(o)), key=lambda o: len(o.parts))
@@ -358,9 +339,7 @@ def inspect_project_trackability(
                 role = "RTL repository" if owner == rtl_owner else "Booley repository"
                 if owner not in {primary, rtl_owner}:
                     role += f" ({owner.relative_to(selected).as_posix()})"
-                ignored.extend(
-                    _groups(owner, role, selected, matches, embedded and owner == primary)
-                )
+                ignored.extend(_groups(owner, role, matches))
             except OSError as exc:
                 errors.append(str(exc))
     except (OSError, RuntimeError) as exc:

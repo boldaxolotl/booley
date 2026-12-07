@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.lint.flow import LintFlow
+from booley.mcp import _bootstrap
 from booley.mcp import server as mcp_server
 from booley.runtime.endpoint_execution import EXIT_ERROR
 from tests.python_command_support import python_path_entry
@@ -59,7 +60,7 @@ async def test_cli_and_mcp_adapters_return_equivalent_structured_outcomes(
     }
     # No public function builds the MCP application without starting the stdio
     # server, so this reaches the same in-process application `main()` serves.
-    application = mcp_server._build_mcp_application(
+    application = _bootstrap.build_mcp_application(
         [definition], [], mcp_server._McpLifetime(None, None)
     )
     mcp_result = await application.call_tool("lint", {"target": "missing"})

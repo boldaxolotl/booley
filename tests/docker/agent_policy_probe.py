@@ -38,6 +38,7 @@ EXPECTED_CLAUDE = _PINS["dependencies"]["@anthropic-ai/claude-code"]
 EXPECTED_CODEX = _PINS["dependencies"]["@openai/codex"]
 EXPECTED_T3CODE = _PINS["t3code"]["version"]
 T3CODE_POLICY = Path("/etc/t3code/policy.json")
+T3CODE_CODEX_LAUNCHER = Path("/usr/local/libexec/booley/t3code_codex_launcher.py")
 CLAUDE_WEB_TOOLS = {"WebFetch", "WebSearch"}
 CODEX_POLICY_SOURCE = "/etc/codex/requirements.toml"
 CANARY_TEXT = "booley-agent-policy-canary"
@@ -122,7 +123,19 @@ def _assert_t3code_policy_is_read_only() -> dict[str, Any]:
             else:
                 raise AssertionError(f"the Sandbox user could {action} the T3 Code policy")
     assert T3CODE_POLICY.read_bytes() == shipped
-    return {"owners": owners, "refused": refused}
+    shipped_launcher = _MANIFEST.with_name("t3code_codex_launcher.py").read_bytes()
+    assert T3CODE_CODEX_LAUNCHER.read_bytes() == shipped_launcher, (
+        "installed Codex launcher differs from the repository's"
+    )
+    launcher_owners = {
+        name: (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+        for name, info in (
+            ("directory", T3CODE_CODEX_LAUNCHER.parent.stat()),
+            ("file", T3CODE_CODEX_LAUNCHER.stat()),
+        )
+    }
+    assert launcher_owners == {"directory": (0, 0, 0o755), "file": (0, 0, 0o755)}, launcher_owners
+    return {"owners": owners, "launcher_owners": launcher_owners, "refused": refused}
 
 
 def _assert_diagnostics() -> None:

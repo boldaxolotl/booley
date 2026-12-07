@@ -46,7 +46,6 @@ RUNTIME_PATHS = (
     "job_logs/session.log",
     "worktrees/run/rtl/top.sv",
     "logs/diagnostic.log",
-    ".baseline-wt-old/rtl/top.sv",
     "hooks/__pycache__/hook.pyc",
     "SETUP-REPORT.md",
     "FEEDBACK-REPORT.md",
@@ -221,10 +220,10 @@ def test_audited_storage_families_keep_project_clean(versioned_project):
         assert_clean(repo)
     # Git worktrees are themselves a runtime storage family. The real Git
     # command publishes administrative state and a checkout under its owner.
-    for linked in (data / "worktrees/audit", data / ".baseline-wt-audit"):
-        git(repo, "worktree", "add", "-q", "--detach", str(linked))
-        assert (linked / ".git").is_file()
-        assert_clean(repo)
+    linked = data / "worktrees/audit"
+    git(repo, "worktree", "add", "-q", "--detach", str(linked))
+    assert (linked / ".git").is_file()
+    assert_clean(repo)
 
 
 @pytest.mark.parametrize("family", ["lint", "sim", "synth", "fpga"])

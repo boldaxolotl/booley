@@ -24,7 +24,6 @@ from booley.flows.sim.record.flow_planning import (
 from booley.flows.sim.record.inspection import authenticate_work_item
 from booley.flows.sim.record.model import SimulationRecordDocument
 from booley.flows.sim.record.store import SimulationRecordIntegrityError
-from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.test_runs import build_test_run
 from booley.runtime.job_slots import SlotStore
 from tests.flows.sim.simulation_record_test_support import _capacity, _managed, _outer_claim
@@ -148,22 +147,23 @@ def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.Monke
     # Private seams: the public read (read_coverage_record) rejects a tampered
     # projection, pointer or manifest earlier, through hash and schema checks,
     # so these branches are reachable only by calling _reference_projection with
-    # facts that disagree; _safe_path is stubbed because the paths are fictional.
+    # facts that disagree.
     public = tmp_path / "coverage.json"
-    manifest_path = (tmp_path / RECORD_DIRECTORY / "manifest.json").absolute()
-    artifact = SimpleNamespace(path=public)
-    monkeypatch.setattr(coverage_analysis_input, "_safe_path", lambda _p: None)
+    other = tmp_path / "other.json"
     monkeypatch.setattr(
         coverage_analysis_input,
         "resolve_artifact_reference",
-        lambda *_args, **kwargs: SimpleNamespace(
-            path=manifest_path
-            if kwargs["expected_kind"] == "simulation_record_manifest"
-            else public
-        ),
+        lambda *_args, **_kwargs: SimpleNamespace(path=public),
     )
     resolved = SimpleNamespace(
-        reference=SimpleNamespace(document={"simulation_record_id": "owner"})
+        reference=SimpleNamespace(
+            document={"simulation_record_id": "owner", "simulation_manifest_sha256": "sha"}
+        ),
+        loaded=SimpleNamespace(
+            coverage_record=SimpleNamespace(
+                target=SimpleNamespace(selector="sim", identity="a:b:c:1#sim")
+            )
+        ),
     )
     projection_doc = SimpleNamespace(document={"simulation_record_id": "owner"})
 
@@ -171,7 +171,9 @@ def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.Monke
         document: dict[str, object], manifest_document: dict[str, object], **kwargs: Any
     ) -> str:
         authenticated = SimpleNamespace(
-            manifest=SimpleNamespace(document=manifest_document), **kwargs
+            manifest=SimpleNamespace(document=manifest_document),
+            recovery=SimpleNamespace(manifest_sha256="sha", coverage_reference=None),
+            **kwargs,
         )
         projection_doc.document = document
         with pytest.raises(CoverageAnalysisError) as caught:
@@ -185,7 +187,9 @@ def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.Monke
 
     assert "projection owner disagrees" in refusal({"simulation_record_id": "x"}, {})
     monkeypatch.setattr(
-        coverage_analysis_input, "resolve_artifact_reference", lambda *_args, **_kwargs: artifact
+        coverage_analysis_input,
+        "resolve_artifact_reference",
+        lambda *_args, **_kwargs: SimpleNamespace(path=other),
     )
     assert "projection pointers disagree" in refusal(
         {"simulation_record_id": "owner"}, {"target": 1}
@@ -193,11 +197,7 @@ def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.Monke
     monkeypatch.setattr(
         coverage_analysis_input,
         "resolve_artifact_reference",
-        lambda *_args, **kwargs: SimpleNamespace(
-            path=manifest_path
-            if kwargs["expected_kind"] == "simulation_record_manifest"
-            else public
-        ),
+        lambda *_args, **_kwargs: SimpleNamespace(path=public),
     )
     assert "manifest disagrees with reference" in refusal(
         {"simulation_record_id": "owner"}, {"target": {}, "simulation_record_id": "other"}

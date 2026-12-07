@@ -220,6 +220,14 @@ class EgressDriftError(RuntimeSpecError):
     """A Sandbox spec was issued for the other host ``[sandbox] egress`` mode."""
 
 
+class IssuedImageMissingError(RuntimeSpecError):
+    """The issued immutable Sandbox Image ID is absent from Docker (e.g., pruned)."""
+
+
+class DockerUnavailableError(RuntimeSpecError):
+    """Docker could not be contacted or failed to inspect the issued Sandbox Image."""
+
+
 @dataclass(frozen=True)
 class Issuance:
     """Host-observed inputs covered by one exact spec digest."""
@@ -229,7 +237,6 @@ class Issuance:
     spec_sha256: str
     image: str
     image_id: str
-    keeper_image: str
     policy_revision: int
     installation: str | None
     license_profile: str | None
@@ -295,7 +302,7 @@ def issuance_from_document(raw: object) -> Issuance:
     except BoundaryError as exc:
         raise RuntimeSpecError(str(exc)) from exc
     expected = {field.name for field in fields(Issuance)}
-    if set(values) != expected:
+    if set(values) - {"keeper_image"} != expected:
         raise RuntimeSpecError("host-issued spec stamp has unexpected or missing fields")
     try:
         issuance = Issuance(
@@ -304,7 +311,6 @@ def issuance_from_document(raw: object) -> Issuance:
             spec_sha256=require_str(values, "spec_sha256"),
             image=require_str(values, "image"),
             image_id=require_str(values, "image_id"),
-            keeper_image=require_str(values, "keeper_image"),
             policy_revision=require_int(
                 values.get("policy_revision"), field="issuance policy_revision"
             ),
@@ -332,7 +338,6 @@ def _validate_issuance_fields(issuance: Issuance) -> None:
         or issuance.policy_revision < 0
         or any(value is None or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in digests)
         or not issuance.image_id.startswith("sha256:")
-        or re.fullmatch(r"booley-issued-[0-9a-f]{64}:session", issuance.keeper_image) is None
         or (
             issuance.wrapper_sha256 is not None
             and re.fullmatch(r"[0-9a-f]{64}", issuance.wrapper_sha256) is None
@@ -430,37 +435,7 @@ def load_issued_snapshot(project_root: Path) -> Issuance:
     issuance = _load_stamp(_stamp_read_path(project))
     if issuance.project_root != str(project):
         raise RuntimeSpecError("host-issued spec stamp belongs to a different Project")
-    _require_project_keeper(project, issuance)
     return issuance
-
-
-def keeper_image(project_root: Path) -> str:
-    """Private Docker tag retaining the image bytes for one Project issuance."""
-    return keeper_image_for_identity(str(project_root.resolve()))
-
-
-def _require_project_keeper(project: Path, issuance: Issuance) -> str:
-    """Return this Project's keeper tag after proving *issuance* names it."""
-    expected = keeper_image(project)
-    if issuance.keeper_image != expected:
-        raise RuntimeSpecError("Sandbox Image keeper differs from this Project")
-    return expected
-
-
-def _require_retained_keeper(project: Path, issuance: Issuance) -> None:
-    """Prove the Project's keeper tag still retains the issued image bytes."""
-    keeper = _require_project_keeper(project, issuance)
-    retained_id = _keeper_image_id(keeper)  # a Docker failure raises, naming the keeper
-    if retained_id is None:
-        raise RuntimeSpecError("issued Sandbox Image keeper is missing")
-    if retained_id != issuance.image_id:
-        raise RuntimeSpecError("issued Sandbox Image keeper points at different bytes")
-
-
-def keeper_image_for_identity(project_root: str) -> str:
-    """Retain bytes for an already canonical stored Project identity."""
-    identity = hashlib.sha256(project_root.encode()).hexdigest()
-    return f"booley-issued-{identity}:session"
 
 
 def initialize_command(executable: str = "booley") -> list[str]:
@@ -508,7 +483,7 @@ def _issuance_requirements(
     with eda_requirements.lease_requirements(
         project_root, vivado_enabled=vivado_enabled, prior_eda=prior_eda
     ) as leased:
-        yield eda_requirements.with_relay_identity(leased, runner=host_docker.relay_docker)
+        yield leased
 
 
 def _seal_with_requirements(
@@ -746,6 +721,7 @@ def _issued_match(
         path = _prepared_document(project, prepared)
         stamp = authenticate(project, prepared.spec, path)
         with _authority_errors(prepared.spec):
+            _validate_image_identity(prepared.spec, stamp)
             relayed = eda_requirements.with_relay_identity(
                 requirements, runner=host_docker.relay_docker
             )
@@ -806,16 +782,6 @@ def _persist_prepared(
         if prepared.t3_policy is not None
         else _narrowed_t3_policy(prepared.spec)[0]
     )
-    previous_issuance = None
-    previous_stamp_path = _stamp_read_path(project)
-    if previous_stamp_path.is_file():
-        with contextlib.suppress(RuntimeSpecError):
-            previous_issuance = _load_stamp(previous_stamp_path)
-    previous_keeper_id = (
-        previous_issuance.image_id
-        if previous_issuance is not None
-        else _current_keeper_id(project)
-    )
     _create_mask_source(prepared.spec)
     try:
         written = devcontainer.write_devcontainer(project, prepared.spec)
@@ -832,7 +798,6 @@ def _persist_prepared(
     except Exception:
         for issued_file, snapshot in snapshots.items():
             _restore_file(issued_file, *snapshot)
-        _restore_keeper(project, previous_keeper_id)
         raise
 
 
@@ -911,36 +876,6 @@ def _restore_file(path: Path, content: bytes | None, mode: int) -> None:
         temp_path.unlink(missing_ok=True)
 
 
-def _current_keeper_id(project: Path) -> str | None:
-    from booley.runtime import host_docker as docker
-
-    try:
-        return docker.image_id(keeper_image(project))
-    except RuntimeError as exc:
-        raise RuntimeSpecError(
-            f"cannot snapshot the prior Sandbox Image keeper before issuance: {exc}"
-        ) from exc
-
-
-def _restore_keeper(project: Path, image_id: str | None) -> None:
-    from booley.runtime import host_docker as docker
-
-    keeper = keeper_image(project)
-    try:
-        if image_id is None:
-            docker.remove_image_tag(keeper)
-            return
-        docker.tag_image(image_id, keeper)
-    except RuntimeError as exc:
-        raise RuntimeSpecError(
-            "failed issuance also prevented restoration of the prior Sandbox Image keeper"
-        ) from exc
-    if _keeper_image_id(keeper) != image_id:
-        raise RuntimeSpecError(
-            "failed issuance restored the prior stamp but not its Sandbox Image keeper"
-        )
-
-
 def _issue_document_with_requirements(
     project: Path,
     spec: dict[str, Any],
@@ -976,20 +911,27 @@ def _issue_document_with_requirements(
         )
     if requirements.installation is not None:
         _validate_image_contract(image_id)
-    _retain_issued_image(issuance)
     _write_stamp(stamp_path(project), issuance)
     return issuance
 
 
-def _validate_image_identity(project: Path, spec: dict[str, Any], stamp: Issuance) -> None:
+def _validate_image_identity(spec: dict[str, Any], stamp: Issuance) -> None:
+    try:
+        resolved_id = host_docker.image_id(stamp.image)
+    except host_docker.ImageInspectError as exc:
+        raise DockerUnavailableError(str(exc)) from exc
+    if resolved_id is None:
+        raise IssuedImageMissingError(
+            f"issued Sandbox Image {stamp.image_id} is missing from Docker "
+            "(it may have been pruned)"
+        )
     expected = {"image": stamp.image, "image_id": stamp.image_id}
-    actual = {"image": spec.get("image"), "image_id": _resolve_image_id(stamp.image)}
+    actual = {"image": spec.get("image"), "image_id": resolved_id}
     if expected != actual:
         raise RuntimeSpecError(
             "Sandbox Image tag/digest has drifted since issuance: "
             + format_differences(expected, actual)
         )
-    _require_retained_keeper(project, stamp)
 
 
 def _validate_grant_identity(
@@ -1026,7 +968,11 @@ def validate(project_root: Path, spec: dict[str, Any], spec_path: Path) -> Issua
     egress = _host_egress_mode()
     stamp = authenticate(project, spec, spec_path)
     _reject_external_issued_source(project, stamp.project_data_source)
-    with _authority_errors(spec), _issuance_requirements(project, spec, stamp) as requirements:
+    with _authority_errors(spec), _issuance_requirements(project, spec, stamp) as leased:
+        _validate_image_identity(spec, stamp)
+        requirements = eda_requirements.with_relay_identity(
+            leased, runner=host_docker.relay_docker
+        )
         _validate_issued(project, spec, stamp, requirements, egress)
         return stamp
 
@@ -1053,7 +999,6 @@ def _validate_issued(
 ) -> None:
     expected_t3_policy = _validate_generated_spec(project, spec, requirements, stamp, egress)
     _validate_bind_sources(spec["mounts"])
-    _validate_image_identity(project, spec, stamp)
     _validate_t3_policy_file(project, spec, expected=expected_t3_policy)
     _validate_grant_identity(stamp, requirements)
 
@@ -1199,7 +1144,6 @@ def _issuance(
         spec_sha256=digest,
         image=image,
         image_id=_resolve_image_id(image),
-        keeper_image=keeper_image(project),
         policy_revision=requirements.policy_revision,
         installation=(requirements.installation.name if requirements.installation else None),
         license_profile=(
@@ -2565,44 +2509,6 @@ def _resolve_image_id(image: str) -> str:
     if not value:
         raise RuntimeSpecError(f"cannot resolve Sandbox Image to an immutable ID: {image}")
     return value
-
-
-def _keeper_image_id(keeper: str) -> str | None:
-    """Return the keeper tag's image ID, ``None`` when the keeper is absent.
-
-    Unlike :func:`_resolve_image_id`, absence returns ``None`` instead of raising.
-    A Docker failure is never read as "absent": it raises ``RuntimeSpecError``
-    naming the keeper, so callers cannot report a missing keeper or retag one
-    because Docker was unreachable.
-    """
-    from booley.runtime import host_docker as docker
-
-    try:
-        return docker.image_id(keeper)
-    except docker.ImageInspectError as exc:
-        raise RuntimeSpecError(
-            f"cannot inspect issued Sandbox Image keeper {keeper}: {exc}"
-        ) from exc
-
-
-def _retain_issued_image(issuance: Issuance) -> None:
-    """Make the issuance survive container deletion and Docker image pruning.
-
-    The keeper is project-scoped and intentionally mutable: reissuing a project
-    moves this one private tag to the newly approved immutable ID. Runtime specs
-    and stamps continue to use the ID itself as their authority boundary.
-    """
-    from booley.runtime import host_docker as docker
-
-    retained_id = _keeper_image_id(issuance.keeper_image)
-    if retained_id == issuance.image_id:
-        return
-    try:
-        docker.tag_image(issuance.image_id, issuance.keeper_image)
-    except RuntimeError as exc:
-        raise RuntimeSpecError(str(exc)) from exc
-    if _keeper_image_id(issuance.keeper_image) != issuance.image_id:
-        raise RuntimeSpecError("issued Sandbox Image keeper could not be verified")
 
 
 def _validate_image_contract(image_id: str) -> None:

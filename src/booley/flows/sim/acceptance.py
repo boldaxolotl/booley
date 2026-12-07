@@ -209,7 +209,7 @@ def _resolve_facts_coverage(outcome: SimulationRecordOutcome) -> _PublicCoverage
         raise AcceptanceRecordingError(
             "public Coverage Record reference disagrees with Acceptance Facts"
         )
-    authenticate_coverage_record_owner(resolved)
+    authenticate_coverage_record_owner(resolved, require_complete=False)
     return _PublicCoverage(public_path, resolved, len(raw), digest)
 
 

@@ -13,7 +13,7 @@ import pytest
 from mcp import Client, MCPError
 
 from booley.core.booley_dir import reset_cache
-from booley.mcp import server
+from booley.mcp import _bootstrap, _job_dispatch, server
 from tests import mcp_runner_fake
 from tests.time_budget import hang_guard_s, scaled
 
@@ -30,7 +30,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
     # Startup reconciles orphaned jobs of the real Project; these tests have none.
-    monkeypatch.setattr(server, "_reconcile_orphaned_jobs", lambda: None)
+    monkeypatch.setattr(_job_dispatch, "reconcile_orphaned_jobs", lambda: None)
     reset_cache()
     yield directory
     reset_cache()
@@ -76,7 +76,7 @@ def build_server():
 
 def build_catalog():
     # No public builder either: the startup application is assembled here.
-    return server._build_mcp_catalog(server._McpLifetime(None, None))
+    return _bootstrap.build_mcp_catalog(server._McpLifetime(None, None))
 
 
 @asynccontextmanager
@@ -243,8 +243,8 @@ def test_server_start_refuses_an_invalid_features_table(project: Path, feature_f
     (project / "booley.toml").write_bytes(b'[features]\nenable = ["ghost"]\n')
 
     with pytest.raises(FeatureConfigError, match="ghost"):
-        server._validate_features()
-    assert server._exposure().features == frozenset()
+        _bootstrap.validate_features()
+    assert _bootstrap.exposure().features == frozenset()
 
 
 def test_startup_refuses_retired_custom_directory(project: Path) -> None:
@@ -273,21 +273,13 @@ def test_request_time_project_boundary_validation_without_catalog_refresh(
             retired.rmdir()
             assert "sim" in await tools(client)
 
-            marker = project.parent / ".booley_project"
-            marker.mkdir()
+            retired_config = project.parent / "booley.toml"
+            retired_config.write_bytes(b'[project]\ndir = "legacy"\n')
             with pytest.raises(MCPError):
                 await client.list_tools()
             with pytest.raises(MCPError):
                 await client.call_tool("sim", {"target": "smoke"})
-            marker.rmdir()
-            assert "sim" in await tools(client)
-
-            monkeypatch.setenv("BOOLEY_PROJECT_DIR", str(project))
-            with pytest.raises(MCPError):
-                await client.list_tools()
-            with pytest.raises(MCPError):
-                await client.call_tool("sim", {"target": "smoke"})
-            monkeypatch.delenv("BOOLEY_PROJECT_DIR")
+            retired_config.unlink()
             assert "sim" in await tools(client)
 
             write_endpoint(project, "later_flow")

@@ -27,8 +27,6 @@ def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def test_only_images_dropped_from_project_tags_become_owned(root: Path) -> None:
-    from booley.runtime.session.session_issuance import keeper_image
-
     identity, family = str(root), project_image_name(root)
 
     def snapshot(*rows: tuple[str, str]) -> dict[str, str]:
@@ -40,14 +38,12 @@ def test_only_images_dropped_from_project_tags_become_owned(root: Path) -> None:
         (_id("2"), f"{family}-wheel:latest"),  # unchanged
         (_id("4"), f"{family}-layout-old:latest"),  # obsolete layout tag removed
         (_id("3"), "booley-standard-substrate:latest"),  # shared, moves anyway
-        (_id("1"), keeper_image(root)),  # the keeper still pins the old image
     )
     after = snapshot(
         (_id("9"), f"{family}:latest"),
         (_id("2"), f"{family}-wheel:latest"),
         (_id("8"), f"{family}-layout-new:latest"),
         (_id("7"), "booley-standard-substrate:latest"),
-        (_id("1"), keeper_image(root)),
     )
 
     moved = project_resources.record_superseded_images(identity, before, after)
@@ -61,7 +57,7 @@ def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     return install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
 
 
-def test_init_removes_unused_superseded_images_after_keeper_reissue(
+def test_init_removes_unused_superseded_images_after_reissue(
     root: Path, docker: FakeDocker, capsys: pytest.CaptureFixture[str]
 ) -> None:
     # Private seam: init's step runner needs a whole Project, so call the step with its result.

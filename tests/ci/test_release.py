@@ -852,12 +852,6 @@ def test_prepare_dry_run_marks_a_missing_final_newline(tmp_path: Path) -> None:
         ),
         pytest.param(
             {},
-            ".booley/project/notes.md",
-            ["prepare step 'extract' failed"],
-            id="notes-in-a-retired-layout",
-        ),
-        pytest.param(
-            {},
             "repo/CHANGELOG.md",
             ["prepare step 'extract' failed", "reads or writes"],
             id="notes-over-a-release-file",

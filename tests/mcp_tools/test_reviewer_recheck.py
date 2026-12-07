@@ -20,8 +20,8 @@ import pytest
 from booley.config.agent import AgentSettings, set_agent_settings
 from booley.core.booley_dir import resolve_common_booley_dir
 from booley.core.models import AgentCallParams
+from booley.mcp._endpoint_dispatch import params_to_argv
 from booley.mcp.base import McpToolResult
-from booley.mcp.server import _params_to_argv
 from booley.runtime.agents import model_unavailable_error
 from booley.specialists.reviewer import ReviewerSpecialist
 from tests.agent_call_fake import install_agent
@@ -550,7 +550,7 @@ def test_mcp_recheck_argument_runs_the_same_recheck(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     evidence, ids = two_findings(project, monkeypatch)
-    argv = _params_to_argv({"recheck": str(evidence), "fail_on": "major"})
+    argv = params_to_argv({"recheck": str(evidence), "fail_on": "major"})
     reviewer, _ = _reviewer(
         project,
         monkeypatch,
@@ -778,7 +778,7 @@ def test_mcp_waive_argument_runs_the_same_waiver(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     evidence, ids = two_findings(project, monkeypatch)
-    argv = _params_to_argv({"recheck": str(evidence), "waive": [[ids[RESET], WHY]]})
+    argv = params_to_argv({"recheck": str(evidence), "waive": [[ids[RESET], WHY]]})
     reviewer, _ = _reviewer(
         project,
         monkeypatch,
