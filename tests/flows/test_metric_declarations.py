@@ -31,6 +31,7 @@ _EXPECTED_DECLARATIONS: dict[str, dict[str, tuple[str, str, str, int | None, int
         "area_um2": ("μm²", "lower", "plain", 0, None),
         "area_kge": ("kGE", "lower", "plain", 0, None),
         "cell_count": ("cells", "lower", "plain", 0, None),
+        "reg2reg_fmax_mhz": ("MHz", "higher", "plain", 0, None),
         "fmax_mhz": ("MHz", "higher", "per_clock", 0, None),
         "critical_path_ps": ("ps", "lower", "per_clock", 0, None),
         "wns_ns": ("ns", "higher", "per_clock", None, None),
@@ -95,6 +96,7 @@ clk2   -0.100   0.500    3                      200                  0.050    0.
 _SYNTH_OUTPUT = (
     "Chip area for top module '\\t': 52480.0\n"
     "Number of cells: 12345\n"
+    "STA_REG2REG_FMAX_MHZ: 410.500\n"
     "STA_PERCLOCK: name=clk_core period_ns=2.000000 wns_ns=0.750000 whs_ns=0.100000 setup_same_clock=1\n"
     "STA_PERCLOCK: name=clk_io period_ns=5.000000 wns_ns=-1.000000 whs_ns=0.200000 setup_same_clock=1\n"
 )
@@ -210,6 +212,8 @@ def test_synth_output_parses_to_cell_count_and_per_clock_timing() -> None:
     values = metrics.flow_metrics()
 
     assert values.plain["cell_count"] == 12345 == metrics.qor_detail()["cell_count"]
+    assert values.plain["reg2reg_fmax_mhz"] == pytest.approx(410.5)
+    assert "reg2reg_fmax_mhz" not in _synth_metrics("Number of cells: 1\n").flow_metrics().plain
     assert values.per_clock["fmax_mhz"] == pytest.approx(
         {"clk_core": 800.0, "clk_io": 166.667}, rel=1e-4
     )
@@ -243,7 +247,8 @@ def test_synth_report_yields_declared_metric_values() -> None:
 
     assert set(values) == {"asic"}
     assert "cells" not in detail["asic"] and detail["asic"]["cell_count"] == 12345
-    assert values["asic"].plain == {"area_um2": 52480.0, "area_kge": 65.8, "cell_count": 12345}
+    want = {"area_um2": 52480.0, "area_kge": 65.8, "cell_count": 12345, "reg2reg_fmax_mhz": 410.5}
+    assert values["asic"].plain == want
     assert values["asic"].clocks == ("clk_core", "clk_io", "jtag")
     assert values["asic"].per_clock["wns_ns"] == pytest.approx({"clk_core": 0.75, "clk_io": -1.0})
 

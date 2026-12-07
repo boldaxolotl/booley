@@ -52,11 +52,14 @@ def _flow_values(values: FlowMetricValues, clocks: tuple[str, ...] = ()) -> Any:
 def test_enforced_metric_is_met_at_its_bound_and_unmet_past_it() -> None:
     max_rules = _rules("synth", (_bound("cell_count_max", "cell_count", "max", 100),))
     min_rules = _rules("sim", (_bound("tests_total_min", "tests_total", "min", 5),))
+    r2r = _rules("synth", (_bound("reg2reg_fmax_mhz_min", "reg2reg_fmax_mhz", "min", 250.0),))
     cases = [
         (max_rules, "cell_count", 100, Verdict.MET, 100),
         (max_rules, "cell_count", 101, Verdict.UNMET, 100),
         (min_rules, "tests_total", 5, Verdict.MET, 5),
         (min_rules, "tests_total", 4, Verdict.UNMET, 5),
+        (r2r, "reg2reg_fmax_mhz", 250.0, Verdict.MET, 250.0),
+        (r2r, "reg2reg_fmax_mhz", 249.5, Verdict.UNMET, 250.0),
     ]
     for rules, metric, value, verdict, bound in cases:
         (result,) = evaluate_table(rules, _flow_values(_values({metric: value})))
@@ -71,6 +74,7 @@ def test_enforced_metric_is_met_at_its_bound_and_unmet_past_it() -> None:
     assert "above" in above.detail
     (below,) = evaluate_table(min_rules, _flow_values(_values({"tests_total": 4})))
     assert "below" in below.detail
+    assert evaluate_table(r2r, _flow_values(_values()))[0].verdict is Verdict.ERROR
 
 
 def test_tracked_metric_is_tracked_and_a_missing_metric_is_error() -> None:
