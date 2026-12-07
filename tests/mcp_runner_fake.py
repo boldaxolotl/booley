@@ -52,8 +52,10 @@ def install(
             return await answer(cmd, **kwargs)
         return answer
 
-    # Boundary patch: `_run_subprocess` is the one function that starts an endpoint child.
-    monkeypatch.setattr(server, "_run_subprocess", run)
+    from booley.mcp import _subprocess_runner
+
+    # Boundary patch: `run_subprocess` is the one function that starts an endpoint child.
+    monkeypatch.setattr(_subprocess_runner, "run_subprocess", run)
     return calls
 
 
@@ -80,9 +82,11 @@ def application(
             discover_mcp_tools(), catalog.Exposure.from_mapping(os.environ)
         )
         assert errors == []
+    from booley.mcp import _bootstrap
+
     # Private seam: no public constructor builds the application without serving it;
     # `main()` serves stdio or HTTP until the client leaves.
-    return server._build_mcp_application(list(definitions), [], server._McpLifetime(None, None))
+    return _bootstrap.build_mcp_application(list(definitions), [], server._McpLifetime(None, None))
 
 
 def call(

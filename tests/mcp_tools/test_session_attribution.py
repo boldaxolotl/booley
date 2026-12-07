@@ -10,7 +10,7 @@ import pytest
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolRequestParams
 
-from booley.mcp import agent_thread, server
+from booley.mcp import _endpoint_dispatch, _job_dispatch, _subprocess_runner, agent_thread, server
 from booley.mcp.application import McpApplication, McpDispatchResult, McpInputRequired
 from booley.runtime import job_records
 
@@ -92,7 +92,7 @@ def test_job_record_is_stamped_with_the_submitting_call(tmp_path, monkeypatch, e
 
     monkeypatch.chdir(tmp_path)
     rec = job_records.JobRecord("one", "sim", "2026-10-08T10:00:00Z", 60)
-    server._JobManager._stamp_context(rec, CallContext(explicit, None, None, None, {}))
+    _job_dispatch.JobManager._stamp_context(rec, CallContext(explicit, None, None, None, {}))
     assert rec.work_dir is not None
     assert Path(rec.work_dir).resolve() == (explicit or tmp_path).resolve()
 
@@ -146,14 +146,14 @@ async def _start_job(tmp_path, monkeypatch, client_name, thread_meta, thread_hea
 
     # The Job's child process, its command and its timeout are not the subject; no public
     # entry point replaces them without spawning a real Flow.
-    monkeypatch.setattr(server, "_run_subprocess", run)
-    monkeypatch.setattr(server, "_endpoint_command", lambda *_: ["fake"])
-    monkeypatch.setattr(server, "_mcp_tool_timeout_seconds", lambda *_a, **_k: 60)
-    jobs = server._JobManager(_FakeLifetime())
+    monkeypatch.setattr(_subprocess_runner, "run_subprocess", run)
+    monkeypatch.setattr(_endpoint_dispatch, "endpoint_command", lambda *_: ["fake"])
+    monkeypatch.setattr(_endpoint_dispatch, "mcp_tool_timeout_seconds", lambda *_a, **_k: 60)
+    jobs = _job_dispatch.JobManager(_FakeLifetime())
 
     async def dispatch(name, args, source, request):
         caller = job_ownership.caller_for("mcp-test", request)
-        return await server._dispatch_booley_mcp_tool(
+        return await _endpoint_dispatch.dispatch_booley_mcp_tool(
             name, args, source, {}, jobs, request, caller
         )
 
@@ -184,7 +184,7 @@ def test_non_linux_pid_stamping_does_not_run_blocking_ps(tmp_path, monkeypatch):
     monkeypatch.setattr(pid, "capture_process_identity", lambda *_: pytest.fail("blocking ps"))
     manager = SimpleNamespace(_write_root=lambda _: tmp_path)
     record = job_records.JobRecord("run", "sim", "2026-10-08T10:00:00Z", 60)
-    server._JobManager._stamp_pid(manager, record, 99)
+    _job_dispatch.JobManager._stamp_pid(manager, record, 99)
     assert record.pid == 99 and record.process_identity is None
 
 

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from jsonschema.exceptions import SchemaError
 
+from booley.mcp import _bootstrap, _job_dispatch
 from booley.mcp import server as mcp_server
 from tests.subprocess_budget import run_bounded_child
 
@@ -76,8 +77,8 @@ def test_probe_and_live_server_share_catalog_validation(
     # change, so discovery is replaced; the live server's only public entry, `main()`,
     # also serves on stdio, so `_build_server` is called directly. Reconciliation would
     # scan a Job store this test does not have.
-    monkeypatch.setattr(mcp_server, "_discover_booley_mcp_tools", lambda: (definitions, []))
-    monkeypatch.setattr(mcp_server, "_reconcile_orphaned_jobs", lambda: None)
+    monkeypatch.setattr(_bootstrap, "discover_booley_mcp_tools", lambda: (definitions, []))
+    monkeypatch.setattr(_job_dispatch, "reconcile_orphaned_jobs", lambda: None)
 
     with pytest.raises(error_type):
         mcp_server.build_mcp_probe_payload()

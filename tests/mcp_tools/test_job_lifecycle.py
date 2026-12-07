@@ -412,9 +412,17 @@ def test_import_and_execution_work_when_sdk_and_adapter_imports_are_blocked(cont
         import asyncio, importlib.abc, sys
         from pathlib import Path
         sys.path.insert(0, {str(SOURCE_ROOT)!r})
+        adapter_modules = {{
+            'booley.mcp._subprocess_runner',
+            'booley.mcp._job_dispatch',
+            'booley.mcp._endpoint_dispatch',
+            'booley.mcp._protocol_handlers',
+            'booley.mcp._bootstrap',
+            'booley.mcp.server',
+        }}
         class BlockSdk(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname == 'mcp' or fullname.startswith('mcp.') or fullname == 'booley.mcp.server':
+                if fullname == 'mcp' or fullname.startswith('mcp.') or fullname in adapter_modules:
                     raise AssertionError('forbidden dependency: ' + fullname)
         sys.meta_path.insert(0, BlockSdk())
         from booley.mcp.call_context import CallContext
@@ -430,7 +438,7 @@ def test_import_and_execution_work_when_sdk_and_adapter_imports_are_blocked(cont
             assert 'ok' in ReportEncoder().text_result(state.result.exit_code, state.result.stdout, '')
             assert ReportEncoder().structured_report({{'passed': True}})['passed'] is True
         asyncio.run(run())
-        assert 'mcp' not in sys.modules and 'booley.mcp.server' not in sys.modules
+        assert 'mcp' not in sys.modules and not (adapter_modules & set(sys.modules))
     """)
     result = run_bounded_child(
         [sys.executable, "-c", script], cwd=context.work_dir, timeout=2 * hang_guard_s()

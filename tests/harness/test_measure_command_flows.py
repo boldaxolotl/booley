@@ -358,12 +358,11 @@ def processes_under(root: Path) -> list[int]:
 def test_an_mcp_cancel_stops_the_measurement_and_its_children(
     make_world: WorldBuilder, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from booley.mcp.call_context import resolve_call_context
-
     # The MCP server builds its Job manager only inside its own lifetime, and the public
     # JobLifecycle's default repository finds records differently from the server's; the test
     # drives the server's real submit and cancel with no server around it.
-    from booley.mcp.server import _JobManager
+    from booley.mcp._job_dispatch import JobManager
+    from booley.mcp.call_context import resolve_call_context
     from tests.mcp_tools.test_mcp_dispatch import _FakeLifetime
 
     world = metrics_project(make_world, "[linger.checkout_stub]\nmarker_max = 10\n")
@@ -381,7 +380,7 @@ def test_an_mcp_cancel_stops_the_measurement_and_its_children(
     command = [sys.executable, "-c", MCP_MEASURE_PROCESS, "--project", str(world.live), "measure"]
 
     async def scenario() -> tuple[str | None, float, str]:
-        jobs = _JobManager(_FakeLifetime())
+        jobs = JobManager(_FakeLifetime())
         context = resolve_call_context({})
         run_id = jobs.submit("measure", command, 3 * hang_guard_s(), context=context)
         deadline = time.monotonic() + hang_guard_s()
