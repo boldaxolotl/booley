@@ -973,18 +973,19 @@ def test_publish_refuses_destination_sidecar_and_rolls_back_on_fsync_error(
     fsync_dir = tmp_path / "fsync_fail"
     fsync_dir.mkdir()
     real_fsync = cs.fsync_directory
+    fail_fsync = True
 
     def fail_on_dest(directory: Path) -> None:
-        if directory.resolve() == fsync_dir.resolve():
+        if fail_fsync and directory.resolve() == fsync_dir.resolve():
             raise OSError("simulated dir fsync failure")
         real_fsync(directory)
 
-    monkeypatch.setattr(cs, "fsync_directory", fail_on_dest)
+    monkeypatch.setattr(cs, "fsync_directory", fail_on_dest)  # boundary: simulate OS fsync fault
     with pytest.raises(OSError, match="simulated dir fsync failure"):
         cs.publish_coverage_sqlite_record(fsync_dir, record)
     assert not (fsync_dir / "coverage.sqlite").exists()
     assert not (fsync_dir / "coverage.json").exists()
 
-    monkeypatch.setattr(cs, "fsync_directory", real_fsync)
+    fail_fsync = False
     paths = cs.publish_coverage_sqlite_record(fsync_dir, record)
     assert paths.coverage_record.is_file() and paths.points.is_file()
