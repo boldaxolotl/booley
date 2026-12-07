@@ -945,9 +945,11 @@ def test_checkpoint_decode_validation_and_warning_paths(
 
 
 def test_checkpoint_writer_ceiling_rollback_and_incomplete_acceptance_projection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     """Writer enforces CHECKPOINT_MAX_BYTES with rollback; acceptance keeps complete=False for incomplete outcomes."""
+    from dataclasses import replace
+
     from booley.flows.sim.record import SimulationCheckpointWriter
     from booley.flows.sim.record import checkpoint as cp_mod
 
@@ -962,15 +964,15 @@ def test_checkpoint_writer_ceiling_rollback_and_incomplete_acceptance_projection
     )
     wid = cast(str, manifest.document["work_items"][0]["work_item_id"])
 
-    monkeypatch.setattr(cp_mod, "CHECKPOINT_MAX_BYTES", 128)
     with pytest.raises(codec.SimulationRecordIntegrityError, match="byte ceiling"):
-        writer._update_item(wid, 1, {"state": "running"})
+        writer._update_item(
+            wid,
+            1,
+            {"state": "running", "active_attempt": {"pad": "x" * cp_mod.CHECKPOINT_MAX_BYTES}},
+        )
     assert writer._items[0]["state"] == "pending" and writer._items[0]["attempt_count"] == 0
-    monkeypatch.undo()
 
     # Incomplete SimulationRecordOutcome publishes complete=False via acceptance.
-    from dataclasses import replace
-
     outcome = coordinator.SimulationRecord(support._NoEdaExecutor()).run(req)
     incomplete_outcome = replace(outcome, complete=False)
     acceptance.publish_simulation_record_projections((incomplete_outcome,))
