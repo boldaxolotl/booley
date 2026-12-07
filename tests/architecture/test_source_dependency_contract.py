@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import ast
+import functools
 import importlib
 import importlib.util
 import re
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -720,14 +722,44 @@ def _resolved_import_from_module(
     return ".".join(base_parts)
 
 
+def _extract_import_nodes(
+    root: Path,
+) -> tuple[tuple[Path, tuple[ast.Import | ast.ImportFrom, ...]], ...]:
+    """Parse every Python file under *root* and retain only its import statements."""
+    entries: list[tuple[Path, tuple[ast.Import | ast.ImportFrom, ...]]] = []
+    for path in sorted(root.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imports = tuple(
+            node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
+        )
+        entries.append((path, imports))
+    return tuple(entries)
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_repo_import_nodes(
+    root: Path,
+) -> tuple[tuple[Path, tuple[ast.Import | ast.ImportFrom, ...]], ...]:
+    """Cache parsed import nodes for immutable repository roots."""
+    return _extract_import_nodes(root)
+
+
+def _import_nodes_under(
+    root: Path,
+) -> tuple[tuple[Path, tuple[ast.Import | ast.ImportFrom, ...]], ...]:
+    """Return parsed import nodes per Python file, caching repository roots only."""
+    if root in (_SOURCE_ROOT, _TESTS_ROOT):
+        return _cached_repo_import_nodes(root)
+    return _extract_import_nodes(root)
+
+
 def _files_importing_retired_runtime_module(
     root: Path, short_name: str, *, package_root: str | None = None
 ) -> list[str]:
     retired = f"booley.runtime.{short_name}"
     importers: list[str] = []
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        for node in ast.walk(tree):
+    for path, imports in _import_nodes_under(root):
+        for node in imports:
             if isinstance(node, ast.Import) and any(
                 alias.name == retired or alias.name.startswith(f"{retired}.")
                 for alias in node.names
@@ -819,17 +851,12 @@ _RETIRED_WORKTREE_RUNTIME_MODULES = (
 )
 _WORKTREES_PREFIX = "booley.runtime.worktrees"
 _WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset(
-    {
-        "runtime/test_worktree_mount_repair.py",
-        "harness/test_worktree_cmd.py",
-        "harness/test_setup_workspace.py",
-    }
+    {"harness/test_worktree_cmd.py", "harness/test_setup_workspace.py"}
 )
 
 
-def _imports_internal_subpackage_submodule(tree: ast.AST, prefix: str) -> bool:
-    """Return whether *tree* imports an internal *prefix* submodule."""
-    for node in ast.walk(tree):
+def _has_internal_subpackage_import(nodes: Iterable[ast.AST], prefix: str) -> bool:
+    for node in nodes:
         if (
             isinstance(node, ast.Import)
             and any(alias.name.startswith(f"{prefix}.") for alias in node.names)
@@ -852,14 +879,18 @@ def _imports_internal_subpackage_submodule(tree: ast.AST, prefix: str) -> bool:
     return False
 
 
+def _imports_internal_subpackage_submodule(tree: ast.AST, prefix: str) -> bool:
+    """Return whether *tree* imports an internal *prefix* submodule."""
+    return _has_internal_subpackage_import(ast.walk(tree), prefix)
+
+
 def _files_importing_internal_subpackage_submodules(root: Path, prefix: str) -> set[str]:
     """Return test files relative to *root* that import an internal *prefix* submodule."""
-    importers: set[str] = set()
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        if _imports_internal_subpackage_submodule(tree, prefix):
-            importers.add(path.relative_to(root).as_posix())
-    return importers
+    return {
+        path.relative_to(root).as_posix()
+        for path, imports in _import_nodes_under(root)
+        if _has_internal_subpackage_import(imports, prefix)
+    }
 
 
 def test_worktrees_subpackage_owns_worktree_modules_behind_narrow_facade(
@@ -1040,9 +1071,8 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
 )
 
 
-def _imports_internal_images_submodule(tree: ast.AST, public_names: frozenset[str]) -> bool:
-    """Return whether *tree* imports an internal ``booley.runtime.images`` submodule or non-facade name."""
-    for node in ast.walk(tree):
+def _has_internal_images_import(nodes: Iterable[ast.AST], public_names: frozenset[str]) -> bool:
+    for node in nodes:
         if (
             isinstance(node, ast.Import)
             and any(alias.name.startswith(f"{_IMAGES_PREFIX}.") for alias in node.names)
@@ -1062,16 +1092,20 @@ def _imports_internal_images_submodule(tree: ast.AST, public_names: frozenset[st
     return False
 
 
+def _imports_internal_images_submodule(tree: ast.AST, public_names: frozenset[str]) -> bool:
+    """Return whether *tree* imports an internal ``booley.runtime.images`` submodule or non-facade name."""
+    return _has_internal_images_import(ast.walk(tree), public_names)
+
+
 def _files_importing_internal_images_submodules(
     root: Path, public_names: frozenset[str]
 ) -> set[str]:
     """Return test files relative to *root* that import an internal images submodule."""
-    importers: set[str] = set()
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        if _imports_internal_images_submodule(tree, public_names):
-            importers.add(path.relative_to(root).as_posix())
-    return importers
+    return {
+        path.relative_to(root).as_posix()
+        for path, imports in _import_nodes_under(root)
+        if _has_internal_images_import(imports, public_names)
+    }
 
 
 def _images_modules(production_source: SourceTreeAnalysis) -> set[str]:

@@ -18,14 +18,13 @@ from unittest.mock import Mock
 import pytest
 import tomli
 
-from booley.core import booley_dir, sandbox_layout
+from booley.core import booley_dir
 from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
-from booley.runtime import auth_token, mount_history, paths, worktrees
+from booley.runtime import auth_token, paths
 from booley.runtime import devcontainer as dc
 from booley.runtime import incontainer_setup as reg
-from booley.runtime.worktrees import MountRepair, RegistrationProblem
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
@@ -60,11 +59,11 @@ _REAL_ENSURE_DASHBOARD_SERVER = getattr(reg, "ensure_dashboard_server", None)
 def first_run(tmp_path_factory, monkeypatch):
     """Every test is a Sandbox start: a fresh home, Project and Booley Directory, no credential.
 
-    The Project is the working directory and the Booley Directory is also the Sandbox's
-    mount point, with no mount history: worktree repair runs and finds nothing to do. Its
-    name is non-ASCII and astral, so every Codex trust key it gets must be a TOML, not a
-    JSON, escape (#2258). The MCP server launch is the shared command fake; the automatic
-    Doctor is a detached worker, so a stand-in records whether the server already served.
+    The Project is the working directory and the Booley Directory is an isolated directory
+    whose name is non-ASCII and astral, so every Codex trust key it gets must be a TOML,
+    not a JSON, escape (#2258). The MCP server launch is the shared command fake; the
+    automatic Doctor is a detached worker, so a stand-in records whether the server
+    already served.
     """
     for name in _START_ENV:
         monkeypatch.delenv(name, raising=False)
@@ -76,7 +75,6 @@ def first_run(tmp_path_factory, monkeypatch):
     monkeypatch.chdir(project)
     for name, value in (("PWD", project), ("HOME", home), ("BOOLEY_DIR", booley)):
         monkeypatch.setenv(name, str(value))
-    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", str(booley))
     # The server log's default is one fixed host path and no entry point sets it; each start
     # gets its own, with the real function running.
     log = str(home.parent / f"{home.name}-server.log")
@@ -192,57 +190,16 @@ def test_hook_starts_the_server_registers_and_then_launches_doctor(first_run, mo
     code, err = _main(capsys)
 
     assert code == 0
-    assert "server:started t3:running" in err and "health:started claude:written" in err
+    assert (
+        "booley incontainer-register: server:started t3:running" in err
+        and "health:started claude:written" in err
+    )
+    assert "worktrees:" not in err
     # Doctor checks the server, so it launches only once the server serves.
     assert first_run.doctor == [True]
     projects = _claude_config(first_run.home)["projects"]
     for key in first_run.keys:
         assert projects[key]["hasTrustDialogAccepted"] is True
-
-
-@pytest.mark.parametrize(
-    ("outcome", "status", "warning"),
-    [
-        (None, "current", None),
-        ("{", "failed", "worktree pointers not repaired: malformed mount history"),
-        (MountRepair(repaired=(Path("a"),)), "repaired", None),
-        (MountRepair(pruned=(Path("a"),)), "repaired", None),
-        (
-            MountRepair(problems=(RegistrationProblem(Path("a"), Path("b"), "gone"),)),
-            "problems",
-            "worktree registration a (b): gone",
-        ),
-        (OSError("denied"), "failed", "worktree pointers not repaired: denied"),
-    ],
-    ids=["no-history", "malformed-history", "repaired", "pruned", "problems", "os-error"],
-)
-def test_hook_repairs_worktree_pointers_first_and_never_stops_on_them(
-    first_run, monkeypatch, capsys, outcome, status, warning
-):
-    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
-    if isinstance(outcome, str):
-        history = first_run.booley_dir / mount_history.MOUNT_HISTORY
-        history.parent.mkdir()
-        history.write_text(outcome, encoding="utf-8")
-    repairs = []
-    real_repair = worktrees.repair_mount_registrations
-
-    def repair(root):
-        repairs.append((root, first_run.server.listening))
-        # The repair's own tests drive real worktree registrations; these rows stand in
-        # for the outcomes that need them, to test how the hook reports each one.
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome if isinstance(outcome, MountRepair) else real_repair(root)
-
-    monkeypatch.setattr(worktrees, "repair_mount_registrations", repair)
-
-    code, err = _main(capsys)
-
-    # From the hook's own directory, before the server starts.
-    assert repairs == [(first_run.project, False)]
-    assert code == 0 and f"worktrees:{status} server:started" in err
-    assert (warning in err) if warning else "warning: worktree" not in err
 
 
 @pytest.mark.parametrize("app", ["none", "", "gemini"])
