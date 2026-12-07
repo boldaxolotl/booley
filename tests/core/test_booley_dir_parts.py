@@ -20,15 +20,12 @@ import pytest
         # T3 Code worktrees live in Common state (#4564).
         ("t3-worktrees/work/t3-1a2b3c4d-0123456789abcdef/rtl/top.sv", "common"),
         (".directory-relocation.json", "common"),  # a dotted name, not a temporary
-        (".baseline-wt-1-ab/x", "common"),  # a wildcard pattern
         # The deepest matching pattern wins.
-        ("goals/G1/record.json", "common"),
-        ("goals/history/G1.md", "versioned"),
         ("runtime/doctor/x", "common"),
         ("runtime/doctor/core-resolve/x", "source-tied"),
         # A Windows spelling classifies like POSIX.
-        (PureWindowsPath("goals", "history", "x"), "versioned"),
-        (PureWindowsPath("goals", "G1", "x"), "common"),
+        (PureWindowsPath("runtime", "doctor", "core-resolve", "x"), "source-tied"),
+        (PureWindowsPath("runtime", "doctor", "x"), "common"),
         # An atomic-write temporary takes the class of the file it replaces.
         ("runtime/.doctor_stamp.json.1234.tmp", "common"),
         (".booley.toml.ab12cd.tmp", "versioned"),
@@ -41,13 +38,6 @@ import pytest
         (".runtime/commit-export", "source-tied"),
         ("reviews/0123abc/run-1.json", "common"),
         ("reviews.toml", "versioned"),
-        # Retired leftovers keep the class an earlier version gave them.
-        ("criteria.toml", "versioned"),
-        ("tickets/board/t.md", "common"),
-        ("tickets/history/t.md", "versioned"),
-        ("goalsets/g.md", "common"),
-        (".runtime/mutation_tester/x", "source-tied"),
-        (".runtime/staged-runtime-inputs/0a1b.json", "source-tied"),
     ],
 )
 def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
@@ -64,46 +54,119 @@ def test_paths_are_classified(path: str | PurePath, expected: str) -> None:
     assert booley_dir_part(path) is part
 
 
-def test_retired_paths_are_leftovers_outside_the_live_table():
+def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
     from booley.core import booley_dir_parts
     from booley.core.booley_dir_parts import (
+        BOOLEY_DIR_PATHS,
         LINKED_WORKTREE_DIRECTORIES,
         LIVE_BOOLEY_DIR_PATHS,
-        RETIRED_GOALS_DIR,
-        RETIRED_GOALSETS_DIR,
-        RETIRED_LEFTOVER_PATHS,
-        RETIRED_MUTATION_SCRATCH_DIR,
-        RETIRED_TICKET_HISTORY_DIR,
-        RETIRED_TICKETS_DIR,
+        UnclassifiedBooleyPathError,
+        booley_dir_class,
         in_linked_worktree,
     )
 
-    retired = {
-        ".baseline-wt-*/",
-        "goals/",
-        "goals/history/",
-        "goalsets/",
-        "criteria.toml",
-        "tickets/",
-        "tickets/history/",
-        ".runtime/mutation_tester/",
-        ".runtime/staged-runtime-inputs/",
-        "tmp/fusesoc-isolated-cores/",
-        "tmp/core-projection-publication/",
-    }
-    assert retired.isdisjoint(LIVE_BOOLEY_DIR_PATHS)
-    assert ".baseline-wt-*/" not in LINKED_WORKTREE_DIRECTORIES
-    assert in_linked_worktree(".baseline-wt-1-ab/x")
-    # The names the remaining readers use are on the leftover list.
-    for directory in (
-        booley_dir_parts.RETIRED_BASELINE_WORKTREE_DIR,
-        RETIRED_GOALS_DIR,
-        RETIRED_GOALSETS_DIR,
-        RETIRED_TICKETS_DIR,
-        RETIRED_TICKET_HISTORY_DIR,
-        f".runtime/{RETIRED_MUTATION_SCRATCH_DIR}",
+    for name in (
+        "RETIRED_LEFTOVER_PATHS",
+        "RETIRED_BASELINE_WORKTREE_DIR",
+        "RETIRED_GOALS_DIR",
+        "RETIRED_GOALSETS_DIR",
+        "RETIRED_TICKETS_DIR",
+        "RETIRED_TICKET_HISTORY_DIR",
+        "RETIRED_MUTATION_SCRATCH_DIR",
     ):
-        assert f"{directory}/" in RETIRED_LEFTOVER_PATHS
+        assert not hasattr(booley_dir_parts, name), f"{name} still exists"
+
+    assert BOOLEY_DIR_PATHS == LIVE_BOOLEY_DIR_PATHS
+    assert ".baseline-wt-*/" not in LINKED_WORKTREE_DIRECTORIES
+    assert not in_linked_worktree(".baseline-wt-1-ab/x")
+    assert in_linked_worktree("worktrees/s1/x")
+    assert in_linked_worktree("t3-worktrees/s1/x")
+
+    for path in (
+        ".baseline-wt-1-ab/x",
+        "goals/G1/record.json",
+        "goals/history/G1.md",
+        "goalsets/g.md",
+        "criteria.toml",
+        "tickets/board/t.md",
+        "tickets/history/t.md",
+        ".runtime/mutation_tester/x",
+        ".runtime/staged-runtime-inputs/0a1b.json",
+        "tmp/fusesoc-isolated-cores/a",
+        "tmp/core-projection-publication/a",
+    ):
+        with pytest.raises(UnclassifiedBooleyPathError):
+            booley_dir_class(path)
+
+
+def _seed_legacy_project(root: Path) -> Path:
+    from tests.booley_checkouts_support import commit_all, init_repo
+
+    init_repo(root)
+    booley_dir = root / ".booley"
+    tracked = {
+        "booley.toml": b'[project]\nname = "legacy"\n',
+        "cores/live.core": b"CAPI=2:\nname: ::live:0\n",
+        "goals/history/G1.md": b"# old goal\n",
+        "tickets/history/T1.md": b"# old ticket\n",
+        "project/legacy.txt": b"old\n",
+    }
+    untracked = {
+        "runtime/jobs/j1/state.json": b"{}\n",
+        ".baseline-wt-old/.git": b"gitdir: ../../.git/worktrees/old\n",
+        ".baseline-wt-old/rtl.core": b"CAPI=2:\nname: ::old:0\n",
+    }
+    for batch, do_commit in ((tracked, True), (untracked, False)):
+        for relative, content in batch.items():
+            target = booley_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(content)
+        if do_commit:
+            commit_all(root)
+    return booley_dir
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_project_with_tracked_retired_histories_and_old_nested_checkout_stays_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Tracked retired histories and an old nested checkout do not crash or misclassify live state."""
+    from tests.booley_checkouts_support import isolate_git
+
+    from booley.core.booley_dir import reset_cache, resolve_booley_dir
+    from booley.core.booley_dir_parts import BooleyDirClass, iter_booley_dir
+    from booley.fusesoc.fusesoc_registry import discover_cores
+    from booley.runtime.worktrees import copy_snapshot, unclassified_paths, untracked_common_paths
+
+    isolate_git(tmp_path, monkeypatch)
+    reset_cache()
+    root = tmp_path / "project"
+    booley_dir = _seed_legacy_project(root)
+
+    try:
+        assert resolve_booley_dir(root) == booley_dir.resolve()
+        walked = dict(iter_booley_dir(booley_dir))
+        assert walked["booley.toml"] is BooleyDirClass.VERSIONED
+        assert walked["cores"] is BooleyDirClass.VERSIONED
+        assert walked["runtime/jobs"] is BooleyDirClass.COMMON
+        assert all(
+            walked[name] is None for name in ("goals", "tickets", "project", ".baseline-wt-old")
+        )
+
+        unclassified = set(unclassified_paths(booley_dir))
+        assert unclassified.isdisjoint({"goals", "tickets", "project"})
+
+        dest = tmp_path / "snapshot"
+        skipped = set(copy_snapshot(booley_dir, dest))
+        assert (dest / "booley.toml").is_file() and (dest / "cores" / "live.core").is_file()
+        assert not (dest / "goals").exists() and not (dest / "tickets").exists()
+        assert not (dest / ".baseline-wt-old").exists()
+        assert skipped.isdisjoint({"goals", "tickets", "project"})
+
+        assert untracked_common_paths(root, booley_dir) == ["runtime/jobs"]
+        assert discover_cores(root) == [(booley_dir / "cores" / "live.core").resolve()]
+    finally:
+        reset_cache()
 
 
 def test_unclassified_path_is_rejected():
@@ -132,8 +195,6 @@ def test_walk_yields_topmost_uniform_entries(tmp_path):
 
     for relative in (
         "cores/ip/deep/file.core",  # One entry: the whole subtree is versioned.
-        "goals/G1/record.json",  # goals/ is Common but goals/history/ is not.
-        "goals/history/H1.md",
         "runtime/jobs/j1/state.json",  # runtime/ is a container.
         "runtime/unknown.json",
         "runtime/doctor/core-resolve/x",
@@ -142,22 +203,17 @@ def test_walk_yields_topmost_uniform_entries(tmp_path):
     ):
         touch(relative)
     (tmp_path / "linked").symlink_to(tmp_path / "cores", target_is_directory=True)
-    (tmp_path / "tickets").mkdir()
-    (tmp_path / "tickets" / "history").mkdir()
 
     walked = dict(iter_booley_dir(tmp_path))
 
     assert walked == {
         "cores": BooleyDirClass.VERSIONED,
         "eval_tmp": None,
-        "goals/G1": BooleyDirClass.COMMON,
-        "goals/history": BooleyDirClass.VERSIONED,
         "linked": None,  # A symlink is a leaf, never followed.
         "runtime/doctor/core-resolve": BooleyDirClass.SOURCE_TIED,
         "runtime/doctor/stale.lock": BooleyDirClass.COMMON,
         "runtime/jobs": BooleyDirClass.COMMON,
         "runtime/unknown.json": None,
-        "tickets/history": BooleyDirClass.VERSIONED,
     }
     assert list(walked) == sorted(walked)
 
@@ -177,25 +233,15 @@ def test_copy_snapshot_names_every_unclassified_path_without_git(
     source = tmp_path / "data"
     (source / "eval_tmp").mkdir(parents=True)
     (source / "eval_tmp" / "x").write_text("x\n", encoding="utf-8")
-    copied_leftovers = {"goals/history/H1.md", "tickets/history/t.md", "criteria.toml"}
-    leftovers = copied_leftovers | {
-        ".baseline-wt-1-ab/x",
-        "goals/G1/record.json",
-        "tickets/board/t.md",
-        "goalsets/g.md",
-        ".runtime/mutation_tester/x",
-    }
-    for relative in leftovers:
-        (source / relative).parent.mkdir(parents=True, exist_ok=True)
-        (source / relative).write_text("x\n", encoding="utf-8")
+    (source / "cores").mkdir(parents=True)
+    (source / "cores" / "a.core").write_text("x\n", encoding="utf-8")
     no_tools = tmp_path / "no-tools"
     no_tools.mkdir()
     monkeypatch.setenv("PATH", str(no_tools))
 
-    # No Snapshot line for a leftover.
     assert copy_snapshot(source, tmp_path / "copy") == ["eval_tmp"]
-    assert {name for name in leftovers if (tmp_path / "copy" / name).is_file()} == copied_leftovers
-    assert all((source / name).is_file() for name in leftovers)
+    assert (tmp_path / "copy" / "cores" / "a.core").is_file()
+    assert not (tmp_path / "copy" / "eval_tmp").exists()
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="needs git")

@@ -327,8 +327,8 @@ def test_linked_worktree_names_its_project_root(placement, command, tmp_path, mo
     if placement == "outside-unprojected-main":
         (root / ".booley").rmdir()
     elif placement == "outside-unreadable-main":
-        # Before Python 3.14, a `.booley/` without search permission raises here.
-        exists, marker = Path.exists, main / ".booley" / "project"
+        # Before Python 3.14, an unreadable main checkout raises here probing `.booley`.
+        exists, marker = Path.exists, main / ".booley"
 
         def denied(path, **kwargs):
             if path == marker:

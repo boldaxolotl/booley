@@ -1577,12 +1577,7 @@ def test_server_supervisor_writes_job_log(tmp_path, logged):
             b"[jobs]\nmax_heavy = 2\n",
             ["max_heavy (line 2: memory admission replaced it)"],
             id="jobs-key",
-        ),
-        pytest.param(
-            b'[project]\nname = "unit"\n\n[goals]\nquiet_after = 60\n',
-            ["[goals] section (line 4)", "delete the [goals] tables (lines 4-5)"],
-            id="goals",
-        ),
+        )
     ],
 )
 def test_flow_tool_call_refuses_retired_config(app, monkeypatch, tmp_path, config, named):

@@ -4474,10 +4474,15 @@ def test_doctor_renders_synthesis_target_migration(
 
 
 def test_project_checks_run_custom_endpoint_checks_and_no_criteria_check(tmp_path, monkeypatch):
+    from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
     project = tmp_path / ".booley"
     (project / "mcp_tools").mkdir(parents=True)
     (project / "booley.toml").write_bytes(b"[stealth]\nenabled = false\n")
     (project / "criteria.toml").write_bytes(b'[lint_clean]\ndescription = "x"\n')
+    commit_all(tmp_path)
     (project / "mcp_tools" / "lint.py").write_bytes(
         b"class Lint(McpTool):\n    name = 'lint'\n    description = 'x'\n"
     )
@@ -6037,7 +6042,6 @@ def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypa
     (message,) = warned.values()
     assert ".booley/booley.toml (1 path(s))" in message
     assert f"{excludes}:2:" in message
-    assert not _warnings(result, "goals.history-ignored")
     (fix,) = _fixes(result, ".booley/booley.toml (1 path(s))")
     assert "edit the reported" in fix
     assert excludes.read_text() == "# local policy\n.booley/booley.toml\n"

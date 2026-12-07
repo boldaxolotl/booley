@@ -9,11 +9,7 @@ from __future__ import annotations
 
 from fnmatch import fnmatchcase
 
-from booley.core.booley_dir_parts import (
-    RETIRED_BASELINE_WORKTREE_DIR,
-    BooleyDirClass,
-    booley_dir_class,
-)
+from booley.core.booley_dir_parts import BooleyDirClass, booley_dir_class
 
 # Inside ``.booley/`` we ignore transient state that should never be
 # committed (tmp scratch, runtime logs, lockfiles).  ``job_logs/`` holds
@@ -33,9 +29,6 @@ from booley.core.booley_dir_parts import (
 # etc.) are deliberately NOT listed — they vary per project and often live
 # outside ``.booley/``.
 #
-# ``/.baseline-wt-*/`` keeps an upgraded Project's leftover baseline worktrees
-# from older releases out of commits.
-#
 # ``__pycache__/`` + ``*.pyc``: Project-authored Python lifecycle hooks may
 # still run in ``.booley/hooks/``. The managed Git policy bundle is
 # isolated under ``.booley/.managed/`` and runs from its zip archive.
@@ -47,7 +40,6 @@ PROJECT_GITIGNORE_PATTERNS = (
     "mcp-tool-reports/",
     "reviewer-state/",
     "/logs/",
-    f"/{RETIRED_BASELINE_WORKTREE_DIR}/",
     "job_logs/",
     ".runtime/",
     "runtime/",
