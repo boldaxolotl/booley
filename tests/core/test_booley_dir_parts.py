@@ -94,6 +94,11 @@ def test_retired_leftovers_are_removed_from_booley_dir_parts() -> None:
         ".runtime/staged-runtime-inputs/0a1b.json",
         "tmp/fusesoc-isolated-cores/a",
         "tmp/core-projection-publication/a",
+        "findings.jsonl",
+        "findings.jsonl.tmp",
+        ".runtime/findings.lock",
+        "BOOLEY-FEEDBACK.md",
+        "FEEDBACK-REPORT.md",
     ):
         with pytest.raises(UnclassifiedBooleyPathError):
             booley_dir_class(path)

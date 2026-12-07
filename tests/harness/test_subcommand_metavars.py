@@ -35,7 +35,7 @@ def test_top_level_metavar_is_the_command_catalog(
 ) -> None:
     advertised, registered = _words(monkeypatch, capsys)
     assert advertised == set(cli.command_locations())
-    assert advertised == registered - {"shell", "feedback", "cleanup", "upgrade", "session"}
+    assert advertised == registered - {"shell", "cleanup", "upgrade", "session"}
 
 
 @pytest.mark.parametrize(

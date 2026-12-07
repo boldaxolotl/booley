@@ -41,7 +41,6 @@ from booley.config.feature_flags import (
 from booley.config.retired import RetiredConfigError, refuse_retired_config
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.egress_modes import EGRESS_MODES
-from booley.feedback import cli as feedback_cli
 from booley.harness import cheatsheet, coverage_cli, resources_cli, upgrade_cli
 from booley.harness.setup import cleanup_cli
 from booley.harness.terminal_status import MAX_WIDTH, section_header
@@ -101,11 +100,10 @@ COMMAND_LOCATIONS = {
     "specialist": CommandLocation.SESSION_RUNTIME,
     "measure": CommandLocation.SESSION_RUNTIME,
     "review": CommandLocation.SESSION_RUNTIME,
-    "feedback": CommandLocation.EITHER,
     "cleanup": CommandLocation.EITHER,
 }
 
-_HIDDEN_COMMANDS = frozenset({"feedback", "cleanup", "upgrade", "session", "shell"})
+_HIDDEN_COMMANDS = frozenset({"cleanup", "upgrade", "session", "shell"})
 _COMMAND_LOCATION_ORDER = {
     CommandLocation.SESSION_RUNTIME: 0,
     CommandLocation.EITHER: 1,
@@ -119,7 +117,6 @@ class ProjectBinding(Enum):
     REQUIRED = "required"
     INDEPENDENT = "independent"
     OPTIONAL = "optional"
-    FEEDBACK = "source-feedback"
 
 
 COMMAND_PROJECT_BINDINGS = {
@@ -142,7 +139,6 @@ COMMAND_PROJECT_BINDINGS = {
     "specialist": ProjectBinding.REQUIRED,
     "measure": ProjectBinding.REQUIRED,
     "review": ProjectBinding.REQUIRED,
-    "feedback": ProjectBinding.FEEDBACK,
     "cleanup": ProjectBinding.REQUIRED,
     "shell": ProjectBinding.REQUIRED,
 }
@@ -361,13 +357,6 @@ def _install_project_options(parser: argparse.ArgumentParser) -> None:
     def install(node, route):
         dest = "_cli_project_" + "_".join(route or ("root",))
         add_project_option(node, dest, cheat=route == ("cheat",))
-        if route and route[0] == "feedback":
-            for option in ("-C", "--project"):
-                default = " (default: discover from cwd)" if option == "-C" else ""
-                node._option_string_actions[option].help = (
-                    f"Select the checkout for feedback context{default}; in the Sandbox, "
-                    "this does not move the shared Project Findings Log"
-                )
         for action in node._actions:
             if isinstance(action, argparse._SubParsersAction):
                 for name, child in action.choices.items():
@@ -1072,7 +1061,6 @@ def _add_utility_subparsers(sub) -> None:
     coverage_cli.add_subparser(sub)
 
     # Skill adapters stay registered; top-level help advertises human commands only.
-    feedback_cli.add_subparser(sub)
     cleanup_cli.add_subparser(sub)
     project_inventory_cli.add_subparser(sub)
     upgrade_cli.add_subparser(sub)
@@ -2010,18 +1998,6 @@ def _cmd_measure(args: argparse.Namespace, project_root: Path) -> int:
     return 0
 
 
-def _cmd_feedback(args: argparse.Namespace, project_root: Path) -> int:
-    """Compose Doctor state only for Feedback operations that render it."""
-    from booley.feedback.storage import feedback_storage_dir
-    from booley.harness import feedback_view
-    from booley.harness.feedback_environment import resolve_feedback_environment
-
-    env = None
-    if feedback_cli.requires_environment(args):
-        env = resolve_feedback_environment(feedback_storage_dir(project_root))
-    return feedback_cli.run(args, project_root, env=env, list_view=feedback_view.render_listing)
-
-
 def _cmd_doctor(args: argparse.Namespace, project_root: Path) -> int:
     """Dispatch `booley doctor`; Doctor and its audits load only when it runs."""
     from booley.harness.doctor import run_doctor
@@ -2064,7 +2040,6 @@ _EARLY_COMMANDS: dict[str, Callable] = {
     "specialist": _cmd_specialist,
     "measure": _cmd_measure,
     "review": _cmd_review,
-    "feedback": _cmd_feedback,
     "cleanup": cleanup_cli.run,
     "upgrade": upgrade_cli.run,
 }
@@ -2091,11 +2066,10 @@ def _handle_early_exits(args: argparse.Namespace, project_root: Path | None) -> 
 
 
 def _reject_source_project_command(command: str, project_root: Path) -> int | None:
-    """Reject Project commands in Booley source while allowing dogfood feedback."""
+    """Reject Project commands in Booley's own source checkout."""
     if command_project_bindings()[command] in {
         ProjectBinding.INDEPENDENT,
         ProjectBinding.OPTIONAL,
-        ProjectBinding.FEEDBACK,
     }:
         return None
     from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
@@ -2180,22 +2154,11 @@ def _checkout_root_at(start: Path) -> Path:
 
 
 def _command_project_root(command: str) -> Path:
-    """Feedback retains its explicitly supported source-checkout routing."""
-    from booley.core.checkout_role import is_booley_source_checkout
-    from booley.runtime.project_discovery import ProjectRootDiscoveryError
-
+    """Resolve the Project Root for *command*."""
     if command in {"init", "doctor"}:
         # Init/Doctor must reach their layout boundary even for an old-only Project.
         return _checkout_root_at(Path.cwd())
-    try:
-        return find_project_root()
-    except ProjectRootDiscoveryError:
-        if command == "feedback":
-            current = Path.cwd().resolve()
-            for parent in (current, *current.parents):
-                if is_booley_source_checkout(parent):
-                    return parent
-        raise
+    return find_project_root()
 
 
 class ProjectRequiredError(RuntimeError):
