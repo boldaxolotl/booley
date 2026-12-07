@@ -261,8 +261,8 @@ def test_resolver_propagates_nested_coverage_record_validation_findings(tmp_path
         resolve_coverage_record_reference(path)
 
     message = str(caught.value)
-    assert "COV_POINT_ID_DUPLICATE at /points/1/id" in message
-    assert "COV_POINT_HIT_NONPOSITIVE at /points/1/hits_by_run/run:reset" in message
+    assert "COV_FIELD_TYPE at /evaluation/thresholds/run:reset" in message
+    assert "COV_FIELD_TYPE at /evaluation/thresholds/extra_bad_metric" in message
 
 
 def test_resolver_decodes_authenticated_reference_bytes_during_path_swap(
@@ -338,8 +338,8 @@ def test_resolver_rejects_attempt_identity_as_unrelated_path_substring(tmp_path:
     )
     misleading.parent.mkdir(parents=True)
     misleading.write_bytes(honest.read_bytes())
-    (misleading.parent / "coverage-points.jsonl.gz").write_bytes(
-        (honest.parent / "coverage-points.jsonl.gz").read_bytes()
+    (misleading.parent / "coverage.sqlite").write_bytes(
+        (honest.parent / "coverage.sqlite").read_bytes()
     )
     value = _reference(target, misleading)
     path = target / "coverage.json"

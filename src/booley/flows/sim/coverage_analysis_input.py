@@ -6,18 +6,18 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from booley.core.boundary import BoundaryError, require_dict
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.sim.coverage_json import FrozenJson, freeze_coverage_mapping
-from booley.flows.sim.coverage_record import CoveragePoint, CoverageRecord, CoverageTarget
-from booley.flows.sim.coverage_record_store import LoadedCoverageRecord, load_coverage_record
+from booley.flows.sim.coverage_record import CoveragePoint, CoverageTarget
+from booley.flows.sim.coverage_record_store import LoadedCoverageRecord
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     REFERENCE_SCHEMA,
-    ResolvedCoverageRecord,
-    resolve_coverage_record_reference,
+    ResolvedCoverageQuery,
+    open_coverage_record_reference_query,
 )
 from booley.flows.sim.coverage_reference_owner import (
     AuthenticatedCoverageOwner,
@@ -35,6 +35,10 @@ from booley.flows.sim.record.codec import (
     raise_if_retired_schema,
 )
 from booley.flows.sim.record_reports import report_link_ancestor, target_report_directory
+
+if TYPE_CHECKING:
+    from booley.flows.sim.coverage_point_query import CoverageRecordMetadata
+    from booley.flows.sim.coverage_sqlite import SqliteCoveragePointQuery
 
 
 class CoverageAnalysisError(ValueError):
@@ -71,48 +75,61 @@ class CoverageSourceClosure:
         return point_source_lines_sha256(point, text.encode("utf-8"))
 
 
-def read_coverage_record(path: Path) -> LoadedCoverageRecord:
-    """Require an exact canonical path and a matching completed Target projection."""
+def _open_validated_target_query(path: Path) -> SqliteCoveragePointQuery:
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+
+    _safe_path(path)
+    if path.name != "coverage.json" or path.parent.parent.name != "targets":
+        raise CoverageAnalysisError("Supply the exact canonical Target coverage.json path")
+    invocation = path.parent.parent.parent
+    if invocation.parent.name != "sim" or not invocation.name.isdecimal():
+        raise CoverageAnalysisError(
+            "Coverage Record must belong to one numbered Simulation invocation"
+        )
+    schema = require_dict(json.loads(path.read_text(encoding="utf-8"))).get("$schema")
     try:
-        path = canonical_project_alias_path(path.absolute())
-        _safe_path(path)
-        if path.name != "coverage.json" or path.parent.parent.name != "targets":
-            raise CoverageAnalysisError("Supply the exact canonical Target coverage.json path")
-        invocation = path.parent.parent.parent
-        if invocation.parent.name != "sim" or not invocation.name.isdecimal():
-            raise CoverageAnalysisError(
-                "Coverage Record must belong to one numbered Simulation invocation"
-            )
-        schema = require_dict(json.loads(path.read_text(encoding="utf-8"))).get("$schema")
-        try:
-            raise_if_retired_schema(schema)
-        except UnsupportedSimulationRecordFormatError as exc:
-            # An older Booley's reference or record: name the invocation to delete.
-            raise exc.located(invocation) from None
-        resolved = resolve_coverage_record_reference(path) if schema == REFERENCE_SCHEMA else None
-        loaded = resolved.loaded if resolved is not None else load_coverage_record(path)
-        coverage_record = loaded.coverage_record
-        if str(
-            coverage_record.invocation["id"]
-        ) != invocation.name or path.parent != target_report_directory(
-            invocation, coverage_record.target.selector
+        raise_if_retired_schema(schema)
+    except UnsupportedSimulationRecordFormatError as exc:
+        raise exc.located(invocation) from None
+    resolved = open_coverage_record_reference_query(path) if schema == REFERENCE_SCHEMA else None
+    query = resolved.query if resolved is not None else open_coverage_sqlite_query(path)
+    try:
+        meta = query.metadata
+        if str(meta.invocation["id"]) != invocation.name or path.parent != target_report_directory(
+            invocation, meta.target.selector
         ):
             raise CoverageAnalysisError("Coverage Record identity disagrees with its exact path")
         projection = _projection(
-            path.parent / "simulation.json",
-            coverage_record,
-            coverage_expected=resolved is not None,
+            path.parent / "simulation.json", meta, coverage_expected=resolved is not None
         )
         if resolved is not None:
             authenticated = authenticate_coverage_record_owner(resolved)
             _reference_projection(path, projection, resolved, authenticated)
-        return loaded
+    except BaseException:
+        query.close()
+        raise
+    return query
+
+
+def open_coverage_record_query(path: Path) -> SqliteCoveragePointQuery:
+    """Require an exact canonical path and open its validated ``coverage.sqlite`` query."""
+    try:
+        canonical = canonical_project_alias_path(path.absolute())
+        return _open_validated_target_query(canonical)
     except UnsupportedSimulationRecordFormatError as exc:
         raise CoverageAnalysisError(str(exc)) from exc
     except (OSError, ValueError, BoundaryError) as exc:
         raise CoverageAnalysisError(
             f"Cannot analyze Coverage Record at {path}: {exc}. Use an exact retained, completed Coverage Record; fully pruned invocations cannot be analyzed."
         ) from exc
+
+
+def read_coverage_record(path: Path) -> LoadedCoverageRecord:
+    """Require an exact canonical path and hydrate its matching completed Coverage Record."""
+    from booley.flows.sim.coverage_sqlite import hydrate_coverage_sqlite_record
+
+    with open_coverage_record_query(path) as query:
+        return hydrate_coverage_sqlite_record(query)
 
 
 def _safe_path(path: Path) -> None:
@@ -125,7 +142,7 @@ def _safe_path(path: Path) -> None:
 
 
 def _projection(
-    path: Path, coverage_record: CoverageRecord, *, coverage_expected: bool
+    path: Path, coverage_record: CoverageRecordMetadata, *, coverage_expected: bool
 ) -> SimulationProjection:
     _safe_path(path)
     try:
@@ -154,7 +171,7 @@ def _projection(
 def _reference_projection(
     public_path: Path,
     projection: SimulationProjection,
-    resolved: ResolvedCoverageRecord,
+    resolved: ResolvedCoverageQuery,
     authenticated: AuthenticatedCoverageOwner,
 ) -> None:
     """Authenticate a Simulation projection through the completed sibling ``simulation.json``."""
@@ -173,11 +190,12 @@ def _reference_projection(
         raise CoverageAnalysisError("Simulation Record projection pointers disagree")
     reference = resolved.reference.document
     view = SimulationRecordManifestView(authenticated.manifest)
+    meta = resolved.query.metadata
     if (
         view.simulation_record_id != reference["simulation_record_id"]
         or authenticated.recovery.manifest_sha256 != reference["simulation_manifest_sha256"]
-        or view.target.selector != resolved.loaded.coverage_record.target.selector
-        or view.target.identity != resolved.loaded.coverage_record.target.identity
+        or view.target.selector != meta.target.selector
+        or view.target.identity != meta.target.identity
         or authenticated.recovery.coverage_reference != document.get("coverage_record")
     ):
         raise CoverageAnalysisError("Simulation Record manifest disagrees with reference")

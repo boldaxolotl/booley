@@ -3,10 +3,6 @@
 Status: accepted (2026-11-06/07 triage of
 [#2711](https://github.com/boldaxolotl/booley/issues/2711))
 
-Supersedes the campaign terminology of
-[ADR 0062](0062-split-coverage-campaign-summary-from-point-storage.md).
-Its other decisions stand.
-
 ## Context
 
 In verification, a campaign is a large planned effort: many regressions, or

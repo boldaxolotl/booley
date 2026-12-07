@@ -11,16 +11,18 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import Literal, Protocol, Self, TypeAlias, cast
+from typing import TYPE_CHECKING, Literal, Protocol, Self, TypeAlias, cast
 
 from booley.core.boundary import BoundaryError, require_int
 
 from . import coverage_record as _cr
-from .coverage_analysis_input import CoverageSourceClosure, read_coverage_record
 from .coverage_json import FrozenJson
 from .coverage_record import CoveragePoint, CoverageRecord
 from .coverage_record_store import CoverageRecordSummary
 from .coverage_source_gaps import source_gap_paths
+
+if TYPE_CHECKING:
+    from .coverage_analysis_input import CoverageSourceClosure
 
 CoveragePointOrder: TypeAlias = Literal["id", "listing"]
 SourceAccess: TypeAlias = Literal["verified", "report_only"]
@@ -457,9 +459,10 @@ class StoreCoveragePointQuery:
 
 
 def open_coverage_point_query(path: Path) -> CoveragePointQuery:
-    """Open one persisted Coverage Record through validated canonical reads."""
-    loaded = read_coverage_record(path)
-    return StoreCoveragePointQuery(loaded.coverage_record, summary=loaded.summary)
+    """Open one persisted Coverage Record through validated canonical SQLite reads."""
+    from .coverage_analysis_input import open_coverage_record_query
+
+    return open_coverage_record_query(path)
 
 
 def coverage_point_query_from_record(

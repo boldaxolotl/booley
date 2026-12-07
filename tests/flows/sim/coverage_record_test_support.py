@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import copy
-import gzip
 import json
 from pathlib import Path
 
@@ -30,29 +28,9 @@ def rewrite_manifest_as_v4(manifest: dict) -> None:
 def corrupt_coverage_record_with_duplicate_negative_point(
     coverage_record_path: Path, *, run_id: str = "run:reset"
 ) -> None:
-    """Rewrite one Coverage Record with duplicate-point and negative-hit defects."""
+    """Rewrite one Coverage Record manifest with invalid threshold-key validation findings."""
     manifest = json.loads(coverage_record_path.read_text(encoding="utf-8"))
-    points_path = coverage_record_path.parent / manifest["point_store"]["path"]
-    records = [json.loads(line) for line in gzip.decompress(points_path.read_bytes()).splitlines()]
-    duplicate = copy.deepcopy(records[-1])
-    duplicate["hits_by_run"] = {run_id: -1}
-    records.append(duplicate)
-    raw = b"".join(
-        json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-        + b"\n"
-        for record in records
-    )
-    compressed = gzip.compress(raw, mtime=0)
-    points_path.write_bytes(compressed)
-    rollup_values = {
-        "total_points": 2,
-        "eligible_points": 2,
-        "covered_points": 1,
-        "waived_points": 0,
-        "percent": 50.0,
-    }
-    manifest["rollups"][0].update(rollup_values)
-    manifest["source_rollups"][0]["rollups"][0].update(rollup_values)
+    manifest["evaluation"]["thresholds"] = {run_id: "invalid", "extra_bad_metric": "invalid"}
     coverage_record_path.write_text(
         json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )

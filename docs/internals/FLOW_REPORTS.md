@@ -172,7 +172,7 @@ the attempt it measured:
   simulation.json             the completed Target results
   record/work-items/<item>/attempts/<attempt>/coverage-record/
     coverage.json             booley.coverage-record/v1, the Coverage Record manifest
-    coverage-points.jsonl.gz  booley.coverage-points/v2: every point and which Test Runs hit it
+    coverage.sqlite           booley.coverage-sqlite/v1: immutable SQLite Coverage Point database
     native/raw/               one Verilator database per Test Run
     native/merged/            the merged database
     hooks/                    hook evidence, when collected
@@ -189,9 +189,10 @@ Give the Coverage Analyst the numbered Target-level `coverage.json`: it
 resolves the reference and authenticates against the completed sibling
 `simulation.json` checkpoint, so the nested path alone is not a valid input.
 Booley code reads a Coverage Record through
-`booley.flows.sim.coverage_record_store`, which checks the point store's size
-and digest; never open the point store directly. Keep the reference, the
-attempt, and the sibling `simulation.json` together.
+`booley.flows.sim.coverage_point_query` or `booley.flows.sim.coverage_sqlite`,
+which authenticate the SQLite point store's size, header, and digest; never open
+the point store directly. Keep the reference, the attempt, and the sibling
+`simulation.json` together.
 
 In `report.json`, `detail.targets[<target>]` keeps each Target's results and a
 `coverage_record` reference to the Target-level `coverage.json`.

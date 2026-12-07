@@ -89,10 +89,9 @@ def test_cli_reports_invalid_findings_before_calling_model(tmp_path: Path) -> No
 
     assert outcome.exit_code == 2
     assert model.calls == []
-    assert "COV_POINT_ID_DUPLICATE at /points/1/id" in outcome.outcome.report_text
+    assert "COV_FIELD_TYPE at /evaluation/thresholds/run:reset" in outcome.outcome.report_text
     assert (
-        "COV_POINT_HIT_NONPOSITIVE at /points/1/hits_by_run/run:reset"
-        in outcome.outcome.report_text
+        "COV_FIELD_TYPE at /evaluation/thresholds/extra_bad_metric" in outcome.outcome.report_text
     )
     assert outcome.outcome.detail == {}
 
@@ -207,7 +206,8 @@ def test_large_current_coverage_record_uses_scoped_evidence_tool_without_oversiz
     assert len(calls[0].prompt) < 16_384
     assert calls[0].nested_mcp_tools == ["coverage_evidence"]
     assert calls[0].nested_mcp_env["BOOLEY_COVERAGE_RECORD"] == str(path)
-    assert "coverage-points.jsonl.gz" in calls[0].prompt
+    assert "coverage.sqlite" in calls[0].prompt
+    assert "coverage-points.jsonl.gz" not in calls[0].prompt
     assert "points" not in result.outcome.detail["observed_evidence"]
     assert result.outcome.detail["observed_evidence"]["point_store_sha256"].startswith("sha256:")
 
@@ -1062,7 +1062,7 @@ def test_in_memory_composition_stages_v2_evidence_for_the_scoped_tool(monkeypatc
         coverage_record_path = Path(params.nested_mcp_env["BOOLEY_COVERAGE_RECORD"])
         staged_paths.append(coverage_record_path)
         assert coverage_record_path.is_file()
-        assert coverage_record_path.with_name("coverage-points.jsonl.gz").is_file()
+        assert coverage_record_path.with_name("coverage.sqlite").is_file()
         return AgentResult(
             structured={"hypotheses": [], "recommendations": [], "waiver_candidates": []}
         )

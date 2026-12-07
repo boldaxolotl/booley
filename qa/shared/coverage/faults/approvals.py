@@ -1,9 +1,9 @@
 """Bind only the two exact fixture points to retained evidence as per-point waiver entries."""
 
 import argparse
-import gzip
 import hashlib
 import json
+import sqlite3
 from pathlib import Path
 
 
@@ -41,6 +41,39 @@ def select(points: list[dict], spec: dict) -> list[dict]:
     return sorted(selected, key=lambda p: p["id"])
 
 
+def _read_sqlite_points(points_path: Path) -> list[dict]:
+    conn = sqlite3.connect(f"{points_path.as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        hits_by_ord: dict[int, dict[str, int]] = {}
+        for ord_id, run_id, hits in conn.execute(
+            "SELECT ordinal, run_id, hits FROM point_hits ORDER BY ordinal, run_id"
+        ):
+            hits_by_ord.setdefault(ord_id, {})[run_id] = hits
+        rows = conn.execute(
+            "SELECT ordinal, point_id, metric, source, start_line, end_line, "
+            "subject_json, disposition_kind FROM points ORDER BY ordinal ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [
+        {
+            "id": pid,
+            "identity": {
+                "metric": metric,
+                "location": {
+                    "source": src,
+                    "start": {"line": start_line},
+                    "end": {"line": end_line},
+                },
+                "subject": json.loads(subj_json),
+            },
+            "disposition": {"kind": disp_kind},
+            "hits_by_run": hits_by_ord.get(ord_id, {}),
+        }
+        for ord_id, pid, metric, src, start_line, end_line, subj_json, disp_kind in rows
+    ]
+
+
 def bind(record: Path, project: Path, directory: Path, inputs: dict, reason: str) -> Path:
     """Write per-point waiver TOML without changing source, Coverage Record, or waiver semantics."""
     document = json.loads(record.read_text())
@@ -49,13 +82,11 @@ def bind(record: Path, project: Path, directory: Path, inputs: dict, reason: str
         raise ValueError("waiver Target identity mismatch")
     ref = document["point_store"]
     points_path = record.parent / ref["path"]
-    if ref["path"] != "coverage-points.jsonl.gz" or points_path.is_symlink():
+    if ref["path"] != "coverage.sqlite" or points_path.is_symlink():
         raise ValueError("unsafe point store")
     if digest(points_path) != ref["sha256"]:
         raise ValueError("Coverage Record point store digest mismatch")
-    points = [json.loads(line) for line in gzip.decompress(points_path.read_bytes()).splitlines()][
-        1:
-    ]
+    points = _read_sqlite_points(points_path)
     source_bytes = (project / spec["source"]).read_bytes()
     source_hash = "sha256:" + hashlib.sha256(source_bytes).hexdigest()
     recorded = {r["path"]: r["sha256"] for r in document["source_closure"]["rtl"]}

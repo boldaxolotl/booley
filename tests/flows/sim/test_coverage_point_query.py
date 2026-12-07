@@ -468,10 +468,13 @@ def test_query_validation_rejects_booleans_and_out_of_bound_arguments() -> None:
 
 
 def test_open_lifecycle_context_manager_and_unwrapped_open_errors(tmp_path: Path) -> None:
+    from booley.flows.sim.coverage_sqlite import SqliteCoveragePointQuery
+
     record = decode_document(_valid_document(), _TARGET_ID)
     coverage_path = _persist_record(tmp_path, record)
 
     with cpq.open_coverage_point_query(coverage_path) as query:
+        assert isinstance(query, SqliteCoveragePointQuery)
         assert query.metadata.coverage_record_id == record.coverage_record_id
         assert query.metadata.total_points == len(record.points)
         assert query.metadata.summary is not None

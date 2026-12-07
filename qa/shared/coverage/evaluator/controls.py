@@ -1,9 +1,9 @@
 """Literal independent oracle controls, separate from real product Coverage Record evidence."""
 
 import argparse
-import gzip
 import hashlib
 import json
+import sqlite3
 import tempfile
 from pathlib import Path
 
@@ -30,7 +30,7 @@ def _points() -> list[dict]:
     return points
 
 
-def _manifest(header: dict, rollup: dict, compressed: bytes, raw: bytes) -> dict:
+def _manifest(header: dict, rollup: dict, sqlite_bytes: bytes) -> dict:
     source_metrics = [rollup] + [
         {
             "metric": metric,
@@ -53,13 +53,65 @@ def _manifest(header: dict, rollup: dict, compressed: bytes, raw: bytes) -> dict
         "rollups": [rollup],
         "source_rollups": [{"source": "rtl/toggle.sv", "rollups": source_metrics}],
         "point_store": {
-            "path": "coverage-points.jsonl.gz",
-            "bytes": len(compressed),
-            "uncompressed_bytes": len(raw),
+            "$schema": "booley.coverage-sqlite/v1",
+            "path": "coverage.sqlite",
+            "encoding": "sqlite3",
+            "bytes": len(sqlite_bytes),
             "point_count": 8,
-            "sha256": "sha256:" + hashlib.sha256(compressed).hexdigest(),
+            "sha256": "sha256:" + hashlib.sha256(sqlite_bytes).hexdigest(),
         },
     }
+
+
+def _write_sqlite_specimen(db_path: Path, header: dict, points: list[dict]) -> bytes:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute("PRAGMA application_id = 1112490838")
+        conn.execute("PRAGMA user_version = 1")
+        conn.execute("PRAGMA journal_mode = OFF")
+        with conn:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute(
+                "CREATE TABLE points (ordinal INTEGER PRIMARY KEY, point_id TEXT NOT NULL, "
+                "metric TEXT NOT NULL, source TEXT NOT NULL, start_line INTEGER NOT NULL, "
+                "end_line INTEGER NOT NULL, subject_json TEXT NOT NULL, "
+                "disposition_kind TEXT NOT NULL)"
+            )
+            conn.execute(
+                "CREATE TABLE point_hits (ordinal INTEGER NOT NULL, run_id TEXT NOT NULL, "
+                "hits INTEGER NOT NULL, PRIMARY KEY (ordinal, run_id))"
+            )
+            conn.executemany(
+                "INSERT INTO meta VALUES (?, ?)",
+                [
+                    ("schema", header["$schema"]),
+                    ("coverage_record_id", header["coverage_record_id"]),
+                    ("target_identity", header["target_identity"]),
+                ],
+            )
+            for ordinal, point in enumerate(points, start=1):
+                ident = point["identity"]
+                line = ident["location"]["start"]["line"]
+                conn.execute(
+                    "INSERT INTO points VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        ordinal,
+                        point["id"],
+                        ident["metric"],
+                        ident["location"]["source"],
+                        line,
+                        line,
+                        json.dumps(ident["subject"], sort_keys=True),
+                        point["disposition"]["kind"],
+                    ),
+                )
+                for run_id, hits in point["hits_by_run"].items():
+                    conn.execute(
+                        "INSERT INTO point_hits VALUES (?, ?, ?)", (ordinal, run_id, hits)
+                    )
+    finally:
+        conn.close()
+    return db_path.read_bytes()
 
 
 def specimen(root: Path) -> tuple[Path, dict]:
@@ -74,14 +126,12 @@ def specimen(root: Path) -> tuple[Path, dict]:
         "percent": 50,
     }
     header = {
-        "$schema": "booley.coverage-points/v2",
+        "$schema": "booley.coverage-sqlite/v1",
         "coverage_record_id": "qa-control",
         "target_identity": "booley:qa:coverage:1#sim_toggle",
     }
-    raw = b"".join(json.dumps(row).encode() + b"\n" for row in [header, *points])
-    compressed = gzip.compress(raw, mtime=0)
-    (root / "coverage-points.jsonl.gz").write_bytes(compressed)
-    manifest = _manifest(header, rollup, compressed, raw)
+    sqlite_bytes = _write_sqlite_specimen(root / "coverage.sqlite", header, points)
+    manifest = _manifest(header, rollup, sqlite_bytes)
     path = root / "coverage.json"
     path.write_text(json.dumps(manifest))
     case = json.loads((Path(__file__).parents[1] / "expected.json").read_text())["threshold-above"]
@@ -91,7 +141,7 @@ def specimen(root: Path) -> tuple[Path, dict]:
 def exercise(mode: str, root: Path) -> None:
     path, case = specimen(root)
     if mode == "digest":
-        point_store = root / "coverage-points.jsonl.gz"
+        point_store = root / "coverage.sqlite"
         corrupt = bytearray(point_store.read_bytes())
         corrupt[-1] ^= 1
         point_store.write_bytes(corrupt)
