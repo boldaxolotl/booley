@@ -197,7 +197,7 @@ anyio.run(main)
 
 def _assert_booley_configuration(root: Path) -> dict[str, str]:
     from booley.harness.web_isolation import policy_error
-    from booley.runtime import incontainer_setup
+    from booley.runtime.session import incontainer_setup
 
     statuses: dict[str, str] = {}
     for app in ("claude", "codex"):

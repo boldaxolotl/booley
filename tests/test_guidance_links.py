@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.sandbox_layout import devcontainer_path
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.harness.setup.guidance_links import (
@@ -25,7 +26,6 @@ from booley.harness.setup.guidance_links import (
     guidance_entry_current,
     plan_guidance_links,
 )
-from booley.runtime.devcontainer import devcontainer_path
 from booley.runtime.init_plan import Ownership
 from tests.conftest import symlink_or_skip
 

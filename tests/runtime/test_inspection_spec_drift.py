@@ -34,11 +34,12 @@ from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime import auth_token, inspection, sandbox_apply, session_argv, session_runtime
-from booley.runtime import devcontainer as dc
-from booley.runtime import session_issuance as runtime_spec
+from booley.runtime import auth_token, sandbox_apply
 from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import inspection, session_argv, session_runtime
+from booley.runtime.session import session_issuance as runtime_spec
 
 _IMAGE_A = "sha256:" + "a" * 64
 _IMAGE_B = "sha256:" + "b" * 64

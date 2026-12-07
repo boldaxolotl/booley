@@ -21,7 +21,7 @@ import subprocess
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.flows.runtime_reality import FlowRuntimeInspectionRequest
-from booley.runtime import session_runtime
+from booley.runtime import session
 from booley.runtime.platform_paths import run_captured_bounded
 
 __all__ = ["inspect_vivado_startup"]
@@ -45,15 +45,13 @@ def inspect_vivado_startup(request: FlowRuntimeInspectionRequest) -> DiagnosticR
             "check Sandbox transport and Vivado startup",
         )
         return findings.report()
-    except session_runtime.SandboxEntrySkippedError as exc:
+    except session.SandboxEntrySkippedError as exc:
         findings.skip(f"{label} skipped - {exc}")
         return findings.report()
-    except (session_runtime.SessionError, subprocess.SubprocessError, OSError) as exc:
+    except (session.SessionError, subprocess.SubprocessError, OSError) as exc:
         findings.fail(
             f"{label}: runtime/probe error: {str(exc)[:500]}",
-            session_runtime.sandbox_entry_remedy(
-                request.sandbox_root, exc, checkout=request.project_root
-            ),
+            session.sandbox_entry_remedy(request.sandbox_root, exc, checkout=request.project_root),
         )
         return findings.report()
     if result.returncode == 0 and marker in result.stdout.splitlines():

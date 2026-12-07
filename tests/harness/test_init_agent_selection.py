@@ -15,8 +15,8 @@ from booley.harness import init_cmd
 from booley.harness.setup import git_hooks
 from booley.harness.setup.common import InitContext
 from booley.projects import inventory
-from booley.runtime import session_runtime as sr
 from booley.runtime.images.image_lifecycle import Diagnostic, ImageCleanup
+from booley.runtime.session import session_runtime as sr
 from tests.conftest import symlink_or_skip, use_terminal_stdin
 from tests.docker_cli_guard import docker_cli_absent, docker_cli_answers
 from tests.harness.init_agent_support import (
@@ -129,7 +129,8 @@ def _stub_nested_init_services(tmp_path, monkeypatch, image=_CURRENT):
     # lifecycle lock, which sit outside Booley's logic under test.
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: tmp_path / "pdk")
 
-    from booley.runtime import issuance_invalidation, lifecycle_lock
+    from booley.runtime import lifecycle_lock
+    from booley.runtime.session import issuance_invalidation
 
     monkeypatch.setattr(lifecycle_lock, "host_lifecycle_lock", lambda _purpose: nullcontext())
     monkeypatch.setattr(

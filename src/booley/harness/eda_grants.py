@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from booley.eda.provisioning import authority
-from booley.runtime import issuance_invalidation, lifecycle_lock
+from booley.runtime import lifecycle_lock, session
 
 
 class GrantCoordinator:
@@ -13,7 +13,7 @@ class GrantCoordinator:
 
     def recovery_pending(self) -> bool:
         try:
-            return issuance_invalidation.shared_recovery_blocks_command(read_only=True)
+            return session.shared_recovery_blocks_command(read_only=True)
         except RuntimeError as exc:
             raise authority.AuthorityError(str(exc)) from exc
 
@@ -27,14 +27,14 @@ class GrantCoordinator:
         """
         try:
             with lifecycle_lock.host_lifecycle_lock("EDA grant add"):
-                issuance_invalidation.shared_recovery_blocks_command(read_only=False)
+                session.shared_recovery_blocks_command(read_only=False)
                 identity = authority.grant_project_identity(project)
                 with authority._prepare_add_grant(
                     identity, kind, installation=installation, license_profile=license_profile
                 ) as commit:
-                    issuance_invalidation.invalidate(identity)
+                    session.invalidate(identity)
                     return commit()
-        except issuance_invalidation.InvalidationError as exc:
+        except session.InvalidationError as exc:
             raise authority.AuthorityError(str(exc)) from exc
 
     def revoke(self, project: Path, kind: str) -> authority.ProjectGrant:
@@ -46,14 +46,14 @@ class GrantCoordinator:
         """
         try:
             with lifecycle_lock.host_lifecycle_lock("EDA grant revoke"):
-                issuance_invalidation.shared_recovery_blocks_command(read_only=False)
+                session.shared_recovery_blocks_command(read_only=False)
                 identity = authority.revoke_project_identity(project, kind)
                 with authority._prepare_revoke_grant(identity, kind) as commit:
-                    issuance_invalidation.prepare(identity)
+                    session.prepare_invalidation(identity)
                     revoked = commit()
-                issuance_invalidation.recover_project_locked(identity)
+                session.recover_project_locked(identity)
                 return revoked
-        except issuance_invalidation.InvalidationError as exc:
+        except session.InvalidationError as exc:
             raise authority.AuthorityError(str(exc)) from exc
 
 

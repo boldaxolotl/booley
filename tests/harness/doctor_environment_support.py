@@ -21,11 +21,12 @@ from booley.core.booley_dir import reset_cache
 from booley.core.resources import package_data_dir
 from booley.harness import doctor, host_diagnostics
 from booley.harness import image_lifecycle as harness_lifecycle
-from booley.runtime import devcontainer as dc
-from booley.runtime import incontainer_setup, runtime_context, session_issuance
+from booley.runtime import runtime_context
 from booley.runtime.images import image_identity, image_inspection
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import incontainer_setup, session_issuance, session_runtime
 from tests.diagnostic_helpers import _issued_runtime_state
 from tests.docker_cli_guard import (
     route_bounded_captures_through_subprocess_run,
@@ -98,7 +99,7 @@ def patch_doctor_environment(
     monkeypatch.setattr(session_issuance, "validate", lambda *_args: issuance)
     monkeypatch.setattr(session_issuance, "requested_license", lambda _root: None)
     monkeypatch.setattr(
-        doctor.session_runtime, "up_without_recovery", lambda _root: "booley-session-test"
+        session_runtime, "up_without_recovery", lambda _root: "booley-session-test"
     )
     monkeypatch.setattr(
         image_inspection,

@@ -8,8 +8,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.harness import doctor
-from booley.runtime import issuance_invalidation, session_issuance, session_runtime
+from booley.runtime.session import issuance_invalidation, session_issuance, session_runtime
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import finding_messages, run_doctor, write_project
 
@@ -21,7 +20,7 @@ def test_host_doctor_leaves_pending_sandbox_recovery_to_lifecycle_commands(
     real_up = session_runtime.up
     booley_dir = write_project(tmp_path)
     calls = patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    monkeypatch.setattr(doctor.session_runtime, "up", real_up)
+    monkeypatch.setattr(session_runtime, "up", real_up)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     identity = str((tmp_path if pending_for == "this-project" else tmp_path / "other").resolve())
     issuance_invalidation.prepare(identity)

@@ -86,8 +86,8 @@ def run_bootstrap(args: object) -> int:
 
 
 def _check_bootstrap(args: object) -> BootstrapResult:
-    from booley.runtime import issuance_invalidation, session_runtime
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime import session
+    from booley.runtime.session import shared_recovery_blocks_command
 
     change = _plan_egress(getattr(args, "egress", None), Intent.CHECK)
     if isinstance(change, BootstrapResult):
@@ -97,7 +97,7 @@ def _check_bootstrap(args: object) -> BootstrapResult:
         findings = (_egress_check_finding(change),)
     try:
         recovery_pending = shared_recovery_blocks_command(read_only=True)
-    except (issuance_invalidation.InvalidationError, session_runtime.SessionError) as exc:
+    except (session.InvalidationError, session.SessionError) as exc:
         findings += _recovery_error(Intent.CHECK, exc).findings
     else:
         if recovery_pending:
@@ -123,8 +123,8 @@ def _mutate_bootstrap(
     without_qa: bool,
     source_checkout: Path | None = None,
 ) -> BootstrapResult | None:
-    from booley.runtime import issuance_invalidation, session_runtime
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime import session
+    from booley.runtime.session import shared_recovery_blocks_command
 
     with host_lifecycle_lock("host bootstrap"):
         change = _plan_egress(getattr(args, "egress", None), intent)
@@ -132,7 +132,7 @@ def _mutate_bootstrap(
             return change
         try:
             recovery_performed = shared_recovery_blocks_command(read_only=False)
-        except (issuance_invalidation.InvalidationError, session_runtime.SessionError) as exc:
+        except (session.InvalidationError, session.SessionError) as exc:
             return _recovery_error(intent, exc)
         if recovery_performed:
             print(
@@ -231,12 +231,12 @@ def _record_egress(change: HostEgressChange | None) -> bool:
 
 def _report_sandboxes_on_old_mode(mode: str) -> None:
     """Name running Sandboxes still on another egress mode with their recreate remedy."""
-    from booley.runtime import session_admission
+    from booley.runtime import session
 
-    sandboxes: tuple[session_admission.Sandbox, ...] = ()
+    sandboxes: tuple[session.Sandbox, ...] = ()
     try:
-        sandboxes = session_admission.running_sandboxes()
-    except session_admission.AdmissionError as exc:
+        sandboxes = session.running_sandboxes()
+    except session.AdmissionError as exc:
         print(
             status_line(
                 LineStatus.WARN,
@@ -250,7 +250,7 @@ def _report_sandboxes_on_old_mode(mode: str) -> None:
                 status_line(
                     LineStatus.WARN,
                     f"Sandbox {item.name} (Project {item.project_root}) still runs with "
-                    f"egress '{item.egress}'; {session_admission.recreate_remedy(item)}",
+                    f"egress '{item.egress}'; {session.recreate_remedy(item)}",
                 )
             )
     print(

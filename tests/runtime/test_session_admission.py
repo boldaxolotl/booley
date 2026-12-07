@@ -18,9 +18,10 @@ from tests.time_budget import scaled
 from booley.config.host_config import host_config_path
 from booley.core import host_shell
 from booley.core.user_paths import config_dir
-from booley.runtime import devcontainer as dc
-from booley.runtime import platform_paths, sandbox_apply, session_admission, session_runtime
-from booley.runtime.session_runtime import session_container_name
+from booley.runtime import platform_paths, sandbox_apply
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_admission, session_runtime
+from booley.runtime.session.session_runtime import session_container_name
 
 
 def _vscode_inspection(

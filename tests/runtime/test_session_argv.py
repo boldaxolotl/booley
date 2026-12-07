@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from tests.devcontainer_spec_support import build_spec
 
-from booley.runtime import devcontainer as dc
-from booley.runtime import session_argv, session_runtime
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_argv, session_runtime
 
 
 @pytest.fixture

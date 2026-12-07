@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import session_issuance
 from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.session import session_issuance
 from tests.conftest import require_symlinks
 
 

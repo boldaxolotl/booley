@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
-from booley.runtime import session_runtime
+from booley.runtime import session
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.sandbox_apply import in_sandbox_steps
 from booley.targets.catalog import TargetCatalog
@@ -110,15 +110,13 @@ def _check_session_binary(
     try:
         command = request.sandbox_command(["sh", "-c", f"command -v {binary}"])
         result = run_captured_bounded(command, timeout=30)
-    except session_runtime.SandboxEntrySkippedError as exc:
+    except session.SandboxEntrySkippedError as exc:
         findings.skip(f"{label} skipped - {exc}")
         return
-    except (session_runtime.SessionError, subprocess.SubprocessError, FileNotFoundError) as exc:
+    except (session.SessionError, subprocess.SubprocessError, FileNotFoundError) as exc:
         findings.fail(
             f"{label} (runtime/probe error: {exc})",
-            session_runtime.sandbox_entry_remedy(
-                request.sandbox_root, exc, checkout=request.project_root
-            ),
+            session.sandbox_entry_remedy(request.sandbox_root, exc, checkout=request.project_root),
         )
         return
     if result.returncode == 0:
@@ -139,6 +137,6 @@ def _bake_fix(request: FlowRuntimeInspectionRequest, binary: str) -> str:
     steps = (
         in_sandbox_steps()
         if request.inside_sandbox
-        else session_runtime.sandbox_remedy(request.sandbox_root, checkout=request.project_root)
+        else session.sandbox_remedy(request.sandbox_root, checkout=request.project_root)
     )
     return f"bake {binary} into the Sandbox Image, then recreate the Sandbox: {steps}"

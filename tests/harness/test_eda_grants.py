@@ -12,7 +12,8 @@ import pytest
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import eda_grants
-from booley.runtime import issuance_invalidation, lifecycle_lock, session_issuance
+from booley.runtime import lifecycle_lock
+from booley.runtime.session import issuance_invalidation, session_issuance
 from tests import eda_grant_support
 
 

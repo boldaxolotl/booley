@@ -20,7 +20,7 @@ from tests.canned_process_support import canned_command
 
 from booley.audit.diagnostic_results import Severity
 from booley.flows.base import SubprocessResult
-from booley.runtime import session_runtime
+from booley.runtime.session import session_runtime
 
 _CORE = """\
 CAPI=2:

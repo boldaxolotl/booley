@@ -11,7 +11,7 @@ from tests.architecture.import_graph import Dependency, analyze_imports, top_lev
 
 @pytest.mark.parametrize("owner", ["private_store", "file_lock", "resources", "docker_cli"])
 @pytest.mark.parametrize(
-    "target", ["config.eda", "eda.provisioning.authority", "runtime.private_store"]
+    "target", ["config.eda", "eda.provisioning.authority", "runtime.session.private_store"]
 )
 def test_neutral_mechanisms_cannot_reacquire_caller_policy(owner, target):
     dependency = Dependency(f"booley.core.{owner}", f"booley.{target}", Path("seed.py"), 1, 0)
@@ -25,8 +25,8 @@ def test_downward_consumption_remains_allowed():
         ("eda.provisioning.configuration", "config.eda"),
         ("eda.provisioning.authority", "core.private_store"),
         ("eda.provisioning.policies.vivado", "core.resources"),
-        ("runtime.session_issuance", "eda.provisioning.session_requirements"),
-        ("runtime.private_store", "core.private_store"),
+        ("runtime.session.session_issuance", "eda.provisioning.session_requirements"),
+        ("runtime.session.private_store", "core.private_store"),
         ("runtime.lifecycle_lock", "core.file_lock"),
         ("core.private_store", "core.file_lock"),
     ]
