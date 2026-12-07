@@ -15,7 +15,7 @@ from booley.bwave import view_records, view_url, waveform_store
 from booley.bwave.contract import exit_usage
 from booley.bwave.sessions import alias_markers, is_time_token, session_store
 from booley.bwave.waveform_store import ExistingStorePolicy, conversion_failure_messages
-from booley.core.booley_dir import resolve_authoritative_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import as_dict, as_int, as_str
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -52,21 +52,21 @@ def resolve_gui_worktree() -> Path | None:
     return found.resolve() if found is not None else None
 
 
-def _require_booley_dir(worktree: Path) -> Path:
+def _require_booley_paths(worktree: Path) -> BooleyPaths:
     try:
-        data = resolve_authoritative_booley_dir(worktree)
+        paths = BooleyPaths.for_authoritative_root(worktree)
     except (BooleyLayoutError, OSError) as exc:
         sys.exit(f"ERROR: worktree {worktree} has no Booley Directory: {exc}")
-    if not data.is_dir():
+    if not paths.checkout_dir.is_dir():
         sys.exit(
-            f"ERROR: worktree {worktree} has no Booley Directory ({data}); "
+            f"ERROR: worktree {worktree} has no Booley Directory ({paths.checkout_dir}); "
             "initialize it before opening unregistered traces or long selections."
         )
-    return data
+    return paths
 
 
 def _convert_direct_vcd(worktree: Path, path: Path) -> str:
-    stores_dir = _require_booley_dir(worktree) / ".runtime" / "bwave" / "stores"
+    stores_dir = _require_booley_paths(worktree).checkout_runtime_dir / "bwave" / "stores"
     path_hash = hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:12]
     dest = stores_dir / f"{path.stem}-{path_hash}.fst"
     if (
