@@ -78,6 +78,7 @@ from .review_recheck import (
     recheck_system_prompt,
     rechecked_records,
     refused_waivers,
+    sample_recheck_sources,
     validate_waivers,
 )
 from .review_simulators import render_simulation_context, resolve_scope_simulators
@@ -975,6 +976,16 @@ class ReviewerSpecialist(Specialist):
         self._full_scope: tuple[str, ...] | None = None
         self._simulation_context: str | None = None
         self._sampled_contract: dict[str, Any] | None = None
+        self._recheck_input: RecheckInput | None = None
+        self._recheck_of: str | None = None
+        self._recheck_sample: dict[str, Any] | None = None
+
+    def _on_agent_workspace(self, workspace_cwd: Path) -> None:
+        """Re-hash recheck scope files from the immutable snapshot actually inspected."""
+        if self._recheck_input is not None:
+            self._recheck_sample = sample_recheck_sources(
+                self._recheck_input, workspace_cwd, head_sha=self._get_head_sha()
+            )
 
     def _prepare_invocation(self) -> McpToolResult | None:
         """Resolve caller intent before validating the review."""
@@ -1601,6 +1612,9 @@ object, even after calling the capability.
         self._tb_project_policy = None
         self._scope_contract = None
         self._sampled_contract = None
+        self._recheck_input = None
+        self._recheck_of = None
+        self._recheck_sample = None
         self._resolved_scope = None
         self._review_change = None
         self._full_scope = None
@@ -1665,9 +1679,15 @@ object, even after calling the capability.
     def _publish_review_evidence(self, result: McpToolResult) -> McpToolResult:
         """Publish complete evidence even when a review cannot issue a receipt."""
         if result.exit_code == EXIT_ERROR:
+            recheck_fields = (
+                {"recheck_of": self._recheck_of, "recheck_sample": deepcopy(self._recheck_sample)}
+                if self._recheck_sample is not None
+                else {}
+            )
             result.detail = {
                 "review_detail_version": REVIEW_DETAIL_VERSION,
                 "contract": self._review_contract_detail(),
+                **recheck_fields,
                 **result.detail,
                 **self._audit,
                 "review_error": True,
@@ -2481,12 +2501,12 @@ object, even after calling the capability.
             return recheck
         try:
             proposals = validate_waivers(recheck, self.args.waive or [])
+            # The file's contract drives the tag, the snapshot's category and its scope grant. A
+            # scope file removed since the review is not granted: the snapshot refuses missing ones.
+            self._resolved_scope = existing_scope(recheck, Path(self.args.work_dir))[0]
         except RecheckInputError as exc:
             return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
-        # The file's contract drives the tag, the snapshot's category and its scope grant. A scope
-        # file removed since the review is not granted: the snapshot refuses a missing one.
         self.args.category, self.args.focus = recheck.category, recheck.focus
-        self._resolved_scope = existing_scope(recheck, Path(self.args.work_dir))[0]
         if self.args.dry_run:
             return self._recheck_dry_run(recheck)
         self._review_evidence_path = (
@@ -2496,6 +2516,12 @@ object, even after calling the capability.
         )
         # The input's contract, so a later --recheck reads the same category, focus and scope.
         self._sampled_contract = deepcopy(recheck.contract)
+        work_dir = Path(self.args.work_dir)
+        self._recheck_input = recheck
+        self._recheck_of = str(recheck.path)
+        self._recheck_sample = sample_recheck_sources(
+            recheck, work_dir, head_sha=self._get_head_sha()
+        )
         return self._publish_review_evidence(self._execute_recheck(recheck, proposals))
 
     def _recheck_dry_run(self, recheck: RecheckInput) -> McpToolResult:
@@ -2645,7 +2671,11 @@ object, even after calling the capability.
         *,
         elapsed: float,
     ) -> McpToolResult:
-        """Report each re-checked finding; ``--fail-on`` counts only those still open."""
+        """Report each re-checked finding; ``--fail-on`` counts only those still open.
+
+        Persists ``recheck_sample`` (sampled scope hashes, removed scope paths, and
+        ``head_sha``) beside the preserved ``contract`` and ``recheck_of`` link.
+        """
         # Records keep the input's order, so an open input record and its result pair up by
         # position; an ID shared with a carried-over record cannot pull that one in.
         judged = [
@@ -2674,6 +2704,7 @@ object, even after calling the capability.
             "review_outcome": "corrective" if still_open else "advisory",
             "contract": self._review_contract_detail(),
             "recheck_of": str(recheck.path),
+            "recheck_sample": deepcopy(self._recheck_sample),
             "refused_waivers": refused,
         }
         self._attach_review_evidence(detail, exit_code)

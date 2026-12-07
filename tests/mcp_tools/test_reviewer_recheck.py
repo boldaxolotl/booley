@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,16 +17,25 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from booley.config.agent import AgentSettings, set_agent_settings
 from booley.core.booley_dir import resolve_common_booley_dir
+from booley.core.models import AgentCallParams
 from booley.mcp.base import McpToolResult
 from booley.mcp.server import _params_to_argv
+from booley.runtime.agents import model_unavailable_error
 from booley.specialists.reviewer import ReviewerSpecialist
 from tests.agent_call_fake import install_agent
+from tests.runtime.test_commit_export import commit_all, git
 
 BASE_ARGS = ["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"]
 RESET = "Wrong reset value"
 ENABLE = "Enable polarity inverted"
 NAMING = "Signal naming nit"
+EXPECTED_V1_SHA256 = "ffb755063822f837b8852a5ec152396793e0a6c18b24e7ae1eced65b36441b0f"
+V2_BYTES = b"// fixed v2\n"
+EXPECTED_V2_SHA256 = "a0a965befc8e16819363503029aa081d8920b7176c14a164c8d02a88848bc5dc"
+V3_BYTES = b"// fixed v3\n"
+EXPECTED_V3_SHA256 = "6fb6d693a373c54d07fd379c978683d7c7871e985e7c76317eed7cf67a491934"
 
 
 def finding(
@@ -255,6 +265,8 @@ def test_output_without_a_verdicts_wrapper_is_a_specialist_error(
     assert result.exit_code == 2
     assert "no verdicts JSON" in result.report_text
     assert result.detail["review_error"] is True
+    assert result.detail["recheck_sample"]["scope_hashes"] == {"rtl/dut.sv": EXPECTED_V1_SHA256}
+    assert result.detail["recheck_of"] == str(evidence)
     assert Path(result.detail["audit_evidence"]).is_file()
 
 
@@ -450,6 +462,7 @@ def test_recheck_dry_run_lists_findings_without_calling_the_model(
 def test_recheck_grants_only_scope_files_that_still_exist(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(project.parent))
     path, ids = full_review(
         project,
         monkeypatch,
@@ -473,6 +486,12 @@ def test_recheck_grants_only_scope_files_that_still_exist(
     assert result.exit_code == 0, result.report_text
     assert granted == [("rtl", ("rtl/dut.sv",))]
     assert statuses(result) == {RESET: "fixed", ENABLE: "cant_tell"}
+    assert result.detail["contract"]["scope"] == ["rtl/dut.sv", "rtl/other.sv"]
+    assert result.detail["recheck_sample"] == {
+        "scope_hashes": {"rtl/dut.sv": EXPECTED_V1_SHA256},
+        "removed_scope": ["rtl/other.sv"],
+        "head_sha": None,
+    }
 
 
 def test_removed_scope_file_is_named_in_the_prompt(
@@ -770,3 +789,116 @@ def test_mcp_waive_argument_runs_the_same_waiver(
 
     assert statuses(result)[RESET] == "waived"
     assert "ACCEPTED WAIVERS" in result.report_text
+
+
+def test_recheck_records_sampled_scope_hashes_and_head_sha(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git(project, "init", "-q", "-b", "main")
+    commit_all(project, "initial")
+    evidence, ids = two_findings(project, monkeypatch)
+    initial_detail = json.loads(evidence.read_text(encoding="utf-8"))["detail"]
+    original_contract = initial_detail["contract"]
+    assert "recheck_sample" not in initial_detail
+
+    (project / "rtl/dut.sv").write_bytes(V2_BYTES)
+    head_v2 = commit_all(project, "fix reset")
+    first, _ = recheck(
+        project,
+        monkeypatch,
+        evidence,
+        [verdict(ids[RESET], "fixed", line=1), verdict(ids[ENABLE], "still_open")],
+    )
+    assert first.exit_code == 0, first.report_text
+    first_evidence = Path(first.detail["audit_evidence"])
+    first_detail = json.loads(first_evidence.read_text(encoding="utf-8"))["detail"]
+    assert first_detail["contract"] == original_contract
+    assert first_detail["recheck_of"] == str(evidence)
+    assert first_detail["recheck_sample"] == {
+        "scope_hashes": {"rtl/dut.sv": EXPECTED_V2_SHA256},
+        "removed_scope": [],
+        "head_sha": head_v2,
+    }
+
+    (project / "rtl/dut.sv").write_bytes(V3_BYTES)
+    second, _ = recheck(
+        project, monkeypatch, first_evidence, [verdict(ids[ENABLE], "fixed", line=1)]
+    )
+    assert second.exit_code == 0, second.report_text
+    assert second.detail["contract"] == original_contract
+    assert second.detail["recheck_of"] == str(first_evidence)
+    assert second.detail["recheck_sample"] == {
+        "scope_hashes": {"rtl/dut.sv": EXPECTED_V3_SHA256},
+        "removed_scope": [],
+        "head_sha": head_v2,
+    }
+
+
+def test_recheck_hashes_immutable_snapshot_after_fallback(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "dut.core").write_bytes(
+        b"CAPI=2:\nname: acme:ip:dut:1.0\nfilesets:\n  rtl:\n    files: [rtl/dut.sv]\n"
+        b"targets:\n  default:\n    filesets: [rtl]\n"
+    )
+    git(project, "init", "-q", "-b", "main")
+    commit_all(project, "initial")
+    evidence, ids = full_review(project, monkeypatch, [finding(RESET)])
+    original_contract = json.loads(evidence.read_text(encoding="utf-8"))["detail"]["contract"]
+    (project / "rtl/dut.sv").write_bytes(V2_BYTES)
+    head_v2 = commit_all(project, "v2")
+
+    seen_bytes: list[bytes] = []
+    first_model = f"claude-refused-recheck-{uuid.uuid4().hex[:8]}"
+
+    def respond(params: AgentCallParams) -> dict[str, Any]:
+        if params.model == first_model:
+            (project / "rtl/dut.sv").write_bytes(V3_BYTES)
+            raise model_unavailable_error(params.model, "claude", "refused")
+        seen_bytes.append((Path(params.cwd) / "rtl/dut.sv").read_bytes())
+        (project / "rtl/dut.sv").write_bytes(b"// mutated after snapshot\n")
+        return {"verdicts": [verdict(ids[RESET], "fixed", line=1)]}
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
+    install_agent(monkeypatch, respond)
+    set_agent_settings(
+        AgentSettings(
+            default_cli="claude",
+            clis=("claude",),
+            auth={"claude": "api_key"},
+            specialist_models={"reviewer": (first_model, "claude-opus-5-5")},
+        )
+    )
+    try:
+        reviewer = ReviewerSpecialist()
+        reviewer.parse_args(["--work-dir", str(project), "--recheck", str(evidence)])
+        result = reviewer._run()
+    finally:
+        set_agent_settings(None)
+
+    assert result.exit_code == 0, result.report_text
+    assert seen_bytes == [V3_BYTES]
+    persisted = json.loads(Path(result.detail["audit_evidence"]).read_text(encoding="utf-8"))
+    assert persisted["detail"]["contract"] == original_contract
+    assert persisted["detail"]["recheck_of"] == str(evidence)
+    assert persisted["detail"]["recheck_sample"] == {
+        "scope_hashes": {"rtl/dut.sv": EXPECTED_V3_SHA256},
+        "removed_scope": [],
+        "head_sha": head_v2,
+    }
+
+
+def test_recheck_rejects_scope_path_escaping_work_dir(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project.parent / "outside.sv").write_bytes(b"// outside workspace\n")
+    evidence, _ = full_review(project, monkeypatch, [finding(RESET)])
+    payload = json.loads(evidence.read_text(encoding="utf-8"))
+    payload["detail"]["contract"]["scope"] = ["../outside.sv"]
+    evidence.write_text(json.dumps(payload), encoding="utf-8")
+
+    result, _ = recheck(project, monkeypatch, evidence, [])
+
+    assert result.exit_code == 2
+    assert "escapes" in result.report_text
+    assert "recheck_sample" not in result.detail
