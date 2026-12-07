@@ -38,7 +38,17 @@ agent = shutil.which('codex')
 assert agent == os.path.join(os.environ['HOME'], 'bin', 'codex'), agent
 subprocess.run([agent, '--version'], check=True, capture_output=True, timeout=60)
 """
-_DOCTOR = "MCP server exposes 17 MCP tool(s)\n  ✗ failed     0\n"
+_DOCTOR_LINES = (
+    "  ✓  canonical Booley host installation v0.1.0",
+    "  ✓  Host Bootstrap git: git version 2.43.0",
+    "  ✓  Host Bootstrap host-agent-cli: on PATH: codex",
+    "  ✓  Host Bootstrap docker: Docker version 27.0.0",
+    "  ✓  booley-sandbox image present",
+    "  ✓  booley-sandbox bakes BOOLEY_CONTAINER=1 (runtime marker)",
+    "  ✓  Sandbox spec has valid host issuance (0123456789ab)",
+    "  ✗ failed     0",
+)
+_DOCTOR = "\n".join(_DOCTOR_LINES) + "\n"
 
 
 def _fake_booley(
@@ -124,16 +134,91 @@ def test_host_doctor_uses_isolated_paths_and_records_evidence(
     assert evidence["schema"] == 1
     assert evidence["candidate"] == {"sha": "candidate-sha", "image_digest": "sha256:candidate"}
     assert evidence["identity"] == {"uid": os.getuid(), "gid": os.getgid()}
-    assert evidence["checks"][-1] == {"id": "host-doctor.plain-issued-image", "status": "pass"}
+    assert evidence["checks"][-5:] == [
+        {"id": "host-doctor.prerequisites", "status": "pass"},
+        {"id": "host-doctor.docker", "status": "pass"},
+        {"id": "host-doctor.sandbox-image", "status": "pass"},
+        {"id": "host-doctor.sandbox-issuance", "status": "pass"},
+        {"id": "host-doctor.summary", "status": "pass"},
+    ]
     assert evidence["cleanup"] == {"agent_cli_probe_removed": True}
     assert not (home / "bin" / "codex").exists()
 
 
-def test_host_doctor_requires_the_issued_image_mcp_line(tmp_path: Path) -> None:
-    fake = _fake_booley(tmp_path, doctor_output="  ✗ failed     0\n")
+def _doctor_output_without(fragment: str, *, extra: str = "") -> str:
+    lines = [line for line in _DOCTOR_LINES if fragment not in line]
+    if extra:
+        lines.insert(-1, extra)
+    return "\n".join(lines) + "\n"
 
-    with pytest.raises(RuntimeError, match="did not prove the issued-image MCP seam"):
-        _validate(tmp_path, fake)
+
+@pytest.mark.parametrize(
+    ("doctor_output", "expected_error"),
+    [
+        pytest.param(
+            _doctor_output_without(
+                "canonical Booley host installation",
+                extra="  ✓  MCP server exposes 17 MCP tool(s)",
+            ),
+            "host Doctor did not prove host prerequisites readiness",
+            id="missing-host-prereq-even-with-legacy-mcp",
+        ),
+        pytest.param(
+            _DOCTOR.replace(
+                "  ✓  Host Bootstrap host-agent-cli:", "  !  Host Bootstrap host-agent-cli:"
+            ),
+            "host Doctor did not prove host prerequisites readiness",
+            id="warn-host-agent-cli",
+        ),
+        pytest.param(
+            _DOCTOR.replace("  ✓  Host Bootstrap docker:", "  ✗  Host Bootstrap docker:"),
+            "host Doctor did not prove Docker daemon readiness",
+            id="fail-docker",
+        ),
+        pytest.param(
+            _doctor_output_without("image present"),
+            "host Doctor did not prove Sandbox Image readiness",
+            id="missing-image-present",
+        ),
+        pytest.param(
+            _doctor_output_without("BOOLEY_CONTAINER=1"),
+            "host Doctor did not prove Sandbox Image readiness",
+            id="missing-runtime-marker",
+        ),
+        pytest.param(
+            _doctor_output_without("valid host issuance"),
+            "host Doctor did not prove Sandbox Issuance readiness",
+            id="missing-issuance",
+        ),
+        pytest.param(
+            _DOCTOR.replace("  ✗ failed     0", "  ✗ failed     1"),
+            "host Doctor summary contains failures",
+            id="nonzero-failed-count",
+        ),
+        pytest.param(
+            "\n".join(f"\x1b[32m{line}\x1b[0m" for line in _DOCTOR_LINES[:-1])
+            + "\n  ✓  MCP server exposes 17 MCP tool(s)\n\x1b[31m  ✗ failed     0\x1b[0m\n",
+            None,
+            id="ansi-and-legacy-mcp-tolerated",
+        ),
+    ],
+)
+def test_host_doctor_requires_host_docker_image_and_issuance_readiness(
+    tmp_path: Path, doctor_output: str, expected_error: str | None
+) -> None:
+    fake = _fake_booley(tmp_path, doctor_output=doctor_output)
+    if expected_error is not None:
+        with pytest.raises(RuntimeError, match=re.escape(expected_error)):
+            _validate(tmp_path, fake)
+        return
+    evidence = _validate(tmp_path, fake)
+    assert [c["id"] for c in evidence["checks"][-5:]] == [
+        "host-doctor.prerequisites",
+        "host-doctor.docker",
+        "host-doctor.sandbox-image",
+        "host-doctor.sandbox-issuance",
+        "host-doctor.summary",
+    ]
 
 
 def test_host_doctor_rejects_project_outside_isolated_root(tmp_path: Path) -> None:
