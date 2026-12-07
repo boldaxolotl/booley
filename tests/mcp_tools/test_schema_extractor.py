@@ -236,7 +236,7 @@ def test_specialist_custom_schema_keeps_public_agent_controls() -> None:
     schema = flow_schema(CustomSchemaReviewer())
 
     assert schema["additionalProperties"] is False
-    assert set(schema["properties"]) == {"custom"}
+    assert set(schema["properties"]) == {"custom", "wait_seconds"}
     assert schema["required"] == ["custom"]
 
 

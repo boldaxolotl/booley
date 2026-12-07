@@ -31,7 +31,7 @@ import sys
 import time
 import tomllib
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -72,6 +72,7 @@ from booley.mcp import (
     job_results,
     measure_tool,
     review_tool,
+    schema_extractor,
 )
 from booley.mcp.agent_thread import resolve_agent_thread
 from booley.mcp.application import (
@@ -85,8 +86,8 @@ from booley.mcp.application import (
 )
 from booley.mcp.call_context import CallContext, resolve_call_context, resolve_work_dir
 from booley.mcp.caller_checkout import CallerCheckout
-from booley.mcp.job_lifecycle import JobLifecycle, JobPoll, JobResult, OwnedPoll
-from booley.mcp.job_notice import UnreadNotice, target_label
+from booley.mcp.job_lifecycle import JobActivity, JobLifecycle, JobPoll, JobResult, OwnedPoll
+from booley.mcp.job_notice import UnreadNotice, requested_targets
 from booley.mcp.job_ownership import Caller
 from booley.mcp.registry import custom_directory, ensure_unique_names, selected_directory
 from booley.mcp.report_encoding import ReportEncoder
@@ -150,7 +151,7 @@ logging.basicConfig(
 # _POLL_WAIT_SECONDS_MAX. Interactive Claude Code also moves an MCP call to the
 # background after 120s by default; the image ENV
 # CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS lifts that past this wait (issue #2627).
-_DEFAULT_JOB_INLINE_WAIT_SECONDS = 240.0
+_DEFAULT_JOB_INLINE_WAIT_SECONDS = schema_extractor.DEFAULT_JOB_INLINE_WAIT_SECONDS
 
 # In-Sandbox MCP servers are Docker containers spawned by Codex/Claude tabs.
 # Clients do not always tear them down promptly, so the server exits itself
@@ -816,25 +817,119 @@ def _job_poll_wait_seconds() -> float:
 # TTL, so even a max-length poll costs the caller only a cheap cache read.
 # Claude Code's 120s default auto-background limit would cut a poll short too;
 # the image ENV CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS must stay above this ceiling.
-_POLL_WAIT_SECONDS_MAX = 270
+_POLL_WAIT_SECONDS_MAX = schema_extractor.WAIT_SECONDS_MAX
 
 
-def _requested_poll_wait_seconds(arguments: dict[str, Any]) -> float:
-    """Resolve how long this poll call should block waiting for the job.
-
-    A caller-supplied 'wait_seconds' (long-poll, ADR 0027 amendment 2026-07-06)
-    is clamped to [0, _POLL_WAIT_SECONDS_MAX]. When absent — or not a number,
-    the same tolerant stance as the env knobs — the server default applies.
-    ``require_finite_number`` rejects both the bool trap (``True``/``False``
-    here is always a caller bug, not a duration) and NaN/inf, which would
-    otherwise poison the ``min``/``max`` clamp below.
-    """
-    raw = arguments.get("wait_seconds")
+def _requested_wait_seconds(arguments: Mapping[str, Any], default: Callable[[], float]) -> float:
+    """Resolve and clamp a caller-supplied ``wait_seconds`` to ``[0, _POLL_WAIT_SECONDS_MAX]``."""
     try:
-        seconds = require_finite_number(raw, field="wait_seconds")
+        seconds = require_finite_number(arguments.get("wait_seconds"), field="wait_seconds")
     except BoundaryError:
-        return _job_poll_wait_seconds()
+        return default()
     return float(min(max(seconds, 0), _POLL_WAIT_SECONDS_MAX))
+
+
+def _requested_poll_wait_seconds(arguments: Mapping[str, Any]) -> float:
+    """Resolve how long this poll call should block waiting for the job."""
+    return _requested_wait_seconds(arguments, _job_poll_wait_seconds)
+
+
+def _requested_inline_wait_seconds(arguments: Mapping[str, Any]) -> float:
+    """Resolve how long a memory-admitted submit should block inline before returning a run_id."""
+    return _requested_wait_seconds(arguments, _job_inline_wait_seconds)
+
+
+def _report_dir_arg(argv: Sequence[str]) -> str | None:
+    """Return the last non-empty ``--report-dir`` value before ``--``, or ``None``."""
+    report_dir: str | None = None
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            break
+        if arg == "--report-dir" and index + 1 < len(argv):
+            value = argv[index + 1].strip()
+            if value:
+                report_dir = value
+            index += 2
+            continue
+        if arg.startswith("--report-dir="):
+            value = arg.partition("=")[2].strip()
+            if value:
+                report_dir = value
+        index += 1
+    return report_dir
+
+
+def _is_specialist_record(rec: jobrec.JobRecord) -> bool:
+    """True when *rec* represents a Specialist invocation."""
+    if rec.endpoint in {"reviewer", "coverage_analyst"}:
+        return True
+    for index, arg in enumerate(rec.argv):
+        if arg == "--":
+            break
+        if arg == "--transcript-dir" or arg.startswith("--transcript-dir="):
+            return True
+        if (
+            arg == "-m"
+            and index + 1 < len(rec.argv)
+            and rec.argv[index + 1].startswith("booley.specialists.")
+        ):
+            return True
+    return False
+
+
+def _effective_report_root(
+    rec: jobrec.JobRecord, located: job_results.LocatedJob | None, *, is_flow: bool | None = None
+) -> str | None:
+    """Derive the Job's effective report root without running Git or guessing subdirs."""
+    if explicit := _report_dir_arg(rec.argv):
+        return explicit
+    if rec.endpoint in mcp_job.COMMAND_ENDPOINTS:
+        if rec.report_root:
+            return rec.report_root
+        if located is not None and located.root is not None:
+            return str(located.root / rec.run_id)
+        return None
+    use_mcp_tool_leaf = (not is_flow) if is_flow is not None else _is_specialist_record(rec)
+    leaf = "mcp-tool-reports" if use_mcp_tool_leaf else "flow-reports"
+    if rec.report_root:
+        parent = Path(rec.report_root)
+    elif located is not None and located.root is not None:
+        parent = located.root.parent
+    else:
+        parent = endpoint_process.effective_runtime_root(os.environ)
+    return str(parent / leaf)
+
+
+def _execution_context_lines(
+    run_id: str, record: jobrec.JobRecord | None = None, *, is_flow: bool | None = None
+) -> tuple[str, ...]:
+    """Execution-context lines appended to handoff and running poll responses."""
+    located = _MCP_JOB_REPOSITORY.locate(run_id)
+    rec = located.record if located is not None else record
+    if rec is None:
+        return ()
+    lines: list[str] = []
+    if rec.work_dir:
+        lines.append(f"work_dir: {rec.work_dir}")
+    if targets := requested_targets(rec.argv):
+        lines.append(f"Target: {targets}")
+    if report_root := _effective_report_root(rec, located, is_flow=is_flow):
+        lines.append(f"report_root: {report_root}")
+    return tuple(lines)
+
+
+def _with_execution_context(
+    message: str,
+    run_id: str,
+    record: jobrec.JobRecord | None = None,
+    *,
+    is_flow: bool | None = None,
+) -> str:
+    """Append execution context lines when a Job record is available."""
+    lines = _execution_context_lines(run_id, record, is_flow=is_flow)
+    return message if not lines else f"{message}\n" + "\n".join(lines)
 
 
 def job_roots() -> tuple[Path, ...]:
@@ -850,20 +945,32 @@ def _job_phase(run_id: str) -> str:
     return _MCP_JOB_REPOSITORY.phase(run_id)
 
 
-def _format_job_attached(name: str, run_id: str) -> str:
+def _phase_for_job(run_id: str, record: jobrec.JobRecord | None = None) -> str:
+    """Resolve a live Job's display phase, using *record* when unpersisted."""
+    if record is not None and _job_record(run_id) is None:
+        return _MCP_JOB_REPOSITORY.phase_for_record(record)
+    return _job_phase(run_id)
+
+
+def _format_job_attached(
+    name: str, run_id: str, *, record: jobrec.JobRecord | None = None, is_flow: bool | None = None
+) -> str:
     """Message for a duplicate submit attached to the identical in-flight run."""
-    return (
-        f"{_job_phase(run_id)}: an identical '{name}' run is already in "
+    message = (
+        f"{_phase_for_job(run_id, record)}: an identical '{name}' run is already in "
         f"flight — attached to it instead of starting a duplicate "
         f"(run_id={run_id}). This is NOT the result. It belongs to the agent that "
         f"started it, so call the '{catalog.POLL_MCP_TOOL_NAME}' MCP tool with "
         f"run_id={run_id} and keep polling until it returns an EXIT_CODE."
     )
+    return _with_execution_context(message, run_id, record, is_flow=is_flow)
 
 
-def _format_job_running(name: str, run_id: str) -> str:
+def _format_job_running(
+    name: str, run_id: str, *, record: jobrec.JobRecord | None = None, is_flow: bool | None = None
+) -> str:
     """Message returned when a heavy endpoint detaches past the inline wait."""
-    phase = _job_phase(run_id)
+    phase = _phase_for_job(run_id, record)
     retry = (
         "the retry has not started" if OOM_REQUEUE_REASON in phase else "the run has not started"
     )
@@ -873,16 +980,23 @@ def _format_job_running(name: str, run_id: str) -> str:
         else f"is taking longer than the inline wait and is now running in the background "
         f"(run_id={run_id}). This is NOT the result — the run has not finished."
     )
-    return (
+    message = (
         f"{phase}: '{name}' {status} With several Jobs running, call "
         f"'{catalog.POLL_MCP_TOOL_NAME}' with no run_id to get whichever of your Jobs "
         f"finishes first; pass run_id={run_id} only to wait for this Job alone. Keep "
         f"polling until you have its EXIT_CODE. Pass/fail criteria are recorded only "
         f"when the run actually completes, so do not conclude the step until then."
     )
+    return _with_execution_context(message, run_id, record, is_flow=is_flow)
 
 
-def _format_job_running_poll(run_id: str, owned: bool = True) -> str:
+def _format_job_running_poll(
+    run_id: str,
+    owned: bool = True,
+    *,
+    record: jobrec.JobRecord | None = None,
+    is_flow: bool | None = None,
+) -> str:
     """Message for a poll whose job is still running (or queued).
 
     *owned*: the polling agent started the Job, so an argument-free poll covers it.
@@ -895,21 +1009,27 @@ def _format_job_running_poll(run_id: str, owned: bool = True) -> str:
         else f"Call '{catalog.POLL_MCP_TOOL_NAME}' with run_id={run_id} again to keep waiting; "
         f"a poll with no run_id covers only Jobs you started."
     )
-    message = f"{_job_phase(run_id)}: job {run_id} is still in progress. {advice}"
+    rec = _job_record(run_id) or record
+    message = f"{_phase_for_job(run_id, rec)}: job {run_id} is still in progress. {advice}"
     progress = _running_progress(run_id)
     if progress is None:
-        return message
-    rec = _job_record(run_id)
+        return _with_execution_context(message, run_id, rec, is_flow=is_flow)
     if rec is not None and rec.endpoint in mcp_job.COMMAND_ENDPOINTS:
-        return f"{message} {mcp_job.running_text(rec.endpoint, progress)}"
+        return _with_execution_context(
+            f"{message} {mcp_job.running_text(rec.endpoint, progress)}",
+            run_id,
+            rec,
+            is_flow=is_flow,
+        )
     completed = progress.get("completed_targets", [])
     pending = progress.get("pending_targets", [])
     phase = progress.get("phase", "running")
-    return (
+    checkpoint = (
         f"{message} Nonterminal checkpoint ({phase}): completed targets "
         f"{completed}; pending targets {pending}. This partial checkpoint is "
         "not a final Flow verdict."
     )
+    return _with_execution_context(checkpoint, run_id, rec, is_flow=is_flow)
 
 
 def _running_progress(run_id: str) -> dict[str, Any] | None:
@@ -925,11 +1045,21 @@ def _running_handoff_content(text: str, run_id: str) -> McpToolContent:
     return _with_structured_report([TextContent(type="text", text=text)], progress)
 
 
-def _running_poll_content(run_id: str, caller: Caller | None = None) -> McpToolContent:
+def _running_poll_content(
+    run_id: str,
+    caller: Caller | None = None,
+    *,
+    record: jobrec.JobRecord | None = None,
+    is_flow: bool | None = None,
+) -> McpToolContent:
     """Running poll card enriched with the latest durable matrix checkpoint."""
-    rec = _job_record(run_id)
+    rec = _job_record(run_id) or record
     owned = caller is None or rec is None or job_ownership.owns(rec, caller)
-    content = [TextContent(type="text", text=_format_job_running_poll(run_id, owned))]
+    content = [
+        TextContent(
+            type="text", text=_format_job_running_poll(run_id, owned, record=rec, is_flow=is_flow)
+        )
+    ]
     return _with_structured_report(content, _running_progress(run_id))
 
 
@@ -947,6 +1077,21 @@ class _JobManager(JobLifecycle):
     """MCP composition adapter; all lifecycle decisions belong to JobLifecycle."""
 
     _repository = _MCP_JOB_REPOSITORY
+
+    def __init__(self, lifetime: JobActivity | None = None) -> None:
+        super().__init__(lifetime)
+        self._endpoint_is_flow: dict[str, bool] = {}
+
+    def seed_endpoint_kinds(self, mcp_tool_index: Mapping[str, Mapping[str, Any]]) -> None:
+        for name, defn in mcp_tool_index.items():
+            if "is_flow" in defn:
+                self._endpoint_is_flow[name] = bool(defn["is_flow"])
+
+    def remember_endpoint_kind(self, endpoint: str, is_flow: bool) -> None:
+        self._endpoint_is_flow[endpoint] = is_flow
+
+    def is_flow_endpoint(self, endpoint: str) -> bool | None:
+        return self._endpoint_is_flow.get(endpoint)
 
     @staticmethod
     def _is_alive(process_id: int) -> bool:
@@ -999,14 +1144,27 @@ def _render_job_poll(
         if caller is not None:
             jobs.mark_read(state.run_id, caller)
         return content
-    return _running_poll_content(state.run_id, caller)
+    rec = state.record or _job_record(state.run_id)
+    is_flow = None if rec is None else jobs.is_flow_endpoint(rec.endpoint)
+    return _running_poll_content(state.run_id, caller, record=state.record, is_flow=is_flow)
 
 
-def _job_listing(outcome: OwnedPoll) -> str:
+def _job_listing(outcome: OwnedPoll, jobs: _JobManager | None = None) -> str:
     """Trailing block naming the caller's other Jobs; empty when there are none."""
 
     def line(rec: jobrec.JobRecord, state: str) -> str:
-        text = f"- {rec.run_id}: {rec.endpoint}, Target {target_label(rec.argv)}, {state}"
+        parts = [rec.endpoint]
+        if targets := requested_targets(rec.argv):
+            parts.append(f"Target {targets}")
+        parts.append(state)
+        if rec.work_dir:
+            parts.append(f"work_dir={rec.work_dir}")
+        is_flow = None if jobs is None else jobs.is_flow_endpoint(rec.endpoint)
+        if report_root := _effective_report_root(
+            rec, _MCP_JOB_REPOSITORY.locate(rec.run_id), is_flow=is_flow
+        ):
+            parts.append(f"report_root={report_root}")
+        text = f"- {rec.run_id}: {', '.join(parts)}"
         progress = (
             _running_progress(rec.run_id) if rec.endpoint in mcp_job.COMMAND_ENDPOINTS else None
         )
@@ -1023,7 +1181,7 @@ def _job_listing(outcome: OwnedPoll) -> str:
 
 def _render_owned_poll(outcome: OwnedPoll, jobs: _JobManager, caller: Caller) -> McpToolContent:
     """Render an argument-free poll: first finished result, nothing to wait for, or timeout."""
-    listing = _job_listing(outcome)
+    listing = _job_listing(outcome, jobs)
     if outcome.finished is not None:
         head = f"Result of job {outcome.finished.run_id}:"
         return _frame_content(_render_job_poll(outcome.finished, jobs, caller), head, listing)
@@ -1127,10 +1285,11 @@ async def _dispatch_async_job(
             return _render_job_poll(state, jobs, caller)
     except jobrec.JobRecordError as exc:
         return _error_result(str(exc))
+    is_flow = jobs.is_flow_endpoint(name)
     text = (
-        _format_job_attached(name, state.run_id)
+        _format_job_attached(name, state.run_id, record=state.record, is_flow=is_flow)
         if submission.attached
-        else _format_job_running(name, state.run_id)
+        else _format_job_running(name, state.run_id, record=state.record, is_flow=is_flow)
     )
     return _running_handoff_content(text, state.run_id)
 
@@ -1140,7 +1299,12 @@ async def _attach_to_job(name: str, run_id: str, jobs: _JobManager) -> McpToolCo
     state = await jobs.poll(run_id, _job_inline_wait_seconds())
     if state.status != "running" or not state.tracked:
         return _render_job_poll(state, jobs)
-    return _running_handoff_content(_format_job_attached(name, run_id), run_id)
+    return _running_handoff_content(
+        _format_job_attached(
+            name, run_id, record=state.record, is_flow=jobs.is_flow_endpoint(name)
+        ),
+        run_id,
+    )
 
 
 def _validate_work_dir(value: Any) -> str | None:
@@ -1235,6 +1399,34 @@ def _unroutable_endpoint_error(
     )
 
 
+def _render_inline_endpoint_result(
+    exit_code: int,
+    stdout: str,
+    stderr: str,
+    arguments: Mapping[str, Any],
+    mcp_tool_def: Mapping[str, Any],
+) -> McpToolContent:
+    """Format an inline endpoint run with its optional persisted report."""
+    skip_report = bool(arguments.get("dry_run")) and bool(
+        mcp_tool_def.get("non_persisting_dry_run")
+    )
+    report_note = ""
+    try:
+        report = None if skip_report else _try_read_report()
+    except jobrec.JobRecordError as exc:
+        # The run finished: keep its verdict and say the report was unreadable.
+        report = None
+        report_note = f"\nReport unavailable: {exc}"
+    content = [
+        TextContent(
+            type="text",
+            text=_format_mcp_tool_result(exit_code, stdout, stderr, report) + report_note,
+        )
+    ]
+    rendered = _with_structured_report(content, report)
+    return _dispatch_result(rendered, is_error=exit_code != 0)
+
+
 async def _dispatch_booley_mcp_tool(
     name: str,
     arguments: dict[str, Any],
@@ -1259,17 +1451,31 @@ async def _dispatch_booley_mcp_tool(
         return _error_result(work_dir_error)
     context = resolve_call_context(arguments)
 
-    cmd = _endpoint_command(name, arguments, mcp_tool_def, mcp_tool_call_counts)
+    memory_admitted = bool(mcp_tool_def.get("memory_admitted"))
+    endpoint_args = (
+        {key: value for key, value in arguments.items() if key != "wait_seconds"}
+        if memory_admitted
+        else arguments
+    )
+    cmd = _endpoint_command(name, endpoint_args, mcp_tool_def, mcp_tool_call_counts)
 
     try:
-        mcp_tool_timeout = _mcp_tool_timeout_seconds(arguments, mcp_tool_def, context=context)
+        mcp_tool_timeout = _mcp_tool_timeout_seconds(endpoint_args, mcp_tool_def, context=context)
     except ValueError as exc:
         return _error_result(f"ERROR: invalid Flow timeout: {exc}")
     logger.info("Dispatching %s (timeout=%ds): %s", name, mcp_tool_timeout, " ".join(cmd))
 
-    if mcp_tool_def.get("memory_admitted"):
+    if memory_admitted:
+        if "is_flow" in mcp_tool_def:
+            jobs.remember_endpoint_kind(name, bool(mcp_tool_def["is_flow"]))
         return await _dispatch_async_job(
-            name, cmd, mcp_tool_timeout, jobs, context=context, caller=caller
+            name,
+            cmd,
+            mcp_tool_timeout,
+            jobs,
+            context=context,
+            caller=caller,
+            inline_wait=_requested_inline_wait_seconds(arguments),
         )
 
     exit_code, stdout, stderr, _timed_out = await _run_inline_endpoint(
@@ -1280,24 +1486,7 @@ async def _dispatch_booley_mcp_tool(
         context=context,
         publish_activity=bool(mcp_tool_def.get("is_flow") or mcp_tool_def.get("is_specialist")),
     )
-    skip_report = bool(arguments.get("dry_run")) and bool(
-        mcp_tool_def.get("non_persisting_dry_run")
-    )
-    report_note = ""
-    try:
-        report = None if skip_report else _try_read_report()
-    except jobrec.JobRecordError as exc:
-        # The run finished: keep its verdict and say the report was unreadable.
-        report = None
-        report_note = f"\nReport unavailable: {exc}"
-    content = [
-        TextContent(
-            type="text",
-            text=_format_mcp_tool_result(exit_code, stdout, stderr, report) + report_note,
-        )
-    ]
-    rendered = _with_structured_report(content, report)
-    return _dispatch_result(rendered, is_error=exit_code != 0)
+    return _render_inline_endpoint_result(exit_code, stdout, stderr, arguments, mcp_tool_def)
 
 
 def _mcp_tool_timeout_seconds(
@@ -1484,6 +1673,14 @@ async def _dispatch_application_tool(
     return _prepend_changed_health_alert(result)
 
 
+def _create_job_manager(
+    lifetime: _McpLifetime, mcp_tool_index: Mapping[str, Mapping[str, Any]]
+) -> _JobManager:
+    jobs = _JobManager(lifetime)
+    jobs.seed_endpoint_kinds(mcp_tool_index)
+    return jobs
+
+
 def _build_mcp_application(
     mcp_tools: list[dict[str, Any]],
     discovery_errors: list[str],
@@ -1501,7 +1698,7 @@ def _build_mcp_application(
 
     mcp_tool_index = _build_mcp_tool_index(mcp_tools)
     status_mcp_tool_names: list[str] = []
-    jobs = _JobManager(lifetime)
+    jobs = _create_job_manager(lifetime, mcp_tool_index)
     mcp_tool_call_counts: dict[str, int] = collections.defaultdict(int)
 
     async def dispatch(
