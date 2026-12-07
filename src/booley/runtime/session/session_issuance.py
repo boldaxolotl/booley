@@ -512,6 +512,24 @@ def stamp_is_absent(project_root: Path) -> bool:
         return False
 
 
+def stamp_is_refreshable(project_root: Path) -> bool:
+    """True when the stamp is absent or a well-formed immediately-prior version for this Project."""
+    root = str(project_root.resolve())
+    try:
+        raw = stamp_store().read(root)
+    except RuntimeSpecError:
+        return False
+    if raw is None:
+        return True
+    if not isinstance(raw, dict) or raw.get("project_root") != root:
+        return False
+    try:
+        version = require_int(raw.get("version"), field="stamp version")
+    except BoundaryError:
+        return False
+    return version == STAMP_VERSION - 1
+
+
 def load_issued_snapshot(project_root: Path) -> Issuance:
     """Load structurally valid prior issuance without consulting current authority.
 
@@ -3055,7 +3073,7 @@ def _typed_issuance_requirements(
     with eda_requirements.lease_requirements(
         project_root, vivado_enabled=vivado_enabled, prior_eda=prior_eda
     ) as leased:
-        yield eda_requirements.with_relay_identity(leased, runner=host_docker.relay_docker)
+        yield leased
 
 
 def _validate_typed_core(
@@ -3284,14 +3302,17 @@ def validate_issued(project_root: Path) -> IssuedSandboxSpec:
     ]
     with (
         _authority_errors({"mounts": raw_binds}),
-        _typed_issuance_requirements(project, spec, stamp) as requirements,
+        _typed_issuance_requirements(project, spec, stamp) as leased,
     ):
+        _validate_image_identity_value(spec.image, stamp)
+        requirements = eda_requirements.with_relay_identity(
+            leased, runner=host_docker.relay_docker
+        )
         _validate_typed_core(spec, requirements, egress)
         primary, t3_label_sha = _validate_typed_mounts(project, spec, requirements, stamp)
         _validate_typed_env_and_labels(
             project, spec, requirements, stamp, egress, primary, t3_label_sha
         )
-        _validate_image_identity_value(spec.image, stamp)
         _validate_grant_identity(stamp, requirements)
     return record
 

@@ -455,12 +455,14 @@ def test_missing_spec_warns_run_init(tmp_path, monkeypatch):
     assert any("no .devcontainer" in m for _, m in rec.events)
 
 
-def _resolved_issuance(fixture, workspace):
+def _resolved_issuance(fixture, workspace, monkeypatch):
     """Inspect the host issuance the shared Project Sandbox resolution fixture describes."""
     # The fixture's issuance is a bare namespace; the public path also reads its image.
-    fixture.issuance.image = fixture.spec["image"]
-    _write_spec(workspace, fixture.spec)
-    return _issuance_for(workspace, fixture.spec["image"])
+    fixture.issuance.image = fixture.dict_spec["image"]
+    _write_spec(workspace, fixture.dict_spec)
+    # inspection.py still calls legacy runtime_spec.validate until #6784.
+    monkeypatch.setattr(runtime_spec, "validate", lambda *_a, **_k: fixture.issuance)
+    return _issuance_for(workspace, fixture.dict_spec["image"])
 
 
 def _issuance_for(root: Path, image: str):
@@ -492,12 +494,12 @@ def _duplicate_editor(fixture) -> None:
     ],
 )
 def test_host_inspection_resolves_project_sandbox(
-    workspace, project_sandbox_resolution, change, expected
+    workspace, project_sandbox_resolution, monkeypatch, change, expected
 ):
     fixture = project_sandbox_resolution
     change(fixture)
     fixture.place()
-    messages = _messages(_resolved_issuance(fixture, workspace), "fail")
+    messages = _messages(_resolved_issuance(fixture, workspace, monkeypatch), "fail")
     if expected is None:
         assert not any(
             "multiple running" in m or "differs" in m or "identity" in m for m in messages

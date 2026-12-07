@@ -17,9 +17,8 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from booley.core import docker_cli
 from booley.core.boundary import require_str_value
 from booley.core.differences import format_differences
-from booley.core.sharing_retry import read_file_bytes
 from booley.runtime import host_docker as idk
-from booley.runtime import runtime_context, sandbox_apply
+from booley.runtime import runtime_context, sandbox_apply, sandbox_spec
 from booley.runtime.platform_paths import (
     docker_mount_path,
     host_path_from_docker_mount,
@@ -126,18 +125,6 @@ def sessions_on_stale_image(workspace: Path, image: str) -> list[str]:
     return stale
 
 
-def load_spec(workspace: Path) -> dict[str, Any]:
-    path = dc.devcontainer_path(workspace)
-    try:
-        return json.loads(read_file_bytes(path).decode("utf-8"))
-    except FileNotFoundError:
-        raise SessionError(
-            f"no {path} — run `booley init` in this folder to generate it"
-        ) from None
-    except (OSError, json.JSONDecodeError) as exc:
-        raise SessionError(f"could not read {path}: {exc}") from exc
-
-
 def stale_image_advice(workspace: Path) -> str:
     """Steps that restart the live Sandbox on the image just built."""
     return sandbox_apply.apply_steps(managed=session_admission.image_is_managed(workspace))
@@ -195,22 +182,24 @@ def _inspected_running(state: dict[str, Any]) -> bool | None:
     return status["Running"]
 
 
-def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
+def _docker_swap_limit_supported() -> bool:
+    """False only when Docker explicitly reports swap-limit accounting is disabled."""
+    return docker_stdout(["docker", "info", "--format", "{{.SwapLimit}}"]) != "false"
+
+
+def container_matches_issuance(
     name: str,
     issuance: Issuance,
     *,
-    spec: dict[str, Any],
-    workspace: Path,
+    spec: sandbox_spec.SandboxSpec | dict[str, Any],
+    workspace: Path | None = None,
     expected_id: str | None = None,
 ) -> bool:
     """True when an existing container exactly matches its trusted issuance.
 
-    Doctor inspection and the resume path both call this. Beyond the issuance
-    labels it compares the immutable image, user/workdir, mounts, environment,
-    hardening, and networks against the spec and workspace.
-    A ``remoteEnv`` key the spec fills from the caller's shell (``${localEnv:KEY}``) is
-    left out when the shell supplies nothing for it: the container holds its own value.
-    An exported value is still compared.
+    Session runtime, Sandbox startup, and session refresh pass a typed
+    :class:`SandboxSpec`; legacy Doctor inspection still passes a dict spec
+    with *workspace* until its separate cutover.
     """
     labels = probe_container(name, docker_cli.inspect_labels, allow_empty=True)
     if labels is None or not runtime_spec.labels_cover(issuance, labels):
@@ -218,6 +207,29 @@ def container_matches_issuance(  # noqa: PLR0911 - fail-closed inspect ladder
     state = probe_container(name, docker_cli.inspect)
     if state is None:
         return False
+    if isinstance(spec, sandbox_spec.SandboxSpec):
+        image_id = getattr(issuance, "image_id", None)
+        if not isinstance(image_id, str) or not image_id:
+            return False
+        return session_argv.container_matches_sandbox_spec(
+            state,
+            spec,
+            image_id=image_id,
+            expected_id=expected_id,
+            swap_limit_supported=_docker_swap_limit_supported,
+        )
+    if workspace is None:
+        return False
+    return _container_matches_dict_spec(state, issuance, spec, workspace, expected_id)
+
+
+def _container_matches_dict_spec(  # noqa: PLR0911 - fail-closed inspect ladder
+    state: dict[str, Any],
+    issuance: Issuance,
+    spec: dict[str, Any],
+    workspace: Path,
+    expected_id: str | None,
+) -> bool:
     if expected_id is not None and (
         state.get("Id") != expected_id or _inspected_running(state) is not True
     ):
@@ -500,9 +512,9 @@ def sandbox_remedy(workspace: Path, *, checkout: Path | None = None) -> str:
     try:
         runtime_spec.load_issued_snapshot(workspace)
     except runtime_spec.RuntimeSpecError:
-        # A stamp that is merely absent (withdrawn by an EDA Grant change) is what
-        # refresh repairs; a corrupt or misnamed one still needs the reseed workflow.
-        refreshable = runtime_spec.stamp_is_absent(workspace)
+        # An absent stamp or supported prior-version stamp is what refresh repairs;
+        # a corrupt, foreign, or misnamed stamp still needs the reseed workflow.
+        refreshable = runtime_spec.stamp_is_refreshable(workspace)
     managed = session_admission.image_is_managed(workspace)
     prefix = "" if managed else "rebuild/pull the selected external image, then "
     if not refreshable:

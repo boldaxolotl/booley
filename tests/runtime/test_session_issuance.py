@@ -721,10 +721,8 @@ def _write_project_toml(text: str):
     return damage
 
 
-def _edit_remote_user(_project: Path, devcontainer: Path) -> None:
-    spec = json.loads(devcontainer.read_text(encoding="utf-8"))
-    spec["remoteUser"] = "someone-else"
-    devcontainer.write_text(json.dumps(spec), encoding="utf-8")
+def _drift_sandbox_config(project: Path, _devcontainer: Path) -> None:
+    (project / ".booley" / "booley.toml").write_bytes(b'[agent.git]\nname = "Other"\n')
 
 
 def _write_host_egress(_project: Path, _devcontainer: Path) -> None:
@@ -760,7 +758,7 @@ _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
         pytest.param(
             _write_project_toml("[agent.git]\nname = 42\n"), _CONFIG_REMEDY, id="invalid-agent-git"
         ),
-        pytest.param(_edit_remote_user, None, id="devcontainer-drift"),
+        pytest.param(_drift_sandbox_config, None, id="sandbox-spec-drift"),
         pytest.param(_issue_previous_release_spec, None, id="pre-change-spec"),
         pytest.param(
             _write_host_egress,
