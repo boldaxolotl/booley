@@ -31,7 +31,7 @@ PROXY_CONTAINER = "booley-proxy"
 PROXY_IMAGE = "booley-egress-proxy"
 REAPER_CONTAINER = "booley-reaper"
 REAPER_IMAGE = "booley-reaper"
-# Refresh and rebuild park the replaced Session as ``<name>`` + this suffix.
+# Pre-upgrade refresh and rebuild parked replaced Sandboxes as ``<name>`` + this suffix; kept for sidecar diagnostics.
 REFRESH_BACKUP_SUFFIX = "-pre-refresh"
 
 DOCKER_SOCK = "/var/run/docker.sock"
