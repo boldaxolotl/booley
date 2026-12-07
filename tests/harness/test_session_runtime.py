@@ -550,26 +550,6 @@ class TestRefreshContainerTransactions:
 
         assert _changes(fake_docker) == []
 
-    @pytest.mark.parametrize(
-        ("backup_exists", "message"),
-        [(True, "recovery container"), (False, r"rename failed.*restart.*start failed")],
-        ids=["recovery-container-exists", "park-fails"],
-    )
-    def test_rebuild_keeps_the_running_sandbox_when_it_cannot_park_it(
-        self, workspace: Path, started: FakeDocker, backup_exists: bool, message: str
-    ) -> None:
-        name = sr.session_container_name(workspace)
-        _place(started, name, _sandbox_state(workspace))
-        if backup_exists:
-            _place(started, f"{name}-pre-refresh", _sandbox_state(workspace, running=False))
-        for verb in ("rename", "start"):
-            started.answer(verb, code=1, stderr=f"{verb} failed")
-
-        with pytest.raises(sr.SessionError, match=message):
-            sr.up(workspace, rebuild=True)
-
-        assert not any(call[0] in {"run", "rm"} for call in started.calls)
-
 
 def _sandbox_state(
     workspace: Path, *, vscode: bool = False, running: bool = True, name: str | None = None
@@ -653,6 +633,50 @@ def _add_post_setup_hook(workspace: Path) -> None:
     hooks = workspace / ".booley" / "hooks"
     hooks.mkdir(parents=True, exist_ok=True)
     (hooks / "post-setup.sh").write_bytes(b"#!/bin/sh\n")
+
+
+def _setup_failed_rebuild_case(
+    workspace: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, case: str, name: str
+) -> str | None:
+    if case == "startability-refusal":
+        spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
+        spec["remoteEnv"].update({"BOOLEY_AGENT_CLIS": _GATEWAY_RECORD, **_GATEWAY_REFS})
+        _write_spec(workspace, spec)
+        _place(docker, name, _sandbox_state(workspace, running=True))
+        _export_gateway(monkeypatch, BOOLEY_GATEWAY_URL=None)
+    elif case in {"stop-fails", "rm-fails"}:
+        _place(docker, name, _sandbox_state(workspace, running=True))
+        verb = "stop" if case == "stop-fails" else "rm -f"
+        docker.answer(verb, f"id-{name}", code=1, stderr=f"{verb.split(maxsplit=1)[0]} denied")
+    elif case == "foreign-owner":
+        foreign = _sandbox_state(workspace, running=False)
+        foreign["Config"]["Labels"]["booley.project-id"] = "other-project"
+        _place(docker, name, foreign)
+    elif case == "relay-rm-fails":
+        _place(docker, name, _sandbox_state(workspace, running=False))
+        relay = _relay(workspace).relay_container
+        docker.containers[relay] = {"Id": "id-relay", "Running": False}
+        docker.answer("container rm -f", relay, code=1, stderr="relay busy")
+    elif case in {"run-fails", "state-lookup-fails"}:
+        if case == "run-fails":
+            _place(docker, name, _sandbox_state(workspace, running=True))
+        else:
+            docker.answer_in_turn("ps", answers=[(0, "", ""), (0, "", ""), (1, "", "daemon down")])
+        docker.answer("run -d --name", name, code=1, stderr="boom")
+    elif case in {"verify-image-mismatch", "verify-labels-mismatch"}:
+        replacement = _sandbox_state(workspace)
+        if case == "verify-image-mismatch":
+            _place(docker, name, _sandbox_state(workspace, running=False))
+        else:
+            replacement["Config"]["Labels"]["booley.project-id"] = "other-project"
+        docker.after_run = _record(replacement)
+        return "sha256:fresh"
+    elif case in {"candidate-cleanup-fails-running", "candidate-cleanup-fails-stopped"}:
+        running = case.endswith("running")
+        docker.after_run = _record(_sandbox_state(workspace, running=running))
+        docker.answer("rm -f", name, code=1, stderr="busy")
+        return "sha256:fresh"
+    return None
 
 
 class TestUp:
@@ -774,120 +798,178 @@ class TestUp:
         assert _changes(started) == []
 
     @pytest.mark.parametrize("running", [True, False], ids=["running", "stopped-container"])
-    def test_rebuild_parks_old_container_until_replacement_succeeds(
-        self, workspace: Path, started: FakeDocker, monkeypatch: pytest.MonkeyPatch, running: bool
+    def test_rebuild_rolls_forward_directly(
+        self, workspace: Path, attached: SimpleNamespace, running: bool
     ) -> None:
-        from booley.runtime.session import session_admission
-
-        # The autouse fixture stubs the selection; the warning needs the real one.
-        monkeypatch.setattr(
-            session_admission, "running_project_sandboxes", real_running_project_sandboxes
-        )
+        docker = attached.docker
         name = sr.session_container_name(workspace)
-        backup = f"{name}-pre-refresh"
-        _place(started, name, _sandbox_state(workspace, running=running))
+        legacy_backup = f"{name}-pre-refresh"
+        _place(docker, name, _sandbox_state(workspace, running=running))
+        _place(docker, legacy_backup, _sandbox_state(workspace, running=False, name=legacy_backup))
         warned: list[tuple[str, list[list[str]]]] = []
 
         sr.ensure(
             workspace,
             rebuild=True,
             ui=False,
-            before_stop=lambda sandbox: warned.append((sandbox.name, _changes(started))),
+            before_stop=lambda sandbox: warned.append((sandbox.name, _changes(docker))),
         )
 
-        verbs = [call for call in _changes(started) if call[0] != "exec"]
+        verbs = [call for call in _changes(docker) if call[0] != "exec"]
         assert warned == ([(name, [])] if running else [])  # warned before any change
+        assert not any(call[0] == "rename" for call in docker.calls)
         if running:
-            assert verbs.pop(0) == ["stop", name]
-        assert verbs[0] == ["rename", name, backup]
+            assert verbs.pop(0) == ["stop", f"id-{name}"]
+        assert verbs[0] == ["rm", "-f", f"id-{name}"]
         assert verbs[1][0] == "run"
-        assert verbs[2:] == [["rm", "-f", backup]]
+        assert legacy_backup in docker.containers
 
     @pytest.mark.parametrize(
-        ("parked", "created", "message"),
+        ("case", "expected_fragments"),
         [
-            pytest.param(True, "issued", "refreshed Sandbox uses", id="prior-runtime-restored"),
-            pytest.param(False, "issued", "refreshed Sandbox uses", id="no-prior-image-mismatch"),
-            pytest.param(False, "foreign", "labels or network topology", id="no-prior-labels"),
-        ],
-    )
-    def test_failed_refresh_rolls_back(
-        self, workspace: Path, started: FakeDocker, parked: bool, created: str, message: str
-    ) -> None:
-        name = sr.session_container_name(workspace)
-        backup = f"{name}-pre-refresh"
-        replacement = _sandbox_state(workspace)
-        if created == "foreign":
-            replacement["Config"]["Labels"]["booley.project-id"] = "other-project"
-        started.after_run = _record(replacement)
-        if parked:
-            _place(started, name, _sandbox_state(workspace, running=False))
-
-        with pytest.raises(sr.SessionError, match=message):
-            sr.up(workspace, rebuild=True, expected_image_id="sha256:fresh")
-
-        calls = started.calls
-        assert ["rm", "-f", name] in calls
-        assert ["rm", "-f", backup] not in calls
-        assert (["rename", backup, name] in calls) is parked
-        assert not any("-I" in call for call in calls)  # no wheel probe of an unverified container
-        assert (name in started.containers) is parked
-
-    def test_old_container_cleanup_failure_keeps_verified_replacement(
-        self, workspace: Path, started: FakeDocker, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        name = sr.session_container_name(workspace)
-        _place(started, name, _sandbox_state(workspace, running=False))
-        started.after_run = _record(_sandbox_state(workspace))
-        started.answer("rm -f", f"{name}-pre-refresh", code=1, stderr="container is running")
-
-        result = sr.up(
-            workspace, rebuild=True, expected_image_id=_test_issuance(workspace).image_id
-        )
-
-        assert result == name
-        assert "replacement succeeded" in caplog.text
-
-    @pytest.mark.parametrize(
-        ("image", "steps"),
-        [
-            pytest.param(None, "run `booley session refresh` on the host", id="booley-image"),
             pytest.param(
-                "custom/session",
-                "run `booley session down`, `booley init --seed`, "
-                "and `booley session up` on the host",
-                id="own-image",
+                "startability-refusal",
+                (
+                    "removing the previous Sandbox",
+                    "BOOLEY_GATEWAY_URL is not set",
+                    "Sandbox '{name}' is still running.",
+                    "Run `booley session up --rebuild` again",
+                ),
+                id="startability-refusal",
+            ),
+            pytest.param(
+                "stop-fails",
+                (
+                    "removing the previous Sandbox",
+                    "stop denied",
+                    "Sandbox '{name}' is still running.",
+                    "Run `booley session up --rebuild` again",
+                ),
+                id="stop-fails",
+            ),
+            pytest.param(
+                "rm-fails",
+                (
+                    "removing the previous Sandbox",
+                    "rm denied",
+                    "Container '{name}' was left in place; no Sandbox is running.",
+                    "Run `booley session up --rebuild` again",
+                ),
+                id="rm-fails",
+            ),
+            pytest.param(
+                "foreign-owner",
+                (
+                    "removing the previous Sandbox",
+                    "not this Project's headless Sandbox",
+                    "Container '{name}' was left in place; no Sandbox is running.",
+                ),
+                id="foreign-owner",
+            ),
+            pytest.param(
+                "relay-rm-fails",
+                (
+                    "removing the license relay",
+                    "could not clean up license relay",
+                    "No Sandbox is running.",
+                ),
+                id="relay-rm-fails",
+            ),
+            pytest.param(
+                "run-fails",
+                (
+                    "starting the replacement Sandbox",
+                    "docker run failed",
+                    "No Sandbox is running.",
+                    "Run `booley session up --rebuild` again",
+                ),
+                id="run-fails",
+            ),
+            pytest.param(
+                "verify-image-mismatch",
+                (
+                    "starting the replacement Sandbox",
+                    "refreshed Sandbox uses",
+                    "No Sandbox is running.",
+                ),
+                id="verify-image-mismatch",
+            ),
+            pytest.param(
+                "verify-labels-mismatch",
+                (
+                    "starting the replacement Sandbox",
+                    "labels or network topology",
+                    "No Sandbox is running.",
+                ),
+                id="verify-labels-mismatch",
+            ),
+            pytest.param(
+                "candidate-cleanup-fails-running",
+                (
+                    "starting the replacement Sandbox",
+                    "could not remove failed Session candidate",
+                    "An unverified replacement Sandbox '{name}' is running.",
+                ),
+                id="candidate-cleanup-fails-running",
+            ),
+            pytest.param(
+                "candidate-cleanup-fails-stopped",
+                (
+                    "starting the replacement Sandbox",
+                    "could not remove failed Session candidate",
+                    "An unverified Sandbox container '{name}' was left in place; no Sandbox is running.",
+                ),
+                id="candidate-cleanup-fails-stopped",
+            ),
+            pytest.param(
+                "state-lookup-fails",
+                (
+                    "starting the replacement Sandbox",
+                    "docker run failed",
+                    "The Sandbox state could not be read:",
+                ),
+                id="state-lookup-fails",
             ),
         ],
     )
-    def test_licensed_refresh_fails_before_parking_existing_runtime(
+    def test_failed_rebuild_reports_state_without_rollback(
         self,
         workspace: Path,
-        started: FakeDocker,
+        attached: SimpleNamespace,
         monkeypatch: pytest.MonkeyPatch,
-        image: str | None,
-        steps: str,
+        case: str,
+        expected_fragments: tuple[str, ...],
     ) -> None:
-        from booley.eda.provisioning.licensing.flexnet_docker import RELAY_IMAGE
+        docker = attached.docker
+        name = sr.session_container_name(workspace)
+        warned: list[str] = []
+        expected_image_id = _setup_failed_rebuild_case(workspace, docker, monkeypatch, case, name)
 
-        started.images[RELAY_IMAGE] = {"Id": _test_issuance(workspace).relay_image_id}
-        stopped = _sandbox_state(workspace, running=False)
-        _place(started, sr.session_container_name(workspace), stopped)
-        # The licence grant lives in the host authority store, not Docker.
-        monkeypatch.setattr(runtime_spec, "requested_license", lambda *_a, **_k: _LICENSE_PROFILE)
-        if image is not None:
-            _configure_image(monkeypatch, workspace, image)
+        with pytest.raises(sr.SessionError) as exc_info:
+            if expected_image_id is None:
+                sr.ensure(
+                    workspace,
+                    rebuild=True,
+                    ui=False,
+                    before_stop=lambda sandbox: warned.append(sandbox.name),
+                )
+            else:
+                sr.up(workspace, rebuild=True, expected_image_id=expected_image_id)
 
-        with pytest.raises(
-            sr.SessionError,
-            match=re.escape(
-                "`booley session up --rebuild` cannot preserve a licensed relay topology; "
-                f"instead, {steps}"
-            ),
-        ):
-            sr.up(workspace, rebuild=True)
-
-        assert _changes(started) == []
+        message = str(exc_info.value)
+        for fragment in expected_fragments:
+            assert fragment.format(name=name) in message
+        assert not any(call[0] == "rename" for call in docker.calls)
+        if case in {"startability-refusal", "foreign-owner"}:
+            assert _changes(docker) == []
+            assert warned == []
+        elif case == "stop-fails":
+            assert not any(call[0] in {"rm", "run"} for call in docker.calls)
+        elif case in {"rm-fails", "relay-rm-fails"}:
+            assert not any(call[0] in {"start", "run"} for call in docker.calls)
+        elif case in {"run-fails", "verify-image-mismatch", "verify-labels-mismatch"}:
+            assert name not in docker.containers
+            assert not any(call[0] == "start" for call in docker.calls)
 
     @pytest.mark.parametrize(
         ("reply", "detail"),
@@ -1204,6 +1286,24 @@ class TestLicensedRelayLifecycle:
             sr.up(workspace)
 
         assert ["start", name] not in licensed.calls
+
+    def test_licensed_rebuild_replaces_sandbox_and_relay(
+        self, workspace: Path, licensed: FakeDocker
+    ) -> None:
+        name, relay = sr.session_container_name(workspace), _relay(workspace)
+        _place(licensed, name, _sandbox_state(workspace, running=False))
+        licensed.containers[relay.relay_container] = {"Id": "id-relay", "Running": True}
+        _provisionable_relay(licensed, workspace)
+        _healthy_relay(licensed, workspace, name)
+
+        assert sr.up(workspace, rebuild=True) == name
+
+        calls = licensed.calls
+        assert ["rm", "-f", f"id-{name}"] in calls
+        assert ["container", "rm", "-f", relay.relay_container] in calls
+        assert _relay_started(licensed)
+        assert any(call[0] == "run" for call in calls)
+        assert not any(call[0] == "rename" for call in calls)
 
 
 class TestPreflight:
@@ -3344,7 +3444,10 @@ def test_project_sandbox_resolution_stale_headless_rebuild_keeps_transaction(wor
     _place(attached.docker, name, state)
     assert sr.resolve_running_sandbox(workspace).name == name
     assert sr.up(workspace, rebuild=True) == name
-    assert ["rename", name, f"{name}-pre-refresh"] in attached.docker.calls
+    assert ["stop", f"id-{name}"] in attached.docker.calls
+    assert ["rm", "-f", f"id-{name}"] in attached.docker.calls
+    assert any(call[0] == "run" for call in attached.docker.calls)
+    assert not any(call[0] == "rename" for call in attached.docker.calls)
 
 
 def test_project_sandbox_resolution_current_headless_reuses_immutable_id(

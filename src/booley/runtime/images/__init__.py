@@ -6,16 +6,16 @@ from typing import TYPE_CHECKING
 
 from booley.runtime.images import image_inspection, project_image
 from booley.runtime.images._capacity import (
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCacheEvidence,
+    HEAVY_BUILD_REQUIRED_GIB,
+    RISCV_BUILD_REQUIRED_GIB,
+    STANDARD_BUILD_REQUIRED_GIB,
+    THIN_OVERLAY_REQUIRED_GIB,
     DockerCapacityError,
     ensure_docker_build_capacity,
 )
 from booley.runtime.images.build_execution import (
     ImageBuildReporter,
-    host_capacity_requests,
+    host_required_capacity_gib,
     plan_project,
     reconcile_host,
     reconcile_project,
@@ -83,12 +83,12 @@ def compare_issued_image(
 
 
 __all__ = [
+    "HEAVY_BUILD_REQUIRED_GIB",
+    "RISCV_BUILD_REQUIRED_GIB",
+    "STANDARD_BUILD_REQUIRED_GIB",
     "TAG_RETAINED",
-    "BuildEstimateClass",
+    "THIN_OVERLAY_REQUIRED_GIB",
     "Diagnostic",
-    "DockerBuildPlan",
-    "DockerBuildRequest",
-    "DockerCacheEvidence",
     "DockerCapacityError",
     "DockerImageError",
     "IdentityStatus",
@@ -113,7 +113,7 @@ __all__ = [
     "curated_overrides",
     "embedded_wheel_source_fingerprint",
     "ensure_docker_build_capacity",
-    "host_capacity_requests",
+    "host_required_capacity_gib",
     "inspect_native_dependencies",
     "is_externally_managed",
     "is_local_image_id",

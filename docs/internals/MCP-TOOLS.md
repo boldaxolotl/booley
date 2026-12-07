@@ -63,6 +63,26 @@ Sandbox, so an extension and every subprocess it starts run there too. An
 endpoint that needs extra software gets it from a
 [custom Sandbox Image](../user/SANDBOX.md#custom-sandbox-image).
 
+### Background Jobs
+
+Every memory-admitted endpoint schema (all built-in Flows, Specialists, and
+Custom Flows, plus any `McpTool` whose `_memory_admitted()` is true) exposes an
+MCP-only optional numeric `wait_seconds` (`0`–`270`; `270` s stays under the
+HTTP layer's ~300 s response cap). The MCP server consumes and strips
+`wait_seconds` before building subprocess argv so it never reaches the endpoint
+and does not affect duplicate-call matching: `0` returns the `run_id` handoff
+immediately, positive values wait up to the clamped duration, and omitting it
+uses `BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS` (default `240` s).
+
+Submitting an identical live Job attaches to it: if the Job finishes within the
+caller's wait, the call returns the finished result; otherwise it returns an
+attached handoff with the existing `run_id`. `QUEUED`, `RUNNING`, attached, and
+running `booley_poll` handoff text includes effective `work_dir`, supplied
+Target(s), and effective report root (`flow-reports` for Flows,
+`mcp-tool-reports` for Specialists and other memory-admitted `McpTool`
+endpoints, or explicit `--report-dir`), while `structuredContent` stays
+report/progress-only.
+
 ## Discovery and visibility
 
 The registry reads endpoint metadata from Python source with the standard
@@ -141,8 +161,11 @@ schema drops it is unusable from a linked worktree.
 
 Put `booley flow` options such as `-C` before the endpoint name
 (`booley flow -C ../other drc_check`): once the CLI reaches an option it does
-not know, it stops looking for its own. An option your endpoint defines under
-the same spelling as a shared one keeps your meaning.
+not know, it stops looking for its own. On the `booley flow` CLI, an option
+your endpoint defines under the same spelling as a shared one keeps your
+meaning. Over MCP, `wait_seconds` is reserved and stripped by the server on
+memory-admitted endpoints (see [Background Jobs](#background-jobs)) and cannot
+be reused as a custom endpoint parameter.
 
 ### `BooleyFlow`
 

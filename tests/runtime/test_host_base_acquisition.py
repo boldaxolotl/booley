@@ -18,11 +18,7 @@ from tests.subprocess_budget import run_bounded_child
 
 from booley.core import timefmt
 from booley.runtime.images import host_base_acquisition as owner
-from booley.runtime.images.docker_capacity import (
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCapacityError,
-)
+from booley.runtime.images.docker_capacity import DockerCapacityError
 from booley.runtime.images.image_build_contracts import source_image_build_contracts
 from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT, LABEL_SCHEMA
 
@@ -195,26 +191,45 @@ def test_cli_reports_acquisition_result(fake, monkeypatch, capsys, case) -> None
 
 
 @pytest.mark.parametrize(
-    ("free_gib", "refused"), [(37, True), (41, False)], ids=["full 37 GiB", "full 41 GiB"]
+    ("free_gib", "refused"), [(39, True), (40, False)], ids=["below 40 GiB", "at 40 GiB"]
 )
-def test_acquire_passes_capacity_plan_to_preflight(
+def test_acquire_checks_required_capacity_floor(
     fake, tmp_path, monkeypatch, free_gib, refused
 ) -> None:
     monkeypatch.delenv(SKIP_PREFLIGHT)
     monkeypatch.setattr(
         "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=free_gib * GIB)
     )
-    replies = {"info": (0, str(tmp_path)), "system": (0, "Build Cache\t20GB\t18GB")}
-    base = DockerBuildRequest(owner.REFERENCE, owner.REFERENCE)
-    other = DockerBuildRequest("other", "other")  # a second cold build: the plan needs 40 GiB
-    plan = DockerBuildPlan((base, other))
-    fake(replies)
+    fake({"info": (0, str(tmp_path))})
 
     if refused:
-        with pytest.raises(DockerCapacityError, match="free"):
-            owner.acquire(ROOT, capacity_plan=plan)
+        with pytest.raises(DockerCapacityError, match=r"40\.0 GiB required"):
+            owner.acquire(ROOT, required_gib=40)
     else:
-        owner.acquire(ROOT, capacity_plan=plan)
+        owner.acquire(ROOT, required_gib=40)
+
+    if refused:
+        monkeypatch.setattr(
+            "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=34 * GIB)
+        )
+        with pytest.raises(DockerCapacityError, match=r"35\.0 GiB required"):
+            owner.acquire(ROOT)
+    else:
+        monkeypatch.setattr(
+            "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=10 * GIB)
+        )
+        monkeypatch.setattr(
+            sys, "argv", ["owner", "--repo", str(ROOT), "--refresh", "--required-gib", "10"]
+        )
+        assert owner.main() == 0
+        monkeypatch.setattr(
+            "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=9 * GIB)
+        )
+        assert owner.main() == 2
+        monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT), "--plan-file", "p.json"])
+        with pytest.raises(SystemExit) as caught:
+            owner.main()
+        assert caught.value.code == 2
 
 
 def test_bootstrap_and_maintenance_paths_build_the_same_base(fake, monkeypatch) -> None:

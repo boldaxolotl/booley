@@ -274,6 +274,9 @@ SYNTH_METRIC_DECLARATIONS: tuple[MetricDeclaration, ...] = (
         "cell_count", "cells", Better.LOWER, _SYNTH_COST_TIER, MetricKind.PLAIN, minimum=0
     ),
     MetricDeclaration(
+        "reg2reg_fmax_mhz", "MHz", Better.HIGHER, _SYNTH_COST_TIER, MetricKind.PLAIN, minimum=0
+    ),
+    MetricDeclaration(
         "fmax_mhz", "MHz", Better.HIGHER, _SYNTH_COST_TIER, MetricKind.PER_CLOCK, minimum=0
     ),
     MetricDeclaration(
@@ -390,7 +393,12 @@ class SynthMetrics:
         """Return this run's typed values for :data:`SYNTH_METRIC_DECLARATIONS`."""
         return metric_values(
             SYNTH_METRIC_DECLARATIONS,
-            plain={"area_um2": self.area_um2, "area_kge": self.area_kge, "cell_count": self.cells},
+            plain={
+                "area_um2": self.area_um2,
+                "area_kge": self.area_kge,
+                "cell_count": self.cells,
+                "reg2reg_fmax_mhz": self.reg2reg_fmax_mhz,
+            },
             per_clock=self.per_clock,
         )
 
@@ -1065,6 +1073,7 @@ def report_metric_values(
                 "area_um2": as_float(summary.get("area_um2")),
                 "area_kge": as_float(summary.get("area_kge")),
                 "cell_count": as_int(summary.get("cell_count")),
+                "reg2reg_fmax_mhz": as_float(summary.get("reg2reg_fmax_mhz")),
             },
             per_clock=per_clock_from_json(summary.get("per_clock")),
         )

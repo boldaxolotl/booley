@@ -22,6 +22,7 @@
 !src/booley/data/docker/codex-requirements.toml
 !src/booley/data/docker/claude-managed-settings.json
 !src/booley/data/docker/t3code-policy.json
+!src/booley/data/docker/t3code_codex_launcher.py
 !src/booley/data/docker/t3code_tool_deny_hook.py
 !src/booley/data/docker/t3code-denied-tools.txt
 !src/booley/data/docker/agent-clis-package.json

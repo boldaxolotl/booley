@@ -467,12 +467,16 @@ def test_other_unraisable_exceptions_still_fail_the_suite() -> None:
 
 
 _SQLITE_ALLOWED_FILES = frozenset(
-    {"src/booley/flows/sim/coverage_sqlite.py", "tests/flows/sim/test_coverage_sqlite.py"}
+    {
+        "src/booley/flows/sim/coverage_sqlite.py",
+        "src/booley/runtime/admission_db.py",
+        "tests/flows/sim/test_coverage_sqlite.py",
+    }
 )
 
 
 def test_booley_never_uses_sqlite() -> None:
-    """The SQLite unraisable ignore is safe only while SQLite stays confined to coverage_sqlite."""
+    """Only allowlisted modules may import ``sqlite3``; each closes connections explicitly."""
     importers = {
         path.relative_to(REPOSITORY_ROOT).as_posix()
         for root in ("src", "tests")
