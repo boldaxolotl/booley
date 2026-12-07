@@ -150,9 +150,9 @@ def _tree_report(root: Path) -> DiagnosticReport:
     )
 
 
-def _security_report(root: Path, write_scope: tuple[str, ...] = ()) -> DiagnosticReport:
+def _security_report(root: Path) -> DiagnosticReport:
     return core_tree_inspection.inspect_core_security(
-        core_tree_inspection.CoreSecurityInspectionRequest(root, write_scope)
+        core_tree_inspection.CoreSecurityInspectionRequest(root)
     )
 
 
@@ -388,41 +388,68 @@ def test_real_links_to_different_ancestors_group_by_resolved_target(tmp_path):
     )
 
 
-def test_in_scope_script_is_a_scope_advisory_warning(tmp_path):
-    """Doctor's Scope is synthetic, so a Scope-dependent violation cannot hard-fail.
-
-    Ibex's upstream ``check_tool_requirements.core`` references a script under a
-    writable directory the configured Targets never invoke; the binding check is
-    the change-specific Scope at commit time.
-    """
+def test_generator_script_passes_without_scope_advisory(tmp_path):
+    """Generator scripts do not emit ``core.security-scope-advisory`` warnings."""
     _write_core(tmp_path, _SIM_CORE_WITH_GENERATOR)
     (tmp_path / "rtl").mkdir()
-    (tmp_path / "rtl" / "check_tool_requirements.py").write_text("#!/usr/bin/env python3\n")
-
-    report = _security_report(tmp_path, ("rtl/*",))
-
-    assert not [f for f in report.findings if f.severity is Severity.FAIL]
-    (warning,) = [f for f in report.findings if f.severity is Severity.WARN]
-    assert warning.check_id == "core.security-scope-advisory"
-    assert warning.subject == "design.core:-"
-    assert "[in_scope_script]" in warning.message
-    # The advisory must say why it is not a gate, or it reads as a bug.
-    assert "at commit time" in warning.message
-
-
-def test_out_of_scope_script_passes(tmp_path):
-    _write_core(tmp_path, _SIM_CORE_WITH_GENERATOR)
-    (tmp_path / "rtl").mkdir()
-    (tmp_path / "rtl" / "check_tool_requirements.py").write_text("#!/usr/bin/env python3\n")
-    report = _security_report(tmp_path, ("tb/*",))
+    (tmp_path / "rtl" / "check_tool_requirements.py").write_text(
+        "#!/usr/bin/env python3\n", encoding="utf-8", newline="\n"
+    )
+    report = _security_report(tmp_path)
     assert not report.active_findings
+    assert not [f for f in report.findings if f.check_id == "core.security-scope-advisory"]
     assert _rows(report, Severity.PASS) == [
-        ".core security validation passed (no fpga hooks / expr-params / in-scope scripts)"
+        ".core security validation passed (no fpga hooks / expr-params)"
+    ]
+
+
+def test_security_audit_scope_and_no_seeds_fallback(tmp_path):
+    """``audit_scope`` excludes unreachable cores while no-seeds audits every core."""
+    _write_core(
+        tmp_path,
+        """\
+CAPI=2:
+name: ::library_only:0
+parameters:
+  width:
+    datatype: expression
+    paramtype: vlogparam
+targets:
+  default: {}
+""",
+        name="library_only.core",
+    )
+    # No selectable Targets -> core_closure(()) is None -> fallback audits every core.
+    (failure,) = _security_report(tmp_path).active_findings
+    assert failure.severity is Severity.FAIL
+    assert failure.message.startswith(".core security [expr_param] library_only.core:")
+
+    # Once a clean selectable Target exists, audit_scope restricts validation to its closure.
+    _write_core(
+        tmp_path,
+        """\
+CAPI=2:
+name: ::top:0
+filesets:
+  rtl: {files: [rtl/dut.sv]}
+targets:
+  sim:
+    flow: sim
+    flow_options: {tool: verilator}
+    filesets: [rtl]
+    toplevel: dut
+""",
+        name="top.core",
+    )
+    scoped_report = _security_report(tmp_path)
+    assert not scoped_report.active_findings
+    assert _rows(scoped_report, Severity.PASS) == [
+        ".core security validation passed (no fpga hooks / expr-params)"
     ]
 
 
 def test_expression_parameter_fails_security(tmp_path):
-    """Scope-independent violations are properties of the .core itself."""
+    """Expression-typed parameters fail structural .core security validation."""
     _write_core(tmp_path, _EXPRESSION_PARAMETER_CORE)
     (failure,) = _security_report(tmp_path).active_findings
     assert failure.severity is Severity.FAIL
