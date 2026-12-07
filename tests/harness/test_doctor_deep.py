@@ -27,6 +27,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from tests.architecture.import_graph import analyze_imports
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
+from tests.fake_docker_executable import install_fake_docker
 from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_run_support import run_doctor, runtime_setup, script_flow
 from tests.sandbox_venue_fake import place
@@ -612,24 +613,22 @@ def test_observe_sandbox_identity_probes_and_validates_bounds(tmp_path, monkeypa
 
 
 _DECOUPLED_SESSION_UP_PROBE = """
-import argparse, os, subprocess, sys
+import argparse, sys
 from pathlib import Path
-from booley.runtime import platform_paths, session_runtime
+from booley.runtime import session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.sandbox_venue_fake import place_child
 
 project_root = Path(sys.argv[1])
-image_id = sys.argv[2]
 place_child(RuntimeLocation.HOST)
+# Sandbox start needs a full issued container lifecycle; FakeDocker on PATH guards every CLI call.
 session_runtime.ensure = lambda *_a, **_kw: session_runtime.EnsureResult("sandbox", True)
-platform_paths.run_captured_bounded = (
-    lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, f"{image_id}\\nvalidated\\n", "")
-)
 
 from booley.harness import booley as cli
 
 assert "booley.harness.doctor_deep" not in sys.modules
 assert "booley.harness.doctor" not in sys.modules
+# Private: main() resolves host Session context through Docker first; enter the session step directly.
 code = cli._session_up(argparse.Namespace(), project_root)
 assert code == 0
 assert "booley.harness.doctor_deep" in sys.modules
@@ -637,7 +636,7 @@ assert "booley.harness.doctor" not in sys.modules
 """
 
 
-def test_doctor_deep_is_decoupled_from_doctor_module(tmp_path):
+def test_doctor_deep_is_decoupled_from_doctor_module(tmp_path, monkeypatch):
     """`doctor_deep` does not depend on `doctor`, and `session up` does not import `doctor`."""
     assert not hasattr(doctor, "observe_deep_status")
     assert not hasattr(doctor, "_observe_sandbox_identity")
@@ -660,12 +659,13 @@ def test_doctor_deep_is_decoupled_from_doctor_module(tmp_path):
     project_booley.mkdir(parents=True)
     assert deep.record_deep_attempt(project_booley, _record(version="validated"))
 
+    install_fake_docker(tmp_path / "bin", monkeypatch, {"exec": (0, f"{IMAGE}\nvalidated")})
     env = {k: v for k, v in os.environ.items() if k != "BOOLEY_DIR"}
     env["HOME"] = str(tmp_path / "home")
     env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg")
     env["PYTHONPATH"] = os.pathsep.join(sys.path)
     result = run_bounded_child(
-        [sys.executable, "-c", _DECOUPLED_SESSION_UP_PROBE, str(project_root), IMAGE],
+        [sys.executable, "-c", _DECOUPLED_SESSION_UP_PROBE, str(project_root)],
         env=env,
         cwd=project_root,
     )
@@ -724,6 +724,8 @@ def test_session_up_deep_notice_uses_extracted_probe(
     fake = GitCommandFake.install(monkeypatch)
     fake.others = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout, "")
 
+    # Private: main() resolves host Session context through Docker first, so enter the session step
+    # directly, as tests/harness/test_booley.py and tests/harness/test_doctor_deep_execution.py do.
     assert cli._session_up(argparse.Namespace(), tmp_path) == 0
 
     assert expected_line in capsys.readouterr().out.splitlines()
