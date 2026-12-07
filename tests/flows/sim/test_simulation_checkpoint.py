@@ -340,8 +340,6 @@ def test_dashboard_complete_remains_false_until_final_publication(tmp_path: Path
 
 def test_checkpoint_fault_injection_before_and_after_atomic_replacement(tmp_path: Path) -> None:
     """AC4: Interruption before or after atomic checkpoint replacement leaves a valid checkpoint and resumes."""
-    from booley.flows.sim.record import recover_simulation_checkpoint
-
     for boundary in ("before:simulation_checkpoint", "after:simulation_checkpoint"):
         for hit_on in (1, 2):  # 1 = record_active_attempt, 2 = record_result
             root = tmp_path / f"{boundary.replace(':', '_')}_{hit_on}"
@@ -354,6 +352,7 @@ def test_checkpoint_fault_injection_before_and_after_atomic_replacement(tmp_path
             req = _req(checkout, inv, manifest)
             rec.publish_new(req)
             assert sim_json.is_file(), "initial simulation.json checkpoint must exist"
+            from booley.flows.sim.record import recover_simulation_checkpoint
             seen = 0
 
             def crash_at(name: str, expected: str = boundary, target: int = hit_on) -> None:
