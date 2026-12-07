@@ -122,19 +122,6 @@ def _container(image: str, root: Path, mounts: dict[str, Path], script: str):
     )
 
 
-# Current images resolve the alias bind canonically; reproduce metadata written
-# by the retired directory layout without introducing a legacy image producer.
-_LEGACY_RELATIVE_METADATA = """
-from pathlib import Path
-checkout = Path('/work/.booley/worktrees/demo')
-metadata = Path('/work/.git/worktrees/demo')
-subprocess.run(['git', '-C', '/work', 'config', 'core.repositoryformatversion', '1'], check=True)
-subprocess.run(['git', '-C', '/work', 'config', 'extensions.relativeWorktrees', 'true'], check=True)
-(checkout / '.git').write_text('gitdir: ../../../work/.git/worktrees/demo\\n')
-(metadata / 'gitdir').write_text('../../../../former-mount/worktrees/demo/.git\\n')
-"""
-
-
 @pytest.mark.slow
 def test_canonical_mount_pins_state_and_preserves_discovery_boundary(tmp_path: Path, docker_image):
     root, state = _repository(tmp_path)

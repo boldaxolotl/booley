@@ -115,5 +115,4 @@ to simplify, not to copy.
 | `booley session` CLI host gates (`cli._enforce_runtime_location`, `cli._host_install_authority_error`, `cli.runtime_context.ensure_proxy_env`) | [tests/harness/session_support.py](../../tests/harness/session_support.py) | `isolate_session_cli` | patch |  |
 | Feature Flag registry (`feature_flags.FEATURE_FLAGS`) | [tests/conftest.py](../../tests/conftest.py) | `feature_flags` | patch |  |
 | Host inspection (`host_diagnostics.inspect_host`) | [tests/harness/doctor_host_support.py](../../tests/harness/doctor_host_support.py) | `hide_container_cli` | patch |  |
-| Sandbox mount point (`sandbox_layout.BOOLEY_DIR_TARGET`) | [tests/mount_change_support.py](../../tests/mount_change_support.py) | `simulate_mount_change` | patch |  |
 | Runtime spec validator prefix (`runtime_spec._validator_prefix_anchors`) | [tests/session_issuance_support.py](../../tests/session_issuance_support.py) | `install_trusted_validator` | patch |  |

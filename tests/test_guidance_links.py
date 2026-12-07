@@ -186,40 +186,23 @@ def test_git_info_exclude_gains_each_link_once(tmp_path: Path):
     assert lines.count("/AGENTS.md") == lines.count("/CLAUDE.md") == 1
 
 
-@pytest.mark.parametrize("recorded_in", ["mount-history", "issued-spec"])
-def test_repairs_a_dangling_link_through_a_recorded_former_mount(tmp_path: Path, recorded_in):
-    """The F-13 breakage: a link left pointing through a former Sandbox mount."""
+@pytest.mark.parametrize(
+    ("target_name", "write_spec"),
+    [
+        pytest.param("temporarily-unmounted", False, id="unrelated"),
+        pytest.param("former-mount", True, id="previous-spec"),
+    ],
+)
+def test_preserves_an_unrelated_dangling_link(tmp_path: Path, target_name: str, write_spec: bool):
     project_root, booley_dir, _canon = _make_project(tmp_path)
-    if recorded_in == "mount-history":
-        history = booley_dir / ".runtime" / "sandbox-mounts.json"
-        history.parent.mkdir()
-        history.write_text(json.dumps({"schema": 1, "mounts": ["/former-mount"]}))
-    else:
+    if write_spec:
         spec = devcontainer_path(project_root)
         spec.parent.mkdir(parents=True)
-        spec.write_text(json.dumps({"remoteEnv": {"BOOLEY_DIR": "/former-mount"}}))
+        spec.write_text(
+            json.dumps({"remoteEnv": {"BOOLEY_DIR": f"/{target_name}"}}), encoding="utf-8"
+        )
     link = project_root / "AGENTS.md"
-    symlink_or_skip(link, Path("..") / "former-mount" / CANON_NAME)
-
-    assert not link.exists()  # dangling, as seen from the host
-    ensure_guidance_links(project_root, booley_dir)
-    assert link.read_text(encoding="utf-8") == "# AGENTS\n"
-
-
-def test_reports_an_unreadable_mount_history_as_an_os_error(tmp_path: Path):
-    project_root, booley_dir, _canon = _make_project(tmp_path)
-    history = booley_dir / ".runtime" / "sandbox-mounts.json"
-    history.parent.mkdir()
-    history.write_text("not json", encoding="utf-8")
-
-    with pytest.raises(OSError, match="malformed mount history"):
-        ensure_guidance_links(project_root, booley_dir)
-
-
-def test_preserves_an_unrelated_dangling_link(tmp_path: Path):
-    project_root, booley_dir, _canon = _make_project(tmp_path)
-    link = project_root / "AGENTS.md"
-    symlink_or_skip(link, Path("..") / "temporarily-unmounted" / CANON_NAME)
+    symlink_or_skip(link, Path("..") / target_name / CANON_NAME)
     original = link.readlink()
 
     with pytest.raises(OSError, match="foreign untracked guidance entry"):
