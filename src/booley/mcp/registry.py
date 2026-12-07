@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.mcp.endpoint_config import endpoint_is_enabled, parse_specialist_config
 
 logger = logging.getLogger(__name__)
@@ -51,7 +51,7 @@ _ENDPOINT_BASE_NAMES = _FLOW_BASE_NAMES | {"McpTool", "Specialist"}
 def selected_directory() -> Path | None:
     """Preserve built-in-only startup when no Project has been selected."""
     try:
-        return resolve_booley_dir()
+        return BooleyPaths.from_ambient().checkout_dir
     except FileNotFoundError:
         return None
 

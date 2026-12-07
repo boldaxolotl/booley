@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 
 logger = logging.getLogger(__name__)
 
@@ -32,9 +32,8 @@ def validate_custom_endpoints(project_root: Path) -> list[SkippedEndpoint]:
     """
     from booley.mcp.registry import discover_mcp_tools
 
-    # --- Load endpoint config ---
     specialist_config, flow_config = _load_endpoint_config(project_root)
-    custom_mcp_tools_dir = resolve_checkout_booley_dir(project_root) / "mcp_tools"
+    custom_mcp_tools_dir = BooleyPaths.for_checkout(project_root).checkout_dir / "mcp_tools"
     # --- Per-endpoint validation (warn + skip on error) ---
     if not custom_mcp_tools_dir.is_dir():
         return []
@@ -118,7 +117,7 @@ def _load_endpoint_config(project_root: Path) -> tuple[dict[str, Any], dict[str,
     """Load the ``[specialists]`` and ``[flows]`` sections from booley.toml."""
     from booley.mcp.endpoint_config import read_endpoint_config
 
-    toml_path = resolve_checkout_booley_dir(project_root) / "booley.toml"
+    toml_path = BooleyPaths.for_checkout(project_root).checkout_dir / "booley.toml"
     return read_endpoint_config(toml_path)
 
 

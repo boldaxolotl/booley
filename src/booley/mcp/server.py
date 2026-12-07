@@ -51,7 +51,7 @@ from mcp.types import Tool as McpSdkTool
 
 from booley import __version__
 from booley.config.feature_flags import FeatureConfigError
-from booley.core.booley_dir import resolve_booley_dir, resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.sandbox_layout import canonical_project_alias_path
@@ -374,8 +374,7 @@ def _validate_project_boundary(project_dir: Path | None) -> None:
     """Re-check Project selection and retired custom-tool directory on requests."""
     if project_dir is None:
         return
-    resolve_booley_dir()
-    custom_directory(project_dir)
+    custom_directory(BooleyPaths.from_ambient().checkout_dir)
 
 
 def _build_sdk_server(
@@ -452,8 +451,10 @@ def _job_logs_dir() -> Path | None:
     and CWD; ``None`` means there is no Project or no usable Booley Directory.
     """
     try:
-        selected = resolve_booley_dir()
-        booley_dir = canonical_project_alias_path(resolve_common_booley_dir())
+        paths = BooleyPaths.from_ambient()
+        selected = paths.checkout_dir
+        common = paths.common_dir
+        booley_dir = canonical_project_alias_path(common)
     except (FileNotFoundError, SourceCheckoutProjectError):
         return None
     except (OSError, ValueError, RuntimeError) as exc:
@@ -462,7 +463,7 @@ def _job_logs_dir() -> Path | None:
     if not booley_dir.is_dir():
         return None
     session_id = _protocol_handlers.interactive_session_id()
-    if selected.resolve() != resolve_common_booley_dir().resolve():
+    if selected.resolve() != common.resolve():
         # Host servers of different checkouts share a hostname: keep their Job
         # records, reports and Specialist sessions apart in the shared directory.
         session_id += "-" + hashlib.sha256(str(selected.resolve()).encode()).hexdigest()[:8]

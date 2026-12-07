@@ -20,7 +20,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime import job_records
 from booley.runtime.execution_records import (
@@ -83,7 +83,7 @@ def _release_token() -> str | None:
     except ValueError:
         return None
     try:
-        booley_dir = resolve_booley_dir()
+        booley_dir = BooleyPaths.from_ambient().common_dir
     except (RuntimeError, ValueError) as exc:
         raise OSError(f"cannot resolve the Booley directory for execution {execution_id}") from exc
     owner = verify_inherited_execution_id(
