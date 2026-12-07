@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import os
 import sqlite3
@@ -12,6 +11,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -23,8 +23,8 @@ from booley.flows.sim.coverage_json import content_digest, freeze_coverage_mappi
 from booley.flows.sim.coverage_policy import (
     CoverageCriterion,
     CoverageThreshold,
+    WaiverSet,
     evaluate_coverage_record,
-    score_thresholds,
 )
 from booley.flows.sim.coverage_record import (
     CoverageCapability,
@@ -50,6 +50,7 @@ from booley.flows.sim.coverage_waivers import (
     CoverageWaiverConfig,
     load_approved_waiver_set,
 )
+from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.coverage_scale_fixture import scale_coverage_record
 from tests.flows.sim.test_coverage_point_query import _INVALID_QUERY_CASES
@@ -65,11 +66,7 @@ _CRIT50 = CoverageCriterion(_TARGET, (CoverageThreshold("line", Fraction(50)),),
 _SE, _VE = CoverageRecordStoreError, CoverageRecordValidationError
 
 
-def _sq() -> Any:
-    return importlib.import_module("booley.flows.sim.coverage_sqlite")
-
-
-def _ew(tmp_path: Path) -> Any:
+def _ew(tmp_path: Path) -> WaiverSet:
     er, ed = tmp_path / "_er", tmp_path / "_ed"
     er.mkdir(exist_ok=True)
     ed.mkdir(exist_ok=True)
@@ -249,7 +246,8 @@ def _sql(cjson: Path, stmt: str) -> None:
 
 
 def test_sqlite_schema_stores_lossless_points_waivers_staleness_and_gaps(tmp_path: Path) -> None:
-    sq = _sq()
+    from booley.flows.sim import coverage_sqlite as sq
+
     record, _ = _rich(tmp_path / "fixture")
     out = tmp_path / "published"
     paths = sq.publish_coverage_sqlite_record(out, record)
@@ -291,6 +289,7 @@ def test_sqlite_schema_stores_lossless_points_waivers_staleness_and_gaps(tmp_pat
         loaded = [item.point for item in query.points(limit=100).items]
         assert loaded == sorted(record.points, key=lambda p: p.id)
         for pt in loaded:
+            assert isinstance(pt.hits_by_run, MappingProxyType)
             if pt.disposition["kind"] == "waived":
                 assert "justification" not in pt.disposition
                 assert isinstance(pt.disposition["provenance"], Mapping)
@@ -298,9 +297,29 @@ def test_sqlite_schema_stores_lossless_points_waivers_staleness_and_gaps(tmp_pat
 
     with pytest.raises(_SE, match="cannot replace"):
         sq.publish_coverage_sqlite_record(out, record)
-    bad = replace(record, points=(replace(record.points[0], hits_by_run={"run:reset": True}),))
-    with pytest.raises(_SE, match="COV_POINT_FORMAT"):
-        sq.write_coverage_sqlite(tmp_path / "bad.sqlite", bad)
+    for idx, bad_pt in enumerate(
+        (
+            replace(record.points[0], hits_by_run={"run:reset": True}),
+            replace(record.points[0], hits_by_run={"run:reset": 2**63}),
+            replace(record.points[0], id="CP1:abc"),
+            replace(record.points[0], id="cp1:"),
+            replace(record.points[0], id="cp1:bad!"),
+            replace(
+                record.points[0],
+                identity=replace(record.points[0].identity, subject=MappingProxyType({})),
+            ),
+            replace(
+                record.points[0],
+                identity=replace(
+                    record.points[0].identity, subject=MappingProxyType({"v": float("nan")})
+                ),
+            ),
+        )
+    ):
+        with pytest.raises(_SE, match="COV_POINT_FORMAT"):
+            sq.write_coverage_sqlite(
+                tmp_path / f"bad_{idx}.sqlite", replace(record, points=(bad_pt,))
+            )
     huge = CoverageFinding("warning", "BIG", "/x", "x" * (MAX_MANIFEST_BYTES + 16))
     rb = tmp_path / "rollback"
     with pytest.raises(_SE, match="COV_MANIFEST_LIMIT"):
@@ -316,7 +335,8 @@ def _refused(
     exc: type[Exception],
     code: str,
 ) -> None:
-    sq = _sq()
+    from booley.flows.sim import coverage_sqlite as sq
+
     paths = sq.publish_coverage_sqlite_record(tmp / name, rec)
     fn(paths.coverage_record)
     with pytest.raises(exc, match=code):
@@ -387,16 +407,60 @@ def _check_tampers(tmp: Path, rec: CoverageRecord, rich: CoverageRecord) -> None
             _VE,
             "COV_SCORED_POINT_OUTSIDE_RTL",
         ),
+        (
+            "wex",
+            rich,
+            "UPDATE points SET disposition_extra_json='{\"note\":1}' WHERE disposition_kind='waived';",
+            _SE,
+            "COV_POINT_FORMAT",
+        ),
     )
     for name, r, stmt, exc, code in sql_cases:
         _refused(tmp, name, r, lambda p, s=stmt: _sql(p, s), exc, code)
     assert not (tmp / "wal" / "coverage.sqlite-shm").exists()
+    _check_query_tampers(tmp, rec, rich)
+
+
+def _check_query_tampers(tmp: Path, rec: CoverageRecord, rich: CoverageRecord) -> None:
+    from booley.flows.sim import coverage_sqlite as sq
+
+    for name, r, stmt in (
+        ("bad_json", rec, "UPDATE points SET subject_json='not-json' WHERE ordinal=1;"),
+        ("nan_json", rec, "UPDATE points SET subject_json='{\"x\":NaN}' WHERE ordinal=1;"),
+        ("empty_sub", rec, "UPDATE points SET subject_json='{}' WHERE ordinal=1;"),
+        (
+            "col_disp",
+            rec,
+            'UPDATE points SET disposition_extra_json=\'{"kind":"waived"}\' WHERE ordinal=1;',
+        ),
+        (
+            "col_col",
+            rec,
+            'UPDATE points SET collector_extra_json=\'{"record_type":"x"}\' WHERE ordinal=1;',
+        ),
+        ("col_waiv", rich, 'UPDATE point_waivers SET extra_json=\'{"waiver_file":"evil"}\';'),
+    ):
+        paths = sq.publish_coverage_sqlite_record(tmp / name, r)
+        _sql(paths.coverage_record, stmt)
+        with (
+            sq.open_coverage_sqlite_query(paths.coverage_record) as q,
+            pytest.raises(_SE, match="COV_POINT_FORMAT"),
+        ):
+            q.points(limit=100)
+        paths.points.unlink()
+    retired = tmp / "inv" / "targets" / "sim_counter" / "coverage.json"
+    retired.parent.mkdir(parents=True)
+    retired.write_bytes(b'{"$schema":"booley.coverage-campaign/v5"}\n')
+    with pytest.raises(UnsupportedSimulationRecordFormatError):
+        sq.open_coverage_sqlite_query(retired)
 
 
 def test_sqlite_validation_and_single_rescoring_semantics(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    sq, ew = _sq(), _ew(tmp_path)
+    from booley.flows.sim import coverage_sqlite as sq
+
+    ew = _ew(tmp_path)
     p1, p2, p3 = (
         _pt("rtl/counter.sv", 1, hits={"run:reset": 1}),
         _pt("rtl/counter.sv", 2),
@@ -412,28 +476,18 @@ def test_sqlite_validation_and_single_rescoring_semantics(
         ),
     )
 
-    calls = 0
-
-    def _count(*a: Any, **kw: Any) -> Any:
-        nonlocal calls
-        calls += 1
-        return score_thresholds(*a, **kw)
-
-    monkeypatch.setattr(
-        sq, "score_thresholds", _count
-    )  # boundary: observe single re-scoring invocation at policy seam
     monkeypatch.chdir(tmp_path)
-    with sq.open_coverage_sqlite_query(Path("rel/coverage.json")) as q:
-        assert (
-            calls == 1
-            and q.metadata.evaluation["status"] == "pass"
-            and q.metadata.rollups[0].percent == 33.33
-        )
+    with sq.open_coverage_sqlite_query(Path("rel/coverage.json"), expected_target=_TARGET) as q:
+        meta = q.metadata
+        assert meta.evaluation["status"] == "pass" and meta.rollups[0].percent == 33.33
         q.overview()
         q.points(limit=10)
         q.source([p1.id], None)
         q.zero_point_sources()
-        assert calls == 1
+        assert q.metadata is meta
+    for bad_target in (DurableTargetIdentity("other:target"), DurableTargetIdentity("")):
+        with pytest.raises(_VE, match="COV_TARGET_MISMATCH"):
+            sq.open_coverage_sqlite_query(Path("rel/coverage.json"), expected_target=bad_target)
 
     for name, n, h, thr, exp in (
         ("e23", 3, 2, Fraction("66.67"), "fail"),
@@ -487,7 +541,8 @@ def test_sqlite_validation_and_single_rescoring_semantics(
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows symlink setup requires host privileges")
 def test_sqlite_rejects_symlink_paths_on_posix(tmp_path: Path) -> None:
-    sq = _sq()
+    from booley.flows.sim import coverage_sqlite as sq
+
     paths = sq.publish_coverage_sqlite_record(
         tmp_path / "real", _rec((_pt("rtl/counter.sv", 1),), rtl=("rtl/counter.sv",))
     )
@@ -543,7 +598,8 @@ def _parity_case(tmp_path: Path, name: str) -> tuple[CoverageRecord, CoverageSou
 def test_sqlite_and_gzip_format_parity_across_all_views_and_evidence_session(
     tmp_path: Path, fixture_name: str
 ) -> None:
-    sq = _sq()
+    from booley.flows.sim import coverage_sqlite as sq
+
     record, sources = _parity_case(tmp_path, fixture_name)
     gz_p = publish_coverage_record(tmp_path / f"gz_{fixture_name}", record)
     sq_p = sq.publish_coverage_sqlite_record(tmp_path / f"sq_{fixture_name}", record)
@@ -611,10 +667,31 @@ def test_sqlite_and_gzip_format_parity_across_all_views_and_evidence_session(
     assert sq_q.metadata.coverage_record_id == record.coverage_record_id
     with pytest.raises(cpq.CoveragePointQueryError, match="closed"):
         sq_q.points()
+    if fixture_name == "not_requested":
+        _check_unsorted_subject_listing_parity(tmp_path)
+
+
+def _check_unsorted_subject_listing_parity(tmp_path: Path) -> None:
+    from booley.flows.sim import coverage_sqlite as sq
+
+    p1 = _pt("rtl/counter.sv", 2, subj={"z": [1, 2], "a": [3, 4]})
+    p2 = _pt("rtl/counter.sv", 2, subj={"z": [0], "a": [9]})
+    raw_p1 = replace(p1, identity=replace(p1.identity, subject={"z": [1, 2], "a": [3, 4]}))
+    raw_p2 = replace(p2, identity=replace(p2.identity, subject={"z": [0], "a": [9]}))
+    unsorted = _rec((raw_p1, raw_p2), rtl=("rtl/counter.sv",))
+    gz_u = publish_coverage_record(tmp_path / "gz_unsorted", unsorted)
+    sq_u = sq.publish_coverage_sqlite_record(tmp_path / "sq_unsorted", unsorted)
+    lu = load_coverage_record(gz_u.coverage_record)
+    with (
+        cpq.coverage_point_query_from_record(lu.coverage_record, summary=lu.summary) as gu,
+        sq.open_coverage_sqlite_query(sq_u.coverage_record) as su,
+    ):
+        assert su.points(order="listing", limit=10) == gu.points(order="listing", limit=10)
 
 
 def test_sqlite_large_record_query_latency_benchmark(tmp_path: Path) -> None:
-    sq = _sq()
+    from booley.flows.sim import coverage_sqlite as sq
+
     base = scale_coverage_record(20_000)
     rtl = [
         {"path": "rtl/counter.sv", "sha256": f"sha256:{'6' * 64}"},

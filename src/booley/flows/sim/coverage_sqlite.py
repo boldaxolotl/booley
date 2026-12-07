@@ -10,7 +10,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType, TracebackType
-from typing import Self, TypeAlias
+from typing import NoReturn, Self, TypeAlias
 
 from booley.core.atomic_files import STAGED_SUFFIX, atomic_write_once
 from booley.core.boundary import (
@@ -29,6 +29,7 @@ from booley.runtime.regular_file import open_regular_nofollow
 from .coverage_analysis_input import CoverageSourceClosure
 from .coverage_json import (
     MANIFEST_JSON,
+    SQLITE_TEXT_JSON,
     content_digest,
     coverage_mapping_document,
     freeze_coverage_mapping,
@@ -45,7 +46,6 @@ from .coverage_point_query import (
     IndexedCoveragePoint,
     ZeroPointSourcesPage,
     build_source_excerpt,
-    coverage_point_detail,
     validate_point_query_filters,
     validate_query_int_range,
     validate_query_point_ids,
@@ -81,6 +81,7 @@ SQLITE_POINT_STORE_NAME = "coverage.sqlite"
 SQLITE_APPLICATION_ID = 0x424F4356  # "BOCV"
 SQLITE_SCHEMA_VERSION = 1
 
+_MAX_SQLITE_INT = (1 << 63) - 1
 _C = COVERAGE_POINT_QUERY_CONTRACT
 _ROLLUP_METRICS = ("line", "branch", "expression", "toggle", "cover_property")
 _MANIFEST_FIELDS = frozenset(
@@ -112,7 +113,9 @@ _TABLE_DDL: dict[str, str] = {
     "points": (
         "CREATE TABLE points ("
         "ordinal INTEGER PRIMARY KEY, "
-        "point_id TEXT NOT NULL UNIQUE CHECK (point_id LIKE 'cp1:%'), "
+        "point_id TEXT NOT NULL UNIQUE CHECK ("
+        "substr(point_id, 1, 4) = 'cp1:' AND length(point_id) > 4 "
+        "AND substr(point_id, 5) NOT GLOB '*[^A-Za-z0-9_-]*'), "
         "metric TEXT NOT NULL, source TEXT NOT NULL, "
         "start_line INTEGER NOT NULL CHECK (start_line > 0), "
         "start_column INTEGER NOT NULL CHECK (start_column > 0), "
@@ -186,15 +189,31 @@ class CoverageSqliteReference:
     point_count: int
 
 
+def _reject_non_finite_json(token: str) -> NoReturn:
+    raise ValueError(f"Non-finite JSON constant: {token}")
+
+
 def _dump_json(value: Mapping[str, object]) -> str:
-    return json.dumps(
-        coverage_mapping_document(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    )
+    return SQLITE_TEXT_JSON.encode(coverage_mapping_document(value)).decode("utf-8")
 
 
 def _load_json_dict(raw: str) -> dict[str, object]:
-    parsed: object = json.loads(raw)
-    return dict(require_dict(parsed))
+    try:
+        parsed: object = json.loads(raw, parse_constant=_reject_non_finite_json)
+        return dict(require_dict(parsed))
+    except (ValueError, BoundaryError) as exc:
+        raise CoverageRecordStoreError(
+            "COV_POINT_FORMAT", f"Malformed SQLite JSON column: {exc}"
+        ) from exc
+
+
+def _load_extra_dict(raw: str, reserved: frozenset[str]) -> dict[str, object]:
+    extra = _load_json_dict(raw)
+    if reserved.intersection(extra):
+        raise CoverageRecordStoreError(
+            "COV_POINT_FORMAT", "SQLite extra JSON column collides with authoritative column"
+        )
+    return extra
 
 
 def _canonical_path(path: Path) -> Path:
@@ -238,21 +257,29 @@ def _pack_waiver(ordinal: int, disp: Mapping[str, object]) -> tuple[object, ...]
     return (ordinal, w_file, w_fp, reason, just, prov_json, _dump_json(extra) if extra else None)
 
 
+def _require_positive_sqlite_int(value: object, *, field: str) -> int:
+    n = require_int(value, field=field)
+    if n <= 0 or n > _MAX_SQLITE_INT:
+        raise BoundaryError(f"{field} must be between 1 and {_MAX_SQLITE_INT}")
+    return n
+
+
 def _pack_one_point(
     ordinal: int, pt: CoveragePoint
 ) -> tuple[tuple[object, ...], tuple[object, ...] | None, list[tuple[int, str, int]]]:
     loc = pt.identity.location
-    start, end = require_dict(loc["start"], field="start"), require_dict(loc["end"], field="end")
-    sl, sc = (
-        require_int(start["line"], field="start.line"),
-        require_int(start["column"], field="start.column"),
+    start, end = (
+        require_dict(loc.get("start"), field="start"),
+        require_dict(loc.get("end"), field="end"),
     )
-    el, ec = (
-        require_int(end["line"], field="end.line"),
-        require_int(end["column"], field="end.column"),
-    )
-    if sl <= 0 or sc <= 0 or el <= 0 or ec <= 0:
-        raise BoundaryError("source span must be positive")
+    sl = _require_positive_sqlite_int(start.get("line"), field="start.line")
+    sc = _require_positive_sqlite_int(start.get("column"), field="start.column")
+    el = _require_positive_sqlite_int(end.get("line"), field="end.line")
+    ec = _require_positive_sqlite_int(end.get("column"), field="end.column")
+    subject = freeze_coverage_mapping(pt.identity.subject)
+    if not subject:
+        raise BoundaryError("subject must be non-empty")
+    detail = str(next(iter(subject.values()))) or "-"
     col = pt.identity.collector
     col_extra = {k: v for k, v in col.items() if k not in {"record_type", "native_key"}}
     kind = require_str(pt.disposition, "kind")
@@ -268,20 +295,18 @@ def _pack_one_point(
         el,
         ec,
         pt.identity.hierarchy,
-        coverage_point_detail(pt),
-        _dump_json(pt.identity.subject),
+        detail,
+        _dump_json(subject),
         require_str(col, "record_type"),
         require_str(col, "native_key"),
         _dump_json(col_extra) if col_extra else None,
         kind,
         _dump_json(extra) if extra else None,
     )
-    hits: list[tuple[int, str, int]] = []
-    for run_id, count in sorted(pt.hits_by_run.items()):
-        n = require_int(count, field="hits")
-        if n <= 0:
-            raise BoundaryError("hits must be positive")
-        hits.append((ordinal, run_id, n))
+    hits = [
+        (ordinal, run_id, _require_positive_sqlite_int(count, field="hits"))
+        for run_id, count in sorted(pt.hits_by_run.items())
+    ]
     return row, waiver, hits
 
 
@@ -351,7 +376,7 @@ def write_coverage_sqlite(path: Path, coverage_record: CoverageRecord) -> Covera
     try:
         try:
             _build_sqlite_file(staged, coverage_record)
-        except (sqlite3.Error, BoundaryError, ValueError) as exc:
+        except (sqlite3.Error, BoundaryError, ValueError, TypeError, OverflowError) as exc:
             raise CoverageRecordStoreError("COV_POINT_FORMAT", str(exc)) from exc
         durable_in_place(staged)
         digest, size = file_sha256_and_size(staged)
@@ -460,37 +485,48 @@ def _decode_sqlite_ref(value: object) -> CoverageSqliteReference:
     return CoverageSqliteReference(path, SQLITE_POINT_STORE_SCHEMA, sha256, size, count)
 
 
-def _read_and_validate_manifest(
-    path: Path, expected_target: DurableTargetIdentity | None
-) -> tuple[bytes, dict[str, object], CoverageSqliteReference, CoverageRecord]:
+def _check_retired_schema(path: Path, schema: object) -> None:
     from booley.flows.sim.record.codec import (
         UnsupportedSimulationRecordFormatError,
         raise_if_retired_schema,
     )
 
-    with os.fdopen(_open_regular(path), "rb") as stream:
-        raw = stream.read(MAX_MANIFEST_BYTES + 1)
+    try:
+        raise_if_retired_schema(schema)
+    except UnsupportedSimulationRecordFormatError as exc:
+        parents = path.parents
+        inv = next(
+            (
+                parents[d + 1]
+                for d in (1, 7)
+                if len(parents) > d + 1 and parents[d].name == "targets"
+            ),
+            None,
+        )
+        raise (exc if inv is None else exc.located(inv)) from None
+
+
+def _read_and_validate_manifest(
+    path: Path, expected_target: DurableTargetIdentity | None
+) -> tuple[bytes, dict[str, object], CoverageSqliteReference, CoverageRecord]:
+    from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
+
+    try:
+        with os.fdopen(_open_regular(path), "rb") as stream:
+            raw = stream.read(MAX_MANIFEST_BYTES + 1)
+    except OSError as exc:
+        raise CoverageRecordStoreError(
+            "COV_PATH_UNSAFE", f"Cannot read Coverage Record manifest: {path}"
+        ) from exc
     if len(raw) > MAX_MANIFEST_BYTES:
         raise CoverageRecordStoreError(
             "COV_MANIFEST_LIMIT", "Coverage Record manifest exceeds its size limit"
         )
     try:
-        parsed: object = json.loads(raw)
+        parsed: object = json.loads(raw, parse_constant=_reject_non_finite_json)
         doc = dict(require_dict(parsed))
         schema = doc.get("$schema")
-        try:
-            raise_if_retired_schema(schema)
-        except UnsupportedSimulationRecordFormatError as exc:
-            parents = path.parents
-            inv = next(
-                (
-                    parents[d + 1]
-                    for d in (1, 7)
-                    if len(parents) > d + 1 and parents[d].name == "targets"
-                ),
-                None,
-            )
-            raise (exc if inv is None else exc.located(inv)) from None
+        _check_retired_schema(path, schema)
         if schema != COVERAGE_RECORD_SCHEMA:
             raise CoverageRecordStoreError(
                 "COV_SCHEMA_VERSION_UNSUPPORTED", f"Unsupported schema: {schema}"
@@ -500,11 +536,19 @@ def _read_and_validate_manifest(
                 "COV_MANIFEST_FORMAT", "Malformed Coverage Record manifest"
             )
         ref = _decode_sqlite_ref(doc["point_store"])
-        target = expected_target or DurableTargetIdentity(
-            require_str(require_dict(doc.get("target"), field="target"), "identity")
+        target = (
+            DurableTargetIdentity(
+                require_str(require_dict(doc.get("target"), field="target"), "identity")
+            )
+            if expected_target is None
+            else expected_target
         )
         return raw, doc, ref, decode_manifest(doc, [], target)
-    except (CoverageRecordValidationError, CoverageRecordStoreError):
+    except (
+        CoverageRecordValidationError,
+        CoverageRecordStoreError,
+        UnsupportedSimulationRecordFormatError,
+    ):
         raise
     except (ValueError, UnicodeError, BoundaryError) as exc:
         raise CoverageRecordStoreError(
@@ -517,11 +561,22 @@ def _authenticate_sqlite_file(sqlite_path: Path, ref: CoverageSqliteReference) -
         raise CoverageRecordStoreError(
             "COV_PATH_UNSAFE", f"SQLite store path contains a link: {sqlite_path}"
         )
-    with os.fdopen(_open_regular(sqlite_path), "rb") as stream:
-        header = stream.read(100)
-    if len(header) != 100 or header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01":
-        raise CoverageRecordStoreError("COV_POINT_FORMAT", "Invalid or non-rollback SQLite header")
-    digest, size = file_sha256_and_size(sqlite_path)
+    try:
+        with os.fdopen(_open_regular(sqlite_path), "rb") as stream:
+            header = stream.read(100)
+        if (
+            len(header) != 100
+            or header[:16] != b"SQLite format 3\x00"
+            or header[18:20] != b"\x01\x01"
+        ):
+            raise CoverageRecordStoreError(
+                "COV_POINT_FORMAT", "Invalid or non-rollback SQLite header"
+            )
+        digest, size = file_sha256_and_size(sqlite_path)
+    except OSError as exc:
+        raise CoverageRecordStoreError(
+            "COV_PATH_UNSAFE", f"Cannot read SQLite point store: {sqlite_path}"
+        ) from exc
     if f"sha256:{digest}" != ref.sha256 or size != ref.bytes:
         raise CoverageRecordStoreError(
             "COV_POINT_FORMAT", "SQLite point store digest or size mismatch"
@@ -589,6 +644,13 @@ def _validate_waiver_integrity(conn: sqlite3.Connection) -> None:
     ).fetchone():
         raise CoverageRecordStoreError(
             "COV_POINT_FORMAT", "Orphan point_waivers row on non-waived point"
+        )
+    if conn.execute(
+        "SELECT 1 FROM points WHERE disposition_kind = 'waived' "
+        "AND disposition_extra_json IS NOT NULL LIMIT 1"
+    ).fetchone():
+        raise CoverageRecordStoreError(
+            "COV_POINT_FORMAT", "Waived point carries disposition_extra_json"
         )
 
 
@@ -710,30 +772,36 @@ def _hydrate_one_point(r: tuple[object, ...], hits: dict[str, int]) -> IndexedCo
     rec_t, nat_k, col_ex, d_kind, d_ex, w_f, w_fp, w_r, w_p, w_ex = r[10:]
     assert isinstance(ord_id, int) and isinstance(pid, str) and isinstance(metric, str)
     assert isinstance(src, str) and isinstance(hier, str) and isinstance(subj_j, str)
+    subject = _load_json_dict(subj_j)
+    if not subject:
+        raise CoverageRecordStoreError("COV_POINT_FORMAT", "Empty SQLite subject_json")
     col: dict[str, object] = {"record_type": rec_t, "native_key": nat_k}
     if isinstance(col_ex, str):
-        col.update(_load_json_dict(col_ex))
+        col.update(_load_extra_dict(col_ex, frozenset({"record_type", "native_key"})))
     disp: dict[str, object] = {"kind": d_kind}
     if d_kind == "waived":
         disp["waiver_file"], disp["waiver_fingerprint"] = w_f, w_fp
+        reserved = {"kind", "waiver_file", "waiver_fingerprint"}
         if isinstance(w_r, str):
             disp["reason"] = w_r
+            reserved.add("reason")
         if isinstance(w_p, str):
             disp["provenance"] = _load_json_dict(w_p)
+            reserved.add("provenance")
         if isinstance(w_ex, str):
-            disp.update(_load_json_dict(w_ex))
+            disp.update(_load_extra_dict(w_ex, frozenset(reserved)))
     elif isinstance(d_ex, str):
-        disp.update(_load_json_dict(d_ex))
+        disp.update(_load_extra_dict(d_ex, frozenset({"kind"})))
     loc = {"source": src, "start": {"line": sl, "column": sc}, "end": {"line": el, "column": ec}}
     ident = CoveragePointIdentity(
         metric,
         freeze_coverage_mapping(loc),
         hier,
-        freeze_coverage_mapping(_load_json_dict(subj_j)),
+        freeze_coverage_mapping(subject),
         freeze_coverage_mapping(col),
     )
     return IndexedCoveragePoint(
-        ord_id, CoveragePoint(pid, ident, hits, freeze_coverage_mapping(disp))
+        ord_id, CoveragePoint(pid, ident, MappingProxyType(hits), freeze_coverage_mapping(disp))
     )
 
 
@@ -745,11 +813,16 @@ def _hydrate_points(
     ordinals = [int(str(r[0])) for r in rows]
     hits_by_ord: dict[int, dict[str, int]] = {o: {} for o in ordinals}
     ph = ",".join("?" * len(ordinals))
-    for ord_id, run_id, hits in conn.execute(
-        f"SELECT ordinal, run_id, hits FROM point_hits WHERE ordinal IN ({ph}) ORDER BY ordinal, run_id",
-        ordinals,
-    ):
-        hits_by_ord[ord_id][run_id] = hits
+    try:
+        for ord_id, run_id, hits in conn.execute(
+            f"SELECT ordinal, run_id, hits FROM point_hits WHERE ordinal IN ({ph}) ORDER BY ordinal, run_id",
+            ordinals,
+        ):
+            hits_by_ord[ord_id][run_id] = hits
+    except sqlite3.Error as exc:
+        raise CoverageRecordStoreError(
+            "COV_POINT_FORMAT", f"SQLite point_hits query failed: {exc}"
+        ) from exc
     return tuple(_hydrate_one_point(r, hits_by_ord[int(str(r[0]))]) for r in rows)
 
 
@@ -984,7 +1057,10 @@ def open_coverage_sqlite_query(
     raw, doc, ref, record = _read_and_validate_manifest(cjson, expected_target)
     sqlite_path = cjson.parent / SQLITE_POINT_STORE_NAME
     _authenticate_sqlite_file(sqlite_path, ref)
-    conn = sqlite3.connect(f"{sqlite_path.as_uri()}?mode=ro&immutable=1", uri=True)
+    try:
+        conn = sqlite3.connect(f"{sqlite_path.as_uri()}?mode=ro&immutable=1", uri=True)
+    except sqlite3.Error as exc:
+        raise CoverageRecordStoreError("COV_POINT_FORMAT", f"SQLite open failed: {exc}") from exc
     try:
         try:
             _validate_sqlite_structure(conn, record, ref)
@@ -994,7 +1070,8 @@ def open_coverage_sqlite_query(
             raise CoverageRecordStoreError(
                 "COV_POINT_FORMAT", f"SQLite validation failed: {exc}"
             ) from exc
+        metadata = _build_record_metadata(raw, doc, ref, record)
     except BaseException:
         conn.close()
         raise
-    return SqliteCoveragePointQuery(conn, _build_record_metadata(raw, doc, ref, record))
+    return SqliteCoveragePointQuery(conn, metadata)
