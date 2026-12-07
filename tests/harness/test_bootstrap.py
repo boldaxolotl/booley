@@ -1387,7 +1387,7 @@ def test_cli_invalid_registration_never_prints_update_success(
     if failure == "empty-revision":
         assert "revision" in output
         assert "complete source checkout" in output
-        assert "python3 -P .github/scripts/build_development_wheel.py" in output
+        assert "CONTRIBUTING.md#building-a-candidate-wheel" in output
         assert state.read_bytes() == before
         assert host_install.load_host_installation(state) == identity
     else:

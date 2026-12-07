@@ -22,12 +22,7 @@ from booley.runtime.images.build_execution import (
     remote_tag,
     wheel_build_environment_error,
 )
-from booley.runtime.images.build_stamp import (
-    development_wheel_build_stamp,
-    embedded_wheel_source_fingerprint,
-    resolve_build_commit,
-    validate_development_wheel_inputs,
-)
+from booley.runtime.images.build_stamp import embedded_wheel_source_fingerprint
 from booley.runtime.images.image_identity import Status as IdentityStatus
 from booley.runtime.images.image_lifecycle import (
     TAG_RETAINED,
@@ -116,7 +111,6 @@ __all__ = [
     "compare_issued_build",
     "compare_issued_image",
     "curated_overrides",
-    "development_wheel_build_stamp",
     "embedded_wheel_source_fingerprint",
     "ensure_docker_build_capacity",
     "host_capacity_requests",
@@ -129,8 +123,6 @@ __all__ = [
     "reconcile_host",
     "reconcile_project",
     "remote_tag",
-    "resolve_build_commit",
     "sweep_absent_owned_images",
-    "validate_development_wheel_inputs",
     "wheel_build_environment_error",
 ]

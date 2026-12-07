@@ -946,8 +946,8 @@ jobs:
       - name: Build wheel and source distribution
         run: |
           pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.DEVELOPMENT_WHEEL)'
-          trap 'rm -f src/booley/_build_commit.py src/booley/data/development-build-context.tar.gz' EXIT
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
+          trap 'rm -f src/booley/_build_commit.py' EXIT
           python -m build
           twine check dist/*
 
