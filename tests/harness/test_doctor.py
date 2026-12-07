@@ -4618,7 +4618,6 @@ def test_seed_mount_policy_state_partitions_belong_to_same_project(tmp_path, mon
     own = dc.state_volume_name("claude", dc.canonical_project_id(tmp_path), policy)
     foreign = "booley-claude-state-foreign-project"
     monkeypatch.setattr(inspection.idk, "state_volumes", lambda: [own, foreign])
-    monkeypatch.setattr(inspection.idk, "issued_image_tags", lambda: [])
     report = inspection.inspect_retained_resources(tmp_path, "docker")
     assert any(f.severity.value == "pass" and own in f.message for f in report.findings)
     assert any(

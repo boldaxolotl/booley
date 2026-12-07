@@ -123,13 +123,10 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setattr(
         init_cmd.image_lifecycle, "reconcile_planned", lambda *_args, **_kwargs: current_image
     )
-    # private: image ids come from Docker, which these tests never reach.
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda _image: "sha256:test-image")
-    monkeypatch.setattr(runtime_spec, "_keeper_image_id", lambda _image: "sha256:test-image")
     # private: the image's T3 Code policy is read through Docker too.
     monkeypatch.setattr(runtime_spec, "_image_t3_policy", lambda _image: SHIPPED_T3_POLICY)
     fake_docker_host(monkeypatch)
-    monkeypatch.setattr("booley.runtime.host_docker.image_id", lambda _image: None)
+    monkeypatch.setattr("booley.runtime.host_docker.image_id", lambda _image: "sha256:test-image")
     # private: host-only probes (editor detection, credentials) that the public `run_init`
     # would answer from the host.
     monkeypatch.setattr(runtime_spec, "_select_agent_app", lambda *_: "none")

@@ -12,7 +12,7 @@ def test_session_issuance_is_one_deep_boundary_for_independent_callers() -> None
     """Deleting the facade breaks three callers with distinct policy needs."""
     consumers = {
         "harness/setup/interactive.py": {"preview_issuance", "issue"},
-        "runtime/inspection.py": {"validate", "requested_license", "keeper_image"},
+        "runtime/inspection.py": {"validate", "requested_license"},
         "runtime/session_runtime.py": {"validate", "labels"},
     }
     for relative, capabilities in consumers.items():

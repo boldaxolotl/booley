@@ -159,7 +159,7 @@ def _other_command(cmd, payload: dict, runtime_booley_version: str):  # noqa: PL
     if cmd[-3:] == BROWSER_RECORDS:
         return subprocess.CompletedProcess(cmd, 0, stdout="1.2.3.4\n1.2.3.4\n", stderr="")
     if cmd[1:3] == ["image", "ls"]:
-        # No issued Sandbox Image keepers; the strict listing rejects stray output.
+        # Strict image listings reject stray output.
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
     if cmd[1:3] == ["image", "inspect"] and "{{json .Config.Env}}" in cmd:
         # Healthy default: the sandbox image bakes the ADR 0028 runtime marker.

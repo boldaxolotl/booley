@@ -1,7 +1,7 @@
 """Host-side Docker probes and inventory for Sandboxes (ADR 0018).
 
 This module shells out to ``docker`` to inspect networks, containers, images,
-issued-image keepers, and per-project state volumes, and creates the unproxied
+and per-project state volumes, and creates the unproxied
 network. The egress proxy and idle reaper are owned by ``harness/host_sidecars``,
 which reads the shared object names defined here. All commands go through
 :func:`run_docker` so tests can patch a single seam.
@@ -42,7 +42,7 @@ GATEWAY_MODE_ISOLATED = "isolated"
 
 # Docker's own wording for an absent image, the only failure read as absence.
 _NO_SUCH = re.compile(r"\bno such (?:image|object)\b", re.IGNORECASE)
-_STRICT_CONTEXT = "cannot observe issued Sandbox Image keepers"
+_STRICT_CONTEXT = "cannot observe Docker resources"
 _STRICT_FALLBACK = "Docker command failed"
 _T = TypeVar("_T")
 
@@ -189,32 +189,6 @@ def image_id(reference: str) -> str | None:
 # Per-project persistent home-state volumes (see devcontainer.state_volume_name):
 # booley-<app>-state-<canonical-project-hash>, and T3 Code's booley-t3-state-<hash>.
 _STATE_VOLUME_RE = re.compile(r"^booley-(?:claude|codex|t3)-state-.+")
-_ISSUED_IMAGE_RE = re.compile(r"^booley-issued-[0-9a-f]{64}:session$")
-
-
-def tag_image(source: str, target: str) -> None:
-    """Create or move *target* to exact image *source*, raising on failure."""
-    try:
-        result = run_docker(["image", "tag", source, target], timeout=30)
-    except (subprocess.SubprocessError, FileNotFoundError) as exc:
-        raise RuntimeError(f"cannot retain issued Sandbox Image: {exc}") from exc
-    if result.returncode != 0:
-        detail = docker_cli.failure_detail(result, "docker image tag failed")
-        raise RuntimeError(f"cannot retain issued Sandbox Image: {detail}")
-
-
-def remove_image_tag(target: str) -> None:
-    """Release one tag without force; Docker may reclaim otherwise unreferenced bytes."""
-    try:
-        result = run_docker(["image", "rm", "--no-prune", target], timeout=30)
-    except (subprocess.SubprocessError, FileNotFoundError) as exc:
-        raise RuntimeError(f"cannot remove issued Sandbox Image keeper: {exc}") from exc
-    if result.returncode == 0:
-        return
-    detail = docker_cli.failure_detail(result, "docker image rm failed")
-    if _NO_SUCH.search(detail):
-        return
-    raise RuntimeError(f"cannot remove issued Sandbox Image keeper: {detail}")
 
 
 def strict_docker(args: list[str], *, context: str = _STRICT_CONTEXT, timeout: int = 30) -> str:
@@ -256,20 +230,8 @@ def strict_inspect(
 def validated_image_id(value: str) -> str:
     """Validate an immutable Docker image ID at the cleanup boundary."""
     if re.fullmatch(r"sha256:[0-9a-f]{64}", value) is None:
-        raise RuntimeError("invalid immutable Docker image ID during keeper inspection")
+        raise RuntimeError("invalid immutable Docker image ID")
     return value
-
-
-def issued_image_tags() -> tuple[str, ...]:
-    """List exact keeper tags, raising when the daemon observation is incomplete."""
-    output = strict_docker(["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
-    tags = set()
-    for line in output.splitlines():
-        if not line or line != line.strip() or len(line.split(":")) < 2:
-            raise RuntimeError("malformed Docker image listing during keeper inspection")
-        if _ISSUED_IMAGE_RE.fullmatch(line):
-            tags.add(line)
-    return tuple(sorted(tags))
 
 
 def container_image_ids_strict() -> frozenset[str]:
@@ -277,7 +239,7 @@ def container_image_ids_strict() -> frozenset[str]:
     output = strict_docker(["container", "ls", "--all", "--quiet", "--no-trunc"])
     ids = output.splitlines()
     if any(re.fullmatch(r"[0-9a-f]{64}", value) is None for value in ids):
-        raise RuntimeError("malformed Docker container listing during keeper inspection")
+        raise RuntimeError("malformed Docker container listing")
     images = set()
     for container in ids:
         image = strict_inspect(

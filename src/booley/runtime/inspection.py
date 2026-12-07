@@ -127,10 +127,9 @@ def inspect_interactive_git(request: InteractiveGitRequest) -> DiagnosticReport:
 
 
 def inspect_retained_resources(project_root: Path, docker_exe: str | None) -> DiagnosticReport:
-    """Observe persistent volumes and image keepers without deleting resources."""
+    """Observe persistent state volumes without deleting resources."""
     report = Findings()
     _check_sandbox_state_volumes(project_root, docker_exe, report)
-    _check_issued_image_keepers(project_root, docker_exe, report)
     return report.report()
 
 
@@ -439,11 +438,12 @@ def _check_issued_session_runtime(request: RuntimeInspectionRequest, report: Fin
         )
         issuance = runtime_spec.validate(request.project_root, spec, path)
     except (OSError, ValueError, runtime_spec.RuntimeSpecError) as exc:
-        remedy = (
-            f"fix {exc.location}, then rerun `booley doctor`"
-            if isinstance(exc, runtime_spec.ProjectConfigError)
-            else request.remedy
-        )
+        if isinstance(exc, runtime_spec.ProjectConfigError):
+            remedy = f"fix {exc.location}, then rerun `booley doctor`"
+        elif isinstance(exc, runtime_spec.DockerUnavailableError):
+            remedy = "check that Docker is running and responsive, then rerun `booley doctor`"
+        else:
+            remedy = request.remedy
         report.fail(f"Sandbox host issuance is invalid: {exc}", remedy)
         return
     report.pass_(f"Sandbox spec has valid host issuance ({issuance.spec_sha256[:12]})")
@@ -854,41 +854,6 @@ def _check_sandbox_state_volumes(
             report.detail(f"    {v}")
     elif not present_mine:
         report.pass_(f"{len(vols)} interactive state volume(s) present")
-
-
-def _check_issued_image_keepers(
-    project_root: Path, docker_exe: str | None, report: Findings
-) -> None:
-    """Surface retained issuance images and possible keepers from old projects."""
-    if not docker_exe:
-        report.skip("issued image-keeper check skipped - runtime unavailable")
-        return
-    try:
-        tags = idk.issued_image_tags()
-    except RuntimeError as exc:
-        report.fail(
-            f"could not list issued Sandbox Image keepers: {exc}",
-            "check that Docker is running and responsive, then rerun booley doctor",
-        )
-        return
-    if not tags:
-        report.pass_("no retained Sandbox Image keepers")
-        return
-
-    from booley.runtime import session_issuance as runtime_spec
-
-    mine = runtime_spec.keeper_image(project_root)
-    others = [tag for tag in tags if tag != mine]
-    if mine in tags:
-        report.pass_("issued Sandbox Image is retained for this Project")
-    if others:
-        report.note(
-            f"{len(others)} issued image keeper(s) from other projects persist; "
-            "preview with booley projects prune-keepers, then release confirmed "
-            "orphans with booley projects prune-keepers --confirm <digest>"
-        )
-        for tag in others:
-            report.detail(f"    {tag}")
 
 
 def _check_devcontainer_excludes(project_root: Path, report: Findings) -> None:

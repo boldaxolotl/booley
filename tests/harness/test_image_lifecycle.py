@@ -2604,17 +2604,14 @@ def test_verified_source_context_preserves_builder_errors_and_cleanup(monkeypatc
     assert closed == [True]
 
 
-@pytest.mark.parametrize("consumer", ["alias", "keeper", "container", "child", "docker-conflict"])
+@pytest.mark.parametrize("consumer", ["alias", "container", "child", "docker-conflict"])
 def test_owned_gc_defers_every_live_consumer(tmp_path, monkeypatch, consumer):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     image = "sha256:" + "a" * 64
     child = "sha256:" + "b" * 64
     docker = FakeDocker({image: (image, {})})
-    if consumer in {"alias", "keeper"}:
-        docker.images["foreign" if consumer == "alias" else "booley-issued-other:session"] = (
-            image,
-            {},
-        )
+    if consumer == "alias":
+        docker.images["foreign"] = (image, {})
     if consumer == "container":
         docker.used_image_ids = frozenset({image})
     if consumer == "child":

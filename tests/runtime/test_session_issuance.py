@@ -78,7 +78,7 @@ _NEEDS_ZONE_DATABASE = pytest.mark.skipif(
 
 @pytest.fixture
 def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
-    """A Docker host holding the Sandbox Image the issuance tests pin, and no keeper."""
+    """A Docker host holding the Sandbox Image the issuance tests pin."""
     image = sandbox_image("sha256:image")
     # A built spec names the base image or, for an Agent CLI spec, the Project's tag.
     images = {dc.SANDBOX_IMAGE: image, project_image_name(tmp_path / "project"): image}
@@ -250,18 +250,28 @@ def test_failed_issuance_restores_the_prior_issuance(
     project = issuable_project
     path = dc.devcontainer_path(project)
     stamp = runtime_spec.stamp_path(project)
-    keeper = runtime_spec.keeper_image(project)
     reissue = failure != "first-issue"
     if reissue:
-        _, _, previous = issue_project(project)
+        _, _, _previous = issue_project(project)
         before = path.read_bytes(), stamp.read_bytes()
         docker.images[project_image_name(project)] = sandbox_image("sha256:new")
     if reissue:
-        # Fails after the new file replaced the old one: the spec before the keeper
-        # retag, or the stamp after it.
+        # Fails after the new file replaced the old one: either the spec or the stamp.
         _fail_directory_sync(monkeypatch, (path if failure == "spec-sync" else stamp).parent)
     else:
-        docker.answer("image", "tag", "sha256:image", code=1, stderr="disk full")
+        docker.answer_in_turn(
+            "image",
+            "inspect",
+            "sha256:image",
+            "--format",
+            "{{json .Id}}",
+            answers=[
+                (0, '"sha256:image"\n', ""),
+                (0, '"sha256:image"\n', ""),
+                (0, '"sha256:image"\n', ""),
+                (1, "", "disk full"),
+            ],
+        )
     # The rollback's own file calls meet one Windows sharing error and retry.
     held = {"first-issue": (hold_unlinks, path), "spec-sync": (hold_replaces, stamp)}
     if failure in held:
@@ -276,33 +286,16 @@ def test_failed_issuance_restores_the_prior_issuance(
         assert attempts[target] == 2
     if reissue:
         assert (path.read_bytes(), stamp.read_bytes()) == before
-        retagged = ["image", "tag", "sha256:new", keeper] in docker.calls
-        assert retagged == (failure == "stamp-sync")
-        assert docker.images[keeper]["Id"] == previous.image_id
     else:
         assert not path.exists()
         assert runtime_spec.stamp_is_absent(project)
-        assert docker.removals() == [["image", "rm", "--no-prune", keeper]]
-
-
-def test_issue_fails_before_writing_when_keeper_state_cannot_be_inspected(
-    issuable_project: Path, docker: FakeDocker
-) -> None:
-    project = issuable_project
-    keeper = runtime_spec.keeper_image(project)
-    docker.answer("image", "inspect", keeper, code=1, stderr="Cannot connect to the Docker daemon")
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot snapshot"):
-        issue_project(project)
-
-    assert not dc.devcontainer_path(project).exists()
 
 
 def test_issuance_serializes_with_concurrent_grant_revoke(
     licensed_project: Path, docker: FakeDocker
 ) -> None:
     project = licensed_project
-    docker.pause_after("image", "tag")  # the keeper retag, inside the authority lease
+    docker.pause_after("image", "inspect", "sha256:image")  # inside the authority lease
     revoke_done = threading.Event()
     stamps: list[runtime_spec.Issuance] = []
     errors: list[BaseException] = []
@@ -363,8 +356,8 @@ def _skill_mounts_enabled(project: Path, tmp_path: Path, monkeypatch: pytest.Mon
             "not in the Project.s Agent CLIs",
             id="seal-time",
         ),
-        pytest.param("issue", "", "egress", "egress mode", id="persist-egress"),
-        pytest.param("issue", "", "skill", "generated bind source", id="persist-bind"),
+        pytest.param("issue", "sha256:image", "egress", "egress mode", id="persist-egress"),
+        pytest.param("issue", "sha256:image", "skill", "generated bind source", id="persist-bind"),
     ],
 )
 def test_issuance_revalidates_what_changed_while_it_ran(
@@ -379,7 +372,7 @@ def test_issuance_revalidates_what_changed_while_it_ran(
 ) -> None:
     project = issuable_project
     skill = _skill_mounts_enabled(project, tmp_path, monkeypatch)
-    docker.pause_after("image", "inspect", paused_at or runtime_spec.keeper_image(project))
+    docker.pause_after("image", "inspect", paused_at)
     ask = runtime_spec.IssuanceRequest(project, None, agent_app="claude")
     run = runtime_spec.preview_issuance if operation == "preview" else runtime_spec.issue
     errors: list[BaseException] = []
@@ -468,7 +461,10 @@ def test_validate_rejects_spec_in_other_egress_mode(
     ],
 )
 def test_spec_issues_and_validates(
-    issuable_project: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, str]
+    issuable_project: Path,
+    docker: FakeDocker,
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, str],
 ) -> None:
     project = issuable_project
     if "egress" in options:
@@ -480,6 +476,17 @@ def test_spec_issues_and_validates(
     if "local_timezone" in options:
         assert spec["containerEnv"]["TZ"] == options["local_timezone"]
     assert runtime_spec.validate(project, spec, path) == stamp
+    assert spec["image"] == stamp.image == stamp.image_id == "sha256:image"
+    assert [call for call in docker.calls if call[:2] == ["image", "tag"]] == []
+    stamp_doc = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))
+    assert "keeper_image" not in stamp_doc
+    for removed in (
+        "keeper_image",
+        "keeper_image_for_identity",
+        "_require_project_keeper",
+        "_require_retained_keeper",
+    ):
+        assert not hasattr(runtime_spec, removed)
 
 
 def test_policy_switch_is_cured_by_reissuing_in_host_mode(issued) -> None:
@@ -630,12 +637,32 @@ def _issue_with_editor_keys(editor_keys: dict):
             "postAttachCommand",
             id="release-0.5.1-spec",
         ),
+        pytest.param(
+            "pruned-image", "booley session refresh", "missing from Docker", id="pruned-image"
+        ),
+        pytest.param(
+            "docker-unavailable",
+            "check that Docker is running",
+            "Cannot connect to the Docker daemon",
+            id="docker-unavailable",
+        ),
     ],
 )
-def test_doctor_names_repair_for_rejected_issuance(issued, request, damage, fix, detail) -> None:
-    """Doctor FAILs a rejected pre-0.3.0 issuance and names the repair that applies."""
-    project, _spec, _path, _stamp = issued
-    damage(project)
+def test_doctor_names_repair_for_rejected_issuance(
+    issued, docker: FakeDocker, request, damage, fix, detail
+) -> None:
+    """Doctor FAILs a rejected issuance and names the repair that applies."""
+    project, _spec, _path, stamp = issued
+    if damage == "pruned-image":
+        docker.images = {
+            name: info
+            for name, info in docker.images.items()
+            if (info.get("Id") if isinstance(info, dict) else info) != stamp.image_id
+        }
+    elif damage == "docker-unavailable":
+        docker.answer("image", "inspect", code=1, stderr="Cannot connect to the Docker daemon")
+    else:
+        damage(project)
     reset_cache()
     request.addfinalizer(reset_cache)
     inspected = inspection.RuntimeInspectionRequest(project, "sha256:" + "a" * 64, None)
@@ -647,7 +674,49 @@ def test_doctor_names_repair_for_rejected_issuance(issued, request, damage, fix,
     assert len(failures) == 1
     assert "Sandbox host issuance is invalid" in failures[0].message
     assert fix in failures[0].fix
+    if "booley session refresh" not in fix:
+        assert "booley session refresh" not in failures[0].fix
     assert detail is None or detail in failures[0].message
+
+
+@pytest.mark.parametrize("project_kind", ["standard", "licensed"])
+@pytest.mark.parametrize("failure", ["pruned", "docker-unavailable"])
+def test_session_up_distinguishes_pruned_issued_image_from_docker_unavailable(
+    docker: FakeDocker, request: pytest.FixtureRequest, project_kind: str, failure: str
+) -> None:
+    """Missing issued image ID points to refresh; unavailable Docker points to the daemon."""
+    fixture_name = "licensed_project" if project_kind == "licensed" else "issuable_project"
+    project: Path = request.getfixturevalue(fixture_name)
+    spec, path, stamp = issue_project(project)
+    if failure == "pruned":
+        docker.images = {
+            name: info
+            for name, info in docker.images.items()
+            if (info.get("Id") if isinstance(info, dict) else info) != stamp.image_id
+        }
+        expected_error = runtime_spec.IssuedImageMissingError
+        expected_detail = "missing from Docker"
+        expected_remedy = "booley session refresh"
+        forbidden_remedy = "check that Docker is running"
+    else:
+        docker.answer("image", "inspect", code=1, stderr="Cannot connect to the Docker daemon")
+        expected_error = runtime_spec.DockerUnavailableError
+        expected_detail = "Cannot connect to the Docker daemon"
+        expected_remedy = "check that Docker is running"
+        forbidden_remedy = "booley session refresh"
+
+    with pytest.raises(expected_error, match=expected_detail):
+        runtime_spec.validate(project, spec, path)
+
+    for entry in (session_runtime.up, session_runtime.validate):
+        with pytest.raises(session_runtime.SessionError) as raised:
+            entry(project)
+        message = str(raised.value)
+        assert expected_detail in message
+        assert expected_remedy in message
+        assert forbidden_remedy not in message
+        if failure == "pruned":
+            assert stamp.image_id in message
 
 
 def _write_project_toml(text: str):
@@ -845,21 +914,13 @@ def test_recovery_snapshot_uses_sealed_issuance_without_current_authority(
     assert runtime_spec.load_issued_snapshot(project) == stamp
 
 
-@pytest.mark.parametrize(
-    ("field", "match"),
-    [("project_root", "different Project"), ("keeper_image", "keeper differs from this Project")],
-    ids=["project_root", "keeper_image"],
-)
-def test_recovery_snapshot_rejects_a_foreign_stamp(issued, field: str, match: str) -> None:
+def test_recovery_snapshot_rejects_a_foreign_stamp(issued) -> None:
     project, _spec, _path, _stamp = issued
-    foreign = {
-        # Absolute on every host: a stamp with a relative root is rejected as corrupt.
-        "project_root": str(project.parent / "other"),
-        "keeper_image": "booley-issued-" + "0" * 64 + ":session",
-    }[field]
-    rewrite_stamp(project, lambda document: document.__setitem__(field, foreign))
+    # Absolute on every host: a stamp with a relative root is rejected as corrupt.
+    foreign = str(project.parent / "other")
+    rewrite_stamp(project, lambda document: document.__setitem__("project_root", foreign))
 
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="different Project"):
         runtime_spec.load_issued_snapshot(project)
 
 
@@ -1081,64 +1142,8 @@ def test_missing_vivado_bind_names_source_and_target(
         assert path.read_bytes() == issued_bytes
 
 
-def test_validate_rejects_missing_issued_image_keeper(issued, docker: FakeDocker) -> None:
-    project, spec, path, stamp = issued
-
-    del docker.images[stamp.keeper_image]
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="keeper is missing"):
-        runtime_spec.validate(project, spec, path)
-
-
-@pytest.mark.parametrize("case", ["moves", "docker-failure", "unverifiable"])
-def test_reissue_moves_the_keeper_only_once_verified(
-    issued, docker: FakeDocker, case: str
-) -> None:
-    project, _spec, _path, stamp = issued
-    docker.images[project_image_name(project)] = sandbox_image("sha256:new")
-    keeper = stamp.keeper_image
-    retag = ["image", "tag", "sha256:new", keeper]
-
-    if case == "moves":
-        issue_project(project)
-
-        assert docker.images[keeper]["Id"] == "sha256:new"
-        assert retag in docker.calls
-        return
-    # The last answer is the rollback's check that the old keeper is back.
-    restored = (0, '"sha256:image"\n', "")
-    if case == "docker-failure":
-        answers = [(1, "", "Cannot connect to the Docker daemon"), restored]
-        match = rf"keeper {re.escape(keeper)}: .*Cannot connect"
-    else:
-        answers = [(1, "", "Error: No such image"), (0, '"sha256:other"\n', ""), restored]
-        match = "keeper could not be verified"
-    docker.answer_in_turn("image", "inspect", keeper, answers=answers)
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
-        issue_project(project)
-
-    # A keeper that could not be read is not retagged to the new bytes.
-    assert (retag in docker.calls) == (case == "unverifiable")
-
-
 def _drift_image_digest(_project: Path, _stamp: runtime_spec.Issuance, docker: FakeDocker) -> None:
     docker.images["sha256:image"] = "sha256:other"
-
-
-def _fail_keeper_lookup(_project: Path, stamp: runtime_spec.Issuance, docker: FakeDocker) -> None:
-    error = "Cannot connect to the Docker daemon"
-    docker.answer("image", "inspect", stamp.keeper_image, code=1, stderr=error)
-
-
-def _name_foreign_keeper(
-    project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker
-) -> None:
-    foreign = "booley-issued-" + "0" * 64 + ":session"
-    rewrite_stamp(project, lambda document: document.update(keeper_image=foreign))
-
-
-def _move_keeper(_project: Path, stamp: runtime_spec.Issuance, docker: FakeDocker) -> None:
-    docker.images[stamp.keeper_image] = "sha256:other"
 
 
 def _rewrite_validator(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
@@ -1182,15 +1187,6 @@ def _external_alias(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeD
         pytest.param(
             _drift_image_digest, r"image_id sha256:image -> sha256:other$", id="image-digest"
         ),
-        pytest.param(
-            _fail_keeper_lookup,
-            r"cannot inspect issued Sandbox Image keeper .*Cannot connect",
-            id="keeper-docker-failure",
-        ),
-        pytest.param(
-            _name_foreign_keeper, "keeper differs from this Project", id="foreign-keeper"
-        ),
-        pytest.param(_move_keeper, "keeper points at different bytes", id="keeper-bytes"),
         pytest.param(_rewrite_validator, "validator has changed", id="validator-bytes"),
         pytest.param(_remove_validator, "not a trusted absolute path", id="validator-removed"),
         pytest.param(
@@ -2161,6 +2157,23 @@ def test_issuance_document_refusals(issued, edit, match: str) -> None:
         runtime_spec.issuance_from_document(raw)
 
 
+def test_issuance_document_ignores_obsolete_keeper_image(issued) -> None:
+    """STAMP_VERSION = 5 stamps with or without an obsolete keeper_image field load cleanly."""
+    project, spec, path, stamp = issued
+    raw_without = asdict(stamp)
+    raw_without.pop("keeper_image", None)
+    assert "keeper_image" not in raw_without
+    assert runtime_spec.issuance_from_document(raw_without) == stamp
+
+    foreign_keeper = "booley-issued-" + "0" * 64 + ":session"
+    raw_with_obsolete = {**raw_without, "keeper_image": foreign_keeper}
+    assert runtime_spec.issuance_from_document(raw_with_obsolete) == stamp
+
+    rewrite_stamp(project, lambda doc: doc.update(keeper_image=foreign_keeper))
+    assert runtime_spec.load_issued_snapshot(project) == stamp
+    assert runtime_spec.validate(project, spec, path) == stamp
+
+
 def test_seal_pins_project_identity_and_detects_stale_config(
     issuable_project: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
@@ -2189,7 +2202,6 @@ def test_issuance_labels_name_the_project_and_cover_every_value() -> None:
         spec_sha256="a" * 64,
         image="image",
         image_id="sha256:" + "b" * 64,
-        keeper_image="keeper",
         policy_revision=1,
         installation=None,
         license_profile=None,

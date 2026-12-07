@@ -108,7 +108,6 @@ def _issued_runtime_state(tmp_path: Path):
         spec_sha256="b" * 64,
         image=image,
         image_id=image,
-        keeper_image=runtime_spec.keeper_image(tmp_path),
         policy_revision=1,
         installation=None,
         license_profile=None,

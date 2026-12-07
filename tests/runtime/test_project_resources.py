@@ -15,7 +15,6 @@ from booley.core.project_identity import project_label_id, project_name_id
 from booley.projects.image_keepers import Leftover
 from booley.runtime import project_resources
 from booley.runtime.images import image_lifecycle
-from booley.runtime.session_issuance import keeper_image_for_identity
 
 _PROJECT_LABEL = "booley.project-id"
 
@@ -44,10 +43,8 @@ def test_leftovers_lists_only_this_projects_resources(
 ) -> None:
     root, other = str(tmp_path / "chip"), str(tmp_path / "other")
     family = project_image_name_for_identity(root)
-    keeper = keeper_image_for_identity(root)
     docker.images = {
         f"{family}:latest": _image("1", "5.1GB"),
-        keeper: _image("1", "5.1GB"),
         f"{family}-wheel:latest": _image("2", "1.2GB"),
         "mirror/wheel:copy": _image("2", "1.2GB"),
         f"{project_image_name_for_identity(other)}:latest": _image("3", "5GB"),
@@ -77,9 +74,7 @@ def test_leftovers_lists_only_this_projects_resources(
     found = project_resources.leftovers(root)
 
     assert found == (
-        Leftover(
-            "image", _id("1"), "in-use", "5.1GB", tuple(sorted((f"{family}:latest", keeper)))
-        ),
+        Leftover("image", _id("1"), "in-use", "5.1GB", (f"{family}:latest",)),
         Leftover(
             "image", _id("2"), "shared", "1.2GB", (f"{family}-wheel:latest", "mirror/wheel:copy")
         ),
@@ -133,7 +128,6 @@ def _purge_host(docker: FakeDocker, root: str, other: str) -> None:
     docker.images = {
         f"{family}-standard-substrate:latest": _image("1", layers=10),
         f"{family}:latest": _image("2", layers=12),
-        keeper_image_for_identity(root): _image("2", layers=12),
         f"{family}-wheel:latest": _image("3", layers=3),
         "mirror/wheel:copy": _image("3", layers=3),
         f"{family}-layout-x:latest": _image("4", layers=13),
@@ -163,7 +157,6 @@ def test_purge_removes_only_unused_resources_proven_to_be_the_projects(
 
     # Children before parents; the in-use layout image and its volume stay.
     assert result.removed == (
-        keeper_image_for_identity(root),
         f"{family}:latest",
         f"{family}-standard-substrate:latest",
         f"{family}-wheel:latest",

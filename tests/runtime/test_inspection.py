@@ -172,17 +172,13 @@ def test_in_runtime_doctor_does_not_require_vivado_for_disabled_fpga(
 
 @pytest.fixture
 def retained_docker(docker):
-    """Docker lists the Project's own state volume, an orphan volume and keeper images."""
+    """Docker lists the Project's own state volume and any orphan volumes."""
 
-    def listing(volumes: list[str] | None, images: list[str] | str):
+    def listing(volumes: list[str] | None):
         if volumes is None:
             docker.answer("volume", "ls", code=1, stderr="daemon unavailable")
         else:
             docker.answer("volume", "ls", stdout="".join(f"{v}\n" for v in volumes))
-        if isinstance(images, str):
-            docker.answer("image", "ls", code=1, stderr=images)
-        else:
-            docker.answer("image", "ls", stdout="".join(f"{i}\n" for i in images))
 
     return listing
 
@@ -193,24 +189,24 @@ def test_retained_resources_skip_without_runtime(tmp_path) -> None:
 
 
 def test_retained_resources_report_nothing_retained(tmp_path, retained_docker) -> None:
-    retained_docker([], [])
+    retained_docker([])
     report = inspection.inspect_retained_resources(tmp_path, "docker")
     assert [item.message for item in report.findings] == [
-        "no persistent interactive state volumes",
-        "no retained Sandbox Image keepers",
+        "no persistent interactive state volumes"
     ]
+    assert not hasattr(inspection, "_check_issued_image_keepers")
 
 
 def test_retained_resources_treat_an_unlistable_volume_inventory_as_empty(
     tmp_path, retained_docker
 ) -> None:
-    retained_docker(None, [])
+    retained_docker(None)
     report = inspection.inspect_retained_resources(tmp_path, "docker")
     assert "no persistent interactive state volumes" in _messages(report, "pass")
 
 
 def test_verbose_doctor_lists_orphan_volumes(tmp_path, retained_docker, capsys) -> None:
-    retained_docker(["booley-codex-state-someoldproject"], [])
+    retained_docker(["booley-codex-state-someoldproject"])
     report = inspection.inspect_retained_resources(tmp_path, "docker")
     # _Reporter: verbose detail rendering is reachable publicly only through a whole
     # Doctor run over a Project.
@@ -229,40 +225,24 @@ def test_tracked_devcontainer_spec_fails(tmp_path) -> None:
 
 def test_retained_resources_recognize_this_projects_resources(tmp_path, retained_docker) -> None:
     mine = f"booley-claude-state-{dc.canonical_project_id(tmp_path)}"
-    retained_docker([mine], [runtime_spec.keeper_image(tmp_path)])
+    retained_docker([mine])
     report = inspection.inspect_retained_resources(tmp_path, "docker")
     assert {item.severity for item in report.findings} == {"pass"}
     assert any(mine in message for message in _messages(report, "pass"))
-    assert any("retained for this Project" in message for message in _messages(report, "pass"))
 
 
 def test_retained_resources_flag_other_projects_as_prunable(tmp_path, retained_docker) -> None:
     mine = f"booley-claude-state-{dc.canonical_project_id(tmp_path)}"
     orphans = ["booley-codex-state-someoldproject", "booley-claude-state-anotherproject"]
-    other_keeper = runtime_spec.keeper_image(tmp_path / "old-project")
-    retained_docker([mine, *orphans], [runtime_spec.keeper_image(tmp_path), other_keeper])
+    retained_docker([mine, *orphans])
     report = inspection.inspect_retained_resources(tmp_path, "docker")
     notes = _messages(report, "note")
-    assert len(notes) == 2
+    assert len(notes) == 1
     assert "2 interactive state volume(s) from other projects" in notes[0]
     assert "docker volume rm" in notes[0]
-    assert "1 issued image keeper(s)" in notes[1]
     # Verbose Doctor lists these rows after the finding that introduces them.
-    assert sorted(detail.message.strip() for detail in report.details) == sorted(
-        [*orphans, other_keeper]
-    )
+    assert sorted(detail.message.strip() for detail in report.details) == sorted(orphans)
     assert all(detail.after_finding is not None for detail in report.details)
-
-
-def test_keeper_listing_failure_is_a_doctor_finding(tmp_path, retained_docker) -> None:
-    """A Docker failure while listing keepers is a FAIL, never "no retained keepers"."""
-    retained_docker([], "Cannot connect to the Docker daemon")
-    report = inspection.inspect_retained_resources(tmp_path, "docker")
-    (failure,) = [item for item in report.findings if item.severity == "fail"]
-    assert "could not list issued Sandbox Image keepers" in failure.message
-    assert "Cannot connect to the Docker daemon" in failure.message
-    assert "booley doctor" in failure.fix
-    assert not any("no retained Sandbox Image keepers" in item.message for item in report.findings)
 
 
 def _configuration(

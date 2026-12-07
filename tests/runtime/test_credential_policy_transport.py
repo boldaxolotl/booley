@@ -203,7 +203,6 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
             assert auth["apiKeySource"] == "ANTHROPIC_API_KEY"
     finally:
         run_bounded_child(["docker", "rm", "-f", name])
-        run_bounded_child(["docker", "image", "rm", session_issuance.keeper_image(project)])
 
 
 def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
@@ -227,4 +226,3 @@ def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
         assert result.returncode != 0
     finally:
         run_bounded_child(["docker", "rm", "-f", name])
-        run_bounded_child(["docker", "image", "rm", session_issuance.keeper_image(project)])
