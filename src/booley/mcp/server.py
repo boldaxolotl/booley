@@ -370,15 +370,15 @@ def _application_request_context(
 _BOUNDARY_EXEMPT_TOOLS = frozenset({catalog.POLL_MCP_TOOL_NAME, catalog.CANCEL_MCP_TOOL_NAME})
 
 
-def _validate_project_boundary(project_dir: Path | None) -> None:
+def _validate_project_boundary(validate_project: bool) -> None:
     """Re-check Project selection and retired custom-tool directory on requests."""
-    if project_dir is None:
+    if not validate_project:
         return
     custom_directory(BooleyPaths.from_ambient().checkout_dir)
 
 
 def _build_sdk_server(
-    application: McpApplication, lifetime: _McpLifetime, *, project_dir: Path | None = None
+    application: McpApplication, lifetime: _McpLifetime, *, validate_project: bool = False
 ) -> Server:
     """Adapt the Booley MCP application to the MCP SDK server callbacks."""
 
@@ -386,7 +386,7 @@ def _build_sdk_server(
         _ctx: ServerRequestContext, _params: PaginatedRequestParams | None
     ) -> ListToolsResult:
         lifetime.mark_activity()
-        _validate_project_boundary(project_dir)
+        _validate_project_boundary(validate_project)
         return ListToolsResult(tools=[_sdk_tool(tool) for tool in application.list_tools()])
 
     async def handle_call_tool(
@@ -397,7 +397,7 @@ def _build_sdk_server(
             from booley.targets.flow_names import canonical
 
             if canonical(params.name) not in _BOUNDARY_EXEMPT_TOOLS:
-                _validate_project_boundary(project_dir)
+                _validate_project_boundary(validate_project)
             return await _call_application_tool(application, params, _ctx)
         finally:
             lifetime.mark_mcp_endpoint_end()
@@ -430,7 +430,7 @@ def _build_server(
     project_dir = None
     with contextlib.suppress(SourceCheckoutProjectError):
         project_dir = selected_directory()
-    server = _build_sdk_server(application, lifetime, project_dir=project_dir)
+    server = _build_sdk_server(application, lifetime, validate_project=project_dir is not None)
     return server, mcp_tools
 
 

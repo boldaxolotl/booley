@@ -24,8 +24,6 @@ from booley.mcp import (
     registry,
 )
 from booley.mcp import server as mcp_server
-from booley.mcp.call_context import resolve_call_context
-from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import detached_job, execution_records, handles, job_records, job_slots
 from booley.runtime.handles import HandleStore, register_job
 from booley.runtime.pid import capture_process_identity
@@ -33,7 +31,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session_paths import session_jobs_dir
 from booley.runtime.worktrees import untracked_common_paths
 from tests import mcp_runner_fake
-from tests.booley_checkouts_support import enter_worktree, main_project, snapshot
+from tests.booley_checkouts_support import enter_worktree, isolate_git, main_project, snapshot
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import findings, run_doctor
 from tests.mcp_tools.reviewer_support import install_agent
@@ -190,8 +188,9 @@ def _assert_project_b_isolated(
     assert registry.selected_directory() == b_dir
     (b_dir / "tools").mkdir()
     (b_dir / "mcp_tools").rename(b_dir / "_mcp_tools")
+    # Private: exercises per-request boundary re-check on a long-lived server.
     with pytest.raises(RuntimeError, match="retired"):
-        mcp_server._validate_project_boundary(main_a / ".booley")
+        mcp_server._validate_project_boundary(True)
     (b_dir / "tools").rmdir()
     (b_dir / "_mcp_tools").rename(b_dir / "mcp_tools")
 
@@ -205,6 +204,12 @@ def _assert_project_b_isolated(
 
     assert endpoint_process.effective_runtime_root({}) == b_dir / ".runtime"
     assert not (b_dir / ".runtime").exists()
+    with run_roots(b_dir / ".runtime"), pytest.raises(RemovedDirectoryError):
+        _endpoint_dispatch.resolve_transcript_dir("advisor", {"advisor": 0})
+    b_transcript = _endpoint_dispatch.resolve_transcript_dir("advisor", {"advisor": 0})
+    assert b_transcript == b_dir / ".runtime" / "transcripts" / "advisor" / "1"
+    assert b_transcript.is_dir()
+    assert not (main_a / ".booley" / ".runtime" / "transcripts" / "advisor").exists()
 
     register_job(b_dir, "sim-20200101T000000Z-1", "sim")
     thread = handle_pruning.prune_at_start()
@@ -212,13 +217,18 @@ def _assert_project_b_isolated(
     thread.join(timeout=hang_guard_s())
     assert HandleStore(b_dir).load().entries == {}
 
-    rec = job_records.JobRecord("run-b", "lint", utc_now_rfc3339(), 60)
-    JobLifecycle._stamp_context(rec, resolve_call_context({"work_dir": str(proj_b)}))
-    assert "run-b" in HandleStore(b_dir).load().entries
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
+    mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False))
+    payload = mcp_runner_fake.call(
+        mcp_runner_fake.application(monkeypatch, proj_b), "reviewer", {}
+    )
+    run_id = _run_id_from("\n".join(block.text for block in payload.content))
+    assert set(HandleStore(b_dir).load().entries) == {run_id}
     assert not HandleStore(main_a / ".booley").path.exists()
 
 
 def test_long_lived_mcp_server_isolates_projects_and_worktree_routing(tmp_path, monkeypatch):
+    isolate_git(tmp_path, monkeypatch)
     for var in ("BOOLEY_LOGS_DIR", "BOOLEY_RUNTIME_DIR", "BOOLEY_SLOTS_DIR"):
         monkeypatch.setenv(var, "")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)

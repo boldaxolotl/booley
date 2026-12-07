@@ -32,8 +32,9 @@ def validate_custom_endpoints(project_root: Path) -> list[SkippedEndpoint]:
     """
     from booley.mcp.registry import discover_mcp_tools
 
-    specialist_config, flow_config = _load_endpoint_config(project_root)
-    custom_mcp_tools_dir = BooleyPaths.for_checkout(project_root).checkout_dir / "mcp_tools"
+    checkout_dir = BooleyPaths.for_checkout(project_root).checkout_dir
+    specialist_config, flow_config = _load_endpoint_config(checkout_dir)
+    custom_mcp_tools_dir = checkout_dir / "mcp_tools"
     # --- Per-endpoint validation (warn + skip on error) ---
     if not custom_mcp_tools_dir.is_dir():
         return []
@@ -113,12 +114,11 @@ def _validate_single_endpoint(
     return None
 
 
-def _load_endpoint_config(project_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def _load_endpoint_config(checkout_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load the ``[specialists]`` and ``[flows]`` sections from booley.toml."""
     from booley.mcp.endpoint_config import read_endpoint_config
 
-    toml_path = BooleyPaths.for_checkout(project_root).checkout_dir / "booley.toml"
-    return read_endpoint_config(toml_path)
+    return read_endpoint_config(checkout_dir / "booley.toml")
 
 
 def _extract_sandbox_attr(tree: ast.Module) -> str | None:
