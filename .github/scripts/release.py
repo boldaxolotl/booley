@@ -13,8 +13,9 @@ with ``--notes-file``, also validates the changelog against those release notes.
 repository, a pin of the Fly demo image's Sandbox Image to that release by
 digest; only with ``--push`` does it push that branch and open a pull request
 (see ``release_demo``).
-``open-release-pr --target X.Y.Z`` pushes the release commit at HEAD to ``release/X.Y.Z``
-and opens its pull request, described by the changelog entry; ``notify`` opens an issue
+``open-release-pr --target X.Y.Z [--cutoff RFC3339]`` pushes the release commit at HEAD
+to ``release/X.Y.Z`` and opens its pull request, described by the changelog entry followed
+by the Docs post-review section; ``notify`` opens an issue
 for a release stage that failed or skipped for cause, or comments on the open one with
 that title (see ``release_github``).
 ``gather-readiness-evidence --event E [--requested-version V]`` prints the evidence
@@ -566,6 +567,7 @@ def _add_post_merge_parsers(commands: argparse._SubParsersAction[argparse.Argume
 def _add_github_parsers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     opener = commands.add_parser("open-release-pr", help="push and open the release pull request")
     opener.add_argument("--target", required=True)
+    opener.add_argument("--cutoff", default=None, help="Docs post-review cut-off, RFC 3339 UTC")
     notifier = commands.add_parser("notify", help="report a failed or skipped stage in an issue")
     notifier.add_argument("--stage", required=True, help="release stage, such as prepare")
     notifier.add_argument(
@@ -714,7 +716,7 @@ def _write_command(
         identity = release_demo.Identity(args.git_name, args.git_email)
         lines = release_demo.repin_demo(args.repo, args.target, identity, push=args.push)
     elif args.command == "open-release-pr":
-        lines = release_github.open_release_pr(args.repo, args.target)
+        lines = release_github.open_release_pr(args.repo, args.target, cutoff=args.cutoff)
     elif args.command == "dispatch-candidate-validation":
         lines = release_github.dispatch_candidate_validation(
             args.repo, args.target, args.candidate

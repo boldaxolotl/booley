@@ -20,14 +20,16 @@ import pytest
 from booley.core import docker_cli
 from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
-from booley.runtime import devcontainer as dc
 from booley.runtime import (
+    _session_ops,
     issuance_invalidation,
     license_relay,
+    sandbox_apply,
     sandbox_up,
     session_admission,
     session_refresh,
 )
+from booley.runtime import devcontainer as dc
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
 from booley.runtime.images.image_lifecycle import (
@@ -78,7 +80,7 @@ def _sandbox(name: str, container_id: str) -> session_admission.Sandbox:
 
 _REAL_PREPARE = sandbox_up.prepare_up_request
 _REAL_TRANSACTION = sandbox_up.run_up_transaction
-_REAL_LOAD_SPEC = sr.load_spec
+_REAL_LOAD_SPEC = _session_ops.load_spec
 _REAL_VALIDATE = runtime_spec.validate
 _REAL_MATCHES = sr.container_matches_issuance
 _REAL_VERIFY = sr.verify_refreshed_session
@@ -227,7 +229,7 @@ def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) ->
     # names; the Session runtime, Session Issuance and up-transaction tests cover their Docker
     # calls. The refresh steps themselves run for real over the shared Docker fake.
     monkeypatch.setattr(sr, "resolve_running_sandbox", fake.resolve_running_sandbox)
-    monkeypatch.setattr(sr, "load_spec", fake.load_spec)
+    monkeypatch.setattr(_session_ops, "load_spec", fake.load_spec)
     monkeypatch.setattr(runtime_spec, "validate", fake.validate)
     monkeypatch.setattr(sr, "container_matches_issuance", fake.container_matches_issuance)
     monkeypatch.setattr(sr, "verify_refreshed_session", fake.verify_refreshed_session)
@@ -708,7 +710,7 @@ def test_refresh_refuses_external_image_with_owner_steps(
     plan = SimpleNamespace(nodes=(SimpleNamespace(role=ImageRole.EXTERNAL),))
     # Not Docker: the host image plan and issuance files; the refusal text is logic above them.
     monkeypatch.setattr(init_cmd.image_lifecycle, "plan", lambda *_args: plan)
-    monkeypatch.setattr(sr, "image_is_managed", lambda _root: False)
+    monkeypatch.setattr(sandbox_apply, "image_is_managed", lambda _root: False)
     place(monkeypatch, RuntimeLocation.HOST)
     monkeypatch.setattr(runtime_spec, "load_issued_snapshot", lambda _root: object())
 

@@ -12,7 +12,7 @@ from booley.config.agent import (
     set_agent_settings,
 )
 
-from .agent_backend import AgentBackend, ClaudeSDKBackend, CodexBackend
+from ._backend import AgentBackend
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +42,11 @@ _backend_injected = False
 
 def _make_backend(cli: str, auth: str) -> AgentBackend:
     if cli == "claude":
+        from ._claude_backend import ClaudeSDKBackend
+
         return ClaudeSDKBackend(auth_mode=auth)
+    from ._codex_backend import CodexBackend
+
     return CodexBackend(auth_mode=auth)
 
 

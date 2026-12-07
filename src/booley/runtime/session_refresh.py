@@ -11,20 +11,24 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
+from typing import Literal, Protocol, TypeVar
 
 from booley.core import docker_cli
 from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
+from booley.runtime import (
+    _session_ops,
+    issuance_invalidation,
+    license_relay,
+    sandbox_up,
+    session_argv,
+    session_issuance,
+)
 from booley.runtime import devcontainer as dc
 from booley.runtime import host_docker as idk
-from booley.runtime import issuance_invalidation, license_relay, session_argv, session_issuance
 from booley.runtime import session_runtime as sr
 from booley.runtime.images import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
-
-if TYPE_CHECKING:
-    from booley.runtime import sandbox_up
 
 _T = TypeVar("_T")
 _UNCHANGED = "The running Sandbox is unchanged."
@@ -96,7 +100,7 @@ def _step(name: str, state: str | Callable[[], str], call: Callable[[], _T]) -> 
 def _state_after(project: Path, describe: Callable[[sr.Sandbox | None, str], str]) -> str:
     """Describe the Project's Sandboxes after a failure; a failed lookup says so."""
     try:
-        return describe(sr.resolve_running_sandbox(project), sr.session_container_name(project))
+        return describe(sr.resolve_running_sandbox(project), dc.session_container_name(project))
     except sr.SessionError as exc:
         return f"The Sandbox state could not be read: {exc}."
 
@@ -155,13 +159,13 @@ def _verified_headless_container(workspace: Path, image: RefreshImage) -> str | 
     from booley.runtime import session_issuance as runtime_spec
 
     try:
-        spec = sr.load_spec(workspace)
+        spec = _session_ops.load_spec(workspace)
         issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
         profile = sr.requested_issued_license(workspace, issuance)
     except runtime_spec.RuntimeSpecError:
         return None
     selected = sr.resolve_running_sandbox(workspace)
-    if selected is None or selected.name != sr.session_container_name(workspace):
+    if selected is None or selected.name != dc.session_container_name(workspace):
         return None
     if not sr.container_matches_issuance(
         selected.container_id,
@@ -198,7 +202,7 @@ def _require_only_canonical_sandbox(workspace: Path) -> sr.Sandbox | None:
     Return the running canonical Sandbox, or ``None`` when none runs.
     """
     selected = sr.resolve_running_sandbox(workspace)
-    if selected is not None and selected.name != sr.session_container_name(workspace):
+    if selected is not None and selected.name != dc.session_container_name(workspace):
         raise sr.SessionError(
             f"Sandbox {selected.name!r} is running and is not this Project's canonical "
             "headless Sandbox; stop it before refreshing"
@@ -208,8 +212,6 @@ def _require_only_canonical_sandbox(workspace: Path) -> sr.Sandbox | None:
 
 def _check_refresh_start(workspace: Path) -> sandbox_up.UpRequest:
     """Prove the reissued spec can start a Sandbox here, before the old one is removed."""
-    from booley.runtime import sandbox_up
-
     request = sandbox_up.prepare_up_request(workspace)
     # Built and discarded: it checks the gateway export and credential policy with no Docker call.
     session_argv.docker_run_argv(request.spec, workspace, request.name)
@@ -218,9 +220,7 @@ def _check_refresh_start(workspace: Path) -> sandbox_up.UpRequest:
 
 def _remove_refresh_predecessor(workspace: Path) -> str | None:
     """Stop and remove this Project's headless Sandbox; return its container ID, or None."""
-    name = sr.session_container_name(workspace)
-    from booley.runtime import sandbox_up
-
+    name = dc.session_container_name(workspace)
     found = sandbox_up.probe_headless_container(workspace)
     if found is None:
         return None
@@ -244,8 +244,6 @@ def _start_refreshed_sandbox(
     workspace: Path, request: sandbox_up.UpRequest, image: RefreshImage
 ) -> str:
     """Start and verify the replacement Sandbox; return its immutable container ID."""
-    from booley.runtime import sandbox_up
-
     running = sr.resolve_running_sandbox(workspace)
     if running is not None:
         raise sr.SessionError(f"Sandbox {running.name!r} started before the replacement")

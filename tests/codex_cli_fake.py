@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from booley.core.models import AgentCallParams
-from booley.runtime import _codex_backend as cb
+from booley.runtime.agents import _codex_backend as cb
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.path_tool_fake import PathToolFake
 from tests.sandbox_venue_fake import place

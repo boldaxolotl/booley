@@ -1,4 +1,4 @@
-"""Tests for harness._cost — the usage-log formatter.
+"""Tests for booley.runtime.agents._cost — the usage-log formatter.
 
 Pricing itself is covered in tests/test_pricing.py.
 """
@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import pytest
 
-from booley.runtime._cost import format_usage_log
+from booley.runtime.agents._cost import format_usage_log
 
 
 @pytest.mark.parametrize(

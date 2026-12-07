@@ -34,20 +34,12 @@ from booley.core.models import (
     ArtifactPathResolver,
 )
 from booley.core.timefmt import rfc3339_from_epoch, utc_now_rfc3339
+from booley.runtime.auth_token import WORKSPACE_ID_ENV
+from booley.runtime.exception_diagnostics import log_exception, provider_exception_message
 
 from ._claude_transcript_md import write_claude_markdown
 from ._cost import estimate_cost, format_usage_log
-from ._json_extract import extract_json
-from ._retry import (
-    MAX_API_RETRIES,
-    RATE_LIMIT_FALLBACK_BACKOFF_S,
-    RATE_LIMIT_SLEEP_BUFFER_S,
-    compute_backoff,
-    is_transient_error,
-    transcript_path_for_attempt,
-    transcript_path_for_label,
-)
-from .agent_errors import (
+from ._errors import (
     AgentProviderError,
     ContextExhaustedError,
     TransientAPIError,
@@ -58,9 +50,17 @@ from .agent_errors import (
     is_workspace_id_required,
     model_unavailable_error,
 )
-from .auth_token import WORKSPACE_ID_ENV
-from .exception_diagnostics import log_exception, provider_exception_message
-from .prompt_artifacts import adjacent_artifact_paths, write_prompt_artifacts
+from ._json_extract import extract_json
+from ._prompt_artifacts import adjacent_artifact_paths, write_prompt_artifacts
+from ._retry import (
+    MAX_API_RETRIES,
+    RATE_LIMIT_FALLBACK_BACKOFF_S,
+    RATE_LIMIT_SLEEP_BUFFER_S,
+    compute_backoff,
+    is_transient_error,
+    transcript_path_for_attempt,
+    transcript_path_for_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +103,18 @@ class _StreamState:
     pending_file_edits: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass
+class _AttemptContext:
+    """Per-attempt state threaded between stream execution and failure handlers."""
+
+    timeout_seconds: int
+    counters: _UsageCounters
+    stderr_buffer: deque[str]
+    stream_state: _StreamState
+    attempt: int
+    transcript_path: Path | None
+
+
 class ClaudeSDKBackend:
     """Agent backend using the Claude Agent SDK (claude-agent-sdk package).
 
@@ -142,7 +154,7 @@ class ClaudeSDKBackend:
         on_event = kwargs.pop("on_event", None)
         on_start = kwargs.pop("on_start", None)
 
-        from .auth_token import credential_plan
+        from booley.runtime.auth_token import credential_plan
 
         credential_plan("claude", self._auth_mode).require_credential()
         options = _build_sdk_options(params, auth_mode=self._auth_mode)
@@ -256,79 +268,68 @@ class ClaudeSDKBackend:
             label=label,
             capture_agent_capability_calls=capture_agent_capability_calls,
         )
-
-        # Stream progress lives outside the try so it is always bound: even if
-        # _process_stream raises before yielding anything (and the handler
-        # swallows a post-result teardown error), _finalize_result below still
-        # reads valid defaults instead of hitting an unbound local.
+        # Stream progress lives outside the try so it is always bound even if
+        # _process_stream raises before yielding anything.
         stream_state = _StreamState()
-
+        ctx = _AttemptContext(
+            timeout_seconds=timeout_seconds,
+            counters=counters,
+            stderr_buffer=stderr_buffer,
+            stream_state=stream_state,
+            attempt=attempt,
+            transcript_path=transcript_path,
+        )
         try:
-            with contextlib.ExitStack() as stack:
-                transcript_file = _open_transcript(stack, transcript_path)
-                if transcript_file is not None:
-                    _write_prompt_header(
-                        transcript_file, getattr(options, "system_prompt", None), prompt
-                    )
-                try:
-                    await self._process_stream(
-                        prompt,
-                        options,
-                        timeout_seconds,
-                        counters,
-                        transcript_file,
-                        on_event,
-                        stream_state,
-                        on_start=on_start,
-                    )
-                except TimeoutError:
-                    # A ResultMessage already landed before the stall, so the
-                    # turn's work is complete — a stalled SDK teardown must not
-                    # discard a finished result (that is the "30 min of spend
-                    # for nothing" failure). Swallow and finalize the result.
-                    if counters.got_result:
-                        logger.debug(
-                            "Swallowed post-result idle timeout (SDK teardown stalled "
-                            "after %ds with a result already captured)",
-                            timeout_seconds,
-                        )
-                    else:
-                        logger.error(
-                            "Agent stream idle for %ds (no stream event) — timing out",
-                            timeout_seconds,
-                        )
-                        _dump_crash_context(
-                            stderr_buffer,
-                            stream_state.last_activity,
-                            stream_state.turn_count,
-                            reason="idle timeout",
-                            attempt=attempt,
-                            transcript_path=transcript_path,
-                        )
-                        raise
-                except (
-                    Exception  # noqa: BLE001 — funnel failures into unified crash handling
-                ) as e:
-                    _handle_stream_exception(
-                        e,
-                        counters.got_result,
-                        stderr_buffer,
-                        stream_state.last_activity,
-                        stream_state.turn_count,
-                        attempt,
-                        transcript_path,
-                        model=_options_model(options),
-                    )
+            await self._run_stream_with_transcript(
+                prompt, options, ctx, on_event=on_event, on_start=on_start
+            )
         finally:
             write_claude_markdown(transcript_path, markdown_path=paths.transcript_markdown)
-
+        model = _options_model(options)
         return _finalize_result(
-            counters,
-            _options_model(options),
-            output_format,
-            label,
-            session_id=stream_state.session_id,
+            counters, model, output_format, label, session_id=stream_state.session_id
         )
+
+    async def _run_stream_with_transcript(
+        self,
+        prompt: str,
+        options: ClaudeAgentOptions,
+        ctx: _AttemptContext,
+        *,
+        on_event: Any,
+        on_start: Callable[[], None] | None,
+    ) -> None:
+        """Open the transcript file, run the SDK stream, and classify stream failures."""
+        with contextlib.ExitStack() as stack:
+            transcript_file = _open_transcript(stack, ctx.transcript_path)
+            if transcript_file is not None:
+                _write_prompt_header(
+                    transcript_file, getattr(options, "system_prompt", None), prompt
+                )
+            try:
+                await self._process_stream(
+                    prompt,
+                    options,
+                    ctx.timeout_seconds,
+                    ctx.counters,
+                    transcript_file,
+                    on_event,
+                    ctx.stream_state,
+                    on_start=on_start,
+                )
+            except TimeoutError as exc:
+                _handle_idle_timeout(exc, ctx)
+            except Exception as exc:  # noqa: BLE001 — funnel failures into unified crash handling
+                _handle_stream_exception(
+                    exc,
+                    ctx.counters.got_result,
+                    ctx.stderr_buffer,
+                    ctx.stream_state.last_activity,
+                    ctx.stream_state.turn_count,
+                    ctx.attempt,
+                    ctx.transcript_path,
+                    model=_options_model(options),
+                )
 
     def _prepare_call(
         self,
@@ -820,6 +821,29 @@ def _raise_expected_stop(exc: Exception, provider_message: str, context: list[st
     stop = UsageLimitError(provider_message, provider="claude")
     _keep_crash_context(stop, context)
     raise stop from exc
+
+
+def _handle_idle_timeout(exc: TimeoutError, ctx: _AttemptContext) -> None:
+    """Swallow post-result SDK teardown timeouts; log context and re-raise otherwise."""
+    # A ResultMessage already landed before the stall, so the turn's work is
+    # complete — a stalled SDK teardown must not discard a finished result.
+    if ctx.counters.got_result:
+        logger.debug(
+            "Swallowed post-result idle timeout (SDK teardown stalled "
+            "after %ds with a result already captured)",
+            ctx.timeout_seconds,
+        )
+        return
+    logger.error("Agent stream idle for %ds (no stream event) — timing out", ctx.timeout_seconds)
+    _dump_crash_context(
+        ctx.stderr_buffer,
+        ctx.stream_state.last_activity,
+        ctx.stream_state.turn_count,
+        reason="idle timeout",
+        attempt=ctx.attempt,
+        transcript_path=ctx.transcript_path,
+    )
+    raise exc
 
 
 def _handle_stream_exception(

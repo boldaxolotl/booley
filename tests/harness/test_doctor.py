@@ -40,8 +40,8 @@ from booley.harness import (
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
+from booley.runtime import agents as runtime_agents
 from booley.runtime import (
-    agent_config,
     auth_token,
     doctor_stamp,
     incontainer_setup,
@@ -1026,11 +1026,11 @@ def test_doctor_deep_surfaces_synthesis_warning_verdict(tmp_path, monkeypatch, c
 
 
 def _healthy_doctor_backend(monkeypatch):
-    from booley.runtime import agent_config
+    from booley.runtime import agents as agents_mod
 
-    monkeypatch.setattr(agent_config, "load_backend_config", lambda _root: None)
+    monkeypatch.setattr(agents_mod, "load_backend_config", lambda _root: None)
     monkeypatch.setattr(
-        agent_config,
+        agents_mod,
         "get_backend_config",
         lambda: SimpleNamespace(
             active_backend=SimpleNamespace(name="Codex", health_check=lambda: "")
@@ -1125,7 +1125,7 @@ def test_doctor_deep_host_preserves_probe_skip(tmp_path, monkeypatch, capsys):
 
 
 def test_doctor_skip_agent_checks_omits_credentials_and_live_probe(tmp_path, monkeypatch, capsys):
-    from booley.runtime import agent_config
+    from booley.runtime import agents as agents_mod
 
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
@@ -1140,7 +1140,7 @@ def test_doctor_skip_agent_checks_omits_credentials_and_live_probe(tmp_path, mon
         developer_probe, "probe_model_access", unexpected_agent_check, raising=False
     )
     monkeypatch.setattr(auth_token, "credential_plan", unexpected_agent_check)
-    monkeypatch.setattr(agent_config, "get_backend_config", unexpected_agent_check)
+    monkeypatch.setattr(agents_mod, "get_backend_config", unexpected_agent_check)
 
     rc = doctor.run_doctor(
         argparse.Namespace(verbose=False, deep=True, skip_agent_checks=True), tmp_path
@@ -2256,7 +2256,7 @@ def _staleness_run(
         _write_project_dockerfile(tmp_path, dockerfile_mtime)
     if bakes is not None:
         monkeypatch.setattr(image_inspection, "compare_issued_build", lambda *_a, **_k: bakes)
-    monkeypatch.setattr(doctor.session_runtime, "image_is_managed", lambda _root: managed)
+    monkeypatch.setattr(sandbox_apply, "image_is_managed", lambda _root: managed)
     return run_doctor(tmp_path)
 
 
@@ -3473,7 +3473,7 @@ class TestDeveloperProbe:
     @pytest.fixture
     def probe_backend(self, monkeypatch):
         """Patch the backend config the probe reads; return ``install_agent`` for its script."""
-        from booley.runtime import agent_config as config_mod
+        from booley.runtime.agents import _config as config_mod
 
         class _Cfg:
             def __init__(self):
@@ -3494,7 +3494,7 @@ class TestDeveloperProbe:
         self, tmp_path, monkeypatch, probe_backend
     ):
         """#5931: a first import of the agent-call module under the fake must not keep it."""
-        spec = importlib.util.find_spec("booley.runtime.agent")
+        spec = importlib.util.find_spec("booley.runtime.agents._dispatch")
         first_import = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(first_import)
         monkeypatch.undo()
@@ -3505,12 +3505,14 @@ class TestDeveloperProbe:
                 calls.append(params)
                 return AgentResult(output="OK")
 
-        agent_config.set_backend_config(agent_config.BackendConfig(AgentSettings(), _Recorder()))
+        runtime_agents.set_backend_config(
+            runtime_agents.BackendConfig(AgentSettings(), _Recorder())
+        )
         try:
             params = AgentCallParams(prompt="p", model="m", cwd=str(tmp_path))
             asyncio.run(first_import.call_agent(params))
         finally:
-            agent_config.set_backend_config(None)
+            runtime_agents.set_backend_config(None)
         assert calls == [params]
 
     @pytest.mark.parametrize(
@@ -3610,7 +3612,7 @@ class TestDeveloperProbe:
     def test_usage_limit_row_names_the_limit_and_reset_without_auth_advice(
         self, tmp_path, monkeypatch, probe_backend
     ):
-        from booley.runtime.agent_errors import UsageLimitError
+        from booley.runtime.agents import UsageLimitError
         from tests.runtime.test_execution_ports import FAR_RESET_MESSAGE
 
         probe_backend(UsageLimitError(FAR_RESET_MESSAGE, provider="claude"))
@@ -3675,8 +3677,8 @@ class TestDeveloperProbe:
     def test_probe_model_access_grades_the_provider_answer(self, tmp_path, monkeypatch, outcome):
         from booley.config.agent import AgentSettings
         from booley.core.models import AgentResult
-        from booley.runtime import agent_config as config_mod
-        from booley.runtime.agent_errors import ModelUnavailableError
+        from booley.runtime import agents as config_mod
+        from booley.runtime.agents import ModelUnavailableError
 
         loaded = []
         monkeypatch.setattr(
@@ -3738,7 +3740,7 @@ class TestDeveloperProbe:
             assert excinfo.value.usage.input_tokens == 10
 
     def test_measure_pre_call_error_reports_no_agent_call(self, tmp_path, monkeypatch):
-        from booley.runtime import agent_config as config_mod
+        from booley.runtime import agents as config_mod
 
         def boom(_root):
             raise RuntimeError("no backend configured")
@@ -4748,108 +4750,15 @@ def _copyto_project(tmp_path, monkeypatch, inputs, *, run_cwd):
     return _core_project(tmp_path, monkeypatch, files, sim=sim)
 
 
-def test_sim_copyto_collision_warns_with_paths_and_remedies(tmp_path, monkeypatch):
-    # One input per destination: differing bytes, identical bytes, an absent file, a
-    # parent that is a symlink or a file or missing, and an invalid `copyto`.
-    _copyto_project(
-        tmp_path,
-        monkeypatch,
-        dict.fromkeys(
-            (
-                "collide.mem",
-                "same.mem",
-                "absent.mem",
-                "link/x.mem",
-                "file/x.mem",
-                "missing/x.mem",
-                "../escape.mem",
-            ),
-            "source",
-        ),
-        run_cwd=str(tmp_path),
-    )
-    (tmp_path / "collide.mem").write_text("other", encoding="utf-8")
-    (tmp_path / "same.mem").write_text("source", encoding="utf-8")
-    (tmp_path / "file").write_text("obstruction", encoding="utf-8")
-    (tmp_path / "elsewhere").mkdir()
-    flagged = ["collide.mem", "file/x.mem"]
-    try:  # A host that forbids symlinks (Windows without Developer Mode) loses only this row.
-        (tmp_path / "link").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
-        flagged.append("link/x.mem")
-    except OSError:
-        pass
+def test_sim_copyto_collision_check_is_absent(tmp_path, monkeypatch):
+    _copyto_project(tmp_path, monkeypatch, {"collide.mem": "source"}, run_cwd=str(tmp_path))
+    (tmp_path / "collide.mem").write_text("other", encoding="utf-8", newline="\n")
 
     result = run_doctor(tmp_path)
 
-    collisions = {
-        f.subject: f for f in result.findings if f.check_id == "sim.runtime-input-collision"
-    }
-    assert collisions.keys() == {f"sim_copy:{tmp_path / name}" for name in flagged}
-    finding = collisions[f"sim_copy:{tmp_path / 'collide.mem'}"]
-    assert "lint_copy" not in finding.message
-    assert str(tmp_path / "ip" / "payload0.mem") in finding.message
-    assert str(tmp_path / "collide.mem") in finding.message
-    assert all(word in finding.fix.lower() for word in ("rename", "remove", "run_cwd"))
-
-
-@pytest.mark.parametrize(
-    ("run_cwd", "setup", "collides"),
-    [
-        ("abs:runs", "runs/runtime.mem", True),
-        # `{{` is a literal brace in a run_cwd template.
-        ("abs:{{escaped}}", "{{escaped}}/runtime.mem", True),
-        # Relative literal run_cwd runs in a Run View where copyto destinations are private.
-        ("runs", "runs/runtime.mem", False),
-        # When symlinks fail, unset run_cwd falls back to the shared Project Root.
-        ("symlink-fallback", "runtime.mem", True),
-        # A template resolves per run, so a lookalike at the literal path is no collision.
-        ("runs/{attempt}", "runs/{attempt}/runtime.mem", False),
-        ("{unknown_placeholder}", "runtime.mem", False),
-        # The configured cwd is a file; the run-cwd check owns that failure.
-        ("abs:runtime.mem", "runtime.mem", False),
-        ("abs:.", "runtime.mem", False),
-    ],
-    ids=[
-        "literal",
-        "escaped",
-        "run-view-relative",
-        "symlink-fallback",
-        "template",
-        "unknown-placeholder",
-        "cwd-is-file",
-        "unreadable",
-    ],
-)
-def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd, setup, collides):
-    if run_cwd == "runs":
-        from tests.conftest import require_symlinks
-
-        require_symlinks(tmp_path)
-    effective: str | None = run_cwd
-    if run_cwd == "symlink-fallback":
-        effective = None
-        monkeypatch.setattr(
-            os,
-            "symlink",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("denied")),
-        )
-    elif run_cwd.startswith("abs:"):
-        suffix = run_cwd.removeprefix("abs:")
-        effective = str(tmp_path if suffix == "." else tmp_path / suffix)
-    _copyto_project(tmp_path, monkeypatch, {"runtime.mem": "source"}, run_cwd=effective)
-    destination = tmp_path / setup
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text("collision", encoding="utf-8")
-    if run_cwd == "abs:.":
-
-        def unreadable(*_args, **_kwargs):
-            raise PermissionError("unreadable input")
-
-        monkeypatch.setattr("booley.flows.sim.runtime_inputs.filecmp.cmp", unreadable)
-
-    result = run_doctor(tmp_path)
-
-    assert bool(_warnings(result, "sim.runtime-input-collision")) is collides
+    assert [
+        f.check_id for f in result.findings if f.check_id == "sim.runtime-input-collision"
+    ] == []
 
 
 def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):

@@ -1,8 +1,8 @@
 """Specialist — McpTool subclass for LLM-powered operations.
 
 Handles Agent CLI and model selection from booley.toml ([models] pins), prompt
-construction, and transcript capture. Reuses the existing agent.py / _claude_backend.py /
-_codex_backend.py infrastructure.
+construction, and transcript capture. Reuses the ``booley.runtime.agents``
+infrastructure.
 """
 
 from __future__ import annotations
@@ -30,18 +30,22 @@ from booley.flows.memory_admission import MemoryAdmissionPlan, measure_specialis
 from booley.flows.prepared_invocation import OrdinaryRunInvocation, PreparedInvocation
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS, McpTool, McpToolResult
 from booley.runtime import job_slots
-from booley.runtime.agent_execution import configure_agent_call
+from booley.runtime.agents import ModelRun, call_with_fallback, configure_agent_call
 from booley.runtime.exception_diagnostics import (
     exception_report_text,
     log_exception,
     write_exception_diagnostic,
 )
-from booley.runtime.model_fallback import ModelRun, call_with_fallback
 from booley.runtime.nested_mcp_capabilities import nested_mcp_tools_for
 from booley.runtime.owned_scratch import sweep_stale_scratch
 from booley.runtime.process_tree import descendant_pids as _descendant_pids
 
-from .specialist_workspace import WorkspaceAccess, isolated_agent_workspace, restore_result_paths
+from .specialist_workspace import (
+    MergeBaseSnapshot,
+    WorkspaceAccess,
+    isolated_agent_workspace,
+    restore_result_paths,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -268,6 +272,10 @@ class Specialist(McpTool):
             if part.strip()
         )
 
+    def _workspace_merge_base(self) -> MergeBaseSnapshot | None:
+        """Optional read-only merge-base copies to materialize in a read-only snapshot."""
+        return None
+
     @abstractmethod
     def _build_prompt(self) -> str:
         """Build the agent prompt. Implemented by subclasses."""
@@ -347,6 +355,7 @@ class Specialist(McpTool):
                 if getattr(self.args, "report_dir", None)
                 else ()
             ),
+            merge_base=self._workspace_merge_base(),
         ) as (call_params, snapshot):
             if snapshot is not None:
                 self._on_agent_workspace(Path(call_params.cwd))
@@ -553,7 +562,7 @@ def _abort_orphaned_run(label: str, initial_ppid: int) -> None:
     source isolation never moves files out of the live worktree.
 
     The agent CLI is the expensive half and it is spawned as a plain child
-    (``_codex_backend._codex_spawn`` passes no ``start_new_session``), so it
+    (``booley.runtime.agents._codex_backend._codex_spawn`` passes no ``start_new_session``), so it
     only shares our process group when we happen to lead one. That is true
     under MCP dispatch and potentially false for a direct shell launch, where
     the fallback used to signal *only ourselves* and leave the agent
@@ -621,13 +630,13 @@ def parent_death_watchdog(label: str, interval: float = _PARENT_WATCHDOG_INTERVA
 
 
 def _call_agent_sync(params: AgentCallParams, on_event: Any = None) -> Any:
-    """Synchronous wrapper around runtime.agent.call_agent().
+    """Synchronous wrapper around booley.runtime.agents.call_agent().
 
     Runs the async call_agent in an event loop. Returns AgentResult.
     """
     import asyncio
 
-    from booley.runtime.agent import call_agent
+    from booley.runtime.agents import call_agent
 
     async def _invoke() -> Any:
         return await call_agent(configure_agent_call(params), on_event=on_event)

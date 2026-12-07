@@ -34,7 +34,6 @@ from booley.flows.sim.record_reports import (
     simulation_record_invocation_lock,
     target_report_directory,
 )
-from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
 from booley.runtime.endpoint_execution import (
     note_final_work_item_oom_kill,
     work_item_attempt_requeues,
@@ -833,7 +832,6 @@ def _clean_up_earlier_runs(
     )
     if keeps_run_directories(manifest):
         retire_kept_run_directories(manifest, project_root)
-    sweep_cancelled_run_inputs(project_data)
 
 
 def _committed_coverage_result(

@@ -121,8 +121,6 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         ".runtime/prompts/": _SOURCE_TIED,
         # bwave's session store: its sessions name this checkout's traces (#3483).
         ".runtime/bwave/": _SOURCE_TIED,
-        # Records of runtime inputs staged into one checkout's run directories.
-        ".runtime/staged-runtime-inputs/": _SOURCE_TIED,
         # Sandbox server logs, written in whichever Booley Directory the Sandbox start
         # resolves: kept per checkout and never copied.
         ".runtime/dashboard.log": _SOURCE_TIED,
@@ -185,6 +183,7 @@ RETIRED_LEFTOVER_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         f"{RETIRED_TICKETS_DIR}/": _COMMON,
         f"{RETIRED_TICKET_HISTORY_DIR}/": _VERSIONED,
         f".runtime/{RETIRED_MUTATION_SCRATCH_DIR}/": _SOURCE_TIED,
+        ".runtime/staged-runtime-inputs/": _SOURCE_TIED,
         "tmp/fusesoc-isolated-cores/": _SOURCE_TIED,
         "tmp/core-projection-publication/": _SOURCE_TIED,
     }

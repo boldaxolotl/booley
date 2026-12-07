@@ -827,20 +827,20 @@ _WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset(
 )
 
 
-def _imports_internal_worktrees_submodule(tree: ast.AST) -> bool:
-    """Return whether *tree* imports an internal ``booley.runtime.worktrees`` submodule."""
+def _imports_internal_subpackage_submodule(tree: ast.AST, prefix: str) -> bool:
+    """Return whether *tree* imports an internal *prefix* submodule."""
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Import)
-            and any(alias.name.startswith(f"{_WORKTREES_PREFIX}.") for alias in node.names)
+            and any(alias.name.startswith(f"{prefix}.") for alias in node.names)
         ) or (
             isinstance(node, ast.ImportFrom)
             and node.level == 0
             and node.module is not None
             and (
-                node.module.startswith(f"{_WORKTREES_PREFIX}.")
+                node.module.startswith(f"{prefix}.")
                 or (
-                    node.module == _WORKTREES_PREFIX
+                    node.module == prefix
                     and any(
                         alias.name.startswith("_") and not alias.name.startswith("__")
                         for alias in node.names
@@ -852,12 +852,12 @@ def _imports_internal_worktrees_submodule(tree: ast.AST) -> bool:
     return False
 
 
-def _files_importing_internal_worktrees_submodules(root: Path) -> set[str]:
-    """Return test files relative to *root* that import an internal worktrees submodule."""
+def _files_importing_internal_subpackage_submodules(root: Path, prefix: str) -> set[str]:
+    """Return test files relative to *root* that import an internal *prefix* submodule."""
     importers: set[str] = set()
     for path in sorted(root.rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        if _imports_internal_worktrees_submodule(tree):
+        if _imports_internal_subpackage_submodule(tree, prefix):
             importers.add(path.relative_to(root).as_posix())
     return importers
 
@@ -881,12 +881,14 @@ def test_worktrees_subpackage_owns_worktree_modules_behind_narrow_facade(
     missing = [name for name in exported if not hasattr(package, name)]
     assert not missing, f"{_WORKTREES_PREFIX} __all__ names missing: {missing}"
 
-    assert _imports_internal_worktrees_submodule(ast.parse(f"import {_WORKTREES_PREFIX}._paths\n"))
-    assert _imports_internal_worktrees_submodule(
-        ast.parse(f"from {_WORKTREES_PREFIX} import _paths\n")
+    assert _imports_internal_subpackage_submodule(
+        ast.parse(f"import {_WORKTREES_PREFIX}._paths\n"), _WORKTREES_PREFIX
     )
-    assert not _imports_internal_worktrees_submodule(
-        ast.parse(f"from {_WORKTREES_PREFIX} import prepare_worktree\n")
+    assert _imports_internal_subpackage_submodule(
+        ast.parse(f"from {_WORKTREES_PREFIX} import _paths\n"), _WORKTREES_PREFIX
+    )
+    assert not _imports_internal_subpackage_submodule(
+        ast.parse(f"from {_WORKTREES_PREFIX} import prepare_worktree\n"), _WORKTREES_PREFIX
     )
 
     external_internal_imports = [
@@ -900,7 +902,7 @@ def test_worktrees_subpackage_owns_worktree_modules_behind_narrow_facade(
         f"{external_internal_imports}"
     )
 
-    test_internal = _files_importing_internal_worktrees_submodules(_TESTS_ROOT)
+    test_internal = _files_importing_internal_subpackage_submodules(_TESTS_ROOT, _WORKTREES_PREFIX)
     unexpected_tests = sorted(test_internal - _WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST)
     assert not unexpected_tests, (
         f"Tests import internal {_WORKTREES_PREFIX} submodules outside fault-injection allowlist: "
@@ -1221,3 +1223,140 @@ def test_retired_simulation_record_results_reader_is_deleted() -> None:
                         f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
                     )
     assert not hits, "References to retired results reader remain:\n" + "\n".join(hits)
+
+
+_RETIRED_AGENT_RUNTIME_MODULES = (
+    "_claude_backend",
+    "_claude_transcript_md",
+    "_codex_backend",
+    "_codex_live_usage",
+    "_codex_transcript_md",
+    "_cost",
+    "_json_extract",
+    "_retry",
+    "agent",
+    "agent_backend",
+    "agent_config",
+    "agent_errors",
+    "agent_execution",
+    "model_fallback",
+    "prompt_artifacts",
+    "text_only_agent",
+)
+_AGENTS_PREFIX = "booley.runtime.agents"
+_AGENTS_PRIVATE_SYMBOLS = (
+    "ClaudeSDKBackend",
+    "CodexBackend",
+    "write_claude_markdown",
+    "parse_codex_events",
+    "write_codex_markdown",
+)
+_AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
+    {
+        "claude_cli_fake.py",
+        "codex_cli_fake.py",
+        "harness/test_agent.py",
+        "harness/test_agent_backend.py",
+        "harness/test_auth_policy.py",
+        "harness/test_claude_options_model.py",
+        "harness/test_codex_live_usage.py",
+        "harness/test_cost.py",
+        "harness/test_developer_probe_isolation.py",
+        "harness/test_doctor.py",
+        "harness/test_gateway_auth_reporting.py",
+        "harness/test_prompt_artifacts.py",
+        "harness/test_text_only_agent.py",
+        "harness/test_transcript_rotation.py",
+        "harness/test_web_isolation.py",
+        "mcp_tools/test_coverage_analyst.py",
+        "mcp_tools/test_specialist.py",
+        "mcp_tools/test_specialist_resources.py",
+        "runtime/test_codex_gateway_per_cli.py",
+        "runtime/test_codex_gateway_spawn.py",
+        "runtime/test_execution_ports.py",
+        "runtime/test_private_codex_home_contract.py",
+    }
+)
+
+
+def test_agents_subpackage_owns_agent_modules_behind_narrow_facade(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """Agent CLI modules live in booley.runtime.agents behind a narrow public facade."""
+    spec = importlib.util.find_spec(_AGENTS_PREFIX)
+    assert spec is not None and spec.submodule_search_locations is not None, (
+        f"{_AGENTS_PREFIX} must be a subpackage"
+    )
+    package = importlib.import_module(_AGENTS_PREFIX)
+    exported = getattr(package, "__all__", None)
+    assert isinstance(exported, (list, tuple)) and exported, (
+        f"{_AGENTS_PREFIX} must declare a non-empty __all__"
+    )
+    missing = [name for name in exported if not hasattr(package, name)]
+    assert not missing, f"{_AGENTS_PREFIX} __all__ names missing: {missing}"
+    leaked_private = [
+        name for name in _AGENTS_PRIVATE_SYMBOLS if name in exported or hasattr(package, name)
+    ]
+    assert not leaked_private, (
+        f"{_AGENTS_PREFIX} leaks private symbols on facade: {leaked_private}"
+    )
+
+    external_internal_imports = [
+        f"{dep.source} -> {dep.target} ({dep.path.name}:{dep.line})"
+        for dep in production_source.dependencies
+        if not (dep.source == _AGENTS_PREFIX or dep.source.startswith(f"{_AGENTS_PREFIX}."))
+        and dep.target.startswith(f"{_AGENTS_PREFIX}.")
+    ]
+    assert not external_internal_imports, (
+        f"Production code imports internal {_AGENTS_PREFIX} submodules: {external_internal_imports}"
+    )
+
+    test_internal = _files_importing_internal_subpackage_submodules(_TESTS_ROOT, _AGENTS_PREFIX)
+    unexpected_tests = sorted(test_internal - _AGENTS_TEST_INTERNAL_ALLOWLIST)
+    assert not unexpected_tests, (
+        f"Tests import internal {_AGENTS_PREFIX} submodules outside allowlist: {unexpected_tests}"
+    )
+    stale_allowlist = sorted(_AGENTS_TEST_INTERNAL_ALLOWLIST - test_internal)
+    assert not stale_allowlist, (
+        f"Remove stale entries from _AGENTS_TEST_INTERNAL_ALLOWLIST: {stale_allowlist}"
+    )
+
+
+@pytest.mark.parametrize("short_name", _RETIRED_AGENT_RUNTIME_MODULES)
+def test_retired_agent_runtime_modules_have_no_shims_or_imports(short_name: str) -> None:
+    """Retired flat Agent CLI Runtime modules have no shims or production/test imports."""
+    retired = f"booley.runtime.{short_name}"
+    assert importlib.util.find_spec(retired) is None, f"{retired} must be retired"
+    prod_importers = _files_importing_retired_runtime_module(
+        _SOURCE_ROOT, short_name, package_root="booley"
+    )
+    assert not prod_importers, f"Production code still imports {retired}: {prod_importers}"
+    test_importers = _files_importing_retired_runtime_module(_TESTS_ROOT, short_name)
+    assert not test_importers, f"Test code still imports {retired}: {test_importers}"
+
+
+def test_agents_subpackage_has_no_module_cycles_or_private_leaks(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """booley.runtime.agents has >1 module, zero module cycles, and zero private-name leaks."""
+    known_modules = {mod.name for mod in production_source.modules}
+    agent_modules = {
+        name
+        for name in known_modules
+        if name == _AGENTS_PREFIX or name.startswith(f"{_AGENTS_PREFIX}.")
+    }
+    assert len(agent_modules) > 1, f"{_AGENTS_PREFIX} must be a multi-module subpackage"
+
+    cycles = [
+        list(scc)
+        for scc in import_graph.module_sccs(production_source.dependencies)
+        if len(scc) > 1 and set(scc) & agent_modules
+    ]
+    assert not cycles, f"Module cycles involving {_AGENTS_PREFIX}: {cycles}"
+
+    private_leaks = [
+        f"{user}:{line} -> {owner}.{name}"
+        for user, line, name, owner in test_private_name_ratchet._source_sites()
+        if user in agent_modules or owner in agent_modules
+    ]
+    assert not private_leaks, f"Private-name leaks involving {_AGENTS_PREFIX}: {private_leaks}"

@@ -93,8 +93,8 @@ else:
 
 def _text_only_destination(tmp_path, monkeypatch):
     """Return a writer of the text-only Codex config and the destination it regenerates."""
-    from booley.runtime.agent_backend import AgentCallParams
-    from booley.runtime.text_only_agent import prepare_codex_text_only
+    from booley.core.models import AgentCallParams
+    from booley.runtime.agents import prepare_codex_text_only
 
     monkeypatch.setenv("HOME", str(tmp_path / "ambient"))
     original = tmp_path / "original"
