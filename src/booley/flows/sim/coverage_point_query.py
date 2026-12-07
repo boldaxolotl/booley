@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import Self, TypeAlias
 
 from .coverage_point_query_contract import (
@@ -26,9 +26,6 @@ from .coverage_point_query_contract import (
     IndexedCoveragePoint,
     SourceAccess,
     ZeroPointSourcesPage,
-    _Exc,
-    _ExcType,
-    _Tb,
     build_source_excerpt,
     coverage_point_covered,
     coverage_point_detail,
@@ -173,7 +170,12 @@ class StoreCoveragePointQuery:
         self._require_open()
         return self
 
-    def __exit__(self, exc_type: _ExcType, exc: _Exc, tb: _Tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
     def overview(
