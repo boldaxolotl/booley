@@ -155,7 +155,6 @@ from booley.runtime.images import (
     ProjectImageScope,
     compare_issued_build,
     inspect_native_dependencies,
-    is_local_image_id,
     probe_docker_host_memory,
 )
 from booley.runtime.images import Intent as ImageLifecycleIntent
@@ -166,7 +165,6 @@ from booley.runtime.project_gitignore import is_common_state_pattern, missing_gi
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.session_argv import exec_argv
-from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
 from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
@@ -1003,59 +1001,9 @@ def _report_deep_currency(
     if summary is not None and not persist:
         # The status line below is the Project's record, not this run's.
         info("deep result was not saved: only a run in the main checkout records it")
-    status = observe_deep_status(project_root, sandbox_root=sandbox_root)
+    status = doctor_deep.observe_deep_status(project_root, sandbox_root=sandbox_root)
     info(status.render())
     return replace(result, deep_status=status)
-
-
-def observe_deep_status(
-    project_root: Path, *, container: str | None = None, sandbox_root: Path | None = None
-) -> doctor_deep.DeepStatus:
-    """Read and report currency without starting checks or modifying evidence."""
-    record = None
-    with contextlib.suppress(FileNotFoundError, OSError):
-        record = doctor_deep.load_deep_record(resolve_common_booley_dir(project_root))
-    image_id, version = _observe_sandbox_identity(sandbox_root or project_root, container)
-    return doctor_deep.evaluate_deep_status(record, version=version, image_id=image_id)
-
-
-# Prints the issued image variable and the package version from inside a Sandbox.
-_IDENTITY_PROBE = (
-    f"import os, booley; print(os.environ.get({SANDBOX_IMAGE_ID_ENV!r}, '')); "
-    "print(booley.__version__)"
-)
-_VERSION_PATTERN = re.compile(r"[A-Za-z0-9_.+-]{1,128}")
-
-
-def _observe_sandbox_identity(
-    project_root: Path, container: str | None
-) -> tuple[str | None, str | None]:
-    """Return the active Sandbox Image ID and Booley version; ``None`` when unknown."""
-    if runtime_context.inside_session_runtime():
-        image_id = os.environ.get(SANDBOX_IMAGE_ID_ENV, "")
-        return (image_id if is_local_image_id(image_id) else None), booley.__version__
-    if container is None:
-        try:
-            selected = session_runtime.resolve_running_sandbox(project_root)
-        except session_runtime.SessionError:
-            return None, None
-        if selected is None:
-            return None, None
-        container = selected.container_id
-    argv = exec_argv(container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False)
-    try:
-        # exec_argv keeps stdin open (-i); never forward the caller's stdin into the probe.
-        result = run_captured_bounded(argv, timeout=15, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        return None, None
-    lines = result.stdout.splitlines() if result.returncode == 0 else []
-    if len(lines) != 2:
-        return None, None
-    image_id, version = lines
-    return (
-        image_id if is_local_image_id(image_id) else None,
-        version if _VERSION_PATTERN.fullmatch(version) else None,
-    )
 
 
 def _run_project_phase(
@@ -1529,7 +1477,7 @@ def _run_deep_phase(
         return doctor_deep.DeepAttemptSummary(("project-config",))
     assert flow_runtime is not None
     tracker = doctor_deep.DeepCheckTracker()
-    image_id, sandbox_version = _observe_sandbox_identity(
+    image_id, sandbox_version = doctor_deep.observe_sandbox_identity(
         flow_runtime.sandbox_root, flow_runtime.container_name
     )
     _track_developer_probe(project, reporter, tracker)

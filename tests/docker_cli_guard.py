@@ -16,7 +16,7 @@ import pytest
 
 from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
-from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
+from booley.harness import bootstrap, doctor, doctor_deep, sandbox, sandbox_stop_warning
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
 from booley.runtime import host_docker, inspection, platform_paths, session_runtime
@@ -92,6 +92,7 @@ def route_docker_helper_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) 
 HOST_DOCKER_MODULES = (
     bootstrap,
     doctor,
+    doctor_deep,
     build_execution,
     readiness,
     runtime_reality,

@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
+import sys
+from collections import defaultdict, deque
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,16 +19,19 @@ import booley
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
 from booley.harness import auto_doctor, doctor
+from booley.harness import booley as cli
 from booley.harness import doctor_deep as deep
 from booley.harness.setup import readiness
-from booley.runtime import doctor_stamp, health, health_presentation
+from booley.runtime import doctor_stamp, health, health_presentation, session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.architecture.import_graph import analyze_imports
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_run_support import run_doctor, runtime_setup, script_flow
 from tests.sandbox_venue_fake import place
 from tests.sharing_error_support import hold_replaces
+from tests.subprocess_budget import run_bounded_child
 
 IMAGE = "sha256:" + "a" * 64
 OTHER_IMAGE = "sha256:" + "b" * 64
@@ -315,7 +321,7 @@ def test_cancelled_run_leaves_matching_historical_success_current(tmp_path, monk
         run_doctor(tmp_path, deep=True, record_clean=True, skip_agent_checks=True)
     assert launches
     assert stamp.read_bytes() == before
-    assert doctor.observe_deep_status(tmp_path).current
+    assert deep.observe_deep_status(tmp_path).current
 
 
 def test_plain_run_preserves_deep_state_and_never_runs_deep(tmp_path, monkeypatch, capsys):
@@ -367,7 +373,7 @@ def test_persisted_reports_include_status_without_scheduling_or_dedup_changes(
         report = auto_doctor.run_if_due(tmp_path, trigger="session-start")
     else:
         report = doctor.record_manual_result(tmp_path, run_doctor(tmp_path))
-    assert report["deep_status"] == doctor.observe_deep_status(tmp_path).to_document()
+    assert report["deep_status"] == deep.observe_deep_status(tmp_path).to_document()
     assert report["deep_status"]["status"] == "due"
     assert set(report["deep_status"]) == {"status", "reasons"}
     # Deep status is metadata: changing it leaves the announcement identity alone.
@@ -401,7 +407,7 @@ BOTH_UNKNOWN = ["version-unavailable", "image-identity-unavailable"]
         pytest.param(SELECTED, None, "", BOTH_UNKNOWN, id="unreadable"),
         pytest.param(None, None, "", BOTH_UNKNOWN, id="absent"),
         pytest.param(
-            doctor.session_runtime.SessionError("multiple running Sandboxes"),
+            session_runtime.SessionError("multiple running Sandboxes"),
             None,
             "",
             BOTH_UNKNOWN,
@@ -417,26 +423,34 @@ def test_host_currency_reads_identity_inside_the_selected_sandbox(
     place(monkeypatch, RuntimeLocation.HOST)
     # The host's own version differs, so only the probed Sandbox version can match.
     monkeypatch.setattr(booley, "__version__", "host-new")
+    resolved_roots: list[Path] = []
 
-    def resolve(_workspace):
+    def resolve(workspace):
+        resolved_roots.append(workspace)
         if isinstance(selected, Exception):
             raise selected
         return selected
 
     # Booley's Session lookup stays replaced: staging each outcome would need a whole fake
     # Session on Docker, and the Session's own tests cover the lookup.
-    monkeypatch.setattr(doctor.session_runtime, "resolve_running_sandbox", resolve)
-    route_bounded_capture_through_subprocess_run(monkeypatch, doctor)
+    monkeypatch.setattr(session_runtime, "resolve_running_sandbox", resolve)
+    route_bounded_capture_through_subprocess_run(monkeypatch, deep)
     fake = GitCommandFake.install(monkeypatch)
     fake.others = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout, "")
 
-    assert _codes(doctor.observe_deep_status(tmp_path, container=container)) == codes
+    assert _codes(deep.observe_deep_status(tmp_path, container=container)) == codes
 
     probes = fake.calls("exec")
     target = container or (selected.container_id if selected is SELECTED else None)
     assert [target in command for command, _options in probes] == ([True] if target else [])
     # The probe's stdin stays closed to the caller's input.
     assert all(options["stdin"] is subprocess.DEVNULL for _command, options in probes)
+    if selected is SELECTED and container is None:
+        assert resolved_roots == [tmp_path]
+        resolved_roots.clear()
+        owner = tmp_path / "owner"
+        assert _codes(deep.observe_deep_status(tmp_path, sandbox_root=owner)) == codes
+        assert resolved_roots == [owner]
 
 
 @pytest.mark.parametrize(
@@ -459,7 +473,7 @@ def test_inside_identity_is_the_live_version_and_issued_image(
         monkeypatch.delenv(IMAGE_ENV, raising=False)
     else:
         monkeypatch.setenv(IMAGE_ENV, image)
-    status = doctor.observe_deep_status(tmp_path)
+    status = deep.observe_deep_status(tmp_path)
     assert _codes(status) == codes
     if "image-identity-unavailable" in codes:
         assert "cannot verify Sandbox Image identity" in status.render()
@@ -536,7 +550,7 @@ def test_only_the_main_checkout_run_replaces_the_projects_doctor_records(
     assert run(main)[0] == 0
     assert all(path.exists() for path in records)
     assert doctor_stamp.check_stamp_advisory(common, worktree) is None
-    assert doctor.observe_deep_status(worktree).current
+    assert deep.observe_deep_status(worktree).current
     published = [path.read_bytes() for path in records]
 
     attempt.findings = (
@@ -552,3 +566,168 @@ def test_only_the_main_checkout_run_replaces_the_projects_doctor_records(
         assert summary.startswith("Automatic Doctor is clean.")
     reset_cache()
     assert health.consume_changed_snapshot(main, channel="session-up").assessment.clean
+
+
+def test_observe_sandbox_identity_probes_and_validates_bounds(tmp_path, monkeypatch):
+    """Public identity probe validates image digests and version tokens on both venues."""
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv(IMAGE_ENV, IMAGE)
+    assert deep.observe_sandbox_identity(tmp_path) == (IMAGE, booley.__version__)
+    monkeypatch.setenv(IMAGE_ENV, "latest")
+    assert deep.observe_sandbox_identity(tmp_path) == (None, booley.__version__)
+    monkeypatch.delenv(IMAGE_ENV, raising=False)
+    assert deep.observe_sandbox_identity(tmp_path) == (None, booley.__version__)
+
+    place(monkeypatch, RuntimeLocation.HOST)
+    route_bounded_capture_through_subprocess_run(monkeypatch, deep)
+    fake = GitCommandFake.install(monkeypatch)
+    cases: list[tuple[object, tuple[str | None, str | None]]] = [
+        (subprocess.CompletedProcess(["docker"], 0, f"{IMAGE}\n1.2.3\n", ""), (IMAGE, "1.2.3")),
+        (subprocess.CompletedProcess(["docker"], 0, "latest\n1.2.3\n", ""), (None, "1.2.3")),
+        (
+            subprocess.CompletedProcess(["docker"], 0, f"{IMAGE}\nbad version!\n", ""),
+            (IMAGE, None),
+        ),
+        (subprocess.CompletedProcess(["docker"], 0, f"{IMAGE}\n", ""), (None, None)),
+        (subprocess.CompletedProcess(["docker"], 1, f"{IMAGE}\n1.2.3\n", ""), (None, None)),
+        (OSError("docker missing"), (None, None)),
+        (subprocess.TimeoutExpired(["docker"], 15), (None, None)),
+    ]
+    for reply, expected in cases:
+
+        def _answer(cmd, *, _reply=reply, **_kw):
+            if isinstance(_reply, BaseException):
+                raise _reply
+            return _reply
+
+        fake.others = _answer
+        assert deep.observe_sandbox_identity(tmp_path, "cid") == expected
+
+    probes = fake.calls("exec")
+    assert len(probes) == len(cases)
+    for command, options in probes:
+        assert "cid" in command
+        assert command[-4:-1] == ["python3", "-I", "-c"]
+        assert options["stdin"] is subprocess.DEVNULL
+
+
+_DECOUPLED_SESSION_UP_PROBE = """
+import argparse, os, subprocess, sys
+from pathlib import Path
+from booley.runtime import platform_paths, session_runtime
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.sandbox_venue_fake import place_child
+
+project_root = Path(sys.argv[1])
+image_id = sys.argv[2]
+place_child(RuntimeLocation.HOST)
+session_runtime.ensure = lambda *_a, **_kw: session_runtime.EnsureResult("sandbox", True)
+platform_paths.run_captured_bounded = (
+    lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, f"{image_id}\\nvalidated\\n", "")
+)
+
+from booley.harness import booley as cli
+
+assert "booley.harness.doctor_deep" not in sys.modules
+assert "booley.harness.doctor" not in sys.modules
+code = cli._session_up(argparse.Namespace(), project_root)
+assert code == 0
+assert "booley.harness.doctor_deep" in sys.modules
+assert "booley.harness.doctor" not in sys.modules
+"""
+
+
+def test_doctor_deep_is_decoupled_from_doctor_module(tmp_path):
+    """`doctor_deep` does not depend on `doctor`, and `session up` does not import `doctor`."""
+    assert not hasattr(doctor, "observe_deep_status")
+    assert not hasattr(doctor, "_observe_sandbox_identity")
+
+    targets_by_source: dict[str, set[str]] = defaultdict(set)
+    for dependency in analyze_imports(Path(booley.__file__).resolve().parent):
+        targets_by_source[dependency.source].add(dependency.target)
+    reachable: set[str] = set()
+    queue: deque[str] = deque(["booley.harness.doctor_deep"])
+    while queue:
+        current = queue.popleft()
+        if current in reachable:
+            continue
+        reachable.add(current)
+        queue.extend(targets_by_source.get(current, ()))
+    assert "booley.harness.doctor" not in reachable
+
+    project_root = tmp_path / "project"
+    project_booley = project_root / ".booley"
+    project_booley.mkdir(parents=True)
+    assert deep.record_deep_attempt(project_booley, _record(version="validated"))
+
+    env = {k: v for k, v in os.environ.items() if k != "BOOLEY_DIR"}
+    env["HOME"] = str(tmp_path / "home")
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg")
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
+    result = run_bounded_child(
+        [sys.executable, "-c", _DECOUPLED_SESSION_UP_PROBE, str(project_root), IMAGE],
+        env=env,
+        cwd=project_root,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "deep Doctor current (Booley validated, 01 JAN 2000)" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "stdout,expected_line",
+    [
+        pytest.param(
+            f"{IMAGE}\nvalidated\n",
+            "deep Doctor current (Booley validated, 01 JAN 2000)",
+            id="current",
+        ),
+        pytest.param(
+            f"{OTHER_IMAGE}\nvalidated\n",
+            "deep Doctor due: Sandbox Image changed",
+            id="image-changed",
+        ),
+        pytest.param(
+            f"{IMAGE}\nsandbox-new\n",
+            "deep Doctor due: Booley validated → sandbox-new",
+            id="version-changed",
+        ),
+        pytest.param(
+            "latest\nvalidated\n",
+            "deep Doctor due: cannot verify Sandbox Image identity",
+            id="unknown-image",
+        ),
+        pytest.param(
+            f"{IMAGE}\n\n",
+            "deep Doctor due: cannot verify executing Booley version",
+            id="unknown-version",
+        ),
+        pytest.param(
+            "",
+            "deep Doctor due: cannot verify executing Booley version; "
+            "cannot verify Sandbox Image identity",
+            id="probe-unavailable",
+        ),
+    ],
+)
+def test_session_up_deep_notice_uses_extracted_probe(
+    tmp_path, monkeypatch, capsys, booley_dir, stdout, expected_line
+):
+    """`session up` renders deep currency through the extracted probe without touching `doctor`."""
+    assert deep.record_deep_attempt(booley_dir, _record(version="validated"))
+    place(monkeypatch, RuntimeLocation.HOST)
+    # The host's own version differs, so only the probed Sandbox version can match.
+    monkeypatch.setattr(booley, "__version__", "host-new")  # boundary: installed Booley version
+    monkeypatch.setattr(
+        session_runtime, "ensure", lambda *_a, **_kw: session_runtime.EnsureResult("sandbox", True)
+    )  # boundary: Docker Sandbox start
+    route_bounded_capture_through_subprocess_run(monkeypatch, deep)
+    fake = GitCommandFake.install(monkeypatch)
+    fake.others = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+    assert cli._session_up(argparse.Namespace(), tmp_path) == 0
+
+    assert expected_line in capsys.readouterr().out.splitlines()
+    probes = fake.calls("exec")
+    assert len(probes) == 1
+    assert "sandbox" in probes[0][0]
+    assert probes[0][1]["stdin"] is subprocess.DEVNULL
