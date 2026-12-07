@@ -329,6 +329,7 @@ def _run_configuration(options: list[str], image: str) -> _State:
         if flag in values:
             config[key] = values[flag][-1]
     host: _State = {
+        "Init": True if "--init" in options else None,
         "CapDrop": values.get("--cap-drop", []),
         "SecurityOpt": values.get("--security-opt", []),
         "Privileged": "--privileged" in options,
