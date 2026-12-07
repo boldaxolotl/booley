@@ -277,29 +277,30 @@ def test_bootstrap_reports_mid_sequence_capacity_refusal(
 
 @pytest.mark.parametrize("reaper_current", [True, False], ids=["reaper-current", "reaper-missing"])
 def test_unproxied_capacity_plan_omits_proxy_image(
-    monkeypatch: pytest.MonkeyPatch, reaper_current: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reaper_current: bool
 ) -> None:
     sidecars = bootstrap.host_sidecars
     plan_image_builds = sidecars.plan_image_builds
+    reconcile_sidecars = sidecars.reconcile_sidecars
     _wire_current(monkeypatch)
     monkeypatch.setattr(sidecars, "plan_image_builds", plan_image_builds)
-    monkeypatch.setattr(
-        bootstrap, "load_host_policy", lambda **_kwargs: SandboxHostPolicy(egress="unproxied")
+    policy = SandboxHostPolicy(egress="unproxied")
+    monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: policy)
+    docker = install_fake_docker(
+        tmp_path,
+        monkeypatch,
+        {
+            "context inspect": (0, '"unix:///var/run/docker.sock"'),
+            "version": (0, "linux\tDocker Engine - Community"),
+            "info --format {{.ID}}": (0, "daemon-a"),
+        },
+        images={},
     )
-    reaper_spec = sidecars._required_image_specs(None, "unproxied")[0]
-    reaper_doc = json.dumps(
-        {"Id": "sha256:reaper", "Config": {"Labels": sidecars._image_labels(reaper_spec)}}
-    )
-    inspected: list[list[str]] = []
-
-    def fake_run(args: list[str], **_kwargs):
-        inspected.append(list(args))
-        if reaper_current and sidecars.legacy.REAPER_IMAGE in args:
-            return subprocess.CompletedProcess(args, 0, reaper_doc, "")
-        return subprocess.CompletedProcess(args, 1, "", "No such image")
-
-    # private: the sidecar adapter is the only Docker seam; there is no public factory to fake.
-    monkeypatch.setattr(sidecars, "_docker_adapter", lambda: Mock(run=fake_run))
+    if reaper_current:
+        monkeypatch.setenv(docker_capacity.SKIP_PREFLIGHT_ENV, "1")
+        reconcile_sidecars(policy, Intent.ENSURE)
+        monkeypatch.delenv(docker_capacity.SKIP_PREFLIGHT_ENV, raising=False)
+        docker.forget_calls()
     observed: list[int] = []
 
     def refuse(required_gib, **_kwargs):
@@ -310,7 +311,7 @@ def test_unproxied_capacity_plan_omits_proxy_image(
 
     result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
 
-    assert all(sidecars.legacy.PROXY_IMAGE not in args for args in inspected)
+    assert all(sidecars.legacy.PROXY_IMAGE not in args for args in docker.calls)
     if reaper_current:
         assert observed == []
         assert result.exit_status == 0

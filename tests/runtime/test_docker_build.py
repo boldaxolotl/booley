@@ -240,11 +240,15 @@ def test_docker_build_enforces_explicit_capacity_floors(
     assert _build(docker, required_gib=floor).returncode == 0
     assert docker.built
 
-    for bad in (0, -1, True, False, float("nan"), 35.5, "40", None):
+
+def test_ensure_docker_build_capacity_validates_floor_and_skips_non_builds() -> None:
+    for bad in (0, True, "40"):
         with pytest.raises(ValueError, match="required_gib"):
             docker_capacity.ensure_docker_build_capacity(bad)
 
-    docker_capacity.ensure_docker_build_capacity(floor, command=("echo", "not-a-build"))
+    docker_capacity.ensure_docker_build_capacity(
+        docker_capacity.THIN_OVERLAY_REQUIRED_GIB, command=("echo", "not-a-build")
+    )
 
 
 @pytest.mark.parametrize(

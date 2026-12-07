@@ -218,8 +218,14 @@ def test_acquire_checks_required_capacity_floor(
         monkeypatch.setattr(
             "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=10 * GIB)
         )
-        monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT), "--required-gib", "10"])
+        monkeypatch.setattr(
+            sys, "argv", ["owner", "--repo", str(ROOT), "--refresh", "--required-gib", "10"]
+        )
         assert owner.main() == 0
+        monkeypatch.setattr(
+            "shutil.disk_usage", lambda _path: SimpleNamespace(total=0, used=0, free=9 * GIB)
+        )
+        assert owner.main() == 2
         monkeypatch.setattr(sys, "argv", ["owner", "--repo", str(ROOT), "--plan-file", "p.json"])
         with pytest.raises(SystemExit) as caught:
             owner.main()

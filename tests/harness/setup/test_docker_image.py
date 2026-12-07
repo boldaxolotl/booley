@@ -701,7 +701,7 @@ case "$*" in
   *"sys.executable"*) echo "$0" ;;
   *"-m build"*)
     while [ "$#" -gt 0 ]; do
-      if [ "$1" = "--outdir" ]; then shift; mkdir -p "$1"; touch "$1/booley_rtl-0.whl"; exit 0; fi
+      if [ "$1" = "--outdir" ]; then shift; mkdir -p "$1"; touch -d '+2 seconds' "$1/booley_rtl-0.whl"; exit 0; fi
       shift
     done
     exit 2 ;;
@@ -729,6 +729,7 @@ exit 0
     return fake_bin
 
 
+@pytest.mark.docker_cli
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell-script execution")
 @pytest.mark.parametrize(
     ("script_name", "expected_upfront", "expected_inner"),
@@ -751,9 +752,7 @@ def test_build_scripts_enforce_capacity_floors_and_cli_args(
     monkeypatch.setenv("PYTHON", str(refuse_bin / "python"))
     monkeypatch.setenv("PATH", f"{refuse_bin}:/usr/bin:/bin")
 
-    refused = subprocess.run(
-        [str(docker_dir / script_name)], capture_output=True, text=True, check=False
-    )
+    refused = run_bounded_child([str(docker_dir / script_name)])
 
     assert refused.returncode == 9
     assert not refuse_build_log.exists()
@@ -769,12 +768,7 @@ def test_build_scripts_enforce_capacity_floors_and_cli_args(
     monkeypatch.setenv("PYTHON", str(pass_bin / "python"))
     monkeypatch.setenv("PATH", f"{pass_bin}:/usr/bin:/bin")
 
-    passed = subprocess.run(
-        [str(docker_dir / script_name), "--refresh-base", "--no-cache"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    passed = run_bounded_child([str(docker_dir / script_name), "--refresh-base", "--no-cache"])
 
     assert passed.returncode == 0, passed.stderr
     cap_lines = pass_cap_log.read_text(encoding="utf-8").splitlines()
