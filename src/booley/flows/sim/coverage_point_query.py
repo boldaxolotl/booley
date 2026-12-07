@@ -212,7 +212,9 @@ def _listing_order(point: CoveragePoint) -> tuple[str, int, str, str, str, str]:
     )
 
 
-def _require_int_range(value: object, field: str, minimum: int, maximum: int | None = None) -> int:
+def validate_query_int_range(
+    value: object, field: str, minimum: int, maximum: int | None = None
+) -> int:
     try:
         n = require_int(value, field=field)
     except BoundaryError as exc:
@@ -222,7 +224,7 @@ def _require_int_range(value: object, field: str, minimum: int, maximum: int | N
     return n
 
 
-def _require_point_ids(value: object, *, minimum: int, maximum: int) -> tuple[str, ...]:
+def validate_query_point_ids(value: object, *, minimum: int, maximum: int) -> tuple[str, ...]:
     if isinstance(value, (str, bytes, bytearray, memoryview)) or not isinstance(value, Sequence):
         raise CoveragePointQueryError("point_ids must be a sequence of strings")
     items = cast(Sequence[object], value)
@@ -232,7 +234,7 @@ def _require_point_ids(value: object, *, minimum: int, maximum: int) -> tuple[st
     return strings
 
 
-def _validate_point_filters(
+def validate_point_query_filters(
     metric: object, source: object, covered: object, disposition: object, order: object
 ) -> None:
     if not all(v is None or isinstance(v, str) for v in (metric, source)):
@@ -259,12 +261,11 @@ def _compute_overview(points: Sequence[CoveragePoint]) -> _Overview:
     )
 
 
-def _source_excerpt(
-    by_id: Mapping[str, IndexedCoveragePoint], pid: str, sources: CoverageSourceClosure, ctx: int
+def build_source_excerpt(
+    indexed: IndexedCoveragePoint, sources: CoverageSourceClosure, context_lines: int
 ) -> CoverageSourceExcerpt:
-    if (indexed := by_id.get(pid)) is None:
-        raise CoveragePointQueryError(f"Unknown Coverage Point: {pid}")
     point = indexed.point
+    pid = point.id
     entry = sources.files.get(point.identity.source)
     if not isinstance(entry, Mapping) or not isinstance(raw_text := entry.get("text"), str):
         raise CoveragePointQueryError(f"Verified source unavailable for Coverage Point: {pid}")
@@ -275,7 +276,7 @@ def _source_excerpt(
     start_line, end_line = coverage_point_line(point), end["line"]
     if not 1 <= start_line <= end_line <= len(lines):
         raise CoveragePointQueryError(f"Verified source lines out of range: {pid}")
-    first, last = max(1, start_line - ctx), min(len(lines), end_line + ctx)
+    first, last = max(1, start_line - context_lines), min(len(lines), end_line + context_lines)
     sha = entry.get("sha256")
     return CoverageSourceExcerpt(
         indexed.ordinal,
@@ -287,6 +288,14 @@ def _source_excerpt(
         "".join(lines[first - 1 : last]),
         sources.point_source_lines_sha256(point),
     )
+
+
+def _source_excerpt(
+    by_id: Mapping[str, IndexedCoveragePoint], pid: str, sources: CoverageSourceClosure, ctx: int
+) -> CoverageSourceExcerpt:
+    if (indexed := by_id.get(pid)) is None:
+        raise CoveragePointQueryError(f"Unknown Coverage Point: {pid}")
+    return build_source_excerpt(indexed, sources, ctx)
 
 
 def _filter_items(
@@ -360,8 +369,10 @@ class StoreCoveragePointQuery:
         self, *, max_source_groups: int = 100, gap_preview: int = 50
     ) -> CoveragePointOverview:
         record = self._require_open()
-        limit = _require_int_range(max_source_groups, "max_source_groups", 0, _C.max_point_limit)
-        preview = _require_int_range(gap_preview, "gap_preview", 0, _C.max_point_limit)
+        limit = validate_query_int_range(
+            max_source_groups, "max_source_groups", 0, _C.max_point_limit
+        )
+        preview = validate_query_int_range(gap_preview, "gap_preview", 0, _C.max_point_limit)
         if self._overview_cache is None:
             self._overview_cache = _compute_overview(record.points)
         counts, metrics, all_sources = self._overview_cache
@@ -382,12 +393,12 @@ class StoreCoveragePointQuery:
         limit: int = 50,
     ) -> CoveragePointPage:
         self._require_open()
-        _validate_point_filters(metric, source, covered, disposition, order)
-        start = _require_int_range(offset, "offset", 0)
-        page_limit = _require_int_range(limit, "limit", 0, _C.max_point_limit)
+        validate_point_query_filters(metric, source, covered, disposition, order)
+        start = validate_query_int_range(offset, "offset", 0)
+        page_limit = validate_query_int_range(limit, "limit", 0, _C.max_point_limit)
         key: _FilterKey = (metric, source, covered, disposition, order)
         if point_ids is not None:
-            ids = _require_point_ids(point_ids, minimum=0, maximum=_C.max_point_limit)
+            ids = validate_query_point_ids(point_ids, minimum=0, maximum=_C.max_point_limit)
             if not ids:
                 return CoveragePointPage(0, (), start, False)
             by_id = self._ensure_point_index()[1]
@@ -411,8 +422,8 @@ class StoreCoveragePointQuery:
         context_lines: int = 8,
     ) -> CoverageSourceView:
         self._require_open()
-        ids = _require_point_ids(point_ids, minimum=1, maximum=_C.max_source_points)
-        ctx = _require_int_range(context_lines, "context_lines", 0, _C.max_context_lines)
+        ids = validate_query_point_ids(point_ids, minimum=1, maximum=_C.max_source_points)
+        ctx = validate_query_int_range(context_lines, "context_lines", 0, _C.max_context_lines)
         if sources is None:
             return CoverageSourceView("report_only", ())
         if sources.target_identity != self._metadata.target.identity:
@@ -424,8 +435,8 @@ class StoreCoveragePointQuery:
 
     def zero_point_sources(self, *, offset: int = 0, limit: int = 50) -> ZeroPointSourcesPage:
         record = self._require_open()
-        start = _require_int_range(offset, "offset", 0)
-        page_limit = _require_int_range(limit, "limit", 0, _C.max_point_limit)
+        start = validate_query_int_range(offset, "offset", 0)
+        page_limit = validate_query_int_range(limit, "limit", 0, _C.max_point_limit)
         if self._gap_paths is None:
             self._gap_paths = source_gap_paths(record)
         paths = self._gap_paths[start : start + page_limit]
