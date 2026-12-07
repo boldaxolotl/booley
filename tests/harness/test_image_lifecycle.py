@@ -2508,7 +2508,6 @@ def runtime_image_stamp_environment(tmp_path, monkeypatch):
     set_importable(monkeypatch, ensurepip=True)
     monkeypatch.delenv("BOOLEY_SOURCE_CHECKOUT", raising=False)
     stamp = ModuleType("booley._build_commit")
-    stamp.DEVELOPMENT_CONTEXT_SHA256 = ""
     stamp.PAYLOAD_FINGERPRINT = "a" * 64
     stamp.WHEEL_SOURCE_FINGERPRINT = "b" * 64
     stamp.RUNTIME_BASE_CONTRACT = "c" * 64
@@ -2601,14 +2600,9 @@ def test_runtime_image_stamp_recovery_reaches_consumers(
             else:
                 build_execution.prepare_convergence(plan)
         message = str(caught.value)
-        if consumer != "host":
-            assert isinstance(caught.value.__cause__, ValueError)
-    assert "runtime-image-style" in message
     assert "--source-checkout" in message
     assert "BOOLEY_SOURCE_CHECKOUT" in message
-    assert "BuildProfile.DEVELOPMENT_WHEEL" in message
-    assert "python3 -P -m build --wheel" in message
-    assert "python3 -P .github/scripts/build_development_wheel.py" in message
+    assert not hasattr(build_execution, "extracted_development_context")
     assert docker.mutations == []
 
 
@@ -2627,16 +2621,18 @@ def test_verified_source_context_preserves_builder_errors_and_cleanup(monkeypatc
     closed = []
 
     @contextmanager
-    def context():
+    def context(_checkout):
         try:
             yield Path("verified-source")
         finally:
             closed.append(True)
 
-    monkeypatch.setattr(build_execution, "extracted_development_context", context)
+    monkeypatch.setattr(build_execution, "verified_source_checkout_context", context)
     with (
         pytest.raises(ValueError, match="builder failure"),
-        build_execution._verified_source_context(True) as root,
+        build_execution._verified_source_context(
+            True, source_checkout=Path("candidate-checkout")
+        ) as root,
     ):
         assert root == Path("verified-source")
         raise ValueError("builder failure")
@@ -2935,10 +2931,7 @@ def _candidate_checkout_env(
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(f"{rel}\n".encode())
     (checkout / ".gitignore").write_bytes(
-        b"src/booley/_build_commit.py\n"
-        b"src/booley/data/docs/\n"
-        b"src/booley/data/refs/CHANGELOG.md\n"
-        b"src/booley/data/development-build-context.tar.gz\n"
+        b"src/booley/_build_commit.py\nsrc/booley/data/docs/\nsrc/booley/data/refs/CHANGELOG.md\n"
     )
     for doc in SHIPPED_DOCS:
         path = checkout / doc

@@ -49,31 +49,35 @@ dependencies in `pyproject.toml`, regenerate the file:
 uv pip compile pyproject.toml --all-extras --universal --python-version 3.11 -o .github/ci/constraints.txt
 ```
 
-### Building a development wheel
+### Building a candidate wheel
 
-Build a development wheel when you need an installed Booley made from your
+Build a candidate wheel when you need an installed Booley made from your
 checkout, for example to test Host Bootstrap or a Sandbox Image built from
-your changes. A plain `python -m build` wheel lacks the embedded source
-context that Booley needs to build a Sandbox Image, so Booley refuses it. From
-the root of a complete checkout, with the editable environment active:
+your changes. Commit your changes first so the checkout is clean: Sandbox
+Image verification rejects `+dirty` stamps and dirty source checkouts. From
+the root of a clean, complete checkout, with the editable environment active:
 
 ```bash
 python3 -m pip install build
-wheel=$(python3 -P .github/scripts/build_development_wheel.py)
+rm -rf build/ dist/
+(
+    trap 'rm -f src/booley/_build_commit.py' EXIT
+    PYTHONPATH=src python3 -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
+    python3 -P -m build --wheel
+)
 ```
 
-The script stamps the build, removes the stamp files from `src/` even when the
-build fails, and prints the path of the wheel it wrote to `dist/`. To check the
-wheel without touching your editable install:
+Clearing `build/` avoids packing stale modules, and the `trap` removes
+`src/booley/_build_commit.py` even when the build fails. To check the wheel
+without touching your editable install:
 
 ```bash
-if [ -n "$wheel" ]; then
-    wheel_env=$(mktemp -d)
-    python3 -m venv "$wheel_env/venv"
-    "$wheel_env/venv/bin/python" -m pip install "$wheel"
-    (cd "$wheel_env" && "$wheel_env/venv/bin/booley" --version)
-    rm -rf -- "$wheel_env"
-fi
+wheel=$(ls dist/booley_rtl-*.whl)
+wheel_env=$(mktemp -d)
+python3 -m venv "$wheel_env/venv"
+"$wheel_env/venv/bin/python" -m pip install "$wheel"
+(cd "$wheel_env" && "$wheel_env/venv/bin/booley" --version)
+rm -rf -- "$wheel_env"
 ```
 
 Host commands such as `booley bootstrap` refuse this throwaway environment. One
@@ -83,11 +87,14 @@ installed wheel per machine owns the host integrations (the skills under
 other installation, so a stray test install can't rewrite them. Only a wheel
 installed in a persistent environment qualifies: editable installs and
 packages under the system temporary directory, `.worktrees`, `.runtime`, or
-`qa-runs` never do. To make your development wheel the host installation on
+`qa-runs` never do. To make your candidate wheel the host installation on
 purpose, install it in a persistent environment and run
-`booley bootstrap --update` from it.
+`booley bootstrap --update --source-checkout <checkout>` from it; set
+`BOOLEY_SOURCE_CHECKOUT=<checkout>` when running Project image builds from that
+wheel. For isolated QA Host testing, see the
+[QA Host runbook](../../qa/shared/qa-host/RUNBOOK.md).
 
-Host Bootstrap from a development wheel builds the wheel again with that
+Host Bootstrap from a candidate wheel builds the wheel again with that
 environment's Python, which needs `ensurepip` or `virtualenv` importable.
 Debian and Ubuntu ship `ensurepip` separately: install `pythonX.Y-venv` for
 that Python's version, or reinstall Booley on a uv-managed Python. Host
