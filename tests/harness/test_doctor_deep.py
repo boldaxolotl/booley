@@ -616,7 +616,7 @@ _DECOUPLED_SESSION_UP_PROBE = """
 import argparse, sys
 from pathlib import Path
 import pytest
-from booley.runtime import session_runtime
+from booley.runtime.session import session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place_child
