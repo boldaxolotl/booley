@@ -320,6 +320,9 @@ class Specialist(McpTool):
         """The model the calling thread's latest ``_invoke_agent`` ran on."""
         return getattr(self._thread_model_run, "value", None)
 
+    def _on_agent_workspace(self, workspace_cwd: Path) -> None:
+        """Hook invoked inside an isolated snapshot right before the agent call runs."""
+
     def _invoke_agent_once(self, params: AgentCallParams, on_event: Any = None) -> Any:
         """One isolated agent call with *params*, accumulating token/cost usage.
 
@@ -345,6 +348,8 @@ class Specialist(McpTool):
                 else ()
             ),
         ) as (call_params, snapshot):
+            if snapshot is not None:
+                self._on_agent_workspace(Path(call_params.cwd))
             with (
                 parent_death_watchdog(self.name),
                 job_resources.measure_agent_call(self._agent_calls),

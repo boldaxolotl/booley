@@ -1,7 +1,8 @@
 """Re-check the open findings of an earlier Reviewer evidence file (issue #4522).
 
-Pure functions, no model call: read and validate the evidence file, build the prompt, and
-judge the model's verdicts. ``reviewer.py`` runs the call and writes the new evidence file.
+Pure functions, no model call: read and validate the evidence file, sample the current
+in-scope files for recheck provenance, build the prompt, and judge the model's verdicts.
+``reviewer.py`` runs the call and writes the new evidence file.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from booley.core.boundary import as_dict, is_str_list
+from booley.core.file_hash import file_sha256
 from booley.evidence.review_receipt import REVIEW_DETAIL_VERSION
 from booley.evidence.review_vocabulary import (
     OPEN_STATUSES,
@@ -159,6 +161,40 @@ def existing_scope(recheck: RecheckInput, work_dir: Path) -> tuple[list[str], li
     """Split the review's scope into files still in *work_dir* and files removed since."""
     present = [name for name in recheck.scope if (work_dir / name).is_file()]
     return present, [name for name in recheck.scope if name not in present]
+
+
+def _normalize_scope_path(raw: str) -> str:
+    return raw.replace("\\", "/").removeprefix("./")
+
+
+def sample_recheck_sources(
+    recheck: RecheckInput, work_dir: Path, *, head_sha: str | None
+) -> dict[str, Any]:
+    """Sample current in-scope files for a recheck's ``recheck_sample`` provenance block.
+
+    Returns a JSON-ready mapping recorded alongside the preserved ``contract`` and
+    ``recheck_of`` fields:
+
+    - ``scope_hashes``: sorted ``{normalized_path: sha256_hex}`` for every scope file
+      present in *work_dir*.
+    - ``removed_scope``: sorted normalized paths from ``recheck.scope`` absent from
+      *work_dir* (empty list when all scope files still exist).
+    - ``head_sha``: full Git ``HEAD`` commit SHA of the source checkout, or ``None``
+      when unavailable.
+    """
+    present, removed = existing_scope(recheck, work_dir)
+    scope_hashes: dict[str, str] = {}
+    for normalized, raw in sorted(
+        ((_normalize_scope_path(name), name) for name in present), key=lambda item: item[0]
+    ):
+        scope_hashes[normalized] = file_sha256(work_dir / raw)
+    removed_scope = sorted({_normalize_scope_path(name) for name in removed} - scope_hashes.keys())
+    normalized_head = (head_sha or "").strip() or None
+    return {
+        "scope_hashes": scope_hashes,
+        "removed_scope": removed_scope,
+        "head_sha": normalized_head,
+    }
 
 
 _WAIVER_RULES = (
