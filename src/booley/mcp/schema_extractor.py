@@ -38,7 +38,7 @@ SPECIALIST_CLI_ONLY_DESTS = frozenset(
 # a non-JSON-serializable Path baked to whatever directory the server started
 # in — and the CLI help text lacks the worktree guidance agents need. Omitting
 # the property runs the endpoint on the server cwd for a caller outside a linked
-# worktree and is refused for one inside (server ``_unroutable_endpoint_error``).
+# worktree and is refused for one inside (`_endpoint_dispatch.unroutable_endpoint_error`).
 _WORK_DIR_PROPERTY: dict[str, Any] = {
     "type": "string",
     "description": (

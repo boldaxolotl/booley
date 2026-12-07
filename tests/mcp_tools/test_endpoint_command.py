@@ -7,10 +7,9 @@ from pathlib import Path
 
 import pytest
 
-try:
-    from booley.mcp import server as mcp_server
-except ImportError:
-    pytest.skip("mcp package not installed", allow_module_level=True)
+pytest.importorskip("mcp", reason="mcp package not installed")
+
+from booley.mcp import _endpoint_dispatch
 
 FLOW = {"module": "lint", "is_flow": True}
 CUSTOM_FLOW = {
@@ -34,7 +33,7 @@ def server_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _command(name: str, definition: dict[str, object]) -> list[str]:
-    return mcp_server._endpoint_command(
+    return _endpoint_dispatch.endpoint_command(
         name, {"target": "lint_uart"}, definition, collections.defaultdict(int)
     )
 

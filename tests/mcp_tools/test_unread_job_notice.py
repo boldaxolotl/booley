@@ -15,13 +15,12 @@ import pytest
 
 try:
     from mcp.types import CallToolRequestParams, CallToolResult, TextContent
-
-    from booley.mcp import server
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
 
 from booley.core.booley_dir import reset_cache
 from booley.core.timefmt import utc_now_rfc3339
+from booley.mcp import _bootstrap, _job_dispatch, server
 from booley.mcp.application import McpInputRequired
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
@@ -51,7 +50,7 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "jobs" / "slots"))
-    monkeypatch.setattr(server, "is_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(_job_dispatch, "is_pid_alive", lambda _pid: True)
     reset_cache()
     yield
     reset_cache()
@@ -60,7 +59,7 @@ def _env(tmp_path, monkeypatch):
 def _application(identity: str = SERVER):
     # Private seams: only the SDK adapter appends the notice, and no public constructor
     # builds the application with a chosen server identity without serving it.
-    return server._build_mcp_application(
+    return _bootstrap.build_mcp_application(
         [], [], server._McpLifetime(None, None), server_identity=identity
     )
 

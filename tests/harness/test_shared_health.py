@@ -9,13 +9,13 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from mcp.types import TextContent
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.core.booley_dir import reset_cache
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.harness import auto_doctor, doctor
 from booley.harness import booley as cli
-from booley.mcp import server
 from booley.runtime import health, health_presentation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 
@@ -64,8 +64,10 @@ def _write(root, directory, result, *, age=None):
 
 def _isolate_mcp(monkeypatch, root):
     """Leave only the health line of the MCP status card to this test."""
+    from booley.mcp import _protocol_handlers
+
     monkeypatch.chdir(root)
-    monkeypatch.setattr(server, "format_status_line", lambda: "status")
+    monkeypatch.setattr(_protocol_handlers, "format_status_line", lambda: "status")
     monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
 
 
@@ -88,20 +90,22 @@ def test_same_observations_reach_doctor_and_mcp(project, monkeypatch, severity, 
     assert snapshot.assessment == result.diagnostics.health
     assert snapshot.due is None
     message = health_presentation.brief_message(snapshot)
+    from booley.mcp import _protocol_handlers
+
     _isolate_mcp(monkeypatch, root)
     # private: the status card's only public route, `McpApplication.call_tool("booley_status")`,
-    # needs an application that only the private `server._build_mcp_catalog` assembles (see
+    # needs an application that only the private `_bootstrap.build_mcp_catalog` assembles (see
     # `tests/mcp_tools/test_startup_catalog.py::build_catalog`), which adds private names.
-    assert "Health: " + message in server._format_status_card([], None)
-    content = [server.TextContent(type="text", text="Flow result")]
+    assert "Health: " + message in _protocol_handlers.format_status_card([], None)
+    content = [TextContent(type="text", text="Flow result")]
     # private: `call_tool` reaches the alert only after dispatching a Flow or bwave tool, on
     # that same privately built application.
-    announced = server._prepend_changed_health_alert(content)
+    announced = _protocol_handlers.prepend_changed_health_alert(content)
     assert len(announced) == (1 if clean else 2)
     if not clean:
         assert announced[0].text == "HEALTH WARNING: " + message
     # private: see above.
-    assert server._prepend_changed_health_alert(content) == content
+    assert _protocol_handlers.prepend_changed_health_alert(content) == content
 
 
 @pytest.mark.parametrize(
@@ -294,13 +298,15 @@ def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
     # private: `booley session up`, the public route, starts a Sandbox.
     cli._report_session_health(root)
     assert f"Automatic Doctor is running in the Sandbox ({expired})" in capsys.readouterr().err
+    from booley.mcp import _protocol_handlers
+
     # MCP retains full findings.
     # private: the status card is built only by the private application; see above.
-    assert "Health: " + message in server._format_status_card([], None)
+    assert "Health: " + message in _protocol_handlers.format_status_card([], None)
     # A Flow result gains no HEALTH WARNING built from stale findings.
-    content = [server.TextContent(type="text", text="Flow result")]
+    content = [TextContent(type="text", text="Flow result")]
     # private: the alert is reached only through the privately built application.
-    assert server._prepend_changed_health_alert(content) == content
+    assert _protocol_handlers.prepend_changed_health_alert(content) == content
     assert not (health.state_dir(directory) / "announcements.json").exists()
 
 
