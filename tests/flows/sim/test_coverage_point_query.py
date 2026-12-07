@@ -16,7 +16,6 @@ from booley.flows.sim.coverage_point_query import (
     coverage_point_covered,
     coverage_point_detail,
     coverage_point_matches,
-    uncovered_points,
 )
 from booley.flows.sim.coverage_record import (
     CoverageFinding,
@@ -76,6 +75,29 @@ def _ids(points: Iterable[CoveragePoint]) -> list[str]:
     return [point.id for point in points]
 
 
+def _query_uncovered(
+    points: Iterable[CoveragePoint], *, metric: str | None = None, source: str | None = None
+) -> tuple[list[CoveragePoint], int]:
+    with cpq.coverage_point_query_from_record(_record_with(tuple(points))) as query:
+        page = query.points(
+            metric=metric,
+            source=source,
+            covered=False,
+            disposition="eligible",
+            order="listing",
+            limit=cpq.COVERAGE_POINT_QUERY_CONTRACT.max_point_limit,
+        )
+        waived = query.points(
+            metric=metric, source=source, covered=False, disposition="waived", offset=0, limit=0
+        ).matched_points
+    return [item.point for item in page.items], waived
+
+
+def test_uncovered_points_helper_is_retired() -> None:
+    assert not hasattr(cpq, "uncovered_points")
+    assert not hasattr(cpq, "UncoveredPoints")
+
+
 def test_uncovered_points_are_eligible_never_hit_sorted_by_source_line_metric() -> None:
     zeta = _point("rtl/zeta.sv", 3)
     late = _point("rtl/alpha.sv", 20)
@@ -87,14 +109,12 @@ def test_uncovered_points_are_eligible_never_hit_sorted_by_source_line_metric() 
     nine = _point("rtl/beta.sv", 9)
     ten = _point("rtl/beta.sv", 10)
 
-    selection = uncovered_points(
+    selected, waived_omitted = _query_uncovered(
         [zeta, ten, late, hit, early_toggle, nine, early_line, early_branch]
     )
 
-    assert _ids(selection.points) == _ids(
-        [early_branch, early_line, early_toggle, late, nine, ten, zeta]
-    )
-    assert selection.waived_omitted == 0
+    assert _ids(selected) == _ids([early_branch, early_line, early_toggle, late, nine, ten, zeta])
+    assert waived_omitted == 0
 
 
 def test_equal_source_line_metric_ties_break_deterministically() -> None:
@@ -102,11 +122,11 @@ def test_equal_source_line_metric_ties_break_deterministically() -> None:
     outer_two = _point("rtl/a.sv", 5, hierarchy="TOP.a", subject={"basic_block": 2})
     outer_one = _point("rtl/a.sv", 5, hierarchy="TOP.a", subject={"basic_block": 1})
 
-    forward = uncovered_points([inner, outer_two, outer_one])
-    backward = uncovered_points([outer_one, outer_two, inner])
+    forward, _ = _query_uncovered([inner, outer_two, outer_one])
+    backward, _ = _query_uncovered([outer_one, outer_two, inner])
 
-    assert _ids(forward.points) == _ids([outer_one, outer_two, inner])
-    assert _ids(backward.points) == _ids(forward.points)
+    assert _ids(forward) == _ids([outer_one, outer_two, inner])
+    assert _ids(backward) == _ids(forward)
 
 
 def test_waived_and_unscored_points_are_left_out_and_waived_counted() -> None:
@@ -117,10 +137,10 @@ def test_waived_and_unscored_points_are_left_out_and_waived_counted() -> None:
     waived_hit = _point("rtl/a.sv", 4, kind="waived", hits={"run:a": 1})
     unscored = _point("tb/tb.sv", 7, kind="unscored")
 
-    selection = uncovered_points([waived, listed, waived_too, waived_hit, unscored])
+    selected, waived_omitted = _query_uncovered([waived, listed, waived_too, waived_hit, unscored])
 
-    assert _ids(selection.points) == _ids([listed])
-    assert selection.waived_omitted == 2
+    assert _ids(selected) == _ids([listed])
+    assert waived_omitted == 2
 
 
 @pytest.mark.parametrize(
@@ -146,9 +166,9 @@ def test_metric_and_source_filters_match_exactly_and_combine(
         "b-branch": _point("rtl/b.sv", 1, "branch", subject={"outcome": "if"}),
     }
 
-    selection = uncovered_points(named.values(), **filters)
+    selected, _ = _query_uncovered(named.values(), **filters)
 
-    assert _ids(selection.points) == _ids([named[name] for name in expected])
+    assert _ids(selected) == _ids([named[name] for name in expected])
 
 
 def test_filters_also_narrow_the_waived_count() -> None:
@@ -158,18 +178,18 @@ def test_filters_also_narrow_the_waived_count() -> None:
         _point("rtl/b.sv", 3, kind="waived"),
     ]
 
-    assert uncovered_points(points, metric="line").waived_omitted == 2
-    assert uncovered_points(points, source="rtl/a.sv").waived_omitted == 2
-    assert uncovered_points(points, metric="line", source="rtl/a.sv").waived_omitted == 1
-    assert uncovered_points(points, metric="toggle").waived_omitted == 0
+    assert _query_uncovered(points, metric="line")[1] == 2
+    assert _query_uncovered(points, source="rtl/a.sv")[1] == 2
+    assert _query_uncovered(points, metric="line", source="rtl/a.sv")[1] == 1
+    assert _query_uncovered(points, metric="toggle")[1] == 0
 
 
 def test_no_uncovered_points_gives_an_empty_selection() -> None:
-    selection = uncovered_points([_point("rtl/a.sv", 1, hits={"run:a": 3})])
+    selected, waived_omitted = _query_uncovered([_point("rtl/a.sv", 1, hits={"run:a": 3})])
 
-    assert selection.points == ()
-    assert selection.waived_omitted == 0
-    assert uncovered_points([]).points == ()
+    assert selected == []
+    assert waived_omitted == 0
+    assert _query_uncovered([]) == ([], 0)
 
 
 def test_covered_means_any_run_hit_it() -> None:

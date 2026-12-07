@@ -601,7 +601,8 @@ def _mixed_coverage_record():
     ids=["none", "metric", "source", "both"],
 )
 def test_evidence_points_and_uncovered_command_select_the_same_points(filters):
-    from booley.flows.sim.coverage_point_query import uncovered_points
+    from booley.flows.sim.coverage_point_query import coverage_point_query_from_record
+    from booley.harness.coverage_cli import _iter_uncovered_points
 
     coverage_record = _mixed_coverage_record()
     session = CoverageEvidenceSession(coverage_record, None)
@@ -612,9 +613,13 @@ def test_evidence_points_and_uncovered_command_select_the_same_points(filters):
 
     references = session.analysis_scope()["point_references"]
     evidence_ids = {references[point["point_ref"]] for point in result["points"]}
-    command_ids = {
-        point.id for point in uncovered_points(coverage_record.points, **filters).points
-    }
+    with coverage_point_query_from_record(coverage_record) as query:
+        command_ids = {
+            point.id
+            for point in _iter_uncovered_points(
+                query, metric=filters.get("metric"), source=filters.get("source")
+            )
+        }
     assert evidence_ids == command_ids
     assert result["matched_points"] == len(command_ids)
     assert command_ids

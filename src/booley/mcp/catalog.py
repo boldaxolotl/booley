@@ -333,7 +333,9 @@ def _targets_mcp_tool_def() -> dict[str, Any]:
 def _coverage_evidence_tool_def() -> dict[str, Any]:
     """Return the bound Coverage Analyst evidence-tool definition."""
     from booley.flows.sim.coverage_evidence import COVERAGE_POINT_REFERENCE_PATTERN
+    from booley.flows.sim.coverage_point_query import COVERAGE_POINT_QUERY_CONTRACT
 
+    contract = COVERAGE_POINT_QUERY_CONTRACT
     return {
         "name": COVERAGE_EVIDENCE_TOOL_NAME,
         "description": (
@@ -346,23 +348,24 @@ def _coverage_evidence_tool_def() -> dict[str, Any]:
         "schema": {
             "type": "object",
             "properties": {
-                "view": {
-                    "type": "string",
-                    "enum": ["overview", "points", "source", "zero_point_sources"],
-                },
+                "view": {"type": "string", "enum": list(contract.views)},
                 "metric": {"type": "string"},
                 "source": {"type": "string"},
                 "covered": {"type": "boolean"},
-                "disposition": {"type": "string", "enum": ["eligible", "waived", "unscored"]},
+                "disposition": {"type": "string", "enum": list(contract.dispositions)},
                 "point_refs": {
                     "type": "array",
                     "items": {"type": "string", "pattern": COVERAGE_POINT_REFERENCE_PATTERN},
                     "minItems": 1,
-                    "maxItems": 10,
+                    "maxItems": contract.max_source_points,
                 },
                 "cursor": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                "context_lines": {"type": "integer", "minimum": 0, "maximum": 20},
+                "limit": {"type": "integer", "minimum": 1, "maximum": contract.max_point_limit},
+                "context_lines": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": contract.max_context_lines,
+                },
             },
             "required": ["view"],
             "additionalProperties": False,
