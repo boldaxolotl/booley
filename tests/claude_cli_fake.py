@@ -102,7 +102,7 @@ def replay_sdk_attempts(monkeypatch: pytest.MonkeyPatch, *attempts: Sequence[Any
     """
     import anyio
 
-    from booley.runtime import _claude_backend
+    from booley.runtime.agents import _claude_backend
 
     replay = SdkReplay()
 

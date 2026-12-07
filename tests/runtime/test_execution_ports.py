@@ -16,10 +16,10 @@ from tests.codex_cli_fake import answer_codex_on_host
 from tests.subprocess_budget import run_bounded_child
 
 from booley.core.models import AgentArtifactPaths, AgentCallParams
-from booley.runtime import _claude_backend as claude
-from booley.runtime import _codex_backend as codex
-from booley.runtime.agent_errors import UsageLimitError
-from booley.runtime.prompt_artifacts import write_prompt_artifacts
+from booley.runtime.agents import UsageLimitError
+from booley.runtime.agents import _claude_backend as claude
+from booley.runtime.agents import _codex_backend as codex
+from booley.runtime.agents._prompt_artifacts import write_prompt_artifacts
 
 
 def test_prompt_writer_writes_only_the_requested_record(tmp_path):
@@ -144,8 +144,8 @@ import asyncio, json, logging, sys
 from pathlib import Path
 import claude_agent_sdk
 from booley.core.models import AgentCallParams
-from booley.runtime import _claude_backend as claude
-from booley.runtime.agent_errors import UsageLimitError
+from booley.runtime.agents import UsageLimitError
+from booley.runtime.agents import _claude_backend as claude
 
 records = []
 class Handler(logging.Handler):

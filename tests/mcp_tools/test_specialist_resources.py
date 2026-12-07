@@ -26,7 +26,8 @@ from booley.config.agent import AgentSettings
 from booley.core.models import AgentCallParams, AgentResult
 from booley.flows import job_resources
 from booley.mcp.base import EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
-from booley.runtime import agent_config, resource_history
+from booley.runtime import resource_history
+from booley.runtime.agents import _config as agent_config
 from booley.specialists.specialist import Specialist
 from tests.mcp_tools.test_specialist import _env_with_state
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child

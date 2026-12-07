@@ -32,7 +32,7 @@ _KILLED_CHILD = textwrap.dedent(
     import os, signal, sys
     from pathlib import Path
     from booley.core.models import AgentCallParams
-    from booley.runtime import _codex_backend as cb
+    from booley.runtime.agents import _codex_backend as cb
     from booley.specialists.specialist_workspace import isolated_agent_workspace
 
     nested = cb._ensure_nested_codex_home("killed", ["lint"])
@@ -50,7 +50,7 @@ _COMPLETED_CHILD = textwrap.dedent(
     import asyncio, sys
     from pathlib import Path
     from booley.core.models import AgentCallParams
-    from booley.runtime import _codex_backend as cb
+    from booley.runtime.agents import _codex_backend as cb
     from booley.runtime.runtime_context import RuntimeLocation
     from tests.sandbox_venue_fake import place_child
 
