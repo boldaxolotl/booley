@@ -8,9 +8,9 @@ mechanics. Local checks
 and the path from branch to `main` are in
 [CONTRIBUTING.md](../../docs/internals/CONTRIBUTING.md), the merge queue in
 [merge-queue.md](../../docs/internals/agents/merge-queue.md), Renovate in
-[dependency-updates.md](../../docs/internals/agents/dependency-updates.md), and
-the image checks in
-[session-runtime.toml](../contracts/session-runtime.toml).
+[dependency-updates.md](../../docs/internals/agents/dependency-updates.md),
+releases in [RELEASES.md](../../docs/internals/RELEASES.md), and the image
+checks in [session-runtime.toml](../contracts/session-runtime.toml).
 
 ## Which Python and OS runs which tests
 
