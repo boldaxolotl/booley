@@ -11,7 +11,7 @@ import pytest
 from tests.runtime.test_job_artifacts import artifact_reads, progress
 from tests.sharing_error_support import hold_opens
 
-from booley.runtime import job_records, job_slots
+from booley.runtime import admission_db, job_records, job_slots
 
 # private: _observer is imported only to lower its record bounds and set its clock (see uses).
 from booley.runtime.job_observation import JobObserver, _observer
@@ -70,26 +70,137 @@ def holding(mib, run):
     return {"created_at": "2026-10-08T10:00:00Z", "memory": mem(mib), "job": label}
 
 
+def _non_shm_files(root: Path) -> dict[str, bytes]:
+    return {
+        str(path.relative_to(root)): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file() and not path.name.endswith(("-shm", "-wal"))
+    }
+
+
+def _seed_claims_db(db_path: Path, me: ProcessIdentity, entries) -> None:
+    """Seed *entries* ``(kind, pid, payload)`` directly into SQLite ``claims``."""
+    with admission_db.open_write(db_path) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO store_meta (key, value) VALUES ('schema_version', '1')"
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS claims (
+                lease_id TEXT PRIMARY KEY,
+                job_class TEXT NOT NULL,
+                state TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                pid INTEGER NOT NULL,
+                entry_n INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                argv_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                promoted_at TEXT,
+                timeout_s REAL,
+                schema_version INTEGER NOT NULL,
+                execution_id TEXT,
+                owner_kind TEXT NOT NULL,
+                lease_state TEXT NOT NULL,
+                lease_generation INTEGER NOT NULL,
+                owner_pid INTEGER,
+                owner_identity_kind TEXT,
+                owner_identity_scope TEXT,
+                owner_start_token TEXT,
+                budget_mb REAL NOT NULL,
+                reservation_mb REAL,
+                run_alone INTEGER NOT NULL,
+                seats_json TEXT NOT NULL,
+                wall_s REAL,
+                companion INTEGER NOT NULL,
+                unmeasured TEXT,
+                queue_reason TEXT,
+                job_json TEXT,
+                admitted INTEGER
+            )
+            """
+        )
+        mine = {"owner_identity": me.to_payload()}
+        for seq, (kind, other, entry) in enumerate(entries, 1):
+            if not isinstance(entry, dict):
+                continue
+            pid, payload = (me.pid, {**mine, **entry}) if other is None else (other, entry)
+            memory = payload.get("memory") or mem(100.0)
+            ident = payload.get("owner_identity") or {}
+            state = "holding" if kind == "h" else "waiting"
+            conn.execute(
+                """
+                INSERT INTO claims (
+                    lease_id, job_class, state, priority, seq, pid, entry_n,
+                    role, argv_json, created_at, promoted_at, timeout_s,
+                    schema_version, execution_id, owner_kind, lease_state,
+                    lease_generation, owner_pid, owner_identity_kind,
+                    owner_identity_scope, owner_start_token, budget_mb,
+                    reservation_mb, run_alone, seats_json, wall_s, companion,
+                    unmeasured, queue_reason, job_json, admitted
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                )
+                """,
+                (
+                    f"lease-{seq:04d}",
+                    job_slots.CLASS_MEMORY,
+                    state,
+                    1,
+                    seq,
+                    pid,
+                    seq,
+                    job_slots.ROLE_INTERACTIVE,
+                    json.dumps([]),
+                    payload.get("created_at", "2026-10-08T10:00:00Z"),
+                    payload.get("promoted_at"),
+                    None,
+                    job_slots.SLOT_SCHEMA_VERSION,
+                    payload.get("execution_id"),
+                    payload.get("owner_kind", "process"),
+                    job_slots.LEASE_ACTIVE,
+                    0,
+                    ident.get("pid"),
+                    ident.get("identity_kind"),
+                    ident.get("identity_scope"),
+                    str(ident["start_token"]) if ident.get("start_token") is not None else None,
+                    float(memory["budget_mb"]),
+                    None if memory.get("run_alone") else float(memory.get("reservation_mb", 0.0)),
+                    1 if memory.get("run_alone") else 0,
+                    json.dumps(memory.get("seats", {})),
+                    memory.get("wall_s"),
+                    1 if memory.get("companion") else 0,
+                    memory.get("unmeasured"),
+                    payload.get("queue_reason"),
+                    json.dumps(payload["job"]) if "job" in payload else None,
+                    None,
+                ),
+            )
+
+
 def claims(tmp_path, me, entries, **record):
     """Observe the Job of *me* beside memory-class *entries* ``(kind, pid, payload)``.
 
-    A ``None`` PID is an entry of the Job's own process. The read must change no file.
+    A ``None`` PID is an entry of the Job's own process. The read must change no claims or files.
     """
     root = tmp_path / "jobs"
     job_records.write_record(rec(pid=me.pid, process_identity=me.to_payload(), **record), root)
-    memory = tmp_path / "slots/memory"
-    memory.mkdir(parents=True)
-    mine = {"owner_identity": me.to_payload()}
-    for seq, (kind, other, entry) in enumerate(entries, 1):
-        pid, payload = (me.pid, {**mine, **entry}) if other is None else (other, entry)
-        # private: entry names are the slot store's on-disk format, and SlotStore.submit
-        # admits, reaps and refuses the corrupt, unlabelled and foreign entries these cases
-        # need, so no public call writes them.
-        name = job_slots._entry_name(kind, 1, seq, pid, 0)
-        (memory / name).write_text(json.dumps(payload), encoding="utf-8")
-    before = files(tmp_path)
-    view = JobObserver(tmp_path, slots_root=memory.parent).read((root,)).jobs[0]
-    assert files(tmp_path) == before
+    slots_root = tmp_path / "slots"
+    db_path = slots_root / admission_db.DB_FILENAME
+    _seed_claims_db(db_path, me, entries)
+    before_files = _non_shm_files(tmp_path)
+    with admission_db.open_read(db_path) as conn:
+        before_rows = conn.execute("SELECT * FROM claims ORDER BY lease_id").fetchall()
+    view = JobObserver(tmp_path, slots_root=slots_root).read((root,)).jobs[0]
+    assert _non_shm_files(tmp_path) == before_files
+    with admission_db.open_read(db_path) as conn:
+        after_rows = conn.execute("SELECT * FROM claims ORDER BY lease_id").fetchall()
+    assert after_rows == before_rows
     return view
 
 
@@ -269,7 +380,8 @@ def test_observational_slot_state_and_corrupt_entry_isolation(tmp_path, me, slot
         ("h", 4_194_305, {"owner_identity": gone}),
     ]
     view = claims(tmp_path, me, entries)
-    assert (view.state, view.queue) == (state, "")
+    assert view.state == state
+    assert bool(view.queue) == (slot == "w")
 
 
 @pytest.mark.parametrize(
@@ -329,9 +441,9 @@ def _beside_other_holder(kind):
         # A work item's own claim: same PID, but a child execution of the Job.
         ([("h", None, own()), ("w", None, {"owner_kind": "execution"})], "running", None),
         ([_COORDINATOR, ("h", None, {})], "running", None),
-        ([_COORDINATOR, ("w", None, {})], "queued", None),
+        ([_COORDINATOR, ("w", None, {})], "queued", 1),
         ([_COORDINATOR, ("h", None, {"job": _ITEM_LABEL})], "running", None),
-        ([_COORDINATOR, ("w", None, {"job": _ITEM_LABEL})], "queued", None),
+        ([_COORDINATOR, ("w", None, {"job": _ITEM_LABEL})], "queued", 1),
         (_beside_other_holder("w"), "queued", 1),
         (_beside_other_holder("h"), "running", None),
         (CLI_CAMPAIGN_ITEM_WAITS, "queued", 1),

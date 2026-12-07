@@ -57,9 +57,90 @@ _SCHEMA_STATEMENTS = (
 )
 
 
+_CLAIMS_SCHEMA_STATEMENTS = (
+    """
+    CREATE TABLE IF NOT EXISTS store_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS claims (
+        lease_id TEXT PRIMARY KEY,
+        job_class TEXT NOT NULL,
+        state TEXT NOT NULL CHECK (state IN ('waiting', 'holding')),
+        priority INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        pid INTEGER NOT NULL,
+        entry_n INTEGER NOT NULL CHECK (entry_n >= 0),
+        role TEXT NOT NULL,
+        argv_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        promoted_at TEXT,
+        timeout_s REAL,
+        schema_version INTEGER NOT NULL,
+        execution_id TEXT,
+        owner_kind TEXT NOT NULL CHECK (owner_kind IN ('process', 'execution')),
+        lease_state TEXT NOT NULL CHECK (lease_state IN ('active', 'cancelling')),
+        lease_generation INTEGER NOT NULL CHECK (lease_generation >= 0),
+        owner_pid INTEGER,
+        owner_identity_kind TEXT,
+        owner_identity_scope TEXT,
+        owner_start_token TEXT,
+        budget_mb REAL NOT NULL CHECK (budget_mb >= 0),
+        reservation_mb REAL,
+        run_alone INTEGER NOT NULL CHECK (run_alone IN (0, 1)),
+        seats_json TEXT NOT NULL,
+        wall_s REAL CHECK (wall_s IS NULL OR wall_s >= 0),
+        companion INTEGER NOT NULL CHECK (companion IN (0, 1)),
+        unmeasured TEXT,
+        queue_reason TEXT,
+        job_json TEXT,
+        admitted INTEGER,
+        CHECK (
+            (run_alone = 1 AND reservation_mb IS NULL AND companion = 0)
+            OR (
+                run_alone = 0
+                AND reservation_mb IS NOT NULL
+                AND reservation_mb >= 0
+                AND reservation_mb <= budget_mb
+            )
+        ),
+        CHECK (
+            (
+                owner_pid IS NULL
+                AND owner_identity_kind IS NULL
+                AND owner_identity_scope IS NULL
+                AND owner_start_token IS NULL
+            )
+            OR (
+                owner_pid IS NOT NULL
+                AND owner_identity_kind IS NOT NULL
+                AND owner_identity_scope IS NOT NULL
+                AND owner_start_token IS NOT NULL
+            )
+        )
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_claims_class_order
+    ON claims (job_class, state, priority, seq, pid, entry_n, lease_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_claims_execution_id
+    ON claims (execution_id) WHERE execution_id IS NOT NULL
+    """,
+)
+
+
+def slots_db_path(slots_root: Path) -> Path:
+    """Path to the shared SQLite WAL database under *slots_root*."""
+    return slots_root / DB_FILENAME
+
+
 def admission_db_path(booley_dir: Path) -> Path:
     """Path to the shared SQLite WAL database under *booley_dir*."""
-    return booley_dir / "runtime" / "jobs" / "slots" / DB_FILENAME
+    return slots_db_path(booley_dir / "runtime" / "jobs" / "slots")
 
 
 def _primary_error_code(exc: sqlite3.Error) -> int | None:
@@ -205,3 +286,25 @@ def ensure_resource_history_schema(conn: sqlite3.Connection, db_path: Path) -> d
     meta = read_store_meta(conn, db_path)
     assert meta is not None
     return meta
+
+
+def ensure_claims_schema(conn: sqlite3.Connection, db_path: Path) -> dict[str, str]:
+    """Validate existing metadata and ensure ``store_meta`` and ``claims`` exist."""
+    read_store_meta(conn, db_path)
+    for statement in _CLAIMS_SCHEMA_STATEMENTS:
+        conn.execute(statement)
+    conn.execute(
+        "INSERT OR IGNORE INTO store_meta (key, value) VALUES ('schema_version', ?)",
+        (str(SCHEMA_VERSION),),
+    )
+    meta = read_store_meta(conn, db_path)
+    assert meta is not None
+    return meta
+
+
+def probe_writable(db_path: Path) -> None:
+    """Verify WAL write transactions commit cleanly without leaving probe rows behind."""
+    with open_write(db_path) as conn:
+        ensure_claims_schema(conn, db_path)
+        conn.execute("INSERT OR REPLACE INTO store_meta (key, value) VALUES ('doctor_probe', '1')")
+        conn.execute("DELETE FROM store_meta WHERE key = 'doctor_probe'")

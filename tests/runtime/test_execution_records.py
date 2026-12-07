@@ -178,15 +178,24 @@ def _old_terminal(booley_dir: Path, execution_id: str, state: str = "terminal") 
 
 
 def test_gc_keeps_slot_referenced_and_nonterminal_execution_records(tmp_path: Path) -> None:
+    from booley.runtime import admission_db, job_slots
+
     unreferenced = "a" * 32
     referenced = "b" * 32
     running = "c" * 32
     _old_terminal(tmp_path, unreferenced)
     _old_terminal(tmp_path, referenced)
     _old_terminal(tmp_path, running, state="running")
-    slot = tmp_path / "runtime" / "jobs" / "slots" / "memory" / "holder.json"
-    slot.parent.mkdir(parents=True)
-    slot.write_text(json.dumps({"execution_id": referenced}), encoding="utf-8")
+    slots_root = tmp_path / "runtime" / "jobs" / "slots"
+    store = job_slots.SlotStore(slots_root)
+    store.submit(
+        job_slots.CLASS_MEMORY,
+        pid=os.getpid(),
+        execution_id=referenced,
+        memory=job_slots.MemoryClaim(1000.0, reservation_mb=100.0),
+    )
+    assert admission_db.admission_db_path(tmp_path).is_file()
+    assert list(slots_root.rglob("*.json")) == []
 
     removed = gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10)
 
@@ -222,21 +231,15 @@ def test_update_execution_record_never_recreates_a_collected_execution(tmp_path:
     assert not paths.root.exists()
 
 
-def test_gc_keeps_records_pinned_by_unreadable_slot_entry(tmp_path: Path, monkeypatch) -> None:
-    # An unreadable entry may pin any record, so the pass removes nothing (#1905).
+def test_gc_keeps_records_pinned_by_unreadable_slot_entry(tmp_path: Path) -> None:
+    # A corrupt or unreadable admission.db may pin any record, so GC fails closed (#1905).
+    from booley.runtime import admission_db
+
     pinned = "a" * 32
     _old_terminal(tmp_path, pinned)
-    slot = tmp_path / "runtime" / "jobs" / "slots" / "memory" / "holder.json"
-    slot.parent.mkdir(parents=True)
-    slot.write_text(json.dumps({"execution_id": pinned}), encoding="utf-8")
-    original_open = Path.open
-
-    def locked_open(path, *args, **kwargs):
-        if path == slot:
-            raise PermissionError(13, "held by a scanner")
-        return original_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", locked_open)
+    db_path = admission_db.admission_db_path(tmp_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b"corrupt-admission-db")
 
     assert gc_terminal_executions(tmp_path, now=1_000_000, retention_seconds=10) == []
     assert execution_paths(pinned, booley_dir=tmp_path).root.exists()

@@ -2017,12 +2017,9 @@ def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
             "run doctor from the project workspace or set BOOLEY_DIR",
         )
         return
-    probe = root / f".doctor-write-probe-{os.getpid()}"
     try:
-        root.mkdir(parents=True, exist_ok=True)
-        probe.write_text("", encoding="utf-8")
-        probe.unlink()
-    except OSError as exc:
+        job_slots.SlotStore(root).probe_writable()
+    except (OSError, ValueError) as exc:
         _fail(
             f"Memory Reservation store root not writable: {root} ({exc})",
             f"fix ownership/permissions on {root}",

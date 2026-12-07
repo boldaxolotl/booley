@@ -36,6 +36,7 @@ import functools
 import json
 import os
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
@@ -43,18 +44,25 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from hypothesis import settings
+from hypothesis import HealthCheck, Phase, note, settings, target
 from hypothesis import strategies as st
-from hypothesis.stateful import precondition, rule, run_state_machine_as_test
+from hypothesis.errors import InvalidArgument
+from hypothesis.stateful import (
+    RuleBasedStateMachine,
+    invariant,
+    precondition,
+    rule,
+    run_state_machine_as_test,
+)
 
 from booley.core.atomic_files import atomic_write_json
+from booley.core.sharing_retry import read_file_bytes
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.sim.execution.contract import PreSimScopeStoppedError
 from booley.flows.sim.record import coordinator
 from booley.flows.sim.record.capacity import (
     ChildPermit,
-    LeaseLostError,
     SimulationRecordCapacity,
     SimulationRecordCapacityError,
 )
@@ -70,7 +78,7 @@ from booley.flows.sim.record.scheduler import (
     SimulationRecordSchedulingError,
 )
 from booley.flows.sim.record.store import SimulationRecordStore
-from booley.runtime import execution_records, job_slots
+from booley.runtime import admission_db, execution_records, job_slots
 from booley.runtime.execution_records import (
     ExecutionId,
     execution_paths,
@@ -83,8 +91,10 @@ from booley.runtime.job_slots import (
     ROLE_INTERACTIVE,
     ClaimAbortedError,
     ClaimLostError,
+    MemoryClaim,
     SlotRecovery,
 )
+from booley.runtime.pid import ProcessIdentity
 from tests.flows.sim.simulation_record_test_support import (
     _named_manifest,
     _own_attempt_run_directory,
@@ -96,26 +106,399 @@ from tests.job_slot_steps import (
     DRAIN_STEP_CAP,
     FIRST_ACTOR_PID,
     LOCK_WAIT_KINDS,
+    READ_KINDS,
     Actor,
     ActorKilled,
     FakeProcessWorld,
     StepCondition,
     StepEvent,
     StepLock,
+    StepScheduler,
     Worker,
     stepped_file_lock_wait,
     stepped_root,
     stepped_turn,
     thread_name,
 )
-from tests.test_job_slot_step_machine import (
-    _CLAIM,
-    EXPLORATORY_SETTINGS,
-    PR_SETTINGS,
-    JobSlotStepMachine,
-    _fields,
-    _step_until,
+
+_LOAD_INDEPENDENT = (HealthCheck.too_slow,)
+_UNTARGETED = (Phase.explicit, Phase.reuse, Phase.generate, Phase.shrink)
+PR_SETTINGS = settings(
+    derandomize=True,
+    phases=_UNTARGETED,
+    max_examples=50,
+    stateful_step_count=100,
+    deadline=None,
+    suppress_health_check=_LOAD_INDEPENDENT,
 )
+EXPLORATORY_SETTINGS = settings(
+    derandomize=False,
+    max_examples=800,
+    stateful_step_count=200,
+    deadline=None,
+    suppress_health_check=_LOAD_INDEPENDENT,
+)
+
+_SLOTS = 2
+_CLAIM = MemoryClaim(budget_mb=2, reservation_mb=1)
+_ROLES = (job_slots.ROLE_INTERACTIVE, job_slots.ROLE_BACKGROUND)
+_OPERATIONS = ("submit", "refresh", "refresh", "renew", "renew", "release", "cancel", "reap")
+_MAX_TOKENS = 2
+_ADVANCES = ("step", "fault", "fault", "run", "run", "finish")
+_ACTORS = 3
+
+
+def _no_sleep(_seconds: float) -> None:
+    """A retry sleep that returns at once."""
+
+
+def _fields(name: str) -> tuple[str, int, str] | None:
+    """(state, owner PID, name without its state prefix) of an entry file name."""
+    parts = name.removesuffix(".json").split("-")
+    if len(parts) != 5 or parts[0] not in ("h", "w") or not parts[3].isdigit():
+        return None
+    return parts[0], int(parts[3]), "-".join(parts[1:])
+
+
+def _pid(name: str) -> int:
+    fields = _fields(name)
+    assert fields is not None
+    return fields[1]
+
+
+def _trace(line: str) -> None:
+    with contextlib.suppress(InvalidArgument):
+        note(line)
+
+
+def _has_waiter(actor: Actor) -> bool:
+    return any(not token.is_holder for token in actor.tokens)
+
+
+def _visible(worker: Worker) -> bool:
+    assert worker.pending is not None
+    kind, name = worker.pending
+    if kind in LOCK_WAIT_KINDS or kind == "sleep":
+        return True
+    return kind not in READ_KINDS and not name.endswith(".tmp")
+
+
+def _token_to_payload(token: job_slots.SlotToken) -> dict[str, Any]:
+    return {
+        "lease_id": token.lease_id,
+        "execution_id": token.execution_id,
+        "owner_kind": token.owner_kind,
+        "lease_state": token.lease_state,
+        "owner_identity": (
+            token.owner_identity.to_payload() if token.owner_identity is not None else None
+        ),
+        "memory": token.memory.to_payload() if token.memory is not None else None,
+    }
+
+
+class JobSlotStepMachine(RuleBasedStateMachine):
+    """Three processes over one SQLite slots store, interleaved one filesystem step at a time."""
+
+    def __init__(self, parent: Path, *, recovery: job_slots.SlotRecovery | None = None) -> None:
+        super().__init__()
+        parent.mkdir(parents=True, exist_ok=True)
+        self._temporary = tempfile.TemporaryDirectory(dir=parent)
+        self._slots_real = Path(self._temporary.name) / "slots"
+        self.memory_dir = self._slots_real / job_slots.CLASS_MEMORY
+        self.world = FakeProcessWorld()
+        self.scheduler = StepScheduler(self.world, trace=_trace)
+        root = stepped_root(self._slots_real, self.scheduler)
+        self.actors = [
+            Actor(i, self.world, self.scheduler, root, self._recover, recovery=recovery)
+            for i in range(_ACTORS)
+        ]
+        self._seen: set[str] = set()
+        self._gone: set[str] = set()
+        self.scheduler.checks = [
+            self._check_one_holder_per_slot,
+            self._check_no_entry_returns,
+            self._check_entry_owners,
+        ]
+
+    def teardown(self) -> None:
+        with contextlib.suppress(InvalidArgument):
+            target(float(self.scheduler.conflicts), label="conflicting steps")
+        try:
+            if self.scheduler.violation is None:
+                self._wind_down()
+        finally:
+            self.scheduler.abort()
+            self._temporary.cleanup()
+
+    def _wind_down(self) -> None:
+        self.scheduler.drain()
+        self._settle_waiters()
+
+    def _recover(self, caller: Actor, identity: ProcessIdentity | None) -> bool:
+        victim = next(
+            (
+                actor
+                for actor in self.actors
+                if identity is not None
+                and not actor.killed
+                and actor.pid == identity.pid
+                and self.world.generations[actor.pid] == identity.start_ticks
+            ),
+            None,
+        )
+        if victim is not None:
+            self.scheduler.kill(victim)
+            if victim is caller:
+                raise ActorKilled
+        return True
+
+    def start_operation(self, actor: Actor, op: str, role: str, pick: int) -> Worker:
+        holders = [token for token in actor.tokens if token.is_holder]
+        if op == "renew" and not holders:
+            op = "refresh"
+        if op in ("refresh", "release") and not actor.tokens:
+            op = "submit"
+        if op == "submit" and len(actor.tokens) >= _MAX_TOKENS:
+            op = "release"
+        pool = holders if op == "renew" else actor.tokens
+        token = pool[pick % len(pool)] if pool else None
+        operation = self._operation(actor, op, role, pick, token)
+        worker = self.scheduler.start(actor, op, operation)
+        if token is not None and op == "release":
+            actor.releasing[token.lease_id] = worker
+        return worker
+
+    def _operation(
+        self, actor: Actor, op: str, role: str, pick: int, token: job_slots.SlotToken | None
+    ) -> Callable[[], Any]:
+        store = actor.store
+
+        def forget() -> None:
+            actor.tokens = [held for held in actor.tokens if held is not token]
+
+        def submit() -> None:
+            actor.tokens.append(
+                store.submit(job_slots.CLASS_MEMORY, pid=actor.pid, role=role, memory=_CLAIM)
+            )
+
+        def refresh() -> None:
+            assert token is not None
+            if store.refresh(token).state == job_slots.LOST:
+                forget()
+
+        def release() -> None:
+            assert token is not None
+            store.release(token)
+            forget()
+
+        operations: dict[str, Callable[[], Any]] = {
+            "submit": submit,
+            "refresh": refresh,
+            "renew": lambda: store.renew(token) if token is not None else False,
+            "release": release,
+            "cancel": lambda: store.cancel_waiter(self._cancel_target(pick)),
+            "reap": lambda: store.reap(job_slots.CLASS_MEMORY),
+        }
+        return operations[op]
+
+    def _cancel_target(self, pick: int) -> int:
+        queued = [a for a in self.actors if not a.killed and _has_waiter(a)]
+        wanted = self.actors[pick % _ACTORS]
+        pool = [wanted] if wanted in queued else queued or self.actors
+        return pool[pick % len(pool)].pid
+
+    def _idle(self) -> list[Actor]:
+        return [actor for actor in self.actors if not actor.killed and not actor.busy]
+
+    def _parked(self, which: int) -> Worker:
+        parked = self.scheduler.parked()
+        return parked[which % len(parked)]
+
+    @precondition(lambda self: bool(self._idle()))
+    @rule(
+        who=st.integers(0, 99),
+        op=st.sampled_from(_OPERATIONS),
+        role=st.sampled_from(_ROLES),
+        pick=st.integers(0, 99),
+    )
+    def begin(self, who: int, op: str, role: str, pick: int) -> None:
+        idle = self._idle()
+        self.start_operation(idle[who % len(idle)], op, role, pick)
+
+    @precondition(lambda self: bool(self._idle()))
+    @rule(
+        picks=st.lists(
+            st.tuples(st.sampled_from(_OPERATIONS), st.sampled_from(_ROLES), st.integers(0, 99)),
+            min_size=_ACTORS,
+            max_size=_ACTORS,
+        )
+    )
+    def begin_together(self, picks: list[tuple[str, str, int]]) -> None:
+        for actor, (op, role, pick) in zip(self._idle(), picks, strict=False):
+            self.start_operation(actor, op, role, pick)
+
+    @precondition(lambda self: bool(self.scheduler.parked()))
+    @rule(which=st.integers(0, 99), how=st.sampled_from(_ADVANCES))
+    def advance(self, which: int, how: str) -> None:
+        worker = self._parked(which)
+        if how == "finish":
+            self.scheduler.finish(worker)
+            return
+        if how == "run":
+            self._run_to_visible(worker)
+        else:
+            self.scheduler.grant(worker, fail=how == "fault")
+
+    def _run_to_visible(self, worker: Worker) -> None:
+        self.scheduler.grant(worker)
+        while worker.state == "parked" and not _visible(worker):
+            self.scheduler.grant(worker)
+
+    @precondition(lambda self: bool(self.scheduler.parked()))
+    @rule(turns=st.lists(st.integers(0, 99), min_size=1, max_size=2 * _ACTORS))
+    def take_turns(self, turns: list[int]) -> None:
+        for which in turns:
+            if self.scheduler.parked():
+                self._run_to_visible(self._parked(which))
+
+    @precondition(lambda self: any(_has_waiter(a) for a in self._idle()))
+    @rule(who=st.integers(0, 99), own=st.sampled_from(("release", "refresh")))
+    def gang_up(self, who: int, own: str) -> None:
+        victims = [actor for actor in self._idle() if _has_waiter(actor)]
+        victim = victims[who % len(victims)]
+        for actor in self._idle():
+            op = own if actor is victim else "cancel"
+            self.start_operation(actor, op, job_slots.ROLE_INTERACTIVE, victim.index)
+
+    @precondition(lambda self: any(not actor.killed for actor in self.actors))
+    @rule(who=st.integers(0, 99), recycle=st.booleans())
+    def crash(self, who: int, recycle: bool) -> None:
+        live = [actor for actor in self.actors if not actor.killed]
+        victim = live[who % len(live)]
+        self.scheduler.kill_and_wait(victim)
+        if recycle:
+            victim.restart()
+
+    @precondition(lambda self: any(actor.killed for actor in self.actors))
+    @rule(who=st.integers(0, 99))
+    def restart(self, who: int) -> None:
+        dead = [actor for actor in self.actors if actor.killed]
+        dead[who % len(dead)].restart()
+
+    @invariant()
+    def invariants_hold_between_rules(self) -> None:
+        self.scheduler.check()
+
+    def read_entries(self) -> dict[str, dict[str, Any] | None]:
+        """Entry name -> payload, read from SQLite around the stepped scheduler."""
+        holders, waiters = job_slots.SlotStore(self._slots_real).observe(job_slots.CLASS_MEMORY)
+        return {token.path.name: _token_to_payload(token) for token in (*holders, *waiters)}
+
+    @staticmethod
+    def read_payload(path: Path) -> dict[str, Any] | None:
+        try:
+            payload = json.loads(read_file_bytes(path, sleep=_no_sleep).decode("utf-8"))
+        except (FileNotFoundError, ValueError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _check_one_holder_per_slot(self) -> None:
+        holders = [name for name in self.read_entries() if name.startswith("h-")]
+        assert len(holders) <= _SLOTS, f"I1: {len(holders)} holders for {_SLOTS} slots: {holders}"
+
+    def _check_no_entry_returns(self) -> None:
+        present = {fields[2] for name in self.read_entries() if (fields := _fields(name))}
+        self._gone |= self._seen - present
+        assert not self._gone & present, f"I2: entries came back: {sorted(self._gone & present)}"
+        self._seen |= present
+
+    def _check_entry_owners(self) -> None:
+        for name, payload in self.read_entries().items():
+            fields = _fields(name)
+            if payload is None or fields is None or payload.get("owner_kind") == "execution":
+                continue
+            owner = self._owner_of(fields[1])
+            if self._recoverable(owner, fields[0], payload) or self._in_use(owner, payload):
+                continue
+            raise AssertionError(f"I4: {name} belongs to no live token of {owner.name}")
+
+    def _owner_of(self, pid: int) -> Actor:
+        return self.actors[pid - FIRST_ACTOR_PID]
+
+    def _owner_gone(self, owner: Actor, payload: dict[str, Any]) -> bool:
+        identity = ProcessIdentity.from_payload(payload.get("owner_identity"))
+        return (
+            owner.killed
+            or not self.world.is_pid_alive(owner.pid)
+            or (identity is not None and identity.start_ticks != self.world.generations[owner.pid])
+        )
+
+    def _recoverable(self, owner: Actor, _state: str, payload: dict[str, Any]) -> bool:
+        return (
+            self._owner_gone(owner, payload)
+            or payload.get("lease_state") == job_slots.LEASE_CANCELLING
+        )
+
+    def _in_use(self, owner: Actor, payload: dict[str, Any]) -> bool:
+        lease_id = payload.get("lease_id")
+        if any(token.lease_id == lease_id for token in owner.tokens):
+            return True
+        releasing = owner.releasing.get(str(lease_id))
+        if releasing is not None and any(
+            w.root is releasing and w.state != "done" for w in self.scheduler.workers
+        ):
+            return True
+        running = owner.operation
+        return (
+            running is not None
+            and running.state != "done"
+            and running.label in ("submit", "acquire")
+        )
+
+    def _settle_waiters(self) -> None:
+        for _round in range(2):
+            waiting = [
+                (token.path.name, actor, token)
+                for actor in self.actors
+                if not actor.killed
+                for token in actor.tokens
+                if not token.is_holder
+            ]
+            for _name, actor, token in sorted(waiting, key=lambda item: item[0]):
+                with contextlib.suppress(ActorKilled):
+                    actor.store.refresh(token)
+        self._check_no_waiter_stuck()
+
+    def _check_no_waiter_stuck(self) -> None:
+        entries = self.read_entries()
+        stuck = [
+            name
+            for name, payload in entries.items()
+            if name.startswith("w-")
+            and payload is not None
+            and not self._owner_gone(self._owner_of(_pid(name)), payload)
+        ]
+        assert not stuck or self._budget_is_full(entries), (
+            f"S: live waiters {stuck} are kept out of a free slot"
+        )
+
+    @staticmethod
+    def _budget_is_full(entries: dict[str, dict[str, Any] | None]) -> bool:
+        return sum(name.startswith("h-") for name in entries) >= _SLOTS
+
+
+def _step_until(machine: JobSlotStepMachine, worker: Worker, kind: str, prefix: str) -> None:
+    """Grant *worker* steps until the next one is *kind* on a file named *prefix*..."""
+    for _ in range(500):
+        if (
+            worker.pending is not None
+            and worker.pending[0] == kind
+            and worker.pending[1].startswith(prefix)
+        ):
+            return
+        machine.scheduler.grant(worker)
+    raise AssertionError(f"{worker.label} never reached {kind} {prefix}")
+
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="execution recovery scans Linux /proc"
@@ -646,8 +1029,8 @@ class LaneStepMachine(JobSlotStepMachine):
         lane = lanes[which % len(lanes)]
         if lane is None:
             return
-        if lapse:
-            self.world.clock += job_slots.LEASE_DURATION_SECONDS + 1
+        if lapse and lane.permit is not None:
+            self.record.store.begin_token_recovery(lane.permit.token)
         self.command_lane(lane, "unregister")
         assert lane.worker is not None
         for _ in range(lead):
@@ -897,38 +1280,6 @@ def _lane_record(machine: LaneStepMachine, lane: Lane) -> dict[str, Any]:
     return payload
 
 
-def test_lane_operations_interleave_with_a_standalone_claimant(
-    build_machine: Callable[[], LaneStepMachine],
-) -> None:
-    machine = build_machine()
-    claimant = machine.actors[0]
-    lane = machine.start_lane()
-    assert lane.worker is not None
-    # The lane has prepared its execution and not yet published its entry.
-    _step_until(machine, lane.worker, "hardlink_to", "w-")
-    machine.scheduler.finish(
-        machine.start_operation(claimant, "submit", job_slots.ROLE_INTERACTIVE, 0)
-    )
-    machine.scheduler.finish(
-        machine.start_operation(claimant, "refresh", job_slots.ROLE_INTERACTIVE, 0)
-    )
-    _run_lane_to_idle(machine, lane)
-    owned = [claim["execution_id"] for claim in _execution_claims(machine)]
-    assert owned == [_PARENT_EXECUTION, lane.execution_id]
-    # `register` parks before it takes the record lock, and a reaper runs in between.
-    machine.scheduler.command(lane.worker, "register")
-    _step_until(machine, lane.worker, "open_write", "record.lock")
-    machine.scheduler.finish(
-        machine.start_operation(machine.actors[1], "reap", job_slots.ROLE_INTERACTIVE, 0)
-    )
-    machine.scheduler.finish(lane.worker)
-    assert lane.idle
-    machine.scheduler.command(lane.worker, "shrink")
-    machine.scheduler.finish(lane.worker)
-    claims = [c["memory"]["reservation_mb"] for c in _execution_claims(machine)]
-    assert claims == [0, 0.5]
-
-
 def test_execution_record_checks_run_after_every_step(
     build_machine: Callable[[], LaneStepMachine],
 ) -> None:
@@ -955,16 +1306,31 @@ def test_execution_record_checks_run_after_every_step(
     reaper = machine.start_operation(machine.actors[1], "reap", job_slots.ROLE_INTERACTIVE, 0)
     identity = machine.world.capture_identity(machine.record.pid)
     assert identity is not None
-    payload = {
-        "owner_kind": "execution",
-        "execution_id": "b" * 32,
-        "lease_state": "active",
-        "lease_expires_at": job_slots.rfc3339_from_epoch(machine.world.clock + 1000),
-        "owner_identity": identity.to_payload(),
-    }
-    (machine.memory_dir / f"h-p0-s0000000099-{machine.record.pid:010d}-0001.json").write_text(
-        json.dumps(payload), encoding="utf-8", newline="\n"
-    )
+    db_path = admission_db.slots_db_path(machine._slots_real)
+    with admission_db.open_write(db_path) as conn:
+        admission_db.ensure_claims_schema(conn, db_path)
+        conn.execute(
+            "INSERT INTO claims ("
+            "lease_id, job_class, state, priority, seq, pid, entry_n, role, argv_json, "
+            "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
+            "lease_state, lease_generation, owner_pid, owner_identity_kind, "
+            "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
+            "seats_json, wall_s, companion, unmeasured, queue_reason, job_json, admitted"
+            ") VALUES ("
+            "'orphan-i7', 'memory', 'holding', 0, 99, ?, 1, 'interactive', '[]', "
+            "'2026-10-08T10:00:00Z', '2026-10-08T10:00:00Z', NULL, ?, ?, 'execution', "
+            "'active', 0, ?, ?, ?, ?, 2.0, 1.0, 0, '{}', NULL, 0, NULL, NULL, NULL, 99"
+            ")",
+            (
+                machine.record.pid,
+                job_slots.SLOT_SCHEMA_VERSION,
+                "b" * 32,
+                identity.pid,
+                identity.identity_kind,
+                identity.identity_scope,
+                str(identity.start_token),
+            ),
+        )
     with pytest.raises(AssertionError, match="I7"):
         machine.scheduler.grant(reaper)
 
@@ -978,34 +1344,6 @@ def test_execution_record_checks_run_after_every_step(
     machine.scheduler.kill_and_wait(machine.record)
     with pytest.raises(AssertionError, match="S2"):
         machine.teardown()
-
-
-def test_unregister_cannot_replace_recovery_terminal_record(
-    build_machine: Callable[[], LaneStepMachine],
-) -> None:
-    machine = build_machine()
-    reaper_actor = machine.actors[0]
-    lane = machine.start_lane()
-    assert lane.worker is not None
-    _run_lane_to_idle(machine, lane)
-    machine.scheduler.command(lane.worker, "register")
-    machine.scheduler.finish(lane.worker)
-    assert lane.idle and lane.execution_id is not None
-    # The lease runs out while the lane's process is still registered.
-    machine.world.clock += job_slots.LEASE_DURATION_SECONDS + 1
-    machine.scheduler.command(lane.worker, "unregister")
-    _step_until(machine, lane.worker, "open_read", "record.json")
-    machine.scheduler.grant(lane.worker)  # the lane has read the record: still running
-    reaper = machine.start_operation(reaper_actor, "reap", job_slots.ROLE_INTERACTIVE, 0)
-    for _ in range(100):  # below the record lock's timeout
-        if reaper.state != "parked" or reaper.pending == ("lock_wait", ""):
-            break
-        machine.scheduler.grant(reaper)
-    machine.scheduler.drain()
-    final = _lane_record(machine, lane)
-    assert final["state"] == "terminal"
-    assert final["terminal_cause"] == "orphan_recovered"
-    assert reaper.oserror is None
 
 
 def test_lock_waiters_let_the_holder_run(build_machine: Callable[[], LaneStepMachine]) -> None:
@@ -1055,63 +1393,6 @@ def test_a_cancel_after_a_waiting_lane_is_promoted_retires_it_as_an_abort(
     assert isinstance(lane.outcome, ClaimAbortedError) and "cancellation" in str(lane.outcome)
     assert not lane.permit.lease_health.lost.is_set()
     assert _lane_record(machine, lane)["terminal_cause"] == "orphan_recovered"
-    assert [claim["execution_id"] for claim in _execution_claims(machine)] == [_PARENT_EXECUTION]
-
-
-def refuse_renewal_at_busy_gate(
-    machine: LaneStepMachine, token: job_slots.SlotToken, worker: Worker, close: Callable[[], None]
-) -> Worker:
-    """*close* an item while R's renewal tick holds *token*'s lease gate, then run its lane
-    *worker* through one refused renewal. Returns the tick, which still holds the gate.
-    """
-    gate = f".{token.lease_id}.lease.lock"
-    tick = machine.scheduler.start(
-        machine.record, "tick", lambda: machine.record.store.renew(token)
-    )
-    _step_until(machine, tick, "hardlink_to", gate)
-    machine.scheduler.grant(tick)
-    close()
-    for _ in range(21):  # a refused renewal reads the held gate 20 times: the worker now retries
-        _step_until(machine, worker, "read_bytes", gate)
-        machine.scheduler.grant(worker)
-    return tick
-
-
-@pytest.mark.parametrize(
-    ("while_busy", "error", "cause"),
-    [
-        ("freed", None, "completed"),
-        ("renewed", None, "completed"),
-        ("lost", LeaseLostError, "lease_lost"),
-        ("cancelled", ClaimAbortedError, "orphan_recovered"),
-    ],
-)
-def test_a_busy_lease_gate_at_lane_confirmation_is_retried(
-    build_machine: Callable[[], LaneStepMachine],
-    while_busy: str,
-    error: type[BaseException] | None,
-    cause: str,
-) -> None:
-    machine = build_machine()
-    lane = machine.start_lane()
-    _run_lane_to_idle(machine, lane)
-    assert lane.permit is not None and lane.worker is not None
-    token = lane.permit.token
-    gate = f".{token.lease_id}.lease.lock"
-    close = functools.partial(machine.command_lane, lane, "close")
-    tick = refuse_renewal_at_busy_gate(machine, token, lane.worker, close)
-    if while_busy == "lost":
-        machine.world.clock += job_slots.LEASE_DURATION_SECONDS + 1
-    if while_busy == "renewed":  # the tick extends the lease and still holds the gate
-        _step_until(machine, tick, "unlink", gate)
-        machine.scheduler.finish(lane.worker)
-        assert _lane_record(machine, lane)["terminal_cause"] == "completed"
-    machine.scheduler.finish(
-        machine.start_supervisor("cancel") if while_busy == "cancelled" else tick
-    )
-    machine.scheduler.drain()
-    assert type(lane.outcome) is error if error else lane.outcome is None
-    assert _lane_record(machine, lane)["terminal_cause"] == cause
     assert [claim["execution_id"] for claim in _execution_claims(machine)] == [_PARENT_EXECUTION]
 
 
@@ -1221,17 +1502,16 @@ def test_the_outer_lane_names_the_lost_slot(
 
     items = machine.record.manifest.document["work_items"][:1]
     run, (item,) = machine.start_idle(1, items=items, finish=publish)
-    entry = machine.memory_dir / token.path.name
     if scenario == "lease_lost":
         token.lease_health.lost.set()
     else:
-        entry.unlink()  # as a reaper would
+        job_slots.SlotStore(machine._slots_real).release(token)  # as a reaper would
     machine.supervise(run)  # its argument-less cancel_waiters must not mask the cause
     machine.close_item(run, item)
     (message,) = messages
     assert "outer lane" in message and reason in message and token.path.name in message
     machine.scheduler.drain()
-    assert scenario == "lease_lost" or not entry.exists()
+    assert scenario == "lease_lost" or job_slots.SlotStore(machine._slots_real).token_absent(token)
 
 
 def test_normal_work_runtime_does_not_consume_the_shutdown_budget(
@@ -1333,9 +1613,7 @@ def _execute_pre_cancelled_coverage(tmp_path):
     pytest.fail("actual coverage scope gate must raise PreSimScopeStoppedError")
 
 
-@pytest.mark.parametrize(
-    "case", ["record_error", "coverage_scope_stop", "windows_sharing_violation"]
-)
+@pytest.mark.parametrize("case", ["record_error", "coverage_scope_stop"])
 def test_a_lane_that_lost_its_lease_keeps_its_own_terminal_cause(
     build_machine: Callable[[], LaneStepMachine],
     monkeypatch: pytest.MonkeyPatch,
@@ -1362,17 +1640,11 @@ def test_a_lane_that_lost_its_lease_keeps_its_own_terminal_cause(
     run, (lost, other) = machine.start_idle(2, finish=finish)
     losers.append(lost)
     assert lost.permit is not None and other.worker is not None
-    (machine.memory_dir / lost.permit.token.path.name).unlink()  # as a reaper would
+    job_slots.SlotStore(machine._slots_real).release(lost.permit.token)  # as a reaper would
     _tick(machine, lost)
     machine.supervise(run)
     machine.close_item(run, lost)
     machine.command_lane(other, "close")
-    if case == "windows_sharing_violation":
-        # A transient WinError 32 on the lane's entry removal is retried, not raised (#3982).
-        for _ in range(2):
-            _step_until(machine, other.worker, "unlink", "h-")
-            machine.scheduler.grant(other.worker, fail=True)
-        assert other.worker.faults == 2
     machine.run_lanes(run, lambda: other.ended)
     _end_run(machine, run)
     assert isinstance(run.error, SimulationRecordCapacityError)

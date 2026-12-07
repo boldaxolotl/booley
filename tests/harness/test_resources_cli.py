@@ -10,7 +10,7 @@ import pytest
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows import job_resources
 from booley.harness import resources_cli
-from booley.runtime import resource_history
+from booley.runtime import admission_db, job_slots, resource_history
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 
 SAMPLE = {
@@ -56,3 +56,32 @@ def test_history_is_written_and_read_in_main_from_a_worktree(
     assert worktree_json == main_json
     assert [summary["runs"] for summary in json.loads(worktree_json)] == [1]
     assert not worktree_db.exists()
+
+
+def test_resources_cli_reads_alongside_active_admission_wal_transaction(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    """AC5: `booley resources` reads cleanly alongside an active admission WAL write transaction."""
+    main, _worktree = linked_worktree(
+        tmp_path, monkeypatch, layout=LAYOUTS[0], runtime=RUNTIMES[0]
+    )
+    booley_dir = main / ".booley"
+    db_path = admission_db.admission_db_path(booley_dir)
+    resource_history.append_records(booley_dir, [SAMPLE])
+
+    store = job_slots.SlotStore(job_slots.project_slots_dir(booley_dir))
+    token = store.submit(
+        job_slots.CLASS_MEMORY, pid=101, memory=job_slots.MemoryClaim(1000.0, reservation_mb=200.0)
+    )
+    with admission_db.open_read(db_path) as conn:
+        assert "claims" in admission_db.list_user_tables(conn)
+
+    # Hold an active WAL write transaction on claims while `booley resources` reads resource_history.
+    with admission_db.open_write(db_path) as conn:
+        conn.execute(
+            "UPDATE claims SET lease_generation = lease_generation + 1 WHERE lease_id = ?",
+            (token.lease_id,),
+        )
+        assert resources_cli.run(argparse.Namespace(json=True), main) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert [summary["runs"] for summary in payload] == [1]

@@ -6272,3 +6272,31 @@ def test_doctor_ignores_retired_ticket_leftovers_and_legacy_stashes(
         (f.check_id, f.subject) for f in result.findings
     }
     assert importlib.util.find_spec("booley.agent_workspace.legacy_stashes") is None
+
+
+def test_slot_store_probe_verifies_sqlite_wal_writability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC5: Doctor's slot store probe verifies SQLite WAL writability and fails on corrupt DB."""
+    from booley.runtime import admission_db
+
+    slots_root = tmp_path / "slots"
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(slots_root))
+    passes: list[object] = []
+    fails: list[tuple[object, object]] = []
+
+    doctor._check_slot_store_writable(passes.append, lambda msg, fix: fails.append((msg, fix)))
+
+    db_path = slots_root / admission_db.DB_FILENAME
+    assert len(passes) == 1 and fails == []
+    assert db_path.is_file()
+    with admission_db.open_read(db_path) as conn:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()
+        assert mode is not None and str(mode[0]).lower() == "wal"
+        meta = admission_db.read_store_meta(conn, db_path)
+        assert meta is not None and "doctor_probe" not in meta
+
+    # Corrupt admission.db must fail the Doctor probe rather than pass silently.
+    db_path.write_bytes(b"not-a-sqlite-database")
+    doctor._check_slot_store_writable(passes.append, lambda msg, fix: fails.append((msg, fix)))
+    assert len(passes) == 1 and len(fails) == 1

@@ -214,12 +214,54 @@ def _job(
 
 
 def _slot(world: World, kind: str, seq: int, pid: int, payload: dict) -> None:
-    directory = job_slots.slots_dir(world.booley) / "memory"
-    directory.mkdir(parents=True, exist_ok=True)
-    # SlotStore writes only the calling process's own entry; a claim of another (fake)
-    # process needs the store's on-disk entry name.
-    name = job_slots._entry_name(kind, 1, seq, pid, 0)
-    (directory / name).write_bytes(json.dumps({"created_at": STARTED, **payload}).encode())
+    from booley.runtime import admission_db
+
+    slots_root = job_slots.slots_dir(world.booley)
+    assert slots_root is not None
+    db_path = admission_db.slots_db_path(slots_root)
+    memory = payload.get("memory") or _claim(100.0)
+    ident = payload.get("owner_identity") or {}
+    state = "holding" if kind == "h" else "waiting"
+    with admission_db.open_write(db_path) as conn:
+        admission_db.ensure_claims_schema(conn, db_path)
+        conn.execute(
+            "INSERT INTO claims ("
+            "lease_id, job_class, state, priority, seq, pid, entry_n, role, argv_json, "
+            "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
+            "lease_state, lease_generation, owner_pid, owner_identity_kind, "
+            "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
+            "seats_json, wall_s, companion, unmeasured, queue_reason, job_json, admitted"
+            ") VALUES ("
+            "?, ?, ?, 1, ?, ?, ?, ?, '[]', ?, NULL, NULL, ?, ?, ?, 'active', 0, "
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL"
+            ")",
+            (
+                f"lease-{seq}-{pid}",
+                job_slots.CLASS_MEMORY,
+                state,
+                seq,
+                pid,
+                seq,
+                job_slots.ROLE_INTERACTIVE,
+                payload.get("created_at", STARTED),
+                job_slots.SLOT_SCHEMA_VERSION,
+                payload.get("execution_id"),
+                payload.get("owner_kind", "process"),
+                ident.get("pid"),
+                ident.get("identity_kind"),
+                ident.get("identity_scope"),
+                str(ident["start_token"]) if ident.get("start_token") is not None else None,
+                float(memory["budget_mb"]),
+                None if memory.get("run_alone") else float(memory.get("reservation_mb", 0.0)),
+                1 if memory.get("run_alone") else 0,
+                json.dumps(memory.get("seats", {})),
+                memory.get("wall_s"),
+                1 if memory.get("companion") else 0,
+                memory.get("unmeasured"),
+                payload.get("queue_reason"),
+                json.dumps(payload["job"]) if "job" in payload else None,
+            ),
+        )
 
 
 def _own(pid: int, run_id: str, **extra) -> dict:
@@ -1028,7 +1070,11 @@ def test_header_carries_resources_budget_and_jobs_counted_once(world, monkeypatc
     _slot(world, "w", 5, 7012, _own(7012, "run-b", memory=_claim(400.0)))
     # A stale holder of a dead owner reserves nothing.
     _slot(world, "h", 6, 7013, {"owner_identity": _identity(7013), "memory": _claim(1000.0)})
-    before = sorted(path.name for path in (world.booley / "runtime/jobs/slots/memory").iterdir())
+    from booley.runtime import admission_db
+
+    db_path = admission_db.admission_db_path(world.booley)
+    with admission_db.open_read(db_path) as conn:
+        before = conn.execute("SELECT lease_id FROM claims ORDER BY lease_id").fetchall()
     client = _client(world, monkeypatch)
     monkeypatch.setattr(_snapshot_module(), "monotonic", lambda: next(ticks))
 
@@ -1051,7 +1097,8 @@ def test_header_carries_resources_budget_and_jobs_counted_once(world, monkeypatc
         "queued_jobs": 1,
     }
     assert second["resources"]["cpu_percent"] == pytest.approx(10.0)
-    after = sorted(path.name for path in (world.booley / "runtime/jobs/slots/memory").iterdir())
+    with admission_db.open_read(db_path) as conn:
+        after = conn.execute("SELECT lease_id FROM claims ORDER BY lease_id").fetchall()
     assert after == before
 
 
