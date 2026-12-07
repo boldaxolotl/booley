@@ -5176,14 +5176,7 @@ def test_doctor_ignores_files_older_versions_left(
     assert len(unreadable) == (case == "non-utf8")
 
 
-_FIXED_EVIDENCE_PATTERNS = (
-    "/reviewer-evidence/",
-    "/findings.jsonl",
-    "/findings.jsonl.tmp",
-    "/BOOLEY-FEEDBACK.md",
-    "/setup-evidence/",
-    "/PARITY-REPORT.md",
-)
+_FIXED_EVIDENCE_PATTERNS = ("/reviewer-evidence/", "/setup-evidence/", "/PARITY-REPORT.md")
 
 
 def test_project_gitignore_names_each_missing_pattern(
@@ -5203,7 +5196,7 @@ def test_project_gitignore_names_each_missing_pattern(
 
     (message,) = _warnings(result, "project.gitignore").values()
     expected = project_gitignore.missing_gitignore_patterns(original)
-    assert len(expected) == 8
+    assert len(expected) == 5
     assert all(pattern in message for pattern in expected)
     assert _fixes(result, "pattern(s)") == ["booley init"]
     assert (booley_dir / ".gitignore").read_text(encoding="utf-8") == original

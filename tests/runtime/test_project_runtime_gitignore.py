@@ -47,7 +47,6 @@ RUNTIME_PATHS = (
     "logs/diagnostic.log",
     "hooks/__pycache__/hook.pyc",
     "SETUP-REPORT.md",
-    "FEEDBACK-REPORT.md",
 )
 AUTHORED_PATHS = (
     "booley.toml",
@@ -102,19 +101,29 @@ def test_authored_inputs_remain_trackable(versioned_project, path):
     assert result.returncode == 1, (path, result.stderr)
 
 
-def test_backfill_preserves_already_tracked_findings(versioned_project):
+def test_backfill_preserves_already_tracked_evidence(versioned_project):
     root, data, repo = versioned_project
-    findings_file = data / "findings.jsonl"
-    findings_file.write_text('{"title": "historical"}\n', encoding="utf-8")
-    git(repo, "add", "-f", str(findings_file))
+    evidence_file = data / "PARITY-REPORT.md"
+    evidence_file.write_text("# historical parity report\n", encoding="utf-8")
+    git(repo, "add", "-f", str(evidence_file))
     git(repo, "commit", "-qm", "existing tracked evidence")
-    before = findings_file.read_bytes()
+    before = evidence_file.read_bytes()
     # Backfill alone, for the reason given at the import.
     _backfill_project_gitignore(data, InitContext(project_root=root))
-    assert findings_file.read_bytes() == before
-    assert git(repo, "ls-files", str(findings_file))
-    findings_file.write_text('{"title": "new observation"}\n', encoding="utf-8")
+    assert evidence_file.read_bytes() == before
+    assert git(repo, "ls-files", str(evidence_file))
+    evidence_file.write_text("# updated parity report\n", encoding="utf-8")
     assert " M " in git(repo, "status", "--short", "--untracked-files=all")
+
+
+def test_every_project_gitignore_pattern_classifies_without_error():
+    from booley.runtime.project_gitignore import (
+        PROJECT_GITIGNORE_PATTERNS,
+        is_common_state_pattern,
+    )
+
+    for pattern in PROJECT_GITIGNORE_PATTERNS:
+        assert isinstance(is_common_state_pattern(pattern), bool)
 
 
 def _publish_bookkeeping(root, data, repo):
