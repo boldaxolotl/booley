@@ -562,3 +562,44 @@ def test_declared_stream_monitor_stops_with_the_run(tmp_path: Path, request, mon
 
     assert termination.kind == "timeout"
     assert leaked == []
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="oom_score_adj is a Linux /proc file"
+)
+def test_supervised_simulator_launch_inherits_static_oom_score_adj(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib
+    import importlib.util
+
+    proc_oom = Path("/proc/self/oom_score_adj")
+    parent_before = int(proc_oom.read_text(encoding="utf-8").strip())
+    if parent_before >= 1000:
+        pytest.skip(f"parent oom_score_adj is already {parent_before} (cannot raise further)")
+    if parent_before >= 500:
+        assert importlib.util.find_spec("booley.runtime.oom_launcher") is not None, (
+            "booley.runtime.oom_launcher module is missing"
+        )
+        oom_launcher = importlib.import_module("booley.runtime.oom_launcher")
+        assert oom_launcher.EDA_OOM_SCORE_ADJ == 500
+        target_adj = min(1000, parent_before + 100)
+        monkeypatch.setattr(
+            oom_launcher, "EDA_OOM_SCORE_ADJ", target_adj
+        )  # boundary: unprivileged Linux cannot lower /proc/self/oom_score_adj below parent
+    else:
+        target_adj = 500
+    script = (
+        "import pathlib, subprocess, sys\n"
+        "p = pathlib.Path('/proc/self/oom_score_adj')\n"
+        "child = p.read_text(encoding='utf-8').strip()\n"
+        "grand = subprocess.check_output(\n"
+        "    [sys.executable, '-c', \"import pathlib; print(pathlib.Path('/proc/self/oom_score_adj').read_text(encoding='utf-8').strip())\"],\n"
+        "    text=True,\n"
+        ").strip()\n"
+        "print(f'{child},{grand}', flush=True)\n"
+    )
+    lines, proc, termination = run_supervised(_launch(tmp_path, script))
+    assert (proc.returncode, termination.kind) == (0, "completed")
+    assert lines[0].strip() == f"{target_adj},{target_adj}"
+    assert int(proc_oom.read_text(encoding="utf-8").strip()) == parent_before

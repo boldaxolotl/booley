@@ -31,6 +31,7 @@ from booley.flows.sim.run_guard import (
     supervise_child,
 )
 from booley.flows.sim.trace_session import TraceSession
+from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.platform_paths import kill_process_tree, popen_new_group_kwargs
 from booley.runtime.process_group import (
     own_process_group,
@@ -218,7 +219,7 @@ def _run(launch: SimulatorLaunch) -> tuple[deque[str], subprocess.Popen[str], Ru
     # anything dumped during it would land in the baseline free of charge (F-23).
     disk_baseline = snapshot_dir_baseline(launch.run_cwd, launch.max_rundir_bytes)
     proc = subprocess.Popen(
-        launch.command,
+        oom_launch_command(launch.command, cwd=launch.run_cwd, env=launch.env),
         cwd=str(launch.run_cwd),
         env=launch.env,
         stdout=subprocess.PIPE,
@@ -229,6 +230,7 @@ def _run(launch: SimulatorLaunch) -> tuple[deque[str], subprocess.Popen[str], Ru
         **popen_new_group_kwargs(),
         **child_death_kwargs(),
     )
+    proc.args = launch.command
     own_process_group(proc)
     try:
         lines, termination = _supervise(launch, proc, disk_baseline, cpu_started)

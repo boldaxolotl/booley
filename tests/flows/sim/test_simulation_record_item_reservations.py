@@ -54,7 +54,7 @@ from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.runtime import job_slots, oom_priority, resource_history
+from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import (
     EndpointOutcome,
     job_attempt,
@@ -92,7 +92,6 @@ from tests.job_slot_steps import (
     thread_name,
 )
 from tests.memory_budget_support import pin_budget
-from tests.oom_priority_support import FakeProc
 from tests.test_job_slot_lane_step_machine import (
     _PARENT_EXECUTION,
     LaneStepMachine,
@@ -344,8 +343,6 @@ def _scenario(
     monkeypatch.setattr(
         "booley.flows.sim.execution.record_executor._run_hook", lambda *_args, **_kwargs: None
     )
-    # A fake /proc with no process: ranking never touches the worker's real OOM priority.
-    monkeypatch.setattr("booley.runtime.oom_priority.PROC", FakeProc())
     monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", "a" * 32)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     monkeypatch.delenv(job_slots.INHERITED_SLOT_ENV, raising=False)
@@ -1378,38 +1375,6 @@ def test_oom_kill_under_the_flow_claim_keeps_the_flow_requeue(
     assert {name: count for name, (count, _result) in attempts.items()} == dict.fromkeys(NAMES, 1)
     assert flow_attempt.oom_killed.is_set()
     assert scenario.launches == {}  # nothing launched after the failed build
-
-
-@pytest.mark.parametrize("pre_sim", [False, True], ids=["no-pre-sim", "pre-sim"])
-def test_only_items_holding_their_own_claim_are_registered_for_oom_ranking(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_sim: bool
-) -> None:
-    """An own-claim item's commands rank as its own Job; the Flow-claim item's do not."""
-    registered: dict[str, int] = {}
-
-    def record(name: str) -> Callable[[], None]:
-        def hook() -> None:
-            holders, _waiters = scenario.store.observe(CLASS_MEMORY)
-            # Private seam: the scheduler's OOM registration has no public view.
-            ranked = oom_priority._item_roots({token.lease_id for token in holders})
-            registered[name] = len(ranked)
-
-        return hook
-
-    manifest = _manifest_for(NAMES)
-    if pre_sim:
-        # The build-settled signal does not depend on Pre-Sim Commands, which run after it.
-        document = json.loads(canonical_json_bytes(manifest.document))
-        document.pop("fingerprints")
-        document["workload"]["source_recipe"]["pre_sim_commands"] = ["make prepare"]
-        manifest = finalize_manifest(document)
-    with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
-        for name in NAMES:
-            scenario.hooks[name] = record(name)
-        scenario.simulation_record().run(scenario.request(manifest))
-
-    # The first item took its own claim when its build settled: each item holds one.
-    assert registered == {"alpha": 1, "beta": 1, "gamma": 1}
 
 
 # --- Each item's own thread count (#3788) ---

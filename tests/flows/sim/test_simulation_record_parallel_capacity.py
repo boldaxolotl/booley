@@ -89,7 +89,6 @@ from tests.flows.sim.simulation_record_test_support import (
     _wait_until,
 )
 from tests.memory_budget_support import pin_budget
-from tests.oom_priority_support import FakeProc
 from tests.time_budget import hang_guard_s
 
 
@@ -674,8 +673,6 @@ def test_unsized_memory_admitted_simulation_record_runs_work_items_without_child
     executor = _parallel_executor(monkeypatch, state)
     booley_dir = project / ".booley"
     pin_budget(monkeypatch, 1000)
-    # A fake /proc with no process: ranking never touches the worker's real OOM priority.
-    monkeypatch.setattr("booley.runtime.oom_priority.PROC", FakeProc())
     monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", "a" * 32)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     monkeypatch.delenv(INHERITED_SLOT_ENV, raising=False)

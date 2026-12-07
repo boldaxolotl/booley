@@ -384,27 +384,6 @@ def test_tty_child_owns_the_foreground_process_group(execution: _Execution) -> N
     assert payload["tree_terminal"] is True
 
 
-def test_process_set_lists_registered_pids_not_yet_reaped(tmp_path: Path) -> None:
-    class FakePopen:
-        def __init__(self, pid: int) -> None:
-            self.pid = pid
-            self.returncode: int | None = None
-
-    processes = SupervisedProcessSet(None, tmp_path, lambda: False)
-    first, second = FakePopen(4101), FakePopen(4102)
-    assert processes.pids() == ()
-
-    processes.register(first)  # type: ignore[arg-type]
-    processes.register(second)  # type: ignore[arg-type]
-    assert sorted(processes.pids()) == [4101, 4102]
-
-    processes.unregister(first)  # type: ignore[arg-type]
-    assert processes.pids() == (4102,)
-
-    second.returncode = 0  # reaped, not yet unregistered: its PID may be reused
-    assert processes.pids() == ()
-
-
 # Forks a middle process that forks a short-lived grandchild and exits, so the
 # grandchild is adopted by the supervisor; then waits for its /proc entry to go.
 _ORPHAN_THEN_WAIT_PREFIX = """

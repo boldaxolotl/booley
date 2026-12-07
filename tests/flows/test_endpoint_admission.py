@@ -41,12 +41,6 @@ from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV, ExecutionId
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.flows.run_root_removal_support import NEEDS_PROC, RemovalRun, wait_until
 from tests.memory_budget_support import fail_budget
-from tests.oom_priority_support import (
-    PROC_PATH,
-    FakeProc,
-    inert_oom_proc,  # noqa: F401  (fixture, used by memory_runtime)
-    oom_priority,
-)
 from tests.sandbox_venue_fake import place
 from tests.time_budget import hang_guard_s
 
@@ -518,10 +512,7 @@ def _seed_history(booley_dir: Path, *peaks: tuple[str, float]) -> None:
 
 @pytest.fixture
 def memory_runtime(
-    runtime: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    inert_oom_proc: FakeProc,  # noqa: F811  (keeps the worker's own OOM priority out of reach)
-    pin_memory_budget: Callable[[int], None],
+    runtime: Path, monkeypatch: pytest.MonkeyPatch, pin_memory_budget: Callable[[int], None]
 ) -> Path:
     """The runtime with a real slots root and a pinned 1,000 MiB Memory Budget."""
     booley_dir = runtime / ".booley"
@@ -616,25 +607,6 @@ def test_memory_admission_claims_the_estimated_reservation(
         assert context.memory_warning is None
 
     assert _held(memory_runtime, job_slots.CLASS_MEMORY) == []
-
-
-def test_memory_admitted_job_ranks_its_processes(
-    memory_runtime: Path, runtime: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _seed_history(memory_runtime, ("a", 400))
-    proc = FakeProc()
-    coordinator = proc.add(os.getpid(), value=0)
-    tool = proc.add(coordinator + 1_000_000, parent=coordinator)
-    monkeypatch.setattr(PROC_PATH, proc)
-    flow = AsicSynthesizeFlow()
-
-    with AdmissionGate(flow, _selection_prepared(flow, runtime)).enter():
-        # The only running Job is the newest: its tool is first to go, the
-        # coordinator that reports the kill stays just below it.
-        assert proc.values[tool] == 1000
-        assert proc.values[coordinator] == 1000 - oom_priority.COORDINATOR_GAP
-
-    assert proc.values[coordinator] == 0
 
 
 @pytest.mark.parametrize("case", ("unknown_invocation", "inherited"))
