@@ -215,25 +215,29 @@ or cancellation) calls `invalidate-release`, permanently setting
 `booley-release/branch-guard` and `booley-release/approval` to `failure` on the
 candidate and event commits. Never try to repair or force-push the PR: close it
 (`cleanup-branch` deletes `release/<v>` when the PR still targets `main`; if
-`edited` changed the PR base off `main`, delete `release/<v>` manually),
-investigate why the event or guard failure occurred, apply any needed changes
-on `main`, and dispatch `Release` again.
+the PR no longer targets `main` when closed, `cleanup-branch` does not fire so
+delete `release/<v>` manually), investigate why the event or guard failure
+occurred, apply any needed changes on `main`, and dispatch `Release` again.
 
 ### Tag refusal, pre-push failure, and tag push failure (`tag`)
 
 In all three cases the release PR is already merged into `main`, so `VERSION`
-is `X.Y.Z`. Never move an existing tag.
+is `X.Y.Z` and the selected `changelog.d/` fragments have been deleted. Never
+move an existing tag.
 
 - **Tag refusal** (`Release <v>: tag refused`, label `release`, `push`
   skipped): inspect the `decide-tag` refusal reason (approval,
   `booley-release/candidate`, foreign commits, ancestry in `main`, or version
-  collision). For a version collision, cut `X.Y.(Z+1)`. For an unpublished
-  valid candidate, resolve the precondition and finish manually (`prepare-tag`
-  and `push-tag`, followed by `wait-publication`, `gather-publication-evidence`,
-  `verify-publication`, and on `pass` the demo repin commands, because manual
-  tagging triggers `publish.yml` and `docker-publish.yml` but never triggers
-  `Release post-merge`), or revert/fix on `main` if the merged commit must not
-  ship.
+  collision). For a version collision, land at least one changelog fragment in
+  `changelog.d/` on `main` first (otherwise `readiness` returns `quiet-skip`
+  and `prepare` refuses) and cut `X.Y.(Z+1)`. For an unpublished valid
+  candidate, resolve the precondition and finish manually (`prepare-tag` and
+  `push-tag`, followed by `wait-publication`, `gather-publication-evidence`,
+  `verify-publication`, and on `pass` manual demo repin as in
+  [Demo repin](#demo-repin-repin), because manual tagging triggers
+  `publish.yml` and `docker-publish.yml` but never triggers
+  `Release post-merge` (`.github/workflows/release-post-merge.yml`)), or
+  revert/fix on `main` if the merged commit must not ship.
 - **Pre-push `tag` job failure** (`Release <v>: tag failed` or versionless
   `Release: tag failed` when `tag` failed in or before `decide`/`prepare-tag`,
   label `release`, `push` skipped): nothing was pushed. Inspect the `tag` log,
@@ -246,11 +250,12 @@ is `X.Y.Z`. Never move an existing tag.
   `git ls-remote origin refs/tags/v<v> 'refs/tags/v<v>^{}'`. If absent and
   nothing is published, push once (`prepare-tag` and `push-tag`) and complete
   `wait-publication`, `gather-publication-evidence`, `verify-publication`, and
-  demo repin manually. If already on the exact candidate commit, verify
-  publication (`wait-publication`, `gather-publication-evidence`,
-  `verify-publication`) and complete demo repin manually. If on another commit,
-  leave it in place and cut `X.Y.(Z+1)`. Close the `release-blocker` issue once
-  resolved.
+  manual demo repin ([Demo repin](#demo-repin-repin)). If already on the exact
+  candidate commit, verify publication (`wait-publication`,
+  `gather-publication-evidence`, `verify-publication`) and complete manual demo
+  repin. If on another commit, leave it in place, land at least one changelog
+  fragment in `changelog.d/` on `main`, and cut `X.Y.(Z+1)`. Close the
+  `release-blocker` issue once resolved.
 
 ### Publication failure and timeout (`publication`)
 
@@ -279,13 +284,24 @@ Check the live `publish.yml` and `docker-publish.yml` runs plus the issue's
   and `verdict != fail`.
 
 If publication workflows are still running, wait for them to finish and run
-`gather-publication-evidence` and `verify-publication`. When `verdict=pass`
-(including when `tag` failed after `tagged=true`), run the demo repin commands
-manually and close the `release-blocker` issue; never re-run `tag`, `repin`, or
-all jobs on `Release post-merge` (`needs.tag.result` stays `failure` so `repin`
-skips, and re-running `tag` collides and refuses). On a genuine partial or
-failed publication, inspect `Published surfaces:`, fix the root cause on
-`main`, close the `release-blocker` issue when ready, and cut `X.Y.(Z+1)`.
+`gather-publication-evidence` and `verify-publication`. When `verdict=pass`:
+
+- If `tag` succeeded (`needs.tag.result == 'success'`, `tagged=true`) and only
+  `verify` timed out or failed transiently (`repin` skipped because `verify`
+  did not end with `verdict=pass` and `wait_status=completed`), re-running
+  `verify` (not `tag` or `repin` alone) runs `repin` automatically as
+  `booley-release[bot]`, then close the `release-blocker` issue.
+- If `tag` failed after `reconcile` confirmed `tagged=true`, `needs.tag.result`
+  stays `failure` so `repin` skips and re-running `tag` collides and refuses.
+  Never re-run `tag`, `repin`, or all jobs on `Release post-merge`; complete
+  demo repin manually ([Demo repin](#demo-repin-repin)) and close the
+  `release-blocker` issue.
+
+On a genuine partial or failed publication, inspect `Published surfaces:`, fix
+the root cause on `main` (ensuring at least one changelog fragment lands in
+`changelog.d/` on `main`, since `X.Y.Z` deleted the previous fragments and
+`readiness` otherwise returns `quiet-skip`), close the `release-blocker` issue
+when ready, and cut `X.Y.(Z+1)`.
 
 ### Demo repin (`repin`)
 
@@ -305,8 +321,11 @@ Inspect which step failed:
 
 - **Demo PR not merged:** check whether `repin/booley-<v>` still exists in
   `booley-prj-picorv32` (delete it if left behind after a timeout or early
-  failure), fix any demo CI failure, and re-run `repin` (or run the script
-  commands locally).
+  failure), fix any demo CI failure, and re-run `repin`. To finish locally with
+  a personal `GH_TOKEN`, run `repin-demo --push`, wait for demo checks, merge
+  the demo PR, and delete `repin/booley-<v>` directly via GitHub or `gh`
+  (`wait-and-merge-demo-pr` and `delete-branch` reject PRs not authored by
+  `booley-release[bot]`), then continue with the demo-pins steps below.
 - **Demo PR already merged, Booley demo-pins PR failed:** do not re-run
   `repin-demo` (it refuses an already-pinned Dockerfile). Take the demo merge
   commit SHA, delete any unreferenced `demo-pins/booley-<v>` branch, switch to
@@ -329,7 +348,7 @@ the workflows call. Pass `--help` to any subcommand for exact flags.
 | Tagging and publication | `release.py gather-tag-evidence`, `release.py decide-tag`, `release.py prepare-tag`, `release.py push-tag`, `release.py wait-publication`, `release.py gather-publication-evidence`, `release.py verify-publication` |
 | Demo repin, cleanup, and reporting | `release.py repin-demo`, `release.py wait-and-merge-demo-pr`, `release.py update-demo-pins`, `release.py open-demo-pins-pr`, `release.py delete-branch`, `release.py notify` |
 
-Local prerequisites for running these commands:
+Local prerequisites and bot-identity constraints:
 
 - `gather-readiness-evidence` and `gather-tag-evidence` require a `ghs_`,
   `ghp_`, or `gho_` token in `GH_TOKEN` or `GITHUB_TOKEN` with push access (and
@@ -342,3 +361,21 @@ Local prerequisites for running these commands:
   `BOOLEY_LEAK_GUARD_KEY_DIR` for confidential-content scanning.
 - `repin-demo` requires `docker` on `PATH` and, when the git commit identity is
   outside the sealed allowlist, `BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS`.
+- **Bot-only vs. personal-token commands:** `open-release-pr`,
+  `decide-approval`, `publish-approval`, `decide-tag`,
+  `wait-and-merge-demo-pr`, and `delete-branch` assume the `booley-release` App
+  identity (`booley-release[bot]`). Opening a `release`-labeled PR on
+  `release/<v>` with a personal token creates a PR that `.mergify.yml` refuses
+  to queue, `Release guard` and `Release post-merge` ignore, `decide-approval`
+  and `decide-tag` refuse, and `release_docs_postreview.py` excludes from
+  trusted cut-off records (`gather-guard-evidence` and `gather-tag-evidence`
+  also ignore `booley-release/*` statuses not posted by `booley-release[bot]`).
+  With a personal token, run `release.py prepare` (or `set-version` /
+  `check-sync` / `release_changelog.py`) on an ordinary branch and PR (not
+  `release/*` and without the `release` label) to merge through Mergify, then
+  run `prepare-tag` and `push-tag`, verify publication with `wait-publication`,
+  `gather-publication-evidence`, and `verify-publication`, and finish demo
+  repin manually (`repin-demo --push`, merge and delete `repin/booley-<v>` via
+  GitHub or `gh`, then `update-demo-pins` and `open-demo-pins-pr` queued
+  manually). A non-bot release PR does not advance the trusted Docs post-review
+  cut-off.
