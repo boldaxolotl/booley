@@ -131,7 +131,7 @@ def test_linked_git_marker_and_symlink_data(tmp_path, monkeypatch):
 def test_source_stale_data_refuses_project_commands_including_feedback(
     tmp_path, monkeypatch, stale_data, retired
 ):
-    # `booley goal` runs its whole command after selecting, so the CLI
+    # `booley targets` runs its whole command after selecting, so the CLI
     # cannot isolate this selection rule.
     from booley.harness.booley import _command_project_root
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
@@ -144,11 +144,11 @@ def test_source_stale_data_refuses_project_commands_including_feedback(
     if retired:
         monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
     if stale_data:
-        for command in ("goal", "feedback"):
+        for command in ("targets", "feedback"):
             with pytest.raises(ProjectRootDiscoveryError):
                 _command_project_root(command)
     else:
-        assert _command_project_root("goal") == tmp_path
+        assert _command_project_root("targets") == tmp_path
         assert _command_project_root("feedback") == tmp_path
 
 

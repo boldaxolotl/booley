@@ -37,8 +37,8 @@ never does their design work.
 _Avoid_: tester, driver, QA agent
 
 **Finding**:
-One product, documentation, or usability observation recorded during a QA Run,
-with its severity, evidence, and triage outcome.
+One product, documentation, usability, wish, or QA-mission observation recorded
+during a QA Run, with its severity, evidence, and triage outcome.
 _Avoid_: ticket, bug report, friction item
 
 **Release Smoke List**:

@@ -1,9 +1,10 @@
 # Step 6 — Findings: triage, report, and optional issue draft
 
 The reporting step of setup. Everything recorded in the run's scratch notes
-during Steps 0–5 gets turned into `.booley/SETUP-REPORT.md` for the user,
-sorted by whose problem each item is. A sanitized GitHub issue draft is
-prepared via `/booley-feedback` only when the user explicitly requests one.
+(written after `booley cleanup prepare` creates the run root at the end of
+Step 0 Part D, through Step 5) gets turned into `.booley/SETUP-REPORT.md` for
+the user, sorted by whose problem each item is. A sanitized GitHub issue draft
+is prepared via `/booley-feedback` only when the user explicitly requests one.
 
 **This step never blocks completion.** Step 4 is the gate; setup is already
 finished by the time you get here. A user who declines everything in this step
@@ -12,7 +13,8 @@ has lost nothing.
 ## Before you start
 
 Read the run's scratch notes under `.booley/tmp/setup/<run-id>/notes.md` (and
-any step notes left in that run root).
+any step notes left in that run root). If the plan has no run ID or no scratch
+notes file exists, continue cleanly and record that in `.booley/SETUP-REPORT.md`.
 
 If no observations or wins were recorded, something went wrong earlier: a setup
 run that hit **zero** friction and recorded **zero** wins means nobody was
@@ -26,7 +28,7 @@ Assign each observation a bucket:
 | Bucket | Means | Goes to |
 | --- | --- | --- |
 | `project` | Their repo, their config, their environment. Setup could not fix it for them. | the user's report, as an action item |
-| `booley` | Booley behaved wrongly. Includes anything you had to work around. | the user's report **and** the bug-report candidate list |
+| `booley` | Booley behaved wrongly. Includes anything you had to work around. | the user's report **and** candidates for an optional `/booley-feedback` draft |
 | `docs` | Booley's docs say one thing, its code does another. | same as `booley` |
 
 **Verify before you blame Booley.** Put an item in the `booley` bucket only
@@ -60,7 +62,7 @@ Write `.booley/SETUP-REPORT.md` directly — the user's local copy, unredacted
 and never published. Include:
 
 - Triaged items grouped by bucket (`project`, `booley`, `docs`) with severity
-  and any workarounds applied.
+  (`blocker`, `workaround`, or `note`) and any workarounds applied.
 - What setup did not cover (unconfigured Flows, deferred checks) and what went
   right (first-try wins).
 - One **Delivered Flow results** section following `SKILL.md`'s contract,

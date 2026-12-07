@@ -148,9 +148,11 @@ execution.
 
 ## Recording observations
 
-Every step records friction, workarounds, and first-try wins in the run's
+Once `booley cleanup prepare` creates the run root at the end of Step 0 Part D,
+every step records friction, workarounds, and first-try wins in the run's
 scratch notes under `.booley/tmp/setup/<run-id>/notes.md` (with the step name,
-command, observed output, and expected result).
+command, observed output, and expected result). Hold Step 0 observations until
+`prepare` runs; never create `.booley/tmp/setup/<run-id>/` manually.
 
 Two rules, and the second is the one that gets skipped:
 

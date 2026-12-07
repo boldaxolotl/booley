@@ -202,10 +202,10 @@ def test_apply_restores_marker_when_final_rmdir_fails(tmp_path, capsys, monkeypa
             raise OSError("directory not empty")
         real_rmdir(path)
 
-    def failing_touch(path: Path, *args: object, **kwargs: object) -> None:
+    def failing_touch(path: Path, mode: int = 0o666, exist_ok: bool = True) -> None:
         if path == run_root / MARKER:
             raise OSError("read-only file system")
-        real_touch(path, *args, **kwargs)  # type: ignore[arg-type]
+        real_touch(path, mode=mode, exist_ok=exist_ok)
 
     monkeypatch.setattr(Path, "rmdir", failing_rmdir)
     code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
@@ -213,13 +213,25 @@ def test_apply_restores_marker_when_final_rmdir_fails(tmp_path, capsys, monkeypa
     assert all(set(row) == {"path", "bytes"} for row in out["files"])
     code, text, _ = _run(tmp_path, capsys, "apply", "--run-id", "r1")
     assert code == 1 and text.startswith(f"kept: {run_root} (") and (run_root / MARKER).is_file()
+    assert f"kept: directory not empty: {run_root}" in text.splitlines()
 
     monkeypatch.setattr(Path, "touch", failing_touch)
     code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
-    assert (code, out["status"]) == (1, "kept") and out["kept"][0]["reason"]
+    assert (code, out["status"]) == (1, "kept") and len(out["kept"]) == 2
+    assert out["kept"][0] == {"reason": "directory not empty", "path": str(run_root)}
+    assert out["kept"][1]["path"] == str(run_root / MARKER)
+    assert "read-only file system" in out["kept"][1]["reason"]
+    assert f"remove {run_root} by hand" in out["kept"][1]["reason"]
     (run_root / MARKER).write_text("x", encoding="utf-8")
     code, text, _ = _run(tmp_path, capsys, "apply", "--run-id", "r1")
-    assert code == 1 and text.startswith(f"kept: {run_root} (") and "kept:" in text
+    lines = text.splitlines()
+    assert code == 1 and text.startswith(f"kept: {run_root} (")
+    assert f"kept: directory not empty: {run_root}" in lines
+    assert any(
+        line.startswith("kept: could not restore .booley-setup-run (read-only file system)")
+        and line.endswith(f": {run_root / MARKER}")
+        for line in lines
+    )
 
     monkeypatch.undo()
     (run_root / MARKER).write_text("x", encoding="utf-8")
@@ -259,7 +271,7 @@ def test_apply_from_worktree_removes_checkout_run_root_without_touching_main(
     leftover_log.write_bytes(b"corrupt pre-upgrade findings line\n")
     run_root = worktree / ".booley" / "tmp" / "setup" / "r1"
     assert _cli(worktree, capsys, "prepare", "--run-id", "r1")[1]["status"] == "prepared"
-    (run_root / "doctor.log").write_text("evidence\n", encoding="utf-8")
+    (run_root / "doctor.log").write_bytes(b"evidence\n")
 
     code, out = _cli(worktree, capsys, "preview", "--run-id", "r1")
     assert (code, out["status"]) == (0, "preview")

@@ -6,7 +6,6 @@ deleting the marker last so failures stay retryable.
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shutil
 import uuid
@@ -34,12 +33,6 @@ def _report(status: str, root: Path, files: Sequence[dict[str, Any]] = ()) -> di
         "bytes": total,
         "kept": [],
     }
-
-
-def _keep(report: dict[str, Any], reason: str, paths: set[Path]) -> dict[str, Any]:
-    """Mark the run root as kept, naming each blocking path."""
-    kept = [{"reason": reason, "path": str(path)} for path in sorted(paths)]
-    return {**report, "status": "kept", "kept": kept}
 
 
 def _locate(project_root: Path, run_id: str) -> tuple[Path, Path]:
@@ -105,8 +98,19 @@ def apply(project_root: Path, run_id: str) -> dict[str, Any]:
             shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
         run_root.rmdir()
     except OSError as exc:
+        kept = [{"reason": str(exc), "path": str(Path(exc.filename or run_root))}]
         if not (run_root / MARKER).exists():
-            with contextlib.suppress(OSError):
-                (run_root / MARKER).touch()  # best-effort restore for retry
-        return _keep(report, str(exc), {Path(exc.filename or run_root)})
+            try:
+                (run_root / MARKER).touch()  # restore marker so retry stays authorized
+            except OSError as restore_exc:
+                kept.append(
+                    {
+                        "reason": (
+                            f"could not restore {MARKER} ({restore_exc}); "
+                            f"remove {run_root} by hand"
+                        ),
+                        "path": str(run_root / MARKER),
+                    }
+                )
+        return {**report, "status": "kept", "kept": kept}
     return report
