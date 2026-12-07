@@ -2,17 +2,31 @@
 
 import json
 from dataclasses import replace
+from typing import get_type_hints
 
 import pytest
 
 from booley.core.boundary import BoundaryError
-from booley.flows.sim.coverage_analysis_input import CoverageSourceClosure
+from booley.flows.sim.coverage_analysis_input import (
+    CoverageSourceClosure,
+    coverage_sources,
+    verified_source_snapshot,
+)
 from booley.flows.sim.coverage_evidence import (
+    MAX_POINTS,
     MAX_RESPONSE_BYTES,
+    CoverageEvidenceError,
     CoverageEvidenceSession,
     decode_coverage_evidence_audit,
 )
 from booley.flows.sim.coverage_json import freeze_coverage_mapping
+from booley.flows.sim.coverage_point_query import (
+    CoveragePointQueryError,
+    CoverageSourceView,
+    IndexedCoveragePoint,
+    coverage_point_query_from_record,
+    open_coverage_point_query,
+)
 from booley.flows.sim.coverage_record import DurableTargetIdentity
 from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.test_coverage_record import _valid_document
@@ -204,40 +218,47 @@ def test_points_cursor_cannot_be_reused_with_different_filters():
 
 def test_points_encode_only_returned_pages_and_reuse_filtered_selection(monkeypatch):
     from booley.flows.sim import coverage_evidence
+    from tests.flows.sim.test_coverage_point_query import _CountingHits
 
     coverage_record = _coverage_record_with_waiver()
     point = coverage_record.points[0]
+    first_hits = _CountingHits({})
+    second_hits = _CountingHits({})
     coverage_record = replace(
-        coverage_record, points=(point, replace(point, id=f"{point.id}-second"))
+        coverage_record,
+        points=(
+            replace(point, hits_by_run=first_hits),
+            replace(point, id=f"{point.id}-second", hits_by_run=second_hits),
+        ),
     )
-    match_calls = 0
     encode_calls = 0
-    # The test proves the filter runs once per query, so it counts calls to the filter itself.
-    match = coverage_evidence._matches
+    # Counts point encodings directly to prove unreturned pages are never encoded.
     encode = coverage_evidence.encode_coverage_point
 
-    def counted_match(point, request):
-        nonlocal match_calls
-        match_calls += 1
-        return match(point, request)
-
-    def counted_encode(point):
+    def counted_encode(item):
         nonlocal encode_calls
         encode_calls += 1
-        return encode(point)
+        return encode(item)
 
-    monkeypatch.setattr(coverage_evidence, "_matches", counted_match)
     monkeypatch.setattr(coverage_evidence, "encode_coverage_point", counted_encode)
-    session = CoverageEvidenceSession(coverage_record, None)
+    query = coverage_point_query_from_record(coverage_record)
+    session = CoverageEvidenceSession(query, None)
 
-    first = session.query({"view": "points", "disposition": "waived", "limit": 1})
-    after_first = match_calls
+    first = session.query(
+        {"view": "points", "covered": False, "disposition": "waived", "limit": 1}
+    )
+    assert (first_hits.reads, second_hits.reads) == (2, 1)
     second = session.query(
-        {"view": "points", "disposition": "waived", "limit": 1, "cursor": first["next_cursor"]}
+        {
+            "view": "points",
+            "covered": False,
+            "disposition": "waived",
+            "limit": 1,
+            "cursor": first["next_cursor"],
+        }
     )
 
-    assert after_first == len(coverage_record.points)
-    assert match_calls == after_first
+    assert (first_hits.reads, second_hits.reads) == (2, 2)
     assert encode_calls == len(first["points"]) + len(second["points"])
 
 
@@ -330,7 +351,7 @@ def test_source_view_preserves_requested_order_and_duplicates():
                 "rtl/counter.sv": {
                     "category": "rtl",
                     "sha256": "sha256:" + "6" * 64,
-                    "text": "module counter; endmodule\n",
+                    "text": TEN_LINE_RTL.decode("utf-8"),
                 }
             }
         ),
@@ -631,6 +652,7 @@ def test_evidence_tool_keeps_no_copy_of_the_point_rules():
     from pathlib import Path
 
     from booley.flows.sim import coverage_evidence
+    from booley.mcp import coverage_evidence as mcp_coverage_evidence
 
     tree = ast.parse(Path(coverage_evidence.__file__).read_text(encoding="utf-8"))
     attributes = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
@@ -641,6 +663,13 @@ def test_evidence_tool_keeps_no_copy_of_the_point_rules():
         if isinstance(node, ast.ImportFrom)
         for alias in node.names
     }
+    mcp_tree = ast.parse(Path(mcp_coverage_evidence.__file__).read_text(encoding="utf-8"))
+    mcp_imported = {
+        alias.name
+        for node in ast.walk(mcp_tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+    }
 
     assert "hits_by_run" not in attributes
     assert not [
@@ -648,7 +677,277 @@ def test_evidence_tool_keeps_no_copy_of_the_point_rules():
         for text in comparisons
         if "identity.metric" in text or "identity.source" in text or '["kind"]' in text
     ]
-    assert "coverage_point_matches" in imported
+    assert {
+        "CoveragePointQuery",
+        "coverage_point_query_from_record",
+        "COVERAGE_POINT_QUERY_CONTRACT",
+    } <= imported
+    assert "coverage_point_matches" not in imported
+    assert "open_coverage_point_query" in mcp_imported
+    assert "read_coverage_record" not in mcp_imported
+
+
+class _SpyPointQuery:
+    """Thin CoveragePointQuery spy with remapped ordinals and call tracking."""
+
+    def __init__(self, inner, *, ordinal=42, total_points_override=None):
+        self._inner = inner
+        self._ordinal = ordinal
+        self._total_points_override = total_points_override
+        self.calls = {"overview": 0, "points": 0, "source": 0, "zero_point_sources": 0, "close": 0}
+        self.metadata_reads = 0
+        self.fail_next = None
+
+    @property
+    def metadata(self):
+        self.metadata_reads += 1
+        meta = self._inner.metadata
+        if self._total_points_override is not None:
+            return replace(meta, total_points=self._total_points_override)
+        return meta
+
+    def _maybe_fail(self):
+        if self.fail_next is not None:
+            message, self.fail_next = self.fail_next, None
+            raise CoveragePointQueryError(message)
+
+    def overview(self, *, max_source_groups=100, gap_preview=50):
+        self.calls["overview"] += 1
+        self._maybe_fail()
+        return self._inner.overview(max_source_groups=max_source_groups, gap_preview=gap_preview)
+
+    def points(self, **kwargs):
+        self.calls["points"] += 1
+        self._maybe_fail()
+        page = self._inner.points(**kwargs)
+        items = tuple(IndexedCoveragePoint(self._ordinal, item.point) for item in page.items)
+        return replace(page, items=items)
+
+    def source(self, point_ids, sources, *, context_lines=8):
+        self.calls["source"] += 1
+        self._maybe_fail()
+        view = self._inner.source(point_ids, sources, context_lines=context_lines)
+        excerpts = tuple(replace(e, ordinal=self._ordinal) for e in view.excerpts)
+        return CoverageSourceView(view.source_access, excerpts)
+
+    def zero_point_sources(self, *, offset=0, limit=50):
+        self.calls["zero_point_sources"] += 1
+        self._maybe_fail()
+        return self._inner.zero_point_sources(offset=offset, limit=limit)
+
+    def close(self):
+        self.calls["close"] += 1
+        self._inner.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+
+def test_session_queries_through_bounded_point_query_and_closes():
+    document = _valid_document()
+    record = decode_document(document, DurableTargetIdentity(document["target"]["identity"]))
+    point = record.points[0]
+    sources = CoverageSourceClosure(
+        record.target.identity,
+        freeze_coverage_mapping(
+            {
+                "rtl/counter.sv": {
+                    "category": "rtl",
+                    "sha256": "sha256:" + "6" * 64,
+                    "text": TEN_LINE_RTL.decode("utf-8"),
+                }
+            }
+        ),
+    )
+    spy = _SpyPointQuery(coverage_point_query_from_record(record), ordinal=42)
+    assert not hasattr(spy.metadata, "points")
+    session = CoverageEvidenceSession(spy, sources)
+
+    assert session.query({"view": "overview"})["source_access"] == "verified"
+    page = session.query({"view": "points", "limit": 1})
+    assert page["points"][0]["point_ref"] == "point:42"
+    assert "id" not in page["points"][0]
+    src = session.query({"view": "source", "point_refs": ["point:42"]})
+    assert src["excerpts"][0]["point_ref"] == "point:42"
+    assert "point_id" not in src["excerpts"][0]
+    assert session.query({"view": "zero_point_sources"})["paths"] == []
+    assert spy.calls == {
+        "overview": 1,
+        "points": 1,
+        "source": 1,
+        "zero_point_sources": 1,
+        "close": 0,
+    }
+
+    spy.fail_next = "query boom"
+    with pytest.raises(CoverageEvidenceError, match="query boom"):
+        session.query({"view": "overview"})
+
+    session.close()
+    assert spy.calls["close"] == 1
+    with pytest.raises(CoverageEvidenceError, match="closed"):
+        session.query({"view": "overview"})
+    reads_before = spy.metadata_reads
+    scope = session.analysis_scope()
+    assert spy.metadata_reads == reads_before
+    assert scope["total_points"] == 1
+    assert scope["point_references"] == {"point:42": point.id}
+    assert decode_coverage_evidence_audit(scope).analysis_scope["total_points"] == 1
+
+
+def _make_tracked_open(events: list[tuple[str, int]], inflate: list[bool]):
+    counter = 0
+
+    def tracked_open(path):
+        nonlocal counter
+        counter += 1
+        query_id = counter
+        events.append(("open", query_id))
+        inner = open_coverage_point_query(path)
+        spy = _SpyPointQuery(inner, total_points_override=MAX_POINTS + 1 if inflate[0] else None)
+        orig_close = spy.close
+
+        def record_close():
+            events.append(("close", query_id))
+            orig_close()
+
+        spy.close = record_close
+        return spy
+
+    return tracked_open
+
+
+def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
+    tmp_path, monkeypatch, fresh_evidence_session
+):
+    from booley.mcp import coverage_evidence as mcp_coverage_evidence
+
+    record_path = source_project(tmp_path, TEN_LINE_RTL)
+    events: list[tuple[str, int]] = []
+    inflate = [False]
+    # Wraps open_coverage_point_query to observe handle open/close ordering across key switches.
+    monkeypatch.setattr(
+        mcp_coverage_evidence, "open_coverage_point_query", _make_tracked_open(events, inflate)
+    )
+    monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(record_path))
+    monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
+    monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(tmp_path / "audit1.json"))
+    mcp_coverage_evidence.query_active_coverage_evidence({"view": "overview"})
+    assert events == [("open", 1)]
+
+    monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(tmp_path / "audit2.json"))
+    mcp_coverage_evidence.query_active_coverage_evidence({"view": "overview"})
+    assert events == [("open", 1), ("close", 1), ("open", 2)]
+
+    inflate[0] = True
+    monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(tmp_path / "audit3.json"))
+    with pytest.raises(CoverageEvidenceError, match="session limit"):
+        mcp_coverage_evidence.query_active_coverage_evidence({"view": "overview"})
+    assert events == [
+        ("open", 1),
+        ("close", 1),
+        ("open", 2),
+        ("close", 2),
+        ("open", 3),
+        ("close", 3),
+    ]
+
+    inflate[0] = False
+    bad_snapshot = tmp_path / "bad-snapshot.json"
+    bad_snapshot.write_text("{not json", encoding="utf-8")
+    monkeypatch.setenv("BOOLEY_COVERAGE_SOURCE_SNAPSHOT", str(bad_snapshot))
+    monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(tmp_path / "audit4.json"))
+    with pytest.raises(ValueError):
+        mcp_coverage_evidence.query_active_coverage_evidence({"view": "overview"})
+    assert events[-2:] == [("open", 4), ("close", 4)]
+
+    monkeypatch.delenv("BOOLEY_COVERAGE_SOURCE_SNAPSHOT")
+    audit5 = tmp_path / "audit5.json"
+    monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(audit5))
+    mcp_coverage_evidence.query_active_coverage_evidence({"view": "overview"})
+    with pytest.raises(CoverageEvidenceError, match="view must be overview"):
+        mcp_coverage_evidence.query_active_coverage_evidence({"view": "bad"})
+    assert events[-2:] == [("open", 5), ("close", 5)]
+    terminal_audit = json.loads(audit5.read_text(encoding="utf-8"))
+    assert terminal_audit["total_points"] == 1
+    assert "view must be overview" in terminal_audit["terminal_error"]
+
+
+def test_mcp_dispatch_points_page_stays_within_response_budget(
+    tmp_path, monkeypatch, fresh_evidence_session
+):
+    from booley.flows.sim.coverage_record import encode_coverage_point, encode_coverage_point_id
+    from booley.flows.sim.coverage_record_store import (
+        load_coverage_record,
+        publish_coverage_record,
+    )
+    from booley.mcp.server import _dispatch_coverage_evidence
+
+    record_path = source_project(tmp_path, TEN_LINE_RTL)
+    base_record = load_coverage_record(record_path).coverage_record
+    base_point = base_record.points[0]
+    base_identity_doc = encode_coverage_point(base_point)["identity"]
+    assert isinstance(base_identity_doc, dict)
+    padded_key = "k" * 200
+    points = []
+    for index in range(100):
+        collector = {**base_point.identity.collector, "native_key": f"{padded_key}-{index:03d}"}
+        identity = replace(base_point.identity, collector=freeze_coverage_mapping(collector))
+        point_id = encode_coverage_point_id({**base_identity_doc, "collector": collector})
+        points.append(replace(base_point, id=point_id, identity=identity))
+    rollups = tuple(
+        replace(rollup, total_points=100, eligible_points=100, covered_points=100)
+        for rollup in base_record.rollups
+    )
+    record = replace(base_record, points=tuple(points), rollups=rollups)
+    target_dir = record_path.parent
+    record_path.unlink()
+    (target_dir / "coverage-points.jsonl.gz").unlink()
+    record_path = publish_coverage_record(target_dir, record).coverage_record
+    audit_path = tmp_path / "audit.json"
+    monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(record_path))
+    monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
+    monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(audit_path))
+
+    content = _dispatch_coverage_evidence({"view": "points", "limit": 100})
+    wire_bytes = len(content[0].text.encode("utf-8"))
+    parsed = json.loads(content[0].text)
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert len(parsed["points"]) == 100
+    assert len(json.dumps(parsed, sort_keys=True).encode("utf-8")) > MAX_RESPONSE_BYTES
+    assert wire_bytes <= MAX_RESPONSE_BYTES
+    assert wire_bytes == audit["evidence_bytes_delivered"]
+
+
+def test_source_closure_helpers_accept_metadata_without_points(tmp_path):
+    record_path = source_project(tmp_path, TEN_LINE_RTL)
+    query = open_coverage_point_query(record_path)
+    metadata = query.metadata
+    query.close()
+
+    assert not hasattr(metadata, "points")
+    closure = coverage_sources(metadata, tmp_path)
+    assert closure is not None
+    assert verified_source_snapshot(metadata, closure) is not None
+    tampered = CoverageSourceClosure(
+        closure.target_identity,
+        freeze_coverage_mapping(
+            {
+                name: {**entry, "sha256": "sha256:" + "0" * 64}
+                for name, entry in closure.files.items()
+            }
+        ),
+    )
+    assert verified_source_snapshot(metadata, tampered) is None
+
+    record = _coverage_record_with_waiver()
+    for fn in (coverage_sources, verified_source_snapshot):
+        hint = get_type_hints(fn)["coverage_record"]
+        assert isinstance(metadata, hint)
+        assert isinstance(record, hint)
 
 
 @pytest.mark.parametrize("sources", ["verified", "stale"])
