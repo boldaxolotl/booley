@@ -13,6 +13,7 @@ from booley.core import boundary
 from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.flows.sim import faults
 from booley.flows.sim.record_files import read_json_object
+from booley.flows.sim.record_reports import report_link_ancestor
 
 from .artifact_reference import build_artifact_reference, encode_artifact_reference
 from .codec import (
@@ -80,11 +81,19 @@ def _thaw(value: object) -> object:
     return [_thaw(v) for v in value] if isinstance(value, tuple | list) else value
 
 
+_ATTEMPT_DOC_KEYS = (
+    "attempt_id",
+    "attempt_ordinal",
+    "producer_invocation_id",
+    "child_execution_id",
+    "run_directory",
+    "started_at",
+)
+
+
 def _attempt_doc(attempt: SimulationAttempt | Mapping[str, object]) -> dict[str, object]:
     d = attempt.document if isinstance(attempt, SimulationAttempt) else attempt
-    k1 = ("attempt_id", "attempt_ordinal", "producer_invocation_id")
-    k2 = ("child_execution_id", "run_directory", "started_at")
-    return {k: _thaw(d[k]) for k in (*k1, *k2)}
+    return {k: _thaw(d[k]) for k in _ATTEMPT_DOC_KEYS}
 
 
 def _bound_result_list(
@@ -150,6 +159,12 @@ def _decode_item(raw: object) -> CheckpointWorkItemRecovery:
     if n < 0:
         raise SimulationRecordIntegrityError("checkpoint attempt_count must be >= 0")
     act = _optional_mapping(it.get("active_attempt"), field="active_attempt")
+    if act is not None:
+        missing = [k for k in _ATTEMPT_DOC_KEYS if k not in act]
+        if missing:
+            raise SimulationRecordIntegrityError(
+                f"checkpoint active_attempt missing required field {missing[0]!r}"
+            )
     res = _optional_mapping(it.get("result"), field="result")
     if raw_st == "complete" and res is None:
         raise SimulationRecordIntegrityError(
@@ -221,6 +236,25 @@ def recover_simulation_checkpoint(path: Path) -> CheckpointRecovery:
     )
 
 
+def probe_simulation_checkpoint(path: Path) -> CheckpointRecovery | None:
+    """Decode *path* strictly, returning ``None`` only when absent or a complete checkpoint-less v4 projection."""
+    if report_link_ancestor(path) is not None:
+        raise SimulationRecordIntegrityError(
+            f"simulation.json path must not contain links: {path}"
+        )
+    if not path.exists():
+        return None
+    env = read_json_object(path, limit=CHECKPOINT_MAX_BYTES, error=SimulationRecordIntegrityError)
+    raise_if_retired(env)
+    if (
+        "checkpoint" not in env
+        and env.get("$schema") == SIMULATION_PROJECTION_SCHEMA
+        and env.get("complete") is True
+    ):
+        return None
+    return decode_simulation_checkpoint(env)
+
+
 def _read_simulation_envelope(path: Path) -> dict[str, object] | None:
     if not path.exists():
         return None
@@ -286,7 +320,7 @@ def _reconcile_items(
             changed = True
         elif r.state == "interrupted":
             act = None if r.active_attempt is None else _attempt_doc(r.active_attempt)
-            if (e["state"], e["attempt_count"], e["active_attempt"]) != ("running", cnt, act):
+            if (e["state"], e["attempt_count"], e.get("active_attempt")) != ("running", cnt, act):
                 e.update(state="running", attempt_count=cnt, active_attempt=act)
                 changed = True
     return changed

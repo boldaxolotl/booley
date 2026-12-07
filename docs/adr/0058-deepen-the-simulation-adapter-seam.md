@@ -26,12 +26,14 @@ current attempt's evidence.
   compiles, launches and returns immutable normalized evidence. The record's
   executor owns the surrounding attempt, build, bundle verification and Pre-Sim
   sequencing.
-- External callers read a Simulation Record, Coverage Record or retention
-  eligibility only through the record package's read capabilities, which
-  authenticate against `simulation.json` checkpoints and return immutable typed
-  evidence. Store layout, recovery decoding and summary generation stay
-  private. Read-only inspection never regenerates projections and keeps
-  incomplete recovery, an incomplete summary and corrupt storage distinct.
+- External callers read Simulation Record resume state, Coverage Record
+  ownership, or retention eligibility through the record package's read
+  capabilities, which authenticate against `simulation.json` checkpoints and
+  return immutable typed evidence (Pre-Sim firing collection still reads
+  `record/manifest.json` alongside the checkpoint). Store layout and summary
+  generation stay private. Read-only inspection never regenerates projections
+  and keeps incomplete recovery, an incomplete summary and corrupt storage
+  distinct.
 
 ### Evidence crosses the seam typed
 

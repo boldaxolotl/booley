@@ -102,18 +102,24 @@ def authenticate_coverage_record_owner(
     if len(matched) != 1 or matched[0].result is None:
         raise CoverageRecordReferenceError("reference has no exact enclosing Simulation result")
     result = matched[0].result
-    view = SimulationRecordManifestView(manifest)
     nested_evidence = _extract_nested_evidence(result)
-    if (
-        view.simulation_record_id != document["simulation_record_id"]
-        or recovery.manifest_sha256 != document["simulation_manifest_sha256"]
-        or view.target.selector != cast(Mapping[str, str], document["target"])["selector"]
-        or view.target.identity != cast(Mapping[str, str], document["target"])["identity"]
-        or result.get("attempt_id") != document["simulation_attempt_id"]
-        or result.get("producer_invocation_id") != document["producer_invocation_id"]
-        or nested_evidence
-        != [(nested["bytes"], nested["sha256"], Path(cast(str, nested["path"])).parts[5:])]
-    ):
+    try:
+        view = SimulationRecordManifestView(manifest)
+        disagrees = (
+            view.simulation_record_id != document["simulation_record_id"]
+            or recovery.manifest_sha256 != document["simulation_manifest_sha256"]
+            or view.target.selector != cast(Mapping[str, str], document["target"])["selector"]
+            or view.target.identity != cast(Mapping[str, str], document["target"])["identity"]
+            or result.get("attempt_id") != document["simulation_attempt_id"]
+            or result.get("producer_invocation_id") != document["producer_invocation_id"]
+            or nested_evidence
+            != [(nested["bytes"], nested["sha256"], Path(cast(str, nested["path"])).parts[5:])]
+        )
+    except (SimulationRecordIntegrityError, KeyError, TypeError) as exc:
+        raise CoverageRecordReferenceError(
+            "enclosing Simulation Record cannot be authenticated"
+        ) from exc
+    if disagrees:
         raise CoverageRecordReferenceError("enclosing Simulation Record disagrees with reference")
     return AuthenticatedCoverageOwner(simulation_path, recovery, manifest, work_item_id, result)
 

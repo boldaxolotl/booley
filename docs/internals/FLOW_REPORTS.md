@@ -107,8 +107,9 @@ Two cases add to this layout:
 - **Coverage** nests a Coverage Record inside one attempt (see
   [Coverage Record files](#coverage-record-files)).
 - **Resume** takes a new run number for its own `report.json` and
-  `progress.json`, but writes results into the original run's `record/`
-  directory, so one Record stays in one place.
+  `progress.json`, but writes results into the original run's
+  `targets/<target>/simulation.json` and `record/` directory, so one Record
+  stays in one place.
 
 ### Attempt files
 
@@ -137,9 +138,9 @@ The versioned `simulation.json` checkpoint (`booley.simulation-checkpoint/v1`)
 is the sole authority for `--resume-from`, public `coverage.json` validation,
 and Measurement coverage reading. It carries the frozen manifest payload, its
 canonical `manifest_sha256`, active-attempt ownership, and committed work-item
-results. Resume checks the checkpoint digest, plus the Target's current sources
-and test suite, before it runs anything, and refuses when the suite or sources
-changed.
+results. Resume checks the checkpoint's embedded manifest digest
+(`manifest_sha256`), plus the Target's current sources and test suite, before
+it runs anything, and refuses when the suite or sources changed.
 
 A typed reference stores a relative `path` and names its base in `path_base`:
 

@@ -117,7 +117,7 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
     outcomes = [
         outcome_stub(
             str(index),
-            manifest_path=Path("/manifest.json"),
+            manifest_path=Path("/sim/record/manifest.json"),
             aggregate_grade="fail",
             observations=[
                 recorded.fact(run, test="é" * 256, cycle_count=value, detail={})
@@ -155,7 +155,7 @@ def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
     outcomes = [
         outcome_stub(
             name,
-            manifest_path=Path("/manifest.json"),
+            manifest_path=Path("/sim/record/manifest.json"),
             aggregate_grade="pass",
             observations=[recorded.fact(smoke, test="smoke", cycle_count=0, detail={})],
         )

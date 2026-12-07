@@ -219,3 +219,81 @@ def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> Non
             resolved,
             require_complete=False,  # type: ignore[arg-type]
         )
+
+
+def test_coverage_owner_refuses_malformed_coverage_reference_and_target(tmp_path: Path) -> None:
+    """Malformed checkpoint coverage_reference or target raises CoverageRecordReferenceError, not KeyError."""
+    from booley.flows.sim import coverage_reference_owner
+    from booley.flows.sim.coverage_reference import CoverageRecordReferenceError
+    from booley.flows.sim.record.checkpoint import _build_payload
+    from booley.flows.sim.record.codec import decode_simulation_record_manifest
+    from booley.flows.sim.record.planning import manifest_digest
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+    from tests.flows.sim.simulation_record_test_support import _manifest_for
+
+    manifest = _manifest_for(("smoke",))
+    cp = _build_payload(manifest, tmp_path)
+    cp["work_items"][0]["state"] = "complete"
+    cp["work_items"][0]["attempt_count"] = 1
+    cp["work_items"][0]["result"] = {"evidence": []}
+    wid = cp["work_items"][0]["work_item_id"]
+    resolved = SimpleNamespace(
+        reference=SimpleNamespace(
+            document={
+                "simulation_record_id": manifest.document["simulation_record_id"],
+                "simulation_manifest_sha256": manifest_digest(manifest),
+                "target": {"selector": "sim", "identity": "a:b:c:1#sim"},
+                "simulation_attempt_id": "a-1",
+                "producer_invocation_id": 1,
+                "coverage_record": {
+                    "bytes": 1,
+                    "sha256": "0" * 64,
+                    "path": "a/b/c/d/e/coverage.json",
+                },
+                "simulation_work_item_id": wid,
+            }
+        ),
+        reference_path=tmp_path / "coverage.json",
+    )
+    # Malformed checkpoint.coverage_reference ({} and non-string path) -> CoverageRecordReferenceError.
+    for bad_ref in (
+        {},
+        {
+            "kind": "coverage_record_reference",
+            "owner": manifest.document["simulation_record_id"],
+            "path_base": "origin_target",
+            "path": 123,
+            "bytes": 1,
+            "sha256": "0" * 64,
+        },
+    ):
+        bad_cp = dict(cp, coverage_reference=bad_ref)
+        (tmp_path / "simulation.json").write_bytes(
+            canonical_json_bytes(
+                {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": True, "checkpoint": bad_cp}
+            )
+        )
+        with pytest.raises(CoverageRecordReferenceError):
+            coverage_reference_owner.authenticate_coverage_record_owner(resolved)  # type: ignore[arg-type]
+
+    # Malformed checkpoint.target ({}) with matching digest -> CoverageRecordReferenceError.
+    bad_target_doc = dict(manifest.document, target={})
+    bad_target_manifest = decode_simulation_record_manifest(canonical_json_bytes(bad_target_doc))
+    bad_target_cp = _build_payload(bad_target_manifest, tmp_path)
+    bad_target_cp["work_items"][0]["state"] = "complete"
+    bad_target_cp["work_items"][0]["attempt_count"] = 1
+    bad_target_cp["work_items"][0]["result"] = {"evidence": []}
+    (tmp_path / "simulation.json").write_bytes(
+        canonical_json_bytes(
+            {
+                "$schema": SIMULATION_PROJECTION_SCHEMA,
+                "complete": False,
+                "checkpoint": bad_target_cp,
+            }
+        )
+    )
+    with pytest.raises(CoverageRecordReferenceError):
+        coverage_reference_owner.authenticate_coverage_record_owner(
+            resolved,
+            require_complete=False,  # type: ignore[arg-type]
+        )

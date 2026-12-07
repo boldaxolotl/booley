@@ -815,10 +815,16 @@ def test_invalid_committed_result_fails_closed_before_executor_entry(tmp_path: P
     invocation = tmp_path / "reports" / "000001"
     store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
     store.publish_manifest(manifest)
-    work_item_id = manifest.document["work_items"][0]["work_item_id"]  # type: ignore[index]
-    result_path = store.work_item_directory(work_item_id) / "result.json"
-    result_path.parent.mkdir(parents=True)
-    result_path.write_bytes(b'{"truncated":')
+    from booley.flows.sim.record.checkpoint import SimulationCheckpointWriter
+
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=tmp_path
+    ).publish_initial()
+    sim_json = store.root.parent / "simulation.json"
+    doc = json.loads(sim_json.read_text(encoding="utf-8"))
+    doc["checkpoint"]["work_items"][0]["state"] = "complete"
+    doc["checkpoint"]["work_items"][0]["result"] = None
+    sim_json.write_text(json.dumps(doc), encoding="utf-8")
     entered: list[str] = []
 
     class MustNotExecute:
@@ -1175,3 +1181,138 @@ def test_result_commit_and_scan_trust_evidence_changed_after_publication(
 
     assert outcome.complete is True
     assert [item.state for item in case.store.scan().items] == ["complete"]
+
+
+def test_checkpoint_decode_and_active_attempt_guards(tmp_path: Path) -> None:
+    """Checkpoint decoder refuses missing checkpoint, bad digest, and malformed active_attempt."""
+    from booley.flows.sim.record import checkpoint as cp_mod
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+
+    document = _manifest()
+    document.pop("fingerprints")
+    manifest = finalize_manifest(document)
+    plan = create_simulation_record_plan(manifest)
+    invocation = tmp_path / "reports" / "000001"
+    request = NewSimulationRecordRunRequest(
+        plan,
+        tmp_path,
+        invocation.parent,
+        SimulationRecordPolicy(),
+        invocation_directory=invocation,
+        admission=_admission(),
+    )
+    sim_json = SimulationRecord().publish_new(request)
+    base_doc = json.loads(sim_json.read_text(encoding="utf-8"))
+
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        cp_mod.decode_simulation_checkpoint(
+            {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": False}
+        )
+    bad_digest = json.loads(json.dumps(base_doc))
+    bad_digest["checkpoint"]["manifest_sha256"] = "0" * 64
+    with pytest.raises(SimulationRecordIntegrityError, match="digest disagrees"):
+        cp_mod.checkpoint_manifest(cp_mod.decode_simulation_checkpoint(bad_digest))
+
+    bad_act = json.loads(json.dumps(base_doc))
+    bad_act["checkpoint"]["work_items"][0].update(
+        state="running", attempt_count=1, active_attempt={}
+    )
+    with pytest.raises(SimulationRecordIntegrityError, match="active_attempt missing"):
+        cp_mod.decode_simulation_checkpoint(bad_act)
+
+    omitted_act = json.loads(json.dumps(base_doc))
+    omitted_act["checkpoint"]["work_items"][0].update(state="running", attempt_count=1)
+    omitted_act["checkpoint"]["work_items"][0].pop("active_attempt")
+    rec_omitted = cp_mod.decode_simulation_checkpoint(omitted_act)
+    assert rec_omitted.interrupted == (manifest.document["work_items"][0]["work_item_id"],)
+    cp_mod._reconcile_items(omitted_act["checkpoint"]["work_items"], rec_omitted.items)
+
+    sim_json.write_text('{"corrupt":', encoding="utf-8")
+    with pytest.raises(SimulationRecordIntegrityError):
+        SimulationRecord().publish_new(request)
+    assert sim_json.read_text(encoding="utf-8") == '{"corrupt":'
+
+
+def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
+    """Coexistence check, uncommitted result cleanup, and complete v4 handling fail closed."""
+    from booley.flows.sim.record import coordinator as coord_mod
+    from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+    from tests.flows.sim import simulation_record_test_support as support
+
+    (tmp_path / "run").mkdir()
+    document = _manifest()
+    document.pop("fingerprints")
+    manifest = finalize_manifest(document)
+    plan = create_simulation_record_plan(manifest)
+    invocation = tmp_path / "reports" / "000001"
+    store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
+    request = NewSimulationRecordRunRequest(
+        plan,
+        tmp_path,
+        invocation.parent,
+        SimulationRecordPolicy(),
+        invocation_directory=invocation,
+        admission=_admission(),
+    )
+    sim_json = SimulationRecord().publish_new(request)
+    base_doc = json.loads(sim_json.read_text(encoding="utf-8"))
+
+    sim_json.unlink()
+    final = store.scan(manifest)
+    with pytest.raises(SimulationRecordIntegrityError, match="checkpoint is missing"):
+        coord_mod._verify_checkpoint_coexistence(store, final)
+    mismatch = json.loads(json.dumps(base_doc))
+    mismatch["checkpoint"]["work_items"][0].update(
+        state="complete", attempt_count=1, result={"grade": "pass"}
+    )
+    sim_json.write_text(json.dumps(mismatch), encoding="utf-8")
+    with pytest.raises(SimulationRecordIntegrityError, match="disagree on completed"):
+        coord_mod._verify_checkpoint_coexistence(store, final)
+
+    wid = str(manifest.document["work_items"][0]["work_item_id"])  # type: ignore[index]
+    _assert_uncommitted_result_symlink_rejected(
+        tmp_path, store, wid, manifest.document["work_items"]
+    )
+
+    sim_json.write_text(json.dumps(base_doc), encoding="utf-8")
+    SimulationRecord(support._NoEdaExecutor()).run(request)
+    legacy_v4 = {
+        "$schema": SIMULATION_PROJECTION_SCHEMA,
+        "flow": "sim",
+        "mode": "simulate",
+        "target": "sim",
+        "target_identity": "a:b:c:1#sim",
+        "passed": True,
+        "inconclusive": False,
+        "tests": [],
+        "test_runs": [],
+        "simulation_record_id": manifest.document["simulation_record_id"],
+        "simulation_record_manifest": {},
+        "complete": True,
+    }
+    sim_json.write_text(json.dumps(legacy_v4), encoding="utf-8")
+    assert SimulationRecord(support._NoEdaExecutor()).run(request).complete is True
+
+
+def _assert_uncommitted_result_symlink_rejected(
+    tmp_path: Path, store: SimulationRecordStore, wid: str, work_items: object
+) -> None:
+    from booley.flows.sim.record import coordinator as coord_mod
+
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep", encoding="utf-8")
+    res_path = store.work_item_directory(wid) / "result.json"
+    res_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        res_path.symlink_to(outside)
+    except OSError:
+        return
+    if os.name != "nt":
+        outside.chmod(0o400)
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        coord_mod._clear_uncommitted_results(store, work_items)  # type: ignore[arg-type]
+    assert outside.read_text(encoding="utf-8") == "keep"
+    if os.name != "nt":
+        assert (outside.stat().st_mode & 0o777) == 0o400
+        outside.chmod(0o600)
+    res_path.unlink()

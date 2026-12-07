@@ -88,10 +88,15 @@ def _refuse_legacy_record_manifest(canonical: Path) -> None:
         pass
     sibling = canonical.parents[1] / "simulation.json"
     if report_link_ancestor(sibling) is None and sibling.is_file():
-        raise OlderBooleyRecordError(
-            "--resume-from no longer accepts record/manifest.json; "
-            f"resume from its sibling simulation.json checkpoint instead: {sibling}"
-        )
+        try:
+            recover_simulation_checkpoint(sibling)
+        except (OSError, ValueError):
+            pass
+        else:
+            raise OlderBooleyRecordError(
+                "--resume-from no longer accepts record/manifest.json; "
+                f"resume from its sibling simulation.json checkpoint instead: {sibling}"
+            )
     if len(canonical.parents) >= 4 and canonical.parents[2].name == "targets":
         raise OlderBooleyRecordError(
             "--resume-from no longer accepts record/manifest.json; "

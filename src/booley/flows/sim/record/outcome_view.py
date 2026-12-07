@@ -224,8 +224,7 @@ class SimulationRecordOutcomeView:
     @property
     def target_root(self) -> Path:
         """The Target's report directory, which holds the record directory."""
-        parents = self.outcome.manifest_path.parents
-        return parents[1] if len(parents) > 1 else self.outcome.manifest_path.parent
+        return self.outcome.manifest_path.parents[1]
 
     @property
     def simulation_report_path(self) -> Path:

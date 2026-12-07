@@ -10,23 +10,23 @@ Each Target's `simulation.json` already carries the final projection for Booley
 Dashboard and external readers. Maintaining a separate append-only
 `record/manifest.json` authority for resume and Coverage Record ownership
 duplicated state across directories and forced readers to authenticate against
-legacy per-work-item files.
+per-work-item `record/` store files.
 
 ## Decision
 
-The versioned `simulation.json` checkpoint (`booley.simulation-checkpoint/v1`)
-is the sole authority for `--resume-from`, public `coverage.json` validation,
-and Measurement coverage reading.
+The versioned checkpoint embedded in `simulation.json` is the sole authority
+for `--resume-from`, public `coverage.json` validation, and Measurement
+coverage reading.
 
 - `SimulateFlow` remains the CLI and immediate-presentation adapter and
   publishes each Target's final `simulation.json` projection.
 - `SimulationRecord` owns the frozen workload plan, Simulator Bundle,
   scheduling, checkpoint persistence, aggregation, and explicit resume.
-- Every Target publishes an initial `simulation.json` with `complete: false`
-  and an embedded `booley.simulation-checkpoint/v1` payload before execution
-  starts, updates it atomically on active-attempt ownership and terminal
-  work-item results, and flips `complete` to `true` only when the final
-  projection and any sibling `coverage.json` reference are published.
+- Every Target publishes an initial incomplete `simulation.json` containing the
+  versioned checkpoint before execution starts, updates it atomically on
+  active-attempt ownership and terminal work-item results, and marks it
+  complete only when the final projection and any sibling `coverage.json`
+  reference are published.
 - `--resume-from` accepts one exact `targets/<Target>/simulation.json` path,
   acquires the origin invocation lock, finalizes interrupted lanes before
   cleanup or retry, verifies frozen workload identity by re-planning the
@@ -46,8 +46,8 @@ and Measurement coverage reading.
 ## Rejected alternatives
 
 - **Keeping `record/manifest.json` as the resume authority:** forces every
-  resume and coverage reader to traverse legacy per-item store files alongside
-  `simulation.json`.
+  resume and coverage reader to traverse per-work-item `record/` store files
+  alongside `simulation.json`.
 - **Inferring the latest resumable run:** an implicit choice can combine
   evidence with the wrong Target or workload.
 - **Per-checkpoint `fsync` durability:** adds I/O overhead without protecting
@@ -60,4 +60,4 @@ and Measurement coverage reading.
 - Ordinary HDL tests resume independently; Cocotb batches and coverage runs
   checkpoint at their real execution granularity.
 - Booley Dashboard and Measurement readers consume one authoritative
-  `simulation.json` per Target with no dual-read of legacy manifests.
+  `simulation.json` per Target without reading `record/manifest.json`.
