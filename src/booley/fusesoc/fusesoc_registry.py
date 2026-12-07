@@ -55,8 +55,8 @@ from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
 from booley.core.boundary import as_dict, is_str_list
 from booley.core.host_shell import quote_arg
 from booley.fusesoc.launcher import OptionPatch, launcher_command, launcher_options
+from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_PREFIX
 from booley.fusesoc.stealth_cores import (
-    PROJECTED_CORE_PREFIX,
     native_cores_ignored,
     stealth_core_relative,
     stealth_core_root,

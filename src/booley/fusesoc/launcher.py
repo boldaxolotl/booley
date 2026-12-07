@@ -200,7 +200,7 @@ class PatchedEdalizer(fusesoc.edalizer.Edalizer):
         self._option_patch.apply(self.edam)
 
 
-# Mirror booley.fusesoc.stealth_cores' constants: this file imports no Booley.
+# Mirror booley.fusesoc.projected_core_cleanup's constants: this file imports no Booley.
 _PROJECTED_CORE_PREFIX = ".booley-projected-"
 _PROJECTION_MARKER = b"# Booley stealth core projection: "
 
