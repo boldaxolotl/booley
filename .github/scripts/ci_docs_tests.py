@@ -222,8 +222,8 @@ def _direct_readers(
         candidates = facts.candidates
         if path.startswith(_SOURCE_PREFIX):
             # Source modules must name a documentation file and be anchored to
-            # the repository through __file__; a bare word such as the "docs"
-            # feedback bucket or CLI subcommand is not a read.
+            # the repository through __file__; a bare word such as a CLI
+            # subcommand is not a read.
             if facts.anchored and candidates & documents:
                 readers.add(path)
         elif candidates & names:

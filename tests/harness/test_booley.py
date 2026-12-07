@@ -141,6 +141,7 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
             ([removed], "invalid choice")
             for removed in ["mcp-tool", "link-guidance", "tool", "chat"]
         ),
+        pytest.param(["feedback"], "invalid choice", id="removed-feedback"),
     ],
 )
 def test_usage_errors_exit_two_naming_the_problem(argv, message, monkeypatch, capsys):
@@ -196,20 +197,12 @@ def _no_project_discovery():
     raise AssertionError("Project discovery must not run")
 
 
-def test_source_checkout_refuses_project_commands_but_not_feedback(
-    host_main, tmp_path, monkeypatch, capsys
-):
-    from booley.feedback import cli as feedback_cli
-
+def test_source_checkout_refuses_project_commands(host_main, tmp_path, capsys):
     shutil.rmtree(tmp_path / ".booley")
     (tmp_path / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
-    roots = []
-    monkeypatch.setattr(feedback_cli, "run", lambda _args, root, **_kw: roots.append(root) or 0)
 
     assert host_main("doctor") == 2
     assert "cannot be initialized or used as a Project" in capsys.readouterr().err
-    assert host_main("feedback", "list") == 0
-    assert roots == [tmp_path]
 
 
 def test_bootstrap_dispatch_precedes_project_discovery(host_main, monkeypatch):

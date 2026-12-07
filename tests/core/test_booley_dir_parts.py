@@ -90,6 +90,11 @@ def test_retired_paths_are_leftovers_outside_the_live_table():
         ".runtime/staged-runtime-inputs/",
         "tmp/fusesoc-isolated-cores/",
         "tmp/core-projection-publication/",
+        "findings.jsonl",
+        "findings.jsonl.tmp",
+        ".runtime/findings.lock",
+        "BOOLEY-FEEDBACK.md",
+        "FEEDBACK-REPORT.md",
     }
     assert retired.isdisjoint(LIVE_BOOLEY_DIR_PATHS)
     assert ".baseline-wt-*/" not in LINKED_WORKTREE_DIRECTORIES

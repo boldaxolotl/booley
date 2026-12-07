@@ -37,7 +37,7 @@ without interruption.
 | 3 | **AGENTS.md** — Project-level guidance for Developer Agents. | container; file edits only | yes | `steps/3-agents-md.md` |
 | 4 | **Doctor** — final audit; resolve every failure and warning, then the deep gate. | container terminal (+ one host run) | yes | `steps/4-doctor.md` |
 | 5 | **Parity** — diff Booley vs the repo's native flow, where EDA tools match. | container | no (only if plan row 18 ≠ `none`) | `steps/5-parity.md` |
-| 6 | **Findings** — report, triage, optional redacted export. | container | yes | `steps/6-findings.md` |
+| 6 | **Findings** — triage notes, write `SETUP-REPORT.md`, optional `/booley-feedback` draft. | container | yes | `steps/6-findings.md` |
 | 7 | **Cleanup** — preview and remove the run's scratch root. | container | yes | `steps/7-cleanup.md` |
 
 Step 4 is the gate: setup is not complete until plain `booley doctor` and
@@ -143,41 +143,30 @@ execution.
    waits for a notification that never comes.
 3. Run the plan's §2 execution-time checks as the step reaches the artifacts
    they verify.
-4. **Log findings as they happen** — see below. This is part of running a step,
-   not something Step 6 reconstructs afterwards.
+4. **Record observations as they happen** — see below. This is part of running a
+   step, not something Step 6 reconstructs afterwards.
 
-## Logging findings
+## Recording observations
 
-Every step appends to one log as it goes:
-
-```console
-booley feedback add --origin setup --title "…" --severity blocker|workaround|note \
-  --exposed-by "the exact check that surfaced it" --step 4-doctor \
-  --repro "booley doctor" --observed "…" --expected "…"
-booley feedback win --origin setup --title "a check that passed first try"   # keeps the sample honest
-```
-
-Every logging command takes `--origin setup`; it is required, and it keeps these
-entries in `.booley/SETUP-REPORT.md` (later `/booley-feedback` entries go to a
-separate `.booley/FEEDBACK-REPORT.md`).
+Every step records friction, workarounds, and first-try wins in the run's
+scratch notes under `.booley/tmp/setup/<run-id>/notes.md` (with the step name,
+command, observed output, and expected result).
 
 Two rules, and the second is the one that gets skipped:
 
-- **Log at the moment of friction, not at the end.** A report written from memory
-  after the gate is a plausible-sounding invention. Anything worth reporting was
-  visible the instant it happened, with the command still in scrollback — that is
-  when the `--repro` and `--observed` are free. Ten minutes later they are
-  guesses.
-- **Every sub-agent logs its own findings, into the same log.** A delegated Step 2
-  or 4 is where most friction lives, and a sub-agent's context dies when it
-  returns — so its brief must say: *run `booley feedback add --origin setup` for anything that
-  surprised you, before you report back.* The log is a file precisely so that a
-  finding survives the sub-agent that found it. Do not ask sub-agents to summarize
-  findings in their return message and then re-log them yourself; that loses the
-  detail and duplicates the entries.
+- **Record at the moment of friction, not at the end.** A report written from
+  memory after the gate is a plausible-sounding invention. Anything worth
+  reporting was visible the instant it happened, with the command still in
+  scrollback — that is when the repro and observed output are free. Ten minutes
+  later they are guesses.
+- **Every sub-agent appends its own observations to the same scratch notes.** A
+  delegated Step 2 or 4 is where most friction lives, and a sub-agent's context
+  dies when it returns — so its brief must say: *append anything that surprised
+  you to the run's scratch notes before you report back.* The file preserves
+  detail across sub-agents without duplicating entries.
 
-Bucketing (whose problem is it) and the decision about sending anything to
-Booley's maintainers both belong to Step 6. While a step is running, just log
+Bucketing (whose problem is it) and any decision to draft a GitHub issue for
+Booley's maintainers both belong to Step 6. While a step is running, just record
 what happened.
 
 ## Waiting on long runs
@@ -285,15 +274,16 @@ plain-English reason it matters.
    `.booley/PARITY-REPORT.md` and a note in the final report; it never
    blocks completion and does not change `status`. Parity is the richest source
    of real Booley findings in the whole run — a number that differs from the
-   native flow's is about as unambiguous as evidence gets — so log every
-   discrepancy with `booley feedback add --origin setup`, not just the ones you can explain.
-8. **Step 6 — findings.** Always: `steps/6-findings.md` triages the log, writes
-   `.booley/SETUP-REPORT.md`, and creates a redacted export only when the
-   user explicitly requests one. Post-gate and non-blocking.
+   native flow's is about as unambiguous as evidence gets — so record every
+   discrepancy in the run's scratch notes, not just the ones you can explain.
+8. **Step 6 — findings.** Always: `steps/6-findings.md` triages the run's
+   scratch notes, writes `.booley/SETUP-REPORT.md`, and invokes
+   `/booley-feedback` only when the user explicitly asks to draft a GitHub
+   issue. Post-gate and non-blocking.
 9. **Step 7 — cleanup.** Always: `steps/7-cleanup.md` previews and applies the
    approved retention mode after the report exists. It removes only the
-   current run's marked scratch root, materializes structured Feedback
-   attachments before deletion, and does nothing for a plan without a run ID.
+   current run's marked scratch root and does nothing for a plan without a
+   run ID.
 
 ## Delivered Flow results
 
@@ -332,10 +322,9 @@ copies. Cite the retained copies in the report and summary, keeping original
 paths as provenance. That directory lies outside the run's scratch root, so
 Step 7 does not remove it.
 
-After each setup-owned Feedback render, Step 6 adds or replaces one Delivered Flow
-results section at its returned path; the final summary quotes the same evidence
-rows. Later independent Feedback renders keep their existing behavior and are not
-promised to retain this section.
+Step 6 writes one Delivered Flow results section inside `.booley/SETUP-REPORT.md`
+(or the root `SETUP-REPORT.md` when an enclosing port workflow selects it); the
+final summary quotes the same evidence rows.
 
 ## Setup guardrails
 
@@ -348,12 +337,10 @@ wants you to break these; it doesn't.
   Booley-generated files into the target repo's tracked tree: no
   `README.booley.md` / integration notes, no logs, no generated artifacts
   explaining the onboarding. **This includes Step 6's own output** — the
-  findings log and the setup report `SETUP-REPORT.md` live in `.booley/`; a
-  report about the setup is still a Booley-generated file. A redacted
-  `BOOLEY-FEEDBACK.md` exists only after an explicit `booley feedback export`.
-  The only Booley-touched files that legitimately
-  join the tracked tree are genuine **design/verification inputs the project
-  owns**. For an **open** footprint, that includes a `.core`
+  setup report `SETUP-REPORT.md` lives in `.booley/`; a report about the setup
+  is still a Booley-generated file. The only Booley-touched files that
+  legitimately join the tracked tree are genuine **design/verification inputs
+  the project owns**. For an **open** footprint, that includes a `.core`
   design-description: reuse/modernize the appropriate native core when one
   exists, and create a tracked core only when none exists. For a **hidden**
   stealth footprint, never edit native tracked cores; its core belongs under
@@ -372,12 +359,11 @@ wants you to break these; it doesn't.
   that row (mechanics in `steps/4-doctor.md`). Either way, nothing else
   Booley-generated joins the tracked tree.
   **One sanctioned exception:** the maintainer dogfood workflow
-  (`booley-port-ip`) may explicitly instruct Step 6 to render the report to the
-  *root* of its throwaway public-IP clone (`booley feedback report
-  --user-report-path SETUP-REPORT.md`) and commit it — the port *is* the
-  deliverable there. When the enclosing workflow gives that instruction, write
-  the root report **instead of** an inner copy. A normal setup leaves the report
-  in `.booley/` and never passes that flag. If you *find* a **tracked**
+  (`booley-port-ip`) may explicitly instruct Step 6 to write the report to the
+  *root* of its throwaway public-IP clone (`SETUP-REPORT.md`) and commit it —
+  the port *is* the deliverable there. When the enclosing workflow gives that
+  instruction, write the root report **instead of** an inner copy. A normal
+  setup leaves the report in `.booley/`. If you *find* a **tracked**
   `SETUP-REPORT.md`, it is the fingerprint of a port — an earlier one, or **the
   one running right now** (on a dogfood repo it is usually created hours ago, with
   sections still waiting on the step you are about to run). Either way: record

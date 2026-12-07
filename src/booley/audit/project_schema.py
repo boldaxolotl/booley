@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 from pathlib import Path
-from typing import Any, Final
+from typing import Any
 
 from booley.audit.config_common import (
     ConfigFinding,
@@ -15,7 +15,7 @@ from booley.audit.config_common import (
     pass_finding,
 )
 from booley.config.feature_flags import FEATURES_TABLE, FeatureConfigError, parse_enabled_features
-from booley.core.boundary import BoundaryError, as_dict, as_str, is_str_list, require_bool
+from booley.core.boundary import BoundaryError, as_dict, as_str, require_bool
 from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
 KNOWN_BOOLEY_TOML_TABLES = frozenset(
@@ -37,13 +37,6 @@ KNOWN_BOOLEY_TOML_TABLES = frozenset(
 )
 
 IGNORED_BOOLEY_TOML_TABLES = frozenset({"developer"})
-
-#: ``(message, fix)`` for a malformed ``[feedback].redact_extra``; shared with
-#: the run-time reader so Doctor and ``booley feedback`` say the same thing.
-REDACT_EXTRA_PROBLEM: Final[tuple[str, str]] = (
-    "booley.toml [feedback].redact_extra must be a list of strings",
-    'use e.g. redact_extra = ["codename"]',
-)
 
 RETIRED_BOOLEY_TOML_TABLES = {
     "mcp_tools": (
@@ -202,47 +195,20 @@ def _project_warning(message: str, *, subject: str | None = None) -> ConfigFindi
 
 
 def audit_feedback_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Audit the live feedback redaction settings."""
-    raw_feedback = data.get("feedback")
-    if raw_feedback is None:
+    """Warn softly when a removed ``[feedback]`` entry remains in ``booley.toml``."""
+    if "feedback" not in data:
         return ConfigTableAudit()
-    feedback = as_dict(raw_feedback)
-    if feedback is None:
-        return failure(
-            "booley.toml [feedback] must be a table", "rewrite [feedback] as a TOML table"
-        )
-    findings = _feedback_field_findings(feedback)
-    if findings:
-        return ConfigTableAudit(tuple(findings))
     return ConfigTableAudit(
         (
             ConfigFinding(
-                ConfigFindingSeverity.PASS, "booley.toml [feedback] redaction settings valid"
+                ConfigFindingSeverity.WARN,
+                "booley.toml [feedback] was removed and is ignored",
+                "delete [feedback] from booley.toml",
+                check_id="config.ignored-table",
+                subject="feedback",
             ),
         )
     )
-
-
-def _feedback_field_findings(feedback: Mapping[str, Any]) -> list[ConfigFinding]:
-    findings: list[ConfigFinding] = []
-    if "mode" in feedback:
-        findings.append(
-            fail_finding(
-                "booley.toml [feedback].mode was removed and is ignored",
-                "delete [feedback].mode; feedback stays local and redacted files are "
-                "created only by an explicit export",
-            )
-        )
-    extra = feedback.get("redact_extra")
-    if extra is not None and not is_str_list(extra):
-        findings.append(fail_finding(*REDACT_EXTRA_PROBLEM))
-    if "redact_identifiers" in feedback and not _has_valid_bool(feedback, "redact_identifiers"):
-        findings.append(
-            fail_finding(
-                "booley.toml [feedback].redact_identifiers must be a boolean", "use true or false"
-            )
-        )
-    return findings
 
 
 def audit_stealth_table(data: Mapping[str, Any]) -> ConfigTableAudit:
@@ -276,14 +242,6 @@ def _has_enabled_stealth(stealth: Mapping[str, Any]) -> bool:
         return require_bool(stealth, "enabled")
     except BoundaryError:
         return False
-
-
-def _has_valid_bool(section: Mapping[str, Any], key: str) -> bool:
-    try:
-        require_bool(section, key)
-    except BoundaryError:
-        return False
-    return True
 
 
 def audit_sandbox_table(data: Mapping[str, Any]) -> ConfigTableAudit:

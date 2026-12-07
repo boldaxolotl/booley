@@ -305,13 +305,13 @@ Try:
 - Custom Flow: install a deterministic Flow with an endpoint. Discovery shows
   its schema; a dry run validates inputs without artifacts; a real run reports success;
   Doctor flags a syntax fault; disabling hides it; restoring brings discovery and runs back.
-- Feedback (`booley feedback`): add a defect, friction, impression and win, then list them.
-  Concurrent appends keep every entry; test triage and a filed mark (filed entries leave the
-  next export); regenerate the report after a restart. A local export with a planted, benign
-  private-looking string redacts exactly that string, and ordinary report generation makes no
-  redacted companion.
+- Feedback (`/booley-feedback`): ask the skill to draft a GitHub issue for a
+  planted bug or friction note; confirm it collects Booley version, OS, and
+  Sandbox details, omits private project names and paths, and presents the
+  draft for manual review without submitting anything.
 - Seed a fault mid-Flow and resume using only the documented recovery.
-Look for: docs, help and MCP disagreeing; lost feedback entries; incomplete redaction.
+Look for: docs, help and MCP disagreeing; leaked project names or paths in the
+feedback draft.
 
 ### 15. sim-record — Simulation Record attempt contract (~20 min)
 Setup: copy `fixtures/simulation-record/` to `qa-campaign/` in the Project,
@@ -401,8 +401,8 @@ starting state.
 - If the Interactive work overshoots the baseline, area 4 starts from a moved baseline; record it.
 - Evaluator controls validate the evaluator's observation paths, not candidate conformance.
 - Host policy is daemon-wide; without a dedicated daemon, cap and egress cases disrupt others.
-- `session`, `feedback` and `upgrade` work but are hidden from top-level
-  `booley --help`; their absence there is not a discovery finding.
+- `session` and `upgrade` work but are hidden from top-level `booley --help`;
+  their absence there is not a discovery finding.
 - The Simulation Record fixture is SystemVerilog under Icarus, so its core sets
   `flow: sim` with
   `flow_options.iverilog_options: [-g2012]`. Without it the build fails on `string`.

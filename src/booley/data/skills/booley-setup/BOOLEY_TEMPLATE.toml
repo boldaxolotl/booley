@@ -22,12 +22,6 @@ name = "<project>"
 enabled = false
 # ignore_native_cores = true # ask when the repository already ships .core files
 
-# Setup's Step 6 always writes a local findings report. Booley never transmits
-# feedback; these optional settings affect only an explicit redacted export.
-# [feedback]
-# redact_extra = ["codename"]  # extra terms to scrub from exported feedback
-# redact_identifiers = false   # keep module/Target names (open-source projects)
-
 [flows]
 
 # Flow calls always require an explicit `target`. Doctor's target matrix lives

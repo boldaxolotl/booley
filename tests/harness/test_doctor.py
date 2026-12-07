@@ -4385,7 +4385,7 @@ def _probed_binaries(project_root, target, flow_name) -> list[str]:
             "delete the table",
             "FAIL",
         ),
-        ('[feedback]\nmode = "off"\n', "[feedback].mode", "delete [feedback].mode", "FAIL"),
+        ('[feedback]\nmode = "off"\n', "[feedback]", "delete [feedback] from booley.toml", "WARN"),
         ('[interactive]\napp = "codex"\n', "[interactive].app", "[agent].default", "FAIL"),
     ],
 )
@@ -4424,6 +4424,34 @@ def test_doctor_warns_on_unused_sources_and_preflight_checks(tmp_path, monkeypat
     assert result == 0
     assert any("[sources]" in line and ".core" in line for line in warn_lines)
     assert any("[project].preflight_checks" in line for line in warn_lines)
+
+
+@pytest.mark.parametrize(
+    "toml_text",
+    [
+        '[project]\nname = "unit"\n[agent]\nauth = "subscription"\n[feedback]\nmode = "off"\n',
+        'feedback = "off"\n[project]\nname = "unit"\n[agent]\nauth = "subscription"\n',
+    ],
+    ids=["table", "scalar"],
+)
+def test_doctor_warns_once_on_feedback_table_or_scalar(tmp_path, monkeypatch, capsys, toml_text):
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    (booley_dir / "booley.toml").write_text(toml_text, encoding="utf-8")
+
+    result = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
+
+    output = colors.strip_ansi(capsys.readouterr().out)
+    feedback_warns = [
+        line
+        for line in output.splitlines()
+        if line.startswith("  !  ") and "feedback" in line.lower()
+    ]
+    assert result == 0
+    assert len(feedback_warns) == 1
+    assert "[feedback]" in feedback_warns[0]
+    assert "config.ignored-table:feedback" in feedback_warns[0]
+    assert "delete [feedback] from booley.toml" in output
 
 
 @pytest.mark.parametrize("key", ["idle_timeout_seconds", "max_sessions", "egress_allowlist"])

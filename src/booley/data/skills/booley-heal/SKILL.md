@@ -34,7 +34,7 @@ Use one of these outcomes when the full contract is not met:
 
 - **Locally clean — user action required**: the Sandbox is clean, but a host,
   credential, license, service, GUI, or other external action remains.
-- **Booley defect — feedback captured**: source inspection confirms Booley or
+- **Booley defect — feedback drafted**: source inspection confirms Booley or
   its documentation is wrong. State whether a workaround restored health.
 - **Project/design issue**: Doctor exposed an RTL, testbench, or intentional
   project-design problem outside build-system repair.
@@ -213,11 +213,10 @@ Capture the evidence before applying a workaround, then invoke
 the reproduction, observed behavior, expected behavior, Doctor transcript or
 log, affected component, and whether source inspection confirmed the defect.
 
-Follow `booley-feedback`'s redaction and inspection rules. Logging and export
-are local and must not block healing; Booley never transmits the report. If a
-safe workaround exists,
-apply it after capture and continue the Doctor loop without calling the
-workaround a Booley success.
+Use `/booley-feedback` to draft a sanitized GitHub issue for the user to review
+and submit manually. Booley never transmits feedback, and drafting must not
+block healing. If a safe workaround exists, apply it after capture and continue
+the Doctor loop without calling the workaround a Booley success.
 
 ## 6. Deep verification and acknowledgment
 
@@ -284,8 +283,8 @@ State the outcome first. Include:
 - each repair and the finding it removed;
 - every remaining waiver with check ID, subject, reason, and expiry/permanence;
 - every external action still required, using the copyable guide; and
-- any feedback finding captured, workaround status, and whether anything was
-  submitted; and
+- any `/booley-feedback` issue draft prepared for user review and manual
+  submission, plus workaround status; and
 - the initial and final upgrade status, reviewed changelog range, history gap,
   migration checklist dispositions, and acknowledgment result.
 

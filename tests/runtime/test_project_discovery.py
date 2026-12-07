@@ -128,10 +128,10 @@ def test_linked_git_marker_and_symlink_data(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("retired", [False, True])
 @pytest.mark.parametrize("stale_data", [False, True])
-def test_source_stale_data_refuses_goal_but_feedback_routes(
+def test_source_stale_data_refuses_project_commands_including_feedback(
     tmp_path, monkeypatch, stale_data, retired
 ):
-    # `booley goal`/`feedback` run their whole command after selecting, so the CLI
+    # `booley goal` runs its whole command after selecting, so the CLI
     # cannot isolate this selection rule.
     from booley.harness.booley import _command_project_root
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
@@ -144,11 +144,12 @@ def test_source_stale_data_refuses_goal_but_feedback_routes(
     if retired:
         monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
     if stale_data:
-        with pytest.raises(ProjectRootDiscoveryError):
-            _command_project_root("goal")
+        for command in ("goal", "feedback"):
+            with pytest.raises(ProjectRootDiscoveryError):
+                _command_project_root(command)
     else:
         assert _command_project_root("goal") == tmp_path
-    assert _command_project_root("feedback") == tmp_path
+        assert _command_project_root("feedback") == tmp_path
 
 
 def test_malformed_project_selection_does_not_crash_discovery(tmp_path, monkeypatch):

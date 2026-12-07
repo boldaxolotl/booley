@@ -174,7 +174,13 @@ Support for additional commercial EDA tools is coming soon; see the
 
 ## Contributing
 
-Booley is still early, so the most useful contribution is trying it and reporting what works, what doesn't, and what you want next. Tell **`/booley-feedback`** in your Developer Agent chat; it gathers and redacts any needed evidence. Opinions need no reproduction, and nothing leaves your machine until you approve the exact text ([feedback guide](https://booley.dev/docs/usage/#when-booley-itself-misbehaves), [configuration](https://booley.dev/docs/config/#feedback-feedback)).
+Booley is still early, so the most useful contribution is trying it and
+reporting what works, what doesn't, and what you want next. Tell
+**`/booley-feedback`** in your Developer Agent chat; it collects Booley version
+and environment details, omits private project names and paths, and drafts a
+GitHub issue for you to review and submit manually. Opinions need no
+reproduction, and Booley never sends anything automatically
+([feedback guide](https://booley.dev/docs/usage/#when-booley-itself-misbehaves)).
 
 Code and documentation contributions are welcome; see [CONTRIBUTING.md](https://github.com/boldaxolotl/Booley/blob/main/docs/internals/CONTRIBUTING.md). Please keep feedback technical and specific; broader debates about AI's effects on society or employment are outside the project's scope.
 

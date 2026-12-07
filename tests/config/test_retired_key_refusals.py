@@ -512,9 +512,9 @@ CASES: list[Refusal] = [
         ),
     ),
     Refusal(
-        "feedback-mode",
-        (f"{_PROJECT_SCHEMA}::_feedback_field_findings",),
-        "[feedback].mode",
+        "feedback-table",
+        (f"{_PROJECT_SCHEMA}::audit_feedback_table",),
+        "[feedback]",
         None,
         lambda _env: _audit(project_schema.audit_feedback_table({"feedback": {"mode": "off"}})),
     ),

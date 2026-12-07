@@ -137,8 +137,6 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "measurements/": _COMMON,
         **dict.fromkeys(LINKED_WORKTREE_DIRECTORIES, _COMMON),
         ".directory-relocation.json": _COMMON,
-        "findings.jsonl": _COMMON,
-        "BOOLEY-FEEDBACK.md": _COMMON,
         "setup-evidence/": _COMMON,
         "reviewer-evidence/": _COMMON,
         "reviewer-state/": _COMMON,
@@ -153,12 +151,9 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         "runtime/resources/": _COMMON,
         ".runtime/executions/": _COMMON,
         ".runtime/jobs/": _COMMON,
-        ".runtime/findings.lock": _COMMON,
         ".runtime/sessions/": _COMMON,
         ".runtime/transcripts/": _COMMON,
-        "findings.jsonl.tmp": _COMMON,
         "SETUP-REPORT.md": _COMMON,
-        "FEEDBACK-REPORT.md": _COMMON,
         "SETUP-PLAN.md": _COMMON,
         "PARITY-REPORT.md": _COMMON,
         "parity/": _COMMON,
@@ -185,6 +180,11 @@ RETIRED_LEFTOVER_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         ".runtime/staged-runtime-inputs/": _SOURCE_TIED,
         "tmp/fusesoc-isolated-cores/": _SOURCE_TIED,
         "tmp/core-projection-publication/": _SOURCE_TIED,
+        "findings.jsonl": _COMMON,
+        "findings.jsonl.tmp": _COMMON,
+        ".runtime/findings.lock": _COMMON,
+        "BOOLEY-FEEDBACK.md": _COMMON,
+        "FEEDBACK-REPORT.md": _COMMON,
     }
 )
 

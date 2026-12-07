@@ -14,7 +14,6 @@ from tests.project_runtime_git_support import (
 from tests.subprocess_budget import run_bounded_child
 
 from booley.core import booley_dir
-from booley.feedback.findings import Finding, append, rewrite
 
 # The public `initialize_project` also writes skeletons, hooks and Sandbox files,
 # which would hide whether only the tracked evidence changed.
@@ -104,48 +103,18 @@ def test_authored_inputs_remain_trackable(versioned_project, path):
     assert result.returncode == 1, (path, result.stderr)
 
 
-def test_findings_append_and_rewrite_are_local(versioned_project):
-    _root, data, repo = versioned_project
-    append(Finding(title="local observation"), data)
-    assert (data / "findings.jsonl").is_file()
-    assert_clean(repo)
-    assert (data / ".runtime" / "findings.lock").is_file()
-    rewritten = rewrite(lambda entries: setattr(entries[0], "notes", "triaged"), data)
-    assert "triaged" in rewritten.read_text()
-    assert_clean(repo)
-
-
-def test_interrupted_findings_rewrite_is_local(versioned_project, monkeypatch):
-    _root, data, repo = versioned_project
-    append(Finding(title="original"), data)
-    before = (data / "findings.jsonl").read_bytes()
-    original = Path.replace
-
-    def interrupted(source, target):
-        if source == data / "findings.jsonl.tmp":
-            raise OSError("interrupted replace")
-        return original(source, target)
-
-    monkeypatch.setattr(Path, "replace", interrupted)
-    with pytest.raises(OSError, match="interrupted replace"):
-        rewrite(lambda entries: setattr(entries[0], "notes", "interrupted"), data)
-    assert (data / ".runtime" / "findings.lock").is_file()
-    assert (data / "findings.jsonl.tmp").is_file()
-    assert (data / "findings.jsonl").read_bytes() == before
-    assert_clean(repo)
-
-
 def test_backfill_preserves_already_tracked_findings(versioned_project):
     root, data, repo = versioned_project
-    append(Finding(title="historical"), data)
-    git(repo, "add", "-f", str(data / "findings.jsonl"))
+    findings_file = data / "findings.jsonl"
+    findings_file.write_text('{"title": "historical"}\n', encoding="utf-8")
+    git(repo, "add", "-f", str(findings_file))
     git(repo, "commit", "-qm", "existing tracked evidence")
-    before = (data / "findings.jsonl").read_bytes()
+    before = findings_file.read_bytes()
     # Backfill alone, for the reason given at the import.
     _backfill_project_gitignore(data, InitContext(project_root=root))
-    assert (data / "findings.jsonl").read_bytes() == before
-    assert git(repo, "ls-files", str(data / "findings.jsonl"))
-    append(Finding(title="new observation"), data)
+    assert findings_file.read_bytes() == before
+    assert git(repo, "ls-files", str(findings_file))
+    findings_file.write_text('{"title": "new observation"}\n', encoding="utf-8")
     assert " M " in git(repo, "status", "--short", "--untracked-files=all")
 
 

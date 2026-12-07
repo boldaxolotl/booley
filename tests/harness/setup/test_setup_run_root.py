@@ -10,12 +10,9 @@ from pathlib import Path
 import pytest
 
 from booley.core.booley_dir import reset_cache
-from booley.feedback import findings, render
-from booley.feedback.findings import Finding, append, log_path, read_log
 from booley.harness.setup import cleanup_cli
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.conftest import symlink_or_skip
-from tests.time_budget import scaled
 
 MARKER = ".booley-setup-run"
 
@@ -163,88 +160,6 @@ def test_apply_failure_keeps_marker_for_retry(tmp_path, capsys):
     assert _cli(tmp_path, capsys, "apply", "--run-id", "r1")[1]["status"] == "removed"
 
 
-def test_apply_snapshots_attachment_and_renders_identically(tmp_path, capsys):
-    booley_dir, run_root = _prepared(tmp_path, capsys)
-    source = run_root / "doctor.log"
-    source.write_text("".join(f"line {n} {'x' * 80}\n" for n in range(200)), encoding="utf-8")
-    finding = append(Finding(title="doctor finding", attachments=[str(source)]), booley_dir)
-    environment = render.Environment()
-
-    def views() -> tuple[str, str]:
-        log = read_log(booley_dir)
-        origin = render.report_origin(log)
-        user = render.render_user_report(log, env=environment, origin=origin)
-        export = render.render_booley_report(
-            log, tmp_path, booley_dir=booley_dir, env=environment, origin=origin
-        )
-        return user, export.body
-
-    before = views()
-    code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
-
-    assert (code, out["status"]) == (0, "removed")
-    assert not source.exists()
-    entry = read_log(booley_dir).entries[0]
-    assert entry.id == finding.id and Path(entry.attachments[0]).is_file()
-    assert "setup-evidence" in entry.attachments[0]
-    assert views() == before
-
-
-def test_apply_keeps_run_root_for_corrupt_findings_log(tmp_path, capsys):
-    booley_dir, run_root = _prepared(tmp_path, capsys)
-    attached, unrelated = run_root / "attached.log", run_root / "unrelated.log"
-    for path in (attached, unrelated):
-        path.write_text("evidence\n", encoding="utf-8")
-    append(Finding(title="attached", attachments=[str(attached)]), booley_dir)
-    with log_path(booley_dir).open("a", encoding="utf-8") as stream:
-        stream.write("not json\n")
-    before = log_path(booley_dir).read_bytes()
-
-    code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
-
-    assert (code, out["status"]) == (1, "kept")
-    assert "corrupt" in out["kept"][0]["reason"] and out["kept"][0]["path"] == str(attached)
-    assert attached.exists() and unrelated.exists() and (run_root / MARKER).exists()
-    assert log_path(booley_dir).read_bytes() == before
-
-
-def test_apply_keeps_run_root_when_findings_lock_times_out(tmp_path, capsys, monkeypatch):
-    from tests.feedback.test_findings import holding_findings_lock
-
-    booley_dir, run_root = _prepared(tmp_path, capsys)
-    source = run_root / "doctor.log"
-    source.write_text("retain evidence\n", encoding="utf-8")
-    append(Finding(title="attached", attachments=[str(source)]), booley_dir)
-    before = log_path(booley_dir).read_bytes()
-    # private: the Findings Log lock wait is a fixed 60 s with no public setting; shortened
-    # so the held lock times out in milliseconds.
-    monkeypatch.setattr(findings, "_LOCK_TIMEOUT_S", scaled(0.01))
-
-    with holding_findings_lock(booley_dir):
-        code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
-
-    assert (code, out["status"], out["kept"][0]["path"]) == (1, "kept", str(source))
-    assert source.read_text(encoding="utf-8") == "retain evidence\n"
-    assert log_path(booley_dir).read_bytes() == before
-    assert not (booley_dir / "setup-evidence").exists()
-
-
-def test_apply_retains_concurrent_findings_append(tmp_path, capsys):
-    from tests.feedback.test_findings import _race_feedback_append
-
-    booley_dir, run_root = _prepared(tmp_path, capsys, "race")
-    source = run_root / "capture.log"
-    source.write_text("evidence\n", encoding="utf-8")
-    append(Finding(title="original", attachments=[str(source)]), booley_dir)
-
-    _race_feedback_append(booley_dir, "cleanup_apply")
-
-    log = read_log(booley_dir)
-    assert [entry.title for entry in log.entries] == ["original", "concurrent"]
-    assert Path(log.entries[0].attachments[0]).read_text(encoding="utf-8") == "evidence"
-    assert not run_root.exists()
-
-
 def test_repeated_apply_reports_root_already_gone(tmp_path, capsys):
     _prepared(tmp_path, capsys)
     assert _cli(tmp_path, capsys, "apply", "--run-id", "r1")[1]["status"] == "removed"
@@ -253,84 +168,64 @@ def test_repeated_apply_reports_root_already_gone(tmp_path, capsys):
 
 
 def test_preview_lists_files_and_mutates_nothing(tmp_path, capsys):
-    booley_dir, run_root = _prepared(tmp_path, capsys)
-    attached = run_root / "a.log"
-    attached.write_text("abc", encoding="utf-8")
+    _, run_root = _prepared(tmp_path, capsys)
+    (run_root / "a.log").write_text("abc", encoding="utf-8")
     (run_root / "b.log").write_text("de", encoding="utf-8")
-    append(Finding(title="attached", attachments=[str(attached)]), booley_dir)
     tree = sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*"))
-    log = log_path(booley_dir).read_bytes()
 
     code, out = _cli(tmp_path, capsys, "preview", "--run-id", "r1")
 
     assert (code, out["status"]) == (0, "preview")
-    assert {row["path"]: row["attached"] for row in out["files"]} == {
-        MARKER: False,
-        "a.log": True,
-        "b.log": False,
+    assert all(set(row) == {"path", "bytes"} for row in out["files"])
+    assert {row["path"]: row["bytes"] for row in out["files"]} == {
+        MARKER: (run_root / MARKER).stat().st_size,
+        "a.log": 3,
+        "b.log": 2,
     }
     assert out["bytes"] == sum(row["bytes"] for row in out["files"])
     assert sorted(p.relative_to(tmp_path) for p in tmp_path.rglob("*")) == tree
-    assert log_path(booley_dir).read_bytes() == log
     assert _cli(tmp_path, capsys, "preview", "--run-id", "absent")[1]["status"] == "gone"
     code, text, _ = _run(tmp_path, capsys, "preview", "--run-id", "r1")
     assert code == 0 and text.startswith(f"preview: {run_root} (")
-    assert {"  a.log (3 bytes) [attached]", "  b.log (2 bytes)"} <= set(text.splitlines())
+    assert {"  a.log (3 bytes)", "  b.log (2 bytes)"} <= set(text.splitlines())
+    assert "[attached]" not in text
 
 
 def test_apply_restores_marker_when_final_rmdir_fails(tmp_path, capsys, monkeypatch):
     """A file appearing at the last moment must leave the root retryable, not unowned."""
     _, run_root = _prepared(tmp_path, capsys)
     real_rmdir = Path.rmdir
+    real_touch = Path.touch
 
     def failing_rmdir(path: Path) -> None:
         if path == run_root:
             raise OSError("directory not empty")
         real_rmdir(path)
 
+    def failing_touch(path: Path, *args: object, **kwargs: object) -> None:
+        if path == run_root / MARKER:
+            raise OSError("read-only file system")
+        real_touch(path, *args, **kwargs)  # type: ignore[arg-type]
+
     monkeypatch.setattr(Path, "rmdir", failing_rmdir)
     code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
     assert (code, out["status"]) == (1, "kept") and (run_root / MARKER).is_file()
+    assert all(set(row) == {"path", "bytes"} for row in out["files"])
+    code, text, _ = _run(tmp_path, capsys, "apply", "--run-id", "r1")
+    assert code == 1 and text.startswith(f"kept: {run_root} (") and (run_root / MARKER).is_file()
+
+    monkeypatch.setattr(Path, "touch", failing_touch)
+    code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
+    assert (code, out["status"]) == (1, "kept") and out["kept"][0]["reason"]
+    (run_root / MARKER).write_text("x", encoding="utf-8")
+    code, text, _ = _run(tmp_path, capsys, "apply", "--run-id", "r1")
+    assert code == 1 and text.startswith(f"kept: {run_root} (") and "kept:" in text
 
     monkeypatch.undo()
+    (run_root / MARKER).write_text("x", encoding="utf-8")
     code, text, _ = _run(tmp_path, capsys, "apply", "--run-id", "r1")
     assert code == 0 and text.startswith(f"removed: {run_root} (")
     assert not run_root.exists()
-
-
-def test_apply_keeps_root_when_log_gains_corrupt_line_during_snapshot(
-    tmp_path, capsys, monkeypatch
-):
-    """A half-written concurrent append (corrupt on re-read) must block deletion."""
-    booley_dir, run_root = _prepared(tmp_path, capsys)
-    source = run_root / "doctor.log"
-    source.write_text("evidence\n", encoding="utf-8")
-    append(Finding(title="attached", attachments=[str(source)]), booley_dir)
-    real = cleanup_cli.run_root_cleanup.materialize.materialize_attachments
-
-    def materialize_then_corrupt(*args, **kwargs):
-        real(*args, **kwargs)
-        with log_path(booley_dir).open("a", encoding="utf-8") as stream:
-            stream.write('{"title": "half-written\n')
-
-    monkeypatch.setattr(
-        cleanup_cli.run_root_cleanup.materialize,
-        "materialize_attachments",
-        materialize_then_corrupt,
-    )
-    code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
-    assert (code, out["status"]) == (1, "kept") and (run_root / MARKER).is_file()
-
-
-def test_apply_refuses_unreadable_findings_log_without_deleting(tmp_path, capsys):
-    booley_dir, run_root = _prepared(tmp_path, capsys)
-    (run_root / "keep.log").write_text("x", encoding="utf-8")
-    log_path(booley_dir).write_bytes(b"\xff\xfe not utf-8\n")
-
-    code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
-
-    assert code == 2 and "error" in out
-    assert (run_root / "keep.log").exists() and (run_root / MARKER).exists()
 
 
 def test_apply_refuses_when_booley_directory_cannot_be_resolved(tmp_path, capsys, monkeypatch):
@@ -354,27 +249,28 @@ def test_prepare_refuses_when_tmp_is_a_file(tmp_path, capsys):
 
 @pytest.mark.parametrize("runtime", RUNTIMES)
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_apply_from_worktree_materializes_into_main(
+def test_apply_from_worktree_removes_checkout_run_root_without_touching_main(
     tmp_path, capsys, monkeypatch, layout, runtime
 ):
-    """The run root is the worktree's; the Findings Log and its evidence are main's."""
+    """Cleanup removes the checkout run root directly without touching main's Booley Directory."""
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
     common = main / ".booley"
+    leftover_log = common / "findings.jsonl"
+    leftover_log.write_bytes(b"corrupt pre-upgrade findings line\n")
     run_root = worktree / ".booley" / "tmp" / "setup" / "r1"
     assert _cli(worktree, capsys, "prepare", "--run-id", "r1")[1]["status"] == "prepared"
-    source = run_root / "doctor.log"
-    source.write_text("evidence\n", encoding="utf-8")
-    append(Finding(title="doctor finding", attachments=[str(source)]), common)
+    (run_root / "doctor.log").write_text("evidence\n", encoding="utf-8")
 
     code, out = _cli(worktree, capsys, "preview", "--run-id", "r1")
-    assert (code, {row["path"]: row["attached"] for row in out["files"]}["doctor.log"]) == (
-        0,
-        True,
-    )
-    code, out = _cli(worktree, capsys, "apply", "--run-id", "r1")
+    assert (code, out["status"]) == (0, "preview")
+    assert all(set(row) == {"path", "bytes"} for row in out["files"])
+    code, text, _ = _run(worktree, capsys, "preview", "--run-id", "r1")
+    assert code == 0 and "  doctor.log (9 bytes)" in text.splitlines()
+    assert "[attached]" not in text
 
+    code, out = _cli(worktree, capsys, "apply", "--run-id", "r1")
     assert (code, out["status"], out["kept"]) == (0, "removed", [])
     assert not run_root.exists()
-    attachment = Path(read_log(common).entries[0].attachments[0])
-    assert attachment.is_relative_to(common / "setup-evidence") and attachment.is_file()
+    assert leftover_log.read_bytes() == b"corrupt pre-upgrade findings line\n"
+    assert not (common / "setup-evidence").exists()
     assert not (worktree / ".booley" / "setup-evidence").exists()
