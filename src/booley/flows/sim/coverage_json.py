@@ -97,6 +97,10 @@ POINT_ID_JSON = CanonicalJsonForm(
 POINT_STORE_LINE_JSON = CanonicalJsonForm(
     ensure_ascii=False, allow_nan=False, indent=None, trailing_newline=True
 )
+#: Compact JSON text columns in ``coverage.sqlite``.
+SQLITE_TEXT_JSON = CanonicalJsonForm(
+    ensure_ascii=False, allow_nan=False, indent=None, trailing_newline=False
+)
 #: The Coverage Record manifest, ``coverage.json``.
 MANIFEST_JSON = CanonicalJsonForm(
     ensure_ascii=True, allow_nan=False, indent=2, trailing_newline=True
