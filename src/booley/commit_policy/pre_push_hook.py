@@ -819,9 +819,9 @@ def _guard_booley_dir(repository_root: Path) -> Path | None:
         # managed bundle is deliberately stdlib-only and isolated from it.
         return None
     try:
-        from booley.core.booley_dir import resolve_checkout_booley_dir
+        from booley.core.booley_dir import BooleyPaths
 
-        return resolve_checkout_booley_dir(repository_root).resolve()
+        return BooleyPaths.for_checkout(repository_root).checkout_dir.resolve()
     except (ImportError, FileNotFoundError):
         hook_dir = hook_file.parent
         return hook_dir.parent if hook_dir.name == "hooks" else None

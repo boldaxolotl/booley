@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.commit_policy import stealth_choice_unset
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_gitignore import project_transient_pattern
@@ -318,7 +318,7 @@ def inspect_project_trackability(
 ) -> TrackabilityInspection:
     """Inspect durable inputs in their physical owners without changing repository policy."""
     selected = (
-        booley_dir if booley_dir is not None else resolve_checkout_booley_dir(root)
+        booley_dir if booley_dir is not None else BooleyPaths.for_checkout(root).checkout_dir
     ).resolve()
     root = root.resolve()
     errors: list[str] = []

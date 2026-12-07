@@ -226,12 +226,11 @@ def test_policy_repositories_follow_the_resolved_booley_directory(
     custom.mkdir()
     _git_init(custom)
 
-    def resolve(_root: Path) -> Path:
-        if project_data == "missing":
-            raise FileNotFoundError
-        return custom
-
-    monkeypatch.setattr(git_repo_policy, "resolve_checkout_booley_dir", resolve)
+    if project_data == "custom":
+        monkeypatch.setenv("BOOLEY_DIR", str(custom))
+    else:
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+        monkeypatch.chdir(tmp_path)
 
     repositories = git_repo_policy.worktree_policy_repositories(tmp_path)
 

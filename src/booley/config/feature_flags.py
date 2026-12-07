@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import BoundaryError, is_str_list, require_dict
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -99,10 +99,10 @@ def enabled_features(project_root: Path | None = None) -> frozenset[str]:
     """
     try:
         directory = (
-            resolve_booley_dir(cache_result=False)
+            BooleyPaths.from_ambient()
             if project_root is None
-            else resolve_checkout_booley_dir(project_root)
-        )
+            else BooleyPaths.for_checkout(project_root)
+        ).checkout_dir
     except (FileNotFoundError, SourceCheckoutProjectError):
         return frozenset()
     return directory_features(directory)
