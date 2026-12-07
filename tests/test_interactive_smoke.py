@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
@@ -148,7 +149,11 @@ def test_probe_reports_no_log_location_without_a_usable_booley_directory(
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "gone"))
     elif layout == "unresolvable":
         # An unreadable Booley Directory also stops the catalog build: only the lookup fails.
-        monkeypatch.setattr(mcp_server, "resolve_booley_dir", Mock(side_effect=OSError("denied")))
+        monkeypatch.setattr(
+            mcp_server,
+            "BooleyPaths",
+            SimpleNamespace(from_ambient=Mock(side_effect=OSError("denied"))),
+        )
 
     payload = mcp_server.build_mcp_probe_payload()
 

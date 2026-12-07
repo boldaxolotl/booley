@@ -558,10 +558,10 @@ def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation
             recovered_reads.append(self.resolve())
         return real_open(self, mode, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "open", spy_open)
-    recovering = _executor(build_root, counters, launched_bundles=launched)
-    second = recovering.execute(_request(store, manifest, items[1], project, invocation=1))
-    monkeypatch.undo()
+    with monkeypatch.context() as scoped:
+        scoped.setattr(Path, "open", spy_open)
+        recovering = _executor(build_root, counters, launched_bundles=launched)
+        second = recovering.execute(_request(store, manifest, items[1], project, invocation=1))
     third = _executor(build_root, counters, launched_bundles=launched).execute(
         _request(store, manifest, items[0], project, invocation=2)
     )

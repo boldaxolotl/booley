@@ -30,7 +30,7 @@ from booley.config.tests_toml_rules import (
     validate_seed_template,
     validate_test_or_variant_name,
 )
-from booley.core.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_dict, as_str, is_str_list
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.config_paths import resolve_toml
@@ -80,7 +80,7 @@ def _load_config() -> dict[str, Any]:
     toml: dict = {}
     tests_toml: dict = {}
     try:
-        booley_dir = resolve_booley_dir()
+        booley_dir = BooleyPaths.from_ambient().checkout_dir
         project_toml_path = resolve_toml(booley_dir)
         root_toml_path = resolve_toml(_PIPELINE_DIR)
         toml_path = project_toml_path if project_toml_path.exists() else root_toml_path
@@ -172,7 +172,7 @@ def project_name(work_dir: Path | None = None) -> str:
     if work_dir is None:
         return str(_get("PROJECT_NAME"))
     try:
-        booley_dir = resolve_checkout_booley_dir(work_dir)
+        booley_dir = BooleyPaths.for_checkout(work_dir).checkout_dir
     except FileNotFoundError:
         return "rtl_project"
     except OSError as exc:
@@ -339,7 +339,7 @@ def load_test_configuration(work_dir: Path | str) -> dict[str, dict[str, Any]]:
     Project, but cannot influence a root-scoped read.
     """
     try:
-        booley_dir = resolve_checkout_booley_dir(Path(work_dir))
+        booley_dir = BooleyPaths.for_checkout(Path(work_dir)).checkout_dir
         with (booley_dir / "tests.toml").open("rb") as stream:
             return normalize_tests_toml(tomllib.load(stream))
     except FileNotFoundError:

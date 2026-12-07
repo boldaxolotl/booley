@@ -40,7 +40,7 @@ from typing import Any, ClassVar, Literal
 from urllib.parse import quote
 
 from booley.config.project_config import load_test_configuration_field
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
 from booley.flows import artifacts as _artifacts
@@ -2063,7 +2063,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         if not launch:
             # The FuseSoC setup reads this checkout's inputs, not the ambient checkout's (ADR 0082).
             with contextlib.suppress(OSError, RuntimeError, ValueError):
-                environment["BOOLEY_DIR"] = str(resolve_checkout_booley_dir(work_dir))
+                environment["BOOLEY_DIR"] = str(BooleyPaths.for_checkout(work_dir).checkout_dir)
 
         def invoke(
             command: list[str], *, timeout: int, cwd: Path | None = None

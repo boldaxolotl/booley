@@ -32,7 +32,7 @@ def test_sweep_logs_when_the_checkout_data_cannot_be_resolved(
     def fail(*_args: object, **_kwargs: object) -> Path:
         raise OSError("unreadable")
 
-    monkeypatch.setattr(sweep_module, "resolve_checkout_booley_dir", fail)  # boundary: disk read
+    monkeypatch.setattr(sweep_module.BooleyPaths, "for_checkout", fail)  # boundary: disk read
     with caplog.at_level("WARNING"):
         sweep_module.sweep_dead_run_directories(invocation, tmp_path)
 

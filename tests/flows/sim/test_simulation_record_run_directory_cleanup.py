@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths, resolve_checkout_booley_dir
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import run_directory as run_directory_module
@@ -83,7 +83,7 @@ def _document(run: RunDirectory, configured: str = TEMPLATE) -> dict[str, object
 
 def _lock_names(root: Path) -> list[str]:
     """Names of the files in the run-lock directory of the checkout under ``root``."""
-    locks = run_directory_module.checkout_runtime_dir(root) / "simulation-run-locks"
+    locks = BooleyPaths.for_checkout(root).checkout_runtime_dir / "simulation-run-locks"
     return sorted(path.name for path in locks.iterdir()) if locks.is_dir() else []
 
 
@@ -197,10 +197,10 @@ def _killed_claim(
     **kw: bool,
 ) -> None:
     """Run a claim that a kill stops at ``Path.<method>`` on ``name``."""
-    _kill_at(monkeypatch, method, name, **kw)
-    with pytest.raises(KeyboardInterrupt), claimed_run_directory(run, identity=identity):
-        pass
-    monkeypatch.undo()
+    with monkeypatch.context() as scoped:
+        _kill_at(scoped, method, name, **kw)
+        with pytest.raises(KeyboardInterrupt), claimed_run_directory(run, identity=identity):
+            pass
 
 
 @pytest.mark.parametrize(
@@ -229,10 +229,10 @@ def test_resume_cleanup_removes_recorded_empty_parents(
                 raise KeyboardInterrupt
             real_unlink(self, missing_ok=missing_ok)
 
-        monkeypatch.setattr(Path, "unlink", interrupted)
-        with pytest.raises(KeyboardInterrupt), claimed_run_directory(run, identity=identity):
-            pass
-        monkeypatch.undo()
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Path, "unlink", interrupted)
+            with pytest.raises(KeyboardInterrupt), claimed_run_directory(run, identity=identity):
+                pass
         assert (run.path / ATTEMPT_MARKER).is_file()
     elif state.startswith("killed-") or state.startswith("recovery-"):
         # Killed while creating: the directories exist and Booley has not marked them.
@@ -242,10 +242,10 @@ def test_resume_cleanup_removes_recorded_empty_parents(
             method, marker = "mkdir", "a1"
         _killed_claim(monkeypatch, run, identity, method, marker, empty_first="empty" in state)
         if state.startswith("recovery-"):
-            _kill_at(monkeypatch, "rmdir", "c")
-            with pytest.raises(KeyboardInterrupt):
-                cleanup_interrupted_run_directory(_restore(run, tmp_path), identity=identity)
-            monkeypatch.undo()
+            with monkeypatch.context() as scoped:
+                _kill_at(scoped, "rmdir", "c")
+                with pytest.raises(KeyboardInterrupt):
+                    cleanup_interrupted_run_directory(_restore(run, tmp_path), identity=identity)
     else:
         # Crash after tree removal: only the marked, otherwise empty parents survive.
         for parent in (tmp_path / "work/c", tmp_path / "work/c/t"):
@@ -347,11 +347,16 @@ def test_resume_cleanup_leaves_unrecorded_parents(tmp_path: Path) -> None:
 
 
 def test_templated_run_locks_do_not_accumulate(tmp_path: Path) -> None:
+    first = True
     for simulation_record in ("c1", "c2"):
         for test in ("t1", "t2", "t3"):
             run, identity = _run(tmp_path, simulation_record, test)
+            if first:
+                assert not (tmp_path / ".runtime").exists()
             with claimed_run_directory(run, identity=identity):
-                pass
+                if first:
+                    assert (tmp_path / ".runtime" / "simulation-run-locks").is_dir()
+                    first = False
     run, identity = _run(tmp_path, "c3", "t1")
     restored = _restore(run, tmp_path)
     cleanup_interrupted_run_directory(restored, identity=identity)
@@ -623,7 +628,7 @@ def _sweep_beside_killed_record(
 @pytest.mark.parametrize(
     ("name", "error"),
     [
-        ("resolve_checkout_booley_dir", OSError("unreadable")),
+        ("for_checkout", OSError("unreadable")),
         ("_sweep_invocation", ValueError("bad invocation")),
         ("_sweep_record", RuntimeError("bad record")),
     ],
@@ -642,7 +647,8 @@ def test_sweep_logs_a_failure_and_keeps_the_directory(
     def fail(*_args: object, **_kwargs: object) -> None:
         raise error
 
-    monkeypatch.setattr(sweep_module, name, fail)
+    target = sweep_module.BooleyPaths if name == "for_checkout" else sweep_module
+    monkeypatch.setattr(target, name, fail)
     with caplog.at_level("WARNING"):
         sweep_module.sweep_dead_run_directories(current, tmp_path)
 

@@ -26,7 +26,7 @@ from booley.audit import health as policy
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.audit.health import HealthSnapshot
 from booley.core.atomic_files import atomic_write_text
-from booley.core.booley_dir import contains, resolve_common_booley_dir, resolve_main_checkout_root
+from booley.core.booley_dir import BooleyPaths, contains, resolve_main_checkout_root
 from booley.core.boundary import as_dict
 from booley.core.file_hash import file_sha256_or_none
 from booley.core.file_lock import try_file_lock
@@ -130,14 +130,21 @@ def compute_fingerprint(booley_dir: Path, project_root: Path) -> dict[str, Any]:
     return fingerprint
 
 
-def load_report(project_root: Path) -> dict[str, Any] | None:
-    """Load the latest automatic Doctor report, or ``None`` when unavailable."""
+def _load_report(booley_dir: Path) -> dict[str, Any] | None:
     try:
-        booley_dir = resolve_common_booley_dir(project_root)
         data = json.loads(read_file_bytes(report_path(booley_dir)).decode("utf-8"))
     except (FileNotFoundError, OSError, ValueError, json.JSONDecodeError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def load_report(project_root: Path) -> dict[str, Any] | None:
+    """Load the latest automatic Doctor report, or ``None`` when unavailable."""
+    try:
+        booley_dir = BooleyPaths.from_ambient(project_root).common_dir
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    return _load_report(booley_dir)
 
 
 def _parse_time(value: object) -> datetime | None:
@@ -176,15 +183,21 @@ def _load_invalidation(booley_dir: Path) -> policy.Invalidation | None:
     return policy.Invalidation(at, reason)
 
 
-def read_health(project_root: Path, *, now: datetime | None = None) -> HealthSnapshot | None:
+def read_health(
+    project_root: Path, *, now: datetime | None = None, _booley_dir: Path | None = None
+) -> HealthSnapshot | None:
     """Read one report, validate its health interpretation, then assess its freshness.
 
     Missing, unreadable, malformed and self-contradictory reports are all
     unavailable: none of them is evidence of health, and each is due for a recheck.
     """
     try:
-        booley_dir = resolve_common_booley_dir(project_root)
-        document = load_report(project_root)
+        booley_dir = (
+            _booley_dir
+            if _booley_dir is not None
+            else BooleyPaths.from_ambient(project_root).common_dir
+        )
+        document = _load_report(booley_dir)
         if document is None:
             return None
         diagnostics = policy.parse_diagnostics(document)
@@ -208,10 +221,10 @@ def read_health(project_root: Path, *, now: datetime | None = None) -> HealthSna
 def due_reason(project_root: Path, *, now: datetime | None = None) -> str | None:
     """Return why an automatic check is due, or None outside a Project/when current."""
     try:
-        resolve_common_booley_dir(project_root)
+        booley_dir = BooleyPaths.from_ambient(project_root).common_dir
     except (FileNotFoundError, OSError):
         return None
-    snapshot = read_health(project_root, now=now)
+    snapshot = read_health(project_root, now=now, _booley_dir=booley_dir)
     return snapshot.due if snapshot is not None else "no automatic Doctor result"
 
 
@@ -254,7 +267,7 @@ def publish_result(
     """
     from booley.runtime import runtime_context
 
-    booley_dir = resolve_common_booley_dir(project_root)
+    booley_dir = BooleyPaths.from_ambient(project_root).common_dir
     assessment = diagnostics.health
     payload = {
         "schema": 1,
@@ -293,7 +306,7 @@ def invalidate(project_root: Path, *, reason: str) -> None:
     in-Sandbox registrar resolves. A run already in flight is covered too: it
     started before this call, so its late result is still due.
     """
-    booley_dir = resolve_common_booley_dir(project_root)
+    booley_dir = BooleyPaths.from_ambient(project_root).common_dir
     document = {"at": run_start_stamp(), "reason": reason}
     atomic_write_text(
         state_dir(booley_dir) / _INVALIDATION_NAME, json.dumps(document) + "\n", mode=_SHARED_MODE
@@ -317,13 +330,14 @@ def consume_changed_snapshot(
     longer hold, and the recheck that is due decides what to announce. An
     ``issues_only`` channel neither reports nor records clean observations.
     """
-    snapshot = read_health(project_root)
-    if snapshot is None or snapshot.due is not None:
+    try:
+        booley_dir = BooleyPaths.from_ambient(project_root).common_dir
+    except (FileNotFoundError, OSError):
         return None
-    if issues_only and snapshot.assessment.clean:
+    snapshot = read_health(project_root, _booley_dir=booley_dir)
+    if snapshot is None or snapshot.due is not None or (issues_only and snapshot.assessment.clean):
         return None
     try:
-        booley_dir = resolve_common_booley_dir(project_root)
         directory = state_dir(booley_dir)
         announcements_path = directory / _ANNOUNCEMENTS_NAME
         with try_state_lock(directory / _ANNOUNCE_LOCK_NAME) as acquired:
