@@ -15,7 +15,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
 from booley.flows.implementation_profiles import DEFAULT_PPA_PROFILE, PPA_PROFILE_CHOICES
 from booley.flows.synth.backends import pipeline as syn_make
@@ -53,7 +53,7 @@ def _project_root(project_root: Path | None = None) -> Path:
 def _synth_result_root(project_root: Path | None = None) -> Path:
     """Return the project-owned standalone synthesis result directory."""
     root = _project_root(project_root)
-    return resolve_checkout_booley_dir(root) / ".runtime" / "syn" / "syn_result"
+    return BooleyPaths.for_checkout(root).checkout_runtime_dir / "syn" / "syn_result"
 
 
 def _resolve_extra_rtl(args: argparse.Namespace, root: Path | None = None) -> list[Path]:

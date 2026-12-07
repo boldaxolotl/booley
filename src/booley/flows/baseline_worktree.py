@@ -35,18 +35,13 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    checkout_runtime_dir,
-    main_booley_dir_of,
-    resolve_checkout_booley_dir,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.booley_dir_parts import (
     BooleyDirClass,
     UnclassifiedBooleyPathError,
     booley_dir_class,
 )
-from booley.core.directories import safe_rmtree
+from booley.core.directories import make_directories, safe_rmtree
 from booley.evidence.acceptance import PairedBaselineMode, PairedProjectBaseline
 from booley.flows import job_resources
 from booley.flows.terminal_progress import announce_unit
@@ -124,7 +119,9 @@ def baseline_worktree(
         dangling = _prepare_baseline_booley_dir(
             project_root, checkout, scratch, export.paired_commit
         )
-        (checkout_runtime_dir(checkout) / "commit-export").touch(exist_ok=True)
+        runtime = BooleyPaths.for_checkout(checkout).checkout_runtime_dir
+        make_directories(runtime)
+        (runtime / "commit-export").touch(exist_ok=True)
         copy_root_fusesoc_ignore(project_root, checkout)
         with job_resources.common_booley_dir_scope(_main_booley_dir(project_root)):
             _run_post_setup(checkout, ref)
@@ -136,7 +133,7 @@ def baseline_worktree(
 
 def _main_booley_dir(project_root: Path) -> Path | None:
     try:
-        return main_booley_dir_of(project_root)
+        return BooleyPaths.for_checkout(project_root).common_dir
     except (OSError, RuntimeError, ValueError):
         return None
 
@@ -260,7 +257,7 @@ def _paired_project_commit(project_worktree: Path, ref: str, message: str) -> st
 
 def _live_checkout_booley_dir(project_root: Path) -> Path | None:
     try:
-        return resolve_checkout_booley_dir(project_root)
+        return BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
         return None
 

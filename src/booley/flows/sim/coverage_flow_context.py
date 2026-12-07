@@ -7,7 +7,7 @@ from pathlib import Path
 
 from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
 from booley.config.project_config import load_test_configuration_field
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import require_dict
 from booley.core.config_paths import resolve_toml
 
@@ -15,7 +15,7 @@ from .coverage_invocation import CoverageProjectContext
 
 
 def coverage_project_context(root: Path) -> CoverageProjectContext:
-    data = resolve_checkout_booley_dir(root)
+    data = BooleyPaths.for_checkout(root).checkout_dir
     config_path = resolve_toml(data)
     config = tomllib.loads(config_path.read_text()) if config_path.exists() else {}
     flows = require_dict(config.get("flows", {}), field="flows")

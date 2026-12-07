@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 from urllib.parse import urlsplit
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
 from booley.evidence.acceptance import PairedProjectBaseline
@@ -317,11 +317,11 @@ class FlowMechanics:
         """
         env = {**os.environ, **self._extra_subprocess_env()}
         try:
-            checkout_dir = resolve_checkout_booley_dir(cwd)
+            paths = BooleyPaths.for_checkout(cwd)
         except (OSError, RuntimeError, ValueError):
             return env, Path(tempfile.gettempdir()) / "booley-python-artifacts"
-        env["BOOLEY_DIR"] = str(checkout_dir)
-        return env, checkout_dir / ".runtime" / "python-artifacts"
+        env["BOOLEY_DIR"] = str(paths.checkout_dir)
+        return env, paths.checkout_runtime_dir / "python-artifacts"
 
     def _execute_local(
         self, cmd: list[str], *, timeout: int | None = None, cwd: Path | None = None
