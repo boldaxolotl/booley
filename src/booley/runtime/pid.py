@@ -138,7 +138,9 @@ def _can_observe_procfs_namespace(identity: ProcessIdentity, proc_root: Path) ->
     if not sys.platform.startswith("linux") and proc_root == Path("/proc"):
         return False
     observer_namespace = _read_self_namespace(proc_root)
-    return observer_namespace is None or observer_namespace == identity.identity_scope
+    if observer_namespace is None:
+        return proc_root != Path("/proc")
+    return observer_namespace == identity.identity_scope
 
 
 def _observe_procfs_process(

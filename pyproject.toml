@@ -290,7 +290,8 @@ filterwarnings = [
     # an all-green coverage shard at shutdown. Booley centralizes sqlite3 in
     # src/booley/runtime/admission_db.py (enforced by tests/test_pytest_configuration.py),
     # closing every connection deterministically in try/finally, which unit tests
-    # verify directly with PytestUnraisableExceptionWarning set to "error".
+    # verify directly with explicit post-exit closure checks and ResourceWarning
+    # and PytestUnraisableExceptionWarning set to "error".
     # The "." stands for the ":" the filter syntax reserves.
     # CPython 3.14 words it "while finalizing database connection".
     "ignore:Exception ignored (in.|while finalizing database connection) <sqlite3.Connection object:pytest.PytestUnraisableExceptionWarning",

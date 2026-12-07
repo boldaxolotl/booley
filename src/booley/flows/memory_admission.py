@@ -228,10 +228,9 @@ def _read_history_and_budget(
     The margin is the memory estimate margin: smaller with a swap allowance,
     :data:`ESTIMATE_MARGIN` when the budget is unavailable.
 
-    An unreadable or foreign history reads as empty (every Job unknown), as
-    ``append_records`` treats it; an uncomputable budget is ``None`` with its
-    reason. *booley_dir* is ``None`` without a resolvable Booley Directory,
-    which has no history.
+    An unreadable or foreign history reads as empty (every Job unknown); an
+    uncomputable budget is ``None`` with its reason. *booley_dir* is ``None``
+    without a resolvable Booley Directory, which has no history.
     """
     records: list[dict[str, Any]] = []
     if booley_dir is not None:

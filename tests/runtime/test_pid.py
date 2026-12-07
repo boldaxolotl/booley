@@ -121,9 +121,13 @@ def test_procfs_cross_namespace_observer_returns_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     if case == "non-linux-default-proc":
+        try:
+            real_ns = str(Path("/proc/self/ns/pid").readlink())
+        except OSError:
+            real_ns = "pid:[10]"
         monkeypatch.setattr(runtime_pid.sys, "platform", "darwin")
         identity = runtime_pid.ProcessIdentity(
-            pid=_NO_SUCH_PID, identity_scope="pid:[10]", start_token=100
+            pid=_NO_SUCH_PID, identity_scope=real_ns, start_token=100
         )
         assert runtime_pid.observe_process(identity).state is runtime_pid.UNKNOWN
         return

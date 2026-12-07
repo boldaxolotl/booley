@@ -105,6 +105,8 @@ def history_revision(booley_dir: Path) -> int:
         meta = admission_db.read_store_meta(conn, db_path)
         if meta is None:
             return 0
+        if "history_revision" not in meta and meta.get("legacy_history_imported") != "1":
+            return 0
         return _parse_history_revision(meta, db_path)
 
 
@@ -211,21 +213,15 @@ def _import_legacy_if_needed(conn: Any, booley_dir: Path, meta: dict[str, str]) 
     if meta.get("legacy_history_imported") == "1":
         return set()
     legacy = history_path(booley_dir)
-    rows: list[tuple[Any, ...]] = []
-    if legacy.exists():
-        try:
-            legacy_records = _load_legacy_records(legacy)
-            rows = [_row_for_record(record) for record in legacy_records]
-        except FileNotFoundError:
-            rows = []
-        except ValueError as exc:
-            kept = keep_unreadable(legacy)
-            logger.warning(
-                "Kept the unreadable Job resource history as %s and started a new one: %s",
-                kept,
-                exc,
-            )
-            rows = []
+    try:
+        legacy_records = _load_legacy_records(legacy)
+        rows = [_row_for_record(record) for record in legacy_records]
+    except ValueError as exc:
+        kept = keep_unreadable(legacy)
+        logger.warning(
+            "Kept the unreadable Job resource history as %s and started a new one: %s", kept, exc
+        )
+        rows = []
     if rows:
         conn.executemany(_INSERT_RECORD_SQL, rows)
     conn.execute(

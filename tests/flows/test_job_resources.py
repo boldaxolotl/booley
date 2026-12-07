@@ -12,7 +12,6 @@ import os
 import sys
 import threading
 import time
-import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1159,15 +1158,19 @@ def _admission_db_file(booley_dir: Path) -> Path:
     return booley_dir / _ADMISSION_DB_REL
 
 
-def _create_foreign_sqlite_db(path: Path) -> None:
+def _create_sqlite_db(path: Path, sql: str = "") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     code = (
         "import sqlite3, sys; "
         "conn = sqlite3.connect(sys.argv[1]); "
-        "conn.execute('CREATE TABLE other (id INTEGER PRIMARY KEY)'); "
+        "conn.executescript(sys.argv[2]); "
         "conn.commit(); conn.close()"
     )
-    run_bounded_child([sys.executable, "-c", code, str(path)], check=True)
+    run_bounded_child([sys.executable, "-c", code, str(path), sql], check=True)
+
+
+def _create_foreign_sqlite_db(path: Path) -> None:
+    _create_sqlite_db(path, "CREATE TABLE other (id INTEGER PRIMARY KEY);")
 
 
 @pytest.mark.parametrize(
@@ -1252,6 +1255,8 @@ def test_legacy_history_imports_idempotently_with_retention_and_expiry(tmp_path)
     assert [r["job"] for r in second_records if r["key"]["target"] == "new"] == ["001", "002"]
 
 
+@pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+@pytest.mark.filterwarnings("error::ResourceWarning")
 def test_admission_db_closes_connections_deterministically(tmp_path):
     resource_history.append_records(tmp_path, [_record("a")])
     db_path = _admission_db_file(tmp_path)
@@ -1259,39 +1264,106 @@ def test_admission_db_closes_connections_deterministically(tmp_path):
 
     from booley.runtime import admission_db
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", pytest.PytestUnraisableExceptionWarning)
-        with admission_db.open_read(db_path) as read_conn:
-            mode = read_conn.execute("PRAGMA journal_mode").fetchone()
-            assert mode is not None and str(mode[0]).lower() == "wal"
-        with pytest.raises(Exception, match="closed database"):
-            read_conn.execute("SELECT 1")
+    with admission_db.open_read(db_path) as read_conn:
+        mode = read_conn.execute("PRAGMA journal_mode").fetchone()
+        assert mode is not None and str(mode[0]).lower() == "wal"
+    with pytest.raises(Exception, match="closed database"):
+        read_conn.execute("SELECT 1")
 
-        with (
-            pytest.raises(RuntimeError, match="read boom"),
-            admission_db.open_read(db_path) as failed_read,
-        ):
-            raise RuntimeError("read boom")
-        with pytest.raises(Exception, match="closed database"):
-            failed_read.execute("SELECT 1")
+    with (
+        pytest.raises(RuntimeError, match="read boom"),
+        admission_db.open_read(db_path) as failed_read,
+    ):
+        raise RuntimeError("read boom")
+    with pytest.raises(Exception, match="closed database"):
+        failed_read.execute("SELECT 1")
 
-        with admission_db.open_write(db_path) as write_conn:
-            assert admission_db.read_store_meta(write_conn, db_path) is not None
-        with pytest.raises(Exception, match="closed database"):
-            write_conn.execute("SELECT 1")
+    with admission_db.open_write(db_path) as write_conn:
+        assert admission_db.read_store_meta(write_conn, db_path) is not None
+    with pytest.raises(Exception, match="closed database"):
+        write_conn.execute("SELECT 1")
 
-        with (
-            pytest.raises(RuntimeError, match="write boom"),
-            admission_db.open_write(db_path) as failed_write,
-        ):
-            failed_write.execute(
-                "UPDATE store_meta SET value = '999' WHERE key = 'history_revision'"
-            )
-            raise RuntimeError("write boom")
-        with pytest.raises(Exception, match="closed database"):
-            failed_write.execute("SELECT 1")
-        assert resource_history.history_revision(tmp_path) == 1
-        gc.collect()
+    with (
+        pytest.raises(RuntimeError, match="write boom"),
+        admission_db.open_write(db_path) as failed_write,
+    ):
+        failed_write.execute("UPDATE store_meta SET value = '999' WHERE key = 'history_revision'")
+        raise RuntimeError("write boom")
+    with pytest.raises(Exception, match="closed database"):
+        failed_write.execute("SELECT 1")
+    assert resource_history.history_revision(tmp_path) == 1
+
+    # Pre-yield setup failure (foreign DB during WAL switch) also closes cleanly.
+    foreign_db = tmp_path / "foreign.db"
+    _create_foreign_sqlite_db(foreign_db)
+    with pytest.raises(ValueError), admission_db.open_write(foreign_db):
+        pass
+
+    del read_conn, failed_read, write_conn, failed_write
+    gc.collect()
+
+
+@pytest.mark.parametrize("bad_peak", [True, float("nan")], ids=["bool-peak", "nan-peak"])
+def test_invalid_typed_legacy_and_new_records_are_rejected(tmp_path, bad_peak):
+    db_path = _admission_db_file(tmp_path)
+    with pytest.raises(ValueError):
+        resource_history.append_records(tmp_path, [{**_record("bad"), "peak_memory_mb": bad_peak}])
+    assert not db_path.exists()
+
+    legacy = resource_history.history_path(tmp_path)
+    legacy.parent.mkdir(parents=True)
+    bad_record = {**_record("bad"), "peak_memory_mb": bad_peak}
+    legacy.write_bytes(
+        json.dumps({"$schema": resource_history.SCHEMA, "records": [bad_record]}).encode("utf-8")
+    )
+    with patch("booley.core.timefmt.compact_utc_now", return_value="20261118T000000Z"):
+        resource_history.append_records(tmp_path, [_record("good")])
+    assert legacy.with_name("history.json.unreadable-20261118T000000Z").is_file()
+    assert [r["key"]["target"] for r in resource_history.load_records(tmp_path)] == ["good"]
+
+
+def test_admission_db_uninitialized_and_version_mismatch_reads(tmp_path):
+    legacy = resource_history.history_path(tmp_path)
+    db_path = _admission_db_file(tmp_path)
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(
+        json.dumps({"$schema": resource_history.SCHEMA, "records": [_record("legacy")]}).encode(
+            "utf-8"
+        )
+    )
+
+    # Empty 0-table DB (e.g. aborted first write) falls back read-only to legacy JSON.
+    _create_sqlite_db(db_path)
+    before_empty = db_path.read_bytes()
+    assert resource_history.history_revision(tmp_path) == 0
+    assert [r["key"]["target"] for r in resource_history.load_records(tmp_path)] == ["legacy"]
+    assert db_path.read_bytes() == before_empty
+
+    # store_meta initialized before resource_history also falls back read-only.
+    db_path.unlink()
+    _create_sqlite_db(
+        db_path,
+        "CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO store_meta (key, value) VALUES ('schema_version', '1');",
+    )
+    assert resource_history.history_revision(tmp_path) == 0
+    assert [r["key"]["target"] for r in resource_history.load_records(tmp_path)] == ["legacy"]
+
+    # Unsupported schema_version raises ValueError on read and write without mutating disk.
+    db_path.unlink()
+    _create_sqlite_db(
+        db_path,
+        "CREATE TABLE store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO store_meta (key, value) VALUES ('schema_version', '99');",
+    )
+    before_bad = db_path.read_bytes()
+    with pytest.raises(ValueError):
+        resource_history.history_revision(tmp_path)
+    with pytest.raises(ValueError):
+        resource_history.load_records(tmp_path)
+    with pytest.raises(ValueError):
+        resource_history.append_records(tmp_path, [_record("x")])
+    assert db_path.read_bytes() == before_bad
 
 
 def test_key_expires_ninety_days_after_its_newest_record(tmp_path):
