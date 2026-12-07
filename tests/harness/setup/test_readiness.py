@@ -46,6 +46,8 @@ def test_doctor_prefers_linked_checkout_project_snapshot(tmp_path, monkeypatch):
     assert audit is not None
     assert audit.booley_dir == checkout_dir.resolve()
     assert audit.booley_toml["project"]["name"] == "ticket"
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    assert audit.common_booley_dir == checkout_dir.resolve()
 
 
 def test_doctor_names_enabled_flags_without_changing_its_verdict(
