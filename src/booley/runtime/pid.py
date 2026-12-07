@@ -127,9 +127,25 @@ def _observe_portable_process(identity: ProcessIdentity) -> ProcessObservation:
     return ProcessObservation(state)
 
 
+def _read_self_namespace(proc_root: Path) -> str | None:
+    try:
+        return str((proc_root / "self" / "ns" / "pid").readlink())
+    except OSError:
+        return None
+
+
+def _can_observe_procfs_namespace(identity: ProcessIdentity, proc_root: Path) -> bool:
+    if not sys.platform.startswith("linux") and proc_root == Path("/proc"):
+        return False
+    observer_namespace = _read_self_namespace(proc_root)
+    return observer_namespace is None or observer_namespace == identity.identity_scope
+
+
 def _observe_procfs_process(
     identity: ProcessIdentity, *, proc_root: Path = Path("/proc")
 ) -> ProcessObservation:
+    if not _can_observe_procfs_namespace(identity, proc_root):
+        return ProcessObservation(UNKNOWN)
     try:
         stat = (proc_root / str(identity.pid) / "stat").read_text(encoding="utf-8")
     except FileNotFoundError:

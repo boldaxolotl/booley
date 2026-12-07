@@ -176,10 +176,15 @@ scripts). Use it to choose `[sandbox].memory`. Each Test Variant of a simulation
 has its own entry (`tests=first+slow`; the default Variant keeps the bare Test
 name), and the seeds of one Variant share it. A synthesis run also has an
 entry for each tool (`sv2v`, `yosys`, `openroad`). Flow runs that `booley doctor`
-starts are not recorded. If the history is not valid JSON or was written by
-another Booley version, the next Job keeps it as
-`.booley/runtime/resources/history.json.unreadable-<time>` and starts a new
-one.
+starts are not recorded. Booley stores the history in
+`.booley/runtime/jobs/slots/admission.db` (a SQLite write-ahead log (WAL)
+database in the Main Booley Directory). If an existing
+`.booley/runtime/resources/history.json` is present when the first Job records
+into that database, Booley imports its records once; if that file is not valid
+JSON or was written by another Booley version, Booley keeps it as
+`.booley/runtime/resources/history.json.unreadable-<time>` instead. If the
+database itself is unreadable, `booley resources` exits with an error and Jobs
+treat the history as unknown and run alone.
 
 ## Agent CLIs (`[agent]`)
 

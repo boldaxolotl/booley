@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from tests.conftest import symlink_or_skip
 from tests.execution_test_support import wait_for
 from tests.path_tool_fake import PathToolFake
 from tests.time_budget import hang_guard_s
@@ -86,6 +87,8 @@ def test_posix_zombie_is_not_alive() -> None:
 
 
 def test_observation_distinguishes_zombie_and_reused_pid(tmp_path: Path) -> None:
+    (tmp_path / "self" / "ns").mkdir(parents=True, exist_ok=True)
+    symlink_or_skip(tmp_path / "self" / "ns" / "pid", "pid:[10]")
     _write_proc_entry(tmp_path, 123, state="S", start_ticks=100, namespace="pid:[10]")
     identity = runtime_pid.capture_process_identity(123, proc_root=tmp_path)
     assert identity == runtime_pid.ProcessIdentity(
@@ -101,6 +104,36 @@ def test_observation_distinguishes_zombie_and_reused_pid(tmp_path: Path) -> None
     (tmp_path / "123" / "ns" / "pid").unlink()
     _write_proc_entry(tmp_path, 123, state="S", start_ticks=101, namespace="pid:[10]")
     assert runtime_pid.observe_process(identity, proc_root=tmp_path).state is runtime_pid.REUSED
+
+    (tmp_path / "123" / "stat").unlink()
+    assert runtime_pid.observe_process(identity, proc_root=tmp_path).state is runtime_pid.DEAD
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("cross-namespace-missing-pid", id="cross-namespace-missing-pid"),
+        pytest.param("cross-namespace-colliding-pid", id="cross-namespace-colliding-pid"),
+        pytest.param("non-linux-default-proc", id="non-linux-default-proc"),
+    ],
+)
+def test_procfs_cross_namespace_observer_returns_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    if case == "non-linux-default-proc":
+        monkeypatch.setattr(runtime_pid.sys, "platform", "darwin")
+        identity = runtime_pid.ProcessIdentity(
+            pid=_NO_SUCH_PID, identity_scope="pid:[10]", start_token=100
+        )
+        assert runtime_pid.observe_process(identity).state is runtime_pid.UNKNOWN
+        return
+
+    (tmp_path / "self" / "ns").mkdir(parents=True, exist_ok=True)
+    symlink_or_skip(tmp_path / "self" / "ns" / "pid", "pid:[20]")
+    if case == "cross-namespace-colliding-pid":
+        _write_proc_entry(tmp_path, 123, state="S", start_ticks=100, namespace="pid:[20]")
+    identity = runtime_pid.ProcessIdentity(pid=123, identity_scope="pid:[10]", start_token=100)
+    assert runtime_pid.observe_process(identity, proc_root=tmp_path).state is runtime_pid.UNKNOWN
 
 
 def _identity_payload(**fields: object) -> dict[str, object]:

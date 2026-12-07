@@ -372,11 +372,12 @@ sources. The MCP server records evidence for each call.
 
 ### Why plain files
 
-Booley keeps all state in files: evidence state as JSON, Job claims, and Job
-records. There is no database or state daemon, so nothing needs installing or
-keeping alive, and any state can be read with `ls` and `cat`. The cost is
-that atomic renames and lock files are the concurrency primitives, and they
-take care to get right.
+Booley keeps most state in plain files: evidence state as JSON, Job claims, and
+Job records. Job Resource History lives in a local SQLite database
+(`.booley/runtime/jobs/slots/admission.db`) in write-ahead log (WAL) mode. There
+is still no database server or state daemon, so nothing needs installing or
+keeping alive. For the plain-file state, the cost is that atomic renames and
+lock files are the concurrency primitives, and they take care to get right.
 
 ## Security & Trust Model
 

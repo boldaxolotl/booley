@@ -467,16 +467,16 @@ def test_other_unraisable_exceptions_still_fail_the_suite() -> None:
 
 
 def test_booley_never_uses_sqlite() -> None:
-    """The SQLite unraisable ignore is safe only while Booley owns no connections."""
-    offenders = [
-        str(path.relative_to(REPOSITORY_ROOT))
+    """Only ``admission_db`` may import ``sqlite3``; it closes every connection explicitly."""
+    offenders = sorted(
+        path.relative_to(REPOSITORY_ROOT).as_posix()
         for root in ("src", "tests")
         for path in (REPOSITORY_ROOT / root).rglob("*.py")
         if not path.is_relative_to(REPOSITORY_ROOT / "tests/goals")  # not run in CI (#3329)
         if re.search(r"^\s*(import|from)\s+sqlite3\b", path.read_text(encoding="utf-8"), re.M)
-    ]
+    )
 
-    assert offenders == []
+    assert offenders == ["src/booley/runtime/admission_db.py"]
 
 
 @pytest.mark.parametrize(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import io
 import json
 import math
@@ -11,6 +12,7 @@ import os
 import sys
 import threading
 import time
+import warnings
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1150,6 +1152,24 @@ def test_history_counts_and_keeps_jobs_not_records(tmp_path):
     assert counted[resource_history.HistoryKey("core", "synth", (), "")] == 1
 
 
+_ADMISSION_DB_REL = Path("runtime/jobs/slots/admission.db")
+
+
+def _admission_db_file(booley_dir: Path) -> Path:
+    return booley_dir / _ADMISSION_DB_REL
+
+
+def _create_foreign_sqlite_db(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    code = (
+        "import sqlite3, sys; "
+        "conn = sqlite3.connect(sys.argv[1]); "
+        "conn.execute('CREATE TABLE other (id INTEGER PRIMARY KEY)'); "
+        "conn.commit(); conn.close()"
+    )
+    run_bounded_child([sys.executable, "-c", code, str(path)], check=True)
+
+
 @pytest.mark.parametrize(
     "unreadable",
     [
@@ -1161,13 +1181,20 @@ def test_history_counts_and_keeps_jobs_not_records(tmp_path):
 )
 def test_unreadable_history_is_kept_aside(tmp_path, caplog, unreadable):
     path = resource_history.history_path(tmp_path)
+    db_path = _admission_db_file(tmp_path)
     path.parent.mkdir(parents=True)
     first = path.with_name("history.json.unreadable-20261118T000000Z")
     second = path.with_name("history.json.unreadable-20261118T000000Z-2")
 
     with patch("booley.core.timefmt.compact_utc_now", return_value="20261118T000000Z"):
         path.write_bytes(unreadable.encode())
+        with pytest.raises(ValueError):
+            resource_history.load_records(tmp_path)
+        assert not db_path.exists()
+        assert path.is_file() and not first.exists()
+
         resource_history.append_records(tmp_path, [_record("a")])
+        assert db_path.is_file()
         assert first.is_file()
         assert first.read_text(encoding="utf-8") == unreadable
         assert str(first) in caplog.text
@@ -1176,13 +1203,95 @@ def test_unreadable_history_is_kept_aside(tmp_path, caplog, unreadable):
         assert not second.exists()
         assert [r["key"]["target"] for r in _history(tmp_path)] == ["a", "b"]
 
+        # Once imported, recreating corrupt legacy JSON does not disturb the SQLite store.
         path.write_bytes((unreadable + "\n").encode())
+        assert [r["key"]["target"] for r in _history(tmp_path)] == ["a", "b"]
         resource_history.append_records(tmp_path, [_record("c")])
 
     assert first.read_text(encoding="utf-8") == unreadable
-    assert second.read_text(encoding="utf-8") == unreadable + "\n"
-    assert str(second) in caplog.text
-    assert [r["key"]["target"] for r in _history(tmp_path)] == ["c"]
+    assert not second.exists()
+    assert [r["key"]["target"] for r in _history(tmp_path)] == ["a", "b", "c"]
+
+
+def test_legacy_history_imports_idempotently_with_retention_and_expiry(tmp_path):
+    legacy = resource_history.history_path(tmp_path)
+    db_path = _admission_db_file(tmp_path)
+    legacy.parent.mkdir(parents=True)
+    stale_at = rfc3339_from_datetime(datetime.now(UTC) - timedelta(days=91))
+    legacy_records = [
+        _record("k", seq=-1),  # missing Job ID sorts older than explicit Job IDs
+        *(_record("k", job=f"{n:03d}", seq=n) for n in range(21)),
+        _record("nullable", peak_memory_mb=None, peak_swap_mb=None, wall_s=None, solo=None),
+        _record("stale", finished_at=stale_at),
+    ]
+    legacy.write_bytes(
+        json.dumps({"$schema": resource_history.SCHEMA, "records": legacy_records}).encode("utf-8")
+    )
+
+    assert len(resource_history.load_records(tmp_path)) == len(legacy_records)
+    assert not db_path.exists()
+    assert resource_history.history_revision(tmp_path) == 0
+    assert not db_path.exists()
+
+    resource_history.append_records(tmp_path, [_record("new", job="001")])
+    assert db_path.is_file()
+    assert legacy.is_file()
+    assert resource_history.history_revision(tmp_path) == 1
+    first_records = resource_history.load_records(tmp_path)
+    assert [r["job"] for r in first_records if r["key"]["target"] == "k"] == [
+        f"{n:03d}" for n in range(1, 21)
+    ]
+    (nullable,) = [r for r in first_records if r["key"]["target"] == "nullable"]
+    assert nullable["peak_memory_mb"] is None and "job" not in nullable
+    assert not any(r["key"]["target"] == "stale" for r in first_records)
+
+    resource_history.append_records(tmp_path, [_record("new", job="002")])
+    assert resource_history.history_revision(tmp_path) == 2
+    second_records = resource_history.load_records(tmp_path)
+    assert sum(1 for r in second_records if r["key"]["target"] == "nullable") == 1
+    assert [r["job"] for r in second_records if r["key"]["target"] == "new"] == ["001", "002"]
+
+
+def test_admission_db_closes_connections_deterministically(tmp_path):
+    resource_history.append_records(tmp_path, [_record("a")])
+    db_path = _admission_db_file(tmp_path)
+    assert db_path.is_file()
+
+    from booley.runtime import admission_db
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pytest.PytestUnraisableExceptionWarning)
+        with admission_db.open_read(db_path) as read_conn:
+            mode = read_conn.execute("PRAGMA journal_mode").fetchone()
+            assert mode is not None and str(mode[0]).lower() == "wal"
+        with pytest.raises(Exception, match="closed database"):
+            read_conn.execute("SELECT 1")
+
+        with (
+            pytest.raises(RuntimeError, match="read boom"),
+            admission_db.open_read(db_path) as failed_read,
+        ):
+            raise RuntimeError("read boom")
+        with pytest.raises(Exception, match="closed database"):
+            failed_read.execute("SELECT 1")
+
+        with admission_db.open_write(db_path) as write_conn:
+            assert admission_db.read_store_meta(write_conn, db_path) is not None
+        with pytest.raises(Exception, match="closed database"):
+            write_conn.execute("SELECT 1")
+
+        with (
+            pytest.raises(RuntimeError, match="write boom"),
+            admission_db.open_write(db_path) as failed_write,
+        ):
+            failed_write.execute(
+                "UPDATE store_meta SET value = '999' WHERE key = 'history_revision'"
+            )
+            raise RuntimeError("write boom")
+        with pytest.raises(Exception, match="closed database"):
+            failed_write.execute("SELECT 1")
+        assert resource_history.history_revision(tmp_path) == 1
+        gc.collect()
 
 
 def test_key_expires_ninety_days_after_its_newest_record(tmp_path):
@@ -1214,7 +1323,8 @@ def test_history_is_ignored_by_git(tmp_path):
     booley_dir.mkdir()
     (booley_dir / ".gitignore").write_text(PROJECT_GITIGNORE)
     resource_history.append_records(booley_dir, [_record("x")])
-    path = resource_history.history_path(booley_dir)
+    path = _admission_db_file(booley_dir)
+    assert path.is_file()
     run_bounded_child(["git", "-C", str(tmp_path), "check-ignore", "-q", str(path)], check=True)
 
 
@@ -1287,14 +1397,42 @@ def test_report_handles_empty_unreadable_and_unmeasured_history(tmp_path, capsys
     from booley.harness import resources_cli
 
     args = type("Args", (), {"json": False})()
+    db_path = _admission_db_file(tmp_path)
     assert resources_cli.run(args, tmp_path) == 0
     assert "No Job resource history yet" in capsys.readouterr().out
+    assert not db_path.exists()
 
     resource_history.append_records(tmp_path, [_record("core")])
     assert resources_cli.run(args, tmp_path) == 0
     assert "peak memory unmeasured; wall unmeasured" in capsys.readouterr().out
 
-    resource_history.history_path(tmp_path).write_text("not json", encoding="utf-8")
+    # Corrupt bytes translate to ValueError (never sqlite3.Error) and exit 2.
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    for sidecar in (Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        sidecar.unlink(missing_ok=True)
+    db_path.write_bytes(b"not a sqlite database")
+    with pytest.raises(ValueError):
+        resource_history.load_records(tmp_path)
+    assert resources_cli.run(args, tmp_path) == 2
+    assert "cannot read the Job resource history" in capsys.readouterr().err
+
+    # Foreign SQLite DB fails without mutating its tables or journal mode.
+    db_path.unlink()
+    _create_foreign_sqlite_db(db_path)
+    before = db_path.read_bytes()
+    with pytest.raises(ValueError):
+        resource_history.load_records(tmp_path)
+    with pytest.raises(ValueError):
+        resource_history.append_records(tmp_path, [_record("core")])
+    assert db_path.read_bytes() == before
+    assert resources_cli.run(args, tmp_path) == 2
+    assert "cannot read the Job resource history" in capsys.readouterr().err
+
+    # Unopenable path (directory) translates to OSError and exit 2.
+    db_path.unlink()
+    db_path.mkdir()
+    with pytest.raises(OSError):
+        resource_history.load_records(tmp_path)
     assert resources_cli.run(args, tmp_path) == 2
     assert "cannot read the Job resource history" in capsys.readouterr().err
 
