@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, ClassVar, TypeVar
 
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.prepared_invocation import PreparedInvocation
-from booley.runtime import job_slots, oom_priority
+from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON, host_oom_kill_explanation
 from booley.runtime.job_records import proc_cmdline
 
@@ -78,9 +78,7 @@ class CampaignClaims:
             job=admission.work_item_label(target, tests),
         )
         try:
-            # Entered last, so ranking stops before the claim is released.
-            with oom_priority.job_oom_priority(store, token):
-                yield
+            yield
         finally:
             store.release(token)
 
