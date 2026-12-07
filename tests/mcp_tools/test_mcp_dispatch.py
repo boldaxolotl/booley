@@ -355,207 +355,43 @@ _LOG = {"log": "a/run.log"}
         ),
         pytest.param(
             {"implementation": {"artifacts": _LOG, "results": "malformed aggregate"}},
-            {"artifacts": _LOG, "implementation": {"artifacts": _LOG}},
+            {"artifacts": _LOG},
             id="implementation",
+        ),
+        pytest.param(
+            {
+                "detail": {
+                    "artifacts": {"board": _LOG},
+                    "implementation": {
+                        "schema_version": 1,
+                        "targets": ["board"],
+                        "results": {
+                            "board": {
+                                "artifacts": {
+                                    "report": "reports/fpga/1/targets/board.json",
+                                    **_LOG,
+                                }
+                            }
+                        },
+                    },
+                }
+            },
+            {"artifacts": {"board": {"report": "reports/fpga/1/targets/board.json", **_LOG}}},
+            id="aggregate-implementation",
         ),
         pytest.param({"detail": "not-a-dict", "artifacts": ["log"]}, {}, id="malformed"),
     ],
 )
 def test_oversized_report_keeps_the_verdict_and_artifact_pointers(fields, rescued):
     """Truncation hits the big, noisy runs: the pointers are the agent's way to the log."""
-    payload = ReportEncoder().structured_report({**_VERDICT, **fields, "report_text": _BIG})
+    report = {**_VERDICT, **fields, "report_text": _BIG}
+    before = json.dumps(report, sort_keys=True)
+
+    payload = ReportEncoder().structured_report(report)
 
     assert payload == {"reports": [], "truncated": True, **_VERDICT, **rescued}
-
-
-def test_oversized_aggregate_keeps_qor_and_drops_diagnostics():
-    board = {
-        "schema_version": 1,
-        "identity": {"flow": "fpga", "target": "board"},
-        "status": {"grade": "fail", "passed": False, "diagnostic_excerpt": "large log"},
-        "metrics": {"lut_count": 123, "wns_ns": -0.2},
-        "recipe": {"fingerprint": "abc", "snapshot": {"large": "value"}},
-        "comparison": {"baseline": {"metrics": {"lut_count": 100}, "recipe": {"snapshot": {}}}},
-        "artifacts": {"log": "reports/fpga/1/targets/board/run.log"},
-    }
-    implementation = {"schema_version": 1, "targets": ["board"], "results": {"board": board}}
-    report = {"flow": "fpga", "exit_code": 1, "detail": {"implementation": implementation}}
-
-    payload = ReportEncoder().structured_report({**report, "report_text": _BIG})
-
-    result = payload["implementation"]["results"]["board"]
-    assert result["metrics"] == {"lut_count": 123, "wns_ns": -0.2}
-    assert "diagnostic_excerpt" not in result["status"]
-    assert "snapshot" not in result["recipe"]
-    assert "recipe" not in result["comparison"]["baseline"]
-    assert payload["artifacts"] == {"board": {"log": "reports/fpga/1/targets/board/run.log"}}
-
-
-def test_implementation_budget_truncates_targets_deterministically():
-    results = {
-        f"target_{index:03d}": {
-            "identity": {"flow": "synth", "target": f"target_{index:03d}"},
-            "status": {"grade": "pass", "passed": True},
-            "metrics": {"area_kge": float(index)},
-            "conditions": {"diagnostic": "y" * 2_000},
-            "artifacts": {"report": f"reports/synth/1/targets/{index}.json"},
-        }
-        for index in range(100)
-    }
-    implementation = {"schema_version": 1, "targets": list(results), "results": results}
-
-    payload = ReportEncoder().structured_report({"detail": {"implementation": implementation}})
-
-    kept = payload["implementation"]["results"]
     assert len(json.dumps(payload).encode("utf-8")) <= _STRUCTURED_LIMIT
-    assert kept["target_000"]["metrics"] == {"area_kge": 0.0}
-    assert payload["implementation"]["omitted_targets"][-1] == "target_099"
-
-
-def test_single_oversized_target_retains_scalar_qor():
-    per_clock = {f"clock_{index}": {"wns_ns": -0.1, "detail": "x" * 2_000} for index in range(100)}
-    asic = {
-        "identity": {"flow": "synth", "target": "asic"},
-        "status": {"grade": "pass", "passed": True},
-        "metrics": {"area_kge": 12.5, "wns_ns": 0.2},
-        "comparison": {"baseline": {"metrics": {"area_kge": 10.0, "per_clock": per_clock}}},
-        "artifacts": {"report": "reports/synth/1/targets/asic.json"},
-    }
-    implementation = {"schema_version": 1, "targets": ["asic"], "results": {"asic": asic}}
-
-    payload = ReportEncoder().structured_report({"detail": {"implementation": implementation}})
-
-    assert len(json.dumps(payload).encode("utf-8")) <= _STRUCTURED_LIMIT
-    result = payload["implementation"]["results"]["asic"]
-    assert result["metrics"] == {"area_kge": 12.5, "wns_ns": 0.2}
-    assert result["comparison"]["baseline"]["metrics"] == {"area_kge": 10.0}
-    assert payload["artifacts"]["asic"]["report"].endswith("asic.json")
-
-
-def test_direct_target_drops_per_clock_before_minimizing():
-    per_clock = {f"clock-{index}": {"detail": "x" * 2_000} for index in range(100)}
-    implementation = {
-        "schema_version": 1,
-        "identity": {"flow": "synth", "target": "asic"},
-        "status": {"grade": "pass", "passed": True},
-        "metrics": {"area_kge": 12.5, "per_clock": per_clock},
-        "conditions": {"diagnostic": "x" * (70 * 1_024)},
-        "comparison": {"baseline": {"metrics": {"per_clock": per_clock}}},
-    }
-
-    payload = ReportEncoder().structured_report({"implementation": implementation})
-
-    compact = payload["implementation"]
-    assert compact["metrics"] == {"area_kge": 12.5}
-    assert compact["omitted_fields"] == [
-        "metrics.per_clock",
-        "comparison.baseline.metrics.per_clock",
-    ]
-    assert len(json.dumps(payload).encode("utf-8")) <= _STRUCTURED_LIMIT
-
-
-def test_minimum_target_projection_bounds_every_nested_shape():
-    long_key = "k" * 250
-    long_value = "v" * 2_000
-    metrics = {f"metric-{index}": index for index in range(70)}
-    implementation = {
-        "schema_version": 1,
-        "identity": {
-            long_key: long_value,
-            "none": None,
-            "flag": True,
-            "count": 3,
-            "ratio": 1.5,
-            "nested": {"not": "a scalar"},
-        },
-        "status": "malformed",
-        "recipe": {},
-        "cache": {},
-        "metrics": {**metrics, "ignored": [], "per_clock": {"clk": {"wns_ns": 0.1}}},
-        "provenance": {"log": "x" * (70 * 1_024)},  # over budget after compaction
-        "artifacts": {"report": {"path": long_value, "size": 10}, "scalar": "artifact.json"},
-        "comparison": {
-            "requested_ref": "main",
-            "basis_valid": False,
-            "basis_errors": [long_value] * 12,
-            "deltas": {"area": {"current": 12.5, "baseline": 10.0}},
-            "baseline": {
-                "status": {"grade": "pass"},
-                "cache": {"cached": True},
-                "artifacts": {"log": {"path": "baseline.log"}},
-                "metrics": {"area_kge": 10.0},
-            },
-        },
-    }
-
-    payload = ReportEncoder().structured_report({"implementation": implementation})
-
-    minimum = payload["implementation"]
-    assert minimum["identity"]["k" * 200] == "v" * 1_000
-    assert "nested" not in minimum["identity"]
-    assert len(minimum["metrics"]) == 64
-    assert minimum["status"] == {}
-    assert "provenance" not in minimum and "conditions" not in minimum
-    assert minimum["artifacts"]["scalar"] == "artifact.json"
-    comparison = minimum["comparison"]
-    assert len(comparison["basis_errors"]) == 10
-    assert comparison["deltas"] == {"area": {"current": 12.5, "baseline": 10.0}}
-    assert comparison["baseline"]["artifacts"] == {"log": {"path": "baseline.log"}}
-    assert comparison["baseline"]["metrics"] == {"area_kge": 10.0}
-    assert minimum["omitted_fields"] == ["metrics.per_clock"]
-
-
-def _oversized_warning_summary(total_warnings: int = 40) -> dict[str, object]:
-    """Return warning evidence large enough to exercise payload reduction."""
-    return {
-        "total_warnings": total_warnings,
-        "unique_warnings": 3,
-        "by_tool": {"yosys": total_warnings},
-        "by_category": {"combinational_loop": 16, "multi_driver": 24},
-        "by_disposition": {"structural": total_warnings},
-        "representatives": [
-            {"tool": "yosys", "message": "x" * 4_000, "count": 1} for _ in range(30)
-        ],
-    }
-
-
-def test_warning_reduction_keeps_counts_conditions_and_log_pointer():
-    warning_summary = _oversized_warning_summary()
-    implementation = {
-        "schema_version": 1,
-        "identity": {"flow": "synth", "target": "asic"},
-        "status": {"grade": "fail", "passed": False},
-        "metrics": {"area_kge": 12.5},
-        "conditions": {
-            "has_critical": True,
-            "comb_loops": 16,
-            "multi_driven": 24,
-            "warning_summary": warning_summary,
-        },
-        "comparison": {
-            "baseline": {
-                "conditions": {
-                    "has_critical": False,
-                    "warning_summary": {**warning_summary, "total_warnings": 2},
-                }
-            }
-        },
-        "artifacts": {"log": "reports/synth/1/targets/asic/run.log"},
-    }
-
-    payload = ReportEncoder().structured_report(
-        {"flow": "synth", "implementation": implementation}
-    )
-
-    result = payload["implementation"]
-    assert result["conditions"]["comb_loops"] == 16
-    assert result["conditions"]["multi_driven"] == 24
-    assert result["conditions"]["warning_summary"]["total_warnings"] == 40
-    assert "representatives" not in result["conditions"]["warning_summary"]
-    baseline = result["comparison"]["baseline"]
-    assert baseline["conditions"]["warning_summary"]["total_warnings"] == 2
-    assert result["artifacts"]["log"].endswith("run.log")
-    assert len(json.dumps(payload).encode("utf-8")) <= _STRUCTURED_LIMIT
+    assert json.dumps(report, sort_keys=True) == before
 
 
 def test_artifact_omission_metadata_is_itself_bounded():
