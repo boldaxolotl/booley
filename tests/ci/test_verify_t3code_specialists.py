@@ -55,7 +55,7 @@ def _standalone_schemas(all_ok: bool) -> dict[str, Any]:
     ("case", "expected_failures", "expected_gap_ids"),
     [
         pytest.param(
-            "t3-0.1.11-gaps",
+            "pinned-t3-gaps",
             [],
             {
                 "local_thread_link",
@@ -63,7 +63,7 @@ def _standalone_schemas(all_ok: bool) -> dict[str, Any]:
                 "standalone_mcp_auth",
                 "structured_output_schema",
             },
-            id="t3-0.1.11-gaps",
+            id="pinned-t3-gaps",
         ),
         pytest.param("all-supported", [], set(), id="all-supported"),
         pytest.param(
@@ -481,15 +481,15 @@ def test_render_markdown_summary() -> None:
     ac2 = {"criterion": "AC2", "baseline_failures": [], "gaps": []}
     ac3 = {"criterion": "AC3", "baseline_failures": [], "gaps": []}
     ac4 = {"criterion": "AC4", "baseline_failures": [], "gaps": []}
-    report = mod.build_report("0.1.11", ac1, ac2, ac3, ac4)
+    report = mod.build_report("0.0.0-test", ac1, ac2, ac3, ac4)
     assert mod.exit_code_for_report(report, strict=False) == 0
     assert mod.exit_code_for_report(report, strict=True) == 1
     failing = mod.build_report(
-        "0.1.11", {**ac1, "baseline_failures": ["missing runId"]}, ac2, ac3, ac4
+        "0.0.0-test", {**ac1, "baseline_failures": ["missing runId"]}, ac2, ac3, ac4
     )
     assert mod.exit_code_for_report(failing, strict=False) == 1
     markdown = mod.render_markdown_summary(report)
-    assert "0.1.11" in markdown and "#6877" in markdown
+    assert "0.0.0-test" in markdown and "#6877" in markdown
     assert "AC1" in markdown and "AC4" in markdown
     assert "trailing_sentinel=PRESERVED" in markdown
     assert "Add --output-schema / outputSchema support" in markdown
