@@ -15,7 +15,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from booley.core import docker_cli
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import (
     BoundaryError,
     is_str_list,
@@ -490,7 +490,7 @@ def _expected_wheel_source_fingerprint() -> str | None:
 
 
 def _direct_booley_dir(project_root: Path) -> Path:
-    return resolve_checkout_booley_dir(project_root)
+    return BooleyPaths.for_checkout(project_root).checkout_dir
 
 
 def _sandbox_config(project_root: Path) -> dict[str, object]:

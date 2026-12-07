@@ -9,7 +9,7 @@ from functools import cache
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import require_dict, require_list, require_str_value
 from booley.core.config_paths import resolve_toml
 
@@ -80,7 +80,7 @@ def protected_input_declarations(
 ) -> tuple[str, ...]:
     """Read the selected checkout's effective config, without process-global memoization."""
     try:
-        selected = booley_dir or resolve_checkout_booley_dir(worktree)
+        selected = booley_dir or BooleyPaths.for_checkout(worktree).checkout_dir
     except FileNotFoundError:
         return ()
     path = resolve_toml(selected)
