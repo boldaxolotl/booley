@@ -262,6 +262,15 @@ def _stub_resume_target(monkeypatch: pytest.MonkeyPatch, manifest) -> None:
     )
 
 
+def _publish_checkpoint(store: SimulationRecordStore, manifest, checkout_root: Path) -> Path:
+    from booley.flows.sim.record import SimulationCheckpointWriter
+
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=checkout_root
+    ).publish_initial()
+    return store.root.parent / "simulation.json"
+
+
 @pytest.mark.parametrize("defect", ["ancestor_symlink", "final_symlink"])
 def test_resume_rejects_linked_manifest_paths_without_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
@@ -269,18 +278,19 @@ def test_resume_rejects_linked_manifest_paths_without_writes(
     manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
     real = SimulationRecordStore(tmp_path / "real/000001/targets/sim/record")
     real.publish_manifest(manifest)
-    view = tmp_path / "view/000001/targets/sim/record"
+    real_sim = _publish_checkpoint(real, manifest, tmp_path / "source")
+    view = tmp_path / "view/000001/targets/sim"
     if defect == "ancestor_symlink":
         (tmp_path / "view").mkdir()
         (tmp_path / "view/000001").symlink_to(real.root.parents[2], target_is_directory=True)
     else:
         view.mkdir(parents=True)
-        (view / "manifest.json").symlink_to(real.manifest_path)
+        (view / "simulation.json").symlink_to(real_sim)
     _stub_resume_target(monkeypatch, manifest)
     before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*"))
 
     with pytest.raises(SimulationRecordIntegrityError, match=r"regular|link"):
-        validate_resume_manifest(view / "manifest.json", project_root=tmp_path / "source")
+        validate_resume_manifest(view / "simulation.json", project_root=tmp_path / "source")
 
     assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*")) == before
 
@@ -289,17 +299,18 @@ def test_resume_rejects_linked_manifest_paths_without_writes(
 def test_resume_validation_discards_a_staged_link_of_the_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A kill between link and unlink leaves the manifest whole with a second link."""
+    """A kill between link and unlink leaves simulation.json whole with a second link."""
     manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
     published = SimulationRecordStore(tmp_path / "reports/000001/targets/sim/record")
     published.publish_manifest(manifest)
-    staged = published.manifest_path.with_name(".manifest.json.x.booley-staged")
-    os.link(published.manifest_path, staged)
+    sim_json = _publish_checkpoint(published, manifest, tmp_path)
+    staged = sim_json.with_name(".simulation.json.x.booley-staged")
+    os.link(sim_json, staged)
     _stub_resume_target(monkeypatch, manifest)
 
-    validated = validate_resume_manifest(published.manifest_path, project_root=tmp_path)
+    validated = validate_resume_manifest(sim_json, project_root=tmp_path)
 
-    assert validated.path == published.manifest_path
+    assert validated.path == sim_json
     assert not staged.exists()
 
 
@@ -310,9 +321,10 @@ def test_validated_resume_manifest_names_its_record_origin_and_report_root(
     record = tmp_path / "reports/sim/7/targets/sim/record"
     published = SimulationRecordStore(record)
     published.publish_manifest(manifest)
+    sim_json = _publish_checkpoint(published, manifest, tmp_path)
     _stub_resume_target(monkeypatch, manifest)
 
-    validated = validate_resume_manifest(published.manifest_path, project_root=tmp_path)
+    validated = validate_resume_manifest(sim_json, project_root=tmp_path)
 
     assert validated.record_directory == record
     assert validated.origin_invocation == tmp_path / "reports/sim/7"
@@ -384,6 +396,7 @@ def _publish_stale_candidate_manifest(tmp_path: Path, revision: str) -> Simulati
     manifest = finalize_manifest(document)
     store = SimulationRecordStore(tmp_path / "000001" / "targets" / "sim" / "record")
     store.publish_manifest(manifest)
+    _publish_checkpoint(store, manifest, tmp_path)
     return store
 
 
@@ -403,7 +416,9 @@ def test_resume_rejects_stale_candidate_revision_with_source_equal(
     monkeypatch.setattr(TargetCatalog, "build", lambda _root: Catalog())
 
     flow = SimulateFlow()
-    flow._args = SimpleNamespace(resume_from=store.manifest_path, work_dir=root, coverage=False)
+    flow._args = SimpleNamespace(
+        resume_from=store.root.parent / "simulation.json", work_dir=root, coverage=False
+    )
 
     outcome = flow.prepare_simulation_endpoint()
 
@@ -652,16 +667,13 @@ def test_image_alias_resume_returns_canonical_manifest(project_alias, monkeypatc
     manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
     store = SimulationRecordStore(root / "sim/1/targets/sim/record")
     store.publish_manifest(manifest)
+    sim_json = _publish_checkpoint(store, manifest, root)
     _stub_resume_target(monkeypatch, manifest)
-    validated = validate_resume_manifest(
-        alias / store.manifest_path.relative_to(root), project_root=root
-    )
-    assert validated.candidate.path == store.manifest_path
+    validated = validate_resume_manifest(alias / sim_json.relative_to(root), project_root=root)
+    assert validated.candidate.path == sim_json
     (root / "linked").symlink_to(root, target_is_directory=True)
     with pytest.raises(SimulationRecordIntegrityError, match=r"link|regular"):
-        validate_resume_manifest(
-            alias / "linked" / store.manifest_path.relative_to(root), project_root=root
-        )
+        validate_resume_manifest(alias / "linked" / sim_json.relative_to(root), project_root=root)
 
 
 def test_finalize_manifest_writes_the_planned_fingerprints() -> None:

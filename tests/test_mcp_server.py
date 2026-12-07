@@ -1289,8 +1289,8 @@ def test_cycle_card_fits_exact_stream_boundary_until_completion_append(
         outcome_stub,
     )
 
-    manifest = Path("/manifest.json")
-    pointer_bytes = len(f"  manifest: {manifest.resolve()}\n".encode())
+    manifest = Path("/sim/record/manifest.json")
+    pointer_bytes = len(f"  manifest: {Path('/sim/simulation.json').resolve()}\n".encode())
     budget = 4000 + pointer_bytes
     monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", str(budget))
     monkeypatch.setenv("BOOLEY_MCP_MAX_STDERR_BYTES", str(budget))

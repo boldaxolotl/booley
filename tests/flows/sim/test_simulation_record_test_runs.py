@@ -185,7 +185,9 @@ def test_interrupted_simulation_record_resumes_with_byte_identical_test_runs(
 ):
     """Resume re-plans from the manifest's own Test Runs: no seed is drawn again."""
     reports, manifest, executions = _interrupted(tmp_path, monkeypatch, fields)
-    published = json.loads(manifest.read_bytes())
+    record_manifest = manifest.parent / "record" / "manifest.json"
+    record_bytes = record_manifest.read_bytes()
+    published = json.loads(manifest.read_bytes())["checkpoint"]
     recorded = [item["test_runs"] for item in published["work_items"]]
     seeds = [run["seed"] for runs in recorded for run in runs]
     assert all(isinstance(seed, int) and seed >= 1 for seed in seeds)
@@ -200,7 +202,10 @@ def test_interrupted_simulation_record_resumes_with_byte_identical_test_runs(
     # The resume compares its re-planned manifest with the recorded one before it executes:
     # a Test Run drawn again would be refused as a mismatch, with no second execution.
     assert len(executions) == 2, "resume must reach execution, not a mismatch refusal"
-    assert json.loads(manifest.read_bytes()) == published
+    assert record_manifest.read_bytes() == record_bytes
+    assert [
+        item["test_runs"] for item in json.loads(manifest.read_bytes())["checkpoint"]["work_items"]
+    ] == recorded
 
 
 def _interrupted(root, monkeypatch, fields):

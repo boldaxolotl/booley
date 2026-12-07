@@ -402,6 +402,7 @@ def test_unreadable_coverage_record_produces_no_metrics(
 
 
 def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) -> None:
+    from booley.flows.sim.acceptance import publish_simulation_record_projections
     from booley.flows.sim.metrics import simulation_flow_metrics
     from booley.flows.sim.record import SimulationRecordOutcomeView
 
@@ -429,6 +430,12 @@ def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) 
     document["observations"][1]["detail"]["retired_member"] = {"kept": True}
     path.chmod(0o600)
     path.write_bytes(canonical_json_bytes(document))
+    sim_json = invocation / "targets/sim_0/simulation.json"
+    cp_doc = json.loads(sim_json.read_text(encoding="utf-8"))
+    cp_obs = cp_doc["checkpoint"]["work_items"][0]["result"]["observations"][1]["detail"]
+    cp_obs["reason"] = "coverage simulation timeout"
+    cp_obs["retired_member"] = {"kept": True}
+    sim_json.write_bytes(canonical_json_bytes(cp_doc))
 
     stored = record.run(
         NewSimulationRecordRunRequest(
@@ -441,6 +448,7 @@ def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) 
             admission=_admission(),
         )
     )
+    publish_simulation_record_projections((stored,))
 
     assert stored.complete is True
     assert stored.aggregate_grade == first.aggregate_grade
@@ -459,3 +467,45 @@ def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) 
     assert simulation_flow_metrics(stored).counted_items == {
         "tests_failed": ["wrap: coverage simulation timeout"]
     }
+
+
+def test_coverage_metrics_authenticate_against_completed_sibling_simulation_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.flows.metric_declarations import MetricsUnavailableError
+    from booley.flows.sim.metrics import coverage_record_path, simulation_flow_metrics
+
+    outcome, _ = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution(cycles=40))
+    target_dir = coverage_record_path(outcome).parent
+    sim_json = target_dir / "simulation.json"
+    manifest_path = target_dir / "record" / "manifest.json"
+
+    # Succeeds without legacy record/manifest.json when sibling simulation.json is complete.
+    manifest_raw = manifest_path.read_bytes()
+    manifest_path.unlink()
+    try:
+        assert simulation_flow_metrics(outcome).plain["toggle_coverage"] == 200 / 3
+    finally:
+        manifest_path.write_bytes(manifest_raw)
+
+    # Rejects incomplete sibling simulation.json.
+    sim_raw = sim_json.read_bytes()
+    incomplete = json.loads(sim_raw)
+    incomplete["complete"] = False
+    sim_json.write_bytes(canonical_json_bytes(incomplete))
+    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
+        simulation_flow_metrics(outcome)
+
+    # Rejects tampered checkpoint evidence in sibling simulation.json.
+    tampered = json.loads(sim_raw)
+    tampered["checkpoint"]["work_items"][0]["result"]["evidence"][0]["sha256"] = (
+        "sha256:" + "0" * 64
+    )
+    sim_json.write_bytes(canonical_json_bytes(tampered))
+    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
+        simulation_flow_metrics(outcome)
+
+    # Rejects missing sibling simulation.json.
+    sim_json.unlink()
+    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
+        simulation_flow_metrics(outcome)

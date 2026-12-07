@@ -127,8 +127,8 @@ class SimArguments(BuiltinArguments):
             "--resume-from",
             type=Path,
             default=None,
-            metavar="MANIFEST",
-            help="Resume one exact Simulation Record manifest.json",
+            metavar="SIMULATION_JSON",
+            help="Resume one exact Simulation Record simulation.json",
         )
         if not feature_enabled(_VERBOSE_REMOVAL, features):
             parser.add_argument(

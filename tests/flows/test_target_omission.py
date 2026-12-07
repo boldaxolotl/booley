@@ -281,7 +281,8 @@ def test_omitted_target_with_resume_is_accepted(entry, project, monkeypatch):
     validated = SimpleNamespace(
         target_handles=(handle,),
         manifest=manifest,
-        path=project / "manifest.json",
+        path=project / "simulation.json",
+        record_directory=project / "record",
         candidate=SimpleNamespace(manifest=manifest),
     )
     # The authenticated manifest boundary already owns an exact Target. Stub
