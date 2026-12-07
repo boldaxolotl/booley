@@ -346,7 +346,7 @@ def _scenario(
     monkeypatch.setenv("BOOLEY_RUNTIME_EXECUTION_ID", "a" * 32)
     monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
     monkeypatch.delenv(job_slots.INHERITED_SLOT_ENV, raising=False)
-    monkeypatch.setattr(endpoint_admission, "resolve_common_booley_dir", lambda: booley_dir)
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
     prepared = (
         None
         if flow_requests is None

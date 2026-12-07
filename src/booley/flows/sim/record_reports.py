@@ -13,7 +13,7 @@ from urllib.parse import quote, unquote
 
 from booley.bwave import view_url, waveform_store
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import DOCTOR_TMP_DIR, JOB_LOGS_DIR_NAME, BooleyLayoutError
 from booley.core.boundary import as_str, require_dict, require_list
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -62,7 +62,7 @@ def write_compatibility_projection(
 def simulation_booley_dir(project_root: Path) -> Path | None:
     """Return the checkout's Booley Directory, or ``None`` without one."""
     try:
-        return resolve_checkout_booley_dir(project_root)
+        return BooleyPaths.for_checkout(project_root).checkout_dir
     except (FileNotFoundError, BooleyLayoutError, SourceCheckoutProjectError):
         return None
 
