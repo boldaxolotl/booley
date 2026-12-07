@@ -14,7 +14,6 @@ from urllib.parse import quote, unquote
 from booley.bwave import view_url, waveform_store
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_dir import resolve_checkout_booley_dir
-from booley.core.booley_dir_parts import RETIRED_GOALS_DIR
 from booley.core.booley_layout import DOCTOR_TMP_DIR, JOB_LOGS_DIR_NAME, BooleyLayoutError
 from booley.core.boundary import as_str, require_dict, require_list
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -68,9 +67,8 @@ def simulation_booley_dir(project_root: Path) -> Path | None:
         return None
 
 
-# Booley Directory children whose ``<id>/.runtime`` holds Flow reports for agent runs:
-# in-Sandbox MCP sessions and the Goal Record directories an earlier version left behind.
-_RUNTIME_OWNER_DIRS = frozenset({JOB_LOGS_DIR_NAME, RETIRED_GOALS_DIR})
+# Booley Directory children whose ``<id>/.runtime`` holds Flow reports for in-Sandbox MCP sessions.
+_RUNTIME_OWNER_DIRS = frozenset({JOB_LOGS_DIR_NAME})
 
 
 def invocation_booley_dir(root: Path) -> Path | None:
@@ -78,7 +76,7 @@ def invocation_booley_dir(root: Path) -> Path | None:
 
     *root* is ``<reports_root>/sim/<N>``. The reports root is
     ``<entry>/flow-reports``, ``<entry>/.runtime/flow-reports``, deep Doctor's
-    ``<entry>/tmp/doctor/flow-reports``, or a per-run runtime root
+    ``<entry>/tmp/doctor/flow-reports``, or a per-session runtime root
     ``<entry>/<owner>/<id>/.runtime/flow-reports`` (see :data:`_RUNTIME_OWNER_DIRS`);
     the candidate counts only when it is the configured Booley Directory of the
     checkout containing it. Custom report roots return ``None``.

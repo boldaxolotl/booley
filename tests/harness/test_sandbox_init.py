@@ -303,25 +303,6 @@ def test_sandbox_init_check_only_writes_nothing(
     assert not (project / ".vscode").exists()
 
 
-@pytest.mark.parametrize("leftover", ["directory", "selection"])
-def test_sandbox_init_refuses_a_0_3_leftover(
-    project: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    leftover: str,
-) -> None:
-    if leftover == "directory":
-        (project / ".booley").rename(project / ".booley_project")
-    else:
-        monkeypatch.setenv("BOOLEY_DIR", str(project / "old" / ".booley_project"))
-    before = _repository_state(project)
-
-    assert _booley_init(project, monkeypatch) == 2
-
-    assert "upgrade through Booley 0.4.x" in capsys.readouterr().out
-    assert _repository_state(project) == before
-
-
 def test_sandbox_init_reports_unreadable_agent_settings(
     project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

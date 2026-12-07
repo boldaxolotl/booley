@@ -56,9 +56,6 @@ class TestDirectoryResolution:
         assert ws.mutant_logs_dir(tmp_path) == root / "mutant_logs"
         assert ws.baseline_log_path(tmp_path) == root / "baseline.log"
 
-    def test_legacy_runtime_dir(self, tmp_path: Path):
-        assert ws.legacy_runtime_dir(tmp_path) == tmp_path / "mutation_tester"
-
     def test_variant_build_dir_rejects_zero_index(self, tmp_path: Path):
         with pytest.raises(ValueError):
             ws.variant_build_dir(0, tmp_path)

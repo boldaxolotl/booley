@@ -256,7 +256,7 @@ class TestSourceCheckoutRefusal:
             resolve_booley_dir()
 
     def test_source_checkout_guard_precedes_unrelated_ancestor_layout(self, tmp_path):
-        (tmp_path / ".booley_project").mkdir()
+        write_config(tmp_path, '[project]\ndir = "state"\n')
         source = tmp_path / "framework"
         init_repo(source)
         (source / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
@@ -592,74 +592,32 @@ def _assert_symlink_refusal(message: str, entry: Path, target: Path) -> None:
         assert expected in message
 
 
-@pytest.mark.parametrize(
-    "leftover",
-    [
-        "ancestor-cache",
-        "beside-current",
-        "environment",
-        "selection",
-        "journal",
-        "env-override-directory",
-        "env-override-journal",
-    ],
-)
-def test_a_0_3_leftover_refuses_resolution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leftover: str
+def test_pre_0_5_layout_artifacts_do_not_block_current_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Pre-0.5 layout leftovers do not block resolving a current ``.booley`` directory."""
+    from booley.core.booley_layout import git_common_directory
+
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("BOOLEY_PROJECT_DIR", raising=False)
+    monkeypatch.setenv("BOOLEY_PROJECT_DIR", str(tmp_path / ".booley_project"))
     root = tmp_path / "project"
-    root.mkdir()
-    start: Path | None = root
+    booley_dir = root / ".booley"
+    write_config(booley_dir, "# current\n")
+    (root / ".booley_project").mkdir()
+    (booley_dir / "project").mkdir()
+    journal = layout_metadata(root) / "directory-migration.json"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_bytes(b"{}\n")
 
-    if leftover == "ancestor-cache":
-        (tmp_path / ".booley").mkdir()
-        resolve_booley_dir(start=tmp_path)  # warm the process cache from ancestor
-        (root / ".booley_project").mkdir()
-    elif leftover == "beside-current":
-        (root / ".booley_project").mkdir()
-        (root / ".booley").mkdir()
-    elif leftover == "environment":
-        monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
-    elif leftover == "selection":
-        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley_project"))
-        start = None
-    elif leftover == "journal":
-        journal = layout_metadata(root) / "directory-migration.json"
-        journal.parent.mkdir(parents=True, exist_ok=True)
-        journal.write_bytes(b"{}\n")
-    elif leftover == "env-override-directory":
-        state = tmp_path / "state"
-        state.mkdir()
-        monkeypatch.setenv("BOOLEY_DIR", str(state))
-        (root / ".booley_project").mkdir()
-    else:
-        state = tmp_path / "state"
-        state.mkdir()
-        monkeypatch.setenv("BOOLEY_DIR", str(state))
-        journal = layout_metadata(root) / "directory-migration.json"
-        journal.parent.mkdir(parents=True, exist_ok=True)
-        journal.write_bytes(b"{}\n")
+    assert resolve_booley_dir(start=root) == booley_dir.resolve()
+    reset_cache()
+    assert resolve_checkout_booley_dir(root) == booley_dir.resolve()
 
-    with pytest.raises(BooleyLayoutError, match=r"upgrade through Booley 0\.4\.x"):
-        resolve_booley_dir(start=start)
-
-
-@pytest.mark.parametrize("via", ["root", "selection"])
-def test_older_booley_project_layout_refuses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via: str
-) -> None:
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    root = tmp_path / "project"
-    (root / ".booley" / "project").mkdir(parents=True)
-    if via == "selection":
-        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley" / "project"))
-        with pytest.raises(BooleyLayoutError, match=r"unsupported older \.booley/project"):
-            resolve_booley_dir()
-    else:
-        with pytest.raises(BooleyLayoutError, match="unsupported older Booley source/project"):
-            resolve_booley_dir(start=root)
+    broken_wt = tmp_path / "broken-wt"
+    broken_wt.mkdir()
+    missing_admin = (tmp_path / ".booley_project" / "worktrees" / "old").as_posix()
+    (broken_wt / ".git").write_bytes(f"gitdir: {missing_admin}\n".encode())
+    assert git_common_directory(broken_wt) == Path(missing_admin).resolve()
 
 
 def test_home_watcher_state_is_not_adopted_even_with_dotfiles_repository(

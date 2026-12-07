@@ -97,7 +97,7 @@ def test_ignored_ancestor_grouping_and_bounded_preview(project):
         (inputs / f"input {number}{separator}name.core").write_text("input")
     (root / ".gitignore").write_text(".booley/\n")
     result = pt.inspect_project_trackability(root, selected)
-    group = next(g for g in result.ignored if not g.history)
+    group = result.ignored[0]
     assert len(group.paths) == 14
     assert f".booley/cores/input 0{separator}name.core" in group.paths
     assert "+9 more" in group.message
@@ -147,7 +147,7 @@ def test_audited_inputs_and_transient_pruning(project, monkeypatch):
     assert not result.errors
     assert ".booley/docker/requirements.txt" in paths
     assert ".booley/cores/a.core" in paths
-    assert ".booley/tickets/history/t.md" in paths
+    assert ".booley/tickets/history/t.md" not in paths
     assert not any(
         part in p for p in paths for part in ("plans/", "handoffs/", "output/", "huge/")
     )
@@ -173,7 +173,7 @@ def test_independent_owner_inputs_and_histories(project, linked):
     result = pt.inspect_project_trackability(root, selected)
     assert not result.errors
     assert {p for g in result.ignored for p in g.paths} == {"booley.toml", "cores/a.core"}
-    assert all(not g.history and g.owner == selected for g in result.ignored)
+    assert all(g.owner == selected for g in result.ignored)
 
 
 def test_custom_booley_dir_selection(project, monkeypatch):

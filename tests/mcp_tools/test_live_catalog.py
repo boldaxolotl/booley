@@ -522,23 +522,6 @@ def test_nested_exposure_is_preserved_across_refresh(project, monkeypatch):
     asyncio.run(exercise())
 
 
-def test_retired_layout_marker_invalidates_and_recovers(project):
-    application, _, _ = build_catalog()
-    catalog = application.live_catalog
-
-    async def exercise():
-        marker = project.parent / ".booley_project"
-        marker.mkdir()
-        assert await catalog.observe_change()
-        with pytest.raises(RuntimeError, match=r"Booley 0\.4\.x"):
-            await catalog.refresh()
-        marker.rmdir()
-        assert await catalog.observe_change()
-        await catalog.refresh()
-
-    asyncio.run(exercise())
-
-
 @pytest.fixture
 def extract_scans(monkeypatch):
     """The paths ``registry.extract_mcp_tool_info`` was asked to scan, in order."""

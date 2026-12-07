@@ -880,9 +880,10 @@ def test_auth_status_host_external_booley_dir_expands_tilde_bypasses_cache_and_r
     assert "claude: auth policy 'subscription'" in output
     assert "codex" not in output
 
-    # A retired .booley_project path must raise instead of falling back to local .booley.
-    retired = clean_env / "legacy" / ".booley_project"
-    retired.mkdir(parents=True)
-    monkeypatch.setenv("BOOLEY_DIR", str(retired))
+    # An external BOOLEY_DIR setting [project].dir must raise instead of falling back to local .booley.
+    invalid = clean_env / "legacy" / "state"
+    invalid.mkdir(parents=True)
+    (invalid / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
+    monkeypatch.setenv("BOOLEY_DIR", str(invalid))
     with pytest.raises(BooleyLayoutError):
         auth_cmd.run_auth(argparse.Namespace(status=True, app=None), root)

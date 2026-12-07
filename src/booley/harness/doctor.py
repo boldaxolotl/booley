@@ -71,7 +71,6 @@ from booley.core.booley_dir import (
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
 )
-from booley.core.booley_dir_parts import RETIRED_GOALS_DIR, RETIRED_GOALSETS_DIR
 from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
     BoundaryError,
@@ -1009,7 +1008,7 @@ def _report_deep_currency(
 def _run_project_phase(
     project_root: Path, reporter: _Reporter
 ) -> tuple[str | None, ProjectAudit | None]:
-    """Run host, config, Git, and leftover-directory checks."""
+    """Run host, config, and Git checks."""
     _section("Host checks")
     sandbox_root = runtime_context.linked_worktree_owner(project_root) or project_root
     host = host_diagnostics.inspect_host(project_root, sandbox_root=sandbox_root)
@@ -1021,7 +1020,6 @@ def _run_project_phase(
     # Upgrade-review records are Common Booley State, read from main.
     common_dir = resolve_common_booley_dir(project_root) if booley_dir is not None else None
     _check_upgrade_review(common_dir, reporter)
-    _check_goal_leftovers(common_dir, booley_dir, reporter)
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
@@ -1252,7 +1250,7 @@ def _warn_common_state_in_worktree(
         f"{booley_dir} holds Common Booley State ({shown}); Booley reads it from the Main "
         "Booley Directory, so these copies are stale",
         f"save anything you still need from these paths, then delete them from {booley_dir}; "
-        "remove a Git worktree under worktrees/ or .baseline-wt-* with `git worktree remove`, "
+        "remove a Git worktree under worktrees/ or t3-worktrees/ with `git worktree remove`, "
         "not by deleting its directory",
     )
 
@@ -1308,33 +1306,6 @@ def _outer_branch_for_project_data(
             "Booley Directory branch alignment skipped - outer checkout has detached HEAD"
         )
     return None
-
-
-_GOAL_LEFTOVER_DIRECTORIES = (RETIRED_GOALS_DIR, RETIRED_GOALSETS_DIR)
-
-
-def _check_goal_leftovers(
-    main_booley_dir: Path | None, checkout_booley_dir: Path | None, reporter: _Reporter
-) -> None:
-    """Warn about ``goals/`` and ``goalsets/`` directories an earlier version left behind.
-
-    Goal Mode was removed and nothing reads them; Doctor only looks, and nothing
-    deletes them.
-    """
-    seen: set[Path] = set()
-    for booley_dir in (main_booley_dir, checkout_booley_dir):
-        if booley_dir is None:
-            continue
-        for name in _GOAL_LEFTOVER_DIRECTORIES:
-            leftover = booley_dir / name
-            if leftover in seen or not leftover.is_dir():
-                continue
-            seen.add(leftover)
-            _warning_sink(reporter.warn_, "goals.leftover", subject=str(leftover))(
-                f"{leftover} is left over from Goal Mode, which was removed; "
-                "Booley no longer reads it",
-                "delete it when you no longer need its records",
-            )
 
 
 def _check_upgrade_review(booley_dir: Path | None, reporter: _Reporter) -> None:
@@ -1670,9 +1641,8 @@ def _check_worktree_core_shadow_guard(
 ) -> None:
     """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of scan.
 
-    Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and leftover
-    ``worktrees/`` or ``.baseline-wt-*`` checkouts from older releases) are full
-    checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
+    Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and
+    ``worktrees/``) are full checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
     stale copy shadows the source at the Project Root in FuseSoC's recursive
     ``--cores-root`` scan — silently building the worktree's RTL, not ``/work``'s.
     ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses

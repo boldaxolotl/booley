@@ -63,8 +63,7 @@ def project_fingerprint(directory: Path | None) -> tuple:
     if directory is None:
         return ()
     root = directory
-    marker_paths = [root / name for name in ("tools", "mcp_tools", "pipeline.toml", "project")]
-    marker_paths.append(root.parent / ".booley_project")
+    marker_paths = [root / name for name in ("tools", "mcp_tools", "pipeline.toml")]
     markers = tuple(directory_identity(path) for path in marker_paths)
     return (
         directory_identity(root),
