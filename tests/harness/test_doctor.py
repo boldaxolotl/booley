@@ -4749,108 +4749,15 @@ def _copyto_project(tmp_path, monkeypatch, inputs, *, run_cwd):
     return _core_project(tmp_path, monkeypatch, files, sim=sim)
 
 
-def test_sim_copyto_collision_warns_with_paths_and_remedies(tmp_path, monkeypatch):
-    # One input per destination: differing bytes, identical bytes, an absent file, a
-    # parent that is a symlink or a file or missing, and an invalid `copyto`.
-    _copyto_project(
-        tmp_path,
-        monkeypatch,
-        dict.fromkeys(
-            (
-                "collide.mem",
-                "same.mem",
-                "absent.mem",
-                "link/x.mem",
-                "file/x.mem",
-                "missing/x.mem",
-                "../escape.mem",
-            ),
-            "source",
-        ),
-        run_cwd=str(tmp_path),
-    )
-    (tmp_path / "collide.mem").write_text("other", encoding="utf-8")
-    (tmp_path / "same.mem").write_text("source", encoding="utf-8")
-    (tmp_path / "file").write_text("obstruction", encoding="utf-8")
-    (tmp_path / "elsewhere").mkdir()
-    flagged = ["collide.mem", "file/x.mem"]
-    try:  # A host that forbids symlinks (Windows without Developer Mode) loses only this row.
-        (tmp_path / "link").symlink_to(tmp_path / "elsewhere", target_is_directory=True)
-        flagged.append("link/x.mem")
-    except OSError:
-        pass
+def test_sim_copyto_collision_check_is_absent(tmp_path, monkeypatch):
+    _copyto_project(tmp_path, monkeypatch, {"collide.mem": "source"}, run_cwd=str(tmp_path))
+    (tmp_path / "collide.mem").write_text("other", encoding="utf-8", newline="\n")
 
     result = run_doctor(tmp_path)
 
-    collisions = {
-        f.subject: f for f in result.findings if f.check_id == "sim.runtime-input-collision"
-    }
-    assert collisions.keys() == {f"sim_copy:{tmp_path / name}" for name in flagged}
-    finding = collisions[f"sim_copy:{tmp_path / 'collide.mem'}"]
-    assert "lint_copy" not in finding.message
-    assert str(tmp_path / "ip" / "payload0.mem") in finding.message
-    assert str(tmp_path / "collide.mem") in finding.message
-    assert all(word in finding.fix.lower() for word in ("rename", "remove", "run_cwd"))
-
-
-@pytest.mark.parametrize(
-    ("run_cwd", "setup", "collides"),
-    [
-        ("abs:runs", "runs/runtime.mem", True),
-        # `{{` is a literal brace in a run_cwd template.
-        ("abs:{{escaped}}", "{{escaped}}/runtime.mem", True),
-        # Relative literal run_cwd runs in a Run View where copyto destinations are private.
-        ("runs", "runs/runtime.mem", False),
-        # When symlinks fail, unset run_cwd falls back to the shared Project Root.
-        ("symlink-fallback", "runtime.mem", True),
-        # A template resolves per run, so a lookalike at the literal path is no collision.
-        ("runs/{attempt}", "runs/{attempt}/runtime.mem", False),
-        ("{unknown_placeholder}", "runtime.mem", False),
-        # The configured cwd is a file; the run-cwd check owns that failure.
-        ("abs:runtime.mem", "runtime.mem", False),
-        ("abs:.", "runtime.mem", False),
-    ],
-    ids=[
-        "literal",
-        "escaped",
-        "run-view-relative",
-        "symlink-fallback",
-        "template",
-        "unknown-placeholder",
-        "cwd-is-file",
-        "unreadable",
-    ],
-)
-def test_sim_copyto_run_cwd_decides_the_collision(tmp_path, monkeypatch, run_cwd, setup, collides):
-    if run_cwd == "runs":
-        from tests.conftest import require_symlinks
-
-        require_symlinks(tmp_path)
-    effective: str | None = run_cwd
-    if run_cwd == "symlink-fallback":
-        effective = None
-        monkeypatch.setattr(
-            os,
-            "symlink",
-            lambda *_args, **_kwargs: (_ for _ in ()).throw(PermissionError("denied")),
-        )
-    elif run_cwd.startswith("abs:"):
-        suffix = run_cwd.removeprefix("abs:")
-        effective = str(tmp_path if suffix == "." else tmp_path / suffix)
-    _copyto_project(tmp_path, monkeypatch, {"runtime.mem": "source"}, run_cwd=effective)
-    destination = tmp_path / setup
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text("collision", encoding="utf-8")
-    if run_cwd == "abs:.":
-
-        def unreadable(*_args, **_kwargs):
-            raise PermissionError("unreadable input")
-
-        monkeypatch.setattr("booley.flows.sim.runtime_inputs.filecmp.cmp", unreadable)
-
-    result = run_doctor(tmp_path)
-
-    assert bool(_warnings(result, "sim.runtime-input-collision")) is collides
+    assert [
+        f.check_id for f in result.findings if f.check_id == "sim.runtime-input-collision"
+    ] == []
 
 
 def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):

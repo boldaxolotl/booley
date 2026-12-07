@@ -151,7 +151,6 @@ from booley.runtime.images import (
     ProjectImageScope,
     compare_issued_build,
     inspect_native_dependencies,
-    is_local_image_id,
     probe_docker_host_memory,
 )
 from booley.runtime.images import Intent as ImageLifecycleIntent
@@ -161,7 +160,7 @@ from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.session import SANDBOX_IMAGE_ID_ENV, exec_argv
+from booley.runtime.session import exec_argv
 from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
@@ -998,59 +997,9 @@ def _report_deep_currency(
     if summary is not None and not persist:
         # The status line below is the Project's record, not this run's.
         info("deep result was not saved: only a run in the main checkout records it")
-    status = observe_deep_status(project_root, sandbox_root=sandbox_root)
+    status = doctor_deep.observe_deep_status(project_root, sandbox_root=sandbox_root)
     info(status.render())
     return replace(result, deep_status=status)
-
-
-def observe_deep_status(
-    project_root: Path, *, container: str | None = None, sandbox_root: Path | None = None
-) -> doctor_deep.DeepStatus:
-    """Read and report currency without starting checks or modifying evidence."""
-    record = None
-    with contextlib.suppress(FileNotFoundError, OSError):
-        record = doctor_deep.load_deep_record(resolve_common_booley_dir(project_root))
-    image_id, version = _observe_sandbox_identity(sandbox_root or project_root, container)
-    return doctor_deep.evaluate_deep_status(record, version=version, image_id=image_id)
-
-
-# Prints the issued image variable and the package version from inside a Sandbox.
-_IDENTITY_PROBE = (
-    f"import os, booley; print(os.environ.get({SANDBOX_IMAGE_ID_ENV!r}, '')); "
-    "print(booley.__version__)"
-)
-_VERSION_PATTERN = re.compile(r"[A-Za-z0-9_.+-]{1,128}")
-
-
-def _observe_sandbox_identity(
-    project_root: Path, container: str | None
-) -> tuple[str | None, str | None]:
-    """Return the active Sandbox Image ID and Booley version; ``None`` when unknown."""
-    if runtime_context.inside_session_runtime():
-        image_id = os.environ.get(SANDBOX_IMAGE_ID_ENV, "")
-        return (image_id if is_local_image_id(image_id) else None), booley.__version__
-    if container is None:
-        try:
-            selected = session.resolve_running_sandbox(project_root)
-        except session.SessionError:
-            return None, None
-        if selected is None:
-            return None, None
-        container = selected.container_id
-    argv = exec_argv(container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False)
-    try:
-        # exec_argv keeps stdin open (-i); never forward the caller's stdin into the probe.
-        result = run_captured_bounded(argv, timeout=15, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        return None, None
-    lines = result.stdout.splitlines() if result.returncode == 0 else []
-    if len(lines) != 2:
-        return None, None
-    image_id, version = lines
-    return (
-        image_id if is_local_image_id(image_id) else None,
-        version if _VERSION_PATTERN.fullmatch(version) else None,
-    )
 
 
 def _run_project_phase(
@@ -1524,7 +1473,7 @@ def _run_deep_phase(
         return doctor_deep.DeepAttemptSummary(("project-config",))
     assert flow_runtime is not None
     tracker = doctor_deep.DeepCheckTracker()
-    image_id, sandbox_version = _observe_sandbox_identity(
+    image_id, sandbox_version = doctor_deep.observe_sandbox_identity(
         flow_runtime.sandbox_root, flow_runtime.container_name
     )
     _track_developer_probe(project, reporter, tracker)
@@ -4244,61 +4193,7 @@ def _check_target_sources(
     )
     _check_toplevel_interface_ports(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_dump_declared(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
-    _check_sim_copyto_collisions(audit.root, refs, inputs, audit.warn)
     _check_stale_sim_outputs(audit, refs, inputs)
-
-
-def _check_sim_copyto_collisions(
-    root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs, warn: Check
-) -> None:
-    """Warn about declared inputs that would conflict at a usable literal run cwd."""
-    from booley.flows.sim.execution import literal_run_cwd_problem
-    from booley.flows.sim.runtime_inputs import (
-        RuntimeInputError,
-        destination_parent_conflict,
-        iter_runtime_inputs,
-        runtime_input_matches,
-        safe_runtime_relative,
-    )
-
-    if shared_literal_run_cwd(root) is None:
-        return
-    configured = resolve_run_cwd(root)
-    try:
-        if parse_run_cwd_template(configured):
-            configured = "."
-        if literal_run_cwd_problem(root) is not None:
-            return
-        run = (root / configured).absolute()
-    except (ValueError, OSError):
-        return  # Configuration and cwd audits own unusable run directories.
-    for name, ref in sorted(refs.items()):
-        if not flow_can_drive("sim", ref):
-            continue
-        try:
-            declarations = inputs.inspection_for(name).inputs
-        except (fusesoc_registry.FuseSocError, OSError):
-            continue  # Source diagnostics own unavailable inspections.
-        for item, copyto in iter_runtime_inputs(declarations):
-            source = root / item.path
-            try:
-                relative = safe_runtime_relative(copyto)
-                destination = run / relative
-                conflict = destination_parent_conflict(run, relative)
-                if not conflict and (
-                    not source.is_file()
-                    or not (destination.exists() or destination.is_symlink())
-                    or runtime_input_matches(source, destination)
-                ):
-                    continue
-            except (RuntimeInputError, OSError):
-                continue  # Missing/generated/unreadable inputs cannot be compared.
-            _warning_sink(warn, "sim.runtime-input-collision", subject=f"{name}:{destination}")(
-                f"sim Target {name!r}: copyto source {source} conflicts with {destination}"
-                + (f": {conflict}" if conflict else ""),
-                "Rename the copyto destination, remove the checked-in copy, or choose a "
-                "literal run_cwd without the collision.",
-            )
 
 
 def _sim_target_inputs(

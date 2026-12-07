@@ -9,11 +9,11 @@ from booley.core.boundary import require_dict, require_str
 from booley.flows.sim.coverage_analysis_input import (
     CoverageSourceClosure,
     coverage_sources,
-    read_coverage_record,
     verified_source_snapshot,
 )
 from booley.flows.sim.coverage_evidence import CoverageEvidenceError, CoverageEvidenceSession
 from booley.flows.sim.coverage_json import freeze_coverage_mapping
+from booley.flows.sim.coverage_point_query import open_coverage_point_query
 
 _SessionKey = tuple[str, str, str, str]
 
@@ -37,6 +37,10 @@ def query_active_coverage_evidence(value: Mapping[str, object]) -> dict[str, obj
         raise CoverageEvidenceError(f"Evidence session already failed: {_TERMINAL_ERROR[1]}")
     try:
         if _ACTIVE_SESSION is None or _ACTIVE_SESSION[0] != key:
+            if _ACTIVE_SESSION is not None:
+                replaced = _ACTIVE_SESSION[1]
+                _ACTIVE_SESSION = None
+                replaced.close()
             _ACTIVE_SESSION = (
                 key,
                 _load_session(coverage_record_path, project_root, source_snapshot),
@@ -44,6 +48,8 @@ def query_active_coverage_evidence(value: Mapping[str, object]) -> dict[str, obj
             _TERMINAL_ERROR = None
         result = _ACTIVE_SESSION[1].query(value)
     except (OSError, ValueError) as exc:
+        if _ACTIVE_SESSION is not None and _ACTIVE_SESSION[0] == key:
+            _ACTIVE_SESSION[1].close()
         _TERMINAL_ERROR = (key, str(exc))
         _write_terminal_audit(key, audit_path, str(exc))
         raise
@@ -66,22 +72,26 @@ def _write_terminal_audit(key: _SessionKey, audit_path: str, error: str) -> None
 def _load_session(
     coverage_record_path: str, project_root: str, source_snapshot: str
 ) -> CoverageEvidenceSession:
-    loaded = read_coverage_record(Path(coverage_record_path))
-    if not source_snapshot:
-        sources = coverage_sources(loaded.coverage_record, Path(project_root))
-        return CoverageEvidenceSession(loaded.coverage_record, sources)
-    document = require_dict(
-        json.loads(Path(source_snapshot).read_text(encoding="utf-8")),
-        field="verified source snapshot",
-    )
-    sources = CoverageSourceClosure(
-        require_str(document, "target_identity"),
-        freeze_coverage_mapping(require_dict(document.get("files"), field="files")),
-    )
-    sources = verified_source_snapshot(loaded.coverage_record, sources)
-    if sources is None:
-        raise CoverageEvidenceError("Verified source snapshot disagrees with Coverage Record")
-    return CoverageEvidenceSession(loaded.coverage_record, sources)
+    query = open_coverage_point_query(Path(coverage_record_path))
+    try:
+        if not source_snapshot:
+            sources = coverage_sources(query.metadata, Path(project_root))
+            return CoverageEvidenceSession(query, sources)
+        document = require_dict(
+            json.loads(Path(source_snapshot).read_text(encoding="utf-8")),
+            field="verified source snapshot",
+        )
+        sources = CoverageSourceClosure(
+            require_str(document, "target_identity"),
+            freeze_coverage_mapping(require_dict(document.get("files"), field="files")),
+        )
+        sources = verified_source_snapshot(query.metadata, sources)
+        if sources is None:
+            raise CoverageEvidenceError("Verified source snapshot disagrees with Coverage Record")
+        return CoverageEvidenceSession(query, sources)
+    except BaseException:
+        query.close()
+        raise
 
 
 def _write_audit(path: Path, value: Mapping[str, object]) -> None:

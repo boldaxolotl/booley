@@ -17,6 +17,7 @@ from .test_run_report import TEST_RUN_GRADES
 #: Simulation Record (``simulation_record_id``, ``simulation_record_manifest``,
 #: ``coverage_record``).
 SIMULATION_PROJECTION_SCHEMA = "booley.simulation-projection/v4"
+SIMULATION_CHECKPOINT_SCHEMA = "booley.simulation-checkpoint/v1"
 
 
 class ProjectionTrust(StrEnum):
@@ -68,8 +69,12 @@ def decode_simulation_projection(
     }
     if coverage_expected:
         fields.update({"coverage_record", "collection", "evaluation"})
-    if set(value) != fields:
+    if (set(value) - {"checkpoint"}) != fields:
         raise ValueError("Simulation projection fields are not exact")
+    if "checkpoint" in value:
+        checkpoint = as_dict(value["checkpoint"])
+        if checkpoint is None or checkpoint.get("$schema") != SIMULATION_CHECKPOINT_SCHEMA:
+            raise ValueError("Simulation projection checkpoint schema is invalid")
     _validate_test_runs(value["test_runs"])
     try:
         record_id = uuid.UUID(str(value["simulation_record_id"]))
@@ -119,6 +124,7 @@ def _validate_legacy(value: Mapping[str, object]) -> None:
 
 
 __all__ = [
+    "SIMULATION_CHECKPOINT_SCHEMA",
     "SIMULATION_PROJECTION_SCHEMA",
     "ProjectionTrust",
     "SimulationProjection",

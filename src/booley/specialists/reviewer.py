@@ -78,10 +78,12 @@ from .review_recheck import (
     recheck_system_prompt,
     rechecked_records,
     refused_waivers,
+    sample_recheck_sources,
     validate_waivers,
 )
 from .review_simulators import render_simulation_context, resolve_scope_simulators
 from .specialist import Specialist
+from .specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -974,6 +976,16 @@ class ReviewerSpecialist(Specialist):
         self._full_scope: tuple[str, ...] | None = None
         self._simulation_context: str | None = None
         self._sampled_contract: dict[str, Any] | None = None
+        self._recheck_input: RecheckInput | None = None
+        self._recheck_of: str | None = None
+        self._recheck_sample: dict[str, Any] | None = None
+
+    def _on_agent_workspace(self, workspace_cwd: Path) -> None:
+        """Re-hash recheck scope files from the immutable snapshot actually inspected."""
+        if self._recheck_input is not None:
+            self._recheck_sample = sample_recheck_sources(
+                self._recheck_input, workspace_cwd, head_sha=self._get_head_sha()
+            )
 
     def _prepare_invocation(self) -> McpToolResult | None:
         """Resolve caller intent before validating the review."""
@@ -998,6 +1010,17 @@ class ReviewerSpecialist(Specialist):
     def _workspace_isolation_scope(self) -> tuple[str, ...]:
         """Grant the whole declared scope: unchanged context files stay readable."""
         return self._full_scope if self._full_scope is not None else tuple(self._parse_scope())
+
+    def _workspace_merge_base(self) -> MergeBaseSnapshot | None:
+        """Materialize read-only merge-base copies for changed in-scope files."""
+        if self._review_change is None or not self._review_change.changed:
+            return None
+        source_root = self._review_change.source_root or Path(self.args.work_dir).resolve()
+        return MergeBaseSnapshot(
+            source_root=source_root,
+            commit=self._review_change.merge_base,
+            paths=self._review_change.changed,
+        )
 
     @property
     def _diff_scoped(self) -> bool:
@@ -1379,6 +1402,23 @@ match the strength of the evidence.
         return [f"Spec (file): {source.removeprefix('spec file: ')}"]
 
     @staticmethod
+    def _snapshot_workspace_section() -> str:
+        """Explain the single-commit synthetic snapshot and where merge-base copies live."""
+        return f"""\
+### Snapshot workspace and merge-base copies
+
+This workspace is a single-commit synthetic snapshot without Git history. The
+base and merge-base SHAs above are informational only and cannot be passed to
+``git diff`` or ``git show``.
+
+Read-only merge-base copies of changed in-scope files live under
+``{MERGE_BASE_DIR_NAME}/<path>`` (relative to this workspace). Files that did
+not exist as regular tracked files at that path in the merge-base commit (such
+as newly added files, renamed files' new paths, and files inside moved
+submodules) have no copy under ``{MERGE_BASE_DIR_NAME}/``. Always cite workspace
+paths (never ``{MERGE_BASE_DIR_NAME}/`` paths) in finding ``file`` fields."""
+
+    @staticmethod
     def _build_change_section(change: ReviewChange) -> str:
         """Render the ``## Change under review`` section of a diff-scoped prompt."""
         if change.context:
@@ -1386,11 +1426,14 @@ match the strength of the evidence.
         else:
             context = "  (none: no unchanged scope file uses the changed files)"
         commits = change.commits or "No commits in range; uncommitted changes only."
+        snapshot_note = ReviewerSpecialist._snapshot_workspace_section()
         return f"""\
 ## Change under review
 
 Base: {change.base} (merge-base {change.merge_base[:12]}). The files listed above
 are the ones this change touches; review the change, not the whole files.
+
+{snapshot_note}
 
 ### Context files
 
@@ -1403,8 +1446,9 @@ problem.
 
 Set ``origin`` on every finding. ``introduced``: the change adds or changes the
 faulty code, or makes unchanged code wrong. ``pre_existing``: the same problem
-exists at the merge-base and the change does not worsen it. When the diff does
-not show a line's earlier state (a file's diff is marked TRUNCATED), use
+exists at the merge-base and the change does not worsen it. When a file's diff
+is marked TRUNCATED, compare against the merge-base copy under
+``{MERGE_BASE_DIR_NAME}/<path>``; if neither shows the line's earlier state, use
 ``introduced``.
 
 ### Commit messages
@@ -1568,6 +1612,9 @@ object, even after calling the capability.
         self._tb_project_policy = None
         self._scope_contract = None
         self._sampled_contract = None
+        self._recheck_input = None
+        self._recheck_of = None
+        self._recheck_sample = None
         self._resolved_scope = None
         self._review_change = None
         self._full_scope = None
@@ -1632,9 +1679,15 @@ object, even after calling the capability.
     def _publish_review_evidence(self, result: McpToolResult) -> McpToolResult:
         """Publish complete evidence even when a review cannot issue a receipt."""
         if result.exit_code == EXIT_ERROR:
+            recheck_fields = (
+                {"recheck_of": self._recheck_of, "recheck_sample": deepcopy(self._recheck_sample)}
+                if self._recheck_sample is not None
+                else {}
+            )
             result.detail = {
                 "review_detail_version": REVIEW_DETAIL_VERSION,
                 "contract": self._review_contract_detail(),
+                **recheck_fields,
                 **result.detail,
                 **self._audit,
                 "review_error": True,
@@ -2448,12 +2501,12 @@ object, even after calling the capability.
             return recheck
         try:
             proposals = validate_waivers(recheck, self.args.waive or [])
+            # The file's contract drives the tag, the snapshot's category and its scope grant. A
+            # scope file removed since the review is not granted: the snapshot refuses missing ones.
+            self._resolved_scope = existing_scope(recheck, Path(self.args.work_dir))[0]
         except RecheckInputError as exc:
             return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
-        # The file's contract drives the tag, the snapshot's category and its scope grant. A scope
-        # file removed since the review is not granted: the snapshot refuses a missing one.
         self.args.category, self.args.focus = recheck.category, recheck.focus
-        self._resolved_scope = existing_scope(recheck, Path(self.args.work_dir))[0]
         if self.args.dry_run:
             return self._recheck_dry_run(recheck)
         self._review_evidence_path = (
@@ -2463,6 +2516,12 @@ object, even after calling the capability.
         )
         # The input's contract, so a later --recheck reads the same category, focus and scope.
         self._sampled_contract = deepcopy(recheck.contract)
+        work_dir = Path(self.args.work_dir)
+        self._recheck_input = recheck
+        self._recheck_of = str(recheck.path)
+        self._recheck_sample = sample_recheck_sources(
+            recheck, work_dir, head_sha=self._get_head_sha()
+        )
         return self._publish_review_evidence(self._execute_recheck(recheck, proposals))
 
     def _recheck_dry_run(self, recheck: RecheckInput) -> McpToolResult:
@@ -2612,7 +2671,11 @@ object, even after calling the capability.
         *,
         elapsed: float,
     ) -> McpToolResult:
-        """Report each re-checked finding; ``--fail-on`` counts only those still open."""
+        """Report each re-checked finding; ``--fail-on`` counts only those still open.
+
+        Persists ``recheck_sample`` (sampled scope hashes, removed scope paths, and
+        ``head_sha``) beside the preserved ``contract`` and ``recheck_of`` link.
+        """
         # Records keep the input's order, so an open input record and its result pair up by
         # position; an ID shared with a carried-over record cannot pull that one in.
         judged = [
@@ -2641,6 +2704,7 @@ object, even after calling the capability.
             "review_outcome": "corrective" if still_open else "advisory",
             "contract": self._review_contract_detail(),
             "recheck_of": str(recheck.path),
+            "recheck_sample": deepcopy(self._recheck_sample),
             "refused_waivers": refused,
         }
         self._attach_review_evidence(detail, exit_code)

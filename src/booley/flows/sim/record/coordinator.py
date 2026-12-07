@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal, Protocol, cast
@@ -34,7 +34,6 @@ from booley.flows.sim.record_reports import (
     simulation_record_invocation_lock,
     target_report_directory,
 )
-from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
 from booley.runtime.endpoint_execution import (
     note_final_work_item_oom_kill,
     work_item_attempt_requeues,
@@ -43,6 +42,7 @@ from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.domain import TargetHandle
 
 from .capacity import SimulationRecordCapacity, SimulationRecordCapacityError
+from .checkpoint import CheckpointWorkItemRecovery, SimulationCheckpointWriter
 from .child_protocol import recover_interrupted_attempts
 from .codec import SimulationRecordIntegrityError, reads_simulation_record_documents
 from .facts import ACCEPTANCE_FACTS_SCHEMA, AcceptanceFacts
@@ -52,6 +52,7 @@ from .model import (
     ExecutionObservation,
     FailureClass,
     FunctionalObservation,
+    SimulationAttempt,
     SimulationRecordManifest,
     SimulationRecordPlan,
     SimulationResult,
@@ -220,6 +221,7 @@ class WorkExecutionRequest:
     pre_sim_firing_published: Callable[[tuple[str, str, str, int]], None] | None = None
     #: Called by the executor once the item's shared build is ready (built, reused or recovered).
     build_settled: Callable[[], None] | None = None
+    attempt_published: Callable[[SimulationAttempt], None] | None = None
     pre_sim_decoder: PreSimFiringDecoder = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -310,6 +312,7 @@ class SimulationRecord:
         # Sizes a work item's own Memory Reservation; without it items stay under the Flow's.
         self._work_item_request = work_item_request
         self._flow_claim: FlowClaim | None = None
+        self._checkpoint_writer: SimulationCheckpointWriter | None = None
         self._executor = executor
         self._publication_gate = threading.Lock()
 
@@ -416,7 +419,7 @@ class SimulationRecord:
         manifest = _continued_manifest(store, request)
         if manifest is None:
             manifest = request.plan.manifest
-            self._publish_manifest(store, manifest)
+            self._publish_manifest(store, manifest, request.project_root)
         return store, manifest
 
     def _run_locked(
@@ -427,10 +430,11 @@ class SimulationRecord:
     ) -> SimulationRecordOutcome:
         self._raise_if_cancelled(request)
         recovery = store.scan(manifest)
-        warnings = (
-            *request.plan.diagnostics,
-            *self._run_pending(store, manifest, recovery, request),
-        )
+        with self._checkpoint_session(store, manifest, recovery, request.project_root):
+            warnings = (
+                *request.plan.diagnostics,
+                *self._run_pending(store, manifest, recovery, request),
+            )
         self._raise_if_cancelled(request)
         target = cast(Mapping[str, str], manifest.document["target"])
         coverage = cast(Mapping[str, object], manifest.document["workload"])["coverage"] is True
@@ -466,6 +470,49 @@ class SimulationRecord:
             ) from exc
         final = store.scan(manifest)
         return _outcome(store, manifest, summary, final, reference, warnings)
+
+    @staticmethod
+    def _open_checkpoint_writer(
+        store: SimulationRecordStore,
+        manifest: SimulationRecordManifest,
+        recovery: SimulationRecordRecovery,
+        project_root: Path,
+    ) -> SimulationCheckpointWriter:
+        interrupted = store.interrupted_attempts(recovery)
+        items = tuple(
+            CheckpointWorkItemRecovery(
+                i.work_item_id,
+                i.state,
+                i.attempt_count,
+                interrupted.get(i.work_item_id),
+                None if i.result is None else i.result.document,
+            )
+            for i in recovery.items
+        )
+        return SimulationCheckpointWriter.open(
+            store.root.parent,
+            manifest,
+            manifest_path=store.manifest_path,
+            checkout_root=project_root,
+            recovery_items=items,
+        )
+
+    @contextmanager
+    def _checkpoint_session(
+        self,
+        store: SimulationRecordStore,
+        manifest: SimulationRecordManifest,
+        recovery: SimulationRecordRecovery,
+        project_root: Path,
+    ) -> Iterator[None]:
+        writer = self._open_checkpoint_writer(store, manifest, recovery, project_root)
+        if writer.needs_sync:
+            writer.publish_initial()
+        self._checkpoint_writer = writer
+        try:
+            yield
+        finally:
+            self._checkpoint_writer = None
 
     @staticmethod
     def _raise_if_cancelled(request: NewSimulationRecordRunRequest) -> None:
@@ -531,21 +578,33 @@ class SimulationRecord:
             manifest,
             cast(tuple[Mapping[str, object], ...], manifest.document["work_items"]),
         )
-        if _continued_manifest(store, request) is not None:
+        if (continued := _continued_manifest(store, request)) is not None:
+            with store.mutation_lock():
+                writer = self._open_checkpoint_writer(
+                    store, continued, store.scan(continued), request.project_root
+                )
+                if writer.needs_sync:
+                    writer.publish_initial()
             if self._manifest_published is not None:
                 self._manifest_published(store.manifest_path)
             return store.manifest_path
-        self._publish_manifest(store, request.plan.manifest)
+        self._publish_manifest(store, request.plan.manifest, request.project_root)
         return store.manifest_path
 
     def _publish_manifest(
-        self, store: SimulationRecordStore, manifest: SimulationRecordManifest
+        self, store: SimulationRecordStore, manifest: SimulationRecordManifest, project_root: Path
     ) -> None:
         faults.fault_point("before:manifest_commit")
         store.publish_manifest(manifest)
         if self._manifest_published is not None:
             self._manifest_published(store.manifest_path)
         faults.fault_point("after:manifest_commit")
+        SimulationCheckpointWriter.open(
+            store.root.parent,
+            manifest,
+            manifest_path=store.manifest_path,
+            checkout_root=project_root,
+        ).publish_initial()
 
     @staticmethod
     def _preflight_incomplete(
@@ -643,6 +702,14 @@ class SimulationRecord:
                 store, manifest, attempt, invocation, request, child_execution_id
             )
         )
+        writer = self._checkpoint_writer
+        work_item_id = cast(str, attempt.item["work_item_id"])
+        if (
+            writer is not None
+            and not writer.has_active_attempt(work_item_id, attempt.attempt_id)
+            and (attempt.directory / "attempt.json").exists()
+        ):
+            writer.record_active_attempt(store.read_attempt(attempt.directory))
 
     @staticmethod
     def _allocate_scheduled(
@@ -776,6 +843,7 @@ class SimulationRecord:
     def _work_execution_request(
         self, store, manifest, attempt, invocation, request, child_execution_id
     ) -> WorkExecutionRequest:
+        writer = self._checkpoint_writer
         return WorkExecutionRequest(
             store,
             manifest,
@@ -790,6 +858,7 @@ class SimulationRecord:
             child_execution_id=child_execution_id,
             pre_sim_firing_published=request.pre_sim_firing_published,
             build_settled=self._build_settled(store, attempt),
+            attempt_published=None if writer is None else writer.record_active_attempt,
         )
 
     def _publish_scheduled_result(
@@ -799,6 +868,8 @@ class SimulationRecord:
             faults.fault_point("before:simulation_result")
             store.publish_result(work_item_id, result)
             faults.fault_point("after:simulation_result")
+            if self._checkpoint_writer is not None:
+                self._checkpoint_writer.record_result(work_item_id, result)
 
 
 def raise_if_cancelled_before_publication() -> None:
@@ -833,7 +904,6 @@ def _clean_up_earlier_runs(
     )
     if keeps_run_directories(manifest):
         retire_kept_run_directories(manifest, project_root)
-    sweep_cancelled_run_inputs(project_data)
 
 
 def _committed_coverage_result(

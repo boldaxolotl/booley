@@ -130,6 +130,11 @@ def test_app_token_only_in_release_environment_on_default_branch_code() -> None:
 
     release_minting = minting_by_wf["release.yml"]
     assert {"prepare", "dispatch-validation", "candidate-status", "notify"} <= set(release_minting)
+    assert _app_token_permissions(release_minting["prepare"]) == {
+        "permission-contents": "write",
+        "permission-issues": "read",
+        "permission-pull-requests": "write",
+    }
     assert _app_token_permissions(release_minting["dispatch-validation"]) == {
         "permission-actions": "write",
         "permission-contents": "read",
@@ -769,3 +774,33 @@ def test_release_post_merge_notify_routing(
     assert (
         release_github._report(_flag_value(args, "--stage"), job_res, outcome, reason) is not None
     )
+
+
+def test_release_workflow_wires_docs_postreview_cutoff_and_full_history() -> None:
+    """readiness captures cutoff before checkout; prepare fetches full history and passes --cutoff."""
+    jobs = _workflow("release.yml")["jobs"]
+    readiness = jobs["readiness"]
+    assert readiness["outputs"]["cutoff"] == "${{ steps.cutoff.outputs.cutoff }}"
+    r_steps = readiness["steps"]
+    cutoff_idx = next(i for i, s in enumerate(r_steps) if s.get("id") == "cutoff")
+    checkout_idx = next(
+        i for i, s in enumerate(r_steps) if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert cutoff_idx < checkout_idx
+    assert "date -u +%Y-%m-%dT%H:%M:%SZ" in r_steps[cutoff_idx]["run"]
+
+    dry_checkout = next(
+        s
+        for s in jobs["prepare-dry-run"]["steps"]
+        if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert "fetch-depth" not in dry_checkout["with"]
+
+    prepare = jobs["prepare"]
+    prep_checkout = next(
+        s for s in prepare["steps"] if str(s.get("uses", "")).startswith("actions/checkout@")
+    )
+    assert prep_checkout["with"].get("fetch-depth") == 0
+    open_pr = next(s for s in prepare["steps"] if s.get("id") == "open-pr")
+    assert open_pr["env"]["CUTOFF"] == "${{ needs.readiness.outputs.cutoff }}"
+    assert '--cutoff "${CUTOFF}"' in open_pr["run"]

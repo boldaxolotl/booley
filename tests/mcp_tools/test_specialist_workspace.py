@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -874,3 +875,315 @@ def test_the_callers_event_callback_reaches_the_agent_call_unchanged(
     endpoint._invoke_agent(params, on_event=on_event)
 
     assert agent.on_events == [on_event]
+
+
+def _commit_snapshot_repo(repo: Path, message: str) -> str:
+    _git(["add", "--all"], repo)
+    _git(
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            message,
+        ],
+        repo,
+    )
+    return subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True, timeout=SUBPROCESS_TIMEOUT_S
+    ).strip()
+
+
+def _write_merge_base_core(project: Path, rtl_files: list[str], tb_files: list[str]) -> None:
+    rtl_list = ", ".join(rtl_files)
+    tb_list = ", ".join(tb_files)
+    (project / "design.core").write_text(
+        f"CAPI=2:\nname: ::mb:0\nfilesets:\n"
+        f"  rtl:\n    files: [{rtl_list}]\n"
+        f"  tb:\n    tags: [tb]\n    files: [{tb_list}]\n"
+        "targets:\n  sim:\n    default_tool: verilator\n    filesets: [rtl, tb]\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _merge_base_fixture(tmp_path: Path, layout: str) -> tuple[Path, Path, str]:
+    repo = _repo(tmp_path)
+    project = repo / "hw" if layout == "nested" else repo
+    project.mkdir(exist_ok=True)
+    for rel, text in (
+        ("rtl/dut.sv", "// rtl v1\n"),
+        ("rtl/deleted.sv", "// rtl deleted v1\n"),
+        ("tb/tb.sv", "// tb v1\n"),
+        ("tb/deleted.sv", "// tb deleted v1\n"),
+    ):
+        target = project / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8", newline="\n")
+    _write_merge_base_core(
+        project, ["rtl/dut.sv", "rtl/deleted.sv"], ["tb/tb.sv", "tb/deleted.sv"]
+    )
+    base_sha = _commit_snapshot_repo(repo, "base")
+    (project / "rtl/dut.sv").write_text("// rtl v2\n", encoding="utf-8", newline="\n")
+    (project / "tb/tb.sv").write_text("// tb v2\n", encoding="utf-8", newline="\n")
+    (project / "rtl/added.sv").write_text("// rtl added\n", encoding="utf-8", newline="\n")
+    (project / "tb/added.sv").write_text("// tb added\n", encoding="utf-8", newline="\n")
+    (project / "rtl/deleted.sv").unlink()
+    (project / "tb/deleted.sv").unlink()
+    _write_merge_base_core(
+        project,
+        ["rtl/dut.sv", "rtl/added.sv", "rtl/deleted.sv"],
+        ["tb/tb.sv", "tb/added.sv", "tb/deleted.sv"],
+    )
+    _commit_snapshot_repo(repo, "feature")
+    return repo, project, base_sha
+
+
+@pytest.mark.parametrize("category", ["rtl", "tb"])
+@pytest.mark.parametrize("layout", ["flat", "nested"])
+def test_merge_base_snapshot_materializes_modified_and_deleted_excludes_added_and_preserves_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, category: str, layout: str
+) -> None:
+    from booley.specialists.specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
+
+    empty_tpl = tmp_path / "empty-git-template"
+    empty_tpl.mkdir()
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", str(empty_tpl))
+    _repo_root, project, base_sha = _merge_base_fixture(tmp_path, layout)
+    own_dir, opp_dir = ("rtl", "tb") if category == "rtl" else ("tb", "rtl")
+    own_mod = f"{own_dir}/{'dut' if category == 'rtl' else 'tb'}.sv"
+    own_add = f"{own_dir}/added.sv"
+    own_del = f"{own_dir}/deleted.sv"
+    opp_mod = f"{opp_dir}/{'tb' if category == 'rtl' else 'dut'}.sv"
+    params = AgentCallParams(prompt="review", model="test", cwd=project)
+    mb = MergeBaseSnapshot(source_root=project, commit=base_sha, paths=(own_mod, own_add, own_del))
+
+    with isolated_agent_workspace(
+        params, "read_only", category, scope=(own_mod, own_add), merge_base=mb
+    ) as (isolated, snapshot):
+        assert snapshot is not None
+        cwd = Path(isolated.cwd)
+        base_dir = cwd / MERGE_BASE_DIR_NAME
+        assert (cwd / own_mod).read_text(encoding="utf-8") == f"// {category} v2\n"
+        assert not (cwd / own_del).exists()
+        assert not (cwd / opp_mod).exists()
+        for rel, expected in (
+            (own_mod, f"// {category} v1\n"),
+            (own_del, f"// {category} deleted v1\n"),
+        ):
+            copied = base_dir / rel
+            assert copied.read_text(encoding="utf-8") == expected
+            assert (stat.S_IMODE(copied.stat().st_mode) & stat.S_IWRITE) == 0
+        assert not (base_dir / own_add).exists()
+        assert not (base_dir / opp_mod).exists()
+        assert (
+            subprocess.run(
+                ["git", "rev-parse", "--verify", f"{base_sha}^{{commit}}"],
+                cwd=cwd,
+                capture_output=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT_S,
+            ).returncode
+            != 0
+        )
+        assert (
+            subprocess.run(
+                ["git", "show", f"{base_sha}:./{own_mod}"],
+                cwd=cwd,
+                capture_output=True,
+                check=False,
+                timeout=SUBPROCESS_TIMEOUT_S,
+            ).returncode
+            != 0
+        )
+        status = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=cwd, text=True, timeout=SUBPROCESS_TIMEOUT_S
+        )
+        assert status == ""
+        snapshot_root = snapshot.snapshot_root
+
+    assert not snapshot_root.exists()
+
+
+@pytest.mark.parametrize(
+    ("bad_path", "pattern"),
+    [
+        ("tb/tb.sv", "opposite-category"),
+        ("rtl/undeclared.sv", "not authorized"),
+        ("../escape.sv", "escapes Project Root"),
+        (".", "escapes Project Root"),
+        ("", "escapes Project Root"),
+        ("rtl/a\x00.sv", "escapes Project Root"),
+        ("/etc/passwd", "escapes Project Root"),
+        ("C:rtl/dut.sv", "escapes Project Root"),
+        ("excluded/secret.sv", "excluded"),
+    ],
+)
+def test_merge_base_snapshot_rejects_unauthorized_and_escaping_paths(
+    tmp_path: Path, bad_path: str, pattern: str
+) -> None:
+    from booley.specialists.specialist_workspace import MergeBaseSnapshot
+
+    repo = _repo(tmp_path)
+    for rel in ("rtl/dut.sv", "rtl/undeclared.sv", "tb/tb.sv", "excluded/secret.sv"):
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(f"// {rel}\n", encoding="utf-8", newline="\n")
+    _write_merge_base_core(repo, ["rtl/dut.sv", "excluded/secret.sv"], ["tb/tb.sv"])
+    base_sha = _commit_snapshot_repo(repo, "base")
+    params = AgentCallParams(prompt="review", model="test", cwd=repo)
+    mb = MergeBaseSnapshot(source_root=repo, commit=base_sha, paths=(bad_path,))
+
+    with (
+        pytest.raises(ValueError, match=pattern),
+        isolated_agent_workspace(
+            params,
+            "read_only",
+            "rtl",
+            scope=("rtl/dut.sv",),
+            excluded_roots=(repo / "excluded",),
+            merge_base=mb,
+        ),
+    ):
+        pytest.fail(f"unauthorized merge-base path {bad_path!r} was not rejected")
+
+
+def test_merge_base_snapshot_skips_git_symlink_and_rejects_existing_base_dir(
+    tmp_path: Path,
+) -> None:
+    from booley.specialists.specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
+
+    repo = _repo(tmp_path)
+    (repo / "rtl").mkdir()
+    (repo / "rtl/dut.sv").write_text("// dut v1\n", encoding="utf-8", newline="\n")
+    _write_merge_base_core(repo, ["rtl/dut.sv", "rtl/link.sv"], [])
+    _git(["add", "--all"], repo)
+    link_blob = (
+        subprocess.check_output(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=repo,
+            input=b"dut.sv",
+            timeout=SUBPROCESS_TIMEOUT_S,
+        )
+        .decode("ascii")
+        .strip()
+    )
+    _git(["update-index", "--add", "--cacheinfo", f"120000,{link_blob},rtl/link.sv"], repo)
+    base_sha = _commit_snapshot_repo(repo, "base-with-symlink")
+    (repo / "rtl/dut.sv").write_text("// dut v2\n", encoding="utf-8", newline="\n")
+    (repo / "rtl/link.sv").write_text("// regular v2\n", encoding="utf-8", newline="\n")
+    _commit_snapshot_repo(repo, "feature")
+
+    params = AgentCallParams(prompt="review", model="test", cwd=repo)
+    mb = MergeBaseSnapshot(source_root=repo, commit=base_sha, paths=("rtl/dut.sv", "rtl/link.sv"))
+    with isolated_agent_workspace(
+        params, "read_only", "rtl", scope=("rtl/dut.sv", "rtl/link.sv"), merge_base=mb
+    ) as (isolated, _snapshot):
+        base_dir = Path(isolated.cwd) / MERGE_BASE_DIR_NAME
+        assert (base_dir / "rtl/dut.sv").read_text(encoding="utf-8") == "// dut v1\n"
+        assert not (base_dir / "rtl/link.sv").exists()
+
+    (repo / MERGE_BASE_DIR_NAME).write_text("occupied\n", encoding="utf-8", newline="\n")
+    with (
+        pytest.raises(ValueError, match="already exists"),
+        isolated_agent_workspace(params, "read_only", "rtl", scope=("rtl/dut.sv",), merge_base=mb),
+    ):
+        pytest.fail("pre-existing .booley-merge-base entry was not rejected")
+
+
+def _assert_reviewer_base_snapshot(params: AgentCallParams, base_sha: str) -> None:
+    cwd = Path(params.cwd)
+    base_dut = cwd / ".booley-merge-base" / "rtl" / "dut.sv"
+    assert base_dut.is_file()
+    assert (stat.S_IMODE(base_dut.stat().st_mode) & stat.S_IWRITE) == 0
+    assert "// v1" in base_dut.read_text(encoding="utf-8")
+    assert "// v2" in (cwd / "rtl" / "dut.sv").read_text(encoding="utf-8")
+    for absent in (
+        ".booley-merge-base/rtl/added.sv",
+        "rtl/deleted.sv",
+        ".booley-merge-base/rtl/deleted.sv",
+        "tb/tb.sv",
+        ".booley-merge-base/tb/tb.sv",
+    ):
+        assert not (cwd / absent).exists(), absent
+    assert (
+        subprocess.run(
+            ["git", "rev-parse", "--verify", f"{base_sha}^{{commit}}"],
+            cwd=cwd,
+            capture_output=True,
+            check=False,
+            timeout=SUBPROCESS_TIMEOUT_S,
+        ).returncode
+        != 0
+    )
+    assert "single-commit synthetic snapshot without Git history" in params.prompt
+    assert "git diff" in params.prompt and "git show" in params.prompt
+    assert ".booley-merge-base/<path>" in params.prompt
+
+
+def test_reviewer_base_materializes_read_only_merge_base_copies_in_snapshot(
+    tmp_path: Path, agent: ScriptedAgent
+) -> None:
+    repo = _repo(tmp_path)
+    for rel, text in (
+        ("rtl/dut.sv", "module dut;\n  // v1\nendmodule\n"),
+        ("rtl/deleted.sv", "module deleted;\nendmodule\n"),
+        ("tb/tb.sv", "module tb;\n  // tb v1\nendmodule\n"),
+    ):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+    _write_merge_base_core(repo, ["rtl/dut.sv", "rtl/deleted.sv"], ["tb/tb.sv"])
+    base_sha = _commit_snapshot_repo(repo, "base")
+    _git(["branch", "-M", "main"], repo)
+    _git(["checkout", "-q", "-b", "feature"], repo)
+    (repo / "rtl/dut.sv").write_text(
+        "module dut;\n  // v2\nendmodule\n", encoding="utf-8", newline="\n"
+    )
+    (repo / "rtl/added.sv").write_text(
+        "module added;\nendmodule\n", encoding="utf-8", newline="\n"
+    )
+    (repo / "rtl/deleted.sv").unlink()
+    (repo / "tb/tb.sv").write_text(
+        "module tb;\n  // tb v2\nendmodule\n", encoding="utf-8", newline="\n"
+    )
+    _write_merge_base_core(repo, ["rtl/dut.sv", "rtl/added.sv"], ["tb/tb.sv"])
+    _commit_snapshot_repo(repo, "feature")
+
+    scripts: dict[str, Any] = {}
+    problems: list[AssertionError] = []
+
+    def inside_the_call(params: AgentCallParams) -> None:
+        try:
+            _assert_reviewer_base_snapshot(params, base_sha)
+        except AssertionError as exc:
+            problems.append(exc)
+        scripts[guide_of(params)] = {
+            "issues": [
+                {
+                    **issue(file="rtl/dut.sv", line=2, summary="live finding"),
+                    "origin": "introduced",
+                },
+                {
+                    **issue(
+                        file=".booley-merge-base/rtl/dut.sv", line=2, summary="base copy finding"
+                    ),
+                    "origin": "introduced",
+                },
+            ]
+        }
+
+    agent.on_call = inside_the_call
+    agent.answer(scripts)
+    result, _ = run_review(
+        _review_argv(repo, "rtl", "bugs", "rtl/dut.sv,rtl/added.sv", "--base", "main")
+    )
+
+    assert agent.calls, result.report_text
+    assert not problems, problems[0]
+    assert result.exit_code == 0, result.report_text
+    assert [row["summary"] for row in result.detail["issue_list"]] == ["live finding"]
+    assert result.detail["filtered"]
+    assert all(row["reason"] == "source_scope" for row in result.detail["filtered"])

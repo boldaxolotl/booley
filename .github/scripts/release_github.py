@@ -26,6 +26,7 @@ import confidential_content_guard
 import release_candidate
 import release_changelog
 import release_demo
+import release_docs_postreview
 import release_publication_evidence
 import release_readiness
 import release_readiness_evidence as sources
@@ -87,20 +88,31 @@ def _step(command: str, name: str, advice: str = "") -> Iterator[None]:
         raise GitHubWriteError(f"{command} failed at {name}: {detail}{advice}") from exc
 
 
-def _run(argv: list[str], *, cwd: Path, stdin: str = "") -> str:
+def _child_env() -> dict[str, str]:
     environment = {name: value for name, value in os.environ.items() if name not in _KEY_ENV}
     environment.pop("GH_REPO", None)
     environment.update(GH_PROMPT_DISABLED="1", GIT_TERMINAL_PROMPT="0")
+    return environment
+
+
+def _run(argv: list[str], *, cwd: Path, stdin: str = "") -> str:
     result = subprocess.run(
         argv,
         cwd=cwd,
         input=stdin.encode("utf-8"),
-        env=environment,
+        env=_child_env(),
         capture_output=True,
         check=True,
         timeout=_TIMEOUT_S,
     )
     return result.stdout.decode("utf-8")
+
+
+def _gh_runner(repo: Path) -> Callable[[list[str], str | None], str]:
+    def run_gh(args: list[str], stdin: str | None = None) -> str:
+        return _run(["gh", *args], cwd=repo, stdin=stdin or "")
+
+    return run_gh
 
 
 def _scan(repo: Path, title: str, body: str) -> None:
@@ -128,15 +140,23 @@ def _push(repo: Path, branch: str, commit: str) -> None:
         ) from exc
 
 
-def open_release_pr(repo: Path, target: str) -> list[str]:
+def open_release_pr(repo: Path, target: str, *, cutoff: str | None = None) -> list[str]:
     """Push the release commit at ``HEAD`` and open its pull request.
 
-    The description is the changelog entry for *target*.
+    The description is the changelog entry for *target*, followed by the
+    Docs post-review section.
     """
     command = "open-release-pr"
     with _step(command, "read the release notes"):
         parse_stable_version(target)
-        body = release_changelog.extract(repo / "CHANGELOG.md", target)
+        notes = release_changelog.extract(repo / "CHANGELOG.md", target)
+    with _step(command, "build the docs post-review section"):
+        cutoff_dt = release_docs_postreview.parse_cutoff(cutoff)
+        classifier = release_docs_postreview.default_classifier(repo, env=_child_env())
+        section = release_docs_postreview.build_section(
+            _gh_runner(repo), classifier, _REPOSITORY, cutoff_dt
+        )
+        body = release_docs_postreview.compose_release_body(notes, section)
     title, branch = f"chore: release {target}", f"release/{target}"
     with _step(command, "scan the pull request text"):
         _scan(repo, title, body)

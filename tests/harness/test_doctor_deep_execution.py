@@ -680,7 +680,7 @@ def test_session_up_reports_deep_once_through_all_health_branches(
     observe = Mock(
         return_value=deep.evaluate_deep_status(None, version=booley.__version__, image_id=IMAGE)
     )
-    monkeypatch.setattr(doctor, "observe_deep_status", observe)
+    monkeypatch.setattr(deep, "observe_deep_status", observe)
     # Private: `main()` would resolve the host Session context through Docker first, so the test
     # enters the session step directly, as `tests/harness/test_booley.py` does.
     assert cli._session_up(argparse.Namespace(), tmp_path) == 0

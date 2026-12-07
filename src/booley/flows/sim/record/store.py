@@ -133,12 +133,13 @@ def _create_immutable(path: Path, raw: bytes) -> None:
     atomic_replace_bytes(path, raw, durability=Durability.NONE)
 
 
-def _discard_staged_temp_files(root: Path) -> None:
+def _discard_staged_temp_files(root: Path, *, summary_dir: Path | None = None) -> None:
+    summary_parent = root if summary_dir is None else summary_dir
     for staged in root.rglob(".*.tmp"):
         if staged.is_symlink() or not staged.is_file():
             continue
         if _STAGED_TMP.fullmatch(staged.name) is None and not (
-            staged.parent == root and staged.name.startswith(".summary.json.")
+            staged.parent == summary_parent and staged.name.startswith(".summary.json.")
         ):
             continue
         if os.name == "nt":
@@ -209,7 +210,7 @@ class SimulationRecordStore:
         _require_safe_parents(path, self.root)
         with path.open("a+", encoding="utf-8") as stream, nonblocking_file_lock(stream):
             discard_staged_files(self.root.parent)
-            _discard_staged_temp_files(self.root)
+            _discard_staged_temp_files(self.root.parent, summary_dir=self.root)
             yield
 
     def work_item_directory(self, work_item_id: str) -> Path:

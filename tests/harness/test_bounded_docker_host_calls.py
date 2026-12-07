@@ -34,7 +34,7 @@ from booley.dev_support import agent_readiness
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
 from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup
-from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
+from booley.harness import bootstrap, doctor, doctor_deep, sandbox, sandbox_stop_warning
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
 from booley.runtime import host_docker
@@ -317,10 +317,10 @@ def _sites() -> list[_Site]:
         ),
         _Site(
             "doctor sandbox identity",
-            doctor,
+            doctor_deep,
             ["docker", "exec"],
             15,
-            lambda root: doctor._observe_sandbox_identity(root, "cid"),
+            lambda root: doctor_deep.observe_sandbox_identity(root, "cid"),
             f"{_IMAGE_ID}\n1.2.3\n",
             {"ok": f"returned:('{_IMAGE_ID}', '1.2.3')"} | _same("returned:(None, None)"),
             kwargs={"stdin": subprocess.DEVNULL},

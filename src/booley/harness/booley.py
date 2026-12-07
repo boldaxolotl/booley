@@ -1337,7 +1337,7 @@ def _session_up(args: argparse.Namespace, project_root: Path) -> int:
     _report_session_health(
         project_root, startup_due_reason=startup_due_reason, started=result.started
     )
-    from booley.harness.doctor import observe_deep_status
+    from booley.harness.doctor_deep import observe_deep_status
 
     print(observe_deep_status(project_root, container=name).render())
     print(f"Sandbox ready: {name}")

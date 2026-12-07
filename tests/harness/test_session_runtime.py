@@ -1525,7 +1525,7 @@ class TestT3CodeRelay:
     ):
         """Run `booley session up` and `down` on the Docker fake; stop every relay at teardown."""
         from booley.harness import booley as cli
-        from booley.harness import doctor
+        from booley.harness import doctor_deep
 
         isolate_session_cli(monkeypatch, tmp_path)
         # Doctor, its due check and upgrade advice need a real image and host state that the
@@ -1533,7 +1533,9 @@ class TestT3CodeRelay:
         monkeypatch.setattr(health, "due_reason", lambda _root: None)
         monkeypatch.setattr(cli, "_report_upgrade_before_session", lambda _root: None)
         monkeypatch.setattr(
-            doctor, "observe_deep_status", lambda *_a, **_k: SimpleNamespace(render=lambda: "")
+            doctor_deep,
+            "observe_deep_status",
+            lambda *_a, **_k: SimpleNamespace(render=lambda: ""),
         )
         # `session down` warns of Standalone Jobs.
         started.answer("exec", "TERM=dumb", "python3", stdout=_NO_JOBS)
@@ -2904,7 +2906,7 @@ class TestSessionRefresh:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from booley.harness import doctor as doctor_module
+        from booley.harness import doctor_deep
 
         down = ["-C", str(workspace), "session", "down"]
         monkeypatch.setattr(sr, "down", lambda _root, **_kwargs: sr.DownResult(headless=True))
@@ -2922,7 +2924,7 @@ class TestSessionRefresh:
         )
         # The deep status would probe the Sandbox through Docker.
         monkeypatch.setattr(
-            doctor_module,
+            doctor_deep,
             "observe_deep_status",
             lambda *_args, **_kwargs: SimpleNamespace(render=lambda: "deep status"),
         )

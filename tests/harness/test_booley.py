@@ -333,7 +333,7 @@ def _serve_one_standalone_job(fake, monkeypatch):
 @pytest.fixture
 def stub_session(tmp_path, monkeypatch):
     """`session up` against a stub Sandbox; records upgrade observation and Sandbox start."""
-    from booley.harness import doctor, upgrade_review
+    from booley.harness import doctor_deep, upgrade_review
     from booley.runtime.session import session_runtime
 
     (tmp_path / ".booley").mkdir()
@@ -351,7 +351,7 @@ def stub_session(tmp_path, monkeypatch):
 
     monkeypatch.setattr(session_runtime, "ensure", ensure)
     monkeypatch.setattr(
-        doctor, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
+        doctor_deep, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
     )
     monkeypatch.setattr(
         health, "consume_changed_snapshot", lambda *_a, **_kw: pytest.fail("summary consumed")
@@ -439,7 +439,7 @@ def _fix_session_health_clock(monkeypatch):
 
 @pytest.fixture
 def mounted_health_project(tmp_path, monkeypatch, request):
-    from booley.harness import auto_doctor, doctor
+    from booley.harness import auto_doctor, doctor, doctor_deep
     from booley.runtime.session import session_runtime
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -479,7 +479,7 @@ def mounted_health_project(tmp_path, monkeypatch, request):
         doctor, "run_doctor_result", lambda *_a, **_kw: _healthy_session_probe(calls)
     )
     monkeypatch.setattr(
-        doctor, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
+        doctor_deep, "observe_deep_status", lambda *_a, **_kw: MagicMock(render=lambda: "deep")
     )
     monkeypatch.setattr(session_runtime, "ensure", ensure)
     try:

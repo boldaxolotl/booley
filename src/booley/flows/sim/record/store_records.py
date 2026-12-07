@@ -15,7 +15,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 from booley.core.atomic_files import Durability, atomic_replace_bytes
-from booley.core.booley_dir import resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
 from booley.flows.sim import faults
@@ -155,6 +154,8 @@ class PreparedAttempts:
         faults.fault_point("before:simulation_attempt")
         request.store.publish_attempt(request.attempt_directory, attempt)
         faults.fault_point("after:simulation_attempt")
+        if request.attempt_published is not None:
+            request.attempt_published(attempt)
         with self._gate:
             self._run_directories[request.attempt_directory] = run_directory
 
@@ -348,9 +349,6 @@ def staged_runtime_inputs(
         run_cwd=run_cwd,
         declarations=declarations,
         owned_run_directory=run_directory.owned,
-        booley_dir=resolve_checkout_booley_dir(request.project_root),
-        # a claimed, removed directory needs no ledger
-        ledger=not plans_own_run_directory(request.manifest),
     ) as bindings:
         faults.fault_point("after:runtime_inputs")
         yield bindings

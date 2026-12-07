@@ -6,12 +6,12 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 from booley.core.boundary import BoundaryError, require_dict
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.sim.coverage_json import FrozenJson, freeze_coverage_mapping
-from booley.flows.sim.coverage_record import CoveragePoint, CoverageRecord
+from booley.flows.sim.coverage_record import CoveragePoint, CoverageRecord, CoverageTarget
 from booley.flows.sim.coverage_record_store import LoadedCoverageRecord, load_coverage_record
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
@@ -41,6 +41,18 @@ if TYPE_CHECKING:
 
 class CoverageAnalysisError(ValueError):
     """Coverage Record evidence cannot support advisory Coverage Analysis."""
+
+
+@runtime_checkable
+class CoverageSourceMetadata(Protocol):
+    """Coverage Record metadata needed to load or verify a Target's source closure."""
+
+    @property
+    def target(self) -> CoverageTarget: ...
+    @property
+    def fingerprints(self) -> Mapping[str, FrozenJson]: ...
+    @property
+    def source_closure(self) -> Mapping[str, FrozenJson]: ...
 
 
 @dataclass(frozen=True)
@@ -188,7 +200,7 @@ def _reference_projection(
 
 
 def coverage_sources(
-    coverage_record: CoverageRecord, project_root: Path
+    coverage_record: CoverageSourceMetadata, project_root: Path
 ) -> CoverageSourceClosure | None:
     """Return the complete verified closure, or report-only on any mismatch."""
     from booley.flows.sim.coverage_json import content_digest
@@ -235,7 +247,7 @@ def coverage_sources(
 
 
 def verified_source_snapshot(
-    coverage_record: CoverageRecord, sources: CoverageSourceClosure | None
+    coverage_record: CoverageSourceMetadata, sources: CoverageSourceClosure | None
 ) -> CoverageSourceClosure | None:
     """Return a source snapshot only when every Coverage Record-bound digest agrees."""
     from booley.flows.sim.coverage_json import content_digest
