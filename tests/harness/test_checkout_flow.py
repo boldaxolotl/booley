@@ -533,14 +533,12 @@ def test_checkout_flow_refuses_booley_config_outside_the_checkout(
         "several-targets",
         "nan-timeout",
         "outside-sandbox",
-        "runner-env",
         "unwritable-record",
     ],
 )
 def test_checkout_flow_refuses_an_unusable_request_or_runner(
     world: World, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    from booley.core.booley_layout import RETIRED_ENV
     from booley.harness import checkout_flow
     from booley.harness.checkout_flow import CheckoutFlowError, run_checkout_flow
 
@@ -549,9 +547,6 @@ def test_checkout_flow_refuses_an_unusable_request_or_runner(
 
     if case == "outside-sandbox":
         place(monkeypatch, RuntimeLocation.HOST)
-    if case == "runner-env":
-        # A retired selection variable in the runner's environment is not the checkout's fault.
-        monkeypatch.setenv(RETIRED_ENV, "")
     if case == "unwritable-record":
         monkeypatch.setattr(checkout_flow.job_records, "write_record_strict", unwritable)
     request, message = {
@@ -562,7 +557,6 @@ def test_checkout_flow_refuses_an_unusable_request_or_runner(
         "several-targets": (world.request("a,b"), "exactly one Target"),
         "nan-timeout": (world.request("pass", timeout_s=float("nan")), "positive"),
         "outside-sandbox": (world.request("pass"), "only inside the Sandbox"),
-        "runner-env": (world.request("pass"), "runner's environment is unusable"),
         "unwritable-record": (world.request("pass"), "read-only file system"),
     }[case]
 

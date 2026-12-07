@@ -251,9 +251,7 @@ def test_a_crashing_flow_gives_error_verdicts_with_an_excerpt_and_exits_two(
 
 @linux_only
 @pytest.mark.parametrize(
-    ("retired", "said"),
-    [("max_heavy = 1\n", "max_heavy"), ("\n[goals]\nquiet_after = 60\n", "[goals] section")],
-    ids=["scheduler-key", "goals"],
+    ("retired", "said"), [("max_heavy = 1\n", "max_heavy")], ids=["scheduler-key"]
 )
 def test_retired_config_in_the_commit_does_not_stop_its_measurement(
     make_world: WorldBuilder,

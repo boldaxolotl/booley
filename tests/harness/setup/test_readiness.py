@@ -82,8 +82,15 @@ def _core(name: str) -> str:
         # Targets silently vanish.
         pytest.param({".booley/stranded.core": "s"}, False, "stranded.core", id="stranded"),
         pytest.param(
+            {".booley/.git": "gitdir: ../.git/worktrees/vbd\n", ".booley/stranded.core": "s"},
+            False,
+            "stranded.core",
+            id="versioned-booley-dir-still-fails-stranded",
+        ),
+        pytest.param(
             {
                 ".booley/worktrees/t1/copy.core": "c",
+                ".booley/.baseline-wt-7-abc/.git": "gitdir: ../../.git/worktrees/old\n",
                 ".booley/.baseline-wt-7-abc/copy.core": "c",
                 ".booley/tmp/fusesoc-isolated-cores/copy.core": "c",
                 # A T3 Code thread's checkout and its Paired Checkout.
@@ -120,7 +127,7 @@ def test_stealth_cores_live_only_in_booley_cores(
     (root / ".booley" / "cores").mkdir(parents=True)
     for rel, name in cores.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
-        (root / rel).write_text(_core(name), encoding="utf-8")
+        (root / rel).write_text(_core(name) if rel.endswith(".core") else name, encoding="utf-8")
     if stealth:
         (root / ".booley/booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
     audit = readiness.ProjectAudit(root, root / ".booley", {"stealth": {"enabled": stealth}}, "")

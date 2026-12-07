@@ -376,7 +376,6 @@ def test_snapshot_sanitizes_resolved_copy_roots_and_unregistered_scope(
     )
     roots = [
         data / "selftest/sim/bad-overlay",
-        data / ".baseline-wt-stale",
         data / "worktrees/case",
         data / ".runtime/mutation/campaign/variants",
         repo / "custom-logs/reverted",
@@ -475,7 +474,7 @@ def test_snapshot_rebases_relative_reentry_symlink_without_writing_live_files(
     assert (outsider / "dut.sv").read_text() == "must remain unchanged\n"
 
 
-def test_snapshot_sanitizes_checkout_and_goal_copies_despite_external_selection(
+def test_snapshot_sanitizes_retired_leftover_dirs_without_hiding_as_owned_copy(
     tmp_path, monkeypatch
 ):
     from booley.core.booley_dir import reset_cache
@@ -491,21 +490,45 @@ def test_snapshot_sanitizes_checkout_and_goal_copies_despite_external_selection(
     local = repo / ".booley"
     local.mkdir()
     (local / "booley.toml").write_text('[project]\nname="checkout"\n')
+    owned_root = local / "selftest"
     goal = local / "goals/case-20261015T000000Z"
-    roots = [local / "selftest", goal / "logs", goal / ".runtime/flow-reports"]
-    for root in roots:
+    retired_roots = [local / ".baseline-wt-stale", goal / "logs", goal / ".runtime/flow-reports"]
+    for root in (owned_root, *retired_roots):
         root.mkdir(parents=True)
-        (root / "source-copy.md").write_text("embedded opposite source\n")
-    history = local / "goals/history"
-    history.mkdir()
-    (history / "summary.md").write_text("authored summary\n")
+        (root / "source-copy.md").write_text("embedded note\n")
+        (root / "copied.sv").write_text("module private_copy; endmodule\n")
     _git(["add", "--force", ".booley"], repo)
     params = AgentCallParams(prompt="review", model="test", cwd=repo)
+    with isolated_agent_workspace(params, "read_only", "tb") as (isolated, _):
+        assert not (Path(isolated.cwd) / owned_root.relative_to(repo)).exists()
+        for root in retired_roots:
+            snap_dir = Path(isolated.cwd) / root.relative_to(repo)
+            assert (snap_dir / "source-copy.md").is_file()
+            assert not (snap_dir / "copied.sv").exists()
+    assert all((root / "source-copy.md").is_file() for root in (owned_root, *retired_roots))
+    reset_cache()
+
+
+def test_snapshot_hides_non_hdl_opposite_sources_in_nested_git_checkout_under_booley(
+    tmp_path, monkeypatch
+):
+    from booley.core.booley_dir import reset_cache
+    from tests.test_target_catalog import _category_sim_core
+
+    repo = _repo(tmp_path)
+    _category_sim_core(repo)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    reset_cache()
+    nested = repo / ".booley" / ".baseline-wt-old"
+    (nested / "tb").mkdir(parents=True)
+    (nested / ".git").write_text("gitdir: ../../.git/worktrees/old\n")
+    (nested / "tb" / "test_dut.py").write_text("def test_secret(): pass\n")
+    _git(["add", "--force", ".booley/.baseline-wt-old/tb/test_dut.py"], repo)
+
+    params = AgentCallParams(prompt="review", model="test", cwd=repo)
     with isolated_agent_workspace(params, "read_only", "rtl") as (isolated, _):
-        for root in roots:
-            assert not (Path(isolated.cwd) / root.relative_to(repo)).exists()
-        assert (Path(isolated.cwd) / history.relative_to(repo) / "summary.md").is_file()
-    assert all((root / "source-copy.md").is_file() for root in roots)
+        assert not (Path(isolated.cwd) / ".booley" / ".baseline-wt-old").exists()
+    assert (nested / "tb" / "test_dut.py").is_file()
     reset_cache()
 
 

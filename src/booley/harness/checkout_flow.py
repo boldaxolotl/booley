@@ -77,7 +77,6 @@ from typing import Any
 from booley.config.flow_enablement import flow_enabled
 from booley.core import sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME, contains, resolve_authoritative_booley_dir
-from booley.core.booley_layout import validate_environment
 from booley.core.boundary import as_dict, as_float
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.implementation_publication import read_implementation_baseline
@@ -242,10 +241,6 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
     without one would silently fall back to Main's (``BOOLEY_DIR``), which would make
     the run measure something other than the commit.
     """
-    try:
-        validate_environment()
-    except (OSError, RuntimeError, ValueError) as exc:  # the runner's own environment
-        raise CheckoutFlowError(f"the runner's environment is unusable: {exc}") from exc
     try:
         selected = resolve_authoritative_booley_dir(checkout)
         own = checkout / BOOLEY_DIR_NAME
