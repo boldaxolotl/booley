@@ -17,6 +17,7 @@ from booley.audit import project_schema
 from booley.audit.config_common import ConfigFindingSeverity
 from booley.config import agent as bc
 from booley.config.agent import AgentSettings, BackendConfigError, load_agent_settings
+from booley.core import booley_dir
 from tests.harness.agent_auth_support import pin_venue
 
 # Booley's built-in models per Agent CLI: (Specialist model, internal model, Specialist effort).
@@ -463,3 +464,21 @@ def test_worktree_resolver_reads_the_checkout_without_installing(tmp_path, monke
     assert settings.default_cli == "claude"
     assert settings.auth_for("claude") == "subscription"
     assert settings.auth_for("codex") == "api_key"
+
+    other_project = tmp_path / "other"
+    _write_toml(
+        other_project,
+        '[agent]\nclis = ["codex"]\ndefault = "codex"\n\n[models]\nreviewer = "gpt-6-other"\n',
+    )
+    uninit = tmp_path / "uninit"
+    uninit.mkdir()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    booley_dir.reset_cache()
+    try:
+        booley_dir.resolve_booley_dir(checkout)
+        monkeypatch.setenv("BOOLEY_DIR", str(other_project / ".booley"))
+        assert bc.worktree_agent_settings(uninit).model_for_specialist("reviewer") == "gpt-6-other"
+        assert bc.project_credential_policies(uninit).clis == ("claude",)
+        assert not (uninit / ".booley").exists()
+    finally:
+        booley_dir.reset_cache()

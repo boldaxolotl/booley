@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 
-from booley.core.booley_dir import resolve_authoritative_booley_dir, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError, as_str, require_int
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
@@ -354,10 +354,10 @@ def run_command(
 
     execution_id = ExecutionId(uuid.uuid4().hex)
     project_data = (
-        resolve_authoritative_booley_dir(project_root)
+        BooleyPaths.for_authoritative_root(project_root)
         if cwd is not None
-        else resolve_checkout_booley_dir(project_root)
-    )
+        else BooleyPaths.for_checkout(project_root)
+    ).checkout_dir
     gc_terminal_executions(project_data)
     supervisor = _supervisor_command(execution_id, command, tty=tty)
     docker_argv = exec_argv(
