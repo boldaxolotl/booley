@@ -3519,31 +3519,34 @@ def test_v6_persistence_reads_exclusively_via_project_store(issued) -> None:
     if os.name != "nt":
         assert stat.S_IMODE(stamp_file.stat().st_mode) == 0o600
 
-    validate_issued = getattr(runtime_spec, "validate_issued", None)
-    assert validate_issued is not None
-    record = validate_issued(project)
+    record = runtime_spec.validate_issued(project)
     assert record.issuance == stamp
     assert record.spec.image == stamp.image_id
 
     saved = stamp_file.read_bytes()
     rewrite_stamp(project, lambda doc: doc.__setitem__("project_root", str(project.parent / "x")))
     with pytest.raises(runtime_spec.RuntimeSpecError, match="identity mismatch"):
-        validate_issued(project)
+        runtime_spec.validate_issued(project)
 
     stamp_file.write_bytes(saved)
     if os.name != "nt":
         stamp_file.chmod(0o644)
         with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 600"):
-            validate_issued(project)
+            runtime_spec.validate_issued(project)
         stamp_file.chmod(0o600)
 
+    stamp_file.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(runtime_spec.IssuanceUnavailableError, match="corrupt"):
+        runtime_spec.validate_issued(project)
+
+    stamp_file.write_bytes(saved)
     rewrite_stamp(project, lambda doc: doc.pop("sandbox_spec", None))
     with pytest.raises(runtime_spec.IssuanceUnavailableError, match="corrupt"):
-        validate_issued(project)
+        runtime_spec.validate_issued(project)
 
     stamp_file.unlink()
     with pytest.raises(runtime_spec.IssuanceUnavailableError, match="withdrawn") as exc_info:
-        validate_issued(project)
+        runtime_spec.validate_issued(project)
     assert isinstance(exc_info.value.__cause__, FileNotFoundError)
 
 
@@ -3562,40 +3565,42 @@ def test_t3_policy_publish_order_retry_withdrawal_and_orphan_pruning(
     ino_before = policy1.stat().st_ino
     issue_project(project1, agent_app="claude")
     assert policy1.stat().st_ino == ino_before
-
-    spec2, _, _ = issue_project(project2, agent_app="claude")
-    assert _issued_t3_policy_file(spec2) == policy1
+    assert _issued_t3_policy_file(issue_project(project2, agent_app="claude")[0]) == policy1
 
     orphan = policy1.parent / ("f" * 64 + ".json")
     orphan.write_bytes(b"{}\n")
     _set_toml(project1, request, _CLAUDE_AND_CODEX)
-    spec1_new, _, _ = issue_project(project1, agent_app="claude")
-    policy2 = _issued_t3_policy_file(spec1_new)
-    assert policy2 != policy1 and policy2.is_file()
-    assert policy1.is_file()  # still referenced by project2
-    assert not orphan.exists()
+    policy2 = _issued_t3_policy_file(issue_project(project1, agent_app="claude")[0])
+    assert policy2 != policy1 and policy2.is_file() and policy1.is_file() and not orphan.exists()
 
     runtime_spec.invalidate_project(str(project2.resolve()))
     assert not policy1.exists() and policy2.is_file()
-    runtime_spec.invalidate_project(str(project1.resolve()))
-    assert not policy2.exists()
-
     if os.name != "nt":
-        # Unsafe stamp directory fails commit after policy publish; rollback prunes orphan policy.
+        # Unsafe stamp dir refuses commit without rollback writing into the refused dir.
         stamp_dir = runtime_spec.stamp_store().private.root
+        stamp_ino = runtime_spec.stamp_path(project1).stat().st_ino
         stamp_dir.chmod(0o755)
         try:
             with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 0755"):
                 issue_project(project1, agent_app="claude")
-            assert list(policy1.parent.glob("*.json")) == []
+            assert runtime_spec.stamp_path(project1).stat().st_ino == stamp_ino
         finally:
             stamp_dir.chmod(0o700)
+        # Unsafe policy dir leaves policies untouched without aborting withdrawal.
+        policy1.parent.chmod(0o755)
+        try:
+            runtime_spec.invalidate_project(str(project1.resolve()))
+            assert runtime_spec.stamp_is_absent(project1) and policy2.is_file()
+        finally:
+            policy1.parent.chmod(0o700)
+    runtime_spec.invalidate_project(str(project1.resolve()))
+    assert not policy2.exists()
 
 
 def test_physical_disjointness_refuses_private_store_and_t3_policy_overlap(
     issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
-    project, _spec, _path, _stamp = issued
+    project, spec, path, _stamp = issued
     inside_cfg = project / ".host-cfg"
     inside_cfg.mkdir()
     with monkeypatch.context() as ctx:
@@ -3608,17 +3613,29 @@ def test_physical_disjointness_refuses_private_store_and_t3_policy_overlap(
         with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
             runtime_spec.validate_auth_reseed_storage(project)
 
-    validate_issued = getattr(runtime_spec, "validate_issued", None)
-    assert validate_issued is not None
-    # Live Project-data symlink check is preserved on validate_issued.
     if os.name != "nt":
-        project_2 = project.parent / "symlinked-proj"
-        (project_2 / ".booley").mkdir(parents=True)
-        shutil.copytree(project / ".booley", project_2 / "real-booley")
-        shutil.rmtree(project_2 / ".booley")
-        (project_2 / ".booley").symlink_to(project_2 / "real-booley", target_is_directory=True)
+        # Isolated T3 Code policy directory symlinked into project refuses admission while
+        # PrivateStore remains disjoint.
+        policy_dir = config_dir() / "t3code-policies"
+        in_work_policies = project / ".in-work-policies"
+        in_work_policies.mkdir()
+        policy_dir.symlink_to(in_work_policies, target_is_directory=True)
+        try:
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy directory"):
+                runtime_spec.validate(project, spec, path)
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy directory"):
+                runtime_spec.validate_issued(project)
+        finally:
+            policy_dir.unlink()
+
+        # Live Booley Directory symlink check is preserved on validate_issued.
+        shutil.copytree(project / ".booley", project / "real-booley")
+        shutil.rmtree(project / ".booley")
+        (project / ".booley").symlink_to(project / "real-booley", target_is_directory=True)
         with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
-            runtime_spec.validate_auth_reseed_storage(project_2)
+            runtime_spec.validate_issued(project)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
+            runtime_spec.validate_auth_reseed_storage(project)
 
 
 def test_validate_issued_returns_typed_spec_with_digest_env(
@@ -3627,12 +3644,8 @@ def test_validate_issued_returns_typed_spec_with_digest_env(
     project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
     spec, path, stamp = issue_project(project, agent_app="claude")
 
-    validate_issued = getattr(runtime_spec, "validate_issued", None)
-    issued_type = getattr(runtime_spec, "IssuedSandboxSpec", None)
-    assert validate_issued is not None and issued_type is not None
-
-    record = validate_issued(project)
-    assert isinstance(record, issued_type)
+    record = runtime_spec.validate_issued(project)
+    assert isinstance(record, runtime_spec.IssuedSandboxSpec)
     assert record.issuance == stamp
     assert record.spec.env[sandbox_spec.SPEC_DIGEST_ENV] == stamp.spec_sha256
     assert record.spec.labels[sandbox_spec.SPEC_DIGEST_LABEL] == stamp.spec_sha256
@@ -3644,6 +3657,45 @@ def test_validate_issued_returns_typed_spec_with_digest_env(
     assert runtime_spec.validate(project, spec, path) == stamp
     assert spec["initializeCommand"][1:] == runtime_spec.initialize_command()[1:]
     assert spec["mounts"][-1] == runtime_spec.expected_devcontainer_mount(project)
+
+
+def test_validate_issued_preserves_cli_order_and_rejects_drift(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    non_alpha = '[agent]\nclis = ["codex", "claude"]\n'
+    project, _home = _multi_cli_host(issued, monkeypatch, request, non_alpha)
+    spec, _path, _stamp = issue_project(project, agent_app="codex")
+    record = runtime_spec.validate_issued(project)
+    assert list(record.spec.cli_policies) == ["codex", "claude"]
+
+    stamp_file = runtime_spec.stamp_path(project)
+    saved = stamp_file.read_bytes()
+    # Digest mismatch is refused.
+    rewrite_stamp(project, lambda d: d["sandbox_spec"].__setitem__("remote_user", "root"))
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="digest"):
+        runtime_spec.validate_issued(project)
+
+    # Unauthorized agent_app with empty cli_policies (resealed) is refused.
+    stamp_file.write_bytes(saved)
+    _set_toml(project, request, _CLAUDE_ONLY)
+    doc = json.loads(saved.decode("utf-8"))
+    raw_spec = doc["sandbox_spec"]
+    raw_spec["agent_app"] = "codex"
+    raw_spec["cli_policies"] = {}
+    new_digest = sandbox_spec.spec_digest(sandbox_spec.SandboxSpec.from_dict(raw_spec))
+    doc["spec_sha256"] = new_digest
+    raw_spec["env"][sandbox_spec.SPEC_DIGEST_ENV] = new_digest
+    raw_spec["labels"][sandbox_spec.SPEC_DIGEST_LABEL] = new_digest
+    stamp_file.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="not allowed by \\[agent\\] clis"):
+        runtime_spec.validate_issued(project)
+
+    # Invalid booley.toml [agent] raises ProjectConfigError before reading T3 policy file.
+    stamp_file.write_bytes(saved)
+    _issued_t3_policy_file(spec).unlink()
+    _set_toml(project, request, '[agent]\nauth = "auto"\n')
+    with pytest.raises(runtime_spec.ProjectConfigError, match="booley\\.toml \\[agent\\]"):
+        runtime_spec.validate_issued(project)
 
 
 def test_atomic_t3_policy_publication_0644_readable_by_container_agent(
@@ -3668,13 +3720,11 @@ def test_atomic_t3_policy_publication_0644_readable_by_container_agent(
         assert mode & stat.S_IROTH
         assert not (mode & (stat.S_IWGRP | stat.S_IWOTH))
 
-        validate_issued = getattr(runtime_spec, "validate_issued", None)
-        assert validate_issued is not None
         for bad_mode in (0o600, 0o664):
             policy_file.chmod(bad_mode)
             with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
                 runtime_spec.validate(project, spec, path)
             with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
-                validate_issued(project)
+                runtime_spec.validate_issued(project)
         policy_file.chmod(0o644)
-        assert validate_issued(project).spec.image == spec["image"]
+        assert runtime_spec.validate_issued(project).spec.image == spec["image"]
