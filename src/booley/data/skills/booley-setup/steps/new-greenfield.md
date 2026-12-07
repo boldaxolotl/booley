@@ -77,8 +77,9 @@ only):
   `--synth-mode logical|physical` (only with ASIC), `--fpga-part <part>` (only
   when FPGA is on), plus `--stealth` when the user
   confirmed Yes/hidden in the grill (it writes `enabled = true` and puts the
-  scaffold cores under `.booley/cores/`); unattended setup omits `--stealth`, so
-  `booley.toml` has no `[stealth]` table. Omit `--synth-mode` when ASIC is
+  scaffold cores under `.booley/cores/`); omit `--stealth` for No/open and
+  unattended setup, so `booley.toml` has no `[stealth]` table. Omit
+  `--synth-mode` when ASIC is
   disabled: an explicit mode with `--no-asic` is rejected. Do not pass
   `--provider` or `--auth`: plain `booley init` already recorded `[agent]`, and
   the scaffold keeps it without asking again. Without `--stealth`, the scaffold

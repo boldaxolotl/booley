@@ -240,12 +240,7 @@ Doctor selftest cores under `.booley/cores/`, so the design core lives at
 </details>
 
 The starter follows a completed plain `booley init`. It keeps the `[agent]`
-table init wrote and doesn't ask for the provider or auth again. When an open
-scaffold finds a `/.booley` git exclusion with no `.booley/.git` repository, it
-removes that exclusion so you can commit `.booley/` normally. If `.booley/.git`
-is present (even without commits), `/booley-setup new` stops and changes
-nothing; choose Stealth to keep the hidden layout, or inspect and remove
-`.booley/.git` yourself before rerunning.
+table init wrote and doesn't ask for the provider or auth again.
 
 The scaffold refuses to run in a repo that already contains `.core` or RTL
 files, or any configuration beyond what plain init wrote. That's a porting

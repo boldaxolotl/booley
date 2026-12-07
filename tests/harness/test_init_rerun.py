@@ -1144,16 +1144,24 @@ def test_default_scaffold_omits_stealth_and_second_init_is_clean(repo, capsys):
     assert "[stealth]" not in text
     assert "stealth" not in tomllib.loads(text)
 
-    capsys.readouterr()
-    assert _run_full_init(repo) == 0
-    assert config.read_bytes() == initial_bytes
-
+    before = _filesystem_snapshot(repo)
     capsys.readouterr()
     reset_cache()
     check_args = _init_args()
     check_args.check_only = True
     assert init_cmd.run_init(check_args, repo) == 0
+    check_captured = capsys.readouterr()
+    assert check_captured.err == ""
+    assert "  !  " not in check_captured.out
+    assert "Checked initialization: nothing pending" in check_captured.out
+    assert _filesystem_snapshot(repo) == before
+
+    assert _run_full_init(repo) == 0
+    rerun_captured = capsys.readouterr()
+    assert rerun_captured.err == ""
+    assert "  !  " not in rerun_captured.out
     assert config.read_bytes() == initial_bytes
+    assert _filesystem_snapshot(repo) == before
 
 
 def test_scaffold_after_plain_init_opens_hidden_layout(repo, monkeypatch, capsys):

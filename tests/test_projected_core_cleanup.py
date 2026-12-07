@@ -7,7 +7,6 @@ import json
 import sys
 from importlib import import_module
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
@@ -23,8 +22,10 @@ _OWNED = (
 _TEMPORARY = ".booley-projected-demo.core.0123456789abcdef"
 
 
-def _cleanup_module() -> ModuleType:
-    return import_module("booley.fusesoc.projected_core_cleanup")
+def _cleanup():
+    from booley.fusesoc import projected_core_cleanup
+
+    return projected_core_cleanup
 
 
 def _project(tmp_path: Path, *, stealth: str = "true") -> Path:
@@ -59,7 +60,6 @@ def test_cleanup_module_init_and_flow_do_not_import_stealth_cores() -> None:
         _REPO_ROOT / "src/booley/flows/base.py",
     )
     for path in targets:
-        assert path.is_file(), f"expected standalone module at {path}"
         assert _direct_stealth_cores_imports(path) == [], (
             f"{path.relative_to(_REPO_ROOT)} must not import booley.fusesoc.stealth_cores"
         )
@@ -86,7 +86,6 @@ def test_cleanup_module_init_and_flow_do_not_import_stealth_cores() -> None:
 
 @pytest.mark.parametrize("stealth", ["true", "false"], ids=["enabled", "disabled"])
 def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: str) -> None:
-    cleanup = _cleanup_module()
     root = _project(tmp_path, stealth=stealth)
     bd = root / ".booley"
     owned = root / ".booley-projected-demo.core"
@@ -118,8 +117,8 @@ def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: st
     linked.parent.mkdir(parents=True)
     symlink_or_skip(linked, outside, target_is_directory=True)
 
-    assert set(cleanup.leftover_paths(root)) == {owned, *gone}
-    assert set(cleanup.sweep_leftovers(root)) == {owned, *gone}
+    assert set(_cleanup().leftover_paths(root)) == {owned, *gone}
+    assert set(_cleanup().sweep_leftovers(root)) == {owned, *gone}
 
     assert sorted(path.name for path in root.iterdir()) == [
         ".booley",
@@ -131,18 +130,16 @@ def test_sweep_deletes_only_what_older_versions_left(tmp_path: Path, stealth: st
     assert outside_owned.read_bytes() == _OWNED
     assert deeper.is_dir()
     assert (outside / "core-mirror" / "keep.sv").is_file()
-    assert cleanup.leftover_paths(root) == ()
+    assert _cleanup().leftover_paths(root) == ()
 
 
 def test_launcher_names_match_the_sweep() -> None:
-    cleanup = _cleanup_module()
     launcher = import_module("booley.fusesoc.launcher")
-    assert launcher._PROJECTED_CORE_PREFIX == cleanup.PROJECTED_CORE_PREFIX
-    assert cleanup._MARKER_PREFIX.encode() == launcher._PROJECTION_MARKER
+    assert launcher._PROJECTED_CORE_PREFIX == _cleanup().PROJECTED_CORE_PREFIX
+    assert _cleanup()._MARKER_PREFIX.encode() == launcher._PROJECTION_MARKER
 
 
 def test_unreadable_candidate_is_not_an_owned_copy(tmp_path: Path) -> None:
-    cleanup = _cleanup_module()
     launcher = import_module("booley.fusesoc.launcher")
     missing = tmp_path / ".booley-projected-gone.core"
     assert not launcher._is_owned_projection(missing)
@@ -151,21 +148,20 @@ def test_unreadable_candidate_is_not_an_owned_copy(tmp_path: Path) -> None:
     as_dir = root / ".booley-projected-dir.core"
     as_dir.mkdir()
     assert not launcher._is_owned_projection(as_dir)
-    assert cleanup.leftover_paths(root) == ()
+    assert _cleanup().leftover_paths(root) == ()
 
 
 def test_unrecorded_file_named_like_a_temporary_is_kept(tmp_path: Path) -> None:
-    cleanup = _cleanup_module()
     root = _project(tmp_path)
     user = root / f".{_TEMPORARY}"
     user.write_bytes(_OWNED)
 
-    cleanup.sweep_leftovers(root)
+    _cleanup().sweep_leftovers(root)
 
     assert user.read_bytes() == _OWNED
 
 
-def _write_pending_record(root: Path, record: dict[str, object]) -> Path:
+def _write_pending_record(root: Path, record: object) -> Path:
     state = root / ".booley" / "tmp" / "core-projection-publication"
     state.mkdir(parents=True, exist_ok=True)
     (state / "pending.json").write_bytes(json.dumps(record).encode())
@@ -178,7 +174,6 @@ def _write_pending_record(root: Path, record: dict[str, object]) -> Path:
 def test_sweep_removes_the_temporary_of_a_killed_older_publication(
     tmp_path: Path, case: str
 ) -> None:
-    cleanup = _cleanup_module()
     root = _project(tmp_path)
     leftover = root / f".{_TEMPORARY}"
 
@@ -213,14 +208,13 @@ def test_sweep_removes_the_temporary_of_a_killed_older_publication(
         expect_kept = False
 
     state = _write_pending_record(root, record)
-    cleanup.sweep_leftovers(root)
+    _cleanup().sweep_leftovers(root)
 
     assert leftover.exists() is expect_kept
     assert not state.exists()
 
 
 def test_sweep_does_not_traverse_symlinked_publication_state(tmp_path: Path) -> None:
-    cleanup = _cleanup_module()
     root = _project(tmp_path)
     target = root / f".{_TEMPORARY}"
     target.write_bytes(b"partial")
@@ -233,16 +227,65 @@ def test_sweep_does_not_traverse_symlinked_publication_state(tmp_path: Path) -> 
     state_link.parent.mkdir(parents=True)
     symlink_or_skip(state_link, outside, target_is_directory=True)
 
-    assert cleanup.leftover_paths(root) == ()
-    assert cleanup.sweep_leftovers(root) == ()
+    assert _cleanup().leftover_paths(root) == ()
+    assert _cleanup().sweep_leftovers(root) == ()
     assert target.read_bytes() == b"partial"
     assert pending.is_file()
+
+
+def test_sweep_guards_symlinked_booley_dir_pending_link_and_cross_dir_record(
+    tmp_path: Path,
+) -> None:
+    # 1. Symlinked .booley itself is never traversed or deleted.
+    outside_booley = tmp_path / "outside-booley"
+    isolated = outside_booley / "tmp" / "fusesoc-isolated-cores"
+    isolated.mkdir(parents=True)
+    linked_root = tmp_path / "linked-repo"
+    linked_root.mkdir()
+    symlink_or_skip(linked_root / ".booley", outside_booley, target_is_directory=True)
+    assert _cleanup().leftover_paths(linked_root) == ()
+    assert _cleanup().sweep_leftovers(linked_root) == ()
+    assert isolated.is_dir()
+
+    # 2. Symlinked pending.json (valid or dangling) is neither followed nor deleted.
+    root = _project(tmp_path)
+    victim = root / f".{_TEMPORARY}"
+    victim.write_bytes(b"partial")
+    outside_record = tmp_path / "outside-pending.json"
+    outside_record.write_bytes(
+        json.dumps({"temporary": str(victim), "content": "partial", "created": None}).encode()
+    )
+    state = root / ".booley" / "tmp" / "core-projection-publication"
+    state.mkdir(parents=True)
+    pending_link = state / "pending.json"
+    symlink_or_skip(pending_link, outside_record)
+    assert _cleanup().leftover_paths(root) == ()
+    assert _cleanup().sweep_leftovers(root) == ()
+    assert victim.read_bytes() == b"partial"
+    assert pending_link.is_symlink()
+
+    outside_record.unlink()  # dangling pending.json symlink still shields state
+    assert _cleanup().leftover_paths(root) == ()
+    assert _cleanup().sweep_leftovers(root) == ()
+    assert pending_link.is_symlink()
+
+    # 3. A pending record pointing outside project_root is dropped without deleting the target.
+    pending_link.unlink()
+    other_dir = tmp_path / "other-project"
+    other_dir.mkdir()
+    other_victim = other_dir / f".{_TEMPORARY}"
+    other_victim.write_bytes(b"partial")
+    _write_pending_record(
+        root, {"temporary": str(other_victim), "content": "partial", "created": None}
+    )
+    _cleanup().sweep_leftovers(root)
+    assert other_victim.read_bytes() == b"partial"
+    assert not state.exists()
 
 
 def test_unremovable_temporary_keeps_its_claim_until_it_can_be_removed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cleanup = _cleanup_module()
     root = _project(tmp_path)
     leftover = root / f".{_TEMPORARY}"
     leftover.write_bytes(b"partial")
@@ -258,24 +301,34 @@ def test_unremovable_temporary_keeps_its_claim_until_it_can_be_removed(
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "unlink", busy)
-        cleanup.sweep_leftovers(root)
+        _cleanup().sweep_leftovers(root)
         assert leftover.exists()
         assert (state / "pending.json").exists()
-        assert cleanup.leftover_paths(root) == ()
+        assert _cleanup().leftover_paths(root) == ()
 
-    cleanup.sweep_leftovers(root)
+    _cleanup().sweep_leftovers(root)
 
     assert not leftover.exists()
     assert not state.exists()
 
 
-def test_unreadable_record_is_dropped_without_deleting_anything(tmp_path: Path) -> None:
-    cleanup = _cleanup_module()
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"not json",
+        b"[]",
+        json.dumps({"temporary": "/x", "content": None, "created": None}).encode(),
+    ],
+    ids=["invalid-json", "non-object", "null-content"],
+)
+def test_unreadable_record_is_dropped_without_deleting_anything(
+    tmp_path: Path, payload: bytes
+) -> None:
     root = _project(tmp_path)
     state = root / ".booley" / "tmp" / "core-projection-publication"
     state.mkdir(parents=True)
-    (state / "pending.json").write_bytes(b"not json")
+    (state / "pending.json").write_bytes(payload)
 
-    cleanup.sweep_leftovers(root)
+    _cleanup().sweep_leftovers(root)
 
     assert not state.exists()

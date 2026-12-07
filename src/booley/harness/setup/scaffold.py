@@ -1059,7 +1059,7 @@ def scaffold_files(c: ScaffoldChoices) -> dict[str, str]:
 
 
 # ---------------------------------------------------------------------------
-# Hidden layout — what a default plain `booley init` left for an open scaffold
+# Hidden layout — stray `/.booley` exclusions and non-destructive `.booley/.git` refusal
 # ---------------------------------------------------------------------------
 
 
@@ -1072,6 +1072,17 @@ class _HiddenFootprint:
     @property
     def present(self) -> bool:
         return bool(self.exclude_entries)
+
+
+def _has_entry(path: Path) -> bool:
+    """Whether *path* names any directory entry (file, dir, symlink, or junction)."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
 
 
 def _inspect_hidden_footprint(
@@ -1088,7 +1099,7 @@ def _inspect_hidden_footprint(
     booley_dir = ctx.project_root / BOOLEY_DIR_NAME
     exclude_entries = git_exclude_entries(ctx.project_root, (BOOLEY_DIR_NAME,))
     inner_git = booley_dir / ".git"
-    if inner_git.exists() or inner_git.is_symlink():
+    if _has_entry(inner_git):
         err(
             f"{inner_git} is present, and Booley never deletes `.booley/.git` "
             "automatically (even when it has no commits). Inspect it and either "
