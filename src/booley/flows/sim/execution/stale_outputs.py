@@ -1,4 +1,4 @@
-"""Find the top-level simulation outputs no run uses under ``sim-run-view`` (#6429)."""
+"""Find the top-level simulation outputs no run uses when attempts run in Run Views (#6429)."""
 
 from __future__ import annotations
 
@@ -88,9 +88,9 @@ def stale_top_level_outputs(
         RuntimeError: Git cannot list the untracked files.
     """
     # Imported here: ``booley.flows.sim.record`` imports this package.
-    from booley.flows.sim.record.own_run_directory import untracked_files
+    from booley.flows.sim.record.own_run_directory import probe_run_view_symlinks, untracked_files
 
-    if own_run_cwd(root) is None:
+    if own_run_cwd(root) is None or probe_run_view_symlinks(root) is not None:
         return frozenset()
     stale, live = _stale_output_patterns(root, target_inputs, list(main_dumps))
     names = [

@@ -26,6 +26,7 @@ import pytest
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_admission import AdmissionContext, _Claim
 from booley.flows.sim.build_session import TargetCompileSurface
+from booley.flows.sim.config import own_run_cwd
 from booley.flows.sim.coverage_invocation import (
     CoverageInvocationRequest,
     prepare_coverage_invocation,
@@ -37,6 +38,7 @@ from booley.flows.sim.execution.contract import (
     SimulationTargetOutcome,
     SimulationTestOutcome,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import capacity as simulation_record_capacity
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
 from booley.flows.sim.record.codec import (
@@ -66,7 +68,6 @@ from booley.flows.sim.record.model import (
 )
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationBuildResult
 from booley.flows.test_runs import TestRun, build_test_run, discovered_test_run
@@ -446,7 +447,7 @@ def _failed_shared_executor(
     on_compile: Callable[[], None] | None = None,
     *,
     infrastructure: bool = False,
-) -> OrdinaryHdlSerialExecutor:
+) -> SimulationRecordExecutor:
     build_root.mkdir()
 
     class FailedGroup:
@@ -484,7 +485,7 @@ def _failed_shared_executor(
         def ordinary_group(self, _handle, _names, _test_runs=None):
             yield FailedGroup()
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: FailedExecution(),  # type: ignore[arg-type,return-value]
     )
@@ -567,7 +568,7 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
         def ordinary_group(self, _handle, names, _test_runs=None):
             yield FakeGroup(names)
 
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: FakeExecution(),  # type: ignore[arg-type,return-value]
     )
@@ -683,8 +684,8 @@ class _TestExecution:
         yield _TestGroup(self._build_root, names[0])
 
 
-def _recovery_executor(build_root: Path) -> OrdinaryHdlSerialExecutor:
-    return OrdinaryHdlSerialExecutor(
+def _recovery_executor(build_root: Path) -> SimulationRecordExecutor:
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _TestExecution(build_root),  # type: ignore[arg-type,return-value]
     )
@@ -886,8 +887,8 @@ def _executor(
     mutate_bundle: str = "",
     disclosures: dict[str, object] | None = None,
     launched_bundles: list[Path] | None = None,
-) -> OrdinaryHdlSerialExecutor:
-    return OrdinaryHdlSerialExecutor(
+) -> SimulationRecordExecutor:
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _Execution(
             build_root,
@@ -983,7 +984,7 @@ def _hook_publication_request(root, names=("alpha", "beta"), invocation=1):
 
 def _publish_request_hook(request, name="alpha", ordinal=1, status="passed", returncode=0):
     from booley.flows.sim.execution.contract import PreSimEvidence
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
 
     return publish_pre_sim_firing(
         request,
@@ -1294,7 +1295,7 @@ def _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id):
     project, state = _parallel_environment(tmp_path)
     _write_cocotb_core(project)
     state.handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _ParallelExecution(state),  # type: ignore[arg-type,return-value]
     )
@@ -1395,6 +1396,8 @@ def _facts(
 ) -> tuple[TargetHandle, TargetInspection, SimulationPreview]:
     project = root / ".booley"
     project.mkdir()
+    if not (root / ".git").exists():
+        init_repo(root)
     (project / "booley.toml").write_text(
         f"[flows.sim]\nrun_cwd = '.'\npre_sim_build_access = '{access}'\n", encoding="utf-8"
     )
@@ -1518,8 +1521,8 @@ def _coverage_simulation_record_plan(
     own: bool = False,
     run_cwd: str | None = None,
 ):
-    """Plan the coverage aggregate; *own* turns on ``sim-run-view`` in a Git Project that
-    tracks a ``data/stimulus.bin`` (below *run_cwd*) of other bytes than the runtime input."""
+    """Plan the coverage aggregate; *own* commits a tracked ``data/stimulus.bin`` (below *run_cwd*)
+    of other bytes than the runtime input in a Git Project."""
     context = project(root)
     if runtime_input:
         _coverage_runtime_input(root)
@@ -1529,7 +1532,6 @@ def _coverage_simulation_record_plan(
         "[flows.sim]\npre_run_commands = "
         + json.dumps(pre_sim_commands)
         + (f"\nrun_cwd = {json.dumps(run_cwd)}" if run_cwd else "")
-        + ('\n\n[features]\nenable = ["sim-run-view"]' if own else "")
         + "\n",
         encoding="utf-8",
     )
@@ -1566,6 +1568,9 @@ def _coverage_simulation_record_plan(
     if own:
         (root / (run_cwd or ".") / "data").mkdir(parents=True)
         (root / (run_cwd or ".") / "data/stimulus.bin").write_bytes(b"tracked")
+        init_repo(root)
+        commit_all(root)
+    elif own_run_cwd(root) is not None and not (root / ".git").exists():
         init_repo(root)
         commit_all(root)
     return plan, target

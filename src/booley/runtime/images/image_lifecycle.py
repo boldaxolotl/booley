@@ -28,18 +28,22 @@ from booley.core.differences import format_differences
 from booley.core.private_store import PrivateStore
 from booley.core.sharing_retry import unlink_file
 from booley.core.user_paths import config_dir
-from booley.runtime import host_docker, project_image
-from booley.runtime.build_stamp import (
+from booley.runtime import host_docker
+from booley.runtime.images import image_inspection, project_image
+from booley.runtime.images.build_stamp import (
     embedded_wheel_source_fingerprint,
     resolve_wheel_source_fingerprint,
 )
-from booley.runtime.image_build_contracts import (
+from booley.runtime.images.image_build_contracts import (
     ImageBuildContractMetadataError,
     ImageBuildContracts,
     expected_image_build_contracts,
 )
-from booley.runtime.image_identity import ImageMetadata, logical_selection_fingerprint_for_chain
-from booley.runtime.image_provenance import (
+from booley.runtime.images.image_identity import (
+    ImageMetadata,
+    logical_selection_fingerprint_for_chain,
+)
+from booley.runtime.images.image_provenance import (
     ENV_SANDBOX_FLAVOR,
     LABEL_ARTIFACT_ROLE,
     LABEL_BUILD_ORIGIN,
@@ -1760,7 +1764,7 @@ class _DockerCli:
 
     def inspect(self, image: str) -> ImageMetadata | None:
         try:
-            return host_docker.inspect_image_metadata(image)
+            return image_inspection.inspect_image_metadata(image)
         except host_docker.ImageInspectError as exc:
             raise ImageLifecycleError(str(exc)) from exc
 

@@ -29,7 +29,6 @@ from urllib.parse import SplitResult, urlsplit
 
 import booley
 from booley.agent_workspace.isolation import get_category_dirs
-from booley.agent_workspace.legacy_stashes import legacy_stash_manifests
 from booley.audit import (
     core_tree_inspection,
     design_size,
@@ -62,6 +61,7 @@ from booley.config.gateway import (
 )
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
+from booley.config.sandbox import project_image_name
 from booley.core import docker_cli
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
@@ -71,11 +71,7 @@ from booley.core.booley_dir import (
     resolve_checkout_booley_dir,
     resolve_common_booley_dir,
 )
-from booley.core.booley_dir_parts import (
-    RETIRED_GOALS_DIR,
-    RETIRED_GOALSETS_DIR,
-    RETIRED_TICKETS_DIR,
-)
+from booley.core.booley_dir_parts import RETIRED_GOALS_DIR, RETIRED_GOALSETS_DIR
 from booley.core.booley_layout import DOCTOR_TMP_DIR
 from booley.core.boundary import (
     BoundaryError,
@@ -102,11 +98,13 @@ from booley.flows.invocation import default_timeout_ms
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
+    own_run_cwd,
     parse_run_cwd_template,
     resolve_run_cwd,
     resolve_sim_build_timeout_ms,
     resolve_sim_timeout_ms,
     resolve_trace_files,
+    shared_literal_run_cwd,
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
@@ -136,7 +134,6 @@ from booley.runtime import (
     core_resolution,
     doctor_stamp,
     health,
-    image_identity,
     incontainer_setup,
     inspection,
     project_repositories,
@@ -147,13 +144,22 @@ from booley.runtime import (
 from booley.runtime import devcontainer as dc
 from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
-from booley.runtime import project_image as pi
 from booley.runtime.agent_errors import ModelUnavailableError
 from booley.runtime.gateway_token import GatewayTokenCommandError, run_token_command
-from booley.runtime.image_lifecycle import ImageLifecycleError, ProjectImageScope
-from booley.runtime.image_lifecycle import Intent as ImageLifecycleIntent
-from booley.runtime.image_lifecycle import Status as ImageLifecycleStatus
-from booley.runtime.image_provenance import ImageProvenanceError, is_local_image_id
+from booley.runtime.images import (
+    DockerImageError,
+    IdentityStatus,
+    ImageLifecycleError,
+    ImageProvenanceError,
+    NativeDependencyRequest,
+    ProjectImageScope,
+    compare_issued_build,
+    inspect_native_dependencies,
+    is_local_image_id,
+    probe_docker_host_memory,
+)
+from booley.runtime.images import Intent as ImageLifecycleIntent
+from booley.runtime.images import Status as ImageLifecycleStatus
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
@@ -1067,9 +1073,7 @@ def _run_project_phase(
     # Upgrade-review records are Common Booley State, read from main.
     common_dir = resolve_common_booley_dir(project_root) if booley_dir is not None else None
     _check_upgrade_review(common_dir, reporter)
-    _check_legacy_source_stashes(project_root, reporter)
     _check_goal_leftovers(common_dir, booley_dir, reporter)
-    _check_job_logs_leftover(common_dir, reporter)
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
@@ -1090,24 +1094,6 @@ def _run_project_phase(
         )
         reporter.diagnostics(readiness.check_stealth_cores(project))
     return docker_exe, project
-
-
-def _check_legacy_source_stashes(project_root: Path, reporter: _Reporter) -> None:
-    """Warn about interrupted old runs without changing any Project sources."""
-    for manifest in legacy_stash_manifests(project_root):
-        reporter.warn_(
-            warning(
-                "workspace.legacy-source-stash",
-                f"An older run left a source stash record at {manifest}",
-                subject=str(manifest),
-            ),
-            "Recovery is manual, in this Sandbox, before a Sandbox rebuild or temp "
-            "cleanup: (1) back up the worktree, including untracked files; (2) open "
-            "the record: each `moved` pair lists the original path, then its copy "
-            "under `stash_dir`; (3) if the stash directory has mode 000, run "
-            "`chmod u+rwx <stash-dir>`; (4) copy back only missing files and never "
-            "overwrite one that exists; (5) delete the stash and its record",
-        )
 
 
 def _check_project_data_destination_branch(project_root: Path, reporter: _Reporter) -> None:
@@ -1401,32 +1387,6 @@ def _check_goal_leftovers(
                 "Booley no longer reads it",
                 "delete it when you no longer need its records",
             )
-
-
-# The Main Booley Directory child that held session and Standalone Job logs before `job_logs/`.
-_RETIRED_JOB_LOGS_DIR_NAME = ".interactive_logs"
-
-
-def _check_job_logs_leftover(main_booley_dir: Path | None, reporter: _Reporter) -> None:
-    """Warn about the old session-logs directory an earlier version left behind.
-
-    Logs now go to ``job_logs/`` and nothing reads the old directory; Doctor only
-    looks, and nothing deletes or moves it.
-    """
-    if main_booley_dir is None:
-        return
-    leftover = main_booley_dir / _RETIRED_JOB_LOGS_DIR_NAME
-    if not leftover.is_dir():
-        return
-    command = (
-        f"Remove-Item -LiteralPath {quote_arg(str(leftover))} -Recurse -Force"
-        if os.name == "nt"
-        else f"rm -rf {quote_arg(str(leftover))}"
-    )
-    _warning_sink(reporter.warn_, "job-logs.leftover", subject=str(leftover))(
-        f"{leftover} holds session logs from an earlier Booley version; Booley no longer reads it",
-        f"delete it: `{command}`",
-    )
 
 
 def _check_upgrade_review(booley_dir: Path | None, reporter: _Reporter) -> None:
@@ -1961,8 +1921,8 @@ def _read_host_memory(
     if docker_exe is None:
         return None, "Docker is not available"
     try:
-        return pi.probe_docker_host_memory(sandbox_image), ""
-    except pi.DockerImageError as exc:
+        return probe_docker_host_memory(sandbox_image), ""
+    except DockerImageError as exc:
         return None, str(exc)
 
 
@@ -2550,7 +2510,7 @@ def _check_custom_image_freshness(
     _warn = _warning_sink(_warn, "sandbox.image-stale", subject=image, dedupe=image)
     if not docker_exe or project is None:
         return
-    if image == DOCKER_IMAGE or image == pi.project_image_name(project.project_root):
+    if image == DOCKER_IMAGE or image == project_image_name(project.project_root):
         return  # base / auto-generated derived — judged by provenance
     dockerfile = project.common_booley_dir / "docker" / "Dockerfile"
     if not dockerfile.is_file():
@@ -2585,7 +2545,7 @@ def _check_image_bakes_current_booley(
     _warn = _warning_sink(_warn, "sandbox.image-stale", subject=image, dedupe=image)
     if not docker_exe:
         return
-    generated = pi.project_image_name(project.project_root) if project else None
+    generated = project_image_name(project.project_root) if project else None
     if image not in (DOCKER_IMAGE, generated, *FLAVOR_IMAGES):
         return
     if project is not None:
@@ -2598,8 +2558,8 @@ def _check_image_bakes_current_booley(
         issued_image = spec.get("image") if isinstance(spec, dict) else None
         if not isinstance(issued_image, str) or not issued_image:
             return
-        result = idk.compare_issued_build(issued_image, executable=docker_exe)
-        if result.status is image_identity.Status.MISMATCH:
+        result = compare_issued_build(issued_image, executable=docker_exe)
+        if result.status is IdentityStatus.MISMATCH:
             _warn(
                 f"issued Sandbox Image '{issued_image}' bakes Booley sources that no longer "
                 f"match the canonical host installation ({result.detail}); the sandbox runs "
@@ -2607,7 +2567,7 @@ def _check_image_bakes_current_booley(
                 f"fix). Recreate the Sandbox: {_image_stale_remedy(project, checkout)}."
             )
             return
-        if result.status is image_identity.Status.MATCH:
+        if result.status is IdentityStatus.MATCH:
             _pass(f"issued Sandbox Image '{issued_image}' bakes current Booley sources")
             return
 
@@ -3588,8 +3548,7 @@ def _run_project_checks(
         reporter.skip_("Project checks skipped - project config invalid")
         return
 
-    _check_ticket_leftovers(project.common_booley_dir, reporter.warn_)
-    _check_unclassified_paths(project.booley_dir, project.common_booley_dir, reporter)
+    _check_unclassified_paths(project.booley_dir, reporter)
     _check_handle_map_size(
         project.common_booley_dir, (sandbox or project).project_root, reporter.warn_
     )
@@ -3616,56 +3575,18 @@ def _run_project_checks(
         )
 
 
-# Shipped guidance bytes are pinned in tests/fixtures/ticket_guidance/provenance.json.
-# Hashes normalize CRLF to LF; provenance below names the source commit and path.
-_SHIPPED_TICKET_GUIDANCE_HASHES = frozenset(
-    [
-        # 0a04b01e145009d2ae6c28bfafa969320bf67b56:
-        # src/booley/data/skills/booley-ticket-create/TICKET_CREATION_TEMPLATE.md
-        "327f2c465f58d8a02e54d449e8d73a93d54385a4a3768c277c7230aafd8f0deb",
-        # a992f445894323b3a9334f4aa66085b3b6576bb6:
-        # src/booley/data/skills/booley-ticket-create/TICKET_DEFAULTS_TEMPLATE.md
-        "6726a385942fc92999b8af11a91f03a49b40473cd71a3c4199af9e2a1d763cb3",
-        # 06da0fd586e8fad894e6eea4e99b290188390162:
-        # src/booley/data/skills/booley-ticket-create/TICKET_CREATION_TEMPLATE.md
-        "70b52fc601a60d43b51aadf3c201da8b02213fe8bccd92003393788909af299f",
-        # e34dfdb5f5f460eb3d50e4505368e31a6d09b25d:
-        # src/booley/data/skills/booley-ticket-create/TICKET_CREATION_TEMPLATE.md
-        "bedd4e02040c2a1ba2c4594933e729a2a9380e0d8d92a5befa000256fef87137",
-    ]
-)
-
-
-_TICKET_GUIDANCE_NAMES = ("ticket_creation.md", "ticket_defaults.md")
-
-
-def _reported_leftovers(booley_dir: Path) -> set[str]:
-    """Return the top-level paths the retired-feature leftover checks report in *booley_dir*."""
-    reported = {name for name in _TICKET_GUIDANCE_NAMES if (booley_dir / name).is_file()}
-    if (booley_dir / _RETIRED_JOB_LOGS_DIR_NAME).is_dir():
-        reported.add(_RETIRED_JOB_LOGS_DIR_NAME)
-    return reported
-
-
 def _printable(text: str) -> str:
     """Escape what a file name that is not UTF-8 would make unprintable."""
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-def _check_unclassified_paths(booley_dir: Path, common_dir: Path, reporter: _Reporter) -> None:
-    """Warn about each path of *booley_dir* that no classification row covers.
-
-    In the Main Booley Directory, paths a leftover check reports are left to it.
-    """
+def _check_unclassified_paths(booley_dir: Path, reporter: _Reporter) -> None:
+    """Warn about each path of *booley_dir* that no classification row covers."""
     try:
-        named = unclassified_paths(booley_dir)
+        unclassified = unclassified_paths(booley_dir)
     except OSError as exc:
         reporter.skip_(f"Booley Directory classification check skipped - {exc}")
         return
-    reported = (
-        _reported_leftovers(booley_dir) if booley_dir.resolve() == common_dir.resolve() else set()
-    )
-    unclassified = [path for path in named if path not in reported]
     for path in unclassified:
         # A warning subject must not be blank, and a file name can be.
         subject = _printable(path) if path.strip() else repr(path)
@@ -3678,56 +3599,6 @@ def _check_unclassified_paths(booley_dir: Path, common_dir: Path, reporter: _Rep
         )
     if not unclassified:
         reporter.pass_(f"every path in {booley_dir} has a Booley Directory classification")
-
-
-def _check_ticket_leftovers(booley_dir: Path, _warn: Check) -> None:
-    """Warn about actionable board data and guidance; keep Ticket History inert."""
-    _check_leftover_board(booley_dir, _warn)
-    _check_leftover_guidance(booley_dir, _warn)
-
-
-def _check_leftover_board(booley_dir: Path, _warn: Check) -> None:
-    nonempty: dict[Path, str] = {}
-    empty: list[str] = []
-    for name in ("board", "state", "logs", "locks", "waiver-candidates"):
-        path = booley_dir / RETIRED_TICKETS_DIR / name
-        try:
-            if not path.is_dir():
-                continue
-            if any(path.iterdir()):
-                nonempty[path] = f"leftover Ticket Board data in {path}"
-            else:
-                empty.append(name)
-        except OSError as exc:
-            nonempty[path] = f"could not inspect leftover Ticket Board data in {path}: {exc}"
-    suffix = f"; empty directories: {', '.join(empty)}" if empty else ""
-    for path, message in nonempty.items():
-        _warning_sink(_warn, "tickets.leftover-board", subject=path.name)(
-            message + suffix, f"archive any Ticket you still need, then delete {path}"
-        )
-
-
-def _check_leftover_guidance(booley_dir: Path, _warn: Check) -> None:
-    for name in _TICKET_GUIDANCE_NAMES:
-        path = booley_dir / name
-        warning = _warning_sink(_warn, "tickets.leftover-guidance", subject=name)
-        try:
-            if not path.is_file():
-                continue
-            content = path.read_bytes().replace(b"\r\n", b"\n")
-        except OSError as exc:
-            warning(
-                f"could not read leftover Ticket guidance in {path}: {exc}",
-                f"check permissions for {path}; keep any needed rules in the Project's AGENTS.md before deleting it",
-            )
-            continue
-        shipped = hashlib.sha256(content).hexdigest() in _SHIPPED_TICKET_GUIDANCE_HASHES
-        fix = (
-            f"delete {path}"
-            if shipped
-            else (f"move its rules into the Project's AGENTS.md, then delete {path}")
-        )
-        warning(f"leftover Ticket guidance in {path}", fix)
 
 
 def _handle_map_restart(project_root: Path) -> str:
@@ -3767,10 +3638,8 @@ def _check_project_gitignore(
 ) -> None:
     """Warn when ``.booley/.gitignore`` lacks a transient-state pattern ``init`` adds.
 
-    A missing ``tickets/board/`` pattern leaves closed Tickets' deletions in
-    the checkout, which blocks the next Ticket's completion. A linked worktree
-    holds no Common Booley State, so patterns for that state are skipped there,
-    and the fix goes through a commit in the main checkout.
+    A linked worktree holds no Common Booley State, so patterns for that state
+    are skipped there, and the fix goes through a commit in the main checkout.
     """
     _warn = _warning_sink(_warn, "project.gitignore")
     main_dir = main_booley_dir.resolve()
@@ -4399,9 +4268,13 @@ def _check_sim_copyto_collisions(
         safe_runtime_relative,
     )
 
+    if shared_literal_run_cwd(root) is None:
+        return
     configured = resolve_run_cwd(root)
     try:
-        if parse_run_cwd_template(configured) or literal_run_cwd_problem(root) is not None:
+        if parse_run_cwd_template(configured):
+            configured = "."
+        if literal_run_cwd_problem(root) is not None:
             return
         run = (root / configured).absolute()
     except (ValueError, OSError):
@@ -4462,9 +4335,9 @@ def _main_dump_names(
 def _check_stale_sim_outputs(
     audit: _CoreAuditContext, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs
 ) -> None:
-    """Under ``sim-run-view``, name the untracked top-level outputs that can be deleted.
+    """Name the untracked top-level simulation outputs that can be deleted.
 
-    Silent unless runs use their own run directory, and when no such file exists.
+    Silent unless runs use their own Run View, and when no such file exists.
     """
     from booley.flows.sim.execution import stale_top_level_outputs
 
@@ -4486,7 +4359,7 @@ def _check_stale_sim_outputs(
     )
     _warning_sink(audit.warn, "sim.stale-output")(
         "the Project Root holds simulation outputs that no run writes or reads since "
-        f"sim-run-view runs each attempt in its own run directory: {listed}",
+        f"each attempt runs in its own Run View: {listed}",
         "delete them: they can be deleted since Git does not track them",
     )
 
@@ -4535,7 +4408,7 @@ def _run_core_audit(
             TargetTestPlanInspectionRequest(project.project_root, project.booley_dir)
         )
     )
-    _diagnostics(pi.inspect_native_dependencies(_native_dependency_request(project)))
+    _diagnostics(inspect_native_dependencies(_native_dependency_request(project)))
 
 
 def _check_sim_target_tb_staging(
@@ -4854,6 +4727,18 @@ def _owned_main_verilator_sims(refs: dict) -> list[tuple[str, TargetHandle]]:
     return owned
 
 
+def _effective_dump_run_cwd(root: Path) -> str:
+    """Return the effective run working directory for trace-dump declaration checks."""
+    configured = resolve_run_cwd(root)
+    has_fields = bool(_safe_run_cwd_fields(configured))
+    if shared_literal_run_cwd(root) is not None:
+        return "." if has_fields else configured
+    own = own_run_cwd(root)
+    if own is not None:
+        return own if has_fields or configured == "." else f"{own}/{configured}"
+    return configured
+
+
 def _check_sim_dump_declared(
     root: Path, refs: dict, _pass: Check, _warn: Check, *, inputs: _CoreAuditInputs
 ) -> None:
@@ -4873,7 +4758,7 @@ def _check_sim_dump_declared(
     if not candidates:
         return
     patterns = resolve_trace_files(root)
-    run_cwd = resolve_run_cwd(root)
+    run_cwd = _effective_dump_run_cwd(root)
     is_template = bool(_safe_run_cwd_fields(run_cwd))
     undeclared: dict[str, list[str]] = {}
     scanned = 0
@@ -5161,9 +5046,9 @@ def _native_dependency_sources(project: ProjectAudit) -> list[str]:
     return sources
 
 
-def _native_dependency_request(project: ProjectAudit) -> pi.NativeDependencyRequest:
+def _native_dependency_request(project: ProjectAudit) -> NativeDependencyRequest:
     """Build the Project image owner's request from Doctor's selected Targets."""
-    return pi.NativeDependencyRequest(
+    return NativeDependencyRequest(
         project_root=project.project_root,
         sources=tuple(_native_dependency_sources(project)),
         dockerfile=project.common_booley_dir / "docker" / "Dockerfile",

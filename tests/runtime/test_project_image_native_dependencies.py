@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
-from booley.runtime import project_image as pi
+from booley.runtime.images import project_image as pi
 
 
 def _write(root: Path, rel: str, text: str) -> None:

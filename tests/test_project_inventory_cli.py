@@ -28,13 +28,12 @@ from booley.projects import inventory as project_inventory
 from booley.runtime import (
     devcontainer,
     host_install,
-    image_lifecycle,
     issuance_invalidation,
-    project_image,
     session_issuance,
     session_runtime,
 )
 from booley.runtime import image_keepers as runtime_image_keepers
+from booley.runtime.images import image_lifecycle, project_image
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session_issuance import keeper_image

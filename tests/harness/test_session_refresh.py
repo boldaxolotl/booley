@@ -32,7 +32,7 @@ from booley.runtime import (
 from booley.runtime import devcontainer as dc
 from booley.runtime import session_issuance as runtime_spec
 from booley.runtime import session_runtime as sr
-from booley.runtime.image_lifecycle import (
+from booley.runtime.images.image_lifecycle import (
     ImageLifecycleError,
     Intent,
     LifecycleResult,
@@ -372,7 +372,7 @@ def test_rerun_after_success_is_kept_without_docker_mutation(host: _Host) -> Non
 def test_harness_converge_uses_host_init_engine(
     host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime.image_lifecycle import ImageRole
+    from booley.runtime.images.image_lifecycle import ImageRole
 
     plan = SimpleNamespace(nodes=(SimpleNamespace(role=ImageRole.PROJECT_OVERLAY),))
     monkeypatch.setattr(init_cmd.image_lifecycle, "plan", lambda *_args: plan)
@@ -704,7 +704,7 @@ def test_state_lookup_failure_keeps_step_and_rerun_advice(host: _Host) -> None:
 def test_refresh_refuses_external_image_with_owner_steps(
     host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime.image_lifecycle import ImageRole
+    from booley.runtime.images.image_lifecycle import ImageRole
 
     host.run_old_sandbox()
     plan = SimpleNamespace(nodes=(SimpleNamespace(role=ImageRole.EXTERNAL),))
@@ -773,15 +773,15 @@ def test_refresh_refuses_ambiguous_project_inventory(
 def test_image_gc_deferral_does_not_block_completed_refresh(
     host: _Host, monkeypatch, caplog, failure
 ):
-    from booley.runtime import image_lifecycle
+    from booley.runtime import images
 
     def cleanup(_project):
         if failure:
-            raise image_lifecycle.ImageLifecycleError("inventory unavailable")
+            raise images.ImageLifecycleError("inventory unavailable")
         return ("immutable image retained by another Project",)
 
     # Retained and deferred outcomes need owned-image records from a real image build.
-    monkeypatch.setattr(image_lifecycle, "cleanup_owned_images", cleanup)
+    monkeypatch.setattr(images, "cleanup_owned_images", cleanup)
     host.run_old_sandbox()
     result = session_refresh.refresh(host.project, _images(host, _image()))
     assert result.outcome == "replaced"

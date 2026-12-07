@@ -208,8 +208,11 @@ def _write_fake_verilator(root: Path) -> Path:
 
 def _write_project(root: Path, *, options: str = "--timing") -> Path:
     """A Verilator Target with an include, an include dir, and a DPI source."""
+    from tests.booley_checkouts_support import init_repo
+
     project = root / "project"
     (project / ".booley").mkdir(parents=True)
+    init_repo(project)
     (project / ".booley" / "booley.toml").write_text("", encoding="utf-8")
     for name, text in (
         ("rtl/tb.sv", '`include "defs.svh"\nmodule tb; // OLD\nendmodule\n'),

@@ -13,9 +13,9 @@ import pytest
 from booley.config.host_config import host_config_path
 from booley.harness import bootstrap, bootstrap_cli, init_cmd
 from booley.runtime import issuance_invalidation
-from booley.runtime.docker_capacity import DockerCapacityError
-from booley.runtime.image_lifecycle import (
+from booley.runtime.images import (
     Diagnostic,
+    DockerCapacityError,
     ImageLifecycleError,
     Intent,
     LifecycleResult,
@@ -506,7 +506,7 @@ def test_auth_reseed_names_the_command_that_repairs_each_dependency(
     role: str | None,
 ) -> None:
     from booley.harness import host_sidecars, image_lifecycle
-    from booley.runtime.image_lifecycle import ImageRole, PlanAction
+    from booley.runtime.images import ImageRole, PlanAction
 
     empty_host(tmp_path, monkeypatch)
     project_config(tmp_path, b'[agent]\ndefault = "claude"\n')

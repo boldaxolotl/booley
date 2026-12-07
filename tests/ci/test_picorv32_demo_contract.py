@@ -16,8 +16,8 @@ import pytest
 import yaml
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
-from booley.runtime import dockerfile_syntax
-from booley.runtime.docker_base_contract import stable_base_inputs
+from booley.runtime.images import dockerfile_syntax
+from booley.runtime.images.docker_base_contract import stable_base_inputs
 
 sys.path.insert(0, str(Path(__file__).parents[2] / ".github/scripts"))
 

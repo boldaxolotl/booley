@@ -18,8 +18,8 @@ from booley.core import docker_cli
 from booley.harness import bootstrap
 from booley.harness import host_sidecars as sidecars
 from booley.harness.host_sidecars import plan_image_builds
-from booley.runtime.docker_capacity import SKIP_PREFLIGHT_ENV
-from booley.runtime.image_lifecycle import Intent
+from booley.runtime.images.docker_capacity import SKIP_PREFLIGHT_ENV
+from booley.runtime.images.image_lifecycle import Intent
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.harness.session_support import isolate_session_cli, run_cli
 

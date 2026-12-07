@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from booley.runtime import host_docker as idk
-from booley.runtime import image_identity, project_image
+from booley.runtime.images import image_identity, image_inspection, project_image
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.pipe_holding_tree import (
     heartbeat_tree,
@@ -67,7 +67,7 @@ def test_image_lookups_read_the_stored_image(docker: FakeDocker) -> None:
     docker.images["keeper"] = _record(_ID_A, large=large)
 
     assert idk.image_id("keeper") == _ID_A
-    metadata = idk.inspect_image_metadata("keeper")
+    metadata = image_inspection.inspect_image_metadata("keeper")
 
     assert metadata is not None
     assert (metadata.layers, metadata.labels) == (("sha256:l",), {"large": large})
@@ -77,7 +77,7 @@ def test_image_lookups_read_the_stored_image(docker: FakeDocker) -> None:
     ]
     assert idk.image_id("gone") is None
     docker.answer("image", "inspect", code=1, stderr="Error: no such object: gone")
-    assert idk.inspect_image_metadata("keeper") is None
+    assert image_inspection.inspect_image_metadata("keeper") is None
 
 
 _LOOKUP_FAILURES = {
@@ -109,8 +109,9 @@ def test_image_lookups_refuse_to_answer_when_docker_cannot(
     reply, cause, lookup = _LOOKUP_FAILURES[failure]
 
     broken = _broken(docker, monkeypatch, {"": reply})
+    owner = image_inspection if lookup == "inspect_image_metadata" else idk
     with broken, pytest.raises(idk.ImageInspectError, match=cause) as caught:
-        getattr(idk, lookup)("keeper:tag")
+        getattr(owner, lookup)("keeper:tag")
 
     assert "'keeper:tag'" in str(caught.value)
 
@@ -235,7 +236,7 @@ def test_issued_image_comparison_follows_provenance(
     docker.images.update({_ID_A: same, "external": same, managed: same, "rebuilt": rebuilt})
 
     def compare(configured: str) -> image_identity.Status:
-        return idk.compare_issued_image(
+        return image_inspection.compare_issued_image(
             _ID_A, configured, project_root=tmp_path, executable=str(docker.path)
         ).status
 
@@ -247,7 +248,7 @@ def test_issued_image_comparison_follows_provenance(
     assert ["image", "inspect", managed, "--format", "{{json .}}"] in docker.calls
     docker.forget_calls()
     monkeypatch.setenv("PATH", str(docker.path.parent))  # record any bare `docker` call
-    old = idk.compare_issued_image("old-tag", "external", project_root=tmp_path)
+    old = image_inspection.compare_issued_image("old-tag", "external", project_root=tmp_path)
     assert old.status is image_identity.Status.MISMATCH
     assert docker.calls == []
 
@@ -255,9 +256,9 @@ def test_issued_image_comparison_follows_provenance(
 def test_issued_comparisons_report_inspect_failure_cause(docker: FakeDocker) -> None:
     docker.answer(code=125, stderr=_DAEMON_DOWN[2])
     comparisons = {
-        "build": lambda: idk.compare_issued_build("issued"),
-        "reference": lambda: idk.compare_issued_reference("issued", "configured"),
-        "selection": lambda: idk.compare_issued_selection("issued", "configured"),
+        "build": lambda: image_inspection.compare_issued_build("issued"),
+        "reference": lambda: image_inspection.compare_issued_reference("issued", "configured"),
+        "selection": lambda: image_inspection.compare_issued_selection("issued", "configured"),
     }
 
     for name, compare in comparisons.items():

@@ -15,16 +15,13 @@ option never loses it silently.
 from __future__ import annotations
 
 import argparse
+import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal
+from typing import Final, Literal
 
 from booley.flows.cli_help import option_groups
 from booley.flows.cli_selection import EndpointProjectAction
-from booley.harness.dashboard.launch import ArgumentsError, split_arguments
-
-if TYPE_CHECKING:
-    from booley.harness.dashboard.specialist_form import SpecialistForm
 
 FieldKind = Literal[
     "toggle", "three-way", "list", "text", "target", "tests", "more", "coverage_record"
@@ -54,6 +51,18 @@ TEXT_NOTE: Final = "Typed as one value: no quoting needed."
 
 class FormError(ValueError):
     """The parser has an option the form neither shows nor routes to extra arguments."""
+
+
+class ArgumentsError(ValueError):
+    """The arguments text cannot be split into shell words."""
+
+
+def split_arguments(text: str) -> tuple[str, ...]:
+    """Split the arguments text the way a shell would."""
+    try:
+        return tuple(shlex.split(text))
+    except ValueError as exc:
+        raise ArgumentsError(f"unbalanced quotes: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -262,20 +271,3 @@ def command_argv(
             words.extend(text_words(field.flag, value))
     extra = split_arguments(extra_text)
     return (*words, *(extra[1:] if extra[:1] == ("--",) else extra))
-
-
-def form_argv(
-    form: RunForm | SpecialistForm, values: Mapping[str, str | tuple[str, ...]], extra_text: str
-) -> tuple[str, ...]:
-    """The command's words for the *values* a Flow or Specialist form holds.
-
-    ``ArgumentsError`` is the form's own error: a Specialist form's refusal (a missing
-    required value) or a Flow's extra text with unbalanced quotes.
-    """
-    if isinstance(form, RunForm):
-        return command_argv(form, values, extra_text)
-    texts = {dest: value for dest, value in values.items() if isinstance(value, str)}
-    problem = form.refusal(texts)
-    if problem:
-        raise ArgumentsError(problem)
-    return form.argv(texts)

@@ -434,7 +434,7 @@ def _verify_wheel_identity(
     probe = (
         "import importlib.metadata, json, os; "
         "import booley; "
-        "from booley.runtime.build_stamp import embedded_wheel_source_fingerprint; "
+        "from booley.runtime.images import embedded_wheel_source_fingerprint; "
         "print(json.dumps({"
         "'source': embedded_wheel_source_fingerprint() or '', "
         "'sha256': os.environ.get('BOOLEY_WHEEL_SHA256', ''), "

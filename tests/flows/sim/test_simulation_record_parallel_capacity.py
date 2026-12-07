@@ -15,11 +15,14 @@ from contextlib import contextmanager
 from itertools import pairwise
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
 
 from booley.flows.base import FlowMechanics
 from booley.flows.memory_admission import job_threads_at_start
+from booley.flows.sim.execution.contract import SimulationPreview
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record.capacity import (
     LeaseLostError,
     SimulationRecordCapacity,
@@ -32,9 +35,9 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecord,
     SimulationRecordPolicy,
 )
+from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.runtime.execution_records import (
     ExecutionId,
@@ -60,6 +63,7 @@ from booley.runtime.supervised_execution import (
     supervised_execution_scope,
 )
 from booley.runtime.worktrees import untracked_common_paths
+from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 from tests.booley_checkouts_support import (
     LAYOUTS,
     RUNTIMES,
@@ -68,13 +72,13 @@ from tests.booley_checkouts_support import (
     isolate_git,
     linked_worktree,
 )
+from tests.conftest import require_symlinks
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _capacity,
     _holder_claim,
     _item_capacity,
     _managed,
-    _named_manifest,
     _outer_claim,
     _parallel_environment,
     _ParallelExecution,
@@ -585,13 +589,13 @@ def test_managed_simulation_record_publishes_lane_results_in_plan_order_and_clea
         assert untracked_common_paths(project, project / ".booley") == []
 
 
-def _parallel_executor(monkeypatch: pytest.MonkeyPatch, state) -> OrdinaryHdlSerialExecutor:
+def _parallel_executor(monkeypatch: pytest.MonkeyPatch, state) -> SimulationRecordExecutor:
     """An executor whose every work item runs the shared ``_ParallelExecution`` of *state*."""
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: state.handle),
     )
-    return OrdinaryHdlSerialExecutor(
+    return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _ParallelExecution(state),  # type: ignore[arg-type,return-value]
     )
@@ -703,21 +707,66 @@ def test_unsized_memory_admitted_simulation_record_runs_work_items_without_child
     assert [attempt["child_execution_id"] for attempt in attempts] == [None] * 3
 
 
-@pytest.mark.parametrize("cwd", [None, "tests/work"], ids=["unset", "literal"])
-def test_own_run_directories_let_two_items_launch_together(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots, cwd: str | None
-) -> None:
-    """Two items under ``sim-run-view`` launch at once, each in its own built directory (#6424)."""
-    own = (".booley/.runtime/sim-runs/{record}/{test}/{attempt}", "own")
-    manifest = _named_manifest(("alpha", "beta"), (*own, cwd) if cwd else own)
-    plan = create_simulation_record_plan(manifest)
-    project, state = _parallel_environment(tmp_path)
-    isolate_git(tmp_path, monkeypatch)
+def _plan_run_view_record(project: Path, cwd: str | None):
+    """Write an unflagged Git Project with *cwd* and plan its Simulation Record."""
     init_repo(project)
+    booley_toml = f'[flows.sim]\nrun_cwd = "{cwd}"\n' if cwd else ""
+    (project / ".booley/booley.toml").write_bytes(booley_toml.encode())
+    (project / ".booley/tests.toml").write_bytes(b'[sim]\ntests = ["alpha", "beta"]\n')
+    (project / "tb.sv").write_bytes(b"module tb; endmodule\n")
     tracked = project / (cwd or ".") / "tracked.txt"
     tracked.parent.mkdir(parents=True, exist_ok=True)
     tracked.write_bytes(b"tracked\n")
     commit_all(project)
+    handle = cast(
+        TargetHandle,
+        SimpleNamespace(
+            identity="acme:lib:dut:1#sim",
+            selector="sim",
+            name="sim",
+            vlnv="acme:lib:dut:1",
+            project_root=project.resolve(),
+            flow=None,
+            eda_tool="icarus",
+        ),
+    )
+    inputs = (TargetInput("tb.sv", "acme:lib:dut:1", "systemVerilogSource", ("tb",), False, {}),)
+    inspection = TargetInspection(handle, "tb", "sim", "icarus", {}, {}, inputs)
+    preview = SimulationPreview(
+        commands=(("run", "alpha"), ("run", "beta")),
+        groups=(("alpha",), ("beta",)),
+        target_identity=handle.identity,
+        toplevel="tb",
+        eda_tool="icarus",
+        sources=("tb.sv",),
+        constraints=(),
+        parameters={},
+        flow_options={},
+    )
+    return plan_ordinary_hdl_simulation_record(
+        handle=handle,
+        inspection=inspection,
+        preview=preview,
+        groups=preview.groups,
+        required_suite=("alpha", "beta"),
+        revision="abc123",
+        invocation_id=1,
+        execution_id="",
+        trace=False,
+    )
+
+
+@pytest.mark.parametrize("cwd", [None, "tests/work"], ids=["unset", "literal"])
+def test_own_run_directories_let_two_items_launch_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, slots, cwd: str | None
+) -> None:
+    """Two items in their own Run Views launch at once, each in its own built directory (#6424)."""
+    project, state = _parallel_environment(tmp_path)
+    require_symlinks(project)
+    isolate_git(tmp_path, monkeypatch)
+    plan = _plan_run_view_record(project, cwd)
+    run_cwd_doc = cast(dict[str, object], plan.manifest.document["workload"]["run_cwd"])  # type: ignore[index]
+    assert run_cwd_doc["kind"] == "own"
     meeting = threading.Barrier(2, timeout=hang_guard_s())
 
     def meet(run_cwd: Path) -> None:
@@ -727,8 +776,12 @@ def test_own_run_directories_let_two_items_launch_together(
 
     state.on_launch = meet
     outcome, _slots, _invocation = _run_parallel_simulation_record(
-        tmp_path, manifest, plan, project, _parallel_executor(monkeypatch, state), slots
+        tmp_path, plan.manifest, plan, project, _parallel_executor(monkeypatch, state), slots
     )
 
     assert outcome.complete is True
-    assert not any((project / ".booley/.runtime/sim-runs").rglob("*"))
+    if cwd is None:
+        kept = list((project / ".booley/.runtime/sim-runs").rglob(".booley-simulation-kept.json"))
+        assert len(kept) == 2
+    else:
+        assert not any((project / ".booley/.runtime/sim-runs").rglob("*"))

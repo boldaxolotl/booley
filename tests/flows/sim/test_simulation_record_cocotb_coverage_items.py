@@ -18,7 +18,8 @@ from booley.flows.sim.execution.contract import (
     SimulationTargetOutcome,
     SimulationTestOutcome,
 )
-from booley.flows.sim.record import codec, collect_pre_sim_firings, serial_execution
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record import codec, collect_pre_sim_firings, store_records
 from booley.flows.sim.record.codec import (
     MAX_COMMAND_BYTES,
     SimulationRecordIntegrityError,
@@ -35,12 +36,12 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import SimulationResult, create_simulation_record_plan
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
 from tests.booley_checkouts_support import isolate_git
+from tests.conftest import require_symlinks
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
@@ -486,17 +487,24 @@ def test_coverage_timeout_before_design_abort_publishes_aborted_fail(tmp_path: P
 
 @pytest.mark.parametrize(
     ("own", "run_cwd"),
-    [(False, None), (True, None), (True, "tests/work")],
-    ids=["root", "own", "view"],
+    [(False, "abs"), (True, None), (True, "tests/work")],
+    ids=["absolute", "own", "view"],
 )
 def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own: bool, run_cwd: str | None
 ) -> None:
+    if own:
+        require_symlinks(tmp_path)
     isolate_git(tmp_path, monkeypatch)
     native = _RuntimeCheckingExecution()
     native.records_dir = tmp_path / ".booley/.runtime/staged-runtime-inputs"
+    effective_cwd = run_cwd
+    if run_cwd == "abs":
+        abs_dir = tmp_path / "abs-run"
+        abs_dir.mkdir()
+        effective_cwd = str(abs_dir.resolve())
     outcome, store = _run_coverage_simulation_record(
-        tmp_path, native, runtime_input=True, own=own, run_cwd=run_cwd
+        tmp_path, native, runtime_input=True, own=own, run_cwd=effective_cwd
     )
     assert bool(native.records) is not own  # an own run directory needs no staged-input ledger
     if own:  # the tracked file the input is staged over stays as it was (#6424)
@@ -669,7 +677,7 @@ def _transport(
 
 
 def _start_crashed_cocotb_simulation_record(
-    plan, root: Path, executor: OrdinaryHdlSerialExecutor
+    plan, root: Path, executor: SimulationRecordExecutor
 ) -> tuple[Path, SimulationRecordStore]:
     invocation = root / "reports" / "1"
     invocation.mkdir(parents=True)
@@ -692,7 +700,7 @@ def test_production_cocotb_batch_retries_whole_batch_after_crash(tmp_path: Path)
     launches: list[tuple[str, ...]] = []
     execution = _CocotbHarness(handle, build_root, launches)
 
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: execution,  # type: ignore[arg-type,return-value]
     )
@@ -731,7 +739,7 @@ def _run_cocotb(
     build_root.mkdir()
     (build_root / "simv").write_bytes(b"simulator")
     execution = _CocotbHarness(handle, build_root, [], reported, raw)
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: execution,  # type: ignore[arg-type,return-value]
     )
@@ -784,7 +792,7 @@ def test_cocotb_simulation_record_rejects_malformed_results_file(
 
     # Patch the defining module and the record's own namespace: either call style fails.
     monkeypatch.setattr(cocotb_results, "parse_results_line", forbidden_parse)
-    monkeypatch.setattr(serial_execution, "parse_results_line", forbidden_parse, raising=False)
+    monkeypatch.setattr(store_records, "parse_results_line", forbidden_parse, raising=False)
     for name, raw, message in (
         ("not-utf8", b"\xff", "Cocotb transport is not UTF-8"),
         ("not-json", b"{broken", "Cocotb transport is invalid"),
@@ -842,7 +850,7 @@ def test_unfiltered_cocotb_shared_build_failure_has_one_unnamed_observation(
     (project / "run").mkdir()  # a literal run_cwd must exist before any build (#881)
     handle = _handle(project)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     counters = {"compile": 0, "launch": 0}
@@ -888,7 +896,7 @@ def _aggregate_result_bound_fixture(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "fsync", lambda _descriptor: None)
     from booley.flows.sim.execution.contract import PreSimEvidence
     from booley.flows.sim.record.codec import RESULT_SCHEMA
-    from booley.flows.sim.record.pre_sim_evidence import publish_pre_sim_firing
+    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
     from tests.flows.sim.test_simulation_record_codec_golden import _simulation_result
 
     names = tuple(f"test{index:04d}" for index in range(4000))
@@ -907,13 +915,13 @@ def _aggregate_result_bound_fixture(tmp_path, monkeypatch):
         )
     document = json.loads(_simulation_result("completed"))
     document["$schema"] = RESULT_SCHEMA
-    # No public builder emits a result document above the ceiling, so it is built by hand and `_common` supplies its identity fields.
-    document.update(serial_execution._common(request))
+    # No public builder emits a result document above the ceiling, so it is built by hand and `common_record_fields` supplies its identity fields.
+    document.update(store_records.common_record_fields(request))
     document["attempt_id"] = request.attempt_id
     document["evidence"] = store.pre_sim_references(request.attempt_directory)
     document["observations"] = [
         {
-            **serial_execution.observation_document(
+            **store_records.observation_document(
                 SimulationTestOutcome(name=name, verdict="pass", passed=True)
             ),
             "test_run": name,

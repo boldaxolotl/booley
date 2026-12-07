@@ -320,6 +320,11 @@ def _config_bytes(repo: Path) -> bytes:
         raise GuardError(str(exc)) from exc
 
 
+def unseal_config_bytes(repo: Path) -> bytes:
+    """Return the unsealed confidential vocabulary TOML bytes for *repo*."""
+    return _config_bytes(repo)
+
+
 def _string_list(value: object) -> list[str]:
     if value is None:
         return []

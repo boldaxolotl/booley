@@ -157,25 +157,15 @@ def test_doctor_and_the_flow_agree_on_each_shared_knob(
         assert f"[flows.sim].{knob}" in refusal
 
 
-@pytest.mark.parametrize(
-    ("flag", "value"),
-    [
-        pytest.param(False, "per-test", id="flag-off"),
-        pytest.param(False, "bogus", id="flag-off-invalid"),
-        pytest.param(True, "per-test", id="flag-on"),
-        pytest.param(True, "bogus", id="flag-on-invalid"),
-    ],
-)
-def test_pre_sim_concurrency_is_ignored_without_the_flag_and_checked_with_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: bool, value: str
+@pytest.mark.parametrize("value", ["per-target", "per-test", "bogus"])
+def test_pre_sim_concurrency_is_checked_for_sim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
 ) -> None:
-    from booley.flows.sim import config as sim_config  # a body failure before the change
+    from booley.flows.sim import config as sim_config
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     (tmp_path / ".booley").mkdir()
-    text = ('[features]\nenable = ["sim-run-view"]\n' if flag else "") + (
-        f'[flows.sim]\npre_sim_concurrency = "{value}"\n'
-    )
+    text = f'[flows.sim]\npre_sim_concurrency = "{value}"\n'
     (tmp_path / ".booley" / "booley.toml").write_bytes(text.encode())
     refusal: str | None = None
     try:
@@ -185,14 +175,7 @@ def test_pre_sim_concurrency_is_ignored_without_the_flag_and_checked_with_it(
 
     audit = flow_schema.audit_flow_tables(tomllib.loads(text), ())
 
-    if not flag:
-        (finding,) = audit.findings
-        assert (finding.check_id, finding.subject) == (
-            "config.flow-knob-ignored",
-            "sim.pre_sim_concurrency",
-        )
-        assert resolved is None and finding.fix
-    elif value == "bogus":
+    if value == "bogus":
         assert [item.message for item in audit.findings] == [refusal]
         assert refusal is not None and "[flows.sim].pre_sim_concurrency" in refusal
     else:

@@ -13,16 +13,12 @@ import logging
 import re
 import subprocess
 from functools import partial
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TypeVar
 
 from booley.core import docker_cli
-from booley.core.boundary import BoundaryError, require_bool_value, require_dict, require_str_value
+from booley.core.boundary import require_bool_value, require_str_value
 from booley.runtime.devcontainer import EGRESS_NETWORK, UNPROXIED_NETWORK
 from booley.runtime.platform_paths import run_captured_bounded
-
-if TYPE_CHECKING:
-    from booley.runtime.image_identity import Comparison, ImageMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +33,6 @@ REFRESH_BACKUP_SUFFIX = "-pre-refresh"
 DOCKER_SOCK = "/var/run/docker.sock"
 
 _DOCKER_TIMEOUT = 30
-_METADATA_TIMEOUT = 15
 
 # ``--internal`` removes external routing but, by itself, Docker still assigns
 # the host a bridge-gateway address reachable from attached containers.  The
@@ -136,7 +131,7 @@ class ImageInspectError(RuntimeError):
     """Docker could not say whether an image exists (as opposed to it being absent)."""
 
 
-def _inspect_image(
+def inspect_image(
     reference: str,
     template: str,
     require: docker_cli.Validator[_T],
@@ -182,106 +177,13 @@ def image_id(reference: str) -> str | None:
     unreachable daemon, a timeout, any other non-zero exit, and an empty answer
     raise :class:`ImageInspectError` naming *reference* and the cause.
     """
-    return _inspect_image(
+    return inspect_image(
         reference,
         "{{json .Id}}",
         require_str_value,
         invalid="Docker returned no image ID",
         timeout=_DOCKER_TIMEOUT,
     )
-
-
-def inspect_image_metadata(reference: str, *, executable: str = "docker") -> ImageMetadata | None:
-    """Return the full metadata of exactly *reference*, or ``None`` when it does not exist.
-
-    Same contract as :func:`image_id`: only "no such image" is absent. Failures
-    to run Docker and malformed output raise :class:`ImageInspectError`.
-    """
-    from booley.runtime.image_identity import decode_image_metadata
-
-    record: dict[str, Any] | None = _inspect_image(
-        reference,
-        "{{json .}}",
-        require_dict,
-        invalid="invalid metadata",
-        timeout=_METADATA_TIMEOUT,
-        executable=executable,
-    )
-    if record is None:
-        return None
-    try:
-        return decode_image_metadata(reference, [record])
-    except BoundaryError as exc:
-        raise ImageInspectError(
-            f"cannot inspect Docker image {reference!r}: invalid metadata: {exc}"
-        ) from exc
-
-
-def compare_issued_build(image: str, *, executable: str = "docker") -> Comparison:
-    """Compare one exact issued image with the canonical host installation."""
-    from booley.runtime.image_identity import (
-        Comparison,
-        Status,
-        build_identity,
-        compare_build_identity,
-        current_host_build_identity,
-    )
-
-    expected = current_host_build_identity()
-    try:
-        observed = inspect_image_metadata(image, executable=executable)
-    except ImageInspectError as exc:
-        return Comparison(Status.UNKNOWN, str(exc))
-    if expected is None or observed is None:
-        return Comparison(Status.UNKNOWN)
-    return compare_build_identity(expected, build_identity(observed))
-
-
-def compare_issued_image(
-    spec_image: str, configured: str, *, project_root: Path, executable: str = "docker"
-) -> Comparison:
-    """Compare issued selection using managed provenance or external exact IDs."""
-    from booley.runtime import project_image
-    from booley.runtime.image_identity import Comparison, Status
-    from booley.runtime.image_provenance import is_local_image_id
-
-    if not is_local_image_id(spec_image):
-        return Comparison(Status.MISMATCH)
-    if project_image.is_managed_sandbox_image(project_root, configured):
-        return compare_issued_selection(spec_image, configured, executable=executable)
-    return compare_issued_reference(spec_image, configured, executable=executable)
-
-
-def compare_issued_selection(
-    issued_reference: str, configured_reference: str, *, executable: str = "docker"
-) -> Comparison:
-    """Inspect and compare issued/configured selection without mutation."""
-    from booley.runtime.image_identity import Comparison, Status, compare_logical_selection
-
-    def inspect(reference: str) -> ImageMetadata | None:
-        return inspect_image_metadata(reference, executable=executable)
-
-    try:
-        return compare_logical_selection(issued_reference, configured_reference, inspect)
-    except ImageInspectError as exc:
-        return Comparison(Status.UNKNOWN, str(exc))
-
-
-def compare_issued_reference(
-    issued_reference: str, configured_reference: str, *, executable: str = "docker"
-) -> Comparison:
-    """Compare exact IDs when no trusted logical provenance contract exists."""
-    from booley.runtime.image_identity import Comparison, Status
-
-    try:
-        issued = inspect_image_metadata(issued_reference, executable=executable)
-        configured = inspect_image_metadata(configured_reference, executable=executable)
-    except ImageInspectError as exc:
-        return Comparison(Status.UNKNOWN, str(exc))
-    if issued is None or configured is None:
-        return Comparison(Status.UNKNOWN)
-    status = Status.MATCH if issued.image_id == configured.image_id else Status.MISMATCH
-    return Comparison(status)
 
 
 # Per-project persistent home-state volumes (see devcontainer.state_volume_name):

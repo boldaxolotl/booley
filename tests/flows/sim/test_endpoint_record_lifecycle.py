@@ -17,9 +17,9 @@ from booley.flows.sim.adapter_transport import (
     work_transport_identity,
     write_adapter_result,
 )
+from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import collect_pre_sim_firings
-from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.conftest import symlink_or_skip
@@ -88,8 +88,11 @@ def _pre_sim_plan(access, commands, transform):
 
 
 def _hook_project(tmp_path, commands, live_commands):
+    from tests.booley_checkouts_support import init_repo
+
     project = tmp_path / "project"
     project.mkdir()
+    init_repo(project)
     config = project / ".booley"
     config.mkdir()
     (config / "booley.toml").write_text(
@@ -132,11 +135,11 @@ def _successful_pre_sim_record(
     build.mkdir()
     (build / "simv").write_bytes(b"image")
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(project)),
     )
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.simulation_target_environment",
+        "booley.flows.sim.execution.record_executor.simulation_target_environment",
         lambda _handle: {},
     )
     invocation = invocation_directory or tmp_path / "reports/1"
@@ -275,12 +278,12 @@ def test_infrastructure_simulation_record_reaches_persisted_endpoint_reports(
     tmp_path: Path, termination: str
 ) -> None:
     from booley.flows.endpoint_reporting import write_report
+    from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
     from booley.flows.sim.record.coordinator import (
         NewSimulationRecordRunRequest,
         SimulationRecord,
         SimulationRecordPolicy,
     )
-    from booley.flows.sim.record.serial_execution import OrdinaryHdlSerialExecutor
     from tests.flows.sim.test_simulation_record_characterization import (
         _AdapterAbortExecution,
         _admission,
@@ -291,7 +294,7 @@ def test_infrastructure_simulation_record_reaches_persisted_endpoint_reports(
     execution = _AdapterAbortExecution(eda_tool="verilator", cocotb=True)
     execution.termination = termination
     execution.failure_kind = "infrastructure"
-    executor = OrdinaryHdlSerialExecutor(
+    executor = SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None, execution_factory=lambda _options: execution
     )
     invocation = tmp_path / "reports/1"
@@ -342,9 +345,11 @@ def _coverage_cli_project(
 
     Returns the coverage CLI arguments that select every Target and write to *reports*.
     """
+    from tests.booley_checkouts_support import init_repo
     from tests.flows.sim.test_coverage_invocation import project
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    init_repo(tmp_path)
     project(tmp_path, ("verilator",) * targets)
     data = tmp_path / ".booley"
     data.mkdir()
@@ -562,8 +567,8 @@ def test_ordinary_cli_manifest_and_card_paths(
         return execution
 
     monkeypatch.setattr(
-        "booley.flows.sim.flow.OrdinaryHdlSerialExecutor",
-        lambda **kwargs: OrdinaryHdlSerialExecutor(**kwargs, execution_factory=factory),
+        "booley.flows.sim.flow.SimulationRecordExecutor",
+        lambda **kwargs: SimulationRecordExecutor(**kwargs, execution_factory=factory),
     )
     argv = _simulation_record_cli_args(
         work_dir=str(tmp_path),
@@ -724,7 +729,7 @@ def _public_cycle_simulation_record(tmp_path, monkeypatch):
     plan = create_simulation_record_plan(_named_manifest(("smoke",)))
     with monkeypatch.context() as local:
         local.setattr(
-            "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+            "booley.flows.sim.execution.record_executor.TargetCatalog.build",
             lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
         )
         return SimulationRecord(executor).run(
@@ -933,7 +938,7 @@ def _unnamed_cycle_simulation_record(tmp_path, monkeypatch):
     (project / "run").mkdir()
     handle = _handle(project)
     monkeypatch.setattr(
-        "booley.flows.sim.record.serial_execution.TargetCatalog.build",
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
         lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: handle),
     )
     invocation = tmp_path / "reports/sim/1"

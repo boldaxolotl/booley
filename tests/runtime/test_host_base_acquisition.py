@@ -18,15 +18,15 @@ from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.subprocess_budget import run_bounded_child
 
 from booley.core import timefmt
-from booley.runtime import host_base_acquisition as owner
-from booley.runtime.docker_capacity import (
+from booley.runtime.images import host_base_acquisition as owner
+from booley.runtime.images.docker_capacity import (
     BuildEstimateClass,
     DockerBuildPlan,
     DockerBuildRequest,
     DockerCapacityError,
 )
-from booley.runtime.image_build_contracts import source_image_build_contracts
-from booley.runtime.image_provenance import LABEL_RUNTIME_BASE_CONTRACT, LABEL_SCHEMA
+from booley.runtime.images.image_build_contracts import source_image_build_contracts
+from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT, LABEL_SCHEMA
 
 ROOT = Path(__file__).resolve().parents[2]
 RECIPE = ROOT / "src/booley/data/docker/Dockerfile.base"
@@ -343,7 +343,7 @@ def test_build_timeout_reads_environment(monkeypatch: pytest.MonkeyPatch) -> Non
 
 def test_owner_cli_imports_with_only_standard_library():
     result = run_bounded_child(
-        [sys.executable, "-S", "-m", "booley.runtime.host_base_acquisition", "--help"],
+        [sys.executable, "-S", "-m", "booley.runtime.images.host_base_acquisition", "--help"],
         env=dict(os.environ, PYTHONPATH=str(ROOT / "src")),
     )
     assert result.returncode == 0, result.stderr

@@ -24,7 +24,8 @@ from booley.harness.init_cmd import (
     TESTS_TOML_SKELETON,
 )
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
-from booley.runtime import docs_links, packaged_docs
+from booley.runtime import docs_links
+from booley.runtime.images import packaged_docs
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "src/booley/data"

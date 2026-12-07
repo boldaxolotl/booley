@@ -73,7 +73,7 @@ sys.path.insert(0, str(_ROOT / "src"))
 from renovate_data_file import Upgrade, data_file_path, load_upgrades
 
 from booley.core.boundary import require_list, require_str_value
-from booley.runtime.dockerfile_syntax import build_arguments
+from booley.runtime.images.dockerfile_syntax import build_arguments
 
 Opener = Callable[[urllib.request.Request], IO[bytes]]
 

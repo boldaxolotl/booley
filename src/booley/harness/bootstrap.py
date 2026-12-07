@@ -24,14 +24,16 @@ from booley.harness.setup.skills import (
     reconcile_host_qa_skills,
     reconcile_host_skills,
 )
-from booley.runtime.docker_capacity import (
+from booley.runtime.host_install import host_install_error, inspect_host_installation
+from booley.runtime.images import (
     DockerBuildPlan,
     DockerCapacityError,
+    ImageLifecycleError,
+    Intent,
+    LifecycleResult,
     ensure_docker_build_capacity,
 )
-from booley.runtime.host_install import host_install_error, inspect_host_installation
-from booley.runtime.image_lifecycle import ImageLifecycleError, Intent, LifecycleResult
-from booley.runtime.image_lifecycle import Status as ImageStatus
+from booley.runtime.images import Status as ImageStatus
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.qa_skill_selection import (

@@ -35,8 +35,8 @@ from riscv_tooling import (
     verify_promotion,
 )
 
-from booley.runtime.docker_base_contract import RemoteImage
-from booley.runtime.image_provenance import resolve_recipe_fingerprint
+from booley.runtime.images.docker_base_contract import RemoteImage
+from booley.runtime.images.image_provenance import resolve_recipe_fingerprint
 
 _DIGEST = "sha256:" + "a" * 64
 _TOOLING = f"""FROM docker.io/library/ubuntu:26.04@{_DIGEST} AS riscv-tooling
