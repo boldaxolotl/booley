@@ -43,7 +43,6 @@ __all__ = ["flow_project", "project_alias"]
 def test_project_alias_simulation_executes_simulation_record(
     flow_project, tmp_path, monkeypatch, relative
 ):
-    from booley.harness import doctor
     from tests.conftest import require_symlinks
 
     require_symlinks(tmp_path)
@@ -51,7 +50,9 @@ def test_project_alias_simulation_executes_simulation_record(
     data.mkdir()
     alias = tmp_path / "booley"
     symlink_or_skip(alias, data, target_is_directory=True)
-    monkeypatch.setattr(doctor.dc, "BOOLEY_DIR_TARGET", str(alias))
+    from booley.core import sandbox_layout
+
+    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", str(alias))
     from tests.runtime.test_sandbox_layout import configure_project_alias
 
     configure_project_alias(monkeypatch, alias, data)

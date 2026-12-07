@@ -767,7 +767,7 @@ def test_riscv_script_refuses_five_image_plan_before_first_docker_build(
 # stale the moment a step is added, skipped, or retired. Steps are named by
 # their record key instead.
 
-_INIT_MODULES = ("init_cmd.py", "setup/docker_image.py", "setup/git_hooks.py")
+_INIT_MODULES = ("init_cmd.py", "setup/docker_image.py", "setup/git_repo_policy.py")
 
 
 def test_init_sources_carry_no_hardcoded_step_numbers() -> None:

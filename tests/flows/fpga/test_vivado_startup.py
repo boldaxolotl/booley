@@ -22,8 +22,8 @@ from booley.core.host_shell import quote_arg
 from booley.flows.base import SubprocessResult
 from booley.flows.fpga.vivado_startup import inspect_vivado_startup
 from booley.flows.runtime_reality import FlowRuntimeInspectionRequest
-from booley.runtime import session_runtime
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import session_runtime
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.canned_process_support import canned_command
 from tests.runtime.test_sandbox_remedy_workflows import HEADLESS_REFRESH

@@ -22,11 +22,10 @@ from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.booley_dir import resolve_common_booley_dir
 from booley.core.boundary import require_dict, require_list
 from booley.core.timefmt import format_human_date, parse_timestamp, utc_now_rfc3339
-from booley.runtime import runtime_context, session_runtime
+from booley.runtime import runtime_context, session
 from booley.runtime.images import is_local_image_id
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.session_argv import exec_argv
-from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
+from booley.runtime.session import SANDBOX_IMAGE_ID_ENV, exec_argv
 
 DEEP_STAMP_FILENAME = "doctor_deep_stamp.json"
 _SCHEMA_VERSION = 2
@@ -220,8 +219,8 @@ def observe_sandbox_identity(
         return (image_id if is_local_image_id(image_id) else None), booley.__version__
     if container is None:
         try:
-            selected = session_runtime.resolve_running_sandbox(project_root)
-        except session_runtime.SessionError:
+            selected = session.resolve_running_sandbox(project_root)
+        except session.SessionError:
             return None, None
         if selected is None:
             return None, None

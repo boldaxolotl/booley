@@ -33,28 +33,27 @@ import pytest
 
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import project_label_id
-from booley.runtime import (
+from booley.runtime import health, platform_paths
+from booley.runtime.images import image_identity, project_image
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import (
     _session_ops,
-    health,
     issuance_invalidation,
-    platform_paths,
     sandbox_up,
     session_argv,
     session_refresh,
 )
-from booley.runtime import devcontainer as dc
-from booley.runtime import session_admission as _session_admission_mod
-from booley.runtime import session_issuance as runtime_spec
-from booley.runtime import session_runtime as sr
-from booley.runtime.images import image_identity, project_image
-from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session_admission import (
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_admission as _session_admission_mod
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session import session_runtime as sr
+from booley.runtime.session.session_admission import (
     running_project_sandboxes as real_running_project_sandboxes,
 )
 
 # `getattr` keeps this test file importable when the red-phase check applies it to the base commit.
 _REAL_DEVCONTAINERS_CONTAINERS = getattr(_session_admission_mod, "devcontainers_containers", None)
-from booley.runtime.session_refresh import RefreshImage
+from booley.runtime.session.session_refresh import RefreshImage
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.devcontainer_spec_support import build_spec
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
@@ -81,7 +80,7 @@ from tests.time_budget import hang_guard_s, scaled
 
 @pytest.fixture(autouse=True)
 def _isolate_session_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    from booley.runtime import session_admission
+    from booley.runtime.session import session_admission
 
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(session_admission, "admit_start", lambda *_args, **_kwargs: None)
@@ -630,7 +629,7 @@ def started(
 @pytest.fixture
 def attached(started: FakeDocker, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """`started` with the real Sandbox selection and a stand-in attachment."""
-    from booley.runtime import session_admission
+    from booley.runtime.session import session_admission
 
     # The autouse fixture stubs the selection; these tests read the fake through the real one.
     monkeypatch.setattr(
@@ -661,7 +660,7 @@ class TestUp:
         self, workspace: Path, started: FakeDocker, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from booley.eda.provisioning.licensing.flexnet_docker import RELAY_IMAGE
-        from booley.runtime import session_admission
+        from booley.runtime.session import session_admission
 
         started.images[RELAY_IMAGE] = {"Id": _test_issuance(workspace).relay_image_id}
         # The licence grant lives in the host authority store, not Docker.
@@ -778,7 +777,7 @@ class TestUp:
     def test_rebuild_parks_old_container_until_replacement_succeeds(
         self, workspace: Path, started: FakeDocker, monkeypatch: pytest.MonkeyPatch, running: bool
     ) -> None:
-        from booley.runtime import session_admission
+        from booley.runtime.session import session_admission
 
         # The autouse fixture stubs the selection; the warning needs the real one.
         monkeypatch.setattr(
@@ -1510,7 +1509,7 @@ class TestT3CodeRelay:
     @staticmethod
     def relay_module(monkeypatch: pytest.MonkeyPatch, ports: range):
         """The relay module, pointed at *ports* instead of the product range."""
-        from booley.runtime import t3_relay
+        from booley.runtime.session import t3_relay
 
         monkeypatch.setattr(t3_relay, "PORTS", ports)
         return t3_relay
@@ -1582,7 +1581,7 @@ class TestT3CodeRelay:
         def connect(host: str, port: int) -> socket.socket:
             return socket.create_connection((host, port), timeout=hang_guard_s())
 
-        from booley.runtime import t3_relay
+        from booley.runtime.session import t3_relay
 
         with echo_listener() as echo:
             monkeypatch.setattr(
@@ -1607,7 +1606,7 @@ class TestT3CodeRelay:
     def test_a_client_reset_ends_the_connection_into_the_sandbox(
         self, workspace: Path, relay_cli: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.runtime import t3_relay
+        from booley.runtime.session import t3_relay
 
         with echo_listener() as echo:
             monkeypatch.setattr(
@@ -1636,6 +1635,34 @@ class TestT3CodeRelay:
             t3_relay.stop(workspace)
 
         assert not marker.exists()
+
+    def test_relay_starts_cleanly_under_pythonwarnings_error(
+        self, workspace: Path, relay_ports: range, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Importing booley.runtime.session must not pre-load t3_relay before runpy runs it."""
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-W",
+                "error",
+                "-c",
+                "import sys, booley.runtime.session; "
+                "assert 'booley.runtime.session.t3_relay' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert probe.returncode == 0, probe.stderr
+
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        monkeypatch.setenv("PYTHONWARNINGS", "error")
+        try:
+            started = t3_relay.start(workspace, "one")
+            assert started.port in relay_ports
+        finally:
+            t3_relay.stop(workspace)
 
     def test_start_reuses_a_running_relay_and_replaces_one_for_another_container(
         self, workspace: Path, relay_ports: range, monkeypatch: pytest.MonkeyPatch
@@ -1729,7 +1756,7 @@ class TestT3CodeRelay:
 
     def record_port(self, root: Path, port: int) -> None:
         """Record *port* for the Project at *root*, as an earlier `session up` and `down` did."""
-        from booley.runtime import t3_relay
+        from booley.runtime.session import t3_relay
 
         document = {
             "schema_version": 1,
@@ -1904,7 +1931,7 @@ class TestT3CodeRelay:
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from booley.runtime import t3_relay
+        from booley.runtime.session import t3_relay
 
         with socket.socket() as holder:
             holder.bind(("127.0.0.1", 0))
@@ -1928,7 +1955,7 @@ class TestT3CodeRelay:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        from booley.runtime import session_admission
+        from booley.runtime.session import session_admission
 
         caplog.set_level(logging.DEBUG)
         monkeypatch.setattr(
@@ -1983,7 +2010,7 @@ class TestT3CodeRelay:
         capsys: pytest.CaptureFixture[str],
         running: bool,
     ) -> None:
-        from booley.runtime import session_admission
+        from booley.runtime.session import session_admission
 
         monkeypatch.setattr(
             session_admission, "running_project_sandboxes", real_running_project_sandboxes
@@ -2025,7 +2052,7 @@ class TestT3CodeRelay:
         relay_ports: range,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from booley.runtime import session_admission
+        from booley.runtime.session import session_admission
 
         monkeypatch.setattr(
             session_admission, "running_project_sandboxes", real_running_project_sandboxes
@@ -2058,7 +2085,7 @@ class TestT3CodeRelay:
     def test_status_and_pair_report_an_unobservable_relay(
         self, workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.runtime import t3_relay
+        from booley.runtime.session import t3_relay
 
         _running_headless(attached.docker, workspace)
         attached.docker.answer("booley.harness.incontainer_t3 state", stdout="running running\n")
@@ -2135,8 +2162,8 @@ def test_pair_is_refused_without_a_headless_sandbox_and_relay(
 def _record_relay(workspace: Path, monkeypatch: pytest.MonkeyPatch, process: str) -> None:
     """Record a relay into the canonical Sandbox whose process is observed as *process*."""
     from booley.core.process_identity import ProcessIdentity
-    from booley.runtime import t3_relay
     from booley.runtime.pid import ProcessState, capture_process_identity
+    from booley.runtime.session import t3_relay
 
     identity = capture_process_identity(os.getpid())
     assert isinstance(identity, ProcessIdentity)
@@ -2150,7 +2177,7 @@ def _record_relay(workspace: Path, monkeypatch: pytest.MonkeyPatch, process: str
 
 
 def _ui_findings(workspace: Path) -> list[tuple[str, str, str]]:
-    from booley.runtime import t3_inspection
+    from booley.runtime.session import t3_inspection
 
     report = t3_inspection.inspect_ui(workspace)
     return [(str(f.severity), f.message, f.fix) for f in report.findings]
@@ -2338,7 +2365,7 @@ def test_t3_code_ui_inspection(
 def test_t3_code_inspection_in_the_sandbox_skips_an_unproven_server(
     monkeypatch: pytest.MonkeyPatch, foreign: bool, server: str, dashboard: tuple[str, str]
 ) -> None:
-    from booley.runtime import t3_inspection
+    from booley.runtime.session import t3_inspection
 
     serve_t3_code(monkeypatch, foreign=foreign).dashboard_running = foreign
 
@@ -2399,7 +2426,7 @@ def test_no_ui_start_of_a_running_sandbox_keeps_its_relay_record(
 def test_no_ui_start_fails_when_it_cannot_tell_whether_the_old_relay_runs(
     workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime import t3_relay
+    from booley.runtime.session import t3_relay
 
     name = sr.session_container_name(workspace)
     _place(attached.docker, name, _sandbox_state(workspace, running=False))
@@ -2432,7 +2459,7 @@ class TestDownAndStatus:
     def test_down_refuses_before_any_mutation(
         self, workspace: Path, fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.runtime import session_admission
+        from booley.runtime.session import session_admission
 
         def found(*_args: object, **_kwargs: object) -> tuple[SimpleNamespace, ...]:
             raise session_admission.AdmissionError("identity disagrees")
@@ -2455,7 +2482,7 @@ class TestDownAndStatus:
         monkeypatch: pytest.MonkeyPatch,
         running: bool,
     ) -> None:
-        from booley.runtime import session_admission
+        from booley.runtime.session import session_admission
 
         name = sr.session_container_name(workspace)
         _place(fake_docker, name, _headless_state(workspace, running=running))
@@ -2620,7 +2647,8 @@ class TestRunProjectCommand:
     def test_parallel_enters_wait_then_execute_concurrently(
         self, workspace: Path, started: FakeDocker, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.runtime import lifecycle_lock, session_admission
+        from booley.runtime import lifecycle_lock
+        from booley.runtime.session import session_admission
 
         first_selecting, second_waiting = threading.Event(), threading.Event()
         execution_barrier = threading.Barrier(2)
@@ -2771,7 +2799,7 @@ class TestSessionRefresh:
     ) -> None:
         from booley.harness import session_refresh
         from booley.harness.setup import common as setup_common
-        from booley.runtime.session_refresh import RefreshResult
+        from booley.runtime.session.session_refresh import RefreshResult
 
         result = RefreshResult(
             RefreshImage("sha256:fresh", None, None, False), "replaced", "old", "new"
@@ -3079,7 +3107,7 @@ def _project_resolution_data(workspace, issuance):
 @pytest.fixture
 def project_sandbox_resolution(workspace, monkeypatch, fake_docker):
     """Actual selection and issuance matching over the Docker CLI fake."""
-    from booley.runtime import session_admission
+    from booley.runtime.session import session_admission
 
     issuance = _test_issuance(workspace)
     issuance.image_id = "sha256:" + "f" * 64
@@ -3137,7 +3165,7 @@ def _inspections(fake: FakeDocker) -> list[list[str]]:
 def test_devcontainers_container_is_never_the_sandbox(
     workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, action: str
 ) -> None:
-    from booley.runtime import session_admission
+    from booley.runtime.session import session_admission
 
     if _REAL_DEVCONTAINERS_CONTAINERS is not None:
         monkeypatch.setattr(
@@ -3180,7 +3208,7 @@ def test_devcontainers_container_is_never_the_sandbox(
 def test_enter_attaches_to_running_headless_sandbox_alongside_devcontainers_container(
     workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.runtime import session_admission
+    from booley.runtime.session import session_admission
 
     if _REAL_DEVCONTAINERS_CONTAINERS is not None:
         monkeypatch.setattr(
@@ -3540,7 +3568,7 @@ def _linked_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: Path)
 
     Installed only now: the store-backed fake is alone on ``PATH``, and the caller ran Git.
     """
-    from booley.runtime import session_admission
+    from booley.runtime.session import session_admission
 
     git = shutil.which("git")
     assert git is not None

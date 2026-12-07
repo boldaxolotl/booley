@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from booley.core.boundary import BoundaryError
-from booley.runtime import devcontainer
+from booley.runtime.session import devcontainer
 
 
 def test_sandbox_spec_codec_round_trip_and_canonical_json() -> None:

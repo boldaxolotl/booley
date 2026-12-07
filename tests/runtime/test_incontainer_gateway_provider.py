@@ -13,7 +13,7 @@ from tests.gateway_command_support import count_runs, write_token_command
 from tests.subprocess_budget import run_bounded_child
 
 from booley.runtime import auth_token
-from booley.runtime import incontainer_setup as reg
+from booley.runtime.session import incontainer_setup as reg
 
 _SRC = Path(__file__).resolve().parents[2] / "src"
 _URL = "https://gateway.example/v1"

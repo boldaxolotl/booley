@@ -800,7 +800,7 @@ class FakeDocker:
         after the Project directory is deleted.
         """
         from booley.core.project_identity import project_label_id
-        from booley.runtime.session_runtime import session_container_name
+        from booley.runtime.session.session_runtime import session_container_name
 
         name, canonical = session_container_name(root), str(root.resolve())
         self.containers[name] = {

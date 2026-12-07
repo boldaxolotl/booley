@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.runtime import auth_token
-from booley.runtime import devcontainer as dc
+from booley.runtime.session import devcontainer as dc
 
 
 def build_spec(

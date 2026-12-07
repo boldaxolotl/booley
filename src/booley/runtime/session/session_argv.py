@@ -15,10 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from booley.config import gateway
-from booley.runtime import auth_token
-from booley.runtime import devcontainer as dc
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
-from booley.runtime.sandbox_spec import SandboxSpec
+from booley.runtime.session import devcontainer as dc
 from booley.runtime.session_errors import SessionError
 
 # The command that keeps the container alive. `booley session up` runs the
@@ -257,7 +256,7 @@ def _is_forbidden_network(network: str) -> bool:
     return lower == "host" or lower.startswith("container:")
 
 
-def _has_mandatory_hardening(spec: SandboxSpec) -> bool:
+def _has_mandatory_hardening(spec: sandbox_spec.SandboxSpec) -> bool:
     return (
         spec.init is True
         and spec.cap_drop == ("ALL",)
@@ -267,14 +266,14 @@ def _has_mandatory_hardening(spec: SandboxSpec) -> bool:
     )
 
 
-def allowed_credential_keys_for_spec(spec: SandboxSpec) -> frozenset[str]:
+def allowed_credential_keys_for_spec(spec: sandbox_spec.SandboxSpec) -> frozenset[str]:
     """Credential env keys *spec* may forward, derived from ``spec.cli_policies``."""
     return frozenset().union(
         *(auth_token.allowed_credential_keys(cli, pol) for cli, pol in spec.cli_policies.items())
     )
 
 
-def _spec_gateway_keys(spec: SandboxSpec) -> tuple[str, ...]:
+def _spec_gateway_keys(spec: sandbox_spec.SandboxSpec) -> tuple[str, ...]:
     gw_keys = tuple(k for k in spec.forwarded_env_keys if k.upper().startswith("BOOLEY_GATEWAY_"))
     if spec.cli_policies.get("codex") != gateway.GATEWAY_AUTH:
         if gw_keys:
@@ -290,7 +289,7 @@ def _spec_gateway_keys(spec: SandboxSpec) -> tuple[str, ...]:
     return gw_keys
 
 
-def _validate_spec_forwarded_keys(spec: SandboxSpec) -> tuple[str, ...]:
+def _validate_spec_forwarded_keys(spec: sandbox_spec.SandboxSpec) -> tuple[str, ...]:
     gateway_keys = _spec_gateway_keys(spec)
     allowed = allowed_credential_keys_for_spec(spec) | frozenset(gateway_keys)
     if any(key not in allowed for key in spec.forwarded_env_keys):
@@ -299,7 +298,7 @@ def _validate_spec_forwarded_keys(spec: SandboxSpec) -> tuple[str, ...]:
 
 
 def require_forwarded_gateway_for_spec(
-    spec: SandboxSpec, *, environ: Mapping[str, str] | None = None
+    spec: sandbox_spec.SandboxSpec, *, environ: Mapping[str, str] | None = None
 ) -> None:
     """Refuse a ``codex=gateway`` *spec* whose gateway settings *environ* cannot supply."""
     keys = _spec_gateway_keys(spec)
@@ -330,12 +329,12 @@ def _resolve_spec_forwarded_value(key: str, environ: Mapping[str, str] | None = 
     return auth_token.read_stored_token(credential.app) or ""
 
 
-def _primary_api_key_required(spec: SandboxSpec) -> str | None:
+def _primary_api_key_required(spec: sandbox_spec.SandboxSpec) -> str | None:
     policy = spec.cli_policies.get(spec.agent_app) or spec.env.get("BOOLEY_PRIMARY_AUTH")
     return auth_token.API_KEY_ENV.get(spec.agent_app) if policy == "api_key" else None
 
 
-def _validate_spec_mounts(spec: SandboxSpec) -> None:
+def _validate_spec_mounts(spec: sandbox_spec.SandboxSpec) -> None:
     seen_targets: set[str] = set()
     for mount in (*spec.bind_mounts, *spec.volume_mounts):
         if any(
@@ -374,7 +373,7 @@ def _canonical_bind_source(raw: object) -> str | None:
         return None
 
 
-def _append_spec_mounts_and_env(argv: DockerRunArgv, spec: SandboxSpec) -> None:
+def _append_spec_mounts_and_env(argv: DockerRunArgv, spec: sandbox_spec.SandboxSpec) -> None:
     for bind in spec.bind_mounts:
         suffix = ",readonly" if bind.readonly else ""
         argv += ["--mount", f"source={bind.source},target={bind.target},type=bind{suffix}"]
@@ -395,7 +394,7 @@ def _append_spec_mounts_and_env(argv: DockerRunArgv, spec: SandboxSpec) -> None:
         )
 
 
-def docker_run_argv_from_spec(spec: SandboxSpec, name: str) -> DockerRunArgv:
+def docker_run_argv_from_spec(spec: sandbox_spec.SandboxSpec, name: str) -> DockerRunArgv:
     """Serialize a typed :class:`SandboxSpec` directly into ``docker run`` argv."""
     if not name or not name.strip():
         raise SessionError("container name must not be empty")
@@ -428,7 +427,7 @@ def docker_run_argv_from_spec(spec: SandboxSpec, name: str) -> DockerRunArgv:
 def _spec_identity_matches(
     state: Mapping[str, Any],
     config: Mapping[str, Any],
-    spec: SandboxSpec,
+    spec: sandbox_spec.SandboxSpec,
     *,
     image_id: str,
     expected_id: str | None,
@@ -457,7 +456,7 @@ def _spec_identity_matches(
 
 
 def _spec_hardening_matches(
-    config: Mapping[str, Any], host: Mapping[str, Any], spec: SandboxSpec
+    config: Mapping[str, Any], host: Mapping[str, Any], spec: sandbox_spec.SandboxSpec
 ) -> bool:
     security = host.get("SecurityOpt")
     net_mode = host.get("NetworkMode")
@@ -489,7 +488,10 @@ def _spec_hardening_matches(
 
 
 def _spec_memory_limits_match(
-    host: Mapping[str, Any], spec: SandboxSpec, *, swap_limit_supported: Callable[[], bool] | None
+    host: Mapping[str, Any],
+    spec: sandbox_spec.SandboxSpec,
+    *,
+    swap_limit_supported: Callable[[], bool] | None,
 ) -> bool:
     expected_memory = 0 if not spec.memory else _memory_bytes(spec.memory)
     actual_memory = host.get("Memory")
@@ -522,7 +524,7 @@ def _one_mount_matches(item: Mapping[str, Any], source: str, kind: str, writable
     return obs_src is not None and exp_src is not None and obs_src == exp_src
 
 
-def _spec_mounts_match(raw: object, spec: SandboxSpec) -> bool:
+def _spec_mounts_match(raw: object, spec: sandbox_spec.SandboxSpec) -> bool:
     try:
         _validate_spec_mounts(spec)
     except SessionError:
@@ -572,7 +574,7 @@ def _forwarded_value_matches(
 
 
 def _spec_environment_matches(
-    config: Mapping[str, Any], spec: SandboxSpec, *, environ: Mapping[str, str] | None
+    config: Mapping[str, Any], spec: sandbox_spec.SandboxSpec, *, environ: Mapping[str, str] | None
 ) -> bool:
     if any(_is_secret_env_key(key) for key in spec.env):
         return False
@@ -595,7 +597,7 @@ def _spec_environment_matches(
 
 def container_matches_sandbox_spec(
     state: Mapping[str, Any],
-    spec: SandboxSpec,
+    spec: sandbox_spec.SandboxSpec,
     *,
     image_id: str,
     expected_id: str | None = None,

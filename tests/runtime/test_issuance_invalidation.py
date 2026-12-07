@@ -28,7 +28,7 @@ from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import eda_grants, host_diagnostics
-from booley.runtime import (
+from booley.runtime.session import (
     issuance_invalidation,
     session_issuance,
     session_refresh,

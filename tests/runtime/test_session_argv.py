@@ -16,10 +16,11 @@ from tests.host_platform_fake import use_windows_paths
 
 from booley.config import gateway
 from booley.core import docker_cli
-from booley.runtime import auth_token, session_argv, session_runtime
-from booley.runtime import devcontainer as dc
+from booley.runtime import auth_token
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.sandbox_spec import BindMount, SandboxSpec, VolumeMount
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_argv, session_runtime
 
 
 @pytest.fixture

@@ -30,20 +30,19 @@ from booley.config import gateway
 from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_str
 from booley.core.sandbox_layout import DASHBOARD_PORT
-from booley.runtime import (
+from booley.runtime import auth_token, sandbox_apply
+from booley.runtime import host_docker as idk
+from booley.runtime.session import (
     _session_ops,
-    auth_token,
     incontainer_setup,
     license_relay,
     runtime_attachment,
-    sandbox_apply,
     sandbox_up,
     session_admission,
     session_argv,
 )
-from booley.runtime import devcontainer as dc
-from booley.runtime import host_docker as idk
-from booley.runtime._session_ops import (
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session._session_ops import (
     container_matches_issuance,
     requested_issued_license,  # noqa: F401 - public re-export for runtime callers and tests
     resolve_running_sandbox,
@@ -53,14 +52,18 @@ from booley.runtime._session_ops import (
     stale_image_advice,  # noqa: F401 - public re-export for runtime callers and tests
     verify_refreshed_session,
 )
-from booley.runtime.devcontainer import session_container_name  # noqa: F401 - public re-export for harness callers and tests
-from booley.runtime.session_admission import Sandbox
-from booley.runtime.session_errors import SessionError
+from booley.runtime.session.devcontainer import session_container_name  # noqa: F401 - public re-export for harness callers and tests
+from booley.runtime.session.session_admission import Sandbox
+from booley.runtime.session_errors import (
+    RecoveryPendingError,
+    SandboxEntrySkippedError,
+    SessionError,
+)
 
 if TYPE_CHECKING:
     from booley.eda.provisioning.licensing.flexnet_docker import RelayResources
-    from booley.runtime.session_issuance import Issuance
-    from booley.runtime.t3_relay import RelayObservation, RelayStart
+    from booley.runtime.session.session_issuance import Issuance
+    from booley.runtime.session.t3_relay import RelayObservation, RelayStart
 
 logger = logging.getLogger(__name__)
 
@@ -92,7 +95,7 @@ def _warn_on_unforwarded_credentials(spec: dict) -> None:
 
 
 def _refresh_candidate_matches(found: sandbox_up.HeadlessContainer, issuance: Issuance) -> bool:
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     return found.state.get("Image") == issuance.image_id and runtime_spec.labels_cover(
         issuance, found.labels
@@ -100,7 +103,7 @@ def _refresh_candidate_matches(found: sandbox_up.HeadlessContainer, issuance: Is
 
 
 def _refresh_project_id(issuance: Issuance) -> str:
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     values = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
     return values[docker_cli.PROJECT_ID_LABEL]
@@ -145,8 +148,8 @@ def ensure(
     keeps them, and one this call starts drops the relay left from before.
     ``before_stop`` is called before *rebuild* stops a running Sandbox.
     """
-    from booley.runtime import t3_relay
     from booley.runtime.lifecycle_lock import host_lifecycle_lock
+    from booley.runtime.session import t3_relay
 
     with host_lifecycle_lock("session up"):
         _recover_before_lifecycle("booley session up")
@@ -216,7 +219,7 @@ def _recover_before_lifecycle(retry_command: str | None) -> None:
 
 
 def _recover_invalidations_locked() -> tuple[str, ...]:
-    from booley.runtime import issuance_invalidation
+    from booley.runtime.session import issuance_invalidation
 
     try:
         return issuance_invalidation.recover_all_locked()
@@ -225,7 +228,7 @@ def _recover_invalidations_locked() -> tuple[str, ...]:
 
 
 def _has_pending_invalidation(workspace: Path) -> bool:
-    from booley.runtime import issuance_invalidation
+    from booley.runtime.session import issuance_invalidation
 
     try:
         return issuance_invalidation.has_pending(workspace)
@@ -240,10 +243,6 @@ def up(workspace: Path, *, rebuild: bool = False, expected_image_id: str | None 
     with host_lifecycle_lock("session up"):
         _recover_before_lifecycle("booley session up")
         return _up_unlocked(workspace, rebuild=rebuild, expected_image_id=expected_image_id)
-
-
-class SandboxEntrySkippedError(SessionError):
-    """A diagnostic check skips the Sandbox; the Sandbox itself is not at fault."""
 
 
 class DevContainersContainerError(SandboxEntrySkippedError):
@@ -263,16 +262,9 @@ def refuse_devcontainers_containers(workspace: Path) -> None:
         raise DevContainersContainerError(f"{message}; {fix}")
 
 
-class RecoveryPendingError(SandboxEntrySkippedError):
-    """Sandbox recovery is pending; only a lifecycle command completes it."""
-
-    def __init__(self) -> None:
-        super().__init__("Sandbox recovery is pending on this host")
-
-
 def recovery_pending() -> bool:
     """Report, without changing host state, whether any Project has a pending invalidation."""
-    from booley.runtime import issuance_invalidation
+    from booley.runtime.session import issuance_invalidation
 
     try:
         return issuance_invalidation.shared_recovery_blocks_command(read_only=True)
@@ -297,7 +289,7 @@ def up_without_recovery(workspace: Path) -> str:
 
 def validate(workspace: Path) -> str:
     """Validate the host-issued spec used by the headless CLI."""
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     if _has_pending_invalidation(workspace):
         raise SessionError("Sandbox recovery is pending; run a lifecycle command")
@@ -366,7 +358,7 @@ def issued_runtime_drift_fix(
 ) -> str:
     """Return the documented recreate steps for each drifted Sandbox resource."""
     canonical = dc.session_container_name(workspace)
-    managed = sandbox_apply.image_is_managed(workspace)
+    managed = session_admission.image_is_managed(workspace)
     ambiguous = [name for name in drifted if name != canonical]
     actions: list[str] = []
     if ambiguous:
@@ -595,7 +587,7 @@ def _down_unlocked(
     ``before_stop`` runs once, with the running Sandbox (``None`` when the container exists
     but is not running), after every refusal and before the stop actually proceeds.
     """
-    from booley.runtime import t3_relay
+    from booley.runtime.session import t3_relay
 
     selected = resolve_running_sandbox(workspace)
     name = selected.container_id if selected is not None else dc.session_container_name(workspace)
@@ -694,7 +686,7 @@ def create_pairing_link(container: str, port: int) -> PairingLink:
 
 def pairing_link(workspace: Path) -> PairingLink:
     """A new pairing link for the Project's running Sandbox, through its relay."""
-    from booley.runtime import t3_relay
+    from booley.runtime.session import t3_relay
 
     selected = resolve_running_sandbox(workspace)
     if selected is None:
@@ -717,7 +709,7 @@ class UiState:
 
 def ui_state(workspace: Path) -> UiState | None:
     """Observe T3 Code, its relay and the Dashboard; ``None`` when no Sandbox runs."""
-    from booley.runtime import t3_relay
+    from booley.runtime.session import t3_relay
 
     selected = resolve_running_sandbox(workspace)
     if selected is None:

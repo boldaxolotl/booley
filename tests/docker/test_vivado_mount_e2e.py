@@ -26,9 +26,10 @@ from tests.time_budget import hang_guard_s
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET, wrapper_sha256
 from booley.harness import host_sidecars
-from booley.runtime import devcontainer as dc
-from booley.runtime import host_docker, session_runtime
-from booley.runtime import session_issuance as runtime_spec
+from booley.runtime import host_docker
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session import session_runtime
 
 _IMAGE = os.environ.get("BOOLEY_VIVADO_E2E_IMAGE", "booley-sandbox")
 _VIVADO_ENV = "BOOLEY_VIVADO_ROOT"
