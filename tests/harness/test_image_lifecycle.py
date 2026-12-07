@@ -20,7 +20,7 @@ from booley.runtime.images import build_execution, host_base_acquisition, projec
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.images.docker_capacity import BuildEstimateClass, DockerBuildRequest
 from booley.runtime.images.image_identity import ImageMetadata
-from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR
+from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR, LABEL_PAYLOAD_FINGERPRINT
 from booley.runtime.version_attribution import VersionOrigin
 from tests.conftest import symlink_or_skip
 from tests.fake_docker_executable import FakeDocker as FakeDockerCli
@@ -235,10 +235,37 @@ def test_reconcile_planned_aborts_failed_commit(stub_transaction: SimpleNamespac
     assert stub_transaction.aborted == [stub_transaction.prepared]
 
 
+def _node_labels(node: lifecycle.ImageNode) -> dict[str, str]:
+    labels: dict[str, str] = {
+        lifecycle.LABEL_SCHEMA: node.payload.schema,
+        lifecycle.LABEL_VERSION: node.payload.version,
+        lifecycle.LABEL_RECIPE_FINGERPRINT: node.build.recipe_fingerprint,
+    }
+    if node.payload.fingerprint:
+        labels[LABEL_PAYLOAD_FINGERPRINT] = node.payload.fingerprint
+    if node.role is not None:
+        labels[lifecycle.LABEL_ARTIFACT_ROLE] = node.role.value
+    if node.effective_inputs is not None:
+        labels[lifecycle.LABEL_EFFECTIVE_INPUTS] = node.effective_inputs
+    if node.wheel_source_fingerprint is not None:
+        labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
+    if node.runtime_base_contract is not None:
+        labels[lifecycle.LABEL_RUNTIME_BASE_CONTRACT] = node.runtime_base_contract
+    if node.standard_substrate_contract is not None:
+        labels[lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT] = node.standard_substrate_contract
+    if node.logical_selection_fingerprint is not None:
+        labels[lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT] = node.logical_selection_fingerprint
+    if node.build.parent_artifact:
+        labels[lifecycle.LABEL_PARENT_ARTIFACT] = node.build.parent_artifact
+    elif node.parent is not None:
+        labels[lifecycle.LABEL_PARENT_ARTIFACT] = ""
+    return labels
+
+
 def _install_planned_graph(docker: FakeDocker, nodes: tuple[lifecycle.ImageNode, ...]) -> None:
     for index, node in enumerate(nodes, start=1):
         image_id = f"sha256:{index:064x}"
-        labels = dict(node.expected_labels)
+        labels = _node_labels(node)
         labels[lifecycle.LABEL_BUILD_ORIGIN] = "local"
         if node.parent is not None:
             labels[lifecycle.LABEL_PARENT_ARTIFACT] = docker.image_id(node.parent) or ""
@@ -257,7 +284,7 @@ class TransactionBuilder:
     def prepare(self, node, *, candidate_reference: str, parent_reference: str | None) -> str:
         parent_id = self.docker.image_id(parent_reference) if parent_reference else None
         image_id = f"sha256:{len(self.built) + 20:064x}"
-        labels = dict(node.expected_labels)
+        labels = _node_labels(node)
         labels[lifecycle.LABEL_BUILD_ORIGIN] = "local"
         if parent_id is not None:
             labels[lifecycle.LABEL_PARENT_ARTIFACT] = parent_id
@@ -354,11 +381,6 @@ def _wire(
                 lifecycle.LABEL_PARENT_ARTIFACT_KIND, lifecycle.PARENT_ARTIFACT_LOCAL_IMAGE_ID
             )
     monkeypatch.setattr(lifecycle, "_expected_wheel_source_fingerprint", lambda: "wheel")
-    monkeypatch.setattr(
-        lifecycle,
-        "_transaction_build_adapter",
-        lambda *_args, **_kwargs: TransactionBuilder(docker),
-    )
     monkeypatch.setattr(lifecycle, "_expected_version", lambda: "0.2.6")
     monkeypatch.setattr(docker_base_contract, "contract", lambda _root: "stable-contract")
     monkeypatch.setattr(lifecycle, "docker_adapter", lambda: docker)
@@ -382,7 +404,7 @@ def _wire(
     )
     docker.images[lifecycle.STABLE_RUNTIME_BASE_IMAGE] = (
         stable_id,
-        dict(base.expected_labels) | {lifecycle.LABEL_BUILD_ORIGIN: "local"},
+        _node_labels(base) | {lifecycle.LABEL_BUILD_ORIGIN: "local"},
     )
 
 
@@ -390,6 +412,8 @@ def _reconcile_host(
     docker: FakeDocker,
     intent: lifecycle.Intent,
     artifact_policy: lifecycle.ArtifactPolicy = lifecycle.ArtifactPolicy.LOCAL_ONLY,
+    *,
+    builder: lifecycle.TransactionBuildPort | None = None,
 ) -> lifecycle.LifecycleResult:
     """Plan the host chain, then report it (CHECK) or build or pull and adopt it."""
     observed = lifecycle.plan(
@@ -397,7 +421,10 @@ def _reconcile_host(
     )
     if intent is lifecycle.Intent.CHECK:
         return lifecycle.planned_result(observed, docker)
-    return lifecycle.commit(lifecycle.prepare(observed, docker=docker), docker=docker)
+    return lifecycle.commit(
+        lifecycle.prepare(observed, docker=docker, builder=builder or TransactionBuilder(docker)),
+        docker=docker,
+    )
 
 
 def test_incremental_plan_builds_only_wheel_overlay_for_python_change(
@@ -441,10 +468,6 @@ def test_source_and_release_final_images_share_selection_fingerprint(
     assert source.nodes[-1].logical_selection_fingerprint
     assert (
         source.nodes[-1].logical_selection_fingerprint
-        == release.nodes[-1].logical_selection_fingerprint
-    )
-    assert (
-        dict(release.nodes[-1].expected_labels)[lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT]
         == release.nodes[-1].logical_selection_fingerprint
     )
 
@@ -597,14 +620,12 @@ def test_host_bootstrap_adopts_a_compatible_image_a_project_built(
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
     builder = TransactionBuilder(docker)
-    # private: no public entry point takes a builder; the host reconcile reads this adapter.
-    monkeypatch.setattr(lifecycle, "_transaction_build_adapter", lambda *_a, **_k: builder)
     project = lifecycle.plan(lifecycle.ProjectImageScope(_project(tmp_path)), docker=docker)
     lifecycle.commit(lifecycle.prepare(project, docker=docker, builder=builder), docker=docker)
     built = len(builder.built)
 
     checked = _reconcile_host(docker, lifecycle.Intent.CHECK)
-    result = _reconcile_host(docker, lifecycle.Intent.ENSURE)
+    result = _reconcile_host(docker, lifecycle.Intent.ENSURE, builder=builder)
 
     assert [item.message.split(": ")[0] for item in checked.diagnostics] == [
         lifecycle.STANDARD_SUBSTRATE_IMAGE,
@@ -1095,8 +1116,10 @@ def test_plan_and_prepare_reject_wrong_provenance(
 
 
 def test_runtime_mutation_requires_an_orchestrator_adapter(tmp_path: Path) -> None:
+    assert not hasattr(lifecycle.ImageNode, "expected_labels")
+    assert not hasattr(lifecycle, "_transaction_build_adapter")
     docker = FakeDocker({})
-    with pytest.raises(TypeError, match="transaction build adapter"):
+    with pytest.raises(TypeError, match="builder"):
         lifecycle.prepare(SimpleNamespace(project_root=tmp_path), docker=docker)
 
 
@@ -1198,7 +1221,7 @@ def test_official_release_plan_observes_only_selected_complete_image(
     # Private seam: the expected node is the planner's own release node; the
     # assertion below pins that the plan uses it unchanged.
     node = lifecycle._complete_release_node("booley-sandbox-riscv", contracts)
-    labels = dict(node.expected_labels)
+    labels = _node_labels(node)
     labels.update(
         {
             lifecycle.LABEL_BUILD_ORIGIN: "registry",
@@ -1368,7 +1391,7 @@ def test_official_release_artifact_policy_follows_embedding_and_overlay(
 def _labels(*, payload: str, recipe: str, parent: str | None = None) -> dict[str, str]:
     values = {
         lifecycle.LABEL_SCHEMA: lifecycle.PROVENANCE_SCHEMA,
-        lifecycle.LABEL_PAYLOAD_FINGERPRINT: payload,
+        LABEL_PAYLOAD_FINGERPRINT: payload,
         lifecycle.LABEL_RECIPE_FINGERPRINT: recipe,
         lifecycle.LABEL_VERSION: "0.2.6",
         lifecycle.LABEL_BUILD_ORIGIN: "local",
@@ -1382,7 +1405,7 @@ def _labels(*, payload: str, recipe: str, parent: str | None = None) -> dict[str
 def _registry_labels(
     node: lifecycle.ImageNode, parent: str, *, overrides: dict[str, str] | None = None
 ) -> dict[str, str]:
-    labels = dict(node.expected_labels)
+    labels = _node_labels(node)
     labels.update(
         {
             lifecycle.LABEL_BUILD_ORIGIN: "registry",
@@ -2099,7 +2122,7 @@ def test_missing_parent_artifact_is_a_parent_change(tmp_path):
         _incremental_node(tmp_path, lifecycle.ImageRole.STANDARD_SUBSTRATE),
         parent="missing-parent",
     )
-    docker = FakeDocker({node.reference: ("sha256:" + "a" * 64, dict(node.expected_labels))})
+    docker = FakeDocker({node.reference: ("sha256:" + "a" * 64, _node_labels(node))})
 
     # Private seam: `plan` marks a node stale when its parent step is, so a parent that
     # vanishes after the parent step reused it is reachable only here.

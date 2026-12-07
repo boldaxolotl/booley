@@ -21,7 +21,8 @@ from tests.ci.test_release_workflow import _conjuncts
 from tests.fake_docker_executable import install_fake_docker, registry_image, registry_replies
 from tests.subprocess_budget import run_bounded_child
 
-from booley.runtime.images import docker_base_contract, dockerfile_syntax
+from booley.dev_support import dockerfile_syntax
+from booley.runtime.images import docker_base_contract
 
 _ROOT = Path(__file__).parents[2]
 _WORKFLOWS = _ROOT / ".github/workflows"

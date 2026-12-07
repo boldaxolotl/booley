@@ -20,13 +20,7 @@ from booley.harness import bootstrap, doctor, doctor_deep, sandbox, sandbox_stop
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
 from booley.runtime import host_docker, platform_paths
-from booley.runtime.images import (
-    _capacity,
-    build_execution,
-    host_base_acquisition,
-    image_lifecycle,
-    project_image,
-)
+from booley.runtime.images import _capacity, build_execution, image_lifecycle, project_image
 from booley.runtime.session import _session_ops, inspection
 
 
@@ -102,7 +96,6 @@ HOST_DOCKER_MODULES = (
     server_inspection,
     vivado_startup,
     _capacity,
-    host_base_acquisition,
     image_lifecycle,
     inspection,
     project_image,

@@ -579,7 +579,7 @@ class _IncrementalBuildAdapter:
         return candidate_reference
 
     def _acquire_runtime_base(self, node: ImageNode) -> str:
-        """Host Bootstrap builds, or relabels a contract-compatible, runtime base."""
+        """Host Bootstrap reuses a provenance-matching runtime base or builds one."""
         from booley.runtime.images import host_base_acquisition
 
         if self.project_root is not None:
@@ -981,9 +981,7 @@ def prepare_convergence(
         builder.preserve_stamp = (
             needs_source and booley.version_attribution.origin is VersionOrigin.DISTRIBUTION
         )
-        return runtime_lifecycle.prepare(
-            lifecycle_plan, docker=docker, builder=builder, verbose=verbose
-        )
+        return runtime_lifecycle.prepare(lifecycle_plan, docker=docker, builder=builder)
 
 
 def commit_convergence(prepared: PreparedConvergence) -> LifecycleResult:

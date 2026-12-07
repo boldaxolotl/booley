@@ -9,7 +9,7 @@ on:
     paths:
       - src/booley/data/docker/Dockerfile.riscv
       - .github/scripts/riscv_tooling.py
-      - src/booley/runtime/images/dockerfile_syntax.py
+      - src/booley/dev_support/dockerfile_syntax.py
       - .github/workflows/riscv-tooling-publish.yml
   workflow_dispatch:
 
