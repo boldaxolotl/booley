@@ -1,8 +1,7 @@
 # Public QA glossary
 
 This is the canonical vocabulary for Booley's public QA missions. Shared
-product concepts are defined in the [shared glossary](../docs/GLOSSARY.md), and
-**Finding** is defined in the [Feedback glossary](../src/booley/feedback/GLOSSARY.md).
+product concepts are defined in the [shared glossary](../docs/GLOSSARY.md).
 
 ## Language
 
@@ -36,6 +35,11 @@ The agent that executes a QA Run from the host. It drives Booley, records
 Findings, and owns the run's cleanup; it starts Developer Agent children but
 never does their design work.
 _Avoid_: tester, driver, QA agent
+
+**Finding**:
+One product, documentation, usability, wish, or QA-mission observation recorded
+during a QA Run, with its severity, evidence, and triage outcome.
+_Avoid_: ticket, bug report, friction item
 
 **Release Smoke List**:
 The small must-pass list run before a release. Unlike a Mission, it has a binary

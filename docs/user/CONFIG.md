@@ -2,10 +2,9 @@
 
 `.booley/booley.toml` holds your Project's Booley settings. This page covers the
 Project-wide ones: Project identity, extra Protected Inputs, turning Flows and
-Specialists off, Job limits, the Agent CLIs and their billing, models, Git
-submodules and worktree hooks, and feedback redaction. Settings for one Flow,
-the Sandbox, or Stealth Mode live on their own pages; the table below says
-where.
+Specialists off, Job limits, the Agent CLIs and their billing, models, and Git
+submodules and worktree hooks. Settings for one Flow, the Sandbox, or Stealth
+Mode live on their own pages; the table below says where.
 
 You rarely edit this file by hand. The `booley-setup` skill writes it during
 [setup](SETUP.md), and afterwards you ask the Developer Agent to change a
@@ -16,7 +15,7 @@ here to look up what a setting means and what its default is.
 
 | Setting | Documented in |
 |---|---|
-| `[project]`, `enabled`, `[jobs]`, `[agent]`, `[models]`, `[submodules]`, `[feedback]` | this page |
+| `[project]`, `enabled`, `[jobs]`, `[agent]`, `[models]`, `[submodules]` | this page |
 | `[flows.sim]` | [Simulation](FLOW-SIM.md#configuration-flowssim) |
 | `[coverage.waivers]` and per-Target coverage settings | [Coverage](COVERAGE.md#configuration) |
 | `[flows.lint]` | [Lint](FLOW-LINT.md#configuration-flowslint) |
@@ -36,9 +35,7 @@ here to look up what a setting means and what its default is.
 ## booley.toml
 
 The file sits in the Booley Directory, `.booley/` at the top of your repository.
-`[project].name` is the Project's name. `booley init` shows it in its output,
-and [`/booley-feedback`](#feedback-feedback) replaces it with a placeholder in
-the copy it writes for you to share.
+`[project].name` is the Project's name; `booley init` shows it in its output.
 
 ### Additional Protected Inputs: `[project].protected_inputs`
 
@@ -383,47 +380,6 @@ Submodules nested inside a listed one are always exported.
 The list applies to the RTL repository only: baseline comparisons export every
 submodule of the `.booley` repository, while `booley measure` does not export
 `.booley` submodules. See [Stealth Mode](STEALTH.md).
-
-</details>
-
-## Feedback (`[feedback]`)
-
-`/booley-feedback` records bugs, confusion, and opinions in a local report,
-`.booley/FEEDBACK-REPORT.md`. Booley never sends feedback anywhere. When you ask the skill for a copy
-to share, it writes `.booley/BOOLEY-FEEDBACK.md` with your Project's details
-replaced; read it before you send it. How to report: [When Booley itself
-misbehaves](USAGE.md#when-booley-itself-misbehaves).
-
-| Replaced | Becomes |
-|---|---|
-| Project Root, in every checkout | `<repo>` |
-| Home directory and any `/home/<user>`, `/Users/<user>`, or `C:\Users\<user>` path | `<home>` |
-| Git remote URLs, and the remote's `org/repo` | `<remote>`, `<org>/<repo>` |
-| Your Git name and email; any other email | `<author>`, `<author-email>`; `<email>` |
-| Design names: Project name, checkout folders, and `.core` Target names, VLNV parts, and toplevels | `<module-1>`, `<module-2>`, … |
-| `redact_extra` terms and `[stealth]` banned words and substrings | `<redacted>` |
-
-Each design name keeps its number throughout, so the report still reads. Names
-under four characters and generic ones such as `top` are never replaced. EDA
-tool names and versions, error text, tracebacks, and timing and area numbers
-are kept, because a report without them can't be acted on. A design name
-inside a quoted log line can slip through, so read attached log tails too.
-Redaction is best effort, not a guarantee.
-
-```toml
-[feedback]
-# redact_extra = ["codename"]   # extra terms to replace
-# redact_identifiers = false    # keep design names (default: replace them)
-```
-
-For an open-source design whose names are already public,
-`redact_identifiers = false` gives the maintainer a more useful report.
-
-<details markdown>
-<summary>With host-installed licensed tools</summary>
-
-Kept tool names reveal which commercial EDA tools you license. See
-[Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning).
 
 </details>
 

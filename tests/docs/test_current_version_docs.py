@@ -152,10 +152,7 @@ def test_visible_cli_help_describes_current_version() -> None:
         "booley specialist reviewer",
         "bwave query help",
     } <= rendered.keys()
-    assert (
-        not {"booley session", "booley feedback", "booley cleanup", "booley upgrade"}
-        & rendered.keys()
-    )
+    assert not {"booley session", "booley cleanup", "booley upgrade"} & rendered.keys()
     # Skill-only groups are omitted; still exercise the nested public help tree.
     assert len(rendered) > 40
     failures = history_failures(rendered, CLI_HELP_EXCEPTIONS)

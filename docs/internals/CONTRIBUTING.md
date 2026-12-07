@@ -248,8 +248,9 @@ made-up output is provisional at best.
 - **Bug reports and reproductions**, especially from setting up new projects.
   You don't need this repository, a GitHub account, or a PR. Tell the
   `/booley-feedback` skill in your own project while the evidence is still on
-  screen. It captures the failure, writes a local report, and shows you the
-  exact redacted text before anything leaves your machine
+  screen. It gathers Booley version and environment details, omits private
+  project names and paths, and drafts a report you can file on GitHub or email
+  privately to the maintainer
   ([USAGE.md](../user/USAGE.md#when-booley-itself-misbehaves)).
 - **Telling us what you think.** Tell the same `/booley-feedback` skill what
   you'd want built, what you liked, what you gave up on, or whether Booley

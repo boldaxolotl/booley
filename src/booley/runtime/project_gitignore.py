@@ -48,12 +48,8 @@ PROJECT_GITIGNORE_PATTERNS = (
     "__pycache__/",
     "*.pyc",
     "SETUP-REPORT.md",
-    "FEEDBACK-REPORT.md",
     # Durable local evidence is transient to Git, including interrupted rewrites.
     "/reviewer-evidence/",
-    "/findings.jsonl",
-    "/findings.jsonl.tmp",
-    "/BOOLEY-FEEDBACK.md",
     "/setup-evidence/",
     "/PARITY-REPORT.md",
     # Measurement Runs (Common Booley State): local results, never committed.

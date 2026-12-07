@@ -9,9 +9,7 @@ Project discovery fails closed there, and Project Stealth Mode and Git hooks do
 not apply to its commits or tracked paths. Current source checkouts carry an
 explicit tracked role marker, while the distribution name plus distinctive
 source layout recognizes older branches, forks, and linked worktrees without
-depending on a Git remote. Dogfood feedback remains available but stores its
-local state under Git's shared metadata directory instead of creating
-`.booley/`.
+depending on a Git remote.
 
 An explicit `BOOLEY_DIR` that resolves outside the Source Checkout may
 select a separate Project while running Booley from source. This does not make
