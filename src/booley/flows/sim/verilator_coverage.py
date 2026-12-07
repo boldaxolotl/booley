@@ -7,7 +7,7 @@ import posixpath
 import re
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol
@@ -17,7 +17,7 @@ from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.test_runs import TestRun
 
 from .backends.shared import RunTerminationKind, SimulationFailureKind
-from .coverage_json import FrozenJson, content_digest
+from .coverage_json import FrozenJson, content_digest, freeze_coverage_mapping
 from .coverage_record import (
     NO_DECLARED_INPUTS_FINGERPRINT,
     CoverageArtifact,
@@ -30,6 +30,7 @@ from .coverage_record import (
     SimulationVerdict,
     encode_coverage_point_id,
 )
+from .custom_metrics import CustomMetricObservation, serialize_custom_metrics
 from .execution.artifacts import artifact_path_component
 from .execution.contract import PreSimEvidence, pre_sim_failure_message
 from .execution.freshness import (
@@ -228,6 +229,7 @@ class SimulationRunResult:
     simulator_returncode: int | None = None
     diagnostics: tuple[CoverageFinding, ...] = ()
     cycles: int | None = None
+    custom_metrics: Mapping[str, CustomMetricObservation] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -486,9 +488,16 @@ def _collect_one_run(
             request, context, replace(result, output=f"{result.output}\n{exc}".strip())
         )
     collected = replace(collected, findings=(*collected.findings, *result.diagnostics))
-    if result.cycles is None:
+    if result.cycles is None and not result.custom_metrics:
         return collected
-    attributes = MappingProxyType({**collected.run.attributes, "cycle_count": result.cycles})
+    extra: dict[str, FrozenJson] = {}
+    if result.cycles is not None:
+        extra["cycle_count"] = result.cycles
+    if result.custom_metrics:
+        extra["custom_metrics"] = freeze_coverage_mapping(
+            serialize_custom_metrics(result.custom_metrics)
+        )
+    attributes = MappingProxyType({**collected.run.attributes, **extra})
     return replace(collected, run=replace(collected.run, attributes=attributes))
 
 
