@@ -15,6 +15,7 @@ from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailu
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
 from booley.flows.sim.coverage_sqlite import SQLITE_POINT_STORE_NAME
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
+from booley.flows.sim.custom_metrics import CustomSimMetric, deserialize_custom_metrics
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
     SimulationInfrastructureFailure,
@@ -182,9 +183,11 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
             [CoverageTargetPlan, SimulationOptions, tuple[str, ...], str],
             AuthenticatedSimulationExecutionPort,
         ],
+        custom_metrics: tuple[CustomSimMetric, ...] | None = None,
     ) -> None:
         self._plans = dict(plans)
         self._execution_factory = execution_factory
+        self._custom_metrics = custom_metrics
         self._attempts = PreparedAttempts()
 
     def prepare_attempt(self, request: WorkExecutionRequest) -> None:
@@ -271,8 +274,9 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
                 "coverage plan is missing for record Target"
             ) from exc
         workload = cast(Mapping[str, object], request.manifest.document["workload"])
-        options = simulation_options_from_policy(
-            request.policy, trace=cast(bool, workload["trace"])
+        options = replace(
+            simulation_options_from_policy(request.policy, trace=cast(bool, workload["trace"])),
+            custom_metrics=self._custom_metrics or None,
         )
         commands = frozen_pre_sim_commands(request.manifest)
         access = cast(str, workload["pre_sim_build_access"])
@@ -439,6 +443,7 @@ def _coverage_test_outcome(item: Mapping[str, object]) -> SimulationTestOutcome:
         termination=cast(RunTerminationKind, item.get("termination", "completed")),
         failure_kind=cast(SimulationFailureKind, item.get("failure_kind", "")),
         cycles=cast("int | None", item.get("cycle_count")),
+        custom_metrics=deserialize_custom_metrics(item.get("custom_metrics")),
     )
     return test
 
