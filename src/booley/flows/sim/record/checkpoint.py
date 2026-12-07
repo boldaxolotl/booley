@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -12,6 +12,7 @@ from typing import cast
 from booley.core import boundary
 from booley.core.atomic_files import Durability, atomic_replace_bytes
 from booley.flows.sim import faults
+from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.record_files import read_json_object
 from booley.flows.sim.record_reports import report_link_ancestor
 
@@ -32,6 +33,11 @@ from .projection import SIMULATION_CHECKPOINT_SCHEMA, SIMULATION_PROJECTION_SCHE
 CHECKPOINT_MAX_BYTES = 64 * 1024 * 1024  # 16 MiB manifest + 1,000 results + 4,000 observations
 _MAX_INLINE_EVIDENCE_BYTES = 4 * 1024
 _MAX_INLINE_DIAGNOSTICS_BYTES = 4 * 1024
+_REQUIRED_EVIDENCE_KINDS = frozenset({"live_run_log", "trace", "coverage_record_manifest"})
+_TRACE_WARNING_CODE = "trace_conversion"
+_ELAB_ONLY_MODES = frozenset(
+    {SimulationMode.ELAB_ONLY.value, SimulationMode.ELAB_ONLY_STANDALONE.value}
+)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -96,27 +102,42 @@ def _attempt_doc(attempt: SimulationAttempt | Mapping[str, object]) -> dict[str,
     return {k: _thaw(d[k]) for k in _ATTEMPT_DOC_KEYS}
 
 
+def _is_required_evidence(item: object) -> bool:
+    return isinstance(item, Mapping) and item.get("kind") in _REQUIRED_EVIDENCE_KINDS
+
+
+def _is_required_diagnostic(item: object) -> bool:
+    return isinstance(item, Mapping) and item.get("code") == _TRACE_WARNING_CODE
+
+
 def _bound_result_list(
-    out: dict[str, object], key: str, max_bytes: int, *, drop_kind: str | None = None
+    out: dict[str, object],
+    key: str,
+    max_bytes: int,
+    *,
+    is_required: Callable[[object], bool],
+    drop_kind: str | None = None,
 ) -> None:
     items = out.get(key)
     if not isinstance(items, list) or len(canonical_json_bytes(items)) <= max_bytes:
         return
-    pool = (
-        [i for i in items if not (isinstance(i, Mapping) and i.get("kind") == drop_kind)]
-        if drop_kind is not None
-        else items
-    )
-    kept: list[object] = []
-    used = 2
-    for item in pool:
+    required_indices = {i for i, item in enumerate(items) if is_required(item)}
+    kept_indices = set(required_indices)
+    used = 2 + sum(len(canonical_json_bytes(items[i])) for i in required_indices)
+    for i, item in enumerate(items):
+        if i in required_indices:
+            continue
+        if drop_kind is not None and isinstance(item, Mapping) and item.get("kind") == drop_kind:
+            continue
         item_size = len(canonical_json_bytes(item))
         if used + item_size > max_bytes:
             break
-        kept.append(item)
+        kept_indices.add(i)
         used += item_size
+    kept = [item for i, item in enumerate(items) if i in kept_indices]
     out[key] = kept
-    out[f"{key}_omitted"] = len(items) - len(kept)
+    if (omitted := len(items) - len(kept)) > 0:
+        out[f"{key}_omitted"] = omitted
 
 
 def _result_doc(result: SimulationResult | Mapping[str, object]) -> dict[str, object]:
@@ -126,8 +147,16 @@ def _result_doc(result: SimulationResult | Mapping[str, object]) -> dict[str, ob
         out.pop(k, None)
     for k in ("work_item_id", "build_result", "bundle_verification", "runtime_inputs"):
         out.pop(k, None)
-    _bound_result_list(out, "evidence", _MAX_INLINE_EVIDENCE_BYTES, drop_kind="declared_output")
-    _bound_result_list(out, "diagnostics", _MAX_INLINE_DIAGNOSTICS_BYTES)
+    _bound_result_list(
+        out,
+        "evidence",
+        _MAX_INLINE_EVIDENCE_BYTES,
+        is_required=_is_required_evidence,
+        drop_kind="declared_output",
+    )
+    _bound_result_list(
+        out, "diagnostics", _MAX_INLINE_DIAGNOSTICS_BYTES, is_required=_is_required_diagnostic
+    )
     return out
 
 
@@ -236,8 +265,10 @@ def recover_simulation_checkpoint(path: Path) -> CheckpointRecovery:
     )
 
 
-def probe_simulation_checkpoint(path: Path) -> CheckpointRecovery | None:
-    """Decode *path* strictly, returning ``None`` only when absent or a complete checkpoint-less v4 projection."""
+def probe_simulation_checkpoint(
+    path: Path, *, allow_elab_only: bool = True
+) -> CheckpointRecovery | None:
+    """Decode *path* strictly, returning ``None`` for absent, complete v4, or Elaboration Check files."""
     if report_link_ancestor(path) is not None:
         raise SimulationRecordIntegrityError(
             f"simulation.json path must not contain links: {path}"
@@ -246,12 +277,16 @@ def probe_simulation_checkpoint(path: Path) -> CheckpointRecovery | None:
         return None
     env = read_json_object(path, limit=CHECKPOINT_MAX_BYTES, error=SimulationRecordIntegrityError)
     raise_if_retired(env)
-    if (
-        "checkpoint" not in env
-        and env.get("$schema") == SIMULATION_PROJECTION_SCHEMA
-        and env.get("complete") is True
-    ):
-        return None
+    if "checkpoint" not in env:
+        if env.get("$schema") == SIMULATION_PROJECTION_SCHEMA and env.get("complete") is True:
+            return None
+        if (
+            allow_elab_only
+            and "$schema" not in env
+            and env.get("flow") == "sim"
+            and env.get("mode") in _ELAB_ONLY_MODES
+        ):
+            return None
     return decode_simulation_checkpoint(env)
 
 

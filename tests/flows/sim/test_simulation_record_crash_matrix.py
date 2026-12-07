@@ -1290,8 +1290,52 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
         "simulation_record_manifest": {},
         "complete": True,
     }
-    sim_json.write_text(json.dumps(legacy_v4), encoding="utf-8")
-    assert SimulationRecord(support._NoEdaExecutor()).run(request).complete is True
+    sim_json.write_bytes(json.dumps(legacy_v4).encode("utf-8"))
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        SimulationRecord(support._NoEdaExecutor()).run(request)
+    SimulationRecord().publish_new(request)
+    assert json.loads(sim_json.read_text(encoding="utf-8")) == legacy_v4
+    coord_mod._verify_checkpoint_coexistence(store, store.scan(manifest))
+
+    elab_doc = {"flow": "sim", "mode": "elab_only", "target": "sim", "passed": True}
+    sim_json.write_bytes(json.dumps(elab_doc).encode("utf-8"))
+    with pytest.raises(SimulationRecordIntegrityError):
+        coord_mod._verify_checkpoint_coexistence(store, store.scan(manifest))
+
+    _assert_probe_and_work_items_symlinks_rejected(tmp_path, store, request)
+
+
+def _assert_probe_and_work_items_symlinks_rejected(
+    tmp_path: Path, store: SimulationRecordStore, request: NewSimulationRecordRunRequest
+) -> None:
+    import shutil
+
+    from booley.flows.sim.record.checkpoint import probe_simulation_checkpoint
+
+    sim_json = store.root.parent / "simulation.json"
+    outside_sim = tmp_path / "outside_sim.json"
+    outside_sim.write_bytes(b"{}\n")
+    sim_json.unlink()
+    try:
+        sim_json.symlink_to(outside_sim)
+    except OSError:
+        return
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        probe_simulation_checkpoint(sim_json)
+    sim_json.unlink()
+
+    outside_dir = tmp_path / "outside_work_items"
+    outside_dir.mkdir()
+    work_items = store.root / "work-items"
+    if work_items.exists():
+        shutil.rmtree(work_items)
+    try:
+        work_items.symlink_to(outside_dir, target_is_directory=True)
+    except OSError:
+        return
+    with pytest.raises(SimulationRecordIntegrityError):
+        SimulationRecord().publish_new(request)
+    work_items.unlink()
 
 
 def _assert_uncommitted_result_symlink_rejected(
