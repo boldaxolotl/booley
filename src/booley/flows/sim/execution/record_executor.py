@@ -519,7 +519,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         workload = request_workload(request)
         options = replace(
             simulation_options_from_policy(request.policy, trace=cast(bool, workload["trace"])),
-            custom_metrics=self._custom_metrics,
+            custom_metrics=self._custom_metrics or None,
         )
         # Build and launch commands name paths relative to the record's Project Root,
         # so they run there.

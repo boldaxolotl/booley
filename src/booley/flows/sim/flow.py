@@ -918,7 +918,7 @@ class SimulateFlow(
         executor = CoverageAggregateExecutor(
             plans=plans,
             execution_factory=self._coverage_simulation_record_execution,
-            custom_metrics=self._custom_sim_metrics,
+            custom_metrics=self._custom_sim_metrics or None,
         )
         simulation_record = SimulationRecord(
             executor,
@@ -1260,7 +1260,7 @@ class SimulateFlow(
         ) -> SimulationRecordSteps:
             simulation_record = SimulationRecord(
                 SimulationRecordExecutor(
-                    invoke=self._execute_boundary, custom_metrics=self._custom_sim_metrics
+                    invoke=self._execute_boundary, custom_metrics=self._custom_sim_metrics or None
                 ),
                 manifest_published=manifest_published,
                 work_item_request=self.work_item_job_request,
@@ -1620,7 +1620,7 @@ class SimulateFlow(
                 trace=self.args.trace,
                 timeout_ms=self.args.timeout_ms,
                 build_timeout_ms=self._effective_build_timeout_ms(),
-                custom_metrics=self._custom_sim_metrics,
+                custom_metrics=self._custom_sim_metrics or None,
             ),
         )
 

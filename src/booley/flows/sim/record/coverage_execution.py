@@ -274,7 +274,7 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
         workload = cast(Mapping[str, object], request.manifest.document["workload"])
         options = replace(
             simulation_options_from_policy(request.policy, trace=cast(bool, workload["trace"])),
-            custom_metrics=self._custom_metrics,
+            custom_metrics=self._custom_metrics or None,
         )
         commands = frozen_pre_sim_commands(request.manifest)
         access = cast(str, workload["pre_sim_build_access"])
