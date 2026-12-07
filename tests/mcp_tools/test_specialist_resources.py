@@ -271,12 +271,13 @@ def test_failed_measurement_never_changes_the_specialist_result(
     assert record["peak_rss_mb"] is None and record["wall_s"] is not None
     remove_history()
 
-    # The history cannot be written: a warning, no record.
+    # The history cannot be written: a warning, no record (admission.db still exists from claims).
     with monkeypatch.context() as patched:
         patched.setattr(job_resources, "append_records", fail(OSError("read-only")))
         outcome = env.run(MeasuredSpecialist())
     assert (outcome.exit_code, outcome.report_text) == (expected.exit_code, expected.report_text)
-    assert not db_path.exists()
+    assert db_path.exists()
+    assert env.records() == []
     assert "Job resource history not recorded" in caplog.text
 
 

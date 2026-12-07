@@ -250,6 +250,8 @@ def test_real_coverage_flow_publishes_canonical_simulation_record(
 def _prepare_cocotb_cache_project(root: Path) -> Path:
     from tests.fixtures.verilator_acceptance.flow_fixture import write_project
 
+    from booley.runtime.project_gitignore import PROJECT_GITIGNORE
+
     write_project(root, "cocotb", "pass")
     helper = root / "project_helper.py"
     helper.write_text("EXPECTED = 42\n", encoding="utf-8")
@@ -274,7 +276,8 @@ def _prepare_cocotb_cache_project(root: Path) -> Path:
         )
     )
     (root / ".booley/tests.toml").write_text('[sim]\ntests = ["check", "another"]\n')
-    (root / ".gitignore").write_text(".booley/.runtime/\nreports/\n", encoding="utf-8")
+    (root / ".booley/.gitignore").write_text(PROJECT_GITIGNORE, encoding="utf-8", newline="\n")
+    (root / ".gitignore").write_text("reports/\n", encoding="utf-8", newline="\n")
     run_bounded_child(["git", "init", "-q"], cwd=root, check=True)
     run_bounded_child(["git", "add", "."], cwd=root, check=True)
     run_bounded_child(

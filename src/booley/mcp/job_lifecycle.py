@@ -192,7 +192,7 @@ class JobLifecycle:
             return None
         try:
             return job_slots.SlotStore(root).state_for_pid(rec.pid)
-        except OSError:
+        except (OSError, ValueError):
             return None
 
     def _child_is_queued(self, rec: jobrec.JobRecord) -> bool:
@@ -356,7 +356,7 @@ class JobLifecycle:
         state = self._child_slot_state(rec)  # read before the withdrawal removes it
         try:
             withdrawn = job_slots.SlotStore(root).cancel_waiter(rec.pid)
-        except OSError:
+        except (OSError, ValueError):
             return False
         if withdrawn and state is not None and state.reason is not None:
             self._requeue_reasons[rec.run_id] = state.reason

@@ -258,10 +258,12 @@ CPU, but they fail by running out of memory.
   own, so free memory decides how many tests run at once, never more than the
   cores.
 
-Reservations are plain files (see [Why plain files](#why-plain-files)). Booley
-frees one only when the processes that used it are provably gone; otherwise a
-Job whose root process died could free its memory while its EDA tools still
-run, and the next Job would start on top of them.
+Reservations are rows in the local SQLite database
+(`.booley/runtime/jobs/slots/admission.db`; see
+[Why plain files](#why-plain-files)). Booley frees one only when the processes
+that used it are provably gone; otherwise a Job whose root process died could
+free its memory while its EDA tools still run, and the next Job would start on
+top of them.
 
 A `booley session` terminal command is supervised the same way: when it ends,
 every process it started ends with it, so none keeps running on memory that
@@ -372,15 +374,15 @@ sources. The MCP server records evidence for each call.
 
 ### Why plain files
 
-Booley keeps most state in plain files: evidence state as JSON, Job claims, and
-Job records, so that state can be inspected with `ls` and `cat`. Job Resource
-History lives in a local SQLite database
+Booley keeps most state in plain files: evidence state as JSON and Job records,
+so that state can be inspected with `ls` and `cat`. Job claims and Job Resource
+History live together in a local SQLite database
 (`.booley/runtime/jobs/slots/admission.db`) in write-ahead log mode so
-concurrent Jobs can append records and advance a committed revision without
-lock files or whole-file rewrites. There is no database server or state daemon,
-so nothing needs installing or keeping alive. For the plain-file state, the
-cost is that atomic renames and lock files are the concurrency primitives, and
-they take care to get right.
+concurrent Jobs can admit, release, append records, and advance a committed
+revision without lock files or whole-file rewrites. There is no database server
+or state daemon, so nothing needs installing or keeping alive. For the
+plain-file state, the cost is that atomic renames and lock files are the
+concurrency primitives, and they take care to get right.
 
 ## Security & Trust Model
 

@@ -327,7 +327,7 @@ def test_job_slot_publication_keeps_project_clean(versioned_project):
         CLASS_MEMORY, pid=1, argv=["fixture"], memory=MemoryClaim(budget_mb=1024, run_alone=True)
     )
     try:
-        assert token.path.is_file()
+        assert (data / "runtime/jobs/slots/admission.db").is_file()
         assert_clean(repo)
     finally:
         store.release(token)
