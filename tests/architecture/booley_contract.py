@@ -486,13 +486,6 @@ COMPOSITION_PERMISSIONS = (
         "Simulation Record execution composes durable transaction, recovery, and publication.",
     ),
     CompositionPermission(
-        "C14",
-        "D31",
-        "booley.flows.sim.record.run_directory_sweep",
-        "booley.flows.sim.record.store",
-        "The dead-run sweep reads each unfinished record's attempts through the private store.",
-    ),
-    CompositionPermission(
         "C12",
         "D31",
         "booley.flows.sim.record.inspection",

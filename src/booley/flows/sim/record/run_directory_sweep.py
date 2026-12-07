@@ -21,9 +21,9 @@ from booley.flows.sim.record_reports import (
     simulation_record_invocation_lock,
 )
 
+from .checkpoint import checkpoint_manifest, probe_simulation_checkpoint
 from .child_protocol import interrupted_run_directories, recover_interrupted_lanes
 from .run_directory import cleanup_interrupted_run_directory
-from .store import SimulationRecordStore
 
 logger = logging.getLogger(__name__)
 
@@ -63,23 +63,23 @@ def sweep_dead_run_directories(invocation: Path, project_root: Path) -> None:
 
 
 def _sweep_invocation(invocation: Path, project_data: Path, main_dir: Path) -> None:
-    for record in sorted((invocation / "targets").glob("*/record")):
+    for checkpoint in sorted((invocation / "targets").glob("*/simulation.json")):
         try:
-            _sweep_record(record, project_data, main_dir)
+            _sweep_record(checkpoint, project_data, main_dir)
         except (OSError, ValueError, RuntimeError) as exc:
-            logger.warning("cannot sweep run directories of %s: %s", record, exc)
+            logger.warning("cannot sweep run directories of %s: %s", checkpoint, exc)
 
 
-def _sweep_record(record: Path, project_data: Path, main_dir: Path) -> None:
+def _sweep_record(checkpoint: Path, project_data: Path, main_dir: Path) -> None:
     """Recover the lanes of one unfinished record, then remove its interrupted attempts' directories."""
-    store = SimulationRecordStore(record)
-    if store.summary_path.exists():  # finished: its attempts already removed their directories
+    recovery = probe_simulation_checkpoint(checkpoint)
+    if recovery is None or recovery.complete:
         return
-    manifest = store.load_manifest()
+    manifest = checkpoint_manifest(recovery)
     workload = cast(Mapping[str, object], manifest.document["workload"])
     if cast(Mapping[str, object], workload["run_cwd"])["kind"] == "literal":
         return  # a literal run_cwd is never owned: nothing to remove
-    attempts = store.interrupted_attempts(store.scan(manifest))
+    attempts = recovery.interrupted_attempts
     if not attempts:
         return
     recover_interrupted_lanes(manifest, attempts, project_data, main_booley_dir=main_dir)

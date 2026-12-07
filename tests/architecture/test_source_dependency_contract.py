@@ -47,7 +47,6 @@ _SIMULATION_RECORD_STORAGE_OWNERS = frozenset(
         "booley.flows.sim.record.bundle_store",
         "booley.flows.sim.record.coordinator",
         "booley.flows.sim.record.inspection",
-        "booley.flows.sim.record.run_directory_sweep",
     }
 )
 _SIMULATION_RECORD_PREFIX = "booley.flows.sim.record"
