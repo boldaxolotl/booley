@@ -759,11 +759,6 @@ def test_bwave_definition_states_the_investigation_contract():
         assert phrase in description
 
 
-# ---------------------------------------------------------------------------
-# booley_status, health warnings, booley_targets
-# ---------------------------------------------------------------------------
-
-
 class TestBooleyStatus:
     def test_status_mcp_tool_list_entry_is_appended(self, monkeypatch):
         # Empties the B-Wave list so the listing shows only meta tools and Flows;

@@ -1404,10 +1404,10 @@ async def _dispatch_special_mcp_tool(
     request_context: McpRequestContext | None = None,
     caller: Caller | None = None,
 ) -> McpToolContent | McpInputRequired | None:
-    """Route the fixed, always-nameable meta MCP tools (status/report/poll/cancel).
+    """Route the catalog's synthetic MCP tools according to current exposure.
 
-    Returns ``None`` when *name* isn't one of these — the caller falls through
-    to Booley/B-Wave MCP-tool dispatch.
+    Returns ``None`` when *name* isn't one of these or is hidden — the caller
+    falls through to Booley/B-Wave MCP-tool dispatch.
     """
     # The synchronous meta MCP tools share one shape (visibility gate + handler);
     # a hidden-but-named MCP tool falls through to None like an unknown name.
