@@ -27,10 +27,11 @@ from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.request import SimRequest
 from booley.harness import init_cmd
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS
-from booley.runtime import auth_token, devcontainer, session_runtime
+from booley.runtime import auth_token
 from booley.runtime.endpoint_execution import ExecutionResult
 from booley.runtime.platform_paths import docker_mount_path
-from booley.runtime.session_issuance import NANGATE_PDK_TARGET
+from booley.runtime.session import devcontainer, session_runtime
+from booley.runtime.session.session_issuance import NANGATE_PDK_TARGET
 from booley.targets.catalog import TargetCatalog
 from tests.conftest import symlink_or_skip
 from tests.docker_cli_guard import docker_cli_absent

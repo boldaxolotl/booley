@@ -37,9 +37,10 @@ from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, doctor_deep, sandbox, sandbox_stop_warning
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
-from booley.runtime import host_docker, license_relay
+from booley.runtime import host_docker
 from booley.runtime.images import ImageBuildReporter, build_execution
-from booley.runtime.session_admission import Sandbox
+from booley.runtime.session import license_relay
+from booley.runtime.session.session_admission import Sandbox
 from tests.pipe_holding_tree import (
     heartbeat_tree,
     parent_argv,

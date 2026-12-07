@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".github/scripts"))
 from fake_model_api import FakeModelApi
 from tests.time_budget import hang_guard_s
 
-from booley.runtime.images import dockerfile_syntax
+from booley.dev_support import dockerfile_syntax
 
 # Hang guard for every wait here: nothing asserts a command or thread expires.
 _HANG_S = hang_guard_s()
@@ -197,7 +197,7 @@ anyio.run(main)
 
 def _assert_booley_configuration(root: Path) -> dict[str, str]:
     from booley.harness.web_isolation import policy_error
-    from booley.runtime import incontainer_setup
+    from booley.runtime.session import incontainer_setup
 
     statuses: dict[str, str] = {}
     for app in ("claude", "codex"):

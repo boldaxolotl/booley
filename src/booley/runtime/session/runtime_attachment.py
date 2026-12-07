@@ -16,7 +16,6 @@ from types import FrameType
 
 from booley.core.booley_dir import resolve_authoritative_booley_dir, resolve_checkout_booley_dir
 from booley.core.boundary import BoundaryError, as_str, require_int
-from booley.runtime import _session_ops
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
     RUNTIME_EXECUTION_ENV,
@@ -28,7 +27,8 @@ from booley.runtime.execution_records import (
     request_cancellation,
     write_attachment_heartbeat,
 )
-from booley.runtime.session_argv import exec_argv
+from booley.runtime.session import _session_ops
+from booley.runtime.session.session_argv import exec_argv
 from booley.runtime.session_errors import SessionError
 
 _HEARTBEAT_INTERVAL_SECONDS = 0.25
@@ -206,6 +206,17 @@ def _force_recovery_if_due(
     )
 
 
+def _read_execution_record(paths: ExecutionPaths) -> tuple[dict | None, bool]:
+    """Read the execution record, returning ``(None, False)`` on transient read error."""
+    try:
+        return read_json(paths.record), True
+    except OSError as exc:
+        # A sharing error outlasting the read retries is "indeterminate this
+        # pass", not "no record": skip the terminal/startup checks, poll again.
+        logger.warning("Cannot read execution record %s this pass: %s", paths.record, exc)
+        return None, False
+
+
 def _drive_execution(
     process: subprocess.Popen, paths: ExecutionPaths, pending: _PendingSignals
 ) -> ExecutionResult:
@@ -226,15 +237,7 @@ def _drive_execution(
         if pending.signum is not None:
             request_cancellation(paths, force=pending.count > 1, signum=pending.signum)
             recovery_started = recovery_started or now
-        record_readable = True
-        try:
-            payload = read_json(paths.record)
-        except OSError as exc:
-            # A sharing error outlasting the read retries is "indeterminate this
-            # pass", not "no record": skip the terminal/startup checks, poll again.
-            logger.warning("Cannot read execution record %s this pass: %s", paths.record, exc)
-            payload = None
-            record_readable = False
+        payload, record_readable = _read_execution_record(paths)
         result = _terminal_result(payload)
         if result is not None:
             if result.terminal_cause != "protocol_mismatch":

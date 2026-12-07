@@ -15,8 +15,8 @@ from pathlib import Path
 
 from booley.config import gateway
 from booley.runtime import auth_token
-from booley.runtime import devcontainer as dc
 from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.session import devcontainer as dc
 from booley.runtime.session_errors import SessionError
 
 # The command that keeps the container alive. `booley session up` runs the

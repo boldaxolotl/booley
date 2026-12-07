@@ -375,7 +375,7 @@ def test_cleanup_staging_lock_ownership_on_timeout(applied, monkeypatch, preexis
 def test_sandbox_identity_preserves_host_and_waiver_guard(workspace):
     from tests.devcontainer_spec_support import build_spec
 
-    from booley.runtime.devcontainer import git_identity_command
+    from booley.runtime.session.devcontainer import git_identity_command
 
     project = workspace / ".booley"
     project.mkdir()

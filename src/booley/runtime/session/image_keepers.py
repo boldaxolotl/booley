@@ -20,12 +20,12 @@ from booley.projects.image_keepers import (
     StampPrune,
 )
 from booley.runtime import host_docker as docker
-from booley.runtime import project_resources
 from booley.runtime.images import sweep_absent_owned_images
-from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
-from booley.runtime.path_absence import path_is_gone
-from booley.runtime.session_issuance import (
+from booley.runtime.session import project_resources
+from booley.runtime.session.issuance_invalidation import shared_recovery_blocks_command
+from booley.runtime.session.path_absence import path_is_gone
+from booley.runtime.session.session_issuance import (
     invalidate_project,
     keeper_image_for_identity,
     stamp_store,

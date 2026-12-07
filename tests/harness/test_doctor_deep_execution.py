@@ -15,12 +15,14 @@ import pytest
 import booley
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.config import agent as agent_config
+from booley.core import sandbox_layout
 from booley.core.models import AgentResult
 from booley.harness import doctor
 from booley.harness import doctor_deep as deep
-from booley.runtime import auth_token, health, issuance_invalidation, session_runtime
+from booley.runtime import auth_token, health
 from booley.runtime.agents import UsageLimitError, model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import issuance_invalidation, session_runtime
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import LAYOUTS, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
@@ -89,7 +91,7 @@ def _alias_doctor_project(flow_project, tmp_path, monkeypatch, host, sim=""):
     git_init(flow_project)
     git_init(data)
     audit = ProjectAudit(flow_project, data, tomllib.loads(config.read_text()), "sim")
-    monkeypatch.setattr(doctor.dc, "BOOLEY_DIR_TARGET", str(alias))
+    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", str(alias))
     from tests.runtime.test_sandbox_layout import configure_project_alias
 
     configure_project_alias(monkeypatch, alias, data)

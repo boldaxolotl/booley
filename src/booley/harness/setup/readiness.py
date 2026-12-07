@@ -31,7 +31,7 @@ from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
 from booley.fusesoc import fusesoc_registry, stealth_cores
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
-from booley.harness.setup.git_hooks import (
+from booley.harness.setup.git_repo_policy import (
     WORKTREE_RELATIVE_KEY,
     read_local_config,
     worktree_policy_repositories,

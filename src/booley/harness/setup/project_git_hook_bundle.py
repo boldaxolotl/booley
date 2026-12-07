@@ -19,10 +19,10 @@ _SOURCE_INVENTORY = (
     ("host_shell.py", Path("core") / "host_shell.py"),
     ("booley_commit_policy.py", Path("commit_policy") / "policy.py"),
     ("booley_commit_validation.py", Path("commit_policy") / "validation.py"),
-    ("commit_msg_utils.py", Path("dev_support") / "commit_msg_utils.py"),
-    ("validate_commit_msg.py", Path("dev_support") / "validate_commit_msg.py"),
-    ("commit_msg_hook.py", Path("dev_support") / "commit_msg_hook.py"),
-    ("pre_push_hook.py", Path("dev_support") / "pre_push_hook.py"),
+    ("commit_msg_utils.py", Path("commit_policy") / "commit_msg_utils.py"),
+    ("validate_commit_msg.py", Path("commit_policy") / "validate_commit_msg.py"),
+    ("commit_msg_hook.py", Path("commit_policy") / "commit_msg_hook.py"),
+    ("pre_push_hook.py", Path("commit_policy") / "pre_push_hook.py"),
 )
 
 

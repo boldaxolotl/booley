@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import session_admission
+from booley.runtime.session import session_admission
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.harness.session_support import isolate_session_cli, run_cli
 

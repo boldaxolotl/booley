@@ -23,12 +23,19 @@ def use_windows_paths(monkeypatch: pytest.MonkeyPatch, *, windows: bool) -> None
         monkeypatch.setattr(platform_paths, "IS_WINDOWS", windows)
 
 
-def use_sys_platform(monkeypatch: pytest.MonkeyPatch, *, windows: bool) -> None:
-    """Make code that reads ``sys.platform`` at call time see a Windows or POSIX host.
+def use_sys_platform(
+    monkeypatch: pytest.MonkeyPatch, *, windows: bool | None = None, platform: str | None = None
+) -> None:
+    """Make code that reads ``sys.platform`` at call time see another host platform.
 
     Keep the patched block short: the standard library reads ``sys.platform`` too
     (``shutil.which`` calls ``_winapi`` when it says ``win32``).
     """
+    if platform is not None:
+        if sys.platform != platform:
+            monkeypatch.setattr(sys, "platform", platform)
+        return
+    assert windows is not None
     if windows != HOST_IS_WINDOWS:
         monkeypatch.setattr(sys, "platform", "win32" if windows else "linux")
 

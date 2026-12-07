@@ -31,10 +31,10 @@ import re
 import sys
 from pathlib import Path
 
-# Ensure dev_support/ is on sys.path so imports resolve when called as a hook.
-_DEV_SUPPORT_DIR = str(Path(__file__).resolve().parent)
-if _DEV_SUPPORT_DIR not in sys.path:
-    sys.path.insert(0, _DEV_SUPPORT_DIR)
+# Ensure the hook directory is on sys.path so flat imports resolve when called as a hook.
+_HOOK_DIR = str(Path(__file__).resolve().parent)
+if _HOOK_DIR not in sys.path:
+    sys.path.insert(0, _HOOK_DIR)
 
 from commit_msg_utils import RetiredProjectDirError, find_banned, stealth_enabled  # pyright: ignore[reportMissingImports]
 

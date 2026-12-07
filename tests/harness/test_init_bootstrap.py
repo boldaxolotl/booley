@@ -12,7 +12,6 @@ import pytest
 
 from booley.config.host_config import host_config_path
 from booley.harness import bootstrap, bootstrap_cli, init_cmd
-from booley.runtime import issuance_invalidation
 from booley.runtime.images import (
     Diagnostic,
     DockerCapacityError,
@@ -21,6 +20,7 @@ from booley.runtime.images import (
     LifecycleResult,
     Status,
 )
+from booley.runtime.session import issuance_invalidation
 from tests.harness.init_agent_support import (
     empty_host,
     login,

@@ -24,17 +24,46 @@ from booley.runtime.qa_skill_selection import disable as disable_qa_skills
 from booley.runtime.qa_skill_selection import enable as enable_qa_skills
 
 
+def _parse_source_checkout(raw: object) -> tuple[Path | None, bool]:
+    """Validate optional ``source_checkout`` CLI attribute; second item is True on error."""
+    if raw is None:
+        return None, False
+    if isinstance(raw, Path):
+        return raw, False
+    if isinstance(raw, str):
+        if not raw.strip():
+            print(red("source-checkout path must not be empty"))
+            return None, True
+        return Path(raw), False
+    print(red("source-checkout path must be a path"))
+    return None, True
+
+
+def _check_only_conflict(
+    update: bool, with_qa: bool, without_qa: bool, source_checkout: Path | None
+) -> str | None:
+    if update:
+        return "--update cannot be combined with --check-only"
+    if with_qa or without_qa:
+        return "QA skill selection flags cannot be combined with --check-only"
+    if source_checkout is not None:
+        return "--source-checkout cannot be combined with --check-only"
+    return None
+
+
 def run_bootstrap(args: object) -> int:
     """Run Host Bootstrap and render its typed findings."""
     update = getattr(args, "update", False)
     with_qa = getattr(args, "with_qa_skills", False)
     without_qa = getattr(args, "without_qa_skills", False)
     check_only = getattr(args, "check_only", False)
-    if update and check_only:
-        print(red("--update cannot be combined with --check-only"))
+    source_checkout, bad_source = _parse_source_checkout(getattr(args, "source_checkout", None))
+    if bad_source:
         return 2
-    if check_only and (with_qa or without_qa):
-        print(red("QA skill selection flags cannot be combined with --check-only"))
+    if check_only and (
+        conflict := _check_only_conflict(update, with_qa, without_qa, source_checkout)
+    ):
+        print(red(conflict))
         return 2
     intent = (
         Intent.CHECK
@@ -46,7 +75,7 @@ def run_bootstrap(args: object) -> int:
     result = (
         _check_bootstrap(args)
         if intent is Intent.CHECK
-        else _mutate_bootstrap(args, intent, update, with_qa, without_qa)
+        else _mutate_bootstrap(args, intent, update, with_qa, without_qa, source_checkout)
     )
     if result is None:
         return 2
@@ -57,8 +86,8 @@ def run_bootstrap(args: object) -> int:
 
 
 def _check_bootstrap(args: object) -> BootstrapResult:
-    from booley.runtime import issuance_invalidation, session_runtime
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime import session
+    from booley.runtime.session import shared_recovery_blocks_command
 
     change = _plan_egress(getattr(args, "egress", None), Intent.CHECK)
     if isinstance(change, BootstrapResult):
@@ -68,7 +97,7 @@ def _check_bootstrap(args: object) -> BootstrapResult:
         findings = (_egress_check_finding(change),)
     try:
         recovery_pending = shared_recovery_blocks_command(read_only=True)
-    except (issuance_invalidation.InvalidationError, session_runtime.SessionError) as exc:
+    except (session.InvalidationError, session.SessionError) as exc:
         findings += _recovery_error(Intent.CHECK, exc).findings
     else:
         if recovery_pending:
@@ -87,10 +116,15 @@ def _check_bootstrap(args: object) -> BootstrapResult:
 
 
 def _mutate_bootstrap(
-    args: object, intent: Intent, update: bool, with_qa: bool, without_qa: bool
+    args: object,
+    intent: Intent,
+    update: bool,
+    with_qa: bool,
+    without_qa: bool,
+    source_checkout: Path | None = None,
 ) -> BootstrapResult | None:
-    from booley.runtime import issuance_invalidation, session_runtime
-    from booley.runtime.issuance_invalidation import shared_recovery_blocks_command
+    from booley.runtime import session
+    from booley.runtime.session import shared_recovery_blocks_command
 
     with host_lifecycle_lock("host bootstrap"):
         change = _plan_egress(getattr(args, "egress", None), intent)
@@ -98,7 +132,7 @@ def _mutate_bootstrap(
             return change
         try:
             recovery_performed = shared_recovery_blocks_command(read_only=False)
-        except (issuance_invalidation.InvalidationError, session_runtime.SessionError) as exc:
+        except (session.InvalidationError, session.SessionError) as exc:
             return _recovery_error(intent, exc)
         if recovery_performed:
             print(
@@ -121,7 +155,10 @@ def _mutate_bootstrap(
         if not _apply_qa_enable(with_qa) or not _record_egress(change):
             return None
         result = reconcile_bootstrap(
-            intent, verbose=getattr(args, "verbose", False), qa_opt_out=without_qa
+            intent,
+            verbose=getattr(args, "verbose", False),
+            qa_opt_out=without_qa,
+            source_checkout=source_checkout,
         )
         return result if _prune_qa_if_opted_out(result, without_qa) else None
 
@@ -194,12 +231,12 @@ def _record_egress(change: HostEgressChange | None) -> bool:
 
 def _report_sandboxes_on_old_mode(mode: str) -> None:
     """Name running Sandboxes still on another egress mode with their recreate remedy."""
-    from booley.runtime import session_admission
+    from booley.runtime import session
 
-    sandboxes: tuple[session_admission.Sandbox, ...] = ()
+    sandboxes: tuple[session.Sandbox, ...] = ()
     try:
-        sandboxes = session_admission.running_sandboxes()
-    except session_admission.AdmissionError as exc:
+        sandboxes = session.running_sandboxes()
+    except session.AdmissionError as exc:
         print(
             status_line(
                 LineStatus.WARN,
@@ -213,7 +250,7 @@ def _report_sandboxes_on_old_mode(mode: str) -> None:
                 status_line(
                     LineStatus.WARN,
                     f"Sandbox {item.name} (Project {item.project_root}) still runs with "
-                    f"egress '{item.egress}'; {session_admission.recreate_remedy(item)}",
+                    f"egress '{item.egress}'; {session.recreate_remedy(item)}",
                 )
             )
     print(

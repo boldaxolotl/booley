@@ -14,9 +14,9 @@ import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.harness import doctor, web_isolation
-from booley.runtime import devcontainer as dc
 from booley.runtime import project_gitignore, runtime_context
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
 from tests.devcontainer_spec_support import build_spec
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.sandbox_venue_fake import place

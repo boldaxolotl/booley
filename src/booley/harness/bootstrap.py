@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 from booley.config.host_config import (
     HostConfigError,
@@ -229,7 +230,12 @@ def _inspect_bootstrap_images(
 
 
 def reconcile_bootstrap(  # noqa: PLR0911 - fixed-order failures stop dependent mutations.
-    intent: Intent, *, verbose: bool = False, include_images: bool = True, qa_opt_out: bool = False
+    intent: Intent,
+    *,
+    verbose: bool = False,
+    include_images: bool = True,
+    qa_opt_out: bool = False,
+    source_checkout: Path | None = None,
 ) -> BootstrapResult:
     """Inspect or converge Host Bootstrap resources in their fixed order."""
     findings: list[BootstrapFinding] = []
@@ -270,7 +276,9 @@ def reconcile_bootstrap(  # noqa: PLR0911 - fixed-order failures stop dependent 
     if not include_images:
         return BootstrapResult(intent, tuple(findings), policy)
 
-    return _reconcile_bootstrap_images(intent, findings, policy, verbose=verbose)
+    return _reconcile_bootstrap_images(
+        intent, findings, policy, verbose=verbose, source_checkout=source_checkout
+    )
 
 
 def _load_bootstrap_policy(findings: list[BootstrapFinding]) -> SandboxHostPolicy:
@@ -289,7 +297,12 @@ def _wheel_build_findings(intent: Intent) -> tuple[BootstrapFinding, ...]:
 
 
 def _reconcile_bootstrap_images(
-    intent: Intent, findings: list[BootstrapFinding], policy: SandboxHostPolicy, *, verbose: bool
+    intent: Intent,
+    findings: list[BootstrapFinding],
+    policy: SandboxHostPolicy,
+    *,
+    verbose: bool,
+    source_checkout: Path | None = None,
 ) -> BootstrapResult:
     """Reconcile image-bearing Host Bootstrap resources after prerequisites."""
     plan = None
@@ -314,7 +327,9 @@ def _reconcile_bootstrap_images(
             findings.append(BootstrapFinding("image-capacity", BootstrapState.ERROR, str(exc)))
             return BootstrapResult(intent, tuple(findings), policy)
 
-    base_result, base_finding = _reconcile_base_image(intent, verbose=verbose, capacity_plan=plan)
+    base_result, base_finding = _reconcile_base_image(
+        intent, verbose=verbose, capacity_plan=plan, source_checkout=source_checkout
+    )
     findings.append(base_finding)
     if base_finding.state is BootstrapState.ERROR:
         return BootstrapResult(intent, tuple(findings), policy)
@@ -568,10 +583,16 @@ def _nangate_license_notice() -> str:
 
 
 def _reconcile_base_image(
-    intent: Intent, *, verbose: bool, capacity_plan: DockerBuildPlan | None = None
+    intent: Intent,
+    *,
+    verbose: bool,
+    capacity_plan: DockerBuildPlan | None = None,
+    source_checkout: Path | None = None,
 ) -> tuple[LifecycleResult | None, BootstrapFinding]:
     try:
-        result = reconcile_images(intent, verbose=verbose, capacity_plan=capacity_plan)
+        result = reconcile_images(
+            intent, verbose=verbose, capacity_plan=capacity_plan, source_checkout=source_checkout
+        )
     except DockerCapacityError as exc:
         return None, BootstrapFinding("image-capacity", BootstrapState.ERROR, str(exc))
     except ImageLifecycleError as exc:

@@ -16,8 +16,9 @@ from tests.sandbox_venue_fake import place
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
 from booley.eda.provisioning.policies import vivado
-from booley.runtime import inspection, sandbox_apply
+from booley.runtime import sandbox_apply
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import inspection
 
 
 def _runtime_files(monkeypatch, state):

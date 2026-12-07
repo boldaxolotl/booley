@@ -74,15 +74,6 @@ class SupervisedProcessSet:
 
             update_execution_record(self._paths(self._execution_id), change)
 
-    def pids(self) -> tuple[int, ...]:
-        """The PIDs of the registered processes not yet reaped.
-
-        A reaped process stays registered until its owner unregisters it, and
-        the kernel may reuse its PID before then: never hand out that PID.
-        """
-        with self._gate:
-            return tuple(process.pid for process in self._processes if process.returncode is None)
-
     def terminate_all(self) -> None:
         with self._gate:
             processes = tuple(self._processes)

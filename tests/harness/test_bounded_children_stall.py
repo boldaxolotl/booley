@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from tests.harness.setup import test_git_hooks
+from tests.harness.setup import test_git_repo_policy
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import scaled
 
@@ -51,7 +51,9 @@ def test_stalled_harness_git_child_fails_with_elapsed_time_and_partial_output(
 
     # raising=False keeps the test runnable against a tree whose ``_run_git`` has
     # no ``run_bounded_child`` name: it then fails on the bare timeout, as it should.
-    monkeypatch.setattr(test_git_hooks, "run_bounded_child", run_with_short_bound, raising=False)
+    monkeypatch.setattr(
+        test_git_repo_policy, "run_bounded_child", run_with_short_bound, raising=False
+    )
 
     script = tmp_path / "stalled_child.py"
     script.write_text(
@@ -66,8 +68,8 @@ def test_stalled_harness_git_child_fails_with_elapsed_time_and_partial_output(
 
     try:
         with pytest.raises(pytest.fail.Exception) as raised:
-            # No Booley boundary reaches it: #3415 pins `test_git_hooks`' own Git helper.
-            test_git_hooks._run_git(tmp_path, "-c", alias, "hang")
+            # No Booley boundary reaches it: #3415 pins `test_git_repo_policy`' own Git helper.
+            test_git_repo_policy._run_git(tmp_path, "-c", alias, "hang")
     finally:
         stop_file.touch()
 
