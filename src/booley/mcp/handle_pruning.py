@@ -12,7 +12,7 @@ import time
 from collections.abc import Iterable
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.runtime import job_records
 from booley.runtime.bootstrap_mode import should_run_outer_bookkeeping
 from booley.runtime.handles import (
@@ -83,7 +83,7 @@ def prune_project_handles(booley_dir: Path, *, now: float) -> None:
 
 def _prune_quietly() -> None:
     try:
-        booley_dir = resolve_common_booley_dir()
+        booley_dir = BooleyPaths.from_ambient().common_dir
     except FileNotFoundError:
         return
     except (OSError, ValueError, RuntimeError) as exc:
