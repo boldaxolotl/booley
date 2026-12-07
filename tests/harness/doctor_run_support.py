@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
+from booley.config.sandbox import project_image_name
 from booley.harness import doctor, web_isolation
 from booley.runtime import project_gitignore, runtime_context
 from booley.runtime.runtime_context import RuntimeLocation
@@ -123,7 +124,7 @@ auth = "subscription"
 def seed_sandbox_files(root: Path) -> None:
     """Seed the ADR-0018 artifacts a healthy interactive setup has: an untracked
     devcontainer spec and the git info/exclude entries."""
-    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=doctor.project_image_name(root)))
+    dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=project_image_name(root)))
     info_dir = root / ".git" / "info"
     info_dir.mkdir(parents=True, exist_ok=True)
     (info_dir / "exclude").write_text("/.devcontainer\n/.booley\n", encoding="utf-8")

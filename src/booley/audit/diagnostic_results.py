@@ -33,9 +33,11 @@ class DiagnosticFinding:
     dedupe: str | None = None
 
     def __post_init__(self) -> None:
-        if self.severity in {Severity.WARN, Severity.WAIVED} and (
-            self.check_id is None
-            or re.fullmatch(r"[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*", self.check_id) is None
+        if self.severity in {Severity.WARN, Severity.WAIVED} and self.check_id is None:
+            raise ValueError("diagnostic warnings require a stable check ID")
+        if (
+            self.check_id is not None
+            and re.fullmatch(r"[a-z][a-z0-9]*(?:[.-][a-z0-9]+)*", self.check_id) is None
         ):
             raise ValueError("diagnostic warnings require a stable check ID")
         if self.subject is not None and not self.subject.strip():
@@ -101,8 +103,8 @@ class Findings:
     _findings: list[DiagnosticFinding] = field(default_factory=list)
     _details: list[DiagnosticDetail] = field(default_factory=list)
 
-    def pass_(self, message: str) -> None:
-        self._findings.append(DiagnosticFinding(Severity.PASS, message))
+    def pass_(self, message: str, *, check_id: str | None = None) -> None:
+        self._findings.append(DiagnosticFinding(Severity.PASS, message, check_id=check_id))
 
     def note(self, message: str, fix: str = "") -> None:
         self._findings.append(DiagnosticFinding(Severity.NOTE, message, fix))

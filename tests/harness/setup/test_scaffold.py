@@ -15,6 +15,7 @@ import pytest
 import yaml
 
 from booley.audit import target_matrix
+from booley.config.sandbox import project_image_name
 from booley.core.booley_dir import init_booley_dir_scope, reset_cache
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.fusesoc_registry import core_schema_errors, read_core
@@ -666,7 +667,7 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
     """
     (root / ".booley" / "AGENTS.md").write_bytes(b"Run Booley Flows inside the Sandbox.\n")
     ensure_guidance_links(root, root / ".booley")  # the setup skill's guidance step
-    dc.write_devcontainer(root, build_spec(dc.APP_CLAUDE, image=doctor.project_image_name(root)))
+    dc.write_devcontainer(root, build_spec(dc.APP_CLAUDE, image=project_image_name(root)))
     with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
         exclude.write("/.devcontainer\n/home/\n")  # the fake host's home is <root>/home
     config = root / ".booley" / "booley.toml"
