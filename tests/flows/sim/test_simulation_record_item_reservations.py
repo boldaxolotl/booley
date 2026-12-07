@@ -43,6 +43,7 @@ from booley.flows.sim.build_session import (
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import capacity, coordinator
 from booley.flows.sim.record.capacity import LeaseLostError, SimulationRecordCapacity
+from booley.flows.sim.record.checkpoint import SimulationCheckpointWriter
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -672,6 +673,12 @@ def test_resumed_simulation_record_items_take_their_own_claims_after_the_build(
     with _scenario(tmp_path, monkeypatch, flow_requests=None, history=history) as scenario:
         store = scenario.record()
         store.publish_manifest(manifest)
+        SimulationCheckpointWriter.open(
+            store.root.parent,
+            manifest,
+            manifest_path=store.manifest_path,
+            checkout_root=scenario.project,
+        ).publish_initial()
         invocation = scenario.tmp_path / "reports" / "000001"
         outcome = scenario.simulation_record().run(
             NewSimulationRecordRunRequest(
