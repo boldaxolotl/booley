@@ -30,15 +30,10 @@ from booley.config.agent import (
     wire_auth,
 )
 from booley.config.gateway import VISITOR_AUTH
-from booley.core import docker_cli, sandbox_layout
+from booley.core import sandbox_layout
 from booley.core.credential_mask import mask_credentials
 from booley.core.project_identity import project_name_id
-from booley.core.sandbox_layout import (
-    BOOLEY_DIR_TARGET,
-    T3_BASE_DIR,
-    T3_BASE_DIR_ENV,
-    t3_project_base_dir,
-)
+from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, T3_BASE_DIR_ENV, t3_project_base_dir
 from booley.core.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
 from booley.runtime import auth_token
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
@@ -50,50 +45,28 @@ from booley.runtime.incontainer_git_identity import (
     load_git_identity,
 )
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
-
-# --- Supported agent apps (mirrors the init wizard's app selection) ---
-APP_CLAUDE = "claude"
-APP_CODEX = "codex"
-APP_NONE = "none"
-SUPPORTED_APPS = (APP_CLAUDE, APP_CODEX, APP_NONE)
-
-# --- Long-lived Docker objects created by ``booley init`` (WS1/WS2) ---
-# The Sandbox attaches to this --internal network; the dual-homed
-# ``booley-proxy`` is its sole egress path.
-# Versioned because the original ``booley-egress`` used Docker's default
-# internal-bridge gateway, which remained reachable from Sandboxes.
-# A distinct name lets ``booley init`` migrate without disrupting an already
-# running legacy Session; new specs can only attach to the host-isolated v2.
-EGRESS_NETWORK = "booley-egress-v2"
-PROXY_HOST = "booley-proxy"
-PROXY_PORT = 8080
-PROXY_URL = f"http://{PROXY_HOST}:{PROXY_PORT}"
-# The routed user-defined network every Sandbox joins under host
-# ``[sandbox] egress = "unproxied"``. User-defined so it can sit next to the
-# internal license network, which Docker's default ``bridge`` cannot.
-UNPROXIED_NETWORK = "booley-unproxied-v1"
-
-# Label the idle reaper (WS2) matches to find/own Sandboxes.
-INTERACTIVE_ROLE_LABEL = f"{docker_cli.ROLE_LABEL}=interactive"
-
-# Process cap for the whole Sandbox (fork-bomb ceiling, not a tuning
-# knob). The container hosts the editor, agent clients, and concurrent EDA
-# tools (ADR 0028). The cap bounds a hijacked agent's
-# fork bomb; legitimate peak process counts stay well under this.
-SESSION_PIDS_LIMIT = 4096
-
-# --- Container-side paths (must match the booley-sandbox image) ---
-# BOOLEY_DIR_TARGET (imported above from ``sandbox_layout``) is where
-# ``.booley`` mounts; it is re-exported here for existing callers.
-AGENT_HOME = "/home/agent"  # non-root ``agent`` user (see data/docker/Dockerfile.base)
-
-# Workspace-relative basename of the Booley Directory. ``[sandbox] mask_paths``
-# needs it to notice entries that are visible through TWO container mounts:
-# the whole workspace binds at /work (so ``.booley/x`` shows up at
-# ``/work/.booley/x``) AND the Booley Directory itself binds again at
-# BOOLEY_DIR_TARGET — masking only the /work view would leave the same bytes
-# readable at ``/booley/x``.
-BOOLEY_DIR_BASENAME = ".booley"
+from booley.runtime.sandbox_spec import (
+    AGENT_HOME,
+    APP_CLAUDE,  # noqa: F401 - strangler re-export for legacy devcontainer callers
+    APP_CODEX,  # noqa: F401 - strangler re-export for legacy devcontainer callers
+    APP_NONE,
+    APP_STATE_DIR,
+    BOOLEY_DIR_BASENAME,
+    EGRESS_NETWORK,
+    INTERACTIVE_ROLE_LABEL,
+    PROXY_HOST,  # noqa: F401 - strangler re-export for legacy devcontainer callers
+    PROXY_PORT,  # noqa: F401 - strangler re-export for legacy devcontainer callers
+    PROXY_URL,
+    SESSION_PIDS_LIMIT,
+    SUPPORTED_APPS,
+    UNPROXIED_NETWORK,
+    mask_paths_error,  # noqa: F401 - strangler re-export for legacy devcontainer callers
+    spec_name,
+    state_volume_name,
+    state_volume_names,  # noqa: F401 - strangler re-export for legacy devcontainer callers
+    t3_state_volume_mount,
+    t3_state_volume_name,  # noqa: F401 - strangler re-export for legacy devcontainer callers
+)
 
 # Default mount source for ``.booley``: the co-located common case.
 # ``session_argv.substitute`` does not support nested variable defaults
@@ -101,12 +74,6 @@ BOOLEY_DIR_BASENAME = ".booley"
 # projects ``booley init`` bakes the resolved absolute host path instead of
 # relying on env-var indirection here.
 DEFAULT_BOOLEY_DIR_SOURCE = "${localWorkspaceFolder}/.booley"
-
-# Per-app home-state dir to persist across container rebuilds. The container's
-# writable layer is discarded on rebuild, so without this the agent loses its
-# plans, session transcripts, and todos (e.g. ~/.claude/plans/*.md). Backed by a
-# named Docker volume (see :func:`_state_volume_mount`).
-_APP_STATE_DIR = {APP_CLAUDE: f"{AGENT_HOME}/.claude", APP_CODEX: f"{AGENT_HOME}/.codex"}
 
 # Sidecar for the stored Codex API key written by ``booley auth --cli codex``.
 # Mounted read-only so ``incontainer_register`` applies it container-side on
@@ -176,48 +143,6 @@ def session_container_name(workspace: Path) -> str:
     return f"booley-session-{project_name_id(str(workspace.resolve()))}"
 
 
-def state_volume_name(
-    app: str, project_id: str, policy: str = DEFAULT_AUTH, *, legacy: bool = False
-) -> str | None:
-    """Name of the persistent home-state volume for *app* and *project_id*.
-
-    Returns ``None`` for apps without a persisted state dir. The single format
-    source so the spec builder and ``booley doctor`` agree on names. ``subscription`` (and
-    the env-only ``visitor`` of a hand-written spec) uses the unsuffixed login volume;
-    *legacy* selects the ``-subscription`` name a ``subscription`` Sandbox used before.
-    """
-    if app not in _APP_STATE_DIR:
-        return None
-    return _state_volume_name(app, project_id, policy, legacy=legacy)
-
-
-def _state_volume_name(app: str, project_id: str, policy: str, *, legacy: bool = False) -> str:
-    """Format the state-volume name; the caller has checked that *app* persists state."""
-    shared = policy == VISITOR_AUTH or (policy == "subscription" and not legacy)
-    suffix = "" if shared else f"-{policy}"
-    return f"booley-{app}-state-{project_id}{suffix}"
-
-
-def t3_state_volume_name(project_id: str) -> str:
-    """Name of T3 Code's state volume, without a policy suffix: it holds no CLI credential."""
-    return f"booley-t3-state-{project_id}"
-
-
-def t3_state_volume_mount(project_id: str) -> str:
-    """The mount of T3 Code's state volume at its base directory."""
-    return _volume_mount(t3_state_volume_name(project_id), T3_BASE_DIR)
-
-
-def state_volume_names(project_id: str) -> frozenset[str]:
-    """Every state-volume name one Project can own: T3 Code's and each app's, per auth policy."""
-    return frozenset(
-        f"{base}{suffix}"
-        for app in _APP_STATE_DIR
-        if (base := state_volume_name(app, project_id)) is not None
-        for suffix in ("", "-subscription", "-api_key", "-gateway")
-    ) | {t3_state_volume_name(project_id)}
-
-
 def state_volume_mount(
     app: str, project_id: str, policy: str = DEFAULT_AUTH, *, legacy: bool = False
 ) -> str | None:
@@ -227,17 +152,18 @@ def state_volume_mount(
     container mounts the workspace at the same ``/work``, so a shared volume
     would collide their session transcripts.
     """
-    target = _APP_STATE_DIR.get(app)
-    if target is None:
+    target = APP_STATE_DIR.get(app)
+    volume = state_volume_name(app, project_id, policy, legacy=legacy)
+    if target is None or volume is None:
         return None
-    return _volume_mount(_state_volume_name(app, project_id, policy, legacy=legacy), target)
+    return _volume_mount(volume, target)
 
 
 def legacy_subscription_clis(mounts: Sequence[str], project_id: str) -> frozenset[str]:
     """The CLIs whose state volume in *mounts* is this Project's pre-shared ``-subscription`` one."""
     return frozenset(
         app
-        for app in _APP_STATE_DIR
+        for app in APP_STATE_DIR
         if state_volume_mount(app, project_id, "subscription", legacy=True) in mounts
     )
 
@@ -284,7 +210,7 @@ def spec_cli_policies(spec: dict) -> dict[str, str]:
     if isinstance(raw, str):
         return decode_cli_policies(raw)
     app = spec_agent_app(spec)
-    if app in _APP_STATE_DIR:
+    if app is not None and app in APP_STATE_DIR:
         hand_off = env_auth_mode(str(remote.get("BOOLEY_PRIMARY_AUTH") or ""))
         return {app: hand_off or VISITOR_AUTH}
     return {}
@@ -380,52 +306,6 @@ def spec_differences(expected: dict, actual: dict) -> list[str]:
     ]
 
 
-def mask_paths_error(value: object) -> str | None:
-    """Validation error for a ``[sandbox].mask_paths`` value, or ``None``.
-
-    The knob is a list of workspace-root-relative POSIX paths to HIDE from the
-    Sandbox (each becomes a read-only bind of an always-empty host dir
-    over ``/work/<rel>``, see :func:`_mask_mounts`). Only clean relative
-    subpaths are accepted: an absolute path would mask an arbitrary container
-    path and a ``..`` segment would walk the mask outside the workspace mount —
-    either turns a privacy knob into a container-layout editor. Masking
-    ``.booley`` itself is rejected too: the session reads its config
-    and worktrees through that mount (``BOOLEY_DIR``), so
-    hiding the whole dir bricks the runtime — mask *subtrees* of it instead.
-    """
-    if value is None:
-        return None
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        return "[sandbox].mask_paths must be a list of strings"
-    bad: list[str] = []
-    whole_booley_dir: list[str] = []
-    for v in value:
-        # PurePosixPath normalizes away "." segments, duplicate and trailing
-        # slashes, so ``parts`` is the canonical segment view ("." -> ()).
-        parts = PurePosixPath(v).parts
-        if (
-            not parts
-            or PurePosixPath(v).is_absolute()
-            or "\\" in v  # the knob is POSIX-only; a Windows path is a mistake
-            or ".." in parts
-        ):
-            bad.append(v)
-        elif parts == (BOOLEY_DIR_BASENAME,):
-            whole_booley_dir.append(v)
-    if bad:
-        return (
-            "[sandbox].mask_paths entries must be workspace-relative POSIX "
-            "paths with no '..' segments: " + ", ".join(repr(v) for v in bad)
-        )
-    if whole_booley_dir:
-        return (
-            f"[sandbox].mask_paths must not mask {BOOLEY_DIR_BASENAME!r} "
-            "itself — the session reads its config through that mount; mask "
-            f"subtrees (e.g. {BOOLEY_DIR_BASENAME}/private) instead"
-        )
-    return None
-
-
 def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[str]:
     """Read-only empty binds hiding ``[sandbox] mask_paths`` subtrees.
 
@@ -511,7 +391,7 @@ def _planned_seeds(app: str, cli_seeds: Sequence[CliSeeds]) -> list[_Seed]:
 
 def _runs_t3_code(seeds: Sequence[_Seed]) -> bool:
     """Whether an Agent CLI is allowed, so the spec carries T3 Code's volume and directory."""
-    return any(seed.app in _APP_STATE_DIR for seed in seeds)
+    return any(seed.app in APP_STATE_DIR for seed in seeds)
 
 
 def _cli_seed_mounts(
@@ -680,15 +560,10 @@ def _policy_remote_environment(remote: dict[str, str], app: str, seeds: Sequence
         next(seed.policy for seed in seeds if seed.app == app)
     )
     remote["BOOLEY_CREDENTIAL_SCHEMA"] = auth_token.CREDENTIAL_SCHEMA
-    clis = {seed.app: seed.policy for seed in seeds if seed.app in _APP_STATE_DIR}
+    clis = {seed.app: seed.policy for seed in seeds if seed.app in APP_STATE_DIR}
     if app in clis:
         remote[AGENT_CLIS_ENV] = encode_cli_policies(clis)
     remote.update({key: f"${{localEnv:{key}}}" for seed in seeds for key in seed.env_keys})
-
-
-def spec_name(clis: Sequence[str], app: str) -> str:
-    """The spec name: ``Booley Interactive (<app>)``, or the allowed set when several CLIs."""
-    return f"Booley Interactive ({', '.join(clis) if len(clis) > 1 else app})"
 
 
 def build_devcontainer_spec(
