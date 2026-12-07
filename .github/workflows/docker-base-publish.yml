@@ -17,6 +17,7 @@ on:
       - src/booley/data/docker/openroad-source-manifest.json
       - src/booley/data/docker/t3code-denied-tools.txt
       - src/booley/data/docker/t3code-policy.json
+      - src/booley/data/docker/t3code_codex_launcher.py
       - src/booley/data/docker/t3code_tool_deny_hook.py
       - src/booley/data/docker/vivado-wrapper
       - src/booley/runtime/images/docker_base_contract.py

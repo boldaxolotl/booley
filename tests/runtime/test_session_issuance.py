@@ -3462,7 +3462,12 @@ def test_subscription_sandbox_never_reads_mounts_or_copies_host_login_or_claude_
     policy = json.loads(policy_bytes)
     assert policy["limits"]["providers"] == {
         "allowedDrivers": ["claudeAgent", "codex"],
-        "instances": {"codex": {"locked": True}},
+        "instances": {
+            "codex": {
+                "locked": True,
+                "binaryPath": "/usr/local/libexec/booley/t3code_codex_launcher.py",
+            }
+        },
     }
     assert [s["id"] for s in policy["settings"]["defaultProjectScripts"]["value"]] == [
         "booley-worktree-prepare",
