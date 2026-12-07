@@ -6,7 +6,12 @@ from typing import Any
 from booley.flows.base import BuiltinFlow
 from booley.flows.builtin_cli import build_parser
 from booley.flows.test_runs import MAX_SEED, SEED_REQUEST_RANDOM
-from booley.mcp.schema_extractor import SPECIALIST_CLI_ONLY_DESTS, extract_schema, negative_flags
+from booley.mcp.schema_extractor import (
+    JOB_WAIT_SECONDS_PROPERTY,
+    SPECIALIST_CLI_ONLY_DESTS,
+    extract_schema,
+    negative_flags,
+)
 
 # Any: a JSON Schema's values are arbitrary JSON.
 _SchemaHook = Callable[[], dict[str, Any]]
@@ -38,13 +43,31 @@ def flow_negative_flags(endpoint: Any) -> dict[str, str]:
     return negative_flags(parser)
 
 
+def _with_wait_seconds(schema: dict[str, Any], endpoint: Any) -> dict[str, Any]:
+    """Expose optional ``wait_seconds`` on every memory-admitted MCP endpoint schema."""
+    if (
+        not endpoint._memory_admitted()
+        or not isinstance(schema, dict)
+        or not isinstance(schema.get("properties", {}), dict)
+    ):
+        return schema
+    updated = dict(schema)
+    properties = dict(schema.get("properties", {}))
+    properties["wait_seconds"] = dict(JOB_WAIT_SECONDS_PROPERTY)
+    updated["properties"] = properties
+    if isinstance(updated.get("required"), list):
+        updated["required"] = [name for name in updated["required"] if name != "wait_seconds"]
+    return updated
+
+
 def flow_schema(endpoint: Any) -> dict[str, Any]:
     """Keep MCP schema policy out of deterministic Flow implementations."""
     if getattr(endpoint, "endpoint_kind", None) == "specialist":
-        return _specialist_schema(endpoint)
+        return _with_wait_seconds(_specialist_schema(endpoint), endpoint)
     if not isinstance(endpoint, BuiltinFlow):
         hook: _SchemaHook | None = getattr(endpoint, "mcp_schema", None)
-        return hook() if callable(hook) else extract_schema(endpoint._parser)
+        schema = hook() if callable(hook) else extract_schema(endpoint._parser)
+        return _with_wait_seconds(schema, endpoint)
     schema = extract_schema(build_parser(endpoint))
     schema["additionalProperties"] = False
     properties = schema["properties"]
@@ -68,4 +91,4 @@ def flow_schema(endpoint: Any) -> dict[str, Any]:
                 {"type": "string", "enum": [SEED_REQUEST_RANDOM]},
             ],
         }
-    return schema
+    return _with_wait_seconds(schema, endpoint)

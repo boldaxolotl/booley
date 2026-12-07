@@ -49,6 +49,21 @@ _WORK_DIR_PROPERTY: dict[str, Any] = {
     ),
 }
 
+DEFAULT_JOB_INLINE_WAIT_SECONDS = 240.0
+WAIT_SECONDS_MAX = 270
+JOB_WAIT_SECONDS_PROPERTY: dict[str, Any] = {
+    "type": "number",
+    "minimum": 0,
+    "maximum": WAIT_SECONDS_MAX,
+    "description": (
+        "Inline wait: block up to this many seconds for the Job to finish "
+        f"before returning a run_id handoff (0-{WAIT_SECONDS_MAX}; longer would "
+        "die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. "
+        "Omit to use the server default inline wait "
+        f"(BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, {DEFAULT_JOB_INLINE_WAIT_SECONDS:g}s)."
+    ),
+}
+
 # object: a schema property's values are arbitrary JSON; the checker needs a common value type.
 _Prop = dict[str, object]
 

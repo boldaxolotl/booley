@@ -124,6 +124,9 @@ def test_publisher_and_build_stamp_share_standard_contract_calculator() -> None:
     test_workflow = (SOURCE_ROOT / ".github" / "workflows" / "test.yml").read_text(
         encoding="utf-8"
     )
+    picorv32_workflow = (SOURCE_ROOT / ".github" / "workflows" / "picorv32-demo.yml").read_text(
+        encoding="utf-8"
+    )
 
     assert "image_build_contracts import standard_substrate_contract" in workflow
     assert workflow.count("io.booley.runtime-base.contract=") >= 2
@@ -132,7 +135,8 @@ def test_publisher_and_build_stamp_share_standard_contract_calculator() -> None:
     assert "--expected-standard-substrate-contract" in workflow
     assert "source_image_build_contracts(booley_root)" in stamp
     assert "standard_substrate_contract(root)" in owner
-    assert "profile=BuildProfile.DEVELOPMENT_WHEEL" in test_workflow
+    assert "profile=BuildProfile.RUNTIME_IMAGE" in test_workflow
+    assert "profile=BuildProfile.RUNTIME_IMAGE" in picorv32_workflow
 
 
 def test_unmet_build_requirement_is_named_not_fetched(tmp_path: Path) -> None:

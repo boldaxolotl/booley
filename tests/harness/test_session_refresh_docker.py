@@ -17,7 +17,7 @@ import pytest
 from booley.core.private_store import PrivateStore
 from booley.runtime.images import image_lifecycle
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
-from booley.runtime.session import devcontainer, session_refresh, session_runtime
+from booley.runtime.session import devcontainer, sandbox_up, session_refresh, session_runtime
 from tests.docker_cli_guard import route_session_helpers_through_subprocess_run
 from tests.time_budget import hang_guard_s
 
@@ -202,7 +202,7 @@ def test_real_roll_forward_replacement_and_failed_start_convergence(tmp_path: Pa
     mutations = _instrument(monkeypatch, name, tags, containers, owned)
     workspace = tmp_path.resolve()
     monkeypatch.setattr(devcontainer, "session_container_name", lambda _workspace: name)
-    monkeypatch.setattr(session_refresh, "project_label_id", lambda _root: token)
+    monkeypatch.setattr(sandbox_up, "project_label_id", lambda _root: token)
     # Private seam: no setting relocates the owned-image store without the host lock,
     # which must stay real. Isolate only private authority/provenance.
     anchor = tmp_path / "private"
