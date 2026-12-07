@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import main_booley_dir_of, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_int
 from booley.core.timefmt import format_duration
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
@@ -58,10 +58,11 @@ def first_parent_history(checkout: Path, head: str) -> list[tuple[str, str]]:
     ]
 
 
-def _readable_head(worktree: Path) -> str | None:
-    """HEAD commit SHA when *worktree* declares ``metrics.toml`` tables and Git can read HEAD."""
+def _resolve_head(worktree: Path) -> tuple[str, BooleyPaths] | None:
+    """``(HEAD, paths)`` when *worktree* declares ``metrics.toml`` tables and Git can read HEAD."""
     try:
-        raw = (resolve_checkout_booley_dir(worktree) / METRICS_FILE).read_bytes()
+        paths = BooleyPaths.for_checkout(worktree)
+        raw = (paths.checkout_dir / METRICS_FILE).read_bytes()
         data = tomllib.loads(raw.decode("utf-8"))
         if not any(
             isinstance(tables, dict) and any(isinstance(tbl, dict) for tbl in tables.values())
@@ -69,25 +70,20 @@ def _readable_head(worktree: Path) -> str | None:
             if name != "defaults"
         ):
             return None
-        return (
+        head = (
             raw_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")
             .decode("utf-8", "replace")
             .strip()
         )
+        return head, paths
     except (FileCommitError, OSError, ValueError, RuntimeError):
         return None
 
 
-def stored_measurement_status(
-    worktree: Path, *, main_booley_dir: Path | None = None
-) -> MeasurementStatus | None:
-    """Stored Measurement status of *worktree*, or ``None`` without ``metrics.toml`` tables."""
-    head = _readable_head(worktree)
-    if head is None:
-        return None
+def _stored_status_for(worktree: Path, head: str, store_dir: Path) -> MeasurementStatus | None:
     try:
         history = first_parent_history(worktree, head)
-        store = MeasurementStore(main_booley_dir or main_booley_dir_of(worktree))
+        store = MeasurementStore(store_dir)
         try:
             booley_tree: str | None = resolve_measurement_key(worktree, head).key.booley_tree
         except RulesNotVersionedError:
@@ -97,11 +93,23 @@ def stored_measurement_status(
     return None if not history else _status_from_store(store, head, booley_tree, history)
 
 
+def stored_measurement_status(
+    worktree: Path, *, main_booley_dir: Path | None = None
+) -> MeasurementStatus | None:
+    """Stored Measurement status of *worktree*, or ``None`` without ``metrics.toml`` tables."""
+    resolved = _resolve_head(worktree)
+    if resolved is None:
+        return None
+    head, paths = resolved
+    return _stored_status_for(worktree, head, main_booley_dir or paths.common_dir)
+
+
 def read_measurement_status(
     worktree: Path, jobs: Sequence[JobView], now: float, *, main_booley_dir: Path | None = None
 ) -> MeasurementStatus | None:
     """Live ``measuring`` status when a ``measure`` Job runs in *worktree*, else stored status."""
-    if _readable_head(worktree) is None:
+    resolved = _resolve_head(worktree)
+    if resolved is None:
         return None
     running = _running_measure_job(worktree, jobs)
     if running is not None:
@@ -109,7 +117,8 @@ def read_measurement_status(
         return MeasurementStatus(
             measuring_text(progress, job_elapsed_seconds(running, now)), "measuring"
         )
-    return stored_measurement_status(worktree, main_booley_dir=main_booley_dir)
+    head, paths = resolved
+    return _stored_status_for(worktree, head, main_booley_dir or paths.common_dir)
 
 
 def _status_from_store(

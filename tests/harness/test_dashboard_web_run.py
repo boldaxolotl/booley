@@ -211,17 +211,24 @@ def test_run_routes_refuse_an_unaccepted_worktree_like_the_snapshot(world, tmp_p
 
 
 @pytest.mark.parametrize("booley_toml", ["no-features", "unparsable"])
-def test_served_app_serves_run_routes_without_feature_flags(world, monkeypatch, booley_toml):
+def test_served_app_serves_run_routes_without_feature_flags(
+    world, tmp_path, monkeypatch, booley_toml
+):
+    from tests.booley_checkouts_support import warm_legacy_booley_cache
+
     content = b'[project]\nname = "demo"\n' if booley_toml == "no-features" else b"not = [valid"
     (world.booley / "booley.toml").write_bytes(content)
+    _job(world, "serve-warm-1", world.wt, session=None)
+    warm_legacy_booley_cache(tmp_path / "other", monkeypatch)
     served = capture_serving(monkeypatch)
-
     assert _web().serve(world.main, 0) == 0
 
     app = served[0][0]
     assert isinstance(app, Starlette)
     with TestClient(app, base_url="http://127.0.0.1:8090") as client:
-        assert client.get("/api/snapshot", params={"worktree": str(world.wt)}).status_code == 200
+        snap = client.get("/api/snapshot", params={"worktree": str(world.wt)})
+        assert snap.status_code == 200
+        assert any(j["run_id"] == "serve-warm-1" for j in snap.json()["results"]["jobs"])
         for route, params in ROUTES.items():
             query = {"worktree": str(world.wt), **params}
             assert client.get(f"/api/run/{route}", params=query).status_code == 200
