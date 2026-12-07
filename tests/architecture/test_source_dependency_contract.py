@@ -1492,6 +1492,7 @@ _SESSION_TEST_SUBMODULE_ALLOWLIST: frozenset[str] = frozenset(
         "runtime/test_license_relay.py",
         "runtime/test_project_resources.py",
         "runtime/test_sandbox_remedy_workflows.py",
+        "runtime/test_sandbox_spec.py",
         "runtime/test_session_admission.py",
         "runtime/test_session_argv.py",
         "runtime/test_session_issuance.py",

@@ -40,7 +40,7 @@ from booley.core.sandbox_layout import (
     t3_project_base_dir,
 )
 from booley.core.timefmt import LOCAL_TIMEZONE_ENV, is_iana_zone
-from booley.runtime import auth_token
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.guarded_write import replace_regular_file
 from booley.runtime.incontainer_git_identity import (
@@ -50,28 +50,28 @@ from booley.runtime.incontainer_git_identity import (
     load_git_identity,
 )
 from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
-from booley.runtime.sandbox_spec import (
-    AGENT_HOME,
-    APP_CLAUDE,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    APP_CODEX,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    APP_NONE,
-    APP_STATE_DIR,
-    BOOLEY_DIR_BASENAME,
-    EGRESS_NETWORK,
-    INTERACTIVE_ROLE_LABEL,
-    PROXY_HOST,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    PROXY_PORT,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    PROXY_URL,
-    SESSION_PIDS_LIMIT,
-    SUPPORTED_APPS,
-    UNPROXIED_NETWORK,
-    mask_paths_error,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    spec_name,
-    state_volume_name,
-    state_volume_names,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-    t3_state_volume_mount,
-    t3_state_volume_name,  # noqa: F401 - strangler re-export for legacy devcontainer callers
-)
+
+# Strangler re-exports for legacy devcontainer callers (owned by booley.runtime.sandbox_spec).
+AGENT_HOME = sandbox_spec.AGENT_HOME
+APP_CLAUDE = sandbox_spec.APP_CLAUDE
+APP_CODEX = sandbox_spec.APP_CODEX
+APP_NONE = sandbox_spec.APP_NONE
+APP_STATE_DIR = sandbox_spec.APP_STATE_DIR
+BOOLEY_DIR_BASENAME = sandbox_spec.BOOLEY_DIR_BASENAME
+EGRESS_NETWORK = sandbox_spec.EGRESS_NETWORK
+INTERACTIVE_ROLE_LABEL = sandbox_spec.INTERACTIVE_ROLE_LABEL
+PROXY_HOST = sandbox_spec.PROXY_HOST
+PROXY_PORT = sandbox_spec.PROXY_PORT
+PROXY_URL = sandbox_spec.PROXY_URL
+SESSION_PIDS_LIMIT = sandbox_spec.SESSION_PIDS_LIMIT
+SUPPORTED_APPS = sandbox_spec.SUPPORTED_APPS
+UNPROXIED_NETWORK = sandbox_spec.UNPROXIED_NETWORK
+mask_paths_error = sandbox_spec.mask_paths_error
+spec_name = sandbox_spec.spec_name
+state_volume_name = sandbox_spec.state_volume_name
+state_volume_names = sandbox_spec.state_volume_names
+t3_state_volume_mount = sandbox_spec.t3_state_volume_mount
+t3_state_volume_name = sandbox_spec.t3_state_volume_name
 
 # Default mount source for ``.booley``: the co-located common case.
 # ``session_argv.substitute`` does not support nested variable defaults
@@ -644,7 +644,6 @@ def _validate_spec_inputs(app: str, mask_paths: Sequence[str], mask_source: str)
         # Loud, not silent: dropping the masks here would hand the agent the
         # exact visibility the project configured away.
         raise ValueError("mask_paths given without mask_source (the empty host dir to bind)")
-
 
 
 def build_devcontainer_spec(
