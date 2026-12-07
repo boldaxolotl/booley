@@ -9,7 +9,6 @@ import pytest
 from jsonschema.exceptions import SchemaError
 
 from booley.mcp.application import McpApplication, McpDispatchResult, UnknownMcpToolError
-from tests.time_budget import hang_guard_s
 
 
 def _definition(name: str = "echo", **extra):
@@ -176,51 +175,10 @@ def test_boolean_schema_alternatives_return_argument_errors(alternatives):
     assert payload.content[0].text.startswith("Invalid tool arguments at $:")
 
 
-def test_replacement_validates_before_publishing_and_preserves_dispatch():
-    calls = []
-    application = _application([_definition()], calls=calls)
-    original = application.list_tools()
-    with pytest.raises(ValueError, match="Duplicate"):
-        application.replace_tools([_definition("second"), _definition("second")])
-    assert application.list_tools() == original
-    application.replace_tools([_definition("second")])
-    asyncio.run(application.call_tool("second", {"text": "new"}))
-    assert calls[0][0] == "second"
-
-
-def test_inflight_dispatch_keeps_one_generation_metadata():
-    entered, release = asyncio.Event(), asyncio.Event()
-    seen = []
-
-    async def dispatch(name, arguments, source):
-        entered.set()
-        await release.wait()
-        seen.append(source["description"])
-        return [SimpleNamespace(text="done")]
-
-    application = McpApplication(
-        [_definition()],
-        dispatch=dispatch,
-        canonicalize=lambda name: name,
-        on_discovery_error=lambda message: None,
-    )
-
-    async def exercise():
-        task = asyncio.create_task(application.call_tool("echo", {"text": "old"}))
-        await entered.wait()
-        application.replace_tools([_definition(description="New description")])
-        release.set()
-        await task
-        assert seen == ["Echo text"]
-        assert application.list_tools()[0].description == "New description"
-
-    asyncio.run(exercise())
-
-
 @pytest.mark.parametrize("default", ["Path('build')", "object()"])
 def test_schema_worker_preserves_valid_siblings_and_wire_defaults(tmp_path, default):
     from booley.mcp.catalog_worker import run_schema_worker
-    from tests.mcp_tools.test_live_catalog import write_endpoint
+    from tests.mcp_tools.test_startup_catalog import write_endpoint
 
     path = write_endpoint(tmp_path, option="artifact")
     path.write_text(
@@ -245,22 +203,9 @@ def test_schema_worker_preserves_valid_siblings_and_wire_defaults(tmp_path, defa
         assert errors and "local_check" in errors[0]
 
 
-def test_replacement_logs_custom_schema_errors_without_retaining_startup_errors(caplog):
-    startup_errors = []
-    application = _application([_definition()], errors=startup_errors)
-    broken = _definition("broken", is_custom=True, schema={"type": "invalid"})
-    with caplog.at_level("WARNING"):
-        application.replace_tools([broken, _definition("valid")])
-    assert "INVALID CUSTOM MCP SCHEMA: broken" in caplog.text, (
-        "live catalog must log rejected custom schemas"
-    )
-    assert not startup_errors
-    assert [item.name for item in application.list_tools()] == ["valid"]
-
-
 def test_worker_failure_retains_bounded_importer_diagnostic(tmp_path):
     from booley.mcp.catalog_worker import run_schema_worker
-    from tests.mcp_tools.test_live_catalog import write_endpoint
+    from tests.mcp_tools.test_startup_catalog import write_endpoint
 
     path = write_endpoint(tmp_path)
     path.write_text("print('schema importer diagnostic', flush=True)\nraise SystemExit(7)\n")
@@ -270,43 +215,3 @@ def test_worker_failure_retains_bounded_importer_diagnostic(tmp_path):
         "worker failure must retain importer diagnostic"
     )
     assert "exited 7" in str(raised.value)
-
-
-@pytest.mark.parametrize("delay, error", [(8.25, RuntimeError), (0, ValueError)])
-def test_cancelled_schema_discovery_owns_worker_until_cleanup(monkeypatch, delay, error):
-    import threading
-
-    from booley.mcp import live_catalog
-
-    entered, release, reaped = (threading.Event() for _ in range(3))
-
-    def worker(paths, cancel):
-        entered.set()
-        assert cancel.wait(hang_guard_s())
-        assert release.wait(hang_guard_s())
-        reaped.set()
-        raise error("worker cleanup completed")
-
-    monkeypatch.setattr(live_catalog, "run_schema_worker", worker)
-
-    async def exercise():
-        # Cancellation must hit the schema worker thread itself; a running refresh cannot be
-        # cancelled at that point deterministically.
-        task = asyncio.create_task(live_catalog._async_schemas({}))
-        assert await asyncio.to_thread(entered.wait, hang_guard_s())
-        task.cancel()
-        try:
-            await asyncio.sleep(delay)
-            premature = delay > 0 and task.done()
-        finally:
-            release.set()
-        outcome = None
-        try:
-            await task
-        except (asyncio.CancelledError, RuntimeError, ValueError) as exc:
-            outcome = exc
-        assert not premature and isinstance(outcome, asyncio.CancelledError) and reaped.is_set(), (
-            "cancelled schema discovery must retain ownership until worker cleanup finishes"
-        )
-
-    asyncio.run(exercise())
