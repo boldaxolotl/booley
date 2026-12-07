@@ -94,7 +94,9 @@ def _merge_reports(*reports: DiagnosticReport) -> DiagnosticReport:
         offsets.append((offset, report))
         offset += len(report.findings)
     details = tuple(
-        replace(detail, after_finding=detail.after_finding + base)
+        replace(
+            detail, after_finding=detail.after_finding + base if detail.after_finding > 0 else 0
+        )
         for base, report in offsets
         for detail in report.details
     )
@@ -199,7 +201,6 @@ def inspect_image_runtime_marker(docker_exe: str | None, sandbox_image: str) -> 
         findings.warn(
             f"{sandbox_image} does not bake BOOLEY_CONTAINER=1 — {RUNTIME_MARKER_FIX}",
             check_id="sandbox.runtime-marker",
-            subject=sandbox_image,
         )
     return findings.report()
 
@@ -247,7 +248,7 @@ def read_docker_host_memory(
 
 def docker_image_exists(image: str, *, docker_exe: str | None = None) -> bool:
     """Return whether *image* is available locally."""
-    if image == DOCKER_IMAGE:
+    if image == DOCKER_IMAGE and docker_exe is None:
         return idk.image_exists(image)
     exe = docker_exe or shutil.which(_CONTAINER_CLI)
     if not exe:

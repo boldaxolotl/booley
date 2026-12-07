@@ -519,12 +519,7 @@ class _Reporter:
             elif finding.severity is Severity.SKIP:
                 self.skip_(finding.message)
             elif finding.severity is Severity.FAIL:
-                self.fail_(
-                    finding.message,
-                    finding.fix,
-                    check_id=finding.check_id,
-                    subject=finding.subject,
-                )
+                self.fail_(finding.message, finding.fix)
             elif finding.severity is Severity.WAIVED:
                 self.waived_(finding)
             else:
@@ -2238,24 +2233,20 @@ def _project_declares_verible_lint(project: ProjectAudit | None) -> bool:
 
 
 def _no_docker_skip_reason() -> str:
-    """Why the container checks are being skipped, in the reader's own terms.
+    """Why the container checks are being skipped inside the Sandbox.
 
     Reading "runtime or sandbox image not available" from *inside* the Session
     Runtime sounds like a fault (fpu F-19). It isn't: the sandbox deliberately
     has no nested Docker, and these checks probe the *host's* images — so say
     that, instead of a message written for the host case.
     """
-    from booley.runtime import runtime_context
-
-    if runtime_context.inside_session_runtime():
-        inside = (
-            "container checks not applicable in here - you are already inside the "
-            "Sandbox, which has no nested Docker"
-        )
-        if runtime_context.in_hand_written_sandbox():
-            return inside
-        return f"{inside}. Run `booley doctor` on the host to audit the sandbox images"
-    return "container checks skipped - no Docker/Podman runtime found on this host"
+    inside = (
+        "container checks not applicable in here - you are already inside the "
+        "Sandbox, which has no nested Docker"
+    )
+    if runtime_context.in_hand_written_sandbox():
+        return inside
+    return f"{inside}. Run `booley doctor` on the host to audit the sandbox images"
 
 
 def _check_current_runtime_web_isolation(_pass: Check, _fail: Fail) -> None:

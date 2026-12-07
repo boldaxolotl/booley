@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import os
 from collections import deque
 from pathlib import Path
 
 import pytest
 
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import Findings, Severity
+from booley.config.sandbox import project_image_name
 from booley.harness import doctor
 from booley.harness.setup import readiness
 from booley.runtime import images, session
@@ -152,6 +154,36 @@ def _assert_recovery_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     place(monkeypatch, RuntimeLocation.HOST)
 
 
+def _assert_runtime_marker_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    from booley.harness import host_doctor
+
+    runtime_report = host_doctor.inspect_host_runtime_location("docker", "booley-sandbox")
+    assert any(f.check_id == "session.agent-on-host" for f in runtime_report.findings)
+    assert any("bakes BOOLEY_CONTAINER=1" in f.message for f in runtime_report.findings)
+
+    with monkeypatch.context() as mp:
+        place(mp, RuntimeLocation.HOST, container_host=True)
+        override = host_doctor.inspect_host_runtime_location("docker", "booley-sandbox")
+        assert any(
+            f.severity is Severity.PASS and f.check_id == "sandbox.runtime-marker"
+            for f in override.findings
+        )
+
+    for payload in ("[]\n", "not-json\n"):
+        with monkeypatch.context() as mp:
+            docker_cli_answers(mp, payload)
+            missing = host_doctor.inspect_image_runtime_marker("docker", "booley-sandbox")
+            warns = [f for f in missing.findings if f.severity is Severity.WARN]
+            assert len(warns) == 1
+            assert warns[0].check_id == "sandbox.runtime-marker"
+            assert warns[0].subject is None
+
+    assert any(
+        f.severity is Severity.SKIP
+        for f in host_doctor.inspect_image_runtime_marker(None, "booley-sandbox").findings
+    )
+
+
 def test_host_doctor_prerequisites_recovery_runtime_and_issuance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -165,38 +197,38 @@ def test_host_doctor_prerequisites_recovery_runtime_and_issuance(
 
     prereqs = host_doctor.inspect_host_prerequisites(tmp_path)
     assert prereqs.docker_exe == "docker"
+    assert prereqs.report.health.clean
     assert any(f.severity is Severity.PASS for f in prereqs.report.findings)
 
     _assert_recovery_cases(tmp_path, monkeypatch)
+    _assert_runtime_marker_cases(monkeypatch)
 
-    runtime_report = host_doctor.inspect_host_runtime_location("docker", "booley-sandbox")
-    assert any(f.check_id == "session.agent-on-host" for f in runtime_report.findings)
-    assert any("bakes BOOLEY_CONTAINER=1" in f.message for f in runtime_report.findings)
-
-    docker_cli_answers(monkeypatch, "[]\n")
-    missing_marker = host_doctor.inspect_image_runtime_marker("docker", "booley-sandbox")
-    assert any(
-        f.severity is Severity.WARN and f.check_id == "sandbox.runtime-marker"
-        for f in missing_marker.findings
+    portability = host_doctor.inspect_host_worktree_portability(
+        project, "docker", "booley-sandbox"
     )
-    assert any(
-        f.severity is Severity.SKIP
-        for f in host_doctor.inspect_image_runtime_marker(None, "booley-sandbox").findings
-    )
+    assert portability.health.clean
+    assert any(f.severity is Severity.PASS for f in portability.findings)
 
-    assert host_doctor.inspect_host_worktree_portability(project, "docker", "booley-sandbox")
     req = host_doctor.HostSandboxIssuanceRequest(
         project=project,
         sandbox=project,
         docker_exe="docker",
-        image="booley-sandbox",
+        image=project_image_name(tmp_path),
         declared_provider=None,
         declared_clis=None,
         fpga_enabled=False,
     )
-    assert host_doctor.inspect_host_sandbox_issuance(req).findings
-    assert host_doctor.inspect_host_retained_resources(tmp_path, "docker").findings
-    assert host_doctor.inspect_host_t3_relay(tmp_path) is not None
+    issuance = host_doctor.inspect_host_sandbox_issuance(req)
+    assert issuance.health.clean
+    assert any(f.severity is Severity.PASS for f in issuance.findings)
+
+    retained = host_doctor.inspect_host_retained_resources(tmp_path, "docker")
+    assert retained.health.clean
+    assert any(f.severity is Severity.PASS for f in retained.findings)
+
+    relay = host_doctor.inspect_host_t3_relay(tmp_path)
+    assert relay.health.clean
+    assert any(f.severity is Severity.SKIP and "T3 Code" in f.message for f in relay.findings)
 
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
     handoff = host_doctor.inspect_host_gateway_handoff()
@@ -205,6 +237,30 @@ def test_host_doctor_prerequisites_recovery_runtime_and_issuance(
     assert any(
         f.severity is Severity.NOTE and "Claude Code" in f.message for f in sub_note.findings
     )
+
+
+def test_host_doctor_merge_reports_and_check_id_validation() -> None:
+    """_merge_reports shifts positive detail offsets without misattaching zero-offset details."""
+    from booley.harness import host_doctor
+
+    first = Findings()
+    first.pass_("first pass", check_id="sandbox.runtime-marker")
+    first.detail("after first")
+    second = Findings()
+    second.detail("leading detail")
+    second.pass_("second pass")
+    second.detail("after second")
+
+    merged = host_doctor._merge_reports(first.report(), second.report())
+    assert [f.message for f in merged.findings] == ["first pass", "second pass"]
+    assert [(d.after_finding, d.message) for d in merged.details] == [
+        (1, "after first"),
+        (0, "leading detail"),
+        (2, "after second"),
+    ]
+
+    with pytest.raises(ValueError, match="stable check ID"):
+        Findings().pass_("bad id", check_id="INVALID ID")
 
 
 def test_host_doctor_and_doctor_module_boundaries() -> None:
@@ -245,10 +301,17 @@ def test_host_doctor_and_doctor_module_boundaries() -> None:
     for name in _EXTRACTED_DOCTOR_NAMES:
         assert not hasattr(doctor, name), f"extracted host helper still on doctor: {name}"
 
-    doctor_src = (src_root / "harness" / "doctor.py").read_text(encoding="utf-8")
+    tree = ast.parse((src_root / "harness" / "doctor.py").read_text(encoding="utf-8"))
+    referenced = {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "host_doctor"
+    }
     for name in dir(host_doctor):
         if name.startswith(("inspect_host_", "inspect_sandbox_")):
-            assert f"host_doctor.{name}" in doctor_src, f"unused host_doctor producer: {name}"
+            assert name in referenced, f"unused host_doctor producer: {name}"
 
 
 @pytest.mark.parametrize(
@@ -261,9 +324,6 @@ def test_booley_doctor_dispatches_to_host_and_sandbox_producers_preserving_cli(
     location: RuntimeLocation,
 ) -> None:
     """booley doctor preserves section order, check IDs, and exit codes across venues."""
-    from booley.harness import host_doctor
-
-    assert callable(host_doctor.inspect_host_prerequisites)
     runtime_setup(
         tmp_path, monkeypatch, inside=location is RuntimeLocation.ISSUED_SANDBOX, sandbox=location
     )
