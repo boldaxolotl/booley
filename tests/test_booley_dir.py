@@ -661,16 +661,20 @@ def test_resolvers_refuse_symlinked_booley_dir_with_conversion_steps(
             resolve_booley_dir,
             resolve_checkout_booley_dir,
             resolve_authoritative_booley_dir,
-            booley_dir_for_init,
             BooleyPaths.from_ambient,
             BooleyPaths.for_checkout,
             BooleyPaths.for_authoritative_root,
-            BooleyPaths.for_init,
         ):
             reset_cache()
             with pytest.raises(BooleyLayoutError) as raised:
                 resolver(project)
             _assert_symlink_refusal(str(raised.value), entry, external)
+        assert (booley_dir_for_init(project), BooleyPaths.for_init(project)) == (
+            project.resolve() / ".booley",
+            BooleyPaths(
+                project.resolve(), project.resolve() / ".booley", project.resolve() / ".booley"
+            ),
+        )
 
     # Explicit host BOOLEY_DIR to a real directory still works, including inside a Git repo
     # with a symlinked .booley, and non-Project ~/.booley is ignored.
@@ -875,6 +879,39 @@ class TestBooleyPaths:
         write_config(bad, '[project]\ndir = "state"\n')
         with pytest.raises(BooleyLayoutError, match=r"\[project\]\.dir"):
             ctor(bad)
+
+        # Regular-file .booley is refused by authoritative resolution, while init keeps
+        # returning the prospective path for init's own layout check.
+        file_entry = wt / ".booley"
+        file_entry.write_bytes(b"not a dir\n")
+        if ctor_name == "for_authoritative_root":
+            with pytest.raises(BooleyLayoutError, match="unsafe Booley Directory"):
+                ctor(wt)
+        else:
+            assert ctor(wt) == BooleyPaths(
+                project_root=wt.resolve(),
+                checkout_dir=file_entry.resolve(),
+                common_dir=(main / ".booley").resolve(),
+            )
+            assert booley_dir_for_init(wt) == file_entry.resolve()
+        file_entry.unlink()
+
+        # Unreadable main/.booley falls back to checkout_dir instead of leaking PermissionError.
+        real_exists = Path.exists
+        marker = (main / ".booley").resolve()
+
+        def deny_main(path: Path) -> bool:
+            if path == marker:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_exists(path)
+
+        monkeypatch.setattr(Path, "exists", deny_main)
+        assert ctor(wt) == BooleyPaths(
+            project_root=wt.resolve(),
+            checkout_dir=(wt / ".booley").resolve(),
+            common_dir=(wt / ".booley").resolve(),
+        )
+        assert resolve_authoritative_booley_dir(wt) == (wt / ".booley").resolve()
 
     def test_legacy_resolvers_match_booley_paths_and_preserve_cache_semantics(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

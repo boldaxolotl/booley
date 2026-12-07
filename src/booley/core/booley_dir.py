@@ -133,11 +133,13 @@ def _authoritative_checkout_dir(project_root: Path) -> tuple[Path, Path]:
     return root, root / BOOLEY_DIR_NAME
 
 
-def _paths_from_selected(selected: Path, *, project_root: Path | None) -> BooleyPaths:
+def _paths_from_selected(
+    selected: Path, *, project_root: Path | None, validate_checkout: bool = True
+) -> BooleyPaths:
     return BooleyPaths(
         project_root=project_root,
         checkout_dir=selected,
-        common_dir=_main_booley_dir(selected) or selected,
+        common_dir=_main_booley_dir(selected, validate_checkout=validate_checkout) or selected,
     )
 
 
@@ -203,7 +205,10 @@ class BooleyPaths:
     @classmethod
     def for_init(cls, project_root: Path) -> BooleyPaths:
         """Bind the prospective checkout-local Booley Directory for full initialization."""
-        return cls.for_authoritative_root(project_root)
+        root = require_project_checkout(project_root)
+        reject_project_dir_config(root)
+        checkout_dir = root / BOOLEY_DIR_NAME
+        return _paths_from_selected(checkout_dir, project_root=root, validate_checkout=False)
 
     @property
     def checkout_runtime_dir(self) -> Path:
@@ -337,7 +342,7 @@ def _main_checkout_root(checkout: Path) -> Path | None:
     return common.parent
 
 
-def _main_booley_dir(selected: Path) -> Path | None:
+def _main_booley_dir(selected: Path, *, validate_checkout: bool = True) -> Path | None:
     """Map a selected Booley Directory to the Main one, or ``None`` to keep it.
 
     ``None`` means the selection already is main or the Git topology cannot be
@@ -355,9 +360,13 @@ def _main_booley_dir(selected: Path) -> Path | None:
     main_root = _main_checkout_root(checkout)
     if main_root is None or main_root.resolve() == resolved_checkout:
         return None
-    _authoritative_checkout_dir(checkout)
-    main = _authoritative_checkout_dir(main_root)[1]
-    if main.resolve() == directory or not main.is_dir():
+    if validate_checkout:
+        _authoritative_checkout_dir(checkout)
+    try:
+        main = _authoritative_checkout_dir(main_root)[1]
+        if main.resolve() == directory or not main.is_dir():
+            return None
+    except OSError:
         return None
     return main
 
