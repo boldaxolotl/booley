@@ -1083,7 +1083,7 @@ def _assert_invalid_identities_refused(store: Any, work_item_id: str) -> None:
 
 
 def test_bundle_store_manifest_free_root_lock_and_attempt_layout(tmp_path: Path) -> None:
-    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore, require_safe_parents
 
     target_dir = tmp_path / "targets" / "sim_counter"
     record_root = target_dir / "record"
@@ -1121,12 +1121,53 @@ def test_bundle_store_manifest_free_root_lock_and_attempt_layout(tmp_path: Path)
     _assert_pre_sim_sidecars_without_manifest(store, attempt_dir, attempt_id)
     _assert_invalid_identities_refused(store, work_item_id)
 
+    with pytest.raises(SimulationRecordIntegrityError, match="escapes store"):
+        require_safe_parents(record_root / ".." / "escape", record_root)
+    with pytest.raises(SimulationRecordIntegrityError, match="escapes store"):
+        store.publish_pre_sim_evidence(record_root / ".." / "escape", 1, b"{}")
+
+
+def test_bundle_store_refuses_symlinked_paths(tmp_path: Path) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore, attempt_directories
+
     real_parent = tmp_path / "real-parent"
     real_parent.mkdir()
     link_parent = tmp_path / "link-parent"
     symlink_or_skip(link_parent, real_parent, target_is_directory=True)
     with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
         SimulatorBundleStore(link_parent / "record").ensure_root()
+
+    dangling_attempts = tmp_path / "dangling-attempts"
+    symlink_or_skip(dangling_attempts, tmp_path / "missing-target", target_is_directory=True)
+    with pytest.raises(SimulationRecordIntegrityError, match="invalid attempts directory"):
+        attempt_directories(dangling_attempts)
+
+    variant_id = "variant:" + "a" * 64
+    link_root = tmp_path / "link-variants" / "record"
+    link_store = SimulatorBundleStore(link_root)
+    link_store.ensure_root()
+    symlink_or_skip(link_root / "build-variants", real_parent, target_is_directory=True)
+    with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
+        link_store.recover_shared_build(variant_id, 1)
+
+    dangling_store = SimulatorBundleStore(tmp_path / "dangling-files" / "record")
+    dangling_store.ensure_root()
+    _, attempt_dir = dangling_store.allocate_build_attempt_directory(variant_id, "attempt-1")
+    symlink_or_skip(attempt_dir / "build-attempt.json", tmp_path / "missing-attempt.json")
+    with pytest.raises(SimulationRecordIntegrityError):
+        dangling_store.recover_shared_build(variant_id, 1)
+
+    src_dangling = tmp_path / "src-dangling"
+    src_dangling.mkdir()
+    completed = _completed(src_dangling)
+    attempt_raw = (completed.build_dir / "build-attempt.json").read_bytes()
+    dangling_result_store = SimulatorBundleStore(tmp_path / "dangling-result" / "record")
+    dangling_result_store.ensure_root()
+    _, res_dir = dangling_result_store.allocate_build_attempt_directory(variant_id, "attempt-2")
+    dangling_result_store.publish_build_attempt(res_dir, decode_bundle_build_attempt(attempt_raw))
+    symlink_or_skip(res_dir / "build-result.json", tmp_path / "missing-result.json")
+    with pytest.raises(SimulationRecordIntegrityError):
+        dangling_result_store.recover_shared_build(variant_id, 1)
 
 
 def _copy_ready_build_into_bundle_store(
@@ -1203,6 +1244,48 @@ def _assert_non_ready_and_escaping_shared_builds(
             esc_store.recover_shared_build(variant_id, 1)
 
 
+def _assert_large_bundle_and_invalid_state_recovery(
+    tmp_path: Path,
+    source_build_dir: Path,
+    result_json: dict[str, Any],
+    variant_id: str,
+    attempt_id: str,
+) -> None:
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+    from booley.flows.sim.record.codec import RECORD_MAX_BYTES
+    from booley.flows.sim.record.model import SimulatorBundle
+
+    bad_state_store = SimulatorBundleStore(tmp_path / "bad-state" / "record")
+    bad_state_store.ensure_root()
+    bad_dir, bad_result = _copy_ready_build_into_bundle_store(
+        source_build_dir, bad_state_store, variant_id, attempt_id
+    )
+    bad_result["state"] = "corrupt"
+    (bad_dir / "build-result.json").write_bytes(canonical_json_bytes(bad_result))
+    with pytest.raises(SimulationRecordIntegrityError, match="unexpected shared build state"):
+        bad_state_store.recover_shared_build(variant_id, 1)
+
+    large_store = SimulatorBundleStore(tmp_path / "large-bundle" / "record")
+    large_store.ensure_root()
+    _, large_dir = large_store.allocate_build_attempt_directory(variant_id, attempt_id)
+    large_store.publish_build_attempt(
+        large_dir,
+        decode_bundle_build_attempt((source_build_dir / "build-attempt.json").read_bytes()),
+    )
+    (large_dir / "evidence").mkdir(exist_ok=True)
+    (large_dir / "evidence" / "build-execution.json").write_bytes(
+        (source_build_dir / "evidence" / "build-execution.json").read_bytes()
+    )
+    bundle_dict = json.loads((source_build_dir / "evidence/bundle.json").read_bytes())
+    bundle_dict["padding"] = "x" * (RECORD_MAX_BYTES + 1024)
+    large_store.publish_bundle_manifest(large_dir, SimulatorBundle(bundle_dict))
+    large_store.publish_build_result(
+        large_dir, decode_bundle_build_result(canonical_json_bytes(result_json))
+    )
+    recovered = large_store.recover_shared_build(variant_id, 1)
+    assert recovered is not None and recovered.bundle is not None
+
+
 def test_bundle_store_shared_build_persistence_and_recovery_without_manifest(
     tmp_path: Path,
 ) -> None:
@@ -1234,4 +1317,7 @@ def test_bundle_store_shared_build_persistence_and_recovery_without_manifest(
     assert store.recover_shared_build(variant_id, 99) is None
     _assert_non_ready_and_escaping_shared_builds(
         tmp_path, completed.build_dir, directory, result_json, variant_id, attempt_id
+    )
+    _assert_large_bundle_and_invalid_state_recovery(
+        tmp_path, completed.build_dir, result_json, variant_id, attempt_id
     )

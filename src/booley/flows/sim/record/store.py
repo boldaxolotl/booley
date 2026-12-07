@@ -205,7 +205,7 @@ class SimulationRecordStore:
 
     def latest_attempt(self, work_item_id: str) -> SimulationAttempt | None:
         """Load the final validated attempt for an interrupted work item."""
-        attempts = self._attempt_directories(self.work_item_directory(work_item_id) / "attempts")
+        attempts = attempt_directories(self.work_item_directory(work_item_id) / "attempts")
         if not attempts or not (attempts[-1] / "attempt.json").exists():
             return None
         return decode_simulation_attempt(
@@ -232,17 +232,13 @@ class SimulationRecordStore:
         """Read contained immutable sidecars in their ordinal order."""
         return self.bundle_store.pre_sim_references(directory)
 
-    @staticmethod
-    def _pre_sim_paths(directory: Path) -> list[Path]:
-        return pre_sim_paths(directory)
-
     @reads_simulation_record_documents
     def _attempt_firings(self, directory: Path, terminal: bool) -> tuple[PreSimFiring, ...]:
         """Parse one attempt's sidecars."""
         if not (directory / "attempt.json").exists():
             return ()
         firings: list[PreSimFiring] = []
-        for ordinal, path in enumerate(self._pre_sim_paths(directory), start=1):
+        for ordinal, path in enumerate(pre_sim_paths(directory), start=1):
             raw = self._read(path, limit=MANIFEST_MAX_BYTES)
             firing = PreSimFiring(self.manifest_path, path, decode_pre_sim_firing(raw), terminal)
             if firing.document["ordinal"] != ordinal or path.name != f"{ordinal:04d}.json":
@@ -258,7 +254,7 @@ class SimulationRecordStore:
         firings: list[PreSimFiring] = []
         for item, recovered in zip(items, recovery.items, strict=True):
             work_item_dir = self.bundle_store.work_item_directory(cast(str, item["work_item_id"]))
-            directories = self._attempt_directories(work_item_dir / "attempts")
+            directories = attempt_directories(work_item_dir / "attempts")
             for directory in directories:
                 # The scan proved a result binds the final attempt, so only it is terminal.
                 terminal = recovered.result is not None and directory == directories[-1]
@@ -295,7 +291,7 @@ class SimulationRecordStore:
         work_item_id = cast(str, work_item["work_item_id"])
         directory = self.bundle_store.work_item_directory(work_item_id)
         attempts_root = directory / "attempts"
-        attempts = self._attempt_directories(attempts_root)
+        attempts = attempt_directories(attempts_root)
         decoded_attempts: list[SimulationAttempt] = []
         for ordinal, attempt_directory in enumerate(attempts, start=1):
             self._refuse_previous_snapshot(attempt_directory)
@@ -365,10 +361,6 @@ class SimulationRecordStore:
                 "result does not bind the final published attempt"
             )
         return result
-
-    @staticmethod
-    def _attempt_directories(root: Path) -> tuple[Path, ...]:
-        return attempt_directories(root)
 
     def regenerate_summary(
         self, manifest: SimulationRecordManifest | None = None, manifest_sha256: str | None = None

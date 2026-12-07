@@ -40,7 +40,7 @@ from .codec import (
 from .model import BundleBuildAttempt, BundleBuildResult, SimulationRecordDocument, SimulatorBundle
 from .pre_sim_evidence import pre_sim_reference
 
-BUNDLE_MANIFEST_PATH = "evidence/bundle.json"
+_BUNDLE_MANIFEST_PATH = "evidence/bundle.json"
 
 _T = TypeVar("_T", bound=SimulationRecordDocument)
 _HEX16 = re.compile(r"[0-9a-f]{16}")
@@ -62,11 +62,14 @@ class SharedBuildRecovery:
 
 def require_safe_parents(path: Path, root: Path) -> None:
     """Ensure *path* stays within *root* and crosses no symlink or report link."""
+    absolute = path.absolute()
+    root_absolute = root.absolute()
+    if ".." in absolute.parts or ".." in root_absolute.parts:
+        raise SimulationRecordIntegrityError(f"record path escapes store: {path}")
     try:
-        path.absolute().relative_to(root.absolute())
+        Path(os.path.normcase(absolute)).relative_to(Path(os.path.normcase(root_absolute)))
     except ValueError as exc:
         raise SimulationRecordIntegrityError(f"record path escapes store: {path}") from exc
-    absolute = path.absolute()
     current = Path(absolute.anchor)
     for component in absolute.parts[1:]:
         current /= component
@@ -81,7 +84,7 @@ def create_immutable(path: Path, raw: bytes) -> None:
     atomic_replace_bytes(path, raw, durability=Durability.NONE)
 
 
-def discard_staged_temp_files(root: Path, *, summary_dir: Path | None = None) -> None:
+def _discard_staged_temp_files(root: Path, *, summary_dir: Path | None = None) -> None:
     """Remove leftover staged temporary files under *root*."""
     summary_parent = root if summary_dir is None else summary_dir
     for staged in root.rglob(".*.tmp"):
@@ -105,9 +108,11 @@ def read_record_bytes(path: Path, *, limit: int) -> bytes:
 
 def attempt_directories(root: Path) -> tuple[Path, ...]:
     """Enumerate and validate sequential numbered attempt directories under *root*."""
+    if is_report_link(root):
+        raise SimulationRecordIntegrityError(f"invalid attempts directory: {root}")
     if not root.exists():
         return ()
-    if is_report_link(root) or not root.is_dir():
+    if not root.is_dir():
         raise SimulationRecordIntegrityError(f"invalid attempts directory: {root}")
     children = sorted(root.iterdir(), key=lambda item: item.name)
     for ordinal, child in enumerate(children, start=1):
@@ -154,7 +159,6 @@ def _work_item_directory_name(work_item_id: str) -> str:
         )
     if _HEX16.fullmatch(digest) is None:
         raise SimulationRecordIntegrityError(f"invalid work item identity {work_item_id!r}")
-    validate_relative_path(name)
     return name
 
 
@@ -199,7 +203,7 @@ class SimulatorBundleStore:
         require_safe_parents(path, self.root)
         with path.open("a+", encoding="utf-8") as stream, nonblocking_file_lock(stream):
             discard_staged_files(self.root.parent)
-            discard_staged_temp_files(self.root.parent, summary_dir=self.root)
+            _discard_staged_temp_files(self.root.parent, summary_dir=self.root)
             yield
 
     def work_item_directory(self, work_item_id: str) -> Path:
@@ -222,7 +226,7 @@ class SimulatorBundleStore:
         make_directories(attempts)
         existing = attempt_directories(attempts)
         ordinal = len(existing) + 1
-        if ordinal > 10_000:
+        if ordinal > 9_999:
             raise SimulationRecordIntegrityError(ceiling_message)
         name = f"{ordinal:04d}-{entry_id}"
         validate_relative_path(name)
@@ -261,7 +265,7 @@ class SimulatorBundleStore:
 
     def publish_bundle_manifest(self, directory: Path, bundle: SimulatorBundle) -> Path:
         """Publish ``evidence/bundle.json`` immutably under *directory*."""
-        return self._publish(directory / BUNDLE_MANIFEST_PATH, bundle, encode_simulator_bundle)
+        return self._publish(directory / _BUNDLE_MANIFEST_PATH, bundle, encode_simulator_bundle)
 
     def publish_build_result(self, directory: Path, result: BundleBuildResult) -> Path:
         """Publish ``build-result.json`` immutably under *directory*."""
@@ -273,7 +277,9 @@ class SimulatorBundleStore:
     ) -> SharedBuildRecovery | None:
         """Return the one settled build of this invocation, if its records state one."""
         digest = _variant_digest(build_variant_id)
-        attempts = attempt_directories(self.root / "build-variants" / digest / "attempts")
+        attempts_root = self.root / "build-variants" / digest / "attempts"
+        require_safe_parents(attempts_root, self.root)
+        attempts = attempt_directories(attempts_root)
         recovered: list[SharedBuildRecovery] = []
         for directory in attempts:
             candidate = self._recover_shared_attempt(directory, producer_invocation_id)
@@ -289,21 +295,24 @@ class SimulatorBundleStore:
         self, directory: Path, invocation_id: int
     ) -> SharedBuildRecovery | None:
         attempt_path = directory / "build-attempt.json"
-        if not attempt_path.exists():
+        if not attempt_path.exists() and not is_report_link(attempt_path):
             return None
         attempt = decode_bundle_build_attempt(
             read_record_bytes(attempt_path, limit=RECORD_MAX_BYTES)
         )
         result_path = directory / "build-result.json"
-        if not result_path.exists():
+        if not result_path.exists() and not is_report_link(result_path):
             return None
         result = decode_bundle_build_result(read_record_bytes(result_path, limit=RECORD_MAX_BYTES))
         if attempt.document["producer_invocation_id"] != invocation_id:
             return None
-        if result.document["state"] == "infrastructure_error":
+        state = result.document["state"]
+        if state == "infrastructure_error":
             return None
-        if result.document["state"] == "design_failure":
+        if state == "design_failure":
             return SharedBuildRecovery(directory, attempt, result, None, None)
+        if state != "ready":
+            raise SimulationRecordIntegrityError(f"unexpected shared build state {state!r}")
         return SharedBuildRecovery(
             directory,
             attempt,
@@ -317,7 +326,7 @@ class SimulatorBundleStore:
         relative = validate_relative_path(binding["manifest_path"])
         path = directory / relative
         require_safe_parents(path, directory)
-        return decode_simulator_bundle(read_record_bytes(path, limit=RECORD_MAX_BYTES))
+        return decode_simulator_bundle(read_record_bytes(path, limit=MANIFEST_MAX_BYTES))
 
     def publish_pre_sim_evidence(
         self,
@@ -351,12 +360,10 @@ class SimulatorBundleStore:
 
 
 __all__ = [
-    "BUNDLE_MANIFEST_PATH",
     "SharedBuildRecovery",
     "SimulatorBundleStore",
     "attempt_directories",
     "create_immutable",
-    "discard_staged_temp_files",
     "pre_sim_paths",
     "read_record_bytes",
     "require_safe_parents",
