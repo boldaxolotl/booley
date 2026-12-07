@@ -352,7 +352,10 @@ def _memory_bytes(value: str) -> int | None:
 
 
 def _exact_int(value: object) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
+    try:
+        return boundary.require_int(value)
+    except boundary.BoundaryError:
+        return None
 
 
 def _canonical_bind_source(raw: object) -> str | None:

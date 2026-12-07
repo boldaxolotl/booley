@@ -547,7 +547,13 @@ class TestContainerMatchesSandboxSpec:
                 lambda s: s["HostConfig"].__setitem__("Memory", 0.0),
                 {},
             ),
+            (
+                {"memory": "", "memory_swap": ""},
+                lambda s: s["HostConfig"].__setitem__("Memory", "0"),
+                {},
+            ),
             ({}, lambda s: s["HostConfig"].__setitem__("PidsLimit", True), {}),
+            ({}, lambda s: s["HostConfig"].__setitem__("PidsLimit", "2048"), {}),
             ({}, lambda s: s["HostConfig"].__setitem__("MemorySwap", 1024), {}),
             (
                 {"memory": "8g", "memory_swap": "bad"},
