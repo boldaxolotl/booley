@@ -31,8 +31,9 @@ read-only, and delegating it would loosen the hardening.
 
 - Every Job that runs EDA tools in the Sandbox needs a Memory Reservation:
   sim (including coverage), synth, fpga, lint and Custom Flows. Specialists
-  and the Mutation Flow's coordinating Job are admitted by memory too, as
-  companion claims (below). No count cap remains: the light Job Class is
+  take ordinary fixed per-call reservations, and the Mutation Flow's
+  coordinating Job holds a `0 MiB` ordinary claim (below). No count cap
+  remains: the light Job Class is
   gone, and the Job queue has no limit. A waiting claim reserves no memory,
   so a long queue costs little, and a cap would refuse work already admitted
   (requeues, measurement children).
@@ -138,13 +139,19 @@ read-only, and delegating it would loosen the hardening.
 - A queued Job tells its caller the memory it needs, the memory free, its
   queue position and the running Jobs holding the most memory. It promises no
   start time, because wall-clock estimates can be off by large factors.
-- Companion claims (Specialists, a mutation coordinator) never keep another
-  claim waiting on them alone, and a companion that does not fit is not the
-  front. A Specialist's reservation is its own measured peak or a default
-  based on the agent CLI's measured footprint; the coordinator reserves
-  nothing, so it never changes how many Specialists fit. Companions may starve
-  while ordinary claims keep arriving; ordinary claims come first. A
-  companion is never run alone and never requeued.
+- Specialists hold ordinary Memory Reservations equal to a fixed per-call
+  constant (`512 MiB`) times their concurrent Agent CLI call count (derived
+  before admission by the same guide-grouping helper that bounds Reviewer's
+  executor). Specialists neither read nor write Resource History. When a
+  Specialist's fixed reservation exceeds the Memory Budget or the budget is
+  unavailable, it runs alone with a warning like any other Job. Reserving
+  Specialists count uniformly as reserving holders in queue ordering,
+  `run_alone` exclusion, and EDA core division; Specialists themselves compute
+  no EDA thread count because they run no EDA tools.
+- The Mutation Flow's coordinating Job holds a `0 MiB` ordinary claim
+  (`claim.reserves` is false): it reserves nothing, does not block `run_alone`
+  or ordinary Jobs, is excluded from EDA core division, reports `queued` when
+  its work item waits with no holding work item, and is never requeued.
 
 ### Out-of-memory guard
 
@@ -202,9 +209,9 @@ read-only, and delegating it would loosen the hardening.
 - A requeue reruns the smallest unit the kill took. A Pre-Sim Command's kill
   is its attempt's, as its simulator's would be: a Simulation Record work
   item's requeues only that item. A mutation campaign's coordinator holds a
-  companion claim, so each Mutant build and simulation, which holds a claim of
-  its own, is the unit: a kill at the Sandbox's limit runs it once more,
-  alone. A second kill, or a host kill, makes that Mutant inconclusive (or
+  `0 MiB` ordinary claim, so each Mutant build and simulation, which holds a
+  claim of its own, is the unit: a kill at the Sandbox's limit runs it once
+  more, alone. A second kill, or a host kill, makes that Mutant inconclusive (or
   fails the baseline), and its reason names the kill.
 
 ### Simulation Records

@@ -36,7 +36,7 @@ from typing import Any, TypeVar
 
 from booley.flows.target_test_plan import TargetTestPlan, batch_test_runs
 from booley.flows.test_runs import TestRun
-from booley.runtime.resource_history import HistoryKey, history_key, specialist_name
+from booley.runtime.resource_history import HistoryKey, history_key
 
 #: Headroom over the largest value seen (ADR 0087); also the memory margin
 #: without a swap allowance.
@@ -293,8 +293,8 @@ class _Maxima:
         self._project: dict[str, float] = {}
         for record in records:
             raw = value_of(record)
-            # Unmeasured says nothing; a Specialist's run is no Target's.
-            if raw is None or specialist_name(record) is not None:
+            # Unmeasured says nothing.
+            if raw is None:
                 continue
             value = float(raw)
             key = history_key(record)
@@ -360,20 +360,3 @@ class ResourceEstimator:
         return PhaseEstimate(
             key, self._memory.estimate(key, stand_in), self._wall.estimate(key, stand_in), stand_in
         )
-
-
-def specialist_memory_mb(
-    records: Iterable[dict[str, Any]], name: str, *, margin: float = ESTIMATE_MARGIN
-) -> float | None:
-    """The reservation in MiB a Specialist's own history asks for, or ``None``.
-
-    The largest measured peak among the records of Specialist *name* (resident
-    plus swap), times *margin*, as a Flow phase's estimate does. ``None`` when
-    the history holds no measured peak for it.
-    """
-    peaks = [
-        float(value)
-        for record in records
-        if specialist_name(record) == name and (value := _memory_mb(record)) is not None
-    ]
-    return max(peaks) * margin if peaks else None

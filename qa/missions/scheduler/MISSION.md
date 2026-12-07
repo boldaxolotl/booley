@@ -179,23 +179,24 @@ Try:
 Look for: items running under the Flow's claim after the build, more items in
 parallel than fit, a Record that stalls with free budget.
 
-### 8. sched-companions — Specialists admitted by memory (~20 min)
-Intent: a Specialist waits for memory like a Flow but never holds a Flow back,
-as ADR 0087 "companion claims" says.
+### 8. sched-specialists — Specialists admitted by fixed memory (~20 min)
+Intent: a Specialist reserves a fixed per-call amount as an ordinary claim,
+participates in ordinary queue ordering, and stays out of Resource History,
+as ADR 0087 says.
 Try:
 - With the budget free: `booley specialist reviewer --category rtl --focus
   bugs --scope src/ecc/rtl/ecc_adder.sv` with a short `--timeout`. Its claim
-  in `memory/` is marked `companion`; `booley resources` then shows one
-  Specialist line after the Targets, and no Target's figures change.
+  reserves `512 MiB` per concurrent guide call (`1024 MiB` for a two-guide
+  review) as an ordinary claim; `booley resources` lists only Target rows and
+  no Target's figures change.
 - `small-budget` that fits `sim_caliptra`'s build and little else: start
   `sim_caliptra` with a forced rebuild, then the Specialist. It waits with a
   queue reason and starts when the build's reservation shrinks or ends.
-- A run-alone Job (a `mem_hog` with its history deleted) submitted while only
-  the Specialist holds starts at once; a Flow that fits submitted behind a
-  waiting Specialist that does not fit starts without waiting for it.
-Look for: a Specialist that starts over the budget, a Flow held back by a
-Specialist, a Specialist requeued or run alone, Specialist runs changing a
-Target's history.
+- A run-alone Job (a `mem_hog` with its history deleted) submitted while the
+  Specialist holds waits until the Specialist releases; a Specialist whose
+  fixed reservation exceeds the budget runs alone with a warning.
+Look for: a Specialist that starts over the budget, a Specialist reading or
+writing Resource History, or a run-alone Job bypassing a holding Specialist.
 
 ### 9. sched-threads — Build threads follow cores and running Jobs (~25 min)
 Intent: Verilator's build parallelism is the Job's share of the cores.

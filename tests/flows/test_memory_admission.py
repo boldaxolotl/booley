@@ -534,93 +534,59 @@ def test_job_thread_count_prefers_the_admission_then_the_inherited_environment(
         admission.job_thread_count()
 
 
-def _specialist_record(name: str, peak_mib: float | None) -> dict[str, Any]:
-    """A Specialist's history record: the Target key fields plus the Specialist's name."""
-    record = _record("", f"specialist:{name}", 0.0)
-    record["key"]["specialist"] = name
-    record["peak_memory_mb"] = peak_mib
-    return record
+def test_specialist_claim_reserves_fixed_constant_per_concurrent_call() -> None:
+    """Specialists reserve fixed 512 MiB per concurrent call; over/missing budget runs alone (AC2)."""
+    single = admission.plan_specialist_claim(1, 2048.0)
+    assert single.claim == job_slots.MemoryClaim(budget_mb=2048.0, reservation_mb=512.0)
+    assert not hasattr(single.claim, "companion")
+    assert single.warning is None and single.phases == () and not single.unsized
 
+    multi = admission.plan_specialist_claim(2, 2048.0)
+    assert multi.claim == job_slots.MemoryClaim(budget_mb=2048.0, reservation_mb=1024.0)
+    assert multi.warning is None
 
-def test_specialist_claim_reserves_its_own_history() -> None:
-    records = [
-        _specialist_record("reviewer", 300),
-        _specialist_record("reviewer", 346),
-        _specialist_record("reviewer", None),  # an unmeasured run says nothing
-        _specialist_record("coverage_analyst", 900),
-        _record("a", "synth", 2000),
-    ]
+    over = admission.plan_specialist_claim(2, 1000.0)
+    assert over.claim == job_slots.MemoryClaim(budget_mb=1000.0, run_alone=True)
+    assert over.warning is not None and "1024 MiB" in over.warning and "1000 MiB" in over.warning
+    assert not over.unsized
 
-    plan = admission.plan_specialist_claim("reviewer", records, BUDGET_MIB)
+    missing = admission.plan_specialist_claim(1, None, "no cgroup")
+    assert missing.claim == job_slots.MemoryClaim(budget_mb=0.0, run_alone=True)
+    assert missing.warning is not None and "no cgroup" in missing.warning
+    assert not missing.unsized
 
-    # 346 MiB x the estimator's 1.25 margin.
-    assert plan.claim == job_slots.MemoryClaim(
-        budget_mb=BUDGET_MIB, reservation_mb=432.5, companion=True
-    )
-    assert plan.warning is None and plan.phases == ()
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="concurrent_calls"):
+            admission.plan_specialist_claim(bad, 2048.0)
 
-
-def test_specialist_claim_without_history_reserves_the_default() -> None:
-    # The largest peak measured in #4067 (362 MiB), with the estimate margin.
-    records = [_specialist_record("reviewer", None), _record("a", "synth", 900)]
-    for name, history in (("reviewer", records), ("coverage_analyst", [])):
-        plan = admission.plan_specialist_claim(name, history, 4000.0)
-        assert plan.claim == job_slots.MemoryClaim(
-            budget_mb=4000.0, reservation_mb=452.5, companion=True
+    for budget_mib in (None, 0.0, 1000.0):
+        coordinator = admission.plan_coordinator_claim(budget_mib).claim
+        assert coordinator == job_slots.MemoryClaim(
+            budget_mb=budget_mib or 0.0, reservation_mb=0.0
         )
 
 
 @pytest.mark.parametrize(
-    ("swap_mib", "synth_mib", "specialist_mib"),
-    [pytest.param(4096, 1100.0, 440.0, id="swap"), pytest.param(0, 1250.0, 500.0, id="no-swap")],
+    ("swap_mib", "synth_mib"),
+    [pytest.param(4096, 1100.0, id="swap"), pytest.param(0, 1250.0, id="no-swap")],
 )
 def test_estimate_margin_follows_the_sandbox_swap_allowance(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    swap_mib: int,
-    synth_mib: float,
-    specialist_mib: float,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap_mib: int, synth_mib: float
 ) -> None:
     pin_budget(monkeypatch, 8000, swap_mib=swap_mib)
     booley_dir = _booley_dir(tmp_path)
-    specialist = _specialist_record("reviewer", 346)
-    specialist["peak_memory_with_swap_mb"] = 400.0  # swapped 54 MiB out
-    records = [*_history(("a", 1000)), _record("", "sim_build", 1000), specialist]
+    records = [*_history(("a", 1000)), _record("", "sim_build", 1000)]
     _write_history(booley_dir, {"$schema": SCHEMA, "records": records})
 
     assert _measure(booley_dir, _synth("a")).claim.reservation_mb == pytest.approx(synth_mib)
     sized = admission.MemorySizing(booley_dir).plan_work_item(JobRequest("synth", "a"), build=True)
     assert sized.claim.reservation_mb == pytest.approx(synth_mib)
-    specialist_claim = admission.measure_specialist_claim(booley_dir, "reviewer").claim
-    assert specialist_claim.reservation_mb == pytest.approx(specialist_mib)
+    # Specialists use a fixed per-call reservation, unaffected by swap margin or history.
+    specialist_claim = admission.measure_specialist_claim().claim
+    assert specialist_claim.reservation_mb == pytest.approx(512.0)
 
 
-def test_specialist_and_coordinator_claims_stay_bounded() -> None:
-    huge = [_specialist_record("reviewer", 4000)]
-    # (records, budget MiB, claim budget, reservation)
-    cases: list[tuple[list[dict[str, Any]], float | None, float, float]] = [
-        ([], None, 452.5, 452.5),  # budget unreadable
-        (huge, None, 452.5, 452.5),  # unreadable budget ignores history
-        (huge, 4000.0, 4000.0, 452.5),  # estimate over budget
-        ([], 452.5, 452.5, 226.25),  # budget equal to the default
-        ([], 300.0, 300.0, 150.0),  # budget below the default
-        ([_specialist_record("reviewer", 200)], 300.0, 300.0, 150.0),  # history capped
-        ([], 0.0, 0.0, 0.0),  # budget zero
-    ]
-    for records, budget_mib, claim_budget, reservation in cases:
-        claim = admission.plan_specialist_claim("reviewer", records, budget_mib).claim
-
-        assert (claim.budget_mb, claim.reservation_mb) == (claim_budget, reservation)
-        assert claim.companion and not claim.run_alone
-        if budget_mib:
-            assert claim.reservation_mb is not None and claim.reservation_mb < budget_mib
-        coordinator = admission.plan_coordinator_claim(budget_mib).claim
-        assert coordinator == job_slots.MemoryClaim(
-            budget_mb=budget_mib or 0.0, reservation_mb=0.0, companion=True
-        )
-
-
-def test_job_threads_leave_companion_holders_out(slots: tuple[FakeWorld, Any]) -> None:
+def test_job_threads_leave_zero_mib_coordinator_holders_out(slots: tuple[FakeWorld, Any]) -> None:
     world, store = slots
     records = _history(("a", 40), ("b", 40))
     tokens = [
@@ -629,12 +595,19 @@ def test_job_threads_leave_companion_holders_out(slots: tuple[FakeWorld, Any]) -
     ]
     for index in range(2):
         spawn(world, 201 + index)
-        claim = admission.plan_specialist_claim("reviewer", [], BUDGET_MIB).claim
+        claim = admission.plan_coordinator_claim(BUDGET_MIB).claim
         tokens.append(store.submit(job_slots.CLASS_MEMORY, pid=201 + index, memory=claim))
     assert [store.refresh(token).state for token in tokens] == [HOLDING] * 4
 
-    # Two Flow claims and two Specialists over 8 cores: only the Flows divide them.
+    # Two reserving Flow claims and two 0 MiB coordinators over 8 cores: only reserving holders divide them.
     assert admission.job_threads_at_start(store, 8) == 4
+
+    # A reserving Specialist counts uniformly as an ordinary reserving holder.
+    spawn(world, 203)
+    spec_claim = admission.plan_specialist_claim(1, BUDGET_MIB).claim
+    spec_token = store.submit(job_slots.CLASS_MEMORY, pid=203, memory=spec_claim)
+    assert store.refresh(spec_token).state == HOLDING
+    assert admission.job_threads_at_start(store, 9) == 3
 
 
 def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(

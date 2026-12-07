@@ -383,7 +383,10 @@ def _acquire_memory_reservation(
     seats = required_seats(endpoint._licensed_tools(), config)
     store = job_slots.SlotStore(root)
     requests = None if prepared is None else prepared.invocation.job_requests()
-    planned = PlannedClaim(lambda: endpoint._memory_admission_plan(project, requests), project)
+    planned = PlannedClaim(
+        lambda: endpoint._memory_admission_plan(project, requests),
+        project if endpoint.uses_resource_history else None,
+    )
     if requeued:
         _refuse_waiting_behind_own_claim(endpoint, store)
         planned = planned.alone()
@@ -404,8 +407,9 @@ def _acquire_memory_reservation(
         replan=planned.replan,
     )
     plan = planned.plan  # planned again while it waited, unless it was sized at once
-    if claim.companion:
-        # A Specialist or coordinator fixes no thread count and shrinks no Flow's share.
+    if endpoint.endpoint_kind == "specialist" or not claim.reserves:
+        # Specialists and 0 MiB coordinators run no EDA tools under their own claim,
+        # so they need no fixed_job_threads value and skip the extra store.snapshot() call.
         return _Claim(store, token, plan, None, MemorySizing(project))
     try:
         threads = job_threads_at_start(store, available_cpu_count())

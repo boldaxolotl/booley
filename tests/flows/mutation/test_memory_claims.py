@@ -78,12 +78,12 @@ class _Managed:
 
     def context(self, job: job_slots.JobLabel | None = None) -> AdmissionContext:
         pid = os.getpid()
-        # The coordinating Job: a memory-class companion claim that reserves nothing.
+        # The coordinating Job: a memory-class 0 MiB ordinary claim.
         coordinator = self.store.acquire(
             job_slots.CLASS_MEMORY,
             pid=pid,
             argv=proc_cmdline(pid) or [],
-            memory=job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=0.0, companion=True),
+            memory=job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=0.0),
             job=job,
         )
         self.held.append(coordinator)
@@ -162,8 +162,8 @@ def _admitted_run(
 
 
 def _items(seen: _Observed) -> list[tuple[int, job_slots.MemoryClaim | None]]:
-    """The holders but the coordinator's own zero companion claim: the build or simulation."""
-    return [(pid, claim) for pid, claim in seen.holders if claim is None or not claim.companion]
+    """The holders but the coordinator's own 0 MiB ordinary claim: the build or simulation."""
+    return [(pid, claim) for pid, claim in seen.holders if claim is None or claim.reserves]
 
 
 def _only_the_coordinator_holds(managed: _Managed) -> bool:
@@ -449,7 +449,9 @@ def test_a_queued_run_is_planned_again_unless_it_runs_alone_after_oom(
         lambda: JobRequest("sim", _TARGET, test_runs=()), build=False, target=_TARGET, alone=alone
     ):
         holders = store.observe(job_slots.CLASS_MEMORY)[0]
-        (holder,) = [token for token in holders if not token.memory.companion]
+        (holder,) = [
+            token for token in holders if token.memory is not None and token.memory.reserves
+        ]
         assert holder.memory.run_alone is alone
         assert holder.memory.reservation_mb == (None if alone else 125.0)
         if alone:

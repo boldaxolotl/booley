@@ -27,7 +27,6 @@ from booley.flows.job_estimates import (
     ResourceEstimator,
     memory_margin,
     phase_occurrences,
-    specialist_memory_mb,
 )
 from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotToken
 from booley.runtime.memory_budget import compute_memory_budget
@@ -40,10 +39,9 @@ JOB_THREADS_ENV = "BOOLEY_INTERNAL_JOB_THREADS"
 
 _BYTES_PER_MIB = 1024 * 1024
 
-#: The largest peak measured in #4067 (PR #4084, three runs each: reviewer
-#: 344 / 344 / 346 MiB, coverage_analyst 351 / 359 / 362 MiB), in MiB. A Specialist
-#: with no history of its own reserves it times the estimate margin.
-_DEFAULT_SPECIALIST_PEAK_MB = 362.0
+#: Fixed Memory Reservation per concurrent Specialist Agent CLI call, in MiB
+#: (ADR 0087, #6820). Covers the coordinator, Agent CLI, and nested MCP server.
+SPECIALIST_CALL_MEMORY_MB = 512.0
 
 _job_threads: ContextVar[int | None] = ContextVar("booley_job_threads", default=None)
 
@@ -166,37 +164,39 @@ def plan_work_item_claim(
 
 
 def plan_specialist_claim(
-    name: str,
-    records: Sequence[dict[str, Any]],
-    budget_mb: float | None,
-    margin: float = ESTIMATE_MARGIN,
+    concurrent_calls: int, budget_mb: float | None, budget_error: str | None = None
 ) -> MemoryAdmissionPlan:
-    """Size one Specialist's companion claim (pure policy).
+    """Size one Specialist's ordinary claim from its concurrent Agent CLI call count.
 
-    It reserves the estimate from its own history, or the default when it has
-    none or the estimate exceeds the budget. It never claims the whole budget:
-    a readable budget caps the reservation at half. With no readable budget it
-    reserves the default, judged against a budget equal to the default.
+    Reserves :data:`SPECIALIST_CALL_MEMORY_MB` times *concurrent_calls* without
+    reading Resource History or applying a swap margin. When the Memory Budget
+    is unavailable or the fixed reservation exceeds the budget, the Specialist
+    runs alone with a warning (ADR 0087).
     """
-    default = _DEFAULT_SPECIALIST_PEAK_MB * margin
+    if (
+        isinstance(concurrent_calls, bool)
+        or not isinstance(concurrent_calls, int)
+        or concurrent_calls < 1
+    ):
+        raise ValueError(f"concurrent_calls must be a positive int, got {concurrent_calls!r}")
     if budget_mb is None:
-        reservation = default
-        claim_budget = reservation
-    else:
-        estimate = specialist_memory_mb(records, name, margin=margin)
-        reservation = estimate if estimate is not None and estimate <= budget_mb else default
-        reservation = min(reservation, budget_mb / 2)
-        claim_budget = budget_mb
-    return MemoryAdmissionPlan(
-        MemoryClaim(budget_mb=claim_budget, reservation_mb=reservation, companion=True)
-    )
+        return MemoryAdmissionPlan(
+            MemoryClaim(budget_mb=0.0, run_alone=True),
+            f"Memory Budget unavailable ({budget_error}); this Job ran alone.",
+        )
+    reservation = SPECIALIST_CALL_MEMORY_MB * concurrent_calls
+    if reservation > budget_mb:
+        return MemoryAdmissionPlan(
+            MemoryClaim(budget_mb=budget_mb, run_alone=True),
+            f"Memory reservation {reservation:.0f} MiB exceeds the Memory Budget "
+            f"of {budget_mb:.0f} MiB; this Job ran alone.",
+        )
+    return MemoryAdmissionPlan(MemoryClaim(budget_mb=budget_mb, reservation_mb=reservation))
 
 
 def plan_coordinator_claim(budget_mb: float | None) -> MemoryAdmissionPlan:
-    """The mutation coordinator's companion claim: it reserves nothing, so it fits always."""
-    return MemoryAdmissionPlan(
-        MemoryClaim(budget_mb=budget_mb or 0.0, reservation_mb=0.0, companion=True)
-    )
+    """The mutation coordinator's ordinary 0 MiB claim: it reserves nothing and blocks nobody."""
+    return MemoryAdmissionPlan(MemoryClaim(budget_mb=budget_mb or 0.0, reservation_mb=0.0))
 
 
 def _can_shrink(requests: Sequence[JobRequest]) -> bool:
@@ -220,6 +220,20 @@ def _shrinkable_phases(
     return tuple((key, by_key[key]) for request in requests for key in phase_occurrences(request))
 
 
+def _read_budget() -> tuple[float | None, str | None, float]:
+    """Read the Memory Budget in MiB, why it is unavailable, and the estimate margin."""
+    budget_mb: float | None = None
+    budget_error: str | None = None
+    margin = ESTIMATE_MARGIN
+    try:
+        budget = compute_memory_budget()
+        budget_mb = budget.bytes / _BYTES_PER_MIB
+        margin = memory_margin(budget.swap_bytes)
+    except (OSError, ValueError) as exc:
+        budget_error = str(exc)
+    return budget_mb, budget_error, margin
+
+
 def _read_history_and_budget(
     booley_dir: Path | None,
 ) -> tuple[list[dict[str, Any]], float | None, str | None, float]:
@@ -238,15 +252,7 @@ def _read_history_and_budget(
             records = load_records(booley_dir)
         except (OSError, ValueError) as exc:
             logger.warning("Resource History unreadable; sizing Jobs as unknown: %s", exc)
-    budget_mb: float | None = None
-    budget_error: str | None = None
-    margin = ESTIMATE_MARGIN
-    try:
-        budget = compute_memory_budget()
-        budget_mb = budget.bytes / _BYTES_PER_MIB
-        margin = memory_margin(budget.swap_bytes)
-    except (OSError, ValueError) as exc:
-        budget_error = str(exc)
+    budget_mb, budget_error, margin = _read_budget()
     return records, budget_mb, budget_error, margin
 
 
@@ -257,15 +263,15 @@ def measure_memory_claim(
     return plan_memory_claim(requests, *_read_history_and_budget(booley_dir))
 
 
-def measure_specialist_claim(booley_dir: Path | None, name: str) -> MemoryAdmissionPlan:
-    """Read the Resource History and the Memory Budget, then size Specialist *name*'s claim."""
-    records, budget_mb, _budget_error, margin = _read_history_and_budget(booley_dir)
-    return plan_specialist_claim(name, records, budget_mb, margin)
+def measure_specialist_claim(concurrent_calls: int = 1) -> MemoryAdmissionPlan:
+    """Read the Memory Budget (never Resource History), then size a Specialist's claim."""
+    budget_mb, budget_error, _margin = _read_budget()
+    return plan_specialist_claim(concurrent_calls, budget_mb, budget_error)
 
 
 def measure_coordinator_claim() -> MemoryAdmissionPlan:
-    """Read the Memory Budget, then make the mutation coordinator's claim."""
-    _records, budget_mb, _budget_error, _margin = _read_history_and_budget(None)
+    """Read the Memory Budget, then make the mutation coordinator's 0 MiB ordinary claim."""
+    budget_mb, _budget_error, _margin = _read_budget()
     return plan_coordinator_claim(budget_mb)
 
 
@@ -365,18 +371,20 @@ def job_threads_at_start(
     the Job itself; the result is fixed for the Job's run and later Jobs never
     shrink it. It is never above *cores* and never below one.
 
-    Companion holders (Specialists and mutation coordinators) are left out: they
-    use no EDA threads and must not shrink a Flow Job's share.
+    Zero-MiB holders (such as Mutation Flow coordinators and shrunk Simulation
+    Record parents) are left out because ``claim.reserves`` is false. Every
+    reserving holder — including Specialists with ordinary fixed reservations —
+    divides cores uniformly (ADR 0087).
 
     A Simulation Record work item that took its own claim passes its Flow's token as
     *own_flow*: the Flow's reservation is zero by then (the item's claim takes
     over the Flow's reservation and drops it to zero), so it holds no share of
-    the cores and is left out. Every other caller passes nothing and counts every holder.
+    the cores and is left out. Every other caller passes nothing and counts every reserving holder.
     """
     holders, _waiters = store.snapshot(CLASS_MEMORY)
     if own_flow is not None:
         holders = [token for token in holders if token.lease_id != own_flow.lease_id]
-    holders = [token for token in holders if token.memory is None or not token.memory.companion]
+    holders = [token for token in holders if token.memory is None or token.memory.reserves]
     return max(1, cores // max(1, len(holders)))
 
 

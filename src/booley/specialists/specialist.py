@@ -22,12 +22,10 @@ from booley.agent_workspace.isolation import remove_shadow_package
 from booley.core.boundary import parse_positive_int_arg
 from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams
-from booley.flows import job_resources
 from booley.flows.cli_arguments import HumanParser, add_timeout_args
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.job_estimates import JobRequest
 from booley.flows.memory_admission import MemoryAdmissionPlan, measure_specialist_claim
-from booley.flows.prepared_invocation import OrdinaryRunInvocation, PreparedInvocation
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS, McpTool, McpToolResult
 from booley.runtime import job_slots
 from booley.runtime.agents import ModelRun, call_with_fallback, configure_agent_call
@@ -65,16 +63,23 @@ class Specialist(McpTool):
     endpoint_kind = "specialist"
     report_schema = "booley.specialist-report/v1"
 
-    # A Specialist is admitted by memory (ADR 0087): a companion claim that
-    # reserves its own history's peak, or a default.
+    # A Specialist is admitted by memory (ADR 0087): an ordinary fixed
+    # reservation per concurrent Agent CLI call, never reading Resource History.
     JOB_CLASS = job_slots.CLASS_MEMORY
+    uses_resource_history = False
+
+    def _concurrent_agent_calls(self) -> int:
+        """Maximum concurrent Agent CLI calls this invocation may run."""
+        return 1
 
     def _memory_admission_plan(
         self,
-        project: Path | None,
+        project: Path | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
         requests: Sequence[JobRequest] | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
     ) -> MemoryAdmissionPlan:
-        return measure_specialist_claim(project, self.name)
+        fanout = self._concurrent_agent_calls()
+        self._admitted_concurrency = fanout
+        return measure_specialist_claim(fanout)
 
     # Default max conversation turns
     default_max_turns: int | None = None
@@ -105,8 +110,11 @@ class Specialist(McpTool):
         # Concurrent agent calls (one per Reviewer guide kind) share the totals above.
         self._usage_lock = threading.Lock()
         self._thread_model_run = threading.local()
-        # The agent CLI call windows of this run, measured for the resource history.
-        self._agent_calls: list[job_resources.AgentCallUsage] = []
+        self._admitted_concurrency: int | None = None
+
+    def reset_report_metadata(self) -> None:
+        super().reset_report_metadata()
+        self._admitted_concurrency = None
 
     def _add_args(self, parser: argparse.ArgumentParser) -> None:
         """Add agent-specific arguments."""
@@ -359,10 +367,7 @@ class Specialist(McpTool):
         ) as (call_params, snapshot):
             if snapshot is not None:
                 self._on_agent_workspace(Path(call_params.cwd))
-            with (
-                parent_death_watchdog(self.name),
-                job_resources.measure_agent_call(self._agent_calls),
-            ):
+            with parent_death_watchdog(self.name):
                 result = _call_agent_sync(call_params, on_event=on_event)
             if snapshot is not None:
                 result = restore_result_paths(result, snapshot)
@@ -447,29 +452,6 @@ class Specialist(McpTool):
             exit_code=EXIT_ERROR,
             report_text=exception_report_text(self.name, exc, diagnostic_path),
         )
-
-    def prepare_endpoint_invocation(self) -> PreparedInvocation | McpToolResult:
-        """The ordinary run, wrapped to record its agent calls in the resource history."""
-        return OrdinaryRunInvocation(self._measured_run)
-
-    def _measured_run(self) -> McpToolResult:
-        """Run the Specialist, then append its agent calls' record; the result is unchanged.
-
-        A run that made no agent call (a dry run, a refused argument) records
-        nothing. A run that raises is recorded as an error and raises again.
-        """
-        self._agent_calls.clear()
-        try:
-            result = self._run()
-        except Exception:
-            self._record_agent_calls(None)
-            raise
-        self._record_agent_calls(result.exit_code)
-        return result
-
-    def _record_agent_calls(self, returncode: int | None) -> None:
-        if self._agent_calls:
-            job_resources.record_specialist(self.name, self._agent_calls, returncode)
 
     def _run(self) -> McpToolResult:
         """Invoke the agent and interpret results."""

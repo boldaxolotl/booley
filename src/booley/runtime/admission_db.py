@@ -34,7 +34,6 @@ _SCHEMA_STATEMENTS = (
     """
     CREATE TABLE IF NOT EXISTS resource_history (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        specialist TEXT,
         target TEXT NOT NULL,
         phase TEXT NOT NULL,
         flags_json TEXT NOT NULL,
@@ -52,7 +51,7 @@ _SCHEMA_STATEMENTS = (
     """,
     """
     CREATE INDEX IF NOT EXISTS idx_resource_history_group
-    ON resource_history (specialist, target, phase, flags_json, test_run, id)
+    ON resource_history (target, phase, flags_json, test_run, id)
     """,
 )
 
@@ -92,13 +91,12 @@ _CLAIMS_SCHEMA_STATEMENTS = (
         run_alone INTEGER NOT NULL CHECK (run_alone IN (0, 1)),
         seats_json TEXT NOT NULL,
         wall_s REAL CHECK (wall_s IS NULL OR wall_s >= 0),
-        companion INTEGER NOT NULL CHECK (companion IN (0, 1)),
         unmeasured TEXT,
         queue_reason TEXT,
         job_json TEXT,
         admitted INTEGER,
         CHECK (
-            (run_alone = 1 AND reservation_mb IS NULL AND companion = 0)
+            (run_alone = 1 AND reservation_mb IS NULL)
             OR (
                 run_alone = 0
                 AND reservation_mb IS NOT NULL

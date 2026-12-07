@@ -1316,11 +1316,11 @@ def test_execution_record_checks_run_after_every_step(
             "created_at, promoted_at, timeout_s, schema_version, execution_id, owner_kind, "
             "lease_state, lease_generation, owner_pid, owner_identity_kind, "
             "owner_identity_scope, owner_start_token, budget_mb, reservation_mb, run_alone, "
-            "seats_json, wall_s, companion, unmeasured, queue_reason, job_json, admitted"
+            "seats_json, wall_s, unmeasured, queue_reason, job_json, admitted"
             ") VALUES ("
             "'orphan-i7', 'memory', 'holding', 0, 99, ?, 1, 'interactive', '[]', "
             "'2026-10-08T10:00:00Z', '2026-10-08T10:00:00Z', NULL, ?, ?, 'execution', "
-            "'active', 0, ?, ?, ?, ?, 2.0, 1.0, 0, '{}', NULL, 0, NULL, NULL, NULL, 99"
+            "'active', 0, ?, ?, ?, ?, 2.0, 1.0, 0, '{}', NULL, NULL, NULL, NULL, 99"
             ")",
             (
                 machine.record.pid,

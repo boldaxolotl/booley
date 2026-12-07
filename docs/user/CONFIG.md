@@ -90,10 +90,11 @@ To choose a Specialist's model, see [`[models]`](#model-selection-models).
 ## Jobs & concurrency (`[jobs]`)
 
 Every Flow or Specialist run is a **Job**. Every Job is admitted against a
-**Memory Budget**: a Job starts when its estimated memory fits in what the
+**Memory Budget**: a Job starts when its Memory Reservation fits in what the
 budget has left, and otherwise waits in a queue instead of failing. The queue
-has no limit: a Job waits until it runs or you cancel it. Specialists and mutation
-campaigns are admitted by memory too, and a Specialist waits when the budget is
+has no limit: a Job waits until it runs or you cancel it. Specialists reserve a
+fixed amount per concurrent Agent CLI call, and mutation campaigns reserve
+memory for each build and simulation; a Specialist waits when the budget is
 full. Running Jobs are never interrupted. For example:
 
 ```toml
@@ -111,10 +112,12 @@ swap the budget is smaller, so fewer Jobs run at once: give the Sandbox
 Sandbox has no limit, so Booley starts from the machine's installed memory;
 `booley doctor` warns while it is unset.
 
-Booley reserves what the Job used on earlier runs
+Booley Flow Jobs reserve what they used on earlier runs
 ([resource history](#job-resource-history)), memory and swap together, plus a
-margin. With no record of its own, the Job borrows from the same step on the
-same Target, then anywhere in the Project. ASIC synthesis and FPGA
+margin. Specialists reserve a fixed amount per concurrent Agent CLI call instead
+of reading resource history. With no record of its own, a Flow Job borrows from
+the same step on the same Target, then anywhere in the Project. ASIC synthesis
+and FPGA
 implementation borrow only from the same Target, because their memory grows
 with the design: the first run of such a Target runs alone, and Booley says
 it has no measurement yet. A step with no record at all also runs alone. A
@@ -158,17 +161,14 @@ Seat Caps don't share commercial license seats between Projects. See
 
 ### Job resource history
 
-Booley measures every Job's peak memory, peak swap, CPU time, and wall-clock
-time, and keeps the newest 20 runs per Target and Job phase, with no overall
-cap. Each Specialist run that calls its Agent CLI is measured too (the Agent
-CLI's processes, not Booley's own, and not their temporary files) and kept 20
-per Specialist; Specialist runs do not change the figures of any Target. An
-entry with no run in the last 90 days is deleted the next time any Job records.
-Peak memory counts the Job's temporary files only when `TMPDIR` is on tmpfs.
-`booley resources` prints the run count, which counts each Job once, and the
-minimum, median, and maximum peak memory and wall-clock time for each, and the
-peak swap of an entry that swapped, with one line per Specialist after the
-Targets (`--json` for scripts). Use it to choose `[sandbox].memory`. Each Test
+Booley measures every Flow Job's peak memory, peak swap, CPU time, and
+wall-clock time, and keeps the newest 20 runs per Target and Job phase, with no
+overall cap. An entry with no run in the last 90 days is deleted the next time
+any Job records. Peak memory counts the Job's temporary files only when `TMPDIR`
+is on tmpfs. `booley resources` prints the run count, which counts each Job
+once, and the minimum, median, and maximum peak memory and wall-clock time for
+each, and the peak swap of an entry that swapped (`--json` for scripts). Use it
+to choose `[sandbox].memory`. Each Test
 Variant of a simulation has its own entry (`tests=first+slow`; the default
 Variant keeps the bare Test name), and the seeds of one Variant share it. A
 synthesis run also has an entry for each tool (`sv2v`, `yosys`, `openroad`).
