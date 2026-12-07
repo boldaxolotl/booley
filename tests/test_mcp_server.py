@@ -1141,7 +1141,7 @@ class TestLoadAgentSettingsFromToml:
 
     @pytest.fixture(autouse=True)
     def _clean_backend_config(self):
-        from booley.runtime.agent_config import get_backend_config, set_backend_config
+        from booley.runtime.agents import get_backend_config, set_backend_config
 
         self._get, self._set = get_backend_config, set_backend_config
         self._set(None)  # start from a clean global so the real load path runs

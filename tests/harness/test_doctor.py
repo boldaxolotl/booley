@@ -40,8 +40,8 @@ from booley.harness import (
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
+from booley.runtime import agents as runtime_agents
 from booley.runtime import (
-    agent_config,
     auth_token,
     doctor_stamp,
     incontainer_setup,
@@ -1026,11 +1026,11 @@ def test_doctor_deep_surfaces_synthesis_warning_verdict(tmp_path, monkeypatch, c
 
 
 def _healthy_doctor_backend(monkeypatch):
-    from booley.runtime import agent_config
+    from booley.runtime import agents as agents_mod
 
-    monkeypatch.setattr(agent_config, "load_backend_config", lambda _root: None)
+    monkeypatch.setattr(agents_mod, "load_backend_config", lambda _root: None)
     monkeypatch.setattr(
-        agent_config,
+        agents_mod,
         "get_backend_config",
         lambda: SimpleNamespace(
             active_backend=SimpleNamespace(name="Codex", health_check=lambda: "")
@@ -1125,7 +1125,7 @@ def test_doctor_deep_host_preserves_probe_skip(tmp_path, monkeypatch, capsys):
 
 
 def test_doctor_skip_agent_checks_omits_credentials_and_live_probe(tmp_path, monkeypatch, capsys):
-    from booley.runtime import agent_config
+    from booley.runtime import agents as agents_mod
 
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
@@ -1140,7 +1140,7 @@ def test_doctor_skip_agent_checks_omits_credentials_and_live_probe(tmp_path, mon
         developer_probe, "probe_model_access", unexpected_agent_check, raising=False
     )
     monkeypatch.setattr(auth_token, "credential_plan", unexpected_agent_check)
-    monkeypatch.setattr(agent_config, "get_backend_config", unexpected_agent_check)
+    monkeypatch.setattr(agents_mod, "get_backend_config", unexpected_agent_check)
 
     rc = doctor.run_doctor(
         argparse.Namespace(verbose=False, deep=True, skip_agent_checks=True), tmp_path
@@ -3473,7 +3473,7 @@ class TestDeveloperProbe:
     @pytest.fixture
     def probe_backend(self, monkeypatch):
         """Patch the backend config the probe reads; return ``install_agent`` for its script."""
-        from booley.runtime import agent_config as config_mod
+        from booley.runtime.agents import _config as config_mod
 
         class _Cfg:
             def __init__(self):
@@ -3494,7 +3494,7 @@ class TestDeveloperProbe:
         self, tmp_path, monkeypatch, probe_backend
     ):
         """#5931: a first import of the agent-call module under the fake must not keep it."""
-        spec = importlib.util.find_spec("booley.runtime.agent")
+        spec = importlib.util.find_spec("booley.runtime.agents._dispatch")
         first_import = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(first_import)
         monkeypatch.undo()
@@ -3505,12 +3505,14 @@ class TestDeveloperProbe:
                 calls.append(params)
                 return AgentResult(output="OK")
 
-        agent_config.set_backend_config(agent_config.BackendConfig(AgentSettings(), _Recorder()))
+        runtime_agents.set_backend_config(
+            runtime_agents.BackendConfig(AgentSettings(), _Recorder())
+        )
         try:
             params = AgentCallParams(prompt="p", model="m", cwd=str(tmp_path))
             asyncio.run(first_import.call_agent(params))
         finally:
-            agent_config.set_backend_config(None)
+            runtime_agents.set_backend_config(None)
         assert calls == [params]
 
     @pytest.mark.parametrize(
@@ -3610,7 +3612,7 @@ class TestDeveloperProbe:
     def test_usage_limit_row_names_the_limit_and_reset_without_auth_advice(
         self, tmp_path, monkeypatch, probe_backend
     ):
-        from booley.runtime.agent_errors import UsageLimitError
+        from booley.runtime.agents import UsageLimitError
         from tests.runtime.test_execution_ports import FAR_RESET_MESSAGE
 
         probe_backend(UsageLimitError(FAR_RESET_MESSAGE, provider="claude"))
@@ -3675,8 +3677,8 @@ class TestDeveloperProbe:
     def test_probe_model_access_grades_the_provider_answer(self, tmp_path, monkeypatch, outcome):
         from booley.config.agent import AgentSettings
         from booley.core.models import AgentResult
-        from booley.runtime import agent_config as config_mod
-        from booley.runtime.agent_errors import ModelUnavailableError
+        from booley.runtime import agents as config_mod
+        from booley.runtime.agents import ModelUnavailableError
 
         loaded = []
         monkeypatch.setattr(
@@ -3738,7 +3740,7 @@ class TestDeveloperProbe:
             assert excinfo.value.usage.input_tokens == 10
 
     def test_measure_pre_call_error_reports_no_agent_call(self, tmp_path, monkeypatch):
-        from booley.runtime import agent_config as config_mod
+        from booley.runtime import agents as config_mod
 
         def boom(_root):
             raise RuntimeError("no backend configured")

@@ -16,9 +16,17 @@ from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import run_remembered
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
 
-from .agent_errors import BlockingError
-
 logger = logging.getLogger(__name__)
+
+
+class BlockingError(Exception):
+    """A workflow step cannot proceed without corrective action."""
+
+    def __init__(self, reason: str, questions: list[str] | None = None) -> None:
+        self.reason = reason
+        self.questions = questions
+        super().__init__(reason)
+
 
 # Header that groups Booley-generated entries inside ``.git/info/exclude``.
 BOOLEY_EXCLUDE_HEADER = "# Booley (generated; local, uncommitted)"

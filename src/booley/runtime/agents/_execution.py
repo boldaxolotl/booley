@@ -9,8 +9,9 @@ from pathlib import Path
 
 from booley.core.models import AgentArtifactPaths, AgentCallParams
 from booley.core.timefmt import compact_utc_now
-from booley.runtime.prompt_artifacts import adjacent_artifact_paths
 from booley.runtime.session_paths import RUNTIME_DIR, logs_runtime_dir
+
+from ._prompt_artifacts import adjacent_artifact_paths
 
 HUMAN_LOGS_DIR = "human-logs"
 

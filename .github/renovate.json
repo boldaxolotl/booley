@@ -513,7 +513,7 @@
       "description": "PR note: places that cite the agent CLI version and that no rewrite can reach.",
       "matchDepNames": ["@openai/codex", "@openai/codex-linux-x64"],
       "prBodyNotes": [
-        "Re-verify these places, which cite Codex behaviour of a specific release: `src/booley/config/gateway.py`, `src/booley/runtime/text_only_agent.py`, `docs/internals/GATEWAY.md`."
+        "Re-verify these places, which cite Codex behaviour of a specific release: `src/booley/config/gateway.py`, `src/booley/runtime/agents/_text_only.py`, `docs/internals/GATEWAY.md`."
       ]
     },
     {

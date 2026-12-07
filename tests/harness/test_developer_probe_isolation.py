@@ -13,8 +13,8 @@ from booley.config import agent as agent_config
 from booley.core.booley_dir import reset_cache
 from booley.core.models import AgentResult
 from booley.harness import developer_probe
-from booley.runtime import _claude_backend, _codex_backend
-from booley.runtime import agent_config as backend_config
+from booley.runtime import agents as backend_config
+from booley.runtime.agents import _claude_backend, _codex_backend
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.agent_call_fake import install_agent
 from tests.sandbox_venue_fake import place

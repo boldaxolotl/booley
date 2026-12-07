@@ -2,7 +2,7 @@
 
 import pytest
 
-from booley.runtime.agent_errors import is_context_exhausted, is_model_refusal, is_usage_limit
+from booley.runtime.agents import is_context_exhausted, is_model_refusal, is_usage_limit
 
 # Each text a provider prints, and whether the classifier must recognise it.
 _TEXTS = {
