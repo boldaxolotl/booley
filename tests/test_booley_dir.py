@@ -642,7 +642,7 @@ def test_resolvers_refuse_symlinked_booley_dir_with_conversion_steps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Host and Sandbox discovery refuse a symlinked ``.booley`` with conversion steps."""
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    isolate_git(tmp_path, monkeypatch)
     project = tmp_path / "project"
     project.mkdir()
     external = tmp_path / "external"
@@ -934,7 +934,7 @@ class TestBooleyPaths:
         assert BooleyPaths.for_init(proj_b).checkout_dir == (proj_b / ".booley").resolve()
 
         # Nested non-Git Project under a Git repo with [project].dir does not inspect enclosing repo.
-        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+        isolate_git(tmp_path, monkeypatch)
         enclosing = tmp_path / "enclosing"
         init_repo(enclosing)
         write_config(enclosing, '[project]\ndir = "state"\n')
