@@ -70,6 +70,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/ci/test_terminology_diff_exclusions.py",
     "tests/ci/test_test_profiles.py",
     "tests/ci/test_verify_t3code_runtime.py",
+    "tests/ci/test_verify_t3code_specialists.py",
     "tests/ci/test_watch_pr.py",
     "tests/commit_policy/test_commit_msg_hook.py",
     "tests/commit_policy/test_policy.py",
