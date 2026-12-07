@@ -287,7 +287,7 @@ def test_unproxied_capacity_plan_omits_proxy_image(
     policy = SandboxHostPolicy(egress="unproxied")
     monkeypatch.setattr(bootstrap, "load_host_policy", lambda **_kwargs: policy)
     docker = install_fake_docker(
-        tmp_path,
+        tmp_path / "docker-bin",
         monkeypatch,
         {
             "context inspect": (0, '"unix:///var/run/docker.sock"'),
@@ -298,8 +298,10 @@ def test_unproxied_capacity_plan_omits_proxy_image(
     )
     if reaper_current:
         monkeypatch.setenv(docker_capacity.SKIP_PREFLIGHT_ENV, "1")
-        reconcile_sidecars(policy, Intent.ENSURE)
+        seeded = reconcile_sidecars(policy, Intent.ENSURE)
         monkeypatch.delenv(docker_capacity.SKIP_PREFLIGHT_ENV, raising=False)
+        assert seeded.ready, seeded.findings
+        assert sidecars.legacy.REAPER_IMAGE in docker.images
         docker.forget_calls()
     observed: list[int] = []
 
@@ -311,6 +313,7 @@ def test_unproxied_capacity_plan_omits_proxy_image(
 
     result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
 
+    assert any(sidecars.legacy.REAPER_IMAGE in args for args in docker.calls)
     assert all(sidecars.legacy.PROXY_IMAGE not in args for args in docker.calls)
     if reaper_current:
         assert observed == []
