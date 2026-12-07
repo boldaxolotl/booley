@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -946,6 +947,23 @@ class _Publisher(NamedTuple):
     gh: PathToolFake
 
 
+def _graphql_script(docs_postreview_prs: list[dict[str, Any]] | None = None) -> str:
+    data = json.dumps(docs_postreview_prs or [])
+    return (
+        "import json\n"
+        f"prs = json.loads({data!r})\n"
+        "q = json.loads(text)['query']\n"
+        "page = {'hasNextPage': False, 'endCursor': None}\n"
+        "if 'docs-postreview-digest' in q:\n"
+        "    rep = {'issues': {'nodes': [], 'pageInfo': page}}\n"
+        "elif '\"release\"' in q:\n"
+        "    rep = {'pullRequests': {'nodes': [], 'pageInfo': page}}\n"
+        "else:\n"
+        "    rep = {'pullRequests': {'nodes': prs, 'pageInfo': page}}\n"
+        "stdout = json.dumps({'data': {'repository': rep}})\n"
+    )
+
+
 def _publisher(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -971,6 +989,7 @@ def _publisher(
     git(repo, "push", "-q", "origin", "main")
     commit_files(repo, {"released.txt": "release\n"})
     gh = PathToolFake.install(tmp_path / "gh", "gh", monkeypatch)
+    gh.answer("api", "graphql", reads_input=True, script=_graphql_script())
     gh.answer("pr", "create", stdout=f"{_PR_URL}\n", returncode=pr_code, reads_input=True)
     gh.answer("issue", "list", stdout=issues)
     gh.answer("issue", "create", stdout=f"{_NEW_URL}\n", reads_input=True)
@@ -978,8 +997,11 @@ def _publisher(
     return _Publisher(repo, origin, gh)
 
 
-def _open_release_pr(publisher: _Publisher) -> subprocess.CompletedProcess[str]:
-    return _run(publisher.repo, "open-release-pr", "1.2.3")
+def _open_release_pr(
+    publisher: _Publisher, *, cutoff: str | None = None
+) -> subprocess.CompletedProcess[str]:
+    extra = ("--cutoff", cutoff) if cutoff is not None else ()
+    return _release("--repo", str(publisher.repo), "open-release-pr", "--target", "1.2.3", *extra)
 
 
 def _notify(
@@ -1008,19 +1030,69 @@ def test_open_release_pr_pushes_the_commit_and_describes_it_with_the_changelog_e
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     publisher = _publisher(tmp_path, monkeypatch)
+    commit_files(publisher.repo, {"docs/user/USAGE.md": "# Usage\n\n## Commands\n"})
+    git(publisher.repo, "checkout", "-b", "doc-pr", "HEAD")
+    commit_files(
+        publisher.repo,
+        {
+            "docs/internals/ARCHITECTURE.md": "# Architecture\n\nUpdated.\n",
+            "docs/user/USAGE.md": "# Usage\n\n## Commands\n\nUpdated.\n",
+        },
+    )
+    git(publisher.repo, "checkout", "main")
+    git(publisher.repo, "merge", "--no-ff", "doc-pr", "-m", "Merge pull request #42")
+    merge_sha = git(publisher.repo, "rev-parse", "HEAD")
+    pr_record = {
+        "number": 42,
+        "title": "Document architecture update",
+        "url": "https://github.com/boldaxolotl/booley/pull/42",
+        "mergedAt": "2026-11-12T08:00:00Z",
+        "mergeCommit": {"oid": merge_sha},
+    }
+    publisher.gh.rules[0]["script"] = _graphql_script(docs_postreview_prs=[pr_record])
+    publisher.gh.save()
 
-    result = _open_release_pr(publisher)
+    real_git = shutil.which("git")
+    assert real_git is not None
+    git_spy = PathToolFake.install(tmp_path / "git-spy", "git", monkeypatch)
+    git_spy.answer(
+        script=(
+            "import subprocess\n"
+            f"res = subprocess.run([{real_git!r}, *args], capture_output=True)\n"
+            "stdout = res.stdout.decode('utf-8', errors='replace')\n"
+            "stderr = res.stderr.decode('utf-8', errors='replace')\n"
+            "returncode = res.returncode\n"
+        )
+    )
+
+    result = _open_release_pr(publisher, cutoff="2026-11-16T06:00:00Z")
+    git_calls = git_spy.calls()
 
     assert result.returncode == 0, result.stderr
     head = git(publisher.repo, "rev-parse", "HEAD")
     assert git(publisher.origin, "rev-parse", _RELEASE_REF) == head
-    (call,) = publisher.gh.calls()
-    assert call.args[:2] == ["pr", "create"]
+    calls = publisher.gh.calls()
+    # Exclude `git -C <repo> ...` invoked inside the confidential-content scanner itself.
+    tool_git_calls = [c for c in git_calls if c.args and c.args[0] != "-C"]
+    assert {"merge-base", "diff", "show", "rev-parse"} <= {c.args[0] for c in tool_git_calls}
+    assert any("push" in c.args for c in tool_git_calls)
+    for tool_call in [*calls, *tool_git_calls]:
+        assert "BOOLEY_LEAK_GUARD_KEY_B64" not in tool_call.env
+        assert "BOOLEY_LEAK_GUARD_KEY_DIR" not in tool_call.env
+    (call,) = [c for c in calls if c.args[:2] == ["pr", "create"]]
     assert _option(call.args, "--head") == "release/1.2.3"
     assert _option(call.args, "--base") == "main"
     assert _option(call.args, "--label") == "release"
     assert _option(call.args, "--title") == "chore: release 1.2.3"
-    assert call.input == _NOTES
+    assert call.input is not None
+    assert call.input.startswith(f"{_NOTES}\n## Docs post-review\n")
+    assert "<!-- docs-postreview cutoff=2026-11-16T06:00:00Z -->" in call.input
+    assert "#### #42 Document architecture update" in call.input
+    assert "- `docs/internals/ARCHITECTURE.md`: `default`" in call.input
+    assert "- `docs/user/USAGE.md`: `default`" in call.input
+    assert "- [ ] reviewed" in call.input
+    assert "- [ ] needed edits" in call.input
+    assert "### Edit rate" in call.input
     assert result.stdout.splitlines() == [
         "branch=release/1.2.3",
         f"candidate={head}",
@@ -1060,7 +1132,8 @@ def test_open_release_pr_failure_after_the_scan_names_its_step(
     assert result.returncode == 2
     pushed = git(publisher.origin, "rev-parse", _RELEASE_REF)
     assert pushed == git(publisher.repo, "rev-parse", "HEAD~1" if taken else "HEAD")
-    assert len(publisher.gh.calls()) == (0 if taken else 1)
+    writes = [c for c in publisher.gh.calls() if c.args[:2] == ["pr", "create"]]
+    assert len(writes) == (0 if taken else 1)
 
 
 @_TOOLS_BY_NAME
@@ -1223,22 +1296,46 @@ def test_notify_without_a_maintainer_opens_an_unassigned_issue(
 
 
 @_TOOLS_BY_NAME
-@pytest.mark.parametrize("command", ["open-release-pr", "notify"])
+@pytest.mark.parametrize("command", ["open-release-pr", "open-release-pr-postreview", "notify"])
 def test_release_text_with_a_confidential_term_is_never_sent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
 ) -> None:
-    publisher = _publisher(tmp_path, monkeypatch, notes=f"\n- Fixed the {_TERM} flow.\n")
+    if command == "open-release-pr-postreview":
+        publisher = _publisher(tmp_path, monkeypatch)
+        git(publisher.repo, "checkout", "-b", "doc-leak", "HEAD~1")
+        commit_files(
+            publisher.repo, {"docs/internals/ARCHITECTURE.md": "# Architecture\n\nNew.\n"}
+        )
+        git(publisher.repo, "checkout", "main")
+        git(publisher.repo, "merge", "--no-ff", "doc-leak", "-m", "Merge pull request #77")
+        merge_sha = git(publisher.repo, "rev-parse", "HEAD")
+        pr_record = {
+            "number": 77,
+            "title": f"Document {_TERM} flow",
+            "url": "https://github.com/boldaxolotl/booley/pull/77",
+            "mergedAt": "2026-11-12T08:00:00Z",
+            "mergeCommit": {"oid": merge_sha},
+        }
+        publisher.gh.rules[0]["script"] = _graphql_script(docs_postreview_prs=[pr_record])
+        publisher.gh.save()
+    else:
+        publisher = _publisher(tmp_path, monkeypatch, notes=f"\n- Fixed the {_TERM} flow.\n")
     refs = git(publisher.origin, "for-each-ref")
 
     if command == "notify":
         result = _notify(publisher, "readiness", "success", "fail", "1.2.3", f"{_TERM} is red")
     else:
-        result = _open_release_pr(publisher)
+        result = _open_release_pr(publisher, cutoff="2026-11-16T06:00:00Z")
 
     assert "leak guard blocked this operation" in result.stderr, result.stderr
     assert _TERM not in result.stderr
     assert result.returncode == 2
-    assert not publisher.gh.calls()
+    writes = [
+        c
+        for c in publisher.gh.calls()
+        if c.args[:2] in (["pr", "create"], ["issue", "create"], ["issue", "comment"])
+    ]
+    assert not writes
     assert git(publisher.origin, "for-each-ref") == refs
 
 
