@@ -40,7 +40,11 @@ jobs:
       release_base: ${{ steps.decide.outputs.release_base }}
       reason: ${{ steps.decide.outputs.reason }}
       fragments: ${{ steps.decide.outputs.fragments }}
+      cutoff: ${{ steps.cutoff.outputs.cutoff }}
     steps:
+      - name: Record docs post-review cut-off
+        id: cutoff
+        run: echo "cutoff=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "${GITHUB_OUTPUT}"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {ref: main, persist-credentials: false}
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -78,7 +82,9 @@ jobs:
     permissions: {contents: read}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {ref: "${{ needs.readiness.outputs.release_base }}", persist-credentials: false}
+        with:
+          ref: "${{ needs.readiness.outputs.release_base }}"
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.13"}
       - name: Preview the release
@@ -104,7 +110,10 @@ jobs:
       pull_request: ${{ steps.open-pr.outputs.pull_request }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {ref: "${{ needs.readiness.outputs.release_base }}", persist-credentials: false}
+        with:
+          ref: "${{ needs.readiness.outputs.release_base }}"
+          fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: {python-version: "3.13"}
       # Before anything is installed and before any token exists.
@@ -128,16 +137,19 @@ jobs:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
           permission-contents: write
+          permission-issues: read
           permission-pull-requests: write
       # A failure after the pull request opens leaves it open.
       - name: Push the branch and open the pull request
         id: open-pr
         env:
           VERSION: ${{ needs.readiness.outputs.version }}
+          CUTOFF: ${{ needs.readiness.outputs.cutoff }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
         run: >-
           python .github/scripts/release.py open-release-pr --target "${VERSION}"
+          --cutoff "${CUTOFF}"
           | tee -a "${GITHUB_OUTPUT}"
 
   dispatch-validation:

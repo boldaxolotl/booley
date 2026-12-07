@@ -166,6 +166,16 @@ def canonical_project_id(project_root: Path) -> str:
     return project_name_id(str(project_root.resolve(strict=True)))
 
 
+def session_container_name(workspace: Path) -> str:
+    """Container name for *workspace*'s session (one per canonical Project).
+
+    The identity resolves non-strictly: it equals :func:`canonical_project_id` for an
+    existing directory, and for a deleted Project it still names the container
+    ``session up`` created, so ``session down`` can stop it.
+    """
+    return f"booley-session-{project_name_id(str(workspace.resolve()))}"
+
+
 def state_volume_name(
     app: str, project_id: str, policy: str = DEFAULT_AUTH, *, legacy: bool = False
 ) -> str | None:

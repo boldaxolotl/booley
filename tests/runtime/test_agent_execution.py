@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.models import AgentCallParams
-from booley.runtime.agent_execution import configure_agent_call, resolve_agent_artifacts
+from booley.runtime.agents import configure_agent_call, resolve_agent_artifacts
 from booley.runtime.session_paths import session_jobs_dir
 
 

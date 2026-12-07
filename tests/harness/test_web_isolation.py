@@ -13,7 +13,8 @@ from booley.core import sandbox_layout
 from booley.core.models import AgentCallParams
 from booley.harness import web_isolation
 from booley.runtime import mcp_config
-from booley.runtime.agent_backend import ClaudeSDKBackend, CodexBackend
+from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+from booley.runtime.agents._codex_backend import CodexBackend
 from tests.claude_cli_fake import record_sdk_options
 from tests.codex_cli_fake import replay_codex_run
 

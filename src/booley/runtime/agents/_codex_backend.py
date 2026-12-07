@@ -27,19 +27,14 @@ from booley.config.gateway import (
 from booley.core.directories import make_directories
 from booley.core.models import AgentArtifactPaths, AgentCallParams, AgentResult
 from booley.core.sandbox_detection import container_marker_file, inside_session_runtime
+from booley.runtime.gateway_token import gateway_token_for, refresh_gateway_token
+from booley.runtime.owned_scratch import mark_owned, remove_owned, scratch_root
+from booley.runtime.pid import capture_process_identity
 
 from ._codex_live_usage import CodexLiveUsage
 from ._codex_transcript_md import parse_codex_events, write_codex_markdown
 from ._cost import estimate_cost, format_usage_log
-from ._json_extract import extract_json
-from ._retry import (
-    MAX_API_RETRIES,
-    compute_backoff,
-    is_transient_error,
-    transcript_path_for_attempt,
-    transcript_path_for_label,
-)
-from .agent_errors import (
+from ._errors import (
     AgentAuthError,
     AgentProviderError,
     AgentTimeoutError,
@@ -52,10 +47,15 @@ from .agent_errors import (
     is_usage_limit,
     model_unavailable_error,
 )
-from .gateway_token import gateway_token_for, refresh_gateway_token
-from .owned_scratch import mark_owned, remove_owned, scratch_root
-from .pid import capture_process_identity
-from .prompt_artifacts import adjacent_artifact_paths, write_prompt_artifacts
+from ._json_extract import extract_json
+from ._prompt_artifacts import adjacent_artifact_paths, write_prompt_artifacts
+from ._retry import (
+    MAX_API_RETRIES,
+    compute_backoff,
+    is_transient_error,
+    transcript_path_for_attempt,
+    transcript_path_for_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -333,29 +333,8 @@ class CodexBackend:
                 auth_mode=self._auth_mode,
                 on_start=on_start,
             )
-            output, in_tok, out_tok, cached_tok, error_msg, events = parse_codex_events(raw_output)
-            _codex_write_transcript(events, transcript_path)
-            write_codex_markdown(
-                events,
-                transcript_path,
-                markdown_path=paths.transcript_markdown,
-                actual_prompt=_codex_transcript_prompt(params),
-            )
-            _codex_check_errors(
-                error_msg, output, returncode, raw_stderr, raw_output, model=params.model
-            )
-            structured, structured_fallback = _codex_resolve_structured(
-                params.output_format, output
-            )
-            return AgentResult(
-                output=output,
-                structured=structured,
-                input_tokens=in_tok,
-                output_tokens=out_tok,
-                cached_tokens=cached_tok,
-                cost_usd=estimate_cost(params.model, in_tok, cached_tok, out_tok),
-                structured_fallback=structured_fallback,
-                session_id=_codex_thread_id(events),
+            return _build_codex_result(
+                raw_output, raw_stderr, returncode, params, transcript_path, paths
             )
         finally:
             if schema_file is not None:
@@ -508,7 +487,7 @@ def _populate_private_codex_home(
     auth_mode: str = "subscription",
 ) -> None:
     """Regenerate one destination config and link the existing native credential."""
-    from .mcp_config import generate_codex_config
+    from booley.runtime.mcp_config import generate_codex_config
 
     config_path = codex_dir / "config.toml"
     existing = config_path.read_text(encoding="utf-8") if config_path.exists() else None
@@ -525,7 +504,7 @@ def _populate_private_codex_home(
         ),
         encoding="utf-8",
     )
-    from .auth_token import link_codex_auth, subscription_creds_path
+    from booley.runtime.auth_token import link_codex_auth, subscription_creds_path
 
     link_codex_auth(subscription_creds_path("codex"), codex_dir / "auth.json", auth_mode)
 
@@ -555,7 +534,7 @@ def _ensure_nested_codex_home(
     with _NESTED_HOMES_LOCK:
         cached = _NESTED_HOMES.get(cache_key)
         if cached is not None:
-            from .auth_token import link_codex_auth, subscription_creds_path
+            from booley.runtime.auth_token import link_codex_auth, subscription_creds_path
 
             link_codex_auth(
                 subscription_creds_path("codex"), Path(cached) / ".codex" / "auth.json", auth_mode
@@ -666,7 +645,7 @@ async def _codex_spawn(
     """
     command_token = await _resolve_gateway_command_token() if auth_mode == GATEWAY_AUTH else None
     env = None
-    from .auth_token import credential_plan, defers_to_cli, subscription_creds_path
+    from booley.runtime.auth_token import credential_plan, defers_to_cli, subscription_creds_path
 
     if not defers_to_cli(auth_mode) and os.environ.get("CODEX_HOME"):
         env = {**os.environ, "CODEX_HOME": str(subscription_creds_path("codex").parent)}
@@ -688,7 +667,7 @@ async def _codex_spawn(
         env.pop("OPENAI_API_KEY", None)
 
     if params.text_only:
-        from .text_only_agent import prepare_codex_text_only
+        from ._text_only import prepare_codex_text_only
 
         cmd, env = prepare_codex_text_only(cmd, params, dict(os.environ), auth_mode=auth_mode)
         if auth_mode == "subscription":
@@ -719,6 +698,46 @@ async def _codex_spawn(
     return proc, session_root
 
 
+async def _drain_stream(stream: asyncio.StreamReader, buf: bytearray) -> None:
+    """Read all chunks from *stream* into *buf* until EOF."""
+    while True:
+        chunk = await stream.read(8192)
+        if not chunk:
+            break
+        buf.extend(chunk)
+
+
+def _build_codex_result(
+    raw_output: str,
+    raw_stderr: str,
+    returncode: int,
+    params: AgentCallParams,
+    transcript_path: Path | None,
+    paths: AgentArtifactPaths,
+) -> AgentResult:
+    """Parse Codex output, persist transcripts, classify errors, and build AgentResult."""
+    output, in_tok, out_tok, cached_tok, error_msg, events = parse_codex_events(raw_output)
+    _codex_write_transcript(events, transcript_path)
+    write_codex_markdown(
+        events,
+        transcript_path,
+        markdown_path=paths.transcript_markdown,
+        actual_prompt=_codex_transcript_prompt(params),
+    )
+    _codex_check_errors(error_msg, output, returncode, raw_stderr, raw_output, model=params.model)
+    structured, structured_fallback = _codex_resolve_structured(params.output_format, output)
+    return AgentResult(
+        output=output,
+        structured=structured,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cached_tokens=cached_tok,
+        cost_usd=estimate_cost(params.model, in_tok, cached_tok, out_tok),
+        structured_fallback=structured_fallback,
+        session_id=_codex_thread_id(events),
+    )
+
+
 async def _codex_run_subprocess(
     cmd: list[str],
     params: AgentCallParams,
@@ -735,14 +754,6 @@ async def _codex_run_subprocess(
     live_usage = CodexLiveUsage(params.model, on_event, session_root)
     prompt_fed = False
 
-    async def _drain_stderr() -> None:
-        assert proc.stderr is not None
-        while True:
-            chunk = await proc.stderr.read(8192)
-            if not chunk:
-                break
-            stderr_buf.extend(chunk)
-
     async def _stream_and_drain() -> None:
         nonlocal prompt_fed
         # The child exists: the start is confirmed. Inside the timeout/cancel
@@ -752,7 +763,8 @@ async def _codex_run_subprocess(
         assert proc.stdin is not None
         prompt_fed = await _feed_prompt(proc.stdin, full_prompt)
 
-        stderr_task = asyncio.create_task(_drain_stderr())
+        assert proc.stderr is not None
+        stderr_task = asyncio.create_task(_drain_stream(proc.stderr, stderr_buf))
         try:
             assert proc.stdout is not None
             await _read_stdout(proc.stdout, stdout_buf, on_event, live_usage)

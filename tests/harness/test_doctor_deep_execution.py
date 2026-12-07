@@ -19,7 +19,7 @@ from booley.core.models import AgentResult
 from booley.harness import doctor
 from booley.harness import doctor_deep as deep
 from booley.runtime import auth_token, health, issuance_invalidation, session_runtime
-from booley.runtime.agent_errors import UsageLimitError, model_unavailable_error
+from booley.runtime.agents import UsageLimitError, model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import LAYOUTS, linked_worktree
