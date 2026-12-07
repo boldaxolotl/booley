@@ -48,14 +48,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.mcp.application", "booley.mcp.live_catalog")),
     frozenset(("booley.mcp.endpoint_config", "booley.mcp.registry")),
     frozenset(("booley.runtime.auth_token", "booley.runtime.incontainer_setup")),
-    frozenset(
-        (
-            "booley.runtime.runtime_attachment",
-            "booley.runtime.sandbox_up",
-            "booley.runtime.session_admission",
-            "booley.runtime.session_runtime",
-        )
-    ),
 )
 
 
