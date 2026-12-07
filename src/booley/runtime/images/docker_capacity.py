@@ -5,70 +5,40 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
-from pathlib import Path
 
+from booley.core.boundary import parse_positive_int_arg
 from booley.runtime.images._capacity import (
-    CACHED_BUILD_HEADROOM,
-    COLD_BUILD_HEADROOM,
     GIB,
-    HEAVY_RETAINED_GROWTH,
-    SAFETY_RESERVE,
+    HEAVY_BUILD_REQUIRED_GIB,
+    RISCV_BUILD_REQUIRED_GIB,
     SKIP_PREFLIGHT_ENV,
-    THIN_BUILD_HEADROOM,
-    THIN_RETAINED_GROWTH,
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCacheEvidence,
+    STANDARD_BUILD_REQUIRED_GIB,
+    THIN_OVERLAY_REQUIRED_GIB,
     DockerCapacityError,
     ensure_docker_build_capacity,
-    plan_from_file,
-    required_sequence_headroom,
 )
 
 __all__ = [
-    "CACHED_BUILD_HEADROOM",
-    "COLD_BUILD_HEADROOM",
     "GIB",
-    "HEAVY_RETAINED_GROWTH",
-    "SAFETY_RESERVE",
+    "HEAVY_BUILD_REQUIRED_GIB",
+    "RISCV_BUILD_REQUIRED_GIB",
     "SKIP_PREFLIGHT_ENV",
-    "THIN_BUILD_HEADROOM",
-    "THIN_RETAINED_GROWTH",
-    "BuildEstimateClass",
-    "DockerBuildPlan",
-    "DockerBuildRequest",
-    "DockerCacheEvidence",
+    "STANDARD_BUILD_REQUIRED_GIB",
+    "THIN_OVERLAY_REQUIRED_GIB",
     "DockerCapacityError",
     "ensure_docker_build_capacity",
     "main",
-    "plan_from_file",
-    "required_sequence_headroom",
 ]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the preflight for a shell-script-provided Docker command."""
+    """Check Docker storage free space against an explicit GiB floor."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--image", required=True)
-    parser.add_argument("--plan-file", type=Path)
-    parser.add_argument("--current-index", type=int, default=0)
-    parser.add_argument("command", nargs=argparse.REMAINDER)
+    parser.add_argument("--required-gib", type=parse_positive_int_arg, required=True)
+    parser.add_argument("--image", default=None)
     args = parser.parse_args(argv)
-    command = tuple(args.command)
-    if command and command[0] == "--":
-        command = command[1:]
-    if not command:
-        parser.error("a Docker build command is required")
     try:
-        current = plan = None
-        if args.plan_file is not None:
-            current, plan = plan_from_file(args.plan_file, args.current_index)
-            if current.output_tag != args.image:
-                raise DockerCapacityError("current plan output tag does not match --image")
-        ensure_docker_build_capacity(
-            command, image=args.image, current_request=current, remaining_plan=plan
-        )
+        ensure_docker_build_capacity(args.required_gib, image=args.image)
     except DockerCapacityError as exc:
         print(f"Docker image-build preflight failed: {exc}", file=sys.stderr)
         return 1

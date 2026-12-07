@@ -26,10 +26,10 @@ from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_fil
 from booley.runtime.images import image_lifecycle as runtime_lifecycle
 from booley.runtime.images import project_image
 from booley.runtime.images._capacity import (
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCacheEvidence,
+    HEAVY_BUILD_REQUIRED_GIB,
+    RISCV_BUILD_REQUIRED_GIB,
+    STANDARD_BUILD_REQUIRED_GIB,
+    THIN_OVERLAY_REQUIRED_GIB,
     DockerCapacityError,
     ensure_docker_build_capacity,
 )
@@ -193,8 +193,7 @@ class _DockerBuildSpec:
     build_args: tuple[str, ...] = ()
     parent_artifact: str | None = None
     labels: tuple[tuple[str, str], ...] = ()
-    capacity_request: DockerBuildRequest | None = None
-    capacity_plan: DockerBuildPlan | None = None
+    required_gib: int = HEAVY_BUILD_REQUIRED_GIB
     network: str | None = None
 
 
@@ -478,8 +477,7 @@ def _docker_build_image(
             image=spec.image,
             verbose=verbose,
             timeout=timeout_seconds,
-            current_request=spec.capacity_request,
-            remaining_plan=spec.capacity_plan,
+            required_gib=spec.required_gib,
         )
         _render_build_diagnostics(result, reporter=active)
         if result.timed_out or result.returncode is None:
@@ -511,41 +509,26 @@ def _built_role(node: ImageNode) -> ImageRole:
     return node.role
 
 
-def _capacity_request(node: ImageNode, *, output_tag: str | None = None) -> DockerBuildRequest:
-    """Project one BUILD node into validated Docker capacity facts."""
-    estimate = (
-        BuildEstimateClass.THIN_OVERLAY
-        if node.role is ImageRole.WHEEL_OVERLAY
-        else BuildEstimateClass.HEAVYWEIGHT
-    )
-    labels = [
-        (runtime_lifecycle.LABEL_ARTIFACT_ROLE, _built_role(node).value),
-        (runtime_lifecycle.LABEL_RECIPE_FINGERPRINT, node.build.recipe_fingerprint),
-        (runtime_lifecycle.LABEL_EFFECTIVE_INPUTS, node.effective_inputs or ""),
-    ]
-    if node.runtime_base_contract is not None:
-        labels.append((runtime_lifecycle.LABEL_RUNTIME_BASE_CONTRACT, node.runtime_base_contract))
-    if node.standard_substrate_contract is not None:
-        labels.append(
-            (runtime_lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT, node.standard_substrate_contract)
-        )
-    return DockerBuildRequest(
-        node.reference,
-        output_tag or node.reference,
-        estimate,
-        DockerCacheEvidence(node.reference, tuple(labels)),
-    )
-
-
-def capacity_plan(lifecycle_plan: LifecyclePlan) -> DockerBuildPlan | None:
-    """Return the ordered BUILD-only capacity projection of a lifecycle plan."""
+def required_capacity_gib(lifecycle_plan: LifecyclePlan) -> int | None:
+    """Return the upfront GiB floor required for a lifecycle plan's BUILD steps."""
     steps = getattr(lifecycle_plan, "steps", ())
-    requests = tuple(
-        _capacity_request(node)
+    if not steps:
+        return None
+    built_roles = tuple(
+        node.role
         for node, step in zip(lifecycle_plan.nodes, steps, strict=True)
         if step.action is PlanAction.BUILD
     )
-    return DockerBuildPlan(requests) if requests else None
+    if not built_roles:
+        return None
+    heavy_roles = tuple(role for role in built_roles if role is not ImageRole.WHEEL_OVERLAY)
+    if not heavy_roles:
+        return THIN_OVERLAY_REQUIRED_GIB
+    if len(heavy_roles) >= 2:
+        if ImageRole.RISCV_SUBSTRATE in heavy_roles:
+            return RISCV_BUILD_REQUIRED_GIB
+        return STANDARD_BUILD_REQUIRED_GIB
+    return HEAVY_BUILD_REQUIRED_GIB
 
 
 class _IncrementalBuildAdapter:
@@ -557,7 +540,6 @@ class _IncrementalBuildAdapter:
         docker: DockerPort,
         *,
         verbose: bool,
-        requests: tuple[DockerBuildRequest, ...] = (),
         reporter: ImageBuildReporter | None = None,
     ) -> None:
         self.project_root = project_root
@@ -567,8 +549,6 @@ class _IncrementalBuildAdapter:
         self._wheel_sha256: str | None = None
         self.preserve_stamp = False
         self.rebuild_runtime_base = False
-        self._requests = requests
-        self._next_request_index = 0
         import booley
 
         self.source_root = booley.version_attribution.source_root
@@ -603,12 +583,11 @@ class _IncrementalBuildAdapter:
             )
         if self.source_root is None:
             raise ImageLifecycleError("runtime-base acquisition has no verified source context")
-        remaining = self._requests[self._next_request_index + 1 :]
         try:
             host_base_acquisition.acquire(
                 self.source_root,
                 rebuild=self.rebuild_runtime_base,
-                capacity_plan=DockerBuildPlan((_capacity_request(node), *remaining)),
+                required_gib=THIN_OVERLAY_REQUIRED_GIB,
                 verbose=self.verbose,
             )
         except DockerCapacityError:
@@ -618,7 +597,6 @@ class _IncrementalBuildAdapter:
         except (OSError, ValueError, RuntimeError) as exc:
             self.reporter.err(f"runtime-base acquisition failed: {exc}")
             raise ImageLifecycleError(str(exc)) from exc
-        self._next_request_index += 1
         return node.reference
 
     def _verify_manual_ancestry(self, candidate: str, parent_id: str | None) -> None:
@@ -667,18 +645,6 @@ class _IncrementalBuildAdapter:
     ) -> None:
         root = self.source_root
         build_context, contexts, build_args = self._role_build_inputs(node, root, parent_reference)
-        planned_index = self._next_request_index if self._requests else None
-        if (
-            planned_index is not None
-            and self._requests[planned_index].managed_image != node.reference
-        ):
-            raise ImageLifecycleError(
-                f"capacity plan expected {self._requests[planned_index].managed_image!r}, "
-                f"not {node.reference!r}"
-            )
-        current = _capacity_request(node, output_tag=candidate)
-        remaining = () if planned_index is None else self._requests[planned_index + 1 :]
-        tail = DockerBuildPlan((current, *remaining))
         with self._role_context(node, build_context) as (recipe, prepared_context):
             spec = _DockerBuildSpec(
                 dockerfile=recipe,
@@ -690,14 +656,11 @@ class _IncrementalBuildAdapter:
                 parent_artifact=parent_id,
                 labels=tuple(self._build_labels(node, parent_id)),
                 build_note=f"preparing {_built_role(node).value}",
-                capacity_request=current,
-                capacity_plan=tail,
+                required_gib=THIN_OVERLAY_REQUIRED_GIB,
             )
             result = _docker_build_image(spec, verbose=self.verbose, reporter=self.reporter)
         if result != 0:
             raise ImageLifecycleError(f"{_built_role(node).value} build failed")
-        if planned_index is not None:
-            self._next_request_index += 1
 
     @staticmethod
     @contextmanager
@@ -839,12 +802,9 @@ def _transaction_build_adapter(
     docker: DockerPort,
     *,
     verbose: bool,
-    requests: tuple[DockerBuildRequest, ...] = (),
     reporter: ImageBuildReporter | None = None,
 ) -> _IncrementalBuildAdapter:
-    return _IncrementalBuildAdapter(
-        project_root, docker, verbose=verbose, requests=requests, reporter=reporter
-    )
+    return _IncrementalBuildAdapter(project_root, docker, verbose=verbose, reporter=reporter)
 
 
 def _artifact_policy(project_root: Path | None = None) -> ArtifactPolicy:
@@ -871,7 +831,6 @@ def reconcile_host(
     intent: Intent,
     *,
     verbose: bool = False,
-    capacity_plan: DockerBuildPlan | None = None,
     reporter: ImageBuildReporter | None = None,
     source_checkout: Path | None = None,
 ) -> LifecycleResult:
@@ -882,21 +841,9 @@ def reconcile_host(
     )
     if intent is Intent.CHECK:
         return runtime_lifecycle.planned_result(observed, docker)
-    host_nodes = {node.reference for node in observed.nodes}
-    future = tuple(
-        request
-        for request in (capacity_plan.requests if capacity_plan is not None else ())
-        if request.output_tag not in host_nodes
-    )
     builds = any(step.action is PlanAction.BUILD for step in observed.steps)
-    if not builds:
-        future = ()
     prepared = prepare_convergence(
-        observed,
-        verbose=verbose,
-        future_requests=future,
-        reporter=reporter,
-        source_checkout=source_checkout,
+        observed, verbose=verbose, reporter=reporter, source_checkout=source_checkout
     )
     try:
         result = commit_convergence(prepared)
@@ -916,16 +863,15 @@ def plan_project(scope: ProjectImageScope, *, intent: Intent = Intent.ENSURE) ->
     )
 
 
-def host_capacity_requests(intent: Intent) -> tuple[DockerBuildRequest, ...]:
-    """Return the local Host Bootstrap build sequence the host plan makes, without mutation."""
+def host_required_capacity_gib(intent: Intent) -> int | None:
+    """Return the upfront GiB floor the host plan requires, without mutation."""
     observed = runtime_lifecycle.plan(
         HostImageScope(),
         docker=_docker_adapter(),
         artifact_policy=_artifact_policy(),
         intent=intent,
     )
-    planned = capacity_plan(observed)
-    return planned.requests if planned is not None else ()
+    return required_capacity_gib(observed)
 
 
 def _resolve_source_checkout_pointer(source_checkout: Path | None) -> Path | None:
@@ -975,25 +921,23 @@ def prepare_convergence(
     lifecycle_plan: LifecyclePlan,
     *,
     verbose: bool = False,
-    future_requests: tuple[DockerBuildRequest, ...] = (),
     reporter: ImageBuildReporter | None = None,
     source_checkout: Path | None = None,
 ) -> PreparedConvergence:
     """Build and verify candidates while leaving managed tags unchanged."""
     _refuse_unbuildable_wheel(lifecycle_plan)
     docker = _docker_adapter()
-    lifecycle_build_plan = capacity_plan(lifecycle_plan)
-    planned_requests = (
-        lifecycle_build_plan.requests if lifecycle_build_plan is not None else ()
-    ) + future_requests
-    build_plan = DockerBuildPlan(planned_requests) if planned_requests else None
-    if build_plan is not None:
-        ensure_docker_build_capacity(
-            ("docker", "build"),
-            image=build_plan.current.output_tag,
-            current_request=build_plan.current,
-            remaining_plan=build_plan,
+    floor = required_capacity_gib(lifecycle_plan)
+    if floor is not None:
+        first_built = next(
+            (
+                node.reference
+                for node, step in zip(lifecycle_plan.nodes, lifecycle_plan.steps, strict=True)
+                if step.action is PlanAction.BUILD
+            ),
+            None,
         )
+        ensure_docker_build_capacity(floor, command=("docker", "build"), image=first_built)
 
     import booley
 
@@ -1006,11 +950,7 @@ def prepare_convergence(
     )
     with _verified_source_context(needs_source, source_checkout=source_checkout) as source_root:
         builder = _transaction_build_adapter(
-            lifecycle_plan.project_root,
-            docker,
-            verbose=verbose,
-            requests=build_plan.requests if build_plan is not None else (),
-            reporter=reporter,
+            lifecycle_plan.project_root, docker, verbose=verbose, reporter=reporter
         )
         builder.source_root = source_root
         builder.rebuild_runtime_base = any(
