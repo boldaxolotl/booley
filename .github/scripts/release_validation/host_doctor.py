@@ -9,7 +9,6 @@ import re
 import subprocess
 from pathlib import Path
 
-_MCP_TOOLS = re.compile(r"MCP server exposes [0-9]+ MCP tool\(s\)")
 # Doctor's closing counts row for failures, e.g. "  ✗ failed     0".
 _FAILED_COUNT = re.compile(r"^\s*\S*\s*failed\s+(\d+)$", re.MULTILINE)
 # Color codes a FORCE_COLOR environment adds around Doctor's rows.
@@ -18,6 +17,43 @@ _COLOR_CODES = re.compile(r"\x1b\[[0-9;]*m")
 _PROBLEM_ROW = re.compile(r"^\s*[!\u2717]\s{2}")
 # Executable stubbed into the isolated home's bin for the duration of a run.
 _AGENT_CLI_PROBE = "codex"
+# PASS-anchored host Doctor readiness proofs (color codes stripped before matching).
+_HOST_DOCTOR_PROOFS: tuple[tuple[str, str, tuple[re.Pattern[str], ...]], ...] = (
+    (
+        "host-doctor.prerequisites",
+        "host prerequisites",
+        (
+            re.compile(r"^\s*\u2713\s{2}canonical Booley host installation ", re.MULTILINE),
+            re.compile(r"^\s*\u2713\s{2}Host Bootstrap git:", re.MULTILINE),
+            re.compile(r"^\s*\u2713\s{2}Host Bootstrap host-agent-cli:", re.MULTILINE),
+        ),
+    ),
+    (
+        "host-doctor.docker",
+        "Docker daemon",
+        (re.compile(r"^\s*\u2713\s{2}Host Bootstrap docker:", re.MULTILINE),),
+    ),
+    (
+        "host-doctor.sandbox-image",
+        "Sandbox Image",
+        (
+            re.compile(r"^\s*\u2713\s{2}\S+ image present\b", re.MULTILINE),
+            re.compile(
+                r"^\s*\u2713\s{2}\S+ bakes BOOLEY_CONTAINER=1 \(runtime marker\)", re.MULTILINE
+            ),
+        ),
+    ),
+    (
+        "host-doctor.sandbox-issuance",
+        "Sandbox Issuance",
+        (
+            re.compile(
+                r"^\s*\u2713\s{2}Sandbox spec has valid host issuance \([0-9a-f]{12}\)",
+                re.MULTILINE,
+            ),
+        ),
+    ),
+)
 
 
 def doctor_reports_no_failures(output: str) -> bool:
@@ -104,6 +140,20 @@ def _problem_lines(output: str) -> list[str]:
     return [line for line in lines if _PROBLEM_ROW.match(line)]
 
 
+def _assert_host_doctor_readiness(doctor_output: str) -> list[dict[str, str]]:
+    """Verify host prerequisites, Docker, Sandbox Image, Sandbox Issuance, and 0 failures."""
+    plain = _COLOR_CODES.sub("", doctor_output)
+    checks: list[dict[str, str]] = []
+    for check_id, label, patterns in _HOST_DOCTOR_PROOFS:
+        if any(pattern.search(plain) is None for pattern in patterns):
+            raise RuntimeError(f"host Doctor did not prove {label} readiness")
+        checks.append({"id": check_id, "status": "pass"})
+    if not doctor_reports_no_failures(plain):
+        raise RuntimeError("host Doctor summary contains failures")
+    checks.append({"id": "host-doctor.summary", "status": "pass"})
+    return checks
+
+
 def validate(
     *,
     allowed_root: Path,
@@ -162,9 +212,7 @@ def validate(
             )
         checks.append({"id": "project-initialization.clean", "status": "pass"})
         doctor = _run([str(booley), "doctor"], project=project, env=env)
-        if not doctor_reports_no_failures(doctor) or _MCP_TOOLS.search(doctor) is None:
-            raise RuntimeError("plain host Doctor did not prove the issued-image MCP seam")
-        checks.append({"id": "host-doctor.plain-issued-image", "status": "pass"})
+        checks.extend(_assert_host_doctor_readiness(doctor))
     finally:
         for probe in probes:
             probe.unlink(missing_ok=True)

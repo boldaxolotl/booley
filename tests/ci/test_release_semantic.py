@@ -255,3 +255,58 @@ def test_release_topology_requires_shared_provenance_validation() -> None:
     assert "standard-image-contract must validate shared provenance and SBOM evidence" in (
         semantic.validate_release_topology(workflow)
     )
+
+
+def test_release_topology_requires_venue_separated_doctor_proofs() -> None:
+    def errors_after(mutate) -> tuple[str, ...]:
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/docker-publish.yml").read_text(encoding="utf-8")
+        )
+        mutate(workflow["jobs"])
+        return semantic.validate_release_topology(workflow)
+
+    host_msg = "host-doctor-runtime must run release_validation/host_doctor.py"
+    host_venue_msg = "host-doctor-runtime must not run inside a Sandbox venue"
+    sandbox_msg = (
+        "simulation-selftest-overlay must run release_validation.simulation_selftest"
+        " with BOOLEY_IN_SANDBOX=1"
+    )
+
+    def _replace_step(jobs: dict, job_name: str, step_name: str, old: str, new: str) -> None:
+        step = next(s for s in jobs[job_name]["steps"] if s.get("name") == step_name)
+        step["run"] = step["run"].replace(old, new)
+
+    assert host_msg in errors_after(
+        lambda j: _replace_step(
+            j, "host-doctor-runtime", "Run isolated host validation", "host_doctor.py", "other.py"
+        )
+    )
+    assert host_venue_msg in errors_after(
+        lambda j: j["host-doctor-runtime"]["steps"][-1].__setitem__("run", "BOOLEY_IN_SANDBOX=1")
+    )
+    assert host_venue_msg in errors_after(
+        lambda j: j["host-doctor-runtime"].__setitem__("env", {"BOOLEY_IN_SANDBOX": "1"})
+    )
+    assert host_venue_msg in errors_after(
+        lambda j: j["host-doctor-runtime"]["steps"][0].__setitem__(
+            "env", {"BOOLEY_CONTAINER": "1"}
+        )
+    )
+    assert sandbox_msg in errors_after(
+        lambda j: _replace_step(
+            j,
+            "simulation-selftest-overlay",
+            "Run Simulation Doctor self-tests",
+            "BOOLEY_IN_SANDBOX=1",
+            "",
+        )
+    )
+    assert sandbox_msg in errors_after(
+        lambda j: _replace_step(
+            j,
+            "simulation-selftest-overlay",
+            "Run Simulation Doctor self-tests",
+            "release_validation.simulation_selftest",
+            "release_validation.other",
+        )
+    )
