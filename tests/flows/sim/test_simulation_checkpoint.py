@@ -818,3 +818,160 @@ def test_checkpoint_writer_rollback_and_evidence_bounds(tmp_path: Path) -> None:
         {"state": "completed", "grade": "pass", "evidence": bulky, "diagnostics": []}
     )
     assert bounded["evidence"] == [core_ev] and bounded["evidence_omitted"] == 1_000
+
+
+def test_publish_new_continued_acquires_lock_and_preserves_complete_legacy_v4(
+    tmp_path: Path,
+) -> None:
+    """Continued publish_new acquires mutation_lock and never downgrades a complete legacy v4 projection."""
+    from booley.core.file_lock import LockContentionError
+
+    checkout, inv = tmp_path / "w/repo", tmp_path / "w/reports/sim/1"
+    manifest = support._manifest_for(("only",))
+    sim_json = _sim_path(inv, manifest)
+    req = _req(checkout, inv, manifest)
+    coordinator.SimulationRecord().publish_new(req)
+    st = store.SimulationRecordStore(sim_json.parent / "record")
+
+    # A1: concurrent continued publish_new must fail with LockContentionError instead of writing unlocked.
+    sim_json.unlink()
+    with st.mutation_lock(), pytest.raises(LockContentionError):
+        coordinator.SimulationRecord().publish_new(req)
+    assert not sim_json.exists()
+
+    # A2: once all work items are complete, a legacy v4 complete simulation.json (no checkpoint key) is preserved.
+    coordinator.SimulationRecord(support._NoEdaExecutor()).run(req)
+    legacy_complete = {
+        "$schema": projection.SIMULATION_PROJECTION_SCHEMA,
+        "flow": "sim",
+        "mode": "simulate",
+        "target": "sim",
+        "target_identity": "a:b:c:1#sim",
+        "passed": True,
+        "inconclusive": False,
+        "tests": [{"name": "only", "passed": True}],
+        "test_runs": [{"test_run_id": "tr-1", "grade": "pass"}],
+        "simulation_record_id": manifest.document["simulation_record_id"],
+        "simulation_record_manifest": {},
+        "complete": True,
+    }
+    sim_json.write_text(json.dumps(legacy_complete) + "\n", encoding="utf-8")
+    coordinator.SimulationRecord().publish_new(req)
+    after = _read_json(sim_json)
+    assert after["complete"] is True and after["tests"] == legacy_complete["tests"]
+    assert "checkpoint" not in after
+
+
+def test_checkpoint_decode_validation_and_warning_paths(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Decoder rejects malformed item/checkpoint fields; reader warns on invalid schema or identity mismatch."""
+    from booley.flows.sim.record import checkpoint as cp_mod
+
+    def _env(
+        items: list[dict[str, object]],
+        *,
+        coverage_ref: object = None,
+        rid: str = "11111111-1111-4111-8111-111111111111",
+        digest: str = "sha256:" + "a" * 64,
+    ) -> dict[str, object]:
+        return {
+            "complete": False,
+            "checkpoint": {
+                "$schema": projection.SIMULATION_CHECKPOINT_SCHEMA,
+                "simulation_record_id": rid,
+                "manifest_sha256": digest,
+                "checkout_root": str(tmp_path),
+                "coverage_reference": coverage_ref,
+                "work_items": items,
+            },
+        }
+
+    bad_items: list[dict[str, object]] = [
+        {"work_item_id": "w1", "state": "bogus", "attempt_count": 0},
+        {"work_item_id": "w1", "state": "pending", "attempt_count": -1},
+        {"work_item_id": "w1", "state": "running", "attempt_count": 1, "active_attempt": "bad"},
+        {"work_item_id": "w1", "state": "complete", "attempt_count": 1, "result": None},
+        {"work_item_id": "w1", "state": "complete", "attempt_count": 1, "result": "bad"},
+    ]
+    for item in bad_items:
+        with pytest.raises(codec.SimulationRecordIntegrityError):
+            cp_mod.decode_simulation_checkpoint(_env([item]))
+    with pytest.raises(codec.SimulationRecordIntegrityError):
+        cp_mod.decode_simulation_checkpoint(_env([], coverage_ref="bad"))
+
+    # _reconcile_items must reconcile a state=="complete" entry whose result is missing.
+    items_mut: list[dict[str, object]] = [
+        {
+            "work_item_id": "w1",
+            "state": "complete",
+            "attempt_count": 1,
+            "active_attempt": None,
+            "result": None,
+        }
+    ]
+    rec_item = cp_mod.CheckpointWorkItemRecovery(
+        "w1",
+        "complete",
+        1,
+        None,
+        {"state": "completed", "grade": "pass", "evidence": [], "diagnostics": []},
+    )
+    assert cp_mod._reconcile_items(items_mut, (rec_item,)) is True
+    assert isinstance(items_mut[0]["result"], Mapping)
+
+    # read_existing_checkpoint_payload warns on invalid schema and on record/digest mismatch.
+    bad_schema = tmp_path / "bad_schema.json"
+    bad_schema.write_text(
+        json.dumps({"complete": False, "checkpoint": {"$schema": "wrong"}}), encoding="utf-8"
+    )
+    mismatch = tmp_path / "mismatch.json"
+    mismatch.write_text(json.dumps(_env([])), encoding="utf-8")
+    with caplog.at_level("WARNING"):
+        assert (
+            cp_mod.read_existing_checkpoint_payload(
+                bad_schema, simulation_record_id="r", manifest_sha256="d"
+            )
+            is None
+        )
+        assert (
+            cp_mod.read_existing_checkpoint_payload(
+                mismatch, simulation_record_id="other-id", manifest_sha256="other-digest"
+            )
+            is None
+        )
+    assert "Ignoring invalid simulation.json checkpoint" in caplog.text
+    assert "Ignoring mismatched simulation.json checkpoint" in caplog.text
+
+
+def test_checkpoint_writer_ceiling_rollback_and_incomplete_acceptance_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Writer enforces CHECKPOINT_MAX_BYTES with rollback; acceptance keeps complete=False for incomplete outcomes."""
+    from booley.flows.sim.record import SimulationCheckpointWriter
+    from booley.flows.sim.record import checkpoint as cp_mod
+
+    checkout, inv = tmp_path / "w/repo", tmp_path / "w/reports/sim/1"
+    manifest = support._manifest_for(("a", "b"))
+    sim_json = _sim_path(inv, manifest)
+    req = _req(checkout, inv, manifest)
+    coordinator.SimulationRecord().publish_new(req)
+    st = store.SimulationRecordStore(sim_json.parent / "record")
+    writer = SimulationCheckpointWriter.open(
+        sim_json.parent, manifest, manifest_path=st.manifest_path, checkout_root=checkout
+    )
+    wid = cast(str, manifest.document["work_items"][0]["work_item_id"])
+
+    monkeypatch.setattr(cp_mod, "CHECKPOINT_MAX_BYTES", 128)
+    with pytest.raises(codec.SimulationRecordIntegrityError, match="byte ceiling"):
+        writer._update_item(wid, 1, {"state": "running"})
+    assert writer._items[0]["state"] == "pending" and writer._items[0]["attempt_count"] == 0
+    monkeypatch.undo()
+
+    # Incomplete SimulationRecordOutcome publishes complete=False via acceptance.
+    from dataclasses import replace
+
+    outcome = coordinator.SimulationRecord(support._NoEdaExecutor()).run(req)
+    incomplete_outcome = replace(outcome, complete=False)
+    acceptance.publish_simulation_record_projections((incomplete_outcome,))
+    assert _read_json(sim_json)["complete"] is False

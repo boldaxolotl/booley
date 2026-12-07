@@ -125,13 +125,29 @@ def _build_payload(manifest: SimulationRecordManifest, checkout_root: Path) -> d
     return p
 
 
+_VALID_ITEM_STATES = frozenset({"pending", "running", "complete"})
+
+
+def _optional_mapping(value: object, *, field: str) -> Mapping[str, object] | None:
+    return None if value is None else boundary.require_dict(value, field=field)
+
+
 def _decode_item(raw: object) -> CheckpointWorkItemRecovery:
     it = boundary.require_dict(raw, field="checkpoint work item")
     wid = boundary.require_str_value(it.get("work_item_id"), field="work_item_id")
     raw_st = boundary.require_str_value(it.get("state"), field="state")
+    if raw_st not in _VALID_ITEM_STATES:
+        raise SimulationRecordIntegrityError(f"invalid checkpoint work item state {raw_st!r}")
     n = boundary.require_int(it.get("attempt_count"), field="attempt_count")
-    act, res = boundary.as_dict(it.get("active_attempt")), boundary.as_dict(it.get("result"))
-    st = "complete" if raw_st == "complete" and res is not None else "pending"
+    if n < 0:
+        raise SimulationRecordIntegrityError("checkpoint attempt_count must be >= 0")
+    act = _optional_mapping(it.get("active_attempt"), field="active_attempt")
+    res = _optional_mapping(it.get("result"), field="result")
+    if raw_st == "complete" and res is None:
+        raise SimulationRecordIntegrityError(
+            "complete checkpoint work item requires result object"
+        )
+    st = "complete" if raw_st == "complete" else "pending"
     if st == "pending" and (raw_st == "running" or n > 0):
         st = "interrupted"
     return CheckpointWorkItemRecovery(wid, st, n, act, res)
@@ -152,7 +168,7 @@ def decode_simulation_checkpoint(document: Mapping[str, object]) -> CheckpointRe
             rstr(cp.get("manifest_sha256"), field="manifest_sha256"),
             rstr(cp.get("checkout_root"), field="checkout_root"),
             complete,
-            boundary.as_dict(cp.get("coverage_reference")),
+            _optional_mapping(cp.get("coverage_reference"), field="coverage_reference"),
             tuple(_decode_item(i) for i in raw_items),
             cp,
         )
@@ -166,25 +182,27 @@ def recover_simulation_checkpoint(path: Path) -> CheckpointRecovery:
     )
 
 
-def _load_checkpoint_envelope(path: Path) -> dict[str, object] | None:
+def _read_simulation_envelope(path: Path) -> dict[str, object] | None:
     if not path.exists():
         return None
     try:
-        doc = read_json_object(
+        return read_json_object(
             path, limit=CHECKPOINT_MAX_BYTES, error=SimulationRecordIntegrityError
         )
     except SimulationRecordIntegrityError as exc:
         if not isinstance(exc.__cause__, FileNotFoundError):
             _LOGGER.warning("Ignoring unreadable simulation.json checkpoint at %s: %s", path, exc)
         return None
-    return doc if "checkpoint" in doc else None
 
 
-def read_existing_checkpoint_payload(
-    path: Path, *, simulation_record_id: str, manifest_sha256: str
+def _extract_checkpoint_payload(
+    doc: Mapping[str, object] | None,
+    path: Path,
+    *,
+    simulation_record_id: str,
+    manifest_sha256: str,
 ) -> dict[str, object] | None:
-    doc = _load_checkpoint_envelope(path)
-    if doc is None:
+    if doc is None or "checkpoint" not in doc:
         return None
     try:
         rec = decode_simulation_checkpoint(doc)
@@ -202,6 +220,17 @@ def read_existing_checkpoint_payload(
     return cast(dict[str, object], _thaw(rec.document))
 
 
+def read_existing_checkpoint_payload(
+    path: Path, *, simulation_record_id: str, manifest_sha256: str
+) -> dict[str, object] | None:
+    return _extract_checkpoint_payload(
+        _read_simulation_envelope(path),
+        path,
+        simulation_record_id=simulation_record_id,
+        manifest_sha256=manifest_sha256,
+    )
+
+
 def _reconcile_items(
     items: list[dict[str, object]], recovery_items: Sequence[CheckpointWorkItemRecovery]
 ) -> bool:
@@ -209,7 +238,7 @@ def _reconcile_items(
     changed = False
     for r in recovery_items:
         e = by_id.get(r.work_item_id)
-        if e is None or e["state"] == "complete":
+        if e is None or (e["state"] == "complete" and isinstance(e.get("result"), Mapping)):
             continue
         cnt = max(cast(int, e["attempt_count"]), r.attempt_count)
         if r.state == "complete" and r.result is not None:
@@ -246,13 +275,19 @@ class SimulationCheckpointWriter:
     ) -> SimulationCheckpointWriter:
         path = target_dir / "simulation.json"
         rid = cast(str, manifest.document["simulation_record_id"])
-        existing = read_existing_checkpoint_payload(
-            path, simulation_record_id=rid, manifest_sha256=manifest_digest(manifest)
+        existing_env = _read_simulation_envelope(path)
+        existing = _extract_checkpoint_payload(
+            existing_env, path, simulation_record_id=rid, manifest_sha256=manifest_digest(manifest)
         )
         cp = existing if existing is not None else _build_payload(manifest, checkout_root)
         items = cast(list[dict[str, object]], cp["work_items"])
         reconciled = _reconcile_items(items, recovery_items)
-        needs_sync = existing is None or reconciled
+        complete_on_disk = (
+            existing_env is not None
+            and existing_env.get("complete") is True
+            and all(it["state"] == "complete" for it in items)
+        )
+        needs_sync = False if complete_on_disk else (existing is None or reconciled)
         t = cast(Mapping[str, str], manifest.document["target"])
         ref = build_artifact_reference(
             manifest_path,

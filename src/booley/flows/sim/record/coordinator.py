@@ -580,11 +580,12 @@ class SimulationRecord:
             cast(tuple[Mapping[str, object], ...], manifest.document["work_items"]),
         )
         if (continued := _continued_manifest(store, request)) is not None:
-            writer = self._open_checkpoint_writer(
-                store, continued, store.scan(continued), request.project_root
-            )
-            if writer.needs_sync:
-                writer.publish_initial()
+            with store.mutation_lock():
+                writer = self._open_checkpoint_writer(
+                    store, continued, store.scan(continued), request.project_root
+                )
+                if writer.needs_sync:
+                    writer.publish_initial()
             if self._manifest_published is not None:
                 self._manifest_published(store.manifest_path)
             return store.manifest_path
