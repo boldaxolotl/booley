@@ -89,8 +89,14 @@ def test_main_guards_every_worktree_repository_and_records_evidence(
     )
     # Reproduce docker-publish.yml's Sandbox env, /booley mount, and inherited exposure-narrowing.
     monkeypatch.setenv("BOOLEY_IN_SANDBOX", "1")
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setenv("BOOLEY_DIR", "/booley")
+    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "external-logs"))
     monkeypatch.setenv("BOOLEY_MCP_TOOLS", "booley_status")
+    monkeypatch.setenv("BOOLEY_NESTED_AGENT", "1")
+    monkeypatch.setenv("BOOLEY_NESTED_MCP_TOOLS", "booley_status")
+    monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", "1")
+    monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", "1")
     fake = _booley(tmp_path, _PROOF)
     evidence = tmp_path / "out" / "result.json"
     arguments = {
@@ -114,7 +120,7 @@ def test_main_guards_every_worktree_repository_and_records_evidence(
         {"id": "simulation-selftest.bad-overlay", "status": "pass"},
         {"id": "doctor.summary", "status": "pass"},
     ]
-    assert {"bwave", "lint", "sim"} <= set(document["mcp_tools"])
+    assert {"bwave", "lint", "sim", "booley_status", "booley_poll"} <= set(document["mcp_tools"])
     assert document["eda_tools"] == list(_EDA_TOOLS)
     assert [call.args for call in fake.calls()] == [["doctor", "--deep", "--skip-agent-checks"]]
     for guarded in (project, booley_dir):
@@ -207,7 +213,7 @@ _OMIT = object()
             True,
             None,
             None,
-            r"missing required tool\(s\): synth",
+            r"missing required MCP tool\(s\): synth",
             id="mcp-missing-enabled-synth",
         ),
         pytest.param(

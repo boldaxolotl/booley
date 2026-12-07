@@ -238,7 +238,14 @@ def _provenance_errors(jobs: dict[str, Any]) -> list[str]:
 
 
 def _has_sandbox_venue_marker(job: dict[str, Any], commands: str) -> bool:
+    if job.get("container") is not None:
+        return True
     if "BOOLEY_IN_SANDBOX=1" in commands or "BOOLEY_CONTAINER=1" in commands:
+        return True
+    if any(
+        "release_validation/host_doctor.py" in cmd and "docker run" in cmd
+        for cmd in _commands(job)
+    ):
         return True
     env_maps = [job.get("env"), *(step.get("env") for step in _steps(job))]
     for raw_env in env_maps:
@@ -258,14 +265,15 @@ def _doctor_venue_errors(jobs: dict[str, Any]) -> list[str]:
     if _has_sandbox_venue_marker(host_job, host_commands):
         errors.append("host-doctor-runtime must not run inside a Sandbox venue")
     sandbox_job = _mapping(jobs["simulation-selftest-overlay"], "simulation-selftest-overlay")
-    sandbox_commands = "\n".join(_commands(sandbox_job))
-    if (
-        "release_validation.simulation_selftest" not in sandbox_commands
-        or "BOOLEY_IN_SANDBOX=1" not in sandbox_commands
+    if not any(
+        "docker run" in cmd
+        and "BOOLEY_IN_SANDBOX=1" in cmd
+        and "release_validation.simulation_selftest" in cmd
+        for cmd in _commands(sandbox_job)
     ):
         errors.append(
             "simulation-selftest-overlay must run release_validation.simulation_selftest"
-            " with BOOLEY_IN_SANDBOX=1"
+            " inside docker run with BOOLEY_IN_SANDBOX=1"
         )
     return errors
 

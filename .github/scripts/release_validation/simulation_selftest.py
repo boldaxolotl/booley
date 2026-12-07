@@ -118,11 +118,16 @@ def _validate_mcp_exposure(project: Path, python: Path) -> list[str]:
     if errors:
         raise RuntimeError(f"in-Sandbox MCP probe reported discovery errors: {errors}")
     if payload.get("logs_dir_ok") is not True or payload.get("logs_dir_writable") is not True:
-        raise RuntimeError("in-Sandbox MCP probe reported unwritable or invalid logs_dir")
+        raise RuntimeError(
+            "in-Sandbox MCP probe reported unwritable or invalid logs_dir "
+            f"(logs_dir={payload.get('logs_dir')!r}, "
+            f"logs_dir_ok={payload.get('logs_dir_ok')!r}, "
+            f"logs_dir_writable={payload.get('logs_dir_writable')!r})"
+        )
     missing = _required_mcp_tools(project) - set(tools)
     if missing:
         raise RuntimeError(
-            f"in-Sandbox MCP probe missing required tool(s): {', '.join(sorted(missing))}"
+            f"in-Sandbox MCP probe missing required MCP tool(s): {', '.join(sorted(missing))}"
         )
     return sorted(tools)
 

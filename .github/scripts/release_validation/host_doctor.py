@@ -145,11 +145,14 @@ def _assert_host_doctor_readiness(doctor_output: str) -> list[dict[str, str]]:
     plain = _COLOR_CODES.sub("", doctor_output)
     checks: list[dict[str, str]] = []
     for check_id, label, patterns in _HOST_DOCTOR_PROOFS:
-        if any(pattern.search(plain) is None for pattern in patterns):
-            raise RuntimeError(f"host Doctor did not prove {label} readiness")
+        missing = [pattern.pattern for pattern in patterns if pattern.search(plain) is None]
+        if missing:
+            raise RuntimeError(
+                f"host Doctor did not prove {label} readiness (missing {missing})\n{plain}"
+            )
         checks.append({"id": check_id, "status": "pass"})
     if not doctor_reports_no_failures(plain):
-        raise RuntimeError("host Doctor summary contains failures")
+        raise RuntimeError(f"host Doctor summary contains failures\n{plain}")
     checks.append({"id": "host-doctor.summary", "status": "pass"})
     return checks
 

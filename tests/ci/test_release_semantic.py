@@ -269,7 +269,7 @@ def test_release_topology_requires_venue_separated_doctor_proofs() -> None:
     host_venue_msg = "host-doctor-runtime must not run inside a Sandbox venue"
     sandbox_msg = (
         "simulation-selftest-overlay must run release_validation.simulation_selftest"
-        " with BOOLEY_IN_SANDBOX=1"
+        " inside docker run with BOOLEY_IN_SANDBOX=1"
     )
 
     def _replace_step(jobs: dict, job_name: str, step_name: str, old: str, new: str) -> None:
@@ -292,6 +292,18 @@ def test_release_topology_requires_venue_separated_doctor_proofs() -> None:
             "env", {"BOOLEY_CONTAINER": "1"}
         )
     )
+    assert host_venue_msg in errors_after(
+        lambda j: j["host-doctor-runtime"].__setitem__("container", "booley-sandbox")
+    )
+    assert host_venue_msg in errors_after(
+        lambda j: _replace_step(
+            j,
+            "host-doctor-runtime",
+            "Run isolated host validation",
+            "sudo /usr/bin/setpriv",
+            "docker run --rm booley-sandbox",
+        )
+    )
     assert sandbox_msg in errors_after(
         lambda j: _replace_step(
             j,
@@ -306,7 +318,28 @@ def test_release_topology_requires_venue_separated_doctor_proofs() -> None:
             j,
             "simulation-selftest-overlay",
             "Run Simulation Doctor self-tests",
+            "docker run",
+            "env",
+        )
+    )
+    assert sandbox_msg in errors_after(
+        lambda j: _replace_step(
+            j,
+            "simulation-selftest-overlay",
+            "Run Simulation Doctor self-tests",
             "release_validation.simulation_selftest",
             "release_validation.other",
         )
     )
+
+    def _split_sandbox_marker(jobs: dict) -> None:
+        _replace_step(
+            jobs,
+            "simulation-selftest-overlay",
+            "Run Simulation Doctor self-tests",
+            "BOOLEY_IN_SANDBOX=1",
+            "",
+        )
+        jobs["simulation-selftest-overlay"]["steps"].append({"run": "echo BOOLEY_IN_SANDBOX=1"})
+
+    assert sandbox_msg in errors_after(_split_sandbox_marker)
