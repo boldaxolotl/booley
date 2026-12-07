@@ -77,7 +77,7 @@ def test_coverage_analysis_refuses_an_unusable_normalization() -> None:
     )
     with pytest.raises(CoverageAnalysisError, match="Coverage Record normalization is not usable"):
         # Private seam: analyze_coverage_record first encodes the whole Coverage Record
-        # (_analysis_envelope) before it judges eligibility.
+        # (_record_analysis_envelope) before it judges eligibility.
         coverage_analysis._eligibility(record)
 
 
