@@ -1324,8 +1324,7 @@ def _assert_probe_and_work_items_symlinks_rejected(
         probe_simulation_checkpoint(sim_json)
     sim_json.unlink()
 
-    outside_dir = tmp_path / "outside_work_items"
-    outside_dir.mkdir()
+    outside_dir = tmp_path / "missing_work_items"
     work_items = store.root / "work-items"
     if work_items.exists():
         shutil.rmtree(work_items)
@@ -1333,6 +1332,7 @@ def _assert_probe_and_work_items_symlinks_rejected(
         work_items.symlink_to(outside_dir, target_is_directory=True)
     except OSError:
         return
+    assert not work_items.exists()
     with pytest.raises(SimulationRecordIntegrityError):
         SimulationRecord().publish_new(request)
     work_items.unlink()

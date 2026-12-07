@@ -103,7 +103,9 @@ def _attempt_doc(attempt: SimulationAttempt | Mapping[str, object]) -> dict[str,
 
 
 def _is_required_evidence(item: object) -> bool:
-    return isinstance(item, Mapping) and item.get("kind") in _REQUIRED_EVIDENCE_KINDS
+    return (
+        isinstance(item, Mapping) and boundary.as_str(item.get("kind")) in _REQUIRED_EVIDENCE_KINDS
+    )
 
 
 def _is_required_diagnostic(item: object) -> bool:
@@ -284,7 +286,7 @@ def probe_simulation_checkpoint(
             allow_elab_only
             and "$schema" not in env
             and env.get("flow") == "sim"
-            and env.get("mode") in _ELAB_ONLY_MODES
+            and boundary.as_str(env.get("mode")) in _ELAB_ONLY_MODES
         ):
             return None
     return decode_simulation_checkpoint(env)

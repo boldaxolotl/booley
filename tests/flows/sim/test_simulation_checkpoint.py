@@ -875,7 +875,13 @@ def _assert_required_evidence_and_diagnostics_retained(
         {
             "state": "completed",
             "grade": "pass",
-            "evidence": ["non-mapping", *opt_ev, *decl_ev, *req_ev],
+            "evidence": [
+                "non-mapping",
+                {"kind": ["unhashable"], "path": "bad.log"},
+                *opt_ev,
+                *decl_ev,
+                *req_ev,
+            ],
             "diagnostics": ["non-mapping", *opt_diag, req_diag],
         }
     )
@@ -885,8 +891,15 @@ def _assert_required_evidence_and_diagnostics_retained(
     assert all(
         not (isinstance(e, Mapping) and e.get("kind") == "declared_output") for e in kept_ev
     )
+    assert len(codec.canonical_json_bytes(kept_ev)) <= cp_mod._MAX_INLINE_EVIDENCE_BYTES
+    assert cast(int, bounded["evidence_omitted"]) == len(opt_ev) + len(decl_ev) + 2 + len(
+        req_ev
+    ) - len(kept_ev)
     assert cast(int, bounded["evidence_omitted"]) > 0
-    assert req_diag in kept_diag and cast(int, bounded["diagnostics_omitted"]) > 0
+    assert req_diag in kept_diag
+    assert len(codec.canonical_json_bytes(kept_diag)) <= cp_mod._MAX_INLINE_DIAGNOSTICS_BYTES
+    assert cast(int, bounded["diagnostics_omitted"]) == len(opt_diag) + 2 - len(kept_diag)
+    assert cast(int, bounded["diagnostics_omitted"]) > 0
 
     all_req_ev = [
         {**core_ev, "path": f"live_{i:02d}.log", "kind": "live_run_log"} for i in range(40)
@@ -906,6 +919,19 @@ def _assert_required_evidence_and_diagnostics_retained(
     assert unbounded_req["evidence"] == all_req_ev and "evidence_omitted" not in unbounded_req
     assert (
         unbounded_req["diagnostics"] == all_req_diag and "diagnostics_omitted" not in unbounded_req
+    )
+    mixed_over_cap = cp_mod._result_doc(
+        {
+            "state": "completed",
+            "grade": "pass",
+            "evidence": [*opt_ev[:2], *all_req_ev],
+            "diagnostics": [*opt_diag[:2], *all_req_diag],
+        }
+    )
+    assert mixed_over_cap["evidence"] == all_req_ev and mixed_over_cap["evidence_omitted"] == 2
+    assert (
+        mixed_over_cap["diagnostics"] == all_req_diag
+        and mixed_over_cap["diagnostics_omitted"] == 2
     )
 
     huge_ev = [{**core_ev, "path": "x" * cp_mod.CHECKPOINT_MAX_BYTES, "kind": "live_run_log"}]
@@ -1092,6 +1118,8 @@ def _assert_probe_elab_only_and_invalid_paths(
             {"flow": "sim", "mode": "simulate"},
             {"flow": "synth", "mode": "elab_only"},
             {"flow": "sim", "mode": "unknown"},
+            {"flow": "sim", "mode": []},
+            {"flow": "sim", "mode": {}},
             {"flow": "sim", "mode": "elab_only", "checkpoint": None},
             {"$schema": None, "flow": "sim", "mode": "elab_only"},
         )
