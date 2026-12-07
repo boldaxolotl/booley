@@ -4251,61 +4251,7 @@ def _check_target_sources(
     )
     _check_toplevel_interface_ports(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
     _check_sim_dump_declared(audit.root, refs, audit.pass_, audit.warn, inputs=inputs)
-    _check_sim_copyto_collisions(audit.root, refs, inputs, audit.warn)
     _check_stale_sim_outputs(audit, refs, inputs)
-
-
-def _check_sim_copyto_collisions(
-    root: Path, refs: dict[str, TargetHandle], inputs: _CoreAuditInputs, warn: Check
-) -> None:
-    """Warn about declared inputs that would conflict at a usable literal run cwd."""
-    from booley.flows.sim.execution import literal_run_cwd_problem
-    from booley.flows.sim.runtime_inputs import (
-        RuntimeInputError,
-        destination_parent_conflict,
-        iter_runtime_inputs,
-        runtime_input_matches,
-        safe_runtime_relative,
-    )
-
-    if shared_literal_run_cwd(root) is None:
-        return
-    configured = resolve_run_cwd(root)
-    try:
-        if parse_run_cwd_template(configured):
-            configured = "."
-        if literal_run_cwd_problem(root) is not None:
-            return
-        run = (root / configured).absolute()
-    except (ValueError, OSError):
-        return  # Configuration and cwd audits own unusable run directories.
-    for name, ref in sorted(refs.items()):
-        if not flow_can_drive("sim", ref):
-            continue
-        try:
-            declarations = inputs.inspection_for(name).inputs
-        except (fusesoc_registry.FuseSocError, OSError):
-            continue  # Source diagnostics own unavailable inspections.
-        for item, copyto in iter_runtime_inputs(declarations):
-            source = root / item.path
-            try:
-                relative = safe_runtime_relative(copyto)
-                destination = run / relative
-                conflict = destination_parent_conflict(run, relative)
-                if not conflict and (
-                    not source.is_file()
-                    or not (destination.exists() or destination.is_symlink())
-                    or runtime_input_matches(source, destination)
-                ):
-                    continue
-            except (RuntimeInputError, OSError):
-                continue  # Missing/generated/unreadable inputs cannot be compared.
-            _warning_sink(warn, "sim.runtime-input-collision", subject=f"{name}:{destination}")(
-                f"sim Target {name!r}: copyto source {source} conflicts with {destination}"
-                + (f": {conflict}" if conflict else ""),
-                "Rename the copyto destination, remove the checked-in copy, or choose a "
-                "literal run_cwd without the collision.",
-            )
 
 
 def _sim_target_inputs(

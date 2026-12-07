@@ -83,8 +83,8 @@ def test_traced_document_with_trace_args_starts(tmp_path: Path, monkeypatch, too
     assert "+test_id=2" in marker.read_text(encoding="utf-8")
 
 
-def test_document_forwards_the_booley_directory(tmp_path: Path, monkeypatch):
-    """Without the Booley Directory the run silently stops streaming declared traces."""
+def test_document_forwards_stream_declared_traces(tmp_path: Path, monkeypatch):
+    """Unowned shared run directories disable declared-trace FIFO streaming."""
     from booley.flows.sim import run_guard
     from booley.flows.sim.adapter_contract import encode_simulation_work
 
@@ -104,11 +104,11 @@ def test_document_forwards_the_booley_directory(tmp_path: Path, monkeypatch):
         work_dir=str(tmp_path / "work"),
         trace=True,
         trace_files=("fpu.vcd",),
-        booley_dir=str(tmp_path / ".booley"),
+        stream_declared_traces=False,
     )
 
     assert ir.main([encode_simulation_work(work)]) == 0
-    assert seen["booley_dir"] == tmp_path / ".booley"
+    assert seen["stream_declared_traces"] is False
 
 
 def test_run_icarus_image_missing_image_returns_error(tmp_path: Path):

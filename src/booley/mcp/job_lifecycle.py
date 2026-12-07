@@ -21,7 +21,6 @@ from typing import Any, Literal, Protocol
 
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.progress_lifecycle import repair_progress_after_reap
-from booley.flows.sim.staged_input_ledger import sweep_cancelled_run_inputs
 from booley.mcp.call_context import CallContext
 from booley.mcp.endpoint_process import (
     cancel_adopted_process_group,
@@ -213,8 +212,6 @@ class JobLifecycle:
         """Terminalize the Job's checkpoint after reaping."""
         located = self._repository.locate(rec.run_id)
         repair_progress_after_reap(self._repository.report_dirs(located), rec.endpoint, rec.run_id)
-        if (booley_dir := self._repository.report_booley_dir()) is not None:
-            sweep_cancelled_run_inputs(booley_dir)
 
     def _record_terminal(self, rec: jobrec.JobRecord, exit_code: int, *, timed_out: bool) -> None:
         self._repair_progress(rec)

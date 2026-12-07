@@ -913,3 +913,260 @@ def test_dry_run_surfaces_symlink_fallback_warning(
     preview = cast(dict[str, Any], run.result.outcome.detail)["record_preview"][0]
     assert len(preview["warnings"]) == 1 and "symlink denied" in preview["warnings"][0]
     assert f"  warning: {preview['warnings'][0]}" in run.result.outcome.report_text
+
+
+def _copyto_sim_core() -> str:
+    return (
+        "CAPI=2:\n"
+        "name: acme:demo:sim:1.0.0\n"
+        "filesets:\n"
+        "  rtl:\n"
+        "    files:\n"
+        "      - src/top.sv\n"
+        "    file_type: systemVerilogSource\n"
+        "  data:\n"
+        "    files:\n"
+        "      - src/firmware.hex: {copyto: firmware.hex}\n"
+        "    file_type: user\n"
+        "targets:\n"
+        "  sim:\n"
+        "    default_tool: verilator\n"
+        "    filesets: [rtl, data]\n"
+        "    toplevel: top\n"
+    )
+
+
+def _plant_stale_ledger(booley_dir: Path, run_dir: Path, target_file: Path) -> None:
+    """Plant a v2 stale ledger record matching *target_file* inode plus a corrupt JSON file."""
+    ledger_dir = booley_dir / ".runtime" / "staged-runtime-inputs"
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    st = target_file.lstat()
+    record = {
+        "kind": "booley-staged-runtime-inputs",
+        "version": 2,
+        "owner": {
+            "pid": 4_194_305,
+            "identity_scope": "old-sandbox",
+            "start_token": 1,
+            "identity_kind": "linux-procfs-start",
+        },
+        "run_directory": str(run_dir.resolve()),
+        "entries": [
+            {
+                "path": target_file.name,
+                "kind": "file",
+                "identity": "0" * 64,
+                "created": [st.st_dev, st.st_ino],
+            }
+        ],
+    }
+    (ledger_dir / "stale.json").write_bytes(json.dumps(record).encode("utf-8"))
+    (ledger_dir / "stale.lock").write_bytes(b"")
+    (ledger_dir / "corrupt.json").write_bytes(b"{not valid json")
+
+
+@pytest.mark.parametrize("run_cwd", [None, "tests/work"], ids=["unset", "relative"])
+def test_symlink_fallback_stages_copyto_inputs_without_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str | None
+) -> None:
+    """ADR 0101 fallback stages copyto inputs in the shared directory without a ledger."""
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    write_sim_preview_project(tmp_path, {"sim": ["t0"]})
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/top.sv").write_bytes(b"module top; endmodule\n")
+    (tmp_path / "src/firmware.hex").write_bytes(b"staged\n")
+    (tmp_path / "sim.core").write_bytes(_copyto_sim_core().encode("utf-8"))
+    if run_cwd is not None:
+        (tmp_path / run_cwd).mkdir(parents=True)
+        (tmp_path / run_cwd / ".keep").write_bytes(b"")
+    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\n")
+    commit_all(tmp_path)
+    _install_probe_failure(
+        monkeypatch,
+        tmp_path / ".booley/.runtime/sim-runs",
+        PermissionError("symlink denied"),
+        "symlink",
+    )
+    observed: list[tuple[Path, bytes, bool, bool, bool]] = []
+    ledger_dir = tmp_path / ".booley/.runtime/staged-runtime-inputs"
+
+    def simulate(launch: Launch) -> SubprocessResult:
+        run_dir = Path(launch.work.run_cwd).resolve()
+        staged = run_dir / "firmware.hex"
+        observed.append(
+            (
+                run_dir,
+                staged.read_bytes(),
+                staged.is_symlink(),
+                ledger_dir.exists(),
+                getattr(launch.work, "stream_declared_traces", True),
+            )
+        )
+        return PASS_PROCESS
+
+    booley_toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
+    run = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"sim": ["t0"]},
+        simulate,
+        target="sim",
+        files={"sim.core": _copyto_sim_core(), ".booley/booley.toml": booley_toml},
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    expected_cwd = (tmp_path / run_cwd if run_cwd else tmp_path).resolve()
+    assert observed == [(expected_cwd, b"staged\n", False, False, False)]
+    assert not (expected_cwd / "firmware.hex").exists()
+    assert not ledger_dir.exists()
+    assert git(tmp_path, "status", "--porcelain") == ""
+
+
+def test_stale_ledger_file_from_older_version_does_not_break_sim_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stale v2 ledger and corrupt files under .runtime/staged-runtime-inputs are ignored."""
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/top.sv").write_bytes(b"module top; endmodule\n")
+    (tmp_path / "src/firmware.hex").write_bytes(b"staged\n")
+    existing = tmp_path / "firmware.hex"
+    existing.write_bytes(b"staged\n")
+    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\n")
+    commit_all(tmp_path)
+    _plant_stale_ledger(tmp_path / ".booley", tmp_path, existing)
+    _install_probe_failure(
+        monkeypatch,
+        tmp_path / ".booley/.runtime/sim-runs",
+        PermissionError("symlink denied"),
+        "symlink",
+    )
+
+    run = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"sim": ["t0"]},
+        PASS_PROCESS,
+        target="sim",
+        files={"sim.core": _copyto_sim_core()},
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    assert existing.read_bytes() == b"staged\n"
+
+
+@pytest.mark.parametrize(
+    "run_cwd", [None, "tests/work", "runs/{attempt}"], ids=["unset", "relative", "placeholder"]
+)
+def test_owned_run_view_enables_declared_trace_streaming_and_keeps_git_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cwd: str | None
+) -> None:
+    """Owned Run Views and templated run_cwd enable declared trace streaming with clean git."""
+    if run_cwd != "runs/{attempt}":
+        require_symlinks(tmp_path)
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    write_sim_preview_project(tmp_path, {"sim": ["t0"]})
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/top.sv").write_bytes(b"module top; endmodule\n")
+    (tmp_path / "src/firmware.hex").write_bytes(b"staged\n")
+    (tmp_path / "sim.core").write_bytes(_copyto_sim_core().encode("utf-8"))
+    if run_cwd == "tests/work":
+        (tmp_path / run_cwd).mkdir(parents=True)
+        (tmp_path / run_cwd / ".keep").write_bytes(b"")
+    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\n")
+    commit_all(tmp_path)
+    observed: list[tuple[bool, bytes]] = []
+
+    def simulate(launch: Launch) -> SubprocessResult:
+        staged = Path(launch.work.run_cwd) / "firmware.hex"
+        observed.append(
+            (getattr(launch.work, "stream_declared_traces", False), staged.read_bytes())
+        )
+        trace_path = Path(launch.work.work_dir) / "trace.fst"
+        trace_path.write_bytes(b"fst")
+        return SubprocessResult(
+            0, f"{PASS_PROCESS.stdout}TRACE_OK: {trace_path}\n", "", False, PASS_PROCESS.duration_s
+        )
+
+    booley_toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
+    run = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"sim": ["t0"]},
+        simulate,
+        target="sim",
+        trace=True,
+        files={"sim.core": _copyto_sim_core(), ".booley/booley.toml": booley_toml},
+    )
+
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    assert observed == [(True, b"staged\n")]
+    assert git(tmp_path, "status", "--porcelain") == ""
+
+
+def test_resume_literal_run_cwd_with_copyto_inputs_cleans_or_refuses_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resuming a pre-change literal-run_cwd record with copyto refuses conflicts and cleans up."""
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    write_sim_preview_project(tmp_path, {"sim": ["t0", "t1"]})
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/top.sv").write_bytes(b"module top; endmodule\n")
+    (tmp_path / "src/firmware.hex").write_bytes(b"staged\n")
+    (tmp_path / "sim.core").write_bytes(_copyto_sim_core().encode("utf-8"))
+    (tmp_path / ".gitignore").write_bytes(b".booley/\nreports/\n")
+    commit_all(tmp_path)
+    _install_probe_failure(
+        monkeypatch,
+        tmp_path / ".booley/.runtime/sim-runs",
+        PermissionError("symlink denied"),
+        "symlink",
+    )
+
+    def interrupt(launch: Launch) -> SubprocessResult:
+        if launch.tests == ("t1",):
+            raise KeyboardInterrupt("interrupted at t1")
+        return PASS_PROCESS
+
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(
+            tmp_path,
+            monkeypatch,
+            {"sim": ["t0", "t1"]},
+            interrupt,
+            target="sim",
+            files={"sim.core": _copyto_sim_core()},
+        )
+    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
+    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"]["kind"] == "literal"
+
+    conflict = tmp_path / "firmware.hex"
+    conflict.write_bytes(b"user-owned\n")
+    failed = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"sim": ["t0", "t1"]},
+        PASS_PROCESS,
+        files={"sim.core": _copyto_sim_core()},
+        resume_from=manifest,
+    )
+    assert failed.result.exit_code != 0
+    assert "conflicts with an existing path" in failed.result.outcome.report_text
+    assert conflict.read_bytes() == b"user-owned\n"
+
+    conflict.unlink()
+    resumed = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"sim": ["t0", "t1"]},
+        PASS_PROCESS,
+        files={"sim.core": _copyto_sim_core()},
+        resume_from=manifest,
+    )
+    assert resumed.result.exit_code == 0, resumed.result.outcome.report_text
+    assert not conflict.exists()
+    assert git(tmp_path, "status", "--porcelain") == ""
