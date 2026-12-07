@@ -46,14 +46,9 @@ def build_timeout() -> int:
 
 
 def _build(
-    root: Path,
-    recipe: Path,
-    output: str,
-    labels: dict[str, str],
-    plan: DockerBuildPlan | None,
-    *,
-    verbose: bool = True,
+    root: Path, labels: dict[str, str], plan: DockerBuildPlan | None, *, verbose: bool = True
 ) -> DockerBuildResult:
+    recipe = root / "src/booley/data/docker/Dockerfile.base"
     command = [*SANDBOX_IMAGE_BUILD]
     for key, value in labels.items():
         command += ["--label", f"{key}={value}"]
@@ -61,14 +56,14 @@ def _build(
         "--build-arg",
         f"BOOLEY_BASE_CONTRACT={labels[LABEL_RUNTIME_BASE_CONTRACT]}",
         "-t",
-        output,
+        REFERENCE,
         "-f",
         str(recipe),
         str(root),
     ]
     return run_docker_build(
         command,
-        image=output,
+        image=REFERENCE,
         verbose=verbose,
         timeout=build_timeout(),
         current_request=plan.current if plan else None,
@@ -101,14 +96,7 @@ def acquire(
         "Dockerfile inputs are unchanged."
     )
     try:
-        outcome = _build(
-            root,
-            root / "src/booley/data/docker/Dockerfile.base",
-            REFERENCE,
-            expected_labels,
-            capacity_plan,
-            verbose=verbose,
-        )
+        outcome = _build(root, expected_labels, capacity_plan, verbose=verbose)
     except DockerCapacityError:
         raise  # a subclass of OSError: keep it distinct from CLI failures below
     except OSError as exc:

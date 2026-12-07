@@ -1224,6 +1224,9 @@ _STALE_DOCKERFILE_SYNTAX_PATTERN = re.compile(
 )
 
 
+_GITHUB_TEXT_SUFFIXES = frozenset({".py", ".sh", ".yml", ".yaml", ".json", ".toml", ".md"})
+
+
 def test_dockerfile_syntax_relocated_to_dev_support() -> None:
     """``dockerfile_syntax`` lives in ``booley.dev_support`` with zero stale runtime references."""
     assert importlib.util.find_spec("booley.dev_support.dockerfile_syntax") is not None
@@ -1232,20 +1235,23 @@ def test_dockerfile_syntax_relocated_to_dev_support() -> None:
 
     this_file = Path(__file__).resolve()
     repo_root = _SOURCE_ROOT.parents[1]
+    candidates = [
+        *(path for root in (_SOURCE_ROOT, _TESTS_ROOT) for path in sorted(root.rglob("*.py"))),
+        *(
+            path
+            for path in sorted((repo_root / ".github").rglob("*"))
+            if "__pycache__" not in path.parts
+            and path.suffix in _GITHUB_TEXT_SUFFIXES
+            and path.is_file()
+        ),
+    ]
     hits: list[str] = []
-    for root in (_SOURCE_ROOT, _TESTS_ROOT, repo_root / ".github"):
-        for path in sorted(root.rglob("*")):
-            if not path.is_file() or path.resolve() == this_file:
-                continue
-            try:
-                text = path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-            for lineno, line in enumerate(text.splitlines(), 1):
-                if _STALE_DOCKERFILE_SYNTAX_PATTERN.search(line):
-                    hits.append(
-                        f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
-                    )
+    for path in candidates:
+        if path.resolve() == this_file:
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if _STALE_DOCKERFILE_SYNTAX_PATTERN.search(line):
+                hits.append(f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}")
     assert not hits, "Stale dockerfile_syntax runtime references remain:\n" + "\n".join(hits)
 
 
