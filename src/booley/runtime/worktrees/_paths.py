@@ -8,11 +8,7 @@ import subprocess
 from pathlib import Path, PurePosixPath
 
 from booley.core import sandbox_layout
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.runtime import platform_paths
 from booley.runtime.worktrees._errors import WorktreeError
 
@@ -27,8 +23,12 @@ def worktree_state_dir(project_root: Path, *, booley_dir: Path | None = None) ->
     A checkout-local spelling is used only when it names that same directory.
     """
     root = project_root.resolve()
-    selected = booley_dir.resolve() if booley_dir is not None else resolve_common_booley_dir(root)
-    local = resolve_checkout_booley_dir(root)
+    selected = (
+        booley_dir.resolve()
+        if booley_dir is not None
+        else BooleyPaths.from_ambient(root).common_dir
+    )
+    local = BooleyPaths.for_checkout(root).checkout_dir
     try:
         local.relative_to(root)
         if local.samefile(selected):

@@ -15,7 +15,7 @@ from booley.config.gateway import (
     gateway_settings_from_env,
 )
 from booley.core import atomic_files
-from booley.core.booley_dir import resolve_booley_dir, resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.runtime import auth_token, health, session
 
 
@@ -34,7 +34,9 @@ def observe_upgrade(project_root: Path | None = None) -> str:
     try:
         from booley.harness import upgrade_cli, upgrade_review
 
-        status = upgrade_review.observe(resolve_common_booley_dir(project_root or Path.cwd()))
+        status = upgrade_review.observe(
+            BooleyPaths.from_ambient(project_root or Path.cwd()).common_dir
+        )
         if status.condition is not upgrade_review.ReviewCondition.CURRENT:
             print(f"warning: {upgrade_cli.render_status(status)}", file=sys.stderr)
         return status.condition.value
@@ -53,7 +55,7 @@ def sandbox_trust_paths(start: Path) -> tuple[str, ...]:
     """
     candidates = [start]
     try:
-        candidates.append(resolve_booley_dir(start, cache_result=False))
+        candidates.append(BooleyPaths.from_ambient(start).checkout_dir)
     except Exception as exc:  # noqa: BLE001 -- trust for the Booley Directory is fail-soft
         print(f"warning: workspace trust for the Booley Directory skipped: {exc}", file=sys.stderr)
     if env_dir := os.environ.get("BOOLEY_DIR"):
