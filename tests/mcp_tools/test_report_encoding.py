@@ -133,6 +133,36 @@ def test_invalid_stream_limits_use_existing_defaults(monkeypatch, value):
         pytest.param(
             {
                 "flow": "synth",
+                "target": "dut",
+                "exit_code": 1,
+                "passed": False,
+                "detail": {
+                    "implementation": {
+                        "status": {"diagnostic_excerpt": "x" * 70000},
+                        "artifacts": {
+                            "report": "reports/synth/1/targets/dut.json",
+                            "log": "reports/synth/1/run.log",
+                        },
+                    }
+                },
+            },
+            {
+                "reports": [],
+                "truncated": True,
+                "flow": "synth",
+                "target": "dut",
+                "exit_code": 1,
+                "passed": False,
+                "artifacts": {
+                    "report": "reports/synth/1/targets/dut.json",
+                    "log": "reports/synth/1/run.log",
+                },
+            },
+            id="detail-direct",
+        ),
+        pytest.param(
+            {
+                "flow": "synth",
                 "exit_code": 1,
                 "passed": False,
                 "detail": {
@@ -235,10 +265,6 @@ def test_oversized_implementation_falls_back_to_verdict_and_artifacts(report, ex
     payload = ReportEncoder().structured_report(report)
 
     assert payload == expected
-    assert "implementation" not in payload
-    assert "omitted_fields" not in payload
-    assert "omitted_targets" not in payload
-    assert len(json.dumps(payload).encode("utf-8")) <= STRUCTURED_LIMIT
     assert report == before
 
 
