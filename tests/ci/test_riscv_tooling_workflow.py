@@ -293,6 +293,18 @@ def _contract_calls(calls: list[str]) -> list[str]:
     return [call for call in calls if "booley.runtime.images.image_contract" in call]
 
 
+def test_invalid_tooling_context_aborts_without_build_or_fallback(tmp_path: Path) -> None:
+    result, calls = _lane(
+        tmp_path,
+        TOOLING_SOURCE="registry",
+        TOOLING_CONTEXT="docker-image://ghcr.io/boldaxolotl/booley-sandbox-base:mutable",
+    )
+
+    assert result.returncode != 0
+    assert _builds(calls) == []
+    assert _fallbacks(calls) == []
+
+
 def test_registry_hit_overrides_the_stage_and_checks_compatibility(tmp_path: Path) -> None:
     result, calls = _lane(tmp_path, TOOLING_SOURCE="registry")
 

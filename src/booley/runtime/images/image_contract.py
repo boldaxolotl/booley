@@ -722,14 +722,29 @@ _SHIPPED_LAYER_RECIPES: Mapping[ImageLayer, tuple[str, SandboxFlavor, tuple[str,
 }
 
 
-def _repo_file_digest(repo: Path, resolved_root: Path, relative: str) -> str:
+def _checked_repo_path(
+    repo: Path, resolved_root: Path, relative: str
+) -> tuple[str, Path, os.stat_result]:
     key = _context_key(relative)
-    path = repo.joinpath(*PurePosixPath(key).parts)
+    current = repo
     try:
-        st = path.lstat()
-        _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {path}")
-        _check(stat.S_ISREG(st.st_mode), f"non-regular entry not allowed: {path}")
-        _check(path.resolve(strict=True).is_relative_to(resolved_root), f"escapes root: {path}")
+        st = repo.lstat()
+        for part in PurePosixPath(key).parts:
+            current = current / part
+            st = current.lstat()
+            _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {current}")
+        _check(
+            current.resolve(strict=True).is_relative_to(resolved_root), f"escapes root: {current}"
+        )
+    except OSError as exc:
+        raise ImageContractError(f"repo path error ({key}): {exc}") from exc
+    return key, current, st
+
+
+def _repo_file_digest(repo: Path, resolved_root: Path, relative: str) -> str:
+    key, path, st = _checked_repo_path(repo, resolved_root, relative)
+    _check(stat.S_ISREG(st.st_mode), f"non-regular entry not allowed: {path}")
+    try:
         return file_sha256(path)
     except OSError as exc:
         raise ImageContractError(f"repo file error ({key}): {exc}") from exc
@@ -740,15 +755,13 @@ def _repo_path_digests(
 ) -> dict[str, str]:
     digests: dict[str, str] = {}
     for relative in relative_paths:
-        key = _context_key(relative)
-        path = repo.joinpath(*PurePosixPath(key).parts)
+        key, path, st = _checked_repo_path(repo, resolved_root, relative)
         try:
-            st = path.lstat()
-            _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {path}")
             if stat.S_ISDIR(st.st_mode):
                 _walk_context_dir(path, repo, resolved_root, digests)
             else:
-                digests[key] = _repo_file_digest(repo, resolved_root, key)
+                _check(stat.S_ISREG(st.st_mode), f"non-regular entry not allowed: {path}")
+                digests[key] = file_sha256(path)
         except OSError as exc:
             raise ImageContractError(f"repo path error ({key}): {exc}") from exc
     return dict(sorted(digests.items()))
@@ -757,19 +770,26 @@ def _repo_path_digests(
 def _runtime_base_context_digests(repo: Path, resolved_root: Path) -> dict[str, str]:
     from booley.runtime.images import docker_base_contract
 
+    _, manifest_path, manifest_st = _checked_repo_path(
+        repo, resolved_root, docker_base_contract.DEFAULT_MANIFEST
+    )
+    _check(stat.S_ISREG(manifest_st.st_mode), f"non-regular entry not allowed: {manifest_path}")
     digests: dict[str, str] = {}
+    seen = False
     try:
-        for path in docker_base_contract.input_paths(repo):
-            st = path.lstat()
-            _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {path}")
-            resolved = path.resolve(strict=True)
-            _check(resolved.is_relative_to(resolved_root), f"stable-base escapes root: {path}")
-            rel = _context_key(resolved.relative_to(resolved_root).as_posix())
+        for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
+            rel_line = raw_line.strip()
+            if not rel_line or rel_line.startswith("#"):
+                continue
+            rel, path, st = _checked_repo_path(repo, resolved_root, rel_line)
+            _check(stat.S_ISREG(st.st_mode), f"non-regular entry not allowed: {path}")
+            seen = True
             if rel != "src/booley/data/docker/Dockerfile.base":
-                payload = docker_base_contract.contract_contents(rel, resolved.read_bytes())
+                payload = docker_base_contract.contract_contents(rel, path.read_bytes())
                 digests[rel] = hashlib.sha256(payload).hexdigest()
     except (OSError, ValueError) as exc:
         raise ImageContractError(f"stable-base inputs error: {exc}") from exc
+    _check(seen, "stable-base input manifest is empty")
     return dict(sorted(digests.items()))
 
 
@@ -780,11 +800,11 @@ def _validate_shipped_tooling_pins(
         return {}
     _check(layer is ImageLayer.RISCV_SUBSTRATE, f"{layer.value} forbids tooling_pins")
     for key, value in tooling_pins.items():
-        if key == "riscv-tooling":
-            _check(
-                parse_parent_id(value).kind is ParentIdKind.REGISTRY_DIGEST,
-                f"riscv-tooling pin must be a canonical registry digest: {value!r}",
-            )
+        _check(key == "riscv-tooling", f"unsupported tooling pin for {layer.value}: {key!r}")
+        _check(
+            parse_parent_id(value).kind is ParentIdKind.REGISTRY_DIGEST,
+            f"riscv-tooling pin must be a canonical registry digest: {value!r}",
+        )
     return dict(sorted(tooling_pins.items()))
 
 

@@ -199,9 +199,10 @@ jobs:
         run: |
           python .github/scripts/docker_base_contract.py \
             --repo . --github-output "${GITHUB_OUTPUT}"
+          image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
           {
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "image_input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+            echo "image_input_hash=${image_input_hash}"
           } >> "${GITHUB_OUTPUT}"
 
       - name: Select compatible stable runtime base
@@ -248,9 +249,10 @@ jobs:
         shell: bash
         env:
           RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
-        run: >-
-          echo "input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract
-          --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")" >> "${GITHUB_OUTPUT}"
+        run: |
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+            --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
+          echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
 
       # Restores the trusted main-branch cache; this job never writes it.
       - name: Build candidate from published stable base

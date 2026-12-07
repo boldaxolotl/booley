@@ -90,10 +90,11 @@ jobs:
         id: candidate-metadata
         if: steps.decide.outputs.publish == 'true' || steps.published.outcome == 'failure'
         run: |
+          image_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
           {
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
-            echo "image_input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+            echo "image_input_hash=${image_input_hash}"
             echo "tag=candidate-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           } >> "${GITHUB_OUTPUT}"
 
@@ -188,6 +189,7 @@ jobs:
         env:
           RUNTIME_BASE_IMAGE: ${{ needs.runtime-base.outputs.image }}
         run: |
+          substrate_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
           {
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
@@ -196,7 +198,7 @@ jobs:
             echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
             echo "substrate_inputs=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
             echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.substrate"),)))')"
-            echo "substrate_input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer standard-substrate --parent-id "${RUNTIME_BASE_IMAGE}")"
+            echo "substrate_input_hash=${substrate_input_hash}"
             echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           } >> "$GITHUB_OUTPUT"
 
@@ -275,11 +277,12 @@ jobs:
         env:
           SUBSTRATE_REF: ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
           WHEEL_SOURCE: ${{ steps.version.outputs.wheel_source_fingerprint }}
-        run: >-
-          echo "input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract
-          --repo . --layer wheel-overlay --flavor standard
-          --parent-id "${SUBSTRATE_REF}"
-          --wheel-source-fingerprint "${WHEEL_SOURCE}")" >> "${GITHUB_OUTPUT}"
+        run: |
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+            --repo . --layer wheel-overlay --flavor standard \
+            --parent-id "${SUBSTRATE_REF}" \
+            --wheel-source-fingerprint "${WHEEL_SOURCE}")"
+          echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
 
       - name: Build complete standard image
         id: build
@@ -345,6 +348,7 @@ jobs:
         env:
           STANDARD_SUBSTRATE_REF: ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ needs.build-and-push.outputs.substrate-digest }}
         run: |
+          substrate_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer riscv-substrate --parent-id "${STANDARD_SUBSTRATE_REF}")"
           {
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
@@ -353,7 +357,7 @@ jobs:
             echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
             echo "standard_substrate_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
             echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.riscv"),)))')"
-            echo "substrate_input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer riscv-substrate --parent-id "${STANDARD_SUBSTRATE_REF}")"
+            echo "substrate_input_hash=${substrate_input_hash}"
             echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           } >> "$GITHUB_OUTPUT"
 
@@ -427,11 +431,12 @@ jobs:
         env:
           SUBSTRATE_REF: ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.substrate.outputs.digest }}
           WHEEL_SOURCE: ${{ steps.version.outputs.wheel_source_fingerprint }}
-        run: >-
-          echo "input_hash=$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract
-          --repo . --layer wheel-overlay --flavor riscv
-          --parent-id "${SUBSTRATE_REF}"
-          --wheel-source-fingerprint "${WHEEL_SOURCE}")" >> "${GITHUB_OUTPUT}"
+        run: |
+          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+            --repo . --layer wheel-overlay --flavor riscv \
+            --parent-id "${SUBSTRATE_REF}" \
+            --wheel-source-fingerprint "${WHEEL_SOURCE}")"
+          echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
 
       - name: Build complete RISC-V image
         id: build
@@ -503,10 +508,16 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image-digest }}
           RUNTIME_BASE: ${{ needs.build-and-push.outputs.runtime-base }}
+          BASE_SOURCE: ${{ needs.build-and-push.outputs.base-source }}
         run: |
           evidence="${RUNNER_TEMP}/standard-image-evidence"
           mkdir -p "${evidence}"
           bash .github/scripts/retry.sh docker pull "${RUNTIME_BASE}"
+          if test "${BASE_SOURCE}" = candidate; then
+            expected_base_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer runtime-base)"
+            docker image inspect "${RUNTIME_BASE}" | EXPECTED_BASE_HASH="${expected_base_hash}" PYTHONPATH=src python -P -c \
+              'import json, os, sys; from booley.runtime.images.image_contract import ImageLayer, decode_docker_image_contract; d = decode_docker_image_contract(os.environ["RUNTIME_BASE"], json.load(sys.stdin), layer=ImageLayer.RUNTIME_BASE); assert d.input_hash == os.environ["EXPECTED_BASE_HASH"] and d.parent is None'
+          fi
           docker run --rm --network none --entrypoint cat "${RUNTIME_BASE}" /usr/local/share/booley/base-package-inventory.json > "${evidence}/base-package-inventory.json"
           docker run --rm --network none --entrypoint cat "${IMAGE}" /usr/local/share/booley/base-package-inventory.json > "${evidence}/package-inventory.json"
           cmp "${evidence}/base-package-inventory.json" "${evidence}/package-inventory.json"

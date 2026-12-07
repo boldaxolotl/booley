@@ -75,7 +75,9 @@ def _builds(docker: FakeDocker) -> list[list[str]]:
     return [call for call in docker.calls if call[0] == "build"]
 
 
-@pytest.mark.parametrize("case", ["missing", "stale", "stale-label", "refresh"])
+@pytest.mark.parametrize(
+    "case", ["missing", "stale", "stale-label", "forbidden-parent", "refresh"]
+)
 def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> None:
     images = {
         "missing": {},
@@ -86,6 +88,12 @@ def test_acquire_builds_missing_stale_or_refreshed_base(fake, current, case) -> 
             }
         },
         "stale-label": _stale(current),
+        "forbidden-parent": {
+            owner.REFERENCE: {
+                **current,
+                "Labels": {**current["Labels"], LABEL_IMAGE_PARENT_ID: f"sha256:{'a' * 64}"},
+            }
+        },
         "refresh": {owner.REFERENCE: current},
     }[case]
     docker = fake(images=images)

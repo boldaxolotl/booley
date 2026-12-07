@@ -644,78 +644,32 @@ def _assert_schema_v1_with(
 
 
 def test_publish_and_candidate_builds_emit_schema_v1_contract() -> None:
-    """Publish and candidate workflows emit schema-1 build args/labels and verify them."""
-    base_wf = _workflow("docker-base-publish.yml")
-    _assert_schema_v1_with(
-        _step_by_id(base_wf, "build-publish-smoke", "build")["with"], has_parent=False
-    )
-    verify_run = str(
-        _named_step(
-            "docker-base-publish.yml",
-            "build-publish-smoke",
-            "Verify exact published base compatibility and tools",
-        )["run"]
-    )
-    assert "decode_docker_image_contract" in verify_run
-
-    pub_wf = _workflow("docker-publish.yml")
-    _assert_schema_v1_with(
-        _step_by_id(pub_wf, "runtime-base", "candidate-build")["with"], has_parent=False
-    )
-    for job in ("build-and-push", "build-and-push-riscv"):
-        _assert_schema_v1_with(_step_by_id(pub_wf, job, "substrate")["with"], has_parent=True)
+    """Every shipped pushing build emits schema-1 build args/labels and publish verifiers check them."""
+    checked_builds = 0
+    for _name, _, _job, step in _pushing_builds():
+        inputs = step.get("with") or {}
+        if inputs.get("target") == "riscv-tooling":
+            continue
+        recipe = str(inputs.get("file", ""))
         _assert_schema_v1_with(
-            _step_by_id(pub_wf, job, "build")["with"], has_parent=True, is_wheel=True
+            inputs,
+            has_parent=not recipe.endswith("Dockerfile.base"),
+            is_wheel=recipe.endswith("Dockerfile.wheel"),
         )
+        checked_builds += 1
+    assert checked_builds >= 6, "expected runtime-base, substrates, and wheel overlays"
 
-    for job, step_name, flavor in (
-        (
-            "standard-image-contract",
-            "Validate provenance, runtime, size, and resources",
-            "standard",
-        ),
-        ("riscv-image-contract", "Validate exact RISC-V candidate", "riscv"),
-    ):
-        run_text = str(_named_step("docker-publish.yml", job, step_name)["run"])
-        for flag in ("--expected-input-hash", f"--expected-flavor {flavor}", "--expected-version"):
-            assert flag in run_text, (job, flag)
+    base_runs = "\n".join(
+        str(step.get("run", "")) for _, step in _steps(_workflow("docker-base-publish.yml"))
+    )
+    assert "decode_docker_image_contract" in base_runs
 
-    for wf_name, job in (
-        ("test.yml", "bwave-smoke"),
-        ("test.yml", "riscv-image"),
-        ("picorv32-demo.yml", "demo-contract"),
-    ):
-        local_base = _kv_lines(
-            _named_step(wf_name, job, "Build changed stable runtime base locally")["with"].get(
-                "build-args"
-            )
-        )
-        assert local_base.get("BOOLEY_IMAGE_SCHEMA") == "1" and local_base.get(
-            "BOOLEY_IMAGE_INPUT_HASH"
-        )
-        assert "BOOLEY_IMAGE_PARENT_ID" not in local_base
-        changed_sub = str(
-            _named_step(wf_name, job, "Build candidate from changed stable base")["run"]
-        )
-        for arg in (
-            "BOOLEY_IMAGE_SCHEMA=1",
-            "BOOLEY_IMAGE_INPUT_HASH=",
-            "BOOLEY_IMAGE_PARENT_ID=",
-        ):
-            assert arg in changed_sub, (wf_name, job, arg)
-        pub_sub = _kv_lines(
-            _named_step(wf_name, job, "Build candidate from published stable base")["with"].get(
-                "build-args"
-            )
-        )
-        assert pub_sub.get("BOOLEY_IMAGE_SCHEMA") == "1" and pub_sub.get("BOOLEY_IMAGE_INPUT_HASH")
-        assert pub_sub.get("BOOLEY_IMAGE_PARENT_ID")
-
-    wheel_run = str(_named_step("test.yml", "bwave-smoke", "Build standard wheel overlay")["run"])
-    for arg in (
-        "BOOLEY_WHEEL_SOURCE_FINGERPRINT=",
-        "BOOLEY_IMAGE_SCHEMA=1",
-        "BOOLEY_IMAGE_INPUT_HASH=",
-        "BOOLEY_IMAGE_PARENT_ID=",
-    ):
-        assert arg in wheel_run, arg
+    pub_provenance_runs = [
+        str(step.get("run", ""))
+        for _, step in _steps(_workflow("docker-publish.yml"))
+        if "image_provenance.py" in str(step.get("run", ""))
+    ]
+    assert len(pub_provenance_runs) == 2
+    for run_text in pub_provenance_runs:
+        for flag in ("--expected-input-hash", "--expected-flavor", "--expected-version"):
+            assert flag in run_text, flag

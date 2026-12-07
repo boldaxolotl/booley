@@ -3,8 +3,8 @@
 # Builds the Python wheel first, then runs docker build.
 # Usage: ./build.sh [--no-cache]
 set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BOOLEY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+BOOLEY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 
 # Resolve a Python that actually ships the pypa `build` module. A project
 # `.venv` is often first on PATH but installs Booley without its build deps, so

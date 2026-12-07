@@ -958,6 +958,31 @@ def _run_image_contract_cli(repo: Path, *extra: str) -> tuple[int, str, str]:
     return res.returncode, res.stdout.strip(), res.stderr.strip()
 
 
+def _assert_repo_symlink_rejections(tmp_path: Path) -> None:
+    from booley.runtime.images import image_contract as c
+
+    if os.name == "nt":
+        return
+    sym_repo = tmp_path / "sym-repo"
+    (sym_repo / "src/booley/data/docker").mkdir(parents=True)
+    (sym_repo / "src/booley/data/edalize").mkdir(parents=True)
+    (sym_repo / "src/booley/data/edalize/verible.py").write_bytes(b"pass\n")
+    target = tmp_path / "outside.dockerfile"
+    target.write_bytes(b"FROM scratch\n")
+    (sym_repo / "src/booley/data/docker/Dockerfile.substrate").symlink_to(target)
+    with pytest.raises(c.ImageContractError):
+        c.repo_layer_inputs(sym_repo, c.ImageLayer.STANDARD_SUBSTRATE, parent_id=_img("a"))
+    dir_repo = tmp_path / "dir-sym-repo"
+    (dir_repo / "real-docker").mkdir(parents=True)
+    (dir_repo / "real-docker/Dockerfile.substrate").write_bytes(b"FROM scratch\n")
+    (dir_repo / "src/booley/data").mkdir(parents=True)
+    (dir_repo / "src/booley/data/docker").symlink_to(dir_repo / "real-docker")
+    (dir_repo / "src/booley/data/edalize").mkdir(parents=True)
+    (dir_repo / "src/booley/data/edalize/verible.py").write_bytes(b"pass\n")
+    with pytest.raises(c.ImageContractError):
+        c.repo_layer_inputs(dir_repo, c.ImageLayer.STANDARD_SUBSTRATE, parent_id=_img("a"))
+
+
 def test_repo_layer_inputs_and_cli_contract(tmp_path: Path) -> None:
     from booley.runtime.images import docker_base_contract
     from booley.runtime.images import image_contract as c
@@ -1010,21 +1035,18 @@ def test_repo_layer_inputs_and_cli_contract(tmp_path: Path) -> None:
             parent_id=_img("b"),
             tooling_pins={"riscv-tooling": f"docker-image://{pin}"},
         ),
+        lambda: c.repo_layer_inputs(
+            repo,
+            c.ImageLayer.RISCV_SUBSTRATE,
+            parent_id=_img("b"),
+            tooling_pins={"riscv_tooling": pin},
+        ),
         lambda: c.repo_layer_inputs(tmp_path / "missing-repo", c.ImageLayer.RUNTIME_BASE),
     ):
         with pytest.raises(c.ImageContractError):
             bad_call()
 
-    if os.name != "nt":
-        sym_repo = tmp_path / "sym-repo"
-        (sym_repo / "src/booley/data/docker").mkdir(parents=True)
-        (sym_repo / "src/booley/data/edalize").mkdir(parents=True)
-        (sym_repo / "src/booley/data/edalize/verible.py").write_bytes(b"pass\n")
-        target = tmp_path / "outside.dockerfile"
-        target.write_bytes(b"FROM scratch\n")
-        (sym_repo / "src/booley/data/docker/Dockerfile.substrate").symlink_to(target)
-        with pytest.raises(c.ImageContractError):
-            c.repo_layer_inputs(sym_repo, c.ImageLayer.STANDARD_SUBSTRATE, parent_id=_img("a"))
+    _assert_repo_symlink_rejections(tmp_path)
 
     rc, out, err = _run_image_contract_cli(repo, "--layer", "runtime-base")
     assert rc == 0 and out == c.compute_input_hash(base_inputs), err

@@ -1279,11 +1279,12 @@ def test_sandbox_dockerfiles_declare_schema_v1_labels() -> None:
     ):
         text = (_DOCKER_DIR / name).read_text(encoding="utf-8")
         final_stage = dockerfile_syntax.from_references(text)[-1].stage
-        final_args = {
-            arg.name: arg.default
+        final_arg_objs = {
+            arg.name: arg
             for arg in dockerfile_syntax.build_arguments(text)
             if arg.stage == final_stage
         }
+        final_args = {name_: arg.default for name_, arg in final_arg_objs.items()}
         assert final_args.get("BOOLEY_IMAGE_SCHEMA") == "unknown", name
         assert final_args.get("BOOLEY_IMAGE_INPUT_HASH") == "unknown", name
         assert ("BOOLEY_IMAGE_PARENT_ID" in final_args) is has_parent, name
@@ -1291,6 +1292,12 @@ def test_sandbox_dockerfiles_declare_schema_v1_labels() -> None:
             assert final_args["BOOLEY_IMAGE_PARENT_ID"] == "unknown", name
         instructions = logical_instructions(text)
         last_run = max(item.last_line for item in instructions if item.keyword == "RUN")
+        for arg_name in (
+            ("BOOLEY_IMAGE_SCHEMA", "BOOLEY_IMAGE_INPUT_HASH", "BOOLEY_IMAGE_PARENT_ID")
+            if has_parent
+            else ("BOOLEY_IMAGE_SCHEMA", "BOOLEY_IMAGE_INPUT_HASH")
+        ):
+            assert final_arg_objs[arg_name].line > last_run, (name, arg_name)
         tail_labels = " ".join(
             item.value for item in instructions if item.keyword == "LABEL" and item.line > last_run
         )

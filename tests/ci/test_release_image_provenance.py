@@ -132,3 +132,23 @@ def test_validate_reports_missing_shared_contracts(
     assert "provenance.image-contract" not in {check["id"] for check in evidence["checks"]}
     assert "installed wheel-source fingerprint differs" in evidence["errors"]
     assert "image has no attached SBOM attestation" in evidence["errors"]
+
+    bad_schema = _labels()
+    bad_schema["io.booley.image.schema"] = "unknown"
+    _docker(
+        tmp_path, monkeypatch, labels=bad_schema, fingerprint=_WHEEL_SOURCE, sbom='{"SPDX": {}}'
+    )
+    bad_schema_ev = _validate(f"registry/image@{_CANDIDATE_DIGEST}", flavor="standard")
+    assert any(
+        err.startswith("schema-1 image contract invalid:") for err in bad_schema_ev["errors"]
+    )
+
+    local_parent = _labels()
+    local_parent["io.booley.image.parent-id"] = f"sha256:{'a' * 64}"
+    local_parent["org.opencontainers.image.version"] = "unknown"
+    _docker(
+        tmp_path, monkeypatch, labels=local_parent, fingerprint=_WHEEL_SOURCE, sbom='{"SPDX": {}}'
+    )
+    local_ev = _validate(f"registry/image@{_CANDIDATE_DIGEST}", flavor="standard")
+    assert "schema-1 parent-id is not the expected registry digest" in local_ev["errors"]
+    assert "schema-1 retained version differs from the expected value" in local_ev["errors"]

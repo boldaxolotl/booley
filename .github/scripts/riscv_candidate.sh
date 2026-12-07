@@ -37,22 +37,27 @@ resolve_tooling() {
   fi
 }
 
+substrate_input_hash() {
+  local standard_id="$1"
+  local tooling_context="$2"
+  local -a pin_args=()
+  if [[ -n "${tooling_context}" ]]; then
+    pin_args=(--tooling-pin "riscv-tooling=${tooling_context#docker-image://}")
+  fi
+  PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
+    --repo . --layer riscv-substrate --parent-id "${standard_id}" "${pin_args[@]}"
+}
+
 # The substrate exports as zstd level 1: BuildKit gzips single-threaded, which
 # took 1-2 min for the tooling layer.
 build_tool_substrate() {
-  local tooling_context="$1"
-  local standard_id
-  standard_id="$(docker image inspect booley-standard-substrate:ci --format '{{.Id}}')"
-  local -a pin_args=()
+  local standard_id="$1"
+  local input_hash="$2"
+  local tooling_context="$3"
   local -a ctx_args=()
   if [[ -n "${tooling_context}" ]]; then
-    local tooling_ref="${tooling_context#docker-image://}"
-    pin_args=(--tooling-pin "riscv-tooling=${tooling_ref}")
     ctx_args=(--build-context "riscv-tooling=${tooling_context}")
   fi
-  local input_hash
-  input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
-    --repo . --layer riscv-substrate --parent-id "${standard_id}" "${pin_args[@]}")"
   docker buildx build --builder default \
     --output type=image,name=booley-riscv-substrate:ci,compression=zstd,compression-level=1 \
     "${ctx_args[@]}" \
@@ -68,10 +73,15 @@ build_candidate() {
   local tooling_record="${evidence}/tooling-source.json"
   mkdir -p "${evidence}"
 
+  local standard_id
+  standard_id="$(docker image inspect booley-standard-substrate:ci --format '{{.Id}}')"
+
   if test "${TOOLING_SOURCE}" = registry; then
+    local registry_input_hash
+    registry_input_hash="$(substrate_input_hash "${standard_id}" "${TOOLING_CONTEXT}")"
     # The published digest replaces the same-named stage.
     local build_status=0
-    build_tool_substrate "${TOOLING_CONTEXT}" || build_status=$?
+    build_tool_substrate "${standard_id}" "${registry_input_hash}" "${TOOLING_CONTEXT}" || build_status=$?
     # Quick compatibility check of the published tooling against this
     # candidate's substrate: the contract's [riscv] probes, including the
     # shared-library closure of every host ELF.
@@ -95,10 +105,14 @@ build_candidate() {
       echo "::warning::Published RISC-V tooling ${TOOLING_CONTEXT} failed: ${detail}; building the tooling stage locally."
       python .github/scripts/riscv_tooling.py fallback \
         --record "${tooling_record}" --detail "${detail}"
-      build_tool_substrate ""
+      local local_input_hash
+      local_input_hash="$(substrate_input_hash "${standard_id}" "")"
+      build_tool_substrate "${standard_id}" "${local_input_hash}" ""
     fi
   else
-    build_tool_substrate ""
+    local local_input_hash
+    local_input_hash="$(substrate_input_hash "${standard_id}" "")"
+    build_tool_substrate "${standard_id}" "${local_input_hash}" ""
   fi
 
   local riscv_id wheel_source overlay_input_hash

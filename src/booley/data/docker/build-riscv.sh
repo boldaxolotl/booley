@@ -2,8 +2,8 @@
 # Build the wheel-free RISC-V substrate, then apply the current wheel overlay.
 # Usage: ./build-riscv.sh [--no-cache]
 set -euo pipefail
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BOOLEY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+BOOLEY_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd -P)"
 
 STANDARD_ARGS=("$@")
 RISCV_ARGS=()
