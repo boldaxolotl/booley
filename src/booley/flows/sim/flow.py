@@ -48,6 +48,7 @@ from booley.flows.sim.config import (
 )
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
 from booley.flows.sim.coverage_progress import CoverageProgress
+from booley.flows.sim.custom_metrics import CustomSimMetric, load_custom_sim_metrics
 from booley.flows.sim.live_progress import (
     LiveProgressSink,
     current_progress,
@@ -282,6 +283,7 @@ class SimulateFlow(
         self._resumed_run_cwd: Mapping[str, object] | None = None
         self._work_item_plans: dict[str, TargetTestPlan] = {}
         self._standalone_plan_recipe = None
+        self._custom_sim_metrics: tuple[CustomSimMetric, ...] = ()
 
     def begin_requeued_attempt(self) -> None:
         """Drop the killed attempt's outcomes; keep its Test Runs, seeds and build settings."""
@@ -423,7 +425,9 @@ class SimulateFlow(
         outcomes = self._simulation_record_outcomes
         invocation = self._reserved_invocation_dir
         if outcomes and invocation is not None:
-            result.detail["records"] = simulation_record_detail(outcomes, invocation)
+            result.detail["records"] = simulation_record_detail(
+                outcomes, invocation, custom_metrics=self._custom_sim_metrics
+            )
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | EndpointOutcome:
         """Prepare a Simulation Record; elaboration-only modes keep the Target-selection invocation."""
@@ -510,11 +514,12 @@ class SimulateFlow(
         return PreparedSimulationEndpoint(resume.target_handles, resume, selected, test_names_map)
 
     def _validate_simulation_knobs(self) -> None:
-        """Raise on a malformed budget or Pre-Sim Commands knob before any spawn."""
+        """Raise on a malformed budget, Pre-Sim Commands, or custom-metrics knob before any spawn."""
         self._effective_build_timeout_ms()
         resolve_sim_trace_convert_timeout_ms(self.args.work_dir)
         resolve_pre_sim_commands(self.args.work_dir)
         resolve_pre_sim_concurrency(self.args.work_dir)
+        self._custom_sim_metrics = load_custom_sim_metrics(Path(self.args.work_dir))
 
     def _selected_target_handles(self) -> tuple[TargetHandle, ...]:
         """The selection, remembered for this checkout's per-Target lookups."""
@@ -845,7 +850,10 @@ class SimulateFlow(
         except (OSError, ValueError) as exc:
             # The real run's failure, with every Target still pending.
             return coverage_failure_outcome(
-                (), exc, pending=[_coverage_request_selector(item) for item in requests]
+                (),
+                exc,
+                pending=[_coverage_request_selector(item) for item in requests],
+                custom_metrics=self._custom_sim_metrics,
             )
         outcome = _simulation_record_preview_outcome(previews, planning.aggregate_errors)
         outcome.detail["coverage"] = True
@@ -978,10 +986,13 @@ class SimulateFlow(
                 error.cause,
                 invocation=self._reserved_invocation_dir,
                 pending=[_coverage_request_selector(item) for item in requests],
+                custom_metrics=self._custom_sim_metrics,
             )
         if isinstance(error.cause, SimulationRecordCancellationError):
             self._capture_cycle_report(outcomes)
-            return coverage_failure_outcome(outcomes, error.cause)
+            return coverage_failure_outcome(
+                outcomes, error.cause, custom_metrics=self._custom_sim_metrics
+            )
         return self._coverage_simulation_record_failure(
             outcomes, requests, error.index, error.request, error.cause
         )
@@ -1032,6 +1043,7 @@ class SimulateFlow(
             invocation=self._reserved_invocation_dir,
             pending=[_coverage_request_selector(item) for item in requests[index + 1 :]],
             failed=failed,
+            custom_metrics=self._custom_sim_metrics,
         )
 
     def _coverage_failure_evaluation(
@@ -1292,7 +1304,13 @@ class SimulateFlow(
         if isinstance(error, SimulationRecordCancellationError):
             return self._simulation_record_cancelled_outcome(error)
         detail: dict[str, object] = (
-            {"records": simulation_record_detail(outcomes)} if outcomes else {}
+            {
+                "records": simulation_record_detail(
+                    outcomes, custom_metrics=self._custom_sim_metrics
+                )
+            }
+            if outcomes
+            else {}
         )
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
@@ -1377,7 +1395,7 @@ class SimulateFlow(
             phase=phase,
             targets=targets,
             completed_targets=completed,
-            detail=simulation_record_detail(outcomes),
+            detail=simulation_record_detail(outcomes, custom_metrics=self._custom_sim_metrics),
             extra={"mode": self._mode.value},
         )
         if complete != bool(payload["complete"]):
@@ -1520,6 +1538,7 @@ class SimulateFlow(
             report_path=report_path,
             default_seeds=self._test_runs.default_seeds,
             published_pre_sim_keys=frozenset(self._current_published_pre_sim_keys),
+            custom_metrics=self._custom_sim_metrics,
         )
         result.cycle_report_json = self.cycle_report_json or "{}"
         result.display_label = self._simulation_record_completed_display_label(outcomes)
@@ -1597,6 +1616,7 @@ class SimulateFlow(
                 trace=self.args.trace,
                 timeout_ms=self.args.timeout_ms,
                 build_timeout_ms=self._effective_build_timeout_ms(),
+                custom_metrics=self._custom_sim_metrics,
             ),
         )
 

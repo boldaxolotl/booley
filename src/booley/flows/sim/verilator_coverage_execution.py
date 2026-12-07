@@ -35,6 +35,7 @@ from booley.flows.sim.build_session import (
 )
 from booley.flows.sim.config import resolve_pre_sim_build_access, resolve_pre_sim_commands
 from booley.flows.sim.coverage_record import CoverageFinding
+from booley.flows.sim.custom_metrics import CustomSimMetricsError
 from booley.flows.sim.execution.attempt import ProcessInvoker
 from booley.flows.sim.execution.contract import (
     CoverageBuildVariant,
@@ -201,7 +202,7 @@ class VerilatorCoverageExecution:
                 retained = self._retained_lease
                 stack = retained if retained is not None else local
                 return self._build_group(stack, request, identity)
-        except (SimulationBuildPreparationError, FuseSocError) as exc:
+        except (SimulationBuildPreparationError, FuseSocError, CustomSimMetricsError) as exc:
             return SimulationBuildResult(False, str(exc))
         except SimulationBuildSlotError as exc:
             return SimulationBuildResult(False, str(exc), infrastructure_error=True)
@@ -775,6 +776,7 @@ def _run_result(outcome: SimulationTargetOutcome) -> SimulationRunResult:
         failure_kind=test.failure_kind,
         simulator_returncode=test.simulator_returncode,
         cycles=test.cycles,
+        custom_metrics=test.custom_metrics,
         diagnostics=tuple(
             CoverageFinding(
                 "warning",

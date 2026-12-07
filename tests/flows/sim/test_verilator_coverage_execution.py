@@ -1177,6 +1177,34 @@ def test_coverage_run_reads_the_cycle_count_as_a_plain_run_does(
         assert execution.run(_run_request(target, raw_path)).cycles == cycles
 
 
+def test_coverage_run_reads_custom_sim_metrics_as_a_plain_run_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = tmp_path / ".booley"
+    data.mkdir()
+    (data / "metrics.toml").write_text(
+        "[sim_metrics.loop_cycles]\n"
+        'better = "lower"\n'
+        "[sim_metrics.ipc]\n"
+        'better = "higher"\n'
+        'sentinel = "IPC:"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    with _built_coverage(execution, target) as built:
+        assert built.success
+        captured["process"] = SubprocessResult(
+            returncode=0,
+            stdout="[SIM_RESULT] PASSED\n[SIM_METRIC] wrap loop_cycles 55\nIPC: wrap 1.5\n",
+        )
+        result = execution.run(_run_request(target, raw_path))
+    assert {name: (obs.status, obs.value) for name, obs in result.custom_metrics.items()} == {
+        "loop_cycles": ("observed", 55),
+        "ipc": ("observed", 1.5),
+    }
+
+
 def test_timed_out_coverage_run_without_a_result_reads_the_cycle_count_as_a_plain_run_does(
     tmp_path: Path, monkeypatch
 ) -> None:

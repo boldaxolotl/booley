@@ -13,6 +13,7 @@ from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
+from booley.flows.sim.custom_metrics import deserialize_custom_metrics
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
     SimulationInfrastructureFailure,
@@ -437,6 +438,7 @@ def _coverage_test_outcome(item: Mapping[str, object]) -> SimulationTestOutcome:
         termination=cast(RunTerminationKind, item.get("termination", "completed")),
         failure_kind=cast(SimulationFailureKind, item.get("failure_kind", "")),
         cycles=cast("int | None", item.get("cycle_count")),
+        custom_metrics=deserialize_custom_metrics(item.get("custom_metrics")),
     )
     return test
 

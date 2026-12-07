@@ -22,6 +22,7 @@ from booley.flows.sim.backends.cocotb_results import decode_results_payload, rec
 from booley.flows.sim.build import build_output_tail
 from booley.flows.sim.config import resolve_trace_files
 from booley.flows.sim.coverage_json import content_digest
+from booley.flows.sim.custom_metrics import serialize_custom_metrics
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
     PreSimScopeStoppedError,
@@ -1116,7 +1117,7 @@ def observation_document(
         if test.failure_kind == "infrastructure"
         else {"reason": (test.reason or test.error_tail)[-1536:]}
     )
-    return {
+    document: dict[str, object] = {
         "test": test.name or None,
         "execution": observed_execution,
         "failure_class": failure_class,
@@ -1126,6 +1127,9 @@ def observation_document(
         "detail": detail,
         "cycle_count": test.cycles if observed_execution == "completed" else None,
     }
+    if observed_execution == "completed" and test.custom_metrics:
+        document["custom_metrics"] = serialize_custom_metrics(test.custom_metrics)
+    return document
 
 
 def _bounded_reason(text: str, limit: int = 768) -> str:
@@ -1213,6 +1217,7 @@ def _observed_infrastructure_tests(
                 assertions="not_observed",
                 cycle_count=None,
             )
+            observation.pop("custom_metrics", None)
             observation["detail"] = _compact_build_detail(
                 _build_failure_detail(
                     outcome, outcome.tests[index].reason or outcome.tests[index].error_tail
@@ -1288,6 +1293,7 @@ def settled_state(observations: list[dict[str, object]]) -> str:
                     assertions="not_observed",
                     cycle_count=None,
                 )
+                item.pop("custom_metrics", None)
         return "aborted"
     if "crash" in executions:
         return "crash"

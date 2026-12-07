@@ -11,7 +11,7 @@ from booley.core.timefmt import utc_now_rfc3339
 from . import faults
 from .coverage_acceptance import coverage_test_run_rows
 from .coverage_invocation import CoverageTargetPlan
-from .coverage_json import FrozenJson, freeze_coverage_mapping
+from .coverage_json import FrozenJson, coverage_mapping_document, freeze_coverage_mapping
 from .coverage_policy import coverage_metrics, evaluate_coverage_record, threshold_number
 from .coverage_provenance import coverage_digest, validate_coverage_sources
 from .coverage_record import (
@@ -416,6 +416,9 @@ def _coverage_test_projection(run: CoverageRun) -> dict[str, object]:
             field in {"simulator_returncode", "cycle_count"} and isinstance(value, int)
         ):
             entry[field] = value
+    custom_metrics = run.attributes.get("custom_metrics")
+    if isinstance(custom_metrics, Mapping) and custom_metrics:
+        entry["custom_metrics"] = coverage_mapping_document(custom_metrics)
     pre_sim = run.attributes.get("pre_sim")
     if isinstance(pre_sim, Mapping):
         projected = {
