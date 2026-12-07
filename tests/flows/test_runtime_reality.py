@@ -17,9 +17,10 @@ import pytest
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.core.host_shell import quote_arg
 from booley.flows import runtime_reality as owner
-from booley.runtime import sandbox_apply, session_runtime
+from booley.runtime import sandbox_apply
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+from booley.runtime.session import session_runtime
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.runtime.test_sandbox_remedy_workflows import HEADLESS_REFRESH

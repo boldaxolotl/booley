@@ -11,7 +11,7 @@ from booley.core.sharing_retry import unlink_file
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.runtime import host_docker
-from booley.runtime.private_store import session_store_repair
+from booley.runtime.session.private_store import session_store_repair
 
 
 class InvalidationError(RuntimeError):
@@ -36,7 +36,7 @@ def has_pending(project_root: Path) -> bool:
 
 def invalidate(project_root: str) -> None:
     """Withdraw the Project's Sandbox issuance stamp."""
-    from booley.runtime.session_issuance import invalidate_project
+    from booley.runtime.session.session_issuance import invalidate_project
 
     try:
         invalidate_project(project_root)

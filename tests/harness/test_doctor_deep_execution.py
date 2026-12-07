@@ -15,12 +15,14 @@ import pytest
 import booley
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.config import agent as agent_config
+from booley.core import sandbox_layout
 from booley.core.models import AgentResult
 from booley.harness import doctor
 from booley.harness import doctor_deep as deep
-from booley.runtime import auth_token, health, issuance_invalidation
+from booley.runtime import auth_token, health
 from booley.runtime.agents import UsageLimitError, model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import issuance_invalidation, session_runtime
 from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import LAYOUTS, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
@@ -89,7 +91,7 @@ def _alias_doctor_project(flow_project, tmp_path, monkeypatch, host, sim=""):
     git_init(flow_project)
     git_init(data)
     audit = ProjectAudit(flow_project, data, tomllib.loads(config.read_text()), "sim")
-    monkeypatch.setattr(doctor.dc, "BOOLEY_DIR_TARGET", str(alias))
+    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", str(alias))
     from tests.runtime.test_sandbox_layout import configure_project_alias
 
     configure_project_alias(monkeypatch, alias, data)
@@ -662,9 +664,9 @@ def test_session_up_reports_deep_once_through_all_health_branches(
     # The Sandbox start and the three health reads below are replaced because the session step
     # reaches them only through Docker and the host's health log, which a test cannot provide.
     monkeypatch.setattr(
-        doctor.session_runtime,
+        session_runtime,
         "ensure",
-        lambda *_args, **_kw: doctor.session_runtime.EnsureResult("sandbox", True),
+        lambda *_args, **_kw: session_runtime.EnsureResult("sandbox", True),
     )
     monkeypatch.setattr(
         health, "due_reason", lambda _: "plain expired" if early == "scheduled" else None
@@ -678,7 +680,7 @@ def test_session_up_reports_deep_once_through_all_health_branches(
     observe = Mock(
         return_value=deep.evaluate_deep_status(None, version=booley.__version__, image_id=IMAGE)
     )
-    monkeypatch.setattr(doctor, "observe_deep_status", observe)
+    monkeypatch.setattr(deep, "observe_deep_status", observe)
     # Private: `main()` would resolve the host Session context through Docker first, so the test
     # enters the session step directly, as `tests/harness/test_booley.py` does.
     assert cli._session_up(argparse.Namespace(), tmp_path) == 0

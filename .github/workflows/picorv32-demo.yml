@@ -42,6 +42,7 @@ on:
       - "src/booley/dev_support/__init__.py"
       - "src/booley/dev_support/demo_contract.py"
       - "src/booley/dev_support/demo_contract_codec.py"
+      - "src/booley/dev_support/dockerfile_syntax.py"
       - "src/booley/dev_support/toolchain_provenance.py"
       - "src/booley/eda/**"
       - "src/booley/evidence/**"

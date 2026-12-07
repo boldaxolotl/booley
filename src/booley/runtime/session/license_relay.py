@@ -26,7 +26,7 @@ from booley.runtime.session_errors import SessionError
 
 if TYPE_CHECKING:
     from booley.eda.provisioning.authority import LicenseProfile
-    from booley.runtime.session_issuance import Issuance
+    from booley.runtime.session.session_issuance import Issuance
 
 # One object looked up by name answers at once; these bounds only end a hung daemon.
 _PROBE_TIMEOUT = 15
@@ -129,7 +129,7 @@ def matches_issuance(relay: RelayResources, issuance: Issuance) -> bool:
             f"license relay {relay.relay_container!r} is not owned by this Project; "
             "it was not modified"
         )
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     return state.get("Image") == issuance.relay_image_id and runtime_spec.labels_cover(
         issuance, labels

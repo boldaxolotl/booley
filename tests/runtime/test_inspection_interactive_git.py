@@ -8,7 +8,7 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
-from booley.runtime import inspection
+from booley.runtime.session import inspection
 
 pytestmark = pytest.mark.usefixtures("isolated_git_excludes")
 

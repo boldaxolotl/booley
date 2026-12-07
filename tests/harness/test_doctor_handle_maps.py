@@ -5,8 +5,9 @@ import os
 import pytest
 
 from booley.core.host_shell import quote_arg
-from booley.runtime import handles, session_runtime
+from booley.runtime import handles
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import session_runtime
 from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project

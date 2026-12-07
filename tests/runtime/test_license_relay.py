@@ -16,7 +16,7 @@ from tests.fake_docker_executable import install_fake_docker
 def test_remove_deletes_only_an_existing_topology(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, orphan: str | None
 ) -> None:
-    from booley.runtime import license_relay
+    from booley.runtime.session import license_relay
 
     resources = license_relay.resources(tmp_path)
     docker = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})
@@ -64,8 +64,8 @@ def test_remove_deletes_only_an_existing_topology(
 def test_matches_issuance_refuses_an_unreadable_relay_container(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, stdout: str, message: str
 ) -> None:
-    from booley.runtime import license_relay
-    from booley.runtime.session_runtime import SessionError
+    from booley.runtime.session import license_relay
+    from booley.runtime.session.session_runtime import SessionError
 
     resources = license_relay.resources(tmp_path)
     docker = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images={})

@@ -13,9 +13,9 @@ from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from booley.config.sandbox import project_image_name_for_identity
 from booley.core.project_identity import project_label_id, project_name_id
 from booley.projects.image_keepers import Leftover
-from booley.runtime import project_resources
 from booley.runtime.images import image_lifecycle
-from booley.runtime.session_issuance import keeper_image_for_identity
+from booley.runtime.session import project_resources
+from booley.runtime.session.session_issuance import keeper_image_for_identity
 
 _PROJECT_LABEL = "booley.project-id"
 

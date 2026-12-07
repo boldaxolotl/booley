@@ -17,9 +17,10 @@ from booley.eda.provisioning import authority
 from booley.harness import host_diagnostics
 from booley.harness.eda_grants import COORDINATOR
 from booley.projects import inventory
-from booley.runtime import host_install, issuance_invalidation, session_issuance
+from booley.runtime import host_install
 from booley.runtime.host_install import HostInstallationIdentity
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import issuance_invalidation, session_admission, session_issuance
 from tests import eda_grant_support
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
 from tests.conftest import symlink_or_skip
@@ -148,7 +149,7 @@ def test_host_egress_check_never_lists_sandboxes_without_ready_docker_and_policy
     if docker_state == "CURRENT":
         install_fake_docker(tmp_path / "docker-bin", monkeypatch, {})
     monkeypatch.setattr(
-        host_diagnostics.session_admission,
+        session_admission,
         "running_sandboxes",
         lambda **_kw: pytest.fail("Sandbox inventory listed"),
     )

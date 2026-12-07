@@ -25,8 +25,7 @@ from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import job_records
 from booley.runtime.job_records import JobRecord, JobRecordError, target_arg
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.session_admission import Sandbox
-from booley.runtime.session_argv import exec_argv
+from booley.runtime.session import Sandbox, exec_argv
 
 _PROBE_TIMEOUT_S = 15
 _SKIPPED = "warning: skipped the running Standalone Job check: "

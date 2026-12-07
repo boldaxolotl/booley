@@ -36,7 +36,7 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.fusesoc.fusesoc_registry import FuseSocError, unprovided_dependency_hint
-from booley.runtime import session_runtime
+from booley.runtime.session_errors import SandboxEntrySkippedError, SessionError
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
@@ -132,10 +132,10 @@ def _execute(
             timeout=_CORE_RESOLVE_TIMEOUT_S,
             check=False,
         )
-    except session_runtime.SandboxEntrySkippedError as exc:
+    except SandboxEntrySkippedError as exc:
         findings.skip(f".core resolvability skipped - {exc}")
         return ()
-    except (OSError, subprocess.SubprocessError, session_runtime.SessionError) as exc:
+    except (OSError, subprocess.SubprocessError, SessionError) as exc:
         findings.fail(
             f".core resolvability could not complete in the Sandbox: {exc}", "check the Sandbox"
         )

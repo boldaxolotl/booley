@@ -15,9 +15,9 @@ from uuid import uuid4
 import pytest
 
 from booley.core.private_store import PrivateStore
-from booley.runtime import devcontainer, session_refresh, session_runtime
 from booley.runtime.images import image_lifecycle
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
+from booley.runtime.session import devcontainer, session_refresh, session_runtime
 from tests.docker_cli_guard import route_session_helpers_through_subprocess_run
 from tests.time_budget import hang_guard_s
 

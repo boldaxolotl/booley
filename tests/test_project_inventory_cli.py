@@ -25,18 +25,18 @@ from booley.harness import booley, projects_view
 from booley.presentation.terminal_table import render_table
 from booley.projects import cli as project_inventory_cli
 from booley.projects import inventory as project_inventory
-from booley.runtime import (
+from booley.runtime import host_install
+from booley.runtime.images import image_lifecycle, project_image
+from booley.runtime.lifecycle_lock import LifecycleLockError
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import (
     devcontainer,
-    host_install,
     issuance_invalidation,
     session_issuance,
     session_runtime,
 )
-from booley.runtime import image_keepers as runtime_image_keepers
-from booley.runtime.images import image_lifecycle, project_image
-from booley.runtime.lifecycle_lock import LifecycleLockError
-from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session_issuance import keeper_image
+from booley.runtime.session import image_keepers as runtime_image_keepers
+from booley.runtime.session.session_issuance import keeper_image
 from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place

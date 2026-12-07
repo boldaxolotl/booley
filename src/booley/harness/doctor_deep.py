@@ -2,22 +2,40 @@
 
 Currency is a pure function of that record, the executing Booley version, and the
 active immutable Sandbox Image. Config fingerprints and age belong to plain Doctor.
+This module also owns the bounded in-Sandbox identity probe and read-only status
+observation so host callers do not depend on dual-venue Doctor probing.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import re
+import subprocess
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
 
+import booley
 from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.booley_dir import resolve_common_booley_dir
 from booley.core.boundary import require_dict, require_list
 from booley.core.timefmt import format_human_date, parse_timestamp, utc_now_rfc3339
+from booley.runtime import runtime_context, session
+from booley.runtime.images import is_local_image_id
+from booley.runtime.platform_paths import run_captured_bounded
+from booley.runtime.session import SANDBOX_IMAGE_ID_ENV, exec_argv
 
 DEEP_STAMP_FILENAME = "doctor_deep_stamp.json"
 _SCHEMA_VERSION = 2
 _SHOWN_CHECKS = 8
+# Prints the issued image variable and the package version from inside a Sandbox.
+_IDENTITY_PROBE = (
+    f"import os, booley; print(os.environ.get({SANDBOX_IMAGE_ID_ENV!r}, '')); "
+    "print(booley.__version__)"
+)
+_VERSION_PATTERN = re.compile(r"[A-Za-z0-9_.+-]{1,128}")
 
 
 class DeepOutcome(StrEnum):
@@ -190,3 +208,45 @@ def evaluate_deep_status(
                 )
             )
     return DeepStatus(not reasons, record, tuple(reasons))
+
+
+def observe_sandbox_identity(
+    project_root: Path, container: str | None = None
+) -> tuple[str | None, str | None]:
+    """Return the active Sandbox Image ID and Booley version; ``None`` when unknown."""
+    if runtime_context.inside_session_runtime():
+        image_id = os.environ.get(SANDBOX_IMAGE_ID_ENV, "")
+        return (image_id if is_local_image_id(image_id) else None), booley.__version__
+    if container is None:
+        try:
+            selected = session.resolve_running_sandbox(project_root)
+        except session.SessionError:
+            return None, None
+        if selected is None:
+            return None, None
+        container = selected.container_id
+    argv = exec_argv(container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False)
+    try:
+        # exec_argv keeps stdin open (-i); never forward the caller's stdin into the probe.
+        result = run_captured_bounded(argv, timeout=15, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return None, None
+    lines = result.stdout.splitlines() if result.returncode == 0 else []
+    if len(lines) != 2:
+        return None, None
+    image_id, version = lines
+    return (
+        image_id if is_local_image_id(image_id) else None,
+        version if _VERSION_PATTERN.fullmatch(version) else None,
+    )
+
+
+def observe_deep_status(
+    project_root: Path, *, container: str | None = None, sandbox_root: Path | None = None
+) -> DeepStatus:
+    """Read and report currency without starting checks or modifying evidence."""
+    record = None
+    with contextlib.suppress(FileNotFoundError, OSError):
+        record = load_deep_record(resolve_common_booley_dir(project_root))
+    image_id, version = observe_sandbox_identity(sandbox_root or project_root, container)
+    return evaluate_deep_status(record, version=version, image_id=image_id)

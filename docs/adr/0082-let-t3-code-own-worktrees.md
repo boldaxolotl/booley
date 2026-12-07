@@ -105,5 +105,4 @@ Recorded while implementing
   leftover from older releases: Git still ignores it, Booley Directory
   classification still treats it as Common Booley State and a linked worktree
   subtree, Specialist Source Isolation still treats it as a disposable copy,
-  worktree mount repair still prunes missing detached, unlocked registrations
-  on mount change, and Doctor still names its `git worktree remove` remedy.
+  and Doctor still names its `git worktree remove` remedy.

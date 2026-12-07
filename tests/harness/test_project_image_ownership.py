@@ -377,7 +377,7 @@ def test_run_init_observes_bootstrap_only_and_fails_base_before_project_mutation
 def test_init_ignores_a_journal_in_the_real_home_config(tmp_path, monkeypatch):
     """A journal under the real home config must not be recovered by init (#3837)."""
     from booley.harness import init_cmd
-    from booley.runtime import issuance_invalidation
+    from booley.runtime.session import issuance_invalidation
     from tests.harness.test_init_bootstrap import _args
 
     home = tmp_path / "home"

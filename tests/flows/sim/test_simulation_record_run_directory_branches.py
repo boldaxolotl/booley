@@ -15,7 +15,6 @@ from booley.flows.sim.record import run_directory as rd
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from tests.conftest import symlink_or_skip
 from tests.fusesoc_test_support import symlinked_booley_dir
-from tests.mount_change_support import simulate_mount_change
 from tests.time_budget import scaled
 
 PARENT_MARKER = ".booley-simulation-parent.json"
@@ -260,28 +259,21 @@ def test_templated_run_directory_refuses_symlink_below_booley_dir(tmp_path: Path
         pass
 
 
-def _former_mount_document(root: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
-    """A persisted run directory an older writer left under a former mount of *root*."""
-    former = root.parent / f"{root.name}-former-mount"
-    simulate_mount_change(monkeypatch, root, former)
-    old = former / "work/c/t/a1"
-    return {
+@pytest.mark.parametrize("foreign_key", [False, True], ids=["restores", "foreign-key-refused"])
+def test_restore_run_directory_keeps_persisted_path_literally(
+    tmp_path: Path, foreign_key: bool
+) -> None:
+    root = tmp_path.resolve()
+    old = root.parent / f"{root.name}-other-mount" / "work/c/t/a1"
+    document: dict[str, object] = {
         "configured": "work/{record}/{test}/{attempt}",
         "resolved": str(old),
         "collision_key": os.path.normcase(str(old)),
         "owned": True,
     }
-
-
-@pytest.mark.parametrize("foreign_key", [False, True], ids=["restores", "foreign-key-refused"])
-def test_run_directory_recorded_under_a_former_mount(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, foreign_key: bool
-) -> None:
-    root = tmp_path.resolve()
-    document = _former_mount_document(root, monkeypatch)
     if foreign_key:
         document["collision_key"] = os.path.normcase(
-            str(root.parent / f"{root.name}-former-mount/elsewhere")
+            str(root.parent / f"{root.name}-other-mount/elsewhere")
         )
         with pytest.raises(SimulationRecordIntegrityError, match="collision key disagrees"):
             rd.restore_run_directory_from_project_data(document, project_data=root)
@@ -289,8 +281,8 @@ def test_run_directory_recorded_under_a_former_mount(
 
     run = rd.restore_run_directory_from_project_data(document, project_data=root)
 
-    assert run.path == root / "work/c/t/a1"
-    assert run.collision_key == os.path.normcase(str(root / "work/c/t/a1"))
+    assert run.path == old
+    assert run.collision_key == os.path.normcase(str(old))
 
 
 def test_run_directory_inside_the_evidence_folder_is_refused(tmp_path: Path) -> None:

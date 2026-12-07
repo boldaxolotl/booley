@@ -62,7 +62,7 @@ from booley.config.gateway import (
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
 from booley.config.sandbox import project_image_name
-from booley.core import docker_cli
+from booley.core import docker_cli, sandbox_layout
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
     contains,
@@ -134,14 +134,10 @@ from booley.runtime import (
     core_resolution,
     doctor_stamp,
     health,
-    incontainer_setup,
-    inspection,
     project_repositories,
     runtime_context,
-    session_runtime,
-    t3_inspection,
+    session,
 )
-from booley.runtime import devcontainer as dc
 from booley.runtime import handles as handle_maps
 from booley.runtime import host_docker as idk
 from booley.runtime.agents import ModelUnavailableError
@@ -155,7 +151,6 @@ from booley.runtime.images import (
     ProjectImageScope,
     compare_issued_build,
     inspect_native_dependencies,
-    is_local_image_id,
     probe_docker_host_memory,
 )
 from booley.runtime.images import Intent as ImageLifecycleIntent
@@ -165,8 +160,7 @@ from booley.runtime.project_discovery import sandbox_mount_path
 from booley.runtime.project_gitignore import is_common_state_pattern, missing_gitignore_patterns
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.session_argv import exec_argv
-from booley.runtime.session_issuance import SANDBOX_IMAGE_ID_ENV
+from booley.runtime.session import exec_argv
 from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import (
@@ -282,7 +276,7 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
     """Place *checkout* in the Sandbox that serves it, or say why its checks skip."""
     main = runtime_context.linked_worktree_owner(checkout)
     if main is None:
-        return _SandboxVenue(checkout, WORK_DIR, dc.BOOLEY_DIR_TARGET, None)
+        return _SandboxVenue(checkout, WORK_DIR, sandbox_layout.BOOLEY_DIR_TARGET, None)
     local = resolve_checkout_booley_dir(checkout).resolve()
     if not local.is_relative_to(checkout.resolve()):
         reason = (
@@ -309,7 +303,7 @@ class _DoctorFlowRuntime:
     project_root: Path
     docker_exe: str | None
     container_name: str | None = None
-    startup_error: session_runtime.SessionError | None = None
+    startup_error: session.SessionError | None = None
 
     @property
     def inside(self) -> bool:
@@ -332,21 +326,21 @@ class _DoctorFlowRuntime:
         """Return the checkout's and its Booley Directory's paths inside the Sandbox."""
         venue = self.venue
         if venue.work_dir is None or venue.booley_dir is None:
-            raise session_runtime.SandboxEntrySkippedError(venue.skip)
+            raise session.SandboxEntrySkippedError(venue.skip)
         return venue.work_dir, venue.booley_dir
 
     def command(self, inner: list[str], *, env: Mapping[str, str] | None = None) -> list[str]:
         if self.inside:
             return inner
         if self.docker_exe is None:
-            raise session_runtime.SessionError("Docker is not available on this host")
+            raise session.SessionError("Docker is not available on this host")
         if self.startup_error is not None:
             raise self.startup_error
         work_dir, _booley_dir = self.host_paths()
         if self.container_name is None:
             try:
-                self.container_name = session_runtime.up_without_recovery(self.sandbox_root)
-            except session_runtime.SessionError as exc:
+                self.container_name = session.up_without_recovery(self.sandbox_root)
+            except session.SessionError as exc:
                 self.startup_error = exc
                 raise
         argv = exec_argv(self.container_name, inner, tty=False, env=env, cwd=work_dir)
@@ -944,12 +938,12 @@ def _check_sandbox_recovery(flow_runtime: _DoctorFlowRuntime, reporter: _Reporte
     if flow_runtime.inside:
         return
     try:
-        pending = session_runtime.recovery_pending()
-    except session_runtime.SessionError as exc:
+        pending = session.recovery_pending()
+    except session.SessionError as exc:
         flow_runtime.startup_error = exc
         return
     if pending:
-        flow_runtime.startup_error = session_runtime.RecoveryPendingError()
+        flow_runtime.startup_error = session.RecoveryPendingError()
         reporter.warn_(
             warning(
                 "host.sandbox-recovery-pending",
@@ -1003,59 +997,9 @@ def _report_deep_currency(
     if summary is not None and not persist:
         # The status line below is the Project's record, not this run's.
         info("deep result was not saved: only a run in the main checkout records it")
-    status = observe_deep_status(project_root, sandbox_root=sandbox_root)
+    status = doctor_deep.observe_deep_status(project_root, sandbox_root=sandbox_root)
     info(status.render())
     return replace(result, deep_status=status)
-
-
-def observe_deep_status(
-    project_root: Path, *, container: str | None = None, sandbox_root: Path | None = None
-) -> doctor_deep.DeepStatus:
-    """Read and report currency without starting checks or modifying evidence."""
-    record = None
-    with contextlib.suppress(FileNotFoundError, OSError):
-        record = doctor_deep.load_deep_record(resolve_common_booley_dir(project_root))
-    image_id, version = _observe_sandbox_identity(sandbox_root or project_root, container)
-    return doctor_deep.evaluate_deep_status(record, version=version, image_id=image_id)
-
-
-# Prints the issued image variable and the package version from inside a Sandbox.
-_IDENTITY_PROBE = (
-    f"import os, booley; print(os.environ.get({SANDBOX_IMAGE_ID_ENV!r}, '')); "
-    "print(booley.__version__)"
-)
-_VERSION_PATTERN = re.compile(r"[A-Za-z0-9_.+-]{1,128}")
-
-
-def _observe_sandbox_identity(
-    project_root: Path, container: str | None
-) -> tuple[str | None, str | None]:
-    """Return the active Sandbox Image ID and Booley version; ``None`` when unknown."""
-    if runtime_context.inside_session_runtime():
-        image_id = os.environ.get(SANDBOX_IMAGE_ID_ENV, "")
-        return (image_id if is_local_image_id(image_id) else None), booley.__version__
-    if container is None:
-        try:
-            selected = session_runtime.resolve_running_sandbox(project_root)
-        except session_runtime.SessionError:
-            return None, None
-        if selected is None:
-            return None, None
-        container = selected.container_id
-    argv = exec_argv(container, ["python3", "-I", "-c", _IDENTITY_PROBE], tty=False)
-    try:
-        # exec_argv keeps stdin open (-i); never forward the caller's stdin into the probe.
-        result = run_captured_bounded(argv, timeout=15, stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        return None, None
-    lines = result.stdout.splitlines() if result.returncode == 0 else []
-    if len(lines) != 2:
-        return None, None
-    image_id, version = lines
-    return (
-        image_id if is_local_image_id(image_id) else None,
-        version if _VERSION_PATTERN.fullmatch(version) else None,
-    )
 
 
 def _run_project_phase(
@@ -1463,9 +1407,9 @@ def _run_t3_code_checks(
     remedy = functools.partial(_image_stale_remedy, project, checkout)
     records = ["cat", T3_BROWSER_VERSION_RECORD, CHROME_VERSION_RECORD]
     if runtime_context.inside_session_runtime():
-        reporter.diagnostics(t3_inspection.inspect_install(["t3", "--version"], remedy))
-        reporter.diagnostics(t3_inspection.inspect_preview_browser(records, remedy))
-        reporter.diagnostics(t3_inspection.inspect_ui_in_sandbox())
+        reporter.diagnostics(session.inspect_install(["t3", "--version"], remedy))
+        reporter.diagnostics(session.inspect_preview_browser(records, remedy))
+        reporter.diagnostics(session.inspect_ui_in_sandbox())
     elif project is None:
         reporter.skip_("T3 Code checks skipped - project config invalid")
     elif docker_exe is None:
@@ -1473,12 +1417,12 @@ def _run_t3_code_checks(
     else:
         if _docker_image_exists_by_name(image):
             command = [docker_exe, "run", "--rm", image, "t3", "--version"]
-            reporter.diagnostics(t3_inspection.inspect_install(command, remedy))
+            reporter.diagnostics(session.inspect_install(command, remedy))
             command = [docker_exe, "run", "--rm", image, *records]
-            reporter.diagnostics(t3_inspection.inspect_preview_browser(command, remedy))
+            reporter.diagnostics(session.inspect_preview_browser(command, remedy))
         else:
             reporter.skip_("T3 Code version check skipped - Sandbox Image missing")
-        reporter.diagnostics(t3_inspection.inspect_ui(project.project_root))
+        reporter.diagnostics(session.inspect_ui(project.project_root))
 
 
 def _run_flow_and_core_phase(
@@ -1529,7 +1473,7 @@ def _run_deep_phase(
         return doctor_deep.DeepAttemptSummary(("project-config",))
     assert flow_runtime is not None
     tracker = doctor_deep.DeepCheckTracker()
-    image_id, sandbox_version = _observe_sandbox_identity(
+    image_id, sandbox_version = doctor_deep.observe_sandbox_identity(
         flow_runtime.sandbox_root, flow_runtime.container_name
     )
     _track_developer_probe(project, reporter, tracker)
@@ -2441,11 +2385,9 @@ def _image_created_epoch(docker_exe: str, image: str) -> float | None:
 
 def _image_stale_remedy(project: ProjectAudit | None, checkout: Path | None) -> str:
     """Name the documented steps that recreate the Sandbox on a fresh image."""
-    from booley.runtime import session_runtime
-
     if project is None:
         return UNKNOWN_SANDBOX_STEPS
-    return session_runtime.sandbox_remedy(project.project_root, checkout=checkout)
+    return session.sandbox_remedy(project.project_root, checkout=checkout)
 
 
 def _check_sandbox_image_provenance(
@@ -2551,7 +2493,7 @@ def _check_image_bakes_current_booley(
     if project is not None:
         try:
             spec = json.loads(
-                dc.devcontainer_path(project.project_root).read_text(encoding="utf-8")
+                sandbox_layout.devcontainer_path(project.project_root).read_text(encoding="utf-8")
             )
         except (OSError, json.JSONDecodeError):
             return
@@ -2711,7 +2653,7 @@ def _effective_proxy_url() -> str:
     proxy_urls = (
         os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
     )
-    return next((url for url in proxy_urls if url), dc.PROXY_URL)
+    return next((url for url in proxy_urls if url), idk.PROXY_URL)
 
 
 def _check_current_runtime_egress(
@@ -2744,7 +2686,9 @@ def _check_current_runtime_egress(
         return
     # A scheme-less value such as `corp:3128` parses with no hostname unless
     # given the netloc marker.
-    host = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}").hostname or dc.PROXY_HOST
+    host = (
+        urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}").hostname or idk.PROXY_HOST
+    )
     try:
         socket.getaddrinfo(host, None)
     except OSError:
@@ -2773,7 +2717,7 @@ def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> Non
 
     Neither FAIL is waivable: `_fail` never consults the Project's waivers."""
     parts = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}")
-    host = parts.hostname or dc.PROXY_HOST
+    host = parts.hostname or idk.PROXY_HOST
     port = _proxy_port(parts)
     failed = port is None
     if port is None:
@@ -2987,7 +2931,7 @@ def _run_mcp_checks(
         reporter.skip_("Sandbox setup checks skipped - project config invalid")
         return
 
-    request = inspection.RuntimeInspectionRequest(
+    request = session.RuntimeInspectionRequest(
         sandbox.project_root,
         image,
         docker_exe,
@@ -2999,15 +2943,15 @@ def _run_mcp_checks(
         expected_spec=_expected_sandbox_spec(sandbox.project_root),
         checkout=project.project_root,
     )
-    reporter.diagnostics(inspection.inspect_runtime(request).report)
+    reporter.diagnostics(session.inspect_runtime(request).report)
     reporter.diagnostics(
-        inspection.inspect_interactive_git(
+        session.inspect_interactive_git(
             # The worktree's own index, not the main checkout's.
-            inspection.InteractiveGitRequest(project.project_root, project.booley_dir)
+            session.InteractiveGitRequest(project.project_root, project.booley_dir)
         )
     )
     _run_agent_credential_checks(sandbox, reporter, checkout=project.project_root)
-    reporter.diagnostics(inspection.inspect_retained_resources(sandbox.project_root, docker_exe))
+    reporter.diagnostics(session.inspect_retained_resources(sandbox.project_root, docker_exe))
 
     if not docker_exe:
         reporter.skip_("MCP server probe skipped - container runtime unavailable")
@@ -3033,9 +2977,7 @@ def _check_sandbox_mcp_server(reporter: _Reporter) -> None:
         reporter.skip_(f"Sandbox MCP server check skipped - {exc}")
         return
     reporter.diagnostics(
-        incontainer_setup.inspect_http_server(
-            incontainer_setup.HttpServerInspectionRequest(agent_clis=clis)
-        )
+        session.inspect_http_server(session.HttpServerInspectionRequest(agent_clis=clis))
     )
 
 
@@ -3613,7 +3555,7 @@ def _handle_map_restart(project_root: Path) -> str:
     if runtime_context.inside_session_runtime():
         return "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
     owner = runtime_context.linked_worktree_owner(project_root) or project_root
-    name = quote_arg(session_runtime.session_container_name(owner))
+    name = quote_arg(session.session_container_name(owner))
     return f"run `docker stop {name}`, then `booley session up` on the host"
 
 
@@ -5201,13 +5143,13 @@ def _prepare_selftest_invocation(
             test_override=case.test,
             doctor_selftest_kind=kind,
         )
-    except session_runtime.SandboxEntrySkippedError as exc:
+    except session.SandboxEntrySkippedError as exc:
         _skip(f"{label} skipped - {exc}")
         return None
-    except session_runtime.SessionError as exc:
+    except session.SessionError as exc:
         _fail(
             f"{label} could not enter the Sandbox: {exc}",
-            session_runtime.sandbox_entry_remedy(
+            session.sandbox_entry_remedy(
                 flow_runtime.sandbox_root, exc, checkout=flow_runtime.project_root
             ),
         )
@@ -5492,7 +5434,10 @@ def _display_report_dir(project: ProjectAudit, report_dir: Path) -> str:
     repo-relative rendering that resolves on both host and runtime; any other Booley Directory
     (host default, or an explicit ``BOOLEY_DIR`` override) is printed as-is.
     """
-    if project.booley_dir.as_posix() not in {dc.BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH}:
+    if project.booley_dir.as_posix() not in {
+        sandbox_layout.BOOLEY_DIR_TARGET,
+        PROJECT_DATA_MOUNT_PATH,
+    }:
         return str(report_dir)
     canonical = contains(report_dir, booley_dir=project.booley_dir)
     if canonical is None:
@@ -5690,13 +5635,13 @@ def _doctor_flow_command(
         return _flow_command(
             project, flow_name, target, dry_run=dry_run, flow_runtime=flow_runtime
         )
-    except session_runtime.SandboxEntrySkippedError as exc:
+    except session.SandboxEntrySkippedError as exc:
         findings.skip(f"{label} skipped - {exc}")
         return None
-    except session_runtime.SessionError as exc:
+    except session.SessionError as exc:
         findings.fail(
             f"{label} could not enter the Sandbox: {exc}",
-            session_runtime.sandbox_entry_remedy(
+            session.sandbox_entry_remedy(
                 flow_runtime.sandbox_root, exc, checkout=flow_runtime.project_root
             ),
         )

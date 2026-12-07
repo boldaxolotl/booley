@@ -18,6 +18,7 @@ from booley.config.host_config import (
     load_host_policy,
 )
 from booley.core import docker_cli
+from booley.core.booley_layout import SymlinkedBooleyDirError
 from booley.core.boundary import (
     BoundaryError,
     as_str_list,
@@ -30,10 +31,10 @@ from booley.core.egress_modes import declared_egress
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import matches_project_label
 from booley.core.timefmt import format_age, parse_timestamp
-from booley.runtime import devcontainer as dc
-from booley.runtime.host_docker import relay_docker
+from booley.runtime import host_docker
 from booley.runtime.platform_paths import host_path_from_docker_mount, same_host_path
-from booley.runtime.sandbox_apply import apply_steps, image_is_managed, shell_command
+from booley.runtime.sandbox_apply import apply_steps, shell_command
+from booley.runtime.session import devcontainer as dc
 
 _PROJECT_LISTING_FORMAT = (
     f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}'
@@ -47,6 +48,20 @@ logger = logging.getLogger(__name__)
 
 class AdmissionError(RuntimeError):
     """Sandbox capacity cannot be determined or no slot is available."""
+
+
+def image_is_managed(project_root: Path) -> bool:
+    """Whether Booley builds the Project's Sandbox Image (the rule refresh uses).
+
+    An invalid ``[sandbox].image`` or a symlinked ``.booley`` entry counts as
+    managed: the remedy is advice, and ``booley init`` reports either itself.
+    """
+    from booley.runtime.images import ImageLifecycleError, is_externally_managed
+
+    try:
+        return not is_externally_managed(project_root)
+    except (ImageLifecycleError, SymlinkedBooleyDirError):
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +87,7 @@ def admit_start(
     project_root: Path,
     *,
     target_name: str,
-    run: docker_cli.Runner = relay_docker,
+    run: docker_cli.Runner = host_docker.relay_docker,
     now: datetime | None = None,
 ) -> None:
     """Admit a slot-consuming start or raise an actionable refusal."""
@@ -86,7 +101,7 @@ def admit_start(
 
 
 def devcontainers_containers(
-    project_root: Path, *, run: docker_cli.Runner = relay_docker
+    project_root: Path, *, run: docker_cli.Runner = host_docker.relay_docker
 ) -> tuple[str, ...]:
     """Return sorted names of containers Dev Containers created for this Project."""
     root = _canonical_root(project_root)
@@ -141,7 +156,7 @@ def devcontainers_finding(names: tuple[str, ...]) -> tuple[str, str]:
 
 
 def running_project_sandboxes(
-    project_root: Path, *, run: docker_cli.Runner = relay_docker
+    project_root: Path, *, run: docker_cli.Runner = host_docker.relay_docker
 ) -> tuple[Sandbox, ...]:
     """Read one Project's running inventory.
 
@@ -202,7 +217,7 @@ def _classified_sandbox(
     return _sandbox(document, container_id, name, exact_id=True)
 
 
-def running_sandboxes(*, run: docker_cli.Runner = relay_docker) -> tuple[Sandbox, ...]:
+def running_sandboxes(*, run: docker_cli.Runner = host_docker.relay_docker) -> tuple[Sandbox, ...]:
     """Read the host-wide running Booley Sandbox inventory that admission uses."""
     try:
         return _inventory(run)
