@@ -39,9 +39,9 @@ _NOISE_BYTES = RECORD_MAX_BYTES + 512 * 1024
 
 # Prints a recognizable head, a large middle, and a recognizable tail on both
 # streams before handing over to the real fake Verilator. Identity probes
-# (``--getenv``) stay silent so only the compile step is noisy.
+# (``--getenv`` and ``--version``) stay silent so only the compile step is noisy.
 _NOISY_VERILATOR = f"""#!/bin/sh
-if [ "$1" != "--getenv" ]; then
+if [ "$1" != "--getenv" ] && [ "$1" != "--version" ]; then
   python3 - <<'EOF'
 import sys
 for stream in (sys.stdout, sys.stderr):
