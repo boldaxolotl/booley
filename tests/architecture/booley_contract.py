@@ -46,10 +46,9 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   inspection module, and the dedicated `bundle_store` touch the store; an AST check keeps
   `SimulationRecordStore`, `SimulatorBundleStore`, `SimulationRecordRecovery`,
   `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
-- Commit policy and Feedback (D32-D34): `booley.commit_policy` is the one commit-policy
+- Commit policy (D32, D34): `booley.commit_policy` is the one commit-policy
   implementation, Project Git hook modules included; `booley.dev_support` keeps only contributor
-  and CI helpers. Feedback renders reports from an `Environment` value the commands build, so it
-  never imports them.
+  and CI helpers.
 - Presentation (D40): terminal colors, tables, and the heartbeat sit below every owner.
 
 Interface widths. A unit is a top-level package of `src/booley`, or a package directly beneath one;
@@ -209,12 +208,6 @@ DIRECTION_RULES = (
         "shared commit policy remains independent of scripts and execution composition",
     ),
     DirectionRule(
-        "D33",
-        (prefix("booley.feedback"),),
-        (prefix("booley.harness"),),
-        "Feedback consumes resolved observations without command or Ticket Mode composition",
-    ),
-    DirectionRule(
         "D32",
         (prefix("booley.runtime"),),
         (prefix("booley.dev_support"),),
@@ -287,7 +280,6 @@ DIRECTION_RULES = (
                 "docker",
                 "eda",
                 "evidence",
-                "feedback",
                 "flows",
                 "fusesoc",
                 "harness",
@@ -533,9 +525,9 @@ APPROVED_LEGACY_SCCS = (frozenset(("booley.fusesoc", "booley.targets")),)
 # See "Interface widths" above before changing a ceiling.
 INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.agent_workspace": InterfaceCeiling(6, 2),
-    "booley.audit": InterfaceCeiling(34, 14),
+    "booley.audit": InterfaceCeiling(33, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
-    "booley.commit_policy": InterfaceCeiling(5, 2),
+    "booley.commit_policy": InterfaceCeiling(3, 2),
     "booley.config": InterfaceCeiling(143, 17),
     "booley.core": InterfaceCeiling(168, 33),
     "booley.data": InterfaceCeiling(0, 0),
@@ -546,7 +538,6 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.eda": InterfaceCeiling(1, 1),
     "booley.eda.provisioning": InterfaceCeiling(19, 5),
     "booley.evidence": InterfaceCeiling(42, 8),
-    "booley.feedback": InterfaceCeiling(8, 5),
     "booley.flows": InterfaceCeiling(225, 52),
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
@@ -562,7 +553,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(9, 3),
     "booley.review": InterfaceCeiling(30, 4),
-    "booley.runtime": InterfaceCeiling(314, 66),
+    "booley.runtime": InterfaceCeiling(313, 66),
     "booley.runtime.agents": InterfaceCeiling(14, 1),
     "booley.runtime.images": InterfaceCeiling(40, 1),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),

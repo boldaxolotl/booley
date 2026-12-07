@@ -1,9 +1,8 @@
 # Step 7 — Cleanup: remove the run's scratch root after the report
 
-> Part of the `booley-setup` skill. Run after Step 6 has rendered
-> `SETUP-REPORT.md` and any explicitly requested Feedback export. This step is
-> post-gate: a kept or refused cleanup is reported plainly and never turns a
-> healthy Doctor result into a failed setup.
+> Part of the `booley-setup` skill. Run after Step 6 has written
+> `SETUP-REPORT.md`. This step is post-gate: a kept or refused cleanup is
+> reported plainly and never turns a healthy Doctor result into a failed setup.
 
 Step 7 removes one directory: the scratch root `.booley/tmp/setup/<run-id>/`
 that this run created. The helper owns path safety; this skill never writes
@@ -29,18 +28,16 @@ results snapshot in `.booley/setup-evidence/<run-id>/` and the parity golden in
 booley cleanup preview --run-id <run-id>
 ```
 
-Preview lists every file under the root with its size, marks files a Finding
-attaches, and changes nothing. Then follow row 21 of the approved plan:
+Preview lists every file under the root with its size and changes nothing. Then
+follow row 21 of the approved plan:
 
-- `minimal`: `booley cleanup apply --run-id <run-id>`. Attachments under the
-  root are first snapshotted to `.booley/setup-evidence/` and retargeted;
-  Finding IDs and rendered reports stay the same. Nothing outside the root is
-  removed, including the Flow cache and Doctor scratch written elsewhere.
+- `minimal`: `booley cleanup apply --run-id <run-id>`. Removes only the marked
+  run root; nothing outside it is touched, including `.booley/setup-evidence/`,
+  the Flow cache, and Doctor scratch written elsewhere.
 - `diagnostic` skips `booley cleanup apply`: report the retained run root.
 
 Exit codes: 0 removed or already gone, 1 kept, 2 refused (nothing deleted:
-unsafe or symlinked path, a run root without its ownership marker, or an
-unreadable Findings Log). Exit 1
-prints each reason and path: fix the named Finding, attachment, or permission
-and rerun `apply`; retries are safe. Then record the bytes removed (or the
-retained root and why) in the ledger's **Final disposition**.
+unsafe or symlinked path, or a run root without its ownership marker). Exit 1
+prints each reason and path: fix the named permission or lock and rerun
+`apply`; retries are safe. Then record the bytes removed (or the retained root
+and why) in the ledger's **Final disposition**.

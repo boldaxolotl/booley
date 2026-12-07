@@ -14,9 +14,6 @@ from tests.subprocess_budget import run_bounded_child
 
 NEW_RUNTIME_PATHS = (
     "reviewer-evidence/audit.json",
-    "findings.jsonl",
-    "findings.jsonl.tmp",
-    "BOOLEY-FEEDBACK.md",
     "setup-evidence/attachments/log.txt",
     "PARITY-REPORT.md",
     "plans/note.md",

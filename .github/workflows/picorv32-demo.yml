@@ -47,7 +47,6 @@ on:
       - "src/booley/eda/**"
       - "src/booley/evidence/**"
       - "src/booley/review/**"
-      - "src/booley/feedback/**"
       - "src/booley/flows/**"
       - "src/booley/fusesoc/**"
       - "src/booley/harness/**"

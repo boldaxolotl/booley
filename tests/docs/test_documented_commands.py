@@ -20,7 +20,6 @@ COMMAND = re.compile(r"(?<![\w./-])(?:python -m booley\.[\w.]+|booley)(?=\s|$)")
 # Skill adapters may be documented without appearing in top-level human help.
 # This permits only the top-level groups; hidden nested operations stay blocked.
 HIDDEN_COMMAND_ALLOWLIST: set[tuple[str, ...]] = {
-    ("feedback",),
     ("cleanup",),
     ("upgrade",),
     ("session",),
@@ -165,6 +164,7 @@ def test_documented_command_paths_are_registered_and_allowed() -> None:
             "python -m booley.flows.sim.record_prune --reports-root r --invocation 1 --full",
             "undocumented module CLI booley.flows.sim.record_prune",
         ),
+        ("booley feedback list", "unknown subcommand feedback"),
     ],
 )
 def test_invalid_documented_commands_fail(command: str, error: str) -> None:
@@ -188,7 +188,6 @@ CLASSIFIED=$(python -m booley.specialists.coverage_analyst --help)
     [
         "booley eda grant add /project --kind vivado",
         "booley eda installation list",
-        "booley feedback list",
         "booley cleanup preview",
         "booley upgrade status",
         "booley session status",
