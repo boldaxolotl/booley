@@ -154,6 +154,8 @@ class PreparedAttempts:
         faults.fault_point("before:simulation_attempt")
         request.store.publish_attempt(request.attempt_directory, attempt)
         faults.fault_point("after:simulation_attempt")
+        if request.attempt_published is not None:
+            request.attempt_published(attempt)
         with self._gate:
             self._run_directories[request.attempt_directory] = run_directory
 

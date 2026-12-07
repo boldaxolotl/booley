@@ -21,6 +21,7 @@ from booley.flows.sim.record import (
     SimulationRecordOutcomeView,
     build_artifact_reference,
     encode_artifact_reference,
+    read_existing_checkpoint_payload,
 )
 from booley.flows.sim.record.codec import MANIFEST_MAX_BYTES, SimulationRecordIntegrityError
 from booley.flows.sim.record.model import ExecutionObservation
@@ -51,7 +52,7 @@ def publish_simulation_record_projections(outcomes: tuple[object, ...]) -> None:
         projection = _simulation_record_projection(item)
         view = SimulationRecordOutcomeView(item)
         write_compatibility_projection(
-            view.simulation_report_path, projection, acceptance_committed=True
+            view.simulation_report_path, projection, acceptance_committed=item.complete
         )
 
 
@@ -91,6 +92,14 @@ def _simulation_record_projection(outcome: SimulationRecordOutcome) -> dict[str,
         projection.update(
             _coverage_projection_fields(outcome, target_directory, simulation_record_id)
         )
+    checkpoint = read_existing_checkpoint_payload(
+        view.simulation_report_path,
+        simulation_record_id=simulation_record_id,
+        manifest_sha256=str(outcome.acceptance_facts.document["manifest_sha256"]),
+    )
+    if checkpoint is not None:
+        checkpoint["coverage_reference"] = projection.get("coverage_record")
+        projection["checkpoint"] = checkpoint
     return projection
 
 
