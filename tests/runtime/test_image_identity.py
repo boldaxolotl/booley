@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -323,11 +324,13 @@ class _FakeAdoptionPort:
         *,
         fail_tag_on: set[tuple[str, str]] | None = None,
         fail_remove_on: set[str] | None = None,
+        stale_tag_on: set[str] | None = None,
     ) -> None:
         self.tags = dict(tags)
         self.present_ids = set(present_ids)
         self.fail_tag_on = set(fail_tag_on or ())
         self.fail_remove_on = set(fail_remove_on or ())
+        self.stale_tag_on = set(stale_tag_on or ())
         self.calls: list[tuple[str, str, str]] = []
 
     def image_id(self, image: str) -> str | None:
@@ -339,7 +342,8 @@ class _FakeAdoptionPort:
         self.calls.append(("tag", source, target))
         if (source, target) in self.fail_tag_on:
             raise RuntimeError(f"forced tag failure for {target}")
-        self.tags[target] = source
+        if target not in self.stale_tag_on:
+            self.tags[target] = source
 
     def remove_tag(self, image: str) -> None:
         self.calls.append(("remove_tag", image, ""))
@@ -442,6 +446,11 @@ def test_schema_v1_canonical_input_hash_determinism_and_sensitivity(tmp_path: Pa
     )
     h0 = c.compute_input_hash(base)
     assert len(h0) == 64 and c.compute_input_hash(reordered) == h0
+    raw_args = {"A": "1"}
+    frozen_in = replace(base, build_args=raw_args)
+    h_frozen = c.compute_input_hash(frozen_in)
+    raw_args["A"] = "mutated"
+    assert c.compute_input_hash(frozen_in) == h_frozen
     mutations = (
         {"dockerfile_sha256": _hex("9")},
         {"context_file_digests": {"Dockerfile": digests["Dockerfile"], "sub/a.txt": _hex("8")}},
@@ -458,6 +467,18 @@ def test_schema_v1_canonical_input_hash_determinism_and_sensitivity(tmp_path: Pa
 
     with pytest.raises(c.ImageContractError):
         c.collect_context_digests(tmp_path / "missing")
+    with pytest.raises(c.ImageContractError, match="not a directory"):
+        c.collect_context_digests(ctx / "Dockerfile")
+    if os.name == "posix" and os.geteuid() != 0:
+        locked = ctx / "locked"
+        locked.mkdir()
+        (locked / "secret.txt").write_bytes(b"hidden\n")
+        locked.chmod(0o000)
+        try:
+            with pytest.raises(c.ImageContractError, match="I/O error"):
+                c.collect_context_digests(ctx)
+        finally:
+            locked.chmod(0o700)
     for bad_key in (".", "..", "./Dockerfile", "sub/./file", "a//b", "/abs", r"a\b", "dir/"):
         with pytest.raises(c.ImageContractError):
             c.collect_context_digests(ctx, overrides={bad_key: b"x"})
@@ -616,6 +637,73 @@ def test_schema_v1_flavors_and_build_paths() -> None:
     )
 
 
+def _assert_staging_guards(iidfile: Path, staged_in: object, meta: identity.ImageMetadata) -> None:
+    from booley.runtime.images import image_contract as c
+
+    assert isinstance(staged_in, c.LayerInputs)
+    wrong_id = _metadata("staged", image_id=_img("3"), labels=c.build_contract_labels(staged_in))
+    rb_in = c.LayerInputs(c.ImageLayer.RUNTIME_BASE, c.SandboxFlavor.STANDARD, _hex("0"))
+    local_in = c.LayerInputs(
+        c.ImageLayer.STANDARD_SUBSTRATE, c.SandboxFlavor.STANDARD, _hex("2"), parent_id=_img("1")
+    )
+    local_meta = _metadata("staged", image_id=_img("2"), labels=c.build_contract_labels(local_in))
+    local_staged = c.verify_staged_iidfile(
+        iidfile,
+        managed_tag="booley-standard-substrate:latest",
+        expected_inputs=local_in,
+        inspect={_img("2"): local_meta}.get,
+        parent_tag="booley-runtime-base:latest",
+    )
+    assert local_staged.expected_parent_image_id == _img("1")
+    for tag, exp, insp, p_tag, p_id in (
+        (
+            "demo-booley-sandbox:latest",
+            staged_in,
+            {_img("2"): meta}.get,
+            "booley-sandbox:latest",
+            None,
+        ),
+        (
+            "demo-booley-sandbox:latest",
+            staged_in,
+            lambda _: None,
+            "booley-sandbox:latest",
+            _img("8"),
+        ),
+        (
+            "demo-booley-sandbox:latest",
+            staged_in,
+            {_img("2"): wrong_id}.get,
+            "booley-sandbox:latest",
+            _img("8"),
+        ),
+        ("booley-runtime-base:latest", rb_in, {_img("2"): meta}.get, "other:latest", None),
+        (
+            "booley-standard-substrate:latest",
+            local_in,
+            {_img("2"): local_meta}.get,
+            None,
+            _img("1"),
+        ),
+        (
+            "booley-standard-substrate:latest",
+            local_in,
+            {_img("2"): local_meta}.get,
+            "booley-runtime-base:latest",
+            _img("9"),
+        ),
+    ):
+        with pytest.raises(c.ImageContractError):
+            c.verify_staged_iidfile(
+                iidfile,
+                managed_tag=tag,
+                expected_inputs=exp,
+                inspect=insp,
+                parent_tag=p_tag,
+                expected_parent_image_id=p_id,
+            )
+
+
 def test_untagged_iidfile_staging_and_pre_downtime_revalidation(tmp_path: Path) -> None:
     from booley.runtime.images import image_contract as c
 
@@ -623,9 +711,10 @@ def test_untagged_iidfile_staging_and_pre_downtime_revalidation(tmp_path: Path) 
     assert c.untagged_build_flags(iidfile) == ("--iidfile", str(iidfile))
     with pytest.raises(c.ImageContractError):
         c.read_iidfile(iidfile)
-    iidfile.write_bytes(b"not-an-id\n")
-    with pytest.raises(c.ImageContractError):
-        c.read_iidfile(iidfile)
+    for bad_bytes in (b"not-an-id\n", b"\xff\xfe"):
+        iidfile.write_bytes(bad_bytes)
+        with pytest.raises(c.ImageContractError):
+            c.read_iidfile(iidfile)
 
     reused_in = c.LayerInputs(
         c.ImageLayer.STANDARD_SUBSTRATE, c.SandboxFlavor.STANDARD, _hex("1"), parent_id=_img("0")
@@ -647,14 +736,7 @@ def test_untagged_iidfile_staging_and_pre_downtime_revalidation(tmp_path: Path) 
         parent_tag="booley-sandbox:latest",
         expected_parent_image_id=_img("8"),
     )
-    with pytest.raises(c.ImageContractError):
-        c.verify_staged_iidfile(
-            iidfile,
-            managed_tag="demo-booley-sandbox:latest",
-            expected_inputs=staged_in,
-            inspect={_img("2"): meta}.get,
-            parent_tag="booley-sandbox:latest",
-        )
+    _assert_staging_guards(iidfile, staged_in, meta)
 
     ids = {
         "booley-standard-substrate:latest": _img("1"),
@@ -678,6 +760,8 @@ def test_untagged_iidfile_staging_and_pre_downtime_revalidation(tmp_path: Path) 
             },
             ids,
         ),
+        (cur, ids | {"booley-standard-substrate:latest": _img("6")}),
+        (cur, {k: v for k, v in ids.items() if k != "booley-standard-substrate:latest"}),
         (cur, ids | {"booley-sandbox:latest": _img("7")}),
         (cur, {k: v for k, v in ids.items() if k != _img("2")}),
     ):
@@ -688,6 +772,16 @@ def test_untagged_iidfile_staging_and_pre_downtime_revalidation(tmp_path: Path) 
                 resolve_image_id=bad_ids.get,
                 reused=[reused],
             )
+
+    def _broken_inputs(tag: str) -> c.LayerInputs:
+        if tag == "demo-booley-sandbox:latest":
+            c.collect_context_digests(tmp_path / "deleted-ctx")
+        return cur[tag]
+
+    with pytest.raises(c.StagedRevalidationError, match="staged inputs invalid"):
+        c.revalidate_staged_layers(
+            [staged], current_inputs=_broken_inputs, resolve_image_id=ids.get, reused=[reused]
+        )
 
 
 def test_dependency_ordered_tag_adoption_and_rollback() -> None:
@@ -748,6 +842,27 @@ def test_dependency_ordered_tag_adoption_and_rollback() -> None:
             reused=[reused],
         )
     assert mid_port.tags == {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")}
+    assert mid_port.calls == [
+        ("tag", _img("2"), parent.managed_tag),
+        ("tag", _img("4"), mid.managed_tag),
+        ("tag", _img("3"), child3.managed_tag),
+        ("remove_tag", mid.managed_tag, ""),
+        ("tag", _img("a"), parent.managed_tag),
+    ]
+
+    verify_port = _FakeAdoptionPort(
+        {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")},
+        {_img("2"), _img("3"), _img("4")},
+        stale_tag_on={mid.managed_tag},
+    )
+    with pytest.raises(c.ImageContractError, match="verify failed"):
+        c.adopt_staged_layers(
+            [parent, mid, child3],
+            docker=verify_port,
+            current_inputs=cur3.__getitem__,
+            reused=[reused],
+        )
+    assert verify_port.tags == {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")}
 
     rb_port = _FakeAdoptionPort(
         {reused.managed_tag: _img("1"), parent.managed_tag: _img("a")},
@@ -777,6 +892,10 @@ def test_managed_tag_ownership_and_project_purge_plan() -> None:
         "<none>:<none>",
         fam,
         f"{fam}:",
+        f"{fam}-substrate@{_img('a')}",
+        f"{fam}@{_img('b')}",
+        "localhost:5000/repo",
+        f" {fam}:latest",
         f"{other}:latest",
         "booley-sandbox:latest",
     ):
@@ -795,6 +914,9 @@ def test_managed_tag_ownership_and_project_purge_plan() -> None:
         E(_img("7"), f"{other}:latest", 9),
         E(_img("8"), "<none>:<none>", 4),
         E(_img("9"), f"{fam}:<none>", 5),
+        E(_img("a"), f"{fam}-substrate@{_img('a')}", 5),
+        E(_img("b"), f"{fam}@{_img('b')}", 5),
+        E(_img("c"), "localhost:5000/repo", 5),
     )
     plan = c.plan_project_purge(
         proj_id,
@@ -810,6 +932,6 @@ def test_managed_tag_ownership_and_project_purge_plan() -> None:
     )
     assert plan.retained_in_use_tags == (f"{fam}-active:latest",)
     assert plan.shared_image_ids == (_img("4"),)
-    assert plan.ignored_dangling_ids == (_img("8"), _img("9"))
+    assert plan.ignored_dangling_ids == (_img("8"), _img("9"), _img("a"), _img("b"), _img("c"))
     assert plan.removable_volumes == ("demo-state-old",)
     assert plan.retained_in_use_volumes == ("demo-state-live",)

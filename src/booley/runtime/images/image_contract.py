@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import stat
 from collections.abc import Callable, Mapping, Sequence
@@ -11,6 +12,7 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import Protocol
 
 from booley.config.sandbox import project_image_name_for_identity
@@ -47,6 +49,7 @@ _HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a
 _PORT = re.compile(r"[1-9][0-9]*")
 _SEGMENT = re.compile(r"[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*")
 _ARG_KEY = re.compile(r"[^\s=]+")
+_WIN_REPARSE_LINK_TAGS = frozenset({0xA000000C, 0xA0000003})
 
 
 class ImageContractError(RuntimeError):
@@ -131,6 +134,13 @@ class LayerInputs:
     tooling_pins: Mapping[str, str] = field(default_factory=dict)
     wheel_source_fingerprint: str | None = None
     requirements_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "context_file_digests", MappingProxyType(dict(self.context_file_digests))
+        )
+        object.__setattr__(self, "build_args", MappingProxyType(dict(self.build_args)))
+        object.__setattr__(self, "tooling_pins", MappingProxyType(dict(self.tooling_pins)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -271,27 +281,44 @@ def _context_key(key: str) -> str:
     return key
 
 
+def _is_link_or_junction(st: os.stat_result) -> bool:
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) in _WIN_REPARSE_LINK_TAGS
+
+
+def _walk_context_dir(
+    directory: Path, root: Path, resolved_root: Path, digests: dict[str, str]
+) -> None:
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            path = Path(entry.path)
+            st = entry.stat(follow_symlinks=False)
+            _check(not _is_link_or_junction(st), f"symlink or junction not allowed: {path}")
+            if stat.S_ISDIR(st.st_mode):
+                _walk_context_dir(path, root, resolved_root, digests)
+                continue
+            _check(stat.S_ISREG(st.st_mode), f"non-regular entry not allowed: {path}")
+            in_root = path.resolve(strict=True).is_relative_to(resolved_root)
+            _check(in_root, f"context entry escapes root: {path}")
+            digests[_context_key(path.relative_to(root).as_posix())] = file_sha256(path)
+
+
 def collect_context_digests(
     root: Path, *, overrides: Mapping[str, bytes] | None = None
 ) -> dict[str, str]:
-    """Hash regular files in *root* (rejecting symlinks/special files) plus *overrides*."""
-    _check(not root.is_symlink(), f"symlink root not allowed: {root}")
+    """Hash regular files in *root* (rejecting symlinks/junctions/special files) + *overrides*."""
     digests: dict[str, str] = {}
-    if not root.exists():
+    try:
+        root_st = root.lstat()
+    except FileNotFoundError:
         _check(overrides is not None, f"missing build context: {root}")
+    except OSError as exc:
+        raise ImageContractError(f"build context I/O error: {exc}") from exc
     else:
-        _check(root.is_dir(), f"build context is not a directory: {root}")
-        resolved_root = root.resolve()
+        _check(not _is_link_or_junction(root_st), f"symlink or junction root not allowed: {root}")
+        _check(stat.S_ISDIR(root_st.st_mode), f"build context is not a directory: {root}")
         try:
-            for entry in root.rglob("*"):
-                mode = entry.lstat().st_mode
-                _check(not stat.S_ISLNK(mode), f"symlink not allowed: {entry}")
-                if stat.S_ISDIR(mode):
-                    continue
-                _check(stat.S_ISREG(mode), f"non-regular entry not allowed: {entry}")
-                in_root = entry.resolve(strict=True).is_relative_to(resolved_root)
-                _check(in_root, f"context entry escapes root: {entry}")
-                digests[_context_key(entry.relative_to(root).as_posix())] = file_sha256(entry)
+            resolved_root = root.resolve(strict=True)
+            _walk_context_dir(root, root, resolved_root, digests)
         except OSError as exc:
             raise ImageContractError(f"build context I/O error: {exc}") from exc
     for raw_key, content in (overrides or {}).items():
@@ -407,7 +434,7 @@ def decode_docker_image_contract(
 
 
 def verify_image_contract(metadata: ImageMetadata, expected: LayerInputs) -> ImageContractMetadata:
-    """Verify decoded schema-1 metadata matches *expected* layer inputs."""
+    """Verify provenance labels, flavor, and expected wheel fingerprint match *expected*."""
     decoded = decode_image_contract(metadata, layer=expected.layer)
     _check(decoded.input_hash == compute_input_hash(expected), "input_hash mismatch")
     _check(
@@ -429,7 +456,7 @@ def read_iidfile(path: Path) -> str:
     """Read and validate the local Docker image ID written by ``--iidfile``."""
     try:
         raw = path.read_text(encoding="utf-8").rstrip("\r\n")
-    except OSError as exc:
+    except (OSError, UnicodeDecodeError) as exc:
         raise ImageContractError(f"could not read iidfile {path}: {exc}") from exc
     _check(is_local_image_id(raw), f"malformed iidfile {path}: {raw!r}")
     return raw
@@ -473,8 +500,19 @@ def verify_staged_iidfile(
     metadata = inspect(image_id)
     _check(metadata is not None, f"staged image missing on daemon: {image_id}")
     assert metadata is not None
+    _check(metadata.image_id == image_id, f"inspected image_id mismatch: {metadata.image_id!r}")
     verify_image_contract(metadata, expected_inputs)
     return StagedLayer(managed_tag, image_id, expected_inputs, parent_tag, resolved)
+
+
+def _reval_inputs(
+    tag: str, current_inputs: Callable[[str], LayerInputs], expected: LayerInputs, label: str
+) -> None:
+    try:
+        same = compute_input_hash(current_inputs(tag)) == compute_input_hash(expected)
+    except ImageContractError as exc:
+        raise StagedRevalidationError(f"{label} invalid for {tag}: {exc}") from exc
+    _reval(same, f"{label} changed: {tag}")
 
 
 def revalidate_staged_layers(
@@ -489,21 +527,22 @@ def revalidate_staged_layers(
     reused_ids: dict[str, str] = {}
     for item in reused:
         _reval(
-            item.managed_tag not in reused_ids and is_local_image_id(item.image_id), "bad reused"
+            item.managed_tag not in reused_ids and is_local_image_id(item.image_id),
+            f"invalid or duplicate reused layer {item.managed_tag!r} ({item.image_id!r})",
         )
         _reval(
             resolve_image_id(item.managed_tag) == item.image_id,
             f"reused drifted: {item.managed_tag}",
         )
-        same = compute_input_hash(current_inputs(item.managed_tag)) == compute_input_hash(
-            item.expected_inputs
-        )
-        _reval(same, f"reused inputs changed: {item.managed_tag}")
+        _reval_inputs(item.managed_tag, current_inputs, item.expected_inputs, "reused inputs")
         reused_ids[item.managed_tag] = item.image_id
-    staged_tags = {item.managed_tag for item in staged}
-    _reval(
-        len(staged_tags) == len(staged) and not (staged_tags & reused_ids.keys()), "duplicate tag"
-    )
+    staged_tags: set[str] = set()
+    for item in staged:
+        _reval(
+            item.managed_tag not in staged_tags and item.managed_tag not in reused_ids,
+            f"duplicate or overlapping staged tag: {item.managed_tag!r}",
+        )
+        staged_tags.add(item.managed_tag)
     seen: dict[str, str] = {}
     for item in staged:
         _revalidate_one(item, staged_tags, seen, reused_ids, current_inputs, resolve_image_id)
@@ -525,10 +564,7 @@ def _revalidate_one(
         )
     except ImageContractError as exc:
         raise StagedRevalidationError(str(exc)) from exc
-    same = compute_input_hash(current_inputs(item.managed_tag)) == compute_input_hash(
-        item.expected_inputs
-    )
-    _reval(same, f"staged inputs changed: {item.managed_tag}")
+    _reval_inputs(item.managed_tag, current_inputs, item.expected_inputs, "staged inputs")
     if item.parent_tag is not None:
         if item.parent_tag in staged_tags:
             _reval(
@@ -582,8 +618,10 @@ def adopt_staged_layers(
 
 
 def _is_live_tag(reference: str) -> bool:
+    if "@" in reference or any(ch.isspace() for ch in reference):
+        return False
     repo, sep, tag = reference.rpartition(":")
-    return bool(sep and repo and tag and "<none>" not in (repo, tag))
+    return bool(sep and repo and tag and "/" not in tag and "<none>" not in (repo, tag))
 
 
 def is_project_managed_tag(project_identity: str, reference: str) -> bool:
