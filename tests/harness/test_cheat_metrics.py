@@ -56,6 +56,7 @@ def test_printed_listing_with_numbers_passes_measure_validate(
     out = capsys.readouterr().out
     assert out.startswith("\nMetric-Driven Development\n")
     assert "[sim_core.sim]\ntests_failed_max =  # tests, plain\n" in out
+    assert "reg2reg_fmax_mhz_min =  # MHz, plain\n# Clock names" in out
     assert "[sim_core.mutation]\nmutation_score_min =  # %, plain\n" in out
     assert FALLBACK not in out
     assert "\nBooley Flows\n" not in out  # only the requested section
