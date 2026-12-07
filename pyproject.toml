@@ -21,9 +21,9 @@ classifiers = [
 ]
 
 dependencies = [
-    # Development wheels rebuild their matching Sandbox Image from an embedded,
-    # verified source context. The build frontend is therefore a runtime need,
-    # not only a repository-development convenience.
+    # Local Sandbox Image builds invoke `python -P -m build` to package the
+    # wheel baked into the overlay image. The build frontend is therefore a
+    # runtime need, not only a repository-development convenience.
     "build>=1.0",
     # 0.2.140 admits MCP SDK 2.x while retaining safe CLI discovery: native executables are
     # preferred on Windows and .cmd/.bat launchers fail closed instead of

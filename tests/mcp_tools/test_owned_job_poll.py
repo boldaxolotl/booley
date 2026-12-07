@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import socket
+from pathlib import Path
 
 import pytest
 
@@ -181,14 +182,19 @@ def test_owned_poll_times_out_with_running_list(monkeypatch, tmp_path):
 
     async def scenario():
         run_a = await _submit(app, "a", me)
-        text = _text(await _booley_poll(app, me, wait=1))  # the schema takes whole seconds
+        payload = await _booley_poll(app, me, wait=1)  # the schema takes whole seconds
         gates["a"].set()
-        return run_a, text
+        return run_a, payload
 
-    run_a, text = asyncio.run(scenario())
+    run_a, payload = asyncio.run(scenario())
+    text = _text(payload)
+    assert payload.structured_content is None
     assert "RUNNING" in text
     assert run_a in text
     assert "no run_id" in text
+    assert f"work_dir={Path.cwd()}" in text
+    assert "Target a" in text
+    assert f"report_root={tmp_path / 'runtime' / 'flow-reports'}" in text
 
 
 def test_unread_finished_job_returns_immediately(monkeypatch, tmp_path):

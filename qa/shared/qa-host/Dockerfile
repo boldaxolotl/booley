@@ -7,7 +7,7 @@ FROM docker:29-dind AS engine
 
 FROM ubuntu:26.04
 # iptables: the inner daemon's bridge networking. git, python3: Booley host
-# prerequisites; python3-venv: a development wheel builds its own wheel in a
+# prerequisites; python3-venv: an unpublished wheel builds its own wheel in a
 # venv. socat: forwards the T3 Code relay port to the outer host.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

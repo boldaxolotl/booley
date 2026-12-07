@@ -132,11 +132,10 @@ jobs:
       - name: Verify release attestation
         run: >-
           python -P -c 'from booley.runtime.images.build_stamp import
-          embedded_development_context_path, embedded_official_release;
+          embedded_official_release;
           from booley.runtime.images.image_build_contracts import embedded_image_build_contracts;
           assert embedded_official_release() is True;
-          embedded_image_build_contracts();
-          assert not embedded_development_context_path().exists()'
+          embedded_image_build_contracts()'
 
       - name: Verify native bwave is not bundled
         run: |
@@ -170,7 +169,7 @@ jobs:
           python -m venv "${RUNNER_TEMP}/sdist-venv"
           "${RUNNER_TEMP}/sdist-venv/bin/pip" install "${RUNNER_TEMP}"/sdist-wheel/*.whl
           "${RUNNER_TEMP}/sdist-venv/bin/booley" --help
-          "${RUNNER_TEMP}/sdist-venv/bin/python" -P -c 'from booley.runtime.images.build_stamp import embedded_development_context_path, embedded_official_release; from booley.runtime.images.image_build_contracts import embedded_image_build_contracts; assert embedded_official_release() is True; embedded_image_build_contracts(); assert not embedded_development_context_path().exists()'
+          "${RUNNER_TEMP}/sdist-venv/bin/python" -P -c 'from booley.runtime.images.build_stamp import embedded_official_release; from booley.runtime.images.image_build_contracts import embedded_image_build_contracts; assert embedded_official_release() is True; embedded_image_build_contracts()'
 
   publish:
     needs: [source-validation, test-wheel, test-sdist]

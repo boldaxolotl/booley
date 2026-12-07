@@ -23,16 +23,12 @@ from booley.flows.sim.coverage_analysis_input import (
     CoverageAnalysisError,
     CoverageSourceClosure,
     coverage_sources,
-    read_coverage_record,
     verified_source_snapshot,
 )
 from booley.flows.sim.coverage_evidence import decode_coverage_evidence_audit
+from booley.flows.sim.coverage_point_query import CoveragePointQuery, open_coverage_point_query
 from booley.flows.sim.coverage_record import CoverageRecord
-from booley.flows.sim.coverage_record_store import (
-    CoverageRecordSummary,
-    LoadedCoverageRecord,
-    publish_coverage_record,
-)
+from booley.flows.sim.coverage_record_store import publish_coverage_record
 from booley.flows.sim.record_reports import target_report_directory
 from booley.flows.terminal_progress import sanitize
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS, McpToolResult
@@ -104,11 +100,9 @@ class CoverageAnalystSpecialist(Specialist):
     def coverage_analyst(
         self, coverage_record: Path, instruction: str = ""
     ) -> CoverageAnalysisReport:
-        return self._analyze_path(coverage_record, instruction)[0]
+        return self._analyze_path(coverage_record, instruction)
 
-    def _analyze_path(
-        self, coverage_record: Path, instruction: str
-    ) -> tuple[CoverageAnalysisReport, LoadedCoverageRecord, Path]:
+    def _analyze_path(self, coverage_record: Path, instruction: str) -> CoverageAnalysisReport:
         coverage_record = (
             coverage_record
             if coverage_record.is_absolute()
@@ -118,31 +112,24 @@ class CoverageAnalystSpecialist(Specialist):
             coverage_record = canonical_project_alias_path(coverage_record.absolute())
         except ValueError as exc:
             raise CoverageAnalysisError(str(exc)) from exc
-        loaded = read_coverage_record(coverage_record)
-        sources = coverage_sources(loaded.coverage_record, self.args.work_dir)
-        report = self._analyze_bound(
-            loaded.coverage_record, sources, instruction, coverage_record, summary=loaded.summary
-        )
-        return report, loaded, coverage_record
+        with open_coverage_point_query(coverage_record) as query:
+            sources = coverage_sources(query.metadata, self.args.work_dir)
+            return self._analyze_bound(query, sources, instruction, coverage_record)
 
     def _analyze_bound(
         self,
-        coverage_record: CoverageRecord,
+        query: CoveragePointQuery,
         sources: CoverageSourceClosure | None,
         instruction: str,
         coverage_record_path: Path,
-        *,
-        summary: CoverageRecordSummary | None = None,
     ) -> CoverageAnalysisReport:
         """Analyze already validated evidence through one scoped tool binding."""
-        sources = verified_source_snapshot(coverage_record, sources)
+        sources = verified_source_snapshot(query.metadata, sources)
         self._evidence_coverage_record_path = coverage_record_path
         self._evidence_sources = sources
         try:
             analyzer = CoverageAnalyzer(self._analyze_text)
-            return analyzer.analyze_coverage_record(
-                coverage_record, sources, instruction, summary=summary
-            )
+            return analyzer.analyze_coverage_query(query, sources, instruction)
         finally:
             self._evidence_coverage_record_path = None
             self._evidence_sources = None
@@ -276,9 +263,7 @@ class CoverageAnalystSpecialist(Specialist):
 
     def _run(self) -> McpToolResult:
         try:
-            report, _loaded, _record_path = self._analyze_path(
-                self.args.record, self.args.instruction
-            )
+            report = self._analyze_path(self.args.record, self.args.instruction)
         except ContextExhaustedError as exc:
             return McpToolResult(
                 exit_code=EXIT_ERROR,
@@ -382,19 +367,13 @@ def analyze_coverage_record(
             ),
             encoding="utf-8",
         )
-        loaded = read_coverage_record(paths.coverage_record)
         specialist = CoverageAnalystSpecialist()
         from booley.flows.cli_selection import CliInvocation
 
         specialist._cli_invocation = CliInvocation(transport=True)
         specialist.parse_args(["--work-dir", str(root), "--record", str(paths.coverage_record)])
-        return specialist._analyze_bound(
-            loaded.coverage_record,
-            sources,
-            instruction,
-            paths.coverage_record,
-            summary=loaded.summary,
-        )
+        with open_coverage_point_query(paths.coverage_record) as query:
+            return specialist._analyze_bound(query, sources, instruction, paths.coverage_record)
 
 
 if __name__ == "__main__":

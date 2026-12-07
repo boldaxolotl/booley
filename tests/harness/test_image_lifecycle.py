@@ -16,9 +16,13 @@ import booley
 from booley.core import timefmt
 from booley.harness import image_lifecycle as harness_lifecycle
 from booley.harness.setup.docker_image import remote_tag
-from booley.runtime.images import build_execution, host_base_acquisition, project_image
+from booley.runtime.images import (
+    build_execution,
+    docker_capacity,
+    host_base_acquisition,
+    project_image,
+)
 from booley.runtime.images import image_lifecycle as lifecycle
-from booley.runtime.images.docker_capacity import BuildEstimateClass, DockerBuildRequest
 from booley.runtime.images.image_identity import ImageMetadata
 from booley.runtime.images.image_provenance import ENV_SANDBOX_FLAVOR, LABEL_PAYLOAD_FINGERPRINT
 from booley.runtime.version_attribution import VersionOrigin
@@ -113,50 +117,75 @@ class FakeDocker:
         self.images.pop(image, None)
 
 
-def test_capacity_plan_projects_only_build_steps_by_role(tmp_path: Path) -> None:
-    def node(reference, role, contracts=(None, None)):
-        return SimpleNamespace(
-            reference=reference,
-            role=role,
-            build=SimpleNamespace(recipe_fingerprint=f"recipe-{reference}"),
-            effective_inputs=f"inputs-{reference}",
-            runtime_base_contract=contracts[0],
-            standard_substrate_contract=contracts[1],
+def test_required_capacity_gib_selects_floor_from_build_roles(tmp_path: Path) -> None:
+    def _plan(
+        entries: tuple[tuple[lifecycle.ImageRole, lifecycle.PlanAction], ...],
+    ) -> SimpleNamespace:
+        nodes = tuple(
+            SimpleNamespace(reference=f"img-{i}", role=role) for i, (role, _) in enumerate(entries)
         )
+        steps = tuple(SimpleNamespace(action=action) for _, action in entries)
+        return SimpleNamespace(nodes=nodes, steps=steps, project_root=tmp_path)
 
-    nodes = (
-        node("reuse", lifecycle.ImageRole.RUNTIME_BASE),
-        node(
-            "heavy",
-            lifecycle.ImageRole.PROJECT_OVERLAY,
-            ("runtime-contract", "substrate-contract"),
-        ),
-        node("pull", lifecycle.ImageRole.WHEEL_OVERLAY),
-        node("thin", lifecycle.ImageRole.WHEEL_OVERLAY),
-    )
-    steps = tuple(
-        SimpleNamespace(action=action)
-        for action in (
-            lifecycle.PlanAction.REUSE,
-            lifecycle.PlanAction.BUILD,
-            lifecycle.PlanAction.PULL,
-            lifecycle.PlanAction.BUILD,
+    assert build_execution.required_capacity_gib(SimpleNamespace(nodes=())) is None
+    assert (
+        build_execution.required_capacity_gib(
+            _plan(
+                (
+                    (lifecycle.ImageRole.RUNTIME_BASE, lifecycle.PlanAction.REUSE),
+                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.PULL),
+                )
+            )
         )
+        is None
     )
-    plan = SimpleNamespace(nodes=nodes, steps=steps, project_root=tmp_path)
-
-    projected = build_execution.capacity_plan(plan)
-
-    assert projected is not None
-    assert [request.managed_image for request in projected.requests] == ["heavy", "thin"]
-    assert projected.requests[0].estimate_class is BuildEstimateClass.HEAVYWEIGHT
-    assert projected.requests[1].estimate_class is BuildEstimateClass.THIN_OVERLAY
-    assert projected.requests[1].cache_evidence.reference == "thin"
-    heavy = dict(projected.requests[0].cache_evidence.expected_labels)
-    assert heavy[lifecycle.LABEL_RUNTIME_BASE_CONTRACT] == "runtime-contract"
-    assert heavy[lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT] == "substrate-contract"
-    thin = dict(projected.requests[1].cache_evidence.expected_labels)
-    assert lifecycle.LABEL_RUNTIME_BASE_CONTRACT not in thin
+    assert (
+        build_execution.required_capacity_gib(
+            _plan(
+                (
+                    (lifecycle.ImageRole.RUNTIME_BASE, lifecycle.PlanAction.REUSE),
+                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.BUILD),
+                )
+            )
+        )
+        == docker_capacity.THIN_OVERLAY_REQUIRED_GIB
+    )
+    assert (
+        build_execution.required_capacity_gib(
+            _plan(
+                (
+                    (lifecycle.ImageRole.RUNTIME_BASE, lifecycle.PlanAction.REUSE),
+                    (lifecycle.ImageRole.PROJECT_OVERLAY, lifecycle.PlanAction.BUILD),
+                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.BUILD),
+                )
+            )
+        )
+        == docker_capacity.HEAVY_BUILD_REQUIRED_GIB
+    )
+    assert (
+        build_execution.required_capacity_gib(
+            _plan(
+                (
+                    (lifecycle.ImageRole.RUNTIME_BASE, lifecycle.PlanAction.BUILD),
+                    (lifecycle.ImageRole.STANDARD_SUBSTRATE, lifecycle.PlanAction.BUILD),
+                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.BUILD),
+                )
+            )
+        )
+        == docker_capacity.STANDARD_BUILD_REQUIRED_GIB
+    )
+    assert (
+        build_execution.required_capacity_gib(
+            _plan(
+                (
+                    (lifecycle.ImageRole.STANDARD_SUBSTRATE, lifecycle.PlanAction.BUILD),
+                    (lifecycle.ImageRole.RISCV_SUBSTRATE, lifecycle.PlanAction.BUILD),
+                    (lifecycle.ImageRole.WHEEL_OVERLAY, lifecycle.PlanAction.BUILD),
+                )
+            )
+        )
+        == docker_capacity.RISCV_BUILD_REQUIRED_GIB
+    )
 
 
 @pytest.fixture
@@ -768,7 +797,7 @@ def docker_builds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleName
     monkeypatch.setattr(
         build_execution,
         "ensure_docker_build_capacity",
-        lambda *_args, **kwargs: env.capacity.append(kwargs["remaining_plan"].requests),
+        lambda required_gib, **_kwargs: env.capacity.append(required_gib),
     )
     monkeypatch.setattr(
         build_execution, "wheel_embedded_source_fingerprint", lambda _wheel: env.fingerprint
@@ -808,9 +837,8 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
 ) -> None:
     root = _requirements_project(tmp_path)
     planned = docker_builds.refresh_plan(root)
-    proxy = DockerBuildRequest("proxy", "proxy", BuildEstimateClass.THIN_OVERLAY)
 
-    prepared = build_execution.prepare_convergence(planned, future_requests=(proxy,))
+    prepared = build_execution.prepare_convergence(planned)
 
     assert planned.selected_reference == lifecycle.project_image.project_image_name(root)
     assert [node.role for node in planned.nodes] == [
@@ -820,12 +848,11 @@ def test_prepare_builds_each_role_from_its_parent_candidate(
         lifecycle.ImageRole.PROJECT_SUBSTRATE,
         lifecycle.ImageRole.WHEEL_OVERLAY,
     ]
-    # The capacity check sees every build still to run, then the sidecar.
-    assert [request.managed_image for request in docker_builds.capacity[0]] == [
-        *(node.reference for node in planned.nodes[1:]),
-        "proxy",
-    ]
+    assert docker_builds.capacity == [docker_capacity.RISCV_BUILD_REQUIRED_GIB]
     specs = docker_builds.specs
+    assert [spec.required_gib for spec in specs] == [
+        docker_capacity.THIN_OVERLAY_REQUIRED_GIB
+    ] * len(specs)
     candidates = prepared.candidates
     assert [spec.image for spec in specs] == [c.candidate_reference for c in candidates[1:]]
     keys = [
@@ -2508,7 +2535,6 @@ def runtime_image_stamp_environment(tmp_path, monkeypatch):
     set_importable(monkeypatch, ensurepip=True)
     monkeypatch.delenv("BOOLEY_SOURCE_CHECKOUT", raising=False)
     stamp = ModuleType("booley._build_commit")
-    stamp.DEVELOPMENT_CONTEXT_SHA256 = ""
     stamp.PAYLOAD_FINGERPRINT = "a" * 64
     stamp.WHEEL_SOURCE_FINGERPRINT = "b" * 64
     stamp.RUNTIME_BASE_CONTRACT = "c" * 64
@@ -2523,7 +2549,7 @@ def runtime_image_stamp_environment(tmp_path, monkeypatch):
         f'STANDARD_SUBSTRATE_CONTRACT = "{stamp.STANDARD_SUBSTRATE_CONTRACT}"\n'
     )
     monkeypatch.setattr(image_build_contracts, "_embedded_stamp_path", lambda: stamp_file)
-    monkeypatch.setattr(build_execution, "capacity_plan", lambda _plan: None)
+    monkeypatch.setattr(build_execution, "required_capacity_gib", lambda _plan: None)
     plan = SimpleNamespace(
         project_root=tmp_path,
         steps=(
@@ -2601,14 +2627,9 @@ def test_runtime_image_stamp_recovery_reaches_consumers(
             else:
                 build_execution.prepare_convergence(plan)
         message = str(caught.value)
-        if consumer != "host":
-            assert isinstance(caught.value.__cause__, ValueError)
-    assert "runtime-image-style" in message
     assert "--source-checkout" in message
     assert "BOOLEY_SOURCE_CHECKOUT" in message
-    assert "BuildProfile.DEVELOPMENT_WHEEL" in message
-    assert "python3 -P -m build --wheel" in message
-    assert "python3 -P .github/scripts/build_development_wheel.py" in message
+    assert not hasattr(build_execution, "extracted_development_context")
     assert docker.mutations == []
 
 
@@ -2627,16 +2648,18 @@ def test_verified_source_context_preserves_builder_errors_and_cleanup(monkeypatc
     closed = []
 
     @contextmanager
-    def context():
+    def context(_checkout):
         try:
             yield Path("verified-source")
         finally:
             closed.append(True)
 
-    monkeypatch.setattr(build_execution, "extracted_development_context", context)
+    monkeypatch.setattr(build_execution, "verified_source_checkout_context", context)
     with (
         pytest.raises(ValueError, match="builder failure"),
-        build_execution._verified_source_context(True) as root,
+        build_execution._verified_source_context(
+            True, source_checkout=Path("candidate-checkout")
+        ) as root,
     ):
         assert root == Path("verified-source")
         raise ValueError("builder failure")
@@ -2935,10 +2958,7 @@ def _candidate_checkout_env(
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(f"{rel}\n".encode())
     (checkout / ".gitignore").write_bytes(
-        b"src/booley/_build_commit.py\n"
-        b"src/booley/data/docs/\n"
-        b"src/booley/data/refs/CHANGELOG.md\n"
-        b"src/booley/data/development-build-context.tar.gz\n"
+        b"src/booley/_build_commit.py\nsrc/booley/data/docs/\nsrc/booley/data/refs/CHANGELOG.md\n"
     )
     for doc in SHIPPED_DOCS:
         path = checkout / doc

@@ -1,13 +1,13 @@
 """SDK-independent report encoding and the MCP output budget policy.
 
 The encoder preserves the historical character-based text tails and JSON byte
-budget. Oversized structured reports retain verdicts and recovery pointers,
-then shed optional detail deterministically. Input reports are never modified.
+budget. Oversized structured reports fall back to scalar verdict metadata and
+bounded recovery pointers under the 64 KB UTF-8 cap. Input reports are never
+modified.
 """
 
 from __future__ import annotations
 
-import copy
 import json
 import logging
 import os
@@ -82,19 +82,26 @@ def _implementation_artifacts(implementation: dict[str, Any]) -> dict[str, Any]:
     return found
 
 
+def _merge_artifacts(found: dict[str, Any], incoming: dict[str, Any]) -> None:
+    """Merge artifact pointers without mutating inputs or clobbering sibling keys."""
+    for key, value in incoming.items():
+        existing = found.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            found[key] = {**existing, **value}
+        elif isinstance(value, dict):
+            found[key] = dict(value)
+        else:
+            found[key] = value
+
+
 def _report_artifacts(report: dict[str, Any]) -> dict[str, Any]:
     """Pull the artifact pointers out of a run report, wherever an endpoint put them.
 
-    Endpoints emit ``artifacts`` at the top level of their per-target report and
-    inside ``detail`` (the copy that rides in the flat report this function
-    usually sees). Both are checked; the top-level one wins on a key clash
-    because it is the more specific of the two.
-
-    ``detail`` is also scanned ONE level deep, because a multi-target Flow
-    keys its detail by target and hangs the block off each entry
-    (``detail["sim_fast"]["artifacts"]`` — asic_synthesize's aggregate shape).
-    Without this the rescue silently found nothing for exactly the Flows whose
-    reports grow large enough to be truncated.
+    Sources are merged in ascending specificity order: legacy per-target and flat
+    ``detail`` blocks first, canonical ``implementation`` pointers next (so
+    durable ``report`` pointers survive overlapping legacy blocks), and
+    top-level ``artifacts`` last. Overlapping per-target dicts are merged into
+    fresh dicts so higher-precedence keys win without erasing sibling keys.
 
     Values are paths, or (for a multi-target Flow such as ``simulate``) a
     per-target mapping of them — either way a few hundred bytes, which is the
@@ -103,248 +110,26 @@ def _report_artifacts(report: dict[str, Any]) -> dict[str, Any]:
     payload, where an exception would cost the agent the text card too.
     """
     found: dict[str, Any] = {}
-    implementation = _implementation_from_report(report)
-    if implementation is not None:
-        found.update(_implementation_artifacts(implementation))
     detail = report.get("detail")
     if isinstance(detail, dict):
         for key, value in detail.items():
             # One level down: a per-target entry carrying its own block.
-            if key != "artifacts" and isinstance(value, dict):
+            if key not in ("artifacts", "implementation") and isinstance(value, dict):
                 nested = value.get("artifacts")
                 if isinstance(nested, dict) and nested:
-                    found[key] = nested
+                    _merge_artifacts(found, {key: nested})
         if isinstance(detail.get("artifacts"), dict):
-            found.update(detail["artifacts"])
+            _merge_artifacts(found, detail["artifacts"])
+    implementation = _implementation_from_report(report)
+    if implementation is not None:
+        _merge_artifacts(found, _implementation_artifacts(implementation))
     if isinstance(report.get("artifacts"), dict):
-        found.update(report["artifacts"])
+        _merge_artifacts(found, report["artifacts"])
     return found
-
-
-def _compact_target_implementation(value: dict[str, Any]) -> dict[str, Any]:
-    """Keep target verdict, QoR, comparison, cache, provenance, and recovery paths."""
-    compact = {
-        key: copy.deepcopy(value[key])
-        for key in (
-            "schema_version",
-            "identity",
-            "status",
-            "metrics",
-            "conditions",
-            "recipe",
-            "provenance",
-            "comparison",
-            "cache",
-            "artifacts",
-        )
-        if key in value
-    }
-    status = compact.get("status")
-    if isinstance(status, dict):
-        status.pop("diagnostic_excerpt", None)
-    recipe = compact.get("recipe")
-    if isinstance(recipe, dict):
-        recipe.pop("snapshot", None)
-    comparison = compact.get("comparison")
-    if isinstance(comparison, dict):
-        baseline = comparison.get("baseline")
-        if isinstance(baseline, dict):
-            baseline.pop("recipe", None)
-    return compact
-
-
-def _compact_implementation(value: dict[str, Any]) -> dict[str, Any]:
-    """Build the deterministic high-value implementation fallback."""
-    results = value.get("results")
-    if not isinstance(results, dict):
-        return _compact_target_implementation(value)
-    compact = {
-        key: copy.deepcopy(value[key])
-        for key in ("schema_version", "targets", "grade", "passed", "baseline_ref")
-        if key in value
-    }
-    compact["results"] = {
-        str(target): _compact_target_implementation(result)
-        for target, result in results.items()
-        if isinstance(result, dict)
-    }
-    return compact
 
 
 def _payload_size(payload: dict[str, Any]) -> int:
     return len(json.dumps(payload).encode("utf-8"))
-
-
-def _record_omitted_field(value: dict[str, Any], path: str) -> None:
-    fields = value.setdefault("omitted_fields", [])
-    if isinstance(fields, list) and path not in fields:
-        fields.append(path)
-
-
-def _drop_per_clock(value: dict[str, Any]) -> None:
-    metrics = value.get("metrics")
-    if isinstance(metrics, dict) and metrics.pop("per_clock", None) is not None:
-        _record_omitted_field(value, "metrics.per_clock")
-    comparison = value.get("comparison")
-    baseline = comparison.get("baseline") if isinstance(comparison, dict) else None
-    baseline_metrics = baseline.get("metrics") if isinstance(baseline, dict) else None
-    if isinstance(baseline_metrics, dict) and baseline_metrics.pop("per_clock", None) is not None:
-        _record_omitted_field(value, "comparison.baseline.metrics.per_clock")
-
-
-def _drop_warning_representatives(value: dict[str, Any]) -> None:
-    """Drop bounded diagnostic prose while retaining warning counts."""
-    conditions = value.get("conditions")
-    summary = conditions.get("warning_summary") if isinstance(conditions, dict) else None
-    if isinstance(summary, dict) and summary.pop("representatives", None) is not None:
-        _record_omitted_field(value, "conditions.warning_summary.representatives")
-    comparison = value.get("comparison")
-    baseline = comparison.get("baseline") if isinstance(comparison, dict) else None
-    baseline_conditions = baseline.get("conditions") if isinstance(baseline, dict) else None
-    baseline_summary = (
-        baseline_conditions.get("warning_summary")
-        if isinstance(baseline_conditions, dict)
-        else None
-    )
-    if (
-        isinstance(baseline_summary, dict)
-        and baseline_summary.pop("representatives", None) is not None
-    ):
-        _record_omitted_field(
-            value, "comparison.baseline.conditions.warning_summary.representatives"
-        )
-
-
-def _bounded_scalar_map(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        return {}
-    scalars: dict[str, Any] = {}
-    for index, (key, item) in enumerate(value.items()):
-        if index >= 64:
-            break
-        bounded_key = str(key)[:200]
-        if item is None or isinstance(item, (bool, int, float)):
-            scalars[bounded_key] = item
-        elif isinstance(item, str):
-            scalars[bounded_key] = item[:1_000]
-    return scalars
-
-
-def _bounded_nested_map(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict):
-        return {}
-    bounded: dict[str, Any] = {}
-    for index, (key, item) in enumerate(value.items()):
-        if index >= 64:
-            break
-        bounded_key = str(key)[:200]
-        if isinstance(item, dict):
-            bounded[bounded_key] = _bounded_scalar_map(item)
-        elif item is None or isinstance(item, (bool, int, float)):
-            bounded[bounded_key] = item
-        elif isinstance(item, str):
-            bounded[bounded_key] = item[:1_000]
-    return bounded
-
-
-def _minimum_target_implementation(value: dict[str, Any]) -> dict[str, Any]:
-    """Retain bounded verdict, scalar QoR, comparison, and recovery paths."""
-    minimum: dict[str, Any] = {}
-    if "schema_version" in value:
-        minimum["schema_version"] = value["schema_version"]
-    for key in ("identity", "status", "recipe", "cache"):
-        if key in value:
-            minimum[key] = _bounded_scalar_map(value[key])
-    minimum["metrics"] = _bounded_scalar_map(value.get("metrics"))
-    conditions = _minimum_conditions(value.get("conditions"))
-    if conditions:
-        minimum["conditions"] = conditions
-    if "artifacts" in value:
-        minimum["artifacts"] = _bounded_nested_map(value["artifacts"])
-    comparison = value.get("comparison")
-    if isinstance(comparison, dict):
-        minimum["comparison"] = _minimum_comparison(comparison)
-    if value.get("omitted_fields"):
-        minimum["omitted_fields"] = copy.deepcopy(value["omitted_fields"])
-    return minimum
-
-
-def _minimum_conditions(value: Any) -> dict[str, Any]:
-    """Retain scalar conditions and bounded warning-count maps."""
-    minimum = _bounded_scalar_map(value)
-    if not isinstance(value, dict):
-        return minimum
-    summary = value.get("warning_summary")
-    if not isinstance(summary, dict):
-        return minimum
-    bounded = _bounded_scalar_map(summary)
-    for key in ("by_tool", "by_category", "by_disposition"):
-        counts = _bounded_scalar_map(summary.get(key))
-        if counts:
-            bounded[key] = counts
-    minimum["warning_summary"] = bounded
-    return minimum
-
-
-def _minimum_comparison(value: dict[str, Any]) -> dict[str, Any]:
-    keep = ("requested_ref", "resolved_ref", "baseline_target", "candidate_target", "basis_valid")
-    minimum = {key: copy.deepcopy(value[key]) for key in keep if key in value}
-    errors = value.get("basis_errors")
-    if isinstance(errors, list):
-        minimum["basis_errors"] = [str(error)[:1_000] for error in errors[:10]]
-    if "deltas" in value:
-        minimum["deltas"] = _bounded_nested_map(value["deltas"])
-    baseline = value.get("baseline")
-    if isinstance(baseline, dict):
-        minimum["baseline"] = {}
-        for key in ("status", "cache"):
-            if key in baseline:
-                minimum["baseline"][key] = _bounded_scalar_map(baseline[key])
-        if "artifacts" in baseline:
-            minimum["baseline"]["artifacts"] = _bounded_nested_map(baseline["artifacts"])
-        minimum["baseline"]["metrics"] = _bounded_scalar_map(baseline.get("metrics"))
-        conditions = _minimum_conditions(baseline.get("conditions"))
-        if conditions:
-            minimum["baseline"]["conditions"] = conditions
-    return minimum
-
-
-def _drop_result_expansions(results: dict[str, Any]) -> None:
-    for result in results.values():
-        if isinstance(result, dict):
-            _drop_warning_representatives(result)
-            _drop_per_clock(result)
-
-
-def _fit_implementation_payload(payload: dict[str, Any], implementation: dict[str, Any]) -> None:
-    """Attach canonical detail while respecting the structured-content cap."""
-    compact = _compact_implementation(implementation)
-    payload["implementation"] = compact
-    if _payload_size(payload) <= _MAX_STRUCTURED_REPORT_BYTES:
-        return
-    results = compact.get("results")
-    if not isinstance(results, dict):
-        _drop_warning_representatives(compact)
-        _drop_per_clock(compact)
-        payload["implementation"] = _minimum_target_implementation(compact)
-        if _payload_size(payload) <= _MAX_STRUCTURED_REPORT_BYTES:
-            return
-        payload.pop("implementation", None)
-        return
-    _drop_result_expansions(results)
-    omitted: list[str] = []
-    while len(results) > 1 and _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES:
-        target = next(reversed(results))
-        results.pop(target)
-        omitted.insert(0, target)
-        compact["omitted_targets"] = omitted
-    if _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES and results:
-        target = next(iter(results))
-        result = results[target]
-        if isinstance(result, dict):
-            results[target] = _minimum_target_implementation(result)
-    if _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES:
-        payload.pop("implementation", None)
 
 
 def _enforce_structured_budget(payload: dict[str, Any]) -> None:
@@ -367,8 +152,6 @@ def _enforce_structured_budget(payload: dict[str, Any]) -> None:
         payload["omitted_artifact_entries"] = {"count": omitted_count, "sample": omitted_sample}
     if _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES:
         payload.pop("artifacts", None)
-    if _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES:
-        payload.pop("implementation", None)
     if _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES:
         omission = payload.get("omitted_artifact_entries")
         if isinstance(omission, dict):
@@ -463,9 +246,6 @@ def _structured_from_report(report: dict[str, Any] | None) -> dict[str, Any] | N
             artifacts = _report_artifacts(report)
             if artifacts:
                 payload["artifacts"] = artifacts
-            implementation = _implementation_from_report(report)
-            if implementation is not None:
-                _fit_implementation_payload(payload, implementation)
         if isinstance(report.get("passed"), bool):
             payload["passed"] = report["passed"]
         _enforce_structured_budget(payload)
