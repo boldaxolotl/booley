@@ -102,7 +102,7 @@
       },
       "resume_from": {
         "type": "string",
-        "description": "Resume one exact Simulation Record manifest.json"
+        "description": "Resume one exact Simulation Record simulation.json"
       },
       "verbose": {
         "type": "boolean",

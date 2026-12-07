@@ -118,7 +118,7 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
     outcomes = [
         outcome_stub(
             str(index),
-            manifest_path=Path("/manifest.json"),
+            manifest_path=Path("/sim/record/manifest.json"),
             aggregate_grade="fail",
             observations=[
                 recorded.fact(run, test="é" * 256, cycle_count=value, detail={})
@@ -156,7 +156,7 @@ def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
     outcomes = [
         outcome_stub(
             name,
-            manifest_path=Path("/manifest.json"),
+            manifest_path=Path("/sim/record/manifest.json"),
             aggregate_grade="pass",
             observations=[recorded.fact(smoke, test="smoke", cycle_count=0, detail={})],
         )
@@ -229,6 +229,15 @@ def test_large_persisted_count_mapping_survives_actual_readers(tmp_path, monkeyp
     assert "cycle_counts" not in report["detail"]
 
 
+def _mark_checkpoint_interrupted(original) -> None:
+    sim_json = original.manifest_path.parents[1] / "simulation.json"
+    doc = json.loads(sim_json.read_text(encoding="utf-8"))
+    doc["complete"] = False
+    doc["checkpoint"]["work_items"][0]["state"] = "running"
+    doc["checkpoint"]["work_items"][0]["result"] = None
+    sim_json.write_text(json.dumps(doc), encoding="utf-8")
+
+
 def _resume_hook_simulation_record(tmp_path, monkeypatch, interrupted, *, external=False):
     from booley.flows.sim.record.coordinator import (
         NewSimulationRecordRunRequest,
@@ -244,6 +253,7 @@ def _resume_hook_simulation_record(tmp_path, monkeypatch, interrupted, *, extern
     store = SimulationRecordStore(original.manifest_path.parent)
     if interrupted:
         (original.pre_sim_firings[0].path.parents[3] / "result.json").unlink()
+        _mark_checkpoint_interrupted(original)
     manifest = store.load_manifest()
     project = tmp_path / "project"
     invocation = tmp_path / "external/reports/1" if external else origin.parent / "2"
@@ -346,7 +356,8 @@ def _production_resume_flow(tmp_path, monkeypatch, original, invocation, counter
     from tests.flows.sim.simulation_record_test_support import _executor, _handle
 
     manifest = SimulationRecordStore(original.manifest_path.parent).load_manifest()
-    node = ValidatedManifestNode(original.manifest_path, manifest, manifest_digest(manifest))
+    sim_json = original.manifest_path.parents[1] / "simulation.json"
+    node = ValidatedManifestNode(sim_json, manifest, manifest_digest(manifest))
     validated = ValidatedResumeManifest(node, (_handle(tmp_path / "project"),))
     invocation.mkdir(parents=True, exist_ok=True)
     flow = SimulateFlow()
@@ -389,6 +400,7 @@ def _third_invocation_resume(tmp_path, monkeypatch, *, interrupted=False):
     )
     if interrupted:
         (original.pre_sim_firings[0].path.parents[3] / "result.json").unlink()
+        _mark_checkpoint_interrupted(original)
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     flow, prepared = _production_resume_flow(
         tmp_path, monkeypatch, original, tmp_path / "third/reports/1", counters
@@ -435,6 +447,7 @@ def test_concurrent_production_resume_waiter_does_not_claim_owner_firing(tmp_pat
         tmp_path, monkeypatch, False, external=True
     )
     (original.pre_sim_firings[0].path.parents[3] / "result.json").unlink()
+    _mark_checkpoint_interrupted(original)
     first_counts = {"compile": 0, "durable_reuse": 0, "launch": 0}
     second_counts = dict(first_counts)
     owner, owner_prepared = _production_resume_flow(
@@ -1129,7 +1142,7 @@ def test_simulation_record_report_preserves_the_failed_simulator_reason(tmp_path
 
     assert _simulation_record_report_lines((outcome,), report_path=tmp_path / "sim.json")[0] == (
         "sim_fail: FAIL (Simulation Record f47ac10b-58cc-4372-a567-0e02b2c3d479)\n"
-        f"  manifest: {(tmp_path / 'record/manifest.json').resolve()}\n"
+        f"  manifest: {(tmp_path / 'simulation.json').resolve()}\n"
         f"  report: {(tmp_path / 'sim.json').resolve()}\n"
         "  intentional simulator failure"
     )

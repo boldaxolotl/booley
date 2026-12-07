@@ -3,49 +3,67 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
-from booley.flows.sim import record
 from booley.flows.sim.coverage_reference import (
+    MAX_REFERENCE_BYTES,
     CoverageRecordReferenceError,
     ResolvedCoverageRecord,
 )
 from booley.flows.sim.record import (
+    ArtifactReferenceError,
+    CheckpointRecovery,
     SimulationRecordIntegrityError,
+    SimulationRecordManifest,
     SimulationRecordManifestView,
-    SimulationRecordWorkItemError,
-    SimulationRecordWorkItemEvidence,
+    checkpoint_manifest,
+    recover_simulation_checkpoint,
+    resolve_artifact_reference,
 )
-from booley.flows.sim.record_layout import RECORD_DIRECTORY
 
 
-def authenticate_coverage_record_owner(
-    resolved: ResolvedCoverageRecord,
-) -> SimulationRecordWorkItemEvidence:
-    """Authenticate the enclosing Simulation manifest, result, and nested evidence."""
-    document = resolved.reference.document
-    nested = cast(Mapping[str, object], document["coverage_record"])
-    manifest_path = resolved.reference_path.parent / RECORD_DIRECTORY / "manifest.json"
+@dataclass(frozen=True, slots=True)
+class AuthenticatedCoverageOwner:
+    """Authenticated sibling ``simulation.json`` checkpoint owning a Coverage Record."""
+
+    simulation_path: Path
+    recovery: CheckpointRecovery
+    manifest: SimulationRecordManifest
+    work_item_id: str
+    result: Mapping[str, object]
+
+
+def _verify_complete_checkpoint(
+    resolved: ResolvedCoverageRecord, recovery: CheckpointRecovery, owner: str
+) -> None:
+    if not recovery.complete or recovery.coverage_reference is None:
+        raise CoverageRecordReferenceError("enclosing Simulation Record cannot be authenticated")
     try:
-        authenticated = record.authenticate_work_item(
-            manifest_path, cast(str, document["simulation_work_item_id"])
+        artifact = resolve_artifact_reference(
+            recovery.coverage_reference,
+            bases={"origin_target": resolved.reference_path.parent},
+            expected_kind="coverage_record_reference",
+            expected_owner=owner,
+            maximum=MAX_REFERENCE_BYTES,
         )
-    except SimulationRecordWorkItemError as exc:
-        raise CoverageRecordReferenceError(
-            "reference has no exact enclosing Simulation result"
-        ) from exc
-    except SimulationRecordIntegrityError as exc:
+    except ArtifactReferenceError as exc:
         raise CoverageRecordReferenceError(
             "enclosing Simulation Record cannot be authenticated"
         ) from exc
-    manifest = authenticated.manifest
-    view = SimulationRecordManifestView(manifest)
-    result = authenticated.result
-    evidence = cast(tuple[Mapping[str, object], ...], result.document["evidence"])
+    if artifact.path != resolved.reference_path:
+        raise CoverageRecordReferenceError("enclosing Simulation Record disagrees with reference")
+
+
+def _extract_nested_evidence(
+    result: Mapping[str, object],
+) -> list[tuple[object, object, tuple[str, ...]]]:
+    evidence = result.get("evidence")
+    if not isinstance(evidence, list | tuple):
+        raise CoverageRecordReferenceError("enclosing Simulation result evidence is malformed")
     try:
-        # The result decoder checks only the document boundary (#1744).
-        nested_evidence = [
+        return [
             (item["bytes"], item["sha256"], Path(cast(str, item["path"])).parts)
             for item in evidence
             if item["kind"] == "coverage_record_manifest"
@@ -54,18 +72,56 @@ def authenticate_coverage_record_owner(
         raise CoverageRecordReferenceError(
             "enclosing Simulation result evidence is malformed"
         ) from exc
-    if (
-        view.simulation_record_id != document["simulation_record_id"]
-        or authenticated.manifest_sha256 != document["simulation_manifest_sha256"]
-        or view.target.selector != cast(Mapping[str, str], document["target"])["selector"]
-        or view.target.identity != cast(Mapping[str, str], document["target"])["identity"]
-        or result.document["attempt_id"] != document["simulation_attempt_id"]
-        or result.document["producer_invocation_id"] != document["producer_invocation_id"]
-        or nested_evidence
-        != [(nested["bytes"], nested["sha256"], Path(cast(str, nested["path"])).parts[5:])]
-    ):
+
+
+def authenticate_coverage_record_owner(
+    resolved: ResolvedCoverageRecord, *, require_complete: bool = True
+) -> AuthenticatedCoverageOwner:
+    """Authenticate the sibling ``simulation.json`` checkpoint, result, and nested evidence."""
+    document = resolved.reference.document
+    nested = cast(Mapping[str, object], document["coverage_record"])
+    simulation_path = resolved.reference_path.parent / "simulation.json"
+    try:
+        recovery = recover_simulation_checkpoint(simulation_path)
+        manifest = checkpoint_manifest(recovery)
+    except (SimulationRecordIntegrityError, KeyError, TypeError) as exc:
+        raise CoverageRecordReferenceError(
+            "enclosing Simulation Record cannot be authenticated"
+        ) from exc
+    owner = str(document["simulation_record_id"])
+    if require_complete:
+        _verify_complete_checkpoint(resolved, recovery, owner)
+    work_item_id = cast(str, document["simulation_work_item_id"])
+    matched = [
+        item
+        for item in recovery.items
+        if item.work_item_id == work_item_id
+        and item.state == "complete"
+        and item.result is not None
+    ]
+    if len(matched) != 1 or matched[0].result is None:
+        raise CoverageRecordReferenceError("reference has no exact enclosing Simulation result")
+    result = matched[0].result
+    nested_evidence = _extract_nested_evidence(result)
+    try:
+        view = SimulationRecordManifestView(manifest)
+        disagrees = (
+            view.simulation_record_id != document["simulation_record_id"]
+            or recovery.manifest_sha256 != document["simulation_manifest_sha256"]
+            or view.target.selector != cast(Mapping[str, str], document["target"])["selector"]
+            or view.target.identity != cast(Mapping[str, str], document["target"])["identity"]
+            or result.get("attempt_id") != document["simulation_attempt_id"]
+            or result.get("producer_invocation_id") != document["producer_invocation_id"]
+            or nested_evidence
+            != [(nested["bytes"], nested["sha256"], Path(cast(str, nested["path"])).parts[5:])]
+        )
+    except (SimulationRecordIntegrityError, KeyError, TypeError) as exc:
+        raise CoverageRecordReferenceError(
+            "enclosing Simulation Record cannot be authenticated"
+        ) from exc
+    if disagrees:
         raise CoverageRecordReferenceError("enclosing Simulation Record disagrees with reference")
-    return authenticated
+    return AuthenticatedCoverageOwner(simulation_path, recovery, manifest, work_item_id, result)
 
 
-__all__ = ["authenticate_coverage_record_owner"]
+__all__ = ["AuthenticatedCoverageOwner", "authenticate_coverage_record_owner"]

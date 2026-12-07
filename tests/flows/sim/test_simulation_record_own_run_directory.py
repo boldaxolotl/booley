@@ -508,7 +508,7 @@ def test_flag_crash_before_publication_keeps_only_the_published_directory(
     (crashed,) = (path for path in _attempt_dirs(sim_runs) if path != published)
     assert (crashed / _KEPT).is_file()  # marked, but its result was never published
 
-    (manifest,) = (tmp_path / ".booley/flow-reports").rglob("manifest.json")
+    (manifest,) = (tmp_path / ".booley/flow-reports").rglob("simulation.json")
     request = {"resume_from": manifest} if then == "resume" else {}
     _flagged_run(tmp_path, monkeypatch, FAIL_PROCESS, flow=flow, **request)
 
@@ -1141,8 +1141,10 @@ def test_resume_literal_run_cwd_with_copyto_inputs_cleans_or_refuses_conflict(
             target="sim",
             files={"sim.core": _copyto_sim_core()},
         )
-    (manifest,) = (tmp_path / "reports").rglob("manifest.json")
-    assert json.loads(manifest.read_bytes())["workload"]["run_cwd"]["kind"] == "literal"
+    (manifest,) = (tmp_path / "reports").rglob("simulation.json")
+    assert (
+        json.loads(manifest.read_bytes())["checkpoint"]["workload"]["run_cwd"]["kind"] == "literal"
+    )
 
     conflict = tmp_path / "firmware.hex"
     conflict.write_bytes(b"user-owned\n")

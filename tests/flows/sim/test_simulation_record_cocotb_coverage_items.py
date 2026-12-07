@@ -400,15 +400,16 @@ def test_coverage_resume_reuses_retained_nested_simulation_record(tmp_path: Path
 
 
 @pytest.mark.parametrize(
-    ("coverage", "scans"), [(True, 5), (False, 4)], ids=["coverage", "ordinary"]
+    ("coverage", "scans"), [(True, 4), (False, 3)], ids=["coverage", "ordinary"]
 )
 def test_simulation_record_run_adds_no_recovery_scan_for_failure_facts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coverage: bool, scans: int
 ) -> None:
     """Failure-detail facts reuse the coordinator's scans.
 
-    Run start, summary regeneration, final scan and the outcome collector scan
-    the Simulation Record (4); a coverage commit adds one (5).
+    Run start recovers from ``simulation.json`` without scanning the legacy store;
+    the final scan, summary regeneration, and the outcome collector scan the
+    Simulation Record (3); a coverage commit adds one (4).
     """
     calls: list[None] = []
     original = SimulationRecordStore.scan

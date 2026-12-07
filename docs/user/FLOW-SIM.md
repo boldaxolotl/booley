@@ -59,7 +59,7 @@ booley flow sim --target sim_soc --mode elab-only       # compile only
 | `--coverage` / `--cov` | Collect [coverage](COVERAGE.md) (Verilator only). |
 | `--no-waivers` | With `--coverage`, report coverage without applying coverage waivers. See [Coverage](COVERAGE.md). |
 | `--mode <simulate\|elab-only\|elab-only-standalone>` | Run the tests (default), or only [compile](#elaboration-checks). |
-| `--resume-from <manifest.json>` | [Resume](#resuming-an-interrupted-run) an interrupted run. |
+| `--resume-from <simulation.json>` | [Resume](#resuming-an-interrupted-run) an interrupted run. |
 | `--verbose` | Deprecated: has no effect. The next minor release removes it. |
 | `--no-kill` | Don't kill leftover simulator processes before the run. For diagnosis only. |
 
@@ -241,8 +241,8 @@ How it differs from an SV Target:
 ## Reading results
 
 The run ends with a block per Target: its verdict (`PASS`, `FAIL`, `ERROR` or
-`INCONCLUSIVE`, see below), the paths to its Simulation Record manifest and the
-report,
+`INCONCLUSIVE`, see below), the paths to its Simulation Record
+(`simulation.json`) and the report,
 and for a failure the end of the simulator output. The Test Runs are listed
 when there is more to say than "everything passed at the Default Seed" (a
 failure, another seed or Variant, a Test that ran more than once, or a
@@ -254,7 +254,7 @@ Example (Verilator):
 
 ```text
 sim_soc: FAIL (Simulation Record 3f2a9c1e-…)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_soc/record/manifest.json
+  manifest: /work/.booley/flow-reports/sim/12/targets/sim_soc/simulation.json
   report: /work/.booley/flow-reports/sim/12/report.json
   <end of the failed test's simulator output>
   Test Runs: 3 (2 passed, 1 failed)
@@ -288,7 +288,7 @@ Example (Verilator):
 
 ```text
 sim_dma: PASS (Simulation Record 7b1c44d0-…)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_dma/record/manifest.json
+  manifest: /work/.booley/flow-reports/sim/12/targets/sim_dma/simulation.json
   report: /work/.booley/flow-reports/sim/12/report.json
   Test Runs: 1 (1 passed)
     PASS         irq@1
@@ -297,9 +297,9 @@ sim_dma: PASS (Simulation Record 7b1c44d0-…)
 
 The paths:
 
-- **`manifest`** is the run's plan, written before anything runs: the Target,
-  the Test Runs with their seeds, the builds and the source files. You need
-  it only to [resume an interrupted run](#resuming-an-interrupted-run).
+- **`manifest`** is the Target's `simulation.json` — its results and resume
+  file. Pass it to `--resume-from` to
+  [resume an interrupted run](#resuming-an-interrupted-run).
 - **`report`** is the run's own `report.json`. Booley also keeps a copy of the
   newest run's report at `flow-reports/sim.json`; the next run overwrites it.
 - **`log`** is the full simulator output of that Test Run. A Test Run that did
@@ -326,11 +326,10 @@ is the exception: it gives each Test Run its own simulator process.
 </details>
 
 Each run has its own numbered directory (`sim/12/` above; see
-[Running Flows](FLOW_REFERENCE.md#reading-results)). In it,
-`targets/<target>/simulation.json` holds the Target's results for tools: each
-Test Run with its seed, verdict and cycle count, and its `log` and `trace`
-paths (relative to that directory, `null` for a file that does not exist),
-passing Test Runs included.
+[Running Flows](FLOW_REFERENCE.md#reading-results)). For tools,
+`targets/<target>/simulation.json` records each Test Run with its seed, verdict
+and cycle count, and its `log` and `trace` paths (relative to that directory,
+`null` for a file that does not exist), passing Test Runs included.
 
 Each Test Run gets one verdict:
 
@@ -547,22 +546,21 @@ RTL exits `1`; a tool, setup or timeout problem exits `2`.
 For a long run, such as a multi-hour regression, resuming saves re-running the
 tests that already finished. For a short run, just start it again.
 
-Every run records its plan and results in a Simulation Record, one per
-Target. The CLI prints each Simulation Record's `manifest.json` path before it
-starts,
-and the verdict card repeats it. Ask the agent to resume the run, or:
+Every run records its plan and results in a Target's `simulation.json`. The CLI
+prints each Target's `simulation.json` path before it starts, and the verdict
+card repeats it. Ask the Developer Agent to resume the run, or:
 
 ```bash
-booley flow sim --resume-from <manifest.json> --dry-run   # list the Test Runs still to run; runs nothing
-booley flow sim --resume-from <manifest.json>
+booley flow sim --resume-from <simulation.json> --dry-run   # list the Test Runs still to run; runs nothing
+booley flow sim --resume-from <simulation.json>
 ```
 
-- The manifest fixes the Target, the Test Runs with their seeds, the mode,
+- `simulation.json` fixes the Target, the Test Runs with their seeds, the mode,
   coverage and tracing, so you can't give those options again. A resumed
   `--seed random` or `@xN` run keeps the seeds it drew at the start. Timeout
   and output options may change.
 - One resume continues one Target. For a run of several Targets, resume each
-  unfinished Target's manifest.
+  unfinished Target's `simulation.json`.
 - Only Test Runs without a result run again.
 - A `--coverage` run never resumes: Booley refuses (exit `2`).
   Start a new `booley flow sim --coverage` run instead: the refusal prints the
@@ -582,14 +580,11 @@ booley flow sim --resume-from <manifest.json>
 <details markdown>
 <summary>With a cocotb testbench</summary>
 
-On a [Cocotb Target](#cocotb-targets-python-testbenches) the unit
-of work is the whole batch. Finished batches are skipped; an interrupted batch
-reruns all its tests. A Cocotb batch is every test that shares a seed and Test
-Variant, run in one simulator process. Resuming a Cocotb Target doesn't start
-it from scratch: only the interrupted batch runs again, and the batches that
-finished are kept. A run with several seeds (`@x20`) or Test Variants has
-several batches. A `--coverage` run has no batches: it gives each Test Run its
-own simulator process.
+On a [Cocotb Target](#cocotb-targets-python-testbenches) the unit of work is
+the whole batch. Finished batches are skipped; an interrupted batch reruns all
+its tests. A Cocotb batch is every test that shares a seed and Test Variant,
+run in one simulator process. A run with several seeds (`@x20`) or Test
+Variants has several batches.
 
 </details>
 

@@ -12,6 +12,7 @@ from .checkpoint import (
     CheckpointRecovery,
     CheckpointWorkItemRecovery,
     SimulationCheckpointWriter,
+    checkpoint_manifest,
     decode_simulation_checkpoint,
     read_existing_checkpoint_payload,
     recover_simulation_checkpoint,
@@ -35,7 +36,6 @@ from .coordinator import (
 from .facts import AcceptanceFacts
 from .inspection import (
     SimulationRecordWorkItemError,
-    SimulationRecordWorkItemEvidence,
     authenticate_work_item,
     collect_pre_sim_firings,
 )
@@ -76,10 +76,10 @@ __all__ = [
     "SimulationRecordPolicy",
     "SimulationRecordRecoveryStatus",
     "SimulationRecordWorkItemError",
-    "SimulationRecordWorkItemEvidence",
     "ValidatedResumeManifest",
     "authenticate_work_item",
     "build_artifact_reference",
+    "checkpoint_manifest",
     "collect_pre_sim_firings",
     "decode_simulation_checkpoint",
     "decode_simulation_projection",

@@ -315,12 +315,13 @@ def test_interrupted_multi_run_coverage_names_its_frozen_test_runs_for_the_new_r
         crashed = _coverage(tmp_path, execution, checkpoint=crash, test=_MULTI_RUN)
         assert crashed.exit_code == 2 and len(execution.runs) == 5
     manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
+    sim_json = reports / "sim/1/targets/sim_0/simulation.json"
     frozen = manifest.read_bytes()
     names = [run["name"] for run in _recorded_runs(manifest)]
     assert names[:2] == ["reset+short@1", "reset+soak@1"] and len(set(names)) == 5
     _forbid_resolution(monkeypatch)
 
-    refused = _coverage(tmp_path, resume_from=manifest)
+    refused = _coverage(tmp_path, resume_from=sim_json)
 
     assert refused.exit_code == 2, refused.outcome.report_text
     assert manifest.read_bytes() == frozen

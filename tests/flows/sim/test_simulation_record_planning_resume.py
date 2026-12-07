@@ -156,11 +156,18 @@ def _seed_authenticated_states(
         if index < 1:
             (item_root / "result.json").write_bytes(result.canonical_bytes())
 
+    manifest = store.load_manifest()
+    recovery = store.scan(manifest)
+    SimulationRecord._open_checkpoint_writer(store, manifest, recovery, project).publish_initial()
+
 
 def _validated_manifest(store: SimulationRecordStore) -> ValidatedResumeManifest:
     manifest = store.load_manifest()
     return ValidatedResumeManifest(
-        ValidatedManifestNode(store.manifest_path, manifest, manifest_digest(manifest)), ()
+        ValidatedManifestNode(
+            store.root.parent / "simulation.json", manifest, manifest_digest(manifest)
+        ),
+        (),
     )
 
 
@@ -195,7 +202,7 @@ def test_maximum_simulation_record_inspects_mixed_resume_without_eda(
     second = store.regenerate_summary()
 
     assert executor.calls == 2
-    assert status.manifest_path == store.manifest_path
+    assert status.manifest_path == store.root.parent / "simulation.json"
     assert status.manifest_sha256 == store.manifest_sha256()
     assert status.completed == recovery.complete
     assert status.interrupted == recovery.interrupted
@@ -209,15 +216,19 @@ def test_maximum_simulation_record_inspects_mixed_resume_without_eda(
 def test_resume_endpoint_refreshes_recovery_after_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, cancelled: bool
 ) -> None:
-    reports, manifest, _executions = _interrupted_project_record(tmp_path, monkeypatch)
-    store = SimulationRecordStore(manifest.parent)
+    reports, sim_json, _executions = _interrupted_project_record(tmp_path, monkeypatch)
+    store = SimulationRecordStore(sim_json.parent / "record")
     pending_before = store.scan().pending
     assert pending_before
 
     def fail_after_attempts(_executor: object, _request: object) -> None:
-        # Every still-pending item gets an attempt directory before the run fails.
-        for item_id in store.scan().pending:
-            store.allocate_attempt_directory(item_id, str(uuid.uuid4()))
+        # Every still-pending item gets an interrupted attempt before the run fails.
+        doc = json.loads(sim_json.read_text(encoding="utf-8"))
+        for entry in doc["checkpoint"]["work_items"]:
+            if entry["state"] == "pending":
+                entry["state"] = "running"
+                entry["attempt_count"] = 1
+        sim_json.write_text(json.dumps(doc), encoding="utf-8")
         if cancelled:
             raise SimulationRecordCancellationError("cancelled")
         raise OSError("failed")
@@ -228,7 +239,7 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
     )
 
     result = SimulateFlow().execute(
-        SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
+        SimRequest(resume_from=sim_json, work_dir=tmp_path, report_dir=reports)
     )
 
     # The detail shows what the failed run left behind, not the pre-run view.
@@ -305,6 +316,11 @@ def test_a_continued_record_without_its_manifest_is_refused(tmp_path: Path, writ
 def test_resume_recovers_interrupted_lanes_before_it_runs_pending_items(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import shutil
+
+    from booley.flows.sim.record import SimulationCheckpointWriter
+    from booley.flows.sim.record.codec import canonical_json_bytes, decode_simulation_attempt
+
     project = tmp_path / "project"
     (project / ".booley").mkdir(parents=True)
     store = SimulationRecordStore(tmp_path / "reports/sim/1/targets/sim/record")
@@ -316,6 +332,16 @@ def test_resume_recovers_interrupted_lanes_before_it_runs_pending_items(
     store.publish_attempt(interrupted.attempt_directory, attempt)
     lane = uuid.uuid4().hex
     run_directory, _ = _own_attempt_run_directory(tmp_path, store, item["work_item_id"], lane)
+    attempt_with_lane = decode_simulation_attempt(
+        canonical_json_bytes({**attempt.document, "child_execution_id": lane})
+    )
+    writer = SimulationCheckpointWriter.open(
+        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=project
+    )
+    writer.publish_initial()
+    writer.record_active_attempt(attempt_with_lane)
+    # Remove legacy attempts so recovery authority must come from simulation.json.
+    shutil.rmtree(store.work_item_directory(item["work_item_id"]) / "attempts")
     record = execution_paths(ExecutionId(lane), booley_dir=project / ".booley").record
     record.parent.mkdir(parents=True)
     atomic_write_json(record, {"state": "waiting", "tree_terminal": False})
@@ -341,10 +367,16 @@ def test_resume_recovers_interrupted_lanes_before_it_runs_pending_items(
 
 
 def test_resume_inspection_scans_the_validated_manifest_without_rereading(tmp_path: Path) -> None:
+    from booley.flows.sim.record import SimulationCheckpointWriter
+
     store = SimulationRecordStore(
         tmp_path / "reports" / "sim" / "1" / "targets" / "sim" / "record"
     )
-    store.publish_manifest(_manifest_for(("smoke",)))
+    manifest = _manifest_for(("smoke",))
+    store.publish_manifest(manifest)
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=tmp_path
+    ).publish_initial()
     validated = _validated_manifest(store)
     store.manifest_path.unlink()
 
