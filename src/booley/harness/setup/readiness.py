@@ -19,12 +19,7 @@ from typing import Any
 from booley.audit import agent_schema, config_common, flow_schema, project_schema
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.eda import EdaConfig, parse_eda_config
-from booley.core.booley_dir import (
-    linked_worktree_main,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-    resolve_main_checkout_root,
-)
+from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_main_checkout_root
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
@@ -72,7 +67,7 @@ class ProjectAudit:
     @property
     def common_booley_dir(self) -> Path:
         """The Main Booley Directory holding Common Booley State, e.g. the worktree registry."""
-        return resolve_common_booley_dir(self.project_root)
+        return BooleyPaths.from_ambient(self.project_root).common_dir
 
 
 @dataclass(frozen=True)
@@ -106,7 +101,7 @@ def load_project(project_root: Path) -> ProjectLoadResult:
     """Read and validate checkout-local configuration, without repairs."""
     report = Findings()
     try:
-        booley_dir = resolve_checkout_booley_dir(project_root)
+        booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
         report.fail("Booley Directory not found", runtime_context.booley_init_hint())
         return ProjectLoadResult(report.report(), None, None)
@@ -458,7 +453,7 @@ def _live_worktree_paths(project: ProjectAudit) -> tuple[Path, ...]:
             continue
         worktrees.append(outer)
         try:
-            paired = resolve_checkout_booley_dir(outer)
+            paired = BooleyPaths.for_checkout(outer).checkout_dir
         except (FileNotFoundError, ValueError, BooleyLayoutError):
             continue  # No Booley Directory, or a retired layout: only the outer is checked.
         if paired.is_relative_to(outer) and (paired / ".git").is_file():
@@ -516,7 +511,7 @@ def _check_project_setup(
     # the rest of the Project (Doctor keeps checking). Audit the Main Booley
     # Directory's file: the one every command's refusal reads, so a linked worktree's
     # Doctor reports what the refusal names.
-    main_toml = resolve_toml(resolve_common_booley_dir(project_root))
+    main_toml = resolve_toml(BooleyPaths.from_ambient(project_root).common_dir)
     _add_config_audit(project_schema.audit_retired_jobs_keys(main_toml), report)
     from booley.targets.flow_names import canonicalize_config
 
