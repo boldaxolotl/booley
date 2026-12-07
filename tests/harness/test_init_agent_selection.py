@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.core.booley_dir import BooleyPaths, reset_cache, resolve_booley_dir
 from booley.harness import init_cmd
 from booley.harness.setup import git_repo_policy
 from booley.harness.setup.common import InitContext
@@ -49,7 +50,7 @@ def test_initial_line_ending_baseline_does_not_warn_for_uncreated_data(tmp_path)
         # and the warning it must not raise does not reach init's records.
         assert init_cmd._sample_line_ending_baseline(ctx) == {}
     assert caught == []
-    assert not init_cmd.booley_dir_for_init(tmp_path).exists()
+    assert not BooleyPaths.for_init(tmp_path).checkout_dir.exists()
 
 
 def test_seed_retains_ancestor_project_resolution(tmp_path, monkeypatch):
@@ -62,6 +63,22 @@ def test_seed_retains_ancestor_project_resolution(tmp_path, monkeypatch):
 
     assert parent_config.read_bytes() == b'[agent]\nprovider = "codex"\nauth = "subscription"\n'
     assert not (child / ".booley").exists()
+
+
+def test_seed_ignores_warm_legacy_cache_from_other_project(tmp_path, monkeypatch):
+    other_config = project_config(tmp_path / "other", b'[agent]\nprovider = "codex"\n')
+    uninit = tmp_path / "uninit"
+    uninit.mkdir()
+    stub_host_images(monkeypatch)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    reset_cache()
+    assert resolve_booley_dir(tmp_path / "other") == (tmp_path / "other" / ".booley").resolve()
+
+    rc = init_cmd.run_init(argparse.Namespace(seed=True, provider=None, auth=None), uninit)
+
+    assert rc == 2
+    assert other_config.read_bytes() == b'[agent]\nprovider = "codex"\n'
+    assert not (uninit / ".booley").exists()
 
 
 @pytest.mark.parametrize("child_guidance", [False, True])
@@ -80,8 +97,8 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
     parent_git_config = _initialize_nested_git_repositories(parent_booley_dir, child)
     parent_entries = set(parent_booley_dir.iterdir())
     monkeypatch.setenv("BOOLEY_DIR", str(parent_config.parent))
-    init_cmd.reset_cache()
-    assert init_cmd.resolve_booley_dir() == parent_config.parent.resolve()
+    reset_cache()
+    assert resolve_booley_dir() == parent_config.parent.resolve()
 
     sandbox_calls, docker_calls = _stub_nested_init_services(tmp_path, monkeypatch)
 
@@ -104,7 +121,7 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
         assert (child / "AGENTS.md").read_bytes() == b"# Child Project\n"
     else:
         assert not (child / "AGENTS.md").exists()
-    assert init_cmd.resolve_booley_dir() == parent_booley_dir.resolve()
+    assert resolve_booley_dir() == parent_booley_dir.resolve()
     assert docker_calls == [["run", "--rm", _SANDBOX_IMAGE, "git", "--version"]]
     assert sandbox_calls == [
         {

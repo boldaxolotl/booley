@@ -16,7 +16,7 @@ from typing import Any
 
 from booley.bwave import view_url
 from booley.core.atomic_files import atomic_write_json
-from booley.core.booley_dir import resolve_authoritative_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import (
     BoundaryError,
@@ -75,10 +75,10 @@ class ViewLink:
 
 def _views_dir(worktree: Path) -> Path | None:
     try:
-        data = resolve_authoritative_booley_dir(worktree)
+        paths = BooleyPaths.for_authoritative_root(worktree)
     except _NO_STORE_ERRORS:
         return None
-    return data / ".runtime" / "bwave" / "views" if data.is_dir() else None
+    return paths.checkout_runtime_dir / "bwave" / "views" if paths.checkout_dir.is_dir() else None
 
 
 def _row_payload(row: view_url.ViewRow) -> dict[str, Any]:

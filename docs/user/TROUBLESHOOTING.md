@@ -39,8 +39,8 @@ Target to the `slang` frontend, which reads interfaces natively: set
 ## Still stuck
 
 Type `/booley-feedback` in the Developer Agent chat while the problem is still
-on screen. It records how to reproduce it, checks Booley's code before blaming
-it, and saves a report locally; see
+on screen. It collects Booley version and environment details, checks Booley's
+code before blaming it, and drafts a sanitized issue for your review; see
 [When Booley itself misbehaves](https://booley.dev/docs/usage/#when-booley-itself-misbehaves).
 Then [open an issue on GitHub](https://github.com/boldaxolotl/Booley/issues/new),
 which is public, or email it privately to

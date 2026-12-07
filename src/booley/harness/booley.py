@@ -39,9 +39,8 @@ from booley.config.feature_flags import (
     readable_features,
 )
 from booley.config.retired import RetiredConfigError, refuse_retired_config
-from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.egress_modes import EGRESS_MODES
-from booley.feedback import cli as feedback_cli
 from booley.harness import cheatsheet, coverage_cli, resources_cli, upgrade_cli
 from booley.harness.setup import cleanup_cli
 from booley.harness.terminal_status import MAX_WIDTH, section_header
@@ -101,11 +100,10 @@ COMMAND_LOCATIONS = {
     "specialist": CommandLocation.SESSION_RUNTIME,
     "measure": CommandLocation.SESSION_RUNTIME,
     "review": CommandLocation.SESSION_RUNTIME,
-    "feedback": CommandLocation.EITHER,
     "cleanup": CommandLocation.EITHER,
 }
 
-_HIDDEN_COMMANDS = frozenset({"feedback", "cleanup", "upgrade", "session", "shell"})
+_HIDDEN_COMMANDS = frozenset({"cleanup", "upgrade", "session", "shell"})
 _COMMAND_LOCATION_ORDER = {
     CommandLocation.SESSION_RUNTIME: 0,
     CommandLocation.EITHER: 1,
@@ -119,7 +117,6 @@ class ProjectBinding(Enum):
     REQUIRED = "required"
     INDEPENDENT = "independent"
     OPTIONAL = "optional"
-    FEEDBACK = "source-feedback"
 
 
 COMMAND_PROJECT_BINDINGS = {
@@ -142,7 +139,6 @@ COMMAND_PROJECT_BINDINGS = {
     "specialist": ProjectBinding.REQUIRED,
     "measure": ProjectBinding.REQUIRED,
     "review": ProjectBinding.REQUIRED,
-    "feedback": ProjectBinding.FEEDBACK,
     "cleanup": ProjectBinding.REQUIRED,
     "shell": ProjectBinding.REQUIRED,
 }
@@ -361,13 +357,6 @@ def _install_project_options(parser: argparse.ArgumentParser) -> None:
     def install(node, route):
         dest = "_cli_project_" + "_".join(route or ("root",))
         add_project_option(node, dest, cheat=route == ("cheat",))
-        if route and route[0] == "feedback":
-            for option in ("-C", "--project"):
-                default = " (default: discover from cwd)" if option == "-C" else ""
-                node._option_string_actions[option].help = (
-                    f"Select the checkout for feedback context{default}; in the Sandbox, "
-                    "this does not move the shared Project Findings Log"
-                )
         for action in node._actions:
             if isinstance(action, argparse._SubParsersAction):
                 for name, child in action.choices.items():
@@ -1072,7 +1061,6 @@ def _add_utility_subparsers(sub) -> None:
     coverage_cli.add_subparser(sub)
 
     # Skill adapters stay registered; top-level help advertises human commands only.
-    feedback_cli.add_subparser(sub)
     cleanup_cli.add_subparser(sub)
     project_inventory_cli.add_subparser(sub)
     upgrade_cli.add_subparser(sub)
@@ -1222,7 +1210,6 @@ def _cheat_lists_sections(args: argparse.Namespace) -> bool:
 def _cheat_flow_reference(text: str, project_root: Path | None) -> str:
     """Splice live Flow and Specialist catalogs, retaining committed fallbacks."""
     try:
-        from booley.core.booley_dir import resolve_checkout_booley_dir
         from booley.dev_support.flow_specialist_reference import (
             render_flow_reference,
             render_specialists_reference,
@@ -1231,7 +1218,7 @@ def _cheat_flow_reference(text: str, project_root: Path | None) -> str:
 
         if project_root is None:
             raise ValueError("No selected Project for live reference")
-        project_mcp_tools_dir = resolve_checkout_booley_dir(project_root) / "mcp_tools"
+        project_mcp_tools_dir = BooleyPaths.for_checkout(project_root).checkout_dir / "mcp_tools"
         body = render_flow_reference(project_mcp_tools_dir=project_mcp_tools_dir)
         text = splice_generated(text, body)
         text = splice_generated(
@@ -1398,11 +1385,10 @@ def _report_relay(relay: RelayStart) -> None:
 def _report_upgrade_before_session(project_root: Path) -> None:
     """Observe host version state and advise before starting a Sandbox."""
     # Imported before the `try` so an import failure is not swallowed as advisory noise.
-    from booley.core.booley_dir import resolve_common_booley_dir
     from booley.harness import upgrade_review
 
     try:
-        status = upgrade_review.observe(resolve_common_booley_dir(project_root))
+        status = upgrade_review.observe(BooleyPaths.from_ambient(project_root).common_dir)
     except Exception:  # noqa: BLE001 — advisory state must never block Session startup
         return
     if status.condition is upgrade_review.ReviewCondition.CURRENT:
@@ -1816,13 +1802,12 @@ def _cmd_flow(args: argparse.Namespace, project_root: Path) -> int:
 
 def _cmd_specialist(args: argparse.Namespace, project_root: Path) -> int:
     """Run a visible Specialist through its existing entry point."""
-    from booley.core.booley_dir import resolve_checkout_booley_dir
     from booley.mcp.endpoint_config import get_endpoint_config
     from booley.mcp.registry import discover_mcp_tools
 
     config, flows = get_endpoint_config(project_root)
     try:
-        project_tools = resolve_checkout_booley_dir(project_root) / "mcp_tools"
+        project_tools = BooleyPaths.for_checkout(project_root).checkout_dir / "mcp_tools"
     except FileNotFoundError:
         project_tools = None
     endpoints = discover_mcp_tools(
@@ -2000,26 +1985,13 @@ def _cmd_measure(args: argparse.Namespace, project_root: Path) -> int:
                 f"  {table_header(table.target, table.flow)} {len(table.bounds)} bounds, "
                 f"{len(table.tracked)} tracked"
             )
-        from booley.core.booley_dir import main_booley_dir_of
         from booley.measurement.clock_prefixes import unreported_clock_warnings
         from booley.measurement.run_store import MeasurementStore
 
-        store = MeasurementStore(main_booley_dir_of(project_root))
+        store = MeasurementStore(BooleyPaths.for_checkout(project_root).common_dir)
         for warning in unreported_clock_warnings(rules.tables, store):
             print(f"warning: {warning}", file=sys.stderr)
     return 0
-
-
-def _cmd_feedback(args: argparse.Namespace, project_root: Path) -> int:
-    """Compose Doctor state only for Feedback operations that render it."""
-    from booley.feedback.storage import feedback_storage_dir
-    from booley.harness import feedback_view
-    from booley.harness.feedback_environment import resolve_feedback_environment
-
-    env = None
-    if feedback_cli.requires_environment(args):
-        env = resolve_feedback_environment(feedback_storage_dir(project_root))
-    return feedback_cli.run(args, project_root, env=env, list_view=feedback_view.render_listing)
 
 
 def _cmd_doctor(args: argparse.Namespace, project_root: Path) -> int:
@@ -2064,7 +2036,6 @@ _EARLY_COMMANDS: dict[str, Callable] = {
     "specialist": _cmd_specialist,
     "measure": _cmd_measure,
     "review": _cmd_review,
-    "feedback": _cmd_feedback,
     "cleanup": cleanup_cli.run,
     "upgrade": upgrade_cli.run,
 }
@@ -2091,11 +2062,10 @@ def _handle_early_exits(args: argparse.Namespace, project_root: Path | None) -> 
 
 
 def _reject_source_project_command(command: str, project_root: Path) -> int | None:
-    """Reject Project commands in Booley source while allowing dogfood feedback."""
+    """Reject Project commands in Booley's own source checkout."""
     if command_project_bindings()[command] in {
         ProjectBinding.INDEPENDENT,
         ProjectBinding.OPTIONAL,
-        ProjectBinding.FEEDBACK,
     }:
         return None
     from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
@@ -2180,22 +2150,11 @@ def _checkout_root_at(start: Path) -> Path:
 
 
 def _command_project_root(command: str) -> Path:
-    """Feedback retains its explicitly supported source-checkout routing."""
-    from booley.core.checkout_role import is_booley_source_checkout
-    from booley.runtime.project_discovery import ProjectRootDiscoveryError
-
+    """Resolve the Project Root for *command*."""
     if command in {"init", "doctor"}:
         # Init/Doctor must reach their layout boundary even for an old-only Project.
         return _checkout_root_at(Path.cwd())
-    try:
-        return find_project_root()
-    except ProjectRootDiscoveryError:
-        if command == "feedback":
-            current = Path.cwd().resolve()
-            for parent in (current, *current.parents):
-                if is_booley_source_checkout(parent):
-                    return parent
-        raise
+    return find_project_root()
 
 
 class ProjectRequiredError(RuntimeError):
@@ -2224,7 +2183,6 @@ def _doctor_reports_layout_failure(project_root: Path) -> bool:
 
 def _require_command_project(command: str, project_root: Path) -> None:
     """Validate required Project context before dispatch, allowing initialization."""
-    from booley.core.booley_dir import resolve_checkout_booley_dir
     from booley.core.booley_layout import (
         BOOLEY_DIR_NAME,
         BooleyLayoutError,
@@ -2245,7 +2203,7 @@ def _require_command_project(command: str, project_root: Path) -> None:
                 message=r"BOOLEY_DIR=.*does not exist; using anyway",
                 category=UserWarning,
             )
-            present = resolve_checkout_booley_dir(project_root).is_dir()
+            present = BooleyPaths.for_checkout(project_root).checkout_dir.is_dir()
     except FileNotFoundError:
         present = False
     except PermissionError as exc:
@@ -2292,9 +2250,7 @@ def _optional_project_root(args: argparse.Namespace) -> Path | None:
             else find_project_root()
         )
         root = require_project_checkout(root)
-        from booley.core.booley_dir import resolve_checkout_booley_dir
-
-        booley_dir = resolve_checkout_booley_dir(root)
+        booley_dir = BooleyPaths.for_checkout(root).checkout_dir
         require_project_checkout(booley_dir)
         require_project_checkout(booley_dir / "mcp_tools")
         return root
@@ -2321,7 +2277,6 @@ def _linked_auth_error(selected: Path | None) -> str | None:
 
 def _auth_project_root(args: argparse.Namespace) -> Path | None:
     """Keep optional auth authority within the selected checkout's own state."""
-    from booley.core.booley_dir import resolve_authoritative_booley_dir
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     root = _optional_project_root(args)
@@ -2329,7 +2284,7 @@ def _auth_project_root(args: argparse.Namespace) -> Path | None:
         return None
     for candidate in (root, *root.parents):
         own_state = (candidate / ".booley").is_dir() or (candidate / "booley.toml").is_file()
-        if own_state and resolve_authoritative_booley_dir(candidate).is_dir():
+        if own_state and BooleyPaths.for_authoritative_root(candidate).checkout_dir.is_dir():
             return candidate
         if (candidate / ".git").exists():
             break

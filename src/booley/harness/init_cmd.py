@@ -71,13 +71,10 @@ from booley.config.host_config import retired_project_policy_message
 from booley.core import sandbox_layout
 from booley.core.booley_dir import (
     BOOLEY_DIR_NAME,
-    booley_dir_for_init,
+    BooleyPaths,
     init_booley_dir_scope,
     require_supported_layout,
     reset_cache,
-    resolve_booley_dir,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
 )
 from booley.core.boundary import as_dict, as_str, require_dict
 from booley.core.host_shell import quote_arg
@@ -384,12 +381,12 @@ def _step_booley_dir(ctx: InitContext) -> None:
     info(f"{'checking' if ctx.check_only else 'initializing'} project at {ctx.project_root}")
 
     # Init only ever creates/backfills .booley/ at the top-level repo dir
-    # it was pointed at — a DIRECT check, never a walk-up. resolve_booley_dir()
+    # it was pointed at — a DIRECT check, never a walk-up. BooleyPaths.from_ambient()
     # deliberately walks up to ancestors (so runtime lookups from inside worktrees
     # resolve), but that behavior is wrong for init's *creation* decision: a
     # sibling project's .booley/ one level up must not suppress scaffolding
     # for the repo the user actually ran init on.
-    target = booley_dir_for_init(ctx.project_root)
+    target = BooleyPaths.for_init(ctx.project_root).checkout_dir
 
     if target.is_dir():
         permissions_pending = False
@@ -564,11 +561,11 @@ class AgentSelection:
 def _agent_config_path(project_root: Path, *, seed: bool) -> Path:
     """Select the config path for full initialization or checkout-aware seeding."""
     if not seed:
-        return booley_dir_for_init(project_root) / "booley.toml"
+        return BooleyPaths.for_init(project_root).checkout_dir / "booley.toml"
     try:
-        booley_dir = resolve_checkout_booley_dir(project_root)
+        booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
-        booley_dir = booley_dir_for_init(project_root)
+        booley_dir = BooleyPaths.for_init(project_root).checkout_dir
     return booley_dir / "booley.toml"
 
 
@@ -1174,7 +1171,7 @@ def _init_owned_booley_dir_missing(ctx: InitContext, *, init_will_create_booley_
     """Return whether full init owns the one unavailable Booley Directory source."""
     if not ctx.check_only or not init_will_create_booley_dir:
         return False
-    target = booley_dir_for_init(ctx.project_root)
+    target = BooleyPaths.for_init(ctx.project_root).checkout_dir
     configured = os.environ.get("BOOLEY_DIR")
     candidate = Path(configured).expanduser() if configured else target
     if not candidate.is_absolute() or candidate != target:
@@ -1362,7 +1359,9 @@ def _outstanding_setup_steps(project_root: Path) -> list[str]:
         for key, line in _SETUP_STEP_LINES
         if not (
             key == "agents"
-            and read_project_origin(booley_dir_for_init(project_root) / "booley.toml")
+            and read_project_origin(
+                BooleyPaths.for_init(project_root).checkout_dir / "booley.toml"
+            )
             == "scaffold"
         )
         and not _setup_step_done(key, project_root, data)
@@ -1377,7 +1376,10 @@ def _print_configured_advisory(ctx: InitContext) -> None:
     left is verification — and the doctor stamp already knows whether that has
     happened recently, so say which.
     """
-    if read_project_origin(booley_dir_for_init(ctx.project_root) / "booley.toml") == "scaffold":
+    if (
+        read_project_origin(BooleyPaths.for_init(ctx.project_root).checkout_dir / "booley.toml")
+        == "scaffold"
+    ):
         info("This scaffold Project is already configured; every enabled Flow is wired.")
         info("Optional guide: AGENTS.md. Verify with `booley doctor --deep` in a")
         info("T3 Code thread's terminal on the main checkout.")
@@ -1389,7 +1391,7 @@ def _print_configured_advisory(ctx: InitContext) -> None:
     print()
     try:
         advisory = doctor_stamp.check_stamp_advisory(
-            resolve_common_booley_dir(ctx.project_root), ctx.project_root
+            BooleyPaths.from_ambient(ctx.project_root).common_dir, ctx.project_root
         )
     except (FileNotFoundError, OSError):
         advisory = None  # advisory by contract — never let the stamp break init
@@ -1534,7 +1536,7 @@ def _is_published_project(project_root: Path) -> bool:
     the origin lacks, and the published files are unchanged.
     """
     try:
-        booley_dir = resolve_booley_dir(project_root)
+        booley_dir = BooleyPaths.from_ambient(project_root).checkout_dir
     except FileNotFoundError:
         return False
     if not _has_published_project_origin(booley_dir):
@@ -1594,7 +1596,9 @@ def _print_success_advisory(ctx: InitContext, *, published: bool, scaffolded: bo
     if published:
         _print_published_advisory(ctx)
         return "published"
-    origin = read_project_origin(booley_dir_for_init(ctx.project_root) / "booley.toml")
+    origin = read_project_origin(
+        BooleyPaths.for_init(ctx.project_root).checkout_dir / "booley.toml"
+    )
     outstanding = _outstanding_setup_steps(ctx.project_root)
     if scaffolded or (origin == "scaffold" and outstanding):
         if scaffolded:
@@ -1671,7 +1675,7 @@ def _step_project_trackability(ctx: InitContext) -> None:
         unrecorded_stealth_exclusions,
     )
 
-    selected = booley_dir_for_init(ctx.project_root)
+    selected = BooleyPaths.for_init(ctx.project_root).checkout_dir
     if stealth_enabled(ctx.project_root, booley_dir=selected):
         return
     ctx.step_banner("Project trackability")
@@ -1828,7 +1832,7 @@ def _step_guidance_links(ctx: InitContext, planned: InitPlan | None = None) -> N
     """
     ctx.step_banner("guidance links")
 
-    booley_dir = booley_dir_for_init(ctx.project_root)
+    booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
     if not (booley_dir / "AGENTS.md").is_file():
         skip("no AGENTS.md yet — run the booley-setup skill (Step 3, guidance)")
         ctx.record("guidance_links", "skip", "no guidance file")
@@ -1942,7 +1946,7 @@ def _init_context(args: argparse.Namespace, project_root: Path) -> InitContext:
 def _line_ending_booley_dir(project_root: Path) -> Path | None:
     """Resolve Booley Directory only when init has materialized or found it."""
     try:
-        return resolve_booley_dir(project_root)
+        return BooleyPaths.from_ambient(project_root).checkout_dir
     except FileNotFoundError:
         return None
 
@@ -1994,7 +1998,7 @@ def _sample_line_ending_baseline(ctx: InitContext) -> dict[Path, bool | None] | 
     """
     if ctx.check_only:
         return None
-    booley_dir = booley_dir_for_init(ctx.project_root)
+    booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
     return sample_worktree_cleanliness(
         ctx.project_root, booley_dir if booley_dir.is_dir() else None
     )
@@ -2034,7 +2038,7 @@ def _step_line_endings_and_guidance(
 
 def _plan_existing_guidance(ctx: InitContext) -> tuple[InitPlan | None, bool]:
     """Inspect existing guidance links and report whether init may proceed."""
-    booley_dir = booley_dir_for_init(ctx.project_root)
+    booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
     if not (booley_dir / "AGENTS.md").is_file():
         return None, True
     try:
@@ -2137,7 +2141,7 @@ def sandbox_git_version(image_id: str | None) -> tuple[int, int, int] | None:
 
 def _step_worktree_policies(ctx: InitContext, facts: ProjectFacts) -> None:
     """Reconcile pruning safety and the two-sided worktree-link policy."""
-    booley_dir = booley_dir_for_init(ctx.project_root)
+    booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
     _step_worktree_prune_guard(ctx, booley_dir=booley_dir)
     _step_worktree_link_policy(
         ctx,

@@ -249,7 +249,7 @@ def test_guard_rejects_unmarked_unshipped_citation_and_missing_section() -> None
         "the install guide at https://booley.dev/docs/install/ (host doc, not shipped),",
         '`SETUP.md` → "First run" (host doc, not shipped)',
         'see `/booley-docs/CONFIG.md` → "Additional Protected Inputs".',
-        "see /booley-docs/CONFIG.md → “Feedback”",
+        "see /booley-docs/CONFIG.md → “Worktrees”",
         "see /booley-docs/CONFIG.md#additional-protected-inputs-projectprotected_inputs",
         "`/booley-docs/CONFIG.md` (online: https://booley.dev/docs/config/)",
         "the docs site https://booley.dev/docs/ has one page per doc",

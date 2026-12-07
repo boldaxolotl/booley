@@ -76,7 +76,7 @@ from typing import Any
 
 from booley.config.flow_enablement import flow_enabled
 from booley.core import sandbox_layout
-from booley.core.booley_dir import BOOLEY_DIR_NAME, contains, resolve_authoritative_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains
 from booley.core.boundary import as_dict, as_float
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.implementation_publication import read_implementation_baseline
@@ -242,7 +242,7 @@ def _require_own_booley_dir(checkout: Path, main: Path) -> None:
     the run measure something other than the commit.
     """
     try:
-        selected = resolve_authoritative_booley_dir(checkout)
+        selected = BooleyPaths.for_authoritative_root(checkout).checkout_dir
         own = checkout / BOOLEY_DIR_NAME
     except (OSError, RuntimeError, ValueError) as exc:  # includes BooleyLayoutError
         raise CheckoutFlowError(

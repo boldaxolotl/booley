@@ -1,8 +1,7 @@
 """Marker-guarded removal of one Project Setup run root.
 
-``prepare`` stamps ``.booley/tmp/setup/<run-id>/``; ``apply`` removes only a stamped root
-after snapshotting Findings attachments, deleting the marker last so failures stay retryable.
-Known limit: an attachment added after the final re-read would dangle (Setup is the only writer).
+``prepare`` stamps ``.booley/tmp/setup/<run-id>/``; ``apply`` removes only a stamped root,
+deleting the marker last so failures stay retryable.
 """
 
 from __future__ import annotations
@@ -15,7 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
-from booley.feedback import findings, materialize
 
 MARKER = ".booley-setup-run"
 
@@ -35,12 +33,6 @@ def _report(status: str, root: Path, files: Sequence[dict[str, Any]] = ()) -> di
         "bytes": total,
         "kept": [],
     }
-
-
-def _keep(report: dict[str, Any], reason: str, paths: set[Path]) -> dict[str, Any]:
-    """Mark the run root as kept, naming each blocking path."""
-    kept = [{"reason": reason, "path": str(path)} for path in sorted(paths)]
-    return {**report, "status": "kept", "kept": kept}
 
 
 def _locate(project_root: Path, run_id: str) -> tuple[Path, Path]:
@@ -75,26 +67,11 @@ def prepare(project_root: Path, run_id: str | None = None) -> dict[str, Any]:
     return _report("prepared", run_root)
 
 
-def _attached(booley_dir: Path, project_root: Path, run_root: Path) -> tuple[set[Path], int]:
-    """Attachment paths under the run root, and the Findings Log's corrupt-line count.
-
-    The run root belongs to this checkout (*booley_dir*), the Findings Log to the
-    Main Booley Directory (Common Booley State).
-    """
-    common_dir = BooleyPaths.from_ambient(project_root).common_dir
-    log = findings.read_log(common_dir)
-    raw = (a for finding in log.entries for a in finding.attachments)
-    paths = {
-        materialize.normalize_attachment_path(a, common_dir, checkout_dir=booley_dir) for a in raw
-    }
-    return {p for p in paths if p.is_relative_to(run_root)}, log.corrupt_lines
-
-
-def _inventory(root: Path, attached: set[Path]) -> list[dict[str, Any]]:
+def _inventory(root: Path) -> list[dict[str, Any]]:
     """Every file and symlink under the run root; symlinks are listed, never followed."""
     found = sorted(Path(d) / n for d, subdirs, names in os.walk(root) for n in names + subdirs)
     return [
-        {"path": str(p.relative_to(root)), "bytes": p.lstat().st_size, "attached": p in attached}
+        {"path": str(p.relative_to(root)), "bytes": p.lstat().st_size}
         for p in found
         if p.is_symlink() or not p.is_dir()
     ]
@@ -102,40 +79,38 @@ def _inventory(root: Path, attached: set[Path]) -> list[dict[str, Any]]:
 
 def preview(project_root: Path, run_id: str) -> dict[str, Any]:
     """List what ``apply`` would remove; read-only, no marker or lock needed."""
-    booley_dir, run_root = _locate(project_root, run_id)
+    _, run_root = _locate(project_root, run_id)
     if not run_root.exists():
         return _report("gone", run_root)
-    return _report(
-        "preview", run_root, _inventory(run_root, _attached(booley_dir, project_root, run_root)[0])
-    )
+    return _report("preview", run_root, _inventory(run_root))
 
 
 def apply(project_root: Path, run_id: str) -> dict[str, Any]:
-    """Snapshot attachments, then remove the marked run root; keep it on any doubt."""
-    booley_dir, run_root = _locate(project_root, run_id)
+    """Remove the marked run root; keep it on any filesystem failure."""
+    _, run_root = _locate(project_root, run_id)
     if not run_root.exists():
         return _report("gone", run_root)
     if not (run_root / MARKER).is_file():
         raise CleanupRefusedError(f"{run_root} has no {MARKER} marker; remove it by hand")
-    attached, corrupt = _attached(booley_dir, project_root, run_root)
-    report = _report("removed", run_root, _inventory(run_root, attached))
-    common_dir = BooleyPaths.from_ambient(project_root).common_dir
-    blockers = attached or {findings.log_path(common_dir)}
-    if corrupt:
-        return _keep(report, f"{corrupt} corrupt Findings Log line(s)", blockers)
-    try:
-        materialize.materialize_attachments(common_dir, attached, checkout_dir=booley_dir)
-    except (RuntimeError, OSError, ValueError) as exc:  # corrupt log, lock timeout, I/O
-        return _keep(report, str(exc), blockers)
-    # A half-written append shows as corrupt.
-    left, corrupt_now = _attached(booley_dir, project_root, run_root)
-    if left or corrupt_now != corrupt:
-        return _keep(report, "Findings Log changed during cleanup", left or blockers)
+    report = _report("removed", run_root, _inventory(run_root))
     try:  # children first, marker last: a failed removal stays retryable
         for path in sorted(run_root.iterdir(), key=lambda entry: entry.name == MARKER):
             shutil.rmtree(path) if path.is_dir() and not path.is_symlink() else path.unlink()
         run_root.rmdir()
     except OSError as exc:
-        (run_root / MARKER).touch()  # a late file made rmdir fail: restore ownership for the retry
-        return _keep(report, str(exc), {Path(exc.filename or run_root)})
+        kept = [{"reason": str(exc), "path": str(Path(exc.filename or run_root))}]
+        if not (run_root / MARKER).exists():
+            try:
+                (run_root / MARKER).touch()  # restore marker so retry stays authorized
+            except OSError as restore_exc:
+                kept.append(
+                    {
+                        "reason": (
+                            f"could not restore {MARKER} ({restore_exc}); "
+                            f"remove {run_root} by hand"
+                        ),
+                        "path": str(run_root / MARKER),
+                    }
+                )
+        return {**report, "status": "kept", "kept": kept}
     return report
