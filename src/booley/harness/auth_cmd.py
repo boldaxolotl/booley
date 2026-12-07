@@ -110,7 +110,7 @@ def _host_policy(policy: str, *, handoff: bool) -> str:
 
 def _status_booley_dir(project_root: Path) -> Path:
     """The Booley Directory ``booley auth --status`` reads for *project_root*."""
-    from booley.core.booley_dir import resolve_authoritative_booley_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.core.booley_layout import BOOLEY_DIR_NAME, validate_selection
     from booley.core.checkout_role import require_project_checkout
     from booley.runtime import runtime_context
@@ -129,7 +129,7 @@ def _status_booley_dir(project_root: Path) -> Path:
             )
             if candidate.is_dir():
                 return candidate
-    return resolve_authoritative_booley_dir(project_root)
+    return BooleyPaths.for_authoritative_root(project_root).checkout_dir
 
 
 def _report_status(app: str | None = None, project_root: Path | None = None) -> int:
