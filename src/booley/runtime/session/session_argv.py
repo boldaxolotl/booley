@@ -9,14 +9,16 @@ that runs those commands lives in :mod:`session_runtime`.
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from booley.config import gateway
-from booley.runtime import auth_token, sandbox_spec
-from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
+from booley.core import boundary
+from booley.runtime import auth_token, platform_paths, sandbox_spec
+from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session_errors import SessionError
 
@@ -243,8 +245,7 @@ _MEMORY_MULTIPLIERS = {"": 1, "b": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
 
 
 def _is_secret_env_key(key: str) -> bool:
-    upper = key.upper()
-    return upper in _SECRET_ENV_KEYS_UPPER or upper.startswith("BOOLEY_GATEWAY_")
+    return key.upper() in _SECRET_ENV_KEYS_UPPER or key.upper().startswith("BOOLEY_GATEWAY_")
 
 
 def _normalize_security_opt(option: str) -> str:
@@ -252,8 +253,7 @@ def _normalize_security_opt(option: str) -> str:
 
 
 def _is_forbidden_network(network: str) -> bool:
-    lower = network.lower()
-    return lower == "host" or lower.startswith("container:")
+    return network.lower() == "host" or network.lower().startswith("container:")
 
 
 def _has_mandatory_hardening(spec: sandbox_spec.SandboxSpec) -> bool:
@@ -324,9 +324,8 @@ def _resolve_spec_forwarded_value(key: str, environ: Mapping[str, str] | None = 
     credential = auth_token.credential_for_env_var(key)
     if credential is None:
         return ""
-    if environ is None:
-        return auth_token.resolve_token(credential.app) or ""
-    return auth_token.read_stored_token(credential.app) or ""
+    reader = auth_token.resolve_token if environ is None else auth_token.read_stored_token
+    return reader(credential.app) or ""
 
 
 def _primary_api_key_required(spec: sandbox_spec.SandboxSpec) -> str | None:
@@ -336,38 +335,45 @@ def _primary_api_key_required(spec: sandbox_spec.SandboxSpec) -> str | None:
 
 def _validate_spec_mounts(spec: sandbox_spec.SandboxSpec) -> None:
     seen_targets: set[str] = set()
-    for mount in (*spec.bind_mounts, *spec.volume_mounts):
-        if any(
-            not val or any(ch in ',"' or ord(ch) < 32 for ch in val)
-            for val in (mount.source, mount.target)
-        ):
+    for m in (*spec.bind_mounts, *spec.volume_mounts):
+        if any(not v or any(c in ',"' or ord(c) < 32 for c in v) for v in (m.source, m.target)):
             raise SessionError("mount source or target contains forbidden characters")
-        if mount.target in seen_targets:
-            raise SessionError(f"duplicate mount target: {mount.target}")
-        seen_targets.add(mount.target)
+        target = posixpath.normpath(m.target)
+        if target in seen_targets:
+            raise SessionError(f"duplicate mount target: {m.target}")
+        seen_targets.add(target)
+    if any(_canonical_bind_source(bind.source) is None for bind in spec.bind_mounts):
+        raise SessionError("bind mount source must be an absolute host path")
 
 
 def _memory_bytes(value: str) -> int | None:
     match = _MEMORY_RE.fullmatch(value)
-    return (
-        None
-        if match is None
-        else int(match.group(1)) * _MEMORY_MULTIPLIERS[match.group(2).lower()]
-    )
+    return None if match is None else int(match[1]) * _MEMORY_MULTIPLIERS[match[2].lower()]
 
 
-def _is_exact_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+def _exact_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
 def _canonical_bind_source(raw: object) -> str | None:
     if not isinstance(raw, str) or not raw.strip():
         return None
-    has_drive = len(raw) >= 2 and raw[0].isascii() and raw[0].isalpha() and raw[1] == ":"
-    if not (raw.startswith(("/", "\\")) or has_drive):
+    rooted = (
+        len(raw) >= 3
+        and raw[0].isascii()
+        and raw[0].isalpha()
+        and raw[1] == ":"
+        and raw[2] in "/\\"
+    )
+    valid = (
+        raw.startswith(("/", "\\\\")) or rooted
+        if platform_paths.IS_WINDOWS
+        else raw.startswith("/")
+    )
+    if not valid:
         return None
     try:
-        host_path = host_path_from_docker_mount(raw)
+        host_path = platform_paths.host_path_from_docker_mount(raw)
         return None if host_path is None else docker_mount_path(host_path.resolve(strict=False))
     except (OSError, RuntimeError, ValueError):
         return None
@@ -396,8 +402,8 @@ def _append_spec_mounts_and_env(argv: DockerRunArgv, spec: sandbox_spec.SandboxS
 
 def docker_run_argv_from_spec(spec: sandbox_spec.SandboxSpec, name: str) -> DockerRunArgv:
     """Serialize a typed :class:`SandboxSpec` directly into ``docker run`` argv."""
-    if not name or not name.strip():
-        raise SessionError("container name must not be empty")
+    if not name or not name.strip() or not spec.image.strip() or spec.image.startswith("-"):
+        raise SessionError("container name or image reference is invalid")
     if not _has_mandatory_hardening(spec):
         raise SessionError("SandboxSpec weakens mandatory container hardening")
     _validate_spec_mounts(spec)
@@ -432,15 +438,14 @@ def _spec_identity_matches(
     image_id: str,
     expected_id: str | None,
 ) -> bool:
-    if expected_id is not None:
-        run_state = state.get("State")
-        if (
-            not expected_id
-            or state.get("Id") != expected_id
-            or not isinstance(run_state, Mapping)
-            or run_state.get("Running") is not True
-        ):
-            return False
+    run_state = state.get("State")
+    if expected_id is not None and (
+        not expected_id
+        or state.get("Id") != expected_id
+        or not isinstance(run_state, Mapping)
+        or run_state.get("Running") is not True
+    ):
+        return False
     labels = config.get("Labels")
     labels_ok = not spec.labels or (
         isinstance(labels, Mapping) and all(labels.get(k) == v for k, v in spec.labels.items())
@@ -478,12 +483,10 @@ def _spec_hardening_matches(
         and host.get("PortBindings") in (None, {})
         and host.get("PublishAllPorts") is False
         and config.get("ExposedPorts") in (None, {})
-        and isinstance(security, list)
-        and all(isinstance(opt, str) for opt in security)
+        and boundary.is_str_list(security)
         and [_normalize_security_opt(opt) for opt in security]
         == [_normalize_security_opt(opt) for opt in spec.security_opt]
-        and _is_exact_int(host.get("PidsLimit"))
-        and host.get("PidsLimit") == spec.pids_limit
+        and _exact_int(host.get("PidsLimit")) == spec.pids_limit
     )
 
 
@@ -494,20 +497,13 @@ def _spec_memory_limits_match(
     swap_limit_supported: Callable[[], bool] | None,
 ) -> bool:
     expected_memory = 0 if not spec.memory else _memory_bytes(spec.memory)
-    actual_memory = host.get("Memory")
-    if (
-        expected_memory is None
-        or not _is_exact_int(actual_memory)
-        or actual_memory != expected_memory
-    ):
+    if expected_memory is None or _exact_int(host.get("Memory")) != expected_memory:
         return False
     if not spec.memory_swap:
         return True
     expected_swap = _memory_bytes(spec.memory_swap)
-    if expected_swap is None:
-        return False
-    actual_swap = host.get("MemorySwap")
-    if not _is_exact_int(actual_swap):
+    actual_swap = _exact_int(host.get("MemorySwap"))
+    if expected_swap is None or actual_swap is None:
         return False
     return actual_swap == expected_swap or (
         actual_swap == -1 and swap_limit_supported is not None and swap_limit_supported() is False
@@ -576,18 +572,20 @@ def _forwarded_value_matches(
 def _spec_environment_matches(
     config: Mapping[str, Any], spec: sandbox_spec.SandboxSpec, *, environ: Mapping[str, str] | None
 ) -> bool:
-    if any(_is_secret_env_key(key) for key in spec.env):
-        return False
     try:
         gateway_keys = frozenset(_validate_spec_forwarded_keys(spec))
         require_forwarded_gateway_for_spec(spec, environ=environ)
     except SessionError:
         return False
     required_key = _primary_api_key_required(spec)
-    if required_key and required_key not in spec.forwarded_env_keys:
-        return False
     actual = _parse_container_env(config.get("Env"))
     if actual is None or any(actual.get(k) != v for k, v in spec.env.items()):
+        return False
+    if any(_is_secret_env_key(k) and k not in spec.forwarded_env_keys for k in actual):
+        return False
+    if required_key and (
+        required_key not in spec.forwarded_env_keys or not (actual.get(required_key) or "").strip()
+    ):
         return False
     return all(
         _forwarded_value_matches(key, actual, gateway_keys, environ)
@@ -607,14 +605,14 @@ def container_matches_sandbox_spec(
     """True when inspected container *state* matches *spec* on every security and runtime axis."""
     if not isinstance(state, Mapping):
         return False
-    config = state.get("Config")
-    host = state.get("HostConfig")
-    net_settings = state.get("NetworkSettings")
+    config, host, net_settings = (
+        state.get("Config"),
+        state.get("HostConfig"),
+        state.get("NetworkSettings"),
+    )
     networks = net_settings.get("Networks") if isinstance(net_settings, Mapping) else None
-    if (
-        not isinstance(config, Mapping)
-        or not isinstance(host, Mapping)
-        or not isinstance(networks, Mapping)
+    if not (
+        isinstance(config, Mapping) and isinstance(host, Mapping) and isinstance(networks, Mapping)
     ):
         return False
     return (

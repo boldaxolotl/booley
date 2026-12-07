@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import copy
-import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -13,6 +12,8 @@ import pytest
 from tests.devcontainer_spec_support import build_spec
 from tests.fake_docker_executable import install_fake_docker
 from tests.host_platform_fake import use_windows_paths
+from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s
 
 from booley.config import gateway
 from booley.core import docker_cli
@@ -201,10 +202,6 @@ class TestExecArgv:
         ]
 
 
-# ---------------------------------------------------------------------------
-# docker_run_argv_from_spec() & container_matches_sandbox_spec()
-# ---------------------------------------------------------------------------
-
 _IMAGE_ID = "sha256:" + "a" * 64
 _CONTAINER_ID = "cid-6782"
 
@@ -320,11 +317,17 @@ class TestDockerRunArgvFromSpec:
             "BOOLEY_DIR=/booley",
             "LITERAL=${localWorkspaceFolder}/${localEnv:HOME}",
         ]
+        unlimited = session_argv.docker_run_argv_from_spec(
+            _typed_spec(workspace, memory="", memory_swap=""), "booley-session-unlimited"
+        )
+        assert "--memory" not in unlimited and "--memory-swap" not in unlimited
 
     @pytest.mark.parametrize(
         ("name", "overrides"),
         [
             ("   ", {}),
+            ("c1", {"image": "   "}),
+            ("c1", {"image": "--privileged"}),
             ("c1", {"init": False}),
             ("c1", {"cap_drop": ()}),
             ("c1", {"security_opt": ()}),
@@ -333,11 +336,12 @@ class TestDockerRunArgvFromSpec:
             ("c1", {"memory": "bogus", "memory_swap": ""}),
             ("c1", {"memory": "8g", "memory_swap": "bad"}),
             ("c1", {"bind_mounts": (BindMount(source="/a,readonly", target="/work"),)}),
+            ("c1", {"bind_mounts": (BindMount(source="relative/dir", target="/work"),)}),
             (
                 "c1",
                 {
                     "bind_mounts": (BindMount(source="/a", target="/work"),),
-                    "volume_mounts": (VolumeMount(source="vol", target="/work"),),
+                    "volume_mounts": (VolumeMount(source="vol", target="/work/"),),
                 },
             ),
         ],
@@ -384,6 +388,18 @@ class TestDockerRunArgvFromSpec:
         assert "SYNTHETIC_GW_TOK" not in str(gw_argv)
         assert gw_argv.environment[gateway.GATEWAY_TOKEN_ENV] == "SYNTHETIC_GW_TOK"
 
+        monkeypatch.delenv(gateway.GATEWAY_TOKEN_ENV, raising=False)
+        monkeypatch.setenv(gateway.GATEWAY_TOKEN_COMMAND_ENV, "print-token")
+        gw_cmd_spec = _typed_spec(
+            workspace,
+            agent_app="codex",
+            cli_policies={"codex": gateway.GATEWAY_AUTH},
+            forwarded_env_keys=(gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_COMMAND_ENV),
+        )
+        gw_cmd_argv = session_argv.docker_run_argv_from_spec(gw_cmd_spec, "c3")
+        assert gateway.GATEWAY_TOKEN_COMMAND_ENV in _flag_values(gw_cmd_argv, "-e")
+        assert gw_cmd_argv.environment[gateway.GATEWAY_TOKEN_COMMAND_ENV] == "print-token"
+
     @pytest.mark.parametrize(
         ("overrides", "env_set", "inject_literal_secret"),
         [
@@ -415,6 +431,32 @@ class TestDockerRunArgvFromSpec:
                     "forwarded_env_keys": (gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_ENV),
                 },
                 {gateway.GATEWAY_URL_ENV: "http://bad.example", gateway.GATEWAY_TOKEN_ENV: "tok"},
+                False,
+            ),
+            (
+                {
+                    "agent_app": "codex",
+                    "cli_policies": {"codex": gateway.GATEWAY_AUTH},
+                    "forwarded_env_keys": (
+                        gateway.GATEWAY_URL_ENV,
+                        gateway.GATEWAY_TOKEN_ENV,
+                        gateway.GATEWAY_TOKEN_COMMAND_ENV,
+                    ),
+                },
+                {},
+                False,
+            ),
+            (
+                {
+                    "agent_app": "codex",
+                    "cli_policies": {"codex": gateway.GATEWAY_AUTH},
+                    "forwarded_env_keys": (
+                        gateway.GATEWAY_URL_ENV,
+                        gateway.GATEWAY_TOKEN_ENV,
+                        gateway.GATEWAY_MODEL_ENV,
+                    ),
+                },
+                {},
                 False,
             ),
             ({"agent_app": "claude", "cli_policies": {"claude": "api_key"}}, {}, False),
@@ -458,11 +500,11 @@ class TestContainerMatchesSandboxSpec:
         )
         spec = _typed_spec(workspace, env={}, forwarded_env_keys=())
         argv = session_argv.docker_run_argv_from_spec(spec, "booley-session-rt")
-        result = subprocess.run(
-            argv, env=argv.environment, capture_output=True, text=True, check=False
-        )
+        result = run_bounded_child(argv, env=argv.environment)
         assert result.returncode == 0, result.stderr
-        inspected = docker_cli.inspect(fake.runner, "container", "booley-session-rt", timeout=5)
+        inspected = docker_cli.inspect(
+            fake.runner, "container", "booley-session-rt", timeout=hang_guard_s()
+        )
         assert session_argv.container_matches_sandbox_spec(inspected, spec, image_id=_IMAGE_ID)
 
         state = _matching_state(spec)
@@ -496,6 +538,8 @@ class TestContainerMatchesSandboxSpec:
                 {},
             ),
             ({}, lambda s: s["Mounts"][0].__setitem__("Source", "relative/path"), {}),
+            ({}, lambda s: s["Mounts"][0].__setitem__("Source", "C:/ws/i2c"), {}),
+            ({}, lambda s: s["Mounts"][0].__setitem__("Source", "\\ws\\i2c"), {}),
             ({}, lambda s: s["Mounts"][0].__setitem__("Source", "/work\x00evil"), {}),
             ({}, lambda s: s["Mounts"][2].__setitem__("Name", "other-volume"), {}),
             (
@@ -588,6 +632,33 @@ class TestContainerMatchesSandboxSpec:
         assert not session_argv.container_matches_sandbox_spec(
             _matching_state(api_spec), api_spec, image_id=_IMAGE_ID, environ={}
         )
+        api_fwd = _typed_spec(
+            workspace,
+            agent_app="claude",
+            cli_policies={"claude": "api_key"},
+            forwarded_env_keys=("ANTHROPIC_API_KEY",),
+        )
+        assert not session_argv.container_matches_sandbox_spec(
+            _matching_state(api_fwd), api_fwd, image_id=_IMAGE_ID, environ={}
+        )
+        assert not session_argv.container_matches_sandbox_spec(
+            _matching_state(api_fwd, extra_env=["ANTHROPIC_API_KEY=   "]),
+            api_fwd,
+            image_id=_IMAGE_ID,
+            environ={},
+        )
+        assert not session_argv.container_matches_sandbox_spec(
+            _matching_state(spec, extra_env=["ANTHROPIC_API_KEY=SYNTHETIC_LEAK"]),
+            spec,
+            image_id=_IMAGE_ID,
+            environ={},
+        )
+        assert not session_argv.container_matches_sandbox_spec(
+            _matching_state(spec, extra_env=[f"{gateway.GATEWAY_TOKEN_ENV}=SYNTHETIC_LEAK"]),
+            spec,
+            image_id=_IMAGE_ID,
+            environ={},
+        )
 
         gw_spec = _typed_spec(
             workspace,
@@ -610,6 +681,23 @@ class TestContainerMatchesSandboxSpec:
             _matching_state(gw_spec), gw_spec, image_id=_IMAGE_ID, environ=gw_env
         )
 
+        gw_cmd_spec = _typed_spec(
+            workspace,
+            agent_app="codex",
+            cli_policies={"codex": gateway.GATEWAY_AUTH},
+            forwarded_env_keys=(gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_COMMAND_ENV),
+        )
+        gw_cmd_env: Mapping[str, str] = {
+            gateway.GATEWAY_URL_ENV: "https://gw.example.test",
+            gateway.GATEWAY_TOKEN_COMMAND_ENV: "print-token",
+        }
+        gw_cmd_state = _matching_state(
+            gw_cmd_spec, extra_env=[f"{k}={v}" for k, v in gw_cmd_env.items()]
+        )
+        assert session_argv.container_matches_sandbox_spec(
+            gw_cmd_state, gw_cmd_spec, image_id=_IMAGE_ID, environ=gw_cmd_env
+        )
+
     def test_wsl2_bind_mount_source_matches_sandbox_spec(
         self, workspace: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -623,5 +711,6 @@ class TestContainerMatchesSandboxSpec:
         state["Mounts"][0]["Source"] = "/run/desktop/mnt/host/c/ws/i2c"
         assert session_argv.container_matches_sandbox_spec(state, spec, image_id=_IMAGE_ID)
 
-        state["Mounts"][0]["Source"] = "/var/lib/docker/daemon-private"
-        assert not session_argv.container_matches_sandbox_spec(state, spec, image_id=_IMAGE_ID)
+        for rejected in ("/var/lib/docker/daemon-private", "C:ws\\i2c", "\\ws\\i2c"):
+            state["Mounts"][0]["Source"] = rejected
+            assert not session_argv.container_matches_sandbox_spec(state, spec, image_id=_IMAGE_ID)
