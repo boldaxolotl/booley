@@ -648,7 +648,7 @@ def _verify_ceiling_final_projection(sim_json: Path, per: int, limit: int) -> No
 
 
 def test_checkpoint_reconciliation_legacy_resume_and_retry(tmp_path: Path) -> None:
-    """Missing legacy checkpoints reconcile completed items; retry without attempt.json clears stale owner."""
+    """Pre-checkpoint interrupted records are refused; initial startup and attempt retries remain idempotent."""
     from booley.flows.sim.record import recover_simulation_checkpoint
 
     checkout, inv = tmp_path / "legacy/repo", tmp_path / "legacy/reports/sim/1"
@@ -658,9 +658,24 @@ def test_checkpoint_reconciliation_legacy_resume_and_retry(tmp_path: Path) -> No
     req = _req(checkout, inv, manifest)
     assert rec.run(req).complete is True
     sim_json.unlink()
-    assert rec.run(req).complete is True
-    assert len(recover_simulation_checkpoint(sim_json).completed) == 2
+    with pytest.raises(codec.SimulationRecordIntegrityError):
+        rec.publish_new(req)
+    with pytest.raises(codec.SimulationRecordIntegrityError):
+        rec.run(req)
 
+    # Retired older-Booley manifest takes precedence over pre-checkpoint work-items/ refusal.
+    mpath = sim_json.parent / "record/manifest.json"
+    mpath.chmod(0o600)
+    mpath.write_bytes(json.dumps({"$schema": "booley.simulation-campaign-manifest/v4"}).encode())
+    with pytest.raises(codec.UnsupportedSimulationRecordFormatError):
+        rec.publish_new(req)
+    with pytest.raises(codec.UnsupportedSimulationRecordFormatError):
+        rec.run(req)
+
+    # Idempotent run() startup after a before:simulation_checkpoint crash (no work-items/ yet).
+    _assert_bootstrap_retry_after_checkpoint_crash(tmp_path)
+
+    # Public run() retry after attempt crash and before:simulation_attempt crash clears stale owner.
     c2, i2 = tmp_path / "retry/repo", tmp_path / "retry/reports/sim/1"
     m2 = support._manifest_for(("only",))
     sim2, req2 = _sim_path(i2, m2), _req(c2, i2, m2)
@@ -678,14 +693,31 @@ def test_checkpoint_reconciliation_legacy_resume_and_retry(tmp_path: Path) -> No
 
     with fault_point_support.inject_faults(fail_before_attempt), pytest.raises(_InjectedCrash):
         coordinator.SimulationRecord(_CallbackExecutor(_pass)).run(req2)
-    st2 = store.SimulationRecordStore(sim2.parent / "record")
-    srec2 = st2.scan(m2)
-    writer2 = coordinator.SimulationRecord._open_checkpoint_writer(st2, m2, srec2, c2)
-    assert writer2.needs_sync is True
-    writer2.publish_initial()
+    assert coordinator.SimulationRecord(_CallbackExecutor(_pass)).run(req2).complete is True
     crec2 = recover_simulation_checkpoint(sim2)
-    assert crec2.items[0].attempt_count == 2 and crec2.interrupted_attempts == {}
-    assert st2.interrupted_attempts(srec2) == {}
+    assert crec2.items[0].attempt_count >= 2 and crec2.interrupted_attempts == {}
+
+
+def _assert_bootstrap_retry_after_checkpoint_crash(tmp_path: Path) -> None:
+    from booley.flows.sim.record import recover_simulation_checkpoint
+
+    c_boot, i_boot = tmp_path / "boot/repo", tmp_path / "boot/reports/sim/1"
+    m_boot = support._manifest_for(("boot",))
+    sim_boot, req_boot = _sim_path(i_boot, m_boot), _req(c_boot, i_boot, m_boot)
+
+    def fail_cp(name: str) -> None:
+        if name == "before:simulation_checkpoint":
+            raise _InjectedCrash(name)
+
+    with fault_point_support.inject_faults(fail_cp), pytest.raises(_InjectedCrash):
+        coordinator.SimulationRecord(_CallbackExecutor(_pass)).run(req_boot)
+    assert not sim_boot.exists()
+    with pytest.raises(ValueError, match="workload"):
+        coordinator.SimulationRecord(_CallbackExecutor(_pass)).run(
+            _req(c_boot, i_boot, support._manifest_for(("other",)))
+        )
+    assert coordinator.SimulationRecord(_CallbackExecutor(_pass)).run(req_boot).complete is True
+    assert len(recover_simulation_checkpoint(sim_boot).completed) == 1
 
 
 def test_publish_new_retry_and_mutation_lock_temp_cleanup(tmp_path: Path) -> None:
@@ -818,6 +850,99 @@ def test_checkpoint_writer_rollback_and_evidence_bounds(tmp_path: Path) -> None:
         {"state": "completed", "grade": "pass", "evidence": bulky, "diagnostics": []}
     )
     assert bounded["evidence"] == [core_ev] and bounded["evidence_omitted"] == 1_000
+    _assert_required_evidence_and_diagnostics_retained(writer, wid, core_ev)
+
+
+def _assert_required_evidence_and_diagnostics_retained(
+    writer: object, wid: str, core_ev: dict[str, object]
+) -> None:
+    from booley.flows.sim.record import checkpoint as cp_mod
+
+    opt_ev = [{**core_ev, "path": f"opt_{i:02d}.log", "kind": "simulator_log"} for i in range(40)]
+    decl_ev = [
+        {**core_ev, "path": f"out_{i:02d}.bin", "kind": "declared_output"} for i in range(5)
+    ]
+    req_ev = [
+        {**core_ev, "path": "live.log", "kind": "live_run_log"},
+        {**core_ev, "path": "wave.fst", "kind": "trace"},
+        {**core_ev, "path": "cov/coverage.json", "kind": "coverage_record_manifest"},
+    ]
+    opt_diag = [
+        {"code": "execution", "severity": "warning", "message": "x" * 200} for _ in range(30)
+    ]
+    req_diag = {"code": "trace_conversion", "severity": "warning", "message": "vcd->fst failed"}
+    bounded = cp_mod._result_doc(
+        {
+            "state": "completed",
+            "grade": "pass",
+            "evidence": [
+                "non-mapping",
+                {"kind": ["unhashable"], "path": "bad.log"},
+                *opt_ev,
+                *decl_ev,
+                *req_ev,
+            ],
+            "diagnostics": ["non-mapping", *opt_diag, req_diag],
+        }
+    )
+    kept_ev = cast(list[object], bounded["evidence"])
+    kept_diag = cast(list[object], bounded["diagnostics"])
+    assert [e for e in kept_ev if isinstance(e, Mapping) and e in req_ev] == req_ev
+    assert all(
+        not (isinstance(e, Mapping) and e.get("kind") == "declared_output") for e in kept_ev
+    )
+    assert len(codec.canonical_json_bytes(kept_ev)) <= cp_mod._MAX_INLINE_EVIDENCE_BYTES
+    assert cast(int, bounded["evidence_omitted"]) == len(opt_ev) + len(decl_ev) + 2 + len(
+        req_ev
+    ) - len(kept_ev)
+    assert cast(int, bounded["evidence_omitted"]) > 0
+    assert req_diag in kept_diag
+    assert len(codec.canonical_json_bytes(kept_diag)) <= cp_mod._MAX_INLINE_DIAGNOSTICS_BYTES
+    assert cast(int, bounded["diagnostics_omitted"]) == len(opt_diag) + 2 - len(kept_diag)
+    assert cast(int, bounded["diagnostics_omitted"]) > 0
+
+    all_req_ev = [
+        {**core_ev, "path": f"live_{i:02d}.log", "kind": "live_run_log"} for i in range(40)
+    ]
+    all_req_diag = [
+        {"code": "trace_conversion", "severity": "warning", "message": f"w{i}:" + "y" * 200}
+        for i in range(30)
+    ]
+    unbounded_req = cp_mod._result_doc(
+        {
+            "state": "completed",
+            "grade": "pass",
+            "evidence": all_req_ev,
+            "diagnostics": all_req_diag,
+        }
+    )
+    assert unbounded_req["evidence"] == all_req_ev and "evidence_omitted" not in unbounded_req
+    assert (
+        unbounded_req["diagnostics"] == all_req_diag and "diagnostics_omitted" not in unbounded_req
+    )
+    mixed_over_cap = cp_mod._result_doc(
+        {
+            "state": "completed",
+            "grade": "pass",
+            "evidence": [*opt_ev[:2], *all_req_ev],
+            "diagnostics": [*opt_diag[:2], *all_req_diag],
+        }
+    )
+    assert mixed_over_cap["evidence"] == all_req_ev and mixed_over_cap["evidence_omitted"] == 2
+    assert (
+        mixed_over_cap["diagnostics"] == all_req_diag
+        and mixed_over_cap["diagnostics_omitted"] == 2
+    )
+
+    huge_ev = [{**core_ev, "path": "x" * cp_mod.CHECKPOINT_MAX_BYTES, "kind": "live_run_log"}]
+    huge_res = cp_mod._result_doc(
+        {"state": "completed", "grade": "pass", "evidence": huge_ev, "diagnostics": []}
+    )
+    with pytest.raises(codec.SimulationRecordIntegrityError, match="byte ceiling"):
+        writer._update_item(
+            wid, 1, {"state": "complete", "active_attempt": None, "result": huge_res}
+        )  # type: ignore[attr-defined]
+    assert writer._items[0]["state"] == "pending" and writer._items[0]["attempt_count"] == 0  # type: ignore[attr-defined]
 
 
 def test_publish_new_continued_acquires_lock_and_preserves_complete_legacy_v4(
@@ -855,11 +980,26 @@ def test_publish_new_continued_acquires_lock_and_preserves_complete_legacy_v4(
         "simulation_record_manifest": {},
         "complete": True,
     }
-    sim_json.write_text(json.dumps(legacy_complete) + "\n", encoding="utf-8")
+    sim_json.write_bytes((json.dumps(legacy_complete) + "\n").encode("utf-8"))
+    with pytest.raises(codec.SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        coordinator.SimulationRecord(support._NoEdaExecutor()).run(req)
+
+    # Corrupt legacy result.json to prove publish_new skips store.scan() on complete legacy v4.
+    wid = cast(str, manifest.document["work_items"][0]["work_item_id"])
+    res_path = st.work_item_directory(wid) / "result.json"
+    res_path.chmod(0o600)
+    res_path.write_bytes(b"{corrupt")
     coordinator.SimulationRecord().publish_new(req)
     after = _read_json(sim_json)
     assert after["complete"] is True and after["tests"] == legacy_complete["tests"]
     assert "checkpoint" not in after
+
+    # An elab_only simulation.json beside record/manifest.json must be rejected by publish_new.
+    sim_json.write_bytes(
+        json.dumps({"flow": "sim", "mode": "elab_only", "target": "sim", "passed": True}).encode()
+    )
+    with pytest.raises(codec.SimulationRecordIntegrityError):
+        coordinator.SimulationRecord().publish_new(req)
 
 
 def test_checkpoint_decode_validation_and_warning_paths(
@@ -942,6 +1082,61 @@ def test_checkpoint_decode_validation_and_warning_paths(
         )
     assert "Ignoring invalid simulation.json checkpoint" in caplog.text
     assert "Ignoring mismatched simulation.json checkpoint" in caplog.text
+    _assert_probe_elab_only_and_invalid_paths(tmp_path, caplog)
+
+
+def _assert_probe_elab_only_and_invalid_paths(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from booley.flows.sim.record import checkpoint as cp_mod
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert cp_mod.probe_simulation_checkpoint(tmp_path / "absent.json") is None
+        for name, payload in (
+            (
+                "complete_v4.json",
+                {"$schema": projection.SIMULATION_PROJECTION_SCHEMA, "complete": True},
+            ),
+            ("elab.json", {"flow": "sim", "mode": "elab_only", "target": "sim", "passed": True}),
+            (
+                "elab_standalone.json",
+                {"flow": "sim", "mode": "elab_only_standalone", "target": "sim", "passed": True},
+            ),
+        ):
+            p = tmp_path / name
+            p.write_bytes(json.dumps(payload).encode("utf-8"))
+            assert cp_mod.probe_simulation_checkpoint(p) is None
+    assert caplog.text == ""
+
+    with pytest.raises(codec.SimulationRecordIntegrityError):
+        cp_mod.probe_simulation_checkpoint(tmp_path / "elab.json", allow_elab_only=False)
+
+    for idx, bad in enumerate(
+        (
+            {"$schema": projection.SIMULATION_PROJECTION_SCHEMA, "complete": False},
+            {"flow": "sim", "mode": "simulate"},
+            {"flow": "synth", "mode": "elab_only"},
+            {"flow": "sim", "mode": "unknown"},
+            {"flow": "sim", "mode": []},
+            {"flow": "sim", "mode": {}},
+            {"flow": "sim", "mode": "elab_only", "checkpoint": None},
+            {"$schema": None, "flow": "sim", "mode": "elab_only"},
+        )
+    ):
+        bad_path = tmp_path / f"bad_probe_{idx}.json"
+        bad_path.write_bytes(json.dumps(bad).encode("utf-8"))
+        with pytest.raises(codec.SimulationRecordIntegrityError):
+            cp_mod.probe_simulation_checkpoint(bad_path)
+
+    retired = tmp_path / "retired_v3.json"
+    retired.write_bytes(
+        json.dumps({"$schema": "booley.simulation-projection/v3", "complete": True}).encode(
+            "utf-8"
+        )
+    )
+    with pytest.raises(codec.OlderBooleyRecordError):
+        cp_mod.probe_simulation_checkpoint(retired)
 
 
 def test_checkpoint_writer_ceiling_rollback_and_incomplete_acceptance_projection(

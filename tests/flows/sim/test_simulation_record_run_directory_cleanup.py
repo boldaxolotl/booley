@@ -662,8 +662,11 @@ def test_sweep_leaves_a_record_without_interrupted_attempts_alone(
     from booley.flows.sim.record import run_directory_sweep as sweep_module
 
     current, leftover = _sweep_beside_killed_record(tmp_path, monkeypatch)
-    for attempt in current.parent.rglob("attempt.json"):
-        attempt.unlink()
+    for sim_json in current.parent.rglob("simulation.json"):
+        doc = json.loads(sim_json.read_text(encoding="utf-8"))
+        for item in doc["checkpoint"]["work_items"]:
+            item.update(state="pending", attempt_count=0, active_attempt=None)
+        sim_json.write_bytes(json.dumps(doc).encode("utf-8"))
 
     sweep_module.sweep_dead_run_directories(current, tmp_path)
 

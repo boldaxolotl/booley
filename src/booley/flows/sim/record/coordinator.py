@@ -31,6 +31,7 @@ from booley.flows.sim.execution.contract import (
 )
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 from booley.flows.sim.record_reports import (
+    is_report_link,
     report_link_ancestor,
     simulation_record_invocation_lock,
     target_report_directory,
@@ -45,7 +46,6 @@ from booley.targets.domain import TargetHandle
 from .capacity import SimulationRecordCapacity, SimulationRecordCapacityError
 from .checkpoint import (
     CheckpointRecovery,
-    CheckpointWorkItemRecovery,
     SimulationCheckpointWriter,
     checkpoint_manifest,
     probe_simulation_checkpoint,
@@ -431,15 +431,22 @@ class SimulationRecord:
             recovery, manifest = _continued_checkpoint(store, request.plan.manifest)
             return store, manifest, recovery
         if store.manifest_path.exists():
-            recovery = probe_simulation_checkpoint(_checkpoint_path(store))
+            checkpoint_path = _checkpoint_path(store)
+            recovery = probe_simulation_checkpoint(checkpoint_path, allow_elab_only=False)
             if recovery is not None:
                 manifest = checkpoint_manifest(recovery)
                 verify_workload(manifest, request.plan.manifest)
                 return store, manifest, recovery
-            return store, _stored_manifest(store, request.plan.manifest), None
+            if checkpoint_path.exists():
+                raise SimulationRecordIntegrityError(
+                    "simulation.json has no versioned checkpoint and cannot be resumed; start a fresh run"
+                )
+            stored = _stored_manifest(store, request.plan.manifest)
+            _refuse_pre_checkpoint_work_items(store)
+            return store, stored, None
         manifest = request.plan.manifest
         self._publish_manifest(store, manifest, request.project_root)
-        return store, manifest, None
+        return store, manifest, recover_simulation_checkpoint(_checkpoint_path(store))
 
     def _run_locked(
         self,
@@ -496,29 +503,15 @@ class SimulationRecord:
     def _open_checkpoint_writer(
         store: SimulationRecordStore,
         manifest: SimulationRecordManifest,
-        recovery: SimulationRecordRecovery | CheckpointRecovery,
+        recovery: CheckpointRecovery,
         project_root: Path,
     ) -> SimulationCheckpointWriter:
-        if isinstance(recovery, CheckpointRecovery):
-            items = recovery.items
-        else:
-            interrupted = store.interrupted_attempts(recovery)
-            items = tuple(
-                CheckpointWorkItemRecovery(
-                    i.work_item_id,
-                    i.state,
-                    i.attempt_count,
-                    interrupted.get(i.work_item_id),
-                    None if i.result is None else i.result.document,
-                )
-                for i in recovery.items
-            )
         return SimulationCheckpointWriter.open(
             store.root.parent,
             manifest,
             manifest_path=store.manifest_path,
             checkout_root=project_root,
-            recovery_items=items,
+            recovery_items=recovery.items,
         )
 
     @contextmanager
@@ -526,7 +519,7 @@ class SimulationRecord:
         self,
         store: SimulationRecordStore,
         manifest: SimulationRecordManifest,
-        recovery: SimulationRecordRecovery | CheckpointRecovery,
+        recovery: CheckpointRecovery,
         project_root: Path,
     ) -> Iterator[None]:
         writer = self._open_checkpoint_writer(store, manifest, recovery, project_root)
@@ -609,17 +602,16 @@ class SimulationRecord:
                 self._manifest_published(checkpoint_path)
             return checkpoint_path
         if store.manifest_path.exists():
-            recovery = probe_simulation_checkpoint(checkpoint_path)
+            recovery = probe_simulation_checkpoint(checkpoint_path, allow_elab_only=False)
             if recovery is not None:
                 verify_workload(checkpoint_manifest(recovery), manifest)
+            elif checkpoint_path.exists():
+                _stored_manifest(store, manifest)
             else:
                 continued = _stored_manifest(store, manifest)
+                _refuse_pre_checkpoint_work_items(store)
                 with store.mutation_lock():
-                    writer = self._open_checkpoint_writer(
-                        store, continued, store.scan(continued), request.project_root
-                    )
-                    if writer.needs_sync:
-                        writer.publish_initial()
+                    _bootstrap_initial_checkpoint_locked(store, continued, request.project_root)
             if self._manifest_published is not None:
                 self._manifest_published(checkpoint_path)
             return checkpoint_path
@@ -645,14 +637,14 @@ class SimulationRecord:
         self,
         store: SimulationRecordStore,
         manifest: SimulationRecordManifest,
-        recovery: SimulationRecordRecovery | CheckpointRecovery,
+        recovery: CheckpointRecovery,
         request: NewSimulationRecordRunRequest,
     ) -> tuple[str, ...]:
         project_root = request.project_root
         paths = BooleyPaths.for_checkout(project_root)
         project_data = paths.checkout_dir
         main_dir = paths.common_dir  # records are Common Booley State
-        _clean_up_earlier_runs(store, manifest, recovery, project_root, project_data, main_dir)
+        _clean_up_earlier_runs(manifest, recovery, project_root, project_data, main_dir)
         items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
         by_id = {cast(str, item["work_item_id"]): item for item in items}
         invocation = _invocation_number(request.invocation_directory)
@@ -661,8 +653,7 @@ class SimulationRecord:
             for recovered in recovery.items
             if recovered.state != "complete"
         ]
-        if isinstance(recovery, CheckpointRecovery):
-            _clear_uncommitted_results(store, pending)
+        _clear_uncommitted_results(store, pending)
         if pending:
             _preflight_run_directory(manifest, project_root)
         self._raise_if_cancelled(request)
@@ -918,20 +909,16 @@ def _invocation_number(directory: Path) -> int:
 
 
 def _clean_up_earlier_runs(
-    store: SimulationRecordStore,
     manifest: SimulationRecordManifest,
-    recovery: SimulationRecordRecovery | CheckpointRecovery,
+    recovery: CheckpointRecovery,
     project_root: Path,
     project_data: Path,
     main_dir: Path,
 ) -> None:
     """Before scheduling, clean up after this record's interrupted attempts and older runs."""
-    interrupted = (
-        recovery.interrupted_attempts
-        if isinstance(recovery, CheckpointRecovery)
-        else store.interrupted_attempts(recovery)
+    recover_interrupted_attempts(
+        manifest, recovery.interrupted_attempts, project_data, main_booley_dir=main_dir
     )
-    recover_interrupted_attempts(manifest, interrupted, project_data, main_booley_dir=main_dir)
     if keeps_run_directories(manifest):
         retire_kept_run_directories(manifest, project_root)
 
@@ -1070,20 +1057,44 @@ def _continued_store(request: NewSimulationRecordPreviewRequest) -> SimulationRe
     return SimulationRecordStore(request.record_directory)
 
 
+def _refuse_pre_checkpoint_work_items(store: SimulationRecordStore) -> None:
+    work_items = store.root / "work-items"
+    if work_items.exists() or is_report_link(work_items):
+        raise SimulationRecordIntegrityError(
+            "simulation.json has no versioned checkpoint and cannot be resumed; start a fresh run"
+        )
+
+
+def _bootstrap_initial_checkpoint_locked(
+    store: SimulationRecordStore, manifest: SimulationRecordManifest, project_root: Path
+) -> CheckpointRecovery:
+    checkpoint_path = _checkpoint_path(store)
+    probed = probe_simulation_checkpoint(checkpoint_path, allow_elab_only=False)
+    if probed is not None:
+        verify_workload(checkpoint_manifest(probed), manifest)
+        return probed
+    if checkpoint_path.exists():
+        raise SimulationRecordIntegrityError(
+            "simulation.json has no versioned checkpoint and cannot be resumed; start a fresh run"
+        )
+    _refuse_pre_checkpoint_work_items(store)
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=project_root
+    ).publish_initial()
+    return recover_simulation_checkpoint(checkpoint_path)
+
+
 def _initial_recovery(
     store: SimulationRecordStore,
     manifest: SimulationRecordManifest,
     request: NewSimulationRecordRunRequest,
     opened_checkpoint: CheckpointRecovery | None = None,
-) -> CheckpointRecovery | SimulationRecordRecovery:
+) -> CheckpointRecovery:
     if opened_checkpoint is not None:
         return opened_checkpoint
     if request.record_directory is not None:
         return recover_simulation_checkpoint(_checkpoint_path(store))
-    probed = probe_simulation_checkpoint(_checkpoint_path(store))
-    if probed is not None:
-        return probed
-    return store.scan(manifest)
+    return _bootstrap_initial_checkpoint_locked(store, manifest, request.project_root)
 
 
 def _verify_checkpoint_coexistence(
@@ -1092,7 +1103,7 @@ def _verify_checkpoint_coexistence(
     path = _checkpoint_path(store)
     if report_link_ancestor(path) is None and not path.exists():
         raise SimulationRecordIntegrityError("simulation.json checkpoint is missing")
-    probed = probe_simulation_checkpoint(path)
+    probed = probe_simulation_checkpoint(path, allow_elab_only=False)
     if probed is None:
         if any(item.result is None for item in final.items):
             raise SimulationRecordIntegrityError(

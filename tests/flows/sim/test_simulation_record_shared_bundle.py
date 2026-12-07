@@ -254,8 +254,18 @@ def _seed_failed_simulation_record(store, manifest, project, build_root):
     request = _request(store, manifest, items[0], project, invocation=1)
     result = _failed_shared_executor(build_root, counters).execute(request)
     store.publish_result(items[0]["work_item_id"], result)
-    SimulationRecord._open_checkpoint_writer(
-        store, manifest, store.scan(manifest), project
+    from booley.flows.sim.record import CheckpointWorkItemRecovery, SimulationCheckpointWriter
+
+    SimulationCheckpointWriter.open(
+        store.root.parent,
+        manifest,
+        manifest_path=store.manifest_path,
+        checkout_root=project,
+        recovery_items=(
+            CheckpointWorkItemRecovery(
+                items[0]["work_item_id"], "complete", 1, None, result.document
+            ),
+        ),
     ).publish_initial()
     return items, counters
 
