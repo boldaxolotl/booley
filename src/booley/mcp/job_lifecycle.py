@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from booley.core.booley_dir import BooleyPaths
 from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.progress_lifecycle import repair_progress_after_reap
 from booley.mcp.call_context import CallContext
@@ -166,10 +167,8 @@ class JobLifecycle:
         # A deleted server cwd leaves nothing to record and must not stop the call.
         with contextlib.suppress(FileNotFoundError):
             rec.work_dir = str(context.work_dir)
-        from booley.core.booley_dir import resolve_common_booley_dir
-
         try:
-            project = resolve_common_booley_dir()
+            project = BooleyPaths.from_ambient().common_dir
             register_job(project, rec.run_id, rec.endpoint)
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Job handle Project unavailable for %s: %s", rec.run_id, exc)
