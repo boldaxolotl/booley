@@ -65,14 +65,13 @@ def application(
 ) -> McpApplication:
     """The in-process MCP application over the real catalog (or *definitions*).
 
-    Developer exposure with debug tools on; Job records and reports land under *tmp_path*.
+    Developer exposure; Job records and reports land under *tmp_path*.
     """
     for name in ("BOOLEY_NESTED_AGENT", "BOOLEY_NESTED_MCP_TOOLS", "BOOLEY_MCP_TOOLS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.delenv("BOOLEY_STATE_FILE", raising=False)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-    monkeypatch.setenv("BOOLEY_MCP_DEBUG_TOOLS", "1")
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.chdir(tmp_path)
