@@ -791,5 +791,12 @@ def main() -> int:
     return 0
 
 
+CLAUDE_MODEL = _MODEL
+CODEX_MODEL = _CODEX_MODEL
+mcp_namespaces = _mcp_namespaces
+rpc = _rpc
+t3_server = _t3_server
+write_claude_shim = _write_claude_shim
+
 if __name__ == "__main__":
     raise SystemExit(main())
