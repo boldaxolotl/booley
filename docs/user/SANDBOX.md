@@ -504,8 +504,8 @@ If Claude reports `No such tool available` for one of them, or Codex reports
 - **Secrets:** `request_secret`. Booley
   [handles Agent CLI sign-in and API keys](#agent-cli-logins-in-the-sandbox)
   itself.
-- **Managing MCP servers:** `t3_mcp_servers_read`, `t3_mcp_server_update`.
-- **T3 feedback:** `t3_feedback`.
+- **External tool servers:** `t3_mcp_servers_read`, `t3_mcp_server_update`.
+- **Booley UI feedback:** `t3_feedback`.
 
 ### Opening files in a host editor
 

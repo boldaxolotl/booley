@@ -86,8 +86,9 @@ _DIRECT_NAMESPACE = "mcp__t3_code_direct"
 # Set in the user config along with ``hooks = false``: a model request that carries it shows
 # that Codex read that config.
 _HOOKS_OFF_MARKER = "booley-probe-hooks-off"
-# At the pinned T3 Code version, in a top-level thread with linked environments on and a
-# project whose Git remote is a forge: every tool T3 Code offers, less the shared denials.
+# At the pinned T3 Code version, in a top-level thread with linked environments and
+# agentFeedback enabled on a project whose Git remote is a forge: every tool T3 Code offers,
+# less the shared denials.
 _KEPT_NAMES = """
 ci_logs ci_rerun comment_on_issue create_issue create_threads delegate_task html_preview
 html_render link_issue link_pull_request link_pull_requests list_issues list_thread_issues
