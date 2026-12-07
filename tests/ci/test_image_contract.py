@@ -14,12 +14,11 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+import dockerfile_syntax
 import pytest
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
-
-from booley.dev_support import dockerfile_syntax
 
 DOCKER_DIR = Path(__file__).parents[2] / "src/booley/data/docker"
 SCRIPT = Path(__file__).parents[2] / ".github/scripts/image_contract.py"

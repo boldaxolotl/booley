@@ -21,13 +21,12 @@ from tests.git_support import commit_files, git, repository
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
-from booley.dev_support.demo_contract_codec import load_contract
-
 _REPOSITORY = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_REPOSITORY / ".github/scripts"))
 
 import release
 import release_github
+from demo_contract_codec import load_contract
 
 _SCRIPT = _REPOSITORY / ".github/scripts/release.py"
 _REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"

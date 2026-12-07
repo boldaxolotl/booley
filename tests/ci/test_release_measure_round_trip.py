@@ -13,11 +13,10 @@ import pytest
 from tests.git_command_fake import REAL_RUN, GitCommandFake
 from tests.git_support import commit_files, git, repository
 
-from booley.dev_support.demo_contract_codec import load_contract
-
 ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
 
+from demo_contract_codec import load_contract
 from release_validation import measure_round_trip as trip
 
 CONTRACT = ROOT / ".github/contracts/picorv32-demo.toml"

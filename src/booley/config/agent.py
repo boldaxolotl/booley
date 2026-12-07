@@ -107,7 +107,7 @@ def decode_cli_policies(raw: str, *, legacy_auto: bool = False) -> dict[str, str
 
 
 # The agents whose model may be pinned in ``[models]``: each is a Specialist that runs
-# as its own `python -m booley.dev_support.<name>` subprocess and re-reads booley.toml,
+# as its own `booley specialist <name>` subprocess and re-reads booley.toml,
 # so the key must equal ``Specialist.name``. Explicit rather than derived from the MCP
 # registry (importing it would drag the endpoint packages into the config layer); a
 # cross-check test fails if a new Specialist is added without extending this set.
@@ -316,7 +316,7 @@ def _unresolved_provider_error() -> BackendConfigError:
         "is unset, no booley.toml with an [agent] default was found at "
         "BOOLEY_DIR, and BOOLEY_AGENT_APP names no provider. "
         "If you are running a specialist directly (e.g. "
-        "`python -m booley.dev_support.reviewer ...`), pin the backend with one "
+        "`booley specialist reviewer ...`), pin the backend with one "
         "of:\n"
         "  * export BOOLEY_PRIMARY_PROVIDER=claude   # or codex\n"
         '  * add an [agent] default = "claude" block to booley.toml\n'

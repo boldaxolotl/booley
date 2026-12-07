@@ -6,7 +6,7 @@ import math
 import os
 
 import pytest
-from tests.dev_support.test_build_development_wheel import init_git, isolated_git  # noqa: F401
+from tests.ci.test_build_development_wheel import init_git, isolated_git  # noqa: F401
 from tests.time_budget import scaled
 
 _STALL_S = scaled(10)

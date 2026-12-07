@@ -21,10 +21,15 @@ from typing import Any
 
 import tomlkit
 
-sys.path.insert(0, str(Path(__file__).parents[3] / "src"))
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+_ROOT = _SCRIPTS_DIR.parents[1]
+for _entry in (str(_SCRIPTS_DIR), str(_ROOT / "src")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+from demo_contract_codec import load_contract
 
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.dev_support.demo_contract_codec import load_contract
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 from booley.measurement.run_document import is_measured
 

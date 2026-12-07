@@ -17,12 +17,11 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path
 
+import dockerfile_syntax
 import pytest
+from dockerfile_syntax import logical_instructions
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
-
-from booley.dev_support import dockerfile_syntax
-from booley.dev_support.dockerfile_syntax import logical_instructions
 
 _DOCKER_DIR = Path("src/booley/data/docker")
 _BASE_DOCKERFILE = _DOCKER_DIR / "Dockerfile.base"

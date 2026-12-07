@@ -1016,11 +1016,11 @@ _IMAGES_FORBIDDEN_ISSUANCE_MODULES = frozenset(
 )
 _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
     {
+        "ci/test_build_development_wheel.py",
         "ci/test_docker_base_contract.py",
         "ci/test_picorv32_demo_contract.py",
         "ci/test_riscv_tooling.py",
         "ci/test_sandbox_image_contract.py",
-        "dev_support/test_build_development_wheel.py",
         "docker/test_export_project_dependencies.py",
         "docker/test_validate_installed_artifact.py",
         "docker/test_worktree_mount_paths_e2e.py",
@@ -1256,23 +1256,45 @@ def test_retired_simulation_record_results_reader_is_deleted() -> None:
     assert not hits, "References to retired results reader remain:\n" + "\n".join(hits)
 
 
-_STALE_DOCKERFILE_SYNTAX_PATTERN = re.compile(
-    r"booley\.runtime\.images(?:\.dockerfile_syntax\b|[^\n]*\bimport\b[^\n]*\bdockerfile_syntax\b)"
+_STALE_DEV_SUPPORT_PATTERN = re.compile(
+    r"booley\.dev_support\b"
+    r"|src/booley/dev_support/"
+    r"|booley\.runtime\.images(?:\.dockerfile_syntax\b|[^\n]*\bimport\b[^\n]*\bdockerfile_syntax\b)"
     r"|src/booley/runtime/images/dockerfile_syntax\.py"
 )
 
+_RELOCATED_CI_SCRIPTS = (
+    "agent_readiness.py",
+    "build_development_wheel.py",
+    "changed_line_coverage.py",
+    "check_function_length.py",
+    "demo_contract_codec.py",
+    "dockerfile_syntax.py",
+    "flow_specialist_reference.py",
+    "markdown_line_length.py",
+    "picorv32_demo_contract.py",
+    "pytest_basetemp.py",
+    "test_profiles.py",
+    "toolchain_provenance.py",
+)
 
 _GITHUB_TEXT_SUFFIXES = frozenset({".py", ".sh", ".yml", ".yaml", ".json", ".toml", ".md"})
 
 
-def test_dockerfile_syntax_relocated_to_dev_support() -> None:
-    """``dockerfile_syntax`` lives in ``booley.dev_support`` with zero stale runtime references."""
-    assert importlib.util.find_spec("booley.dev_support.dockerfile_syntax") is not None
+def test_dev_support_removed_and_ci_scripts_relocated() -> None:
+    """``booley.dev_support`` is deleted and all CI scripts live directly under ``.github/scripts/``."""
+    assert importlib.util.find_spec("booley.dev_support") is None
+    assert not (_SOURCE_ROOT / "dev_support").exists()
     assert importlib.util.find_spec("booley.runtime.images.dockerfile_syntax") is None
     assert not (_SOURCE_ROOT / "runtime" / "images" / "dockerfile_syntax.py").exists()
+    assert not hasattr(importlib.import_module("booley.runtime.paths"), "dev_support_dir")
+
+    repo_root = _SOURCE_ROOT.parents[1]
+    scripts_dir = repo_root / ".github" / "scripts"
+    missing = [name for name in _RELOCATED_CI_SCRIPTS if not (scripts_dir / name).is_file()]
+    assert not missing, f"Missing relocated CI scripts under .github/scripts/: {missing}"
 
     this_file = Path(__file__).resolve()
-    repo_root = _SOURCE_ROOT.parents[1]
     candidates = [
         *(path for root in (_SOURCE_ROOT, _TESTS_ROOT) for path in sorted(root.rglob("*.py"))),
         *(
@@ -1283,14 +1305,16 @@ def test_dockerfile_syntax_relocated_to_dev_support() -> None:
             and path.is_file()
         ),
     ]
-    hits: list[str] = []
-    for path in candidates:
-        if path.resolve() == this_file:
-            continue
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if _STALE_DOCKERFILE_SYNTAX_PATTERN.search(line):
-                hits.append(f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}")
-    assert not hits, "Stale dockerfile_syntax runtime references remain:\n" + "\n".join(hits)
+    hits = [
+        f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
+        for path in candidates
+        if path.resolve() != this_file
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+        if _STALE_DEV_SUPPORT_PATTERN.search(line)
+    ]
+    assert not hits, (
+        "Stale booley.dev_support or dockerfile_syntax references remain:\n" + "\n".join(hits)
+    )
 
 
 _RETIRED_AGENT_RUNTIME_MODULES = (

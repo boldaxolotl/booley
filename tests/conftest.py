@@ -23,9 +23,12 @@ from tests.memory_budget_support import measure_or_fall_back, pin_budget
 from tests.python_command_support import interpreter_first_path, python_path_entry
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
+_SCRIPTS_DIR = _SOURCE_ROOT / ".github" / "scripts"
 
-# Ensure src/ is importable (fallback when not installed via pip install -e .)
+# Ensure src/ and .github/scripts/ are importable (fallback when not installed via pip install -e .)
 sys.path.insert(0, str(_SOURCE_ROOT / "src"))
+if _SCRIPTS_DIR.is_dir() and str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
 
 pytest_plugins = [
     "tests.timeout_evidence",
@@ -336,7 +339,7 @@ def _configure_test_profile(config: pytest.Config) -> None:
         )
     if profile == "full" and not hasattr(config, "workerinput") and not config.option.help:
         _validate_full_selection(config)
-        from booley.dev_support.test_profiles import BWAVE_BUILD, native_test_problem
+        from test_profiles import BWAVE_BUILD, native_test_problem
 
         problem = native_test_problem(_SOURCE_ROOT)
         if problem:
@@ -348,7 +351,7 @@ def _native_source_test_binary(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if request.node.get_closest_marker("native_bwave"):
-        from booley.dev_support.test_profiles import native_test_binary
+        from test_profiles import native_test_binary
 
         binary = native_test_binary(_SOURCE_ROOT)
         monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(binary))
@@ -439,11 +442,11 @@ def prune_orphan_basetemps(config: pytest.Config) -> None:
     """Claim and record this checkout's tools-cache basetemp; prune those of removed checkouts.
 
     Controller only: xdist workers share the controller's basetemp, and one
-    prune per session is enough. See ``booley.dev_support.pytest_basetemp``.
+    prune per session is enough. See ``.github/scripts/pytest_basetemp.py``.
     """
     if hasattr(config, "workerinput"):
         return
-    from booley.dev_support.pytest_basetemp import BasetempLockError, record_and_prune
+    from pytest_basetemp import BasetempLockError, record_and_prune
 
     stack = ExitStack()
     try:
@@ -454,7 +457,7 @@ def prune_orphan_basetemps(config: pytest.Config) -> None:
 
 
 # (report, fingerprint) of a controller run that writes Cobertura XML; see
-# booley.dev_support.changed_line_coverage.
+# .github/scripts/changed_line_coverage.py.
 _COVERAGE_STAMP = pytest.StashKey[tuple[Path, str]]()
 _SESSION_PASSED = pytest.StashKey[bool]()
 
@@ -465,7 +468,7 @@ def _begin_coverage_stamp(config: pytest.Config) -> None:
     xml = reports.get("xml") if isinstance(reports, dict) else None
     if not xml or hasattr(config, "workerinput"):
         return
-    from booley.dev_support.changed_line_coverage import begin_stamp
+    from changed_line_coverage import begin_stamp
 
     report = Path(xml).resolve()
     config.stash[_COVERAGE_STAMP] = (report, begin_stamp(_SOURCE_ROOT, report))
@@ -482,7 +485,7 @@ def pytest_unconfigure(config: pytest.Config) -> None:
 
     stamp = config.stash.get(_COVERAGE_STAMP, None)
     if stamp is not None and config.stash.get(_SESSION_PASSED, False):
-        from booley.dev_support.changed_line_coverage import finish_stamp
+        from changed_line_coverage import finish_stamp
 
         finish_stamp(_SOURCE_ROOT, *stamp)
 

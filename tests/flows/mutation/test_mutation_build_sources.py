@@ -9,9 +9,6 @@ from types import SimpleNamespace
 import pytest
 import yaml
 from fusesoc.vlnv import Vlnv
-from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, snapshot
-from tests.conftest import symlink_or_skip
-from tests.subprocess_budget import run_bounded_child
 
 from booley.flows.mutation.build_sources import (
     materialize_build_mutation,
@@ -21,6 +18,9 @@ from booley.flows.mutation.flow import MutationFlow, MutationSpec
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
 from booley.flows.sim.build import prepare_simulation_build
 from booley.targets.catalog import TargetCatalog
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, snapshot
+from tests.conftest import symlink_or_skip
+from tests.subprocess_budget import run_bounded_child
 
 
 def _fixture(tmp_path, header=False, copyto=None, eda_tool=None, name=None, defect=None):

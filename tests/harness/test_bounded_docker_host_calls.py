@@ -26,11 +26,11 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+import agent_readiness
 import pytest
 
 from booley.audit import eda_environment
 from booley.audit.diagnostic_results import Findings
-from booley.dev_support import agent_readiness
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
 from booley.flows import runtime_reality
 from booley.flows.fpga import vivado_startup

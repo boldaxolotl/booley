@@ -1,21 +1,30 @@
+#!/usr/bin/env python3
 """Canonical Booley Flow and Specialist references, rendered from the registry.
 
-Single source of truth: :func:`booley.mcp.registry.discover_mcp_tools`. The
-``booley cheat`` CLI renders both blocks live, and ``src/booley/data/cheatsheet.md``
-embeds committed copies between the ``<!-- BEGIN GENERATED: flows -->`` and
-``<!-- BEGIN GENERATED: specialists -->`` marker pairs that a pytest keeps
-byte-identical to this renderer. The user docs link to their own Flow and
-Specialist pages instead of embedding a copy. Add, rename, or retire a
-Flow/Specialist and the cheatsheet lists update from this one place.
+Single source of truth: :func:`booley.mcp.registry.discover_mcp_tools`.
+``src/booley/data/cheatsheet.md`` embeds committed copies between the
+``<!-- BEGIN GENERATED: flows -->`` and ``<!-- BEGIN GENERATED: specialists -->``
+marker pairs that a pytest keeps byte-identical to this renderer, and
+``booley cheat`` renders that committed cheatsheet directly. The user docs link
+to their own Flow and Specialist pages instead of embedding a copy. Add, rename,
+or retire a Flow/Specialist and the cheatsheet lists update from this one place.
 
 Regenerate the committed blocks with::
 
-    python -m booley.dev_support.flow_specialist_reference src/booley/data/cheatsheet.md
+    python3 .github/scripts/flow_specialist_reference.py src/booley/data/cheatsheet.md
 """
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
+
+sys.dont_write_bytecode = True
+_CHECKOUT = Path(__file__).resolve().parents[2]
+_SRC_DIR = str(_CHECKOUT / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
 
 from booley.mcp.registry import discover_mcp_tools
 
@@ -380,4 +389,5 @@ def _main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
     raise SystemExit(_main())

@@ -107,7 +107,9 @@ def _run_child_pytest(tmp_path: Path, source: str) -> subprocess.CompletedProces
     )
     (tmp_path / "test_child.py").write_text(source, encoding="utf-8")
     environment = dict(os.environ)
-    environment["PYTHONPATH"] = os.pathsep.join((str(REPO_ROOT / "src"), str(REPO_ROOT)))
+    environment["PYTHONPATH"] = os.pathsep.join(
+        (str(REPO_ROOT / "src"), str(REPO_ROOT / ".github/scripts"), str(REPO_ROOT))
+    )
     for name in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID"):
         environment.pop(name, None)
     return run_nested_pytest(

@@ -67,13 +67,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Literal
 
-_ROOT = Path(__file__).parents[2]
-sys.path.insert(0, str(_ROOT / "src"))
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+_ROOT = _SCRIPTS_DIR.parents[1]
+for _entry in (str(_SCRIPTS_DIR), str(_ROOT / "src")):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
 
+from dockerfile_syntax import build_arguments
 from renovate_data_file import Upgrade, data_file_path, load_upgrades
 
 from booley.core.boundary import require_list, require_str_value
-from booley.dev_support.dockerfile_syntax import build_arguments
 
 Opener = Callable[[urllib.request.Request], IO[bytes]]
 

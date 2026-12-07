@@ -44,10 +44,9 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   return immutable results and hide store layout and recovery. Only the coordinator and the
   inspection module touch the store; an AST check keeps `SimulationRecordStore`,
   `SimulationRecordRecovery`, `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
-- Commit policy and Feedback (D32-D34): `booley.commit_policy` is the one commit-policy
-  implementation, Project Git hook modules included; `booley.dev_support` keeps only contributor
-  and CI helpers. Feedback renders reports from an `Environment` value the commands build, so it
-  never imports them.
+- Commit policy and Feedback (D33-D34): `booley.commit_policy` is the one commit-policy
+  implementation, Project Git hook modules included. Feedback renders reports from an
+  `Environment` value the commands build, so it never imports them.
 - Presentation (D40): terminal colors, tables, and the heartbeat sit below every owner.
 
 Interface widths. A unit is a top-level package of `src/booley`, or a package directly beneath one;
@@ -194,7 +193,7 @@ DIRECTION_RULES = (
     DirectionRule(
         "D34",
         (prefix("booley.commit_policy"),),
-        (prefix("booley.dev_support"), prefix("booley.harness"), prefix("booley.runtime")),
+        (prefix("booley.harness"), prefix("booley.runtime")),
         "shared commit policy remains independent of scripts and execution composition",
     ),
     DirectionRule(
@@ -202,12 +201,6 @@ DIRECTION_RULES = (
         (prefix("booley.feedback"),),
         (prefix("booley.harness"),),
         "Feedback consumes resolved observations without command or Ticket Mode composition",
-    ),
-    DirectionRule(
-        "D32",
-        (prefix("booley.runtime"),),
-        (prefix("booley.dev_support"),),
-        "packaged execution consumes commit policy through its shared owner",
     ),
     DirectionRule(
         "D31",
@@ -268,7 +261,6 @@ DIRECTION_RULES = (
                 "commit_policy",
                 "config",
                 "criteria",
-                "dev_support",
                 "docker",
                 "eda",
                 "evidence",
@@ -519,7 +511,6 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.data": InterfaceCeiling(0, 0),
     "booley.data.docker": InterfaceCeiling(1, 1),
     "booley.data.edalize": InterfaceCeiling(0, 0),
-    "booley.dev_support": InterfaceCeiling(3, 1),
     "booley.docker": InterfaceCeiling(1, 1),
     "booley.eda": InterfaceCeiling(1, 1),
     "booley.eda.provisioning": InterfaceCeiling(19, 5),
@@ -542,7 +533,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.review": InterfaceCeiling(30, 4),
     "booley.runtime": InterfaceCeiling(314, 66),
     "booley.runtime.agents": InterfaceCeiling(14, 1),
-    "booley.runtime.images": InterfaceCeiling(43, 1),
+    "booley.runtime.images": InterfaceCeiling(40, 1),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),
     "booley.runtime.session": InterfaceCeiling(15, 1),
     "booley.runtime.worktrees": InterfaceCeiling(13, 1),

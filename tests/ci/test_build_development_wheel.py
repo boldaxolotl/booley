@@ -96,7 +96,10 @@ def checkout(tmp_path, monkeypatch):
 
 
 def owner():
-    return importlib.import_module("booley.dev_support.build_development_wheel")
+    scripts = str(ROOT / ".github/scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    return importlib.import_module("build_development_wheel")
 
 
 def wire_frontend(monkeypatch, action):
@@ -268,7 +271,7 @@ def test_source_launcher_runs_from_unrelated_cwd(tmp_path):
         ".github/scripts",
         *build_stamp._DEVELOPMENT_CONTEXT_FILES,  # private: same input set as the fixture above
     )
-    copied_owner = root / "src/booley/dev_support/build_development_wheel.py"
+    copied_owner = root / ".github/scripts/build_development_wheel.py"
     owner_source = copied_owner.read_text()
     owner_source = owner_source.replace(
         "    try:\n        wheel = build_development_wheel(checkout)",
@@ -285,15 +288,19 @@ def test_source_launcher_runs_from_unrelated_cwd(tmp_path):
         f"(out/{WHEEL!r}).write_bytes(b'new')\n"
         "print('stub frontend log')\n"
     )
+    child_env = {**os.environ, "PYTHONPATH": str(frontend)}
+    child_env.pop("PYTHONDONTWRITEBYTECODE", None)
     result = run_bounded_child(
         [sys.executable, "-P", str(root / ".github/scripts/build_development_wheel.py")],
         cwd=tmp_path,
-        env={**os.environ, "PYTHONPATH": str(frontend)},
+        env=child_env,
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout == str((root / "dist" / WHEEL).resolve()) + "\n"
     assert "stub frontend log" in result.stderr
     assert (tmp_path / "source-owner-evidence").read_text() == str(copied_owner.resolve())
+    assert list(root.rglob("*.pyc")) == []
+    assert list(root.rglob("__pycache__")) == []
     assert_clean(root)
 
 
