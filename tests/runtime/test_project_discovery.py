@@ -126,10 +126,7 @@ def test_linked_git_marker_and_symlink_data(tmp_path, monkeypatch):
     assert discover_project_root(alias) == outer
 
 
-@pytest.mark.parametrize("stale_data", [False, True])
-def test_source_stale_data_refuses_project_commands_including_feedback(
-    tmp_path, monkeypatch, stale_data
-):
+def test_source_stale_data_refuses_project_commands_including_feedback(tmp_path, monkeypatch):
     # `booley targets` runs its whole command after selecting, so the CLI
     # cannot isolate this selection rule.
     from booley.harness.booley import _command_project_root
@@ -139,14 +136,13 @@ def test_source_stale_data_refuses_project_commands_including_feedback(
     data.mkdir()
     (tmp_path / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
     _git("init", str(tmp_path))
-    monkeypatch.chdir(data if stale_data else tmp_path)
-    if stale_data:
-        for command in ("targets", "feedback"):
-            with pytest.raises(ProjectRootDiscoveryError):
-                _command_project_root(command)
-    else:
-        assert _command_project_root("targets") == tmp_path
-        assert _command_project_root("feedback") == tmp_path
+    monkeypatch.chdir(tmp_path)
+    assert _command_project_root("targets") == tmp_path
+    assert _command_project_root("feedback") == tmp_path
+    monkeypatch.chdir(data)
+    for command in ("targets", "feedback"):
+        with pytest.raises(ProjectRootDiscoveryError):
+            _command_project_root(command)
 
 
 def test_malformed_project_selection_does_not_crash_discovery(tmp_path, monkeypatch):
