@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.path_tool_fake import PathToolFake
+from tests.git_command_fake import GitCommandFake
 from tests.subprocess_budget import run_bounded_child
 
 _ROOT = Path(__file__).parents[2]
@@ -504,17 +504,18 @@ def test_default_classifier_strips_leak_guard_keys_from_git(
     mod = _postreview()
     monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_B64", "secret-key")
     monkeypatch.setenv("BOOLEY_LEAK_GUARD_KEY_DIR", str(tmp_path / "keys"))
-    fake_git = PathToolFake.install(tmp_path / "bin", "git", monkeypatch)
-    fake_git.answer("merge-base", stdout="abc123\n")
-    fake_git.answer("diff", stdout="M\0docs/user/USAGE.md\0")
-    fake_git.answer("show", stdout="# Usage\n\n## Commands\n")
+    fake_git = GitCommandFake.install(monkeypatch)
+    fake_git.answer("merge-base", returncode=0, stdout=b"abc123\n", stderr=b"")
+    fake_git.answer("diff", returncode=0, stdout=b"M\0docs/user/USAGE.md\0", stderr=b"")
+    fake_git.answer("show", returncode=0, stdout=b"# Usage\n\n## Commands\n", stderr=b"")
 
     result = mod.default_classifier(tmp_path, env=release_github._child_env())("def456")
 
     assert result["class"] == "postreview"
-    calls = fake_git.calls()
-    subcommands = {c.args[0] for c in calls if c.args}
+    subcommands = {cmd[1] for cmd in fake_git.commands if cmd[:1] == ["git"] and len(cmd) > 1}
     assert {"merge-base", "diff", "show"} <= subcommands
-    for call in calls:
-        assert "BOOLEY_LEAK_GUARD_KEY_B64" not in call.env
-        assert "BOOLEY_LEAK_GUARD_KEY_DIR" not in call.env
+    for options in fake_git.options:
+        env = options.get("env")
+        assert env is not None
+        assert "BOOLEY_LEAK_GUARD_KEY_B64" not in env
+        assert "BOOLEY_LEAK_GUARD_KEY_DIR" not in env
