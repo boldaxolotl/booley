@@ -1,12 +1,13 @@
 # Third-Party Notices
 
 Booley is licensed under Apache-2.0. This document covers third-party notices
-for the Sandbox Image tools, optional setup downloads, and `bwave` components
-identified below, each governed by its own terms. Those terms apply only to the
-identified third-party material and are not replaced by Booley's license.
+for the Sandbox Image electronic design automation (EDA) tools, setup
+downloads, and `bwave` components identified below, each governed by its own
+terms. Those terms apply only to the identified third-party material and are
+not replaced by Booley's license.
 
 Python packages installed as dependencies are separate distributions and carry
-their own metadata and license files. Tools installed while building the
+their own metadata and license files. Programs installed while building the
 Sandbox Image likewise retain the notices shipped by their operating-system or
 upstream packages.
 
@@ -67,8 +68,9 @@ POSSIBILITY OF SUCH DAMAGE.
 Booley does **not** distribute the Nangate Open Cell Library in its repository,
 Python packages, or Sandbox Image. `booley bootstrap` downloads four files from
 a pinned OpenROAD revision into the user's local Booley cache for the
-application-specific integrated circuit (ASIC) timing flow. The cache is
-mounted read-only into the Sandbox and includes this license statement:
+application-specific integrated circuit (ASIC) synthesis flow. The cache is
+mounted read-only into the Sandbox, includes the license statement below, and
+holds these four files:
 
 - `Nangate45_typ.lib`
 - `Nangate45_stdcell.lef`
@@ -77,10 +79,10 @@ mounted read-only into the Sandbox and includes this license statement:
 
 The library is intended for universities, research, education, and Si2.org
 members and is not intended for commercial use. Demonstrations of commercial
-electronic design automation (EDA) tools must identify Nangate as the library's
-developer. Benchmarking it against another library or standard-cell set is
-prohibited except in collaboration with Nangate or another provider of an
-optimized, production-ready process design kit (PDK).
+EDA tools must identify Nangate as the library's developer. Benchmarking it
+against another library or standard-cell set is prohibited except in
+collaboration with Nangate or another provider of an optimized,
+production-ready process design kit (PDK).
 
 ### LicenseRef-Nangate-OCL-1.0
 
