@@ -179,10 +179,10 @@ def test_grant_does_not_apply_to_a_copied_project(tmp_path: Path, private_state:
         ([".git"], None, None),
         ([".booley"], None, None),
         ([], None, r"no canonical \.git or \.booley"),
-        # A retired directory makes the Booley Directory lookup raise BooleyLayoutError.
-        ([".booley_project"], None, r"Booley 0\.4\.x"),
+        # A removed [project].dir key makes the Booley Directory lookup raise BooleyLayoutError.
+        ([], b'[project]\ndir = "state"\n', r"\[project\]\.dir"),
     ],
-    ids=["git", "booley", "unmarked", "retired"],
+    ids=["git", "booley", "unmarked", "project-dir"],
 )
 def test_grant_requires_a_project_marker(
     tmp_path: Path,

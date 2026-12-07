@@ -1,4 +1,4 @@
-"""``booley`` refuses a ``booley.toml`` that still sets retired config (ADR 0087, Goal Mode)."""
+"""``booley`` refuses a ``booley.toml`` that still sets retired ``[jobs]`` keys (ADR 0087)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from tests.subprocess_budget import run_bounded_child
 
 PROJECT = '[project]\nname = "unit"\n'
 JOBS = PROJECT + '\n[jobs]\nmax_heavy = 2\nheavy_memory = "8g"\n'
-GOALS = PROJECT + "\n[goals]\nquiet_after = 60\n"
 
 
 def _project(root: Path, toml: str = JOBS) -> Path:
@@ -49,9 +48,8 @@ def _run(root: Path, monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str |
             PROJECT + "\n[jobs]\nmax_light = 2\n",
             ["max_light (line 5: Specialists and the Mutation Flow are admitted by memory)"],
         ),
-        (GOALS, ["[goals] section (line 4)", "delete the [goals] tables (lines 4-5)"]),
     ],
-    ids=["heavy-slots", "queue_max", "max_light", "goals"],
+    ids=["heavy-slots", "queue_max", "max_light"],
 )
 def test_project_commands_refuse_retired_config(
     toml: str,
@@ -68,11 +66,8 @@ def test_project_commands_refuse_retired_config(
             assert reason in err, argv
 
 
-@pytest.mark.parametrize("toml", [JOBS, GOALS], ids=["jobs", "goals"])
-def test_the_heal_route_is_not_refused(
-    toml: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = _project(tmp_path / "proj", toml)
+def test_the_heal_route_is_not_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = _project(tmp_path / "proj", JOBS)
     place(monkeypatch, RuntimeLocation.HOST)
     calls = record_dispatch(monkeypatch, "doctor", "upgrade", "session")
     for argv in (("doctor",), ("upgrade", "status", "--json"), ("session", "enter", "--", "true")):

@@ -92,8 +92,7 @@ _IMPLICIT_TARGET = "default"
 _BUILD_DIR_NAMES = frozenset({"build", "_build", ".runtime"})
 
 # The Booley Directory (``.booley``). It holds linked git worktrees
-# (``.booley/t3-worktrees/``, ``.booley/worktrees/<name>``, and leftover
-# ``.booley/.baseline-wt-*`` checkouts from older releases) — each a full clone
+# (``.booley/t3-worktrees/`` and ``.booley/worktrees/<name>``) — each a full clone
 # carrying a COPY of the project's ``.core`` files with the same VLNV. A stale copy left
 # there shadows the core at the Project Root in FuseSoC's recursive ``--cores-root`` scan
 # (silently building the worktree's RTL, not ``/work``'s) and collapses under
@@ -211,9 +210,8 @@ def discover_cores(project_root: Path | str) -> list[Path]:
     are skipped — a ``.core`` copied there by a prior resolution is an
     artifact, not a source.
     The rest of the Booley Directory (:data:`_STATE_DIR_NAME`) is skipped:
-    linked git worktrees (and leftover ``.baseline-wt-*`` checkouts from older
-    releases) carry stale VLNV-colliding copies of the project's cores that
-    must never shadow the authored source. Directories
+    linked git worktrees carry stale VLNV-colliding copies of the project's
+    cores that must never shadow the authored source. Directories
     carrying a ``FUSESOC_IGNORE`` marker file are skipped as well, mirroring
     FuseSoC's own library-scanner convention, so vendored third-party cores
     (with their unresolvable deps and colliding Target names) stay out of the

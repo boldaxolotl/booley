@@ -1124,6 +1124,8 @@ def _mutant_keys(result: EndpointOutcome) -> list[tuple[Any, ...]]:
 
 
 def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
+    from booley.flows.mutation import workspace
+
     _prepare_scope_files(tmp_path, [_SCOPE])
     digest = "sha256:" + hashlib.sha256((tmp_path / _SCOPE).read_bytes()).hexdigest()
     lock_dir = tmp_path / "logs" / ".runtime" / "mutation_tester" / "lock"
@@ -1158,7 +1160,8 @@ def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
     assert {row["category"] for row in result.detail["classified"]} <= _GENERATOR_OPERATORS
-    assert not lock_dir.parent.exists()  # the retired Specialist's scratch tree is deleted
+    assert lock_dir.parent.exists()  # leftover pre-0.5 scratch tree is ignored, not deleted
+    assert not hasattr(workspace, "legacy_runtime_dir")
 
 
 def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
