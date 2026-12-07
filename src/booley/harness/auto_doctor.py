@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
-from booley.core.booley_dir import resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.timefmt import format_duration
 from booley.runtime import health
 
@@ -87,7 +87,7 @@ def run_if_due(
 ) -> dict[str, Any] | None:
     """Run one automatic Doctor attempt when stale; never raises."""
     try:
-        booley_dir = resolve_common_booley_dir(project_root)
+        booley_dir = BooleyPaths.from_ambient(project_root).common_dir
         lock_path = health.state_dir(booley_dir) / _RUN_LOCK_NAME
         with health.try_state_lock(lock_path) as acquired:
             if not acquired:

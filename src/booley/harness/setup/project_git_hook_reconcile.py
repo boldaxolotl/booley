@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.harness.setup.common import (
     InitContext,
     WriteOutcome,
@@ -166,7 +166,7 @@ def _locations(ctx: InitContext) -> _Locations | None:
         skip("Project Root is not a git repo — Project Git policy skipped")
         ctx.record("project_git_hooks", "skip", "not a git repo")
         return None
-    booley_dir = resolve_booley_dir(ctx.project_root)
+    booley_dir = BooleyPaths.from_ambient(ctx.project_root).checkout_dir
     managed_dir = booley_dir / ".managed"
     return _Locations(
         booley_dir, managed_dir / BUNDLE_NAME, (ctx.project_root / result.stdout.strip()).resolve()

@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir import BOOLEY_DIR_NAME, resolve_checkout_booley_dir
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 
 MARKER = ".booley-setup-run"
 
@@ -41,7 +41,7 @@ def _locate(project_root: Path, run_id: str) -> tuple[Path, Path]:
         raise CleanupRefusedError("run_id must be one safe ASCII path component")
     root = project_root.resolve()
     try:
-        selected = resolve_checkout_booley_dir(root)
+        selected = BooleyPaths.for_checkout(root).checkout_dir
         booley_dir = root / BOOLEY_DIR_NAME
     except (OSError, RuntimeError, ValueError) as exc:
         raise CleanupRefusedError(f"cannot resolve the Booley Directory: {exc}") from exc

@@ -60,8 +60,9 @@ from typing import IO, cast
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.project_config import configured_project_name
 from booley.core import atomic_files
-from booley.core.booley_dir import resolve_booley_dir, runtime_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import require_dict, require_int, require_str
+from booley.core.directories import make_directories
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
     DASHBOARD_PORT,
@@ -281,7 +282,9 @@ def ensure_dashboard_server(project_root: Path) -> str:
     if _port_is_serving(DASHBOARD_PORT):
         return "running"
     try:
-        log_path = runtime_dir(project_root) / "dashboard.log"
+        runtime = BooleyPaths.from_ambient(project_root).checkout_runtime_dir
+        make_directories(runtime)
+        log_path = runtime / "dashboard.log"
         with log_path.open("ab") as log:
             return _start_detached(
                 [sys.executable, "-m", "booley.harness.booley", "dashboard"],
@@ -548,8 +551,10 @@ def link_t3_preview_browser(base: Path) -> None:
 def _serve_t3(project_root: Path, base: str) -> str:
     """Start ``t3 serve`` detached and register the Project; never raises."""
     try:
-        runtime = runtime_dir(project_root)
-        title = configured_project_name(resolve_booley_dir(project_root))
+        paths = BooleyPaths.from_ambient(project_root)
+        runtime = paths.checkout_runtime_dir
+        make_directories(runtime)
+        title = configured_project_name(paths.checkout_dir)
         # stdout carries T3 Code's startup pairing token, so it goes to no log.
         with (runtime / "t3-serve.log").open("ab") as log:
             started = _start_detached(

@@ -86,12 +86,12 @@ def standalone_transcript_dir(booley_dir: Path, run_id: str) -> Path:
 
 def checkout_report_root(project_root: Path) -> str | None:
     """The Project's resolved checkout Booley Directory, where this run's reports land."""
-    from booley.core.booley_dir import resolve_checkout_booley_dir
+    from booley.core.booley_dir import BooleyPaths
 
     try:
         # Resolved like the common directory the Dashboard scans from so a symlinked
         # workspace matches its canonical scan root.
-        return str(resolve_checkout_booley_dir(project_root).resolve())
+        return str(BooleyPaths.for_checkout(project_root).checkout_dir.resolve())
     except (OSError, ValueError, RuntimeError):
         return None
 
@@ -145,14 +145,14 @@ class StandaloneJob:
         the first two do not count: the Job is its own, and :meth:`discard` restores the
         caller's ``BOOLEY_RUN_ID``.
         """
-        from booley.core.booley_dir import resolve_common_booley_dir
+        from booley.core.booley_dir import BooleyPaths
 
         inherited = os.environ.get(RUN_ID_ENV)
         nested = os.environ.get(INVOCATION_ORIGIN_ENV) == "transport" or bool(inherited)
         if nested and not own_run:
             return None
         try:
-            booley_dir = resolve_common_booley_dir(project_root)
+            booley_dir = BooleyPaths.from_ambient(project_root).common_dir
         except (OSError, ValueError, RuntimeError):
             return None
         started_at = utc_now_rfc3339()

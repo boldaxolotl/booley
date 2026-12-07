@@ -7,7 +7,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_dict
 
 SANDBOX_IMAGE = "booley-sandbox"
@@ -28,7 +28,7 @@ def project_image_name_for_identity(identity: str) -> str:
 def project_sandbox_image(project_root: Path) -> str:
     """Return the validated Project-selected Sandbox Image or the default."""
     try:
-        booley_dir = resolve_checkout_booley_dir(project_root)
+        booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
     except FileNotFoundError:
         return project_image_name(project_root)
     toml_path = booley_dir / "booley.toml"

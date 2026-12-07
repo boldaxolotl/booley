@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from booley.core.booley_dir import resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import resolve_toml
 
 TABLE_HEADER = re.compile(r"^\s*\[\[?\s*([^\[\]]*?)\s*\]\]?\s*(?:#.*)?$")
@@ -64,7 +64,7 @@ def refuse_retired_config(project_root: Path | None) -> None:
     from booley.config.jobs import retired_jobs_keys, retired_jobs_keys_message
 
     try:
-        path = resolve_toml(resolve_common_booley_dir(project_root))
+        path = resolve_toml(BooleyPaths.from_ambient(project_root).common_dir)
     except (FileNotFoundError, ValueError, RuntimeError):
         return
     found = retired_jobs_keys(path)
