@@ -759,11 +759,6 @@ def test_bwave_definition_states_the_investigation_contract():
         assert phrase in description
 
 
-# ---------------------------------------------------------------------------
-# booley_status, health warnings, booley_sleep, booley_targets
-# ---------------------------------------------------------------------------
-
-
 class TestBooleyStatus:
     def test_status_mcp_tool_list_entry_is_appended(self, monkeypatch):
         # Empties the B-Wave list so the listing shows only meta tools and Flows;
@@ -843,52 +838,6 @@ class TestBooleyStatus:
         assert "Branch: unknown\nCheckout: unknown\n" in server._format_status_card([], None)
 
 
-class TestBooleySleep:
-    def test_hidden_by_default(self, monkeypatch):
-        monkeypatch.delenv("BOOLEY_MCP_DEBUG_TOOLS", raising=False)
-
-        assert not catalog.Exposure.from_mapping(os.environ).debug
-
-    def test_falsey_flag_values_stay_hidden(self, monkeypatch):
-        for raw in ("", "0", "false", "no", " FALSE "):
-            monkeypatch.setenv("BOOLEY_MCP_DEBUG_TOOLS", raw)
-            assert not catalog.Exposure.from_mapping(os.environ).debug
-
-    def test_allowlists_do_not_filter_it(self, monkeypatch):
-        monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
-        monkeypatch.setenv("BOOLEY_MCP_DEBUG_TOOLS", "1")
-        monkeypatch.setenv("BOOLEY_MCP_TOOLS", "lint")
-
-        mcp_tools = catalog.visible_definitions(catalog.Exposure.from_mapping(os.environ), [])
-
-        assert "booley_sleep" in [mcp_tool["name"] for mcp_tool in mcp_tools]
-
-    def test_list_entry_appended_when_enabled(self, monkeypatch):
-        # Empties the B-Wave list so the listing shows only meta tools and Flows;
-        # the list is module data with no public setter or environment switch.
-        monkeypatch.setattr(catalog, "BWAVE_MCP_TOOLS", [])
-        monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
-        monkeypatch.delenv("BOOLEY_MCP_TOOLS", raising=False)
-        monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-        monkeypatch.setenv("BOOLEY_MCP_DEBUG_TOOLS", "1")
-
-        mcp_tools = catalog.visible_definitions(
-            catalog.Exposure.from_mapping(os.environ),
-            [{"name": "sim", "description": "Run simulation", "schema": {"type": "object"}}],
-        )
-
-        assert [mcp_tool["name"] for mcp_tool in mcp_tools] == [
-            "booley_cancel",
-            "booley_measure",
-            "booley_poll",
-            "booley_report",
-            "booley_sleep",
-            "booley_status",
-            "booley_targets",
-            "sim",
-        ]
-
-
 @pytest.mark.parametrize(
     ("tool", "answer", "exit_code"),
     [("bwave", (0, "ok", "", False), 0), ("lint", (2, "", "boom", False), 2)],
@@ -931,21 +880,6 @@ def test_health_warning_rejects_invalid_content_shape():
 
     with pytest.raises(TypeError, match="content that is not a list"):
         server._prepend_health_block(object(), block)
-
-
-_SLEEPS = {
-    "nan-rejected": ({"seconds": float("nan")}, "Provide 'seconds' as a non-negative number."),
-    "zero-completes": ({"seconds": 0}, "SLEEP_COMPLETE: requested=0.0s"),
-}
-
-
-@pytest.mark.parametrize(("arguments", "start"), _SLEEPS.values(), ids=list(_SLEEPS))
-def test_sleep_tool(monkeypatch, tmp_path, arguments, start):
-    app = fake.application(monkeypatch, tmp_path)
-
-    payload = fake.call(app, "booley_sleep", arguments)
-
-    assert payload.content[0].text.startswith(start)
 
 
 class TestBooleyTargets:

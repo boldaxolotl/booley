@@ -33,7 +33,6 @@ import tomllib
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -63,7 +62,6 @@ from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME, Booley
 from booley.core.boundary import BoundaryError, require_finite_number
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.sandbox_layout import canonical_project_alias_path
-from booley.core.timefmt import format_human_datetime
 from booley.mcp import (
     call_context,
     caller_checkout,
@@ -1059,68 +1057,6 @@ async def _dispatch_poll_impl(
     return _render_job_poll(state, jobs, caller)
 
 
-async def _dispatch_sleep(arguments: dict[str, Any]) -> list[TextContent]:
-    """Handle the diagnostic sleep MCP tool: hold the call open, then report timing.
-
-    Sleeps in short ticks and logs each one, so when the client kills the call
-    before it returns, the server log still shows exactly how far the call got
-    — that log line IS the measurement. A cancelled handler (client disconnect
-    on the streamable-HTTP transport) is logged with its elapsed time and
-    re-raised.
-    """
-    raw = arguments.get("seconds")
-    try:
-        parsed = require_finite_number(raw, field="seconds")
-    except BoundaryError:
-        parsed = -1.0  # any negative sentinel trips the "non-negative" check below
-    if parsed < 0:
-        return [TextContent(type="text", text="Provide 'seconds' as a non-negative number.")]
-    requested = min(parsed, 86400.0)
-    started_wall = datetime.now(UTC)
-    started = time.monotonic()
-    deadline = started + requested
-    logger.info(
-        "booley_sleep: holding call open for %.1fs (started %s, pid %d)",
-        requested,
-        format_human_datetime(started_wall, seconds=True),
-        os.getpid(),
-    )
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            await asyncio.sleep(min(10.0, remaining))
-            logger.info(
-                "booley_sleep: still holding, %.1fs elapsed of %.1fs",
-                time.monotonic() - started,
-                requested,
-            )
-    except asyncio.CancelledError:
-        logger.warning(
-            "booley_sleep: CANCELLED after %.1fs of %.1fs — the client "
-            "killed the call at this point",
-            time.monotonic() - started,
-            requested,
-        )
-        raise
-    elapsed = time.monotonic() - started
-    logger.info("booley_sleep: completed after %.1fs", elapsed)
-    return [
-        TextContent(
-            type="text",
-            text=(
-                f"SLEEP_COMPLETE: requested={requested:.1f}s "
-                f"elapsed={elapsed:.1f}s "
-                f"started={format_human_datetime(started_wall, seconds=True)} "
-                f"finished={format_human_datetime(datetime.now(UTC), seconds=True)} "
-                f"pid={os.getpid()}. If you are reading this, the call survived "
-                f"the client's MCP-tool-call cap at this duration."
-            ),
-        )
-    ]
-
-
 async def _dispatch_cancel_impl(arguments: dict[str, Any], jobs: _JobManager) -> list[TextContent]:
     """Handle the synthetic cancel MCP tool for queued and running jobs."""
     raw = arguments.get("run_id")
@@ -1468,10 +1404,10 @@ async def _dispatch_special_mcp_tool(
     request_context: McpRequestContext | None = None,
     caller: Caller | None = None,
 ) -> McpToolContent | McpInputRequired | None:
-    """Route the fixed, always-nameable meta MCP tools (status/report/poll/cancel/sleep).
+    """Route the catalog's synthetic MCP tools according to current exposure.
 
-    Returns ``None`` when *name* isn't one of these — the caller falls through
-    to Booley/B-Wave MCP-tool dispatch.
+    Returns ``None`` when *name* isn't one of these or is hidden — the caller
+    falls through to Booley/B-Wave MCP-tool dispatch.
     """
     # The synchronous meta MCP tools share one shape (visibility gate + handler);
     # a hidden-but-named MCP tool falls through to None like an unknown name.
@@ -1501,8 +1437,6 @@ async def _dispatch_special_mcp_tool(
         return await _dispatch_poll(arguments, jobs, caller)
     if name in _COMMAND_TOOLS or name == catalog.CANCEL_MCP_TOOL_NAME:
         return await _dispatch_command_or_cancel(name, arguments, jobs, caller)
-    if name == catalog.SLEEP_MCP_TOOL_NAME and _exposure().debug:
-        return await _dispatch_sleep(arguments)
     return None
 
 
