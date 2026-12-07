@@ -528,7 +528,8 @@ class JobLifecycle:
             run_id, wait_seconds, self.wait, self._repository, self._is_alive, disk_tick=disk_tick
         )
         if state.record is None and run_id in self._submitted:
-            return replace(state, record=self._submitted[run_id])
+            record = self._submitted[run_id]
+            return replace(state, phase=self._repository.phase_for_record(record), record=record)
         return state
 
     async def poll(
