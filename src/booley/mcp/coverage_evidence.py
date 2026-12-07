@@ -48,6 +48,8 @@ def query_active_coverage_evidence(value: Mapping[str, object]) -> dict[str, obj
             _TERMINAL_ERROR = None
         result = _ACTIVE_SESSION[1].query(value)
     except (OSError, ValueError) as exc:
+        if _ACTIVE_SESSION is not None and _ACTIVE_SESSION[0] == key:
+            _ACTIVE_SESSION[1].close()
         _TERMINAL_ERROR = (key, str(exc))
         _write_terminal_audit(key, audit_path, str(exc))
         raise

@@ -1389,7 +1389,12 @@ def _dispatch_coverage_evidence(arguments: dict[str, Any]) -> McpToolContent:
         result = query_active_coverage_evidence(arguments)
     except (OSError, ValueError) as exc:
         result = {"error": "coverage_evidence_rejected", "message": str(exc)}
-    return [TextContent(type="text", text=json.dumps(result, sort_keys=True))]
+    return [
+        TextContent(
+            type="text",
+            text=json.dumps(result, ensure_ascii=True, separators=(",", ":"), sort_keys=True),
+        )
+    ]
 
 
 async def _dispatch_command_job(

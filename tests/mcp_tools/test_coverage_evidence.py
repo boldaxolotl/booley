@@ -798,13 +798,8 @@ def test_session_queries_through_bounded_point_query_and_closes():
     assert decode_coverage_evidence_audit(scope).analysis_scope["total_points"] == 1
 
 
-def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
-    tmp_path, monkeypatch, fresh_evidence_session
-):
-    from booley.mcp import coverage_evidence as mcp_coverage_evidence
-
-    record_path = source_project(tmp_path, TEN_LINE_RTL)
-    events, counter, inflate = [], 0, False
+def _make_tracked_open(events: list[tuple[str, int]], inflate: list[bool]):
+    counter = 0
 
     def tracked_open(path):
         nonlocal counter
@@ -812,7 +807,7 @@ def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
         query_id = counter
         events.append(("open", query_id))
         inner = open_coverage_point_query(path)
-        spy = _SpyPointQuery(inner, total_points_override=MAX_POINTS + 1 if inflate else None)
+        spy = _SpyPointQuery(inner, total_points_override=MAX_POINTS + 1 if inflate[0] else None)
         orig_close = spy.close
 
         def record_close():
@@ -822,8 +817,21 @@ def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
         spy.close = record_close
         return spy
 
+    return tracked_open
+
+
+def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
+    tmp_path, monkeypatch, fresh_evidence_session
+):
+    from booley.mcp import coverage_evidence as mcp_coverage_evidence
+
+    record_path = source_project(tmp_path, TEN_LINE_RTL)
+    events: list[tuple[str, int]] = []
+    inflate = [False]
     # Wraps open_coverage_point_query to observe handle open/close ordering across key switches.
-    monkeypatch.setattr(mcp_coverage_evidence, "open_coverage_point_query", tracked_open)
+    monkeypatch.setattr(
+        mcp_coverage_evidence, "open_coverage_point_query", _make_tracked_open(events, inflate)
+    )
     monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(record_path))
     monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
     monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(tmp_path / "audit1.json"))
@@ -834,7 +842,7 @@ def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
     mcp_coverage_evidence.query_active_coverage_evidence({"view": "overview"})
     assert events == [("open", 1), ("close", 1), ("open", 2)]
 
-    inflate = True
+    inflate[0] = True
     monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(tmp_path / "audit3.json"))
     with pytest.raises(CoverageEvidenceError, match="session limit"):
         mcp_coverage_evidence.query_active_coverage_evidence({"view": "overview"})
@@ -847,7 +855,7 @@ def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
         ("close", 3),
     ]
 
-    inflate = False
+    inflate[0] = False
     bad_snapshot = tmp_path / "bad-snapshot.json"
     bad_snapshot.write_text("{not json", encoding="utf-8")
     monkeypatch.setenv("BOOLEY_COVERAGE_SOURCE_SNAPSHOT", str(bad_snapshot))
@@ -855,6 +863,63 @@ def test_bound_tool_closes_queries_on_setup_error_and_key_switch(
     with pytest.raises(ValueError):
         mcp_coverage_evidence.query_active_coverage_evidence({"view": "overview"})
     assert events[-2:] == [("open", 4), ("close", 4)]
+
+    monkeypatch.delenv("BOOLEY_COVERAGE_SOURCE_SNAPSHOT")
+    audit5 = tmp_path / "audit5.json"
+    monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(audit5))
+    mcp_coverage_evidence.query_active_coverage_evidence({"view": "overview"})
+    with pytest.raises(CoverageEvidenceError, match="view must be overview"):
+        mcp_coverage_evidence.query_active_coverage_evidence({"view": "bad"})
+    assert events[-2:] == [("open", 5), ("close", 5)]
+    terminal_audit = json.loads(audit5.read_text(encoding="utf-8"))
+    assert terminal_audit["total_points"] == 1
+    assert "view must be overview" in terminal_audit["terminal_error"]
+
+
+def test_mcp_dispatch_points_page_stays_within_response_budget(
+    tmp_path, monkeypatch, fresh_evidence_session
+):
+    from booley.flows.sim.coverage_record import encode_coverage_point, encode_coverage_point_id
+    from booley.flows.sim.coverage_record_store import (
+        load_coverage_record,
+        publish_coverage_record,
+    )
+    from booley.mcp.server import _dispatch_coverage_evidence
+
+    record_path = source_project(tmp_path, TEN_LINE_RTL)
+    base_record = load_coverage_record(record_path).coverage_record
+    base_point = base_record.points[0]
+    base_identity_doc = encode_coverage_point(base_point)["identity"]
+    assert isinstance(base_identity_doc, dict)
+    padded_key = "k" * 200
+    points = []
+    for index in range(100):
+        collector = {**base_point.identity.collector, "native_key": f"{padded_key}-{index:03d}"}
+        identity = replace(base_point.identity, collector=freeze_coverage_mapping(collector))
+        point_id = encode_coverage_point_id({**base_identity_doc, "collector": collector})
+        points.append(replace(base_point, id=point_id, identity=identity))
+    rollups = tuple(
+        replace(rollup, total_points=100, eligible_points=100, covered_points=100)
+        for rollup in base_record.rollups
+    )
+    record = replace(base_record, points=tuple(points), rollups=rollups)
+    target_dir = record_path.parent
+    record_path.unlink()
+    (target_dir / "coverage-points.jsonl.gz").unlink()
+    record_path = publish_coverage_record(target_dir, record).coverage_record
+    audit_path = tmp_path / "audit.json"
+    monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(record_path))
+    monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
+    monkeypatch.setenv("BOOLEY_COVERAGE_AUDIT", str(audit_path))
+
+    content = _dispatch_coverage_evidence({"view": "points", "limit": 100})
+    wire_bytes = len(content[0].text.encode("utf-8"))
+    parsed = json.loads(content[0].text)
+    audit = json.loads(audit_path.read_text(encoding="utf-8"))
+    assert len(parsed["points"]) == 100
+    assert len(json.dumps(parsed, sort_keys=True).encode("utf-8")) > MAX_RESPONSE_BYTES
+    assert wire_bytes <= MAX_RESPONSE_BYTES
+    assert wire_bytes == audit["evidence_bytes_delivered"]
 
 
 def test_source_closure_helpers_accept_metadata_without_points(tmp_path):
