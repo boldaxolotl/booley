@@ -382,13 +382,7 @@ class TestGhostReaping:
         # Ancestry holds for every case but the owner that is no descendant.
         verified_inheritance(monkeypatch, world, set() if case == "non-ancestor" else {(100, 50)})
         if case == "project-unresolvable":
-            # No file-level setup makes project resolution fail; the patch is the only route.
-
-            def fail_project_resolution(_start=None, *, cache_result=True):
-                del cache_result
-                raise RuntimeError("project unavailable")
-
-            monkeypatch.setattr(runtime_booley_dir, "resolve_booley_dir", fail_project_resolution)
+            monkeypatch.chdir(tmp_path)
         cancellations: list[str] = []
         store = make_store(
             root,
@@ -751,13 +745,19 @@ class TestSlotsDir:
     this path, so "deduping" the two would have gone green."""
 
     def test_is_project_scoped_and_dotless(self, tmp_path, monkeypatch):
-        from booley.core.booley_dir import reset_cache
+        from booley.core.booley_dir import reset_cache, resolve_booley_dir
 
         monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
-        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
+        unrelated = tmp_path / "unrelated"
+        target = tmp_path / "target"
+        unrelated.mkdir()
+        target.mkdir()
         reset_cache()
         try:
-            assert job_slots.slots_dir() == tmp_path / "runtime" / "jobs" / "slots"
+            monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
+            resolve_booley_dir()
+            monkeypatch.setenv("BOOLEY_DIR", str(target))
+            assert job_slots.slots_dir() == target / "runtime" / "jobs" / "slots"
         finally:
             reset_cache()
 
