@@ -2861,7 +2861,9 @@ class TestWorktreePortability:
         _register_worktree(outer, administration, absolute=row == "absolute")
         if row == "unreadable":
             (outer / ".git").write_text("", encoding="utf-8")
-            monkeypatch.setattr(readiness, "resolve_checkout_booley_dir", _raise_file_not_found)
+            monkeypatch.setattr(
+                readiness.BooleyPaths, "for_checkout", classmethod(_raise_file_not_found)
+            )
         if row in ("worktree-config", "config-unreadable"):
             _git_file_config(
                 administration / "config.worktree",
