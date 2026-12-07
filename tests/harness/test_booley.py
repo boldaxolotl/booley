@@ -81,6 +81,14 @@ def _parse_argv(monkeypatch, *argv):
         (["bootstrap"], {"egress": None}),
         (["bootstrap", "--egress", "unproxied"], {"egress": "unproxied"}),
         (["bootstrap", "--check-only", "--egress", "proxy"], {"egress": "proxy"}),
+        pytest.param(
+            ["bootstrap"], {"source_checkout": None}, id="bootstrap-source-checkout-default"
+        ),
+        pytest.param(
+            ["bootstrap", "--source-checkout", "candidate-src"],
+            {"source_checkout": Path("candidate-src")},
+            id="bootstrap-source-checkout-path",
+        ),
     ],
 )
 def test_parser_reads_command_flags(argv, expected, monkeypatch):
@@ -124,6 +132,11 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
         (["bootstrap", "--check-only", "--force"], "not allowed with argument"),
         (["bootstrap", "--with-qa-skills", "--without-qa-skills"], "not allowed with argument"),
         (["bootstrap", "--egress", "open"], "invalid choice"),
+        pytest.param(
+            ["bootstrap", "--source-checkout", ""],
+            "source-checkout path must not be empty",
+            id="bootstrap-source-checkout-empty",
+        ),
         *(
             ([removed], "invalid choice")
             for removed in ["mcp-tool", "link-guidance", "tool", "chat"]

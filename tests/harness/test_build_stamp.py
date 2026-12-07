@@ -680,6 +680,8 @@ def test_runtime_image_stamp_has_actionable_recovery(repo, monkeypatch, official
         pytest.fail("runtime-image wheel cannot supply development context")
     message = str(caught.value)
     assert "runtime-image-style" in message
+    assert "--source-checkout" in message
+    assert "BOOLEY_SOURCE_CHECKOUT" in message
     assert "write_build_stamp(root, profile=BuildProfile.DEVELOPMENT_WHEEL)" in message
     assert "python3 -P -m build --wheel" in message
     assert "python3 -P .github/scripts/build_development_wheel.py" in message
@@ -703,3 +705,176 @@ def test_invalid_or_official_context_has_no_runtime_recovery(
         extracted_development_context(),
     ):
         pytest.fail("invalid provenance must fail closed")
+
+
+def _prepare_candidate_checkout(repo: Path, installed: Path) -> tuple[str, str]:
+    """Turn *repo* into a clean Booley checkout and install its runtime-image stamp."""
+    (repo / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
+    (repo / "src" / "booley" / "__init__.py").write_bytes(b'__version__ = "0.2.6"\n')
+    (repo / "VERSION").write_bytes(b"0.2.6\n")
+    (repo / ".gitignore").write_bytes(
+        b"src/booley/_build_commit.py\n"
+        b"src/booley/data/docs/\n"
+        b"src/booley/data/refs/CHANGELOG.md\n"
+        b"src/booley/data/development-build-context.tar.gz\n"
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "booley marker")
+    commit = write_build_stamp(repo, profile=BuildProfile.RUNTIME_IMAGE)
+    installed.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(stamp_path(repo), installed / "_build_commit.py")
+    stamp_path(repo).unlink()
+    expected_payload = resolve_payload_fingerprint(repo)
+    assert expected_payload is not None
+    return commit, expected_payload
+
+
+def _replace_stamp_line(stamp_file: Path, prefix: str, replacement: str) -> None:
+    lines = stamp_file.read_text(encoding="utf-8").splitlines()
+    updated = [replacement if line.startswith(prefix) else line for line in lines]
+    stamp_file.write_bytes(("\n".join(updated) + "\n").encode("utf-8"))
+
+
+def _make_clean_decoy_repo(path: Path) -> Path:
+    path.mkdir(parents=True)
+    _git(path.parent, "init", path.name)
+    _git(path, "config", "user.email", "t@example.com")
+    _git(path, "config", "user.name", "T")
+    (path / "file.txt").write_bytes(b"decoy\n")
+    _git(path, "add", ".")
+    _git(path, "commit", "-m", "decoy")
+    return path
+
+
+def _mutate_stamp_case(case: str, repo: Path, installed: Path) -> tuple[Path, str]:
+    stamp = installed / "_build_commit.py"
+    if case == "wrong-commit":
+        _replace_stamp_line(stamp, "COMMIT = ", 'COMMIT = "0000000"')
+        return repo, "commit"
+    if case == "wrong-fingerprint":
+        _replace_stamp_line(stamp, "PAYLOAD_FINGERPRINT = ", f'PAYLOAD_FINGERPRINT = "{"0" * 64}"')
+        return repo, "fingerprint"
+    if case == "dirty-stamp":
+        _replace_stamp_line(stamp, "COMMIT = ", 'COMMIT = "abcdef1+dirty"')
+        return repo, "dirty"
+    assert case == "missing-stamp"
+    stamp.unlink()
+    return repo, "stamp"
+
+
+def _mutate_dirty_or_symlink_case(
+    case: str, repo: Path, installed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, str]:
+    if case == "unstaged-dirty":
+        (repo / "README").write_bytes(b"modified\n")
+    elif case == "staged-dirty":
+        (repo / "README").write_bytes(b"staged\n")
+        _git(repo, "add", "README")
+    elif case in {"untracked-file", "untracked-config-no"}:
+        if case == "untracked-config-no":
+            _git(repo, "config", "status.showUntrackedFiles", "no")
+        (repo / "stray.txt").write_bytes(b"untracked\n")
+    elif case == "ambient-git-env-decoy":
+        decoy = _make_clean_decoy_repo(tmp_path / "decoy")
+        (repo / "README").write_bytes(b"dirty\n")
+        monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(decoy))
+        monkeypatch.setenv("GIT_INDEX_FILE", str(decoy / ".git" / "index"))
+    else:
+        assert case == "tracked-symlink"
+        _git(repo, "config", "core.symlinks", "false")
+        (repo / "link.txt").write_bytes(b"README")
+        blob = run_bounded_child(
+            ["git", "-C", str(repo), "hash-object", "-w", "link.txt"], check=True
+        ).stdout.strip()
+        _git(repo, "update-index", "--add", "--cacheinfo", f"120000,{blob},link.txt")
+        _git(repo, "commit", "-m", "tracked symlink")
+        write_build_stamp(repo, profile=BuildProfile.RUNTIME_IMAGE)
+        shutil.copyfile(stamp_path(repo), installed / "_build_commit.py")
+        stamp_path(repo).unlink()
+        return repo, r"unsafe|symlink|member"
+    return repo, r"dirty|uncommitted|clean"
+
+
+def _mutate_invalid_checkout(
+    case: str, repo: Path, installed: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, str]:
+    """Mutate *repo* or *installed* for one fail-closed case; return (target, error match)."""
+    if case == "missing-path":
+        return tmp_path / "does-not-exist", "directory"
+    if case == "non-checkout-dir":
+        return _make_clean_decoy_repo(tmp_path / "other"), "Booley source checkout"
+    if case == "non-git-dir":
+        plain = tmp_path / "plain"
+        shutil.copytree(repo, plain, ignore=shutil.ignore_patterns(".git"))
+        return plain, "git"
+    if case == "subdirectory":
+        return repo / "src", r"Booley source checkout|top-level|root"
+    if case in {"wrong-commit", "wrong-fingerprint", "dirty-stamp", "missing-stamp"}:
+        return _mutate_stamp_case(case, repo, installed)
+    return _mutate_dirty_or_symlink_case(case, repo, installed, tmp_path, monkeypatch)
+
+
+class TestVerifiedSourceCheckoutContext:
+    @pytest.mark.parametrize("mode", ["exact-short", "abbreviated-prefix", "ambient-git-env"])
+    def test_clean_matching_checkout_yields_verified_snapshot(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        installed = tmp_path / "installed" / "booley"
+        _commit, expected_payload = _prepare_candidate_checkout(repo, installed)
+        full_head = run_bounded_child(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD"], check=True
+        ).stdout.strip()
+        if mode == "abbreviated-prefix":
+            _replace_stamp_line(
+                installed / "_build_commit.py", "COMMIT = ", f'COMMIT = "{full_head[:7]}"'
+            )
+        elif mode == "ambient-git-env":
+            decoy = _make_clean_decoy_repo(tmp_path / "decoy")
+            monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+            monkeypatch.setenv("GIT_INDEX_FILE", str(decoy / ".git" / "index"))
+        install_package(monkeypatch, installed)
+
+        with build_stamp_module.verified_source_checkout_context(repo) as snapshot:
+            assert snapshot != repo
+            assert resolve_payload_fingerprint(snapshot) == expected_payload
+            assert (
+                stamp_path(snapshot).read_bytes() == (installed / "_build_commit.py").read_bytes()
+            )
+            assert (snapshot / PACKAGED_CHANGELOG).is_file()
+            assert all(_copy_path(snapshot, doc).is_file() for doc in SHIPPED_DOCS)
+            assert not stamp_path(repo).exists()
+        assert not snapshot.exists()
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "missing-path",
+            "non-checkout-dir",
+            "non-git-dir",
+            "subdirectory",
+            "unstaged-dirty",
+            "staged-dirty",
+            "untracked-file",
+            "untracked-config-no",
+            "ambient-git-env-decoy",
+            "tracked-symlink",
+            "wrong-commit",
+            "wrong-fingerprint",
+            "dirty-stamp",
+            "missing-stamp",
+        ],
+    )
+    def test_rejects_invalid_dirty_or_mismatched_checkout(
+        self, repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+    ) -> None:
+        installed = tmp_path / "installed" / "booley"
+        _prepare_candidate_checkout(repo, installed)
+        target, pattern = _mutate_invalid_checkout(case, repo, installed, tmp_path, monkeypatch)
+        install_package(monkeypatch, installed)
+
+        with (
+            pytest.raises(ValueError, match=pattern),
+            build_stamp_module.verified_source_checkout_context(target),
+        ):
+            pytest.fail(f"case {case} must fail closed")
