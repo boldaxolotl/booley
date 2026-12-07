@@ -424,6 +424,7 @@ def test_launcher_resolves_checkout_root_without_bytecode_and_validates_default_
         repo_root, clean, "VERSION", "pyproject.toml", "src/booley", ".github/scripts"
     )
     child_env = os.environ.copy()
+    child_env.pop("PYTHONPATH", None)
     child_env.pop("PYTHONDONTWRITEBYTECODE", None)
     child_env.pop("BOOLEY_AGENT_GIT_WRITE_POLICY", None)
     for extra_flags in ([], ["-P"]):
@@ -445,6 +446,39 @@ def test_launcher_resolves_checkout_root_without_bytecode_and_validates_default_
         assert result.returncode in {0, 1}, result.stderr
         assert not result.stderr
         assert json.loads(result.stdout)["phase"] == "prepare"
+    assert list(clean.rglob("*.pyc")) == []
+    assert list(clean.rglob("__pycache__")) == []
+
+
+@pytest.mark.parametrize(
+    "script_name",
+    [
+        "changed_line_coverage.py",
+        "check_function_length.py",
+        "markdown_line_length.py",
+        "picorv32_demo_contract.py",
+    ],
+)
+def test_relocated_cli_launchers_bootstrap_without_bytecode(
+    tmp_path: Path, script_name: str
+) -> None:
+    """Relocated CI launchers self-bootstrap under -P with scrubbed env and emit no bytecode."""
+    repo_root = Path(__file__).resolve().parents[2]
+    clean = tmp_path / "clean-checkout"
+    copy_source_checkout(
+        repo_root, clean, "VERSION", "pyproject.toml", "src/booley", ".github/scripts"
+    )
+    child_env = os.environ.copy()
+    child_env.pop("PYTHONPATH", None)
+    child_env.pop("PYTHONDONTWRITEBYTECODE", None)
+    result = run_bounded_child(
+        [sys.executable, "-P", str(clean / ".github/scripts" / script_name), "--help"],
+        cwd=clean,
+        env=child_env,
+        timeout=SUBPROCESS_TIMEOUT_S,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr
     assert list(clean.rglob("*.pyc")) == []
     assert list(clean.rglob("__pycache__")) == []
 

@@ -36,7 +36,7 @@ _WRITE_FLAGS = {"--output-dir", "--out-dir", "--report-dir"}
 # dest tokens (a dest containing any of these implies an output location).
 _WRITE_DEST_TOKENS = ("output_dir", "out_dir", "report_dir")
 
-# Known-legitimate exceptions: (relative posix path under src/, arg name). Empty
+# Known-legitimate exceptions: (relative posix path from repo root, arg name). Empty
 # by design — add a pair here only with a comment justifying why cwd is correct.
 _ALLOWLIST: set[tuple[str, str]] = set()
 

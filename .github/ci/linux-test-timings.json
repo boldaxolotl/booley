@@ -380,7 +380,6 @@
     "tests/harness/setup/test_scaffold.py::test_stealth_scaffold_targets_resolve_and_audit_clean": 4.263,
     "tests/harness/test_auto_doctor.py::test_run_if_due_records_a_whole_run_and_reruns_after_a_change[changed-during-run]": 2.397,
     "tests/harness/test_auto_doctor.py::test_run_if_due_records_a_whole_run_and_reruns_after_a_change[quiet]": 1.445,
-    "tests/harness/test_booley.py::test_cheat_lists_custom_endpoints_only_from_a_project[project]": 1.169,
     "tests/harness/test_booley_dir_split_collection.py::test_booley_dir_dependents_pass_without_harness_conftest": 3.814,
     "tests/harness/test_bounded_children_stall.py::test_stalled_harness_git_child_fails_with_elapsed_time_and_partial_output": 10.004,
     "tests/harness/test_bounded_docker_host_calls.py::test_hung_doctor_selftest_kills_the_tree_and_returns_promptly": 3.559,

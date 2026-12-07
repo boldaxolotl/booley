@@ -9,12 +9,13 @@ list can only be updated from one place.
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from pathlib import Path
 from types import ModuleType
 
 from tests.shipped_docs_support import rendered_docs_outside_user_docs
-from tests.source_checkout_support import source_checkout_files
+from tests.source_checkout_support import copy_source_checkout, source_checkout_files
 from tests.subprocess_budget import run_bounded_child
 
 from booley.mcp.registry import discover_mcp_tools
@@ -49,7 +50,7 @@ def test_cheatsheet_blocks_match_registry() -> None:
 
 
 def test_regenerating_a_stale_cheatsheet_restores_both_blocks(tmp_path: Path) -> None:
-    """The documented regeneration command rewrites both blocks in place."""
+    """The documented regeneration command rewrites both blocks in place without bytecode."""
     ref = _reference_module()
     committed = cheatsheet_path().read_text(encoding="utf-8")
     stale = tmp_path / "cheatsheet.md"
@@ -59,12 +60,27 @@ def test_regenerating_a_stale_cheatsheet_restores_both_blocks(tmp_path: Path) ->
         ),
         encoding="utf-8",
     )
+    clean = tmp_path / "clean-checkout"
+    copy_source_checkout(
+        REPO_ROOT, clean, "VERSION", "pyproject.toml", "src/booley", ".github/scripts"
+    )
+    child_env = os.environ.copy()
+    child_env.pop("PYTHONPATH", None)
+    child_env.pop("PYTHONDONTWRITEBYTECODE", None)
     run_bounded_child(
-        [sys.executable, str(_SCRIPTS_DIR / "flow_specialist_reference.py"), str(stale)],
-        cwd=REPO_ROOT,
+        [
+            sys.executable,
+            "-P",
+            str(clean / ".github/scripts/flow_specialist_reference.py"),
+            str(stale),
+        ],
+        cwd=clean,
+        env=child_env,
         check=True,
     )
     assert stale.read_text(encoding="utf-8") == committed
+    assert list(clean.rglob("*.pyc")) == []
+    assert list(clean.rglob("__pycache__")) == []
 
 
 def test_every_endpoint_is_rendered_or_explicitly_excluded() -> None:

@@ -21,7 +21,7 @@ from booley.runtime.images.docker_base_contract import stable_base_inputs
 sys.path.insert(0, str(Path(__file__).parents[2] / ".github/scripts"))
 
 import picorv32_demo_contract as demo_contract_module
-from picorv32_ci_inputs import PICORV32_INPUT_FILES
+from picorv32_ci_inputs import PICORV32_INPUT_FILES, RISCV_IMAGE_FILES
 
 CONTRACT = Path(".github/contracts/picorv32-demo.toml")
 PREPARE_ACTION = Path(".github/actions/prepare-picorv32-demo/action.yml")
@@ -70,12 +70,9 @@ def test_pull_requests_run_demo_for_its_real_inputs() -> None:
     events = _workflow_events()
     paths = set(events["pull_request"]["paths"])
 
-    assert paths >= PICORV32_INPUT_FILES
-    assert paths >= {
-        ".github/scripts/demo_contract_codec.py",
-        ".github/scripts/dockerfile_syntax.py",
-        ".github/scripts/toolchain_provenance.py",
-    }
+    dockerfile_inputs = {p for p in RISCV_IMAGE_FILES if p.endswith("dockerfile_syntax.py")}
+    assert dockerfile_inputs
+    assert paths >= PICORV32_INPUT_FILES | dockerfile_inputs
     retired_prefix = "src/booley/" + "dev_support/"
     assert not any(path.startswith(retired_prefix) for path in paths)
 

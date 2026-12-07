@@ -152,19 +152,15 @@ def _summarize(text: str) -> str:
     return cleaned.replace("|", "\\|")
 
 
-def render_flow_reference(*, project_mcp_tools_dir: Path | None = None) -> str:
+def render_flow_reference() -> str:
     """Render the Booley Flows Markdown block from the MCP endpoint registry.
 
     The table is followed by the common and per-Flow control summaries.
     Purpose cells are always summarized to one line: ``booley cheat`` renders
     for a human, and the full agent-facing description is a paragraph, not a
     table cell. See :func:`_summarize`.
-
-    Args:
-        project_mcp_tools_dir: Optional ``.booley/mcp_tools/`` directory; when
-            given, project-specific Flows are discovered and rendered too.
     """
-    endpoints = discover_mcp_tools(project_mcp_tools_dir=project_mcp_tools_dir)
+    endpoints = discover_mcp_tools()
     flows = sorted(
         (endpoint for endpoint in endpoints if endpoint.kind == "flow"),
         key=lambda t: (_FLOW_DISPLAY_RANK.get(t.name, len(_FLOW_DISPLAY_RANK)), t.name),
@@ -284,15 +280,10 @@ def _render_coverage_analyst_reference() -> list[str]:
     ]
 
 
-def render_specialists_reference(*, project_mcp_tools_dir: Path | None = None) -> str:
+def render_specialists_reference() -> str:
     """Render Specialists as a separate, task-oriented reference."""
     specialists = sorted(
-        (
-            t
-            for t in discover_mcp_tools(project_mcp_tools_dir=project_mcp_tools_dir)
-            if t.kind == "specialist"
-        ),
-        key=lambda t: t.name,
+        (t for t in discover_mcp_tools() if t.kind == "specialist"), key=lambda t: t.name
     )
     lines = [
         "Specialists running in scoped, isolated workspaces:",
