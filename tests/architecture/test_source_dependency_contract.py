@@ -819,11 +819,7 @@ _RETIRED_WORKTREE_RUNTIME_MODULES = (
 )
 _WORKTREES_PREFIX = "booley.runtime.worktrees"
 _WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset(
-    {
-        "runtime/test_worktree_mount_repair.py",
-        "harness/test_worktree_cmd.py",
-        "harness/test_setup_workspace.py",
-    }
+    {"harness/test_worktree_cmd.py", "harness/test_setup_workspace.py"}
 )
 
 

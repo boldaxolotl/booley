@@ -16,15 +16,12 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import posixpath
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.core.sandbox_layout import WORK_DIR
-from booley.runtime.devcontainer import devcontainer_path
 from booley.runtime.git import add_git_excludes
 from booley.runtime.init_plan import (
     InitAction,
@@ -36,7 +33,6 @@ from booley.runtime.init_plan import (
     apply_init_plan,
     plan_init_filesystem,
 )
-from booley.runtime.mount_history import MountHistoryError, recorded_former_mounts
 
 logger = logging.getLogger(__name__)
 
@@ -93,16 +89,6 @@ def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
         raise FileNotFoundError(f"canonical guidance file not found: {canon}")
     portable_target = _portable_target(project_root, canon)
     legacy_digest = hashlib.sha256(canon.read_bytes()).hexdigest()
-    try:
-        former_mounts = recorded_former_mounts(booley_dir, devcontainer_path(project_root))
-    except MountHistoryError as exc:
-        raise OSError(str(exc)) from exc
-    # A release that linked through a Sandbox mount left `../<mount>/AGENTS.md`, in the
-    # native spelling `init_plan` reads back from the link.
-    former_relative = tuple(
-        str(Path(posixpath.relpath(f"{former}/{CANON_NAME}", WORK_DIR)))
-        for former in former_mounts
-    )
     targets = []
     for name in LINK_NAMES:
         link = project_root / name
@@ -114,7 +100,7 @@ def plan_guidance_links(project_root: Path, booley_dir: Path) -> InitPlan:
                 portable_target,
                 reason="point root guidance at the canonical project guidance",
                 recognized_legacy_digests=(legacy_digest,),
-                recognized_legacy_link_targets=(expected_relative, *former_relative),
+                recognized_legacy_link_targets=(expected_relative,),
             )
         )
     return plan_init_filesystem(
