@@ -19,7 +19,7 @@ from booley.flows.fpga import vivado_startup
 from booley.harness import bootstrap, doctor, sandbox, sandbox_stop_warning
 from booley.harness.setup import readiness
 from booley.mcp import server_inspection
-from booley.runtime import host_docker, inspection, platform_paths, session_runtime
+from booley.runtime import _session_ops, host_docker, inspection, platform_paths
 from booley.runtime.images import (
     _capacity,
     build_execution,
@@ -155,7 +155,7 @@ def route_bounded_capture_through_subprocess_run(
 
 def route_session_helpers_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run the session runtime's and ``host_docker``'s timed captures through ``subprocess.run``."""
-    route_bounded_capture_through_subprocess_run(monkeypatch, session_runtime, host_docker)
+    route_bounded_capture_through_subprocess_run(monkeypatch, _session_ops, host_docker)
 
 
 def route_bounded_captures_through_subprocess_run(monkeypatch: pytest.MonkeyPatch) -> None:
