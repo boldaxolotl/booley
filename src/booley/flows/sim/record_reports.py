@@ -33,8 +33,16 @@ def target_report_directory(invocation: Path, selector: str) -> Path:
 
 def write_simulation_record_json(path: Path, document: dict[str, object]) -> None:
     """Publish a complete JSON document, never a partially written report."""
-    text = json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n"
-    atomic_replace_bytes(path, text.encode("utf-8"))
+    text = (
+        json.dumps(
+            document, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        )
+        + "\n"
+    )
+    raw = text.encode("utf-8")
+    if len(raw) > _MAX_PROJECTION_BYTES:
+        raise ValueError(f"Simulation projection exceeds {_MAX_PROJECTION_BYTES} bytes")
+    atomic_replace_bytes(path, raw)
 
 
 def write_compatibility_projection(

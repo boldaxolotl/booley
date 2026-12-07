@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -20,6 +21,9 @@ from .planning import manifest_digest
 from .projection import SIMULATION_CHECKPOINT_SCHEMA, SIMULATION_PROJECTION_SCHEMA
 
 CHECKPOINT_MAX_BYTES = 64 * 1024 * 1024  # 16 MiB manifest + 1,000 results + 4,000 observations
+_MAX_INLINE_EVIDENCE_BYTES = 4 * 1024
+_MAX_INLINE_DIAGNOSTICS_BYTES = 4 * 1024
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +79,29 @@ def _attempt_doc(attempt: SimulationAttempt | Mapping[str, object]) -> dict[str,
     return {k: _thaw(d[k]) for k in (*k1, *k2)}
 
 
+def _bound_result_list(
+    out: dict[str, object], key: str, max_bytes: int, *, drop_kind: str | None = None
+) -> None:
+    items = out.get(key)
+    if not isinstance(items, list) or len(canonical_json_bytes(items)) <= max_bytes:
+        return
+    pool = (
+        [i for i in items if not (isinstance(i, Mapping) and i.get("kind") == drop_kind)]
+        if drop_kind is not None
+        else items
+    )
+    kept: list[object] = []
+    used = 2
+    for item in pool:
+        item_size = len(canonical_json_bytes(item))
+        if used + item_size > max_bytes:
+            break
+        kept.append(item)
+        used += item_size
+    out[key] = kept
+    out[f"{key}_omitted"] = len(items) - len(kept)
+
+
 def _result_doc(result: SimulationResult | Mapping[str, object]) -> dict[str, object]:
     d = result.document if isinstance(result, SimulationResult) else result
     out = cast(dict[str, object], _thaw(d))
@@ -82,6 +109,8 @@ def _result_doc(result: SimulationResult | Mapping[str, object]) -> dict[str, ob
         out.pop(k, None)
     for k in ("work_item_id", "build_result", "bundle_verification", "runtime_inputs"):
         out.pop(k, None)
+    _bound_result_list(out, "evidence", _MAX_INLINE_EVIDENCE_BYTES, drop_kind="declared_output")
+    _bound_result_list(out, "diagnostics", _MAX_INLINE_DIAGNOSTICS_BYTES)
     return out
 
 
@@ -116,9 +145,7 @@ def decode_simulation_checkpoint(document: Mapping[str, object]) -> CheckpointRe
         cp = boundary.require_dict(env.get("checkpoint"), field="checkpoint")
         if cp.get("$schema") != SIMULATION_CHECKPOINT_SCHEMA:
             raise SimulationRecordIntegrityError("unsupported simulation checkpoint schema")
-        complete = env.get("complete")
-        if type(complete) is not bool:
-            raise SimulationRecordIntegrityError("simulation.json complete flag must be a boolean")
+        complete = boundary.require_bool_value(env.get("complete"), field="complete")
         raw_items = boundary.require_list(cp.get("work_items"), field="work_items")
         return CheckpointRecovery(
             rstr(cp.get("simulation_record_id"), field="simulation_record_id"),
@@ -139,14 +166,38 @@ def recover_simulation_checkpoint(path: Path) -> CheckpointRecovery:
     )
 
 
+def _load_checkpoint_envelope(path: Path) -> dict[str, object] | None:
+    if not path.exists():
+        return None
+    try:
+        doc = read_json_object(
+            path, limit=CHECKPOINT_MAX_BYTES, error=SimulationRecordIntegrityError
+        )
+    except SimulationRecordIntegrityError as exc:
+        if not isinstance(exc.__cause__, FileNotFoundError):
+            _LOGGER.warning("Ignoring unreadable simulation.json checkpoint at %s: %s", path, exc)
+        return None
+    return doc if "checkpoint" in doc else None
+
+
 def read_existing_checkpoint_payload(
     path: Path, *, simulation_record_id: str, manifest_sha256: str
 ) -> dict[str, object] | None:
+    doc = _load_checkpoint_envelope(path)
+    if doc is None:
+        return None
     try:
-        rec = recover_simulation_checkpoint(path)
-    except (OSError, SimulationRecordIntegrityError):
+        rec = decode_simulation_checkpoint(doc)
+    except SimulationRecordIntegrityError as exc:
+        _LOGGER.warning("Ignoring invalid simulation.json checkpoint at %s: %s", path, exc)
         return None
     if rec.simulation_record_id != simulation_record_id or rec.manifest_sha256 != manifest_sha256:
+        _LOGGER.warning(
+            "Ignoring mismatched simulation.json checkpoint at %s (record=%s expected=%s)",
+            path,
+            rec.simulation_record_id,
+            simulation_record_id,
+        )
         return None
     return cast(dict[str, object], _thaw(rec.document))
 
@@ -166,9 +217,7 @@ def _reconcile_items(
             e["result"] = _result_doc(r.result)
             changed = True
         elif r.state == "interrupted":
-            act = (
-                e["active_attempt"] if r.active_attempt is None else _attempt_doc(r.active_attempt)
-            )
+            act = None if r.active_attempt is None else _attempt_doc(r.active_attempt)
             if (e["state"], e["attempt_count"], e["active_attempt"]) != ("running", cnt, act):
                 e.update(state="running", attempt_count=cnt, active_attempt=act)
                 changed = True
@@ -202,7 +251,8 @@ class SimulationCheckpointWriter:
         )
         cp = existing if existing is not None else _build_payload(manifest, checkout_root)
         items = cast(list[dict[str, object]], cp["work_items"])
-        needs_sync = existing is None or _reconcile_items(items, recovery_items)
+        reconciled = _reconcile_items(items, recovery_items)
+        needs_sync = existing is None or reconciled
         t = cast(Mapping[str, str], manifest.document["target"])
         ref = build_artifact_reference(
             manifest_path,

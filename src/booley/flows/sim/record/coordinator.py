@@ -472,14 +472,13 @@ class SimulationRecord:
         final = store.scan(manifest)
         return _outcome(store, manifest, summary, final, reference, warnings)
 
-    @contextmanager
-    def _checkpoint_session(
-        self,
+    @staticmethod
+    def _open_checkpoint_writer(
         store: SimulationRecordStore,
         manifest: SimulationRecordManifest,
         recovery: SimulationRecordRecovery,
         project_root: Path,
-    ) -> Iterator[None]:
+    ) -> SimulationCheckpointWriter:
         interrupted = store.interrupted_attempts(recovery)
         items = tuple(
             CheckpointWorkItemRecovery(
@@ -491,13 +490,23 @@ class SimulationRecord:
             )
             for i in recovery.items
         )
-        writer = SimulationCheckpointWriter.open(
+        return SimulationCheckpointWriter.open(
             store.root.parent,
             manifest,
             manifest_path=store.manifest_path,
             checkout_root=project_root,
             recovery_items=items,
         )
+
+    @contextmanager
+    def _checkpoint_session(
+        self,
+        store: SimulationRecordStore,
+        manifest: SimulationRecordManifest,
+        recovery: SimulationRecordRecovery,
+        project_root: Path,
+    ) -> Iterator[None]:
+        writer = self._open_checkpoint_writer(store, manifest, recovery, project_root)
         if writer.needs_sync:
             writer.publish_initial()
         self._checkpoint_writer = writer
@@ -570,7 +579,12 @@ class SimulationRecord:
             manifest,
             cast(tuple[Mapping[str, object], ...], manifest.document["work_items"]),
         )
-        if _continued_manifest(store, request) is not None:
+        if (continued := _continued_manifest(store, request)) is not None:
+            writer = self._open_checkpoint_writer(
+                store, continued, store.scan(continued), request.project_root
+            )
+            if writer.needs_sync:
+                writer.publish_initial()
             if self._manifest_published is not None:
                 self._manifest_published(store.manifest_path)
             return store.manifest_path
