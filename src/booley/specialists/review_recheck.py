@@ -157,10 +157,23 @@ def validate_waivers(recheck: RecheckInput, waivers: Sequence[Sequence[str]]) ->
     return proposals
 
 
+def _resolve_scope_path(root: Path, name: str) -> Path:
+    candidate = Path(name)
+    target = (root / candidate).resolve()
+    if candidate.is_absolute() or not target.is_relative_to(root):
+        raise RecheckInputError(f"Reviewer recheck scope path {name!r} escapes {root}")
+    return target
+
+
 def existing_scope(recheck: RecheckInput, work_dir: Path) -> tuple[list[str], list[str]]:
     """Split the review's scope into files still in *work_dir* and files removed since."""
-    present = [name for name in recheck.scope if (work_dir / name).is_file()]
-    return present, [name for name in recheck.scope if name not in present]
+    root = work_dir.resolve()
+    present: list[str] = []
+    removed: list[str] = []
+    for name in recheck.scope:
+        target = _resolve_scope_path(root, name)
+        (present if target.is_file() else removed).append(name)
+    return present, removed
 
 
 def _normalize_scope_path(raw: str) -> str:
@@ -182,12 +195,13 @@ def sample_recheck_sources(
     - ``head_sha``: full Git ``HEAD`` commit SHA of the source checkout, or ``None``
       when unavailable.
     """
-    present, removed = existing_scope(recheck, work_dir)
+    root = work_dir.resolve()
+    present, removed = existing_scope(recheck, root)
     scope_hashes: dict[str, str] = {}
     for normalized, raw in sorted(
         ((_normalize_scope_path(name), name) for name in present), key=lambda item: item[0]
     ):
-        scope_hashes[normalized] = file_sha256(work_dir / raw)
+        scope_hashes[normalized] = file_sha256(_resolve_scope_path(root, raw))
     removed_scope = sorted({_normalize_scope_path(name) for name in removed} - scope_hashes.keys())
     normalized_head = (head_sha or "").strip() or None
     return {

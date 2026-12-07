@@ -855,6 +855,7 @@ def test_recheck_hashes_immutable_snapshot_after_fallback(
             (project / "rtl/dut.sv").write_bytes(V3_BYTES)
             raise model_unavailable_error(params.model, "claude", "refused")
         seen_bytes.append((Path(params.cwd) / "rtl/dut.sv").read_bytes())
+        (project / "rtl/dut.sv").write_bytes(b"// mutated after snapshot\n")
         return {"verdicts": [verdict(ids[RESET], "fixed", line=1)]}
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
@@ -867,6 +868,7 @@ def test_recheck_hashes_immutable_snapshot_after_fallback(
             specialist_models={"reviewer": ("claude-sonnet-5-5", "claude-opus-5-5")},
         )
     )
+    model_fallback._REFUSED.clear()
     try:
         reviewer = ReviewerSpecialist()
         reviewer.parse_args(["--work-dir", str(project), "--recheck", str(evidence)])
@@ -885,3 +887,19 @@ def test_recheck_hashes_immutable_snapshot_after_fallback(
         "removed_scope": [],
         "head_sha": head_v2,
     }
+
+
+def test_recheck_rejects_scope_path_escaping_work_dir(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project.parent / "outside.sv").write_bytes(b"// outside workspace\n")
+    evidence, _ = full_review(project, monkeypatch, [finding(RESET)])
+    payload = json.loads(evidence.read_text(encoding="utf-8"))
+    payload["detail"]["contract"]["scope"] = ["../outside.sv"]
+    evidence.write_text(json.dumps(payload), encoding="utf-8")
+
+    result, _ = recheck(project, monkeypatch, evidence, [])
+
+    assert result.exit_code == 2
+    assert "escapes" in result.report_text
+    assert "recheck_sample" not in result.detail

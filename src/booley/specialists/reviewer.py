@@ -2468,12 +2468,12 @@ object, even after calling the capability.
             return recheck
         try:
             proposals = validate_waivers(recheck, self.args.waive or [])
+            # The file's contract drives the tag, the snapshot's category and its scope grant. A
+            # scope file removed since the review is not granted: the snapshot refuses missing ones.
+            self._resolved_scope = existing_scope(recheck, Path(self.args.work_dir))[0]
         except RecheckInputError as exc:
             return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
-        # The file's contract drives the tag, the snapshot's category and its scope grant. A scope
-        # file removed since the review is not granted: the snapshot refuses a missing one.
         self.args.category, self.args.focus = recheck.category, recheck.focus
-        self._resolved_scope = existing_scope(recheck, Path(self.args.work_dir))[0]
         if self.args.dry_run:
             return self._recheck_dry_run(recheck)
         self._review_evidence_path = (
