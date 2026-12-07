@@ -17,6 +17,7 @@ from booley.agent_workspace.isolation import (
     hide_opposite_sources,
     owned_copy_roots,
 )
+from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams, AgentResult
 from booley.runtime.owned_scratch import owned_tempdir
 
@@ -263,7 +264,7 @@ def _merge_base_blobs(
 def _exclude_snapshot_path(snapshot_root: Path, relative_dir: Path) -> None:
     """Ignore materialized merge-base copies so snapshot ``git status`` stays clean."""
     exclude = snapshot_root / ".git" / "info" / "exclude"
-    exclude.parent.mkdir(parents=True, exist_ok=True)
+    make_directories(exclude.parent)
     existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
     prefix = "\n" if existing and not existing.endswith("\n") else ""
     exclude.write_text(
@@ -293,7 +294,7 @@ def _materialize_merge_base(merge_base: MergeBaseSnapshot, isolation: _SnapshotI
     for source_rel, blob_sha in blobs:
         project_rel = authorized[source_rel]
         dest = merge_base_root / project_rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        make_directories(dest.parent)
         if dest.exists():
             raise ValueError(f"merge-base file collision: {project_rel}")
         content = _run_git(["cat-file", "blob", blob_sha], source_repo_root, text=False)
