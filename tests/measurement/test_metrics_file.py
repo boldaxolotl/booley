@@ -394,7 +394,8 @@ def test_bound_outside_its_metric_range_shows_in_range_line(tmp_path: Path) -> N
         tmp_path,
         "[sim_core.coverage]\nline_coverage_min = 100\nbranch_coverage_min = 0\n"
         "[sim_core.sim]\ntests_failed_max = 0\n"
-        '[synth_core.synth]\n"clk_i.wns_ns_min" = -0.5\n"clk_i.whs_ns_min" = -0.1\n',
+        '[synth_core.synth]\n"clk_i.wns_ns_min" = -0.5\n"clk_i.whs_ns_min" = -0.1\n'
+        'track = ["reg2reg_fmax_mhz"]\n',
     )
     assert _bounds(_table(rules, "sim_core", "coverage")) == {
         "line_coverage_min": 100,
@@ -405,6 +406,9 @@ def test_bound_outside_its_metric_range_shows_in_range_line(tmp_path: Path) -> N
         "clk_i.wns_ns_min": -0.5,
         "clk_i.whs_ns_min": -0.1,
     }
+    assert _table(rules, "synth_core", "synth").tracked[0].key == "reg2reg_fmax_mhz"
+    (neg,) = _errors(tmp_path, "[synth_core.synth]\nreg2reg_fmax_mhz_min = -1\n")
+    assert neg.corrected_line == "reg2reg_fmax_mhz_min = 0"
     with pytest.raises(MetricsFileError):
         parse_metrics_as_written(b"[sim_core.coverage]\nline_coverage_min = 100.01\n")
 
@@ -463,6 +467,7 @@ area_kge_max = 100
 [synth_core.synth]
 off = ["clk_i.wns_ns_min"]
 area_kge_max = 50
+reg2reg_fmax_mhz_min = 250
 track = ["cell_count", "clk_i.critical_path_ps"]
 notes = { area_kge_max = "after sharing", "clk_i.fmax_mhz_min" = "from the library" }
 
@@ -479,6 +484,7 @@ notes = { "smoke.cycle_count_max" = "one cycle per beat" }
     assert [(bound.key, bound.value, bound.note) for bound in synth.bounds] == [
         ("clk_i.fmax_mhz_min", 300, "from the library"),
         ("area_kge_max", 50, "after sharing"),
+        ("reg2reg_fmax_mhz_min", 250, None),
     ]
     assert [(m.key, m.metric, m.prefix) for m in synth.tracked] == [
         ("cell_count", "cell_count", None),

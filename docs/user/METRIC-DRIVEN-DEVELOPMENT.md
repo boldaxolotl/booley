@@ -10,8 +10,9 @@ A metric is a number a Flow reports for one Target:
 - **Lint:** warnings and errors.
 - **Simulation:** failing tests, total tests, and the cycle count of each test.
 - **Coverage:** line, branch, expression, toggle and cover-property coverage.
-- **ASIC synthesis:** area in μm² and kGE, cell count, and per clock the
-    Fmax, critical path, worst negative slack and worst hold slack.
+- **ASIC synthesis:** area in μm² and kGE, cell count, register-to-register
+    Fmax, and per clock the Fmax, critical path, worst negative slack and worst
+    hold slack.
 - **FPGA implementation:** LUTs, flip-flops, BRAM tiles, DSPs, and the same
     per-clock timing as ASIC synthesis.
 
@@ -125,6 +126,7 @@ tests_failed_max = 0
 
 [synth_core.synth]
 area_kge_max = 60
+reg2reg_fmax_mhz_min = 400
 "clk_i.fmax_mhz_min" = 400
 "clk_i.wns_ns_min" = 0
 track = ["cell_count"]
