@@ -2401,10 +2401,6 @@ def _write_project_dockerfile(proj: Path, mtime: float) -> Path:
 # ---------------------------------------------------------------------------
 
 
-def _raise_file_not_found(*_args: object) -> None:
-    raise FileNotFoundError
-
-
 @pytest.mark.parametrize("row", ["never", "unset", "wrong-value", "not-a-repo"])
 def test_worktree_prune_guard(row, tmp_path, monkeypatch):
     """Worktrees hold container paths; a host `git gc` prunes them unless the guard is `never`."""
@@ -2852,23 +2848,23 @@ class TestWorktreePortability:
         ["absolute", "relative", "unreadable", "worktree-config", "config-unreadable", "paired"],
     )
     def test_live_worktree_metadata(self, tmp_path, monkeypatch, row):
-        git_init(tmp_path)
-        project = self._project(tmp_path)
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        git_init(repo)
+        project = self._project(repo)
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
         # Git's registry decides what is a worktree, wherever T3 Code put it.
         outer = tmp_path / "t3" / "ticket"
         (project.booley_dir / "worktrees" / "not-a-worktree").mkdir(parents=True)
-        administration = tmp_path / ".git" / "worktrees" / "ticket"
+        administration = repo / ".git" / "worktrees" / "ticket"
         _register_worktree(outer, administration, absolute=row == "absolute")
         if row == "unreadable":
             (outer / ".git").write_text("", encoding="utf-8")
-            monkeypatch.setattr(
-                readiness.BooleyPaths, "for_checkout", classmethod(_raise_file_not_found)
-            )
         if row in ("worktree-config", "config-unreadable"):
             _git_file_config(
                 administration / "config.worktree",
                 "core.worktree",
-                "../../../" + outer.relative_to(tmp_path).as_posix(),
+                "../../../../" + outer.relative_to(tmp_path).as_posix(),
             )
         if row == "config-unreadable":
             real_run = subprocess.run

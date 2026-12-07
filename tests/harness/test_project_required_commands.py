@@ -177,6 +177,7 @@ def test_project_selection_permission_error_is_clean(tmp_path, monkeypatch, caps
     def refuse(_cls, _root):
         raise PermissionError("Booley Directory is not readable")
 
+    # Patch Booley boundary: chmod cannot reliably trigger PermissionError on Windows or as root.
     monkeypatch.setattr("booley.core.booley_dir.BooleyPaths.for_checkout", classmethod(refuse))
     assert cli.main() == 2
     assert capsys.readouterr().err == (
