@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 from booley.core.boundary import BoundaryError, require_dict
 from booley.core.sandbox_layout import canonical_project_alias_path
@@ -19,7 +19,10 @@ from booley.flows.sim.coverage_reference import (
     ResolvedCoverageRecord,
     resolve_coverage_record_reference,
 )
-from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
+from booley.flows.sim.coverage_reference_owner import (
+    AuthenticatedCoverageOwner,
+    authenticate_coverage_record_owner,
+)
 from booley.flows.sim.coverage_waiver_entries import point_source_lines_sha256
 from booley.flows.sim.record import (
     SimulationProjection,
@@ -28,15 +31,10 @@ from booley.flows.sim.record import (
     resolve_artifact_reference,
 )
 from booley.flows.sim.record.codec import (
-    MANIFEST_MAX_BYTES,
     UnsupportedSimulationRecordFormatError,
     raise_if_retired_schema,
 )
-from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import report_link_ancestor, target_report_directory
-
-if TYPE_CHECKING:
-    from booley.flows.sim.record import SimulationRecordWorkItemEvidence
 
 
 class CoverageAnalysisError(ValueError):
@@ -157,25 +155,13 @@ def _reference_projection(
     public_path: Path,
     projection: SimulationProjection,
     resolved: ResolvedCoverageRecord,
-    authenticated: SimulationRecordWorkItemEvidence,
+    authenticated: AuthenticatedCoverageOwner,
 ) -> None:
-    """Authenticate a Simulation projection through local Simulation Record bytes.
-
-    Authority comes from the locally supplied Coverage reference, its enclosing
-    authenticated Simulation Record, and the projection's Target/verdict fields.
-    """
-    expected_manifest = (public_path.parent / RECORD_DIRECTORY / "manifest.json").absolute()
+    """Authenticate a Simulation projection through the completed sibling ``simulation.json``."""
     document = projection.document
     owner = str(resolved.reference.document["simulation_record_id"])
     if document.get("simulation_record_id") != owner:
         raise CoverageAnalysisError("Simulation Record projection owner disagrees")
-    manifest_artifact = resolve_artifact_reference(
-        document.get("simulation_record_manifest"),
-        bases={"origin_target": public_path.parent},
-        expected_kind="simulation_record_manifest",
-        expected_owner=owner,
-        maximum=MANIFEST_MAX_BYTES,
-    )
     coverage_artifact = resolve_artifact_reference(
         document.get("coverage_record"),
         bases={"origin_target": public_path.parent},
@@ -183,18 +169,16 @@ def _reference_projection(
         expected_owner=owner,
         maximum=MAX_REFERENCE_BYTES,
     )
-    if manifest_artifact.path != expected_manifest or coverage_artifact.path != public_path:
+    if coverage_artifact.path != public_path:
         raise CoverageAnalysisError("Simulation Record projection pointers disagree")
-    _safe_path(expected_manifest)
-    manifest = authenticated.manifest
     reference = resolved.reference.document
-    view = SimulationRecordManifestView(manifest)
+    view = SimulationRecordManifestView(authenticated.manifest)
     if (
         view.simulation_record_id != reference["simulation_record_id"]
-        or authenticated.manifest_path != expected_manifest.absolute()
-        or authenticated.manifest_sha256 != reference["simulation_manifest_sha256"]
+        or authenticated.recovery.manifest_sha256 != reference["simulation_manifest_sha256"]
         or view.target.selector != resolved.loaded.coverage_record.target.selector
         or view.target.identity != resolved.loaded.coverage_record.target.identity
+        or authenticated.recovery.coverage_reference != document.get("coverage_record")
     ):
         raise CoverageAnalysisError("Simulation Record manifest disagrees with reference")
 

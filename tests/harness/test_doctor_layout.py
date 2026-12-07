@@ -170,95 +170,48 @@ def test_summary_tables_fit_the_terminal_width(columns, capsys, monkeypatch):
     assert max(map(colors.len_visible, tables)) <= columns
 
 
-def _setup_doctor_cli_leftover(monkeypatch, repo, outside, leftover):
-    if leftover == "non-git-subdir":
-        root = outside / "nongit"
-        (root / ".booley_project").mkdir(parents=True)
-        sub = root / "rtl"
-        sub.mkdir()
-        return ["booley", "doctor"], sub, str(root.resolve() / ".booley_project")
-    if leftover == "external-selection":
+def _setup_doctor_layout_error(monkeypatch, repo, outside, case):
+    if case == "non-directory":
+        (repo / ".booley").write_bytes(b"not a dir\n")
+        expected = (
+            f"unsafe Booley Directory (expected a real directory): {repo.resolve() / '.booley'}"
+        )
+        return ["booley", "doctor"], repo, expected
+    if case == "external-selection":
         other = outside / "other"
         (other / ".booley").mkdir(parents=True)
-        (other / ".booley_project").mkdir()
+        (other / ".booley" / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
         monkeypatch.setenv("BOOLEY_DIR", str(other / ".booley"))
-        return ["booley", "doctor"], repo, str(other.resolve() / ".booley_project")
-    if leftover == "versioned-booley-dir":
-        init_repo(repo / ".booley")
-        (repo / ".booley_project").mkdir()
         return (
-            ["booley", "--project", str(repo / ".booley"), "doctor"],
-            outside,
-            str(repo.resolve() / ".booley_project"),
+            ["booley", "doctor"],
+            repo,
+            f"[project].dir in {other.resolve() / '.booley' / 'booley.toml'}",
         )
-    (repo / ".booley_project").mkdir()
-    flag = "--project" if leftover == "project-flag" else "-C"
-    return ["booley", flag, str(repo), "doctor"], outside, str(repo.resolve() / ".booley_project")
-
-
-def _setup_doctor_leftover(monkeypatch, repo, outside, leftover):
-    if leftover in {
-        "non-git-subdir",
-        "external-selection",
-        "versioned-booley-dir",
-        "project-flag",
-        "chdir-flag",
-    }:
-        return _setup_doctor_cli_leftover(monkeypatch, repo, outside, leftover)
-    if leftover == "env":
-        monkeypatch.setenv("BOOLEY_PROJECT_DIR", str(repo))
-        subject = "BOOLEY_PROJECT_DIR"
-    elif leftover in {"directory", "beside-current"}:
-        (repo / ".booley_project").mkdir()
-        if leftover == "beside-current":
-            (repo / ".booley").mkdir()
-        subject = str(repo.resolve() / ".booley_project")
-    elif leftover == "journal":
-        journal = repo.resolve() / ".git" / "booley" / "directory-migration.json"
-        journal.parent.mkdir(parents=True)
-        journal.write_bytes(b"{}\n")
-        subject = f"the interrupted migration journal {journal}"
-    else:
-        selected = repo / ".booley_project"
-        monkeypatch.setenv("BOOLEY_DIR", str(selected))
-        subject = str(selected.absolute())
-    return ["booley", "doctor"], repo, subject
+    (repo / "booley.toml").write_bytes(b'[project]\ndir = "state"\n')
+    expected = f"[project].dir in {repo.resolve() / 'booley.toml'}"
+    if case == "cwd":
+        return ["booley", "doctor"], repo, expected
+    flag = "--project" if case == "project-flag" else "-C"
+    return ["booley", flag, str(repo), "doctor"], outside, expected
 
 
 @pytest.mark.parametrize(
-    "leftover",
-    [
-        "env",
-        "directory",
-        "beside-current",
-        "journal",
-        "selection",
-        "project-flag",
-        "chdir-flag",
-        "non-git-subdir",
-        "external-selection",
-        "versioned-booley-dir",
-    ],
+    "case", ["cwd", "non-directory", "external-selection", "project-flag", "chdir-flag"]
 )
-def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, leftover):
+def test_run_doctor_layout_error_uses_fail_glyph(capsys, monkeypatch, tmp_path, case):
     repo, outside = tmp_path / "repo", tmp_path / "outside"
     init_repo(repo)
     outside.mkdir()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("BOOLEY_PROJECT_DIR", raising=False)
-    argv, cwd, subject = _setup_doctor_leftover(monkeypatch, repo, outside, leftover)
+    argv, cwd, fragment = _setup_doctor_layout_error(monkeypatch, repo, outside, case)
 
     monkeypatch.chdir(cwd)
     monkeypatch.setattr(sys, "argv", argv)
-    expected = (
-        f"  ✗  {subject} is retired: this release does not migrate Booley 0.3.x Projects; "
-        "upgrade through Booley 0.4.x and run its `booley init` first, "
-        "then upgrade to this release\n"
-    )
 
     assert booley_cli.main() == 2
     output = capsys.readouterr()
-    assert output.out == expected
+    assert output.out.startswith("  ✗  ")
+    assert fragment in output.out
     assert "ERROR:" not in output.err
 
 

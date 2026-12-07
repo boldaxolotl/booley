@@ -1,20 +1,22 @@
 """Booley Directory selection.
 
-Runtime lookups route through :func:`resolve_booley_dir` with 3-step discovery:
-  1. $BOOLEY_DIR env var (CI, Docker, tests)
-  2. Walk up from start dir looking for .booley/
-  3. Raise with actionable error
+:class:`BooleyPaths` resolves the Booley Directory for one explicit authority
+boundary without reading or mutating process-global state:
+  - :meth:`BooleyPaths.from_ambient`: ``$BOOLEY_DIR`` or ancestor walk-up
+  - :meth:`BooleyPaths.for_checkout`: prefer ``<root>/.booley``, else ambient
+  - :meth:`BooleyPaths.for_authoritative_root`: bind ``<root>/.booley`` even when absent
+  - :meth:`BooleyPaths.for_init`: bind the prospective directory for full initialization
 
-Three resolvers name the parts of Booley state (ADR 0082):
-:func:`resolve_booley_dir` selects the active Booley Directory,
-:func:`resolve_checkout_booley_dir` returns one checkout's own directory (Checkout
-Booley State), and :func:`resolve_common_booley_dir` returns the Main Booley
-Directory shared by every checkout of the Project (Common Booley State).
+Each instance separates Checkout Booley State (``checkout_dir``) from Common
+Booley State (``common_dir``, the Main Booley Directory shared by every
+checkout of the Project per ADR 0082) and exposes pure ``.runtime`` paths.
 
-Full initialization instead uses :func:`booley_dir_for_init` because it owns
-the prospective directory in the explicitly selected checkout.
-
-Module-level cache with reset_cache() for tests.
+The six module-level resolver functions (:func:`resolve_booley_dir`,
+:func:`resolve_checkout_booley_dir`, :func:`resolve_authoritative_booley_dir`,
+:func:`resolve_common_booley_dir`, :func:`main_booley_dir_of`, and
+:func:`booley_dir_for_init`) remain thin compatibility adapters over
+:class:`BooleyPaths` preserving the module-level ``_cache`` and
+:func:`reset_cache` until retired.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import os
 from collections.abc import Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISDIR
 
@@ -33,7 +36,6 @@ from booley.core.booley_layout import (
     git_common_directory,
     reject_project_dir_config,
     require_current_layout,
-    validate_environment,
     validate_selection,
 )
 from booley.core.checkout_role import require_project_checkout
@@ -51,10 +53,7 @@ def booley_dir_for_init(project_root: Path) -> Path:
     ancestor Project, an environment override, or a cached result. The directory
     may not exist yet; this is the path initialization will create.
     """
-    validate_environment()
-    root = require_project_checkout(project_root)
-    reject_project_dir_config(root)
-    return root / BOOLEY_DIR_NAME
+    return BooleyPaths.for_init(project_root).checkout_dir
 
 
 @contextmanager
@@ -90,7 +89,7 @@ def _is_non_project_home_entry(candidate: Path) -> bool:
 
 
 def _validate_walkup_layout(current: Path, *, allow_symlink: bool = False) -> None:
-    """Local retired layouts outrank ancestor selections, including warmed caches."""
+    """Local unsupported layouts outrank ancestor selections, including warmed caches."""
     for parent in (current, *current.parents):
         candidate = parent / BOOLEY_DIR_NAME
         if not (candidate.is_symlink() and _is_non_project_home_entry(candidate)):
@@ -121,12 +120,135 @@ def _environment_selection() -> Path | None:
 
 
 def require_supported_layout(checkout_root: Path) -> None:
-    """Refuse a 0.3.x leftover or unsupported layout at the root or in a selection."""
-    validate_environment()
+    """Refuse an unsupported layout at the root or in a selection."""
     # Checked here because a root with its own `.booley/` never resolves BOOLEY_DIR.
     if selection := os.environ.get("BOOLEY_DIR"):
         validate_selection(Path(selection))
     _validate_walkup_layout(checkout_root.resolve())
+
+
+def _authoritative_checkout_dir(project_root: Path) -> tuple[Path, Path]:
+    root = require_project_checkout(project_root)
+    require_current_layout(root)
+    return root, root / BOOLEY_DIR_NAME
+
+
+def _paths_from_selected(
+    selected: Path, *, project_root: Path | None, validate_checkout: bool = True
+) -> BooleyPaths:
+    return BooleyPaths(
+        project_root=project_root,
+        checkout_dir=selected,
+        common_dir=_main_booley_dir(selected, validate_checkout=validate_checkout) or selected,
+    )
+
+
+def _prepare_ambient_start(start: Path | None) -> Path:
+    # An explicit start selects a checkout and must never reinterpret Booley's
+    # own source as a Project. With the implicit cwd, however, an explicit
+    # environment override may select a separate Project (CI, Docker, tests,
+    # and source-checkout development all rely on that supported boundary).
+    current = (Path.cwd() if start is None else Path(start)).resolve()
+    if start is not None:
+        current = require_project_checkout(current)
+    if os.environ.get("BOOLEY_DIR"):
+        if start is not None:
+            _validate_walkup_layout(current, allow_symlink=True)
+    else:
+        current = require_project_checkout(current)
+        _validate_walkup_layout(current)
+    return current
+
+
+@dataclass(frozen=True, slots=True)
+class BooleyPaths:
+    """Resolved Booley Directory paths for one explicit authority boundary.
+
+    ``project_root`` is ``None`` only when ambient resolution selected an
+    external ``$BOOLEY_DIR`` with no :func:`owning_checkout`.
+    """
+
+    project_root: Path | None
+    checkout_dir: Path
+    common_dir: Path
+
+    @classmethod
+    def from_ambient(cls, start: Path | None = None) -> BooleyPaths:
+        """Resolve the active Project via ``$BOOLEY_DIR`` or ancestor walk-up."""
+        current = _prepare_ambient_start(start)
+        explicit = _environment_selection()
+        if explicit is not None:
+            return _paths_from_selected(explicit, project_root=owning_checkout(explicit))
+        for parent in (current, *current.parents):
+            candidate = parent / BOOLEY_DIR_NAME
+            if candidate.is_symlink() and not _is_non_project_home_entry(candidate):
+                raise SymlinkedBooleyDirError(candidate)
+            if candidate.is_dir() and not _is_non_project_home_entry(candidate):
+                return _paths_from_selected(candidate, project_root=parent)
+        raise FileNotFoundError("No .booley/ found. Run 'booley init' to set up the project.")
+
+    @classmethod
+    def for_checkout(cls, project_root: Path) -> BooleyPaths:
+        """Prefer a checkout's own ``.booley`` directory, else fall back to ambient lookup."""
+        root = require_project_checkout(project_root)
+        explicit = _resolve_explicit_booley_dir(root)
+        if explicit is not None:
+            return _paths_from_selected(explicit, project_root=root)
+        return cls.from_ambient(root)
+
+    @classmethod
+    def for_authoritative_root(cls, project_root: Path) -> BooleyPaths:
+        """Bind the Booley Directory owned by an authority-bearing checkout root."""
+        root, checkout_dir = _authoritative_checkout_dir(project_root)
+        return _paths_from_selected(checkout_dir, project_root=root)
+
+    @classmethod
+    def for_init(cls, project_root: Path) -> BooleyPaths:
+        """Bind the prospective checkout-local Booley Directory for full initialization."""
+        root = require_project_checkout(project_root)
+        reject_project_dir_config(root)
+        checkout_dir = root / BOOLEY_DIR_NAME
+        return _paths_from_selected(checkout_dir, project_root=root, validate_checkout=False)
+
+    @property
+    def checkout_runtime_dir(self) -> Path:
+        """Return the checkout-local ``.runtime`` path without creating directories."""
+        return self.checkout_dir / ".runtime"
+
+    @property
+    def common_runtime_dir(self) -> Path:
+        """Return the common ``.runtime`` path without creating directories."""
+        return self.common_dir / ".runtime"
+
+    def contains(self, path: str | Path) -> Path | None:
+        """Return a checkout-root Booley Directory path, or None if membership is unproven."""
+        return contains(path, booley_dir=self.checkout_dir)
+
+
+def _resolve_ambient_cached(start: Path | None, *, cache_result: bool) -> BooleyPaths:
+    global _cache
+    if _cache is not None:
+        _prepare_ambient_start(start)
+        validate_selection(_cache)
+        owner = owning_checkout(_cache)
+        if owner is not None:
+            reject_project_dir_config(owner)
+        return _paths_from_selected(_cache, project_root=owner)
+    paths = BooleyPaths.from_ambient(start)
+    if cache_result:
+        _cache = paths.checkout_dir
+    return paths
+
+
+def _resolve_checkout_cached(project_root: Path) -> BooleyPaths:
+    root = require_project_checkout(project_root)
+    captured = (_input_projects.get() or {}).get(root.resolve())
+    if captured is not None:
+        return _paths_from_selected(captured, project_root=root)
+    explicit = _resolve_explicit_booley_dir(root)
+    if explicit is not None:
+        return _paths_from_selected(explicit, project_root=root)
+    return _resolve_ambient_cached(root, cache_result=True)
 
 
 def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) -> Path:
@@ -136,46 +258,7 @@ def resolve_booley_dir(start: Path | None = None, *, cache_result: bool = True) 
         start: Directory to start walking up from. Defaults to cwd.
         cache_result: Cache a newly discovered selection; existing cache reads remain valid.
     """
-    global _cache
-    validate_environment()
-    # An explicit start selects a checkout and must never reinterpret Booley's
-    # own source as a Project.  With the implicit cwd, however, an explicit
-    # environment override may select a separate Project (CI, Docker, tests,
-    # and source-checkout development all rely on that supported boundary).
-    current = Path(start or Path.cwd()).resolve()
-    if start is not None:
-        current = require_project_checkout(current)
-    if os.environ.get("BOOLEY_DIR"):
-        if start is not None:
-            _validate_walkup_layout(current, allow_symlink=True)
-    else:
-        current = require_project_checkout(current)
-        _validate_walkup_layout(current)
-    if _cache is not None:
-        validate_selection(_cache)
-        if (owner := owning_checkout(_cache)) is not None:
-            reject_project_dir_config(owner)
-        return _cache
-
-    explicit = _environment_selection()
-    if explicit is not None:
-        if cache_result:
-            _cache = explicit
-        return explicit
-
-    current = require_project_checkout(current)
-
-    # 2. Walk up from start looking for .booley/
-    for parent in [current, *current.parents]:
-        candidate = parent / ".booley"
-        if candidate.is_symlink() and not _is_non_project_home_entry(candidate):
-            raise SymlinkedBooleyDirError(candidate)
-        if candidate.is_dir() and not _is_non_project_home_entry(candidate):
-            if cache_result:
-                _cache = candidate
-            return candidate
-
-    raise FileNotFoundError("No .booley/ found. Run 'booley init' to set up the project.")
+    return _resolve_ambient_cached(start, cache_result=cache_result).checkout_dir
 
 
 def _resolve_explicit_booley_dir(root: Path) -> Path | None:
@@ -217,15 +300,7 @@ def resolve_checkout_booley_dir(project_root: Path) -> Path:
     cache so config and design sources come from the same checkout. Projects
     without a local snapshot retain the normal resolution chain.
     """
-    validate_environment()
-    root = require_project_checkout(project_root)
-    captured = (_input_projects.get() or {}).get(root.resolve())
-    if captured is not None:
-        return captured
-    explicit = _resolve_explicit_booley_dir(root)
-    if explicit is not None:
-        return explicit
-    return resolve_booley_dir(root)
+    return _resolve_checkout_cached(project_root).checkout_dir
 
 
 def resolve_authoritative_booley_dir(project_root: Path) -> Path:
@@ -234,12 +309,7 @@ def resolve_authoritative_booley_dir(project_root: Path) -> Path:
     This resolver never consults ambient Project selection or the process cache.
     Use it only when the caller's explicit root is itself the authority boundary.
     """
-    validate_environment()
-    root = require_project_checkout(project_root)
-    explicit = _resolve_explicit_booley_dir(root)
-    if explicit is not None:
-        return explicit
-    return root / BOOLEY_DIR_NAME
+    return BooleyPaths.for_authoritative_root(project_root).checkout_dir
 
 
 def owning_checkout(selected: Path) -> Path | None:
@@ -258,8 +328,7 @@ def _main_checkout_root(checkout: Path) -> Path | None:
     """Return the main checkout of *checkout*'s repository, or ``None`` if unreadable.
 
     A bare repository, submodule or separate git dir has no ``.git`` directory
-    to take the main checkout from. A malformed marker or retired Git
-    pointer raises ``BooleyLayoutError``.
+    to take the main checkout from. A malformed marker raises ``BooleyLayoutError``.
     """
     try:
         common = git_common_directory(checkout)
@@ -273,22 +342,31 @@ def _main_checkout_root(checkout: Path) -> Path | None:
     return common.parent
 
 
-def _main_booley_dir(selected: Path) -> Path | None:
+def _main_booley_dir(selected: Path, *, validate_checkout: bool = True) -> Path | None:
     """Map a selected Booley Directory to the Main one, or ``None`` to keep it.
 
     ``None`` means the selection already is main or the Git topology cannot be
     read (outside Git, stale pointer, bare repository or submodule).
     """
     checkout = owning_checkout(selected)
-    main_root = None if checkout is None else _main_checkout_root(checkout)
-    if checkout is None or main_root is None:
+    if checkout is None:
         return None
-    # Only the checkout's own Booley Directory is remapped, never a stray BOOLEY_DIR.
+    resolved_checkout = checkout.resolve()
     directory = selected.resolve()
-    if resolve_authoritative_booley_dir(checkout).resolve() != directory:
+    # Only the checkout's own Booley Directory is remapped, never a stray BOOLEY_DIR
+    # or a nested non-Git Project beneath an enclosing repository.
+    if directory != resolved_checkout / BOOLEY_DIR_NAME:
         return None
-    main = resolve_authoritative_booley_dir(main_root)
-    if main.resolve() == directory or not main.is_dir():
+    main_root = _main_checkout_root(checkout)
+    if main_root is None or main_root.resolve() == resolved_checkout:
+        return None
+    if validate_checkout:
+        _authoritative_checkout_dir(checkout)
+    try:
+        main = _authoritative_checkout_dir(main_root)[1]
+        if main.resolve() == directory or not main.is_dir():
+            return None
+    except OSError:
         return None
     return main
 
@@ -300,9 +378,7 @@ def resolve_common_booley_dir(start: Path | None = None) -> Path:
     is the main checkout's ``.booley`` directory. Outside Git, or
     when the Git common directory cannot be read, it is the selected directory.
     """
-    selected = resolve_booley_dir(start)
-    main = _main_booley_dir(selected)
-    return selected if main is None else main
+    return _resolve_ambient_cached(start, cache_result=True).common_dir
 
 
 def main_booley_dir_of(project_root: Path) -> Path:
@@ -312,8 +388,7 @@ def main_booley_dir_of(project_root: Path) -> Path:
     cache cannot name another Project, and ``BOOLEY_DIR`` is read only when the
     checkout has no Booley Directory of its own.
     """
-    selected = resolve_checkout_booley_dir(project_root)
-    return _main_booley_dir(selected) or selected
+    return _resolve_checkout_cached(project_root).common_dir
 
 
 def resolve_main_checkout_root(project_root: Path) -> Path:
@@ -363,7 +438,7 @@ def is_main_checkout(project_root: Path) -> bool:
         # A selection outside every checkout is the host's own choice for this one.
         return owning_checkout(selected.resolve()) is None
     except (OSError, RuntimeError, ValueError):
-        # Unclassifiable: no Project, a retired layout or an unreadable marker.
+        # Unclassifiable: no Project, an unsupported layout or an unreadable marker.
         return False
 
 

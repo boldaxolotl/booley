@@ -247,20 +247,26 @@ def _prepare_sim_custom_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
 def _assert_enclosing_result_is_authenticated(coverage_record_path, resolved) -> None:
     from booley.flows.sim.coverage_analysis_input import read_coverage_record
     from booley.flows.sim.record.codec import canonical_json_bytes
-    from booley.flows.sim.record.store import SimulationRecordStore
 
-    store = SimulationRecordStore(coverage_record_path.parent / "record")
-    work_item_id = resolved.reference.document["simulation_work_item_id"]
-    simulation_result = store.work_item_directory(work_item_id) / "result.json"
-    result_raw = simulation_result.read_bytes()
-    hostile = json.loads(result_raw)
-    hostile["evidence"][0]["sha256"] = "sha256:" + "0" * 64
-    simulation_result.chmod(0o600)
-    simulation_result.write_bytes(canonical_json_bytes(hostile))
+    # Public coverage.json authentication uses sibling simulation.json, not record/manifest.json.
+    manifest_path = coverage_record_path.parent / "record" / "manifest.json"
+    manifest_raw = manifest_path.read_bytes()
+    manifest_path.unlink()
+    try:
+        assert read_coverage_record(coverage_record_path).coverage_record.coverage_record_id
+    finally:
+        manifest_path.write_bytes(manifest_raw)
+
+    projection_path = coverage_record_path.with_name("simulation.json")
+    projection_raw = projection_path.read_bytes()
+    hostile = json.loads(projection_raw)
+    hostile["checkpoint"]["work_items"][0]["result"]["evidence"][0]["sha256"] = (
+        "sha256:" + "0" * 64
+    )
+    projection_path.write_bytes(canonical_json_bytes(hostile))
     with pytest.raises(ValueError, match="enclosing Simulation Record"):
         read_coverage_record(coverage_record_path)
-    simulation_result.write_bytes(result_raw)
-    simulation_result.chmod(0o400)
+    projection_path.write_bytes(projection_raw)
 
 
 def _assert_simulation_record_report_schema(
@@ -277,8 +283,8 @@ def _assert_projection_tamper_rejected(coverage_record_path: Path) -> None:
     projection_path = coverage_record_path.with_name("simulation.json")
     projection_raw = projection_path.read_bytes()
     projection = json.loads(projection_raw)
-    projection["simulation_record_manifest"]["path"] = "other/manifest.json"
-    projection_path.write_text(json.dumps(projection))
+    projection["coverage_record"]["path"] = "other/coverage.json"
+    projection_path.write_text(json.dumps(projection), encoding="utf-8")
     with pytest.raises(ValueError, match="not a regular file"):
         read_coverage_record(coverage_record_path)
     projection_path.write_bytes(projection_raw)
@@ -1251,7 +1257,7 @@ def test_requeued_resume_attempt_keeps_the_origin_lock_it_already_holds(tmp_path
     origin = tmp_path / "sim/1"
     origin.mkdir(parents=True)
     manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    path = origin / "targets/sim_0/record/manifest.json"
+    path = origin / "targets/sim_0/simulation.json"
     validated = ValidatedResumeManifest(ValidatedManifestNode(path, manifest, "sha256:x"), ())
     flow = SimulateFlow()
 
@@ -1286,8 +1292,8 @@ def test_resume_refuses_every_coverage_record(tmp_path, monkeypatch, state, dry_
             tmp_path, monkeypatch, boundary="after:manifest_commit" if state == "pending" else None
         )
     simulation_record = reports / "sim/1/targets/sim_0/record"
-    manifest = simulation_record / "manifest.json"
-    observed = SimulationRecordStore(manifest.parent).scan()
+    sim_json = reports / "sim/1/targets/sim_0/simulation.json"
+    observed = SimulationRecordStore(simulation_record).scan()
     items = getattr(observed, "complete" if state == "completed" else state)
     assert len(items) == 1
     tree_before = set(reports.rglob("*"))
@@ -1298,7 +1304,7 @@ def test_resume_refuses_every_coverage_record(tmp_path, monkeypatch, state, dry_
         factory_calls.append(_args)
         return NativeExecution()
 
-    result = _coverage(tmp_path, factory=factory, resume_from=manifest, dry_run=dry_run)
+    result = _coverage(tmp_path, factory=factory, resume_from=sim_json, dry_run=dry_run)
 
     assert result.exit_code == 2
     text = result.outcome.report_text
@@ -1344,7 +1350,7 @@ def test_resume_refusal_command_repeats_the_record(
     reports, _request = _interrupt_coverage_collection(
         tmp_path, monkeypatch, selected=selected, no_waivers=no_waivers, report_dir=report_root
     )
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
+    manifest = reports / "sim/1/targets/sim_0/simulation.json"
     texts = {
         _coverage(tmp_path, resume_from=manifest, dry_run=dry_run).outcome.report_text
         for dry_run in (False, True)
@@ -1370,15 +1376,14 @@ def test_resume_refusal_command_repeats_the_record(
 
 def test_resume_refusal_preserves_corrupt_result_integrity_error(tmp_path, monkeypatch):
     reports = _interrupt_coverage_publication(tmp_path, monkeypatch)
-    simulation_record = reports / "sim/1/targets/sim_0/record"
-    result_path = next(simulation_record.glob("work-items/*/result.json"))
-    raw = result_path.read_bytes()
-    result_path.write_bytes(raw[: len(raw) // 2])
+    sim_json = reports / "sim/1/targets/sim_0/simulation.json"
+    raw = sim_json.read_bytes()
+    sim_json.write_bytes(raw[: len(raw) // 2])
 
-    result = _coverage(tmp_path, resume_from=simulation_record / "manifest.json")
+    result = _coverage(tmp_path, resume_from=sim_json)
 
     assert result.exit_code == 2
-    assert result.outcome.report_text.startswith("Simulation Record integrity failure:")
+    assert result.outcome.report_text.startswith("sim Simulation Record preflight failed:")
 
 
 def _crash_coverage_publication(tmp_path, monkeypatch, boundary):
@@ -1434,7 +1439,7 @@ def test_coverage_crash_refuses_resume(tmp_path, monkeypatch, boundary):
     resumed = _coverage(
         tmp_path,
         factory=lambda *args: factory_calls.append(args),
-        resume_from=public.parent / "record/manifest.json",
+        resume_from=public.parent / "simulation.json",
     )
 
     assert resumed.exit_code == 2

@@ -14,7 +14,10 @@ from booley.flows.sim import record
 from booley.flows.sim.record import codec
 from tests.architecture import booley_contract, import_graph, test_private_name_ratchet
 from tests.architecture import contract as contract_module
-from tests.architecture.booley_contract import BOOLEY_SOURCE_DEPENDENCY_CONTRACT
+from tests.architecture.booley_contract import (
+    BOOLEY_SOURCE_DEPENDENCY_CONTRACT,
+    MCP_SERVER_ADAPTER_MODULES,
+)
 from tests.architecture.contract import evaluate_contract, format_problems
 from tests.architecture.import_graph import (
     Dependency,
@@ -194,7 +197,9 @@ def test_job_and_report_owners_have_no_dependency_path_to_mcp_adapter(
             module = pending.pop()
             if module in visited:
                 continue
-            assert module != "booley.mcp.server", f"{owner} depends on the MCP adapter"
+            assert module not in MCP_SERVER_ADAPTER_MODULES, (
+                f"{owner} depends on the MCP adapter ({module})"
+            )
             visited.add(module)
             pending.extend(edges.get(module, set()) - visited)
 
@@ -487,7 +492,7 @@ def test_shared_health_has_no_transitive_command_or_sdk_dependency(
 def test_health_consumers_reach_shared_health_without_the_doctor_worker(
     production_source: SourceTreeAnalysis,
 ) -> None:
-    consumers = {"booley.mcp.server"}
+    consumers = {"booley.mcp._protocol_handlers"}
     shared = {"booley.runtime.health", "booley.runtime.health_presentation"}
     worker = "booley.harness.auto_doctor"
     targets: dict[str, set[str]] = {consumer: set() for consumer in consumers}
@@ -498,7 +503,35 @@ def test_health_consumers_reach_shared_health_without_the_doctor_worker(
         # Proves the analyzer saw this consumer's health imports, deferred ones included.
         assert imported & shared, consumer
         assert worker not in imported, consumer
+    server_imports = {
+        edge.target
+        for edge in production_source.dependencies
+        if edge.source == "booley.mcp.server"
+    }
+    assert "booley.runtime.health_presentation" not in server_imports
     assert (_SOURCE_ROOT / "harness" / "auto_doctor.py").is_file()
+
+
+def test_mcp_server_modules_form_acyclic_layers(production_source: SourceTreeAnalysis) -> None:
+    """The six split MCP server modules form strict downward acyclic layers."""
+    layers = {name: index for index, name in enumerate(MCP_SERVER_ADAPTER_MODULES)}
+    present = {module.name for module in production_source.modules}
+    missing = sorted(set(layers) - present)
+    assert not missing, f"Missing MCP server modules: {missing}"
+    upward = sorted(
+        (edge.source, edge.target)
+        for edge in production_source.dependencies
+        if edge.source in layers
+        and edge.target in layers
+        and layers[edge.source] <= layers[edge.target]
+    )
+    assert not upward, f"Non-downward MCP server module edges: {upward}"
+    cyclic = [
+        scc
+        for scc in import_graph.module_sccs(production_source.dependencies)
+        if len(scc) > 1 and (set(scc) & set(layers))
+    ]
+    assert not cyclic, f"MCP server modules participate in cycles: {cyclic}"
 
 
 @pytest.mark.parametrize(
@@ -1020,7 +1053,6 @@ _IMAGES_TEST_SUBMODULE_ALLOWLIST = frozenset(
         "ci/test_picorv32_demo_contract.py",
         "ci/test_riscv_tooling.py",
         "ci/test_sandbox_image_contract.py",
-        "dev_support/test_build_development_wheel.py",
         "docker/test_export_project_dependencies.py",
         "docker/test_validate_installed_artifact.py",
         "docker/test_worktree_mount_paths_e2e.py",

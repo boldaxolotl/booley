@@ -9,15 +9,11 @@ matters. These pin the one shared helper and the two callers that use it.
 
 from __future__ import annotations
 
-import hashlib
-import io
 import os
 import posixpath
 import re
 import shutil
 import sys
-import tarfile
-import tempfile
 import zipfile
 from pathlib import Path
 
@@ -25,15 +21,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+from booley.runtime import images as runtime_images_package
 from booley.runtime.images import build_execution
 from booley.runtime.images import build_stamp as build_stamp_module
 from booley.runtime.images.build_stamp import (
     STAMP_RELPATH,
     BuildProfile,
-    development_context_path,
-    embedded_development_context_path,
     embedded_official_release,
-    extracted_development_context,
     resolve_build_commit,
     resolve_payload_fingerprint,
     resolve_source_updated_at,
@@ -46,7 +40,6 @@ from booley.runtime.images.build_stamp import (
 from booley.runtime.images.image_lifecycle import ImageLifecycleError
 from booley.runtime.images.packaged_docs import PACKAGED_DOCS_RELATIVE_DIR, SHIPPED_DOCS
 from tests.installed_wheel_support import install_package
-from tests.source_checkout_support import copy_source_checkout
 from tests.subprocess_budget import run_bounded_child
 from tests.wheel_build_fake import WheelBuild, install_wheel_build
 
@@ -176,14 +169,20 @@ class TestResolveBuildCommit:
 class TestWriteBuildStamp:
     @pytest.mark.parametrize(
         ("profile", "official"),
-        [(BuildProfile.RUNTIME_IMAGE, False), (BuildProfile.OFFICIAL_RELEASE, True)],
+        [
+            (None, False),
+            (BuildProfile.RUNTIME_IMAGE, False),
+            (BuildProfile.OFFICIAL_RELEASE, True),
+        ],
     )
-    def test_writes_an_importable_module(self, repo: Path, profile: BuildProfile, official: bool):
-        context = development_context_path(repo)
-        context.parent.mkdir(parents=True, exist_ok=True)
-        context.write_bytes(b"stale")
-
-        commit = write_build_stamp(repo, profile=profile)
+    def test_writes_an_importable_module(
+        self, repo: Path, profile: BuildProfile | None, official: bool
+    ):
+        commit = (
+            write_build_stamp(repo)
+            if profile is None
+            else write_build_stamp(repo, profile=profile)
+        )
         namespace = _stamp_values(repo)
 
         assert stamp_path(repo) == repo / STAMP_RELPATH
@@ -194,8 +193,24 @@ class TestWriteBuildStamp:
         assert len(str(namespace["RUNTIME_BASE_CONTRACT"])) == 64
         assert len(str(namespace["STANDARD_SUBSTRATE_CONTRACT"])) == 64
         assert namespace["OFFICIAL_RELEASE"] is official
-        assert namespace["DEVELOPMENT_CONTEXT_SHA256"] == ""
-        assert not context.exists()
+        assert "DEVELOPMENT_CONTEXT_SHA256" not in namespace
+        assert set(BuildProfile) == {BuildProfile.OFFICIAL_RELEASE, BuildProfile.RUNTIME_IMAGE}
+        for removed in (
+            "DEVELOPMENT_CONTEXT_RELPATH",
+            "development_context_path",
+            "embedded_development_context_path",
+            "iter_development_context_files",
+            "extracted_development_context",
+            "validate_development_wheel_inputs",
+            "development_wheel_build_stamp",
+        ):
+            assert not hasattr(build_stamp_module, removed), removed
+        for removed in (
+            "development_wheel_build_stamp",
+            "validate_development_wheel_inputs",
+            "resolve_build_commit",
+        ):
+            assert not hasattr(runtime_images_package, removed), removed
 
     def test_renders_every_shipped_doc_and_removes_orphans(self, repo: Path):
         shutil.rmtree(repo / PACKAGED_DOCS_RELATIVE_DIR, ignore_errors=True)
@@ -225,7 +240,6 @@ class TestWriteBuildStamp:
             write_build_stamp(repo, profile=BuildProfile.RUNTIME_IMAGE)
 
         assert not stamp_path(repo).exists()
-        assert not development_context_path(repo).exists()
 
     @pytest.mark.parametrize("fail", [False, True])
     def test_runtime_stamp_leaves_checkout_clean(self, repo: Path, fail: bool):
@@ -243,7 +257,7 @@ class TestWriteBuildStamp:
                 assert (repo / PACKAGED_DOCS_RELATIVE_DIR / "CONFIG.md").is_file()
                 assert (repo / PACKAGED_CHANGELOG).is_file()
                 assert commit != "" and not commit.endswith("+dirty")
-                assert _stamp_values(repo)["DEVELOPMENT_CONTEXT_SHA256"] == ""
+                assert "DEVELOPMENT_CONTEXT_SHA256" not in _stamp_values(repo)
                 assert _stamp_values(repo)["OFFICIAL_RELEASE"] is False
                 if fail:
                     raise RuntimeError("build blew up")
@@ -254,7 +268,6 @@ class TestWriteBuildStamp:
         else:
             build()
         assert not stamp_path(repo).exists()
-        assert not development_context_path(repo).exists()
         status = run_bounded_child(
             ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all"], check=True
         )
@@ -334,7 +347,6 @@ class TestWriteBuildStamp:
         }
         excluded = {
             "src/booley/_build_commit.py": b"COMMIT = 'x'\n",
-            "src/booley/data/development-build-context.tar.gz": b"context",
             "src/booley/__pycache__/a.cpython-312.pyc": b"bytecode",
             "src/booley/data/docs/CONFIG.md": b"# config copy\n",
         }
@@ -454,135 +466,6 @@ def test_embedded_stamp_readers_fail_closed(
     assert build_stamp_module.embedded_wheel_source_fingerprint() is None
 
 
-class TestDevelopmentBuildContext:
-    def test_public_stamp_and_extraction_round_trip(self, tmp_path: Path, monkeypatch):
-        # A copy, not the live checkout: the render step writes into its root.
-        root = tmp_path / "checkout"
-        copy_source_checkout(
-            SOURCE_ROOT,
-            root,
-            "src/booley",
-            "crates/bwave",
-            ".github/scripts",
-            # private: the context's file list has no public name, and a full copy costs more
-            *build_stamp_module._DEVELOPMENT_CONTEXT_FILES,
-        )
-        write_build_stamp(root)
-        values = _stamp_values(root)
-        os.utime(root / "pyproject.toml", (978_307_200, 978_307_200))
-        write_build_stamp(root)
-        assert (
-            _stamp_values(root)["DEVELOPMENT_CONTEXT_SHA256"]
-            == (values["DEVELOPMENT_CONTEXT_SHA256"])
-        )
-        install_package(monkeypatch, root / "src" / "booley")
-
-        assert embedded_development_context_path() == development_context_path(root).resolve()
-        with extracted_development_context() as extracted:
-            assert resolve_payload_fingerprint(extracted) == values["PAYLOAD_FINGERPRINT"]
-            assert stamp_path(extracted).read_bytes() == stamp_path(root).read_bytes()
-            assert (
-                development_context_path(extracted).read_bytes()
-                == development_context_path(root).read_bytes()
-            )
-            assert (extracted / PACKAGED_CHANGELOG).read_bytes() == (
-                root / CHANGELOG_SOURCE
-            ).read_bytes()
-            for source in SHIPPED_DOCS:
-                assert (extracted / source).read_bytes() == (root / source).read_bytes()
-                assert _copy_path(extracted, source).read_bytes() == _rendered(root, source)
-            for bwave_input in (
-                "benches/micro.rs",
-                "benches/throughput.rs",
-                "docs/public/intro.md",
-                "docs/skills/bwave.md",
-                "schema/bwave.json",
-            ):
-                assert (extracted / "crates" / "bwave" / bwave_input).is_file(), bwave_input
-
-    @pytest.mark.parametrize(
-        "members",
-        [["../escape"], ["/absolute"], ["back\\slash"], ["directory/"], ["same", "same"]],
-        ids=["parent", "absolute", "backslash", "directory", "duplicate"],
-    )
-    def test_extraction_rejects_a_tampered_context(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, members: list[str]
-    ):
-        package = tmp_path / "pkg"
-        archive_path = package / "data" / "development-build-context.tar.gz"
-        archive_path.parent.mkdir(parents=True)
-        _write_archive(archive_path, members)
-        digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-        (package / "_build_commit.py").write_bytes(
-            f"DEVELOPMENT_CONTEXT_SHA256 = '{digest}'\n"
-            f"PAYLOAD_FINGERPRINT = '{'a' * 64}'\n".encode()
-        )
-        install_package(monkeypatch, package)
-        temporary = tmp_path / "tmp"
-        temporary.mkdir()
-        monkeypatch.setattr(tempfile, "tempdir", str(temporary))
-
-        with pytest.raises(ValueError, match="unsafe"), extracted_development_context():
-            pytest.fail("a tampered context must not be extracted")
-
-        assert list(temporary.iterdir()) == []
-
-    @pytest.mark.parametrize(
-        ("members", "sha", "message"),
-        [(["safe"], "0" * 64, "hash does not match"), (["safe", "../escape"], None, "unsafe")],
-        ids=["hash", "unsafe-member"],
-    )
-    def test_rejects_a_bad_context_before_writing_any_file(
-        self, tmp_path: Path, members: list[str], sha: str | None, message: str
-    ):
-        archive_path = tmp_path / "bad.tar.gz"
-        _write_archive(archive_path, members)
-        stamp = tmp_path / "stamp.py"
-        stamp.write_text("COMMIT = 'test'\n", encoding="utf-8")
-        destination = tmp_path / "destination"
-
-        with pytest.raises(ValueError, match=message):
-            # private: public extraction deletes its folder on failure, hiding an early write
-            build_stamp_module._extract_development_context(
-                archive_path,
-                destination,
-                expected_sha256=sha or hashlib.sha256(archive_path.read_bytes()).hexdigest(),
-                expected_payload_fingerprint="0" * 64,
-                stamp_source=stamp,
-            )
-
-        assert not destination.exists()
-        assert not (tmp_path / "escape").exists()
-
-    def test_rejects_member_count_and_total_size_bounds(self):
-        # private: the public extraction reaches these bounds only through a
-        # 5,001-member or 64 MiB archive
-        members = [
-            tarfile.TarInfo(f"file-{index}")
-            for index in range(build_stamp_module._MAX_CONTEXT_MEMBERS + 1)  # private: as above
-        ]
-        with pytest.raises(ValueError, match="too many members"):
-            build_stamp_module._validate_context_members(members)  # private: as above
-
-        oversized = tarfile.TarInfo("oversized")
-        oversized.size = build_stamp_module._MAX_CONTEXT_BYTES + 1  # private: as above
-        with pytest.raises(ValueError, match="too large"):
-            build_stamp_module._validate_context_members([oversized])  # private: as above
-
-
-def _write_archive(path: Path, members: list[str]) -> None:
-    """Write a ``tar.gz`` of one-byte files; a name ending in ``/`` is a directory."""
-    with tarfile.open(path, "w:gz") as archive:
-        for name in members:
-            info = tarfile.TarInfo(name)
-            if name.endswith("/"):
-                info.type = tarfile.DIRTYPE
-                archive.addfile(info)
-            else:
-                info.size = 1
-                archive.addfile(info, io.BytesIO(b"x"))
-
-
 @pytest.fixture
 def wheel_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> WheelBuild:
     return install_wheel_build(tmp_path / "wheel-fake", monkeypatch)
@@ -667,55 +550,13 @@ class TestInitStampsItsWheel:
         assert text.index(cleanup) < text.index(build)
 
 
-@pytest.mark.parametrize("official", [False, None])
-def test_runtime_image_stamp_has_actionable_recovery(repo, monkeypatch, official):
-    write_build_stamp(repo, profile=BuildProfile.RUNTIME_IMAGE)
-    if official is None:
-        lines = stamp_path(repo).read_text(encoding="utf-8").splitlines()
-        kept = [line for line in lines if not line.startswith("OFFICIAL_RELEASE")]
-        stamp_path(repo).write_bytes("\n".join(kept).encode())
-    install_package(monkeypatch, repo / "src" / "booley")
-    with pytest.raises(ValueError) as caught, extracted_development_context():
-        pytest.fail("runtime-image wheel cannot supply development context")
-    message = str(caught.value)
-    assert "runtime-image-style" in message
-    assert "--source-checkout" in message
-    assert "BOOLEY_SOURCE_CHECKOUT" in message
-    assert "write_build_stamp(root, profile=BuildProfile.DEVELOPMENT_WHEEL)" in message
-    assert "python3 -P -m build --wheel" in message
-    assert "python3 -P .github/scripts/build_development_wheel.py" in message
-    assert "src/booley/_build_commit.py" in message
-    assert "src/booley/data/development-build-context.tar.gz" in message
-    assert "CONTRIBUTING.md#building-a-development-wheel" in message
-
-
-@pytest.mark.parametrize("context_hash,official", [("", True), ("bad", False), (None, False)])
-def test_invalid_or_official_context_has_no_runtime_recovery(
-    tmp_path, monkeypatch, context_hash, official
-):
-    (tmp_path / "_build_commit.py").write_bytes(
-        f"DEVELOPMENT_CONTEXT_SHA256 = {context_hash!r}\n"
-        f"PAYLOAD_FINGERPRINT = '{'a' * 64}'\n"
-        f"OFFICIAL_RELEASE = {official}\n".encode()
-    )
-    install_package(monkeypatch, tmp_path)
-    with (
-        pytest.raises(ValueError, match="invalid build-context provenance"),
-        extracted_development_context(),
-    ):
-        pytest.fail("invalid provenance must fail closed")
-
-
 def _prepare_candidate_checkout(repo: Path, installed: Path) -> tuple[str, str]:
     """Turn *repo* into a clean Booley checkout and install its runtime-image stamp."""
     (repo / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
     (repo / "src" / "booley" / "__init__.py").write_bytes(b'__version__ = "0.2.6"\n')
     (repo / "VERSION").write_bytes(b"0.2.6\n")
     (repo / ".gitignore").write_bytes(
-        b"src/booley/_build_commit.py\n"
-        b"src/booley/data/docs/\n"
-        b"src/booley/data/refs/CHANGELOG.md\n"
-        b"src/booley/data/development-build-context.tar.gz\n"
+        b"src/booley/_build_commit.py\nsrc/booley/data/docs/\nsrc/booley/data/refs/CHANGELOG.md\n"
     )
     _git(repo, "add", ".")
     _git(repo, "commit", "-m", "booley marker")

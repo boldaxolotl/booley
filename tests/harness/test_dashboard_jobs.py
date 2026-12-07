@@ -127,13 +127,13 @@ def test_missing_cgroup_and_root_leave_every_resource_unavailable(tmp_path):
 
 
 def test_server_job_lifecycle_does_not_include_other_interactive_roots(tmp_path, monkeypatch):
-    from booley.mcp import server
+    from booley.mcp import _job_dispatch
 
     (tmp_path / "job_logs/historic/.runtime/jobs").mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "job_logs/current"))
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
-    assert server.job_roots() == (tmp_path / "job_logs/current/.runtime/jobs",)
+    assert _job_dispatch.job_roots() == (tmp_path / "job_logs/current/.runtime/jobs",)
 
 
 def test_sandbox_capacity_follows_the_cpuset(tmp_path, monkeypatch):

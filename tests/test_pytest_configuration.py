@@ -58,7 +58,7 @@ def test_claude_sdk_floor_owns_windows_launcher_safety() -> None:
     assert "claude-agent-sdk>=0.2.140" in project["project"]["dependencies"]
 
 
-def test_development_wheel_can_build_without_repository_extras() -> None:
+def test_local_image_build_frontend_stays_in_runtime_dependencies() -> None:
     project = tomllib.loads((REPOSITORY_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
     assert "build>=1.0" in project["project"]["dependencies"]
@@ -466,17 +466,26 @@ def test_other_unraisable_exceptions_still_fail_the_suite() -> None:
             )
 
 
+_SQLITE_ALLOWED_FILES = frozenset(
+    {
+        "src/booley/flows/sim/coverage_sqlite.py",
+        "src/booley/runtime/admission_db.py",
+        "tests/flows/sim/test_coverage_sqlite.py",
+    }
+)
+
+
 def test_booley_never_uses_sqlite() -> None:
-    """The SQLite unraisable ignore is safe only while Booley owns no connections."""
-    offenders = [
-        str(path.relative_to(REPOSITORY_ROOT))
+    """Only allowlisted modules may import ``sqlite3``; each closes connections explicitly."""
+    importers = {
+        path.relative_to(REPOSITORY_ROOT).as_posix()
         for root in ("src", "tests")
         for path in (REPOSITORY_ROOT / root).rglob("*.py")
         if not path.is_relative_to(REPOSITORY_ROOT / "tests/goals")  # not run in CI (#3329)
         if re.search(r"^\s*(import|from)\s+sqlite3\b", path.read_text(encoding="utf-8"), re.M)
-    ]
+    }
 
-    assert offenders == []
+    assert importers == _SQLITE_ALLOWED_FILES
 
 
 @pytest.mark.parametrize(

@@ -52,7 +52,15 @@ def test_shipped_t3code_policy_turns_off_remote_features_and_limits_drivers() ->
         "connect": False,
         "telemetry": False,
         "updates": {"mode": "off"},
-        "providers": {"allowedDrivers": ["claudeAgent", "codex"]},
+        "providers": {
+            "allowedDrivers": ["claudeAgent", "codex"],
+            "instances": {
+                "codex": {
+                    "locked": True,
+                    "binaryPath": "/usr/local/libexec/booley/t3code_codex_launcher.py",
+                }
+            },
+        },
     }
 
 

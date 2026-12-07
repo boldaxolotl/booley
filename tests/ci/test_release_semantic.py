@@ -126,9 +126,11 @@ def test_publication_topology_requires_clean_wheel_staging() -> None:
 
 
 def test_publication_topology_verifies_attestation_in_both_artifact_paths() -> None:
-    publication = yaml.safe_load(
-        (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
-    )
+    publish_text = (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+    assert "embedded_development_context_path" not in publish_text
+    publication = yaml.safe_load(publish_text)
+    assert semantic.validate_publication_topology(publication, _test_workflow()) == ()
+
     direct = publication["jobs"]["test-wheel"]["steps"]
     direct[:] = [step for step in direct if step.get("name") != "Verify release attestation"]
     rebuilt = next(
@@ -139,23 +141,6 @@ def test_publication_topology_verifies_attestation_in_both_artifact_paths() -> N
     rebuilt["run"] = rebuilt["run"].replace(
         "assert embedded_official_release() is True", "assert True"
     )
-
-    errors = semantic.validate_publication_topology(publication, _test_workflow())
-
-    assert "test-wheel must verify the official release attestation" in errors
-    assert "test-sdist must verify the official release attestation" in errors
-
-
-def test_publication_topology_verifies_development_context_is_absent() -> None:
-    publication = yaml.safe_load(
-        (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
-    )
-    for job_name in ("test-wheel", "test-sdist"):
-        for step in publication["jobs"][job_name]["steps"]:
-            if "embedded_development_context_path().exists()" in str(step.get("run", "")):
-                step["run"] = step["run"].replace(
-                    "embedded_development_context_path().exists()", "False"
-                )
 
     errors = semantic.validate_publication_topology(publication, _test_workflow())
 

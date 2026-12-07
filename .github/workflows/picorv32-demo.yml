@@ -175,13 +175,13 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # The candidate carries this commit's wheel, as the Tests workflow's
-      # build-dist job builds it. The stamp files are removed again so none
+      # build-dist job builds it. The stamp file is removed again so it never
       # leaks into the /booley-source checkout the demo mounts.
-      - name: Build development wheel
+      - name: Build candidate wheel
         run: |
           pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.DEVELOPMENT_WHEEL)'
-          trap 'rm -rf build src/*.egg-info; rm -f src/booley/_build_commit.py src/booley/data/development-build-context.tar.gz' EXIT
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
+          trap 'rm -rf build src/*.egg-info; rm -f src/booley/_build_commit.py' EXIT
           python -m build --wheel
 
       # ADR 0070: the published RISC-V tooling stage, or a local build.

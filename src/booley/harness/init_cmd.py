@@ -2093,7 +2093,7 @@ def _reconcile_initialized_image(ctx: InitContext) -> LifecycleResult | None:
 
 
 def _step_retire_superseded_images(ctx: InitContext, result: LifecycleResult | None) -> None:
-    """Remove images this init superseded, now that the reissued keeper no longer pins them."""
+    """Remove images this init superseded after reissuance."""
     if result is None or not result.superseded:
         return
     from booley.runtime.images import cleanup_owned_images
@@ -2378,7 +2378,7 @@ def _run_init_unlocked(args: argparse.Namespace, project_root: Path) -> int:
 
 
 def _check_init_layout(project_root: Path) -> None:
-    """Refuse a Source Checkout, Booley 0.3.x leftover, or unsupported layout before writes."""
+    """Refuse a Source Checkout or unsupported layout before writes."""
     from booley.core.checkout_role import require_project_checkout
 
     require_supported_layout(require_project_checkout(project_root))

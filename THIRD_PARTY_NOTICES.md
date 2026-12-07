@@ -1,29 +1,32 @@
 # Third-Party Notices
 
-Booley is licensed under Apache-2.0. The distribution also contains the
-`bwave` components identified below under their own terms. Those terms apply
-only to the identified third-party material and are not replaced by Booley's
-license.
+Booley is licensed under Apache-2.0. This document covers third-party notices
+for the Sandbox Image electronic design automation (EDA) tools, setup
+downloads, and `bwave` components identified below, each governed by its own
+terms. Those terms apply only to the identified third-party material and are
+not replaced by Booley's license.
 
 Python packages installed as dependencies are separate distributions and carry
-their own metadata and license files. Tools installed while building the
-sandbox image likewise retain the notices shipped by their operating-system or
+their own metadata and license files. Programs installed while building the
+Sandbox Image likewise retain the notices shipped by their operating-system or
 upstream packages.
 
 ## Sandbox tool: OpenROAD and OpenSTA
 
-The sandbox image includes the OpenROAD executable from the official,
-digest-pinned `openroad/ubuntu26.04` OCI artifact. The selected artifact maps
-to OpenROAD 26Q4 source commit
+The Sandbox Image includes the OpenROAD executable from the official,
+digest-pinned `openroad/ubuntu26.04` Open Container Initiative (OCI) artifact.
+The selected artifact maps to OpenROAD 26Q4 source commit
 `c4d317e4fa2398b9880920a1411c20258a2175a9`. Its Corresponding Source
 (excluding build/install outputs and regression-fixture data) accompanies the
 executable at
 `/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.xz`,
 with recursive revisions in `source-manifest.json` in the same directory.
 The licenses are `/usr/local/share/doc/openroad/LICENSE` and
-`/usr/local/share/doc/openroad/OpenSTA-LICENSE`. The immutable upstream artifact
-and source directions are also recorded in
-`/usr/local/share/doc/openroad/BOOLEY-SOURCE.txt`.
+`/usr/local/share/doc/openroad/OpenSTA-LICENSE`.
+`/usr/local/share/doc/openroad/BOOLEY-SOURCE.txt` records the source commit
+revision and the in-image Corresponding Source archive, recursive source
+manifest, and license paths; the pinned OCI artifact digest is recorded in the
+`io.booley.openroad.builder-artifact` image label.
 
 OpenROAD's top-level code is BSD-3-Clause. Its binary links OpenSTA, whose
 open-source license is GPL-3.0; a separate commercial OpenSTA license is
@@ -63,10 +66,11 @@ POSSIBILITY OF SUCH DAMAGE.
 ## Optional setup download: Nangate Open Cell Library
 
 Booley does **not** distribute the Nangate Open Cell Library in its repository,
-Python packages, or sandbox image. `booley init` can download four files from a
-pinned OpenROAD revision into the user's local Booley cache for the ASIC timing
-flow. The cache is mounted read-only into the Sandbox and includes this
-license statement:
+Python packages, or Sandbox Image. `booley bootstrap` downloads four files from
+a pinned OpenROAD revision into the user's local Booley cache for the
+application-specific integrated circuit (ASIC) synthesis flow. The cache is
+mounted read-only into the Sandbox, includes the license statement below, and
+holds these four files:
 
 - `Nangate45_typ.lib`
 - `Nangate45_stdcell.lef`
@@ -78,7 +82,7 @@ members and is not intended for commercial use. Demonstrations of commercial
 EDA tools must identify Nangate as the library's developer. Benchmarking it
 against another library or standard-cell set is prohibited except in
 collaboration with Nangate or another provider of an optimized,
-production-ready PDK.
+production-ready process design kit (PDK).
 
 ### LicenseRef-Nangate-OCL-1.0
 

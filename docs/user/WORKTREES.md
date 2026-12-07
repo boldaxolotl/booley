@@ -24,7 +24,7 @@ booley worktree prepare [PATH]
 `PATH` is any folder in the worktree (default: the current directory). The
 worktree gets the Booley Directory (the `.booley/` folder): nothing when Git
 tracks it, otherwise a **Snapshot**, a copy of the Booley Directory's
-configuration (settings, `cores/`, hooks, and Ticket history).
+configuration (settings, `cores/`, and hooks).
 
 Then the Project's `post-setup` hook (`.booley/hooks/post-setup.sh`, `.py`, or
 no suffix), if it has one, runs in the worktree. Its output is shown and saved

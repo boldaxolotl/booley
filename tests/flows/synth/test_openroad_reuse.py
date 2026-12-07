@@ -31,7 +31,6 @@ from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import fusesoc_registry
 from booley.mcp.base import EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
-from booley.mcp.server import _params_to_argv
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import canned_command
@@ -604,9 +603,11 @@ def test_no_cache_runs_and_refreshes_slot(bench: Bench, surface: str) -> None:
         assert parse_request(AsicSynthesizeFlow(), argv).no_cache is True
     else:
         assert flow_schema(AsicSynthesizeFlow())["properties"]["no_cache"]["type"] == "boolean"
-        # `_params_to_argv` is the MCP server's argv builder; no public entry
+        from booley.mcp._endpoint_dispatch import params_to_argv
+
+        # `params_to_argv` is the MCP server's argv builder; no public entry
         # reaches it below the transport.
-        argv = _params_to_argv({"target": TARGET, "no_cache": True})
+        argv = params_to_argv({"target": TARGET, "no_cache": True})
     assert "--no-cache" in argv
 
     _, refreshed = bench.run_fresh("--no-cache")

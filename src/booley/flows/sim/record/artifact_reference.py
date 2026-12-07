@@ -85,16 +85,29 @@ def resolve_artifact_reference(
 
     The reference mapping is trusted as recorded; a malformed one fails at use.
     """
+    if not isinstance(value, Mapping):
+        raise ArtifactReferenceError("artifact reference must be a mapping")
     reference = cast(Mapping[str, object], value)
-    if reference["kind"] != expected_kind or reference["owner"] != expected_owner:
-        raise ArtifactReferenceError("artifact kind or owner disagrees")
     try:
-        base = bases[cast(str, reference["path_base"])].absolute()
+        kind = reference["kind"]
+        owner = reference["owner"]
+        path_base = reference["path_base"]
+        rel_path = reference["path"]
+        expected_bytes = reference["bytes"]
+        expected_sha256 = reference["sha256"]
+    except KeyError as exc:
+        raise ArtifactReferenceError(f"artifact reference missing field {exc}") from exc
+    if kind != expected_kind or owner != expected_owner:
+        raise ArtifactReferenceError("artifact kind or owner disagrees")
+    if not isinstance(path_base, str) or not isinstance(rel_path, str):
+        raise ArtifactReferenceError("artifact reference path fields must be strings")
+    try:
+        base = bases[path_base].absolute()
     except KeyError as exc:
         raise ArtifactReferenceError("artifact base is unavailable") from exc
-    path = base / cast(str, reference["path"])
+    path = base / rel_path
     raw = read_bounded(path, limit=maximum, error=ArtifactReferenceError)
-    if len(raw) != reference["bytes"] or content_digest(raw) != reference["sha256"]:
+    if len(raw) != expected_bytes or content_digest(raw) != expected_sha256:
         raise ArtifactReferenceError("artifact bytes disagree with reference")
     return ResolvedArtifact(path, raw)
 

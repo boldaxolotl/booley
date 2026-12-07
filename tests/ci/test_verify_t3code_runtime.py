@@ -230,3 +230,76 @@ def test_claude_shim_exits_with_claude_while_its_stdin_stays_open(
 
     assert status == 7
     assert capture.read_bytes() == b'{"mcp_set_servers": 1}\n'
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the T3 Code harness imports pwd")
+def test_agent_tools_codex_shell_and_delegated_shell_judges() -> None:
+    mod = importlib.import_module("verify_t3code_agent_tools")
+    assert hasattr(mod, "judge_codex_shell"), "missing judge_codex_shell"
+    assert hasattr(mod, "judge_codex_delegated_shell"), "missing judge_codex_delegated_shell"
+
+    good_shell = [
+        {
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "output": "Process exited with code 0\nOutput:\n?? canary.txt\n",
+                },
+                {
+                    "type": "function_call_output",
+                    "output": "Process exited with code 0\nOutput:\nOUTER_BOUNDARY_OK\n",
+                },
+            ]
+        }
+    ]
+    problems, summary = mod.judge_codex_shell(good_shell)
+    assert problems == []
+    assert "?? canary.txt" in summary["git_status"]
+    assert "OUTER_BOUNDARY_OK" in summary["outer_boundary"]
+
+    guardian_req = {
+        "text": {"format": {"type": "json_schema", "schema": {"properties": {"risk_level": {}}}}},
+        "input": [{"role": "user", "content": "Review delegate_task call"}],
+    }
+    esc_problems, _ = mod.judge_codex_shell([*good_shell, guardian_req])
+    assert any("guardian" in p for p in esc_problems)
+
+    bad_bwrap = [
+        {
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "output": "bwrap: No permissions to create a new namespace",
+                },
+                {"type": "function_call_output", "output": "Process exited with code 1"},
+            ]
+        }
+    ]
+    bwrap_problems, _ = mod.judge_codex_shell(bad_bwrap)
+    assert any("git status" in p for p in bwrap_problems)
+    assert any("outer Docker boundary" in p for p in bwrap_problems)
+
+    good_delegated = [
+        guardian_req,
+        {
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "output": "Process exited with code 0\nOutput:\n?? canary.txt\n",
+                }
+            ]
+        },
+        {"input": [{"type": "function_call_output", "output": '{"childThreadId":"thr_child"}'}]},
+    ]
+    del_problems, del_summary = mod.judge_codex_delegated_shell(good_delegated)
+    assert del_problems == []
+    assert del_summary["guardian_count"] == 1
+
+    shell_guardian = {
+        "text": {"format": {"type": "json_schema", "schema": {"properties": {"risk_level": {}}}}},
+        "input": [{"role": "user", "content": "Review exec_command git status --short"}],
+    }
+    wrong_guard_problems, _ = mod.judge_codex_delegated_shell(
+        [shell_guardian, *good_delegated[1:]]
+    )
+    assert any("delegate_task" in p for p in wrong_guard_problems)

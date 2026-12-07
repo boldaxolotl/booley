@@ -7,7 +7,8 @@ import os
 import sys
 from pathlib import Path
 
-from booley.runtime.images._capacity import DockerBuildPlan, DockerCapacityError, plan_from_file
+from booley.core.boundary import parse_positive_int_arg
+from booley.runtime.images._capacity import HEAVY_BUILD_REQUIRED_GIB, DockerCapacityError
 from booley.runtime.images.docker_build import (
     SANDBOX_IMAGE_BUILD,
     DockerBuildResult,
@@ -46,7 +47,11 @@ def build_timeout() -> int:
 
 
 def _build(
-    root: Path, labels: dict[str, str], plan: DockerBuildPlan | None, *, verbose: bool = True
+    root: Path,
+    labels: dict[str, str],
+    required_gib: int = HEAVY_BUILD_REQUIRED_GIB,
+    *,
+    verbose: bool = True,
 ) -> DockerBuildResult:
     recipe = root / "src/booley/data/docker/Dockerfile.base"
     command = [*SANDBOX_IMAGE_BUILD]
@@ -66,8 +71,7 @@ def _build(
         image=REFERENCE,
         verbose=verbose,
         timeout=build_timeout(),
-        current_request=plan.current if plan else None,
-        remaining_plan=plan,
+        required_gib=required_gib,
     )
 
 
@@ -75,7 +79,7 @@ def acquire(
     root: Path,
     *,
     rebuild: bool = False,
-    capacity_plan: DockerBuildPlan | None = None,
+    required_gib: int = HEAVY_BUILD_REQUIRED_GIB,
     verbose: bool = True,
 ) -> str:
     """Acquire a contract-compatible base exclusively under host ownership.
@@ -96,7 +100,7 @@ def acquire(
         "Dockerfile inputs are unchanged."
     )
     try:
-        outcome = _build(root, expected_labels, capacity_plan, verbose=verbose)
+        outcome = _build(root, expected_labels, required_gib, verbose=verbose)
     except DockerCapacityError:
         raise  # a subclass of OSError: keep it distinct from CLI failures below
     except OSError as exc:
@@ -116,13 +120,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--refresh", action="store_true")
-    parser.add_argument("--plan-file", type=Path)
-    parser.add_argument("--current-index", type=int, default=0)
+    parser.add_argument(
+        "--required-gib", type=parse_positive_int_arg, default=HEAVY_BUILD_REQUIRED_GIB
+    )
     args = parser.parse_args()
     try:
-        plan = plan_from_file(args.plan_file, args.current_index)[1] if args.plan_file else None
         with host_lifecycle_lock("host runtime-base maintenance"):
-            acquire(args.repo.resolve(), rebuild=args.refresh, capacity_plan=plan)
+            acquire(args.repo.resolve(), rebuild=args.refresh, required_gib=args.required_gib)
     except (RuntimeError, OSError, ValueError) as exc:
         print(f"Bootstrap runtime-base acquisition failed: {exc}", file=sys.stderr)
         return 2

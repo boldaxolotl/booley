@@ -255,7 +255,7 @@ def test_removed_checkout_fails_a_standalone_job(runtime, monkeypatch, capsys):
 def test_removed_checkout_fails_an_mcp_job_and_booley_poll_names_it(runtime, monkeypatch):
     import asyncio
 
-    from booley.mcp import server
+    from booley.mcp import _job_dispatch
     from booley.mcp.call_context import resolve_call_context
     from booley.runtime import job_records
     from tests import mcp_runner_fake
@@ -272,11 +272,11 @@ def test_removed_checkout_fails_an_mcp_job_and_booley_poll_names_it(runtime, mon
     mcp_runner_fake.install(monkeypatch, in_process_child(monkeypatch, flow, argv))
 
     async def scenario():
-        jobs = server._JobManager()
+        jobs = _job_dispatch.JobManager()
         context = resolve_call_context({"work_dir": str(checkout)})
         run_id = jobs.submit("lint", ["lint", *argv], hang_guard_s(), context=context)
         await jobs.poll(run_id, hang_guard_s())
-        content = await server._dispatch_poll({"run_id": run_id}, jobs)
+        content = await _job_dispatch.dispatch_poll({"run_id": run_id}, jobs)
         return run_id, str(content)
 
     try:
@@ -368,7 +368,7 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
     import shutil
     from unittest.mock import Mock
 
-    from booley.mcp import catalog, server
+    from booley.mcp import _endpoint_dispatch, _job_dispatch, catalog
     from tests.flows.lint.test_flow import _LINT_CORE_TEXT
     from tests.python_command_support import python_path_entry
 
@@ -403,11 +403,11 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
 
     # Private seam: the server dispatches a tool only from inside a live MCP session.
     async def dispatch():
-        jobs = server._JobManager(Mock())
+        jobs = _job_dispatch.JobManager(Mock())
         definition = catalog.mcp_tool_def_from_endpoint(
             LintFlow(), flow_schema(LintFlow()), "lint", module_path="booley.flows.lint"
         )
-        content = await server._dispatch_booley_mcp_tool(
+        content = await _endpoint_dispatch.dispatch_booley_mcp_tool(
             "lint", {"target": "lite"}, definition, {}, jobs
         )
         assert isinstance(content, tuple), content

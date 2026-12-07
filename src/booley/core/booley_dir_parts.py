@@ -60,14 +60,6 @@ _SOURCE_TIED = BooleyDirClass.SOURCE_TIED
 # them are not the Main Booley Directory's own.
 LINKED_WORKTREE_DIRECTORIES: tuple[str, ...] = ("worktrees/", "t3-worktrees/")
 
-# Shared names of some of the retired leftovers in :data:`RETIRED_LEFTOVER_PATHS`.
-RETIRED_BASELINE_WORKTREE_DIR = ".baseline-wt-*"
-RETIRED_GOALS_DIR = "goals"
-RETIRED_GOALSETS_DIR = "goalsets"
-RETIRED_TICKETS_DIR = "tickets"
-RETIRED_TICKET_HISTORY_DIR = f"{RETIRED_TICKETS_DIR}/history"
-RETIRED_MUTATION_SCRATCH_DIR = "mutation_tester"  # A child of ``.runtime/``.
-
 # Every Checkout row says whether it is versioned with the RTL (copied into a
 # Snapshot) or tied to one checkout's sources (never copied). ADR 0082 appendix rows first, then paths other Booley modules write (see the
 # runtime/, mcp/, doctor and setup writers).
@@ -163,35 +155,8 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
     }
 )
 
-# Retired leftovers: paths an earlier version wrote. They are not current Booley
-# Directory parts, but an upgraded Project may still hold them, so each keeps its
-# old class and Snapshot and Doctor treat the leftovers as before. A mutation run
-# removes the retired Specialist's scratch tree.
-RETIRED_LEFTOVER_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
-    {
-        f"{RETIRED_BASELINE_WORKTREE_DIR}/": _COMMON,
-        "criteria.toml": _VERSIONED,
-        f"{RETIRED_GOALS_DIR}/": _COMMON,
-        f"{RETIRED_GOALS_DIR}/history/": _VERSIONED,
-        f"{RETIRED_GOALSETS_DIR}/": _COMMON,
-        f"{RETIRED_TICKETS_DIR}/": _COMMON,
-        f"{RETIRED_TICKET_HISTORY_DIR}/": _VERSIONED,
-        f".runtime/{RETIRED_MUTATION_SCRATCH_DIR}/": _SOURCE_TIED,
-        ".runtime/staged-runtime-inputs/": _SOURCE_TIED,
-        "tmp/fusesoc-isolated-cores/": _SOURCE_TIED,
-        "tmp/core-projection-publication/": _SOURCE_TIED,
-        "findings.jsonl": _COMMON,
-        "findings.jsonl.tmp": _COMMON,
-        ".runtime/findings.lock": _COMMON,
-        "BOOLEY-FEEDBACK.md": _COMMON,
-        "FEEDBACK-REPORT.md": _COMMON,
-    }
-)
-
-# The rows every lookup reads: current parts and retired leftovers.
-BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
-    {**LIVE_BOOLEY_DIR_PATHS, **RETIRED_LEFTOVER_PATHS}
-)
+# The rows every lookup reads.
+BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = LIVE_BOOLEY_DIR_PATHS
 
 
 def _covering_depth(pattern: str, parts: tuple[str, ...]) -> int | None:
@@ -206,14 +171,9 @@ def _covering_depth(pattern: str, parts: tuple[str, ...]) -> int | None:
 
 
 def in_linked_worktree(relative: str | PurePath) -> bool:
-    """Return whether *relative* (to the Booley Directory) is in a linked worktree subtree.
-
-    Includes retired ``.baseline-wt-*`` leftovers from older releases so callers
-    keep skipping their copies too.
-    """
+    """Return whether *relative* (to the Booley Directory) is in a linked worktree subtree."""
     parts = PurePath(relative).parts
-    patterns = (*LINKED_WORKTREE_DIRECTORIES, f"{RETIRED_BASELINE_WORKTREE_DIR}/")
-    return any(_covering_depth(row, parts) is not None for row in patterns)
+    return any(_covering_depth(row, parts) is not None for row in LINKED_WORKTREE_DIRECTORIES)
 
 
 def booley_dir_part(relative: str | PurePath) -> BooleyDirPart:

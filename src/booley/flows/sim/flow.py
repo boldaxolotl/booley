@@ -569,7 +569,10 @@ class SimulateFlow(
             )
         )
         if prepared.resume is not None:
-            return self._attach_published_pre_sim(result, prepared.resume.path)
+            origin_manifest = prepared.resume.record_directory / "manifest.json"
+            return self._attach_published_pre_sim(
+                result, origin_manifest if origin_manifest.is_file() else None
+            )
         result.detail["mode"] = self._mode.value
         return self._attach_published_pre_sim(result)
 

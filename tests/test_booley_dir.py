@@ -14,7 +14,9 @@ from booley.core.booley_dir import (
     checkout_booley_dir_relative_to,
     checkout_runtime_dir,
     contains,
+    init_booley_dir_scope,
     is_main_checkout,
+    main_booley_dir_of,
     reset_cache,
     resolve_authoritative_booley_dir,
     resolve_booley_dir,
@@ -23,6 +25,7 @@ from booley.core.booley_dir import (
 )
 from booley.core.booley_layout import BooleyLayoutError, layout_metadata
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import (
     commit_all,
     init_repo,
@@ -33,6 +36,7 @@ from tests.booley_checkouts_support import (
 )
 from tests.conftest import symlink_or_skip
 from tests.project_runtime_git_support import git
+from tests.sandbox_venue_fake import place
 
 
 @pytest.fixture(autouse=True)
@@ -256,7 +260,7 @@ class TestSourceCheckoutRefusal:
             resolve_booley_dir()
 
     def test_source_checkout_guard_precedes_unrelated_ancestor_layout(self, tmp_path):
-        (tmp_path / ".booley_project").mkdir()
+        write_config(tmp_path, '[project]\ndir = "state"\n')
         source = tmp_path / "framework"
         init_repo(source)
         (source / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
@@ -592,74 +596,32 @@ def _assert_symlink_refusal(message: str, entry: Path, target: Path) -> None:
         assert expected in message
 
 
-@pytest.mark.parametrize(
-    "leftover",
-    [
-        "ancestor-cache",
-        "beside-current",
-        "environment",
-        "selection",
-        "journal",
-        "env-override-directory",
-        "env-override-journal",
-    ],
-)
-def test_a_0_3_leftover_refuses_resolution(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leftover: str
+def test_pre_0_5_layout_artifacts_do_not_block_current_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Pre-0.5 layout leftovers do not block resolving a current ``.booley`` directory."""
+    from booley.core.booley_layout import git_common_directory
+
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("BOOLEY_PROJECT_DIR", raising=False)
+    monkeypatch.setenv("BOOLEY_PROJECT_DIR", str(tmp_path / ".booley_project"))
     root = tmp_path / "project"
-    root.mkdir()
-    start: Path | None = root
+    booley_dir = root / ".booley"
+    write_config(booley_dir, "# current\n")
+    (root / ".booley_project").mkdir()
+    (booley_dir / "project").mkdir()
+    journal = layout_metadata(root) / "directory-migration.json"
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_bytes(b"{}\n")
 
-    if leftover == "ancestor-cache":
-        (tmp_path / ".booley").mkdir()
-        resolve_booley_dir(start=tmp_path)  # warm the process cache from ancestor
-        (root / ".booley_project").mkdir()
-    elif leftover == "beside-current":
-        (root / ".booley_project").mkdir()
-        (root / ".booley").mkdir()
-    elif leftover == "environment":
-        monkeypatch.setenv("BOOLEY_PROJECT_DIR", "")
-    elif leftover == "selection":
-        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley_project"))
-        start = None
-    elif leftover == "journal":
-        journal = layout_metadata(root) / "directory-migration.json"
-        journal.parent.mkdir(parents=True, exist_ok=True)
-        journal.write_bytes(b"{}\n")
-    elif leftover == "env-override-directory":
-        state = tmp_path / "state"
-        state.mkdir()
-        monkeypatch.setenv("BOOLEY_DIR", str(state))
-        (root / ".booley_project").mkdir()
-    else:
-        state = tmp_path / "state"
-        state.mkdir()
-        monkeypatch.setenv("BOOLEY_DIR", str(state))
-        journal = layout_metadata(root) / "directory-migration.json"
-        journal.parent.mkdir(parents=True, exist_ok=True)
-        journal.write_bytes(b"{}\n")
+    assert resolve_booley_dir(start=root) == booley_dir.resolve()
+    reset_cache()
+    assert resolve_checkout_booley_dir(root) == booley_dir.resolve()
 
-    with pytest.raises(BooleyLayoutError, match=r"upgrade through Booley 0\.4\.x"):
-        resolve_booley_dir(start=start)
-
-
-@pytest.mark.parametrize("via", ["root", "selection"])
-def test_older_booley_project_layout_refuses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via: str
-) -> None:
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    root = tmp_path / "project"
-    (root / ".booley" / "project").mkdir(parents=True)
-    if via == "selection":
-        monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley" / "project"))
-        with pytest.raises(BooleyLayoutError, match=r"unsupported older \.booley/project"):
-            resolve_booley_dir()
-    else:
-        with pytest.raises(BooleyLayoutError, match="unsupported older Booley source/project"):
-            resolve_booley_dir(start=root)
+    broken_wt = tmp_path / "broken-wt"
+    broken_wt.mkdir()
+    missing_admin = (tmp_path / ".booley_project" / "worktrees" / "old").as_posix()
+    (broken_wt / ".git").write_bytes(f"gitdir: {missing_admin}\n".encode())
+    assert git_common_directory(broken_wt) == Path(missing_admin).resolve()
 
 
 def test_home_watcher_state_is_not_adopted_even_with_dotfiles_repository(
@@ -680,13 +642,15 @@ def test_resolvers_refuse_symlinked_booley_dir_with_conversion_steps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Host and Sandbox discovery refuse a symlinked ``.booley`` with conversion steps."""
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    isolate_git(tmp_path, monkeypatch)
     project = tmp_path / "project"
     project.mkdir()
     external = tmp_path / "external"
     write_config(external, "[project]\n")
     entry = project / ".booley"
     symlink_or_skip(entry, external, target_is_directory=True)
+
+    from booley.core.booley_dir import BooleyPaths
 
     for in_sandbox in (False, True):
         if in_sandbox:
@@ -697,16 +661,36 @@ def test_resolvers_refuse_symlinked_booley_dir_with_conversion_steps(
             resolve_booley_dir,
             resolve_checkout_booley_dir,
             resolve_authoritative_booley_dir,
+            BooleyPaths.from_ambient,
+            BooleyPaths.for_checkout,
+            BooleyPaths.for_authoritative_root,
         ):
             reset_cache()
             with pytest.raises(BooleyLayoutError) as raised:
                 resolver(project)
             _assert_symlink_refusal(str(raised.value), entry, external)
+        assert (booley_dir_for_init(project), BooleyPaths.for_init(project)) == (
+            project.resolve() / ".booley",
+            BooleyPaths(
+                project.resolve(), project.resolve() / ".booley", project.resolve() / ".booley"
+            ),
+        )
 
-    # Explicit host BOOLEY_DIR to a real directory still works, and non-Project ~/.booley is ignored.
+    # Explicit host BOOLEY_DIR to a real directory still works, including inside a Git repo
+    # with a symlinked .booley, and non-Project ~/.booley is ignored.
     reset_cache()
     monkeypatch.setenv("BOOLEY_DIR", str(external))
     assert resolve_booley_dir(project) == external.resolve()
+    repo = tmp_path / "symlink-repo"
+    init_repo(repo)
+    symlink_or_skip(repo / ".booley", external, target_is_directory=True)
+    (repo_state := repo / "state").mkdir()
+    reset_cache()
+    monkeypatch.setenv("BOOLEY_DIR", str(repo_state))
+    assert (BooleyPaths.from_ambient(repo), resolve_booley_dir(repo)) == (
+        BooleyPaths(repo.resolve(), repo_state.resolve(), repo_state.resolve()),
+        repo_state.resolve(),
+    )
 
     reset_cache()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -749,3 +733,300 @@ def test_no_pin_files_read_or_written_for_symlinked_booley_dir(
         resolve_booley_dir(project)
     assert "unreadable" not in str(raised.value)
     _assert_symlink_refusal(str(raised.value), entry, external)
+
+
+def test_embedded_booley_source_checkout_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Booley source checkout embedded at ``.booley/`` is still refused."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    project = tmp_path / "project"
+    embedded = project / ".booley"
+    embedded.mkdir(parents=True)
+    (embedded / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
+
+    with pytest.raises(BooleyLayoutError, match="unsupported Booley source checkout"):
+        resolve_booley_dir(project)
+
+
+class TestBooleyPaths:
+    """Explicit authority constructors, pure properties, and legacy cache adapters."""
+
+    @pytest.fixture(autouse=True)
+    def _clear_booley_dir_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+
+    def test_constructors_runtime_properties_and_contains_are_pure(self, tmp_path: Path) -> None:
+        from booley.core.booley_dir import BooleyPaths
+
+        project = tmp_path / "project"
+        booley = project / ".booley"
+        booley.mkdir(parents=True)
+        expected = BooleyPaths(
+            project_root=project.resolve(),
+            checkout_dir=booley.resolve(),
+            common_dir=booley.resolve(),
+        )
+        resolved = (
+            BooleyPaths.from_ambient(project),
+            BooleyPaths.for_checkout(project),
+            BooleyPaths.for_authoritative_root(project),
+            BooleyPaths.for_init(project),
+        )
+        assert set(resolved) == {expected}
+        paths = resolved[0]
+        assert paths.checkout_runtime_dir == booley.resolve() / ".runtime"
+        assert paths.common_runtime_dir == booley.resolve() / ".runtime"
+        assert not paths.checkout_runtime_dir.exists()
+        assert not paths.common_runtime_dir.exists()
+        assert paths.contains(booley / "booley.toml") == booley.resolve() / "booley.toml"
+        assert paths.contains(tmp_path / "outside") is None
+
+    @pytest.mark.parametrize("layout", ["snapshot", "paired"])
+    def test_linked_worktrees_split_checkout_and_common_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+    ) -> None:
+        from booley.core.booley_dir import BooleyPaths
+
+        isolate_git(tmp_path, monkeypatch)
+        main = main_project(tmp_path)
+        wt = snapshot(main) if layout == "snapshot" else paired_checkout(main)
+        start = wt / "sub" if layout == "snapshot" else wt
+        start.mkdir(exist_ok=True)
+        expected = BooleyPaths(
+            project_root=wt.resolve(),
+            checkout_dir=(wt / ".booley").resolve(),
+            common_dir=(main / ".booley").resolve(),
+        )
+        assert BooleyPaths.from_ambient(start) == expected
+        assert BooleyPaths.for_checkout(wt) == expected
+        assert BooleyPaths.for_authoritative_root(wt) == expected
+        assert BooleyPaths.for_init(wt) == expected
+        assert expected.checkout_runtime_dir == (wt / ".booley" / ".runtime").resolve()
+        assert expected.common_runtime_dir == (main / ".booley" / ".runtime").resolve()
+        assert expected.checkout_runtime_dir != expected.common_runtime_dir
+        assert not expected.checkout_runtime_dir.exists()
+        assert not expected.common_runtime_dir.exists()
+        assert expected.contains(wt / ".booley" / "local.toml") == (
+            (wt / ".booley" / "local.toml").resolve()
+        )
+        assert expected.contains(main / ".booley" / "shared.toml") is None
+        assert contains(main / ".booley" / "shared.toml", booley_dir=expected.common_dir) == (
+            (main / ".booley" / "shared.toml").resolve()
+        )
+
+    def test_external_env_booley_dir_sets_project_root_none(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.core.booley_dir import BooleyPaths
+
+        external = tmp_path / "external_state"
+        external.mkdir()
+        checkout = tmp_path / "checkout"
+        checkout.mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(external))
+
+        ambient = BooleyPaths.from_ambient(checkout)
+        assert ambient == BooleyPaths(
+            project_root=None, checkout_dir=external.resolve(), common_dir=external.resolve()
+        )
+        assert BooleyPaths.for_checkout(checkout) == ambient
+
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+        with pytest.raises(FileNotFoundError, match="booley init"):
+            BooleyPaths.for_checkout(checkout)
+
+        (checkout / ".booley").mkdir()
+        assert BooleyPaths.from_ambient(checkout).project_root == checkout.resolve()
+
+    @pytest.mark.parametrize("ctor_name", ["for_authoritative_root", "for_init"])
+    def test_authoritative_and_init_ignore_env_and_cache_and_map_common_dir(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        source_checkout: Path,
+        ctor_name: str,
+    ) -> None:
+        from booley.core.booley_dir import BooleyPaths
+
+        isolate_git(tmp_path, monkeypatch)
+        main = main_project(tmp_path)
+        wt = tmp_path / "wt-uninit"
+        git(main, "worktree", "add", "-q", "--detach", str(wt))
+        other = tmp_path / "other" / ".booley"
+        other.mkdir(parents=True)
+        monkeypatch.setenv("BOOLEY_DIR", str(other))
+        assert resolve_booley_dir() == other.resolve()
+
+        ctor = getattr(BooleyPaths, ctor_name)
+        assert ctor(wt) == BooleyPaths(
+            project_root=wt.resolve(),
+            checkout_dir=(wt / ".booley").resolve(),
+            common_dir=(main / ".booley").resolve(),
+        )
+        assert not (wt / ".booley").exists()
+
+        plain = tmp_path / "plain"
+        plain.mkdir()
+        assert ctor(plain) == BooleyPaths(
+            project_root=plain.resolve(),
+            checkout_dir=(plain / ".booley").resolve(),
+            common_dir=(plain / ".booley").resolve(),
+        )
+        with pytest.raises(SourceCheckoutProjectError):
+            ctor(source_checkout)
+        bad = tmp_path / "bad"
+        write_config(bad, '[project]\ndir = "state"\n')
+        with pytest.raises(BooleyLayoutError, match=r"\[project\]\.dir"):
+            ctor(bad)
+
+        # Regular-file .booley is refused by authoritative resolution, while init keeps
+        # returning the prospective path for init's own layout check.
+        file_entry = wt / ".booley"
+        file_entry.write_bytes(b"not a dir\n")
+        if ctor_name == "for_authoritative_root":
+            with pytest.raises(BooleyLayoutError, match="unsafe Booley Directory"):
+                ctor(wt)
+        else:
+            assert ctor(wt) == BooleyPaths(
+                project_root=wt.resolve(),
+                checkout_dir=file_entry.resolve(),
+                common_dir=(main / ".booley").resolve(),
+            )
+            assert booley_dir_for_init(wt) == file_entry.resolve()
+        file_entry.unlink()
+
+        # Unreadable main/.booley falls back to checkout_dir instead of leaking PermissionError.
+        real_exists = Path.exists
+        marker = (main / ".booley").resolve()
+
+        def deny_main(path: Path) -> bool:
+            if path == marker:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real_exists(path)
+
+        monkeypatch.setattr(Path, "exists", deny_main)
+        assert ctor(wt) == BooleyPaths(
+            project_root=wt.resolve(),
+            checkout_dir=(wt / ".booley").resolve(),
+            common_dir=(wt / ".booley").resolve(),
+        )
+        assert resolve_authoritative_booley_dir(wt) == (wt / ".booley").resolve()
+
+    def test_legacy_resolvers_match_booley_paths_and_preserve_cache_semantics(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.core.booley_dir import BooleyPaths
+
+        isolate_git(tmp_path, monkeypatch)
+        main = main_project(tmp_path)
+        wt = snapshot(main)
+        other = tmp_path / "other"
+        (other / ".booley").mkdir(parents=True)
+        uninit = tmp_path / "uninit"
+        uninit.mkdir()
+
+        assert (
+            resolve_booley_dir(wt, cache_result=False) == BooleyPaths.from_ambient(wt).checkout_dir
+        )
+        assert resolve_booley_dir(other) == BooleyPaths.from_ambient(other).checkout_dir
+        assert resolve_booley_dir(wt) == (other / ".booley").resolve()
+        assert resolve_common_booley_dir(wt) == (other / ".booley").resolve()
+        assert resolve_checkout_booley_dir(uninit) == (other / ".booley").resolve()
+        assert main_booley_dir_of(uninit) == (other / ".booley").resolve()
+
+        reset_cache()
+        assert resolve_booley_dir(wt) == BooleyPaths.from_ambient(wt).checkout_dir
+        reset_cache()
+        assert resolve_common_booley_dir(wt) == BooleyPaths.from_ambient(wt).common_dir
+        assert resolve_checkout_booley_dir(wt) == BooleyPaths.for_checkout(wt).checkout_dir
+        assert main_booley_dir_of(wt) == BooleyPaths.for_checkout(wt).common_dir
+        assert (
+            resolve_authoritative_booley_dir(uninit)
+            == BooleyPaths.for_authoritative_root(uninit).checkout_dir
+        )
+        assert booley_dir_for_init(uninit) == BooleyPaths.for_init(uninit).checkout_dir
+
+    def test_two_project_isolation_and_conflicting_env(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.core.booley_dir import BooleyPaths
+
+        proj_a, proj_b = tmp_path / "proj_a", tmp_path / "proj_b"
+        for root in (proj_a, proj_b):
+            (root / ".booley").mkdir(parents=True)
+        assert resolve_booley_dir(proj_a) == (proj_a / ".booley").resolve()
+
+        assert BooleyPaths.from_ambient(proj_b).checkout_dir == (proj_b / ".booley").resolve()
+        assert BooleyPaths.from_ambient(proj_a).checkout_dir == (proj_a / ".booley").resolve()
+        assert BooleyPaths.for_checkout(proj_b).checkout_dir == (proj_b / ".booley").resolve()
+
+        monkeypatch.setenv("BOOLEY_DIR", str(proj_a / ".booley"))
+        assert BooleyPaths.from_ambient(proj_b).checkout_dir == (proj_a / ".booley").resolve()
+        assert BooleyPaths.for_checkout(proj_b).checkout_dir == (proj_b / ".booley").resolve()
+        assert (
+            BooleyPaths.for_authoritative_root(proj_b).checkout_dir
+            == (proj_b / ".booley").resolve()
+        )
+        assert BooleyPaths.for_init(proj_b).checkout_dir == (proj_b / ".booley").resolve()
+
+        # Nested non-Git Project under a Git repo with [project].dir does not inspect enclosing repo.
+        isolate_git(tmp_path, monkeypatch)
+        enclosing = tmp_path / "enclosing"
+        init_repo(enclosing)
+        write_config(enclosing, '[project]\ndir = "state"\n')
+        nested = enclosing / "sub"
+        (nested / ".booley").mkdir(parents=True)
+        assert BooleyPaths.for_checkout(nested).common_dir == (nested / ".booley").resolve()
+
+        # Explicit BOOLEY_DIR inside a Git repo with a regular-file .booley works from start=None.
+        regfile_repo = tmp_path / "regfile_repo"
+        init_repo(regfile_repo)
+        (regfile_repo / ".booley").write_bytes(b"not a dir\n")
+        state = regfile_repo / "state"
+        state.mkdir()
+        monkeypatch.setenv("BOOLEY_DIR", str(state))
+        reset_cache()
+        assert BooleyPaths.from_ambient() == BooleyPaths(
+            project_root=regfile_repo.resolve(),
+            checkout_dir=state.resolve(),
+            common_dir=state.resolve(),
+        )
+        assert resolve_booley_dir() == state.resolve()
+
+    def test_hand_written_sandbox_and_init_vs_seed_authority(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.core.booley_dir import BooleyPaths
+
+        place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+        ancestor = tmp_path / "ancestor"
+        (ancestor / ".booley").mkdir(parents=True)
+        local_proj = tmp_path / "local_proj"
+        (local_proj / ".booley").mkdir(parents=True)
+        seed_proj = ancestor / "child"
+        seed_proj.mkdir()
+        external = tmp_path / "external"
+        external.mkdir()
+
+        monkeypatch.setenv("BOOLEY_DIR", str(external))
+        assert BooleyPaths.from_ambient(local_proj) == BooleyPaths(
+            project_root=None, checkout_dir=external.resolve(), common_dir=external.resolve()
+        )
+        assert BooleyPaths.for_checkout(local_proj).checkout_dir == (
+            (local_proj / ".booley").resolve()
+        )
+        assert BooleyPaths.for_checkout(seed_proj).checkout_dir == external.resolve()
+        assert BooleyPaths.for_init(seed_proj).checkout_dir == (seed_proj / ".booley").resolve()
+        assert (
+            BooleyPaths.for_authoritative_root(seed_proj).checkout_dir
+            == (seed_proj / ".booley").resolve()
+        )
+
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+        assert BooleyPaths.for_checkout(seed_proj).checkout_dir == (ancestor / ".booley").resolve()
+        assert BooleyPaths.for_init(seed_proj).checkout_dir == (seed_proj / ".booley").resolve()
+        with init_booley_dir_scope(seed_proj) as scoped:
+            assert scoped == (seed_proj / ".booley").resolve()
+            with pytest.warns(UserWarning, match="does not exist"):
+                assert BooleyPaths.from_ambient().checkout_dir == (seed_proj / ".booley").resolve()

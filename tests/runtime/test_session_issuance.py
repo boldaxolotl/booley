@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import sysconfig
 import threading
@@ -18,6 +19,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -53,10 +55,10 @@ from booley.harness import booley, eda_grants, init_cmd
 
 # private: see `_HeldImages`.
 from booley.harness.session_refresh import _RuntimeImages
-from booley.runtime import auth_token
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime import host_docker as idk
 from booley.runtime.images import project_image
-from booley.runtime.platform_paths import docker_mount_path
+from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     inspection,
@@ -78,7 +80,7 @@ _NEEDS_ZONE_DATABASE = pytest.mark.skipif(
 
 @pytest.fixture
 def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
-    """A Docker host holding the Sandbox Image the issuance tests pin, and no keeper."""
+    """A Docker host holding the Sandbox Image the issuance tests pin."""
     image = sandbox_image("sha256:image")
     # A built spec names the base image or, for an Agent CLI spec, the Project's tag.
     images = {dc.SANDBOX_IMAGE: image, project_image_name(tmp_path / "project"): image}
@@ -250,18 +252,28 @@ def test_failed_issuance_restores_the_prior_issuance(
     project = issuable_project
     path = dc.devcontainer_path(project)
     stamp = runtime_spec.stamp_path(project)
-    keeper = runtime_spec.keeper_image(project)
     reissue = failure != "first-issue"
     if reissue:
-        _, _, previous = issue_project(project)
+        _, _, _previous = issue_project(project)
         before = path.read_bytes(), stamp.read_bytes()
         docker.images[project_image_name(project)] = sandbox_image("sha256:new")
     if reissue:
-        # Fails after the new file replaced the old one: the spec before the keeper
-        # retag, or the stamp after it.
+        # Fails after the new file replaced the old one: either the spec or the stamp.
         _fail_directory_sync(monkeypatch, (path if failure == "spec-sync" else stamp).parent)
     else:
-        docker.answer("image", "tag", "sha256:image", code=1, stderr="disk full")
+        docker.answer_in_turn(
+            "image",
+            "inspect",
+            "sha256:image",
+            "--format",
+            "{{json .Id}}",
+            answers=[
+                (0, '"sha256:image"\n', ""),
+                (0, '"sha256:image"\n', ""),
+                (0, '"sha256:image"\n', ""),
+                (1, "", "disk full"),
+            ],
+        )
     # The rollback's own file calls meet one Windows sharing error and retry.
     held = {"first-issue": (hold_unlinks, path), "spec-sync": (hold_replaces, stamp)}
     if failure in held:
@@ -276,33 +288,16 @@ def test_failed_issuance_restores_the_prior_issuance(
         assert attempts[target] == 2
     if reissue:
         assert (path.read_bytes(), stamp.read_bytes()) == before
-        retagged = ["image", "tag", "sha256:new", keeper] in docker.calls
-        assert retagged == (failure == "stamp-sync")
-        assert docker.images[keeper]["Id"] == previous.image_id
     else:
         assert not path.exists()
         assert runtime_spec.stamp_is_absent(project)
-        assert docker.removals() == [["image", "rm", "--no-prune", keeper]]
-
-
-def test_issue_fails_before_writing_when_keeper_state_cannot_be_inspected(
-    issuable_project: Path, docker: FakeDocker
-) -> None:
-    project = issuable_project
-    keeper = runtime_spec.keeper_image(project)
-    docker.answer("image", "inspect", keeper, code=1, stderr="Cannot connect to the Docker daemon")
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot snapshot"):
-        issue_project(project)
-
-    assert not dc.devcontainer_path(project).exists()
 
 
 def test_issuance_serializes_with_concurrent_grant_revoke(
     licensed_project: Path, docker: FakeDocker
 ) -> None:
     project = licensed_project
-    docker.pause_after("image", "tag")  # the keeper retag, inside the authority lease
+    docker.pause_after("image", "inspect", "sha256:image")  # inside the authority lease
     revoke_done = threading.Event()
     stamps: list[runtime_spec.Issuance] = []
     errors: list[BaseException] = []
@@ -354,17 +349,11 @@ def _skill_mounts_enabled(project: Path, tmp_path: Path, monkeypatch: pytest.Mon
 
 
 @pytest.mark.parametrize(
-    ("operation", "paused_at", "change", "match"),
+    ("operation", "change", "match"),
     [
-        pytest.param(
-            "preview",
-            "sha256:image",
-            "agent-config",
-            "not in the Project.s Agent CLIs",
-            id="seal-time",
-        ),
-        pytest.param("issue", "", "egress", "egress mode", id="persist-egress"),
-        pytest.param("issue", "", "skill", "generated bind source", id="persist-bind"),
+        pytest.param("preview", "agent-config", "not in the Project.s Agent CLIs", id="seal-time"),
+        pytest.param("issue", "egress", "egress mode", id="persist-egress"),
+        pytest.param("issue", "skill", "generated bind source", id="persist-bind"),
     ],
 )
 def test_issuance_revalidates_what_changed_while_it_ran(
@@ -373,13 +362,12 @@ def test_issuance_revalidates_what_changed_while_it_ran(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     operation: str,
-    paused_at: str,
     change: str,
     match: str,
 ) -> None:
     project = issuable_project
     skill = _skill_mounts_enabled(project, tmp_path, monkeypatch)
-    docker.pause_after("image", "inspect", paused_at or runtime_spec.keeper_image(project))
+    docker.pause_after("image", "inspect", "sha256:image")
     ask = runtime_spec.IssuanceRequest(project, None, agent_app="claude")
     run = runtime_spec.preview_issuance if operation == "preview" else runtime_spec.issue
     errors: list[BaseException] = []
@@ -468,7 +456,10 @@ def test_validate_rejects_spec_in_other_egress_mode(
     ],
 )
 def test_spec_issues_and_validates(
-    issuable_project: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, str]
+    issuable_project: Path,
+    docker: FakeDocker,
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, str],
 ) -> None:
     project = issuable_project
     if "egress" in options:
@@ -480,6 +471,17 @@ def test_spec_issues_and_validates(
     if "local_timezone" in options:
         assert spec["containerEnv"]["TZ"] == options["local_timezone"]
     assert runtime_spec.validate(project, spec, path) == stamp
+    assert spec["image"] == stamp.image == stamp.image_id == "sha256:image"
+    assert [call for call in docker.calls if call[:2] == ["image", "tag"]] == []
+    stamp_doc = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))
+    assert "keeper_image" not in stamp_doc
+    for removed in (
+        "keeper_image",
+        "keeper_image_for_identity",
+        "_require_project_keeper",
+        "_require_retained_keeper",
+    ):
+        assert not hasattr(runtime_spec, removed)
 
 
 def test_policy_switch_is_cured_by_reissuing_in_host_mode(issued) -> None:
@@ -630,12 +632,32 @@ def _issue_with_editor_keys(editor_keys: dict):
             "postAttachCommand",
             id="release-0.5.1-spec",
         ),
+        pytest.param(
+            "pruned-image", "booley session refresh", "missing from Docker", id="pruned-image"
+        ),
+        pytest.param(
+            "docker-unavailable",
+            "check that Docker is running",
+            "Cannot connect to the Docker daemon",
+            id="docker-unavailable",
+        ),
     ],
 )
-def test_doctor_names_repair_for_rejected_issuance(issued, request, damage, fix, detail) -> None:
-    """Doctor FAILs a rejected pre-0.3.0 issuance and names the repair that applies."""
-    project, _spec, _path, _stamp = issued
-    damage(project)
+def test_doctor_names_repair_for_rejected_issuance(
+    issued, docker: FakeDocker, request, damage, fix, detail
+) -> None:
+    """Doctor FAILs a rejected issuance and names the repair that applies."""
+    project, _spec, _path, stamp = issued
+    if damage == "pruned-image":
+        docker.images = {
+            name: info
+            for name, info in docker.images.items()
+            if (info.get("Id") if isinstance(info, dict) else info) != stamp.image_id
+        }
+    elif damage == "docker-unavailable":
+        docker.answer("image", "inspect", code=1, stderr="Cannot connect to the Docker daemon")
+    else:
+        damage(project)
     reset_cache()
     request.addfinalizer(reset_cache)
     inspected = inspection.RuntimeInspectionRequest(project, "sha256:" + "a" * 64, None)
@@ -647,7 +669,49 @@ def test_doctor_names_repair_for_rejected_issuance(issued, request, damage, fix,
     assert len(failures) == 1
     assert "Sandbox host issuance is invalid" in failures[0].message
     assert fix in failures[0].fix
+    if "booley session refresh" not in fix:
+        assert "booley session refresh" not in failures[0].fix
     assert detail is None or detail in failures[0].message
+
+
+@pytest.mark.parametrize("project_kind", ["standard", "licensed"])
+@pytest.mark.parametrize("failure", ["pruned", "docker-unavailable"])
+def test_session_up_distinguishes_pruned_issued_image_from_docker_unavailable(
+    docker: FakeDocker, request: pytest.FixtureRequest, project_kind: str, failure: str
+) -> None:
+    """Missing issued image ID points to refresh; unavailable Docker points to the daemon."""
+    fixture_name = "licensed_project" if project_kind == "licensed" else "issuable_project"
+    project: Path = request.getfixturevalue(fixture_name)
+    spec, path, stamp = issue_project(project)
+    if failure == "pruned":
+        docker.images = {
+            name: info
+            for name, info in docker.images.items()
+            if (info.get("Id") if isinstance(info, dict) else info) != stamp.image_id
+        }
+        expected_error = runtime_spec.IssuedImageMissingError
+        expected_detail = "missing from Docker"
+        expected_remedy = "booley session refresh"
+        forbidden_remedy = "check that Docker is running"
+    else:
+        docker.answer("image", "inspect", code=1, stderr="Cannot connect to the Docker daemon")
+        expected_error = runtime_spec.DockerUnavailableError
+        expected_detail = "Cannot connect to the Docker daemon"
+        expected_remedy = "check that Docker is running"
+        forbidden_remedy = "booley session refresh"
+
+    with pytest.raises(expected_error, match=expected_detail):
+        runtime_spec.validate(project, spec, path)
+
+    for entry in (session_runtime.up, session_runtime.validate):
+        with pytest.raises(session_runtime.SessionError) as raised:
+            entry(project)
+        message = str(raised.value)
+        assert expected_detail in message
+        assert expected_remedy in message
+        assert forbidden_remedy not in message
+        if failure == "pruned":
+            assert stamp.image_id in message
 
 
 def _write_project_toml(text: str):
@@ -845,21 +909,13 @@ def test_recovery_snapshot_uses_sealed_issuance_without_current_authority(
     assert runtime_spec.load_issued_snapshot(project) == stamp
 
 
-@pytest.mark.parametrize(
-    ("field", "match"),
-    [("project_root", "different Project"), ("keeper_image", "keeper differs from this Project")],
-    ids=["project_root", "keeper_image"],
-)
-def test_recovery_snapshot_rejects_a_foreign_stamp(issued, field: str, match: str) -> None:
+def test_recovery_snapshot_rejects_a_foreign_stamp(issued) -> None:
     project, _spec, _path, _stamp = issued
-    foreign = {
-        # Absolute on every host: a stamp with a relative root is rejected as corrupt.
-        "project_root": str(project.parent / "other"),
-        "keeper_image": "booley-issued-" + "0" * 64 + ":session",
-    }[field]
-    rewrite_stamp(project, lambda document: document.__setitem__(field, foreign))
+    # Absolute on every host: a stamp with a relative root is rejected as corrupt.
+    foreign = str(project.parent / "other")
+    rewrite_stamp(project, lambda document: document.__setitem__("project_root", foreign))
 
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="identity mismatch"):
         runtime_spec.load_issued_snapshot(project)
 
 
@@ -1081,64 +1137,8 @@ def test_missing_vivado_bind_names_source_and_target(
         assert path.read_bytes() == issued_bytes
 
 
-def test_validate_rejects_missing_issued_image_keeper(issued, docker: FakeDocker) -> None:
-    project, spec, path, stamp = issued
-
-    del docker.images[stamp.keeper_image]
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="keeper is missing"):
-        runtime_spec.validate(project, spec, path)
-
-
-@pytest.mark.parametrize("case", ["moves", "docker-failure", "unverifiable"])
-def test_reissue_moves_the_keeper_only_once_verified(
-    issued, docker: FakeDocker, case: str
-) -> None:
-    project, _spec, _path, stamp = issued
-    docker.images[project_image_name(project)] = sandbox_image("sha256:new")
-    keeper = stamp.keeper_image
-    retag = ["image", "tag", "sha256:new", keeper]
-
-    if case == "moves":
-        issue_project(project)
-
-        assert docker.images[keeper]["Id"] == "sha256:new"
-        assert retag in docker.calls
-        return
-    # The last answer is the rollback's check that the old keeper is back.
-    restored = (0, '"sha256:image"\n', "")
-    if case == "docker-failure":
-        answers = [(1, "", "Cannot connect to the Docker daemon"), restored]
-        match = rf"keeper {re.escape(keeper)}: .*Cannot connect"
-    else:
-        answers = [(1, "", "Error: No such image"), (0, '"sha256:other"\n', ""), restored]
-        match = "keeper could not be verified"
-    docker.answer_in_turn("image", "inspect", keeper, answers=answers)
-
-    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
-        issue_project(project)
-
-    # A keeper that could not be read is not retagged to the new bytes.
-    assert (retag in docker.calls) == (case == "unverifiable")
-
-
 def _drift_image_digest(_project: Path, _stamp: runtime_spec.Issuance, docker: FakeDocker) -> None:
     docker.images["sha256:image"] = "sha256:other"
-
-
-def _fail_keeper_lookup(_project: Path, stamp: runtime_spec.Issuance, docker: FakeDocker) -> None:
-    error = "Cannot connect to the Docker daemon"
-    docker.answer("image", "inspect", stamp.keeper_image, code=1, stderr=error)
-
-
-def _name_foreign_keeper(
-    project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker
-) -> None:
-    foreign = "booley-issued-" + "0" * 64 + ":session"
-    rewrite_stamp(project, lambda document: document.update(keeper_image=foreign))
-
-
-def _move_keeper(_project: Path, stamp: runtime_spec.Issuance, docker: FakeDocker) -> None:
-    docker.images[stamp.keeper_image] = "sha256:other"
 
 
 def _rewrite_validator(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeDocker) -> None:
@@ -1182,15 +1182,6 @@ def _external_alias(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeD
         pytest.param(
             _drift_image_digest, r"image_id sha256:image -> sha256:other$", id="image-digest"
         ),
-        pytest.param(
-            _fail_keeper_lookup,
-            r"cannot inspect issued Sandbox Image keeper .*Cannot connect",
-            id="keeper-docker-failure",
-        ),
-        pytest.param(
-            _name_foreign_keeper, "keeper differs from this Project", id="foreign-keeper"
-        ),
-        pytest.param(_move_keeper, "keeper points at different bytes", id="keeper-bytes"),
         pytest.param(_rewrite_validator, "validator has changed", id="validator-bytes"),
         pytest.param(_remove_validator, "not a trusted absolute path", id="validator-removed"),
         pytest.param(
@@ -2091,8 +2082,9 @@ def test_previewed_spec_issues_for_every_project_data_layout(
     # The persisted document carries the current version and an explicit layout,
     # and a "legacy" layout at the current version still validates.
     document = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))
-    assert document["version"] == runtime_spec.STAMP_VERSION == 5
+    assert document["version"] == runtime_spec.STAMP_VERSION == 6
     assert document["project_data_layout"] == expected_layout
+    assert document["sandbox_spec"]["env"]["BOOLEY_SPEC_DIGEST"] == stamp.spec_sha256
     assert runtime_spec.validate(project, preview.spec, dc.devcontainer_path(project)) == stamp
     if expected_layout == "canonical-alias":
         mounts = preview.spec["mounts"]
@@ -2161,6 +2153,23 @@ def test_issuance_document_refusals(issued, edit, match: str) -> None:
         runtime_spec.issuance_from_document(raw)
 
 
+def test_issuance_document_ignores_obsolete_keeper_image(issued) -> None:
+    """STAMP_VERSION = 5 stamps with or without an obsolete keeper_image field load cleanly."""
+    project, spec, path, stamp = issued
+    raw_without = asdict(stamp)
+    raw_without.pop("keeper_image", None)
+    assert "keeper_image" not in raw_without
+    assert runtime_spec.issuance_from_document(raw_without) == stamp
+
+    foreign_keeper = "booley-issued-" + "0" * 64 + ":session"
+    raw_with_obsolete = {**raw_without, "keeper_image": foreign_keeper}
+    assert runtime_spec.issuance_from_document(raw_with_obsolete) == stamp
+
+    rewrite_stamp(project, lambda doc: doc.update(keeper_image=foreign_keeper))
+    assert runtime_spec.load_issued_snapshot(project) == stamp
+    assert runtime_spec.validate(project, spec, path) == stamp
+
+
 def test_seal_pins_project_identity_and_detects_stale_config(
     issuable_project: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
@@ -2189,7 +2198,6 @@ def test_issuance_labels_name_the_project_and_cover_every_value() -> None:
         spec_sha256="a" * 64,
         image="image",
         image_id="sha256:" + "b" * 64,
-        keeper_image="keeper",
         policy_revision=1,
         installation=None,
         license_profile=None,
@@ -2700,6 +2708,17 @@ _CLAUDE_AND_CODEX = '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n'
 _CLAUDE_ONLY = '[agent]\nclis = ["claude"]\n'
 
 
+def _issued_t3_policy_file(spec: Mapping[str, object]) -> Path:
+    mounts = spec["mounts"]
+    assert isinstance(mounts, list)
+    matches = [m for m in mounts if isinstance(m, str) and ",target=/etc/t3code/policy.json," in m]
+    assert len(matches) == 1, f"expected one T3 policy mount, got {matches!r}"
+    source = matches[0].split(",", 1)[0].removeprefix("source=")
+    resolved = host_path_from_docker_mount(source)
+    assert resolved is not None
+    return resolved
+
+
 def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
     issued, docker: FakeDocker, monkeypatch, request
 ):
@@ -2711,13 +2730,20 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
     project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
     docker.images = dict.fromkeys(docker.images, sandbox_image("sha256:image", image_policy))
     issued_spec, _path, _ = issue_project(project, agent_app="claude")
-    policy_file = project.resolve() / ".devcontainer" / "t3code-policy.json"
+    policy_dir = config_dir() / "t3code-policies"
+    assert not (project.resolve() / ".devcontainer" / "t3code-policy.json").exists()
+    policy_file = _issued_t3_policy_file(issued_spec)
+    assert policy_file.parent == policy_dir
+    narrowed = policy_file.read_bytes()
+    assert policy_file.name == f"{hashlib.sha256(narrowed).hexdigest()}.json"
+    if os.name != "nt":
+        assert stat.S_IMODE(policy_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE(policy_file.stat().st_mode) == 0o644
     mount = (
         f"source={docker_mount_path(policy_file)},"
         "target=/etc/t3code/policy.json,type=bind,readonly"
     )
     assert mount in issued_spec["mounts"]
-    narrowed = policy_file.read_bytes()
     limits = json.loads(narrowed)["limits"]
     assert limits["providers"]["allowedDrivers"] == ["claudeAgent"]
     assert limits["maxRuntimeMode"] == "approval"
@@ -2732,7 +2758,11 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
     _multi_cli_host(issued, monkeypatch, request, _CLAUDE_AND_CODEX)
     reissued, _, _ = issue_project(project, agent_app="claude")
     assert reissued["image"] == issued_spec["image"]
-    reissued_policy = json.loads(policy_file.read_bytes())
+    reissued_file = _issued_t3_policy_file(reissued)
+    assert reissued_file != policy_file
+    assert not policy_file.exists()
+    assert not (project.resolve() / ".devcontainer" / "t3code-policy.json").exists()
+    reissued_policy = json.loads(reissued_file.read_bytes())
     assert reissued_policy["limits"]["providers"] == {
         "allowedDrivers": ["claudeAgent", "codex"],
         "instances": {"codex": {"locked": True}},
@@ -2742,9 +2772,14 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
 @pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs a Windows privilege")
 def test_issuance_refuses_a_symlinked_t3_code_policy(issued, monkeypatch, request):
     project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
-    link = project / ".devcontainer" / "t3code-policy.json"
+    preview = runtime_spec.preview_issuance(
+        runtime_spec.IssuanceRequest(project, None, agent_app="claude")
+    )
+    link = _issued_t3_policy_file(preview.spec)
+    link.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    link.parent.chmod(0o700)
     link.symlink_to(project / "elsewhere.json")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="refusing to write through symlinked"):
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
         issue_project(project, agent_app="claude")
     assert link.is_symlink()
 
@@ -2814,7 +2849,7 @@ def test_validate_refuses_a_t3_code_policy_changed_since_issuance(
     project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
     issued_spec, path, _ = issue_project(project, agent_app="claude")
     runtime_spec.validate(project, issued_spec, path)
-    tamper(runtime_spec.t3_policy_path(project), project)
+    tamper(_issued_t3_policy_file(issued_spec), project)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
         runtime_spec.validate(project, issued_spec, path)
 
@@ -3423,11 +3458,16 @@ def test_subscription_sandbox_never_reads_mounts_or_copies_host_login_or_claude_
     assert forbidden_targets.isdisjoint(_targets(spec))
     assert not any(t in _hooks(spec) for t in forbidden_targets)
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in spec["remoteEnv"]
-    policy_bytes = runtime_spec.t3_policy_path(project).read_bytes()
+    policy_bytes = _issued_t3_policy_file(spec).read_bytes()
     policy = json.loads(policy_bytes)
     assert policy["limits"]["providers"] == {
         "allowedDrivers": ["claudeAgent", "codex"],
-        "instances": {"codex": {"locked": True}},
+        "instances": {
+            "codex": {
+                "locked": True,
+                "binaryPath": "/usr/local/libexec/booley/t3code_codex_launcher.py",
+            }
+        },
     }
     assert [s["id"] for s in policy["settings"]["defaultProjectScripts"]["value"]] == [
         "booley-worktree-prepare",
@@ -3473,8 +3513,513 @@ def test_validate_rejects_mismatched_t3_policy_digest_label(
     stamp_data["spec_sha256"] = new_digest
     stamp_data["file_sha256"] = hashlib.sha256(on_path.read_bytes()).hexdigest()
     stamp_file.write_text(json.dumps(stamp_data), encoding="utf-8")
-    assert runtime_spec.t3_policy_path(project).is_file()
+    assert _issued_t3_policy_file(on_spec).is_file()
     with pytest.raises(
         runtime_spec.RuntimeSpecError, match="T3 Code policy digest label has drifted"
     ):
         runtime_spec.validate(project, tampered, on_path)
+
+
+def test_v6_persistence_reads_exclusively_via_project_store(issued) -> None:
+    project, _spec, _path, stamp = issued
+    stamp_file = runtime_spec.stamp_path(project)
+    raw = json.loads(stamp_file.read_text(encoding="utf-8"))
+    assert raw["version"] == 6
+    assert "sandbox_spec" in raw
+    assert runtime_spec.stamp_store().read(str(project.resolve())) == raw
+    if os.name != "nt":
+        assert stat.S_IMODE(stamp_file.stat().st_mode) == 0o600
+
+    record = runtime_spec.validate_issued(project)
+    assert record.issuance == stamp
+    assert record.spec.image == stamp.image_id
+
+    saved = stamp_file.read_bytes()
+    rewrite_stamp(project, lambda doc: doc.__setitem__("project_root", str(project.parent / "x")))
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="identity mismatch"):
+        runtime_spec.validate_issued(project)
+
+    stamp_file.write_bytes(saved)
+    if os.name != "nt":
+        stamp_file.chmod(0o644)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 600"):
+            runtime_spec.validate_issued(project)
+        stamp_file.chmod(0o600)
+
+    stamp_file.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(runtime_spec.IssuanceUnavailableError, match="corrupt"):
+        runtime_spec.validate_issued(project)
+
+    stamp_file.write_bytes(saved)
+    rewrite_stamp(project, lambda doc: doc.pop("sandbox_spec", None))
+    with pytest.raises(runtime_spec.IssuanceUnavailableError, match="corrupt"):
+        runtime_spec.validate_issued(project)
+
+    stamp_file.unlink()
+    with pytest.raises(runtime_spec.IssuanceUnavailableError, match="withdrawn") as exc_info:
+        runtime_spec.validate_issued(project)
+    assert isinstance(exc_info.value.__cause__, FileNotFoundError)
+
+
+def test_t3_policy_publish_order_retry_withdrawal_and_orphan_pruning(
+    issued, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project1, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project2 = project1.parent / "project2"
+    (project2 / ".booley").mkdir(parents=True)
+    (project2 / ".booley" / "booley.toml").write_bytes(_CLAUDE_ONLY.encode("utf-8"))
+    docker.images[project_image_name(project2)] = sandbox_image("sha256:image")
+
+    spec1, _, _ = issue_project(project1, agent_app="claude")
+    policy1 = _issued_t3_policy_file(spec1)
+    assert policy1.parent == config_dir() / "t3code-policies"
+    ino_before = policy1.stat().st_ino
+    issue_project(project1, agent_app="claude")
+    assert policy1.stat().st_ino == ino_before
+    assert _issued_t3_policy_file(issue_project(project2, agent_app="claude")[0]) == policy1
+
+    orphan = policy1.parent / ("f" * 64 + ".json")
+    orphan.write_bytes(b"{}\n")
+    _set_toml(project1, request, _CLAUDE_AND_CODEX)
+    policy2 = _issued_t3_policy_file(issue_project(project1, agent_app="claude")[0])
+    assert policy2 != policy1 and policy2.is_file() and policy1.is_file() and not orphan.exists()
+
+    runtime_spec.invalidate_project(str(project2.resolve()))
+    assert not policy1.exists() and policy2.is_file()
+    if os.name != "nt":
+        # Unsafe stamp dir refuses commit without rollback writing into the refused dir.
+        stamp_dir = runtime_spec.stamp_store().private.root
+        stamp_ino = runtime_spec.stamp_path(project1).stat().st_ino
+        stamp_dir.chmod(0o755)
+        try:
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 0755"):
+                issue_project(project1, agent_app="claude")
+            assert runtime_spec.stamp_path(project1).stat().st_ino == stamp_ino
+        finally:
+            stamp_dir.chmod(0o700)
+        # Unsafe policy dir leaves policies untouched without aborting withdrawal.
+        policy1.parent.chmod(0o755)
+        try:
+            runtime_spec.invalidate_project(str(project1.resolve()))
+            assert runtime_spec.stamp_is_absent(project1) and policy2.is_file()
+        finally:
+            policy1.parent.chmod(0o700)
+    runtime_spec.invalidate_project(str(project1.resolve()))
+    assert not policy2.exists()
+
+
+def test_physical_disjointness_refuses_private_store_and_t3_policy_overlap(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, spec, path, _stamp = issued
+    inside_cfg = project / ".host-cfg"
+    inside_cfg.mkdir()
+    with monkeypatch.context() as ctx:
+        ctx.setenv("XDG_CONFIG_HOME", str(inside_cfg))
+        ask = runtime_spec.IssuanceRequest(project, None)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
+            runtime_spec.preview_issuance(ask)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
+            runtime_spec.issue(ask)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
+            runtime_spec.validate_auth_reseed_storage(project)
+
+    if os.name != "nt":
+        # Isolated T3 Code policy directory symlinked into project refuses admission while
+        # PrivateStore remains disjoint.
+        policy_dir = config_dir() / "t3code-policies"
+        in_work_policies = project / ".in-work-policies"
+        in_work_policies.mkdir()
+        policy_dir.symlink_to(in_work_policies, target_is_directory=True)
+        try:
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy directory"):
+                runtime_spec.validate(project, spec, path)
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy directory"):
+                runtime_spec.validate_issued(project)
+        finally:
+            policy_dir.unlink()
+
+        # Live Booley Directory symlink check is preserved on validate_issued.
+        shutil.copytree(project / ".booley", project / "real-booley")
+        shutil.rmtree(project / ".booley")
+        (project / ".booley").symlink_to(project / "real-booley", target_is_directory=True)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
+            runtime_spec.validate_issued(project)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
+            runtime_spec.validate_auth_reseed_storage(project)
+
+
+def test_validate_issued_returns_typed_spec_with_digest_env(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    spec, path, stamp = issue_project(project, agent_app="claude")
+
+    record = runtime_spec.validate_issued(project)
+    assert isinstance(record, runtime_spec.IssuedSandboxSpec)
+    assert record.issuance == stamp
+    assert record.spec.env[sandbox_spec.SPEC_DIGEST_ENV] == stamp.spec_sha256
+    assert record.spec.labels[sandbox_spec.SPEC_DIGEST_LABEL] == stamp.spec_sha256
+    assert sandbox_spec.spec_digest(record.spec) == stamp.spec_sha256
+    argv = session_argv.docker_run_argv_from_spec(record.spec, "booley-test-sandbox")
+    assert f"{sandbox_spec.SPEC_DIGEST_ENV}={stamp.spec_sha256}" in argv
+
+    # Legacy validate() and refusing .devcontainer/devcontainer.json remain intact.
+    assert runtime_spec.validate(project, spec, path) == stamp
+    assert spec["initializeCommand"][1:] == runtime_spec.initialize_command()[1:]
+    assert spec["mounts"][-1] == runtime_spec.expected_devcontainer_mount(project)
+
+
+def test_validate_issued_preserves_cli_order_and_rejects_drift(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    non_alpha = '[agent]\nclis = ["codex", "claude"]\n'
+    project, _home = _multi_cli_host(issued, monkeypatch, request, non_alpha)
+    spec, _path, _stamp = issue_project(project, agent_app="codex")
+    record = runtime_spec.validate_issued(project)
+    assert list(record.spec.cli_policies) == ["codex", "claude"]
+
+    stamp_file = runtime_spec.stamp_path(project)
+    saved = stamp_file.read_bytes()
+    # Digest mismatch is refused.
+    rewrite_stamp(project, lambda d: d["sandbox_spec"].__setitem__("remote_user", "root"))
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="digest"):
+        runtime_spec.validate_issued(project)
+
+    # Unauthorized agent_app with empty cli_policies (resealed) is refused.
+    stamp_file.write_bytes(saved)
+    _set_toml(project, request, _CLAUDE_ONLY)
+    doc = json.loads(saved.decode("utf-8"))
+    raw_spec = doc["sandbox_spec"]
+    raw_spec["agent_app"] = "codex"
+    raw_spec["cli_policies"] = {}
+    new_digest = sandbox_spec.spec_digest(sandbox_spec.SandboxSpec.from_dict(raw_spec))
+    doc["spec_sha256"] = new_digest
+    raw_spec["env"][sandbox_spec.SPEC_DIGEST_ENV] = new_digest
+    raw_spec["labels"][sandbox_spec.SPEC_DIGEST_LABEL] = new_digest
+    stamp_file.write_text(json.dumps(doc), encoding="utf-8")
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="not allowed by \\[agent\\] clis"):
+        runtime_spec.validate_issued(project)
+
+    # Invalid booley.toml [agent] raises ProjectConfigError before reading T3 policy file.
+    stamp_file.write_bytes(saved)
+    _issued_t3_policy_file(spec).unlink()
+    _set_toml(project, request, '[agent]\nauth = "auto"\n')
+    with pytest.raises(runtime_spec.ProjectConfigError, match="booley\\.toml \\[agent\\]"):
+        runtime_spec.validate_issued(project)
+
+
+def test_atomic_t3_policy_publication_0644_readable_by_container_agent(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    previous_umask = os.umask(0o077)
+    try:
+        spec, path, _stamp = issue_project(project, agent_app="claude")
+    finally:
+        os.umask(previous_umask)
+
+    policy_file = _issued_t3_policy_file(spec)
+    policy_dir = config_dir() / "t3code-policies"
+    assert policy_file.parent == policy_dir
+    assert not policy_file.is_symlink()
+    if os.name != "nt":
+        assert stat.S_IMODE(policy_dir.stat().st_mode) == 0o700
+        mode = stat.S_IMODE(policy_file.stat().st_mode)
+        assert mode == 0o644
+        # Other-read bit allows container user `agent` (UID 1000) to read host-owned file.
+        assert mode & stat.S_IROTH
+        assert not (mode & (stat.S_IWGRP | stat.S_IWOTH))
+
+        for bad_mode in (0o600, 0o664):
+            policy_file.chmod(bad_mode)
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
+                runtime_spec.validate(project, spec, path)
+            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
+                runtime_spec.validate_issued(project)
+        policy_file.chmod(0o644)
+        assert runtime_spec.validate_issued(project).spec.image == spec["image"]
+
+
+def test_orphan_t3_policy_pruning_validates_stamp_versions(
+    issued, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project1, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project2 = project1.parent / "project2"
+    (project2 / ".booley").mkdir(parents=True)
+    (project2 / ".booley" / "booley.toml").write_bytes(_CLAUDE_ONLY.encode("utf-8"))
+    docker.images[project_image_name(project2)] = sandbox_image("sha256:image")
+
+    spec1, _, _ = issue_project(project1, agent_app="claude")
+    policy1 = _issued_t3_policy_file(spec1)
+    issue_project(project2, agent_app="claude")
+    stamp2 = runtime_spec.stamp_path(project2)
+    saved_stamp2 = stamp2.read_bytes()
+
+    orphan = policy1.parent / ("e" * 64 + ".json")
+    orphan.write_bytes(b"{}\n")
+
+    for bad_version in (True, False, "6", 6.0, None, runtime_spec.STAMP_VERSION + 1):
+        stamp2.write_bytes(saved_stamp2)
+        rewrite_stamp(project2, lambda d, v=bad_version: d.__setitem__("version", v))
+        assert runtime_spec.prune_orphan_t3_policies() == ()
+        assert orphan.is_file() and policy1.is_file()
+
+    stamp2.write_bytes(saved_stamp2)
+    rewrite_stamp(project2, lambda d: d.__setitem__("version", runtime_spec.STAMP_VERSION - 1))
+    assert runtime_spec.prune_orphan_t3_policies() == (orphan,)
+    assert not orphan.exists() and policy1.is_file()
+
+
+def _reseal_v6_stamp(project: Path, mutate: Callable[[dict[str, Any]], None]) -> None:
+    stamp_file = runtime_spec.stamp_path(project)
+    doc = json.loads(stamp_file.read_text(encoding="utf-8"))
+    mutate(doc)
+    raw_spec = doc["sandbox_spec"]
+    new_digest = sandbox_spec.spec_digest(sandbox_spec.SandboxSpec.from_dict(raw_spec))
+    doc["spec_sha256"] = new_digest
+    raw_spec["env"][sandbox_spec.SPEC_DIGEST_ENV] = new_digest
+    raw_spec["labels"][sandbox_spec.SPEC_DIGEST_LABEL] = new_digest
+    stamp_file.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+
+def test_validate_issued_accepts_memory_gateway_and_vivado_specs(
+    licensed_project: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    fake_docker_host(monkeypatch)
+    toml = _VIVADO_TOML + _GATEWAY_TOML + '[sandbox]\nmemory = "4g"\n'
+    project, _home = _multi_cli_host(
+        (licensed_project,), monkeypatch, request, toml, env=_GATEWAY_ENV
+    )
+    _spec, _path, stamp = issue_project(project, agent_app="claude")
+
+    record = runtime_spec.validate_issued(project)
+
+    assert record.issuance == stamp
+    assert record.spec.memory == "4g"
+    assert "XILINXD_LICENSE_FILE" in record.spec.env
+    assert "BOOLEY_GATEWAY_URL" in record.spec.forwarded_env_keys
+
+
+def _mutate_core_or_limits(doc: dict[str, Any], case: str) -> None:
+    raw_spec = doc["sandbox_spec"]
+    if case == "remote-user":
+        raw_spec["remote_user"] = "root"
+    elif case == "bad-memory":
+        raw_spec["memory"] = "not-a-limit"
+    elif case == "bad-swap":
+        raw_spec["memory"] = "4g"
+        raw_spec["memory_swap"] = "2g"
+    elif case == "lifecycle":
+        raw_spec["post_start_command"] = "echo custom"
+    elif case == "egress":
+        raw_spec["egress"] = "unproxied"
+
+
+@pytest.mark.parametrize(
+    ("case", "error", "match"),
+    [
+        ("remote-user", runtime_spec.RuntimeSpecError, "core policy or hardening has drifted"),
+        ("bad-memory", runtime_spec.RuntimeSpecError, "memory limit is invalid"),
+        ("bad-swap", runtime_spec.RuntimeSpecError, "swap limit is invalid"),
+        ("lifecycle", runtime_spec.RuntimeSpecError, "lifecycle command differs"),
+        ("egress", runtime_spec.EgressDriftError, "egress mode"),
+    ],
+)
+def test_validate_issued_rejects_drifted_core_limits_and_egress(
+    issued, case: str, error: type[Exception], match: str
+) -> None:
+    project, _spec, _path, _stamp = issued
+    _reseal_v6_stamp(project, lambda doc: _mutate_core_or_limits(doc, case))
+
+    with pytest.raises(error, match=match):
+        runtime_spec.validate_issued(project)
+
+
+def _mutate_mounts_or_env(doc: dict[str, Any], case: str) -> None:
+    raw_spec = doc["sandbox_spec"]
+    binds: list[dict[str, Any]] = raw_spec["bind_mounts"]
+    if case == "forbidden-char":
+        binds.insert(1, {"source": "/tmp/src", "target": "/work,bad", "readonly": True})
+    elif case == "relative-target":
+        binds.insert(1, {"source": "/tmp/src", "target": "relative/path", "readonly": True})
+    elif case == "drifted-workspace":
+        binds[0]["source"] = "/other/workspace"
+    elif case == "duplicate-target":
+        binds.insert(1, dict(binds[0]))
+    elif case == "unauthorized-vivado":
+        binds.insert(
+            1, {"source": "/opt/Xilinx", "target": runtime_spec.CONTAINER_TARGET, "readonly": True}
+        )
+    elif case == "host-mcp":
+        raw_spec["env"]["BOOLEY_HOST_MCP_URL"] = "http://127.0.0.1:9999"
+    elif case == "invalid-tz":
+        raw_spec["env"]["TZ"] = "Not/A_Real_Zone"
+    elif case == "extra-env":
+        raw_spec["env"]["UNEXPECTED_VAR"] = "1"
+    elif case == "disallowed-forwarded":
+        raw_spec["forwarded_env_keys"] = [*raw_spec["forwarded_env_keys"], "OPENAI_API_KEY"]
+    elif case == "drifted-labels":
+        raw_spec["labels"]["com.example.extra"] = "1"
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("forbidden-char", "forbidden characters"),
+        ("relative-target", "must be absolute"),
+        ("drifted-workspace", r"workspace or \.devcontainer bind has drifted"),
+        ("duplicate-target", "duplicate mount target"),
+        ("unauthorized-vivado", "Vivado without host authorization"),
+        ("host-mcp", "Host MCP environment is forbidden"),
+        ("invalid-tz", "IANA zone name"),
+        ("extra-env", "environment has drifted"),
+        ("disallowed-forwarded", "disallowed environment keys"),
+        ("drifted-labels", "labels differ from host authority"),
+    ],
+)
+def test_validate_issued_rejects_drifted_typed_mounts_env_and_labels(
+    issued, case: str, match: str
+) -> None:
+    project, _spec, _path, _stamp = issued
+    _reseal_v6_stamp(project, lambda doc: _mutate_mounts_or_env(doc, case))
+
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+        runtime_spec.validate_issued(project)
+
+
+def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, _home = _multi_cli_host(issued, monkeypatch, request, _GATEWAY_TOML, env=_GATEWAY_ENV)
+    issue_project(project, agent_app="claude")
+    stamp_file = runtime_spec.stamp_path(project)
+    saved = stamp_file.read_bytes()
+
+    _reseal_v6_stamp(
+        project,
+        lambda doc: doc["sandbox_spec"].__setitem__(
+            "forwarded_env_keys",
+            [k for k in doc["sandbox_spec"]["forwarded_env_keys"] if k != "BOOLEY_GATEWAY_URL"],
+        ),
+    )
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="gateway environment has drifted"):
+        runtime_spec.validate_issued(project)
+
+    stamp_file.write_bytes(saved)
+    _set_toml(project, request, _CLAUDE_ONLY)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"differ from \[agent\] clis"):
+        runtime_spec.validate_issued(project)
+
+    issue_project(project, agent_app=dc.APP_NONE)
+    _reseal_v6_stamp(
+        project,
+        lambda doc: doc["sandbox_spec"]["bind_mounts"].insert(
+            1,
+            {
+                "source": str(config_dir() / "t3code-policies" / ("a" * 64 + ".json")),
+                "target": runtime_spec.T3_POLICY_TARGET,
+                "readonly": True,
+            },
+        ),
+    )
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="unexpected T3 Code policy mount"):
+        runtime_spec.validate_issued(project)
+
+
+def test_validate_issued_and_reissue_handle_corrupt_records_symlinks_and_alias_loss(
+    issued, alias_probe
+) -> None:
+    project, spec, path, _stamp = issued
+    stamp_file = runtime_spec.stamp_path(project)
+
+    # Corrupt sandbox_spec payload in stored v6 record raises IssuanceUnavailableError.
+    rewrite_stamp(project, lambda doc: doc.__setitem__("sandbox_spec", {"image": 123}))
+    with pytest.raises(runtime_spec.IssuanceUnavailableError, match="SandboxSpec is invalid"):
+        runtime_spec.validate_issued(project)
+
+    # Corrupt prior stamp JSON is ignored when snapshotting for a fresh reissue.
+    stamp_file.write_bytes(b"{not-json")
+    alias_probe("canonical-alias")
+    reissued_spec, _reissued_path, _reissued_stamp = issue_project(project)
+    assert runtime_spec.validate_issued(project).spec.image == reissued_spec["image"]
+
+    # Corrupt devcontainer.json raises RuntimeSpecError on legacy authenticate().
+    saved_dc = path.read_bytes()
+    path.write_bytes(b"{not-json")
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot read generated Sandbox spec"):
+        runtime_spec.authenticate(project, spec, path)
+    path.write_bytes(saved_dc)
+
+    # Image losing canonical alias capability refuses validate_issued.
+    alias_probe("directory")
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical Booley Directory alias"):
+        runtime_spec.validate_issued(project)
+
+    alias_probe("canonical-alias")
+    if os.name != "nt":
+        writable = project / ".booley" / "dc-real"
+        (project / ".devcontainer").rename(writable)
+        (project / ".devcontainer").symlink_to(writable, target_is_directory=True)
+        try:
+            with pytest.raises(
+                runtime_spec.RuntimeSpecError, match=r"cannot protect \.devcontainer"
+            ):
+                runtime_spec.validate_issued(project)
+        finally:
+            (project / ".devcontainer").unlink()
+            writable.rename(project / ".devcontainer")
+
+
+def test_t3_policy_artifact_and_pruning_reject_invalid_inputs(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="64-hex SHA-256"):
+        runtime_spec.t3_policy_file("not-a-digest")
+
+    spec, _path, _stamp = issue_project(project, agent_app="claude")
+    policy_file = _issued_t3_policy_file(spec)
+    policy_bytes = policy_file.read_bytes()
+
+    # Missing policy file and directory-at-policy-path are refused on validate and publish.
+    policy_file.unlink()
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot read T3 Code policy"):
+        runtime_spec.validate_issued(project)
+
+    policy_file.mkdir()
+    try:
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="regular file"):
+            runtime_spec.validate_issued(project)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="regular file"):
+            issue_project(project, agent_app="claude")
+    finally:
+        policy_file.rmdir()
+
+    # Missing policy directory refuses validate_issued.
+    policy_file.parent.rmdir()
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="directory is missing"):
+        runtime_spec.validate_issued(project)
+
+    # Restore policy file and verify orphan pruning aborts safely on malformed stamps.
+    policy_file.parent.mkdir(mode=0o700)
+    policy_file.write_bytes(policy_bytes)
+    if os.name != "nt":
+        policy_file.chmod(0o644)
+    orphan = policy_file.parent / ("d" * 64 + ".json")
+    orphan.write_bytes(b"{}\n")
+    stamp_file = runtime_spec.stamp_path(project)
+    saved = stamp_file.read_bytes()
+
+    for bad_mounts in (["not-a-dict"], [{"target": runtime_spec.T3_POLICY_TARGET, "source": 123}]):
+        stamp_file.write_bytes(saved)
+        rewrite_stamp(
+            project, lambda doc, m=bad_mounts: doc["sandbox_spec"].__setitem__("bind_mounts", m)
+        )
+        assert runtime_spec.prune_orphan_t3_policies() == ()
+        assert orphan.is_file()
+
+    stamp_file.write_bytes(b"{corrupt-json")
+    assert runtime_spec.prune_orphan_t3_policies() == ()
+    assert orphan.is_file()
+    stamp_file.write_bytes(saved)

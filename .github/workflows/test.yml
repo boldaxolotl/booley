@@ -946,8 +946,8 @@ jobs:
       - name: Build wheel and source distribution
         run: |
           pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.DEVELOPMENT_WHEEL)'
-          trap 'rm -f src/booley/_build_commit.py src/booley/data/development-build-context.tar.gz' EXIT
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
+          trap 'rm -f src/booley/_build_commit.py' EXIT
           python -m build
           twine check dist/*
 
@@ -1429,7 +1429,7 @@ jobs:
       - name: Prepare isolated validation temp directories
         shell: bash
         run: |
-          for validation in agent-policy t3code t3code-policy t3code-tools claude-headers openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
+          for validation in agent-policy t3code t3code-policy t3code-tools t3code-specialists claude-headers openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
             install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/${validation}"
           done
 
@@ -1493,6 +1493,7 @@ jobs:
               .github/scripts/run_with_container_cleanup.sh
               booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-agent-tools
               docker run --rm --init --network none --user agent
+              --cap-drop ALL --security-opt no-new-privileges:true
               --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-agent-tools
               --tmpfs /home/agent:uid=1000,gid=1000,mode=700
               --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
@@ -1517,6 +1518,21 @@ jobs:
               -e TMPDIR=/validation-tmp
               booley-test python /work/.github/scripts/verify_t3code_claude_headers.py
               --evidence /validation-tmp/claude-headers.json
+
+          - name: Run T3 Code specialist capability probe
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/t3code-specialists
+            run: >-
+              .github/scripts/run_with_container_cleanup.sh
+              booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-t3spec
+              docker run --rm --init --network none --user agent
+              --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-t3spec
+              --tmpfs /home/agent:uid=1000,gid=1000,mode=700
+              --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
+              --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+              -e TMPDIR=/validation-tmp
+              booley-test python /work/.github/scripts/verify_t3code_specialists.py
+              --evidence /validation-tmp/t3code-specialists.json
 
           - name: Run Verible production-image end-to-end test
             env:
@@ -1746,6 +1762,7 @@ jobs:
           path: |
             ${{ runner.temp }}/bwave-smoke/t3code/t3code.json
             ${{ runner.temp }}/bwave-smoke/t3code-tools/t3code-tools.json
+            ${{ runner.temp }}/bwave-smoke/t3code-specialists/t3code-specialists.json
             ${{ runner.temp }}/bwave-smoke/claude-headers/claude-headers.json
             ${{ runner.temp }}/bwave-smoke/t3code-policy/junit.xml
           if-no-files-found: warn

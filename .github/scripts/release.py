@@ -73,7 +73,6 @@ import release_tag
 import release_tag_evidence
 
 from booley.core.atomic_files import atomic_replace_bytes
-from booley.core.booley_layout import BooleyLayoutError, reject_retired_path
 from booley.core.boundary import as_str, parse_positive_int_arg
 from booley.runtime.changelog import ChangelogError, parse_stable_version
 
@@ -337,13 +336,12 @@ def _step(name: str, after_failure: str = "") -> Iterator[None]:
     """Name the prepare step in any failure raised inside the block."""
     try:
         yield
-    except (BooleyLayoutError, OSError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise ReleaseError(f"prepare step {name!r} failed: {exc}{after_failure}") from exc
 
 
 def _check_notes_destination(repo: Path, notes_file: Path, surfaces: list[Surface]) -> None:
     """Refuse, before any write, a notes path that cannot or must not be written."""
-    reject_retired_path(notes_file.absolute())
     destination = notes_file.resolve()
     if destination.is_dir():
         raise ReleaseError(f"notes file {notes_file} is a directory")

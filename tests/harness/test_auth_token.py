@@ -637,9 +637,8 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     pdk.mkdir()
     monkeypatch.setattr(init_cmd.nangate_pdk, "is_ready", lambda: True)
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: pdk)
-    # Image and keeper lookups run Docker; no shared fake covers issuance's Docker calls yet.
+    # Image lookups run Docker; no shared fake covers issuance's Docker calls yet.
     monkeypatch.setattr(session_issuance, "_resolve_image_id", lambda _: "sha256:" + "a" * 64)
-    monkeypatch.setattr(session_issuance, "_keeper_image_id", lambda _: "sha256:" + "a" * 64)
     monkeypatch.setattr(session_issuance, "_project_data_alias_capable", lambda *a: False)
     monkeypatch.setattr(session_issuance, "_pin_initialize_command", lambda *a: None)
     monkeypatch.setattr(session_issuance, "_seal_with_requirements", lambda *a: "synthetic-digest")
@@ -768,7 +767,7 @@ class TestAuthStorageAdmission:
             auth_token.store_token(_TOKEN + "-new")
         assert target.read_bytes() == previous
 
-    @pytest.mark.parametrize("relative", ["runtime", "runtime/session-specs"])
+    @pytest.mark.parametrize("relative", ["runtime", "runtime/session-specs", "t3code-policies"])
     def test_unsafe_project_storage_refuses_before_store(
         self, auth_project, monkeypatch, relative
     ):

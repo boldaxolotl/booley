@@ -65,8 +65,6 @@ def audit_known_tables(data: Mapping[str, Any]) -> ConfigTableAudit:
             continue
         if key == FEATURES_TABLE:  # maintainer-only; audit_features_table reports it
             continue
-        if key == "goals":  # a retired section: audit_retired_goals_section reports it
-            continue
         if key == "mcp_tools":
             findings.append(
                 fail_finding("booley.toml [mcp_tools] is retired", RETIRED_BOOLEY_TOML_TABLES[key])
@@ -393,29 +391,5 @@ def audit_retired_jobs_keys(path: Path) -> ConfigTableAudit:
                 f"{retired_jobs_keys_fix(found)} (in {path})",
             )
             for found in retired_jobs_keys(path)
-        )
-    )
-
-
-def audit_retired_goals_section(path: Path) -> ConfigTableAudit:
-    """One FAIL when the ``booley.toml`` at *path* still has a ``[goals]`` section (Goal Mode is gone)."""
-    from booley.config.retired import (
-        goals_section_fix,
-        goals_section_location,
-        goals_section_spans,
-        has_goals_section,
-    )
-
-    spans = goals_section_spans(path)
-    if not has_goals_section(path):
-        return ConfigTableAudit()
-    return ConfigTableAudit(
-        (
-            ConfigFinding(
-                ConfigFindingSeverity.FAIL,
-                f"booley.toml has a [goals] section{goals_section_location(spans)}; Goal Mode was removed",
-                goals_section_fix(path, spans),
-                check_id="config.retired-goals",
-            ),
         )
     )
