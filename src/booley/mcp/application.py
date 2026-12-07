@@ -7,14 +7,10 @@ catalog and one validated call path.
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from booley.mcp.live_catalog import LiveCatalog
+from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
@@ -23,8 +19,6 @@ from jsonschema.validators import validator_for
 
 from booley.core.boundary import BoundaryError, require_dict
 from booley.mcp.agent_thread import AgentThread
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,13 +103,6 @@ DiscoveryError = Callable[[str], None]
 Finalize = Callable[[McpToolPayload, McpRequestContext], McpToolPayload]
 
 
-@dataclass(frozen=True, slots=True)
-class _CatalogGeneration:
-    definitions: dict[str, McpToolDefinition]
-    sources: dict[str, Mapping[str, Any]]
-    validators: dict[str, Validator]
-
-
 class McpApplication:
     """Deep MCP application module shared by every transport adapter.
 
@@ -134,12 +121,13 @@ class McpApplication:
         request_dispatch: RequestDispatch | None = None,
         finalize: Finalize | None = None,
     ) -> None:
-        self.live_catalog: LiveCatalog | None = None
         self._finalize = finalize
         self._dispatch = dispatch
         self._request_dispatch = request_dispatch
         self._canonicalize = canonicalize
-        self._generation = _CatalogGeneration({}, {}, {})
+        self._definitions: dict[str, McpToolDefinition] = {}
+        self._sources: dict[str, Mapping[str, Any]] = {}
+        self._validators: dict[str, Validator] = {}
         for source in definitions:
             try:
                 self._register(source)
@@ -152,9 +140,7 @@ class McpApplication:
 
     def list_tools(self) -> list[McpToolDefinition]:
         """Return the advertised catalog in deterministic wire-name order."""
-        return [
-            self._generation.definitions[name] for name in sorted(self._generation.definitions)
-        ]
+        return [self._definitions[name] for name in sorted(self._definitions)]
 
     async def call_tool(
         self,
@@ -165,11 +151,10 @@ class McpApplication:
     ) -> McpToolPayload | McpInputRequired:
         """Validate and dispatch one tool call through the advertised catalog."""
         canonical_name = self._canonicalize(name)
-        generation = self._generation
-        definition = generation.definitions.get(canonical_name)
+        definition = self._definitions.get(canonical_name)
         if definition is None:
             raise UnknownMcpToolError(canonical_name)
-        error = next(generation.validators[canonical_name].iter_errors(arguments), None)
+        error = next(self._validators[canonical_name].iter_errors(arguments), None)
         if error is not None:
             return McpToolPayload(
                 content=(McpTextBlock(_format_validation_error(error)),), is_error=True
@@ -180,12 +165,10 @@ class McpApplication:
             )
         if self._request_dispatch is not None and request_context is not None:
             result = await self._request_dispatch(
-                canonical_name, arguments, generation.sources[canonical_name], request_context
+                canonical_name, arguments, self._sources[canonical_name], request_context
             )
         else:
-            result = await self._dispatch(
-                canonical_name, arguments, generation.sources[canonical_name]
-            )
+            result = await self._dispatch(canonical_name, arguments, self._sources[canonical_name])
         return result if isinstance(result, McpInputRequired) else _normalize_payload(result)
 
     def finalize(
@@ -199,21 +182,6 @@ class McpApplication:
             return payload
         return self._finalize(payload, request_context)
 
-    def replace_tools(self, definitions: Iterable[Mapping[str, Any]]) -> None:
-        """Validate a complete candidate before publishing one atomic generation."""
-        errors: list[str] = []
-        candidate = McpApplication(
-            definitions,
-            dispatch=self._dispatch,
-            canonicalize=self._canonicalize,
-            on_discovery_error=errors.append,
-            request_dispatch=self._request_dispatch,
-            finalize=self._finalize,
-        )
-        self._generation = candidate._generation
-        for error in errors:
-            logger.warning("%s", error)
-
     def _register(self, source: Mapping[str, Any]) -> None:
         name = str(source["name"])
         canonical_name = self._canonicalize(name)
@@ -221,7 +189,7 @@ class McpApplication:
             raise ValueError(
                 f"MCP tool {name!r} is an alias of {canonical_name!r}; advertise only canonical names"
             )
-        if canonical_name in self._generation.definitions:
+        if canonical_name in self._definitions:
             raise ValueError(f"Duplicate MCP wire name or canonical alias: {canonical_name!r}")
         schema = require_dict(source.get("schema"), field=f"MCP tool {name!r} input schema")
         validator_type = validator_for(schema, default=Draft202012Validator)
@@ -231,14 +199,14 @@ class McpApplication:
             output_schema = require_dict(output_schema, field=f"MCP tool {name!r} output schema")
             output_validator = validator_for(output_schema, default=Draft202012Validator)
             output_validator.check_schema(output_schema)
-        self._generation.definitions[canonical_name] = McpToolDefinition(
+        self._definitions[canonical_name] = McpToolDefinition(
             name=canonical_name,
             description=str(source.get("description") or ""),
             input_schema=schema,
             output_schema=output_schema,
         )
-        self._generation.sources[canonical_name] = source
-        self._generation.validators[canonical_name] = validator_type(schema)
+        self._sources[canonical_name] = source
+        self._validators[canonical_name] = validator_type(schema)
 
 
 def _with_routed_work_dir(

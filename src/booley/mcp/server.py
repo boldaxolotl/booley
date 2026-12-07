@@ -88,15 +88,8 @@ from booley.mcp.caller_checkout import CallerCheckout
 from booley.mcp.job_lifecycle import JobLifecycle, JobPoll, JobResult, OwnedPoll
 from booley.mcp.job_notice import UnreadNotice, target_label
 from booley.mcp.job_ownership import Caller
-from booley.mcp.live_catalog import (
-    LiveCatalog,
-    custom_directory,
-    ensure_unique_names,
-    project_fingerprint,
-    selected_directory,
-)
+from booley.mcp.registry import custom_directory, ensure_unique_names, selected_directory
 from booley.mcp.report_encoding import ReportEncoder
-from booley.mcp.tool_changes import ChangingToolsServer, ToolChanges
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
 from booley.runtime import loopback_http, pid, runtime_context
@@ -172,9 +165,14 @@ _HTTP_HOST = "127.0.0.1"
 
 
 def _exposure() -> catalog.Exposure:
-    # Unreadable configuration keeps every gate closed; the catalog refresh and
-    # startup report the problem, and poll and cancel stay usable meanwhile.
+    # Startup exposure: unreadable configuration keeps every gate closed,
+    # while _validate_features() reports an invalid [features] table at startup.
     return replace(catalog.Exposure.from_mapping(os.environ), features=readable_features())
+
+
+def _request_exposure() -> catalog.Exposure:
+    """Environment-only exposure for request dispatch; never re-reads booley.toml."""
+    return catalog.Exposure.from_mapping(os.environ)
 
 
 def _validate_features() -> None:
@@ -654,7 +652,7 @@ def _dispatch_status(
 
 def _prepend_changed_health_alert(content: McpToolContent) -> McpToolContent:
     """Prepend a changed automatic-health issue to the first interactive result."""
-    if not catalog.status_visible(_exposure()):
+    if not catalog.status_visible(_request_exposure()):
         return content
     try:
         from booley.runtime.health_presentation import consume_changed_summary
@@ -785,7 +783,7 @@ async def _dispatch_bwave(
     builder = bwave_subcmds.get(name)
     if builder is None:
         return None
-    if not catalog.tool_visible(name, _exposure()):
+    if not catalog.tool_visible(name, _request_exposure()):
         return None
     cmd = builder(arguments)
     checkout = request_context.checkout if request_context is not None else None
@@ -1383,7 +1381,7 @@ async def _dispatch_command_or_cancel(
     name: str, arguments: dict[str, Any], jobs: _JobManager, caller: Caller | None
 ) -> McpToolContent | None:
     """Route a command Job tool and ``booley_cancel``; ``None`` when the tool is hidden."""
-    exposure = _exposure()
+    exposure = _request_exposure()
     if name == catalog.CANCEL_MCP_TOOL_NAME:
         return (
             await _dispatch_cancel(arguments, jobs)
@@ -1411,21 +1409,22 @@ async def _dispatch_special_mcp_tool(
     """
     # The synchronous meta MCP tools share one shape (visibility gate + handler);
     # a hidden-but-named MCP tool falls through to None like an unknown name.
+    exposure = _request_exposure()
     sync_meta: dict[str, tuple[Callable[[], bool], Callable[[], McpToolContent]]] = {
         catalog.STATUS_MCP_TOOL_NAME: (
-            lambda: catalog.status_visible(_exposure()),
+            lambda: catalog.status_visible(exposure),
             lambda: _dispatch_status(status_mcp_tool_names, request_context),
         ),
         catalog.REPORT_MCP_TOOL_NAME: (
-            lambda: catalog.report_visible(_exposure()),
+            lambda: catalog.report_visible(exposure),
             lambda: _dispatch_report(arguments),
         ),
         catalog.TARGETS_MCP_TOOL_NAME: (
-            lambda: catalog.utilities_visible(_exposure()),
+            lambda: catalog.utilities_visible(exposure),
             lambda: _dispatch_targets(arguments),
         ),
         catalog.COVERAGE_EVIDENCE_TOOL_NAME: (
-            lambda: catalog.coverage_visible(_exposure()),
+            lambda: catalog.coverage_visible(exposure),
             lambda: _dispatch_coverage_evidence(arguments),
         ),
     }
@@ -1433,7 +1432,7 @@ async def _dispatch_special_mcp_tool(
     if entry is not None:
         visible, handler = entry
         return handler() if visible() else None
-    if name == catalog.POLL_MCP_TOOL_NAME and catalog.utilities_visible(_exposure()):
+    if name == catalog.POLL_MCP_TOOL_NAME and catalog.utilities_visible(exposure):
         return await _dispatch_poll(arguments, jobs, caller)
     if name in _COMMAND_TOOLS or name == catalog.CANCEL_MCP_TOOL_NAME:
         return await _dispatch_command_or_cancel(name, arguments, jobs, caller)
@@ -1490,7 +1489,6 @@ def _build_mcp_application(
     discovery_errors: list[str],
     lifetime: _McpLifetime,
     *,
-    live: bool = False,
     server_identity: str | None = None,
 ) -> McpApplication:
     """Build the SDK-independent catalog and endpoint dispatcher.
@@ -1555,54 +1553,18 @@ def _build_mcp_application(
     status_mcp_tool_names.extend(
         tool.name for tool in application.list_tools() if tool.name in mcp_tool_index
     )
-
-    def publish_names(endpoints: list[dict[str, Any]]) -> None:
-        advertised = {tool.name for tool in application.list_tools()}
-        endpoint_index = _build_mcp_tool_index(endpoints)
-        status_mcp_tool_names[:] = sorted(advertised.intersection(endpoint_index))
-
-    if live:
-        from booley.core.checkout_role import SourceCheckoutProjectError
-
-        # Schema-only adapters may supply definitions without selecting a Project.
-        # Real discovery still enforces the source-checkout guard.
-        with contextlib.suppress(SourceCheckoutProjectError):
-            application.live_catalog = LiveCatalog(
-                application,
-                mcp_tools,
-                definitions_provider=lambda endpoints: catalog.visible_definitions(
-                    _exposure(), endpoints
-                ),
-                builtin_provider=lambda discovered: catalog.discover_builtin_definitions(
-                    discovered, _exposure()
-                ),
-                visible=lambda name: catalog.tool_visible(name, _exposure()),
-                on_publish=publish_names,
-            )
-
     return application
 
 
 def _build_mcp_catalog(
     lifetime: _McpLifetime, server_identity: str | None = None
 ) -> tuple[McpApplication, list[dict[str, Any]], list[str]]:
-    """Discover and validate the catalog shared by live startup and probes."""
-    from booley.core.checkout_role import SourceCheckoutProjectError
-
-    directory = None
-    with contextlib.suppress(SourceCheckoutProjectError):
-        directory = selected_directory()
-    initial_fingerprint = project_fingerprint(directory)
+    """Discover and validate the startup catalog shared by the server and probes."""
     mcp_tools, discovery_errors = _discover_booley_mcp_tools()
     logger.info("Discovered %d Booley MCP tools", len(mcp_tools))
     application = _build_mcp_application(
-        mcp_tools, discovery_errors, lifetime, live=True, server_identity=server_identity
+        mcp_tools, discovery_errors, lifetime, server_identity=server_identity
     )
-    if (
-        application.live_catalog is not None
-        and application.live_catalog.fingerprint() != initial_fingerprint
-    ):
-        raise RuntimeError("MCP catalog inputs changed during startup; retry startup")
     return application, mcp_tools, discovery_errors
 
 
@@ -1764,15 +1726,27 @@ def _application_request_context(
     return McpRequestContext(context.protocol_version, form, params.request_state, responses)
 
 
-def _build_sdk_server(application: McpApplication, lifetime: _McpLifetime) -> Server:
+_BOUNDARY_EXEMPT_TOOLS = frozenset({catalog.POLL_MCP_TOOL_NAME, catalog.CANCEL_MCP_TOOL_NAME})
+
+
+def _validate_project_boundary(project_dir: Path | None) -> None:
+    """Re-check Project selection and retired custom-tool directory on requests."""
+    if project_dir is None:
+        return
+    resolve_booley_dir()
+    custom_directory(project_dir)
+
+
+def _build_sdk_server(
+    application: McpApplication, lifetime: _McpLifetime, *, project_dir: Path | None = None
+) -> Server:
     """Adapt the Booley MCP application to the MCP SDK server callbacks."""
 
     async def handle_list_tools(
         _ctx: ServerRequestContext, _params: PaginatedRequestParams | None
     ) -> ListToolsResult:
         lifetime.mark_activity()
-        if application.live_catalog is not None:
-            await application.live_catalog.refresh()
+        _validate_project_boundary(project_dir)
         return ListToolsResult(tools=[_sdk_tool(tool) for tool in application.list_tools()])
 
     async def handle_call_tool(
@@ -1782,30 +1756,18 @@ def _build_sdk_server(application: McpApplication, lifetime: _McpLifetime) -> Se
         try:
             from booley.targets.flow_names import canonical
 
-            catalog = application.live_catalog
-            if catalog is not None and catalog.needs_refresh(canonical(params.name)):
-                await catalog.refresh()
+            if canonical(params.name) not in _BOUNDARY_EXEMPT_TOOLS:
+                _validate_project_boundary(project_dir)
             return await _call_application_tool(application, params, _ctx)
         finally:
             lifetime.mark_mcp_endpoint_end()
 
-    changes = (
-        ToolChanges(application.live_catalog) if application.live_catalog is not None else None
-    )
-    server_type = ChangingToolsServer if changes is not None else Server
-    server = server_type(
+    server = Server(
         "booley",
         version=__version__,
         on_list_tools=handle_list_tools,
         on_call_tool=handle_call_tool,
-        **(
-            {"lifespan": changes.lifespan, "on_subscriptions_listen": changes.listen}
-            if changes is not None
-            else {}
-        ),
     )
-    if changes is not None:
-        server.middleware.append(changes.remember_legacy_peer)
     server.middleware.append(
         RequestStateBoundary(
             RequestStateSecurity.ephemeral(audience="booley"), default_audience="booley"
@@ -1823,7 +1785,10 @@ def _build_server(
     application, mcp_tools, discovery_errors = _build_mcp_catalog(lifetime, server_identity)
     if discovery_errors:
         _log_discovery_errors(mcp_tools, discovery_errors)
-    server = _build_sdk_server(application, lifetime)
+    project_dir = None
+    with contextlib.suppress(SourceCheckoutProjectError):
+        project_dir = selected_directory()
+    server = _build_sdk_server(application, lifetime, project_dir=project_dir)
     return server, mcp_tools
 
 

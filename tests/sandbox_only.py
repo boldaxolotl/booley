@@ -81,7 +81,6 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     # MCP server tools and Specialist internals: the MCP server runs only in the Sandbox.
     "tests/mcp_tools/test_application.py",
     "tests/mcp_tools/test_job_lifecycle.py",
-    "tests/mcp_tools/test_live_catalog.py",
     "tests/mcp_tools/test_mcp_dispatch.py",
     "tests/mcp_tools/test_owned_job_poll.py",
     "tests/mcp_tools/test_caller_checkout.py",
@@ -90,6 +89,7 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/mcp_tools/test_session_attribution.py",
     "tests/mcp_tools/test_session_requests.py",
     "tests/mcp_tools/test_sim_seed_dispatch.py",
+    "tests/mcp_tools/test_startup_catalog.py",
     "tests/mcp_tools/test_unread_job_notice.py",
     # Dashboard and MCP probe commands: Sandbox commands.
     "tests/harness/test_dashboard_jobs.py",
