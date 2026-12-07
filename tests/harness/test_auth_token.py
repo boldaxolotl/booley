@@ -17,10 +17,11 @@ import pytest
 
 from booley.harness import auth_cmd
 from booley.harness import booley as tlr
-from booley.runtime import auth_token, issuance_invalidation, session_argv, session_runtime
+from booley.runtime import auth_token
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+from booley.runtime.session import issuance_invalidation, session_argv, session_runtime
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import sandbox_image
@@ -611,8 +612,8 @@ def _auth_sandbox_ports(project, monkeypatch):
 
 def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     from booley.harness import bootstrap, host_sidecars, image_lifecycle, init_cmd
-    from booley.runtime import session_issuance
     from booley.runtime.images import Intent, LifecycleResult, Status
+    from booley.runtime.session import session_issuance
 
     bootstrap_calls = []
     captured = []

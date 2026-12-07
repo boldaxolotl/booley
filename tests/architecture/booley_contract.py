@@ -314,7 +314,7 @@ DIRECTION_RULES = (
         (
             exact("booley.harness.host_diagnostics"),
             exact("booley.harness.setup.readiness"),
-            exact("booley.runtime.inspection"),
+            exact("booley.runtime.session.inspection"),
             exact("booley.flows.sim.backends.cocotb_target_checks"),
             exact("booley.flows.target_test_plan_inspection"),
             exact("booley.audit.core_tree_inspection"),
@@ -338,14 +338,14 @@ DIRECTION_RULES = (
     DirectionRule(
         "D43",
         (prefix("booley.runtime.images"),),
-        (exact("booley.runtime.session_issuance"), exact("booley.runtime.issuance_invalidation")),
+        (prefix("booley.runtime.session"),),
         "Sandbox Image lifecycle, provenance, and build modules remain independent of"
         " Sandbox Issuance and invalidation",
     ),
     DirectionRule(
         "D20",
         (prefix("booley.eda"),),
-        (exact("booley.runtime.session_issuance"), exact("booley.runtime.issuance_invalidation")),
+        (prefix("booley.runtime.session"),),
         "EDA supplies provisioning facts without knowing Runtime issuance or invalidation",
     ),
     DirectionRule(
@@ -540,11 +540,12 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(12, 3),
     "booley.review": InterfaceCeiling(30, 4),
-    "booley.runtime": InterfaceCeiling(324, 78),
+    "booley.runtime": InterfaceCeiling(314, 66),
     "booley.runtime.agents": InterfaceCeiling(14, 1),
     "booley.runtime.images": InterfaceCeiling(43, 1),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),
-    "booley.runtime.worktrees": InterfaceCeiling(14, 1),
+    "booley.runtime.session": InterfaceCeiling(15, 1),
+    "booley.runtime.worktrees": InterfaceCeiling(13, 1),
     "booley.specialists": InterfaceCeiling(10, 6),
     "booley.targets": InterfaceCeiling(46, 8),
 }

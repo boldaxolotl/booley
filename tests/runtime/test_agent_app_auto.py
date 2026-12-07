@@ -26,10 +26,10 @@ from booley.config.settings import set_agent_settings
 from booley.harness import auth_cmd, doctor
 from booley.harness import booley as booley_cli
 from booley.harness import incontainer_register as entry
-from booley.runtime import devcontainer as dc
-from booley.runtime import incontainer_setup as reg
-from booley.runtime import inspection
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import incontainer_setup as reg
+from booley.runtime.session import inspection
 
 _GATEWAY_URL = "https://gateway.example/v1"
 _CREDENTIAL_ENV = (

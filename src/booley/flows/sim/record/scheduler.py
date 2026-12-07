@@ -15,12 +15,11 @@ from pathlib import Path
 
 from booley.flows.sim.build_session import SimulationBuildLeaseTimeoutError
 from booley.flows.terminal_progress import progress_lane
-from booley.runtime import oom_priority
 from booley.runtime.endpoint_execution import OOM_REQUEUE_REASON, job_attempt
 from booley.runtime.job_slots import short_test_list
 from booley.runtime.supervised_execution import supervised_execution_scope
 
-from .capacity import ChildPermit, LeaseLostError, PlannedMemory, SimulationRecordCapacity
+from .capacity import LeaseLostError, PlannedMemory, SimulationRecordCapacity
 from .child_protocol import PreparedChild
 
 logger = logging.getLogger(__name__)
@@ -413,7 +412,7 @@ class BoundedSimulationRecordScheduler:
                 tests=_item_tests(attempt.item),
             ) as permit,
             supervised_execution_scope(permit.scope),
-            self._own_job_attempt(permit, requeued=requeued),
+            self._own_job_attempt(requeued=requeued),
         ):
             if hold is not None:
                 hold.pass_on()
@@ -473,20 +472,17 @@ class BoundedSimulationRecordScheduler:
         taken.append(True)
         hold.pass_on()
         # An item under the Flow's claim was never killed under its own claim: it is armed.
-        own.enter_context(self._own_job_attempt(permit, requeued=False))
+        own.enter_context(self._own_job_attempt(requeued=False))
 
     @staticmethod
     @contextmanager
-    def _own_job_attempt(permit: ChildPermit, *, requeued: bool):
+    def _own_job_attempt(*, requeued: bool):
         """Run an item holding its own claim as its own Job attempt.
 
-        Its processes rank as their own Job. The first attempt is armed: a kill
-        stops only this item. The requeued attempt is the last one and never armed.
+        The first attempt is armed: a kill stops only this item. The requeued
+        attempt is the last one and never armed.
         """
-        with (
-            oom_priority.work_item_processes(permit.token.lease_id, permit.scope.processes),
-            job_attempt(stop_on_oom=not requeued, work_item=True),
-        ):
+        with job_attempt(stop_on_oom=not requeued, work_item=True):
             yield
 
     def _lane_scope(self, attempt: ScheduledAttempt) -> AbstractContextManager[None]:

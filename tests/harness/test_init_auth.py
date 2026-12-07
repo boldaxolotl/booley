@@ -8,7 +8,8 @@ import pytest
 
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
-from booley.runtime import auth_token, session_issuance
+from booley.runtime import auth_token
+from booley.runtime.session import session_issuance
 from tests.harness.init_agent_support import (
     api_key,
     credential_reads,

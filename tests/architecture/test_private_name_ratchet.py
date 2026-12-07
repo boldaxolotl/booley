@@ -15,7 +15,7 @@ import pytest
 _SOURCE_ROOT = Path(__file__).parents[2] / "src"
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)
 
-PRIVATE_NAME_CEILING = 35
+PRIVATE_NAME_CEILING = 33
 
 # A local name keeps every import target it gets, as in a try/except ImportError fallback.
 _Bindings = dict[str, set[str]]
@@ -191,7 +191,7 @@ def test_private_names_across_modules_stay_at_the_ceiling() -> None:
         ("booley.runtime.host_docker", None),
         ("booley.runtime.job_records", None),
         ("booley.runtime.cpu_budget", None),
-        ("booley.runtime.session_admission", None),
+        ("booley.runtime.session.session_admission", None),
     ],
     ids=[
         "flows-endpoint-reporting",

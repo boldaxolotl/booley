@@ -8,8 +8,8 @@ import zoneinfo
 import pytest
 
 from booley.core import sandbox_layout
-from booley.runtime import devcontainer as dc
 from booley.runtime.incontainer_git_identity import GitIdentity, git_identity_environment
+from booley.runtime.session import devcontainer as dc
 from tests.devcontainer_spec_support import build_spec
 from tests.harness.session_support import isolate_session_cli, run_cli
 
@@ -430,7 +430,7 @@ def test_project_resource_name_identity_bytes_remain_stable(tmp_path):
     import hashlib
     import os
 
-    from booley.runtime import devcontainer
+    from booley.runtime.session import devcontainer
 
     expected = hashlib.sha256(os.path.normcase(str(tmp_path.resolve())).encode()).hexdigest()[:32]
     assert devcontainer.canonical_project_id(tmp_path) == expected

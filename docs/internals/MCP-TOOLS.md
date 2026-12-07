@@ -79,8 +79,8 @@ A file registers the first class whose direct base is named `BooleyFlow`,
 literals. A class that inherits through your own intermediate base is not
 found. The protocol utilities (`booley_status`, `booley_poll`,
 `booley_cancel`, `booley_targets`, `booley_report`, `booley_measure`, `bwave`,
-`booley_sleep`, and `coverage_evidence`) are defined in
-`booley.mcp.catalog` rather than discovered.
+and `coverage_evidence`) are defined in `booley.mcp.catalog` rather than
+discovered.
 
 Discovery is inclusive: every valid implementation is enabled unless
 configuration turns it off.

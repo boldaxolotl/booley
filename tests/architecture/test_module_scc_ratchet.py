@@ -46,7 +46,6 @@ APPROVED_MODULE_SCCS: tuple[frozenset[str], ...] = (
     frozenset(("booley.flows.synth.backends.pipeline", "booley.flows.synth.backends.yosys.core")),
     frozenset(("booley.flows.synth.flow", "booley.flows.synth.implementation_report")),
     frozenset(("booley.mcp.endpoint_config", "booley.mcp.registry")),
-    frozenset(("booley.runtime.auth_token", "booley.runtime.incontainer_setup")),
 )
 
 

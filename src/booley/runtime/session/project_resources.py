@@ -18,9 +18,9 @@ from booley.core.boundary import require_dict, require_int, require_list, requir
 from booley.core.project_identity import accepted_project_labels, project_name_id
 from booley.projects.image_keepers import Leftover, LeftoverKind, LeftoverReason, PurgeResult
 from booley.runtime import host_docker
-from booley.runtime.devcontainer import state_volume_names
 from booley.runtime.images import ImageReference, OwnedImages, cleanup_owned_images
-from booley.runtime.session_issuance import keeper_image_for_identity
+from booley.runtime.session.devcontainer import state_volume_names
+from booley.runtime.session.session_issuance import keeper_image_for_identity
 
 # Docker prints a missing repository or tag as this placeholder.
 _UNTAGGED = "<none>"

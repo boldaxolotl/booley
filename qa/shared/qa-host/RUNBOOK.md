@@ -58,20 +58,35 @@ runs.
    Done when `docker exec qa-host docker info` succeeds. Outer ports 3890-3894
    are outside the relay range 3780-3879, so they never take a canonical
    relay's port.
-3. Build a development wheel from the candidate commit (see
-   [Building a development wheel][dev-wheel]), copy it in, and install it:
+3. From a clean detached worktree `<wt>` of candidate commit `<sha>`, stamp and
+   build a `BuildProfile.RUNTIME_IMAGE` wheel (preserving the 9-character short
+   commit), prepare a clean shallow clone `<clone>` of `<sha>`, copy both into
+   the QA Host, and install the wheel. Use absolute paths for `<wt>`, `<dist>`,
+   and `<clone>`, and a `python3` interpreter with `build` installed (for
+   example the repo dev environment or `python3 -m pip install build`):
 
    ```bash
-   docker cp <wheel> qa-host:/home/qa/ && docker exec qa-host chown qa:qa /home/qa/<wheel-file>
+   PYTHONPATH=<wt>/src python3 -P -c \
+     'import sys; from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path(sys.argv[1]), profile=BuildProfile.RUNTIME_IMAGE)' \
+     <wt>
+   python3 -P -m build --wheel --outdir <dist> <wt>
+   rm -f <wt>/src/booley/_build_commit.py
+   git init <clone> && git -C <clone> fetch --depth 1 "file://<wt>" HEAD && git -C <clone> checkout --detach FETCH_HEAD
+   docker cp <dist>/<wheel-file> qa-host:/home/qa/
+   docker exec qa-host rm -rf /home/qa/booley-source
+   docker cp <clone> qa-host:/home/qa/booley-source
+   docker exec qa-host chown -R qa:qa /home/qa/<wheel-file> /home/qa/booley-source
    qa$ uv tool install --force --reinstall /home/qa/<wheel-file>
    ```
 
    The install lands under `/home/qa/.local/share/uv/tools`, which passes the
    canonical-install check. Don't install under `/tmp` or a `qa-runs` path.
-4. `qa$ booley bootstrap`. A fresh `qa-host-docker` volume builds the base
-   Sandbox Image from scratch (see Measurements). Bootstrap warns that no
-   `claude` or `codex` is on PATH, which only affects Project Setup on the QA
-   Host.
+4. `qa$ booley bootstrap --source-checkout /home/qa/booley-source`. A fresh
+   `qa-host-docker` volume builds the base Sandbox Image from scratch (see
+   Measurements). Bootstrap verifies that `/home/qa/booley-source` is clean and
+   matches the installed wheel's commit and payload fingerprint. It warns that
+   no `claude` or `codex` is on PATH, which only affects Project Setup on the
+   QA Host.
 5. For agent work in the Sandbox, copy a credential into the QA config home
    and give it to `qa`, for example:
 
@@ -91,7 +106,11 @@ runs.
    qa$ booley session up
    ```
 
-   `booley session up` prints `T3 Code relay: 127.0.0.1:<port>`.
+   `booley session up` prints `T3 Code relay: 127.0.0.1:<port>`. Default
+   Projects reuse `booley-sandbox` without a source pointer; Projects whose
+   image builds a substrate or wheel overlay (`booley-sandbox-riscv` or
+   `pip_requirements`) run
+   `qa$ BOOLEY_SOURCE_CHECKOUT=/home/qa/booley-source booley init`.
 7. Pair a browser on the outer host. In the Project, get a pairing link, which
    is valid for 5 minutes:
 
@@ -105,11 +124,12 @@ runs.
 ## 2. Reuse
 
 `docker rm -f qa-host` and the `docker run` above bring the QA Host back with
-its images, install, and Projects. To test a new candidate, repeat step 1.3,
-then run `qa$ booley bootstrap --update` (plain Bootstrap refuses a changed
-install). It rebuilds only the layers that changed and replaces the inner
-sidecars. A Sandbox stopped by the container's removal comes back with
-`qa$ booley session up`.
+its images, install, and Projects. To test a new candidate, repeat step 1.3
+(replacing `/home/qa/booley-source` and installing the new wheel), then run
+`qa$ booley bootstrap --update --source-checkout /home/qa/booley-source` (plain
+Bootstrap refuses a changed install). It rebuilds only the layers that changed
+and replaces the inner sidecars. A Sandbox stopped by the container's removal
+comes back with `qa$ booley session up`.
 
 ## 3. Tear down
 
@@ -127,9 +147,9 @@ Each is a Booley behavior that the QA Host works around:
 
 - **`/.dockerenv`:** Booley treats any process that sees it as inside a
   Sandbox and refuses host commands, so the entrypoint deletes it (#5584).
-- **`python3-venv`:** a development wheel builds itself in a venv while
-  building the Sandbox Image; without `ensurepip` Bootstrap fails only after
-  building the runtime base (#5585).
+- **`python3-venv`:** an unpublished wheel builds itself in a venv during
+  Sandbox Image builds, and Host Bootstrap refuses to start without `ensurepip`
+  or `virtualenv` (#5585).
 - **Relay port:** the relay listens on the container's loopback. The
   entrypoint forwards ports 3780-3784 from the container's interface with
   `socat`.
@@ -151,5 +171,3 @@ from `t3`):
 | `qa-host-home` volume | 0.54 GB |
 | Reuse: container recreated to Sandbox ready | 6 s |
 | Reuse: new candidate `booley bootstrap --update` (unchanged base recipe) | 67 s (2026-11-27, `a1cb09d91`) |
-
-[dev-wheel]: ../../../docs/internals/CONTRIBUTING.md#building-a-development-wheel

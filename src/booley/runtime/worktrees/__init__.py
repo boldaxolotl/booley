@@ -1,4 +1,4 @@
-"""Worktree discovery, preparation, pairing, snapshots, evidence, and mount repair."""
+"""Worktree discovery, preparation, pairing, snapshots, and evidence."""
 
 from __future__ import annotations
 
@@ -8,11 +8,6 @@ from booley.runtime.worktrees._listing import (
     WorktreeEntry,
     list_worktrees,
     parse_worktree_porcelain,
-)
-from booley.runtime.worktrees._mount_repair import (
-    MountRepair,
-    RegistrationProblem,
-    repair_mount_registrations,
 )
 from booley.runtime.worktrees._pairing import PairedCheckoutLeftovers, inspect_paired_leftovers
 from booley.runtime.worktrees._paths import worktree_state_dir
@@ -32,10 +27,8 @@ from booley.runtime.worktrees._snapshot import (
 )
 
 __all__ = [
-    "MountRepair",
     "PairedCheckoutLeftovers",
     "PreparedWorktree",
-    "RegistrationProblem",
     "SnapshotError",
     "WorktreeBooleyDir",
     "WorktreeEntry",
@@ -47,7 +40,6 @@ __all__ = [
     "parse_worktree_porcelain",
     "prepare_worktree",
     "primary_checkout",
-    "repair_mount_registrations",
     "rollback_prepared_worktree",
     "skipped_line",
     "unclassified_paths",

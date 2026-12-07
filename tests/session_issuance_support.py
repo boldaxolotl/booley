@@ -21,11 +21,11 @@ from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.sandbox_layout import T3_POLICY_TARGET
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning.policies.vivado import wrapper_path
-from booley.runtime import devcontainer as dc
-from booley.runtime import session_issuance as runtime_spec
-from booley.runtime.private_store import session_store_repair
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session.private_store import session_store_repair
 
-SHIPPED_T3_POLICY = (Path(dc.__file__).parents[1] / "data/docker/t3code-policy.json").read_bytes()
+SHIPPED_T3_POLICY = (Path(dc.__file__).parents[2] / "data/docker/t3code-policy.json").read_bytes()
 
 
 def install_trusted_validator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

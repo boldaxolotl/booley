@@ -51,7 +51,6 @@ from booley.runtime.images.image_provenance import (
     LABEL_LOGICAL_SELECTION_FINGERPRINT,
     LABEL_PARENT_ARTIFACT,
     LABEL_PARENT_ARTIFACT_KIND,
-    LABEL_PAYLOAD_FINGERPRINT,
     LABEL_RECIPE_FINGERPRINT,
     LABEL_RUNTIME_BASE_CONTRACT,
     LABEL_SCHEMA,
@@ -320,35 +319,6 @@ class ImageNode:
     manual_parent: str | None = None
     generated_files: tuple[tuple[str, str], ...] = ()
 
-    @property
-    def expected_labels(self) -> tuple[tuple[str, str], ...]:
-        labels = [
-            (LABEL_SCHEMA, self.payload.schema),
-            (LABEL_VERSION, self.payload.version),
-            (LABEL_RECIPE_FINGERPRINT, self.build.recipe_fingerprint),
-        ]
-        if self.payload.fingerprint:
-            labels.append((LABEL_PAYLOAD_FINGERPRINT, self.payload.fingerprint))
-        if self.role is not None:
-            labels.append((LABEL_ARTIFACT_ROLE, self.role.value))
-        if self.effective_inputs is not None:
-            labels.append((LABEL_EFFECTIVE_INPUTS, self.effective_inputs))
-        if self.wheel_source_fingerprint is not None:
-            labels.append((LABEL_WHEEL_SOURCE_FINGERPRINT, self.wheel_source_fingerprint))
-        if self.runtime_base_contract is not None:
-            labels.append((LABEL_RUNTIME_BASE_CONTRACT, self.runtime_base_contract))
-        if self.standard_substrate_contract is not None:
-            labels.append((LABEL_STANDARD_SUBSTRATE_CONTRACT, self.standard_substrate_contract))
-        if self.logical_selection_fingerprint is not None:
-            labels.append(
-                (LABEL_LOGICAL_SELECTION_FINGERPRINT, self.logical_selection_fingerprint)
-            )
-        if self.build.parent_artifact:
-            labels.append((LABEL_PARENT_ARTIFACT, self.build.parent_artifact))
-        elif self.parent is not None:
-            labels.append((LABEL_PARENT_ARTIFACT, ""))
-        return tuple(labels)
-
 
 class DockerPort(Protocol):
     def image_id(self, image: str) -> str | None: ...
@@ -500,13 +470,6 @@ def sweep_absent_owned_images(
         if (ids, refs) != (record.ids, record.refs):
             record.ids, record.refs = ids, refs
             record.record({})
-
-
-def _transaction_build_adapter(
-    _project_root: Path | None, _docker: DockerPort, *, verbose: bool
-) -> TransactionBuildPort:
-    del verbose
-    raise TypeError("incremental convergence requires a transaction build adapter")
 
 
 def _expected_version() -> str:
@@ -1415,22 +1378,16 @@ def prepare(
     lifecycle_plan: LifecyclePlan,
     *,
     docker: DockerPort | None = None,
-    builder: TransactionBuildPort | None = None,
-    verbose: bool = False,
+    builder: TransactionBuildPort,
 ) -> PreparedConvergence:
     """Acquire and verify candidates without changing any managed image tag."""
     resolved_docker = docker or docker_adapter()
     identity = lifecycle_plan.project_root or HOST_IDENTITY
     _discard_orphaned_candidates(resolved_docker, identity)
-    resolved_builder = builder or _transaction_build_adapter(
-        lifecycle_plan.project_root, resolved_docker, verbose=verbose
-    )
     transaction = uuid4().hex
     owned = OwnedImages(identity)
     try:
-        return _prepare_graph(
-            lifecycle_plan, transaction, resolved_docker, resolved_builder, owned
-        )
+        return _prepare_graph(lifecycle_plan, transaction, resolved_docker, builder, owned)
     except BaseException:
         cleanup_owned_images(identity, docker=resolved_docker)
         raise

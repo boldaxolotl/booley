@@ -30,7 +30,6 @@ from .run_directory import (
     read_kept_marker,
     remove_kept_run_directory,
     retention_lock,
-    stored_run_path,
     target_run_key,
 )
 
@@ -178,7 +177,7 @@ def _kept_directories(
 
 def _record_lock(directories: list[_Kept]) -> AbstractContextManager[None]:
     """The invocation lock of the record that kept *directories*; none when it is gone."""
-    invocation = stored_run_path({"resolved": directories[0].document["invocation"]})
+    invocation = Path(str(directories[0].document["invocation"]))
     if not invocation.is_dir():
         return nullcontext()
     return simulation_record_invocation_lock(invocation)

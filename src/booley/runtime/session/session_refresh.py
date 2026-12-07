@@ -16,7 +16,10 @@ from typing import Literal, Protocol, TypeVar
 from booley.core import docker_cli
 from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
-from booley.runtime import (
+from booley.runtime import host_docker as idk
+from booley.runtime.images import DockerCapacityError
+from booley.runtime.lifecycle_lock import host_lifecycle_lock
+from booley.runtime.session import (
     _session_ops,
     issuance_invalidation,
     license_relay,
@@ -24,11 +27,8 @@ from booley.runtime import (
     session_argv,
     session_issuance,
 )
-from booley.runtime import devcontainer as dc
-from booley.runtime import host_docker as idk
-from booley.runtime import session_runtime as sr
-from booley.runtime.images import DockerCapacityError
-from booley.runtime.lifecycle_lock import host_lifecycle_lock
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_runtime as sr
 
 _T = TypeVar("_T")
 _UNCHANGED = "The running Sandbox is unchanged."
@@ -156,7 +156,7 @@ def _verified_headless_container(workspace: Path, image: RefreshImage) -> str | 
     an exported one must match, as for ``session up``. A licensed Sandbox also needs its
     relay running as issued.
     """
-    from booley.runtime import session_issuance as runtime_spec
+    from booley.runtime.session import session_issuance as runtime_spec
 
     try:
         spec = _session_ops.load_spec(workspace)

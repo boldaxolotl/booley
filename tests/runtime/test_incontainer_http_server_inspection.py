@@ -13,8 +13,8 @@ from tests.sandbox_venue_fake import place
 from tests.time_budget import scaled
 
 from booley.audit.diagnostic_results import Severity
-from booley.runtime import incontainer_setup as reg
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import incontainer_setup as reg
 
 
 @pytest.fixture

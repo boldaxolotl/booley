@@ -22,7 +22,7 @@ import pytest
 from booley.fusesoc import selftest_overlay
 from booley.harness import doctor
 from booley.harness import doctor_deep as deep
-from booley.runtime import issuance_invalidation
+from booley.runtime.session import issuance_invalidation
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import (
     git_init,
