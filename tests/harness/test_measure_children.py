@@ -185,7 +185,7 @@ class FakeChild:
             self.finish(ERRORED)
 
     def wait(self, timeout_s: float) -> bool:
-        if not self.ended and self.token is not None and not self.token.path.exists():
+        if not self.ended and self.token is not None and self.fleet.store.token_absent(self.token):
             self.finish(ERRORED)  # a withdrawn claim ends the child by itself
         if self.raise_on_first_wait:
             self.raise_on_first_wait = False
@@ -372,8 +372,11 @@ def test_a_failing_verdict_withdraws_waiting_children_and_keeps_running_ones(
     root_dir: Path, world: FakeWorld, failing: CheckoutFlowResult
 ):
     from booley.harness.measure_children import STOPPED_REASON
+    from booley.runtime import admission_db
 
     fleet, scheduler = failing_script(root_dir, world, all_tables=False)
+    assert (root_dir / admission_db.DB_FILENAME).is_file()
+    assert list(root_dir.rglob("*.json")) == []
     waiting = [fleet.child(name) for name in WAITING]
 
     fleet.child("a").finish(failing)

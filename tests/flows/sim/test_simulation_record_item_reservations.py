@@ -101,7 +101,6 @@ from tests.test_job_slot_lane_step_machine import (
     _stepped_record_lock,  # noqa: F401 -- an autouse fixture of the lane step machine
     _waits,
     build_machine,  # noqa: F401 -- a fixture
-    refuse_renewal_at_busy_gate,
 )
 from tests.time_budget import hang_guard_s
 
@@ -825,7 +824,7 @@ def test_stepped_front_run_item_starts_before_a_later_job(
 
     assert started_before_item == [False], "the later Job started before the Record's first item"
     # The item ran alone: the Flow reserves nothing and no other claim holds memory.
-    assert sorted(map(str, holders)) == ["0", "alone"]
+    assert set(holders) == {0.0, "alone"} and len(holders) == 2
 
 
 def test_flow_claim_waits_only_for_the_running_simulation_records_builds(
@@ -1081,7 +1080,7 @@ def _lose_item_lease(
 ) -> None:
     """Reap the item's entry, then let its renewal and the supervisor find the lease lost."""
     token = scenario.item_tokens[str(scope.execution_id)]
-    token.path.unlink()
+    scenario.store.release(token)
     # One tick of R's renewal thread, which the machine does not run.
     tick = machine.scheduler.start(machine.record, "tick", lambda: scenario.store.renew(token))
     machine.scheduler.finish(tick)
@@ -1302,13 +1301,8 @@ def _killed_beside_beta(
     _close(machine, scenario, name, "beta")  # the kill is noted before beta looks
     _step(machine, lambda: worker.state == "done" or scenario.idle[name] is not first)
     if scenario.idle[name] is not first:
-        lane, scope = scenario.idle[name]
-        close = functools.partial(_close, machine, scenario, name)
-        if record is None:
-            token = scenario.item_tokens[str(scope.execution_id)]
-            machine.scheduler.finish(refuse_renewal_at_busy_gate(machine, token, lane, close))
-        else:
-            close()
+        _lane, _scope = scenario.idle[name]
+        _close(machine, scenario, name)
     _finish(machine, run)
     return run, seen
 

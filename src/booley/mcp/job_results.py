@@ -109,7 +109,7 @@ def _phase_for_record(rec: jobrec.JobRecord | None) -> str:
             return "RUNNING"
         # Only a memory waiter (admitted by Memory Reservation) has a wait to report.
         wait = store.memory_wait(rec.pid)
-    except OSError:
+    except (OSError, ValueError):
         return "RUNNING"
     if wait is not None:
         return f"QUEUED (position {wait.position}): {wait.describe()}"

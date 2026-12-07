@@ -640,7 +640,7 @@ def _other_jobs_hold_slots() -> bool | None:
     store = job_slots.SlotStore(root)
     try:
         holders = store.observe(job_slots.CLASS_MEMORY)[0]
-    except OSError:
+    except (OSError, ValueError):
         return None
     own = {os.getpid(), os.getppid()}
     return any(token.pid not in own and is_pid_alive(token.pid) for token in holders)

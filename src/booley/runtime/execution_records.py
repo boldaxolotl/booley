@@ -18,6 +18,7 @@ from booley.core.directories import make_directories
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.core.sharing_retry import is_transient_read_error, read_file_bytes, replace_file
 from booley.core.timefmt import utc_now_rfc3339
+from booley.runtime import admission_db
 from booley.runtime.pid import RUNNING, ProcessIdentity, ProcessObservation, observe_process
 from booley.runtime.process_tree import has_ancestor
 
@@ -141,23 +142,6 @@ def read_json(path: Path) -> dict[str, Any] | None:
     try:
         payload = json.loads(raw.decode("utf-8"))
     except ValueError:
-        return None
-    return payload if isinstance(payload, dict) else None
-
-
-def read_slot_entry(
-    path: Path, *, sleep: Callable[[float], None] = time.sleep
-) -> dict[str, Any] | None:
-    """Read one Memory Reservation entry, keeping "missing" apart from "unreadable".
-
-    Returns the payload, or ``None`` when the file is missing or its content is
-    corrupt (not UTF-8, not JSON, not an object). Any other ``OSError``,
-    including a Windows sharing error that outlasted the shared retry budget,
-    propagates so the caller can fail closed instead of reading "no token".
-    """
-    try:
-        payload = json.loads(read_file_bytes(path, sleep=sleep).decode("utf-8"))
-    except (FileNotFoundError, ValueError):  # ValueError: bad UTF-8 or bad JSON
         return None
     return payload if isinstance(payload, dict) else None
 
@@ -335,17 +319,26 @@ def force_cancellation_requested(paths: ExecutionPaths) -> bool:
 
 
 def _referenced_execution_ids(booley_dir: Path) -> set[str] | None:
-    """Execution IDs pinned by live claims, or ``None`` when a slot entry is unreadable."""
-    references: set[str] = set()
-    slots = booley_dir / "runtime" / "jobs" / "slots"
-    for path in slots.glob("*/*.json"):
-        try:
-            payload = read_slot_entry(path)
-        except OSError:
+    """Execution IDs pinned by live claims, or ``None`` when the admission DB is unreadable."""
+    db_path = admission_db.admission_db_path(booley_dir)
+    try:
+        if db_path.is_symlink():
             return None
-        execution_id = payload.get("execution_id") if payload is not None else None
+        if not db_path.exists():
+            return set()
+        with admission_db.open_read(db_path) as conn:
+            meta = admission_db.read_store_meta(conn, db_path)
+            if meta is None or "claims" not in admission_db.list_user_tables(conn):
+                return set()
+            rows = conn.execute(
+                "SELECT DISTINCT execution_id FROM claims WHERE execution_id IS NOT NULL"
+            ).fetchall()
+    except (OSError, ValueError):
+        return None
+    references: set[str] = set()
+    for (raw_id,) in rows:
         try:
-            references.add(ExecutionId(execution_id))
+            references.add(ExecutionId(raw_id))
         except ValueError:
             continue
     return references

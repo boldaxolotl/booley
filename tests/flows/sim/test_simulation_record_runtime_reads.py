@@ -21,12 +21,10 @@ from booley.runtime.heartbeat import touch_reaper_heartbeat
 from booley.runtime.job_slots import (
     CLASS_MEMORY,
     HOLDING,
-    QUEUED,
     ClaimAbortedError,
     ClaimLostError,
     SlotStore,
 )
-from tests.conftest import symlink_or_skip
 
 
 def test_reserve_measurement_counts_a_process_without_a_readable_namespace_as_unreadable(
@@ -58,21 +56,6 @@ def test_reserve_measurement_counts_a_process_that_vanished_mid_read_as_unreadab
     assert agent.source is memory_budget.ReserveSource.UNREADABLE
 
 
-def test_memory_claim_stays_queued_behind_a_holder_whose_entry_cannot_be_parsed(
-    tmp_path: Path,
-) -> None:
-    """An unknown reservation never fits: the claim waits instead of starting beside it."""
-    store = SlotStore(tmp_path / "slots")
-    claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=100.0)
-    holder = store.submit(CLASS_MEMORY, pid=os.getpid(), memory=claim)
-    assert store.refresh(holder).state == HOLDING
-    waiter = store.submit(CLASS_MEMORY, pid=os.getpid(), memory=claim)
-
-    holder.path.write_text("{", encoding="utf-8")
-
-    assert store.refresh(waiter).state == QUEUED
-
-
 def test_queued_memory_claim_whose_entry_vanishes_fails_instead_of_waiting_forever(
     tmp_path: Path,
 ) -> None:
@@ -84,7 +67,7 @@ def test_queued_memory_claim_whose_entry_vanishes_fails_instead_of_waiting_forev
 
     def cancel_the_waiter(_position: int | None) -> None:
         for waiter in store.observe(CLASS_MEMORY)[1]:
-            waiter.path.unlink()
+            store.cancel_waiter_token(waiter)
 
     with pytest.raises(ClaimLostError, match="vanished while waiting"):
         store.acquire(
@@ -94,20 +77,6 @@ def test_queued_memory_claim_whose_entry_vanishes_fails_instead_of_waiting_forev
             poll_interval=0.01,
             on_queued=cancel_the_waiter,
         )
-
-
-def test_memory_claim_gives_up_relisting_a_listed_entry_that_stays_gone(tmp_path: Path) -> None:
-    """The relist after a vanished entry is bounded: an entry that never reads counts as blocking."""
-    store = SlotStore(tmp_path / "slots")
-    claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=100.0)
-    holder = store.submit(CLASS_MEMORY, pid=os.getpid(), memory=claim)
-    assert store.refresh(holder).state == HOLDING
-    waiter = store.submit(CLASS_MEMORY, pid=os.getpid(), memory=claim)
-
-    holder.path.unlink()
-    symlink_or_skip(holder.path, tmp_path / "nowhere")  # listed, yet it never reads or exists
-
-    assert store.refresh(waiter).state == QUEUED
 
 
 def test_queued_memory_claim_stops_waiting_when_the_record_is_cancelled(tmp_path: Path) -> None:
@@ -128,27 +97,6 @@ def test_queued_memory_claim_stops_waiting_when_the_record_is_cancelled(tmp_path
 
     assert [token.lease_id for token in store.observe(CLASS_MEMORY)[0]] == [holder.lease_id]
     assert store.observe(CLASS_MEMORY)[1] == []
-
-
-@pytest.mark.parametrize("damage", ["unreadable", "corrupt"])
-def test_cancelling_a_waiter_whose_entry_cannot_be_trusted_refuses_the_withdrawal(
-    tmp_path: Path, damage: str
-) -> None:
-    """An entry that cannot be read, or reads as corrupt, is not withdrawn: the waiter stays."""
-    store = SlotStore(tmp_path / "slots", sleep=lambda _seconds: None)
-    claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=600.0)
-    holder = store.submit(CLASS_MEMORY, pid=os.getpid(), memory=claim)
-    assert store.refresh(holder).state == HOLDING
-    waiter = store.submit(CLASS_MEMORY, pid=os.getpid(), memory=claim)
-    entry = waiter.path
-    entry.unlink()
-    if damage == "unreadable":
-        entry.mkdir()  # same name, but reading it fails with an OSError other than "missing"
-    else:
-        entry.write_text("{", encoding="utf-8")
-
-    assert store.cancel_waiter_token(waiter) is False
-    assert entry.exists()
 
 
 def test_unreadable_process_environment_with_an_unreadable_stat_never_matches(
@@ -195,7 +143,7 @@ class _StoreWhoseQueuedEntryVanishesDuringTheRefresh(SlotStore):
     def reap(self, job_class: str) -> list[str]:
         if self.armed:
             for waiter in self.observe(job_class)[1]:
-                waiter.path.unlink()
+                self.cancel_waiter_token(waiter)
         return super().reap(job_class)
 
 

@@ -239,9 +239,13 @@ def _memory_claims(slots: Path | None, proc_root: Path) -> tuple[int, bool]:
 
     Reads without reaping, so a holder whose owner is gone but not yet reaped is skipped.
     """
-    holders = (
-        [] if slots is None else job_slots.SlotStore(slots).observe(job_slots.CLASS_MEMORY)[0]
-    )
+    if slots is None:
+        holders: list[job_slots.SlotToken] = []
+    else:
+        try:
+            holders = job_slots.SlotStore(slots).observe(job_slots.CLASS_MEMORY)[0]
+        except (OSError, ValueError):
+            holders = []
     claims = [
         token.memory
         for token in holders
