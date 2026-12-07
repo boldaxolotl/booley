@@ -15,10 +15,7 @@ def test_session_issuance_is_one_deep_boundary_for_independent_callers() -> None
             "from booley.runtime import session",
             {"preview_issuance", "issue"},
         ),
-        "runtime/session/inspection.py": (
-            "session_issuance",
-            {"validate", "requested_license", "keeper_image"},
-        ),
+        "runtime/session/inspection.py": ("session_issuance", {"validate", "requested_license"}),
         "runtime/session/session_runtime.py": ("session_issuance", {"validate", "labels"}),
     }
     for relative, (import_token, capabilities) in consumers.items():

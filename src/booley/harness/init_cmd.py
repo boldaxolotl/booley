@@ -2093,7 +2093,7 @@ def _reconcile_initialized_image(ctx: InitContext) -> LifecycleResult | None:
 
 
 def _step_retire_superseded_images(ctx: InitContext, result: LifecycleResult | None) -> None:
-    """Remove images this init superseded, now that the reissued keeper no longer pins them."""
+    """Remove images this init superseded after reissuance."""
     if result is None or not result.superseded:
         return
     from booley.runtime.images import cleanup_owned_images
