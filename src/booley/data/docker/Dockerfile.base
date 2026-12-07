@@ -337,11 +337,11 @@ RUN echo ">>> Installing Verible ${VERIBLE_VERSION}..." \
 # block (#5906). --version loads every shared library, so a missing one fails
 # the build.
 # The T3 Code release in agent-clis-package.json pins this version; hold
-# 157.0.8103.78 and move the hold in .github/renovate.json with each bump.
+# 158.0.8127.88 and move the hold in .github/renovate.json with each bump.
 # renovate: datasource=custom.chrome-for-testing depName=chrome-headless-shell versioning=regex:^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)\.(?<build>\d+)$
-ARG CHROME_HEADLESS_SHELL_VERSION=157.0.8103.78
+ARG CHROME_HEADLESS_SHELL_VERSION=158.0.8127.88
 # pin-companion: CHROME_HEADLESS_SHELL_VERSION
-ARG CHROME_HEADLESS_SHELL_SHA256=f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a
+ARG CHROME_HEADLESS_SHELL_SHA256=63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 \
         libgbm1 libnspr4 libnss3 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
@@ -429,8 +429,6 @@ RUN t3code_pin() { python3 -I -c 'import json, sys; print(json.load(open(sys.arg
     && T3_FFF_GNU=/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so \
     && T3_FFF_MUSL=/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-musl \
     && test -f "$T3_FFF_GNU" \
-    && test -d "$T3_FFF_MUSL" \
-    && rm -rf "$T3_FFF_MUSL" \
     && test ! -e "$T3_FFF_MUSL" \
     && printf '%s\n' '#!/bin/sh' 'export NODE_USE_ENV_PROXY=1' 'exec /opt/t3code/t3 "$@"' \
         > /usr/local/bin/t3 \
