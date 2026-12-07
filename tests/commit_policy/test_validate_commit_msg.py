@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from tests.subprocess_budget import run_bounded_child
+from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 
 from booley.commit_policy.validate_commit_msg import main, validate_diff, validate_message
+from booley.runtime.platform_paths import run_captured_bounded
 
 
 def _run_checked(argv: list[str]) -> None:
@@ -283,8 +285,11 @@ def test_absolute_source_script_recovers_canonical_package_under_isolation(tmp_p
     )
     assert commit_msg.returncode == 0, commit_msg.stderr
 
-    pre_push = run_bounded_child(
-        [sys.executable, "-I", "-S", str(commit_policy_dir / "pre_push_hook.py")], cwd=tmp_path
+    pre_push = run_captured_bounded(
+        [sys.executable, "-I", "-S", str(commit_policy_dir / "pre_push_hook.py")],
+        timeout=SUBPROCESS_TIMEOUT_S,
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
     )
     assert pre_push.returncode == 0, pre_push.stderr
 
