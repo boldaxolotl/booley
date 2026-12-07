@@ -19,6 +19,7 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -3768,3 +3769,257 @@ def test_orphan_t3_policy_pruning_validates_stamp_versions(
     rewrite_stamp(project2, lambda d: d.__setitem__("version", runtime_spec.STAMP_VERSION - 1))
     assert runtime_spec.prune_orphan_t3_policies() == (orphan,)
     assert not orphan.exists() and policy1.is_file()
+
+
+def _reseal_v6_stamp(project: Path, mutate: Callable[[dict[str, Any]], None]) -> None:
+    stamp_file = runtime_spec.stamp_path(project)
+    doc = json.loads(stamp_file.read_text(encoding="utf-8"))
+    mutate(doc)
+    raw_spec = doc["sandbox_spec"]
+    new_digest = sandbox_spec.spec_digest(sandbox_spec.SandboxSpec.from_dict(raw_spec))
+    doc["spec_sha256"] = new_digest
+    raw_spec["env"][sandbox_spec.SPEC_DIGEST_ENV] = new_digest
+    raw_spec["labels"][sandbox_spec.SPEC_DIGEST_LABEL] = new_digest
+    stamp_file.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+
+
+def test_validate_issued_accepts_memory_gateway_and_vivado_specs(
+    licensed_project: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    fake_docker_host(monkeypatch)
+    toml = _VIVADO_TOML + _GATEWAY_TOML + '[sandbox]\nmemory = "4g"\n'
+    project, _home = _multi_cli_host(
+        (licensed_project,), monkeypatch, request, toml, env=_GATEWAY_ENV
+    )
+    _spec, _path, stamp = issue_project(project, agent_app="claude")
+
+    record = runtime_spec.validate_issued(project)
+
+    assert record.issuance == stamp
+    assert record.spec.memory == "4g"
+    assert "XILINXD_LICENSE_FILE" in record.spec.env
+    assert "BOOLEY_GATEWAY_URL" in record.spec.forwarded_env_keys
+
+
+def _mutate_core_or_limits(doc: dict[str, Any], case: str) -> None:
+    raw_spec = doc["sandbox_spec"]
+    if case == "remote-user":
+        raw_spec["remote_user"] = "root"
+    elif case == "bad-memory":
+        raw_spec["memory"] = "not-a-limit"
+    elif case == "bad-swap":
+        raw_spec["memory"] = "4g"
+        raw_spec["memory_swap"] = "2g"
+    elif case == "lifecycle":
+        raw_spec["post_start_command"] = "echo custom"
+    elif case == "egress":
+        raw_spec["egress"] = "unproxied"
+
+
+@pytest.mark.parametrize(
+    ("case", "error", "match"),
+    [
+        ("remote-user", runtime_spec.RuntimeSpecError, "core policy or hardening has drifted"),
+        ("bad-memory", runtime_spec.RuntimeSpecError, "memory limit is invalid"),
+        ("bad-swap", runtime_spec.RuntimeSpecError, "swap limit is invalid"),
+        ("lifecycle", runtime_spec.RuntimeSpecError, "lifecycle command differs"),
+        ("egress", runtime_spec.EgressDriftError, "egress mode"),
+    ],
+)
+def test_validate_issued_rejects_drifted_core_limits_and_egress(
+    issued, case: str, error: type[Exception], match: str
+) -> None:
+    project, _spec, _path, _stamp = issued
+    _reseal_v6_stamp(project, lambda doc: _mutate_core_or_limits(doc, case))
+
+    with pytest.raises(error, match=match):
+        runtime_spec.validate_issued(project)
+
+
+def _mutate_mounts_or_env(doc: dict[str, Any], case: str) -> None:
+    raw_spec = doc["sandbox_spec"]
+    binds: list[dict[str, Any]] = raw_spec["bind_mounts"]
+    if case == "forbidden-char":
+        binds.insert(1, {"source": "/tmp/src", "target": "/work,bad", "readonly": True})
+    elif case == "relative-target":
+        binds.insert(1, {"source": "/tmp/src", "target": "relative/path", "readonly": True})
+    elif case == "drifted-workspace":
+        binds[0]["source"] = "/other/workspace"
+    elif case == "duplicate-target":
+        binds.insert(1, dict(binds[0]))
+    elif case == "unauthorized-vivado":
+        binds.insert(
+            1, {"source": "/opt/Xilinx", "target": runtime_spec.CONTAINER_TARGET, "readonly": True}
+        )
+    elif case == "host-mcp":
+        raw_spec["env"]["BOOLEY_HOST_MCP_URL"] = "http://127.0.0.1:9999"
+    elif case == "invalid-tz":
+        raw_spec["env"]["TZ"] = "Not/A_Real_Zone"
+    elif case == "extra-env":
+        raw_spec["env"]["UNEXPECTED_VAR"] = "1"
+    elif case == "disallowed-forwarded":
+        raw_spec["forwarded_env_keys"] = [*raw_spec["forwarded_env_keys"], "OPENAI_API_KEY"]
+    elif case == "drifted-labels":
+        raw_spec["labels"]["com.example.extra"] = "1"
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("forbidden-char", "forbidden characters"),
+        ("relative-target", "must be absolute"),
+        ("drifted-workspace", r"workspace or \.devcontainer bind has drifted"),
+        ("duplicate-target", "duplicate mount target"),
+        ("unauthorized-vivado", "Vivado without host authorization"),
+        ("host-mcp", "Host MCP environment is forbidden"),
+        ("invalid-tz", "IANA zone name"),
+        ("extra-env", "environment has drifted"),
+        ("disallowed-forwarded", "disallowed environment keys"),
+        ("drifted-labels", "labels differ from host authority"),
+    ],
+)
+def test_validate_issued_rejects_drifted_typed_mounts_env_and_labels(
+    issued, case: str, match: str
+) -> None:
+    project, _spec, _path, _stamp = issued
+    _reseal_v6_stamp(project, lambda doc: _mutate_mounts_or_env(doc, case))
+
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=match):
+        runtime_spec.validate_issued(project)
+
+
+def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, _home = _multi_cli_host(issued, monkeypatch, request, _GATEWAY_TOML, env=_GATEWAY_ENV)
+    issue_project(project, agent_app="claude")
+    stamp_file = runtime_spec.stamp_path(project)
+    saved = stamp_file.read_bytes()
+
+    _reseal_v6_stamp(
+        project,
+        lambda doc: doc["sandbox_spec"].__setitem__(
+            "forwarded_env_keys",
+            [k for k in doc["sandbox_spec"]["forwarded_env_keys"] if k != "BOOLEY_GATEWAY_URL"],
+        ),
+    )
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="gateway environment has drifted"):
+        runtime_spec.validate_issued(project)
+
+    stamp_file.write_bytes(saved)
+    _set_toml(project, request, _CLAUDE_ONLY)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match=r"differ from \[agent\] clis"):
+        runtime_spec.validate_issued(project)
+
+    issue_project(project, agent_app=dc.APP_NONE)
+    _reseal_v6_stamp(
+        project,
+        lambda doc: doc["sandbox_spec"]["bind_mounts"].insert(
+            1,
+            {
+                "source": str(config_dir() / "t3code-policies" / ("a" * 64 + ".json")),
+                "target": runtime_spec.T3_POLICY_TARGET,
+                "readonly": True,
+            },
+        ),
+    )
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="unexpected T3 Code policy mount"):
+        runtime_spec.validate_issued(project)
+
+
+def test_validate_issued_and_reissue_handle_corrupt_records_symlinks_and_alias_loss(
+    issued, alias_probe
+) -> None:
+    project, spec, path, _stamp = issued
+    stamp_file = runtime_spec.stamp_path(project)
+
+    # Corrupt sandbox_spec payload in stored v6 record raises IssuanceUnavailableError.
+    rewrite_stamp(project, lambda doc: doc.__setitem__("sandbox_spec", {"image": 123}))
+    with pytest.raises(runtime_spec.IssuanceUnavailableError, match="SandboxSpec is invalid"):
+        runtime_spec.validate_issued(project)
+
+    # Corrupt prior stamp JSON is ignored when snapshotting for a fresh reissue.
+    stamp_file.write_bytes(b"{not-json")
+    alias_probe("canonical-alias")
+    reissued_spec, _reissued_path, _reissued_stamp = issue_project(project)
+    assert runtime_spec.validate_issued(project).spec.image == reissued_spec["image"]
+
+    # Corrupt devcontainer.json raises RuntimeSpecError on legacy authenticate().
+    saved_dc = path.read_bytes()
+    path.write_bytes(b"{not-json")
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot read generated Sandbox spec"):
+        runtime_spec.authenticate(project, spec, path)
+    path.write_bytes(saved_dc)
+
+    # Image losing canonical alias capability refuses validate_issued.
+    alias_probe("directory")
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical Booley Directory alias"):
+        runtime_spec.validate_issued(project)
+
+    alias_probe("canonical-alias")
+    if os.name != "nt":
+        writable = project / ".booley" / "dc-real"
+        (project / ".devcontainer").rename(writable)
+        (project / ".devcontainer").symlink_to(writable, target_is_directory=True)
+        try:
+            with pytest.raises(
+                runtime_spec.RuntimeSpecError, match=r"cannot protect \.devcontainer"
+            ):
+                runtime_spec.validate_issued(project)
+        finally:
+            (project / ".devcontainer").unlink()
+            writable.rename(project / ".devcontainer")
+
+
+def test_t3_policy_artifact_and_pruning_reject_invalid_inputs(
+    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="64-hex SHA-256"):
+        runtime_spec.t3_policy_file("not-a-digest")
+
+    spec, _path, _stamp = issue_project(project, agent_app="claude")
+    policy_file = _issued_t3_policy_file(spec)
+    policy_bytes = policy_file.read_bytes()
+
+    # Missing policy file and directory-at-policy-path are refused on validate and publish.
+    policy_file.unlink()
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="cannot read T3 Code policy"):
+        runtime_spec.validate_issued(project)
+
+    policy_file.mkdir()
+    try:
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="regular file"):
+            runtime_spec.validate_issued(project)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="regular file"):
+            issue_project(project, agent_app="claude")
+    finally:
+        policy_file.rmdir()
+
+    # Missing policy directory refuses validate_issued.
+    policy_file.parent.rmdir()
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="directory is missing"):
+        runtime_spec.validate_issued(project)
+
+    # Restore policy file and verify orphan pruning aborts safely on malformed stamps.
+    policy_file.parent.mkdir(mode=0o700)
+    policy_file.write_bytes(policy_bytes)
+    if os.name != "nt":
+        policy_file.chmod(0o644)
+    orphan = policy_file.parent / ("d" * 64 + ".json")
+    orphan.write_bytes(b"{}\n")
+    stamp_file = runtime_spec.stamp_path(project)
+    saved = stamp_file.read_bytes()
+
+    for bad_mounts in (["not-a-dict"], [{"target": runtime_spec.T3_POLICY_TARGET, "source": 123}]):
+        stamp_file.write_bytes(saved)
+        rewrite_stamp(
+            project, lambda doc, m=bad_mounts: doc["sandbox_spec"].__setitem__("bind_mounts", m)
+        )
+        assert runtime_spec.prune_orphan_t3_policies() == ()
+        assert orphan.is_file()
+
+    stamp_file.write_bytes(b"{corrupt-json")
+    assert runtime_spec.prune_orphan_t3_policies() == ()
+    assert orphan.is_file()
+    stamp_file.write_bytes(saved)
