@@ -1,0 +1,8 @@
+# Accepted findings of the Sandbox Image scan (.github/workflows/security-scans.yml).
+# One entry is a reason line, then the vulnerability ID with an expiry date:
+#
+#   # <why the package or code path does not affect Booley users>
+#   <ID> exp:YYYY-MM-DD
+#
+# This file is public: give public facts only. Rules: .github/ci/README.md,
+# "Security scans".
