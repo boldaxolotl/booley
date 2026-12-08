@@ -280,7 +280,7 @@ def _transaction_error(
             passed=(
                 all(run.simulation_verdict == "pass" for run in result.runs) if observed else None
             ),
-            tests=[_coverage_test_projection(run) for run in result.runs],
+            tests=[coverage_test_projection(run) for run in result.runs],
             simulation=_simulation_status(result) if observed else "not_run",
         )
         if (
@@ -355,7 +355,7 @@ def _simulation_projection(
     result: CoverageCollectionResult,
     passed: bool | None,
 ) -> dict[str, object]:
-    tests = [_coverage_test_projection(run) for run in result.runs]
+    tests = [coverage_test_projection(run) for run in result.runs]
     document: dict[str, object] = {
         "flow": "sim",
         "mode": "simulate",
@@ -394,7 +394,7 @@ def _public_collection_status(
     return coverage_record.collection["status"]
 
 
-def _coverage_test_projection(run: CoverageRun) -> dict[str, object]:
+def coverage_test_projection(run: CoverageRun) -> dict[str, object]:
     """One per-run row: the bare Test, its Test Run, Test Variant, seed and verdict."""
     entry: dict[str, object] = {
         "name": run.test,
