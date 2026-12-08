@@ -43,7 +43,7 @@ refused.
 | `--count <N\|auto>` | Number of Mutants (default `10`). `auto` derives it from the size of the scope, capped by the time limit (about one Mutant per 150 seconds, at least 3). |
 | `--seed <N>` | Non-negative integer that selects the Mutants (default `0`). Change it to try a different sample. |
 | `--min-detected <N>` | Detected Mutants needed to pass. Default: 80 % of `--count`, rounded up; when fewer Mutants are scored than `--count` (the candidates ran out or failed to build), 80 % of the Mutants scored, rounded up. |
-| `--dry-run` | Validate the Target and scope and print the count, threshold, and seed. Nothing is built or simulated. |
+| `--dry-run` | Print the run's plan as JSON and save it as `mutation/flow_plan.json` in the report directory. Its `recipe` holds the count, threshold, seed, and how `auto` derived the count. Nothing is built or simulated. |
 
 The shared options (`-C/--project`, `--timeout`, `--report-dir`,
 `-q/--quiet`) work as for every Flow.
@@ -253,6 +253,9 @@ seed = 3
 enabled = true         # false turns the Flow off
 timeout_ms = 1800000   # default: 30 minutes for the whole run
 ```
+
+`enabled = false` also refuses a dry run. `[flows.sim].enabled` does not turn
+Mutation off, although Mutation runs simulation Targets.
 
 `timeout_ms` (or `--timeout`) sizes `--count auto`: the budget is divided to cap
 the number of Mutants, so a larger limit allows more of them. Over MCP it also
