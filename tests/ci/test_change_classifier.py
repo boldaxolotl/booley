@@ -508,6 +508,11 @@ _STABLE_BASE_JOBS = _ORDINARY_PYTHON_JOBS | {"bwave-smoke", "riscv-image"}
         pytest.param(
             ["src/booley/data/docker/Dockerfile.base"], _STABLE_BASE_JOBS, id="stable-base"
         ),
+        pytest.param(
+            [".github/ci/deny.toml"],
+            {"changes", "release-semantic", "cargo-deny"},
+            id="cargo-deny-config",
+        ),
     ],
 )
 def test_changes_select_their_exact_job_sets(paths: list[str], expected: set[str]) -> None:
@@ -537,6 +542,7 @@ def test_readme_and_website_pull_request_outputs_the_narrow_set(tmp_path: Path) 
 _NOT_SELECTED_BY_SOURCE = {
     "bwave-integration",
     "bwave-smoke",
+    "cargo-deny",
     "renovate-config",
     "riscv-image",
     "rust-test",
@@ -1139,11 +1145,12 @@ def test_paired_jobs_run_together(category: str, stress: bool) -> None:
     """A consumer without build-dist would be skipped; build-dist alone wastes a runner.
 
     ``coverage-shards`` produces the data ``coverage`` combines, so either alone is a bug
-    (914c8401d decoupled them once).
+    (914c8401d decoupled them once). ``cargo-deny`` checks the lockfiles the Rust tests build.
     """
     jobs = required_jobs({category}, stress=stress)
     assert ("build-dist" in jobs) == bool(jobs & _DIST_CONSUMERS), sorted(jobs)
     assert ("coverage" in jobs) == ("coverage-shards" in jobs), sorted(jobs)
+    assert "rust-test" not in jobs or "cargo-deny" in jobs, sorted(jobs)
 
 
 def test_build_dist_selection_covers_both_outcomes() -> None:
