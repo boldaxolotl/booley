@@ -2422,7 +2422,7 @@ def test_file_viewer_rejects_symlink_artifacts_and_ancestors(world, tmp_path, mo
                 assert "TOP_SECRET" not in resp.text
 
     if os.name != "nt":
-        from booley.harness.dashboard.web_files import open_from_pinned_root, pin_trusted_root
+        from booley.runtime.regular_file import open_from_pinned_root, pin_trusted_root
 
         real_root = tmp_path / "pin_real"
         (real_root / "sub").mkdir(parents=True)
@@ -2790,7 +2790,7 @@ def test_transcript_and_artifact_index_enforce_ownership_and_symlink_safety(
         symlink_or_skip(own_dir, outside_dir, target_is_directory=True)
         _assert_json_err(c, "/view/artifacts", {"worktree": wt, "job": own_k}, 404)
     if os.name != "nt":
-        from booley.harness.dashboard.web_files import open_dir_from_pinned_root, pin_trusted_root
+        from booley.runtime.regular_file import open_dir_from_pinned_root, pin_trusted_root
 
         real = tmp_path / "pin_dir"
         (real / "sub" / "nested").mkdir(parents=True)
