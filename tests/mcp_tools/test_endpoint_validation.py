@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import doctor
 from booley.mcp.endpoint_validation import validate_custom_endpoints
 
@@ -151,7 +150,6 @@ def _external_booley_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     (external / "criteria.toml").write_bytes(b'[lint_clean]\ndescription = "Left over"\n')
     _endpoint(external)
     monkeypatch.setenv("BOOLEY_DIR", str(external))
-    reset_cache()
     return root
 
 

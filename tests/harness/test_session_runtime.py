@@ -32,7 +32,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import project_label_id
 from booley.runtime import health, sandbox_spec
@@ -659,13 +658,11 @@ def attached(started: FakeDocker, monkeypatch: pytest.MonkeyPatch) -> SimpleName
 
 def _configure_image(monkeypatch: pytest.MonkeyPatch, workspace: Path, image: str) -> None:
     """Point `[sandbox].image` of the Project's real `booley.toml` at *image*."""
-    from booley.core.booley_dir import reset_cache
 
     (workspace / ".booley" / "booley.toml").write_text(
         f'[sandbox]\nimage = "{image}"\n', encoding="utf-8"
     )
     monkeypatch.setenv("BOOLEY_DIR", str(workspace / ".booley"))
-    reset_cache()
 
 
 def _add_post_setup_hook(workspace: Path) -> None:
@@ -3601,12 +3598,12 @@ def test_project_sandbox_resolution_revalidation_fails_closed(
 
 @pytest.mark.parametrize("command", [None, ["hostname"]])
 def test_enter_preserves_container_credentials_without_literal_placeholder_overrides(
-    workspace, tmp_path, request, project_sandbox_resolution, monkeypatch, command
+    workspace, tmp_path, project_sandbox_resolution, monkeypatch, command
 ):
     from booley.config.gateway import GATEWAY_FORWARDED_ENV
     from booley.runtime import auth_token
 
-    select_booley_dir(request, monkeypatch, tmp_path)
+    select_booley_dir(monkeypatch, tmp_path)
 
     fixture = project_sandbox_resolution
     fixture.spec = dc_replace(
@@ -3642,7 +3639,6 @@ def _replace_file(path, text):
 
 
 def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=False):
-    from booley.core.booley_dir import reset_cache
     from booley.harness import booley as cli
 
     root = tmp_path / "owner"
@@ -3684,7 +3680,6 @@ def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=Fa
     monkeypatch.setattr(
         "booley.runtime.lifecycle_lock.host_lifecycle_lock", lambda *_: nullcontext()
     )
-    reset_cache()
     monkeypatch.chdir(linked)
     return root, linked
 
@@ -4406,7 +4401,6 @@ def _real_issued_project(
     (project / ".booley").mkdir(parents=True)
     if toml is not None:
         (project / ".booley" / "booley.toml").write_bytes(toml.encode("utf-8"))
-    reset_cache()
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     image = sandbox_image("sha256:image")
@@ -4433,10 +4427,9 @@ def _keep_guard_images(image_id: str, *, allow_reissue: bool = False):
 
 
 def test_runtime_and_refresh_execute_from_private_store_sandbox_spec(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Session runtime, sandbox_up, and session_refresh execute from PrivateStore SandboxSpec."""
-    request.addfinalizer(reset_cache)
     project, docker = _real_issued_project(tmp_path, monkeypatch)
     _spec, spec_path, stamp = issue_project(project)
     spec_path.unlink()
@@ -4488,7 +4481,6 @@ def _check_env_or_gateway_case(
         (project / ".booley" / "booley.toml").write_bytes(
             b'[agent]\nprovider = "claude"\nauth = "api_key"\n'
         )
-        reset_cache()
         mp.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
         issue_project(project)[1].unlink()
         docker.containers.pop(name, None)
@@ -4556,10 +4548,9 @@ def _check_wrong_container_id_case(
     ],
 )
 def test_runtime_creation_and_resume_admission_parity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, case: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     """Creation and resume enforce PrivateStore SandboxSpec admission parity."""
-    request.addfinalizer(reset_cache)
     toml = (
         '[agent]\nclis = ["claude", "codex"]\n[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n'
         if case == "missing-gateway-on-resume"

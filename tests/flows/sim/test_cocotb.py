@@ -496,7 +496,6 @@ class TestCocotbDryRun:
     def test_dry_run_batches_the_selected_cocotb_tests_into_one_work_item(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.core.booley_dir import reset_cache
         from booley.flows.sim.request import SimRequest
 
         monkeypatch.setenv("BOOLEY_CONTAINER", "1")
@@ -510,7 +509,6 @@ class TestCocotbDryRun:
             f"[ccfg]\ntests = {json.dumps(_TESTS['ccfg'])}\n", encoding="utf-8"
         )
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
-        reset_cache()
 
         result = SimulateFlow().execute(
             SimRequest(

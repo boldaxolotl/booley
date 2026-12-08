@@ -18,7 +18,6 @@ from unittest.mock import Mock
 import pytest
 import tomli
 
-from booley.core import booley_dir
 from booley.harness import incontainer_register as entry
 from booley.harness import incontainer_t3
 from booley.mcp import catalog
@@ -67,7 +66,6 @@ def first_run(tmp_path_factory, monkeypatch):
     """
     for name in _START_ENV:
         monkeypatch.delenv(name, raising=False)
-    booley_dir.reset_cache()
     home, project, booley = (
         tmp_path_factory.mktemp(name)
         for name in ("home", "project", "booley-caf\u00e9-\U0001f600")
@@ -96,7 +94,6 @@ def first_run(tmp_path_factory, monkeypatch):
             server=server,
             doctor=doctor,
         )
-    booley_dir.reset_cache()
 
 
 @pytest.fixture(autouse=True)
@@ -1944,13 +1941,12 @@ def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(
 
 
 def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import shutil
 
     from booley.core.directories import run_roots
 
-    request.addfinalizer(booley_dir.reset_cache)
     other, project = tmp_path / "other", tmp_path / "target"
     (other / ".booley").mkdir(parents=True)
     (project / ".booley").mkdir(parents=True)
@@ -1958,7 +1954,6 @@ def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
     (project / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "target"\n')
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    booley_dir.resolve_booley_dir(other)
     t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
 
     assert reg.ensure_dashboard_server(project) == "started"

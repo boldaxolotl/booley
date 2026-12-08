@@ -5,11 +5,11 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache, resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.sim import coverage_flow_context
 
 
-def test_context_uses_checkout_local_legacy_config_over_cached_override(
+def test_context_uses_checkout_local_legacy_config_over_env_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "checkout"
@@ -23,8 +23,7 @@ def test_context_uses_checkout_local_legacy_config_over_cached_override(
         encoding="utf-8",
     )
     monkeypatch.setenv("BOOLEY_DIR", str(override))
-    reset_cache()
-    assert resolve_booley_dir() == override
+    assert BooleyPaths.from_ambient().checkout_dir == override
     monkeypatch.setattr(coverage_flow_context, "load_test_configuration_field", lambda *_args: {})
 
     context = coverage_flow_context.coverage_project_context(root)

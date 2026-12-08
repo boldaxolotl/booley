@@ -15,7 +15,6 @@ from typing import Any
 import pytest
 
 from booley.config.sandbox import project_image_name, project_image_name_for_identity
-from booley.core.booley_dir import reset_cache
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import accepted_project_labels, project_name_id
 from booley.core.user_paths import config_dir
@@ -425,11 +424,8 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     docker: FakeDocker,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    request: pytest.FixtureRequest,
 ) -> None:
     """Forget withdraws the Project's Sandbox issuance so it must be reissued (#1112)."""
-    reset_cache()
-    request.addfinalizer(reset_cache)
     validator = install_trusted_validator(tmp_path, monkeypatch)
     monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
     project = _remember(tmp_path)

@@ -1548,16 +1548,15 @@ def test_a_mutation_table_runs_its_child_with_count_and_seed_and_keys_the_run(
     assert [len(store.history(key)) for key in keys] == [1, 1, 1]
 
 
-def test_measure_in_linked_worktree_stores_in_main_and_ignores_warm_cache(
+def test_measure_in_linked_worktree_stores_in_main(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import shutil
 
     from booley.harness.measure_command import MeasureRequest, run_measure
-    from tests.booley_checkouts_support import warm_legacy_booley_cache
 
     main = committed_project(tmp_path, "[sim_core.lint]\nwarnings_max = 0\n")
-    linked, other = tmp_path / "linked", tmp_path / "other"
+    linked = tmp_path / "linked"
     git(main, "worktree", "add", "-q", "-b", "feature", str(linked), "HEAD")
     (linked / ".booley" / "metrics.toml").write_bytes(b"[sim_core.lint]\nwarnings_max = 3\n")
     git(linked, "commit", "-q", "-a", "-m", "linked bound")
@@ -1569,6 +1568,6 @@ def test_measure_in_linked_worktree_stores_in_main_and_ignores_warm_cache(
     assert seen == [3] and len(stored_runs(main)) == 1
     assert not (linked / ".booley" / "measurements").exists()
     shutil.rmtree(linked / ".booley")
-    warm_legacy_booley_cache(other, monkeypatch, main / ".booley")
+    monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
     assert run_measure(linked, MeasureRequest(commit, None, False, True, False, ())) == 0
-    assert len(stored_runs(main)) == 2 and not (other / ".booley" / "measurements").exists()
+    assert len(stored_runs(main)) == 2

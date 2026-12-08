@@ -12,10 +12,8 @@ from tests.subprocess_budget import run_bounded_child
 
 @pytest.fixture(autouse=True)
 def _select_worktree_state(monkeypatch):
-    from booley.core.booley_dir import reset_cache
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
 
 
 def _project(tmp_path: Path, booley_toml: str = "[submodules]\npaths = []\n") -> tuple[Path, Path]:

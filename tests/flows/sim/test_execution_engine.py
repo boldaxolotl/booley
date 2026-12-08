@@ -23,7 +23,6 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.core.build_paths import work_root_for
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.flows import run_log
@@ -1432,7 +1431,6 @@ def test_projected_core_bad_overlay_reaches_design_failure(
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
     monkeypatch.setenv("BOOLEY_DIR", str(state))
-    reset_cache()
 
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
     previous_booley_dir = os.environ.get("BOOLEY_DIR")
@@ -1452,7 +1450,6 @@ def test_projected_core_bad_overlay_reaches_design_failure(
             monkeypatch.delenv("BOOLEY_DIR", raising=False)
         else:
             monkeypatch.setenv("BOOLEY_DIR", previous_booley_dir)
-        reset_cache()
 
 
 @dataclass

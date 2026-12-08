@@ -33,7 +33,6 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.runtime.git import add_git_excludes
@@ -65,7 +64,6 @@ def _init_args() -> argparse.Namespace:
 
 
 def _run_full_init(root: Path) -> int:
-    reset_cache()
     return init_cmd.run_init(_init_args(), root)
 
 
@@ -500,7 +498,6 @@ def _crlf_checkout_project_data(booley_dir: Path, files: dict[str, bytes]) -> No
 def _check_only(root: Path) -> int:
     args = _init_args()
     args.check_only = True
-    reset_cache()
     return init_cmd.run_init(args, root)
 
 
@@ -1146,7 +1143,6 @@ def test_default_scaffold_omits_stealth_and_second_init_is_clean(repo, capsys):
 
     before = _filesystem_snapshot(repo)
     capsys.readouterr()
-    reset_cache()
     check_args = _init_args()
     check_args.check_only = True
     assert init_cmd.run_init(check_args, repo) == 0
@@ -1184,7 +1180,6 @@ def test_scaffold_after_plain_init_opens_hidden_layout(repo, monkeypatch, capsys
     assert "would remove /.booley from git info/exclude" in output
     assert _filesystem_snapshot(repo) == before
 
-    reset_cache()
     assert init_cmd.run_init(_after_init_scaffold_args(), repo) == 0
 
     text = config.read_text(encoding="utf-8")
@@ -1226,7 +1221,6 @@ def test_stealth_scaffold_after_plain_init_keeps_hidden_layout(repo, monkeypatch
     _plain_init_with_legacy_hidden_layout(repo)
     _never_prompt(monkeypatch)
 
-    reset_cache()
     assert init_cmd.run_init(_after_init_scaffold_args(stealth=True), repo) == 0
 
     parsed = tomllib.loads((repo / ".booley/booley.toml").read_text(encoding="utf-8"))
@@ -1386,7 +1380,6 @@ def test_stealth_step_excludes_booley_dirs_and_sweeps_leftovers(tmp_path, monkey
     project.mkdir(parents=True)
     (project / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
 
     # private: `initialize_project` also adds these exclusions from later steps, which would
     # mask this step dropping them.
@@ -1404,7 +1397,6 @@ def test_stealth_step_excludes_booley_dirs_and_sweeps_leftovers(tmp_path, monkey
     assert "/.booley-projected-*.core" in exclude
     assert not owned.exists()
     assert not registry.exists()
-    reset_cache()
 
 
 @pytest.mark.parametrize("check_only", [True, False])
@@ -1562,7 +1554,6 @@ def test_seed_refuses_external_booley_dir_before_image_work(
     external = repo.parent / "external-booley"
     external.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(external))
-    reset_cache()
     args = _init_args()
     args.seed = True
 

@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import booley as cli
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.measurement.metrics_project_support import fill_listing, write_listing_project
@@ -20,7 +19,6 @@ FALLBACK = "Run booley cheat --metrics in a Project to list its Targets' metrics
 def sandboxed_cli(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run the real entry point as if inside a Sandbox, without an ambient Booley Directory."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")  # no proxy restoration into os.environ
 

@@ -119,6 +119,7 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
         outcome_stub(
             str(index),
             manifest_path=Path("/sim/record/manifest.json"),
+            target_root=Path("/sim"),
             aggregate_grade="fail",
             observations=[
                 recorded.fact(run, test="é" * 256, cycle_count=value, detail={})
@@ -131,6 +132,7 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
         outcome_stub(
             item.target["selector"],
             manifest_path=item.manifest_path,
+            target_root=item.target_root,
             aggregate_grade=item.aggregate_grade,
             observations=[],
         )
@@ -157,6 +159,7 @@ def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
         outcome_stub(
             name,
             manifest_path=Path("/sim/record/manifest.json"),
+            target_root=Path("/sim"),
             aggregate_grade="pass",
             observations=[recorded.fact(smoke, test="smoke", cycle_count=0, detail={})],
         )
@@ -173,6 +176,7 @@ def test_cycle_card_preserves_complete_reason_strings(reason, tmp_path):
     outcome = outcome_stub(
         "sim",
         manifest_path=Path("/target/record/manifest.json"),
+        target_root=Path("/target"),
         aggregate_grade="fail",
         coverage_reference={},
         observations=[
@@ -992,14 +996,12 @@ def test_host_run_refuses_reservation_under_symlinked_booley_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reports_name: str
 ) -> None:
     """A symlinked ``.booley`` is refused at reservation for every report root."""
-    from booley.core.booley_dir import reset_cache
 
     project = tmp_path / "project"
     project.mkdir()
     symlinked_booley_dir(project, tmp_path / "external")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.chdir(project)
-    reset_cache()
     report_dir = project / ".booley" / reports_name
 
     flow = SimulateFlow()
@@ -1126,6 +1128,7 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
     outcome = outcome_stub(
         "sim",
         manifest_path=tmp_path / "targets/sim/record/manifest.json",
+        target_root=tmp_path / "targets/sim",
         summary_path=tmp_path / "targets/sim/record/summary.json",
         coverage_reference=None,
         aggregate_grade="fail",
@@ -1150,6 +1153,7 @@ def test_simulation_record_report_preserves_the_failed_simulator_reason(tmp_path
     outcome = outcome_stub(
         "sim_fail",
         manifest_path=tmp_path / "record/manifest.json",
+        target_root=tmp_path,
         aggregate_grade="fail",
         observations=(
             recorded.fact(unnamed, test=None, detail={"reason": "intentional simulator failure"}),
@@ -1297,6 +1301,7 @@ def _coverage_card(tmp_path: Path, coverage_record: SimpleNamespace) -> list[str
     outcome = outcome_stub(
         "sim_soc",
         manifest_path=tmp_path / "targets/sim_soc/record/manifest.json",
+        target_root=tmp_path / "targets/sim_soc",
         aggregate_grade="pass",
         coverage_reference={},
         observations=(),

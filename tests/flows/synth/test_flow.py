@@ -4963,7 +4963,6 @@ def test_synth_output_matches_golden(
 def test_synth_baseline_commit_export_topologies_and_delta(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, topology: str
 ) -> None:
-    from booley.core.booley_dir import reset_cache
     from tests.flows.test_baseline_worktree import (
         _isolate_tmpdir,
         _make_baseline_topology_project,
@@ -4974,7 +4973,6 @@ def test_synth_baseline_commit_export_topologies_and_delta(
     project, revision, rtl_rel = _make_baseline_topology_project(tmp_path, topology)
     synth_cli.project = project
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
-    reset_cache()
     seen: list[tuple[Path, bool, int]] = []
 
     def run(_argv: list[str]) -> SubprocessResult:
@@ -5040,7 +5038,6 @@ def test_synth_baseline_refuses_git_filter_before_build(
 def _setup_synth_reuse_project(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, stealth: bool = False
 ) -> tuple[Path, Path, str, list[Path]]:
-    from booley.core.booley_dir import reset_cache
     from tests.flows.baseline_reuse_helpers import (
         install_stub_tool_versions,
         make_versioned_baseline_project,
@@ -5056,7 +5053,6 @@ def _setup_synth_reuse_project(
     )
     synth_cli.project = project
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
-    reset_cache()
     runs: list[Path] = []
 
     def run(_argv: list[str]) -> SubprocessResult:
