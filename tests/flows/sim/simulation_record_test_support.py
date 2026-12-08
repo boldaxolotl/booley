@@ -39,6 +39,7 @@ from booley.flows.sim.execution.contract import (
     SimulationTestOutcome,
 )
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record import SimulationCheckpointWriter
 from booley.flows.sim.record import capacity as simulation_record_capacity
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
 from booley.flows.sim.record.codec import (
@@ -911,10 +912,18 @@ def _request(
     *,
     invocation: int,
     policy: SimulationRecordPolicy | None = None,
+    checkpointed: bool = False,
 ) -> WorkExecutionRequest:
+    """One work item's request; *checkpointed* records its attempt in ``simulation.json``."""
     item_id = item["work_item_id"]  # type: ignore[index]
     attempt_id = str(uuid.uuid4())
     ordinal, directory = store.allocate_attempt_directory(item_id, attempt_id)
+    writer = None
+    if checkpointed:
+        writer = SimulationCheckpointWriter.open(
+            store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=project
+        )
+        writer.publish_initial()
     return WorkExecutionRequest(
         store,
         manifest,
@@ -927,6 +936,7 @@ def _request(
         _admission(),
         project,
         _handle(project),  # type: ignore[arg-type]
+        attempt_published=None if writer is None else writer.record_active_attempt,
     )
 
 
@@ -979,7 +989,12 @@ def _hook_publication_request(root, names=("alpha", "beta"), invocation=1):
     store = SimulationRecordStore(root / "record")
     store.publish_manifest(plan.manifest)
     request = _request(
-        store, plan.manifest, plan.manifest.document["work_items"][0], root, invocation=invocation
+        store,
+        plan.manifest,
+        plan.manifest.document["work_items"][0],
+        root,
+        invocation=invocation,
+        checkpointed=True,
     )
     _executor(root / "build", {}).prepare_attempt(request)
     return request
@@ -996,12 +1011,20 @@ def _publish_request_hook(request, name="alpha", ordinal=1, status="passed", ret
     )
 
 
+def _forge_firing_identity(firing) -> None:
+    """Rewrite *firing*'s sidecar so it names another manifest than its checkpoint."""
+    document = json.loads(firing.path.read_bytes())
+    document["manifest_sha256"] = "sha256:" + "0" * 64
+    firing.path.chmod(0o600)
+    firing.path.write_bytes(canonical_json_bytes(document))
+
+
 def _observe_pre_sim_reads(monkeypatch):
     from collections import Counter
 
-    from booley.flows.sim.record import store as store_module
+    from booley.flows.sim.record import pre_sim_collection
 
-    accesses, decodes, results = Counter(), Counter(), Counter()
+    accesses, results = Counter(), Counter()
 
     def observe(method):
         def read(store, path, **kwargs):
@@ -1018,17 +1041,16 @@ def _observe_pre_sim_reads(monkeypatch):
             results[path] += 1
         return read_bytes(store, path, **kwargs)
 
-    decode = store_module.decode_pre_sim_firing
+    read_sidecar = pre_sim_collection.read_bounded
 
-    def count_decode(raw):
-        document = decode(raw)
-        decodes[(document["attempt_id"], document["ordinal"])] += 1
-        return document
+    def count_sidecar(path, **kwargs):
+        accesses[path] += 1
+        return read_sidecar(path, **kwargs)
 
     monkeypatch.setattr(SimulationRecordStore, "_read", observe(count_results))
-    # No public result exposes how many times a recorded firing is decoded.
-    monkeypatch.setattr(store_module, "decode_pre_sim_firing", count_decode)
-    return accesses, decodes, results
+    # No public result exposes how many times a recorded firing is read.
+    monkeypatch.setattr(pre_sim_collection, "read_bounded", count_sidecar)
+    return accesses, results
 
 
 _BUDGET_MIB = 1000.0

@@ -749,7 +749,8 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
         lambda _handle: {},
     )
 
-    assert collect_pre_sim_firings(store.manifest_path) == ()
+    report = store.root.parent / "simulation.json"
+    assert collect_pre_sim_firings(report) == ()
     assert store.scan().interrupted
     resumed, counters = _resume_real_hook_crash(root, invocation, store)
     assert counters["launch"] == 1
@@ -757,7 +758,7 @@ def _pre_sim_kill_case(root: Path, monkeypatch: pytest.MonkeyPatch, access: str)
     assert all(
         firing.document["stdout_tail"] == "hook-out\n" for firing in resumed.pre_sim_firings
     )
-    assert collect_pre_sim_firings(store.manifest_path) != ()
+    assert collect_pre_sim_firings(report) != ()
     _assert_no_staged_files(invocation)
 
 
@@ -1149,7 +1150,8 @@ def test_process_death_at_actual_hook_publication_recovers_immutable_evidence(
     assert crash.tripped
     invocation = tmp_path / "reports/1"
     store = SimulationRecordStore(invocation / "targets/sim/record")
-    old = collect_pre_sim_firings(store.manifest_path)
+    report = store.root.parent / "simulation.json"
+    old = collect_pre_sim_firings(report)
     assert len(old) == int(side == "after")
     assert store.scan().interrupted
     before_bytes = {firing.path: firing.path.read_bytes() for firing in old}
@@ -1161,6 +1163,12 @@ def test_process_death_at_actual_hook_publication_recovers_immutable_evidence(
     assert all(
         firing.document["stdout_tail"] == "hook-out\n" for firing in resumed.pre_sim_firings
     )
+    for name in ("attempt.json", "result.json", "summary.json", "manifest.json"):
+        for legacy in tuple(store.root.rglob(name)):
+            legacy.unlink()
+    collected = collect_pre_sim_firings(report)
+    assert [firing.key for firing in collected] == [f.key for f in resumed.pre_sim_firings]
+    assert [firing.terminal for firing in collected] == [False] * len(old) + [True]
 
 
 def test_result_commit_and_scan_trust_evidence_changed_after_publication(

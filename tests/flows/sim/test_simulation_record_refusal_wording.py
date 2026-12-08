@@ -14,7 +14,7 @@ from booley.flows.sim import acceptance, coverage_analysis_input
 from booley.flows.sim import flow as sim_flow
 from booley.flows.sim.acceptance import publish_simulation_record_projections
 from booley.flows.sim.coverage_analysis_input import CoverageAnalysisError
-from booley.flows.sim.record import decode_simulation_projection, store
+from booley.flows.sim.record import collect_pre_sim_firings, decode_simulation_projection
 from booley.flows.sim.record.capacity import SimulationRecordCapacityError
 from booley.flows.sim.record.coordinator import SimulationRecord, SimulationRecordPolicy
 from booley.flows.sim.record.flow_planning import (
@@ -75,8 +75,8 @@ def test_store_refusals(tmp_path: Path) -> None:
 
     with pytest.raises(SimulationRecordIntegrityError, match="record path escapes store"):
         require_safe_parents(tmp_path / "a", tmp_path / "b")
-    with pytest.raises(SimulationRecordIntegrityError, match="expected exact Simulation Record"):
-        store.collect_pre_sim_firings(tmp_path / "x" / "other.json")
+    with pytest.raises(SimulationRecordIntegrityError, match="expected a Target's simulation"):
+        collect_pre_sim_firings(tmp_path / "x" / "other.json")
     with pytest.raises(SimulationRecordIntegrityError, match="expected exact record/manifest"):
         authenticate_work_item(tmp_path / "x" / "other.json", "item")
 

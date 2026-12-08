@@ -163,7 +163,7 @@ def test_coverage_rows_come_from_the_planned_test_runs_only():
 
 def test_report_wording_falls_back_to_the_booley_wide_default_seed():
     # Private seam: only the unit reaches a Target whose Default Seed the report never
-    # learned (None map, unknown selector) and an outcome without a manifest path.
+    # learned (None map, unknown selector) and an outcome without a manifest.
     from booley.flows.sim.record_presentation import (
         _effective_default_seed,
         _simulation_record_test_run_lines,

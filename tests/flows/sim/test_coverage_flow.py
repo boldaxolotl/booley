@@ -404,9 +404,7 @@ def test_injected_coverage_execution_receives_frozen_pre_sim_policy(tmp_path, mo
     ]
     assert "pre_run_commands (1 line(s)) for sim_0/reset: rc=0 in " in result.outcome.report_text
 
-    firings = collect_pre_sim_firings(
-        tmp_path / "reports/sim/1/targets/sim_0/record/manifest.json"
-    )
+    firings = collect_pre_sim_firings(tmp_path / "reports/sim/1/targets/sim_0/simulation.json")
     assert len(firings) == 1
     assert firings[0].document["stdout_tail"] == "frozen-hook\n"
 
@@ -448,9 +446,8 @@ def test_many_current_coverage_firings_keep_all_lines_and_bounded_preview(tmp_pa
     store = SimulationRecordStore(invocation / "targets/sim/record")
     store.publish_manifest(plan.manifest)
     handle = _handle(tmp_path)
-    request = _request(
-        store, plan.manifest, plan.manifest.document["work_items"][0], tmp_path, invocation=1
-    )
+    item = plan.manifest.document["work_items"][0]
+    request = _request(store, plan.manifest, item, tmp_path, invocation=1, checkpointed=True)
     flow = SimulateFlow()
     flow._current_published_pre_sim_keys = set()
     # The preview's read counts (one Manifest read, at most 32 previews for 40 firings) show only in spies on its readers.
@@ -472,7 +469,7 @@ def test_many_current_coverage_firings_keep_all_lines_and_bounded_preview(tmp_pa
     assert result.detail["pre_sim_preview_truncated"] is True
     assert reads["manifest"] == 1
     assert reads["preview"] <= 32
-    firings = collect_pre_sim_firings(store.manifest_path)
+    firings = collect_pre_sim_firings(store.root.parent / "simulation.json")
     assert len(firings) == 40
     assert all(
         firing.document["stdout_tail"] == "hook-out\n"
@@ -1734,7 +1731,7 @@ def test_actual_coverage_hook_publication_crash_keeps_only_durable_evidence(
     assert crash.tripped
     manifest = tmp_path / "reports/sim/1/targets/sim_0/record/manifest.json"
 
-    firings = collect_pre_sim_firings(manifest)
+    firings = collect_pre_sim_firings(manifest.parents[1] / "simulation.json")
     assert len(firings) == int(side == "after")
     assert all(f.document["stdout_tail"] == "frozen-hook\n" for f in firings)
     assert not list(manifest.parent.glob("work-items/*/result.json"))
@@ -1775,9 +1772,7 @@ def test_coverage_hook_publication_integrity_failure_keeps_error_category(tmp_pa
     assert "collector_error" not in result.outcome.report_text
     assert categories == [SimulationRecordIntegrityError]
 
-    firings = collect_pre_sim_firings(
-        tmp_path / "reports/sim/1/targets/sim_0/record/manifest.json"
-    )
+    firings = collect_pre_sim_firings(tmp_path / "reports/sim/1/targets/sim_0/simulation.json")
     assert len(firings) == 1
     assert firings[0].document["stdout_tail"] == "frozen-hook\n"
     assert result.outcome.detail["pre_sim_current"] == 1
@@ -1829,8 +1824,11 @@ def _owned_coverage_hook_request(tmp_path):
     manifest = finalize_manifest(document)
     store = SimulationRecordStore(tmp_path / "reports/1/targets/sim/record")
     store.publish_manifest(manifest)
-    request = _request(store, manifest, manifest.document["work_items"][0], tmp_path, invocation=1)
-    store.publish_attempt(request.attempt_directory, simulation_attempt(request)[0])
+    item = manifest.document["work_items"][0]
+    request = _request(store, manifest, item, tmp_path, invocation=1, checkpointed=True)
+    attempt = simulation_attempt(request)[0]
+    store.publish_attempt(request.attempt_directory, attempt)
+    request.attempt_published(attempt)
     return request
 
 
@@ -1867,7 +1865,7 @@ def test_owned_coverage_sink_crash_preserves_actual_hook_before_adapter_launch(
             execution.run(_run_request(target, raw_path))
         assert crash.tripped
         assert "run_script" not in captured
-        firings = collect_pre_sim_firings(request.store.manifest_path)
+        firings = collect_pre_sim_firings(request.store.root.parent / "simulation.json")
         assert len(firings) == int(side == "after")
         assert all(f.document["stdout_tail"] == "owned-hook\n" for f in firings)
         assert all(f.document["returncode"] == 0 for f in firings)

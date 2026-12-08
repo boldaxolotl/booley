@@ -467,7 +467,7 @@ def _simulation_record_report_detail(
 
 def _simulation_record_test_runs(outcome: SimulationRecordOutcome) -> list[dict[str, object]]:
     """Per-Test-Run rows of *outcome*; empty for an object that has no manifest."""
-    if not isinstance(getattr(outcome, "manifest_path", None), Path):
+    if getattr(outcome, "manifest", None) is None:
         return []
     return simulation_record_test_run_rows(outcome)
 
@@ -479,14 +479,14 @@ def _simulation_record_test_run_lines(
 
     The rows name each Test Run's evidence files: where its log and waveform are.
     """
-    if not isinstance(getattr(outcome, "manifest_path", None), Path):
+    if getattr(outcome, "manifest", None) is None:
         return []
     return simulation_record_test_run_lines(selector, outcome, default_seed=default_seed)
 
 
 def _simulation_record_run_directory_lines(outcome: SimulationRecordOutcome) -> list[str]:
     """Where the attempts' kept run directories are; none unless a run kept one."""
-    if not isinstance(getattr(outcome, "manifest_path", None), Path):
+    if getattr(outcome, "manifest", None) is None:
         return []
     return simulation_record_run_directory_lines(outcome)
 

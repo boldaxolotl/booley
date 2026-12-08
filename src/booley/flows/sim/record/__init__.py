@@ -34,14 +34,11 @@ from .coordinator import (
     SimulationRecordRecoveryStatus,
 )
 from .facts import AcceptanceFacts
-from .inspection import (
-    SimulationRecordWorkItemError,
-    authenticate_work_item,
-    collect_pre_sim_firings,
-)
+from .inspection import SimulationRecordWorkItemError, authenticate_work_item
 from .manifest_view import ManifestTarget, SimulationRecordManifestView
 from .model import SimulationRecordManifest, SimulationRecordPlan
 from .outcome_view import OutcomeObservation, SimulationRecordOutcomeView
+from .pre_sim_collection import collect_pre_sim_firings
 from .projection import (
     SIMULATION_PROJECTION_SCHEMA,
     SimulationProjection,

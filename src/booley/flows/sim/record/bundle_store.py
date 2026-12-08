@@ -39,7 +39,13 @@ from .codec import (
 )
 from .model import BundleBuildAttempt, BundleBuildResult, SimulationRecordDocument, SimulatorBundle
 from .pre_sim_evidence import pre_sim_reference
-from .record_paths import attempt_directory_name, validate_attempt_id, work_item_directory_name
+from .record_paths import (
+    attempt_directories,
+    attempt_directory_name,
+    pre_sim_paths,
+    validate_attempt_id,
+    work_item_directory_name,
+)
 
 _BUNDLE_MANIFEST_PATH = "evidence/bundle.json"
 
@@ -103,33 +109,6 @@ def read_record_bytes(path: Path, *, limit: int) -> bytes:
     """Discard any staged temp twin of *path* and read bounded bytes."""
     discard_published_staging(path)
     return read_bounded(path, limit=limit, error=SimulationRecordIntegrityError)
-
-
-def attempt_directories(root: Path) -> tuple[Path, ...]:
-    """Enumerate and validate sequential numbered attempt directories under *root*."""
-    if is_report_link(root):
-        raise SimulationRecordIntegrityError(f"invalid attempts directory: {root}")
-    if not root.exists():
-        return ()
-    if not root.is_dir():
-        raise SimulationRecordIntegrityError(f"invalid attempts directory: {root}")
-    children = sorted(root.iterdir(), key=lambda item: item.name)
-    for ordinal, child in enumerate(children, start=1):
-        prefix = f"{ordinal:04d}-"
-        if not child.name.startswith(prefix) or is_report_link(child) or not child.is_dir():
-            raise SimulationRecordIntegrityError(f"invalid attempt directory: {child}")
-    return tuple(children)
-
-
-def pre_sim_paths(directory: Path) -> list[Path]:
-    """Return sorted Pre-Sim Commands sidecar paths under *directory*."""
-    root = directory / "pre-sim"
-    if is_report_link(root) or (root.exists() and not root.is_dir()):
-        raise SimulationRecordIntegrityError("invalid Pre-Sim Commands evidence directory")
-    paths = sorted(root.glob("*.json"))
-    if len(paths) > 4096:
-        raise SimulationRecordIntegrityError("too many Pre-Sim Commands firings")
-    return paths
 
 
 def _variant_digest(build_variant_id: str) -> str:
@@ -330,9 +309,7 @@ class SimulatorBundleStore:
 __all__ = [
     "SharedBuildRecovery",
     "SimulatorBundleStore",
-    "attempt_directories",
     "create_immutable",
-    "pre_sim_paths",
     "read_record_bytes",
     "require_safe_parents",
 ]
