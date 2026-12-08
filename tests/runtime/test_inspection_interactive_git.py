@@ -53,38 +53,36 @@ def _seed_logs(booley_dir: Path) -> None:
     (logs / "two.log").write_bytes(b"two\n")
 
 
-def test_missing_exclude_entries_warn_once_per_entry(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("stealth", "entries", "missing"),
+    [(True, (), [".booley"]), (True, ("/.booley",), []), (False, (), [])],
+    ids=["stealth-missing", "stealth-complete", "not-stealth"],
+)
+def test_excludes_require_only_the_booley_directory(
+    tmp_path: Path, stealth: bool, entries: tuple[str, ...], missing: list[str]
+) -> None:
     _init_repo(tmp_path)
-    _write_exclude(tmp_path, "/.devcontainer")
+    _write_exclude(tmp_path, *entries)
     # Only an explicit Stealth Project must hide `.booley/`.
     booley_dir = tmp_path / ".booley"
     booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
+    if stealth:
+        (booley_dir / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
 
-    findings = _inspect(tmp_path, tmp_path / ".booley")
+    findings = _inspect(tmp_path, booley_dir)
 
-    assert _tuples(findings) == [
+    warnings = [
         (
             Severity.WARN,
-            "git info/exclude missing Booley entry: .booley",
+            f"git info/exclude missing Booley entry: {name}",
             "",
             "project.git-excludes-missing",
-            ".booley",
-        ),
-        (Severity.PASS, _LOGS_PASS, "", None, None),
+            name,
+        )
+        for name in missing
     ]
-
-
-def test_complete_excludes_pass(tmp_path: Path) -> None:
-    _init_repo(tmp_path)
-    _write_exclude(tmp_path, "/.devcontainer", "/.booley")
-
-    findings = _inspect(tmp_path, tmp_path / ".booley")
-
-    assert _tuples(findings) == [
-        (Severity.PASS, _EXCLUDES_PASS, "", None, None),
-        (Severity.PASS, _LOGS_PASS, "", None, None),
-    ]
+    excludes = warnings or [(Severity.PASS, _EXCLUDES_PASS, "", None, None)]
+    assert _tuples(findings) == [*excludes, (Severity.PASS, _LOGS_PASS, "", None, None)]
 
 
 def test_tracked_job_logs_fail_with_count_and_fix(tmp_path: Path) -> None:

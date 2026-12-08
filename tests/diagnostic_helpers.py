@@ -147,6 +147,7 @@ def _issued_runtime_state(tmp_path: Path):
             "Labels": labels,
         },
         "HostConfig": {
+            "Init": True,
             "CapAdd": None,
             "CapDrop": ["ALL"],
             "Privileged": False,

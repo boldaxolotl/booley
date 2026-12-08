@@ -16,10 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from booley.config import gateway
+from booley.config.agent import AGENT_CLIS_ENV
 from booley.core import boundary
 from booley.runtime import auth_token, platform_paths, sandbox_spec
 from booley.runtime.platform_paths import docker_mount_path
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session_errors import SessionError
 
 # The command that keeps the container alive. `booley session up` runs the
@@ -79,7 +79,7 @@ class DockerRunArgv(list[str]):
 def _spec_record(spec: dict) -> dict[str, str]:
     """The spec's Agent CLI record, or a ``SessionError`` when it is malformed."""
     try:
-        return dc.spec_cli_policies(spec)
+        return sandbox_spec.spec_cli_policies(spec)
     except ValueError as exc:
         raise SessionError(
             f"Sandbox Agent CLI record is malformed ({exc}); refresh the Sandbox"
@@ -101,7 +101,7 @@ def _forwarded_gateway_keys(spec: dict) -> tuple[str, ...]:
     A hand-written spec (no ``BOOLEY_AGENT_CLIS`` record, or no ``codex=gateway`` in it)
     keeps its literal environment.
     """
-    recorded = dc.AGENT_CLIS_ENV in (spec.get("remoteEnv") or {})
+    recorded = AGENT_CLIS_ENV in (spec.get("remoteEnv") or {})
     if not recorded or _spec_record(spec).get("codex") != gateway.GATEWAY_AUTH:
         return ()
     named = {*(spec.get("containerEnv") or {}), *(spec.get("remoteEnv") or {})}

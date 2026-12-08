@@ -45,7 +45,7 @@ _SHARED_MODE = 0o644
 _INPUT_LABELS = {
     "booley_toml_sha256": "booley.toml",
     "doctor_waivers_sha256": "doctor-waivers.toml",
-    "devcontainer_json_sha256": "devcontainer.json",
+    "sandbox_spec_sha256": "issued Sandbox spec",
     "tests.toml_sha256": "tests.toml",
     "configs_toml_present": "configs.toml",
     "AGENTS.md_sha256": "Booley Directory AGENTS.md",

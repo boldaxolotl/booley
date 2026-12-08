@@ -35,7 +35,7 @@ import pytest
 from booley.core.booley_dir import reset_cache
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import project_label_id
-from booley.runtime import health, platform_paths, sandbox_spec
+from booley.runtime import health, sandbox_spec
 from booley.runtime.images import image_identity, project_image
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import (
@@ -1184,21 +1184,6 @@ class TestContainerResumeChecks:
         edit(state["Mounts"])
 
         assert _resumes(pinnable, spec, workspace, state) is matches
-
-    @pytest.mark.parametrize("spec_source", ["/c/Users/dev/project", "/C/Users/dev/project"])
-    def test_wsl2_mount_path_matches_spec(
-        self, pinnable: FakeDocker, monkeypatch: pytest.MonkeyPatch, spec_source: str
-    ) -> None:
-        workspace = Path("/c/Users/dev/project")
-        spec = _issued_spec(workspace)
-        state = _issued_container(spec, workspace)
-        # Docker Desktop reports this source only on a Windows host, where a POSIX runner cannot
-        # run `docker` with IS_WINDOWS forced: drive the mount check above the Docker boundary.
-        monkeypatch.setattr(platform_paths, "IS_WINDOWS", True)
-        spec["workspaceMount"] = f"source={spec_source},target=/work,type=bind"
-        state["Mounts"][0]["Source"] = "/run/desktop/mnt/host/c/Users/dev/project"
-
-        assert _session_ops._mounts_match_spec(state["Mounts"], spec, workspace)
 
     @pytest.mark.parametrize(
         "drift",
@@ -4471,10 +4456,6 @@ def test_runtime_and_refresh_execute_from_private_store_sandbox_spec(
     )
     digest = runtime_spec.validate_issued(project).issuance.spec_sha256
     assert f"BOOLEY_SPEC_DIGEST={digest}" in docker.containers[name]["Env"]
-    with pytest.raises(TypeError, match="workspace is required"):
-        sr.container_matches_issuance(
-            name, runtime_spec.validate_issued(project).issuance, spec={}
-        )  # type: ignore[call-overload]
 
 
 _MISMATCH = "does not match the current host issuance"

@@ -22,7 +22,7 @@ from booley.core.booley_dir import reset_cache
 from booley.core.resources import package_data_dir
 from booley.harness import doctor, host_diagnostics
 from booley.harness import image_lifecycle as harness_lifecycle
-from booley.runtime import runtime_context
+from booley.runtime import runtime_context, sandbox_spec
 from booley.runtime.images import image_identity, image_inspection
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
@@ -64,6 +64,7 @@ def patch_doctor_environment(
     runtime_booley_version: str = __version__,
     image_exists: bool = True,
     bakes_mismatch_detail: str | None = None,
+    rebuilt_memory: str = "",
 ) -> list[list[str]]:
     """Answer a whole Doctor run's host and Sandbox as healthy; return every command it ran."""
     reset_cache()
@@ -82,16 +83,17 @@ def patch_doctor_environment(
     monkeypatch.setattr(doctor.idk, "image_id", lambda image: image)
     # A whole run cannot supply a host Sandbox Image graph; the provenance tests override the CHECK.
     answer_image_check(monkeypatch, lifecycle.Status.CURRENT)
-    # The rebuild of the spec `booley init` would write has its own tests; here the
-    # seeded fixture spec stands in for it.
+    # The rebuild of the spec `booley init` would issue has its own tests; here the
+    # seeded issued spec stands in for it, with *rebuilt_memory* to make it drift.
     from booley.harness import host_doctor
 
     monkeypatch.setattr(
         host_doctor,
         "expected_sandbox_spec",
         lambda project_root: (
-            lambda _image: json.loads(
-                dc.devcontainer_path(project_root).read_text(encoding="utf-8")
+            lambda _image: replace(
+                sandbox_spec.comparable(session_issuance.load_issued_record(project_root).spec),
+                memory=rebuilt_memory,
             )
         ),
     )
@@ -100,7 +102,10 @@ def patch_doctor_environment(
     # owner tests separately exercise real authority and live-state policy.
     issuance, _spec, _labels, _state = _issued_runtime_state(root)
     issuance = replace(issuance, image=dc.SANDBOX_IMAGE)
-    monkeypatch.setattr(session_issuance, "validate", lambda *_args: issuance)
+    issued = session_issuance.IssuedSandboxSpec(
+        sandbox_spec.SandboxSpec(image=issuance.image), issuance
+    )
+    monkeypatch.setattr(session_issuance, "validate_issued", lambda _root: issued)
     monkeypatch.setattr(session_issuance, "requested_license", lambda _root: None)
     monkeypatch.setattr(
         session_runtime, "up_without_recovery", lambda _root: "booley-session-test"

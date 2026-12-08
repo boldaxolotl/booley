@@ -130,7 +130,14 @@ from booley.harness.setup.scaffold import existing_design_files, step_scaffold
 from booley.harness.terminal_status import LineStatus, section_header, status_line
 from booley.presentation.colors import bold_amber, green, red, yellow
 from booley.projects.inventory import ProjectInventoryError, remember_project
-from booley.runtime import auth_token, doctor_stamp, project_repositories, runtime_context, session
+from booley.runtime import (
+    auth_token,
+    doctor_stamp,
+    project_repositories,
+    runtime_context,
+    sandbox_spec,
+    session,
+)
 from booley.runtime import host_docker as idk
 from booley.runtime.docs_links import docs_url, sandbox_doc_path
 from booley.runtime.git import add_git_excludes
@@ -1087,15 +1094,15 @@ def report_mask_paths_warning(mounts: session.SandboxMounts) -> None:
         err(mounts.mask_paths_warning)
 
 
-def current_interactive_spec(project_root: Path, image_id: str | None) -> dict:
-    """The sealed spec ``booley init`` would write now, pinned to *image_id*.
+def current_interactive_spec(project_root: Path, image_id: str | None) -> sandbox_spec.SandboxSpec:
+    """The spec ``booley init`` would issue now, pinned to *image_id*.
 
-    It writes nothing: it builds through the same preview as init and refresh, so
+    It writes nothing: it builds through the same preparation as init and refresh, so
     it may probe the image with a short-lived container. Every failure to build it
     is reported as ``RuntimeSpecError``.
     """
     try:
-        preview = session.preview_issuance(
+        spec, mounts = session.rebuild_sandbox_spec(
             session.IssuanceRequest(
                 project_root, image_id, nangate_pdk_root=nangate_pdk.ready_cache_root()
             )
@@ -1104,8 +1111,8 @@ def current_interactive_spec(project_root: Path, image_id: str | None) -> dict:
         raise
     except (RuntimeError, OSError, ValueError) as exc:
         raise RuntimeSpecError(str(exc)) from exc
-    report_mask_paths_warning(preview.mounts)
-    return preview.spec
+    report_mask_paths_warning(mounts)
+    return spec
 
 
 def _report_sandbox_state(ctx: InitContext, plan: interactive_init.InteractiveInitPlan) -> None:
@@ -1127,8 +1134,7 @@ def _report_sandbox_changes(
         return
     mounts = changes.mounts
     if changes.issued:
-        path = sandbox_layout.devcontainer_path(ctx.project_root)
-        ok(f"wrote {path.relative_to(ctx.project_root)} (app={mounts.agent_app})")
+        ok(f"issued Sandbox spec (app={mounts.agent_app})")
         _report_seeded_mounts(mounts)
     if changes.relay_removed:
         ok("removed orphaned license relay from unlicensed Project")

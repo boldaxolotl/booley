@@ -26,7 +26,6 @@ from booley.runtime import sandbox_spec
 from booley.runtime.images import IdentityStatus, compare_issued_build, compare_issued_image
 from booley.runtime.project_prepare import find_post_setup_hook
 from booley.runtime.session import _session_ops as ops
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     incontainer_setup,
     license_relay,
@@ -55,16 +54,18 @@ def _preflight(spec: sandbox_spec.SandboxSpec, *, license_required: bool = False
     and the routed unproxied network is created on demand.
     """
     networks = spec.networks
-    if dc.EGRESS_NETWORK in networks and not idk.network_exists(dc.EGRESS_NETWORK):
+    if sandbox_spec.EGRESS_NETWORK in networks and not idk.network_exists(
+        sandbox_spec.EGRESS_NETWORK
+    ):
         raise SessionError(
-            f"the '{dc.EGRESS_NETWORK}' network does not exist — run `booley init` "
+            f"the '{sandbox_spec.EGRESS_NETWORK}' network does not exist — run `booley init` "
             "first (it creates the network, egress proxy, and idle reaper)"
         )
-    if dc.UNPROXIED_NETWORK in networks:
+    if sandbox_spec.UNPROXIED_NETWORK in networks:
         try:
             idk.ensure_unproxied_network()
         except RuntimeError as exc:
-            raise SessionError(f"cannot prepare {dc.UNPROXIED_NETWORK}: {exc}") from exc
+            raise SessionError(f"cannot prepare {sandbox_spec.UNPROXIED_NETWORK}: {exc}") from exc
     if not idk.image_exists(spec.image):
         raise SessionError(f"the sandbox image '{spec.image}' is not built — run `booley init`")
     if license_required:
@@ -160,7 +161,7 @@ def probe_headless_container(workspace: Path) -> HeadlessContainer | None:
     Return ``None`` when it does not exist; raise ``SessionError`` when Docker fails or
     answers with something other than a complete inspection.
     """
-    name = dc.session_container_name(workspace)
+    name = sandbox_spec.session_container_name(workspace)
     try:
         # The adapter ignores the bound, so the value passed here has no effect.
         state = docker_cli.inspect(_unbounded_docker_runner, "container", name, timeout=0)
@@ -195,7 +196,7 @@ def remove_headless_container(
     workspace: Path, *, before_stop: Callable[[Sandbox], None] | None = None
 ) -> str | None:
     """Verify ownership, stop if running, and remove this Project's canonical headless Sandbox."""
-    name = dc.session_container_name(workspace)
+    name = sandbox_spec.session_container_name(workspace)
     found = probe_headless_container(workspace)
     if found is None:
         return None
@@ -308,7 +309,7 @@ def prepare_up_request(workspace: Path) -> UpRequest:
         issued.spec,
         issued.issuance,
         profile,
-        dc.session_container_name(workspace),
+        sandbox_spec.session_container_name(workspace),
         runtime_spec.labels(issued.issuance),
         license_relay.resources(workspace),
     )
