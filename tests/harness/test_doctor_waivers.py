@@ -134,7 +134,7 @@ def test_reporter_dedupes_by_check_subject_and_key(capsys):
     )
 
 
-def test_doctor_subject_waiver_renders_the_waived_warning(tmp_path, monkeypatch, capsys):
+def test_doctor_subject_waiver_keeps_the_sibling_warning(tmp_path, monkeypatch, capsys):
     booley_dir = write_project(tmp_path)
     git_init(tmp_path)
     # Each installed shim is its own subject of one check.
