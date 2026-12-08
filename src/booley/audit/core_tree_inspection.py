@@ -94,10 +94,18 @@ def owned_core_files(project_root: Path, seed_targets: Iterable[str]) -> set[Pat
         return owned
     for token in seed_targets:
         try:
-            owned.add(catalog.select(token).core_file)
+            owned.add(_discovered_spelling(project_root, catalog.select(token).core_file))
         except FuseSocError:
             continue  # unresolvable config tokens are their own doctor finding
     return owned
+
+
+def _discovered_spelling(project_root: Path, core_file: Path) -> Path:
+    """*core_file* as Core discovery spells it; Target handles carry resolved paths."""
+    cores = fusesoc_registry.discover_cores(project_root)
+    if core_file in cores:
+        return core_file
+    return next((core for core in cores if core.resolve() == core_file), core_file)
 
 
 def fusesoc_rejected_cores(
@@ -124,6 +132,7 @@ def rejected_target_core(
         core_file = TargetCatalog.build(project_root).select(target).core_file
     except FuseSocError:
         return None  # target-resolution diagnostics report this elsewhere
+    core_file = _discovered_spelling(project_root, core_file)
     return core_file if core_file in rejected_cores else None
 
 
@@ -235,9 +244,7 @@ def _check_schema(
     subset plus FuseSoC's own parser.
 
     Severity follows ownership. A violation FAILs when the core is one the
-    project actually drives — it hosts a Doctor-selected Target — or
-    lives in the state zone (``.booley/cores/``, always Booley-authored,
-    ADR 0036). A vendored upstream core the project never selects (the pristine
+    project actually drives — it hosts a Doctor-selected Target. A vendored upstream core the project never selects (the pristine
     YosysHQ ``picorv32.core`` ships a bare ``depend:``) is a NOTE instead:
     FuseSoC drops such a core at resolve time, so only *its own* targets are
     unusable — the configured flows are unaffected, and "fix the .core" is

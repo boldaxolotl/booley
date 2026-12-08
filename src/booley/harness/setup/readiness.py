@@ -685,7 +685,7 @@ def _check_booley_dir_cores(project_root: Path, booley_dir: Path, report: Findin
         report.warn(
             f"{len(leftover)} authored core(s) left in .booley/cores by an older "
             f"Stealth setup: {names}",
-            "move each core, with the files only it uses, into the Project repository "
+            "move each core, with the files only it uses, into the RTL repository "
             "(at the repository root its fileset paths, written relative to the Project "
             "Root, stay valid), commit them, then run booley targets to check that "
             "every Target still resolves",
@@ -706,7 +706,7 @@ def _check_booley_dir_cores(project_root: Path, booley_dir: Path, report: Findin
         names = ", ".join(str(p.relative_to(booley_dir)) for p in sorted(stranded))
         report.fail(
             f"authored .core stranded in the Booley Directory, invisible to Booley and FuseSoC: {names}",
-            "move it into the Project repository, outside .booley/",
+            "move it into the RTL repository, outside .booley/",
         )
     else:
         report.pass_("no authored .core stranded in the Booley Directory")

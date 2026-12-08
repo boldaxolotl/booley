@@ -486,6 +486,18 @@ def test_owned_core_files_are_the_selected_ones(tmp_path):
     assert core_tree_inspection.owned_core_files(tmp_path, ("no_such_target",)) == set()
 
 
+def test_selected_core_behind_a_linked_folder_stays_owned(tmp_path):
+    real = tmp_path / ".booley" / "real-cores"
+    real.mkdir(parents=True)
+    symlink_or_skip(tmp_path / ".booley" / "cores", "real-cores", target_is_directory=True)
+    _write_core(real, _BAD_DEPEND_CORE)
+    core = tmp_path / ".booley" / "cores" / "design.core"
+    rejected = core_tree_inspection.fusesoc_rejected_cores(tmp_path)
+
+    assert core_tree_inspection.owned_core_files(tmp_path, ("sim",)) == {core}
+    assert core_tree_inspection.rejected_target_core(tmp_path, "sim", rejected) == core
+
+
 def test_rejected_target_core_names_the_core_fusesoc_ignores(tmp_path):
     _write_core(tmp_path, _GOOD_CORE, name="good.core")
     assert core_tree_inspection.fusesoc_rejected_cores(tmp_path) == {}

@@ -240,6 +240,22 @@ def test_isolated_include_dirs_hold_only_listed_headers(tmp_path: Path, flow_nam
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
+def test_explicit_default_profile_keeps_the_vivado_key(tmp_path: Path) -> None:
+    """FuseSoC's build description carries the raw spelling; it must stay out of the key."""
+    root = _write_project(tmp_path / "proj", "plain")
+    flow = _fpga_flow(root)
+    before = _fpga_fingerprint(flow)
+    core = _core_path(root, "plain")
+    part = "part: xc7a35tcpg236-1\n"
+    text = core.read_text(encoding="utf-8")
+    assert part in text
+    indent = text[: text.index(part)].rsplit("\n", 1)[1]
+    core.write_text(text.replace(part, f"{part}{indent}ppa_profile: balanced\n"), encoding="utf-8")
+    assert _fpga_fingerprint(_fpga_flow(root)) == before
+
+
+# Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
+@pytest.mark.usefixtures("real_fusesoc")
 @pytest.mark.parametrize("variant", ["plain", "isolated", "projected"])
 @pytest.mark.parametrize("folder", ["rtl/inc", "tb"])
 def test_tb_file_in_exported_sources_is_in_vivado_key(

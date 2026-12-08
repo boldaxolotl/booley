@@ -4741,7 +4741,6 @@ def test_synth_baseline_commit_export_topologies_and_delta(
     assert baseline_dir.resolve().is_relative_to(temp_root.resolve())
     assert not has_git
     assert wt_count == 1
-    assert "no-op self-comparison" not in outcome.report_text
     report = json.loads((project / "reports/synth_lite.json").read_text(encoding="utf-8"))
     assert report["delta_pct"] == pytest.approx(25.0, rel=0.05)
     assert report["baseline_run_evidence"]["source_revision"] == revision

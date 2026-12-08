@@ -11,7 +11,7 @@ booley.harness.incontainer_register``, does two things on every container start:
    the old client-spawned stdio child, which no agent app ever re-spawns.
 2. **Writes the client registration** — an HTTP URL entry — to the agent
    user's container-side config (NOT a tracked file under ``/work``, which
-   would leave an untracked file in the Project repository). Every allowed Agent CLI
+   would leave an untracked file in the RTL repository). Every allowed Agent CLI
    is registered (``BOOLEY_AGENT_APP``
    and ``BOOLEY_AGENT_CLIS``; see ``booley.config.agent.sandbox_agent_clis``).
 3. **Applies the stored Codex API key** from ``booley auth --cli codex`` via
