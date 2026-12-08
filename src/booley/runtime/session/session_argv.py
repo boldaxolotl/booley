@@ -16,10 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from booley.config import gateway
+from booley.config.agent import AGENT_CLIS_ENV
 from booley.core import boundary
 from booley.runtime import auth_token, platform_paths, sandbox_spec
 from booley.runtime.platform_paths import docker_mount_path
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session_errors import SessionError
 
 # The command that keeps the container alive. `booley session up` runs the
@@ -79,7 +79,7 @@ class DockerRunArgv(list[str]):
 def _spec_record(spec: dict) -> dict[str, str]:
     """The spec's Agent CLI record, or a ``SessionError`` when it is malformed."""
     try:
-        return dc.spec_cli_policies(spec)
+        return sandbox_spec.spec_cli_policies(spec)
     except ValueError as exc:
         raise SessionError(
             f"Sandbox Agent CLI record is malformed ({exc}); refresh the Sandbox"
@@ -101,7 +101,7 @@ def _forwarded_gateway_keys(spec: dict) -> tuple[str, ...]:
     A hand-written spec (no ``BOOLEY_AGENT_CLIS`` record, or no ``codex=gateway`` in it)
     keeps its literal environment.
     """
-    recorded = dc.AGENT_CLIS_ENV in (spec.get("remoteEnv") or {})
+    recorded = AGENT_CLIS_ENV in (spec.get("remoteEnv") or {})
     if not recorded or _spec_record(spec).get("codex") != gateway.GATEWAY_AUTH:
         return ()
     named = {*(spec.get("containerEnv") or {}), *(spec.get("remoteEnv") or {})}
@@ -573,11 +573,18 @@ def _forwarded_value_matches(
 
 
 def _spec_environment_matches(
-    config: Mapping[str, Any], spec: sandbox_spec.SandboxSpec, *, environ: Mapping[str, str] | None
+    config: Mapping[str, Any],
+    spec: sandbox_spec.SandboxSpec,
+    *,
+    environ: Mapping[str, str] | None,
+    require_gateway: bool,
 ) -> bool:
     try:
         gateway_keys = frozenset(_validate_spec_forwarded_keys(spec))
-        require_forwarded_gateway_for_spec(spec, environ=environ)
+        if require_gateway:
+            require_forwarded_gateway_for_spec(spec, environ=environ)
+        else:
+            gateway_keys = frozenset()  # compare only the ones this process exports
     except SessionError:
         return False
     required_key = _primary_api_key_required(spec)
@@ -604,8 +611,13 @@ def container_matches_sandbox_spec(
     expected_id: str | None = None,
     environ: Mapping[str, str] | None = None,
     swap_limit_supported: Callable[[], bool] | None = None,
+    require_gateway: bool = True,
 ) -> bool:
-    """True when inspected container *state* matches *spec* on every security and runtime axis."""
+    """True when inspected container *state* matches *spec* on every security and runtime axis.
+
+    A read-only diagnosis clears *require_gateway*: its shell need not export the gateway
+    variables, so an unexported one is not compared.
+    """
     if not isinstance(state, Mapping):
         return False
     config, host, net_settings = (
@@ -624,5 +636,7 @@ def container_matches_sandbox_spec(
         and _spec_memory_limits_match(host, spec, swap_limit_supported=swap_limit_supported)
         and set(networks) == set(spec.networks)
         and _spec_mounts_match(state.get("Mounts"), spec)
-        and _spec_environment_matches(config, spec, environ=environ)
+        and _spec_environment_matches(
+            config, spec, environ=environ, require_gateway=require_gateway
+        )
     )

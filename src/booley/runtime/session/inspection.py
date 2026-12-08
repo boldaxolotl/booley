@@ -18,7 +18,7 @@ import os
 import re
 import stat
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -38,13 +38,12 @@ from booley.eda.provisioning.policies.vivado import (
     SUPPORTED_VERSION,
     wrapper_sha256,
 )
-from booley.runtime import auth_token, platform_paths, runtime_context
+from booley.runtime import auth_token, platform_paths, runtime_context, sandbox_spec
 from booley.runtime import host_docker as idk
 from booley.runtime.git import find_git_common_dir
 from booley.runtime.images import IdentityStatus, compare_issued_build, compare_issued_image
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
 from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import license_relay, session_runtime
 from booley.runtime.session import session_issuance as runtime_spec
 
@@ -70,8 +69,8 @@ class RuntimeInspectionRequest:
     fpga_enabled: bool = False
     booley_dir: Path | None = None
     # The spec init would issue now, pinned to the given image ID. Runtime cannot import
-    # the harness, so host Doctor injects it; None means Doctor runs inside the Sandbox.
-    expected_spec: Callable[[str | None], dict] | None = None
+    # the harness, so host Doctor injects it; without it host drift is not compared.
+    expected_spec: Callable[[str | None], sandbox_spec.SandboxSpec] | None = None
     # Where host Doctor runs; from a linked worktree, `booley init` remedies name its main checkout.
     checkout: Path | None = None
 
@@ -107,7 +106,7 @@ def inspect_runtime(request: RuntimeInspectionRequest) -> RuntimeInspectionResul
     evidence is reported using each check's established failure/skip policy.
     """
     configuration = Findings()
-    _check_devcontainer_spec(request, configuration)
+    _check_sandbox_spec(request, configuration)
     issuance = Findings()
     _check_issued_session_runtime(request, issuance)
     return RuntimeInspectionResult(configuration.report(), issuance.report())
@@ -135,33 +134,38 @@ _NO_SPEC_BASELINE_NOTES = {
 }
 
 
-def _check_devcontainer_spec(request: RuntimeInspectionRequest, report: Findings) -> None:  # noqa: PLR0911 — ordered drift preconditions
-    """ADR 0018: untracked, valid devcontainer.json that matches what init would write.
+@dataclass(frozen=True)
+class _InspectedSpec:
+    """What the preconditions read from an issued record or a hand-written spec file."""
 
-    *request.image* is the project-resolved ``[sandbox].image``; the spec's own
-    ``image`` must match it, else the Sandbox runs a stale image.
-    *request.declared_provider* is the project's *explicit* ``[agent] default`` and
-    *request.declared_clis* its explicit ``[agent] clis`` (``None`` = undeclared); the
-    spec's recorded Agent CLI set must match them. Beyond those preconditions the spec
-    is compared against a rebuild of what ``booley init`` would write now.
+    source: str
+    app: str | None
+    cli_policies: Callable[[], Mapping[str, str]]
+    image: object
+
+
+def _check_sandbox_spec(request: RuntimeInspectionRequest, report: Findings) -> None:
+    """Check the Sandbox spec this venue can see.
+
+    The host reads the issued record and compares it with a rebuild of what
+    ``booley init`` would issue. An issued Sandbox cannot see either, and a
+    hand-written Sandbox has only its own ``devcontainer.json``.
     """
-    if runtime_spec.devcontainer_tracked(request.project_root):
-        report.fail(
-            ".devcontainer/ is tracked by git - Sandbox unavailable",
-            "remove it from git history; Booley keeps the spec untracked",
-        )
-        return
+    location = runtime_context.runtime_location()
+    if location is runtime_context.RuntimeLocation.ISSUED_SANDBOX:
+        report.note("Sandbox spec drift is checked by host `booley doctor`")
+    elif location is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
+        _check_hand_written_spec(request, report)
+    else:
+        _check_issued_spec(request, report)
+
+
+def _check_hand_written_spec(request: RuntimeInspectionRequest, report: Findings) -> None:
     path = devcontainer_path(request.project_root)
     if not path.is_file():
-        if runtime_context.in_hand_written_sandbox():
-            report.note(
-                "no .devcontainer/devcontainer.json at the Project Root: drift against "
-                "`booley init` is not checked in a Sandbox Booley did not create"
-            )
-            return
-        init = runtime_context.booley_init_command(request.checkout, code=True)
-        _spec_warning(
-            request, report, f"no .devcontainer/devcontainer.json - run {init} (or `--seed`)"
+        report.note(
+            "no .devcontainer/devcontainer.json at the Project Root: drift against "
+            "`booley init` is not checked in a Sandbox Booley did not create"
         )
         return
     try:
@@ -171,26 +175,54 @@ def _check_devcontainer_spec(request: RuntimeInspectionRequest, report: Findings
     except (OSError, ValueError) as exc:
         report.fail(
             f"{path} does not parse: {exc}",
-            "repair this Sandbox's devcontainer.json, then rebuild the Sandbox from it"
-            if runtime_context.in_hand_written_sandbox()
-            else f"re-run {runtime_context.booley_init_command(request.checkout)}",
+            "repair this Sandbox's devcontainer.json, then rebuild the Sandbox from it",
         )
         return
-    spec_app = dc.spec_agent_app(spec)
-    if not _provider_current(request, spec, spec_app, report):
+    inspected = _InspectedSpec(
+        "devcontainer.json",
+        sandbox_spec.spec_agent_app(spec),
+        functools.partial(sandbox_spec.spec_cli_policies, spec),
+        spec.get("image"),
+    )
+    if _preconditions_current(request, inspected, report):
+        # `booley init` did not create this Sandbox, so there is no spec to compare against.
+        report.note(_NO_SPEC_BASELINE_NOTES[inspected.app == agent_app.AUTO_APP])
+
+
+def _check_issued_spec(request: RuntimeInspectionRequest, report: Findings) -> None:
+    try:
+        spec = runtime_spec.load_issued_record(request.project_root).spec
+    except (OSError, runtime_spec.RuntimeSpecError) as exc:
+        init = runtime_context.booley_init_command(request.checkout, code=True)
+        # An absent record may never have been issued; the issuance check reports the rest.
+        reason = "" if isinstance(exc.__cause__, FileNotFoundError) else f": {exc}"
+        _spec_warning(
+            request, report, f"no issued Sandbox spec - run {init} (or `--seed`){reason}"
+        )
         return
-    if not _image_current(request, spec, report):
-        return
-    if spec_app in auth_token.CREDENTIALS and not _credential_policy_inspectable(
-        request, spec_app, report
-    ):
-        return
-    if spec_app == agent_app.AUTO_APP or runtime_context.in_hand_written_sandbox():
-        # `booley init` never writes 'auto', and a Sandbox it did not create is not rebuilt
-        # from what it writes, so there is no spec to compare against.
-        report.note(_NO_SPEC_BASELINE_NOTES[spec_app == agent_app.AUTO_APP])
-        return
-    _compare_with_expected_spec(request, spec, report)
+    inspected = _InspectedSpec(
+        "issued Sandbox spec", spec.agent_app, lambda: spec.cli_policies, spec.image
+    )
+    if _preconditions_current(request, inspected, report):
+        _compare_with_expected_spec(request, spec, report)
+
+
+def _preconditions_current(
+    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
+) -> bool:
+    """Whether provider, image and credential policy allow a drift comparison.
+
+    *request.image* is the project-resolved ``[sandbox].image``; the spec's own
+    image must match it, else the Sandbox runs a stale image.
+    *request.declared_provider* is the project's *explicit* ``[agent] default`` and
+    *request.declared_clis* its explicit ``[agent] clis`` (``None`` = undeclared); the
+    spec's recorded Agent CLI set must match them.
+    """
+    if not _provider_current(request, spec, report) or not _image_current(request, spec, report):
+        return False
+    if spec.app is None or spec.app not in auth_token.CREDENTIALS:
+        return True
+    return _credential_policy_inspectable(request, spec.app, report)
 
 
 def _host_authority_remedy() -> str:
@@ -201,11 +233,11 @@ def _host_authority_remedy() -> str:
 
 
 def _provider_current(
-    request: RuntimeInspectionRequest, spec: dict, spec_app: str | None, report: Findings
+    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
 ) -> bool:
     """Whether the spec's provider and Agent CLI set agree with ``[agent]``."""
     pinned = request.declared_provider
-    if pinned is not None and spec_app == agent_app.AUTO_APP:
+    if pinned is not None and spec.app == agent_app.AUTO_APP:
         # "auto" resolves per start; a Sandbox without the pinned app's
         # credential registers the other app while Specialists keep the pin.
         _spec_warning(
@@ -217,28 +249,28 @@ def _provider_current(
             f"[agent] default (or its older name provider) or set BOOLEY_AGENT_APP to '{pinned}'",
         )
         return True
-    return _cli_set_current(request, spec, spec_app, report)
+    return _cli_set_current(request, spec, report)
 
 
 def _cli_set_current(
-    request: RuntimeInspectionRequest, spec: dict, spec_app: str | None, report: Findings
+    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
 ) -> bool:
     """Whether the spec's recorded Agent CLI set is the one ``[agent]`` allows."""
     declared = request.declared_clis or (
         (pinned,) if (pinned := request.declared_provider) else None
     )
-    if declared is None or spec_app is None or spec_app == agent_app.AUTO_APP:
+    if declared is None or spec.app is None or spec.app == agent_app.AUTO_APP:
         return True
     try:
-        recorded = tuple(dc.spec_cli_policies(spec))
+        recorded = tuple(spec.cli_policies())
     except ValueError as exc:
-        report.fail(f"devcontainer.json Agent CLI record is malformed: {exc}", request.remedy)
+        report.fail(f"{spec.source} Agent CLI record is malformed: {exc}", request.remedy)
         return False
     if set(recorded) != set(declared) or (
-        spec_app in auth_token.CREDENTIALS and spec_app not in recorded
+        spec.app in auth_token.CREDENTIALS and spec.app not in recorded
     ):
         report.fail(
-            f"devcontainer.json Agent CLIs {list(recorded)} (BOOLEY_AGENT_APP '{spec_app}') != "
+            f"{spec.source} Agent CLIs {list(recorded)} (BOOLEY_AGENT_APP '{spec.app}') != "
             f"[agent] clis {list(declared)}: the Sandbox seeds credentials and state for a "
             "different set, and the Booley MCP entry may be registered for the wrong CLI",
             request.remedy,
@@ -247,8 +279,10 @@ def _cli_set_current(
     return True
 
 
-def _image_current(request: RuntimeInspectionRequest, spec: dict, report: Findings) -> bool:
-    spec_image = spec.get("image")
+def _image_current(
+    request: RuntimeInspectionRequest, spec: _InspectedSpec, report: Findings
+) -> bool:
+    spec_image = spec.image
     if not isinstance(spec_image, str) or spec_image == request.image:
         return True
     comparison = compare_issued_image(
@@ -264,7 +298,7 @@ def _image_current(request: RuntimeInspectionRequest, spec: dict, report: Findin
             else " and host `booley doctor` is authoritative"
         )
         report.note(
-            "devcontainer.json has an immutable image pin, but [sandbox].image "
+            f"{spec.source} has an immutable image pin, but [sandbox].image "
             f"'{request.image}' cannot be compared conclusively here; image drift is "
             f"unverified{authority}"
         )
@@ -272,7 +306,7 @@ def _image_current(request: RuntimeInspectionRequest, spec: dict, report: Findin
         _spec_warning(
             request,
             report,
-            f"devcontainer.json image '{spec_image}' != logical [sandbox].image "
+            f"{spec.source} image '{spec_image}' != logical [sandbox].image "
             f"'{request.image}': the Sandbox runs a stale image "
             "(missing toolchains it should have)",
         )
@@ -323,73 +357,51 @@ def _credential_policy_inspectable(
 _MAX_DIFF_LINES = 20
 
 
-def _comparable(spec: dict) -> dict:
-    """*spec* without its issuance labels (which restate the digest), when it has runArgs."""
-    try:
-        return runtime_spec.without_issuance_labels(spec)
-    except runtime_spec.RuntimeSpecError:
-        return spec
-
-
 def _compare_with_expected_spec(
-    request: RuntimeInspectionRequest, spec: dict, report: Findings
+    request: RuntimeInspectionRequest, spec: sandbox_spec.SandboxSpec, report: Findings
 ) -> None:
-    """Diff *spec* against the spec ``booley init`` would write, and report the result.
+    """Diff the issued *spec* against the spec ``booley init`` would issue.
 
-    On the host that is init's own sealed rebuild, pinned to the image already on
-    disk so the issued image pin never shows as drift. Inside the Sandbox the host
-    inputs are invisible, so only the host-independent parts are compared.
+    The rebuild is pinned to the issued image ID, so that pin never shows as drift.
     """
+    if request.expected_spec is None:
+        report.note("drift against `booley init` is not checked: no rebuild was supplied")
+        return
     try:
-        if request.expected_spec is None:
-            rebuilt = dc.sandbox_visible_expectation(spec)
-            expected, actual = dc.sandbox_visible(rebuilt), dc.sandbox_visible(spec)
-            scope = (
-                "matches the Sandbox-visible parts of the spec `booley init` would write; "
-                "host `booley doctor` checks the rest"
-            )
-        else:
-            spec_image = spec.get("image")
-            pin = (
-                spec_image
-                if isinstance(spec_image, str) and spec_image.startswith("sha256:")
-                else None
-            )
-            rebuilt = request.expected_spec(pin)
-            expected, actual = _comparable(rebuilt), _comparable(spec)
-            scope = "matches the spec `booley init` would write"
+        expected = request.expected_spec(spec.image if spec.image.startswith("sha256:") else None)
     except (runtime_spec.RuntimeSpecError, ValueError) as exc:
         if isinstance(exc.__cause__, RetiredAuthError):
             # The agent.credential-policy rows already name the value to set.
-            report.note("devcontainer.json drift check skipped - set [agent] auth first")
+            report.note("Sandbox spec drift check skipped - set [agent] auth first")
             return
         report.warn(
-            "devcontainer.json drift cannot be checked: the spec `booley init` would write "
+            "Sandbox spec drift cannot be checked: the spec `booley init` would issue "
             f"cannot be built: {exc}",
             "fix the error, then rerun `booley doctor`",
             check_id="interactive.devcontainer-unverified",
             subject=str(devcontainer_path(request.project_root)),
         )
         return
-    differences = dc.spec_differences(expected, actual)
+    differences = sandbox_spec.spec_differences(expected, sandbox_spec.comparable(spec))
     if not differences:
-        report.pass_(f"devcontainer.json {scope}")
+        report.pass_("issued Sandbox spec matches the spec `booley init` would issue")
         return
-    _report_drift(request, report, rebuilt, spec, differences)
+    _report_drift(request, report, expected, spec, differences)
 
 
 def _report_drift(
     request: RuntimeInspectionRequest,
     report: Findings,
-    rebuilt: dict,
-    spec: dict,
+    expected: sandbox_spec.SandboxSpec,
+    spec: sandbox_spec.SandboxSpec,
     differences: list[str],
 ) -> None:
     """Warn with the capped diff, naming what is lost when a state volume is missing."""
     header = (
-        "devcontainer.json differs from the spec `booley init` would write (- on disk, + expected)"
+        "issued Sandbox spec differs from the spec `booley init` would issue "
+        "(- issued, + expected)"
     )
-    missing = dc.spec_volume_targets(rebuilt) - dc.spec_volume_targets(spec)
+    missing = {m.target for m in expected.volume_mounts} - {m.target for m in spec.volume_mounts}
     if missing - {sandbox_layout.T3_BASE_DIR}:
         header += (
             "; no persistent volume for the agent's home-state - in-container "
@@ -424,14 +436,8 @@ def _check_issued_session_runtime(request: RuntimeInspectionRequest, report: Fin
     if runtime_context.inside_session_runtime():
         _inspect_current_runtime(request, report)
         return
-    from booley.runtime.session import session_issuance as runtime_spec
-
-    path = devcontainer_path(request.project_root)
     try:
-        spec = require_dict(
-            json.loads(read_file_bytes(path).decode("utf-8")), field="devcontainer.json"
-        )
-        issuance = runtime_spec.validate(request.project_root, spec, path)
+        issued = runtime_spec.validate_issued(request.project_root)
     except (OSError, ValueError, runtime_spec.RuntimeSpecError) as exc:
         if isinstance(exc, runtime_spec.ProjectConfigError):
             remedy = f"fix {exc.location}, then rerun `booley doctor`"
@@ -441,13 +447,14 @@ def _check_issued_session_runtime(request: RuntimeInspectionRequest, report: Fin
             remedy = request.remedy
         report.fail(f"Sandbox host issuance is invalid: {exc}", remedy)
         return
+    issuance = issued.issuance
     report.pass_(f"Sandbox spec has valid host issuance ({issuance.spec_sha256[:12]})")
 
     if not request.docker_exe:
         report.skip("live issued Sandbox labels/topology - container runtime unavailable")
         return
     _check_runtime_booley_version(request, request.docker_exe, issuance.image, report)
-    _inspect_live_runtime(request, request.docker_exe, spec, issuance, report)
+    _inspect_live_runtime(request, request.docker_exe, issued, report)
 
 
 def _inspect_current_runtime(request: RuntimeInspectionRequest, report: Findings) -> None:
@@ -476,19 +483,16 @@ def _inspect_current_runtime(request: RuntimeInspectionRequest, report: Findings
 
 
 def _inspect_active_sandbox(
-    request: RuntimeInspectionRequest,
-    spec: dict,
-    issuance: runtime_spec.Issuance,
-    report: Findings,
+    request: RuntimeInspectionRequest, issued: runtime_spec.IssuedSandboxSpec, report: Findings
 ) -> None:
     try:
         selected = session_runtime.resolve_running_sandbox(request.project_root)
         if selected is not None and not session_runtime.container_matches_issuance(
             selected.container_id,
-            issuance,
-            spec=spec,
-            workspace=request.project_root,
+            issued.issuance,
+            spec=issued.spec,
             expected_id=selected.container_id,
+            require_gateway=False,
         ):
             report.fail("active Sandbox differs from current host issuance", "rebuild its Sandbox")
     except session_runtime.SessionError as exc:
@@ -498,11 +502,11 @@ def _inspect_active_sandbox(
 def _inspect_live_runtime(
     request: RuntimeInspectionRequest,
     docker_exe: str,
-    spec: dict,
-    issuance: runtime_spec.Issuance,
+    issued: runtime_spec.IssuedSandboxSpec,
     report: Findings,
 ) -> None:
-    _inspect_active_sandbox(request, spec, issuance, report)
+    issuance = issued.issuance
+    _inspect_active_sandbox(request, issued, report)
     try:
         result = _list_issued_containers(docker_exe, issuance)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -517,7 +521,7 @@ def _inspect_live_runtime(
         name
         for name in containers
         if not session_runtime.container_matches_issuance(
-            name, issuance, spec=spec, workspace=request.project_root
+            name, issuance, spec=issued.spec, require_gateway=False
         )
     ]
     if result.returncode != 0:
@@ -552,7 +556,7 @@ def _list_issued_containers(
             "--filter",
             f"label={identity}",
             "--filter",
-            f"label={dc.INTERACTIVE_ROLE_LABEL}",
+            f"label={sandbox_spec.INTERACTIVE_ROLE_LABEL}",
             "--format",
             f'{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}',
         ],
@@ -832,8 +836,8 @@ def _check_sandbox_state_volumes(
         report.pass_("no persistent interactive state volumes")
         return
 
-    project_id = dc.canonical_project_id(project_root)
-    mine = dc.state_volume_names(project_id)
+    project_id = sandbox_spec.canonical_project_id(project_root)
+    mine = sandbox_spec.state_volume_names(project_id)
     others = sorted(v for v in vols if v not in mine)
 
     present_mine = sorted(v for v in vols if v in mine)
@@ -856,9 +860,7 @@ def _check_devcontainer_excludes(project_root: Path, report: Findings) -> None:
     common = find_git_common_dir(project_root)
     exclude = (common / "info" / "exclude") if common else None
     body = exclude.read_text(encoding="utf-8") if exclude and exclude.is_file() else ""
-    required = (
-        (".devcontainer", BOOLEY_DIR_NAME) if stealth_enabled(project_root) else (".devcontainer",)
-    )
+    required = (BOOLEY_DIR_NAME,) if stealth_enabled(project_root) else ()
     missing = [name for name in required if f"/{name}" not in body]
     if not missing:
         report.pass_("Booley files excluded from git (info/exclude)")

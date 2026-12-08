@@ -8,7 +8,6 @@ can share host diagnostic logic cleanly.
 from __future__ import annotations
 
 import functools
-import json
 import os
 import re
 import shutil
@@ -24,13 +23,13 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import env_auth_handoff, gateway_handoff_active
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.sandbox import project_image_name
-from booley.core import docker_cli, sandbox_detection, sandbox_layout
+from booley.core import docker_cli, sandbox_detection
 from booley.core.boundary import require_list, require_str_value
 from booley.harness import host_diagnostics, image_lifecycle
 from booley.harness.setup import readiness
 from booley.harness.setup.docker_image import DOCKER_IMAGE, FLAVOR_IMAGES
 from booley.harness.setup.readiness import ProjectAudit
-from booley.runtime import auth_token, runtime_context, session
+from booley.runtime import auth_token, runtime_context, sandbox_spec, session
 from booley.runtime import host_docker as idk
 from booley.runtime.images import (
     DockerImageError,
@@ -139,11 +138,13 @@ def inspect_host_worktree_portability(
     return readiness.inspect_worktree_portability(request)
 
 
-def expected_sandbox_spec(project_root: Path) -> Callable[[str | None], dict[str, Any]] | None:
-    """How inspection rebuilds the spec ``booley init`` would write; ``None`` in the Sandbox.
+def expected_sandbox_spec(
+    project_root: Path,
+) -> Callable[[str | None], sandbox_spec.SandboxSpec] | None:
+    """How inspection rebuilds the spec ``booley init`` would issue; ``None`` in a Sandbox.
 
-    Inside the Sandbox the host inputs init reads are invisible, so inspection
-    compares only the host-independent parts of the spec instead.
+    Inside a Sandbox the host inputs init reads are invisible, so inspection
+    leaves spec drift to host Doctor.
     """
     if runtime_context.inside_session_runtime():
         return None
@@ -381,13 +382,8 @@ def _check_image_bakes_current_booley(
     if image not in (DOCKER_IMAGE, generated, *FLAVOR_IMAGES) or project is None:
         return
     try:
-        spec: Any = json.loads(
-            sandbox_layout.devcontainer_path(project.project_root).read_text(encoding="utf-8")
-        )
-    except (OSError, json.JSONDecodeError):
-        return
-    issued_image = spec.get("image") if isinstance(spec, dict) else None
-    if not isinstance(issued_image, str) or not issued_image:
+        issued_image = session.load_issued_snapshot(project.project_root).image_id
+    except (OSError, session.RuntimeSpecError):
         return
     result = compare_issued_build(issued_image, executable=docker_exe)
     if result.status is IdentityStatus.MISMATCH:

@@ -24,15 +24,11 @@ from booley.config.agent import (
     AGENT_CLIS_ENV,
     DEFAULT_AUTH,
     SANDBOX_IMAGE,
-    decode_cli_policies,
     encode_cli_policies,
-    env_auth_mode,
     wire_auth,
 )
-from booley.config.gateway import VISITOR_AUTH
 from booley.core import sandbox_layout
 from booley.core.credential_mask import mask_credentials
-from booley.core.project_identity import project_name_id
 from booley.core.sandbox_layout import (
     BOOLEY_DIR_TARGET,
     T3_BASE_DIR_ENV,
@@ -66,6 +62,10 @@ PROXY_URL = sandbox_spec.PROXY_URL
 SESSION_PIDS_LIMIT = sandbox_spec.SESSION_PIDS_LIMIT
 SUPPORTED_APPS = sandbox_spec.SUPPORTED_APPS
 UNPROXIED_NETWORK = sandbox_spec.UNPROXIED_NETWORK
+canonical_project_id = sandbox_spec.canonical_project_id
+session_container_name = sandbox_spec.session_container_name
+spec_agent_app = sandbox_spec.spec_agent_app
+spec_cli_policies = sandbox_spec.spec_cli_policies
 mask_paths_error = sandbox_spec.mask_paths_error
 spec_name = sandbox_spec.spec_name
 state_volume_name = sandbox_spec.state_volume_name
@@ -133,21 +133,6 @@ def _volume_mount(source: str, target: str) -> str:
     return f"source={source},target={target},type=volume"
 
 
-def canonical_project_id(project_root: Path) -> str:
-    """Stable collision-resistant identity for one canonical Project Root."""
-    return project_name_id(str(project_root.resolve(strict=True)))
-
-
-def session_container_name(workspace: Path) -> str:
-    """Container name for *workspace*'s session (one per canonical Project).
-
-    The identity resolves non-strictly: it equals :func:`canonical_project_id` for an
-    existing directory, and for a deleted Project it still names the container
-    ``session up`` created, so ``session down`` can stop it.
-    """
-    return f"booley-session-{project_name_id(str(workspace.resolve()))}"
-
-
 def state_volume_mount(
     app: str, project_id: str, policy: str = DEFAULT_AUTH, *, legacy: bool = False
 ) -> str | None:
@@ -188,39 +173,6 @@ def _parse_mount(mount: object) -> dict[str, str]:
     return {}
 
 
-def spec_agent_app(spec: dict) -> str | None:
-    """The agent app *spec* configures, from ``remoteEnv.BOOLEY_AGENT_APP``.
-
-    :func:`build_devcontainer_spec` always exports this, and it is what the
-    in-container registrar reads as the default app (it also registers the other
-    CLIs of ``BOOLEY_AGENT_CLIS``) — so every "which app is this spec for?"
-    question below routes through here. ``None`` when absent or malformed.
-    """
-    remote_env = spec.get("remoteEnv")
-    app = remote_env.get("BOOLEY_AGENT_APP") if isinstance(remote_env, dict) else None
-    return app if isinstance(app, str) else None
-
-
-def spec_cli_policies(spec: dict) -> dict[str, str]:
-    """The Agent CLIs *spec* allows, each with its recorded auth policy.
-
-    Reads ``remoteEnv.BOOLEY_AGENT_CLIS``. A spec issued before that record existed
-    allows its single ``BOOLEY_AGENT_APP`` under ``BOOLEY_PRIMARY_AUTH`` (``auto`` reads
-    as the env-only ``visitor``); ``none`` allows no CLI. Raises ``ValueError`` when the
-    record is malformed or records the retired ``auto`` policy.
-    """
-    remote = spec.get("remoteEnv")
-    remote = remote if isinstance(remote, dict) else {}
-    raw = remote.get(AGENT_CLIS_ENV)
-    if isinstance(raw, str):
-        return decode_cli_policies(raw)
-    app = spec_agent_app(spec)
-    if app is not None and app in APP_STATE_DIR:
-        hand_off = env_auth_mode(str(remote.get("BOOLEY_PRIMARY_AUTH") or ""))
-        return {app: hand_off or VISITOR_AUTH}
-    return {}
-
-
 def spec_volume_targets(spec: dict) -> frozenset[str]:
     """Container targets of the named-volume mounts in *spec*.
 
@@ -232,45 +184,6 @@ def spec_volume_targets(spec: dict) -> frozenset[str]:
     return frozenset(
         parts["target"] for parts in parsed if parts.get("type") == "volume" and "target" in parts
     )
-
-
-def sandbox_visible_expectation(spec: dict) -> dict:
-    """Rebuild *spec* from its own record, for a Doctor that cannot see host inputs.
-
-    Inside the Sandbox the host project config, credentials, skills and caches are
-    invisible, so the spec ``booley init`` would write cannot be rebuilt in full. The
-    parts this function fixes do not depend on them: the agent app and the Agent CLI set
-    are read from *spec* itself, and no credential or seed sources are supplied. Compare
-    only :func:`sandbox_visible` projections of the result.
-    Raises ``ValueError`` when the spec's Agent CLI record is malformed.
-    """
-    policies = spec_cli_policies(spec)
-    plans = [
-        auth_token.CredentialPlan(cli, policy, None, frozenset(), ())
-        for cli, policy in policies.items()
-    ]
-    app = spec_agent_app(spec) or APP_NONE
-    if not plans:
-        plans = [auth_token.CredentialPlan(app, DEFAULT_AUTH, None, frozenset(), ())]
-    return build_devcontainer_spec(
-        app,
-        cli_seeds=[CliSeeds(plan) for plan in plans],
-        booley_dir_source="",
-        mcp_start_command=mcp_post_start_command(),
-    )
-
-
-def sandbox_visible(spec: dict) -> dict:
-    """The host-independent content of *spec*: editor keys and state volumes.
-
-    Only a previous release issued the editor keys (``customizations``, ``postAttachCommand``).
-    State-volume names carry the host Project ID, so only their container targets count.
-    """
-    return {
-        "customizations": spec.get("customizations"),
-        "postAttachCommand": spec.get("postAttachCommand"),
-        "stateVolumeTargets": sorted(spec_volume_targets(spec)),
-    }
 
 
 def _flatten_spec(value: object, path: str = "", *, mask: bool = False) -> list[str]:

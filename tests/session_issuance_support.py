@@ -10,17 +10,20 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from booley.core import docker_cli
 from booley.core.file_hash import file_sha256
 from booley.core.private_store import PrivateStore, ProjectStore
+from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import T3_POLICY_TARGET
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning.policies.vivado import wrapper_path
+from booley.runtime import sandbox_spec
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session.private_store import session_store_repair
@@ -77,11 +80,6 @@ PREVIOUS_EDITOR_KEYS: dict[str, Any] = {
     "postAttachCommand": _PREVIOUS_HOOK,
     "customizations": _PREVIOUS_CUSTOMIZATIONS,
 }
-# The same keys as release 0.5.1 issued them: its hook also patched VaporView.
-RELEASE_051_EDITOR_KEYS: dict[str, Any] = {
-    "postAttachCommand": f"{_PREVIOUS_HOOK} && python -m booley.runtime.incontainer_vaporview",
-    "customizations": _PREVIOUS_CUSTOMIZATIONS,
-}
 
 
 def rewrite_stamp(project: Path, mutate: Callable[[dict[str, Any]], None]) -> None:
@@ -91,6 +89,45 @@ def rewrite_stamp(project: Path, mutate: Callable[[dict[str, Any]], None]) -> No
     mutate(document)
     path.write_text(json.dumps(document), encoding="utf-8")
     path.chmod(0o600)
+
+
+def store_issued_spec(
+    project: Path, spec: sandbox_spec.SandboxSpec, **fields: Any
+) -> runtime_spec.Issuance:
+    """Persist *spec* as the Project's issued record, sealed as issuance seals it.
+
+    *fields* override the `Issuance` fields.
+    """
+    root = str(project.resolve())
+    identity = {docker_cli.PROJECT_ID_LABEL: project_label_id(root)}
+    spec = replace(spec, labels={**spec.labels, **identity})
+    base = runtime_spec.Issuance(
+        version=runtime_spec.STAMP_VERSION,
+        project_root=root,
+        spec_sha256=sandbox_spec.spec_digest(spec),
+        image=spec.image,
+        image_id=SANDBOX_IMAGE_ID,
+        policy_revision=1,
+        installation=None,
+        license_profile=None,
+        wrapper_sha256=None,
+        relay_image_id=None,
+        validator_sha256="d" * 64,
+        file_sha256="c" * 64,
+        project_data_source=str(project.resolve() / ".booley"),
+    )
+    issuance = replace(base, **fields)
+    sealed = replace(
+        spec,
+        env={**spec.env, sandbox_spec.SPEC_DIGEST_ENV: issuance.spec_sha256},
+        labels={
+            **spec.labels,
+            **dict(label.split("=", 1) for label in runtime_spec.labels(issuance)),
+        },
+    )
+    document = {**asdict(issuance), "sandbox_spec": sealed.to_dict()}
+    runtime_spec.stamp_store().write(root, json.dumps(document, indent=2) + "\n")
+    return issuance
 
 
 def reseal(project: Path, mutate: Callable[[dict[str, Any]], None]) -> tuple[dict[str, Any], Path]:
