@@ -112,7 +112,7 @@ def _core(name: str) -> str:
         pytest.param(
             {".booley/cores/s.core": "stealth"},
             False,
-            "Stealth Mode was removed",
+            "not the repository root",
             id="hidden-without-stealth",
         ),
     ],

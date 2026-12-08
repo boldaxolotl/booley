@@ -688,7 +688,7 @@ def _check_stealth_cores(
     authored = tuple(sorted(stealth_root.rglob("*.core"))) if stealth_root.is_dir() else ()
     if stealth_enabled is False and authored:
         report.fail(
-            ".booley/cores contains authored cores; Stealth Mode was removed",
+            "authored cores are in .booley/cores, not the repository root",
             "move the cores to the repository root and commit them",
         )
     elif stealth_enabled is True:
