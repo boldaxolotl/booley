@@ -8,7 +8,8 @@ from booley.audit.doctor_waivers import DoctorWaiverError, load_doctor_waivers, 
 from booley.harness import doctor
 from booley.presentation import colors
 from tests.harness.doctor_environment_support import patch_doctor_environment
-from tests.harness.doctor_run_support import write_project
+from tests.harness.doctor_run_support import forward_to_git, git_init, write_project
+from tests.harness.setup.hook_shim_support import install_old_hooks
 
 
 def _write(tmp_path, body: str) -> None:
@@ -132,37 +133,35 @@ def test_reporter_dedupes_by_check_subject_and_key(capsys):
     )
 
 
-def test_doctor_subject_waiver_renders_the_waived_warning(tmp_path, monkeypatch, capsys):
+def test_doctor_subject_waiver_keeps_the_sibling_warning(tmp_path, monkeypatch, capsys):
     booley_dir = write_project(tmp_path)
-    # Stealth requires `.booley` in the exclude file.
-    with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
-        stream.write("\n[stealth]\nenabled = true\n")
-    (tmp_path / ".git" / "info" / "exclude").write_bytes(b"")
+    git_init(tmp_path)
+    # Each installed shim is its own subject of one check.
+    install_old_hooks(tmp_path)
     _write(
         booley_dir,
         """
 version = 1
 [[waiver]]
-check = "project.git-excludes-missing"
-subject = ".booley"
-reason = "The project hides .booley another way."
+check = "stealth.project-git-hooks"
+subject = "pre-push"
+reason = "The push guard stays a while longer."
 permanent = true
 """,
     )
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    forward_to_git(monkeypatch, "--git-path")
 
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
 
-    excludes = {
-        f.subject: f.severity
-        for f in result.findings
-        if f.check_id == "project.git-excludes-missing"
+    hooks = {
+        f.subject: f.severity for f in result.findings if f.check_id == "stealth.project-git-hooks"
     }
-    assert excludes == {".booley": Severity.WAIVED}
+    assert hooks["commit-msg"] is Severity.WARN
+    assert hooks["pre-push"] is Severity.WAIVED
     output = colors.strip_ansi(capsys.readouterr().out)
-    assert "  ~  git info/exclude missing Booley entry: .booley" in output
-    assert "project.git-excludes-missing:.booley" in output
-    assert "→ reason: The project hides .booley another way." in output
+    assert "stealth.project-git-hooks:pre-push" in output
+    assert "→ reason: The push guard stays a while longer." in output
     assert result.counts["waived"] == 1
 
 

@@ -5,8 +5,8 @@ Host validation may create/lock the private authority store when EDA is active.
 In-runtime validation probes mounted Vivado (90s), without host authority access.
 A CLI timeout does not itself prove remote container cleanup. Live execution
 must independently validate authority; a diagnostic report grants no authority.
-It also owns the host-side Interactive Git inspection (`info/exclude` entries and
-tracked `job_logs`) through bounded `git rev-parse` / `git ls-files` probes.
+It also owns the host-side Interactive Git inspection (tracked `job_logs`) through
+a bounded `git ls-files` probe.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
-from booley.commit_policy import stealth_enabled
 from booley.config import agent_app
 from booley.config.agent import RetiredAuthError
 from booley.config.eda import EdaConfig
@@ -40,7 +39,6 @@ from booley.eda.provisioning.policies.vivado import (
 )
 from booley.runtime import auth_token, platform_paths, runtime_context, sandbox_spec
 from booley.runtime import host_docker as idk
-from booley.runtime.git import find_git_common_dir
 from booley.runtime.images import IdentityStatus, compare_issued_build, compare_issued_image
 from booley.runtime.platform_paths import run_captured_bounded, same_host_path
 from booley.runtime.sandbox_apply import HAND_WRITTEN_SANDBOX_STEPS
@@ -52,7 +50,6 @@ from booley.runtime.session import session_issuance as runtime_spec
 class InteractiveGitRequest:
     """Inputs needed to inspect Git state that the Sandbox depends on."""
 
-    project_root: Path
     booley_dir: Path
 
 
@@ -113,9 +110,8 @@ def inspect_runtime(request: RuntimeInspectionRequest) -> RuntimeInspectionResul
 
 
 def inspect_interactive_git(request: InteractiveGitRequest) -> DiagnosticReport:
-    """Inspect Git excludes and tracked scratch for the Sandbox; never repairs."""
+    """Inspect tracked scratch for the Sandbox; never repairs."""
     report = Findings()
-    _check_devcontainer_excludes(request.project_root, report)
     _check_job_logs_tracked(request.booley_dir, report)
     return report.report()
 
@@ -853,24 +849,6 @@ def _check_sandbox_state_volumes(
             report.detail(f"    {v}")
     elif not present_mine:
         report.pass_(f"{len(vols)} interactive state volume(s) present")
-
-
-def _check_devcontainer_excludes(project_root: Path, report: Findings) -> None:
-    """ADR 0018: Booley files hidden via the honored info/exclude (not .gitignore)."""
-    common = find_git_common_dir(project_root)
-    exclude = (common / "info" / "exclude") if common else None
-    body = exclude.read_text(encoding="utf-8") if exclude and exclude.is_file() else ""
-    required = (BOOLEY_DIR_NAME,) if stealth_enabled(project_root) else ()
-    missing = [name for name in required if f"/{name}" not in body]
-    if not missing:
-        report.pass_("Booley files excluded from git (info/exclude)")
-        return
-    for entry in missing:
-        report.warn(
-            f"git info/exclude missing Booley entry: {entry}",
-            check_id="project.git-excludes-missing",
-            subject=entry,
-        )
 
 
 def _check_job_logs_tracked(booley_dir: Path, report: Findings) -> None:

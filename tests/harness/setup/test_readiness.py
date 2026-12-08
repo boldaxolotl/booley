@@ -112,7 +112,7 @@ def _core(name: str) -> str:
         pytest.param(
             {".booley/cores/s.core": "stealth"},
             False,
-            "stealth mode is disabled",
+            "not the repository root",
             id="hidden-without-stealth",
         ),
     ],
@@ -138,6 +138,7 @@ def test_stealth_cores_live_only_in_booley_cores(
     else:
         failures = [f.message for f in report.findings if f.severity is Severity.FAIL]
         assert any(failure in message for message in failures), report.findings
+        assert not any("[stealth]" in f.fix for f in report.findings), report.findings
 
 
 @pytest.mark.parametrize("beside", [True, False], ids=["both", "beside-only"])
