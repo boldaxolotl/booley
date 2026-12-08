@@ -98,9 +98,9 @@ RUN printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/99-network-retries \
 # fetched full (NOT --shallow-submodules): sv-elab/slang pin non-tip commits a
 # shallow submodule fetch can miss.
 # renovate: datasource=github-tags depName=YosysHQ/yosys
-ARG YOSYS_VERSION=v0.70
+ARG YOSYS_VERSION=v0.71
 # pin-companion: YOSYS_VERSION
-ARG YOSYS_REF=28ba3cb926fe376fa05ebfc1b921747d011d4557
+ARG YOSYS_REF=b4c586fd37d0ec61bb38fc1a85fd6a2fde48fcd1
 RUN echo ">>> Building Yosys ${YOSYS_VERSION} (${YOSYS_REF}) + slang from source (this takes a while)..." \
     && apt-get update && apt-get install -y --no-install-recommends \
         cmake gawk pkg-config tcl-dev libreadline-dev libffi-dev zlib1g-dev \
@@ -313,9 +313,9 @@ RUN echo ">>> Installing sv2v ${SV2V_VERSION}..." \
 # Verible (pinned prebuilt static binary — the sv2v pattern). Bundled
 # lint EDA tool for .core lint Targets with flow_options.tool: verible (ADR 0033).
 # renovate: datasource=github-releases depName=chipsalliance/verible versioning=regex:^v(?<major>\d+)\.(?<minor>\d+)-(?<patch>\d+)-g[0-9a-f]+$
-ARG VERIBLE_VERSION=v0.0-4298-g085eef05
+ARG VERIBLE_VERSION=v0.0-4306-g230db676
 # pin-companion: VERIBLE_VERSION
-ARG VERIBLE_SHA256=ca83778c7c2b73272277bd670d1851c8caf973fd3283688aeb0d36d4b3598a90
+ARG VERIBLE_SHA256=8d9b868f57b092511e94a9e5706de718fa95bae6a48f8aeb3c297323760d4203
 RUN echo ">>> Installing Verible ${VERIBLE_VERSION}..." \
     && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "https://github.com/chipsalliance/verible/releases/download/${VERIBLE_VERSION}/verible-${VERIBLE_VERSION}-linux-static-x86_64.tar.gz" \
     -o /tmp/verible.tar.gz \

@@ -155,6 +155,22 @@ def _fake_fpga_resolved(
     )
 
 
+def _exported(resolved: ResolvedTarget) -> ResolvedTarget:
+    """Copy the sources into their own build root, as FuseSoC export does.
+
+    The cache key covers every file in the build root, so a test of a cache hit
+    needs one that run reports do not land in.
+    """
+    export = resolved.build_root / ".booley" / ".runtime" / "fake-export"
+    for item in resolved.rtl_files:  # the fixture writes no testbench file
+        copy = export / item.name
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(resolved.build_root / item.name, copy)
+    return dataclasses.replace(
+        resolved, build_root=export, edam_path=export / resolved.edam_path.name
+    )
+
+
 @dataclasses.dataclass
 class _Resolution:
     """What the stubbed FuseSoC resolution saw, and how a test bends its answer."""
@@ -244,8 +260,9 @@ _EDALIZE_LEAKS_HANDLE = pytest.mark.filterwarnings(
 
 @_EDALIZE_LEAKS_HANDLE
 def test_cache_hit_omits_unauthenticated_shared_flow_log(
-    tmp_path: Path, vivado: FakeVivado
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
+    resolution.edit = _exported
     _write_project_config(tmp_path)
     _run_fpga(tmp_path)
     work_root = work_root_for(tmp_path, "fpga", "default")
@@ -260,9 +277,10 @@ def test_cache_hit_omits_unauthenticated_shared_flow_log(
 
 @_EDALIZE_LEAKS_HANDLE
 def test_cached_route_reused_only_within_latch_allowance(
-    tmp_path: Path, vivado: FakeVivado
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
     """A cached route with one latch is reused only while the allowance covers it."""
+    resolution.edit = _exported
     _write_project_config(tmp_path, execution_lines="expected_latches = 1\n")
     vivado.answer(metrics={"latch_count": 1})
     first, _ = _run_fpga(tmp_path)
@@ -280,8 +298,9 @@ def test_cached_route_reused_only_within_latch_allowance(
 
 @_EDALIZE_LEAKS_HANDLE
 def test_numbered_log_publication_failure_does_not_skip_cache_store(
-    tmp_path: Path, vivado: FakeVivado
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
+    resolution.edit = _exported
     _write_project_config(tmp_path)
     with patch("booley.flows.fpga.flow.artifacts.publish_bytes", side_effect=OSError("disk full")):
         first, report = _run_fpga(tmp_path)
@@ -1911,125 +1930,6 @@ def test_fpga_workspace_lease_timeout_is_infra_error(tmp_path: Path, vivado: Fak
     assert str(work_root) in error
 
 
-def _multi_target_fpga_editor(
-    tmp_path: Path, case: str
-) -> Callable[[ResolvedTarget], ResolvedTarget]:
-    def edit_multi(resolved: ResolvedTarget) -> ResolvedTarget:
-        src = "rtl/a.sv" if resolved.name == "target_a" else "rtl/b.sv"
-        updated = dataclasses.replace(
-            resolved,
-            files=(
-                ResolvedFile(name=src, file_type="systemVerilogSource"),
-                ResolvedFile(name="constraints/timing.xdc", file_type="xdc"),
-            ),
-        )
-        if (
-            case in ("mixed-recipe-changed", "all-changed")
-            and resolved.name == "target_b"
-            and resolved.build_root.resolve() != tmp_path.resolve()
-        ):
-            updated = _with_options(out_of_context=True)(updated)
-        return updated
-
-    return edit_multi
-
-
-def _setup_fpga_self_compare_case(
-    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, case: str
-) -> str:
-    _commit_project(tmp_path)
-    multi = case in (
-        "single-target-sibling-edited",
-        "mixed-rtl-changed",
-        "mixed-recipe-changed",
-        "all-changed",
-    )
-    if multi:
-        (tmp_path / "rtl" / "a.sv").write_bytes(b"module dut_top; endmodule\n")
-        (tmp_path / "rtl" / "b.sv").write_bytes(b"module dut_top; endmodule\n")
-        _git(tmp_path, "add", "rtl/a.sv", "rtl/b.sv")
-        _git(tmp_path, "commit", "-qm", "multi-target")
-    if case != "non-stealth":
-        cores = tmp_path / ".booley" / "cores"
-        cores.mkdir(parents=True, exist_ok=True)
-        (cores / "dut.core").write_bytes(b"CAPI=2:\nname: ::dut:0\n")
-        enabled = "false" if case == "stealth-disabled" else "true"
-        toml = tmp_path / ".booley" / "booley.toml"
-        toml.write_text(
-            toml.read_text(encoding="utf-8") + f"\n[stealth]\nenabled = {enabled}\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-    if case in ("single-target-sibling-edited", "mixed-rtl-changed"):
-        (tmp_path / "rtl" / "b.sv").write_bytes(b"module dut_top; wire x; endmodule\n")
-    if case == "all-changed":
-        (tmp_path / "rtl" / "a.sv").write_bytes(b"module dut_top; wire x; endmodule\n")
-    if multi:
-        resolution.edit = _multi_target_fpga_editor(tmp_path, case)
-    elif case == "recipe-changed":
-        resolution.edit = lambda resolved: (
-            _with_options(out_of_context=True)(resolved)
-            if resolved.build_root.resolve() != tmp_path.resolve()
-            else resolved
-        )
-    if case == "failing-current":
-        vivado.answer(metrics=[{}, {"wns_ns": -0.5}])
-    return (
-        "target_a"
-        if case == "single-target-sibling-edited"
-        else ("target_a,target_b" if multi else "default")
-    )
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "identical",
-        "recipe-changed",
-        "non-stealth",
-        "stealth-disabled",
-        "failing-current",
-        "single-target-sibling-edited",
-        "mixed-rtl-changed",
-        "mixed-recipe-changed",
-        "all-changed",
-    ],
-)
-def test_fpga_baseline_self_compare_warning(
-    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, case: str
-) -> None:
-    targets = _setup_fpga_self_compare_case(tmp_path, vivado, resolution, case)
-    outcome, _ = _run_fpga(tmp_path, "--baseline", "HEAD", targets=targets)
-
-    _, rows = _fpga_table(outcome.report_text)
-    row_by_target = {
-        row.split()[0]: row
-        for row in rows
-        if row.split()[0] in ("default", "target_a", "target_b")
-    }
-    result_line = _result_line(outcome.report_text)
-    warn_lines = [ln for ln in outcome.report_text.splitlines() if "no-op self-comparison" in ln]
-    if case == "failing-current":
-        assert outcome.exit_code == EXIT_FAILURE
-        assert result_line.startswith("RESULT: FAIL")
-        return
-    assert outcome.exit_code == EXIT_SUCCESS
-    if case in ("identical", "single-target-sibling-edited"):
-        tgt = "default" if case == "identical" else "target_a"
-        assert warn_lines and tgt in warn_lines[0]
-        assert "WARN (baseline)" in row_by_target[tgt]
-        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
-    elif case in ("mixed-rtl-changed", "mixed-recipe-changed"):
-        assert warn_lines and "target_a" in warn_lines[0] and "target_b" not in warn_lines[0]
-        assert "WARN (baseline)" in row_by_target["target_a"]
-        assert row_by_target["target_b"].rstrip().endswith("PASS")
-        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
-    else:
-        assert not warn_lines
-        assert all(row.rstrip().endswith("PASS") for row in row_by_target.values())
-        assert result_line == "RESULT: PASS"
-
-
 def _init_fpga_git_project(tmp_path: Path) -> list[str]:
     write_fpga_project(tmp_path)
     (tmp_path / ".gitignore").write_bytes(
@@ -2134,7 +2034,6 @@ def test_fpga_baseline_commit_export_topologies_and_delta(
     assert baseline_dir.resolve().is_relative_to(temp_root.resolve())
     assert not has_git
     assert wt_count == 1
-    assert "no-op self-comparison" not in outcome.report_text
     assert report is not None
     assert report["implementation"]["comparison"]["deltas"]["lut_count"]["delta_pct"] == (
         pytest.approx(25.0)

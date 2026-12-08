@@ -473,7 +473,7 @@ def test_link_target_missing_from_the_ref_is_refused(
 
     temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     with (
-        pytest.raises(BaselineWorktreeError, match="no source for stealth-core"),
+        pytest.raises(BaselineWorktreeError, match="no source for Booley Directory link"),
         baseline_worktree(repo, "HEAD"),
     ):
         pass
@@ -668,7 +668,7 @@ def test_standalone_project_baseline_failure_cleans_worktree(tmp_path, monkeypat
         (root / "missing.v").write_text("generated\n", encoding="utf-8")
         (root / ".booley/cores/ip/missing").symlink_to("../../../missing.v")
         with (
-            pytest.raises(BaselineWorktreeError, match="no source for stealth-core"),
+            pytest.raises(BaselineWorktreeError, match="no source for Booley Directory link"),
             baseline_worktree(root, revision),
         ):
             pytest.fail("planning must fail before yielding")

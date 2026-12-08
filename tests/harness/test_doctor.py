@@ -1749,6 +1749,28 @@ def _warnings(result: doctor.DoctorRunResult, check_id: str) -> dict[str, str]:
     }
 
 
+def test_cores_left_in_booley_cores_warn_with_migration_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cores an older Stealth setup left in .booley/cores warn once and say how to move them."""
+    _core_project(
+        tmp_path,
+        monkeypatch,
+        {
+            ".booley/cores/legacy.core": "CAPI=2:\nname: ::legacy:0\n",
+            ".booley/cores/sub/other.core": "CAPI=2:\nname: ::other:0\n",
+        },
+    )
+
+    result = run_doctor(tmp_path)
+
+    (message,) = _warnings(result, "stealth.booley-dir-cores").values()
+    assert "legacy.core" in message and "sub/other.core" in message
+    (fix,) = _fixes(result, message)
+    assert "booley targets" in fix
+    assert not _rows(result, Severity.FAIL, ".booley/cores")
+
+
 class TestCoreAudit:
     def test_project_without_a_core_fails(self, tmp_path, monkeypatch):
         # ADR 0039: a resolvable .core Target is a precondition, so a Project
@@ -2441,12 +2463,12 @@ def test_worktree_prune_guard(row, tmp_path, monkeypatch):
 _SHADOW_CORE = "CAPI=2:\nname: ::demo:0\n"
 
 
-@pytest.mark.parametrize("row", ["marker", "no-worktree", "stale-core", "authored-stealth-core"])
+@pytest.mark.parametrize("row", ["marker", "no-worktree", "stale-core", "left-in-cores"])
 def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
-    """A stale worktree .core under .booley/ shadows the root source unless FUSESOC_IGNORE is set."""
+    """A .core under .booley/ can shadow the root source unless FUSESOC_IGNORE is set."""
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    core_dirs = {"stale-core": "worktrees/scalar_1bfe1733", "authored-stealth-core": "cores"}
+    core_dirs = {"stale-core": "worktrees/scalar_1bfe1733", "left-in-cores": "cores"}
     if row == "marker":
         (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     if row in core_dirs:
@@ -2467,8 +2489,8 @@ def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
         (warning,) = finding_messages(
             result, Severity.WARN, check_id="fusesoc.worktree-core-shadow"
         )
-        assert ("can shadow the source at the Project Root" in warning) is (row == "stale-core")
-        assert ("future worktree" in warning) is (row != "stale-core")
+        assert ("can shadow the source at the Project Root" in warning) is (row in core_dirs)
+        assert ("future worktree" in warning) is (row not in core_dirs)
 
 
 @pytest.fixture
@@ -5146,7 +5168,7 @@ def test_init_fix_hints_name_where_to_run_init(
 def test_doctor_ignores_files_older_versions_left(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """Leftover copies and their state change no Doctor row; a core that cannot be read still fails."""
+    """Leftover copies and their state change no Doctor row; an unreadable core is still named."""
     cores = {f".booley/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
     booley_dir = _core_project(tmp_path, monkeypatch, cores, toml="\n[stealth]\nenabled = true\n")
     owned = b"CAPI=2:\n# Booley stealth core projection: .booley/cores/c.core\n"
@@ -5171,7 +5193,7 @@ def test_doctor_ignores_files_older_versions_left(
     ]
     assert "lint dry-run [lint_fast] passed" in messages
     assert leftover.read_bytes() == before
-    unreadable = _rows(result, Severity.FAIL, ".core schema a.core: could not read .core")
+    unreadable = [m for m in messages if ".core schema a.core: could not read .core" in m]
     assert len(unreadable) == (case == "non-utf8")
 
 

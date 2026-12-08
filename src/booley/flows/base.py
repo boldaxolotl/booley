@@ -18,9 +18,9 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
+from typing import IO, TYPE_CHECKING, Any, ClassVar, Generic, TypeVar, cast
 from urllib.parse import urlsplit
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled
@@ -127,6 +127,20 @@ class SubprocessResult:
         return self.oom_killed
 
 
+@dataclass(frozen=True)
+class ChildIo:
+    """Where one command runs and writes, when not in its checkout with captured pipes.
+
+    The environment is still derived from the checkout root; *env* is applied
+    last, over the resource monitor's temporary directory.
+    """
+
+    directory: Path
+    #: Combined stdout and stderr, truncated when the command starts.
+    log: Path
+    env: Mapping[str, str] = field(default_factory=dict[str, str])
+
+
 def blame_own_oom_kill(
     measurement: job_resources.JobMeasurement,
     result: SubprocessResult,
@@ -177,15 +191,15 @@ def _popen_kwargs_with_lease() -> dict[str, Any]:
     return kwargs
 
 
-def _start_local_process(cmd, cwd, env, scope):
+def _start_local_process(cmd, cwd, env, scope, output: IO[bytes] | None = None):
     if scope is not None and scope.cancelled():
         return None
     try:
         proc = job_resources.MeasuredPopen(
             cmd,
             cwd=cwd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE if output is None else output,
+            stderr=subprocess.PIPE if output is None else subprocess.STDOUT,
             text=True,
             env=env,
             **_popen_kwargs_with_lease(),
@@ -253,6 +267,34 @@ def _observe_local_process(proc, observer, scope, started, timeout):
     finally:
         _finish_supervised_process(scope, proc)
     return result
+
+
+def _progress_observer(cmd: list[str], env: dict[str, str]):
+    """The terminal observer, with a simulation module's output left unbuffered for it."""
+    from booley.flows.terminal_progress import current_progress
+
+    observer = current_progress()
+    is_sim_module = cmd[:3] == ["python3", "-m", "booley.flows.sim"] or (
+        len(cmd) > 2 and cmd[1] == "-m" and cmd[2].startswith("booley.flows.sim.")
+    )
+    if observer is not None and is_sim_module:
+        env["PYTHONUNBUFFERED"] = "1"
+    return observer
+
+
+def _communicate_logged_process(cmd, proc, observer, scope, started, timeout):
+    """Wait for a command that writes its own log; there are no pipes to observe."""
+    status = "stopped"  # an exception left before the process outcome was known
+    try:
+        result = _communicate_local_process(cmd, proc, scope, started, timeout)
+        if result.timed_out:
+            status = "timed out"
+        else:
+            status = "done" if result.returncode == 0 else f"exit {result.returncode}"
+        return result
+    finally:
+        if observer is not None:
+            observer.end_command(status)
 
 
 class FlowMechanics:
@@ -323,7 +365,12 @@ class FlowMechanics:
         return env, paths.checkout_runtime_dir / "python-artifacts"
 
     def _execute_local(
-        self, cmd: list[str], *, timeout: int | None = None, cwd: Path | None = None
+        self,
+        cmd: list[str],
+        *,
+        timeout: int | None = None,
+        cwd: Path | None = None,
+        child: ChildIo | None = None,
     ) -> SubprocessResult:
         """Run locally and reap the whole process tree on timeout or interruption.
 
@@ -349,14 +396,7 @@ class FlowMechanics:
             pytest_scope=f"flow:{getattr(self, 'name', type(self).__name__)}:{cwd.resolve()}",
         )
         cmd, scope = _prepare_supervised_command(cmd, env)
-        from booley.flows.terminal_progress import current_progress
-
-        observer = current_progress()
-        is_sim_module = cmd[:3] == ["python3", "-m", "booley.flows.sim"] or (
-            len(cmd) > 2 and cmd[1] == "-m" and cmd[2].startswith("booley.flows.sim.")
-        )
-        if observer is not None and is_sim_module:
-            env["PYTHONUNBUFFERED"] = "1"
+        observer = _progress_observer(cmd, env)
         flow = getattr(self, "name", type(self).__name__)
         label = job_resources.current_label() or job_resources.ResourceLabel(
             getattr(self, "_selected_target", None) or "", flow
@@ -365,7 +405,7 @@ class FlowMechanics:
         env.update(monitor.temp_env())
         dispatched = time.time()
         try:
-            result = self._run_measured(cmd, cwd, env, scope, observer, monitor, timeout)
+            result = self._run_measured(cmd, cwd, env, scope, observer, monitor, timeout, child)
         finally:
             measurement = monitor.finish()  # also when interrupted, so its thread stops
             if monitor.tmp_dir is not None:
@@ -378,10 +418,16 @@ class FlowMechanics:
         job_resources.record_command(flow, label, self._resource_flags(), measurement, result)
         return result
 
-    def _run_measured(self, cmd, cwd, env, scope, observer, monitor, timeout):
+    def _run_measured(self, cmd, cwd, env, scope, observer, monitor, timeout, child=None):
         """Run one command under *monitor*; ``None`` when it could not start."""
         start = time.monotonic()
-        proc = _start_local_process(cmd, cwd, env, scope)
+        if child is None:
+            proc = _start_local_process(cmd, cwd, env, scope)
+        else:
+            env.update(child.env)
+            # The child holds its own handle once spawned, so ours closes at once.
+            with child.log.open("wb") as log:
+                proc = _start_local_process(cmd, child.directory, env, scope, log)
         if proc is None:
             return None
         try:
@@ -390,6 +436,8 @@ class FlowMechanics:
                 observer.begin_command()
             monitor.start(proc.pid)
             try:
+                if child is not None:
+                    return _communicate_logged_process(cmd, proc, observer, scope, start, timeout)
                 if observer is not None:
                     return _observe_local_process(proc, observer, scope, start, timeout)
                 return _communicate_local_process(cmd, proc, scope, start, timeout)
@@ -403,16 +451,24 @@ class FlowMechanics:
         return ()
 
     def _execute(
-        self, cmd: list[str], *, timeout: int | None = None, cwd: Path | None = None
+        self,
+        cmd: list[str],
+        *,
+        timeout: int | None = None,
+        cwd: Path | None = None,
+        child: ChildIo | None = None,
     ) -> SubprocessResult:
         """Run a subprocess locally (inside the Sandbox, ADR 0028)."""
+        directory = child.directory if child is not None else cwd
         logger.info(
             "Running: %s (timeout=%ds, cwd=%s)",
             " ".join(cmd),
             self._get_timeout() if timeout is None else timeout,
-            self._get_cwd() if cwd is None else cwd,
+            self._get_cwd() if directory is None else directory,
         )
-        return self._execute_local(cmd, timeout=timeout, cwd=cwd)
+        if child is None:
+            return self._execute_local(cmd, timeout=timeout, cwd=cwd)
+        return self._execute_local(cmd, timeout=timeout, cwd=cwd, child=child)
 
     def _extra_subprocess_env(self) -> dict[str, str]:
         """Return environment overrides for subprocess-backed EDA tools."""
@@ -454,7 +510,12 @@ class FlowMechanics:
     # ------------------------------------------------------------------
 
     def _execute_boundary(
-        self, cmd: list[str], *, timeout: int | None = None, cwd: Path | None = None
+        self,
+        cmd: list[str],
+        *,
+        timeout: int | None = None,
+        cwd: Path | None = None,
+        child: ChildIo | None = None,
     ) -> SubprocessResult:
         """Run a boundary command locally inside the Sandbox, in *cwd* when given."""
         dispatched = time.time()
@@ -464,6 +525,8 @@ class FlowMechanics:
             options["timeout"] = timeout
         if cwd is not None:
             options["cwd"] = cwd
+        if child is not None:
+            options["child"] = child
         result = self._execute(cmd, **options)
         result.dispatched_unix = dispatched
         return result

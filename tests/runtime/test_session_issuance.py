@@ -27,6 +27,8 @@ from tests.conftest import symlink_or_skip
 from tests.devcontainer_spec_support import build_spec
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.git_support import git
+from tests.path_tool_fake import PathToolFake
 from tests.session_issuance_support import (
     PREVIOUS_EDITOR_KEYS,
     SANDBOX_IMAGE_ID,
@@ -2997,6 +2999,181 @@ def test_reissue_takes_the_shared_volume_without_legacy_evidence(
 
     shared = dc.state_volume_mount("claude", project_id, "subscription")
     assert _issued_claude_volume(project) == shared
+
+
+def _v5_spec(issued, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The spec file of a Project a v5 Booley issued; no Git on ``PATH`` yet."""
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)
+    project_id = dc.canonical_project_id(project)
+    legacy = dc.state_volume_mount("claude", project_id, "subscription", legacy=True)
+    return _record_v5_issuance(project, legacy)
+
+
+def _host_git(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make *project* a repository and put the host's Git on ``PATH``, after the fakes."""
+    assert _HOST_GIT is not None, "real Git is required to prove a file untracked"
+    monkeypatch.setenv("PATH", os.pathsep.join((os.environ["PATH"], str(Path(_HOST_GIT).parent))))
+    git(project, "init", "-q")
+
+
+def _racing_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, script: str) -> None:
+    """A Git that tracks nothing and runs *script* in the Project before it answers."""
+    PathToolFake.install(tmp_path / "git-bin", "git", monkeypatch).answer(
+        "ls-files", script=script
+    )
+
+
+def _reissue(project: Path) -> None:
+    runtime_spec.issue(runtime_spec.IssuanceRequest(project, None, agent_app="claude"))
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("sibling", [None, b"edited\n"], ids=["alone", "edited-sibling"])
+def test_v5_reissue_removes_the_v5_spec_file(
+    issued, monkeypatch: pytest.MonkeyPatch, sibling: bytes | None
+) -> None:
+    project = issued[0]
+    path = _v5_spec(issued, monkeypatch)
+    policy = path.with_name("t3code-policy.json")
+    if sibling is not None:
+        policy.write_bytes(sibling)
+    _host_git(project, monkeypatch)
+
+    _reissue(project)
+
+    assert not path.exists()
+    assert path.parent.exists() is (sibling is not None)
+    if sibling is not None:
+        assert policy.read_bytes() == sibling
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize(
+    "case",
+    [
+        "git-missing",
+        "git-fails",
+        "tracked",
+        "tracked-gitlink",
+        "tracked-other-case",
+        "tracked-literal-pathspecs",
+        "hardlinked",
+        "edited",
+        "edited-during-git",
+        "linked-directory",
+        "fifo",
+    ],
+)
+def test_v5_reissue_keeps_an_unproven_spec_file(
+    issued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    project = issued[0]
+    path = _v5_spec(issued, monkeypatch)
+    expected = path.read_bytes()
+    if case == "git-fails":
+        fake = PathToolFake.install(tmp_path / "git-bin", "git", monkeypatch)
+        fake.answer("ls-files", returncode=128, stderr="fatal: not a git repository\n")
+    elif case == "edited-during-git":
+        _racing_git(tmp_path, monkeypatch, f"open({str(path)!r}, 'ab').write(b'\\n')")
+        expected += b"\n"
+    elif case != "git-missing":
+        _host_git(project, monkeypatch)
+    if case in {"tracked", "tracked-literal-pathspecs"}:
+        git(project, "add", "-f", str(path))
+        if case == "tracked-literal-pathspecs":
+            monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    elif case in {"tracked-gitlink", "tracked-other-case"}:
+        directory = ".devcontainer" if case == "tracked-gitlink" else ".DevContainer"
+        entry = f"160000,{'a' * 40},{directory}/module"
+        git(project, "update-index", "--add", "--cacheinfo", entry)
+    elif case == "hardlinked":
+        os.link(path, tmp_path / "other-name")
+    elif case == "edited":
+        expected += b"\n"
+        path.write_bytes(expected)
+    elif case == "linked-directory":
+        outside = path.parent.rename(tmp_path / "outside")
+        symlink_or_skip(path.parent, outside, target_is_directory=True)
+    elif case == "fifo":
+        _fifo(project, path)
+
+    _reissue(project)
+
+    if case == "fifo":
+        assert stat.S_ISFIFO(path.lstat().st_mode)
+    else:
+        assert path.read_bytes() == expected
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("case", ["fsmonitor", "grown-huge", "no-dir-fd"])
+def test_v5_spec_cleanup_host_hazards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    project = tmp_path.resolve() / "project"
+    path = dc.devcontainer_path(project)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{}\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    git(project, "init", "-q")
+    marker = tmp_path / "monitor-ran"
+    if case == "fsmonitor":
+        monitor = tmp_path / "monitor.sh"
+        monitor.write_bytes(f"#!/bin/sh\ntouch '{marker}'\n".encode())
+        monitor.chmod(0o755)
+        git(project, "config", "core.fsmonitor", str(monitor))
+    elif case == "grown-huge":
+        os.truncate(path, 1 << 40)  # sparse; reading it whole raises MemoryError
+    else:  # what Windows reports
+        monkeypatch.setattr(os, "supports_dir_fd", frozenset())
+
+    # Imported here so the base, which lacks the module, still collects this file.
+    from booley.runtime.session import legacy_spec_file
+
+    legacy_spec_file.remove_v5_spec_file(project, digest)
+
+    assert path.exists() is (case != "fsmonitor")
+    assert not marker.exists()
+
+
+@_POSIX_ONLY
+def test_v5_spec_cleanup_removes_only_from_the_held_directory(
+    issued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    project = issued[0]
+    path = _v5_spec(issued, monkeypatch)
+    content = path.read_bytes()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / path.name).write_bytes(content)
+    # The swap lands between the hash and the removal.
+    _racing_git(
+        tmp_path,
+        monkeypatch,
+        "import os; os.rename('.devcontainer', '.devcontainer-held'); "
+        f"os.symlink({str(outside)!r}, '.devcontainer')",
+    )
+
+    _reissue(project)
+
+    assert (outside / path.name).read_bytes() == content
+    assert path.parent.is_symlink()
+    assert list((project / ".devcontainer-held").iterdir()) == []
+
+
+@_POSIX_ONLY
+def test_a_v6_record_never_removes_the_v5_spec_file(
+    issued, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = issued[0]
+    path = _v5_spec(issued, monkeypatch)
+    content = path.read_bytes()
+    _reissue(project)  # no Git yet, so the version-5 file stays
+    _host_git(project, monkeypatch)
+
+    _reissue(project)
+
+    assert path.read_bytes() == content
 
 
 def test_validate_refuses_another_projects_state_volume(issued, monkeypatch) -> None:

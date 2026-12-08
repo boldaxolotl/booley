@@ -145,7 +145,6 @@ class FpgaMetrics:
     #: Normalized Target recipe used for this exact implementation run.
     recipe_snapshot: dict[str, Any] = field(default_factory=dict)
     recipe_fingerprint: str = ""
-    rtl_source_digest: str = ""
     #: Provenance for the run that produced these artifacts.
     run_evidence: dict[str, Any] = field(default_factory=dict)
     #: Current run consuming a prior producer's cached artifacts.

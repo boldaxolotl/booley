@@ -66,7 +66,6 @@ from booley.flows.target_parameters import vlogdefine_args, vlogparam_specs
 from booley.flows.terminal_progress import ProgressText, observe_source_names
 from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.presentation import colors
 from booley.presentation.terminal_table import render_table
 from booley.runtime.platform_paths import posix_relpath
@@ -123,7 +122,6 @@ class _PreparedFpgaCommand:
     source_bytes: int | None
     recipe_snapshot: dict[str, Any] = field(default_factory=dict)
     recipe_fingerprint: str = ""
-    rtl_source_digest: str = ""
     run_evidence: dict[str, Any] = field(default_factory=dict)
     ppa_profile: VivadoProfile = VIVADO_PROFILES["balanced"]
     console_logs: tuple[Path, ...] = ()
@@ -206,21 +204,15 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         /,
     ) -> tuple[list[str], list[str], str]:
         """Build the FPGA table, notes and ``RESULT:`` headline."""
-        notes, failures, selfcompare_targets = self._baseline_run_notes(
-            targets, current, baseline, reports
-        )
+        notes, failures = self._baseline_error_notes(baseline, reports)
         self._append_target_notes(notes, failures, targets, current)
         if failures or aggregate.exit_code != 0:
             verdict = {0: "PASS", 1: "FAIL", 2: "ERROR"}[aggregate.exit_code]
             suffix = f" ({'; '.join(failures)})" if failures else ""
             headline = f"RESULT: {verdict}{suffix}"
-        elif selfcompare_targets:
-            headline = self._self_compare_headline(selfcompare_targets)
         else:
             headline = "RESULT: PASS"
-        table = self._summary_table_lines(
-            targets, current, baseline, reports, frozenset(selfcompare_targets)
-        )
+        table = self._summary_table_lines(targets, current, baseline, reports)
         return table, notes, headline
 
     def _result_detail(
@@ -404,20 +396,18 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             source_evidence=run_evidence.capture_flow_source_evidence(
                 work_dir, target, source_revision=source_revision
             ),
-            reachable_dirs=self._reachable_dirs(target, resolved, sources, include_dirs),
-            rtl_source_digest=self._resolved_rtl_source_digest(resolved, work_dir=work_dir),
+            reachable_dirs=self._reachable_dirs(resolved, sources, include_dirs),
         )
 
+    @staticmethod
     def _reachable_dirs(
-        self, target: str, resolved: Any, sources: Sequence[EdamFile], include_dirs: Sequence[Path]
+        resolved: Any, sources: Sequence[EdamFile], include_dirs: Sequence[Path]
     ) -> tuple[Path, ...]:
-        """Folders whose files must join the cache key; empty outside Stealth Projects.
+        """Folders whose files must join the cache key.
 
         The whole build root is included: it holds only FuseSoC output of listed
         files, so a test-only header a source reaches through ``../`` counts too.
         """
-        if not stealth_cores_enabled(self._target_handle(target).project_root):
-            return ()
         folders = {
             Path(resolved.build_root),
             *include_dirs,
@@ -482,7 +472,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             source_bytes=resolved_source_bytes(recipe.resolved),
             recipe_snapshot=recipe.recipe_snapshot,
             recipe_fingerprint=recipe.recipe_fingerprint,
-            rtl_source_digest=recipe.rtl_source_digest,
             run_evidence=dispatch_evidence.as_dict(),
             ppa_profile=recipe.ppa_profile,
             project_paths=ProjectSourcePaths.for_target(
@@ -680,7 +669,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         """Attach the recipe materialized for this run to its metrics."""
         metrics.recipe_snapshot = getattr(prepared, "recipe_snapshot", {})
         metrics.recipe_fingerprint = getattr(prepared, "recipe_fingerprint", "")
-        metrics.rtl_source_digest = getattr(prepared, "rtl_source_digest", "")
         current_evidence = getattr(prepared, "run_evidence", {})
         if metrics.cached:
             metrics.cache_consumer_run_id = str(current_evidence.get("run_id", ""))
@@ -1004,7 +992,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         current_results: dict[str, FpgaMetrics],
         baseline_results: dict[str, FpgaMetrics],
         reports: dict[str, ImplementationReport],
-        selfcompare_targets: frozenset[str] = frozenset(),
     ) -> list[str]:
         """The per-Target table; baseline deltas sit on a dimmed row under their Target."""
         headers = ["Target", "LUT", "FF", "BRAM", "DSP", "WNS", "WHS", "Fmax", "Time", "Status"]
@@ -1012,12 +999,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         for cfg in configs:
             cur = current_results[cfg]
             rows.append(
-                self._summary_row(
-                    cfg,
-                    cur,
-                    comparison_error=reports[cfg].grade == "error",
-                    baseline_not_meaningful=cfg in selfcompare_targets,
-                )
+                self._summary_row(cfg, cur, comparison_error=reports[cfg].grade == "error")
             )
             delta_row = self._delta_row(cur, baseline_results.get(cfg))
             if delta_row:
@@ -1025,13 +1007,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         return render_table(headers, rows, max_widths={0: TARGET_WIDTH})
 
     @staticmethod
-    def _summary_row(
-        cfg: str,
-        cur: FpgaMetrics,
-        *,
-        comparison_error: bool,
-        baseline_not_meaningful: bool = False,
-    ) -> list[str]:
+    def _summary_row(cfg: str, cur: FpgaMetrics, *, comparison_error: bool) -> list[str]:
         """Cells of one Target's table row (``—`` for a metric the run lacks)."""
         # Timing-worst clock, named only for multi-clock designs.
         worst = worst_clock(cur.per_clock)
@@ -1047,8 +1023,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             status = "ERROR (baseline)"
         elif not cur.passed:
             status = "FAIL"
-        elif baseline_not_meaningful:
-            status = "WARN (baseline)"
         else:
             status = "PASS"
         return [

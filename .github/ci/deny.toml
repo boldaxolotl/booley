@@ -1,0 +1,50 @@
+# cargo-deny policy for both B-Wave lockfiles, crates/bwave/Cargo.lock and
+# crates/bwave/fuzz/Cargo.lock (#7055). The Tests workflow's cargo-deny job
+# checks bans, licenses and sources; the Security scans workflow's
+# rust-advisories job checks advisories. How to change it:
+# .github/ci/README.md, "Rust dependency policy".
+
+[graph]
+# The checked workspace's own crates have all features on, not only the default.
+all-features = true
+
+[advisories]
+# "all": a transitive crate's advisory fails too, not only a direct dependency's.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+# Each entry: { id = "RUSTSEC-YYYY-NNNN", reason = "<public facts only>" }, or
+# for a yanked crate { crate = "name@version", reason = "..." }.
+ignore = []
+
+[licenses]
+# Each license is compatible with distributing B-Wave under Apache-2.0.
+allow = [
+    "Apache-2.0", # the project license
+    "MIT", # permissive, notice only
+    "BSD-3-Clause", # permissive, notice only (vendored fst-reader, fst-writer)
+    "Zlib", # permissive, no notice required in binaries
+    "Unicode-3.0", # permissive data license (unicode-ident tables)
+]
+exceptions = [
+    # libfuzzer-sys bundles LLVM's libFuzzer under NCSA, a permissive BSD-style
+    # license; only the fuzz harness links it, and it is not shipped.
+    { crate = "libfuzzer-sys", allow = ["NCSA"] },
+]
+
+[licenses.private]
+# Unpublished workspace crates (bwave-fuzz) are ours, not dependencies.
+ignore = true
+
+[bans]
+# Duplicate versions warn, so Renovate lock maintenance is not blocked.
+multiple-versions = "warn"
+wildcards = "allow"
+highlight = "all"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

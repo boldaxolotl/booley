@@ -540,8 +540,7 @@ def test_all_builtin_boundary_commands_are_actually_observed(tmp_path, flow_type
     assert result.stdout == "observed boundary\n"
     assert result.dispatched_unix > 0
     assert b"observed boundary" in sink.log_path.read_bytes()
-    if flow.name != "synth":
-        assert "observed boundary" in sink.stream.getvalue()
+    assert "observed boundary" in sink.stream.getvalue()
 
 
 @pytest.mark.parametrize("flow_type", BUILTINS)
@@ -608,32 +607,50 @@ def test_observer_failure_never_changes_capture(tmp_path):
     assert sink.log_path is None
 
 
+def _writing_stage(names, extra=""):
+    """A tool stand-in that writes *names* in its build dir, then runs *extra*."""
+    script = f"import pathlib\nfor n in {names!r}: pathlib.Path(n).write_text('x')\n{extra}"
+    return (sys.executable, "-c", script)
+
+
 def prepare_synth_unit(flow, tmp_path, monkeypatch):
     # Private seam: Yosys and Vivado are not on the test host; the work unit is driven past its
-    # configure step with the tool command replaced.
+    # configure step with the tool commands replaced.
     from types import SimpleNamespace
 
+    from booley.flows.synth.backends.pipeline import StageCommand
+
     flow.parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    flow.begin_invocation()
     build = tmp_path / "synth"
     build.mkdir()
-    plan = SimpleNamespace(
-        build_dir=build, spec=SimpleNamespace(timing=SimpleNamespace(mode="logical"))
+    (tmp_path / "cells.lib").write_text("library(cells) {}\n")
+    spec = SimpleNamespace(
+        timing=SimpleNamespace(mode="logical"),
+        frontend="sv2v",
+        design_name="demo",
+        liberty=tmp_path / "cells.lib",
     )
+    plan = SimpleNamespace(build_dir=build, spec=spec)
     recipe = SimpleNamespace(
         resolved=SimpleNamespace(files=(), build_root=tmp_path),
         project_paths=ProjectSourcePaths(BUILD_NAMES),
     )
     monkeypatch.setattr(flow, "_resolve_synth_recipe", lambda _: recipe)
     monkeypatch.setattr(flow, "_configure_synth", lambda *_: plan)
-    script = (
-        f"import pathlib; pathlib.Path({str(build / 'yosys.log')!r})"
-        ".write_text('BOOLEY_STAGE: yosys\\nsrc/c/top.v:3: real file-only line\\n')"
+    names = ["stat_demo.txt", "premap_check_demo.txt", "check_demo.txt", "synth_demo.v"]
+    line = "src/c/top.v:3: real file-only line"
+    stages = (
+        StageCommand("sv2v", _writing_stage(["sv2v_converted.v"])),
+        StageCommand("yosys", _writing_stage(names, f"print('BOOLEY_STAGE: floorplan\\n{line}')")),
     )
-    monkeypatch.setattr(flow, "_synth_boundary_cmd", lambda _: [sys.executable, "-c", script])
+    monkeypatch.setattr(flow, "_stage_commands", lambda _: stages)
     monkeypatch.setattr(
-        flow, "_interpret_boundary_run", lambda *args, **_: (SimpleNamespace(), args[2].stdout)
+        flow,
+        "_interpret_boundary_run",
+        lambda *args, **_: (SimpleNamespace(), args[2].result.stdout),
     )
-    return flow._execute_target, build / "yosys.log", "src/c/top.v:3: real file-only line"
+    return flow._execute_target, build / "yosys.log", line
 
 
 def prepare_fpga_unit(flow, tmp_path, monkeypatch):
@@ -666,8 +683,8 @@ def prepare_fpga_unit(flow, tmp_path, monkeypatch):
             AsicSynthesizeFlow,
             prepare_synth_unit,
             "candidate: configure",
-            ["candidate: synthesis"] * 3,
-            "candidate: yosys",
+            ["candidate: sv2v", "candidate: yosys"],
+            "candidate: floorplan",
             "src/c/top.v:3: real file-only line",
         ),
         (
@@ -1335,11 +1352,13 @@ def test_tty_two_target_lint_leaves_compact_output(tmp_path, monkeypatch, lint_p
 
 
 @pytest.mark.parametrize(
-    ("flow_type", "prepare"),
-    [(AsicSynthesizeFlow, prepare_synth_unit), (FpgaImplFlow, prepare_fpga_unit)],
+    ("flow_type", "prepare", "commands"),
+    [(AsicSynthesizeFlow, prepare_synth_unit, 2), (FpgaImplFlow, prepare_fpga_unit, 1)],
     ids=["synth", "fpga"],
 )
-def test_tty_watched_log_flows_leave_compact_output(tmp_path, monkeypatch, flow_type, prepare):
+def test_tty_watched_log_flows_leave_compact_output(
+    tmp_path, monkeypatch, flow_type, prepare, commands
+):
     flow = flow_type()
     run_unit, log, watched_line = prepare(flow, tmp_path, monkeypatch)
     sink = observer(tmp_path, tty=True, flow=flow.name, target="demo")
@@ -1350,8 +1369,8 @@ def test_tty_watched_log_flows_leave_compact_output(tmp_path, monkeypatch, flow_
     assert "[booley-progress]" not in text
     lines = settled_lines(text)
     results = [line for line in lines if not line.startswith((" ", "transcript:"))]
-    assert len(results) == 1, lines
-    assert re.fullmatch(r"done   demo · candidate: [\w ]+   0s", results[0]), results
+    assert len(results) == commands, lines  # one compact result line per tool command
+    assert all(re.fullmatch(r"done   demo · candidate: [\w ]+   0s", r) for r in results), results
     assert f"    {watched_line.replace('src/c/', 'rtl/')}" in lines
     prefix = f"transcript: {sink.log_path} · logs: "
     assert lines[-1].startswith(prefix)
