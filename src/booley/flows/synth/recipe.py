@@ -56,7 +56,6 @@ __all__ = [
     "default_recipe_args",
     "resolve_synth_mode",
     "synth_target_tools",
-    "synthesis_recipe_args",
     "synthesis_recipe_changes",
     "synthesis_recipe_fingerprint",
     "synthesis_recipe_snapshot",
@@ -142,13 +141,6 @@ def _target_recipe(
     return _TargetRecipe(flatten, synth_mode, ppa, frontend, tuple(slang_options))
 
 
-def synthesis_recipe_args(
-    flow_options: Mapping[str, Any], args: SynthRequest | argparse.Namespace, *, target: str
-) -> list[str]:
-    """Return normalized effective recipe argv for one resolved Target."""
-    return _target_recipe(flow_options, args, target=target).args()
-
-
 def _spec_inputs(resolved: ResolvedTarget) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
     """Return the Target's RTL sources and include directories, which must exist.
 
@@ -187,6 +179,7 @@ def synthesis_spec(
 ) -> SynthSpec:
     """Return the inputs of the synthesis run of one resolved Target.
 
+    The Flow's planning checks, which require a physical run's SDC, run first.
     *project_root* anchors the booley.toml lookup. Exits with an ``ERROR:``
     message on a missing source, include directory or Liberty file, or a
     refused ``[flows.synth.timing]`` key, and raises :class:`BoundaryError` on

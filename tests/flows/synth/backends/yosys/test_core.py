@@ -855,8 +855,8 @@ class TestSynthTimingConfigTomlBoundary:
         assert "file_type: SDC" in msg
 
     def test_cli_sdc_list_resolves_against_project_root(self, tmp_path):
-        # A relative --sta-sdc path resolves against the selected worktree root
-        # (sandbox /work), not the process cwd — mirroring --inc-dir/--extra-rtl.
+        # A relative SDC path resolves against the selected worktree root
+        # (sandbox /work), not the process cwd.
         sdc_file = tmp_path / "constraints" / "false_paths.sdc"
         sdc_file.parent.mkdir()
         sdc_file.write_text("# custom\n", encoding="utf-8")

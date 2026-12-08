@@ -1729,7 +1729,7 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
     """Fail fast when *ref*'s Target references source paths that don't exist on disk.
 
     The shared seam every built-in resolves through (:func:`resolve_target_handle` —
-    simulate, elaborate, lint, asic_synthesize's ``--extra-rtl`` filelist,
+    simulate, elaborate, lint, asic_synthesize's RTL source list,
     fpga_impl, coverage/mutation) so a dangling fileset reference dies here
     with an actionable message instead of FuseSoC's first-file-only
     ``Cannot find <file> in .`` — or worse, a confusing downstream EDA-tool error.
