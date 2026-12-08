@@ -15,8 +15,8 @@ the findings format and cleanup bookkeeping.
 - Upstream RTL (outer repo): https://github.com/YosysHQ/picorv32 @
   `ef203c2b0a3fb793280f5114941416c425c5b461`.
 - Booley Directory: https://github.com/boldaxolotl/booley-prj-picorv32 @
-  `91daba2db4f265549bc52e5394c89817b20a1e84`, cloned as `.booley` inside the
-  upstream checkout (a Stealth, Versioned Booley Directory).
+  `823c440d73b8dcb159a91b781bb75404425312c2`, cloned as `.booley` inside the
+  upstream checkout (a Versioned Booley Directory).
 - Host: Docker with at least 6 GB free, and both Claude Code and Codex logged
   in. Optional: Vivado on x86-64 Linux.
 - Docs: drive Booley from the candidate's `README.md`, `docs/user/`, `--help`, cheat sheets and
