@@ -157,3 +157,40 @@ jobs:
         with:
           sarif_file: sarif/trivy.sarif
           category: sandbox-image-${{ matrix.flavor }}
+
+  # Advisories and yanked crates of both B-Wave lockfiles (#7055). Not part of
+  # ci-required: the result changes with no repository change.
+  rust-advisories:
+    name: Rust advisories / ${{ matrix.lockfile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [crates/bwave/Cargo.lock, crates/bwave/fuzz/Cargo.lock]
+    env:
+      CARGO_NET_RETRY: "20"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: ./.github/actions/install-cargo-deny
+
+      # cargo-deny's records name what it found, so they go to a file that is
+      # neither logged nor uploaded; the summary gives counts only.
+      - name: Check advisories and yanked crates
+        shell: bash
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: |
+          report="${RUNNER_TEMP}/cargo-deny.jsonl"
+          status=0
+          cargo-deny --format json --color never --locked \
+            --manifest-path "${LOCKFILE%.lock}.toml" --config .github/ci/deny.toml \
+            check advisories >/dev/null 2>"${report}" || status=1
+          python3 .github/scripts/cargo_deny_report.py --lockfile "${LOCKFILE}" \
+            "${report}" >> "${GITHUB_STEP_SUMMARY}" || status=1
+          exit "${status}"
