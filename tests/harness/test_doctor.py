@@ -84,6 +84,7 @@ from tests.harness.doctor_run_support import (
     finding_messages,
     findings,
     git_init,
+    hide_booley_dir,
     run_doctor,
     runtime_setup,
     script_flow,
@@ -91,6 +92,7 @@ from tests.harness.doctor_run_support import (
     write_bad_overlay,
     write_project,
 )
+from tests.harness.setup.hook_shim_support import install_old_hooks, write_hook
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_REFRESH, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
@@ -500,6 +502,7 @@ def _doctor_project(root: Path) -> Path:
     """Commit a Project with a drifted Sandbox spec and guidance; return its booley.toml."""
     init_repo(root)
     booley_dir = write_project(root)
+    hide_booley_dir(root)
     toml = booley_dir / "booley.toml"
     toml.write_text(toml.read_text(encoding="utf-8") + 'default = "claude"\n', encoding="utf-8")
     spec_path = dc.devcontainer_path(root)
@@ -1407,22 +1410,6 @@ def test_deep_timeout_honors_configured_timeout_ms(
         assert row in output
 
 
-@pytest.mark.parametrize(
-    ("stealth", "valid"),
-    [
-        ({"enabled": True, "ignore_native_cores": True}, True),
-        ({"enabled": True, "ignore_native_cores": False}, True),
-        ({"enabled": False, "ignore_native_cores": True}, False),
-        ({"enabled": True, "ignore_native_cores": "yes"}, False),
-    ],
-)
-def test_validate_stealth_native_core_ignore(stealth, valid):
-    audit = project_schema.audit_stealth_table({"stealth": stealth})
-
-    assert audit.is_valid is valid
-    assert bool(audit.findings) is not valid
-
-
 # Functions that return the WHOLE parsed booley.toml (not one section), so a
 # `.get("x")` chained straight onto a call to one of them names a top-level
 # table. Only three exist; a fourth would have to be added here, but the
@@ -1529,7 +1516,7 @@ def _tables_read_by_shell_scripts() -> dict[str, str]:
 
 
 class TestKnownTablesMatchLiveConfig:
-    """F-17: ``[stealth]`` was honored by the commit-msg hook, written by
+    """F-17: a table was honored by the commit-msg hook, written by
     ``booley init --scaffold``, documented — and still WARNed as "unrecognized
     ... its settings are ignored". These checks derive the table names from the
     live code and from the TOML Booley itself emits; a second hardcoded list
@@ -1546,6 +1533,8 @@ class TestKnownTablesMatchLiveConfig:
             if table
             not in project_schema.KNOWN_BOOLEY_TOML_TABLES
             | project_schema.IGNORED_BOOLEY_TOML_TABLES
+            # Refused outright; the commit policy still reads it until #6963 deletes it.
+            | {"stealth"}
         }
         assert unknown == {}, f"live booley.toml tables doctor calls ignored: {unknown}"
 
@@ -6370,3 +6359,42 @@ def test_slot_store_probe_verifies_sqlite_wal_writability(
     assert len(passes) == 1 and len(fails) == 1
     assert "database invalid" in str(fails[0][0])
     assert "corrupt admission database" in str(fails[0][1])
+
+
+@pytest.mark.parametrize("inner", ["git-dir", "git-file"])
+def test_doctor_reports_stealth_leftovers_in_one_run(tmp_path, monkeypatch, inner):
+    booley_dir = write_project(tmp_path)
+    git_init(tmp_path)
+    with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("\n[stealth]\nenabled = false\n")
+    if inner == "git-dir":
+        (booley_dir / ".git").mkdir()
+        (booley_dir / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+    else:
+        (booley_dir / ".git").write_bytes(b"gitdir: ../elsewhere\n")
+    exclude = tmp_path / ".git" / "info" / "exclude"
+    exclude.write_bytes(b"/.devcontainer\n# mine\n/.booley\n")
+    hooks = install_old_hooks(tmp_path)
+    write_hook(hooks / "commit-msg.pre-booley", b"#!/bin/sh\nexit 0\n")
+    watched = [exclude, *hooks.iterdir(), booley_dir / ".managed" / "project-git-hooks.pyz"]
+    watched += [booley_dir / ".git" / "HEAD" if inner == "git-dir" else booley_dir / ".git"]
+    before = {path: path.read_bytes() for path in watched}
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    _forward_to_git(monkeypatch, "--git-path")
+
+    result = run_doctor(tmp_path)
+
+    assert any("[stealth]" in text for text in finding_messages(result, Severity.FAIL))
+    found = {
+        (finding.check_id, finding.subject)
+        for finding in result.findings
+        if (finding.check_id or "").startswith("stealth.")
+    }
+    assert found == {
+        ("stealth.booley-dir-repository", ".booley/.git"),
+        ("stealth.booley-dir-excluded", ".booley"),
+        ("stealth.project-git-hooks", "commit-msg"),
+        ("stealth.project-git-hooks", "pre-push"),
+        ("stealth.project-git-hooks", "project-git-hooks.pyz"),
+    }
+    assert {path: path.read_bytes() for path in watched} == before

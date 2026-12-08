@@ -53,23 +53,20 @@ def _seed_logs(booley_dir: Path) -> None:
     (logs / "two.log").write_bytes(b"two\n")
 
 
-def test_missing_exclude_entries_warn_once_per_entry(tmp_path: Path) -> None:
+def test_only_the_devcontainer_exclude_is_required(tmp_path: Path) -> None:
     _init_repo(tmp_path)
-    _write_exclude(tmp_path, "/.devcontainer")
-    # Only an explicit Stealth Project must hide `.booley/`.
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text("[stealth]\nenabled = true\n", encoding="utf-8")
+    _write_exclude(tmp_path, "/unrelated")
+    (tmp_path / ".booley").mkdir()
 
     findings = _inspect(tmp_path, tmp_path / ".booley")
 
     assert _tuples(findings) == [
         (
             Severity.WARN,
-            "git info/exclude missing Booley entry: .booley",
+            "git info/exclude missing Booley entry: .devcontainer",
             "",
             "project.git-excludes-missing",
-            ".booley",
+            ".devcontainer",
         ),
         (Severity.PASS, _LOGS_PASS, "", None, None),
     ]
@@ -77,7 +74,7 @@ def test_missing_exclude_entries_warn_once_per_entry(tmp_path: Path) -> None:
 
 def test_complete_excludes_pass(tmp_path: Path) -> None:
     _init_repo(tmp_path)
-    _write_exclude(tmp_path, "/.devcontainer", "/.booley")
+    _write_exclude(tmp_path, "/.devcontainer")
 
     findings = _inspect(tmp_path, tmp_path / ".booley")
 
@@ -89,7 +86,7 @@ def test_complete_excludes_pass(tmp_path: Path) -> None:
 
 def test_tracked_job_logs_fail_with_count_and_fix(tmp_path: Path) -> None:
     _init_repo(tmp_path)
-    _write_exclude(tmp_path, "/.devcontainer", "/.booley")
+    _write_exclude(tmp_path, "/.devcontainer")
     booley_dir = tmp_path / ".booley"
     _seed_logs(booley_dir)
     _git(tmp_path, "add", "-f", "--", ".booley/job_logs")
@@ -110,7 +107,7 @@ def test_tracked_job_logs_fail_with_count_and_fix(tmp_path: Path) -> None:
 
 def test_untracked_job_logs_pass(tmp_path: Path) -> None:
     _init_repo(tmp_path)
-    _write_exclude(tmp_path, "/.devcontainer", "/.booley")
+    _write_exclude(tmp_path, "/.devcontainer")
     booley_dir = tmp_path / ".booley"
     _seed_logs(booley_dir)
 

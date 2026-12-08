@@ -23,7 +23,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
-from booley.commit_policy import stealth_enabled
 from booley.config import agent_app
 from booley.config.agent import RetiredAuthError
 from booley.config.eda import EdaConfig
@@ -856,19 +855,14 @@ def _check_devcontainer_excludes(project_root: Path, report: Findings) -> None:
     common = find_git_common_dir(project_root)
     exclude = (common / "info" / "exclude") if common else None
     body = exclude.read_text(encoding="utf-8") if exclude and exclude.is_file() else ""
-    required = (
-        (".devcontainer", BOOLEY_DIR_NAME) if stealth_enabled(project_root) else (".devcontainer",)
-    )
-    missing = [name for name in required if f"/{name}" not in body]
-    if not missing:
+    if "/.devcontainer" in body:
         report.pass_("Booley files excluded from git (info/exclude)")
         return
-    for entry in missing:
-        report.warn(
-            f"git info/exclude missing Booley entry: {entry}",
-            check_id="project.git-excludes-missing",
-            subject=entry,
-        )
+    report.warn(
+        "git info/exclude missing Booley entry: .devcontainer",
+        check_id="project.git-excludes-missing",
+        subject=".devcontainer",
+    )
 
 
 def _check_job_logs_tracked(booley_dir: Path, report: Findings) -> None:

@@ -127,7 +127,13 @@ def seed_sandbox_files(root: Path) -> None:
     dc.write_devcontainer(root, build_spec(dc.APP_NONE, image=project_image_name(root)))
     info_dir = root / ".git" / "info"
     info_dir.mkdir(parents=True, exist_ok=True)
-    (info_dir / "exclude").write_text("/.devcontainer\n/.booley\n", encoding="utf-8")
+    (info_dir / "exclude").write_text("/.devcontainer\n", encoding="utf-8")
+
+
+def hide_booley_dir(root: Path) -> None:
+    """Keep ``.booley/`` out of the fixture repository for a test that commits everything."""
+    with (root / ".git" / "info" / "exclude").open("a", encoding="utf-8") as stream:
+        stream.write("/.booley\n")
 
 
 def finding_messages(

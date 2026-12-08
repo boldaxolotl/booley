@@ -793,10 +793,7 @@ def test_image_gc_deferral_does_not_block_completed_refresh(
 
 @pytest.mark.parametrize(
     ("layout", "excluded"),
-    [
-        ("plain", ["/.devcontainer", "/.claude"]),
-        ("stealth", ["/.devcontainer", "/.claude", "/.booley"]),
-    ],
+    [("plain", ["/.devcontainer", "/.claude"]), ("stealth", ["/.devcontainer", "/.claude"])],
 )
 def test_finalization_reconciles_git_excludes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, excluded: list[str]

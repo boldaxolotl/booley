@@ -101,7 +101,7 @@ where setup stands:
 Steps 0–1 run on the **host** — the plan is written before anything runs in
 the Sandbox. Greenfield mode's grill and `booley init --scaffold` are host
 steps too. Steps 2–4 run **inside the Sandbox**, normally in a T3 Code thread
-on the main checkout (item 4 of the
+on the main checkout (item 3 of the
 [execution phase](#execution-phase-after-an-approved-plan) gets there). There,
 each step edits files in the
 worktree and runs the `booley` CLI in a container terminal; the sandbox
@@ -244,33 +244,26 @@ plain-English reason it matters.
    builds/pulls the planned image and re-seeds the issued Sandbox
    specification. Skip
    entirely when the plan keeps the base image.
-2. **Stealth footprint · host.** Only if row 16 keeps `.booley/` hidden
-   (including hybrid) with row 20 `enabled = true`. A fresh `booley init` records no Stealth choice
-   (missing key = off), so it neither hid `.booley/` nor gave it a repo. Write
-   the plan's `[stealth]` block into `.booley/booley.toml` now (Step 2 keeps
-   it). Then re-run `booley init`: it adds `/.booley` to
-   `.git/info/exclude`, creates the inner repo, and activates the commit-msg
-   and pre-push hooks.
-3. **Commercial EDA authority · host.** Only if row 14 selects
+2. **Commercial EDA authority · host.** Only if row 14 selects
    host-provisioned EDA: perform Step 2's
    [host-authority bootstrap](steps/2-project-config.md#host-authority-bootstrap)
    before creating the licensed/mounted Sandbox. This writes the planned
    `[eda.<kind>]` request, registers the installation, adds the exact Project
    Grant, reseeds the issued specification, and runs host Doctor. Skip when
    every selected EDA tool is image-provisioned.
-4. **Enter the Sandbox** (skip this when already inside it). Tell the user to
+3. **Enter the Sandbox** (skip this when already inside it). Tell the user to
    run `booley session up --rebuild` on the host, open the pairing link it
    prints in a browser, start a T3 Code thread on the main checkout, and invoke
    this skill again there. Unattended, with nobody to do that: run
    `booley session up --rebuild` yourself and run each later in-Sandbox command
    with `booley session enter -- <command>`.
-5. **Steps 2 → 4 in order**, per the plan: finish config, AGENTS.md, then the doctor
-   gate.
-6. After the Step 4 gate is green, set `status: complete` and write the final
+4. **Steps 2 → 4 in order**, per the plan: finish config, AGENTS.md, then the
+   doctor gate.
+5. After the Step 4 gate is green, set `status: complete` and write the final
    report: what was built, the §3 deviation log, and (unattended) the
    `review`-flagged decisions the user should audit. Flow claims follow the
    Delivered Flow results contract below and appear after Step 6 renders the report.
-7. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
+6. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
    (≠ `none`): run `steps/5-parity.md` after the gate to diff Booley against the
    repo's native flow where the EDA tools match. It produces
    `.booley/PARITY-REPORT.md` and a note in the final report; it never
@@ -278,11 +271,11 @@ plain-English reason it matters.
    of real Booley findings in the whole run — a number that differs from the
    native flow's is about as unambiguous as evidence gets — so record every
    discrepancy in the run's scratch notes, not just the ones you can explain.
-8. **Step 6 — findings.** Always: `steps/6-findings.md` triages the run's
+7. **Step 6 — findings.** Always: `steps/6-findings.md` triages the run's
    scratch notes, writes `.booley/SETUP-REPORT.md`, and invokes
    `/booley-feedback` only when the user explicitly asks to draft a GitHub
    issue. Post-gate and non-blocking.
-9. **Step 7 — cleanup.** Always: `steps/7-cleanup.md` previews and applies the
+8. **Step 7 — cleanup.** Always: `steps/7-cleanup.md` previews and applies the
    approved retention mode after the report exists. It removes only the
    current run's marked scratch root and does nothing for a plan without a
    run ID.

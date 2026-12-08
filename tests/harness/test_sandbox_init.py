@@ -50,12 +50,12 @@ def _publish(publisher: Path) -> None:
     booley_dir = publisher / ".booley"
     (booley_dir / "cores").mkdir(parents=True)
     (booley_dir / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8", newline="\n")
-    # Stealth Mode is opt-in: a published demo records it on so the Booley Directory is its own repository.
-    (booley_dir / "booley.toml").write_bytes(
-        b'[agent]\nprovider = "claude"\n\n[stealth]\nenabled = true\n'
-    )
+    # A published demo ships its Booley Directory as its own repository.
+    _git(booley_dir, "init", "-b", "main")
+    (booley_dir / "booley.toml").write_bytes(b'[agent]\nprovider = "claude"\n')
     (booley_dir / "cores" / "cpu.core").write_text(CORE_TEXT, encoding="utf-8", newline="\n")
     (publisher / "README.md").write_bytes(b"# Demo\n")
+    (publisher / ".gitignore").write_bytes(b"/.booley\n")
     ctx = InitContext(project_root=publisher, interactive=False, show_step_banners=False)
     config_path = booley_dir / "booley.toml"
     selection = init_cmd.AgentSelection("claude", "subscription", auth_record="subscription")
@@ -68,7 +68,7 @@ def _publish(publisher: Path) -> None:
     with init_booley_dir_scope(publisher):
         assert init_cmd.initialize_project(ctx, request)
     _commit_all(booley_dir)
-    _commit_all(publisher, "README.md")
+    _commit_all(publisher, "README.md", ".gitignore")
 
 
 @pytest.fixture(autouse=True)

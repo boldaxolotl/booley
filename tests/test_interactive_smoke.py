@@ -280,8 +280,6 @@ def _tree(root: Path) -> dict[Path, tuple[bytes, int, int] | None]:
 
 
 def test_spec_is_untracked_and_excluded(project: Path, monkeypatch) -> None:
-    # Stealth must be explicit for the Booley Directory to join the exclusions.
-    (project / ".booley" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
     # Only the host's `booley` launcher and the fake Docker stay on PATH: no Git.
     monkeypatch.setenv("PATH", os.pathsep.join(os.environ["PATH"].split(os.pathsep)[:2]))
 
@@ -291,7 +289,8 @@ def test_spec_is_untracked_and_excluded(project: Path, monkeypatch) -> None:
     assert _spec(project)["remoteUser"] == "agent"
     assert not (project / ".gitignore").exists()
     exclude = (project / ".git" / "info" / "exclude").read_text(encoding="utf-8").split()
-    assert {"/.devcontainer", "/.booley", "/.claude"} <= set(exclude)
+    assert {"/.devcontainer", "/.claude"} <= set(exclude)
+    assert "/.booley" not in exclude
     assert not (project / ".mcp.json").exists()
 
 

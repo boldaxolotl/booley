@@ -169,36 +169,3 @@ def test_real_scaffold_xinit_test_runs(tmp_path, monkeypatch, scaffold_native_bi
     assert result.exit_code == 0, result.outcome
     logs = "\n".join(path.read_text() for path in reports.rglob("*run.log"))
     assert logs.count("[SIM_RESULT] PASSED") == 10
-
-
-@pytest.mark.parametrize("coverage,trace", [(False, True), (True, False)])
-def test_real_stealth_scaffold_simulation(
-    tmp_path, monkeypatch, scaffold_native_binary, coverage, trace
-):
-    """The cores under .booley/cores/ are found and simulated in place."""
-    if trace and os.name != "posix":
-        pytest.skip("real scaffold trace smoke requires POSIX FIFOs")
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    project = tmp_path / "proj"
-    project.mkdir()
-    _write_project(project, stealth=True)
-    tracked = run_bounded_child(["git", "ls-files"], cwd=project, check=True).stdout.split()
-    assert not [path for path in tracked if path.endswith(".core")]
-    reports = tmp_path / "reports"
-    result = SimulateFlow().execute(
-        SimRequest(
-            target="sim_wave_counter",
-            work_dir=project,
-            coverage=coverage,
-            trace=trace,
-            timeout_ms=2 * hang_guard_s() * 1000,
-            report_dir=reports,
-        )
-    )
-    assert result.exit_code == 0, result.outcome
-    logs = "\n".join(path.read_text() for path in reports.rglob("*run.log"))
-    for index in (0, 1):
-        assert f"tb_wave_counter: test_id={index} finished with 0 error(s)" in logs
-    status = run_bounded_child(["git", "status", "--porcelain"], cwd=project, check=True)
-    assert status.stdout == ""
