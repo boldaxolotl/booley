@@ -79,8 +79,8 @@ _CGROUP_MEMORY_CURRENT = Path("/sys/fs/cgroup/memory.current")
 # Bounds one sample's walk of a temporary directory.
 _SAMPLE_ENTRY_LIMIT = 100_000
 
-# Synthesis runs sv2v, Yosys and OpenROAD under one ``make``; attribute each
-# tool's processes (by ``/proc/<pid>/comm``) to its own history phase.
+# Attribute each synthesis tool's processes (by ``/proc/<pid>/comm``) to its own
+# history phase.
 SYNTH_PHASES: Mapping[str, str] = {
     "sv2v": "sv2v",
     "yosys": "yosys",
@@ -123,6 +123,10 @@ class JudgedCommands:
         self._unchanged_repeats: set[int] = set()
         # An enclosing block that nested blocks join: it writes and judges for them.
         self.joinable = False
+
+    def __len__(self) -> int:
+        """How many commands are held, so a Flow can tell which index each one got."""
+        return len(self._builders)
 
     def judge(self, succeeded: bool, command: int | None = None) -> None:
         """Record the Flow's judgment of every held command, or of the one at *command*.

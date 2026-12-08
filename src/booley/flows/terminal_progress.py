@@ -626,12 +626,8 @@ class TerminalProgress:
         if lane is not None and snapshot is not None:
             self._lane_line(lane, snapshot, source, clean)
             return
-        # Synth make prints failure-tail copies of the authoritative stage logs.
-        if (
-            self.flow in {"synth", "fpga"}
-            and self.files
-            and source.split(":", 1)[0] in {"stdout", "stderr"}
-        ):
+        # FPGA make prints failure-tail copies of the authoritative stage logs.
+        if self.flow == "fpga" and self.files and source.split(":", 1)[0] in {"stdout", "stderr"}:
             return
         if self.flow == "fpga" and source.endswith("runme.log"):
             normalized_source = source.replace("\\", "/")
