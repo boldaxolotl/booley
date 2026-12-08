@@ -13,7 +13,7 @@ from booley.core.timefmt import format_duration
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.measurement.base import BaseError, resolve_base
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, read_progress
-from booley.measurement.metrics_file import METRICS_FILE
+from booley.measurement.metrics_file import METRICS_FILE, SIM_METRICS
 from booley.measurement.run_key import (
     MeasurementKey,
     RulesNotVersionedError,
@@ -67,7 +67,7 @@ def _resolve_head(worktree: Path) -> tuple[str, BooleyPaths] | None:
         if not any(
             isinstance(tables, dict) and any(isinstance(tbl, dict) for tbl in tables.values())
             for name, tables in data.items()
-            if name != "defaults"
+            if name not in ("defaults", SIM_METRICS)
         ):
             return None
         head = (
