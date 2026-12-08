@@ -465,9 +465,6 @@ def test_execution_paths_and_runtime_callers_in_linked_worktree(
     from booley.runtime.worktrees import worktree_state_dir
 
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=LAYOUTS[0], runtime="host")
-    other = tmp_path / "other"
-    (other / ".booley").mkdir(parents=True)
-    (other / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "other"\n')
     (worktree / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "worktree"\n')
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -482,22 +479,17 @@ def test_execution_paths_and_runtime_callers_in_linked_worktree(
     assert worktree_state_dir(worktree).resolve() == (main / ".booley").resolve()
     sub = worktree / "sub"
     sub.mkdir()
-    other_booley = (other / ".booley").resolve()
     worktree_runtime = (worktree / ".booley" / ".runtime").resolve()
     for target in (worktree, sub):
         roots = {p.resolve() for p in isolation.owned_copy_roots(target)}
-        assert not any(p.is_relative_to(other_booley) for p in roots)
         assert worktree_runtime in roots
 
     script = (
         "import os, sys\n"
-        "from pathlib import Path\n"
-        "from booley.core.booley_dir import BooleyPaths\n"
         "from booley.runtime.shared_infra import load_rtl_config\n"
         "os.environ.pop('BOOLEY_DIR', None)\n"
-        "BooleyPaths.from_ambient(Path(sys.argv[1]))\n"
-        "os.chdir(sys.argv[2])\n"
+        "os.chdir(sys.argv[1])\n"
         "assert load_rtl_config()['project']['name'] == 'worktree'\n"
     )
-    result = run_bounded_child([sys.executable, "-c", script, str(other), str(worktree)])
+    result = run_bounded_child([sys.executable, "-c", script, str(worktree)])
     assert result.returncode == 0, result.stderr

@@ -159,17 +159,10 @@ def test_config_readers_read_the_target_project(
     from booley.config import feature_flags, flow_enablement, protected_inputs, retired, sandbox
 
     del document
-    other, target = tmp_path / "other", tmp_path / "target"
+    target = tmp_path / "target"
     nested = target / "nested"
-    for root in (other, target):
-        (root / ".booley").mkdir(parents=True)
+    (target / ".booley").mkdir(parents=True)
     nested.mkdir()
-    (other / ".booley" / "booley.toml").write_bytes(
-        b'[project]\nname = "other"\nprotected_inputs = ["other.sv"]\n'
-        b'[eda.vivado]\nprovisioning = "host"\n[jobs]\nmax_heavy = 2\n'
-        b'[flows.sim]\nenabled = false\n[sandbox]\nimage = "other-img"\n'
-        b'[features]\nenable = ["egress-probes"]\n'
-    )
     (target / ".booley" / "booley.toml").write_bytes(
         b'[project]\nname = "target"\nprotected_inputs = ["rtl/dut.sv"]\n'
         b'[eda.vivado]\nprovisioning = "image"\n[flows.sim]\nenabled = true\n'

@@ -1503,8 +1503,7 @@ def test_checkout_runtime_and_per_checkout_config(
     from booley.flows.mutation.workspace import mutation_dir
     from booley.flows.sim.config import sim_runs_root
 
-    project_a, project_b, wt = tmp_path / "a", tmp_path / "b", tmp_path / "b_wt"
-    (project_a / ".booley").mkdir(parents=True)
+    project_b, wt = tmp_path / "b", tmp_path / "b_wt"
     (project_b / ".booley").mkdir(parents=True)
     (project_b / "f.txt").write_bytes(b"v1\n")
     for args in (

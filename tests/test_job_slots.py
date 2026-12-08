@@ -737,8 +737,8 @@ class TestSlotsDir:
         assert job_slots.slots_dir() == target / "runtime" / "jobs" / "slots"
 
     def test_env_override_wins_and_resolving_it_creates_nothing(self, tmp_path, monkeypatch):
-        # Readers (mcp_server._job_phase) call this on hot paths; it must not
-        # have runtime_dir()'s mkdir side effect.
+        # Readers (mcp_server._job_phase) call this on hot paths; resolving
+        # must not create the directory.
         monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "elsewhere"))
         assert job_slots.slots_dir() == tmp_path / "elsewhere"
         assert not (tmp_path / "elsewhere").exists()

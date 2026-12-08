@@ -1725,8 +1725,7 @@ def test_admission_and_history_resolve_linked_worktree_common_state(
     from booley.flows import job_resources
     from tests.subprocess_budget import run_bounded_child
 
-    project_a, project_b, wt = tmp_path / "a", tmp_path / "b", tmp_path / "b_wt"
-    (project_a / ".booley").mkdir(parents=True)
+    project_b, wt = tmp_path / "b", tmp_path / "b_wt"
     (project_b / ".booley").mkdir(parents=True)
     (project_b / "f.txt").write_bytes(b"v1\n")
     for args in (
@@ -1754,5 +1753,4 @@ def test_admission_and_history_resolve_linked_worktree_common_state(
         )
     job_resources.record_specialist("reviewer", [], 0)
     assert len(resource_history.load_records(project_b / ".booley")) == 1
-    assert resource_history.load_records(project_a / ".booley") == []
     assert resource_history.load_records(wt / ".booley") == []

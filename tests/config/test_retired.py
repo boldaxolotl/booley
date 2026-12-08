@@ -31,12 +31,9 @@ def test_goals_section_is_no_longer_refused_while_jobs_helpers_stay(
     booley_dir = tmp_path / "project" / ".booley"
     booley_dir.mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    try:
-        (booley_dir / "booley.toml").write_bytes(b"[goals]\nquiet_after = 60\n")
-        retired.refuse_retired_config(booley_dir.parent)
+    (booley_dir / "booley.toml").write_bytes(b"[goals]\nquiet_after = 60\n")
+    retired.refuse_retired_config(booley_dir.parent)
 
-        (booley_dir / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
-        with pytest.raises(retired.RetiredConfigError, match="max_heavy"):
-            retired.refuse_retired_config(booley_dir.parent)
-    finally:
-        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    (booley_dir / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
+    with pytest.raises(retired.RetiredConfigError, match="max_heavy"):
+        retired.refuse_retired_config(booley_dir.parent)

@@ -1,7 +1,7 @@
 """Booley Directory selection.
 
 :class:`BooleyPaths` resolves the Booley Directory for one explicit authority
-boundary without reading or mutating process-global state:
+boundary, resolving afresh on every call:
   - :meth:`BooleyPaths.from_ambient`: ``$BOOLEY_DIR`` or ancestor walk-up
   - :meth:`BooleyPaths.for_checkout`: prefer ``<root>/.booley``, else ambient
   - :meth:`BooleyPaths.for_authoritative_root`: bind ``<root>/.booley`` even when absent

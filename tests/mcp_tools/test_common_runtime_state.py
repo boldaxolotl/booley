@@ -98,9 +98,7 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(
     from booley.specialists.reviewer import ReviewerSpecialist
 
     main, tree = worktree
-    other, env_dir = tmp_path / "other-project", (main if sandbox_like else None)
-    (other / ".booley").mkdir(parents=True)
-    (other / ".booley" / "booley.toml").write_bytes(b"[project]\n")
+    env_dir = main if sandbox_like else None
     (tree / "rtl").mkdir()
     (tree / "rtl/dut.sv").write_bytes(b"module dut; endmodule\n")
     issue = {
@@ -138,7 +136,6 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(
     agent.answer([{"verdicts": [verdict]}])
     assert ReviewerSpecialist().execute_cli(["--recheck", str(evidence[0])]).exit_code == 0
     assert len(sorted((main / "reviewer-evidence").glob("*.json"))) == 3
-    assert not (other / ".booley" / "reviewer-evidence").exists()
     assert not (main / "reviewer-state").exists()
 
 

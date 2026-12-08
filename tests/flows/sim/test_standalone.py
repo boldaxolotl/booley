@@ -21,7 +21,7 @@ from booley.targets.domain import immutable_mapping
 
 
 @pytest.fixture(autouse=True)
-def _reset_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_inherited_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
 
 

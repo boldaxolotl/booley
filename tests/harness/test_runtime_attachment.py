@@ -452,11 +452,9 @@ def test_run_command_resolution_branches_honor_checkout_and_authoritative_root(
 ) -> None:
     docker.containers["session-name"] = {"Image": "sha256:session"}
     docker.answer(*_NO_SUPERVISOR, code=127)
-    cached_project = tmp_path / "cached"
     ambient_project = tmp_path / "ambient"
     uninit_checkout = tmp_path / "uninit-checkout"
     uninit_auth = tmp_path / "uninit-auth"
-    (cached_project / ".booley").mkdir(parents=True)
     (ambient_project / ".booley").mkdir(parents=True)
     uninit_checkout.mkdir()
     uninit_auth.mkdir()
@@ -467,7 +465,6 @@ def test_run_command_resolution_branches_honor_checkout_and_authoritative_root(
     assert list(
         (ambient_project / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
     )
-    assert not (cached_project / ".booley" / ".runtime" / "executions").exists()
 
     runtime_attachment.run_command(
         uninit_auth, "session-name", ["true"], tty=False, cwd=str(tmp_path)

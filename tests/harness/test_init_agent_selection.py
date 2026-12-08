@@ -71,6 +71,7 @@ def test_seed_ignores_other_project(tmp_path, monkeypatch):
     uninit.mkdir()
     stub_host_images(monkeypatch)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.chdir(tmp_path / "other")
 
     rc = init_cmd.run_init(argparse.Namespace(seed=True, provider=None, auth=None), uninit)
 

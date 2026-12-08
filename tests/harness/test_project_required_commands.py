@@ -151,7 +151,6 @@ def test_invalid_project_selection_is_a_clean_cli_error(selection, tmp_path, mon
         (target / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
         monkeypatch.setenv("BOOLEY_DIR", str(target / ".booley"))
     if selection == "cwd-without-project":
-        (tmp_path / "other" / ".booley").mkdir(parents=True)
         monkeypatch.chdir(target)
         # Private on purpose: prevent a base-red pass from running real Doctor probes.
         monkeypatch.setitem(cli._EARLY_COMMANDS, "doctor", lambda _args, _root: 0)

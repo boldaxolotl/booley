@@ -489,11 +489,9 @@ def test_dashboard_status_and_jobs_in_linked_worktree(
     _check_status(world.wt)
     (world.booley / "metrics.toml").write_bytes(METRICS_TOML)
     (world.booley / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
-    no_local, other, ext = tmp_path / "no-local", tmp_path / "other", tmp_path / "ext-booley"
+    no_local, ext = tmp_path / "no-local", tmp_path / "ext-booley"
     git(world.main, "worktree", "add", "-q", "-b", "no-local", str(no_local), head)
     shutil.rmtree(no_local / ".booley")
-    (other / ".booley").mkdir(parents=True)
-    (other / ".booley" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
     ext.mkdir()
     _job(world, "ext-1", no_local, session=None, report={"ok": True}, standalone_report_root=ext)
     monkeypatch.setenv("BOOLEY_DIR", str(world.booley))

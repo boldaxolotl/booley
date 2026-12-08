@@ -9,7 +9,7 @@ from booley.core.booley_dir import BooleyPaths
 from booley.flows.sim import coverage_flow_context
 
 
-def test_context_uses_checkout_local_legacy_config_over_cached_override(
+def test_context_uses_checkout_local_legacy_config_over_env_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "checkout"

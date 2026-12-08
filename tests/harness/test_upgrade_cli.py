@@ -251,6 +251,7 @@ def test_harness_common_and_checkout_callers_in_linked_worktree(
     from booley.harness import doctor_deep, resources_cli, standalone_job
 
     common, worktree, other = _seed_linked_worktree(tmp_path, monkeypatch)
+    monkeypatch.chdir(other)
 
     assert _upgrade(worktree, "status", "--json") == 0
     payload = json.loads(capsys.readouterr().out)
