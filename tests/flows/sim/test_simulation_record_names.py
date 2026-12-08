@@ -11,11 +11,13 @@ from __future__ import annotations
 import json
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from booley.flows.sim.record import codec
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
     SimulationRecordIntegrityError,
     canonical_json_bytes,
@@ -25,6 +27,12 @@ from booley.flows.sim.record.codec import (
     decode_simulator_bundle,
     encode_simulation_record_document,
 )
+from booley.flows.sim.record.coordinator import (
+    NewSimulationRecordRunRequest,
+    SimulationRecord,
+    SimulationRecordPolicy,
+)
+from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.resume import validate_resume_manifest
 from booley.runtime.execution_records import (
     ExecutionId,
@@ -34,7 +42,15 @@ from booley.runtime.execution_records import (
 )
 from booley.runtime.execution_recovery import recover_execution
 from tests.flows.sim import test_simulation_record_lane_pool as lane_pool
-from tests.flows.sim.simulation_record_test_support import _retained_invocation, recorded_manifest
+from tests.flows.sim.simulation_record_test_support import (
+    _admission,
+    _create_build_root,
+    _handle,
+    _manifest_for,
+    _recovery_executor,
+    _retained_invocation,
+    recorded_manifest,
+)
 from tests.flows.sim.test_simulation_record_unsupported_formats import (
     _assert_refused,
     _assert_unsupported_type,
@@ -80,8 +96,25 @@ def _rewrite(path: Path, raw: bytes) -> None:
 # --- AC1: the names a run writes -----------------------------------------------------------
 
 
-def test_a_run_writes_simulation_record_names(tmp_path: Path) -> None:
-    _reports, _project_data, store = _retained_invocation(tmp_path)
+def test_a_run_writes_simulation_record_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setattr(
+        "booley.flows.sim.execution.record_executor.TargetCatalog.build",
+        lambda _root: SimpleNamespace(select=lambda *_args, **_kwargs: _handle(project)),
+    )
+    invocation = tmp_path / "reports/sim/1"
+    invocation.mkdir(parents=True)
+    plan = create_simulation_record_plan(_manifest_for(("alpha",)))
+    executor = _recovery_executor(_create_build_root(tmp_path / "engine-build"))
+    SimulationRecord(executor).run(
+        NewSimulationRecordRunRequest(
+            plan, project, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
+        )
+    )
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
 
     assert store.root.is_dir()
     for retired in (
