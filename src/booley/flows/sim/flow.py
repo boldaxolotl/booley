@@ -21,6 +21,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar, cast
 
+from booley.config.feature_flags import enabled_features, feature_enabled
 from booley.config.project_config import lookup_target_section
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
@@ -1103,7 +1104,11 @@ class SimulateFlow(
             invocation_id=invocation_id,
             execution_id=execution_id,
             trace=self.args.trace,
-            kind="coverage_aggregate",
+            kind=(
+                "coverage_test_run"
+                if feature_enabled("coverage-resume", enabled_features(plan.handle.project_root))
+                else "coverage_aggregate"
+            ),
             required_suite_catalog_backed=True,
             no_waivers=self.args.no_waivers,
         )

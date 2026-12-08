@@ -1004,8 +1004,12 @@ def simulation_result(
     runtime_inputs: list[dict[str, object]] | None = None,
     diagnostics: tuple[str, ...] = (),
     trace_warnings: tuple[str, ...] = (),
+    grade: str | None = None,
 ) -> SimulationResult:
-    """Build the terminal simulation result for a completed run."""
+    """Build the terminal simulation result for a completed run.
+
+    *grade* is given only for a result without observations (a coverage merge).
+    """
     observations = _named_observations(request.work_item, observations)
     document = {
         "$schema": RESULT_SCHEMA,
@@ -1021,7 +1025,7 @@ def simulation_result(
         "bundle_verification": verification,
         "runtime_inputs": runtime_inputs or [],
         "observations": observations,
-        "grade": _result_grade(observations),
+        "grade": grade or _result_grade(observations),
         "diagnostics": _result_diagnostics(diagnostics, trace_warnings),
         "evidence": [*evidence, *request.store.pre_sim_references(request.attempt_directory)],
     }
