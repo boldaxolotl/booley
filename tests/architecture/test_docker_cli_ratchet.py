@@ -20,7 +20,7 @@ _SOURCE_ROOT = Path(__file__).parents[2] / "src" / "booley"
 _OWNERS = frozenset({"core/docker_cli.py", "docker/reaper.py"})
 _LABELS = tuple(value for name, value in vars(docker_cli).items() if name.endswith("_LABEL"))
 
-CEILINGS = {"inspect": 3, "fallback": 5, "label": 0}
+CEILINGS = {"inspect": 3, "fallback": 2, "label": 0}
 
 
 def _is_text(node: ast.AST, text: str) -> bool:

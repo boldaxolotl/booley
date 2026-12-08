@@ -1635,7 +1635,7 @@ def test_symlinked_booley_dir_is_refused_with_conversion_steps(
             str(entry),
             str(external.resolve()),
             "booley init",
-            "Versioned Booley Directory",
+            "Project repository",
             "recreate",
         ):
             assert expected in str(raised.value)

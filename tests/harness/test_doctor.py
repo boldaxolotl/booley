@@ -3819,7 +3819,7 @@ def test_concise_reporter_suppresses_only_pass_rendering(tmp_path, monkeypatch, 
         monkeypatch, lambda argv: "booley.flows.lint" in argv, returncode=3, stderr="boom"
     )
 
-    result = run_doctor(tmp_path, concise=True)
+    result = run_doctor(tmp_path, concise=True, skip_agent_checks=True)
 
     lines = colors.strip_ansi(capsys.readouterr().out).splitlines()
     # The counts table's "✓ passed" row always prints; only the pass message rows are hidden.
@@ -3828,7 +3828,10 @@ def test_concise_reporter_suppresses_only_pass_rendering(tmp_path, monkeypatch, 
     assert any(
         line.startswith("  !  ") and "fusesoc.worktree-core-shadow" in line for line in lines
     )
-    assert any(line.startswith("  ·  ") and " skipped - " in line for line in lines)
+    assert any(
+        line.startswith("  ·  ") and line.endswith(" skipped by --skip-agent-checks")
+        for line in lines
+    )
     assert "  ✗  lint dry-run [lint_fast] failed with exit 3" in lines
     [passed] = [line for line in lines if re.fullmatch(r"  ✓ passed +\d+", line)]
     assert int(passed.split()[-1]) == result.counts["pass"] > 0
