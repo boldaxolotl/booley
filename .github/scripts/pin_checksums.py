@@ -6,7 +6,7 @@ verifies, or the npm version
 bundled with Node. For every upgraded pin this script downloads exactly the
 artifact the build downloads for the new version and rewrites those paired
 values in ``Dockerfile.base``, ``Dockerfile.riscv``, the ``Tests`` and
-``Security scans`` workflows, the picorv32 demo contract and the agent CLI
+``Security scans`` workflows, the install-cargo-deny action, the picorv32 demo contract and the agent CLI
 manifest (the T3 Code sha256). Version-only copies are left to Renovate's depName
 rules; OpenROAD values are manual by decision.
 
@@ -149,6 +149,11 @@ _ACTIONLINT_URL = (
     r"(https://github\.com/rhysd/actionlint/releases/download/v([0-9][^/\s]*)"
     r"/actionlint_\2_linux_amd64\.tar\.gz)"
 )
+_CARGO_DENY = ".github/actions/install-cargo-deny/action.yml"
+_CARGO_DENY_URL = (
+    r"(https://github\.com/EmbarkStudios/cargo-deny/releases/download/([0-9][^/\s]*)"
+    r"/cargo-deny-\2-x86_64-unknown-linux-musl\.tar\.gz)"
+)
 _TRIVY_URL = (
     r"(https://github\.com/aquasecurity/trivy/releases/download/v([0-9][^/\s]*)"
     r"/trivy_\2_Linux-64bit\.tar\.gz)"
@@ -225,6 +230,17 @@ PINS: dict[str, Pin] = {
             Download(
                 LineValue(_WORKFLOW, _ACTIONLINT_URL, 1),
                 (LineValue(_WORKFLOW, r"^ +ACTIONLINT_SHA256: (\S+)$"),),
+            ),
+        ),
+        _GITHUB,
+    ),
+    "EmbarkStudios/cargo-deny": Pin(
+        "release",
+        LineValue(_CARGO_DENY, _CARGO_DENY_URL, 2),
+        (
+            Download(
+                LineValue(_CARGO_DENY, _CARGO_DENY_URL, 1),
+                (LineValue(_CARGO_DENY, r"^ +CARGO_DENY_SHA256: (\S+)$"),),
             ),
         ),
         _GITHUB,
