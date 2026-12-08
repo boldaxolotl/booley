@@ -14,9 +14,10 @@ the findings format and cleanup bookkeeping.
 - Booley: the candidate under test (set by the run skill; not pinned here).
 - Upstream RTL (outer repo): https://github.com/YosysHQ/picorv32 @
   `ef203c2b0a3fb793280f5114941416c425c5b461`.
-- Booley Directory: https://github.com/boldaxolotl/booley-prj-picorv32 @
-  `91daba2db4f265549bc52e5394c89817b20a1e84`, cloned as `.booley` inside the
-  upstream checkout (a Stealth, Versioned Booley Directory).
+- Demo project: https://github.com/boldaxolotl/booley-prj-picorv32 @
+  `5ba976cfc9355c28a5b42e53c4486f13bc220e44`. The demo README's Quick start
+  commits its `overlay/` (`.booley/` and the root `.core` files) on top of the
+  upstream checkout.
 - Host: Docker with at least 6 GB free, and both Claude Code and Codex logged
   in. Optional: Vivado on x86-64 Linux.
 - Docs: drive Booley from the candidate's `README.md`, `docs/user/`, `--help`, cheat sheets and
@@ -45,7 +46,7 @@ Try:
   nothing drifts.
 - `booley targets`, then every shipped Verilator sim, Verilator lint and
   physical synthesis (sv2v, Yosys, OpenROAD). Each passes with a fresh report,
-  and both repos stay clean.
+  and the checkout stays clean.
 Look for: undocumented steps, stale images or reports, wrong tool resolution.
 
 ### 2. mdd — Metric-Driven Development core (~70 min)
@@ -54,11 +55,11 @@ following
 [METRIC-DRIVEN-DEVELOPMENT.md](../../../docs/user/METRIC-DRIVEN-DEVELOPMENT.md).
 Try:
 - Declare: `booley cheat --metrics`, then compare its blocks with
-  `fixtures/metrics.toml`. Commit the fixture as `metrics.toml` in the Booley
-  Directory's own repository; `booley measure --validate` lists no error. On a
-  disposable copy, an unquoted dotted key, a relative bound and an unknown
-  metric each get one listed error, all at once, with a `write instead:` line
-  where the doc promises one.
+  `fixtures/metrics.toml`. Commit the fixture as `.booley/metrics.toml`;
+  `booley measure --validate` lists no error. On a disposable copy, an
+  unquoted dotted key, a relative bound and an unknown metric each get one
+  listed error, all at once, with a `write instead:` line where the doc
+  promises one.
 - Measure: in a new worktree commit a harmless change and run
   `booley measure`: exit 0, green header, the commit Measured. Run it again:
   the stored run prints and no Flow starts.
@@ -165,8 +166,8 @@ Grants, installations, images and Sessions untouched. Record the final pin state
 - Flow `--baseline` reuses a stored Measurement Run only once #3845 has
   landed. If it is still open on the candidate, a re-synthesized baseline is
   known, not a finding.
-- `booley measure` reads `metrics.toml` from the Booley Directory repository's
-  committed HEAD (Stealth Mode): commit it with `git -C .booley commit`.
+- `booley measure` reads `.booley/metrics.toml` from the committed HEAD:
+  commit it first.
 - The demo's README still describes a removed feature in its main event and
   ships its records; known, not a finding.
 - A regrant alone leaves the Session spec stale. Reissue it before any Doctor, FPGA or mount

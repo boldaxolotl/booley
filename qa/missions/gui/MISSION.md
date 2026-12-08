@@ -14,9 +14,9 @@ mission; to check one PR's GUI change, use `booley-gui-check` instead.
   installed in the QA Host and built into its Sandbox Image (runbook step 2).
 - Project: upstream picorv32 at the
   [picorv32 mission](../picorv32/MISSION.md)'s pin, with
-  https://github.com/boldaxolotl/booley-prj-picorv32 `main` at run start as
-  its Booley Directory (runbook step 3). Record the demo `main` SHA in
-  `log.md`.
+  the `overlay/` of https://github.com/boldaxolotl/booley-prj-picorv32
+  `main` at run start committed on top (runbook step 3). Record the demo
+  `main` SHA in `log.md`.
 - Procedure: the shared [T3 Code GUI QA runbook](../../shared/t3/RUNBOOK.md).
   It owns setup, pairing, interaction rules, oracles, evidence naming and
   cleanup; this mission names the steps and adds what to hunt. Read it before
@@ -105,8 +105,7 @@ CLI.
 Try:
 - From the host, write
   [`../picorv32/fixtures/metrics.toml`](../picorv32/fixtures/metrics.toml)
-  into `.booley/metrics.toml` and commit it in the Booley Directory's
-  repository.
+  into `.booley/metrics.toml` and commit it.
 - Start a Codex thread in a new worktree for `zbb` (DEVELOPER-CHILD), then
   send "Implement the design described in .booley/specs/zbb-design.md. Then
   give me a Measured Commit." Approve a `metrics.toml` change when asked.
