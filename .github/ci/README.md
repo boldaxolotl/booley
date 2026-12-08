@@ -411,9 +411,9 @@ Renovate updates the Trivy pin in its `ci-tooling` group, and
 `pin_checksums.py` rewrites the download's checksum.
 
 The `rust-advisories` job runs `cargo-deny check advisories` on both B-Wave
-lockfiles against `.github/ci/deny.toml`. A vulnerability, unmaintained,
-unsound, or yanked crate that the file does not ignore fails the run, as does a
-check that cannot finish. The job summary counts findings by kind and names no
+lockfiles against `.github/ci/deny.toml`. A vulnerability, or an unmaintained,
+unsound, or yanked crate, that the file does not ignore fails the run, as does
+a check that cannot finish. The job summary counts findings by kind and names no
 advisory or crate, because run pages are public. To see them, run the [local
 command](#rust-dependency-policy) with `advisories`. No merge waits for this
 job. Renovate updates the cargo-deny pin, in
@@ -436,8 +436,10 @@ Change the policy in `.github/ci/deny.toml`:
   `sources.allow-registry`, or a Git repository to `sources.allow-git`, with the
   reason in a comment.
 - **Advisory ignore:** add `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }` to
-  `advisories.ignore`. The file is public, so give public facts only. Report an
-  exploitable finding privately, as [SECURITY.md](../../SECURITY.md) describes.
+  `advisories.ignore`. For a yanked crate, which has no advisory ID, add
+  `{ crate = "name@version", reason = "..." }`. The file is public, so give
+  public facts only. Report an exploitable finding privately, as
+  [SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
 
 To run a check locally with cargo-deny installed, from the repository root:
 

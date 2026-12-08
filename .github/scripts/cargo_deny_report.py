@@ -40,8 +40,8 @@ class Run:
     index_failed: bool = False
     findings: Counter[str] = field(default_factory=Counter[str])
     """Error diagnostics by cargo-deny code."""
-    errors: list[str] = field(default_factory=list[str])
-    """The tool's own error log messages."""
+    errors: int = 0
+    """The tool's own error logs, counted only: their text can name a crate."""
 
 
 def _load(path: Path) -> Run:
@@ -53,7 +53,7 @@ def _load(path: Path) -> Run:
         if kind == "summary":
             run.finished = True
         elif kind == "log" and fields.get("level") == "ERROR":
-            run.errors.append(require_str_value(fields.get("message"), field="message"))
+            run.errors += 1
         elif kind == "diagnostic":
             code = require_str_value(fields.get("code"), field="code")
             run.index_failed |= code in _INDEX_FAILURES
@@ -88,7 +88,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     print(_summary(args.lockfile, run))
     if not run.finished or run.index_failed:
-        reasons = [*run.errors, *sorted(run.findings)]
+        reasons = sorted(run.findings)
+        if run.errors:
+            reasons.append(f"cargo-deny logged {run.errors} errors")
         if run.index_failed:
             reasons.append("the registry index failed to load")
         for reason in reasons or ["no summary record"]:

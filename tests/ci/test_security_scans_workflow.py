@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.time_budget import hang_guard_s
 
 _GITHUB = Path(__file__).parents[2] / ".github"
 
@@ -153,7 +154,7 @@ _SUMMARY = {"type": "summary", "fields": {"advisories": {}}}
 
 @pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
 @pytest.mark.parametrize(
-    ("records", "status", "expected"),
+    ("records", "tool_status", "status", "expected"),
     [
         pytest.param(
             [
@@ -163,20 +164,35 @@ _SUMMARY = {"type": "summary", "fields": {"advisories": {}}}
                 _SUMMARY,
             ],
             1,
+            1,
             ["2 findings", "| vulnerability | 1 |", "| yanked | 1 |"],
             id="findings",
         ),
-        pytest.param([_IGNORED, _SUMMARY], 0, ["No findings."], id="clean"),
+        pytest.param([_IGNORED, _SUMMARY], 0, 0, ["No findings."], id="clean"),
         pytest.param(
-            [{"type": "log", "fields": {"level": "ERROR", "message": "fetch failed"}}],
+            [{"type": "log", "fields": {"level": "ERROR", "message": "no synthetic"}}],
+            1,
             1,
             ["did not finish"],
             id="unfinished",
         ),
+        # cargo-deny only warns, and succeeds, when it cannot check for yanked crates.
+        pytest.param(
+            [_diagnostic("warning", "index-failure", "synthetic", None), _SUMMARY],
+            0,
+            1,
+            ["did not finish"],
+            id="index-failure",
+        ),
+        pytest.param([{"type": "synthetic"}], 0, 1, [], id="malformed"),
     ],
 )
 def test_advisories_step_fails_and_lists_only_non_ignored_findings(
-    records: list[dict[str, Any]], status: int, expected: list[str], tmp_path: Path
+    records: list[dict[str, Any]],
+    tool_status: int,
+    status: int,
+    expected: list[str],
+    tmp_path: Path,
 ) -> None:
     """The public summary and log carry counts by kind, never what was found."""
     jobs = _scans()["jobs"]
@@ -192,7 +208,7 @@ def test_advisories_step_fails_and_lists_only_non_ignored_findings(
     # Stands in for cargo-deny, which writes its JSON records to stderr.
     stub = tmp_path / "cargo-deny"
     stub.write_bytes(
-        f'#!/bin/sh\ncat "${{RUNNER_TEMP}}/records.jsonl" >&2\nexit {status}\n'.encode()
+        f'#!/bin/sh\ncat "${{RUNNER_TEMP}}/records.jsonl" >&2\nexit {tool_status}\n'.encode()
     )
     stub.chmod(0o755)
     summary = tmp_path / "summary.md"
@@ -212,7 +228,7 @@ def test_advisories_step_fails_and_lists_only_non_ignored_findings(
         env=env,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=hang_guard_s(),
         check=False,
     )
 

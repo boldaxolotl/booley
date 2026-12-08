@@ -5,7 +5,7 @@
 # .github/ci/README.md, "Rust dependency policy".
 
 [graph]
-# Every optional dependency is in the graph, not only the default features.
+# The checked workspace's own crates have all features on, not only the default.
 all-features = true
 
 [advisories]
@@ -13,7 +13,8 @@ all-features = true
 unmaintained = "all"
 unsound = "all"
 yanked = "deny"
-# Each entry: { id = "RUSTSEC-YYYY-NNNN", reason = "<public facts only>" }.
+# Each entry: { id = "RUSTSEC-YYYY-NNNN", reason = "<public facts only>" }, or
+# for a yanked crate { crate = "name@version", reason = "..." }.
 ignore = []
 
 [licenses]
