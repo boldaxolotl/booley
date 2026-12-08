@@ -34,10 +34,9 @@ class ResolvedFpgaRecipe:
     recipe_snapshot: dict[str, Any]
     recipe_fingerprint: str
     source_evidence: FlowSourceEvidence
-    # Folders Vivado resolves relative includes in; set only in Stealth
-    # Projects, where they widen the cache key (see cache.input_fingerprint).
+    # Folders Vivado resolves relative includes in; they widen the cache key
+    # (see cache.input_fingerprint).
     reachable_dirs: tuple[Path, ...] = ()
-    rtl_source_digest: str = ""
 
 
 def normalized_fpga_flow_options(flow_options: Mapping[str, Any]) -> dict[str, Any]:

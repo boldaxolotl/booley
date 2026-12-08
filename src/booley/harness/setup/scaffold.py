@@ -62,22 +62,9 @@ LINT_EDA_TOOLS = ("verilator", "verible")
 
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
 
-# The ``description:`` texts only the scaffold authors. Doctor recognises a
-# scaffold-authored core by these (shared, so renderer and recognizer cannot
-# drift), never by path or name.
+# The ``description:`` texts of the scaffold's cores.
 _DESIGN_DESCRIPTION = "{name} starter IP (scaffolded by booley init --scaffold)"
 _SELFTEST_DESCRIPTION = "Doctor-only fail-path fixture for {name}"
-_SCAFFOLD_DESCRIPTIONS = tuple(
-    re.compile(re.escape(template).replace(re.escape("{name}"), "[a-z][a-z0-9_]*") + r"\Z")
-    for template in (_DESIGN_DESCRIPTION, _SELFTEST_DESCRIPTION)
-)
-
-
-def is_scaffold_core_description(description: object) -> bool:
-    """True when *description* is exactly one of the texts the scaffold renders."""
-    return isinstance(description, str) and any(
-        pattern.match(description) for pattern in _SCAFFOLD_DESCRIPTIONS
-    )
 
 
 @dataclass(frozen=True)
@@ -301,10 +288,9 @@ _RTL_SUFFIXES = {".sv", ".svh", ".v", ".vh", ".vhd", ".vhdl"}
 def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
     """Design files that make the repo a *porting* job, not a scaffold target.
 
-    Hidden trees (``.git/``, ``.booley/`` worktrees, editor state) are
-    skipped — except ``.booley/cores/``, whose stealth ``.core`` files
-    are real design description (ADR 0036). Linked worktrees under the
-    Booley Directory are skipped even when that directory is not hidden.
+    Hidden trees (``.git/``, ``.booley/``, editor state) are skipped. Linked
+    worktrees under the Booley Directory are skipped even when that directory
+    is not hidden.
     """
     found: list[Path] = []
     base = Path(os.path.normpath(root.absolute()))
@@ -313,9 +299,7 @@ def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
         rel = path.relative_to(base)
         if path.is_relative_to(booley_dir) and in_linked_worktree(path.relative_to(booley_dir)):
             continue
-        hidden = any(part.startswith(".") for part in rel.parts[:-1])
-        stealth_core = rel.parts[:2] == (".booley", "cores") and path.suffix == ".core"
-        if hidden and not stealth_core:
+        if any(part.startswith(".") for part in rel.parts[:-1]):
             continue
         if not path.is_file() or rel.name.startswith("."):
             continue
