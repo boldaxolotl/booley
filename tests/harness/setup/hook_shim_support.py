@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from booley.harness.setup.project_git_hook_bundle import BUNDLE_NAME, build_project_git_hook_bundle
+from booley.harness.setup.project_git_hook_reconcile import BUNDLE_NAME
 
 SHIMS = Path(__file__).parent / "data" / "project-git-hook-shims"
 
@@ -25,11 +25,15 @@ def write_hook(path: Path, content: bytes) -> None:
 
 
 def install_old_hooks(root: Path, *, hooks_dir: Path | None = None) -> Path:
-    """Install both shims and a working bundle in *root*; return the hooks directory."""
+    """Install both shims in *root*; return the hooks directory.
+
+    The bundle is a stand-in script that exits 0, so a shim that finds it lets a push
+    through and a shim that does not refuses the push.
+    """
     hooks = hooks_dir or root / ".git" / "hooks"
     for name in ("commit-msg", "pre-push"):
         write_hook(hooks / name, shim(name))
     bundle = root / ".booley" / ".managed" / BUNDLE_NAME
     bundle.parent.mkdir(parents=True, exist_ok=True)
-    bundle.write_bytes(build_project_git_hook_bundle().content)
+    bundle.write_bytes(b"raise SystemExit(0)\n")
     return hooks

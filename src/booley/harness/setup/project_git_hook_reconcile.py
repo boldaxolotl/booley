@@ -8,6 +8,7 @@ repositories, so nothing in it changes.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shlex
@@ -20,26 +21,52 @@ from booley.audit import project_schema
 from booley.core.booley_dir import BooleyPaths
 from booley.core.config_paths import resolve_toml
 from booley.harness.setup.common import InitContext, current, err, ok, skip, warn
-from booley.harness.setup.project_git_hook_bundle import (
-    _SOURCE_INVENTORY,
-    BUNDLE_NAME,
-    _normalized_source,
-    _source_package_root,
-)
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.sandbox_apply import shell_command
 
 HOOK_NAMES = ("commit-msg", "pre-push")
+BUNDLE_NAME = "project-git-hooks.pyz"
 
-_LEGACY_MANAGED_HOOKS = (
-    "boundary.py",
-    "checkout_role.py",
-    "run_command.py",
-    "commit_msg_utils.py",
-    "validate_commit_msg.py",
-    "commit_msg_hook.py",
-    "pre_push_hook.py",
-)
+# LF-normalized SHA-256 of every file v0.2.0 through v0.2.15 copied into the Booley
+# Directory's hooks/.
+_LEGACY_MANAGED_HOOKS: dict[str, frozenset[str]] = {
+    "boundary.py": frozenset({"1688d3a8e7540ad8afafc2e85ea80631590f5f58acb12a04da758dd85d24ef54"}),
+    "checkout_role.py": frozenset(
+        {
+            "32ac9f4d78c55c4968bb2b3bfe8263ccb107f47b57ac1704dc329c2e6b7577c3",
+            "7eabe42468584cc339e2f53868598ebe6c623e17fca1f8ead29fc5c57fd4e0dc",
+        }
+    ),
+    "run_command.py": frozenset(
+        {"e36d6bcdeb392b5737f10fb5b01af477a6339a03b6496c16af3c90051bf03985"}
+    ),
+    "commit_msg_utils.py": frozenset(
+        {
+            "4f46e0ed24ecd0156c5b3ea11342662525408cf91a4532361764c284fc47488a",
+            "fdeb83f64d539e961f76672a8051fa44be78b86942a57e8aa8f098e49f6ccca0",
+        }
+    ),
+    "validate_commit_msg.py": frozenset(
+        {
+            "2c412f28f1402461f9c85d48d1f3d624fd8b1377bd7be3650793f41ed38e589e",
+            "dcc088eecae90a2c02263d54006d6c56c46487dfb771326b2b426553a290f06e",
+        }
+    ),
+    "commit_msg_hook.py": frozenset(
+        {
+            "cfbfe248cc5539a24e11487f4c2ba98ca39dc08707d2fbf39a160e6817767803",
+            "ee2746ddc92d3d9276d9dbd211b6db65bc2f605ffb8e1050577f28b038384f73",
+        }
+    ),
+    "pre_push_hook.py": frozenset(
+        {
+            "81fedffab9dd9013f5d4b3e43659f461bc5f2f35d5049fae7dad59941e033a38",
+            "a753d096aa9e3d7160cb3ef641e750021d08fe4ac735a6e273264f42b7ca25bf",
+            "d945334f4f6d6cdd5032400f13afef0ea5f2cac0fee79dd57e9f97630b92419a",
+            "eebce18f841ec141b6b631814511204745b2fb8061a2bea3b9992740ff6daf4e",
+        }
+    ),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,11 +176,6 @@ def _build_pre_push_hook_body(project_root: Path, bundle_path: Path) -> str:
     )
 
 
-def _canonical_source(name: str) -> bytes:
-    """Return Booley's LF-normalized copy of one retired hook file."""
-    return _normalized_source(_source_package_root() / dict(_SOURCE_INVENTORY)[name])
-
-
 def _managed_bytecode(cache_dir: Path) -> list[Path]:
     """Return only bytecode for the seven retired source module names."""
     if not cache_dir.is_dir():
@@ -176,7 +198,7 @@ def _legacy_action(path: Path) -> _Action | None:
     if not stat.S_ISREG(mode):
         return _Action("keep", path, f"preserve unrecognized legacy path {path.name}")
     data = path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-    if data == _canonical_source(path.name):
+    if hashlib.sha256(data).hexdigest() in _LEGACY_MANAGED_HOOKS[path.name]:
         return _Action("remove", path, f"remove legacy {path.name}")
     if not os.path.lexists(backup):
         return _Action("rename", path, f"rename divergent {path.name} to {backup.name}")

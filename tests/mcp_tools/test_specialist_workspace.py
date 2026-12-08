@@ -247,7 +247,6 @@ def test_reviewer_invokes_agent_in_snapshot(
 
 
 def test_snapshot_omits_ignored_managed_bundle_and_retains_authored_inputs(tmp_path):
-    from booley.harness.setup.project_git_hook_bundle import build_project_git_hook_bundle
     from booley.runtime.project_gitignore import PROJECT_GITIGNORE
 
     repo = _repo(tmp_path)
@@ -258,7 +257,7 @@ def test_snapshot_omits_ignored_managed_bundle_and_retains_authored_inputs(tmp_p
     (data / "hooks/check.py").write_text("# authored lifecycle hook\n")
     bundle = data / ".managed/project-git-hooks.pyz"
     bundle.parent.mkdir()
-    bundle.write_bytes(build_project_git_hook_bundle().content)
+    bundle.write_bytes(b"left by an older version\n")
     run_bounded_child(
         [
             "git",

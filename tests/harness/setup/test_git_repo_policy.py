@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import io
 import os
 import subprocess
-import zipfile
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -42,8 +40,7 @@ from booley.harness.setup.line_endings import LineEndingActionResult as ActionRe
 from booley.harness.setup.line_endings import LineEndingActionState as ActionState
 from booley.harness.setup.line_endings import LineEndingObservation as Observation
 from booley.harness.setup.line_endings import LineEndingObservationCode as ObservationCode
-from booley.harness.setup.project_git_hook_bundle import BUNDLE_NAME, build_project_git_hook_bundle
-from booley.harness.setup.project_git_hook_reconcile import step_project_git_hooks
+from booley.harness.setup.project_git_hook_reconcile import BUNDLE_NAME, step_project_git_hooks
 from booley.runtime.init_plan import InitPlan
 from booley.runtime.sandbox_apply import shell_command
 from tests.conftest import symlink_or_skip
@@ -273,27 +270,12 @@ def test_rollback_failure_is_reported(
     assert f"rollback {tmp_path}: rollback failed" in capsys.readouterr().out
 
 
-# File names older releases vendored into the Booley Directory's `hooks/`; the migration
-# step removes or backs them up.
-LEGACY_HOOKS = (
-    "boundary.py",
-    "checkout_role.py",
-    "run_command.py",
-    "commit_msg_utils.py",
-    "validate_commit_msg.py",
-    "commit_msg_hook.py",
-    "pre_push_hook.py",
+# The exact checkout_role.py that v0.2.15 copied into the Booley Directory's `hooks/`.
+_RELEASED_CHECKOUT_ROLE = (
+    (Path(__file__).parent / "data" / "legacy-hooks" / "checkout_role.py.v0.2.15")
+    .read_bytes()
+    .replace(b"\r\n", b"\n")
 )
-
-
-def _bundle_sources() -> dict[str, bytes]:
-    """Return the canonical bytes of every hook source the bundle ships, by file name."""
-    with zipfile.ZipFile(io.BytesIO(build_project_git_hook_bundle().content)) as archive:
-        return {
-            name: archive.read(name)
-            for name in archive.namelist()
-            if name.endswith(".py") and name != "__main__.py"
-        }
 
 
 def _tree_snapshot(root: Path) -> dict[Path, tuple[bytes | None, int]]:
@@ -352,11 +334,10 @@ class TestProjectGitHookMigration:
 
     def test_check_only_lists_every_pending_action_without_writing(self, tmp_path: Path) -> None:
         hooks = self._seed(
-            tmp_path,
-            {"boundary.py": _bundle_sources()["boundary.py"], "run_command.py": b"edit\n"},
+            tmp_path, {"checkout_role.py": _RELEASED_CHECKOUT_ROLE, "run_command.py": b"edit\n"}
         )
         (hooks / "__pycache__").mkdir()
-        (hooks / "__pycache__" / "boundary.cpython-314.pyc").write_bytes(b"managed")
+        (hooks / "__pycache__" / "checkout_role.cpython-314.pyc").write_bytes(b"managed")
         git_hooks = install_old_hooks(tmp_path)
         write_hook(git_hooks / "commit-msg.pre-booley", b"#!/bin/sh\nexit 0\n")
         before = _tree_snapshot(tmp_path)
@@ -369,41 +350,39 @@ class TestProjectGitHookMigration:
             "replace Booley's commit-msg shim with your commit-msg.pre-booley",
             "remove Booley's pre-push shim",
             "remove project-git-hooks.pyz",
-            "remove legacy boundary.py",
+            "remove legacy checkout_role.py",
             "rename divergent run_command.py to run_command.py.pre-booley",
-            "remove managed bytecode boundary.cpython-314.pyc",
+            "remove managed bytecode checkout_role.cpython-314.pyc",
             "remove empty hooks/__pycache__",
         ]
         assert _tree_snapshot(tmp_path) == before
 
     def test_crlf_only_legacy_sources_are_not_backed_up(self, tmp_path: Path) -> None:
-        hooks = self._seed(
-            tmp_path,
-            {name: _bundle_sources()[name].replace(b"\n", b"\r\n") for name in LEGACY_HOOKS},
-        )
+        crlf = _RELEASED_CHECKOUT_ROLE.replace(b"\n", b"\r\n")
+        hooks = self._seed(tmp_path, {"checkout_role.py": crlf})
         (hooks / "__pycache__").mkdir()
-        (hooks / "__pycache__" / "boundary.cpython-314.pyc").write_bytes(b"managed")
+        (hooks / "__pycache__" / "checkout_role.cpython-314.pyc").write_bytes(b"managed")
 
         step_project_git_hooks(_ctx(tmp_path))
 
         assert not list(hooks.glob("*.pre-booley*"))
-        assert not any((hooks / name).exists() for name in LEGACY_HOOKS)
+        assert not (hooks / "checkout_role.py").exists()
         assert not (hooks / "__pycache__").exists()
 
     def test_legacy_sources_and_managed_bytecode_are_removed(self, tmp_path: Path) -> None:
-        sources = _bundle_sources()
-        hooks = self._seed(tmp_path, {**sources, "post-setup.sh": b"#!/bin/sh\n"})
+        files = {"checkout_role.py": _RELEASED_CHECKOUT_ROLE, "post-setup.sh": b"#!/bin/sh\n"}
+        hooks = self._seed(tmp_path, files)
         cache = hooks / "__pycache__"
         cache.mkdir()
-        (cache / "boundary.cpython-314.pyc").write_bytes(b"managed")
+        (cache / "checkout_role.cpython-314.pyc").write_bytes(b"managed")
         (cache / "booley_commit_policy.cpython-314.pyc").write_bytes(b"foreign")
 
         step_project_git_hooks(_ctx(tmp_path))
 
-        assert not any((hooks / name).exists() for name in LEGACY_HOOKS)
-        assert all((hooks / name).is_file() for name in set(sources) - set(LEGACY_HOOKS))
+        assert not (hooks / "checkout_role.py").exists()
+        assert not (hooks / "checkout_role.py.pre-booley").exists()
         assert (hooks / "post-setup.sh").is_file()
-        assert not (cache / "boundary.cpython-314.pyc").exists()
+        assert not (cache / "checkout_role.cpython-314.pyc").exists()
         assert (cache / "booley_commit_policy.cpython-314.pyc").is_file()
 
     def test_divergent_legacy_source_is_renamed_to_pre_booley(
@@ -431,15 +410,15 @@ class TestProjectGitHookMigration:
     @pytest.mark.skipif(os.name == "nt", reason="symlink privileges are unavailable on CI")
     def test_non_regular_legacy_paths_are_preserved(self, tmp_path: Path, capsys) -> None:
         hooks = self._seed(tmp_path, {})
-        (tmp_path / "boundary-copy.py").write_bytes(_bundle_sources()["boundary.py"])
-        (hooks / "boundary.py").symlink_to(tmp_path / "boundary-copy.py")
-        (hooks / "checkout_role.py").mkdir()
+        (tmp_path / "role-copy.py").write_bytes(_RELEASED_CHECKOUT_ROLE)
+        (hooks / "checkout_role.py").symlink_to(tmp_path / "role-copy.py")
+        (hooks / "boundary.py").mkdir()
         (hooks / "run_command.py").symlink_to(tmp_path / "missing.py")
 
         step_project_git_hooks(_ctx(tmp_path))
 
-        assert (hooks / "boundary.py").is_symlink()
-        assert (hooks / "checkout_role.py").is_dir()
+        assert (hooks / "checkout_role.py").is_symlink()
+        assert (hooks / "boundary.py").is_dir()
         assert (hooks / "run_command.py").is_symlink()
         out = capsys.readouterr().out
         for name in ("boundary.py", "checkout_role.py", "run_command.py"):
