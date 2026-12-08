@@ -239,9 +239,10 @@ Try:
 - `session refresh` after a permitted change gives a new immutable identity; an injected
   replacement failure names the failing step and what is still running, and
   rerunning `session refresh` converges.
-- Running the issued Sandbox spec's `initializeCommand` (`booley session
-  prepare --project <root>`) on the host exits 2 with a refusal naming
-  `booley session up`; no container, network or relay is created.
+- Running `booley session prepare --project <root>` on the host, the hook a
+  `devcontainer.json` from an earlier release still names, exits 2 with a
+  refusal naming `booley session up`; no container, network or relay is
+  created.
 - Dev Containers container refusal and removal
   ([fixtures/legacy-client/README.md](fixtures/legacy-client/README.md)): when
   a container labeled as created by Dev Containers exists for the Project,

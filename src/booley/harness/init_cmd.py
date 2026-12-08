@@ -29,7 +29,7 @@ contiguous; identity lives in the ``record`` key, not the number.
     - Project sandbox image (bakes repo Python deps) — ADR 0018
     - Git hooks: retired Project hooks, worktree prune guard,
       line endings, guidance links
-    - Sandbox: untracked devcontainer + egress/reaper objects — ADR 0018
+    - Sandbox: issued Sandbox spec + egress/reaper objects — ADR 0018
     - Post-setup advisories
 
 Historical steps, since handled by ``pip install`` or eliminated: venv
@@ -153,7 +153,7 @@ from booley.runtime.project_gitignore import (
     PROJECT_GITIGNORE_PATTERNS,
     missing_gitignore_patterns,
 )
-from booley.runtime.session import RuntimeSpecError, devcontainer_tracked
+from booley.runtime.session import RuntimeSpecError
 
 # ---------------------------------------------------------------------------
 # Layout constants
@@ -1078,11 +1078,6 @@ def _sandbox_precondition_failed(
     *,
     init_will_create_booley_dir: bool = False,
 ) -> bool:
-    if devcontainer_tracked(ctx.project_root):
-        err(".devcontainer/ is tracked by git — refusing to clobber it")
-        info("  the Sandbox is unavailable for this repo until it is removed")
-        ctx.record("interactive", "err", "tracked .devcontainer")
-        return True
     if _init_owned_booley_dir_missing(
         ctx, init_will_create_booley_dir=init_will_create_booley_dir
     ):
@@ -1157,7 +1152,7 @@ def _step_sandbox(
     runtime_image_id: str | None = None,
     init_will_create_booley_dir: bool = False,
 ) -> None:
-    """Seed the untracked devcontainer spec + long-lived Docker objects (ADR 0018)."""
+    """Issue the Sandbox spec and ensure the long-lived Docker objects (ADR 0018)."""
     ctx.step_banner("Sandbox")
     if _sandbox_precondition_failed(
         ctx, nangate_pdk_root, init_will_create_booley_dir=init_will_create_booley_dir
@@ -1807,12 +1802,12 @@ def _reject_seed_external_booley_dir(ctx: InitContext) -> bool:
 
 
 def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
-    """Seed only the Sandbox devcontainer for this folder/worktree.
+    """Seed only the Sandbox for this folder/worktree.
 
     Used for each worktree: the long-lived
     Docker objects are global (re-ensured idempotently here), but each session
-    folder needs its own untracked ``.devcontainer/`` and exclude entry, since a
-    folder without the seeded config has no Sandbox spec.
+    folder needs its own issued record, since a folder without one has no
+    Sandbox spec.
     """
     observed = _step_image_lifecycle(ctx, intent=ImageLifecycleIntent.CHECK)
     if observed is None or observed.status is ImageLifecycleStatus.STALE:

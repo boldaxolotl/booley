@@ -55,7 +55,7 @@ from tests.session_issuance_support import issue_project, rewrite_stamp, sandbox
 
 issued = issuance_fixtures.issued
 docker = issuance_fixtures.docker
-trusted_validator = issuance_fixtures.trusted_validator
+docker_on_path = issuance_fixtures.docker_on_path
 issuable_project = issuance_fixtures.issuable_project
 
 OLD_IMAGE = "sha256:old"
@@ -481,7 +481,7 @@ def _reissue_with(project: Path) -> Callable:
 def test_start_failure_keeps_reissued_spec_for_session_up(
     project_local_booley_dir, issued, host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, spec, _path, stamp = issued
+    project, spec, stamp = issued
     assert {"customizations", "postAttachCommand"}.isdisjoint(spec)
     host.project = project
     runtime_spec.invalidate_project(str(project))  # the previous stamp is gone
@@ -528,7 +528,7 @@ def test_interruption_after_reissue_keeps_old_sandbox_then_rerun_replaces(host: 
 def test_missing_or_withdrawn_stamp_refreshes(
     project_local_booley_dir, issued, host: _Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, _spec, _path, stamp = issued
+    project, _spec, stamp = issued
     host.project = project
     host.run_old_sandbox()
     root = str(project.resolve())
@@ -789,8 +789,7 @@ def test_image_gc_deferral_does_not_block_completed_refresh(
 
 
 @pytest.mark.parametrize(
-    ("layout", "excluded"),
-    [("plain", ["/.devcontainer", "/.claude"]), ("stealth", ["/.devcontainer", "/.claude"])],
+    ("layout", "excluded"), [("plain", ["/.claude"]), ("stealth", ["/.claude"])]
 )
 def test_finalization_reconciles_git_excludes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, excluded: list[str]
@@ -813,7 +812,7 @@ def test_finalization_reconciles_git_excludes(
 def test_refresh_prepares_spec_in_host_egress_mode(project_local_booley_dir, issued) -> None:
     from booley.config.host_config import host_config_path
 
-    project, _spec, _path, stamp = issued
+    project, _spec, stamp = issued
     host_config_path().parent.mkdir(parents=True, exist_ok=True)
     host_config_path().write_text('[sandbox]\negress = "unproxied"\n', encoding="utf-8")
     # Private seam: the prepared spec reaches Docker only through a full refresh, which
@@ -884,8 +883,8 @@ def _setup_licensed_v5_project(project: Path, docker: FakeDocker):
     docker.images[flexnet_docker.RELAY_IMAGE] = issuance_fixtures._RELAY_ID
     docker.networks[dc.EGRESS_NETWORK] = {}
     eda_grant_support.add_grant(project, "vivado", license_profile="site")
-    _, spec_path, stamp = issue_project(project)
-    v5_digest = hashlib.sha256(spec_path.read_bytes()).hexdigest()
+    spec, stamp = issue_project(project)
+    v5_digest = hashlib.sha256(dc.write_devcontainer(project, spec).read_bytes()).hexdigest()
     assert v5_digest != stamp.spec_sha256
     rewrite_stamp(project, _to_v5_stamp(v5_digest))
     canonical, relay = sr.session_container_name(project), license_relay.resources(project)
@@ -944,13 +943,14 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
         b'[sandbox]\nimage = "own:1"\n'
     )
     docker.images["own:1"] = sandbox_image("sha256:own1")
-    _, ext_spec_path, ext_v6 = issue_project(project)
-    rewrite_stamp(project, _to_v5_stamp(hashlib.sha256(ext_spec_path.read_bytes()).hexdigest()))
+    ext_spec = issue_project(project)[0]
+    ext_v5 = dc.write_devcontainer(project, ext_spec).read_bytes()
+    rewrite_stamp(project, _to_v5_stamp(hashlib.sha256(ext_v5).hexdigest()))
     with pytest.raises(sr.SessionError) as caught:
         sr.up(project)
     assert (EXTERNAL + HEADLESS_RESEED) in str(caught.value)
     sr.down(project)
-    ext_v6 = issue_project(project)[2]
+    ext_v6 = issue_project(project)[1]
     sr.up(project)
     _assert_live_relay(docker, relay, ext_v6)
     raw_ext = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import functools
 import json
-import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -19,7 +18,7 @@ from tests import eda_grant_support
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import install_trusted_validator, rewrite_stamp, sandbox_image
+from tests.session_issuance_support import rewrite_stamp, sandbox_image
 from tests.subprocess_budget import run_bounded_child
 
 from booley.audit.diagnostic_results import DiagnosticFinding
@@ -69,7 +68,6 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         login = auth_token.subscription_creds_path(app)
         login.parent.mkdir(parents=True, exist_ok=True)
         login.write_text(json.dumps(body), encoding="utf-8")
-    validator = install_trusted_validator(tmp_path, monkeypatch)
     # The image's Booley Directory layout probe reports the plain directory form.
     docker = install_fake_docker(
         tmp_path / "docker-bin",
@@ -78,7 +76,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         images={image: sandbox_image(image) for image in (_IMAGE_A, _IMAGE_B)}
         | {flexnet_docker.RELAY_IMAGE: "sha256:" + "d" * 64},
     )
-    monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
+    monkeypatch.setenv("PATH", str(docker.path.parent))
     place(monkeypatch, RuntimeLocation.HOST)
     # No Sandbox is running (the one lookup the remedy chain and the active-Sandbox
     # inspection share).
@@ -119,8 +117,8 @@ def _seed(
     memory: str = "",
     extra_toml: str = "",
     force: bool = True,
-) -> dict:
-    """Seed the spec the way full init and ``--seed`` do; return it as written."""
+) -> SandboxSpec:
+    """Seed the spec the way full init and ``--seed`` do; return it as issued."""
     auth_line = "" if auth is None else f'auth = "{auth}"\n'
     toml = "" if app == dc.APP_NONE else f'[agent]\nprovider = "{app}"\n{auth_line}'
     if memory:
@@ -134,14 +132,17 @@ def _seed(
         agent_app=app,
         runtime_image_id=image_id,
     )
-    return _read(root)
+    return runtime_spec.load_issued_record(root).spec
 
 
-def _read(root: Path) -> dict:
-    return json.loads(dc.devcontainer_path(root).read_text(encoding="utf-8"))
+def _built_spec(root: Path, app: str) -> dict:
+    """The ``devcontainer.json`` form of the spec `_seed` issued, as a user would write it."""
+    request = runtime_spec.IssuanceRequest(root, _IMAGE_A, agent_app=app)
+    return runtime_spec.preview_issuance(request).spec
 
 
 def _write(root: Path, spec: dict) -> None:
+    dc.devcontainer_path(root).parent.mkdir(exist_ok=True)
     dc.devcontainer_path(root).write_text(json.dumps(spec, indent=2) + "\n", encoding="utf-8")
 
 
@@ -201,9 +202,9 @@ def _assert_fresh_spec_has_no_drift(
     project: Path, monkeypatch: pytest.MonkeyPatch, app: str, egress: str
 ) -> None:
     seeded = _seed(project, app, egress=egress)
-    assert seeded["remoteEnv"]["BOOLEY_AGENT_APP"] == app
+    assert seeded.agent_app == app
     # The host egress mode really reached the spec, so both modes are exercised.
-    assert (seeded["containerEnv"].get("BOOLEY_EGRESS") == "unproxied") == (egress == "unproxied")
+    assert (seeded.env.get("BOOLEY_EGRESS") == "unproxied") == (egress == "unproxied")
     rebuilds: list[str | None] = []
     rebuild = _host(project)
 
@@ -217,26 +218,13 @@ def _assert_fresh_spec_has_no_drift(
     assert [(f.severity.value, f.message) for f in findings] == [("pass", _MATCHES)]
 
 
-@pytest.mark.parametrize(
-    "change", ["devcontainer-json-removed", "devcontainer-json-unreadable", "stored-spec-edited"]
-)
-def test_host_drift_reads_the_issued_spec(
-    project: Path, monkeypatch: pytest.MonkeyPatch, change: str
-) -> None:
+def test_host_drift_reads_the_issued_spec(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _seed(project, dc.APP_CLAUDE)
-    if change == "devcontainer-json-removed":
-        dc.devcontainer_path(project).unlink()
-    elif change == "devcontainer-json-unreadable":
-        dc.devcontainer_path(project).write_bytes(b"\xff\xfe")
-    else:
-        _edit_issued(project, lambda spec: spec.update(memory="1g"))
+    _edit_issued(project, lambda spec: spec.update(memory="1g"))
 
     findings = _inspect(project, monkeypatch, expected_spec=_host(project))
 
-    if change == "stored-spec-edited":
-        assert '-memory: "1g"' in _drift(findings).message
-        return
-    assert [(f.severity.value, f.message) for f in findings] == [("pass", _MATCHES)]
+    assert '-memory: "1g"' in _drift(findings).message
 
 
 def _forbidden_rebuild(_image: str | None) -> SandboxSpec:
@@ -316,13 +304,8 @@ def _assert_seeded_swap_limit(
     seeded = _seed(project, dc.APP_NONE, memory="12g")
 
     assert images[:1] == [_IMAGE_A]
-    args = seeded["runArgs"]
-    assert args[args.index("--memory") + 1 : args.index("--memory") + 4] == [
-        "12g",
-        "--memory-swap",
-        expected,
-    ]
-    argv = session_argv.docker_run_argv(seeded, tmp_path, "sandbox")
+    assert (seeded.memory, seeded.memory_swap) == ("12g", expected)
+    argv = session_argv.docker_run_argv_from_spec(seeded, "sandbox")
     assert argv[argv.index("--memory-swap") + 1] == expected
     findings = _inspect(project, monkeypatch, expected_spec=_host(project))
     assert [f.severity.value for f in findings] == ["pass"]
@@ -343,7 +326,7 @@ def test_spec_issued_without_swap_limit_is_drift(
     with monkeypatch.context() as old_booley:
         old_booley.setattr(runtime_spec, "memory_swap_limit", lambda *_args: "")
         issued = _seed(project, dc.APP_NONE, memory="12g")
-    assert "--memory-swap" not in issued["runArgs"]
+    assert not issued.memory_swap
     assert runtime_spec.validate_issued(project)
 
     finding = _drift(_inspect(project, monkeypatch, expected_spec=_host(project)))
@@ -371,7 +354,7 @@ def test_spec_differing_only_in_image_pin_has_no_drift(
 ) -> None:
     # Seeded under image A; the project's image reference now resolves to B.
     seeded = _seed(project, dc.APP_CLAUDE, image_id=_IMAGE_A)
-    assert seeded["image"] == _IMAGE_A
+    assert seeded.image == _IMAGE_A
     assert runtime_spec._resolve_image_id("booley-sandbox") == _IMAGE_B
     pins: list[str | None] = []
     rebuild = _host(project)
@@ -561,13 +544,13 @@ def test_retired_auth_skips_the_drift_check_with_a_note(
 def test_hand_written_spec_is_not_compared(
     project: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    spec = _seed(project, dc.APP_CLAUDE)
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto" if case == "auto" else "claude"
-    spec["name"] = "drifted"
-    _write(project, spec)
+    _seed(project, dc.APP_CLAUDE)
+    if case != "missing-spec":
+        spec = _built_spec(project, dc.APP_CLAUDE)
+        spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto" if case == "auto" else "claude"
+        spec["name"] = "drifted"
+        _write(project, spec)
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
-    if case == "missing-spec":
-        dc.devcontainer_path(project).unlink()
 
     findings = _inspect(project, monkeypatch, expected_spec=_forbidden_rebuild)
 
@@ -599,6 +582,7 @@ def test_inconclusive_image_comparison_names_host_doctor_only_off_a_hand_written
 ) -> None:
     _seed(project, dc.APP_NONE)
     if hand_written:
+        _write(project, _built_spec(project, dc.APP_NONE))
         place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     monkeypatch.setattr(
         image_inspection,
@@ -616,7 +600,8 @@ def test_inconclusive_image_comparison_names_host_doctor_only_off_a_hand_written
 def test_hand_written_sandbox_keeps_compatibility_checks(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    spec = _seed(project, dc.APP_CLAUDE)
+    _seed(project, dc.APP_CLAUDE)
+    spec = _built_spec(project, dc.APP_CLAUDE)
     spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto"
     _write(project, spec)
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)

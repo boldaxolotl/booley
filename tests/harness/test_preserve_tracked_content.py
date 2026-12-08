@@ -64,7 +64,7 @@ def test_refresh_creates_missing_files_once(root: Path) -> None:
     assert ("interactive_files", "ok") in _statuses(root)
 
     assert (root / ".booley" / ".gitignore").is_file()
-    assert "/.devcontainer" in (root / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert "/.claude" in (root / ".git" / "info" / "exclude").read_text(encoding="utf-8")
     assert "interactive_files" not in {name for name, _status in _statuses(root)}
 
 
@@ -76,7 +76,7 @@ def test_refresh_records_sandbox_file_problems(
     # An unwritable exclude file would stop the core-projection step first, and file modes
     # do not refuse writes on every host: refuse only the Sandbox exclusions' write.
     def refuse_sandbox_exclusions(target: Path, data: bytes) -> None:
-        if b"/.devcontainer" in data:
+        if b"/.claude" in data:
             raise PermissionError(f"cannot write {target.name}")
         write(target, data)
 

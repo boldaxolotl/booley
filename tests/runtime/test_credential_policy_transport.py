@@ -106,8 +106,7 @@ def _issued_transport_spec(root, image, app, policy, monkeypatch):
     ask = session_issuance.IssuanceRequest(project, image_id, agent_app=app)
     outcome = session_issuance.issue(ask)
     assert session_issuance.preview_issuance(ask).issued == outcome.issuance
-    document = session_issuance.devcontainer_path(project)
-    return project, json.loads(document.read_text(encoding="utf-8"))
+    return project, session_issuance.preview_issuance(ask).spec
 
 
 def _probe_spec(spec, root):

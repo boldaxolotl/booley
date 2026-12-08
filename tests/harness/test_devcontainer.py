@@ -89,6 +89,15 @@ class TestBuildSpec:
         error = capsys.readouterr().err
         assert result == 2 and "booley session up" in error, "the hook must refuse"
 
+    @pytest.mark.parametrize(
+        ("options", "source"),
+        [
+            # The default is the co-located single-variable form: the Dev Containers CLI
+            # mis-parses nested defaults. User docs and the CI demo scripts name the literals.
+            ({}, "${localWorkspaceFolder}/.booley"),
+            ({"booley_dir_source": "/host/proj/.booley"}, "/host/proj/.booley"),
+        ],
+    )
     def test_booley_dir_mounts_at_booley(self, options, source):
         spec = build_spec(dc.APP_NONE, **options)
         assert spec["mounts"][0] == f"source={source},target=/booley,type=bind"

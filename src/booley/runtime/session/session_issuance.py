@@ -8,11 +8,7 @@ import json
 import os
 import posixpath
 import re
-import shutil
 import stat
-import subprocess
-import sys
-import sysconfig
 import tempfile
 import tomllib
 from collections.abc import Iterable, Iterator, Mapping
@@ -51,11 +47,9 @@ from booley.core.checkout_role import is_booley_qa_skill_path
 from booley.core.config_paths import BooleyTomlError, resolve_toml
 from booley.core.differences import format_differences
 from booley.core.egress_modes import declared_egress
-from booley.core.file_hash import file_sha256
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import (
-    DEVCONTAINER_TARGET,
     T3_BASE_DIR,
     T3_BASE_DIR_ENV,
     T3_POLICY_TARGET,
@@ -68,7 +62,7 @@ from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
-from booley.runtime import auth_token, host_docker, platform_paths, sandbox_spec
+from booley.runtime import auth_token, host_docker, sandbox_spec
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.images import DockerImageError, probe_docker_host_memory
 from booley.runtime.incontainer_git_identity import (
@@ -81,11 +75,7 @@ from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.session import devcontainer as dc
-from booley.runtime.session.devcontainer import (
-    BOOLEY_DIR_TARGET,
-    INTERACTIVE_ROLE_LABEL,
-    render_devcontainer_json,
-)
+from booley.runtime.session.devcontainer import BOOLEY_DIR_TARGET, INTERACTIVE_ROLE_LABEL
 from booley.runtime.session.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy_with_status
 
@@ -106,7 +96,6 @@ _ALLOWED_TOP_LEVEL_KEYS = frozenset(
         "updateRemoteUserUID",
         "postCreateCommand",
         "postStartCommand",
-        "initializeCommand",
     }
 )
 _ESCAPE_KEYS = frozenset({"dockerComposeFile", "service", "runServices", "workspaceFolder"})
@@ -241,8 +230,6 @@ class Issuance:
     license_profile: str | None
     wrapper_sha256: str | None
     relay_image_id: str | None
-    validator_sha256: str
-    file_sha256: str | None = None
     project_data_source: str | None = None
     project_data_layout: str = "legacy"
 
@@ -287,16 +274,6 @@ class _PreparedSessionSpec:
     t3_policy_file_sha256: str | None = None
 
 
-def _read_spec_json(spec_path: Path) -> object:
-    try:
-        with open_with_sharing_retry(
-            lambda: spec_path.open("r", encoding="utf-8"), spec_path
-        ) as handle:
-            return json.load(handle)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise RuntimeSpecError(f"cannot read generated Sandbox spec: {exc}") from exc
-
-
 def _run_arg_label(run_args: object, key: str) -> str | None:
     if not isinstance(run_args, list):
         return None
@@ -309,26 +286,6 @@ def _run_arg_label(run_args: object, key: str) -> str | None:
         and run_args[i + 1].startswith(prefix)
     ]
     return matches[0] if len(matches) == 1 else None
-
-
-def _authentication_differences(
-    issuance: Issuance, project: Path, spec: dict[str, Any], spec_path: Path
-) -> str | None:
-    file_digest = _file_sha256(spec_path)
-    disk_spec = _read_spec_json(spec_path)
-    recorded: dict[str, object] = {
-        "project_root": issuance.project_root,
-        "file_sha256": issuance.file_sha256,
-        "spec_sha256": issuance.spec_sha256,
-        "spec_matches_file": True,
-    }
-    actual: dict[str, object] = {
-        "project_root": str(project),
-        "file_sha256": file_digest,
-        "spec_sha256": _run_arg_label(spec.get("runArgs"), _SPEC_DIGEST_LABEL),
-        "spec_matches_file": spec == disk_spec,
-    }
-    return format_differences(recorded, actual) if recorded != actual else None
 
 
 def _issued_record_from_document(raw: object) -> IssuedSandboxSpec:
@@ -369,8 +326,6 @@ def issuance_from_document(raw: object) -> Issuance:
             license_profile=require_opt_str(values, "license_profile"),
             wrapper_sha256=require_opt_str(values, "wrapper_sha256"),
             relay_image_id=require_opt_str(values, "relay_image_id"),
-            validator_sha256=require_str(values, "validator_sha256"),
-            file_sha256=require_opt_str(values, "file_sha256"),
             project_data_source=require_opt_str(values, "project_data_source"),
             project_data_layout=require_str(values, "project_data_layout"),
         )
@@ -381,13 +336,12 @@ def issuance_from_document(raw: object) -> Issuance:
 
 
 def _validate_issuance_fields(issuance: Issuance) -> None:
-    digests = (issuance.spec_sha256, issuance.validator_sha256, issuance.file_sha256)
     if issuance.version != STAMP_VERSION:
         raise RuntimeSpecError("host-issued spec stamp has an unsupported version")
     if (
         not Path(issuance.project_root).is_absolute()
         or issuance.policy_revision < 0
-        or any(value is None or re.fullmatch(r"[0-9a-f]{64}", value) is None for value in digests)
+        or re.fullmatch(r"[0-9a-f]{64}", issuance.spec_sha256) is None
         or not issuance.image_id.startswith("sha256:")
         or (
             issuance.wrapper_sha256 is not None
@@ -528,11 +482,6 @@ def load_issued_snapshot(project_root: Path) -> Issuance:
     return issuance
 
 
-def initialize_command(executable: str = "booley") -> list[str]:
-    """Fixed host hook that refuses external devcontainer launchers."""
-    return [executable, "session", "prepare", "--project", "${localWorkspaceFolder}"]
-
-
 def pin_image(spec: dict[str, Any], *, expected_image_id: str | None = None) -> str:
     """Replace a generated image reference with its immutable local image ID."""
     if expected_image_id is None:
@@ -609,7 +558,7 @@ def _seal_with_requirements(
         spec,
         digest,
         requirements,
-        file_sha256=None,
+        relay_image_id=None,
         project_data_source=str(project_data_path),
     )
     for label in labels(provisional):
@@ -645,20 +594,6 @@ def requested_license(
         raise RuntimeSpecError(str(exc)) from exc
 
 
-def _prepared_document(project: Path, prepared: _PreparedSessionSpec) -> Path:
-    """The issued ``devcontainer.json`` when it holds exactly the prepared spec."""
-    path = devcontainer_path(project)
-    if not path.is_file():
-        raise RuntimeSpecError("prepared Sandbox specification is missing")
-    try:
-        actual = path.read_text(encoding="utf-8")
-    except OSError as exc:
-        raise RuntimeSpecError("prepared Sandbox specification cannot be read") from exc
-    if actual != render_devcontainer_json(prepared.spec):
-        raise RuntimeSpecError("devcontainer.json differs from the prepared specification")
-    return path
-
-
 def _prepare_spec(
     project: Path,
     sources: SandboxSpecSources,
@@ -670,9 +605,7 @@ def _prepare_spec(
     project_data_path = inputs.project_data_source
     spec = sources._build(inputs)
     pin_image(spec, expected_image_id=expected_image_id)
-    _pin_initialize_command(project, spec)
     _pin_project_data_mount(spec, docker_mount_path(project_data_path), project, project_data_path)
-    _pin_devcontainer_mount(spec, project)
     t3_policy, t3_policy_sha256 = _issued_t3_policy(spec)
     t3_policy_file_sha256 = (
         hashlib.sha256(t3_policy).hexdigest() if t3_policy is not None else None
@@ -697,7 +630,7 @@ def _prepare_spec(
         spec,
         digest,
         requirements,
-        file_sha256=None,
+        relay_image_id=None,
         project_data_source=str(project_data_path),
     )
     return _PreparedSessionSpec(
@@ -834,7 +767,8 @@ def rebuild_sandbox_spec(
 ) -> tuple[sandbox_spec.SandboxSpec, SandboxMounts]:
     """The unsealed spec `issue` would persist now, and its mounts, writing nothing.
 
-    It does not read the issued record or ``devcontainer.json``.
+    It does not read ``devcontainer.json``; the issued record only names a
+    legacy state volume to keep.
     """
     project, sources, requirements, prepared = _prepared_issuance(request)
     spec = _sandbox_spec_from_spec(
@@ -869,8 +803,7 @@ def _issued_match(
 ) -> tuple[Issuance | None, str]:
     """The issued stamp when it matches *prepared*, else why not, without the EDA lease."""
     try:
-        path = _prepared_document(project, prepared)
-        stamp = authenticate(project, prepared.spec, path)
+        stamp = authenticate(project, prepared.spec)
         with _authority_errors(prepared.spec):
             _validate_image_identity(prepared.spec, stamp)
             relayed = eda_requirements.with_relay_identity(
@@ -922,12 +855,9 @@ def _persist_prepared(
     requirements: eda_requirements.SessionEdaRequirements,
 ) -> Issuance:
     """Persist and issue one prepared spec, restoring its predecessor on failure."""
-    from booley.runtime.session import devcontainer
-
     project = project_root.resolve(strict=True)
     project_data = authorized_project_data_source(project)
-    path = devcontainer.devcontainer_path(project)
-    snapshots = _issued_file_snapshots(project, path)
+    snapshots = _issued_record_snapshot(project)
     t3_policy = (
         prepared.t3_policy
         if prepared.t3_policy is not None
@@ -937,13 +867,11 @@ def _persist_prepared(
     published_policy: Path | None = None
     published_created = False
     try:
-        written = devcontainer.write_devcontainer(project, prepared.spec)
         if t3_policy is not None:
             published_policy, published_created = _publish_t3_policy(t3_policy)
         issuance = _issue_document_with_requirements(
             project,
             prepared.spec,
-            written,
             requirements,
             str(project_data),
             t3_policy_sha256=prepared.t3_policy_sha256,
@@ -962,34 +890,28 @@ def _persist_prepared(
     return issuance
 
 
-def _issued_file_snapshots(project: Path, path: Path) -> dict[Path, tuple[bytes | None, int]]:
-    """Snapshot the files issuance rewrites, refusing symlinked or unsafe targets first."""
-    if (project / ".devcontainer").is_symlink():
-        raise RuntimeSpecError(
-            f"cannot protect .devcontainer: {project / '.devcontainer'} is a symlink"
-        )
+def _issued_record_snapshot(project: Path) -> dict[Path, tuple[bytes | None, int]]:
+    """Snapshot the record issuance rewrites, refusing a symlinked one first.
+
+    A corrupt record has no snapshot: rollback leaves what issuance wrote.
+    """
     stamp_store().private.validate_existing_directory()
     stamp = stamp_path_for_identity(str(project))
-    for target in (path, stamp):
-        if target.is_symlink():
-            # Checked before the snapshot so rollback never replaces or unlinks the link.
-            raise RuntimeSpecError(f"refusing to write through symlinked {target}")
-    snapshots: dict[Path, tuple[bytes | None, int]] = {
-        path: _file_snapshot(path, default_mode=0o644)
-    }
+    if stamp.is_symlink():
+        # Checked before the snapshot so rollback never replaces or unlinks the link.
+        raise RuntimeSpecError(f"refusing to write through symlinked {stamp}")
     try:
         prior_doc = stamp_store().read(str(project))
     except RuntimeSpecError as exc:
         if isinstance(
             exc.__cause__, (UnicodeDecodeError, json.JSONDecodeError)
         ) or "does not name a Project Root" in str(exc):
-            return snapshots
+            return {}
         raise
     stamp_bytes = (
         (json.dumps(prior_doc, indent=2) + "\n").encode("utf-8") if prior_doc is not None else None
     )
-    snapshots[stamp] = (stamp_bytes, 0o600)
-    return snapshots
+    return {stamp: (stamp_bytes, 0o600)}
 
 
 def _narrowed_t3_policy_for_record(
@@ -1060,7 +982,6 @@ def _restore_file(path: Path, content: bytes | None, mode: int) -> None:
 def _issue_document_with_requirements(
     project: Path,
     spec: dict[str, Any],
-    spec_path: Path,
     requirements: eda_requirements.SessionEdaRequirements,
     project_data_source: str,
     *,
@@ -1081,7 +1002,7 @@ def _issue_document_with_requirements(
         spec,
         sandbox_spec.spec_digest(unsealed),
         requirements,
-        file_sha256=_file_sha256(spec_path),
+        relay_image_id=requirements.relay_image_id,
         project_data_source=project_data_source,
     )
     _validate_generated_spec(
@@ -1151,16 +1072,11 @@ def _validate_grant_identity(
         raise RuntimeSpecError("Booley Vivado wrapper has changed since spec issuance")
 
 
-def validate(project_root: Path, spec: dict[str, Any], spec_path: Path) -> Issuance:
+def validate(project_root: Path, spec: dict[str, Any]) -> Issuance:
     """Validate every authority-bearing field against the current host issuance."""
     project = project_root.resolve(strict=True)
-    if devcontainer_tracked(project):
-        raise RuntimeSpecError(
-            ".devcontainer/ is tracked by git, so a checkout can replace issued files; "
-            "remove it from git and keep it untracked"
-        )
     egress = _host_egress_mode()
-    stamp = authenticate(project, spec, spec_path)
+    stamp = authenticate(project, spec)
     _reject_external_issued_source(project, stamp.project_data_source)
     with _authority_errors(spec), _issuance_requirements(project, spec, stamp) as leased:
         _validate_image_identity(spec, stamp)
@@ -1195,24 +1111,6 @@ def _validate_issued(
     _validate_bind_sources(spec["mounts"])
     _validate_t3_policy_file(spec, expected=expected_t3_policy)
     _validate_grant_identity(stamp, requirements)
-
-
-def devcontainer_tracked(project_root: Path) -> bool:
-    """Whether Git tracks anything under the Project's ``.devcontainer/``.
-
-    An unanswerable probe (no Git, not a repository, a timeout) counts as untracked.
-    """
-    try:
-        result = platform_paths.run_captured_bounded(
-            # Listing the index needs no file-system monitor.
-            ["git", "-c", "core.fsmonitor=false", "ls-files", "--", ".devcontainer"],
-            timeout=10,
-            cwd=project_root,
-            errors="strict",
-        )
-    except (FileNotFoundError, subprocess.SubprocessError):
-        return False
-    return result.returncode == 0 and bool(result.stdout.strip())
 
 
 def _validate_t3_policy_artifact(path: Path, expected: bytes) -> None:
@@ -1350,18 +1248,16 @@ def _validate_t3_policy_file(spec: dict[str, Any], *, expected: bytes | None = N
     _validate_t3_policy_artifact(t3_policy_file(hashlib.sha256(expected).hexdigest()), expected)
 
 
-def authenticate(project_root: Path, spec: dict[str, Any], spec_path: Path) -> Issuance:
-    """Authenticate immutable host issuance fields without trusting bind sources."""
-    project = project_root.resolve(strict=True)
-    stamp = _load_stamp(project)
-    if differences := _authentication_differences(stamp, project, spec, spec_path):
+def authenticate(project_root: Path, spec: dict[str, Any]) -> Issuance:
+    """Require *spec* to carry the digest of the Project's host-issued record."""
+    stamp = _load_stamp(project_root.resolve(strict=True))
+    recorded = {"spec_sha256": stamp.spec_sha256}
+    actual = {"spec_sha256": _run_arg_label(spec.get("runArgs"), _SPEC_DIGEST_LABEL)}
+    if recorded != actual:
         raise RuntimeSpecError(
-            "devcontainer.json differs from its host-issued specification: " + differences
+            "Sandbox spec differs from its host-issued record: "
+            + format_differences(recorded, actual)
         )
-    _validate_initialize_command(project, spec.get("initializeCommand"))
-    validator = _initialize_executable(spec)
-    if stamp.validator_sha256 != _file_sha256(validator):
-        raise RuntimeSpecError("host Booley validator has changed since spec issuance")
     return stamp
 
 
@@ -1441,7 +1337,7 @@ def _issuance(
     digest: str,
     requirements: eda_requirements.SessionEdaRequirements,
     *,
-    file_sha256: str | None,
+    relay_image_id: str | None,
     project_data_source: str | None = None,
 ) -> Issuance:
     image = _require_string(spec, "image")
@@ -1457,9 +1353,7 @@ def _issuance(
             requirements.license_profile.name if requirements.license_profile else None
         ),
         wrapper_sha256=requirements.wrapper_sha256,
-        relay_image_id=requirements.relay_image_id if file_sha256 is not None else None,
-        validator_sha256=_file_sha256(_initialize_executable(spec)),
-        file_sha256=file_sha256,
+        relay_image_id=relay_image_id,
         project_data_source=project_data_source,
         project_data_layout=spec_project_data_layout(spec),
     )
@@ -1468,12 +1362,6 @@ def _issuance(
 def expected_vivado_mount(installation: authority.Installation) -> str:
     """Fixed read-only bind for the built-in Vivado policy."""
     return f"source={installation.source},target={CONTAINER_TARGET},type=bind,readonly"
-
-
-def expected_devcontainer_mount(project_root: Path) -> str:
-    """Final nested read-only bind protecting future runtime creation."""
-    source = docker_mount_path(project_root.resolve() / ".devcontainer")
-    return f"source={source},target={DEVCONTAINER_TARGET},type=bind,readonly"
 
 
 def expected_t3_policy_mount(policy_sha256: str) -> str:
@@ -1549,7 +1437,6 @@ def _validate_generated_spec(
     expected_workspace = "source=${localWorkspaceFolder},target=/work,type=bind"
     if spec.get("workspaceMount") != expected_workspace:
         raise RuntimeSpecError("devcontainer.json Project workspace mount has drifted")
-    _validate_initialize_command(project, spec.get("initializeCommand"))
     if spec.get("shutdownAction") != "none":
         raise RuntimeSpecError("devcontainer.json shutdown policy has drifted")
     if spec.get("updateRemoteUserUID") is not False:
@@ -1604,10 +1491,6 @@ def _validate_issued_mounts(
     mounts = spec.get("mounts")
     if not isinstance(mounts, list) or any(not isinstance(item, str) for item in mounts):
         raise RuntimeSpecError("devcontainer.json mounts must be a list of strings")
-    if (project / ".devcontainer").is_symlink():
-        raise RuntimeSpecError(
-            f"cannot protect .devcontainer: {project / '.devcontainer'} is a symlink"
-        )
     project_data = _require_project_data_source(issuance.project_data_source)
     project_data_workspace_target = _require_project_data_mount(
         mounts, issuance.project_data_source, project, layout=issuance.project_data_layout
@@ -1621,7 +1504,6 @@ def _validate_issued_mounts(
     record = _spec_cli_record(spec)
     _validate_credential_policy(spec, project, project_data, app, record)
     _validate_state_volume(mounts, record, project)
-    _require_exact_readonly_mount(mounts, expected_devcontainer_mount(project), last=True)
     t3_policy: bytes | None = None
     t3_label_sha: str | None = None
     if isinstance(t3_policy_file_sha256, _Unset):
@@ -1958,14 +1840,10 @@ def _validate_lifecycle(spec: dict[str, Any]) -> None:
 
 
 def _validate_overlaps(mounts: list[str]) -> None:
-    protected = {DEVCONTAINER_TARGET, CONTAINER_TARGET}
     for raw in mounts:
         target = _mount_target(raw)
-        if not target:
-            continue
-        for root in protected:
-            if target.startswith(root.rstrip("/") + "/"):
-                raise RuntimeSpecError(f"mount overlaps protected target: {target}")
+        if target.startswith(f"{CONTAINER_TARGET}/"):
+            raise RuntimeSpecError(f"mount overlaps protected target: {target}")
 
 
 def _validate_mount_surfaces(mounts: list[str], project_data_workspace_target: str | None) -> None:
@@ -2249,9 +2127,6 @@ class SandboxSpecSources:
             memory_swap=self.memory_swap,
             host_skills=list(self.host_skills),
             trusted_eda_mounts=trusted_eda_mounts,
-            protected_devcontainer_source=docker_mount_path(
-                self.project_root.resolve() / ".devcontainer"
-            ),
             fixed_container_env=dict(inputs.fixed_container_environment) or None,
             mask_paths=list(self.mask_paths),
             mask_source=docker_mount_path(_mask_source_dir()) if self.mask_paths else "",
@@ -2262,16 +2137,67 @@ class SandboxSpecSources:
 
 
 def _legacy_subscription_clis(project_root: Path) -> frozenset[str]:
-    """The CLIs whose on-disk spec mounts the pre-shared ``-subscription`` state volume.
+    """The CLIs that keep this Project's pre-shared ``-subscription`` state volume.
 
-    A missing, unreadable or non-JSON spec has none.
+    The issued record names it; while the record is version 5, the spec file that
+    record vouches for does. Without either there is none.
     """
+    root = project_root.resolve()
     try:
-        spec = json.loads(dc.devcontainer_path(project_root).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        raw = stamp_store().read(str(root))
+        if raw is None:
+            return frozenset()
+        if raw.get("version") == STAMP_VERSION:
+            mounts = [
+                f"source={volume.source},target={volume.target},type=volume"
+                for volume in _issued_record_from_document(raw).spec.volume_mounts
+            ]
+        else:
+            mounts = _v5_spec_mounts(raw, root)
+    except RuntimeSpecError:
         return frozenset()
-    mounts = as_str_list((as_dict(spec, default={}) or {}).get("mounts"))
     return dc.legacy_subscription_clis(mounts, dc.canonical_project_id(project_root))
+
+
+def _v5_spec_file_digest(record: Mapping[str, object]) -> str | None:
+    """The spec-file digest a version-5 *record* holds, else ``None``."""
+    digest = record.get("file_sha256")
+    if (
+        record.get("version") != STAMP_VERSION - 1
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+    ):
+        return None
+    return digest
+
+
+def _v5_spec_mounts(record: Mapping[str, object], project: Path) -> list[str]:
+    """The mounts of the spec file *record* vouches for, else none.
+
+    The file sits in the Project directory, so only a regular file whose bytes
+    match the recorded digest is read, without following a link or blocking.
+    """
+    digest = _v5_spec_file_digest(record)
+    if digest is None:
+        return []
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_CLOEXEC", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    try:
+        descriptor = os.open(devcontainer_path(project), flags)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return []
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                content = handle.read()
+        finally:
+            os.close(descriptor)
+        if hashlib.sha256(content).hexdigest() != digest:
+            return []
+        spec = json.loads(content)
+    except (OSError, ValueError):
+        return []
+    return as_str_list((as_dict(spec, default={}) or {}).get("mounts"))
 
 
 def _cli_seeds(plan: auth_token.CredentialPlan) -> dc.CliSeeds:
@@ -2457,34 +2383,9 @@ def _pin_project_data_mount(
         ]
 
 
-def _pin_devcontainer_mount(spec: dict[str, Any], project: Path) -> None:
-    """Canonicalize the protected definition bind to Docker's host path form."""
-    mounts = spec.get("mounts")
-    if not isinstance(mounts, list) or any(not isinstance(item, str) for item in mounts):
-        raise RuntimeSpecError("devcontainer.json mounts must be a list of strings")
-    source = project.resolve() / ".devcontainer"
-    if source.is_symlink():
-        raise RuntimeSpecError(f"cannot protect .devcontainer: {source} is a symlink")
-    indexes = [
-        index for index, raw in enumerate(mounts) if _mount_target(raw) == DEVCONTAINER_TARGET
-    ]
-    if len(indexes) != 1:
-        raise RuntimeSpecError(
-            f"trusted target {DEVCONTAINER_TARGET} must have one exact read-only bind"
-        )
-    index = indexes[0]
-    canonical = expected_devcontainer_mount(project)
-    allowed = {f"source={source},target={DEVCONTAINER_TARGET},type=bind,readonly", canonical}
-    if mounts[index] not in allowed:
-        raise RuntimeSpecError(
-            f"trusted target {DEVCONTAINER_TARGET} must have one exact read-only bind"
-        )
-    mounts[index] = canonical
-
-
 def _mount_t3_policy(spec: dict[str, Any], policy_sha256: str) -> None:
-    """Mount the digest-addressed T3 Code policy before the final mount."""
-    spec["mounts"].insert(-1, expected_t3_policy_mount(policy_sha256))
+    """Mount the digest-addressed T3 Code policy."""
+    spec["mounts"].append(expected_t3_policy_mount(policy_sha256))
 
 
 def _project_data_shadow_target(project: Path, source: Path) -> str | None:
@@ -2493,197 +2394,6 @@ def _project_data_shadow_target(project: Path, source: Path) -> str | None:
     except ValueError:
         return None
     return f"/work/{relative.as_posix()}"
-
-
-def _pin_initialize_command(project: Path, spec: dict[str, Any]) -> None:
-    executable = _find_trusted_validator(project)
-    if executable is None:
-        raise RuntimeSpecError(
-            "cannot resolve the trusted host Booley executable; restore the "
-            "canonical installed Booley launcher or add its scripts directory to PATH"
-        )
-    spec["initializeCommand"] = initialize_command(str(executable))
-
-
-def _validate_initialize_command(project: Path, raw: object) -> None:
-    if not isinstance(raw, list) or len(raw) != 5 or raw[1:] != initialize_command()[1:]:
-        raise RuntimeSpecError("devcontainer.json has no fixed host validation command")
-    executable = Path(raw[0]) if isinstance(raw[0], str) else Path()
-    if not _trusted_validator(executable, project):
-        raise RuntimeSpecError("host Booley executable is not a trusted absolute path")
-
-
-def _initialize_executable(spec: dict[str, Any]) -> Path:
-    raw = spec.get("initializeCommand")
-    if not isinstance(raw, list) or not raw or not isinstance(raw[0], str):
-        raise RuntimeSpecError("devcontainer.json has no fixed host validation command")
-    return Path(raw[0])
-
-
-def _validator_script_directories() -> tuple[Path, ...]:
-    """Supported interpreter-owned script directories outside ``PATH``."""
-    directories = [Path(sysconfig.get_path("scripts"))]
-    try:
-        user_scheme = sysconfig.get_preferred_scheme("user")
-        directories.append(Path(sysconfig.get_path("scripts", scheme=user_scheme)))
-    except (KeyError, TypeError, ValueError):
-        pass
-    return tuple(dict.fromkeys(directory.resolve() for directory in directories))
-
-
-def _invoked_validator_candidate() -> Path | None:
-    """Return the invoked ``booley`` launcher, restoring its Windows suffix."""
-    invoked = Path(sys.argv[0])
-    name = invoked.name.casefold()
-    if not invoked.is_absolute() or name not in {"booley", "booley.exe"}:
-        return None
-    if _IS_WINDOWS and name == "booley" and not invoked.exists():
-        return invoked.with_suffix(".exe")
-    return invoked
-
-
-def _path_validator_candidates() -> tuple[Path, ...]:
-    """Return every ``booley`` location represented by ``PATH`` in order."""
-    names = ("booley.exe", "booley") if os.name == "nt" else ("booley",)
-    return tuple(
-        dict.fromkeys(
-            Path(directory) / name
-            for directory in os.environ.get("PATH", "").split(os.pathsep)
-            if directory
-            for name in names
-        )
-    )
-
-
-def _is_executable_file(candidate: Path) -> bool:
-    """Return whether a candidate exists and could win command resolution."""
-    try:
-        return candidate.is_file() and os.access(candidate, os.X_OK)
-    except OSError:
-        return False
-
-
-def _find_trusted_validator(project: Path) -> Path | None:
-    """Select the first trusted installed ``booley``, including off-PATH installs."""
-    invoked = _invoked_validator_candidate()
-    if invoked is not None:
-        return _resolve_trusted_validator(invoked, project)
-    path_candidates = _path_validator_candidates()
-    for candidate in path_candidates:
-        canonical = _resolve_trusted_validator(candidate, project)
-        if canonical is not None:
-            return canonical
-    shell_candidate = shutil.which("booley")
-    if shell_candidate:
-        canonical = _resolve_trusted_validator(Path(shell_candidate), project)
-        if canonical is not None:
-            return canonical
-    if shell_candidate or any(_is_executable_file(candidate) for candidate in path_candidates):
-        return None
-    for directory in _validator_script_directories():
-        candidate = directory / ("booley.exe" if os.name == "nt" else "booley")
-        canonical = _resolve_trusted_validator(candidate, project)
-        if canonical is not None:
-            return canonical
-    return None
-
-
-def _resolve_trusted_validator(executable: Path, project: Path) -> Path | None:
-    """Canonicalize a discovered launcher, then validate the executable it names."""
-    try:
-        canonical = executable.resolve(strict=True)
-    except OSError:
-        return None
-    return canonical if _trusted_validator(canonical, project) else None
-
-
-def _trusted_validator(executable: Path, project: Path) -> bool:
-    """Require a canonical executable under a host-owned installation prefix."""
-    try:
-        canonical = executable.resolve(strict=True)
-    except OSError:
-        return False
-    if (
-        not executable.is_absolute()
-        or canonical != executable
-        or not canonical.is_file()
-        or not os.access(canonical, os.X_OK)
-        or project == canonical
-        or project in canonical.parents
-    ):
-        return False
-    prefix_anchors = _validator_prefix_anchors()
-    anchor = next(
-        (
-            trusted_anchor
-            for prefix, trusted_anchor in prefix_anchors.items()
-            if canonical.parent == prefix and project not in prefix.parents
-        ),
-        None,
-    )
-    if anchor is None:
-        return False
-    if os.name == "nt":
-        return True
-    return _secure_validator_ancestry(canonical, anchor)
-
-
-def _validator_prefix_anchors() -> dict[Path, Path]:
-    home = Path.home().resolve()
-    environment = Path(sys.prefix).resolve()
-    environment_anchor = (
-        home if environment == home or home in environment.parents else environment
-    )
-    anchors = {
-        (home / ".local" / "bin").resolve(): home,
-        Path("/usr/local/bin").resolve(): Path("/usr").resolve(),
-        Path("/usr/bin").resolve(): Path("/usr").resolve(),
-        Path("/bin").resolve(): Path("/usr").resolve(),
-        (environment / ("Scripts" if os.name == "nt" else "bin")).resolve(): environment_anchor,
-    }
-    for directory in _validator_script_directories():
-        if directory == home or home in directory.parents:
-            anchors[directory] = home
-    return anchors
-
-
-def _secure_validator_ancestry(executable: Path, anchor: Path) -> bool:
-    """Reject validator replacement by an untrusted owner or writable ancestry."""
-    current_uid = os.geteuid()
-    path = executable
-    while True:
-        try:
-            info = path.stat(follow_symlinks=False)
-        except OSError:
-            return False
-        mode = stat.S_IMODE(info.st_mode)
-        if info.st_uid not in {0, current_uid} or mode & stat.S_IWOTH:
-            return False
-        if mode & stat.S_IWGRP and not _private_primary_group(info.st_gid, current_uid):
-            return False
-        if path == anchor:
-            return True
-        if anchor not in path.parents:
-            return False
-        path = path.parent
-
-
-def _private_primary_group(group_id: int, user_id: int) -> bool:
-    """Return whether *group_id* is the current user's exclusive primary group."""
-    import grp
-    import pwd
-
-    try:
-        account = pwd.getpwuid(user_id)
-        group = grp.getgrgid(group_id)
-        primary_users = {entry.pw_name for entry in pwd.getpwall() if entry.pw_gid == group_id}
-    except (KeyError, OSError):
-        return False
-    return (
-        group_id == account.pw_gid
-        and primary_users == {account.pw_name}
-        and set(group.gr_mem).issubset({account.pw_name})
-    )
 
 
 def _require_project_data_source(source: str | None) -> Path:
@@ -2762,13 +2472,11 @@ def _validate_state_volume(mounts: list[str], record: dict[str, str], project: P
         raise RuntimeSpecError("persistent agent state is not scoped to the canonical Project")
 
 
-def _require_exact_readonly_mount(mounts: list[str], expected: str, *, last: bool = False) -> None:
+def _require_exact_readonly_mount(mounts: list[str], expected: str) -> None:
     target = _mount_target(expected)
     matches = [item for item in mounts if _mount_target(item) == target]
     if matches != [expected] or "readonly=false" in expected:
         raise RuntimeSpecError(f"trusted target {target} must have one exact read-only bind")
-    if last and mounts[-1] != expected:
-        raise RuntimeSpecError(f"trusted target {target} must be the final mount")
 
 
 def _mount_target(raw: str) -> str:
@@ -2912,13 +2620,6 @@ def _require_string(spec: dict[str, Any], key: str) -> str:
     if not isinstance(value, str) or not value:
         raise RuntimeSpecError(f"devcontainer.json {key!r} must be a non-empty string")
     return value
-
-
-def _file_sha256(path: Path) -> str:
-    try:
-        return file_sha256(path, retry_sharing=True)
-    except OSError as exc:
-        raise RuntimeSpecError(f"cannot hash generated Sandbox spec: {exc}") from exc
 
 
 def load_issued_record(project_root: Path) -> IssuedSandboxSpec:
@@ -3144,20 +2845,9 @@ def _normalize_typed_mount_target(source: str, target: str) -> str:
 
 
 def _typed_mounts_to_raw(project: Path, spec: sandbox_spec.SandboxSpec) -> list[str]:
-    if (project / ".devcontainer").is_symlink():
-        raise RuntimeSpecError(
-            f"cannot protect .devcontainer: {project / '.devcontainer'} is a symlink"
-        )
     expected_work = sandbox_spec.BindMount(docker_mount_path(project), "/work", False)
-    expected_dc = sandbox_spec.BindMount(
-        docker_mount_path(project / ".devcontainer"), DEVCONTAINER_TARGET, True
-    )
-    if (
-        not spec.bind_mounts
-        or spec.bind_mounts[0] != expected_work
-        or spec.bind_mounts[-1] != expected_dc
-    ):
-        raise RuntimeSpecError("issued SandboxSpec workspace or .devcontainer bind has drifted")
+    if not spec.bind_mounts or spec.bind_mounts[0] != expected_work:
+        raise RuntimeSpecError("issued SandboxSpec workspace bind has drifted")
     seen: set[str] = set()
     for mount in (*spec.bind_mounts, *spec.volume_mounts):
         norm = _normalize_typed_mount_target(mount.source, mount.target)
@@ -3192,7 +2882,6 @@ def _validate_typed_mounts(
         )
     _validate_state_volume(raw_mounts, dict(spec.cli_policies), project)
     _validate_seed_targets({"mounts": raw_mounts}, dict(spec.cli_policies))
-    _require_exact_readonly_mount(raw_mounts, expected_devcontainer_mount(project), last=True)
     if requirements.installation_mount is not None:
         _require_exact_readonly_mount(raw_mounts, requirements.installation_mount)
     elif any(_mount_target(m) == CONTAINER_TARGET for m in raw_mounts):

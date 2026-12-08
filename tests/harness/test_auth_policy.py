@@ -34,7 +34,7 @@ _BLANK = {"ANTHROPIC_API_KEY": ""}
 
 
 docker = issuance_fixtures.docker
-trusted_validator = issuance_fixtures.trusted_validator
+docker_on_path = issuance_fixtures.docker_on_path
 
 
 @pytest.fixture
@@ -273,9 +273,8 @@ def _give_credentials(app, key, stored, login, monkeypatch):
 
 
 @pytest.fixture
-def sealed_host(trusted_validator):
-    """The Docker fake and the trusted launcher a sealed preview needs."""
-    return trusted_validator
+def sealed_host(docker_on_path):
+    """The Docker fake a sealed preview needs."""
 
 
 def _issue_spec(clean_env, app, policy) -> dict:

@@ -1,23 +1,18 @@
 """Test-only helpers that issue Runtime specs through ``issue`` and reseal them.
 
-``install_trusted_validator`` fakes the Runtime spec validator prefix seam; the Docker
-CLI is the shared fake of ``tests/fake_docker_executable.py``, which ``sandbox_image``
-describes a Sandbox Image to.
+The Docker CLI is the shared fake of ``tests/fake_docker_executable.py``, which
+``sandbox_image`` describes a Sandbox Image to.
 """
 
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
-import pytest
-
 from booley.core import docker_cli
-from booley.core.file_hash import file_sha256
 from booley.core.private_store import PrivateStore, ProjectStore
 from booley.core.project_identity import project_label_id
 from booley.core.sandbox_layout import T3_POLICY_TARGET
@@ -31,33 +26,17 @@ from booley.runtime.session.private_store import session_store_repair
 SHIPPED_T3_POLICY = (Path(dc.__file__).parents[2] / "data/docker/t3code-policy.json").read_bytes()
 
 
-def install_trusted_validator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Create a host-owned validator without relying on the runner's install layout."""
-    prefix = tmp_path / "trusted-prefix"
-    executable = prefix / "bin" / ("booley.exe" if os.name == "nt" else "booley")
-    executable.parent.mkdir(parents=True)
-    executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    executable.chmod(0o755)
-    # private: the trusted install prefixes are host locations no test may write.
-    monkeypatch.setattr(
-        runtime_spec,
-        "_validator_prefix_anchors",
-        lambda: {executable.parent.resolve(): prefix.resolve()},
-    )
-    return executable
-
-
 def issue_project(
     project: Path, *, sandbox_image_id: str | None = None, **options: Any
-) -> tuple[dict[str, Any], Path, runtime_spec.Issuance]:
-    """Issue *project* as production does; return the issued spec, its path and its stamp.
+) -> tuple[dict[str, Any], runtime_spec.Issuance]:
+    """Issue *project* as production does; return the issued spec and its stamp.
 
     *options* are the other `IssuanceRequest` fields (``agent_app``, ...).
     """
     request = runtime_spec.IssuanceRequest(project, sandbox_image_id, **options)
-    outcome = runtime_spec.issue(request)
-    path = dc.devcontainer_path(project)
-    return json.loads(path.read_text(encoding="utf-8")), path, outcome.issuance
+    preview = runtime_spec.preview_issuance(request)
+    outcome = runtime_spec.issue(request, expected=preview)
+    return preview.spec, outcome.issuance
 
 
 _PREVIOUS_HOOK = "python -m booley.runtime.incontainer_live_preview"
@@ -112,8 +91,6 @@ def store_issued_spec(
         license_profile=None,
         wrapper_sha256=None,
         relay_image_id=None,
-        validator_sha256="d" * 64,
-        file_sha256="c" * 64,
         project_data_source=str(project.resolve() / ".booley"),
     )
     issuance = replace(base, **fields)
@@ -130,15 +107,16 @@ def store_issued_spec(
     return issuance
 
 
-def reseal(project: Path, mutate: Callable[[dict[str, Any]], None]) -> tuple[dict[str, Any], Path]:
-    """Replace the issued spec by *mutate*'s result, sealed as a Booley that issued it would.
+def reseal(
+    project: Path, spec: dict[str, Any], mutate: Callable[[dict[str, Any]], None]
+) -> dict[str, Any]:
+    """A copy of *spec* changed by *mutate*, sealed as a Booley that issued it would.
 
-    The digest, the run-argument labels, the document and the stamp follow the tampered
-    spec, so ``validate`` reaches the guard under test, not the authentication. This mirrors
+    The digest, the run-argument labels and the stamp follow the changed spec, so
+    ``validate`` reaches the guard under test, not the authentication. This mirrors
     ``_seal_with_requirements``: change them together.
     """
-    path = dc.devcontainer_path(project)
-    spec = json.loads(path.read_text(encoding="utf-8"))
+    spec = json.loads(json.dumps(spec))
     mutate(spec)
     # private: the seal a forged spec must carry; `issue` seals only what its own builder makes.
     digest = runtime_spec._spec_digest(spec)
@@ -146,14 +124,8 @@ def reseal(project: Path, mutate: Callable[[dict[str, Any]], None]) -> tuple[dic
     spec["runArgs"] = runtime_spec.without_issuance_labels(spec)["runArgs"]
     for label in runtime_spec.labels(stamp):
         spec["runArgs"] += ["--label", label]
-    written = dc.write_devcontainer(project, spec)
-
-    def restamp(document: dict[str, Any]) -> None:
-        document["spec_sha256"] = digest
-        document["file_sha256"] = file_sha256(written)
-
-    rewrite_stamp(project, restamp)
-    return spec, path
+    rewrite_stamp(project, lambda document: document.__setitem__("spec_sha256", digest))
+    return spec
 
 
 SANDBOX_IMAGE_ID = "sha256:" + "a" * 64
