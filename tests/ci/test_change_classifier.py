@@ -605,6 +605,7 @@ def test_renovate_change_selects_validation_not_full_ci(path: str) -> None:
 
 _CI_REQUIREMENT_FILES = (
     ".github/ci/requirements-build.txt",
+    ".github/ci/requirements-build.lock",
     ".github/ci/requirements-lint.txt",
     ".github/ci/requirements-runners-release.txt",
     ".github/ci/requirements-runners.txt",
@@ -621,6 +622,7 @@ def test_ci_requirements_file_selects_ci_tooling_not_full() -> None:
         assert categories == {"ci_tooling"}, path
         assert {
             "release-semantic",
+            "build-dist",
             "package-artifacts",
             "sidecar-smoke",
             "bwave-smoke",
