@@ -626,6 +626,9 @@ def test_spec_remedies_name_the_main_checkout_from_a_linked_worktree(
     init = f"booley init --project {quote_arg(str(main.resolve()))}"
     assert f"no issued Sandbox spec - run `{init}` (or `--seed`)" in finding.message
     assert "`booley init`" not in finding.message
+    # A never-issued Project is not told its issuance was withdrawn; a corrupt record says so.
+    assert "withdrawn" not in finding.message
+    assert ("stamp is corrupt" in finding.message) is (record is not None)
 
 
 def test_inspection_ignores_ambiguous_host_claude_config_under_subscription(

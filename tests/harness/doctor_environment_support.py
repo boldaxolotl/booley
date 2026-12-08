@@ -87,15 +87,15 @@ def patch_doctor_environment(
     # seeded issued spec stands in for it, with *rebuilt_memory* to make it drift.
     from booley.harness import host_doctor
 
+    def rebuild(project_root: Path) -> sandbox_spec.SandboxSpec:
+        issued_spec = session_issuance.load_issued_record(project_root).spec
+        spec = sandbox_spec.comparable(issued_spec)
+        return replace(spec, memory=rebuilt_memory) if rebuilt_memory else spec
+
     monkeypatch.setattr(
         host_doctor,
         "expected_sandbox_spec",
-        lambda project_root: (
-            lambda _image: replace(
-                sandbox_spec.comparable(session_issuance.load_issued_record(project_root).spec),
-                memory=rebuilt_memory,
-            )
-        ),
+        lambda project_root: lambda _image: rebuild(project_root),
     )
 
     # Orchestration tests substitute the public issuance interface. Runtime

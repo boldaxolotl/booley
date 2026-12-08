@@ -194,7 +194,11 @@ def _check_issued_spec(request: RuntimeInspectionRequest, report: Findings) -> N
         spec = runtime_spec.load_issued_record(request.project_root).spec
     except (OSError, runtime_spec.RuntimeSpecError) as exc:
         init = runtime_context.booley_init_command(request.checkout, code=True)
-        _spec_warning(request, report, f"no issued Sandbox spec - run {init} (or `--seed`): {exc}")
+        # An absent record may never have been issued; the issuance check reports the rest.
+        reason = "" if isinstance(exc.__cause__, FileNotFoundError) else f": {exc}"
+        _spec_warning(
+            request, report, f"no issued Sandbox spec - run {init} (or `--seed`){reason}"
+        )
         return
     inspected = _InspectedSpec(
         "issued Sandbox spec", spec.agent_app, lambda: spec.cli_policies, spec.image
