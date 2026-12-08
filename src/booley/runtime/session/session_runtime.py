@@ -1,10 +1,9 @@
 """Lifecycle for the Sandbox container (``booley session``).
 
-This is the supported way into the Sandbox: the spec's host hook refuses
-external devcontainer launchers. The module reads the generated
-``.devcontainer/devcontainer.json`` and derives the ``docker run`` argv from it
-through :mod:`session_argv`: mounts, env, network, user, and the
-``postCreateCommand``. It is emphatically
+This is the supported way into the Sandbox: host issuance persists the typed
+:class:`SandboxSpec` in ``PrivateStore``, and this module derives the
+``docker run`` argv from it through :mod:`session_argv`: mounts, env, network,
+user, and lifecycle hooks. It is emphatically
 *not* the ``booley up`` daemon the lineage rejected (see ``host_docker``):
 nothing is supervised here.
 The container carries the ``booley.role=interactive`` label, so the idle reaper
@@ -26,12 +25,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from booley.config import gateway
 from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_str
 from booley.core.sandbox_layout import DASHBOARD_PORT
-from booley.runtime import auth_token, sandbox_apply
 from booley.runtime import host_docker as idk
+from booley.runtime import sandbox_apply
 from booley.runtime.session import (
     _session_ops,
     incontainer_setup,
@@ -62,6 +60,7 @@ from booley.runtime.session_errors import (
 
 if TYPE_CHECKING:
     from booley.eda.provisioning.licensing.flexnet_docker import RelayResources
+    from booley.runtime import sandbox_spec
     from booley.runtime.session.session_issuance import Issuance
     from booley.runtime.session.t3_relay import RelayObservation, RelayStart
 
@@ -76,14 +75,14 @@ _T3_ENTRY = "python -m booley.harness.incontainer_t3 "
 # ---------------------------------------------------------------------------
 
 
-def _warn_on_unforwarded_credentials(spec: dict) -> None:
+def _warn_on_unforwarded_credentials(spec: sandbox_spec.SandboxSpec) -> None:
     """Warn for each exported credential the spec's Agent CLIs allow but do not forward.
 
     The forwarded credentials are fixed when the spec is issued, so a key exported only
     later does not reach this Sandbox.
     """
-    issued = {*(spec.get("containerEnv") or {}), *(spec.get("remoteEnv") or {})}
-    for key in sorted(session_argv.allowed_credential_keys(spec) - issued):
+    issued = {*spec.env, *spec.forwarded_env_keys}
+    for key in sorted(session_argv.allowed_credential_keys_for_spec(spec) - issued):
         if os.environ.get(key, "").strip():
             logger.warning(
                 "%s is exported but this Sandbox was issued without it, so the Sandbox "
@@ -188,7 +187,7 @@ def _ensure_unlocked(
             "stop it before rebuilding the canonical Sandbox"
         )
     if selected is not None and not rebuild:
-        _validate_selected_runtime(workspace, request, selected)
+        _validate_selected_runtime(request, selected)
         if expected_image_id is not None:
             verify_refreshed_session(
                 workspace,
@@ -294,21 +293,16 @@ def validate(workspace: Path) -> str:
     if _has_pending_invalidation(workspace):
         raise SessionError("Sandbox recovery is pending; run a lifecycle command")
 
-    spec = _session_ops.load_spec(workspace)
     try:
-        issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
+        issued = runtime_spec.validate_issued(workspace)
     except runtime_spec.RuntimeSpecError as exc:
         raise SessionError(f"{exc}; {_session_ops.spec_refusal_remedy(workspace, exc)}") from exc
     selected = resolve_running_sandbox(workspace)
     if selected is not None and not container_matches_issuance(
-        selected.container_id,
-        issuance,
-        spec=spec,
-        workspace=workspace,
-        expected_id=selected.container_id,
+        selected.container_id, issued.issuance, spec=issued.spec, expected_id=selected.container_id
     ):
         raise SessionError("running Sandbox does not match the current host issuance")
-    return issuance.spec_sha256
+    return issued.issuance.spec_sha256
 
 
 def _ambiguous_sandbox_remedy(names: list[str]) -> str:
@@ -484,16 +478,13 @@ def _warn_on_mangled_args(command: list[str]) -> None:
     )
 
 
-def _validate_selected_runtime(
-    workspace: Path, request: sandbox_up.UpRequest, selected: Sandbox
-) -> None:
-    # The match skips a gateway variable this shell lacks, so name it first.
-    session_argv.require_forwarded_gateway(request.spec)
+def _validate_selected_runtime(request: sandbox_up.UpRequest, selected: Sandbox) -> None:
+    # Pre-check so a missing gateway variable is named directly instead of a generic mismatch.
+    session_argv.require_forwarded_gateway_for_spec(request.spec)
     if not container_matches_issuance(
         selected.container_id,
         request.issuance,
         spec=request.spec,
-        workspace=workspace,
         expected_id=selected.container_id,
     ):
         raise SessionError(
@@ -509,15 +500,9 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
     if selected is None:
         refuse_devcontainers_containers(workspace)
     request = sandbox_up.prepare_up_request(workspace)
-    remote_env = request.spec["remoteEnv"]
-    command_env = {
-        name: value
-        for name, value in remote_env.items()
-        # The container already holds these; the spec's value is a ``${localEnv:}`` placeholder.
-        if name not in auth_token.CREDENTIAL_ENV_KEYS and name not in gateway.GATEWAY_FORWARDED_ENV
-    }
+    command_env = dict(request.spec.env)
     if selected is not None:
-        _validate_selected_runtime(workspace, request, selected)
+        _validate_selected_runtime(request, selected)
         return selected, command_env
     if resolve_running_sandbox(workspace) is not None:
         raise SessionError("Sandbox appeared before startup; retry")
@@ -525,7 +510,7 @@ def _select_or_start_project_runtime(workspace: Path) -> tuple[Sandbox, dict[str
     selected = resolve_running_sandbox(workspace)
     if selected is None:
         raise SessionError("Sandbox disappeared after startup; retry")
-    _validate_selected_runtime(workspace, request, selected)
+    _validate_selected_runtime(request, selected)
     return selected, command_env
 
 
