@@ -27,8 +27,8 @@ from booley.runtime.session import session_issuance
 
 # The sealed preview pins an image and a trusted launcher on the Docker fake.
 docker = issuance_fixtures.docker
-docker_on_path = issuance_fixtures.docker_on_path
-pytestmark = pytest.mark.usefixtures("docker_on_path")
+installed_host = issuance_fixtures.installed_host
+pytestmark = pytest.mark.usefixtures("installed_host")
 
 _CLAUDE_CREDS_SEED = f"{dc.AGENT_HOME}/.claude-creds-seed.json"
 _GATEWAY_URL = "https://gw.example/v1"

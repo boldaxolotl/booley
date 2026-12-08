@@ -34,7 +34,7 @@ _BLANK = {"ANTHROPIC_API_KEY": ""}
 
 
 docker = issuance_fixtures.docker
-docker_on_path = issuance_fixtures.docker_on_path
+installed_host = issuance_fixtures.installed_host
 
 
 @pytest.fixture
@@ -273,7 +273,7 @@ def _give_credentials(app, key, stored, login, monkeypatch):
 
 
 @pytest.fixture
-def sealed_host(docker_on_path):
+def sealed_host(installed_host):
     """The Docker fake a sealed preview needs."""
 
 

@@ -55,7 +55,7 @@ from tests.session_issuance_support import issue_project, rewrite_stamp, sandbox
 
 issued = issuance_fixtures.issued
 docker = issuance_fixtures.docker
-docker_on_path = issuance_fixtures.docker_on_path
+installed_host = issuance_fixtures.installed_host
 issuable_project = issuance_fixtures.issuable_project
 
 OLD_IMAGE = "sha256:old"
