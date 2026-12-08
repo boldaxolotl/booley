@@ -842,24 +842,28 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
 
     from booley.flows.base import SubprocessResult
     from booley.flows.endpoint_reporting import write_report
-    from booley.flows.synth.backends import configure, pipeline
+    from booley.flows.synth.backends import pipeline
     from booley.flows.synth.flow import AsicSynthesizeFlow
+    from booley.flows.synth.recipe import synthesis_spec
 
     ctx = _ctx(tmp_path, monkeypatch)
     assert step_scaffold(ctx, _args(synth_mode="logical"))
-    commands = []
+    liberty = tmp_path / "pdk" / "cell" / "lib" / "NangateOpenCellLibrary_typical_ccs.lib"
+    liberty.parent.mkdir(parents=True)
+    liberty.write_bytes(b"library(cells) {}\n")
+    monkeypatch.setenv("PRJ_LIB_DIR", str(tmp_path / "pdk"))
 
-    def configure_actual(self, target, cmd):
-        commands.append(cmd)
-        parsed = configure.parse_configure_argv(cmd)
-        spec = configure.resolve_spec(parsed, project_root=tmp_path, require_liberty=False)
+    def configure_actual(self, target, planned):
+        spec = synthesis_spec(
+            planned.resolved, self.args, target=target, project_root=tmp_path, report_paths=1
+        )
         build = self._synth_build_dir(target)
         build.mkdir(parents=True, exist_ok=True)
         return pipeline.SynthPlan(build_dir=build, spec=spec)
 
     # Private: the Synthesis Flow runs Yosys inside the Sandbox. `_configure_synth`
-    # and `_execute_boundary` are its two Sandbox command calls; the real
-    # `configure` parser still reads the argv the scaffolded Target produces.
+    # and `_execute_boundary` are its two Sandbox command calls; the real spec is
+    # still built from the scaffolded Target.
     # `_synth_build_dir` and `_run` are the Flow's own build directory and run
     # entry, which the public CLI reaches only through that Sandbox.
     monkeypatch.setattr(AsicSynthesizeFlow, "_configure_synth", configure_actual)
@@ -898,7 +902,6 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
     assert report["target"] == "synth_my_ip"
     assert report["eda_tool"] == "yosys"
     assert report["detail"]["synth_my_ip"]["area_source"] == "yosys_mapped"
-    assert commands[0][commands[0].index("--synth-mode") + 1] == "logical"
 
 
 # ---------------------------------------------------------------------------

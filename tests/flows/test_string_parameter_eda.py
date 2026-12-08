@@ -143,7 +143,7 @@ targets:
     _run(lint._prepare_lint_command(lint_handle).command, tmp_path)
     synth = AsicSynthesizeFlow()
     synth.parse_args(["--project", str(tmp_path), "--target", "synth"])
-    plan = synth._configure_synth("synth", synth._build_synth_cmd("synth"))
+    plan = synth._configure_synth("synth", synth._resolve_synth_recipe("synth"))
     with pipeline.yosys_tmpdir() as yosys_tmp:
         _run(
             [*synth._synth_boundary_cmd(plan), pipeline.yosys_tmpdir_assignment(yosys_tmp)],

@@ -250,30 +250,6 @@ def test_abc_completes_under_a_long_job_tmpdir(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# parse_params
-# ---------------------------------------------------------------------------
-
-
-class TestParseParams:
-    @pytest.mark.parametrize(
-        ("raw", "expected"),
-        [
-            (["OP_W=32", "DEPTH=4"], {"OP_W": "32", "DEPTH": "4"}),
-            ([], {}),
-            (["EXPR=a=b"], {"EXPR": "a=b"}),  # a value containing '=' is preserved
-            (["  KEY  =  VAL  "], {"KEY": "VAL"}),
-        ],
-    )
-    def test_valid(self, raw, expected):
-        assert syn_core.parse_params(raw) == expected
-
-    @pytest.mark.parametrize("raw", ["NO_VALUE", "=value"])
-    def test_invalid_exits(self, raw):
-        with pytest.raises(SystemExit):
-            syn_core.parse_params([raw])
-
-
-# ---------------------------------------------------------------------------
 # scan_synth_logs — false-pass guard
 # ---------------------------------------------------------------------------
 

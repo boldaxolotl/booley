@@ -2193,7 +2193,7 @@ class ResolvedTarget:
 
         ADR 0029: a Target carries its ASIC timing intent (clock period, I/O
         delays, false/multicycle paths) as an SDC fileset. ``asic_synthesize``
-        forwards these to ``run_yosys_syn --sta-sdc``. TB-tagged SDCs are
+        puts these in the synthesis spec's timing SDC. TB-tagged SDCs are
         excluded — the same RTL/TB partition Source Isolation uses.
         """
         return tuple(f for f in self.rtl_files if f.file_type == "SDC")

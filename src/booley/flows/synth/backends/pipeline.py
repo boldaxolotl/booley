@@ -920,8 +920,7 @@ def _timing_sections(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -
 
 
 # ---------------------------------------------------------------------------
-# SETUP-26 source provenance (moved from run_yosys_syn so the interpret half
-# can use it; run_yosys_syn re-exports the print-based wrapper)
+# SETUP-26 source provenance
 # ---------------------------------------------------------------------------
 
 # A yosys frontend diagnostic on the sv2v output points at

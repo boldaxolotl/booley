@@ -27,6 +27,7 @@ from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.implementation_comparison import TargetExecutionRef, resolve_target_execution_ref
 from booley.flows.lint.flow import LintFlow
 from booley.flows.synth.flow import AsicSynthesizeFlow
+from booley.flows.synth.recipe import synthesis_spec
 from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.stealth_cores import stealth_core_root, stealth_cores_enabled
 from booley.targets.catalog import TargetCatalog
@@ -289,20 +290,20 @@ def test_isolated_absolute_in_checkout_include_folder_is_in_vivado_key(tmp_path:
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
-def test_isolated_synth_include_dirs_hold_only_listed_headers(tmp_path: Path) -> None:
-    """AC1: synthesis ``--inc-dir`` and ``--extra-rtl`` stay inside the synth work root."""
+def test_isolated_synth_include_dirs_hold_only_listed_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AC1: synthesis include dirs and sources stay inside the synth work root."""
     root = _write_project(tmp_path / "proj", "isolated")
     flow = AsicSynthesizeFlow()
     flow.parse_args(["--target", "synth", "--work-dir", str(root)])
     resolved = flow._resolve_synth_target("synth")
-    cmd: list[str] = []
-    flow._append_rtl_source_args(cmd, resolved, root)
-    folders = {
-        "--inc-dir": [root / cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--inc-dir"],
-        "--extra-rtl": [
-            (root / cmd[i + 1]).parent for i, arg in enumerate(cmd) if arg == "--extra-rtl"
-        ],
-    }
+    liberty = tmp_path / "pdk" / "cell" / "lib" / "NangateOpenCellLibrary_typical_ccs.lib"
+    liberty.parent.mkdir(parents=True)
+    liberty.write_bytes(b"library(cells) {}\n")
+    monkeypatch.setenv("PRJ_LIB_DIR", str(tmp_path / "pdk"))
+    spec = synthesis_spec(resolved, flow.args, target="synth", project_root=root, report_paths=1)
+    folders = {"inc_dirs": list(spec.inc_dirs), "sources": [path.parent for path in spec.sources]}
     work_root = work_root_for(root, "synth", "synth").resolve()
     for flag, paths in folders.items():
         assert paths, flag
