@@ -27,7 +27,7 @@ from booley.evidence.recipe import (
     recipe_changes,
     recipe_snapshot_fingerprint,
 )
-from booley.flows.synth.backends.pipeline import SynthSpec
+from booley.flows.synth.backends.pipeline import Sv2vInputs, SynthSpec
 from booley.flows.synth.backends.yosys.core import (
     DEFAULT_FRONTEND,
     resolve_frontend,
@@ -159,6 +159,15 @@ def _spec_inputs(resolved: ResolvedTarget) -> tuple[tuple[Path, ...], tuple[Path
         if not path.exists():
             sys.exit(f"ERROR: Include directory not found: {path}")
     return sources, inc_dirs
+
+
+def sv2v_inputs(resolved: ResolvedTarget) -> Sv2vInputs:
+    """What the sv2v command of *resolved* reads; planning checks no file exists."""
+    return Sv2vInputs(
+        tuple(f.absolute(resolved.build_root) for f in resolved.rtl_hdl_source_files),
+        resolved.rtl_include_dirs,
+        tuple(vlogdefine_args(resolved.parameters)),
+    )
 
 
 def _spec_params(parameters: Mapping[str, Any]) -> dict[str, str | ParameterValue]:
