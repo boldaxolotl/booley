@@ -2467,8 +2467,11 @@ class TestStealthBooleyDirectory:
 
         assert payload.get("resolved_error") is None
         assert payload["resolved"]["toplevel"] == "tb_counter"
-        assert payload["core_file"] == ".booley/cores/design.core"
-        assert [core["core_file"] for core in listing["cores"]] == [".booley/cores/design.core"]
+        expected = ".booley/cores/design.core"
+        if linked_cores:  # a core outside the Project Root is shown by its real path
+            expected = str((project / expected).resolve())
+        assert payload["core_file"] == expected
+        assert [core["core_file"] for core in listing["cores"]] == [expected]
 
     @pytest.mark.parametrize("mode", sorted(_STEALTH_MODES))
     def test_source_under_booley_dir_classification(self, tmp_path: Path, mode: str):

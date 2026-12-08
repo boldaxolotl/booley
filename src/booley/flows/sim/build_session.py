@@ -37,7 +37,6 @@ from booley.flows import edam as edam_layer
 from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.terminal_progress import announce_unit
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle
@@ -112,7 +111,7 @@ _RESERVED_PREFIXES = (".booley-adapter-", ".a-")
 def _has_unhashed_source_name(prepared: PreparedSimulationBuild) -> bool:
     """Report a generation file the build-input snapshot skips by its name or folder.
 
-    A Stealth Project exports its sources and headers into the generation, where
+    FuseSoC exports sources and headers into the generation, where
     a listed file named like one Booley writes (a reserved prefix, ``run.log`` or a
     file under the runtime-input folder) would escape the reuse key, so its edit
     would reuse a stale build. Only Booley's own run log and overlay are exempt.
@@ -230,14 +229,6 @@ def project_compile_surface(surface: TargetCompileSurface) -> dict[str, str]:
             if not path.is_file():
                 raise SimulationBuildSlotError(f"Project compile input is not a file: {path}")
             result[identity] = file_sha256(path)
-        for path in surface.optional_paths:
-            identity = _compile_input_identity(surface.project_root, path)
-            if path.is_file():
-                result[identity] = file_sha256(path)
-            elif path.is_symlink() or path.exists():
-                raise SimulationBuildSlotError(f"Project compile input is not a file: {path}")
-            else:
-                result[identity] = "absent"
     except OSError as exc:
         raise SimulationBuildSlotError(f"cannot capture Project compile inputs: {exc}") from exc
     return result
@@ -565,17 +556,10 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         """
         # A declined call must not leave an earlier identity scoping closures.
         self._verilator_identity = None
-        if (
-            hooks
-            or prepared.eda_tool != "verilator"
-            or (
-                stealth_cores_enabled(self.handle.project_root)
-                and _has_unhashed_source_name(prepared)
-            )
-        ):
+        if hooks or prepared.eda_tool != "verilator":
             return None
         keyed = _verilator_reuse_key(prepared, inputs, os.environ, self.variant)
-        if keyed is None:
+        if keyed is None or _has_unhashed_source_name(prepared):
             return None
         key, self._verilator_identity = keyed
         return key

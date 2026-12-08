@@ -1011,9 +1011,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     def _validate_scope_against_target(self, scope_files: list[str]) -> EndpointOutcome | None:
         """Fail fast when a ``--scope`` entry isn't a source file of ``--target``.
 
-        A plausible-but-wrong scope (classically the stealth-cores path
-        ``.booley/cores/rtl/foo.sv`` instead of the repo-relative
-        ``rtl/foo.sv``) would otherwise be discovered only after Mutant
+        A plausible-but-wrong scope (``rtl/foo.sv`` instead of the repo-relative
+        ``src/rtl/foo.sv``) would otherwise be discovered only after Mutant
         generation. Resolving the scope against the Target's fileset up front (a
         subprocess-free ``.core`` read, <1s) turns that into an instant,
         self-correcting error with a "did you mean" hint.

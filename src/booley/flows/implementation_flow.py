@@ -11,22 +11,16 @@ from __future__ import annotations
 
 import contextlib
 import copy
-import hashlib
-import json
 import logging
 import os
-import re
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
 from booley.core.build_paths import work_root_for
 from booley.core.directories import make_directories
-from booley.core.file_hash import file_sha256_and_size
-from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
-from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.domain import TargetHandle
@@ -78,7 +72,6 @@ class _TargetMetrics(Protocol):
     infra_error: str
     log_path: str
     recipe_fingerprint: str
-    rtl_source_digest: str
 
 
 class _BaselineRequest(Protocol):
@@ -90,165 +83,6 @@ class _BaselineRequest(Protocol):
 MetricsT = TypeVar("MetricsT", bound=_TargetMetrics)
 
 
-_CONSTRAINT_FILE_TYPES = frozenset({"sdc", "xdc"})
-_INCLUDE_RE = re.compile(r'^\s*`include\s+"([^"]+)"', re.MULTILINE)
-
-
-def _relative_posix_path(path: Path, *, build_root: Path, work_dir: Path | None) -> str:
-    """Return a checkout-independent POSIX path relative to *build_root* or *work_dir*."""
-    resolved = path.resolve()
-    for base in (build_root, work_dir):
-        if base is None:
-            continue
-        try:
-            return resolved.relative_to(base.resolve()).as_posix()
-        except ValueError:
-            continue
-    return resolved.as_posix()
-
-
-def _normalized_resolved_file_name(
-    item: ResolvedFile, *, build_root: Path, work_dir: Path | None
-) -> str:
-    """Return a checkout-independent POSIX identity for one resolved file."""
-    raw = item.name.replace("\\", "/")
-    posix = PurePosixPath(raw)
-    if (
-        not posix.is_absolute()
-        and not Path(item.name).is_absolute()
-        and (not posix.parts or posix.parts[0] != "..")
-    ):
-        return posix.as_posix()
-    return _relative_posix_path(
-        item.absolute(build_root), build_root=build_root, work_dir=work_dir
-    )
-
-
-def _collect_relative_includes(
-    initial_paths: Sequence[Path],
-    *,
-    search_dirs: Sequence[Path],
-    build_root: Path,
-    work_dir: Path | None,
-) -> list[dict[str, Any]]:
-    """Hash headers reached via `` `include "..." `` outside ``resolved.rtl_files``."""
-    seen = {p.resolve() for p in initial_paths}
-    pending = list(seen)
-    extra: list[dict[str, Any]] = []
-    while pending:
-        current = pending.pop()
-        text = current.read_text(encoding="utf-8", errors="ignore")
-        for match in _INCLUDE_RE.finditer(text):
-            inc_name = match.group(1)
-            for base in (current.parent, *search_dirs, build_root):
-                candidate = (base / inc_name).resolve()
-                if not candidate.is_file():
-                    continue
-                if candidate not in seen:
-                    seen.add(candidate)
-                    pending.append(candidate)
-                    digest, size = file_sha256_and_size(candidate)
-                    extra.append(
-                        {
-                            "name": _relative_posix_path(
-                                candidate, build_root=build_root, work_dir=work_dir
-                            ),
-                            "file_type": "include",
-                            "is_include": True,
-                            "sha256": digest,
-                            "size": size,
-                        }
-                    )
-                break
-    return sorted(extra, key=lambda entry: entry["name"])
-
-
-def resolved_rtl_source_digest(resolved: ResolvedTarget, *, work_dir: Path | None = None) -> str:
-    """Hash one Target's resolved non-TB, non-constraint RTL sources; ``""`` on error."""
-    try:
-        entries: list[dict[str, Any]] = []
-        rtl_paths: list[Path] = []
-        build_root = Path(resolved.build_root)
-        for item in resolved.rtl_files:
-            if item.file_type.lower() in _CONSTRAINT_FILE_TYPES:
-                continue
-            abs_path = item.absolute(build_root)
-            digest, size = file_sha256_and_size(abs_path)
-            rtl_paths.append(abs_path)
-            entries.append(
-                {
-                    "name": _normalized_resolved_file_name(
-                        item, build_root=build_root, work_dir=work_dir
-                    ),
-                    "file_type": item.file_type,
-                    "is_include": item.is_include,
-                    "sha256": digest,
-                    "size": size,
-                }
-            )
-        if not entries:
-            return ""
-        entries.extend(
-            _collect_relative_includes(
-                rtl_paths,
-                search_dirs=resolved.rtl_include_dirs,
-                build_root=build_root,
-                work_dir=work_dir,
-            )
-        )
-        payload = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        return hashlib.sha256(payload).hexdigest()
-    except (OSError, ValueError):  # guard must never fail the implementation run
-        logger.debug(
-            "resolved RTL source digest failed for target %s",
-            getattr(resolved, "name", "?"),
-            exc_info=True,
-        )
-        return ""
-
-
-def self_compared_targets(
-    project_root: Path,
-    targets: Sequence[str],
-    current_results: Mapping[str, _TargetMetrics],
-    baseline_results: Mapping[str, _TargetMetrics],
-    *,
-    pairs: Sequence[TargetPairPlan] = (),
-) -> tuple[str, ...]:
-    """Return executed Targets that compared identical RTL and recipe in Stealth Mode."""
-    if not baseline_results or not stealth_cores_enabled(project_root):
-        return ()
-    pairs_by_selector = {plan.candidate.selector: plan for plan in pairs}
-    affected: list[str] = []
-    for target in targets:
-        cur = current_results.get(target)
-        base = baseline_results.get(target)
-        if cur is None or base is None or cur.infra_error or base.infra_error:
-            continue
-        pair = pairs_by_selector.get(target)
-        if pair is not None and pair.baseline.identity != pair.candidate.identity:
-            continue
-        if (
-            cur.rtl_source_digest
-            and cur.rtl_source_digest == base.rtl_source_digest
-            and cur.recipe_fingerprint
-            and cur.recipe_fingerprint == base.recipe_fingerprint
-        ):
-            affected.append(target)
-    return tuple(affected)
-
-
-def _format_self_compare_warning(affected: Sequence[str], *, verb: str) -> str:
-    label = "Target" if len(affected) == 1 else "Targets"
-    names = ", ".join(affected)
-    return (
-        f"{label} {names}: baseline and current {verb} byte-identical RTL with an unchanged "
-        "Target recipe -- the reported delta is a no-op self-comparison, not a "
-        "real regression check. Compare against a ref whose RTL or Target recipe "
-        "differs before trusting a +0.0% delta."
-    )
-
-
 def _ignore_publish(metrics: object) -> None:
     """Publish nothing: a baseline result is fanned out after its Target ran."""
 
@@ -256,10 +90,8 @@ def _ignore_publish(metrics: object) -> None:
 class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     """Target lookup, report publication and checkpoints for an implementation Flow."""
 
-    _self_compare_verb: ClassVar[str] = "implemented"
     _baseline_reuse_tools: ClassVar[frozenset[str]] = frozenset()
     _reused_baseline: ReusedBaseline[MetricsT] | None = None
-    _resolved_rtl_source_digest = staticmethod(resolved_rtl_source_digest)
     _implementation_reports: dict[str, ImplementationReport]
     _baseline_full_sha: str | None
     _execution_role: str
@@ -805,41 +637,6 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         self._implementation_reports[target] = implementation
 
     # -- Run-level notes ------------------------------------------------------
-
-    def _baseline_run_notes(
-        self,
-        targets: list[str],
-        current_results: dict[str, MetricsT],
-        baseline_results: dict[str, MetricsT],
-        reports: dict[str, ImplementationReport],
-    ) -> tuple[list[str], list[str], tuple[str, ...]]:
-        """Return run-level baseline/comparison notes, failure reasons, and self-compared Targets."""
-        lines, failures = self._baseline_error_notes(baseline_results, reports)
-        project_root = getattr(self, "_project_root", Path(self.args.work_dir))
-        affected = self_compared_targets(
-            project_root,
-            targets,
-            current_results,
-            baseline_results,
-            pairs=getattr(self, "_target_pairs", ()),
-        )
-        if affected:
-            lines.append(
-                note_line(
-                    "",
-                    "WARNING",
-                    _format_self_compare_warning(affected, verb=self._self_compare_verb),
-                )
-            )
-        return lines, failures, affected
-
-    def _self_compare_headline(self, affected: Sequence[str] = ()) -> str:
-        """The ``RESULT: WARN`` headline when baseline and current built identical sources."""
-        prefix = f"{', '.join(affected)}: " if affected else ""
-        return (
-            "RESULT: WARN -- baseline delta not meaningful "
-            f"({prefix}baseline and current {self._self_compare_verb} identical sources)"
-        )
 
     @staticmethod
     def _baseline_error_notes(
