@@ -1654,7 +1654,9 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 if stopped is not None:
                     return stopped
                 if all(later.tool in planned for later in stages[position + 1 :]):
-                    self._end_phases(target, command.tool)
+                    # Yosys also ends a planned sv2v that its slang frontend skips.
+                    skipped = ("sv2v",) if command.tool == "yosys" else ()
+                    self._end_phases(target, *skipped, command.tool)
             return progress.finish(stages[-1].tool)
 
     def _run_stage(

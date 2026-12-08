@@ -669,6 +669,7 @@ _STAGE_CHECKS = {
     "missing_read_slang": "yosys required dependency is unavailable: read_slang",
     "missing_output": "sv2v did not produce required output: sv2v_converted.v",
     "abnormal_termination": "EDA execution terminated abnormally",
+    "empty_output": "sv2v did not produce required output: sv2v_converted.v",
 }
 
 
@@ -684,6 +685,8 @@ def test_stage_checks_are_classified_from_python(tmp_path, monkeypatch, case):
         scripts["yosys"] = f"echo probe >> '{ran}'\necho 'No such command: read_slang'"
     elif case == "missing_output":
         scripts["sv2v"] = f"echo sv2v >> '{ran}'"
+    elif case == "empty_output":
+        scripts["sv2v"] = f"echo sv2v >> '{ran}'\n: > sv2v_converted.v"
     elif case == "abnormal_termination":
         scripts["yosys"] = f"echo yosys >> '{ran}'\nkill -TERM $$"
     lacks = {"missing_liberty": "cells.lib", "missing_pdk": "Nangate45.rc"}.get(case, "")
@@ -702,6 +705,7 @@ def test_stage_checks_are_classified_from_python(tmp_path, monkeypatch, case):
         "missing_read_slang": ["probe"],
         "missing_output": ["sv2v"],
         "abnormal_termination": ["sv2v", "yosys"],
+        "empty_output": ["sv2v"],
     }[case]
     assert (ran.read_text().split() if ran.exists() else []) == expected
 

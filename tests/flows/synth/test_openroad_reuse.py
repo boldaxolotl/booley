@@ -94,6 +94,8 @@ class Bench:
     #: which writes the resource history record (the flow under run is in ``flow``).
     measured: bool = False
     flow: AsicSynthesizeFlow | None = None
+    #: The frontend the resolved Target runs; the planning catalog does not see it.
+    frontend: str = "sv2v"
 
     @property
     def lib(self) -> Path:
@@ -127,7 +129,7 @@ class Bench:
             vlnv="::dut:0",
             toplevel="dut",
             eda_tool="yosys",
-            flow_options={"tool": "yosys", "synth_mode": mode},
+            flow_options={"tool": "yosys", "synth_mode": mode, "frontend": self.frontend},
             files=(
                 fusesoc_registry.ResolvedFile(name="src/dut.sv", file_type="systemVerilogSource"),
                 fusesoc_registry.ResolvedFile(name=sdc, file_type="SDC"),
@@ -673,16 +675,9 @@ class _RecordingShrinker(ReservationShrinker):
         self.ends.append((target, phase, self._held(), reused))
 
 
-@pytest.mark.parametrize("scenario", ["reuse", "yosys_fails"])
-def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -> None:
-    """A synthesis Job holds each tool's estimate and drops it as the tool, or its Target, ends."""
-    from booley.flows import reservation_phases
-    from booley.flows.memory_admission import plan_memory_claim
-    from booley.runtime import job_slots
-    from tests.test_job_slots import FakeWorld, make_store, spawn
-
-    bench.run_fresh()  # core's OpenROAD slot now matches a rerun
-    history = [
+def _phase_history(frontend: str) -> list[dict[str, object]]:
+    """``_PHASE_HISTORY`` as records; a slang Target never measured an sv2v phase."""
+    return [
         {
             "key": {"target": target, "phase": phase, "flags": [], "test_run": ""},
             "peak_memory_mb": peak,
@@ -690,7 +685,29 @@ def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -
         }
         for target, phases in _PHASE_HISTORY.items()
         for phase, peak in phases.items()
+        if (frontend, phase) != ("slang", "sv2v")
     ]
+
+
+# "slang" plans sv2v but runs without it, as a --baseline Job may: until core2's Yosys ends,
+# the skipped phase holds the whole command's estimate (750). Its first command of each
+# Target is the read_slang check.
+@pytest.mark.parametrize(
+    ("scenario", "first", "core2_start"),
+    [("reuse", "sv2v", 500.0), ("yosys_fails", "sv2v", 500.0), ("slang", "yosys", 750.0)],
+    ids=["reuse", "yosys_fails", "slang"],
+)
+def test_reservation_follows_the_synthesis_phases(
+    bench: Bench, scenario: str, first: str, core2_start: float
+) -> None:
+    """A synthesis Job holds each tool's estimate and drops it as the tool, or its Target, ends."""
+    from booley.flows import reservation_phases
+    from booley.flows.memory_admission import plan_memory_claim
+    from booley.runtime import job_slots
+    from tests.test_job_slots import FakeWorld, make_store, spawn
+
+    bench.frontend = "slang" if scenario == "slang" else "sv2v"
+    bench.run_fresh()  # core's OpenROAD slot now matches a rerun
     flow = AsicSynthesizeFlow()
     flow.parse_args(
         [
@@ -705,7 +722,7 @@ def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -
     requests = flow.memory_job_requests(
         tuple(TargetCatalog.build(bench.root).select(t) for t in (TARGET, "core2"))
     )
-    plan = plan_memory_claim(requests, history, 10_000.0, None)
+    plan = plan_memory_claim(requests, _phase_history(bench.frontend), 10_000.0, None)
     assert plan.claim.reservation_mb == 2500.0
 
     world = FakeWorld()
@@ -750,10 +767,11 @@ def test_reservation_follows_the_synthesis_phases(bench: Bench, scenario: str) -
     ):
         flow._run()
 
-    # core's two stages, then (core's OpenROAD ended at the reuse, or never ran) core2's three.
-    assert [held for held, _ in dispatched] == [2500.0, 2500.0, 500.0, 500.0, 125.0]
-    assert [cmd[0] for cmd in bench.commands[3:]] == ["sv2v", "yosys", "sv2v", "yosys", "openroad"]
-    assert "sv2v" in dispatched[1][1]  # sv2v left the reservation before Yosys ran
+    # core's two commands, then (core's OpenROAD ended at the reuse, or never ran) core2's three.
+    assert [held for held, _ in dispatched] == [2500.0, 2500.0, core2_start, core2_start, 125.0]
+    assert [cmd[0] for cmd in bench.commands[3:]] == [first, "yosys", first, "yosys", "openroad"]
+    # A run sv2v leaves the reservation before Yosys runs.
+    assert ("sv2v" in dispatched[1][1]) == (first == "sv2v")
     if scenario == "reuse":
         # The OpenROAD phase ends at the reuse, before the restored results are interpreted.
         reuse_end = next(e for e in shrinker.ends if e[:2] == (TARGET, "openroad"))
