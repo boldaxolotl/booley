@@ -380,7 +380,6 @@ class SynthMetrics:
     #: so a baseline pass cannot be overwritten by the later current pass.
     recipe_snapshot: dict[str, Any] = field(default_factory=dict)
     recipe_fingerprint: str = ""
-    rtl_source_digest: str = ""
     run_evidence: dict[str, Any] = field(default_factory=dict)
     #: Set only when OpenROAD was reused: ``producer_run_id`` and
     #: ``producer_started_at`` (UTC RFC 3339) of the run that produced its outputs.
@@ -847,7 +846,6 @@ def _infra_metrics(message: str) -> SynthMetrics:
 
 def _result_line(
     failed: list[str],
-    selfcompare_headline: str | None,
     violated: list[str],
     eda_warnings: list[str] | None = None,
     exit_code: int | None = None,
@@ -855,7 +853,6 @@ def _result_line(
     """The single ``RESULT:`` headline, in strict severity order.
 
     The canonical aggregate determines ERROR versus FAIL, which outrank WARN.
-    Among WARNs a meaningless baseline delta outranks a timing violation.
     Warnings exit 0 unless timing violations are explicitly configured fatal.
     """
     if failed or exit_code in {EXIT_FAILURE, EXIT_ERROR}:
@@ -869,10 +866,6 @@ def _result_line(
             if exit_code == EXIT_ERROR
             else f"RESULT: FAIL ({'; '.join(reasons)})"
         )
-    if selfcompare_headline:
-        # Structurally clean, but the baseline delta measured identical
-        # sources -- the one thing --baseline exists to catch.
-        return selfcompare_headline
     if violated:
         # Structurally clean but timing is VIOLATED. Exit stays 0 by default
         # (timing does not gate synthesis), yet the user must clearly see it.
@@ -1273,7 +1266,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         example="booley flow synth --target synth_soc --baseline main",
     )
     code_modifying: bool = False
-    _self_compare_verb: ClassVar[str] = "synthesized"
     # ``[flows.synth].timing_report_paths``, latched by ``_run_policy_error``.
     _report_path_count: int | None = None
     # Candidate selector -> published baseline timing dir (None: publishing failed).
@@ -1350,10 +1342,9 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         )
 
     def _record_recipe_evidence(self, target: str, resolved: Any) -> None:
-        """Freeze the normalized recipe and source evidence for one Target."""
+        """Freeze the normalized recipe and run evidence for one Target."""
         snapshot = synthesis_recipe_snapshot(resolved, self.args, target=target)
         recipe_fingerprint = synthesis_recipe_snapshot_fingerprint(snapshot)
-        digest = self._resolved_rtl_source_digest(resolved, work_dir=Path(self.args.work_dir))
         source_revision = (
             getattr(self, "_baseline_full_sha", None)
             if getattr(self, "_execution_role", "candidate") == "baseline"
@@ -1369,7 +1360,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         evidence = getattr(self, "_recipe_evidence", None)
         if evidence is None:
             evidence = self._recipe_evidence = {}
-        evidence[target] = (snapshot, recipe_fingerprint, run_evidence.as_dict(), digest)
+        evidence[target] = (snapshot, recipe_fingerprint, run_evidence.as_dict())
 
     def _resolve_synth_recipe(
         self, target: str, *, build_root: Path | None = None
@@ -1696,12 +1687,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """Attach the recipe resolved before this run to its metrics."""
         evidence = getattr(self, "_recipe_evidence", {}).get(target)
         if evidence is not None:
-            (
-                metrics.recipe_snapshot,
-                metrics.recipe_fingerprint,
-                metrics.run_evidence,
-                metrics.rtl_source_digest,
-            ) = evidence
+            (metrics.recipe_snapshot, metrics.recipe_fingerprint, metrics.run_evidence) = evidence
         return metrics
 
     def _read_boundary_output(
@@ -2184,21 +2170,16 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         /,
     ) -> tuple[list[str], list[str], str]:
         """Build the synthesis table, notes and ``RESULT:`` headline from policy-resolved evidence."""
-        notes, failed_targets, selfcompare_targets = self._baseline_run_notes(
-            targets, current, baseline, reports
-        )
+        notes, failed_targets = self._baseline_error_notes(baseline, reports)
         violated = self._append_target_blocks(notes, failed_targets, targets, current)
         self._append_fatal_timing_failure(failed_targets, violated)
         headline = _result_line(
             failed_targets,
-            self._self_compare_headline(selfcompare_targets) if selfcompare_targets else None,
             violated,
             self._eda_warning_headlines(targets, current),
             aggregate.exit_code,
         )
-        table = self._summary_table_lines(
-            targets, current, baseline, frozenset(selfcompare_targets), reports
-        )
+        table = self._summary_table_lines(targets, current, baseline, reports)
         return table, notes, headline
 
     def _result_detail(
@@ -2597,7 +2578,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         targets: list[str],
         current: dict[str, SynthMetrics],
         baseline: dict[str, SynthMetrics],
-        selfcompare_targets: frozenset[str],
         reports: dict[str, ImplementationReport],
     ) -> list[str]:
         """The per-Target table: one row per Target; ``Δ`` columns only against a baseline."""
@@ -2611,7 +2591,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 current[target],
                 baseline.get(target),
                 with_delta,
-                baseline_not_meaningful=target in selfcompare_targets,
                 comparison_error=reports[target].grade == "error",
             )
             for target in targets
@@ -2625,7 +2604,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         base: SynthMetrics | None,
         with_delta: bool,
         *,
-        baseline_not_meaningful: bool,
         comparison_error: bool,
     ) -> list[str]:
         """Cells of one Target's table row (``—`` for a metric the run lacks)."""
@@ -2645,9 +2623,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         )
         area = self._fmt_area(cur.area_kge, cur.area_um2, pad=False, missing=MISSING)
         slack = f"{cur.wns_ns:+.3f} ns" if cur.wns_ns is not None else MISSING
-        status = self._format_status_suffix(cur).strip() or self._run_status(
-            target, cur, baseline_not_meaningful=baseline_not_meaningful
-        )
+        status = self._format_status_suffix(cur).strip() or self._run_status(target, cur)
         if comparison_error and not status.startswith("ERROR"):
             # RESULT is ERROR and names this Target, whatever else its own run did.
             status = "ERROR (baseline)"
@@ -2661,13 +2637,13 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             )
         return [*cells, fmax, slack, f"{cur.elapsed_s:.1f}s", status_cell(status)]
 
-    def _run_status(self, target: str, cur: SynthMetrics, *, baseline_not_meaningful: bool) -> str:
+    def _run_status(self, target: str, cur: SynthMetrics) -> str:
         """Status of a Target whose run passed, agreeing with the ``RESULT:`` line.
 
         ``FAIL (timing)`` for a fatal timing violation, ``WARN (<reasons>)``
         for every WARN reason this Target adds, else ``PASS``. The inputs are the
-        ones ``_result_line`` is fed: ``_timing_violation``, the actionable EDA
-        warnings, and whether this Target self-compared against its baseline.
+        ones ``_result_line`` is fed: ``_timing_violation`` and the actionable EDA
+        warnings.
         """
         timing = self._timing_violation(target, cur)
         if timing and getattr(self, "_timing_violation_is_fatal", False):
@@ -2675,7 +2651,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         reasons = [
             reason
             for reason, applies in (
-                ("baseline", baseline_not_meaningful),
                 ("timing", bool(timing)),
                 ("EDA warnings", bool(cur.warning_summary.actionable_warnings)),
             )
