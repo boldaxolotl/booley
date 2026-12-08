@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
@@ -781,6 +782,7 @@ def test_validate_demo_aggregates_readiness_and_idempotence_failures(
             subprocess.CalledProcessError(3, ["git"], stderr="bad revision\n"),
             "Git inspection failed (rc=3): bad revision",
         ),
+        (OSError("gone"), "demo checkout is unreadable: gone"),
     ],
 )
 def test_validate_demo_reports_checkout_inspection_failures(
@@ -869,10 +871,17 @@ def _overlay_demo(tmp_path: Path) -> tuple[Path, Path, str]:
     return demo, project, upstream
 
 
-def test_overlay_commit_accepts_exactly_the_project_overlay(tmp_path: Path) -> None:
+def test_reviewed_checkouts_require_the_pinned_project_and_its_overlay(tmp_path: Path) -> None:
     demo, project, upstream = _overlay_demo(tmp_path)
+    pinned = dataclasses.replace(
+        _demo_contract(), upstream_ref=upstream, project_ref=git(project, "rev-parse", "HEAD")
+    )
 
-    demo_contract_module._require_overlay_commit(demo, project, upstream)
+    demo_contract_module._require_reviewed_checkouts(demo, project, pinned)
+    with pytest.raises(DemoContractError, match="project checkout is"):
+        demo_contract_module._require_reviewed_checkouts(
+            demo, project, dataclasses.replace(pinned, project_ref="e" * 40)
+        )
 
 
 @pytest.mark.parametrize(
