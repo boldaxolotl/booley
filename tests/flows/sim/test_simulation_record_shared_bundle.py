@@ -1138,7 +1138,8 @@ def test_bundle_store_manifest_free_root_lock_and_attempt_layout(tmp_path: Path)
 
 
 def test_bundle_store_refuses_symlinked_paths(tmp_path: Path) -> None:
-    from booley.flows.sim.record.bundle_store import SimulatorBundleStore, attempt_directories
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+    from booley.flows.sim.record.record_paths import attempt_directories
 
     real_parent = tmp_path / "real-parent"
     real_parent.mkdir()

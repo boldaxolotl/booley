@@ -16,15 +16,12 @@ from pathlib import Path
 from typing import TypeVar, cast
 
 from booley.core.atomic_files import Durability, atomic_replace_bytes
-from booley.flows.sim.record_layout import RECORD_DIRECTORY, refuse_older_manifest_path
 from booley.flows.sim.record_reports import is_report_link
 
 from .bundle_store import (
     SharedBuildRecovery,
     SimulatorBundleStore,
-    attempt_directories,
     create_immutable,
-    pre_sim_paths,
     read_record_bytes,
     require_safe_parents,
 )
@@ -40,7 +37,6 @@ from .codec import (
     encode_simulation_attempt,
     encode_simulation_record_manifest,
     encode_simulation_result,
-    reads_simulation_record_documents,
     refuse_retired_document,
 )
 from .model import (
@@ -55,7 +51,7 @@ from .model import (
     aggregate_grade,
 )
 from .planning import manifest_digest
-from .pre_sim_evidence import PreSimFiring, decode_pre_sim_firing
+from .record_paths import attempt_directories
 
 _T = TypeVar("_T", bound=SimulationRecordDocument)
 _SUMMARY_SCHEMA = "booley.simulation-record-summary/v1"
@@ -233,35 +229,6 @@ class SimulationRecordStore:
         """Read contained immutable sidecars in their ordinal order."""
         return self.bundle_store.pre_sim_references(directory)
 
-    @reads_simulation_record_documents
-    def _attempt_firings(self, directory: Path, terminal: bool) -> tuple[PreSimFiring, ...]:
-        """Parse one attempt's sidecars."""
-        if not (directory / "attempt.json").exists():
-            return ()
-        firings: list[PreSimFiring] = []
-        for ordinal, path in enumerate(pre_sim_paths(directory), start=1):
-            raw = self._read(path, limit=MANIFEST_MAX_BYTES)
-            firing = PreSimFiring(self.manifest_path, path, decode_pre_sim_firing(raw), terminal)
-            if firing.document["ordinal"] != ordinal or path.name != f"{ordinal:04d}.json":
-                raise SimulationRecordIntegrityError("Pre-Sim Commands ordinal disagrees")
-            firings.append(firing)
-        return tuple(firings)
-
-    def _simulation_record_firings(
-        self, manifest: SimulationRecordManifest, recovery: SimulationRecordRecovery
-    ) -> tuple[PreSimFiring, ...]:
-        """Read every retained attempt's firings, marking those the scan found terminal."""
-        items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
-        firings: list[PreSimFiring] = []
-        for item, recovered in zip(items, recovery.items, strict=True):
-            work_item_dir = self.bundle_store.work_item_directory(cast(str, item["work_item_id"]))
-            directories = attempt_directories(work_item_dir / "attempts")
-            for directory in directories:
-                # The scan proved a result binds the final attempt, so only it is terminal.
-                terminal = recovered.result is not None and directory == directories[-1]
-                firings.extend(self._attempt_firings(directory, terminal))
-        return tuple(firings)
-
     def _publish(self, path: Path, value: _T, encoder: Callable[[_T], bytes]) -> Path:
         require_safe_parents(path, self.root)
         create_immutable(path, encoder(value))
@@ -420,26 +387,6 @@ class SimulationRecordStore:
             interrupted=recovery.interrupted,
             pending=recovery.pending,
         )
-
-
-def collect_pre_sim_firings(*manifest_paths: Path) -> tuple[PreSimFiring, ...]:
-    """Read each named record's Pre-Sim firings; the only entry that does.
-
-    Deduplicates by full firing identity ``(campaign_id, work_item_id,
-    attempt_id, ordinal)``.  Each distinct manifest path is scanned once, in the
-    order given.
-    """
-    firings = {}
-    for path in dict.fromkeys(Path(path).absolute() for path in manifest_paths):
-        refuse_older_manifest_path(path)
-        if path.name != "manifest.json" or path.parent.name != RECORD_DIRECTORY:
-            raise SimulationRecordIntegrityError("expected exact Simulation Record manifest path")
-        store = SimulationRecordStore(path.parent)
-        manifest = store.load_manifest()
-        recovery = store.scan(manifest, manifest_digest(manifest))
-        for firing in store._simulation_record_firings(manifest, recovery):
-            firings[firing.key] = firing
-    return tuple(firings.values())
 
 
 def _require_attempt_directory_name(directory: Path, attempt: SimulationAttempt) -> None:

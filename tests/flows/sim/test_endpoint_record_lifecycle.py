@@ -25,6 +25,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.launched_work import launched_work
+from tests.flows.sim.simulation_record_test_support import _forge_firing_identity
 from tests.flows.sim.test_simulation_record_characterization import _AdapterAbortExecution, _plan
 from tests.sandbox_venue_fake import place
 from tests.time_budget import hang_guard_s
@@ -219,7 +220,7 @@ def test_downstream_integrity_failure_retains_authenticated_current_hook(
 
 @pytest.mark.parametrize(
     ("corruption", "retained"),
-    [("truncated_sidecar", True), ("truncated_manifest", True), ("linked_sidecar", False)],
+    [("truncated_sidecar", True), ("truncated_checkpoint", True), ("linked_sidecar", False)],
 )
 def test_scan_error_after_projection_retains_only_referencable_hooks(
     tmp_path, monkeypatch, corruption, retained
@@ -242,7 +243,8 @@ def test_scan_error_after_projection_retains_only_referencable_hooks(
         firing.path.unlink()
         symlink_or_skip(firing.path, copy)
     else:
-        path = firing.path if corruption == "truncated_sidecar" else firing.manifest_path
+        report = firing.target_root / "simulation.json"
+        path = firing.path if corruption == "truncated_sidecar" else report
         path.chmod(0o600)
         path.write_bytes(b"{")
     result = flow._attach_published_pre_sim(result)
@@ -260,9 +262,7 @@ def test_scan_error_after_projection_retains_only_referencable_hooks(
 
 def test_scan_error_before_any_outcome_publishes_no_hook_lines(tmp_path, monkeypatch):
     invocation, _simulation_record = _successful_pre_sim_record(tmp_path, monkeypatch, "immutable")
-    result_path = next((invocation / "targets/sim/record").glob("work-items/*/result.json"))
-    result_path.chmod(0o600)
-    result_path.write_bytes(b"{")
+    (invocation / "targets/sim/simulation.json").write_bytes(b"{")
     flow = SimulateFlow()
     flow._reserved_invocation_dir = invocation
     # Private seam: no public run stops between publication and attach.
@@ -1220,7 +1220,7 @@ def test_public_ordinary_prepared_endpoint_reports_each_shared_build_launch(
     ).read_bytes()
     manifest = tmp_path / "reports/sim/1/targets/sim_a/record/manifest.json"
 
-    firings = collect_pre_sim_firings(manifest)
+    firings = collect_pre_sim_firings(manifest.parents[1] / "simulation.json")
     assert len(firings) == 2
     simulation_record_root = manifest.parent
     # One shared build for immutable access; legacy access builds privately per test.
@@ -1307,7 +1307,7 @@ def test_actual_hook_fires_once_for_two_test_cocotb_batch(tmp_path, monkeypatch)
         tmp_path, monkeypatch, "immutable", transform=_cocotb_hook_plan
     )
     assert outcome.aggregate_grade == "pass"
-    firings = collect_pre_sim_firings(invocation / "targets/sim/record/manifest.json")
+    firings = collect_pre_sim_firings(invocation / "targets/sim/simulation.json")
     assert len(firings) == 1
     assert firings[0].document["test_names"] == ("alpha", "beta")
     assert firings[0].document["stdout_tail"] == "hook-out\n"
@@ -1323,8 +1323,7 @@ def test_public_ticket_integrity_downgrade_never_publishes_true(tmp_path, monkey
     def corrupt_after_projection(outcomes):
         result = project_outcome(outcomes)
         if corrupt:
-            path = outcomes[0].pre_sim_firings[0].path.parents[3] / "result.json"
-            path.write_text("{}")
+            _forge_firing_identity(outcomes[0].pre_sim_firings[0])
         return result
 
     # Private seam: the record must be corrupted between projection and attach.
