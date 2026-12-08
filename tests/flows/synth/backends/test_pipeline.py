@@ -711,20 +711,22 @@ def test_stage_checks_are_classified_from_python(tmp_path, monkeypatch, case):
     assert (ran.read_text().split() if ran.exists() else []) == expected
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the stage fakes are POSIX shell scripts")
 @pytest.mark.parametrize("flatten", [False, True])
-def test_slang_failure_while_keeping_hierarchy_suggests_flatten(tmp_path, flatten):
+def test_slang_failure_while_keeping_hierarchy_suggests_flatten(tmp_path, monkeypatch, flatten):
     spec = dataclasses.replace(
         _spec(tmp_path, mode="logical", frontend="slang"), flatten=flatten, params={}
     )
-    started = time.time() - 1
-    plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
     # Yosys 0.70 read_slang --keep-hierarchy on a cross-module reference.
-    (plan.build_dir / "yosys.log").write_text(
-        "h.sv:8: ERROR: hierarchical reference across preserved module boundary\n"
-        "ERROR: Design elaboration failed; see full log for details\n",
-        encoding="utf-8",
+    # The first branch answers the Flow's read_slang probe.
+    yosys = (
+        'if [ "$1" = -Q ]; then exit 0; fi\n'
+        "echo 'h.sv:8: ERROR: hierarchical reference across preserved module boundary'\n"
+        "echo 'ERROR: Design elaboration failed; see full log for details'\n"
+        "exit 1"
     )
-    metrics = _interpret(tmp_path, plan, subprocess.CompletedProcess([], 1, "", ""), started)
+    _, run, metrics, _ = _run_fake_tools(tmp_path, monkeypatch, spec, {"yosys": yosys})
+    assert (run.stage, run.result.returncode) == ("yosys", 1)
     assert metrics.termination != "completed"
     assert "preserved module boundary" in metrics.failure_output
     assert ("rerun with --flatten" in metrics.failure_output) is not flatten
