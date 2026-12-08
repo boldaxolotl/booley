@@ -138,8 +138,7 @@ canonical `manifest_sha256`, active-attempt ownership, and committed work-item
 results. Resume checks the checkpoint's embedded manifest digest
 (`manifest_sha256`), plus the Target's current sources and test suite, before
 it runs anything, and refuses when the suite or sources changed.
-`simulation.json` itself is `booley.simulation-projection/v5`; the v4
-projections Booley 0.5 wrote stay readable.
+`simulation.json` itself is `booley.simulation-projection/v5`.
 
 A typed reference stores a relative `path` and names its base in `path_base`:
 

@@ -251,6 +251,11 @@ def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_bat
         "origin": {"execution_id": "", "invocation_id": 2},
     }
     replanned = create_simulation_record_plan(finalize_manifest(document))
+    simulation = store.root.parent / "simulation.json"
+    envelope = json.loads(simulation.read_bytes())
+    # The checkpoint was first written inside a v4 envelope.
+    envelope |= {"$schema": "booley.simulation-projection/v4", "simulation_record_manifest": {}}
+    atomic_write_json(simulation, envelope)
 
     for number, ran in ((2, 2), (3, 0)):
         executor = _NoEdaExecutor()
@@ -272,6 +277,9 @@ def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_bat
         assert len(outcome.recovery.completed) == 3
 
     assert encode_simulation_record_document(recorded_manifest(store)) == manifest_bytes
+    continued = json.loads(simulation.read_bytes())
+    assert continued["$schema"] == "booley.simulation-projection/v5"
+    assert "simulation_record_manifest" not in continued
 
 
 @pytest.mark.parametrize("write", [SimulationRecord.publish_new, SimulationRecord.run])
