@@ -139,6 +139,8 @@ run_tool = functools.partial(tool_runs.run_tool, flow="mutation")
 _MUTATION_SUFFIXES = frozenset({".v", ".vh", ".sv", ".svh"})
 #: ``file_type`` prefixes of Verilog and SystemVerilog sources.
 _HDL_FILE_TYPES = ("verilogSource", "systemVerilogSource")
+#: ``--count`` of a run that names none.
+_DEFAULT_COUNT = 10
 #: What a Mutation plan cannot show before the run.
 _PLANNING_DISCLOSURES = (
     "Each Mutant's build and simulation are generated when the run executes; "
@@ -972,7 +974,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         self._target_campaign = campaign
         self.args.scope = campaign.scope_arg
         if self.args.count is None:
-            self.args.count = 10
+            self.args.count = _DEFAULT_COUNT
         return None
 
     def _default_scope(self) -> list[str] | str:
@@ -1198,7 +1200,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 "or omit --scope to mutate the Target's own RTL"
             )
             return _error_outcome("scope", message, report_text=f"mutation: {message}")
-        count, min_detected = self.args.count, self.args.min_detected
+        count = _DEFAULT_COUNT if self.args.count is None else self.args.count
+        min_detected = self.args.min_detected
         explicit_count = count if isinstance(count, int) else None
         if explicit_count is not None and explicit_count <= 0:
             message = "--count must be positive"

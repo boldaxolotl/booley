@@ -250,10 +250,12 @@ def _assert_plan(tmp_path, result, count):
 
 
 @pytest.mark.parametrize(
-    "sizes,timeout,count", [((4, 1), 1800, 3), ((100, 125), 1800, 12)], ids=["small", "time-cap"]
+    "sizes,timeout,formula,count",
+    [((4, 1), 1800, 3, 3), ((100, 125), 1800, 15, 12)],
+    ids=["small", "time-cap"],
 )
 def test_auto_dry_run_explains_source_size_count(
-    tmp_path, monkeypatch, capsys, sizes, timeout, count
+    tmp_path, monkeypatch, capsys, sizes, timeout, formula, count
 ):
     for name, lines in zip(("mod_a.sv", "mod_b.sv"), sizes, strict=True):
         source = tmp_path / "rtl" / name
@@ -274,7 +276,7 @@ def test_auto_dry_run_explains_source_size_count(
     ]
     assert budget["source_lines"] == sum(sizes)
     assert (budget["timeout_seconds"], budget["budget_cap"]) == (timeout, 12)
-    assert min(budget["formula_count"], budget["budget_cap"]) == count
+    assert budget["formula_count"] == formula
     assert json.loads(capsys.readouterr().out) == result.detail
 
 
@@ -2542,6 +2544,11 @@ def test_mutation_dir_falls_back_when_no_project_runtime_exists(
             "--min-detected must be between 0 and --count",
             "options",
         ),
+        (
+            {"count": None, "min_detected": 11},
+            "--min-detected must be between 0 and --count",
+            "options",
+        ),
         ({"count": 3, "tb_top": ""}, "selected Target does not declare a toplevel", None),
         (
             {"count": "auto", "min_detected": 99},
@@ -2553,6 +2560,7 @@ def test_mutation_dir_falls_back_when_no_project_runtime_exists(
         "negative-seed",
         "min-detected-above-count",
         "negative-min-detected",
+        "min-detected-above-default-count",
         "no-toplevel",
         "min-detected-above-auto-count",
     ],
