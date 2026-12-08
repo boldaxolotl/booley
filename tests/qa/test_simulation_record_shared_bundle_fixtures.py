@@ -15,6 +15,7 @@ import yaml
 from tests.time_budget import hang_guard_s
 
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.checkpoint import checkpoint_manifest, recover_simulation_checkpoint
 from booley.flows.sim.request import SimRequest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -106,13 +107,11 @@ def _assert_shared_simulation_record(
     simulation_record: Path, compiler_log: Path, *, compiler: str, tests: tuple[str, ...]
 ) -> None:
     assert compiler_log.read_text(encoding="utf-8").splitlines() == [compiler]
-    manifest_path = simulation_record / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest_sha256 = (
-        "sha256:" + hashlib.sha256(manifest_path.read_bytes().rstrip(b"\n")).hexdigest()
-    )
+    checkpoint = recover_simulation_checkpoint(simulation_record.parent / "simulation.json")
+    assert checkpoint.complete
+    manifest = checkpoint_manifest(checkpoint).document
     assert [item["selection"]["names"] for item in manifest["work_items"]] == [
-        [name] for name in tests
+        (name,) for name in tests
     ]
 
     build_results = tuple(simulation_record.glob("build-variants/*/attempts/*/build-result.json"))
@@ -122,23 +121,18 @@ def _assert_shared_simulation_record(
     assert len(build_results) == len(build_attempts) == 1
     build_path = build_results[0]
     build = json.loads(build_path.read_text(encoding="utf-8"))
-    build_sha256 = "sha256:" + hashlib.sha256(build_path.read_bytes()).hexdigest()
     bundle_path = build_path.parent / build["bundle"]["manifest_path"]
     bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     assert build["state"] == "ready"
-    assert build["manifest_sha256"] == bundle["manifest_sha256"] == manifest_sha256
+    assert build["manifest_sha256"] == bundle["manifest_sha256"] == checkpoint.manifest_sha256
     assert build["bundle"]["sharing"] == bundle["sharing"] == "shared_variant"
     assert build["bundle"]["bundle_id"] == bundle["bundle_id"]
 
-    results = tuple(simulation_record.glob("work-items/*/result.json"))
-    attempts = tuple(simulation_record.glob("work-items/*/attempts/*/attempt.json"))
-    assert len(results) == len(attempts) == len(tests)
-    documents = [json.loads(path.read_text(encoding="utf-8")) for path in results]
-    assert {item["manifest_sha256"] for item in documents} == {manifest_sha256}
-    assert {item["build_result"]["sha256"] for item in documents} == {build_sha256}
-    assert {item["build_result"]["sharing"] for item in documents} == {"shared_variant"}
-    assert {item["bundle_id"] for item in documents} == {bundle["bundle_id"]}
-    assert len({item["attempt_id"] for item in documents}) == len(tests)
+    assert checkpoint.completed == tuple(item["work_item_id"] for item in manifest["work_items"])
+    assert [item.attempt_count for item in checkpoint.items] == [1] * len(tests)
+    results = [item.result for item in checkpoint.items if item.result is not None]
+    assert {result["bundle_id"] for result in results} == {bundle["bundle_id"]}
+    assert len({result["attempt_id"] for result in results}) == len(tests)
 
 
 @pytest.mark.parametrize(
