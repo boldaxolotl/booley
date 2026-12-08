@@ -4281,7 +4281,7 @@ def test_2808_missing_sv2v_reason_names_the_remediation(
     """Issue #2808: a missing sv2v reports its remediation."""
     which = shutil.which
     # No sv2v, whatever the host installs; PATH stays, so the Flow still finds git.
-    monkeypatch.setattr(
+    monkeypatch.setattr(  # boundary: the search for host-installed tools
         shutil, "which", lambda cmd, *a, **k: None if cmd == "sv2v" else which(cmd, *a, **k)
     )
     with caplog.at_level(logging.ERROR, logger="booley.flows.synth.flow"):
