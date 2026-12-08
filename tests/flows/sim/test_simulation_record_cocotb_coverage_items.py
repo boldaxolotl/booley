@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,24 +18,17 @@ from booley.flows.sim.execution.contract import (
     SimulationTestOutcome,
 )
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
-from booley.flows.sim.record import codec, collect_pre_sim_firings, store_records
-from booley.flows.sim.record.codec import (
-    MAX_COMMAND_BYTES,
-    SimulationRecordIntegrityError,
-    canonical_json_bytes,
-    decode_simulation_result,
-    encode_simulation_result,
-)
+from booley.flows.sim.record import store_records
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.codec import MAX_COMMAND_BYTES, SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordPolicy,
-    SimulationRecordPublicationError,
 )
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
 from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import SimulationResult, create_simulation_record_plan
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInspection
@@ -48,16 +40,15 @@ from tests.flows.sim.simulation_record_test_support import (
     _build_execution,
     _completed_result_documents,
     _coverage_simulation_record_plan,
-    _executor,
     _facts,
     _failed_shared_executor,
     _FailedCoverageBuild,
     _handle,
-    _maximum_hook_selection_plan,
     _plan,
-    _request,
     _run_coverage_simulation_record,
     _unfiltered_cocotb_manifest,
+    handed_results,
+    recovery_of,
 )
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_crash_matrix import _CrashOnce, _InjectedProcessDeath
@@ -270,6 +261,7 @@ def test_coverage_attempt_launches_from_its_private_bundle_without_a_copy(
             read_opens.append(self.resolve())
         return real_open(self, mode, *args, **kwargs)
 
+    handed = handed_results(monkeypatch)
     with monkeypatch.context() as spy:
         spy.setattr(Path, "open", spy_open)
         outcome, store = _run_coverage_simulation_record(tmp_path, native)
@@ -286,8 +278,7 @@ def test_coverage_attempt_launches_from_its_private_bundle_without_a_copy(
         if path.is_file() and path.read_bytes() == b"authenticated simulator image"
     ]
     assert copies == [attempt / "private-build" / "simv"]
-    result = store.scan().items[0].result
-    assert result is not None
+    (result,) = handed
     assert result.document["bundle_verification"]["verified_after_exit"] is True
 
 
@@ -317,8 +308,11 @@ class _MutatingExecution(NativeExecution):
 
 
 @pytest.mark.parametrize("when", ["before_launch", "during_run", "after_exit"])
-def test_coverage_bundle_mutation_fails_closed(tmp_path: Path, when: str) -> None:
+def test_coverage_bundle_mutation_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
     native = _MutatingExecution(when)
+    handed = handed_results(monkeypatch)
 
     with pytest.raises(SimulationRecordIntegrityError, match="undeclared bundle entry"):
         _run_coverage_simulation_record(tmp_path, native)
@@ -326,7 +320,7 @@ def test_coverage_bundle_mutation_fails_closed(tmp_path: Path, when: str) -> Non
     # The integrity failure is the bundle's, not a coverage collection error, and no
     # Result is published for the attempt.
     assert (len(native.runs) == 0) is (when == "before_launch")
-    assert not list(tmp_path.glob("reports/1/targets/*/record/work-items/*/result.json"))
+    assert handed == []
 
 
 class _UnreadableImageExecution(NativeExecution):
@@ -334,14 +328,24 @@ class _UnreadableImageExecution(NativeExecution):
         raise PermissionError("image unreadable")
 
 
-def test_a_launch_preparation_error_surfaces_unchanged(tmp_path: Path) -> None:
+def test_a_launch_preparation_error_surfaces_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handed = handed_results(monkeypatch)
     with pytest.raises(PermissionError, match="image unreadable"):
         _run_coverage_simulation_record(tmp_path, _UnreadableImageExecution())
 
-    assert not list(tmp_path.glob("reports/1/targets/*/record/work-items/*/result.json"))
+    assert handed == []
 
 
-def _assert_native_build_scope(store: SimulationRecordStore) -> None:
+def _committed_result(store: SimulatorBundleStore) -> SimulationResult:
+    """The first work item's result as the checkpoint committed it."""
+    result = recovery_of(store).items[0].result
+    assert result is not None
+    return SimulationResult(result)
+
+
+def _assert_native_build_scope(store: SimulatorBundleStore) -> None:
     """Native coverage builds stay private to their work item, with no compiler record."""
     (build_result,) = store.root.rglob("private-build/build-result.json")
     directory = build_result.parent
@@ -372,7 +376,7 @@ def _coverage_record_run(root: Path, native: NativeExecution):
     request = NewSimulationRecordRunRequest(
         plan, root, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
     )
-    return executor, request, SimulationRecordStore(invocation / "targets/sim_0/record"), target
+    return executor, request, SimulatorBundleStore(invocation / "targets/sim_0/record"), target
 
 
 def test_coverage_resume_reuses_retained_nested_simulation_record(tmp_path: Path) -> None:
@@ -399,51 +403,6 @@ def test_coverage_resume_reuses_retained_nested_simulation_record(tmp_path: Path
     assert resumed.coverage_reference["coverage_record"]["schema"] == ("booley.coverage-record/v1")
 
 
-@pytest.mark.parametrize("coverage", [True, False], ids=["coverage", "ordinary"])
-def test_simulation_record_run_adds_no_recovery_scan_for_failure_facts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coverage: bool
-) -> None:
-    """A run, with its failure-detail facts, scans the legacy store not at all.
-
-    Run start, final recovery, the coverage commit, summary publication and
-    Pre-Sim Commands firing collection read ``simulation.json``.
-    """
-    calls: list[None] = []
-    original = SimulationRecordStore.scan
-
-    def counting_scan(*args, **kwargs):
-        calls.append(None)
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(SimulationRecordStore, "scan", counting_scan)
-    if coverage:
-        _run_coverage_simulation_record(tmp_path, NativeExecution())
-    else:
-        _run_cocotb(
-            tmp_path,
-            ("reset",),
-            (SimulationTestOutcome(name="reset", verdict="pass", passed=True),),
-        )
-
-    assert calls == []
-
-
-def test_coverage_simulation_record_refuses_an_oversized_result_at_publication(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # No coverage run produces a result above the real ceiling, so the limit is lowered in place.
-    schema, fields, _limit = codec._DOCUMENT_SPECS[SimulationResult]
-    # No coverage run produces a result above the real ceiling, so the limit is lowered in place.
-    monkeypatch.setitem(codec._DOCUMENT_SPECS, SimulationResult, (schema, fields, 64))
-
-    with pytest.raises(SimulationRecordPublicationError) as caught:
-        _run_coverage_simulation_record(tmp_path, NativeExecution())
-
-    assert isinstance(caught.value.__cause__, SimulationRecordIntegrityError)
-    assert "size ceiling" in str(caught.value.__cause__)
-    assert not list(tmp_path.rglob("work-items/*/result.json"))
-
-
 class _TimeoutThenMissingInputExecution(NativeExecution):
     """The first Test times out; the second aborts on a missing input (a design fault)."""
 
@@ -468,9 +427,7 @@ def test_coverage_timeout_before_design_abort_publishes_aborted_fail(tmp_path: P
     outcome, store = _run_coverage_simulation_record(tmp_path, _TimeoutThenMissingInputExecution())
 
     assert outcome.complete is True
-    result = store.scan().items[0].result
-    assert result is not None
-    assert decode_simulation_result(encode_simulation_result(result)) == result
+    result = _committed_result(store)
     assert result.document["state"] == "aborted"
     assert result.document["grade"] == "fail"
     for observation in result.document["observations"]:
@@ -501,6 +458,7 @@ def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_t
         abs_dir = tmp_path / "abs-run"
         abs_dir.mkdir()
         effective_cwd = str(abs_dir.resolve())
+    handed = handed_results(monkeypatch)
     outcome, store = _run_coverage_simulation_record(
         tmp_path, native, runtime_input=True, own=own, run_cwd=effective_cwd
     )
@@ -511,8 +469,7 @@ def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_t
         assert (tmp_path / (run_cwd or ".") / "data/stimulus.bin").read_bytes() == b"tracked"
 
     assert outcome.complete is True
-    result = store.scan().items[0].result
-    assert result is not None
+    (result,) = handed
     runtime = result.document["runtime_inputs"]
     assert len(runtime) == 1
     assert runtime[0]["destination"] == "data/stimulus.bin"
@@ -523,14 +480,16 @@ def test_coverage_attempt_stages_runtime_before_binding_and_records_real_build_t
     assert build["elapsed_seconds"] > 0
 
 
-def test_coverage_design_build_failure_has_exact_blocked_matrix(tmp_path: Path) -> None:
-    outcome, store = _run_coverage_simulation_record(
+def test_coverage_design_build_failure_has_exact_blocked_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    handed = handed_results(monkeypatch)
+    outcome, _store = _run_coverage_simulation_record(
         tmp_path, _FailedCoverageBuild(infrastructure=False)
     )
 
     assert outcome.complete is True
-    result = store.scan().items[0].result
-    assert result is not None
+    (result,) = handed
     assert result.document["state"] == "blocked_by_build"
     assert result.document["bundle_id"] is None
     assert result.document["bundle_verification"] is None
@@ -552,8 +511,9 @@ def test_coverage_design_build_failure_has_exact_blocked_matrix(tmp_path: Path) 
     ],
 )
 def test_coverage_infrastructure_build_failure_has_terminal_error_result(
-    tmp_path: Path, reason: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
+    handed = handed_results(monkeypatch)
     executor, request, store, _target = _coverage_record_run(
         tmp_path, _FailedCoverageBuild(infrastructure=True, reason=reason)
     )
@@ -561,9 +521,8 @@ def test_coverage_infrastructure_build_failure_has_terminal_error_result(
     assert outcome.complete
     assert outcome.aggregate_grade == "error"
 
-    recovery = store.scan()
-    assert recovery.complete
-    assert not recovery.interrupted
+    recovery = recovery_of(store)
+    assert [item.state for item in recovery.items] == ["complete"]
     directory = store.work_item_directory(recovery.items[0].work_item_id)
     attempts = tuple((directory / "attempts").iterdir())
     assert len(attempts) == 1
@@ -572,9 +531,7 @@ def test_coverage_infrastructure_build_failure_has_terminal_error_result(
     message = build["observation"]["message"]
     assert len(message.encode()) <= MAX_COMMAND_BYTES
     assert message.startswith(reason[:64])
-    assert (directory / "result.json").exists()
-    result = recovery.items[0].result
-    assert result is not None
+    (result,) = handed
     assert result.document["state"] == "aborted"
     assert result.document["grade"] == "error"
     assert result.document["bundle_verification"] is None
@@ -584,7 +541,7 @@ def test_coverage_infrastructure_build_failure_has_terminal_error_result(
     assert observation["functional"] == "not_observed"
     assert observation["detail"]["code"] == "build_transport"
     assert SimulationRecord(executor).run(request).complete
-    assert store.scan().items[0].attempt_count == 1
+    assert recovery_of(store).items[0].attempt_count == 1
 
 
 @dataclass
@@ -676,7 +633,7 @@ def _transport(
 
 def _start_crashed_cocotb_simulation_record(
     plan, root: Path, executor: SimulationRecordExecutor
-) -> tuple[Path, SimulationRecordStore]:
+) -> tuple[Path, SimulatorBundleStore]:
     invocation = root / "reports" / "1"
     invocation.mkdir(parents=True)
     request = NewSimulationRecordRunRequest(
@@ -685,7 +642,7 @@ def _start_crashed_cocotb_simulation_record(
     crash = _CrashOnce("before:simulation_result")
     with inject_faults(crash), pytest.raises(_InjectedProcessDeath):
         SimulationRecord(executor).run(request)
-    return invocation, SimulationRecordStore(invocation / "targets/sim/record")
+    return invocation, SimulatorBundleStore(invocation / "targets/sim/record")
 
 
 def test_production_cocotb_batch_retries_whole_batch_after_crash(tmp_path: Path) -> None:
@@ -717,10 +674,9 @@ def test_production_cocotb_batch_retries_whole_batch_after_crash(tmp_path: Path)
 
     assert outcome.complete is True
     assert launches == [("count", "reset"), ("count", "reset")]
-    recovered = store.scan().items[0]
+    recovered = recovery_of(store).items[0]
     assert recovered.attempt_count == 2
-    result = recovered.result
-    assert result is not None
+    result = _committed_result(store)
     assert tuple(item["test"] for item in result.document["observations"]) == ("count", "reset")
     assert [item["kind"] for item in result.document["evidence"]] == ["cocotb_results"]
 
@@ -730,7 +686,7 @@ def _run_cocotb(
     names: tuple[str, ...],
     reported: tuple[SimulationTestOutcome, ...],
     raw: bytes | None = None,
-) -> SimulationRecordStore:
+) -> SimulatorBundleStore:
     plan = _plan(root, kind="cocotb_batch", names=names, cocotb=True)
     handle = TargetCatalog.build(root).select("sim", for_flow="sim")
     build_root = root / "build"
@@ -747,7 +703,7 @@ def _run_cocotb(
         plan, root, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
     )
     SimulationRecord(executor).run(request)
-    return SimulationRecordStore(invocation / "targets/sim/record")
+    return SimulatorBundleStore(invocation / "targets/sim/record")
 
 
 def test_cocotb_result_preserves_exact_ordered_observations(tmp_path: Path) -> None:
@@ -763,8 +719,7 @@ def test_cocotb_result_preserves_exact_ordered_observations(tmp_path: Path) -> N
     )
     store = _run_cocotb(tmp_path, ("count", "reset"), reported)
 
-    result = store.scan().items[0].result
-    assert result is not None
+    result = _committed_result(store)
     observations = result.document["observations"]
     assert [(item["test"], item["functional"]) for item in observations] == [
         ("count", "fail"),
@@ -811,31 +766,13 @@ def test_unfiltered_cocotb_binds_discovered_order_and_detail(tmp_path: Path) -> 
     )
     store = _run_cocotb(tmp_path, (), reported)
 
-    result = store.scan().items[0].result
-    assert result is not None
+    result = _committed_result(store)
     observations = result.document["observations"]
     assert [(item["test"], item["functional"]) for item in observations] == [
         ("discovered_b", "pass"),
         ("discovered_a", "fail"),
     ]
     assert observations[1]["detail"] == {"reason": "bad value"}
-
-
-def test_cocotb_scan_takes_the_published_result_without_rereading_its_transport(
-    tmp_path: Path,
-) -> None:
-    reported = (
-        SimulationTestOutcome(name="count", verdict="pass", passed=True),
-        SimulationTestOutcome(name="reset", verdict="pass", passed=True),
-    )
-    store = _run_cocotb(tmp_path, ("count", "reset"), reported)
-    published = store.scan().items[0].result
-    assert published is not None
-    (reference,) = published.document["evidence"]
-    (attempt,) = (store.root / "work-items").glob("*/attempts/*")
-    (attempt / reference["path"]).unlink()
-
-    assert store.scan().items[0].result == published
 
 
 def test_unfiltered_cocotb_shared_build_failure_has_one_unnamed_observation(
@@ -861,7 +798,7 @@ def test_unfiltered_cocotb_shared_build_failure_has_one_unnamed_observation(
         )
     )
 
-    store = SimulationRecordStore(invocation / "targets/sim/record")
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
     result = _completed_result_documents(store)[0]
     assert outcome.complete is True
     assert outcome.aggregate_grade == "fail"
@@ -879,73 +816,3 @@ def test_unfiltered_cocotb_shared_build_failure_has_one_unnamed_observation(
             "cycle_count": None,
         }
     ]
-
-
-# Firings published for the overflow proof. Every firing adds one fixed-size
-# reference to the result; with 4000 observations about 1460 firings reach
-# RECORD_MAX_BYTES, so 2000 overflows it by about 10%. If format growth moves
-# the threshold past this count, the size assertion fails instead of passing
-# vacuously.
-_AGGREGATE_OVERFLOW_FIRINGS = 2000
-
-
-def _aggregate_result_bound_fixture(tmp_path, monkeypatch):
-    # Durability is not under test here; disk syncs dominate under load.
-    monkeypatch.setattr(os, "fsync", lambda _descriptor: None)
-    from booley.flows.sim.execution.contract import PreSimEvidence
-    from booley.flows.sim.record.codec import RESULT_SCHEMA
-    from booley.flows.sim.record.coordinator import publish_pre_sim_firing
-    from tests.flows.sim.test_simulation_record_codec_golden import _simulation_result
-
-    names = tuple(f"test{index:04d}" for index in range(4000))
-    plan, _ = _maximum_hook_selection_plan(names)
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(plan.manifest)
-    item = plan.manifest.document["work_items"][0]
-    request = _request(store, plan.manifest, item, tmp_path, invocation=1, checkpointed=True)
-    _executor(tmp_path / "build", {}).prepare_attempt(request)
-    for ordinal, name in enumerate(names[:_AGGREGATE_OVERFLOW_FIRINGS], 1):
-        publish_pre_sim_firing(
-            request,
-            PreSimEvidence(("true",), (name,), "passed", 0.0, returncode=0),
-            ordinal=ordinal,
-        )
-    document = json.loads(_simulation_result("completed"))
-    document["$schema"] = RESULT_SCHEMA
-    # No public builder emits a result document above the ceiling, so it is built by hand and `common_record_fields` supplies its identity fields.
-    document.update(store_records.common_record_fields(request))
-    document["attempt_id"] = request.attempt_id
-    document["evidence"] = store.pre_sim_references(request.attempt_directory)
-    document["observations"] = [
-        {
-            **store_records.observation_document(
-                SimulationTestOutcome(name=name, verdict="pass", passed=True)
-            ),
-            "test_run": name,
-        }
-        for name in names
-    ]
-    return store, request, document
-
-
-def test_maximum_aggregate_result_overflow_keeps_all_authenticated_sidecars(tmp_path, monkeypatch):
-    from booley.flows.sim.record.codec import RECORD_MAX_BYTES, decode_simulation_result
-
-    store, request, document = _aggregate_result_bound_fixture(tmp_path, monkeypatch)
-    raw = canonical_json_bytes(document)
-    assert len(document["evidence"]) == _AGGREGATE_OVERFLOW_FIRINGS
-    assert len(document["observations"]) == 4000
-    assert len(raw) > RECORD_MAX_BYTES
-    with pytest.raises(SimulationRecordIntegrityError, match="byte size ceiling"):
-        store.publish_result(request.work_item["work_item_id"], SimulationResult(document))
-    assert not (request.attempt_directory.parent.parent / "result.json").exists()
-    assert (
-        len(collect_pre_sim_firings(store.root.parent / "simulation.json"))
-        == _AGGREGATE_OVERFLOW_FIRINGS
-    )
-    without_hooks = {**document, "evidence": []}
-    assert len(canonical_json_bytes(without_hooks)) < RECORD_MAX_BYTES
-    assert (
-        len(decode_simulation_result(canonical_json_bytes(without_hooks)).document["observations"])
-        == 4000
-    )

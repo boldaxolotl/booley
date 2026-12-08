@@ -195,8 +195,8 @@ def test_flow_records_every_test_run_in_one_coverage_aggregate(tmp_path, monkeyp
     result = _coverage(tmp_path, execution, test=("reset+short", "reset+soak", "wrap@x3"))
 
     assert result.exit_code == 0, result.outcome
-    manifest = json.loads(next((tmp_path / "reports").rglob("record/manifest.json")).read_text())
-    (item,) = manifest["work_items"]
+    sim_json = next((tmp_path / "reports").rglob("sim_0/simulation.json"))
+    (item,) = json.loads(sim_json.read_text())["checkpoint"]["work_items"]
     assert item["kind"] == "coverage_aggregate"
     assert item["selection"]["names"] == ["reset", "wrap"]
     recorded = [run["name"] for run in item["test_runs"]]
@@ -206,7 +206,7 @@ def test_flow_records_every_test_run_in_one_coverage_aggregate(tmp_path, monkeyp
     # Each simulator process is one recorded Test Run, in the recorded order.
     assert [request.test.run_name for request in execution.runs] == recorded
     simulation_record = result.outcome.detail["records"]["sim_0"]
-    stored = json.loads(next((tmp_path / "reports").rglob("work-items/*/result.json")).read_text())
+    stored = item["result"]
     assert [row["test_run"] for row in stored["observations"]] == recorded
     assert [row["name"] for row in simulation_record["test_runs"]] == recorded
     assert [(row["variant"], row["grade"]) for row in simulation_record["test_runs"][:2]] == [
@@ -273,8 +273,8 @@ def _resumable_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _project(tmp_path, monkeypatch)
 
 
-def _recorded_runs(manifest: Path) -> list[dict]:
-    (item,) = json.loads(manifest.read_bytes())["work_items"]
+def _recorded_runs(sim_json: Path) -> list[dict]:
+    (item,) = json.loads(sim_json.read_bytes())["checkpoint"]["work_items"]
     return item["test_runs"]
 
 
@@ -302,8 +302,8 @@ def test_interrupted_multi_run_coverage_names_its_frozen_test_runs_for_the_new_r
     reports = tmp_path / "reports"
 
     def crash(boundary):
-        if boundary == "before:summary_replace":
-            raise OSError("injected crash before:summary_replace")
+        if boundary == "before:coverage_reference":
+            raise OSError("injected crash before:coverage_reference")
 
     if interruption == "collection":
         execution = _InterruptedAfterFirstRun()
@@ -314,17 +314,16 @@ def test_interrupted_multi_run_coverage_names_its_frozen_test_runs_for_the_new_r
         execution = NativeExecution()
         crashed = _coverage(tmp_path, execution, checkpoint=crash, test=_MULTI_RUN)
         assert crashed.exit_code == 2 and len(execution.runs) == 5
-    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
     sim_json = reports / "sim/1/targets/sim_0/simulation.json"
-    frozen = manifest.read_bytes()
-    names = [run["name"] for run in _recorded_runs(manifest)]
+    frozen = sim_json.read_bytes()
+    names = [run["name"] for run in _recorded_runs(sim_json)]
     assert names[:2] == ["reset+short@1", "reset+soak@1"] and len(set(names)) == 5
     _forbid_resolution(monkeypatch)
 
     refused = _coverage(tmp_path, resume_from=sim_json)
 
     assert refused.exit_code == 2, refused.outcome.report_text
-    assert manifest.read_bytes() == frozen
+    assert sim_json.read_bytes() == frozen
     command = next(
         line.strip()
         for line in refused.outcome.report_text.splitlines()
@@ -340,5 +339,5 @@ def test_interrupted_multi_run_coverage_names_its_frozen_test_runs_for_the_new_r
         tmp_path, "sim_0", identity="sim_0", adapter="verilator"
     ).resolve(names, draw=lambda *_args, **_kwargs: pytest.fail("a seed was drawn again"))
     assert json.dumps([test_run_document(run) for run in replayed], sort_keys=True) == (
-        json.dumps(_recorded_runs(manifest), sort_keys=True)
+        json.dumps(_recorded_runs(sim_json), sort_keys=True)
     )

@@ -271,6 +271,7 @@ def test_compiler_cache_preparation_keeps_project_clean(versioned_project, monke
 
 
 def test_simulation_record_publications_and_run_lock_keep_project_clean(versioned_project):
+    from tests.flows.sim.simulation_record_test_support import publish_record
     from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
 
     from booley.flows.sim.record.codec import (
@@ -278,15 +279,14 @@ def test_simulation_record_publications_and_run_lock_keep_project_clean(versione
         decode_simulation_record_manifest,
     )
     from booley.flows.sim.record.run_directory import claimed_run_directory, expand_run_directory
-    from booley.flows.sim.record.store import SimulationRecordStore
 
     root, data, repo = versioned_project
-    store = SimulationRecordStore(data / ".runtime/records/audit")
-    store.publish_manifest(decode_simulation_record_manifest(canonical_json_bytes(_manifest())))
-    assert store.manifest_path.is_file()
+    manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
+    store = publish_record(data / ".runtime/records/audit/record", manifest, root)
+    assert (store.root.parent / "simulation.json").is_file()
     assert_clean(repo)
-    store.regenerate_summary()
-    assert store.summary_path.is_file()
+    with store.mutation_lock():
+        assert (store.root / ".lock").is_file()
     assert_clean(repo)
     run = expand_run_directory(
         str(data / ".runtime/record-runs/{attempt}"),

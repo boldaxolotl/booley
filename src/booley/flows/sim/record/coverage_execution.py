@@ -251,7 +251,7 @@ class CoverageAggregateExecutor(SerialWorkExecutor):
             raise SimulationRecordIntegrityError(
                 "coverage plan is missing for record Target"
             ) from exc
-        origin_invocation = request.store.root.parents[2]
+        origin_invocation = request.bundle_store.root.parents[2]
         nested_plan = replace(plan, invocation_dir=origin_invocation, started_at=utc_now_rfc3339())
         try:
             return run_coverage_target(

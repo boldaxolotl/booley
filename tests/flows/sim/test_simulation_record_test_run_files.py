@@ -19,6 +19,7 @@ import pytest
 
 from booley.flows.base import SubprocessResult
 from booley.flows.run_log import write_run_log_progress
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.test_run_files import TestRunFiles, simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import (
     PATH_ROW_LIMIT,
@@ -33,6 +34,7 @@ from tests.flows.sim.simulation_record_boundary import (
     SimulationRecordSimRun,
     run_simulation_record_sim,
 )
+from tests.flows.sim.simulation_record_test_support import committed_results
 
 _LOG = "      log: "
 _WAVEFORM = "      waveform: "
@@ -160,21 +162,19 @@ def test_failed_test_run_shows_its_log_and_a_waveform_only_when_traced(
     assert card[failed + 2 + traced] == "  Rerun a failed Test Run with the same seed:"
 
 
-def _only_work_item(tmp_path: Path) -> tuple[Path, dict[str, Any], Path]:
-    """The one result of the record under *tmp_path*: its path, document and attempt directory."""
-    (result,) = (_target_directory(tmp_path) / "record").glob("work-items/*/result.json")
-    document = json.loads(result.read_text("utf-8"))
-    attempt = (
-        result.parent / "attempts" / f"{document['attempt_ordinal']:04d}-{document['attempt_id']}"
-    )
-    return result, document, attempt
+def _only_work_item(tmp_path: Path) -> tuple[dict[str, Any], Path]:
+    """The one result of the record under *tmp_path* and its attempt directory."""
+    store = SimulatorBundleStore(_target_directory(tmp_path) / "record")
+    ((work_item_id, document),) = committed_results(store).items()
+    name = f"{document['attempt_ordinal']:04d}-{document['attempt_id']}"
+    return dict(document), store.work_item_directory(work_item_id) / "attempts" / name
 
 
 def test_traced_attempt_keeps_one_copy_of_each_evidence_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     _run(tmp_path, monkeypatch, ["bad"], failing=("bad",), traced=True, trace_in_work_dir=True)
-    _, _, attempt = _only_work_item(tmp_path)
+    _, attempt = _only_work_item(tmp_path)
 
     names = [
         path.name.split("-", 1)[1] if path.name[:4].isdigit() else path.name
@@ -216,7 +216,7 @@ def test_nested_trace_is_kept_in_place_without_fsync(
         trace_in_work_dir=True,
         trace_subdir="wave/dump",
     )
-    _, document, attempt = _only_work_item(tmp_path)
+    document, attempt = _only_work_item(tmp_path)
 
     (trace,) = [item for item in document["evidence"] if item["kind"] == "trace"]
     assert trace["path"] == "execution-evidence/wave/dump/trace.fst"
@@ -230,7 +230,7 @@ def test_references_and_projection_name_the_kept_files(
     run, simulation = _run(
         tmp_path, monkeypatch, ["bad"], failing=("bad",), traced=True, trace_in_work_dir=True
     )
-    _, document, attempt = _only_work_item(tmp_path)
+    document, attempt = _only_work_item(tmp_path)
 
     for reference in document["evidence"]:
         kept = (attempt / reference["path"]).read_bytes()
@@ -260,7 +260,7 @@ def test_live_log_is_the_log_the_result_keeps(tmp_path: Path, monkeypatch: pytes
         seen["text"] = (tmp_path / seen["log"]["path"]).read_text("utf-8")
 
     _run(tmp_path, monkeypatch, ["bad"], failing=("bad",), on_live=live)
-    _, document, attempt = _only_work_item(tmp_path)
+    document, attempt = _only_work_item(tmp_path)
 
     assert seen["log"]["live"] is True
     assert "LIVE_MARKER" in seen["text"]
@@ -331,7 +331,7 @@ def test_passing_test_run_of_a_traced_run_shows_its_waveform(
         if warned
         else []
     )
-    _, document, _ = _only_work_item(tmp_path)
+    document, _ = _only_work_item(tmp_path)
     assert [
         (item["code"], item["message"])
         for item in document["diagnostics"]
@@ -405,21 +405,18 @@ def _simulation_record_stand_in(tmp_path: Path) -> SimpleNamespace:
 def test_paths_name_the_attempt_the_simulation_record_accepted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    """A resumed work item is accepted on its second attempt: files resolve without result.json."""
+    """A resumed work item is accepted on its second attempt: files resolve from it."""
     _run(tmp_path, monkeypatch, ["bad"], failing=("bad",), traced=True, warnings=(_CUT,))
     outcome = _simulation_record_stand_in(tmp_path)
-    (result,) = (_target_directory(tmp_path) / "record").glob("work-items/*/result.json")
-    document = json.loads(result.read_text("utf-8"))
-    first = result.parent / "attempts" / f"0001-{document['attempt_id']}"
-    accepted = result.parent / "attempts" / f"0002-{document['attempt_id']}"
+    document, first = _only_work_item(tmp_path)
+    accepted = first.with_name(f"0002-{document['attempt_id']}")
     kept_dir = tmp_path / "kept-run"
     kept_dir.mkdir()
 
-    # The Simulation Record accepted attempt 2; attempt 1 left its own log and result.json is gone.
+    # The Simulation Record accepted attempt 2; attempt 1 left its own log.
     first.rename(accepted)
     first.joinpath("evidence").mkdir(parents=True)
     first.joinpath("evidence", "0001-run.log").write_bytes(b"interrupted attempt")
-    result.unlink()
     entry = outcome.acceptance_facts.document["consumed_results"][0]
     entry["attempt_ordinal"] = 2
     entry["kept_run_directory"] = str(kept_dir)
@@ -503,10 +500,10 @@ def _escaping_reference(outcome: SimpleNamespace) -> SimpleNamespace:
     """The live log reference climbs out of its attempt to a file that exists."""
     entry = dict(outcome.acceptance_facts.document["consumed_results"][0])
     entry["evidence"] = [
-        dict(ref, path="../../../../manifest.json") if ref["kind"] == "live_run_log" else ref
+        dict(ref, path="../../../../../simulation.json") if ref["kind"] == "live_run_log" else ref
         for ref in entry["evidence"]
     ]
-    assert (outcome.target_root / "record" / "manifest.json").is_file()
+    assert (outcome.target_root / "simulation.json").is_file()
     return SimpleNamespace(
         target_root=outcome.target_root,
         observations=outcome.observations,

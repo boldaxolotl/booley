@@ -11,6 +11,7 @@ import pytest
 
 from booley.flows import endpoint_admission
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.capacity import LeaseLostError
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -20,7 +21,6 @@ from booley.flows.sim.record.coordinator import (
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.scheduler import BoundedSimulationRecordScheduler
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.runtime.job_slots import SlotStore
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
@@ -31,6 +31,7 @@ from tests.flows.sim.simulation_record_test_support import (
     _planned,
     _scheduled_attempt,
     _two_item_manifest,
+    publish_record,
 )
 
 
@@ -39,8 +40,8 @@ class _SimulationRecord:
 
     def __init__(self, tmp_path: Path, *, lanes: int) -> None:
         self.manifest = _two_item_manifest()
-        self.store = SimulationRecordStore(tmp_path / "record")
-        self.store.publish_manifest(self.manifest)
+        self.store = SimulatorBundleStore(tmp_path / "record")
+        publish_record(self.store.root, self.manifest, tmp_path)
         project = tmp_path / "project"
         (project / ".booley").mkdir(parents=True)
         self.slots = SlotStore(tmp_path / "slots")

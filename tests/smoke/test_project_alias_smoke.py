@@ -12,6 +12,8 @@ from tests.time_budget import hang_guard_s
 
 from booley.core.sandbox_layout import canonical_project_alias_path
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record import recover_simulation_checkpoint
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.request import SimRequest
 
 pytestmark = pytest.mark.skipif(
@@ -52,15 +54,16 @@ def _assert_trace_reference(root: Path, alias: Path) -> None:
     )
     assert result.exit_code == 0, result.outcome.report_text
     simulation_record = result.outcome.detail["records"]["sim"]
-    manifest = (
-        root / ".booley/trace-reports/sim/1" / simulation_record["artifacts"]["manifest"]["path"]
+    sim_json = (
+        root / ".booley/trace-reports/sim/1" / simulation_record["artifacts"]["simulation"]["path"]
     )
-    receipt = next(manifest.parent.glob("work-items/*/result.json"))
-    document = json.loads(receipt.read_text())
-    trace = next(item for item in document["evidence"] if item["kind"] == "trace")
-    attempt = (
-        receipt.parent / "attempts" / f"{document['attempt_ordinal']:04}-{document['attempt_id']}"
-    )
+    (item,) = recover_simulation_checkpoint(sim_json).items
+    document = item.result
+    assert document is not None
+    trace = next(entry for entry in document["evidence"] if entry["kind"] == "trace")
+    store = SimulatorBundleStore(sim_json.parent / "record")
+    name = f"{document['attempt_ordinal']:04}-{document['attempt_id']}"
+    attempt = store.work_item_directory(item.work_item_id) / "attempts" / name
     path = attempt / trace["path"]
     raw = path.read_bytes()
     assert len(raw) == trace["bytes"] > 0
@@ -90,11 +93,10 @@ def test_image_project_alias_good_bad_coverage_and_user_links() -> None:
         )
         assert result.exit_code == expected, result.outcome.report_text
         simulation_record = result.outcome.detail["records"]["sim"]
-        assert simulation_record["artifacts"]["manifest"]["path"]
         assert simulation_record["artifacts"]["simulation"]["path"]
         assert simulation_record["artifacts"]["coverage"]["path"]
     reports = data / "reports"
-    assert len(list(reports.glob("sim/*/targets/sim/record/manifest.json"))) == 2
+    assert len(list(reports.glob("sim/*/targets/sim/simulation.json"))) == 2
     assert len(list(reports.glob("sim/.invocation-*.lock"))) == 2
     assert list(reports.rglob("coverage.sqlite"))
     assert list(reports.rglob("*.fst")) or list(reports.rglob("*.vcd"))
