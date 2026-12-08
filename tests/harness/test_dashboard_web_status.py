@@ -438,6 +438,9 @@ def test_snapshot_omits_status_on_missing_invalid_or_corrupt_inputs(world, monke
         assert "measurement" not in _snapshot(client, world.wt)["header"]
         (world.wt / ".booley" / "metrics.toml").write_bytes(b"[defaults]\n")
         assert "measurement" not in _snapshot(client, world.wt)["header"]
+        declaration_only = b'[sim_metrics.ipc]\nbetter = "higher"\n'
+        (world.wt / ".booley" / "metrics.toml").write_bytes(declaration_only)
+        assert "measurement" not in _snapshot(client, world.wt)["header"]
         (world.wt / ".booley" / "metrics.toml").write_bytes(b"[broken\n")
         assert "measurement" not in _snapshot(client, world.wt)["header"]
         head = _commit_metrics(world.wt)

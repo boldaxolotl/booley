@@ -128,24 +128,25 @@ def test_unbuildable_test_plan_prints_a_comment(
     assert "[synth_core.synth]" in out  # the other Targets are still listed
 
 
-def test_a_target_named_defaults_is_printed_by_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("name", ["defaults", "sim_metrics"])
+def test_a_target_named_like_a_reserved_key_is_printed_by_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     project = write_listing_project(tmp_path)
-    (project / "defaults.core").write_bytes(
-        b"CAPI=2:\nname: ::defaults:0\ntargets:\n  defaults:\n"
-        b"    flow_options: {tool: yosys}\n    toplevel: top\n"
+    (project / f"{name}.core").write_bytes(
+        f"CAPI=2:\nname: ::{name}:0\ntargets:\n  {name}:\n"
+        "    flow_options: {tool: yosys}\n    toplevel: top\n".encode()
     )
 
     assert run_cli(monkeypatch, project, "cheat", "--metrics") == 0
 
     out = capsys.readouterr().out
-    assert '["::defaults:0#defaults".synth]' in out
-    assert "\n[defaults." not in out
+    assert f'["::{name}:0#{name}".synth]' in out
+    assert f"\n[{name}." not in out
     printed = listing_lines(out)
     (project / ".booley" / "metrics.toml").write_bytes(fill_listing("\n".join(printed)).encode())
     assert run_cli(monkeypatch, project, "measure", "--validate") == 0
-    assert "[defaults" not in capsys.readouterr().err
+    assert f"[{name}" not in capsys.readouterr().err
 
 
 def test_catalog_failure_with_metrics_exits_two(

@@ -37,6 +37,7 @@ from booley.flows.sim.coverage_reference import (
     open_coverage_record_reference_query,
 )
 from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
+from booley.flows.sim.custom_metrics import unobserved_reason
 from booley.flows.sim.record.codec import UnsupportedSimulationRecordFormatError
 from booley.flows.sim.record.coordinator import SimulationRecordOutcome
 from booley.flows.sim.record.model import ExecutionObservation
@@ -235,6 +236,7 @@ def _sim_table_values(
     declarations = (*SIM_METRIC_DECLARATIONS, *custom_declarations)
     custom_names = tuple(d.name for d in custom_declarations if d.kind is MetricKind.PER_TEST)
     per_test: dict[str, dict[str, MetricValue | None]] = {"cycle_count": {}}
+    reasons: dict[str, dict[str, str]] = {}
     for name in custom_names:
         per_test[name] = {}
     for row, grade in grades:
@@ -246,10 +248,14 @@ def _sim_table_values(
             observed = row.custom_metrics
             for name in custom_names:
                 obs = observed.get(name)
-                if obs is not None and obs.value is not None:
+                if obs is None:
+                    continue
+                if obs.value is not None:
                     per_test[name][row.test_run] = obs.value
+                elif why := unobserved_reason(obs.status):
+                    reasons.setdefault(name, {})[row.test_run] = why
     values = metric_values(declarations, _test_counts(grades), per_test=per_test)
-    return _with_failing_tests(values, grades)
+    return _with_failing_tests(dataclasses.replace(values, per_test_reasons=reasons), grades)
 
 
 def sim_table_metrics(

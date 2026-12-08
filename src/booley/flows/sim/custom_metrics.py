@@ -36,6 +36,14 @@ _INT_VALUE_RE = re.compile(r"[+-]?[0-9]+\Z", re.ASCII)
 _FLOAT_VALUE_RE = re.compile(
     r"[+-]?(?:(?:[0-9]+\.[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+)\Z", re.ASCII
 )
+_UNOBSERVED_REASONS: Mapping[str, str] = MappingProxyType(
+    {
+        "missing": "its log has no record of it",
+        "duplicate": "its log has more than one record of it",
+        "wrong_test": "its log records it only for another test",
+        "malformed": "its record has no number",
+    }
+)
 _DEFAULT_TAG = "__default__"
 _IGNORE_TAG = "__ignore__"
 
@@ -351,6 +359,11 @@ def extract_custom_metrics(
     return {
         spec.name: _classify_metric_records(records[spec.name], test_name) for spec in declared
     }
+
+
+def unobserved_reason(status: CustomMetricStatus) -> str | None:
+    """Why a Test Run has no value for a custom metric; ``None`` when it observed one."""
+    return _UNOBSERVED_REASONS.get(status)
 
 
 def serialize_custom_metrics(

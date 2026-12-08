@@ -18,7 +18,8 @@ from typing import Any
 
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.flows.implementation_report import validate_implementation_baseline
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.metric_declarations import Better, FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.metrics_file import MetricsRules
 from booley.measurement.run_key import KeyedCommit
 from booley.measurement.toolchain import ToolchainFingerprint
@@ -168,6 +169,14 @@ def run_document(
         "reports": list(kept),
         "dropped_reports": list(dropped),
     }
+
+
+def stored_custom_metrics(rules: Mapping[str, Any]) -> tuple[CustomSimMetric, ...]:
+    """The custom simulation metrics of one stored ``"rules"`` entry; older runs have none."""
+    return tuple(
+        CustomSimMetric(entry["name"], Better(entry["better"]), entry["unit"], entry["sentinel"])
+        for entry in rules.get("custom_metrics", ())
+    )
 
 
 def is_measured(document: Mapping[str, Any]) -> bool:

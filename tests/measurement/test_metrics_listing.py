@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -97,11 +98,49 @@ def test_simulation_targets_list_a_mutation_table_with_its_settings(tmp_path: Pa
     assert "[synth_core.mutation]" not in listing
 
 
+@pytest.mark.parametrize(
+    ("declaration", "line"),
+    [
+        (
+            'better = "up"',
+            "# Custom metrics are left out: [sim_metrics.ipc] better: must be 'lower' or 'higher'",
+        ),
+        ('better = "higher', "# Custom metrics are left out: metrics.toml: invalid TOML"),
+        (
+            'better = "higher"\nunit = "instr\\ncycle"',
+            '"smoke.ipc_min" =  # instr cycle, per-test',
+        ),
+    ],
+    ids=["bad-declaration", "bad-toml", "multiline-unit"],
+)
+def test_a_declaration_never_breaks_the_listing(
+    tmp_path: Path, declaration: str, line: str
+) -> None:
+    project = write_listing_project(tmp_path)
+    text = f"[sim_metrics.ipc]\n{declaration}\n"
+    (project / ".booley" / "metrics.toml").write_bytes(text.encode())
+
+    listing = listing_of(project)
+
+    assert line in listing
+    assert "[synth_core.synth]" in listing
+    tomllib.loads(fill_listing(listing))
+
+
 def test_per_test_keys_are_quoted_selectors_of_one_test_run(tmp_path: Path) -> None:
     project = write_listing_project(tmp_path)
+    declarations = (
+        '[sim_metrics.queue_depth]\nbetter = "lower"\nunit = "entries"\n'
+        '[sim_metrics.ipc]\nbetter = "higher"\n'
+    )
+    (project / ".booley" / "metrics.toml").write_bytes(declarations.encode())
     listing = listing_of(project)
 
     sim_core = block(listing, "[sim_core.sim]")
+    assert '"smoke.queue_depth_max" =  # entries, per-test' in sim_core
+    assert '"smoke.ipc_min" =  # per-test' in sim_core
+    coverage = block(listing, "[sim_core.coverage]")
+    assert "queue_depth" not in coverage and "ipc" not in coverage
     assert '"stress+soak.cycle_count_max" =  #' in sim_core
     assert "stress+short" not in listing  # the default Variant is the bare Test name
     assert "@" not in listing  # never a seed
@@ -114,10 +153,14 @@ def test_per_test_keys_are_quoted_selectors_of_one_test_run(tmp_path: Path) -> N
     assert '["a:x#shared".sim]' in listing
     assert '["b:x#shared".sim]' in listing
 
-    (project / ".booley" / "metrics.toml").write_bytes(fill_listing(listing).encode())
+    filled = fill_listing(listing) + declarations
+    (project / ".booley" / "metrics.toml").write_bytes(filled.encode())
 
     rules = load_metrics_rules(project)  # every printed key resolves to one Test Run
     tables = {(table.target, table.flow): table for table in rules.tables}
+    custom_runs = {b.key: b.test_run for b in tables["sim_core", "sim"].bounds}
+    assert custom_runs["smoke.ipc_min"] == "smoke@1"
+    assert custom_runs["stress+soak.queue_depth_max"] == "stress+soak@1"
     runs = {
         bound.key: bound.test_run
         for bound in tables["sim_core", "sim"].bounds
