@@ -84,6 +84,7 @@ from tests.harness.doctor_run_support import (
     enter_sandbox,
     finding_messages,
     findings,
+    forward_to_git,
     git_init,
     hide_booley_dir,
     run_doctor,
@@ -153,19 +154,6 @@ def _answer_command(
     def run(cmd, **kwargs):
         if matches([str(part) for part in cmd]):
             return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
-        return other_commands(cmd, **kwargs)
-
-    monkeypatch.setattr(doctor.subprocess, "run", run)
-
-
-def _forward_to_git(monkeypatch: pytest.MonkeyPatch, *tokens: str) -> None:
-    """Run the Git commands naming any of *tokens* for real; every other one uses the current fake."""
-    other_commands = doctor.subprocess.run
-
-    def run(cmd, **kwargs):
-        argv = [str(part) for part in cmd]
-        if argv[:1] == ["git"] and any(token in argv for token in tokens):
-            return REAL_RUN(cmd, **kwargs)
         return other_commands(cmd, **kwargs)
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
@@ -4852,7 +4840,7 @@ def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
     for name in tracked:
         run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
         _git_commit_all(tmp_path)
-    _forward_to_git(monkeypatch, "ls-files")
+    forward_to_git(monkeypatch, "ls-files")
     return booley_dir
 
 
@@ -5353,7 +5341,7 @@ def test_repo_footprint_scaffolding_warns(tmp_path, monkeypatch):
     (tmp_path / "firmware" / "README.booley.md").write_text("notes\n", encoding="utf-8")
     _history_git(tmp_path, "add", "firmware")
     _core_project(tmp_path, monkeypatch, {})
-    _forward_to_git(monkeypatch, "*.booley.md")
+    forward_to_git(monkeypatch, "*.booley.md")
 
     result = run_doctor(tmp_path)
 
@@ -5966,7 +5954,7 @@ def test_sim_run_cwd_preflight(tmp_path, monkeypatch, steps, sim, expected):
     _run_cwd_layout(tmp_path, *steps)
     _core_project(tmp_path, monkeypatch, {}, sim=sim)
     # The check asks Git for the committed tree; a staged placeholder must not satisfy it.
-    _forward_to_git(monkeypatch, "ls-tree", "ls-files")
+    forward_to_git(monkeypatch, "ls-tree", "ls-files")
 
     rows = _run_cwd_rows(run_doctor(tmp_path))
 
@@ -5992,7 +5980,7 @@ def test_sim_run_cwd_inside_nested_project_repo_uses_the_innermost_repository(
     (booley_dir / "runs" / "sim" / ".gitkeep").write_text("", encoding="utf-8")
     run_bounded_child(["git", "add", "-f", "runs/sim/.gitkeep"], cwd=booley_dir, check=True)
     _git_commit_all(booley_dir, "placeholder")
-    _forward_to_git(monkeypatch, "ls-tree", "ls-files")
+    forward_to_git(monkeypatch, "ls-tree", "ls-files")
 
     (row,) = _run_cwd_rows(run_doctor(tmp_path))
 
@@ -6064,7 +6052,7 @@ def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypa
         {".git/info/exclude": "/.devcontainer\n"},
         toml="\n[stealth]\nenabled = false\n",
     )
-    _forward_to_git(monkeypatch, "check-ignore")
+    forward_to_git(monkeypatch, "check-ignore")
 
     result = run_doctor(tmp_path)
 
@@ -6263,7 +6251,7 @@ def test_doctor_names_main_for_the_booley_directory_a_worktree_inherits(
     (booley_dir / ".gitignore").unlink(missing_ok=True)
     (booley_dir / "FUSESOC_IGNORE").unlink(missing_ok=True)
     patch_doctor_environment(monkeypatch, root, booley_dir)
-    _forward_to_git(monkeypatch, "--show-toplevel")  # main's directory belongs to main
+    forward_to_git(monkeypatch, "--show-toplevel")  # main's directory belongs to main
 
     result = run_doctor(root)
 
@@ -6357,7 +6345,7 @@ def test_doctor_reports_stealth_leftovers_in_one_run(tmp_path, monkeypatch, inne
     watched += [booley_dir / ".git" / "HEAD" if inner == "git-dir" else booley_dir / ".git"]
     before = {path: path.read_bytes() for path in watched}
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    _forward_to_git(monkeypatch, "--git-path")
+    forward_to_git(monkeypatch, "--git-path")
 
     result = run_doctor(tmp_path)
 

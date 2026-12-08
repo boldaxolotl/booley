@@ -7,9 +7,8 @@ from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport,
 from booley.audit.doctor_waivers import DoctorWaiverError, load_doctor_waivers, warning
 from booley.harness import doctor
 from booley.presentation import colors
-from tests.git_command_fake import REAL_RUN
 from tests.harness.doctor_environment_support import patch_doctor_environment
-from tests.harness.doctor_run_support import git_init, write_project
+from tests.harness.doctor_run_support import forward_to_git, git_init, write_project
 from tests.harness.setup.hook_shim_support import install_old_hooks
 
 
@@ -151,13 +150,7 @@ permanent = true
 """,
     )
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    other_commands = doctor.subprocess.run
-
-    def run(cmd, **kwargs):
-        real = "--git-path" in cmd
-        return REAL_RUN(cmd, **kwargs) if real else other_commands(cmd, **kwargs)
-
-    monkeypatch.setattr(doctor.subprocess, "run", run)
+    forward_to_git(monkeypatch, "--git-path")
 
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
 

@@ -1069,7 +1069,7 @@ def _inspect_hidden_footprint(ctx: InitContext) -> _HiddenFootprint | None:
     if _has_entry(inner_git):
         err(
             f"{inner_git} is present, and Booley never deletes `.booley/.git` "
-            "automatically (even when it has no commits). Inspect it and either "
+            "automatically (even when it has no commits). Inspect it, then "
             f"remove {inner_git} manually and rerun."
         )
         ctx.record("scaffold", "err", "inner git repository present")

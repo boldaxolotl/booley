@@ -66,8 +66,6 @@ class _Manual:
 class HookRetirement:
     """What retiring the Project Git hooks changes, and what it leaves to the user."""
 
-    hooks_dir: Path
-    bundle: Path
     actions: tuple[_Action, ...]
     manual: tuple[_Manual, ...]
 
@@ -354,7 +352,7 @@ def inspect_hook_retirement(project_root: Path) -> HookRetirement | None:
         actions.append(planned)
     elif planned is not None:
         manual.append(planned)
-    return HookRetirement(hooks_dir, bundle, tuple(actions), tuple(manual))
+    return HookRetirement(tuple(actions), tuple(manual))
 
 
 def _apply(action: _Action) -> None:

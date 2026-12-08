@@ -20,6 +20,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import devcontainer as dc
 from tests.devcontainer_spec_support import build_spec
+from tests.git_command_fake import REAL_RUN
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
@@ -241,3 +242,16 @@ def runtime_setup(
         else:
             monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
     return calls
+
+
+def forward_to_git(monkeypatch: pytest.MonkeyPatch, *tokens: str) -> None:
+    """Run the Git commands naming any of *tokens* for real; every other one uses the current fake."""
+    other_commands = doctor.subprocess.run
+
+    def run(cmd, **kwargs):
+        argv = [str(part) for part in cmd]
+        if argv[:1] == ["git"] and any(token in argv for token in tokens):
+            return REAL_RUN(cmd, **kwargs)
+        return other_commands(cmd, **kwargs)
+
+    monkeypatch.setattr(doctor.subprocess, "run", run)
