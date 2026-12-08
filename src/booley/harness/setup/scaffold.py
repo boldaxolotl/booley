@@ -3,7 +3,7 @@
 Everything else in init assumes an *existing* RTL project being ported to
 Booley; this step covers the opposite case, designing an IP from scratch. It
 asks nothing: the design choices (simulator, testbench style, lint Targets,
-ASIC/FPGA flows, Stealth) arrive as flags — ``/booley-setup new`` asks the user
+ASIC/FPGA flows) arrive as flags — ``/booley-setup new`` asks the user
 and passes the answers — and a missing flag takes the default init reports. It
 emits a minimal but *working* project — parameterized counter RTL, a
 self-checking testbench, a `.core` with one Target per enabled flow, and

@@ -72,7 +72,7 @@ def retired_stealth_message(path: Path) -> tuple[str, str] | None:
     return (
         "booley.toml declares [stealth], but Stealth Mode was removed",
         "run `booley doctor` to list what Stealth Mode left in this Project; move authored "
-        "cores from .booley/cores into the tracked repository, copy any custom banned_words "
+        "cores from .booley/cores to the repository root, copy any custom banned_words "
         "or allowed_authors into your own push-time filter if you still need them, then "
         f"delete the [stealth] table from {path}",
     )

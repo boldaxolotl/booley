@@ -27,7 +27,7 @@ contiguous; identity lives in the ``record`` key, not the number.
     - Pinned Nangate45 download into the per-user cache
     - Docker image build
     - Project sandbox image (bakes repo Python deps) — ADR 0018
-    - Git hooks: project commit-msg, worktree prune guard,
+    - Git hooks: retired Project hooks, worktree prune guard,
       line endings, guidance links
     - Sandbox: untracked devcontainer + egress/reaper objects — ADR 0018
     - Post-setup advisories

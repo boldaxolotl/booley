@@ -298,7 +298,8 @@ def _untrack_command(bundle: Path) -> str | None:
     if not owner_probe.stdout.strip():
         raise RuntimeError("Git owner discovery returned an empty repository root")
     owner = Path(owner_probe.stdout.strip()).resolve()
-    relative = bundle.resolve().relative_to(owner).as_posix()
+    # The index records the entry itself, so a symlinked bundle is not followed.
+    relative = (bundle.parent.resolve() / bundle.name).relative_to(owner).as_posix()
     tracked = _tracking_git(owner, "ls-files", "--error-unmatch", "--", relative)
     if tracked.returncode == 1:
         return None

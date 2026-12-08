@@ -503,6 +503,20 @@ class TestProjectGitHookRetirement:
         assert pushed.returncode == 0, pushed.stderr
         assert self._retire(project).status == "current"
 
+    @pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs privileges")
+    def test_tracked_bundle_symlink_is_kept(self, project: Path):
+        for name in ("commit-msg", "pre-push"):
+            (project / ".git" / "hooks" / name).unlink()
+        bundle = project / ".booley" / ".managed" / BUNDLE_NAME
+        bundle.rename(bundle.with_name("real.pyz"))
+        bundle.symlink_to("real.pyz")
+        _run_git(project, "add", "-f", f".booley/.managed/{BUNDLE_NAME}")
+
+        result = self._retire(project)
+
+        assert "tracked by Git" in result.detail
+        assert bundle.is_symlink()
+
     def test_backup_without_a_shim_is_left_for_the_user(self, project: Path):
         hooks = project / ".git" / "hooks"
         (hooks / "commit-msg").unlink()

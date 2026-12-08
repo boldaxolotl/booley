@@ -689,7 +689,7 @@ def _check_stealth_cores(
     if stealth_enabled is False and authored:
         report.fail(
             ".booley/cores contains authored cores while stealth mode is disabled",
-            "set [stealth] enabled = true, or move the cores into the tracked repository",
+            "move the cores to the repository root and commit them",
         )
     elif stealth_enabled is True:
         _check_scaffold_root_cores(project_root, booley_dir, report)
