@@ -89,6 +89,12 @@ def _require_overlay_commit(root: Path, project: Path, upstream_ref: str) -> Non
         raise DemoContractError("demo checkout differs from the project overlay")
 
 
+def _require_reviewed_checkouts(root: Path, project: Path, contract: DemoContract) -> None:
+    """Require the pinned demo project and the demo built from its overlay."""
+    _require_checkout_ref(project, contract.project_ref, "project")
+    _require_overlay_commit(root, project, contract.upstream_ref)
+
+
 def _status(repository: Path) -> str:
     return _git(repository, "status", "--porcelain", "--untracked-files=all").stdout.strip()
 
@@ -173,8 +179,7 @@ def validate_demo(
     project = Path(project_checkout).resolve()
     errors: list[str] = []
     try:
-        _require_checkout_ref(project, contract.project_ref, "project")
-        _require_overlay_commit(root, project, contract.upstream_ref)
+        _require_reviewed_checkouts(root, project, contract)
     except DemoContractError as exc:
         return [str(exc)]
     except subprocess.CalledProcessError as exc:

@@ -751,8 +751,7 @@ def test_validate_demo_aggregates_readiness_and_idempotence_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(demo_contract_module, "load_contract", lambda _path: _demo_contract())
-    monkeypatch.setattr(demo_contract_module, "_require_checkout_ref", lambda *_args: None)
-    monkeypatch.setattr(demo_contract_module, "_require_overlay_commit", lambda *_args: None)
+    monkeypatch.setattr(demo_contract_module, "_require_reviewed_checkouts", lambda *_args: None)
     statuses = iter(["", "", "dirty", ""])
     monkeypatch.setattr(demo_contract_module, "_status", lambda _root: next(statuses))
     monkeypatch.setattr(demo_contract_module, "_prepare_demo_project", lambda *_args: [])
@@ -792,7 +791,7 @@ def test_validate_demo_reports_checkout_inspection_failures(
     def fail(*_args: object) -> None:
         raise error
 
-    monkeypatch.setattr(demo_contract_module, "_require_checkout_ref", fail)
+    monkeypatch.setattr(demo_contract_module, "_require_reviewed_checkouts", fail)
 
     assert demo_contract_module.validate_demo(tmp_path / "c", tmp_path, tmp_path) == [expected]
 
