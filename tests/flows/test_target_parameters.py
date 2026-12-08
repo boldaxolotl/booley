@@ -43,9 +43,7 @@ def test_macro_contract_remains_raw_tokens():
     ) == ["M=a b"]
 
 
-def test_synthesis_flow_carries_types_without_changing_numeric_arguments(
-    tmp_path, monkeypatch, capsys
-):
+def test_synthesis_flow_plans_declared_parameter_types(tmp_path, monkeypatch, capsys):
     from booley.flows.synth.flow import AsicSynthesizeFlow
 
     monkeypatch.chdir(tmp_path)
@@ -73,20 +71,13 @@ def test_synthesis_flow_carries_types_without_changing_numeric_arguments(
     args = ["--work-dir", str(tmp_path), "--target", "synth", "--dry-run"]
     assert AsicSynthesizeFlow().execute_cli(args).exit_code == 0
     plan, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
-    argv = [a for unit in plan["work_units"] for c in unit["commands"] for a in c["argv"]]
-    assert argv[argv.index("-p") :][:14] == [
-        "-p",
-        "N=12",
-        "-p",
-        "B=1",
-        "-p",
-        "R=1.25",
-        "-p",
-        'NAME= a"b\\c ',
-        "--param-datatype",
-        "NAME=str",
-        "-p",
-        "FILE=a.mem",
-        "--param-datatype",
-        "FILE=file",
-    ]
+    (unit,) = plan["work_units"]
+    assert {
+        name: (spec["datatype"], spec["default"]) for name, spec in unit["parameters"].items()
+    } == {
+        "N": ("int", 12),
+        "B": ("bool", True),
+        "R": ("real", 1.25),
+        "NAME": ("str", ' a"b\\c '),
+        "FILE": ("file", "a.mem"),
+    }

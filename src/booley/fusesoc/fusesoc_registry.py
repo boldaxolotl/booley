@@ -1729,7 +1729,7 @@ def preflight_target_sources_for_ref(project_root: Path | str, ref: TargetRef) -
     """Fail fast when *ref*'s Target references source paths that don't exist on disk.
 
     The shared seam every built-in resolves through (:func:`resolve_target_handle` —
-    simulate, elaborate, lint, asic_synthesize's ``--extra-rtl`` filelist,
+    simulate, elaborate, lint, asic_synthesize's RTL source list,
     fpga_impl, coverage/mutation) so a dangling fileset reference dies here
     with an actionable message instead of FuseSoC's first-file-only
     ``Cannot find <file> in .`` — or worse, a confusing downstream EDA-tool error.
@@ -2193,7 +2193,7 @@ class ResolvedTarget:
 
         ADR 0029: a Target carries its ASIC timing intent (clock period, I/O
         delays, false/multicycle paths) as an SDC fileset. ``asic_synthesize``
-        forwards these to ``run_yosys_syn --sta-sdc``. TB-tagged SDCs are
+        puts these in the synthesis spec's timing SDC. TB-tagged SDCs are
         excluded — the same RTL/TB partition Source Isolation uses.
         """
         return tuple(f for f in self.rtl_files if f.file_type == "SDC")
