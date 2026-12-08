@@ -410,6 +410,44 @@ give public facts only. Report an exploitable finding privately, as
 Renovate updates the Trivy pin in its `ci-tooling` group, and
 `pin_checksums.py` rewrites the download's checksum.
 
+The `rust-advisories` job runs `cargo-deny check advisories` on both B-Wave
+lockfiles against `.github/ci/deny.toml`. A vulnerability, unmaintained,
+unsound, or yanked crate that the file does not ignore fails the run, as does a
+check that cannot finish. The job summary counts findings by kind and names no
+advisory or crate, because run pages are public. To see them, run the [local
+command](#rust-dependency-policy) with `advisories`. No merge waits for this
+job. Renovate updates the cargo-deny pin, in
+`.github/actions/install-cargo-deny`, the same way as the Trivy pin.
+
+## Rust dependency policy
+
+The `cargo-deny` job in `test.yml` checks the bans, licenses, and sources of
+`crates/bwave/Cargo.lock` and `crates/bwave/fuzz/Cargo.lock` against
+`.github/ci/deny.toml`. It runs when the Rust tests run or the policy file
+changes, and `ci-required` fails with it. Duplicate versions of a crate only
+warn.
+
+Change the policy in `.github/ci/deny.toml`:
+
+- **License:** add the SPDX ID to `licenses.allow` with a comment saying why it
+  is compatible with Apache-2.0. For a license that one crate needs, add a
+  `licenses.exceptions` entry with the reason in a comment above it.
+- **Source:** only crates.io is allowed. Add a registry to
+  `sources.allow-registry`, or a Git repository to `sources.allow-git`, with the
+  reason in a comment.
+- **Advisory ignore:** add `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }` to
+  `advisories.ignore`. The file is public, so give public facts only. Report an
+  exploitable finding privately, as [SECURITY.md](../../SECURITY.md) describes.
+
+To run a check locally with cargo-deny installed, from the repository root:
+
+```bash
+cargo-deny --locked --manifest-path crates/bwave/Cargo.toml \
+  --config .github/ci/deny.toml check bans licenses sources
+```
+
+Use `crates/bwave/fuzz/Cargo.toml` for the fuzz lockfile.
+
 ## Dependency constraints
 
 `.github/ci/constraints.txt` pins every package the project and its extras can
