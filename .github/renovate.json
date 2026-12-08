@@ -57,6 +57,7 @@
       "src/booley/data/docker/Dockerfile.base",
       "src/booley/data/docker/Dockerfile.riscv",
       ".github/workflows/test.yml",
+      ".github/workflows/security-scans.yml",
       ".github/contracts/picorv32-demo.toml",
       "src/booley/data/docker/agent-clis-package.json",
       "src/booley/data/docker/agent-clis-package-lock.json",
@@ -136,6 +137,17 @@
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "rhysd/actionlint",
+      "extractVersionTemplate": "^v(?<version>.+)$"
+    },
+    {
+      "description": "Trivy release download in the security scans workflow. The match runs from the step name to the URL so auto-replace rewrites all three occurrences of the bare version together.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/security-scans\\.yml$/"],
+      "matchStrings": [
+        "Install Trivy v(?<currentValue>\\d+\\.\\d+\\.\\d+)[\\s\\S]*?releases/download/v\\d+\\.\\d+\\.\\d+/trivy_\\d+\\.\\d+\\.\\d+_Linux-64bit"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "aquasecurity/trivy",
       "extractVersionTemplate": "^v(?<version>.+)$"
     },
     {
@@ -380,8 +392,8 @@
       "schedule": ["* * * * 1"]
     },
     {
-      "description": "ci-tooling: CI tool pins (actionlint, cargo-fuzz, the Renovate image).",
-      "matchDepNames": ["rhysd/actionlint", "cargo-fuzz", "renovate/renovate"],
+      "description": "ci-tooling: CI tool pins (actionlint, Trivy, cargo-fuzz, the Renovate image).",
+      "matchDepNames": ["rhysd/actionlint", "aquasecurity/trivy", "cargo-fuzz", "renovate/renovate"],
       "groupName": "ci-tooling",
       "schedule": ["* * * * 1"]
     },
