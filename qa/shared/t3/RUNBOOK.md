@@ -156,8 +156,17 @@ Then clone:
 ```sh
 qa$ git clone https://github.com/YosysHQ/picorv32 $QA_PROJECT
 qa$ git -C $QA_PROJECT switch -q -c qa/<short> ef203c2b0a3fb793280f5114941416c425c5b461
-qa$ git clone https://github.com/boldaxolotl/booley-prj-picorv32 $QA_PROJECT/.booley
+qa$ rm -rf ~/scratch/demo-project
+qa$ git clone https://github.com/boldaxolotl/booley-prj-picorv32 ~/scratch/demo-project
+qa$ cp -R ~/scratch/demo-project/overlay/. $QA_PROJECT/
+qa$ git -C $QA_PROJECT add -A
+qa$ git -C $QA_PROJECT -c user.name=QA -c user.email=qa@invalid commit -qm "Add the Booley demo"
+qa$ rm -rf ~/scratch/demo-project
 ```
+
+The demo project's `overlay/` holds `.booley/` and the root `.core` files;
+committing it on `qa/<short>` makes the Project one repository, as the demo
+README's Quick start does.
 
 The pin sits on a local branch `qa/<short>` (never push it): on a detached
 checkout a New worktree thread offers `main`, the upstream tip, as its base,
