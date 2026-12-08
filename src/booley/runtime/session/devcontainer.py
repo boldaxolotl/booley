@@ -71,7 +71,7 @@ t3_state_volume_mount = sandbox_spec.t3_state_volume_mount
 t3_state_volume_name = sandbox_spec.t3_state_volume_name
 
 # Default mount source for ``.booley``: the co-located common case.
-# Session issuance passes the resolved absolute host path instead:
+# Sandbox Issuance passes the resolved absolute host path instead:
 # ``session_argv.docker_run_argv_from_spec`` hands mount sources to
 # ``docker run`` verbatim and resolves no devcontainer variables.
 DEFAULT_BOOLEY_DIR_SOURCE = "${localWorkspaceFolder}/.booley"
