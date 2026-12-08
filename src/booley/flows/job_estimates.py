@@ -128,10 +128,10 @@ def phase_keys(request: JobRequest) -> tuple[HistoryKey, ...]:
     """The history keys of *request*'s phases, in run order.
 
     A phase is listed once per key, however many commands the Job runs under it
-    (physical synthesis runs two ``synth`` commands; baseline reruns repeat
-    keys). A Job's memory reservation is a maximum, so it stays right; a phase's
-    wall-clock estimate is per command, so a wall-clock summed over phases
-    under-counts such Jobs.
+    (synthesis runs one ``synth`` command per tool, plus the ``read_slang``
+    probe; baseline reruns repeat keys). A Job's memory reservation is a
+    maximum, so it stays right; a phase's wall-clock estimate is per command, so
+    a wall-clock summed over phases under-counts such Jobs.
 
     Synthesis lists its whole-command ``synth`` key, or the split ``sv2v``,
     ``yosys`` and ``openroad`` keys when the request plans them from the
