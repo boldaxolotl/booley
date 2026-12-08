@@ -43,7 +43,7 @@ the baseline build too:
 |---|---|---|
 | `synth_mode` | none | `physical` (default) runs placement and timing; `logical` stops after mapping. See [Fast logical estimates](#fast-logical-estimates). |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
-| `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. |
+| `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. See [Finding where the area is](#finding-where-the-area-is). |
 | `frontend` | `--frontend <sv2v\|slang>` | How SystemVerilog is read. Default: `sv2v`; switch only when it fails. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
 | `slang_options` | none | Options passed unchanged to the `slang` frontend. Add `--single-unit` when the RTL relies on macros from a header included only once at the top of the file list. |
 | `advanced_settings_yosys`, `advanced_settings_openroad` | the expert options | Override single settings of the profile. See [Optimization profiles](#optimization-profiles). |
@@ -138,6 +138,21 @@ the warning names and fix it. For a removed loop you accept, declare its
 warnings with
 [`expected_comb_loops`](#configuration-flowssynth): they are then listed as
 notes and don't cause `WARN`.
+
+### Finding where the area is
+
+A flattened netlist is one module, so it cannot say which part of the design
+holds the area. To see that, keep the hierarchy for one run:
+
+```bash
+booley flow synth --target synth_core --no-flatten
+```
+
+Then read the `design hierarchy` table near the end of the Yosys statistics in
+`run.log`. It lists each module under its parent, with a cell area that
+includes its submodules. These are Yosys's mapped areas, before OpenROAD
+changes the netlist. Expect a total somewhat higher than the flattened run's,
+because optimization no longer crosses module boundaries.
 
 ## Synthesis Target
 
@@ -362,7 +377,9 @@ Stay on `sv2v` unless it fails. Use `slang` when the design puts
 parameterized interfaces on module ports, or reads an interface's parameters
 hierarchically (`localparam KEEP_W = s_axis_tx.KEEP_W`); sv2v cannot convert
 either. Both frontends feed the same mapping and timing steps, so the choice
-does not change how area and timing are measured.
+does not change how area and timing are measured. Under `slang`, keeping the
+hierarchy uses a mode of the frontend that Yosys marks experimental; if Yosys
+then fails, the error says so and suggests rerunning with `--flatten`.
 
 Neither frontend handles everything, so when one rejects the design, try the
 other. Known failures and workarounds:

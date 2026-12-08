@@ -68,6 +68,7 @@ __all__ = [
     "SV2V_OUTPUT_NAME",
     "SYNTH_MODE_CHOICES",
     "StaTimingConfig",
+    "adds_slang_keep_hierarchy",
     "area_to_kge",
     "build_yosys_script",
     "detect_clock_port",
@@ -179,6 +180,9 @@ def _quote_yosys_path(path) -> str:
 
 FRONTEND_CHOICES = ("sv2v", "slang")
 
+_SLANG_KEEP_HIERARCHY = "--keep-hierarchy"
+_SLANG_HIERARCHY_OPTIONS = frozenset({_SLANG_KEEP_HIERARCHY, "--best-effort-hierarchy"})
+
 # What an unset Target ``flow_options.frontend`` resolves to. Named rather
 # than repeated as a literal default across the synthesis entry points.
 DEFAULT_FRONTEND = "sv2v"
@@ -243,6 +247,22 @@ def _string_parameter(value: str | ParameterValue, encode: Callable[[str], str])
     )
 
 
+def adds_slang_keep_hierarchy(spec: SynthSpec) -> bool:
+    """Whether Booley adds ``--keep-hierarchy`` to *spec*'s ``read_slang``.
+
+    yosys-slang flattens while it reads, so ``synth`` without ``-flatten``
+    alone keeps no hierarchy. A hierarchy option already in the Target's
+    ``slang_options`` wins: read_slang rejects a repeated option.
+    """
+    return (
+        spec.frontend == "slang"
+        and not spec.flatten
+        and not any(
+            option.split("=", 1)[0] in _SLANG_HIERARCHY_OPTIONS for option in spec.slang_options
+        )
+    )
+
+
 def _slang_read_command(
     source_files: list[Path],
     design_name: str,
@@ -250,6 +270,8 @@ def _slang_read_command(
     defines: list[str],
     params: dict[str, str | ParameterValue] | None,
     slang_options: list[str] | None = None,
+    *,
+    keep_hierarchy: bool = False,
 ) -> str:
     """Build the ``read_slang`` command that reads and lowers SystemVerilog.
 
@@ -266,6 +288,9 @@ def _slang_read_command(
     compilation unit by default, which breaks the common "defines header
     included once, macros leak across the filelist" convention that sv2v,
     Verilator, and event-driven simulators all honor.
+
+    *keep_hierarchy* adds ``--keep-hierarchy``; see
+    :func:`adds_slang_keep_hierarchy`.
     """
     q = _quote_yosys_path
     opts = [f"--top {design_name}"]
@@ -276,6 +301,8 @@ def _slang_read_command(
             f"-G {name}={_string_parameter(value, sv_byte_string_literal)}"
             for name, value in params.items()
         ]
+    if keep_hierarchy:
+        opts.append(_SLANG_KEEP_HIERARCHY)
     opts += slang_options or []
     files_str = " ".join(q(f) for f in source_files)
     return f"read_slang {' '.join(opts)} {files_str}"
@@ -290,6 +317,7 @@ def _rtl_frontend_commands(
     defines: list[str],
     params: dict[str, str | ParameterValue] | None,
     slang_options: list[str] | None,
+    keep_hierarchy: bool,
 ) -> str:
     """Read RTL and prepare the selected top for synthesis tech-mapping.
 
@@ -304,7 +332,13 @@ def _rtl_frontend_commands(
     q = _quote_yosys_path
     if frontend == "slang":
         read_src = _slang_read_command(
-            source_files, design_name, inc_dirs, defines, params, slang_options
+            source_files,
+            design_name,
+            inc_dirs,
+            defines,
+            params,
+            slang_options,
+            keep_hierarchy=keep_hierarchy,
         )
         # read_slang already applied the parameter overrides; hierarchy
         # just re-roots/-checks the design and proc lowers any remaining always
@@ -444,6 +478,7 @@ def build_yosys_script(
         defines=defines,
         params=spec.params,
         slang_options=list(spec.slang_options),
+        keep_hierarchy=adds_slang_keep_hierarchy(spec),
     )
     parameter_guard = _parameter_guard_commands(design_name, work_dir, defines)
     synth, premap_check = _yosys_synth_commands(spec, out_dir)
