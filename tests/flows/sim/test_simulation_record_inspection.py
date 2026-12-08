@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
@@ -183,6 +184,7 @@ def test_pre_sim_reader_trusts_the_fields_booley_wrote(pre_sim_record):
         ("directory-owner", "directory owner disagrees"),
         ("firing-identity", "identity disagrees"),
         ("result-binding", "malformed"),
+        ("missing-directory", "counts an attempt with no directory"),
     ],
 )
 def test_pre_sim_reader_rejects_bad_binding(tmp_path, pre_sim_record, defect, message):
@@ -201,6 +203,8 @@ def test_pre_sim_reader_rejects_bad_binding(tmp_path, pre_sim_record, defect, me
         directory.rename(directory.with_name("0001-other-owner"))
     elif defect == "firing-identity":
         _forge_firing_identity(firing)
+    elif defect == "missing-directory":
+        shutil.rmtree(directory)
     else:
         document = json.loads(report.read_bytes())
         del document["checkpoint"]["work_items"][0]["result"]["attempt_id"]
