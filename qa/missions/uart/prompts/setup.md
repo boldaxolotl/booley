@@ -7,9 +7,8 @@ inside the Sandbox. My choices are already made, so you don't need to ask:
 
 - SystemVerilog HDL testbench, Verilator simulation and lint, and logical Yosys
   synthesis, all on the standard image.
-- Set `[stealth] enabled = false` explicitly. Keep the ordinary Project source and
-  core locations, and use literal commit messages that name the Project; we keep
-  them as evidence.
+- Keep the ordinary Project source and core locations, and use literal commit
+  messages that name the Project; we keep them as evidence.
 
 Before you replace the generated counter, show that it passes and that plain and
 deep Doctor are clean.

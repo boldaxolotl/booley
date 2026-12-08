@@ -54,6 +54,11 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         5939,
     ),
     FeatureFlag(
+        "coverage-resume",
+        "booley flow sim --coverage: one work item per Test Run and a separate merge step",
+        2712,
+    ),
+    FeatureFlag(
         "waveform-hierarchy-picker",
         "Waveform Viewer: add or remove signals from the trace's hierarchy and build an updated link",
         4373,

@@ -3,7 +3,7 @@
 Everything else in init assumes an *existing* RTL project being ported to
 Booley; this step covers the opposite case, designing an IP from scratch. It
 asks nothing: the design choices (simulator, testbench style, lint Targets,
-ASIC/FPGA flows, Stealth) arrive as flags — ``/booley-setup new`` asks the user
+ASIC/FPGA flows) arrive as flags — ``/booley-setup new`` asks the user
 and passes the answers — and a missing flag takes the default init reports. It
 emits a minimal but *working* project — parameterized counter RTL, a
 self-checking testbench, a `.core` with one Target per enabled flow, and
@@ -62,26 +62,9 @@ LINT_EDA_TOOLS = ("verilator", "verible")
 
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
 
-# The ``description:`` texts only the scaffold authors. Doctor recognises a
-# scaffold-authored core by these (shared, so renderer and recognizer cannot
-# drift), never by path or name.
+# The ``description:`` texts of the scaffold's cores.
 _DESIGN_DESCRIPTION = "{name} starter IP (scaffolded by booley init --scaffold)"
 _SELFTEST_DESCRIPTION = "Doctor-only fail-path fixture for {name}"
-_SCAFFOLD_DESCRIPTIONS = tuple(
-    re.compile(re.escape(template).replace(re.escape("{name}"), "[a-z][a-z0-9_]*") + r"\Z")
-    for template in (_DESIGN_DESCRIPTION, _SELFTEST_DESCRIPTION)
-)
-
-# Where a Stealth scaffold puts Booley-authored cores (ADR 0036): the one
-# scanned subtree of the Booley Directory, spelled repository-root-relative.
-_STEALTH_CORE_DIR = ".booley/cores/"
-
-
-def is_scaffold_core_description(description: object) -> bool:
-    """True when *description* is exactly one of the texts the scaffold renders."""
-    return isinstance(description, str) and any(
-        pattern.match(description) for pattern in _SCAFFOLD_DESCRIPTIONS
-    )
 
 
 @dataclass(frozen=True)
@@ -97,7 +80,6 @@ class ScaffoldChoices:
     synth_mode: str = "physical"
     # Emit the Verible lint_<name>_style Target; the CLI defaults it on.
     style_lint: bool = False
-    stealth: bool = False  # --stealth: hidden footprint, cores under .booley/cores/
 
 
 class _ScaffoldHostProbe:
@@ -284,10 +266,6 @@ def gather_scaffold_choices(args) -> ScaffoldChoices | None:
     if fpga_part is None:
         info("FPGA implementation: skipped (default; set --fpga-part to enable)")
 
-    stealth = bool(getattr(args, "stealth", False))
-    if not stealth:
-        info("Stealth: off (default; set --stealth)")
-
     return ScaffoldChoices(
         name=name,
         sim_eda_tool=sim_eda_tool,
@@ -297,7 +275,6 @@ def gather_scaffold_choices(args) -> ScaffoldChoices | None:
         fpga_part=fpga_part or None,
         synth_mode=synth_mode,
         style_lint=style_lint,
-        stealth=stealth,
     )
 
 
@@ -311,10 +288,9 @@ _RTL_SUFFIXES = {".sv", ".svh", ".v", ".vh", ".vhd", ".vhdl"}
 def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
     """Design files that make the repo a *porting* job, not a scaffold target.
 
-    Hidden trees (``.git/``, ``.booley/`` worktrees, editor state) are
-    skipped — except ``.booley/cores/``, whose stealth ``.core`` files
-    are real design description (ADR 0036). Linked worktrees under the
-    Booley Directory are skipped even when that directory is not hidden.
+    Hidden trees (``.git/``, ``.booley/``, editor state) are skipped. Linked
+    worktrees under the Booley Directory are skipped even when that directory
+    is not hidden.
     """
     found: list[Path] = []
     base = Path(os.path.normpath(root.absolute()))
@@ -323,9 +299,7 @@ def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
         rel = path.relative_to(base)
         if path.is_relative_to(booley_dir) and in_linked_worktree(path.relative_to(booley_dir)):
             continue
-        hidden = any(part.startswith(".") for part in rel.parts[:-1])
-        stealth_core = rel.parts[:2] == (".booley", "cores") and path.suffix == ".core"
-        if hidden and not stealth_core:
+        if any(part.startswith(".") for part in rel.parts[:-1]):
             continue
         if not path.is_file() or rel.name.startswith("."):
             continue
@@ -859,7 +833,6 @@ targets:
 def _lint_selftest_core(c: ScaffoldChoices) -> str:
     """Render Doctor's tracked, non-public lint fail-path Target."""
     language_option = _lint_language_option(c)
-    fixture_dir = _STEALTH_CORE_DIR if c.stealth else ""  # root-relative under Stealth
     return f"""\
 CAPI=2:
 name: ::{c.name}_booley_doctor_selftest:0
@@ -868,7 +841,7 @@ description: {_SELFTEST_DESCRIPTION.format(name=c.name)}
 filesets:
   lint_selftest_bad:
     files:
-      - {fixture_dir}booley_doctor_selftest/lint_bad.sv: {{file_type: systemVerilogSource}}
+      - booley_doctor_selftest/lint_bad.sv: {{file_type: systemVerilogSource}}
 
 targets:
   lint_selftest_bad:
@@ -877,19 +850,6 @@ targets:
     filesets: [lint_selftest_bad]
     toplevel: {c.name}_lint_selftest_bad
 """
-
-
-def _stealth_toml_lines(c: ScaffoldChoices) -> list[str]:
-    """The optional ``[stealth]`` table: emitted only for ``--stealth``."""
-    if not c.stealth:
-        return []
-    return [
-        "",
-        "[stealth]",
-        "# Requested with `--stealth`: Booley-authored cores live under .booley/cores/",
-        "# (outside the RTL repository) and commit messages with banned terms are rejected.",
-        "enabled = true",
-    ]
 
 
 def _booley_toml(c: ScaffoldChoices) -> str:
@@ -901,7 +861,6 @@ def _booley_toml(c: ScaffoldChoices) -> str:
         "",
         "[project]",
         f'name = "{c.name}"',
-        *_stealth_toml_lines(c),
         "",
         "[sandbox]",
         "# Sizes the Memory Budget that Jobs are admitted against.",
@@ -1033,14 +992,11 @@ create_clock -name clk -period 10.000 [get_ports clk]
 
 def scaffold_files(c: ScaffoldChoices) -> dict[str, str]:
     """All scaffolded files as {repo-relative POSIX path: content}."""
-    # Open layout: cores sit in the repository. Stealth: under .booley/cores/.
-    core_dir = _STEALTH_CORE_DIR if c.stealth else ""
-    selftest_dir = _STEALTH_CORE_DIR if c.stealth else "verif/"
     files = {
         f"rtl/{c.name}.sv": _rtl_source(c),
-        f"{core_dir}{c.name}.core": _core_file(c),
-        f"{selftest_dir}booley_doctor_selftest.core": _lint_selftest_core(c),
-        f"{selftest_dir}booley_doctor_selftest/lint_bad.sv": _lint_bad_source(c),
+        f"{c.name}.core": _core_file(c),
+        "verif/booley_doctor_selftest.core": _lint_selftest_core(c),
+        "verif/booley_doctor_selftest/lint_bad.sv": _lint_bad_source(c),
         ".booley/booley.toml": _booley_toml(c),
         ".booley/tests.toml": _tests_toml(c),
         f".booley/selftest/sim/bad-overlay/{c.name}.sv": _sim_bad_overlay(c),
@@ -1085,26 +1041,20 @@ def _has_entry(path: Path) -> bool:
     return True
 
 
-def _inspect_hidden_footprint(
-    ctx: InitContext, choices: ScaffoldChoices
-) -> _HiddenFootprint | None:
+def _inspect_hidden_footprint(ctx: InitContext) -> _HiddenFootprint | None:
     """Find stray exclusions to remove, or ``None`` after refusing (nothing changed).
 
-    ``--stealth`` keeps the hidden layout. An open scaffold never deletes
-    ``.booley/.git`` (even when empty) and refuses with a non-destructive
-    diagnostic whenever it is present.
+    The scaffold never deletes ``.booley/.git`` (even when empty) and refuses with a
+    non-destructive diagnostic whenever it is present.
     """
-    if choices.stealth:
-        return _HiddenFootprint()
     booley_dir = ctx.project_root / BOOLEY_DIR_NAME
     exclude_entries = git_exclude_entries(ctx.project_root, (BOOLEY_DIR_NAME,))
     inner_git = booley_dir / ".git"
     if _has_entry(inner_git):
         err(
             f"{inner_git} is present, and Booley never deletes `.booley/.git` "
-            "automatically (even when it has no commits). Inspect it and either "
-            f"remove {inner_git} manually and rerun, or rerun with `--stealth` to "
-            "preserve the hidden layout."
+            "automatically (even when it has no commits). Inspect it, then "
+            f"remove {inner_git} manually and rerun."
         )
         ctx.record("scaffold", "err", "inner git repository present")
         return None
@@ -1171,7 +1121,7 @@ def _prepare_scaffold(ctx: InitContext, args) -> _PreparedScaffold | None:
     if not _scaffold_inputs_available(ctx):
         return None
 
-    footprint = _inspect_hidden_footprint(ctx, choices)
+    footprint = _inspect_hidden_footprint(ctx)
     if footprint is None:
         return None
 
@@ -1232,8 +1182,6 @@ def step_scaffold(ctx: InitContext, args) -> bool:
             "the scaffolded XDC has no board pins"
         )
     info("commit the scaffolded files — doctor flags .core-referenced files a clone would lack")
-    if choices.stealth:
-        info("  commit .booley/ (incl. cores/) in its own git repository, not the RTL repo")
     info("`/booley-setup new` runs the Doctor gate in the container; then replace")
     info(f"  {choices.name} (try a sim run of test 'reset' on target 'sim_{choices.name}' first).")
     ctx.record("scaffold", "ok", summary)

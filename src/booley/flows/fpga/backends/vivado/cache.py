@@ -88,14 +88,17 @@ def _reachable_file_evidence(
     count (a checkout's ``.booley/`` or ``.git`` is never walked).
     """
     build_root = Path(resolved.build_root).resolve()
-    listed = {item.absolute(resolved.build_root).resolve() for item in resolved.rtl_files}
+    skipped = {item.absolute(resolved.build_root).resolve() for item in resolved.rtl_files}
+    # FuseSoC's build description repeats the raw flow options, which the payload
+    # already carries normalized; Vivado never reads it.
+    skipped.update(build_root.glob("*.eda.yml"))
     evidence: dict[Path, dict[str, Any]] = {}
     for raw_folder in reachable_dirs:
         folder = Path(raw_folder).resolve()
         inside = folder.is_relative_to(build_root)
         for raw_path in _folder_files(folder, recursive=inside):
             path = raw_path.resolve()
-            if path in listed or path in evidence:
+            if path in skipped or path in evidence:
                 continue
             try:
                 digest, size = file_sha256_and_size(path)
@@ -122,9 +125,9 @@ def input_fingerprint(
 ) -> str:
     """Hash the resolved design intent, every input byte, and tool identity.
 
-    *reachable_dirs* (Stealth Projects only) are folders Vivado resolves a
-    relative ``include`` in; their files join the key so an edit to any header
-    Vivado can read changes it. Empty keeps the payload exactly as before.
+    *reachable_dirs* are folders Vivado resolves a relative ``include`` in; their
+    files join the key so an edit to any header Vivado can read changes it. Empty
+    leaves them out of the payload.
     """
     # The normalized recipe digest carries the resolved profile and mapping.
     # Avoid treating an explicit ``balanced`` spelling as different from its

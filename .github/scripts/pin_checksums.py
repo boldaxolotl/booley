@@ -5,8 +5,9 @@ Renovate bumps a pinned version but cannot know the sha256 the image build
 verifies, or the npm version
 bundled with Node. For every upgraded pin this script downloads exactly the
 artifact the build downloads for the new version and rewrites those paired
-values in ``Dockerfile.base``, ``Dockerfile.riscv``, the ``Tests`` workflow, the
-picorv32 demo contract and the agent CLI manifest (the T3 Code sha256). Version-only copies are left to Renovate's depName
+values in ``Dockerfile.base``, ``Dockerfile.riscv``, the ``Tests`` and
+``Security scans`` workflows, the install-cargo-deny action, the picorv32 demo contract and the agent CLI
+manifest (the T3 Code sha256). Version-only copies are left to Renovate's depName
 rules; OpenROAD values are manual by decision.
 
     python3 .github/scripts/pin_checksums.py [DATA_FILE] [--root CHECKOUT]
@@ -141,11 +142,21 @@ _BASE = "src/booley/data/docker/Dockerfile.base"
 _MANIFEST = "src/booley/data/docker/agent-clis-package.json"
 _RISCV = "src/booley/data/docker/Dockerfile.riscv"
 _WORKFLOW = ".github/workflows/test.yml"
+_SECURITY = ".github/workflows/security-scans.yml"
 _DEMO = ".github/contracts/picorv32-demo.toml"
 _GITHUB = frozenset({"github.com", "api.github.com"})
 _ACTIONLINT_URL = (
     r"(https://github\.com/rhysd/actionlint/releases/download/v([0-9][^/\s]*)"
     r"/actionlint_\2_linux_amd64\.tar\.gz)"
+)
+_CARGO_DENY = ".github/actions/install-cargo-deny/action.yml"
+_CARGO_DENY_URL = (
+    r"(https://github\.com/EmbarkStudios/cargo-deny/releases/download/([0-9][^/\s]*)"
+    r"/cargo-deny-\2-x86_64-unknown-linux-musl\.tar\.gz)"
+)
+_TRIVY_URL = (
+    r"(https://github\.com/aquasecurity/trivy/releases/download/v([0-9][^/\s]*)"
+    r"/trivy_\2_Linux-64bit\.tar\.gz)"
 )
 _XPACK = "xpack-dev-tools/riscv-none-elf-gcc-xpack"
 _XPACK_FILE = "xpack-riscv-none-elf-gcc-${XPACK_GCC_VERSION}-linux-x64.tar.gz"
@@ -219,6 +230,28 @@ PINS: dict[str, Pin] = {
             Download(
                 LineValue(_WORKFLOW, _ACTIONLINT_URL, 1),
                 (LineValue(_WORKFLOW, r"^ +ACTIONLINT_SHA256: (\S+)$"),),
+            ),
+        ),
+        _GITHUB,
+    ),
+    "EmbarkStudios/cargo-deny": Pin(
+        "release",
+        LineValue(_CARGO_DENY, _CARGO_DENY_URL, 2),
+        (
+            Download(
+                LineValue(_CARGO_DENY, _CARGO_DENY_URL, 1),
+                (LineValue(_CARGO_DENY, r"^ +CARGO_DENY_SHA256: (\S+)$"),),
+            ),
+        ),
+        _GITHUB,
+    ),
+    "aquasecurity/trivy": Pin(
+        "release",
+        LineValue(_SECURITY, _TRIVY_URL, 2),
+        (
+            Download(
+                LineValue(_SECURITY, _TRIVY_URL, 1),
+                (LineValue(_SECURITY, r"^ +TRIVY_SHA256: (\S+)$"),),
             ),
         ),
         _GITHUB,

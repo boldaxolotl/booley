@@ -638,7 +638,6 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     # Image lookups run Docker; no shared fake covers issuance's Docker calls yet.
     monkeypatch.setattr(session_issuance, "_resolve_image_id", lambda _: "sha256:" + "a" * 64)
     monkeypatch.setattr(session_issuance, "_project_data_alias_capable", lambda *a: False)
-    monkeypatch.setattr(session_issuance, "_pin_initialize_command", lambda *a: None)
     monkeypatch.setattr(session_issuance, "_seal_with_requirements", lambda *a: "synthetic-digest")
     issued = SimpleNamespace(license_profile=None, project_data_layout="legacy")
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)

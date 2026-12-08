@@ -9,7 +9,6 @@ code paths, and ``booley init``'s Sandbox step that seeds such a session.
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -31,8 +30,8 @@ from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS
 from booley.runtime import auth_token
 from booley.runtime.endpoint_execution import ExecutionResult
 from booley.runtime.platform_paths import docker_mount_path
-from booley.runtime.session import devcontainer, session_runtime
-from booley.runtime.session.session_issuance import NANGATE_PDK_TARGET
+from booley.runtime.sandbox_spec import SandboxSpec
+from booley.runtime.session import devcontainer, session_issuance, session_runtime
 from booley.targets.catalog import TargetCatalog
 from tests.conftest import symlink_or_skip
 from tests.docker_cli_guard import docker_cli_absent
@@ -262,8 +261,15 @@ def _sandbox(project: Path, *, check_only: bool = False, **options: Any) -> init
     return ctx.results[-1]
 
 
-def _spec(project: Path) -> dict[str, Any]:
-    return json.loads(devcontainer.devcontainer_path(project).read_text(encoding="utf-8"))
+def _spec(project: Path) -> SandboxSpec:
+    return session_issuance.load_issued_record(project).spec
+
+
+def _binds(project: Path) -> set[str]:
+    return {
+        f"source={m.source},target={m.target},type=bind{',readonly' if m.readonly else ''}"
+        for m in _spec(project).bind_mounts
+    }
 
 
 def _tree(root: Path) -> dict[Path, tuple[bytes, int, int] | None]:
@@ -277,19 +283,19 @@ def _tree(root: Path) -> dict[Path, tuple[bytes, int, int] | None]:
     return tree
 
 
-def test_spec_is_untracked_and_excluded(project: Path, monkeypatch) -> None:
-    # Stealth must be explicit for the Booley Directory to join the exclusions.
-    (project / ".booley" / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
+def test_sandbox_writes_no_spec_file_and_excludes_claude(project: Path, monkeypatch) -> None:
     # Only the host's `booley` launcher and the fake Docker stay on PATH: no Git.
     monkeypatch.setenv("PATH", os.pathsep.join(os.environ["PATH"].split(os.pathsep)[:2]))
 
     result = _sandbox(project)
 
     assert (result.status, result.detail) == ("ok", "app=none")
-    assert _spec(project)["remoteUser"] == "agent"
+    assert _spec(project).remote_user == "agent"
+    assert not (project / ".devcontainer").exists()
     assert not (project / ".gitignore").exists()
     exclude = (project / ".git" / "info" / "exclude").read_text(encoding="utf-8").split()
-    assert {"/.devcontainer", "/.booley", "/.claude"} <= set(exclude)
+    assert "/.claude" in exclude and "/.devcontainer" not in exclude
+    assert "/.booley" not in exclude
     assert not (project / ".mcp.json").exists()
 
 
@@ -299,8 +305,8 @@ def test_spec_mounts_the_setup_pdk_cache_read_only(project: Path, tmp_path: Path
 
     _sandbox(project, nangate_pdk_root=pdk)
 
-    mount = f"source={docker_mount_path(pdk)},target={NANGATE_PDK_TARGET},type=bind,readonly"
-    assert mount in _spec(project)["mounts"]
+    mount = f"source={docker_mount_path(pdk)},target={session_issuance.NANGATE_PDK_TARGET},type=bind,readonly"
+    assert mount in _binds(project)
 
 
 def test_spec_applies_the_host_egress_mode(project: Path) -> None:
@@ -312,9 +318,9 @@ def test_spec_applies_the_host_egress_mode(project: Path) -> None:
     _sandbox(project)
 
     spec = _spec(project)
-    assert devcontainer.UNPROXIED_NETWORK in spec["runArgs"]
-    assert spec["containerEnv"]["BOOLEY_EGRESS"] == "unproxied"
-    assert "HTTP_PROXY" not in spec["remoteEnv"]
+    assert spec.network == devcontainer.UNPROXIED_NETWORK
+    assert spec.env["BOOLEY_EGRESS"] == "unproxied"
+    assert "HTTP_PROXY" not in spec.env
 
 
 def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
@@ -332,7 +338,7 @@ def test_mask_paths_become_read_only_empty_binds(project: Path) -> None:
     assert empty.is_dir() and not any(empty.iterdir())
     source = docker_mount_path(empty)
     for target in ("/work/secret/oracle", "/work/.booley/lanes/b", "/booley/lanes/b"):
-        assert f"source={source},target={target},type=bind,readonly" in _spec(project)["mounts"]
+        assert f"source={source},target={target},type=bind,readonly" in _binds(project)
 
 
 def test_invalid_mask_paths_reported_and_ignored(project: Path, capsys) -> None:
@@ -346,24 +352,29 @@ def test_invalid_mask_paths_reported_and_ignored(project: Path, capsys) -> None:
 
     out = capsys.readouterr().out
     assert "mask_paths" in out and "no paths will be masked" in out
-    assert not any("empty-mask" in mount for mount in _spec(project)["mounts"])
+    assert not any("empty-mask" in mount for mount in _binds(project))
 
 
 @pytest.mark.parametrize("check_only", [False, True])
-def test_refuses_tracked_devcontainer(project: Path, check_only: bool) -> None:
+def test_tracked_devcontainer_is_issued(project: Path, check_only: bool) -> None:
     (project / ".devcontainer").mkdir()
-    (project / ".devcontainer" / "devcontainer.json").write_text("{}", encoding="utf-8")
+    (project / ".devcontainer" / "devcontainer.json").write_bytes(b"{}\n")
     git(project, "add", ".devcontainer")
 
-    assert _sandbox(project, check_only=check_only).status == "err"
+    result = _sandbox(project, check_only=check_only)
+
+    assert result.status == ("warn" if check_only else "ok")
+    assert (project / ".devcontainer" / "devcontainer.json").read_bytes() == b"{}\n"
 
 
 def _remove_spec(project: Path, _docker: FakeDocker) -> None:
-    devcontainer.devcontainer_path(project).unlink()
+    devcontainer.devcontainer_path(project).unlink(missing_ok=True)
 
 
 def _stale_spec(project: Path, _docker: FakeDocker) -> None:
-    devcontainer.devcontainer_path(project).write_bytes(b"{}\n")
+    path = devcontainer.devcontainer_path(project)
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"{}\n")
 
 
 def _drop_exclusion(project: Path, _docker: FakeDocker) -> None:
@@ -400,8 +411,8 @@ def _mutations(calls: list[list[str]]) -> list[list[str]]:
         (True, None, False, "current", "current"),
         (True, None, True, "current", "current"),
         (False, None, True, "warn", "specification/issuance"),
-        (True, _remove_spec, True, "warn", "specification/issuance"),
-        (True, _stale_spec, True, "warn", "specification/issuance"),
+        (True, _remove_spec, True, "current", "current"),
+        (True, _stale_spec, True, "current", "current"),
         (True, _drop_exclusion, True, "warn", "Git exclusions"),
         (True, _stopped_runtime, True, "warn", "stopped Sandbox resources"),
         (True, _orphaned_relay, True, "warn", "orphaned license relay"),

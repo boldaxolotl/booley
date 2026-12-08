@@ -57,6 +57,8 @@
       "src/booley/data/docker/Dockerfile.base",
       "src/booley/data/docker/Dockerfile.riscv",
       ".github/workflows/test.yml",
+      ".github/actions/install-cargo-deny/action.yml",
+      ".github/workflows/security-scans.yml",
       ".github/contracts/picorv32-demo.toml",
       "src/booley/data/docker/agent-clis-package.json",
       "src/booley/data/docker/agent-clis-package-lock.json",
@@ -137,6 +139,27 @@
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "rhysd/actionlint",
       "extractVersionTemplate": "^v(?<version>.+)$"
+    },
+    {
+      "description": "Trivy release download in the security scans workflow. The match runs from the step name to the URL so auto-replace rewrites all three occurrences of the bare version together.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/security-scans\\.yml$/"],
+      "matchStrings": [
+        "Install Trivy v(?<currentValue>\\d+\\.\\d+\\.\\d+)[\\s\\S]*?releases/download/v\\d+\\.\\d+\\.\\d+/trivy_\\d+\\.\\d+\\.\\d+_Linux-64bit"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "aquasecurity/trivy",
+      "extractVersionTemplate": "^v(?<version>.+)$"
+    },
+    {
+      "description": "cargo-deny release download in the install-cargo-deny action. The match runs from the step name to the URL so auto-replace rewrites all three occurrences of the bare version together.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/actions/install-cargo-deny/action\\.yml$/"],
+      "matchStrings": [
+        "Install cargo-deny (?<currentValue>\\d+\\.\\d+\\.\\d+)[\\s\\S]*?releases/download/\\d+\\.\\d+\\.\\d+/cargo-deny-\\d+\\.\\d+\\.\\d+-x86_64-unknown-linux-musl"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "EmbarkStudios/cargo-deny"
     },
     {
       "description": "Demo contract: upstream IP commit (manual row: approval-only).",
@@ -380,8 +403,14 @@
       "schedule": ["* * * * 1"]
     },
     {
-      "description": "ci-tooling: CI tool pins (actionlint, cargo-fuzz, the Renovate image).",
-      "matchDepNames": ["rhysd/actionlint", "cargo-fuzz", "renovate/renovate"],
+      "description": "ci-tooling: CI tool pins (actionlint, Trivy, cargo-deny, cargo-fuzz, the Renovate image).",
+      "matchDepNames": [
+        "rhysd/actionlint",
+        "aquasecurity/trivy",
+        "EmbarkStudios/cargo-deny",
+        "cargo-fuzz",
+        "renovate/renovate"
+      ],
       "groupName": "ci-tooling",
       "schedule": ["* * * * 1"]
     },

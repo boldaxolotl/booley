@@ -126,8 +126,8 @@ read-only, and delegating it would loosen the hardening.
   Target's. The reservation drops to OpenROAD's when Yosys ends, and a reused
   OpenROAD result ends that phase at once. A tool the run never reached ends
   with its Target, so a run that fails before OpenROAD releases its estimate.
-  `sv2v` and Yosys run in one command and end together. FPGA implementation
-  stays one phase: one Vivado batch run does both synthesis and
+  Each tool runs as its own command and ends its phase when it finishes. FPGA
+  implementation stays one phase: one Vivado batch run does both synthesis and
   implementation, so Booley sees no boundary between them. A Custom Flow is
   one opaque command and stays one phase.
 - Order is by priority, but a later Job may jump ahead of a front Job that

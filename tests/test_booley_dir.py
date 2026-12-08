@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.commit_policy.policy import checkout_booley_dir
 from booley.core.booley_dir import BooleyPaths, contains, init_booley_dir_scope, is_main_checkout
 from booley.core.booley_layout import BooleyLayoutError, layout_metadata
 from booley.core.checkout_role import SourceCheckoutProjectError
@@ -471,9 +470,6 @@ class TestCheckoutOwnBooleyDir:
         for module, names in removed:
             for name in names:
                 assert not hasattr(module, name), f"{module.__name__}.{name} still exists"
-
-        root = tmp_path / "root"
-        assert checkout_booley_dir(root) == root / ".booley"
 
     def test_resolve_booley_toml_normalizes_relative_and_parent_segments(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

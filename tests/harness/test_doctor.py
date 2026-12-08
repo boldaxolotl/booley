@@ -84,7 +84,9 @@ from tests.harness.doctor_run_support import (
     enter_sandbox,
     finding_messages,
     findings,
+    forward_to_git,
     git_init,
+    hide_booley_dir,
     run_doctor,
     runtime_setup,
     script_flow,
@@ -92,6 +94,7 @@ from tests.harness.doctor_run_support import (
     write_bad_overlay,
     write_project,
 )
+from tests.harness.setup.hook_shim_support import install_old_hooks, write_hook
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_REFRESH, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
@@ -151,19 +154,6 @@ def _answer_command(
     def run(cmd, **kwargs):
         if matches([str(part) for part in cmd]):
             return subprocess.CompletedProcess(cmd, returncode, stdout=stdout, stderr=stderr)
-        return other_commands(cmd, **kwargs)
-
-    monkeypatch.setattr(doctor.subprocess, "run", run)
-
-
-def _forward_to_git(monkeypatch: pytest.MonkeyPatch, *tokens: str) -> None:
-    """Run the Git commands naming any of *tokens* for real; every other one uses the current fake."""
-    other_commands = doctor.subprocess.run
-
-    def run(cmd, **kwargs):
-        argv = [str(part) for part in cmd]
-        if argv[:1] == ["git"] and any(token in argv for token in tokens):
-            return REAL_RUN(cmd, **kwargs)
         return other_commands(cmd, **kwargs)
 
     monkeypatch.setattr(doctor.subprocess, "run", run)
@@ -279,7 +269,6 @@ def test_doctor_passes_interactive_checks_when_seeded(tmp_path, monkeypatch, cap
     output = capsys.readouterr().out
     assert rc == 0
     assert "issued Sandbox spec matches the spec `booley init` would issue" in output
-    assert "Booley files excluded from git" in output
     assert "Bundled VS Code extensions" not in output
 
 
@@ -506,6 +495,7 @@ def _doctor_project(root: Path) -> Path:
     """Commit a Project with an issued Claude spec and guidance; return its booley.toml."""
     init_repo(root)
     booley_dir = write_project(root)
+    hide_booley_dir(root)
     toml = booley_dir / "booley.toml"
     toml.write_text(toml.read_text(encoding="utf-8") + 'default = "claude"\n', encoding="utf-8")
     _issue_claude_spec(root)
@@ -1388,28 +1378,12 @@ def test_deep_timeout_honors_configured_timeout_ms(
         assert row in output
 
 
-@pytest.mark.parametrize(
-    ("stealth", "valid"),
-    [
-        ({"enabled": True, "ignore_native_cores": True}, True),
-        ({"enabled": True, "ignore_native_cores": False}, True),
-        ({"enabled": False, "ignore_native_cores": True}, False),
-        ({"enabled": True, "ignore_native_cores": "yes"}, False),
-    ],
-)
-def test_validate_stealth_native_core_ignore(stealth, valid):
-    audit = project_schema.audit_stealth_table({"stealth": stealth})
-
-    assert audit.is_valid is valid
-    assert bool(audit.findings) is not valid
-
-
 # Functions that return the WHOLE parsed booley.toml (not one section), so a
 # `.get("x")` chained straight onto a call to one of them names a top-level
-# table. Only three exist; a fourth would have to be added here, but the
+# table. Only two exist; a third would have to be added here, but the
 # "no call sites found" guard below catches a wholesale rename. These names are read from
 # production source on purpose (the repository-text scan of #4359), not called.
-_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "_load_booley_config", "load_rtl_config"})
+_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "load_rtl_config"})
 
 
 def _tables_read_by_production_code() -> dict[str, str]:
@@ -1510,7 +1484,7 @@ def _tables_read_by_shell_scripts() -> dict[str, str]:
 
 
 class TestKnownTablesMatchLiveConfig:
-    """F-17: ``[stealth]`` was honored by the commit-msg hook, written by
+    """F-17: a table was honored by the commit-msg hook, written by
     ``booley init --scaffold``, documented — and still WARNed as "unrecognized
     ... its settings are ignored". These checks derive the table names from the
     live code and from the TOML Booley itself emits; a second hardcoded list
@@ -1773,6 +1747,28 @@ def _warnings(result: doctor.DoctorRunResult, check_id: str) -> dict[str, str]:
         for f in result.findings
         if f.severity is Severity.WARN and f.check_id == check_id
     }
+
+
+def test_cores_left_in_booley_cores_warn_with_migration_steps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cores an older Stealth setup left in .booley/cores warn once and say how to move them."""
+    _core_project(
+        tmp_path,
+        monkeypatch,
+        {
+            ".booley/cores/legacy.core": "CAPI=2:\nname: ::legacy:0\n",
+            ".booley/cores/sub/other.core": "CAPI=2:\nname: ::other:0\n",
+        },
+    )
+
+    result = run_doctor(tmp_path)
+
+    (message,) = _warnings(result, "stealth.booley-dir-cores").values()
+    assert "legacy.core" in message and "sub/other.core" in message
+    (fix,) = _fixes(result, message)
+    assert "booley targets" in fix
+    assert not _rows(result, Severity.FAIL, ".booley/cores")
 
 
 class TestCoreAudit:
@@ -2467,12 +2463,12 @@ def test_worktree_prune_guard(row, tmp_path, monkeypatch):
 _SHADOW_CORE = "CAPI=2:\nname: ::demo:0\n"
 
 
-@pytest.mark.parametrize("row", ["marker", "no-worktree", "stale-core", "authored-stealth-core"])
+@pytest.mark.parametrize("row", ["marker", "no-worktree", "stale-core", "left-in-cores"])
 def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
-    """A stale worktree .core under .booley/ shadows the root source unless FUSESOC_IGNORE is set."""
+    """A .core under .booley/ can shadow the root source unless FUSESOC_IGNORE is set."""
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    core_dirs = {"stale-core": "worktrees/scalar_1bfe1733", "authored-stealth-core": "cores"}
+    core_dirs = {"stale-core": "worktrees/scalar_1bfe1733", "left-in-cores": "cores"}
     if row == "marker":
         (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
     if row in core_dirs:
@@ -2493,8 +2489,8 @@ def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
         (warning,) = finding_messages(
             result, Severity.WARN, check_id="fusesoc.worktree-core-shadow"
         )
-        assert ("can shadow the source at the Project Root" in warning) is (row == "stale-core")
-        assert ("future worktree" in warning) is (row != "stale-core")
+        assert ("can shadow the source at the Project Root" in warning) is (row in core_dirs)
+        assert ("future worktree" in warning) is (row not in core_dirs)
 
 
 @pytest.fixture
@@ -4864,7 +4860,7 @@ def _stale_output_project(tmp_path, monkeypatch, *, tracked=(), git=True):
     for name in tracked:
         run_bounded_child(["git", "add", "-f", name], cwd=tmp_path, check=True)
         _git_commit_all(tmp_path)
-    _forward_to_git(monkeypatch, "ls-files")
+    forward_to_git(monkeypatch, "ls-files")
     return booley_dir
 
 
@@ -5169,7 +5165,7 @@ def test_init_fix_hints_name_where_to_run_init(
 def test_doctor_ignores_files_older_versions_left(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """Leftover copies and their state change no Doctor row; a core that cannot be read still fails."""
+    """Leftover copies and their state change no Doctor row; an unreadable core is still named."""
     cores = {f".booley/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
     booley_dir = _core_project(tmp_path, monkeypatch, cores, toml="\n[stealth]\nenabled = true\n")
     owned = b"CAPI=2:\n# Booley stealth core projection: .booley/cores/c.core\n"
@@ -5194,7 +5190,7 @@ def test_doctor_ignores_files_older_versions_left(
     ]
     assert "lint dry-run [lint_fast] passed" in messages
     assert leftover.read_bytes() == before
-    unreadable = _rows(result, Severity.FAIL, ".core schema a.core: could not read .core")
+    unreadable = [m for m in messages if ".core schema a.core: could not read .core" in m]
     assert len(unreadable) == (case == "non-utf8")
 
 
@@ -5365,7 +5361,7 @@ def test_repo_footprint_scaffolding_warns(tmp_path, monkeypatch):
     (tmp_path / "firmware" / "README.booley.md").write_text("notes\n", encoding="utf-8")
     _history_git(tmp_path, "add", "firmware")
     _core_project(tmp_path, monkeypatch, {})
-    _forward_to_git(monkeypatch, "*.booley.md")
+    forward_to_git(monkeypatch, "*.booley.md")
 
     result = run_doctor(tmp_path)
 
@@ -5978,7 +5974,7 @@ def test_sim_run_cwd_preflight(tmp_path, monkeypatch, steps, sim, expected):
     _run_cwd_layout(tmp_path, *steps)
     _core_project(tmp_path, monkeypatch, {}, sim=sim)
     # The check asks Git for the committed tree; a staged placeholder must not satisfy it.
-    _forward_to_git(monkeypatch, "ls-tree", "ls-files")
+    forward_to_git(monkeypatch, "ls-tree", "ls-files")
 
     rows = _run_cwd_rows(run_doctor(tmp_path))
 
@@ -6004,7 +6000,7 @@ def test_sim_run_cwd_inside_nested_project_repo_uses_the_innermost_repository(
     (booley_dir / "runs" / "sim" / ".gitkeep").write_text("", encoding="utf-8")
     run_bounded_child(["git", "add", "-f", "runs/sim/.gitkeep"], cwd=booley_dir, check=True)
     _git_commit_all(booley_dir, "placeholder")
-    _forward_to_git(monkeypatch, "ls-tree", "ls-files")
+    forward_to_git(monkeypatch, "ls-tree", "ls-files")
 
     (row,) = _run_cwd_rows(run_doctor(tmp_path))
 
@@ -6076,7 +6072,7 @@ def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypa
         {".git/info/exclude": "/.devcontainer\n"},
         toml="\n[stealth]\nenabled = false\n",
     )
-    _forward_to_git(monkeypatch, "check-ignore")
+    forward_to_git(monkeypatch, "check-ignore")
 
     result = run_doctor(tmp_path)
 
@@ -6275,7 +6271,7 @@ def test_doctor_names_main_for_the_booley_directory_a_worktree_inherits(
     (booley_dir / ".gitignore").unlink(missing_ok=True)
     (booley_dir / "FUSESOC_IGNORE").unlink(missing_ok=True)
     patch_doctor_environment(monkeypatch, root, booley_dir)
-    _forward_to_git(monkeypatch, "--show-toplevel")  # main's directory belongs to main
+    forward_to_git(monkeypatch, "--show-toplevel")  # main's directory belongs to main
 
     result = run_doctor(root)
 
@@ -6348,3 +6344,42 @@ def test_slot_store_probe_verifies_sqlite_wal_writability(
     assert len(passes) == 1 and len(fails) == 1
     assert "database invalid" in str(fails[0][0])
     assert "corrupt admission database" in str(fails[0][1])
+
+
+@pytest.mark.parametrize("inner", ["git-dir", "git-file"])
+def test_doctor_reports_stealth_leftovers_in_one_run(tmp_path, monkeypatch, inner):
+    booley_dir = write_project(tmp_path)
+    git_init(tmp_path)
+    with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("\n[stealth]\nenabled = false\n")
+    if inner == "git-dir":
+        (booley_dir / ".git").mkdir()
+        (booley_dir / ".git" / "HEAD").write_bytes(b"ref: refs/heads/main\n")
+    else:
+        (booley_dir / ".git").write_bytes(b"gitdir: ../elsewhere\n")
+    exclude = tmp_path / ".git" / "info" / "exclude"
+    exclude.write_bytes(b"/.devcontainer\n# mine\n/.booley\n")
+    hooks = install_old_hooks(tmp_path)
+    write_hook(hooks / "commit-msg.pre-booley", b"#!/bin/sh\nexit 0\n")
+    watched = [exclude, *hooks.iterdir(), booley_dir / ".managed" / "project-git-hooks.pyz"]
+    watched += [booley_dir / ".git" / "HEAD" if inner == "git-dir" else booley_dir / ".git"]
+    before = {path: path.read_bytes() for path in watched}
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    forward_to_git(monkeypatch, "--git-path")
+
+    result = run_doctor(tmp_path)
+
+    assert any("[stealth]" in text for text in finding_messages(result, Severity.FAIL))
+    found = {
+        (finding.check_id, finding.subject)
+        for finding in result.findings
+        if (finding.check_id or "").startswith("stealth.")
+    }
+    assert found == {
+        ("stealth.booley-dir-repository", ".booley/.git"),
+        ("stealth.booley-dir-excluded", ".booley"),
+        ("stealth.project-git-hooks", "commit-msg"),
+        ("stealth.project-git-hooks", "pre-push"),
+        ("stealth.project-git-hooks", "project-git-hooks.pyz"),
+    }
+    assert {path: path.read_bytes() for path in watched} == before

@@ -1,9 +1,16 @@
-make
--C
-.booley/.runtime/edalize/synth/lite/synth
-yosys
+sv2v
+-I../syn_demo_0/lite/src/syn_demo_0/rtl/include
+-DSYNTHESIS
+../syn_demo_0/lite/src/syn_demo_0/rtl/pkg.sv
+../syn_demo_0/lite/src/syn_demo_0/rtl/dut.sv
+-w
+sv2v_converted.v
 
-make
--C
-.booley/.runtime/edalize/synth/lite/synth
+yosys
+-s
+synth.ys
+
 openroad
+-no_init
+-exit
+run_openroad.tcl

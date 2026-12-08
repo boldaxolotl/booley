@@ -537,7 +537,7 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
             self.build_root = build_root
             self.artifact_paths = (build_root / "simv",)
             self.compile_surface = SimpleNamespace(
-                project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
+                project_root=build_root.parent.resolve(), authored_paths=()
             )
             self.reused = False
 
@@ -611,7 +611,7 @@ class _TestGroup:
         self.name = name
         self.artifact_paths = (build_root / "simv", build_root / "helper.so")
         self.compile_surface = SimpleNamespace(
-            project_root=build_root.parent.resolve(), authored_paths=(), optional_paths=()
+            project_root=build_root.parent.resolve(), authored_paths=()
         )
 
     def planning_disclosure(self) -> dict[str, object]:
@@ -1234,7 +1234,7 @@ class _ParallelGroup:
         self.build_root = state.build_root
         self.artifact_paths = (state.build_root / "simv",)
         self.compile_surface = SimpleNamespace(
-            project_root=state.build_root.parent.resolve(), authored_paths=(), optional_paths=()
+            project_root=state.build_root.parent.resolve(), authored_paths=()
         )
 
     def planning_disclosure(self):
@@ -1543,8 +1543,9 @@ def _coverage_simulation_record_plan(
     pre_sim_commands: tuple[str, ...] = (),
     own: bool = False,
     run_cwd: str | None = None,
+    kind: str = "coverage_aggregate",
 ):
-    """Plan the coverage aggregate; *own* commits a tracked ``data/stimulus.bin`` (below *run_cwd*)
+    """Plan the coverage record; *own* commits a tracked ``data/stimulus.bin`` (below *run_cwd*)
     of other bytes than the runtime input in a Git Project."""
     context = project(root)
     if runtime_input:
@@ -1586,7 +1587,7 @@ def _coverage_simulation_record_plan(
         invocation_id=1,
         execution_id="8" * 32,
         trace=False,
-        kind="coverage_aggregate",
+        kind=kind,
     )
     if own:
         (root / (run_cwd or ".") / "data").mkdir(parents=True)

@@ -59,7 +59,7 @@ def openroad_pdk_paths() -> OpenRoadPdk:
 
     Root mirrors :func:`syn_core.resolve_liberty`: ``$PRJ_LIB_DIR`` if set, else
     the platform default lib dir (``/opt/pdk``); files live under
-    ``<root>/nangate45/``. The generated make recipe probes their presence.
+    ``<root>/nangate45/``. The Flow checks their presence before OpenROAD runs.
     """
     root = Path(os.environ.get("PRJ_LIB_DIR") or DEFAULT_LIB_DIR)
     pdk_dir = root / "nangate45"
@@ -185,8 +185,7 @@ def write_openroad_script(
         if config.placement_density is not None
         else min(0.80, util / 100.0 + 0.25)
     )
-    # cwd-relative, NOT work_dir-absolute: the boundary recipe runs OpenROAD
-    # under `make -C work_dir`. Keeping this relative also makes the generated
+    # cwd-relative, NOT work_dir-absolute: the Flow runs OpenROAD in work_dir. Keeping this relative also makes the generated
     # plan relocatable within the Sandbox workspace.
     out_verilog = f"openroad_{design_name}.v"
     rpt = (report_dir / "overall.rpt").as_posix()

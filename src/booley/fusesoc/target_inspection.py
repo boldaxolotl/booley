@@ -17,7 +17,6 @@ from fusesoc.utils import merge_dict
 from fusesoc.vlnv import Vlnv
 
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.launcher import StealthCoreDB
 from booley.targets.domain import (
     MissingTargetToplevelError,
     TargetHandle,
@@ -179,11 +178,6 @@ class _TargetSourceInspector:
             plan = fusesoc_registry.prepare_core_library_plan(self.root)
             manager = CoreManager(_InspectionConfig(), library_manager=LibraryManager())
             manager.core2parser = fusesoc_registry.fusesoc_core_parser()
-            if plan.launcher_roots is not None:
-                stealth_root, project_root = plan.launcher_roots
-                manager.db = StealthCoreDB(
-                    stealth_core_root=stealth_root, project_root=project_root
-                )
             for index, (library_root, ignored_dirs) in enumerate(
                 zip(plan.roots, plan.ignored_dirs, strict=True)
             ):

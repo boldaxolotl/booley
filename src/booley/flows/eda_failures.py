@@ -179,7 +179,10 @@ def _authenticated_marker(
     return kind, stage, marker["subject"]
 
 
-def _marker_failure(kind: FailureKind, stage: str, subject: str, text: str) -> EdaFailure:
+def infrastructure_failure(
+    kind: FailureKind, stage: str, subject: str, text: str = ""
+) -> EdaFailure:
+    """The failure a stage check reports: a missing tool, file or output."""
     if kind == "missing_eda_tool":
         reason = format_missing_eda_tool(subject)
     elif kind == "missing_output":
@@ -280,7 +283,7 @@ def classify_eda_failure(
     text = "\n".join(part for part in (result.stdout, result.stderr) if part)
     marker = _authenticated_marker(text, expected_token, expected_stage)
     if marker is not None:
-        return _marker_failure(*marker, text)
+        return infrastructure_failure(*marker, text)
     stage = expected_stage or "simulation"
     termination = _termination_failure(
         result, stage, text, boundary_executable
@@ -305,7 +308,7 @@ def classify_eda_failure(
         if required is not None:
             subject = Path(required["name"]).name
             if subject in _TOOLCHAIN_FILES or "/generated/" in required["name"]:
-                return _marker_failure("missing_required_file", stage, subject, text)
+                return infrastructure_failure("missing_required_file", stage, subject, text)
     if design_diagnostic:
         return EdaFailure("design", "design", stage, "", design_diagnostic, design_diagnostic)
     return None
@@ -318,6 +321,7 @@ __all__ = [
     "find_missing_executable",
     "first_tool_diagnostic",
     "format_missing_eda_tool",
+    "infrastructure_failure",
     "new_attempt_token",
     "render_failure_marker",
     "strip_failure_markers",

@@ -37,18 +37,10 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return root
 
 
-def _enable_stealth(project: Path, enabled: bool) -> None:
-    (project / ".booley" / "booley.toml").write_text(
-        f"[stealth]\nenabled = {str(enabled).lower()}\n", encoding="utf-8"
-    )
-
-
-@pytest.mark.parametrize("stealth", [False, True])
 def test_inspect_returns_one_complete_pending_plan(
-    project: Path, monkeypatch: pytest.MonkeyPatch, stealth: bool
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _enable_stealth(project, stealth)
-    add_git_excludes(project, (".devcontainer", ".claude"))  # a non-Stealth init's exclusions
+    add_git_excludes(project, (".claude",))  # init's own exclusions
     preview = _preview(mismatch="spec drifted")
     monkeypatch.setattr(session_issuance, "preview_issuance", lambda _request: preview)
     # Stopped-Sandbox planning reads Docker state; `session_runtime`'s tests own it.
@@ -63,23 +55,20 @@ def test_inspect_returns_one_complete_pending_plan(
     assert plan.preview is preview
     assert plan.pending_details == (
         "Sandbox specification/issuance (spec drifted)",
-        *(["Git exclusions"] if stealth else []),
         "stopped Sandbox resources",
     )
     runtime_plan.assert_called_once_with(project, preview.prospective_issuance)
 
 
-@pytest.mark.parametrize("stealth", [False, True])
 @pytest.mark.parametrize("current", [False, True], ids=["missing", "current"])
 def test_apply_issues_only_a_missing_plan_and_excludes_the_history_policy_names(
-    project: Path, monkeypatch: pytest.MonkeyPatch, current: bool, stealth: bool
+    project: Path, monkeypatch: pytest.MonkeyPatch, current: bool
 ) -> None:
     from booley.runtime.session import license_relay
 
     docker = install_fake_docker(project.parent / "docker-bin", monkeypatch, {}, images={})
     orphan = license_relay.resources(project).private_network
     docker.networks[orphan] = {}
-    _enable_stealth(project, stealth)
     issuance = SimpleNamespace(license_profile=None)
     preview = _preview(issuance if current else None)
     persist = Mock(return_value=session_issuance.IssuedSandbox(issuance, preview.mounts))
@@ -97,7 +86,7 @@ def test_apply_issues_only_a_missing_plan_and_excludes_the_history_policy_names(
     assert changes.relay_removed
     assert orphan not in docker.networks
     excluded = (project / ".git" / "info" / "exclude").read_text(encoding="utf-8")
-    hidden = ["/.devcontainer", "/.claude", *(["/.booley"] if stealth else [])]
+    hidden = ["/.claude"]
     assert [line for line in excluded.splitlines() if line.startswith("/")] == hidden
 
 

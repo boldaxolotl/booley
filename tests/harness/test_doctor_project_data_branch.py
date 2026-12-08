@@ -17,7 +17,13 @@ from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from booley.runtime.worktrees import untracked_common_paths
 from tests.conftest import symlink_or_skip
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.harness.doctor_run_support import enter_sandbox, findings, run_doctor, write_project
+from tests.harness.doctor_run_support import (
+    enter_sandbox,
+    findings,
+    hide_booley_dir,
+    run_doctor,
+    write_project,
+)
 from tests.harness.git_support import git_stdout as _git
 
 
@@ -29,6 +35,7 @@ def _repositories(
     root.mkdir()
     _git(root, "init", "-b", outer_branch)
     booley_dir = write_project(root)
+    hide_booley_dir(root)
     if project_branch:
         _git(booley_dir, "init", "-b", project_branch)
     return root, booley_dir

@@ -30,7 +30,6 @@ KNOWN_BOOLEY_TOML_TABLES = frozenset(
         "interactive",
         "feedback",
         "eda",
-        "stealth",
         "submodules",
         "worktree",
     }
@@ -64,6 +63,8 @@ def audit_known_tables(data: Mapping[str, Any]) -> ConfigTableAudit:
         if key in KNOWN_BOOLEY_TOML_TABLES or key in IGNORED_BOOLEY_TOML_TABLES:
             continue
         if key == FEATURES_TABLE:  # maintainer-only; audit_features_table reports it
+            continue
+        if key == "stealth":  # audit_retired_stealth_table reports it
             continue
         if key == "mcp_tools":
             findings.append(
@@ -207,39 +208,6 @@ def audit_feedback_table(data: Mapping[str, Any]) -> ConfigTableAudit:
             ),
         )
     )
-
-
-def audit_stealth_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Audit native-core isolation's explicit stealth-only contract."""
-    raw_stealth = data.get("stealth")
-    if raw_stealth is None:
-        return ConfigTableAudit()
-    stealth = as_dict(raw_stealth)
-    if stealth is None:
-        return failure(
-            "booley.toml [stealth] must be a table", "rewrite [stealth] as a TOML table"
-        )
-    if "ignore_native_cores" not in stealth:
-        return ConfigTableAudit()
-    try:
-        ignore_native = require_bool(stealth, "ignore_native_cores")
-    except BoundaryError:
-        return failure(
-            "booley.toml [stealth].ignore_native_cores must be a boolean", "use true or false"
-        )
-    if ignore_native and not _has_enabled_stealth(stealth):
-        return failure(
-            "booley.toml cannot ignore native .core files while stealth mode is disabled",
-            "set [stealth] enabled = true or ignore_native_cores = false",
-        )
-    return ConfigTableAudit()
-
-
-def _has_enabled_stealth(stealth: Mapping[str, Any]) -> bool:
-    try:
-        return require_bool(stealth, "enabled")
-    except BoundaryError:
-        return False
 
 
 def audit_sandbox_table(data: Mapping[str, Any]) -> ConfigTableAudit:
@@ -393,3 +361,11 @@ def audit_retired_jobs_keys(path: Path) -> ConfigTableAudit:
             for found in retired_jobs_keys(path)
         )
     )
+
+
+def audit_retired_stealth_table(path: Path) -> ConfigTableAudit:
+    """One FAIL while the ``booley.toml`` at *path* still declares ``[stealth]``."""
+    from booley.config.retired import retired_stealth_message
+
+    refusal = retired_stealth_message(path)
+    return ConfigTableAudit() if refusal is None else failure(*refusal)

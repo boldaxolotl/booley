@@ -27,9 +27,9 @@ contiguous; identity lives in the ``record`` key, not the number.
     - Pinned Nangate45 download into the per-user cache
     - Docker image build
     - Project sandbox image (bakes repo Python deps) — ADR 0018
-    - Git hooks: project commit-msg, worktree prune guard,
+    - Git hooks: retired Project hooks, worktree prune guard,
       line endings, guidance links
-    - Sandbox: untracked devcontainer + egress/reaper objects — ADR 0018
+    - Sandbox: issued Sandbox spec + egress/reaper objects — ADR 0018
     - Post-setup advisories
 
 Historical steps, since handled by ``pip install`` or eliminated: venv
@@ -53,7 +53,6 @@ from pathlib import Path
 import tomlkit
 
 from booley import __version__
-from booley.commit_policy import stealth_enabled
 from booley.config import agent_app
 from booley.config.agent import (
     AGENT_CLIS,
@@ -129,14 +128,7 @@ from booley.harness.setup.scaffold import existing_design_files, step_scaffold
 from booley.harness.terminal_status import LineStatus, section_header, status_line
 from booley.presentation.colors import bold_amber, green, red, yellow
 from booley.projects.inventory import ProjectInventoryError, remember_project
-from booley.runtime import (
-    auth_token,
-    doctor_stamp,
-    project_repositories,
-    runtime_context,
-    sandbox_spec,
-    session,
-)
+from booley.runtime import auth_token, doctor_stamp, runtime_context, sandbox_spec, session
 from booley.runtime import host_docker as idk
 from booley.runtime.docs_links import docs_url, sandbox_doc_path
 from booley.runtime.git import add_git_excludes
@@ -161,7 +153,7 @@ from booley.runtime.project_gitignore import (
     PROJECT_GITIGNORE_PATTERNS,
     missing_gitignore_patterns,
 )
-from booley.runtime.session import RuntimeSpecError, devcontainer_tracked
+from booley.runtime.session import RuntimeSpecError
 
 # ---------------------------------------------------------------------------
 # Layout constants
@@ -413,7 +405,6 @@ def _step_booley_dir(ctx: InitContext) -> None:
         _backfill_config_skeletons(target, ctx)
         _backfill_project_gitignore(target, ctx)
         _backfill_fusesoc_ignore(target, ctx)
-        _init_project_git_repo(target, ctx)  # self-heal an older stealth setup
         if permissions_pending:
             ctx.record("booley_dir", "warn", "permissions need 0700")
         elif not any(r.name == "booley_dir" and r.status == "warn" for r in ctx.results):
@@ -435,7 +426,6 @@ def _step_booley_dir(ctx: InitContext) -> None:
     # booley.toml + tests.toml + metrics.toml skeletons (idempotent, never overwrites).
     _backfill_config_skeletons(target, ctx, "# booley-init-origin: port\n" + BOOLEY_TOML_SKELETON)
     _backfill_fusesoc_ignore(target, ctx)
-    _init_project_git_repo(target, ctx)
 
     ok(f"Booley Directory created at {target}")
     info(
@@ -445,66 +435,9 @@ def _step_booley_dir(ctx: InitContext) -> None:
     ctx.record("booley_dir", "ok", "created with config skeletons")
 
 
-def _init_project_git_repo(target: Path, ctx: InitContext) -> None:
-    """Give a stealth ``.booley/`` its own git repo (F-5, ADR 0036).
-
-    A stealth Booley Directory is excluded from the host repo via
-    ``.git/info/exclude``, so ADR 0036's "versioned by the Booley Directory's own
-    git repo" only holds if that repo exists — but init never created it, so a
-    fresh stealth setup was versioned *nowhere* until the user ran `git init` by
-    hand. Do it for them, guarded:
-
-    - only in stealth mode (explicit ``[stealth] enabled = true``: the setup
-      skill's hidden answer or ``--scaffold --stealth``; a fresh init skeleton
-      has no key, so a rerun after setup records the choice creates the repo), and
-    - only when ``target`` is not already its own git work tree (idempotent,
-      never touches an existing repo).
-
-    Staging/committing is left to the user or the booley-setup skill — an
-    auto-commit would need the stealth author-identity machinery and is not
-    what F-5 asked for.
-    """
-    if not stealth_enabled(ctx.project_root):
-        return
-    if project_repositories.is_git_worktree_root(target):
-        return  # already its own repo — leave it be
-    branch = project_repositories.inspect_symbolic_branch(ctx.project_root)
-    if branch.branch is None:
-        detail = branch.detail or "detached HEAD"
-        warn(
-            f"could not initialize inner git repo at {target}: outer Project "
-            f"branch is unavailable ({detail}); attach the outer checkout to a branch "
-            "and rerun `booley init`"
-        )
-        ctx.record("booley_dir", "warn", f"inner git branch unavailable: {detail}")
-        return
-    if ctx.check_only:
-        ctx.record("booley_dir", "warn", "would initialize inner git repository")
-        warn(f"would `git init -b {branch.branch}` {target} (stealth persistence)")
-        return
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(target), "init", "-q", "-b", branch.branch],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        warn(f"could not `git init` {target} on {branch.branch}: {exc}")
-        return
-    if result.returncode == 0:
-        ok(
-            f"initialized inner git repo at {target} on {branch.branch} "
-            "(versions stealth config/cores)"
-        )
-    else:
-        warn(f"could not `git init` {target}: {result.stderr.strip()}")
-
-
 def _step_stealth_excludes(ctx: InitContext) -> None:
     """Hide Booley's files from Git status and delete what older versions left."""
-    ctx.step_banner("Stealth Git excludes")
+    ctx.step_banner("Booley Git excludes")
     if ctx.check_only:
         try:
             leftovers = leftover_paths(ctx.project_root)
@@ -520,14 +453,7 @@ def _step_stealth_excludes(ctx: InitContext) -> None:
             ctx.record("stealth_excludes", "current", "current")
         return
 
-    # Explicit Stealth also hides the Booley Directory itself, so the hidden
-    # footprint holds even when the Interactive step returns early (offline).
-    add_git_excludes(
-        ctx.project_root,
-        [PROJECTED_CORE_GLOB, BOOLEY_DIR_NAME]
-        if stealth_enabled(ctx.project_root)
-        else [PROJECTED_CORE_GLOB],
-    )
+    add_git_excludes(ctx.project_root, [PROJECTED_CORE_GLOB])
     try:
         removed = sweep_leftovers(ctx.project_root)
     except OSError as exc:
@@ -1152,11 +1078,6 @@ def _sandbox_precondition_failed(
     *,
     init_will_create_booley_dir: bool = False,
 ) -> bool:
-    if devcontainer_tracked(ctx.project_root):
-        err(".devcontainer/ is tracked by git — refusing to clobber it")
-        info("  the Sandbox is unavailable for this repo until it is removed")
-        ctx.record("interactive", "err", "tracked .devcontainer")
-        return True
     if _init_owned_booley_dir_missing(
         ctx, init_will_create_booley_dir=init_will_create_booley_dir
     ):
@@ -1231,7 +1152,7 @@ def _step_sandbox(
     runtime_image_id: str | None = None,
     init_will_create_booley_dir: bool = False,
 ) -> None:
-    """Seed the untracked devcontainer spec + long-lived Docker objects (ADR 0018)."""
+    """Issue the Sandbox spec and ensure the long-lived Docker objects (ADR 0018)."""
     ctx.step_banner("Sandbox")
     if _sandbox_precondition_failed(
         ctx, nangate_pdk_root, init_will_create_booley_dir=init_will_create_booley_dir
@@ -1267,7 +1188,7 @@ def _step_sandbox_files(ctx: InitContext) -> None:
         return
     root = ctx.project_root
     try:
-        excludes_changed = add_git_excludes(root, interactive_init.exclude_names(root))
+        excludes_changed = add_git_excludes(root, interactive_init.EXCLUDE_NAMES)
     except (OSError, RuntimeError) as exc:
         err(f"could not reconcile Sandbox files: {exc}")
         ctx.record("interactive_files", "err", str(exc))
@@ -1670,29 +1591,17 @@ def _step_advisories(ctx: InitContext) -> None:
 
 def _step_project_trackability(ctx: InitContext) -> None:
     """Advise on effective exclusions after full Project reconciliation."""
-    from booley.runtime.project_trackability import (
-        STEALTH_UNSET,
-        fix,
-        inspect_project_trackability,
-        stealth_unset_fix,
-        unrecorded_stealth_exclusions,
-    )
+    from booley.runtime.project_trackability import fix, inspect_project_trackability
 
     selected = BooleyPaths.for_init(ctx.project_root).checkout_dir
-    if stealth_enabled(ctx.project_root, booley_dir=selected):
-        return
     ctx.step_banner("Project trackability")
-    unrecorded = unrecorded_stealth_exclusions(ctx.project_root, selected)
-    for name in unrecorded:
-        warn(STEALTH_UNSET.format(name=name))
-        hint(stealth_unset_fix())
     inspection = inspect_project_trackability(ctx.project_root, selected)
     for group in inspection.ignored:
         warn(group.message)
         hint(fix())
     for error in inspection.errors:
         warn(error)
-    problems = len(unrecorded) + len(inspection.ignored) + len(inspection.errors)
+    problems = len(inspection.ignored) + len(inspection.errors)
     ctx.record(
         "project_trackability",
         "warn" if problems else "ok",
@@ -1893,12 +1802,12 @@ def _reject_seed_external_booley_dir(ctx: InitContext) -> bool:
 
 
 def _run_seed(ctx: InitContext, selection: AgentSelection) -> int:
-    """Seed only the Sandbox devcontainer for this folder/worktree.
+    """Seed only the Sandbox for this folder/worktree.
 
     Used for each worktree: the long-lived
     Docker objects are global (re-ensured idempotently here), but each session
-    folder needs its own untracked ``.devcontainer/`` and exclude entry, since a
-    folder without the seeded config has no Sandbox spec.
+    folder needs its own issued record, since a folder without one has no
+    Sandbox spec.
     """
     observed = _step_image_lifecycle(ctx, intent=ImageLifecycleIntent.CHECK)
     if observed is None or observed.status is ImageLifecycleStatus.STALE:

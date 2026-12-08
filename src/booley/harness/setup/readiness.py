@@ -24,9 +24,9 @@ from booley.core.booley_dir_parts import in_linked_worktree
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
 from booley.core.host_shell import quote_arg
-from booley.fusesoc import fusesoc_registry, stealth_cores
-from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_PREFIX
+from booley.fusesoc import fusesoc_registry
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
+from booley.harness.setup import stealth_retirement
 from booley.harness.setup.git_repo_policy import (
     WORKTREE_RELATIVE_KEY,
     read_local_config,
@@ -42,8 +42,6 @@ from booley.harness.setup.line_endings import (
     line_ending_repository_display,
     reconcile_project_line_endings,
 )
-from booley.harness.setup.project_origin import read_project_origin
-from booley.harness.setup.scaffold import is_scaffold_core_description
 from booley.runtime import runtime_context
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.worktrees import list_worktrees
@@ -117,13 +115,16 @@ def check_guidance(project: ProjectAudit) -> DiagnosticReport:
     return report.report()
 
 
-def check_stealth_cores(project: ProjectAudit) -> DiagnosticReport:
+def check_booley_dir_cores(project: ProjectAudit) -> DiagnosticReport:
     """Grade authored cores; never repairs."""
     report = Findings()
-    stealth = project.booley_toml.get("stealth")
-    enabled = isinstance(stealth, Mapping) and stealth.get("enabled") is True
-    _check_stealth_cores(project.project_root, project.booley_dir, report, stealth_enabled=enabled)
+    _check_booley_dir_cores(project.project_root, project.booley_dir, report)
     return report.report()
+
+
+def inspect_stealth_leftovers(project_root: Path) -> DiagnosticReport:
+    """Report what Stealth Mode left on disk; never repairs."""
+    return stealth_retirement.inspect_stealth_leftovers(project_root)
 
 
 def inspect_line_endings(request: LineEndingInspectionRequest) -> DiagnosticReport:
@@ -514,6 +515,7 @@ def _check_project_setup(
     # Doctor reports what the refusal names.
     main_toml = resolve_toml(BooleyPaths.from_ambient(project_root).common_dir)
     _add_config_audit(project_schema.audit_retired_jobs_keys(main_toml), report)
+    _add_config_audit(project_schema.audit_retired_stealth_table(main_toml), report)
     from booley.targets.flow_names import canonicalize_config
 
     booley_toml = canonicalize_config(booley_toml)
@@ -571,7 +573,6 @@ def _validate_booley_toml(
     valid &= _add_config_audit(agent_schema.audit_agent_table(data, init=init), report)
     valid &= _add_config_audit(agent_schema.audit_models_table(data), report)
     valid &= _add_config_audit(project_schema.audit_feedback_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_stealth_table(data), report)
     valid &= _add_config_audit(flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES), report)
     valid &= _add_config_audit(project_schema.audit_sandbox_table(data), report)
     valid &= _add_config_audit(project_schema.audit_jobs_table(data), report)
@@ -674,25 +675,28 @@ def _in_nested_git_checkout(relative: Path, booley_dir: Path) -> bool:
     )
 
 
-def _check_stealth_cores(
-    project_root: Path, booley_dir: Path, report: Findings, *, stealth_enabled: bool
-) -> None:
-    """Diagnose stranded/colliding authored cores."""
-    stealth_root = booley_dir / stealth_cores.STATE_CORES_SUBDIR
-    authored = tuple(sorted(stealth_root.rglob("*.core"))) if stealth_root.is_dir() else ()
-    if stealth_enabled is False and authored:
-        report.fail(
-            ".booley/cores contains authored cores while stealth mode is disabled",
-            "set [stealth] enabled = true, or move the cores into the tracked repository",
+def _check_booley_dir_cores(project_root: Path, booley_dir: Path, report: Findings) -> None:
+    """Diagnose leftover, stranded and colliding authored cores."""
+    cores_root = booley_dir / "cores"
+    # Unfiltered: Booley's core scan still reads every subfolder, ``cores/tmp`` included.
+    leftover = sorted(cores_root.rglob("*.core"))
+    if leftover:
+        names = ", ".join(p.relative_to(cores_root).as_posix() for p in leftover)
+        report.warn(
+            f"{len(leftover)} authored core(s) left in .booley/cores by an older "
+            f"Stealth setup: {names}",
+            "move each core, with the files only it uses, into the RTL repository "
+            "(at the repository root its fileset paths, written relative to the Project "
+            "Root, stay valid), commit them, then run booley targets to check that "
+            "every Target still resolves",
+            check_id="stealth.booley-dir-cores",
+            subject=".booley/cores",
         )
-    elif stealth_enabled is True:
-        _check_scaffold_root_cores(project_root, booley_dir, report)
-        _check_shadowed_sources(project_root, report)
 
     stranded = [
         p
         for p in booley_dir.rglob("*.core")
-        if not p.is_relative_to(stealth_root)
+        if not p.is_relative_to(cores_root)
         and (rel := p.relative_to(booley_dir))
         and not _STATE_TRANSIENT_DIR_NAMES.intersection(rel.parts)
         and not in_linked_worktree(rel)
@@ -702,10 +706,10 @@ def _check_stealth_cores(
         names = ", ".join(str(p.relative_to(booley_dir)) for p in sorted(stranded))
         report.fail(
             f"authored .core stranded in the Booley Directory, invisible to Booley and FuseSoC: {names}",
-            f"move it under {stealth_root} — the one scanned subtree of .booley/",
+            "move it into the RTL repository, outside .booley/",
         )
     else:
-        report.pass_("no authored .core stranded outside .booley/cores/")
+        report.pass_("no authored .core stranded in the Booley Directory")
 
     try:
         TargetCatalog.build(project_root).list()
@@ -715,77 +719,4 @@ def _check_stealth_cores(
         # Unreadable/misnamed cores are the core-audit checks' beat, not ours.
         return
     else:
-        report.pass_("no VLNV collision between repo-tree and .booley/cores/ cores")
-
-
-def _check_shadowed_sources(project_root: Path, report: Findings) -> None:
-    """Fail a Stealth core whose fileset path also exists at the Project Root."""
-    pairs = [
-        pair
-        for core in fusesoc_registry.discover_cores(project_root)
-        for pair in fusesoc_registry.shadowed_core_sources(project_root, core)
-    ]
-    for beside, rooted in pairs:
-        report.fail(
-            fusesoc_registry.shadowed_source_problem(beside, rooted), f"remove or rename {beside}"
-        )
-    if not pairs:
-        report.pass_("no Stealth core fileset path exists both beside the core and at the root")
-
-
-def _tracked_core_paths(project_root: Path) -> list[str] | None:
-    """Repository-relative tracked ``.core`` paths, or ``None`` when git cannot say."""
-    try:
-        result = subprocess.run(
-            ["git", "ls-files", "-z", "--", "*.core"],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=15,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    return [path for path in result.stdout.split("\0") if path]
-
-
-def _check_scaffold_root_cores(project_root: Path, booley_dir: Path, report: Findings) -> None:
-    """Warn about scaffold-authored cores still tracked outside ``.booley/cores/``.
-
-    A scaffold Project committed with root cores and then switched to Stealth Mode
-    keeps Booley-authored files in the RTL repository. Authorship is the scaffold
-    origin marker plus the scaffold's own ``description:`` text; repository-native
-    cores never match. Booley never moves the files itself.
-    """
-    if read_project_origin(booley_dir / "booley.toml") != "scaffold":
-        return
-    tracked = _tracked_core_paths(project_root)
-    if tracked is None:
-        return  # not a repository: tracking is unknowable
-    flagged = False
-    for relative in tracked:
-        core = project_root / relative
-        if Path(relative).name.startswith(PROJECTED_CORE_PREFIX):
-            continue  # a copy older versions wrote, not an authored core
-        if stealth_cores.stealth_core_relative(project_root, core) is not None:
-            continue
-        try:
-            description = fusesoc_registry.read_core(core).get("description")
-        except (fusesoc_registry.FuseSocError, OSError):
-            continue  # unreadable cores are the core audit's beat
-        if not is_scaffold_core_description(description):
-            continue
-        flagged = True
-        report.warn(
-            f"Booley-authored scaffold core {relative} is tracked in the repository "
-            "while stealth mode is enabled",
-            f"move {relative} and the Booley-authored files it references under "
-            ".booley/cores/, rewrite its fileset paths relative to the repository "
-            f"root, then `git rm` the tracked copy of {relative}",
-            check_id="stealth.scaffold-core-tracked",
-            subject=relative,
-        )
-    if not flagged:
-        report.pass_("no scaffold-authored core tracked outside .booley/cores/")
+        report.pass_("no VLNV collision between authored cores")

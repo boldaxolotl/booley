@@ -376,6 +376,80 @@ exact text, so any edit inside the stage, a comment included, mints a new key.
 Repeated `local-compat-fallback` records for one key mean the published image
 has drifted from the runtime base: republish it by editing the stage.
 
+## Security scans
+
+The `Security scans` workflow (`security-scans.yml`) runs weekly and on
+`workflow_dispatch`. It holds the checks whose result changes with no repository
+change, each scan in its own jobs. A job that runs a scanner holds no write
+token, and only the upload job has `security-events: write`.
+
+The Sandbox Image scan resolves the `latest` tag of each published
+[Sandbox Image](../../docs/GLOSSARY.md#using-booley) flavor to a digest and
+scans that digest with Trivy for known vulnerabilities. Read the results in two
+places:
+
+- The run's job summary counts findings by severity for each flavor. It names no
+  vulnerability, because run pages are public.
+- Security → Code scanning lists the findings to people with write access:
+  filter by tool `Trivy`. The API for an alert's instances gives each one's
+  `category`, `sandbox-image-standard` or `sandbox-image-riscv`. The SARIF (the
+  result file that feeds code scanning) passes between jobs as a public artifact
+  kept for one day.
+
+Of the findings, only a High or Critical one with a fix fails its flavor.
+Unfixed findings are uploaded but do not fail it. An image that cannot be
+resolved or scanned also fails the run, and the error names it.
+
+To accept a finding, add it to `.github/ci/trivyignore` with a reason and an
+expiry date, in the format that file's header shows. Until that date the scan
+leaves that ID out of the counts, the verdict, and the upload, for every package
+of both images, so the reason must hold for all of them. The file is public, so
+give public facts only. Report an exploitable finding privately, as
+[SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
+
+Renovate updates the Trivy pin in its `ci-tooling` group, and
+`pin_checksums.py` rewrites the download's checksum.
+
+The `rust-advisories` job runs `cargo-deny check advisories` on both B-Wave
+lockfiles against `.github/ci/deny.toml`. A vulnerability, or an unmaintained,
+unsound, or yanked crate, that the file does not ignore fails the run, as does
+a check that cannot finish. The job summary counts findings by kind and names no
+advisory or crate, because run pages are public. To see them, run the [local
+command](#rust-dependency-policy) with `advisories`. No merge waits for this
+job. Renovate updates the cargo-deny pin, in
+`.github/actions/install-cargo-deny`, the same way as the Trivy pin.
+
+## Rust dependency policy
+
+The `cargo-deny` job in `test.yml` checks the bans, licenses, and sources of
+`crates/bwave/Cargo.lock` and `crates/bwave/fuzz/Cargo.lock` against
+`.github/ci/deny.toml`. It runs when the Rust tests run or the policy file
+changes, and `ci-required` fails with it. Duplicate versions of a crate only
+warn.
+
+Change the policy in `.github/ci/deny.toml`:
+
+- **License:** add the SPDX ID to `licenses.allow` with a comment saying why it
+  is compatible with Apache-2.0. For a license that one crate needs, add a
+  `licenses.exceptions` entry with the reason in a comment above it.
+- **Source:** only crates.io is allowed. Add a registry to
+  `sources.allow-registry`, or a Git repository to `sources.allow-git`, with the
+  reason in a comment.
+- **Advisory ignore:** add `{ id = "RUSTSEC-YYYY-NNNN", reason = "..." }` to
+  `advisories.ignore`. For a yanked crate, which has no advisory ID, add
+  `{ crate = "name@version", reason = "..." }`. The file is public, so give
+  public facts only. Report an exploitable finding privately, as
+  [SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
+
+To run a check locally with cargo-deny installed, from the repository root:
+
+```bash
+cargo-deny --locked --manifest-path crates/bwave/Cargo.toml \
+  --config .github/ci/deny.toml check bans licenses sources
+```
+
+Use `crates/bwave/fuzz/Cargo.toml` for the fuzz lockfile.
+
 ## Dependency constraints
 
 `.github/ci/constraints.txt` pins every package the project and its extras can

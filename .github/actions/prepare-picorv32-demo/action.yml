@@ -39,29 +39,27 @@ runs:
       with:
         repository: ${{ steps.contract.outputs.project_repository }}
         ref: ${{ steps.contract.outputs.project_ref }}
-        path: demo/.booley
+        path: demo-project
         fetch-depth: 0
         persist-credentials: false
 
-    # Keep the nested Booley Directory checkout and the core projections produced
-    # by readiness checks outside the reviewed upstream checkout's status.
-    # This is repository-local so validation never depends on a runner's
-    # personal global ignore configuration.
-    - name: Apply documented local checkout excludes
-      shell: bash
-      run: |
-        printf '%s\n' \
-          '/.booley' \
-          '/.booley-projected-*.core' \
-          >> demo/.git/info/exclude
-
-    - name: Require reviewed revisions and materialize destination refs
+    - name: Require reviewed revisions on public main
       shell: bash
       run: |
         git -C demo merge-base --is-ancestor HEAD origin/main
-        git -C demo/.booley merge-base --is-ancestor HEAD origin/main
+        git -C demo-project merge-base --is-ancestor HEAD origin/main
+
+    # The demo is one Git repository, as its README sets it up: the project's
+    # overlay/ (.booley/ and the root .core files) committed on top of the
+    # upstream checkout. The demo contract checks that HEAD adds exactly it.
+    - name: Commit the demo overlay onto the upstream checkout
+      shell: bash
+      run: |
+        cp -R demo-project/overlay/. demo/
+        git -C demo add -A
+        git -C demo -c user.name='Booley CI' -c user.email='booley-ci@users.noreply.github.com' \
+          commit --quiet --no-verify -m 'Add the Booley demo'
         git -C demo branch --force main HEAD
-        git -C demo/.booley branch --force main HEAD
 
     # Host preparation resolves the reviewed Targets using Booley dependencies.
     - name: Install Booley runtime dependencies
@@ -101,4 +99,4 @@ runs:
         python "${GITHUB_WORKSPACE}/.github/scripts/picorv32_demo_contract.py"
         --contract "${CONTRACT_PATH}"
         --demo-root demo
-        --booley-dir demo/.booley
+        --project-checkout demo-project

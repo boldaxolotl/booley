@@ -96,7 +96,6 @@ from booley.flows.sim.config import (
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.fusesoc.stealth_cores import STATE_CORES_SUBDIR
 from booley.harness import (
     doctor_deep,
     egress_probes,
@@ -980,6 +979,7 @@ def _run_project_phase(
         BooleyPaths.from_ambient(project_root).common_dir if booley_dir is not None else None
     )
     _check_upgrade_review(common_dir, reporter)
+    reporter.diagnostics(readiness.inspect_stealth_leftovers(project_root))
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
@@ -998,7 +998,7 @@ def _run_project_phase(
         _check_worktree_core_shadow_guard(
             project.booley_dir, reporter.pass_, reporter.warn_, project_root=project.project_root
         )
-        reporter.diagnostics(readiness.check_stealth_cores(project))
+        reporter.diagnostics(readiness.check_booley_dir_cores(project))
     return docker_exe, project
 
 
@@ -1571,25 +1571,18 @@ def _check_worktree_core_shadow_guard(
             "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the Project Root)"
         )
         return
-    # Marker absent — is there an actual stale worktree .core to shadow right now?
-    # Authored stealth cores (.booley/cores/, ADR 0036) are sources, not
-    # shadow threats — they are scanned deliberately and must not be counted.
-    stealth_root = booley_dir / STATE_CORES_SUBDIR
+    # Marker absent — is there a .core under .booley/ to shadow with right now?
     init = runtime_context.booley_init_hint(
         code=True, checkout=runtime_context.booley_dir_init_checkout(booley_dir, project_root)
     )
     worktrees = worktree_state_dir(project_root, booley_dir=booley_dir) / "worktrees"
     shadow_cores = [
-        p
-        for sub in (worktrees, booley_dir)
-        if sub.is_dir()
-        for p in sub.rglob("*.core")
-        if not p.is_relative_to(stealth_root)
+        p for sub in (worktrees, booley_dir) if sub.is_dir() for p in sub.rglob("*.core")
     ]
     if shadow_cores:
         _warn(
             f".booley/FUSESOC_IGNORE missing and {len(shadow_cores)} "
-            "worktree .core copy/copies can shadow the source at the Project Root in "
+            ".core file(s) under .booley/ can shadow the source at the Project Root in "
             f"FuseSoC's --cores-root scan; run {init} to add the marker"
         )
     else:
@@ -2562,9 +2555,7 @@ def _inspect_sandbox_runtime_inside(
     )
     reporter.diagnostics(session.inspect_runtime(request).report)
     reporter.diagnostics(
-        session.inspect_interactive_git(
-            session.InteractiveGitRequest(project.project_root, project.booley_dir)
-        )
+        session.inspect_interactive_git(session.InteractiveGitRequest(project.booley_dir))
     )
 
 
@@ -3241,21 +3232,8 @@ def _check_project_gitignore(
 
 def _check_project_trackability(root: Path, booley_dir: Path, _warn: Warn) -> None:
     """Inspect durable inputs in their owning repositories, separately from outer history."""
-    from booley.commit_policy import stealth_enabled
-    from booley.runtime.project_trackability import (
-        STEALTH_UNSET,
-        fix,
-        inspect_project_trackability,
-        stealth_unset_fix,
-        unrecorded_stealth_exclusions,
-    )
+    from booley.runtime.project_trackability import fix, inspect_project_trackability
 
-    if stealth_enabled(root, booley_dir=booley_dir):
-        return
-    for name in unrecorded_stealth_exclusions(root, booley_dir):
-        _warning_sink(_warn, "stealth.enabled-unset", subject=name)(
-            STEALTH_UNSET.format(name=name), stealth_unset_fix(root)
-        )
     inspection = inspect_project_trackability(root, booley_dir)
     for group in inspection.ignored:
         _warning_sink(_warn, "project.inputs-ignored", subject=group.subject)(
