@@ -98,8 +98,8 @@ LIVE_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirClass] = MappingProxyType(
         # prefers the checkout's own copy, so a Snapshot keeps it.
         ".managed/": _VERSIONED,
         # Checkout, written by other Booley modules: tied to one checkout's sources.
-        # A Paired Checkout's own ``.git`` pointer file is per checkout; the main
-        # Versioned Booley Directory's object store is reached through git, not this table.
+        # A ``.git`` that older releases left in a Booley Directory stays with its
+        # checkout, so a Snapshot never copies it.
         ".git/": _SOURCE_TIED,
         ".runtime/syn/": _SOURCE_TIED,
         ".runtime/simulation-run-locks/": _SOURCE_TIED,

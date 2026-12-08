@@ -290,11 +290,11 @@ def inspect_project_trackability(
     errors: list[str] = []
     ignored: list[IgnoredInputs] = []
     try:
-        primary = _owner(selected)
-        owners = {primary}
-        paths = _candidates(selected, owners, errors)
         rtl_owner = _owner(root)
-        owners.add(rtl_owner)
+        # Only a BOOLEY_DIR outside the Project Root can belong to another repository.
+        primary = rtl_owner if selected.is_relative_to(root) else _owner(selected)
+        owners = {primary, rtl_owner}
+        paths = _candidates(selected, owners, errors)
         batches: dict[Path, list[str]] = {owner: [] for owner in sorted(owners)}
         for path in sorted(set(paths)):
             owner = max((o for o in owners if path.is_relative_to(o)), key=lambda o: len(o.parts))

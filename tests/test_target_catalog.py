@@ -13,7 +13,6 @@ from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
 from booley.fusesoc import fusesoc_registry, selftest_overlay, target_inspection
 from booley.harness import doctor
-from booley.runtime.project_repositories import paired_project_repository
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
@@ -366,44 +365,6 @@ def test_real_baseline_worktree_receives_an_independent_catalog(tmp_path: Path) 
             fusesoc_registry.require_current_target_handle(
                 active, project_root=baseline.project_root
             )
-
-
-def test_paired_project_worktree_targets_belong_to_outer_checkout(tmp_path: Path) -> None:
-    outer = tmp_path / "outer"
-    _init_repository(outer)
-    (outer / ".gitignore").write_text("/.booley\n", encoding="utf-8")
-    (outer / "README.md").write_text("outer\n", encoding="utf-8")
-    _git(outer, "add", ".")
-    _git(outer, "commit", "-m", "outer")
-
-    project = tmp_path / "project-data"
-    _init_repository(project)
-    (project / "cores" / "rtl").mkdir(parents=True)
-    (project / "cores" / "rtl" / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
-    _write_core(
-        project / "cores",
-        "paired.core",
-        "acme:paired:design:1.0",
-        """
-        lint:
-          flow: lint
-          flow_options: {tool: verilator}
-          filesets: [rtl]
-          toplevel: a
-        """,
-    )
-    _git(project, "add", ".")
-    _git(project, "commit", "-m", "Booley Directory")
-    _git(project, "worktree", "add", "--detach", str(outer / ".booley"), "HEAD")
-
-    paired = paired_project_repository(outer)
-    assert paired is not None
-    catalog = TargetCatalog.build(outer)
-    handle = catalog.select("lint", for_flow="lint")
-
-    assert paired.worktree == outer / ".booley"
-    assert handle.project_root == outer.resolve()
-    assert handle.core_file == (paired.worktree / "cores" / "paired.core").resolve()
 
 
 def test_external_booley_directory_does_not_retarget_catalog_root(

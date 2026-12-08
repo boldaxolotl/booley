@@ -906,9 +906,7 @@ _RETIRED_WORKTREE_RUNTIME_MODULES = (
     "worktree_snapshot",
 )
 _WORKTREES_PREFIX = "booley.runtime.worktrees"
-_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset(
-    {"harness/test_worktree_cmd.py", "harness/test_setup_workspace.py"}
-)
+_WORKTREES_TEST_FAULT_INJECTION_ALLOWLIST = frozenset({"harness/test_setup_workspace.py"})
 
 
 def _has_internal_subpackage_import(nodes: Iterable[ast.AST], prefix: str) -> bool:

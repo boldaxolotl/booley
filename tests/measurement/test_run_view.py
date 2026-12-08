@@ -109,7 +109,7 @@ def stealth_view(
     Returns the view, the Booley Directory ``main`` commit and the markdown report.
     """
     root.mkdir(parents=True, exist_ok=True)
-    checkout, booley = versioned_case(root, "standalone")
+    checkout, booley = versioned_case(root)
     main = git(booley, "rev-parse", "main")
     commits = {"main": main, "feature": git(booley, "rev-parse", "HEAD")}
     push_origin(booley, f"{main}~1")

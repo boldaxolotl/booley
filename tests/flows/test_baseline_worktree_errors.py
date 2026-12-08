@@ -9,7 +9,6 @@ from typing import cast
 
 import pytest
 
-from booley.evidence.acceptance import PairedProjectBaseline
 from booley.flows import baseline_worktree as bw
 from booley.flows import endpoint_admission
 from booley.flows.endpoint_state import EndpointState
@@ -22,15 +21,6 @@ def test_main_booley_dir_returns_none_on_resolution_error(tmp_path: Path) -> Non
     )
 
     assert bw._main_booley_dir(tmp_path) is None
-
-
-def test_resolve_paired_booley_commit_wraps_repository_checkout_error(tmp_path: Path) -> None:
-    paired = tmp_path / ".booley"
-    paired.mkdir()
-    (paired / ".git").write_text("gitdir: /nonexistent/booley-paired-gitdir\n", encoding="utf-8")
-
-    with pytest.raises(bw.BaselineWorktreeError, match="Paired Checkout is unavailable"):
-        bw.resolve_paired_booley_commit(tmp_path, PairedProjectBaseline.standalone())
 
 
 def test_cleanup_baseline_export_logs_warning_on_oserror(
@@ -67,7 +57,7 @@ def test_prepare_baseline_booley_dir_returns_empty_when_live_booley_dir_missing(
     scratch.mkdir()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
 
-    assert bw._prepare_baseline_booley_dir(project, checkout, scratch, None) == []
+    assert bw._prepare_baseline_booley_dir(project, checkout, scratch) == []
 
 
 def test_populate_snapshot_booley_dir_wraps_snapshot_error(tmp_path: Path) -> None:

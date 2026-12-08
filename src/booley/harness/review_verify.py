@@ -262,8 +262,8 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
     discovery = _latest_discovery(history, sha, base_commit)
     proposals = _proposals(discovery, request.waive)
     run_id = new_run_id()
-    with exported_commit(project_root, sha, main, run_id) as (checkout, export):
-        keyed = key_of(project_root, sha, export.paired_commit)
+    with exported_commit(project_root, sha, main, run_id) as checkout:
+        keyed = key_of(project_root, sha)
         declared = load_reviews(checkout, None)
         planned = plan_reviews(declared, frozenset(), checkout)
         _refuse_changed_declarations(discovery, planned, sha)

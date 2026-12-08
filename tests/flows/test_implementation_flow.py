@@ -241,7 +241,7 @@ def _two_targets_one_baseline(
     events: list[str] = []
 
     @contextmanager
-    def fake_worktree(_root: Path, _ref: str, *, paired_project: object):
+    def fake_worktree(_root: Path, _ref: str):
         events.append("enter")
         try:
             yield worktree

@@ -512,7 +512,7 @@ def test_targets_without_metrics_are_named_on_one_line(tmp_path: Path) -> None:
 
 def stored_in_versioned_case(tmp_path: Path) -> tuple[Path, Path, MeasurementStore, StoredRun]:
     tmp_path.mkdir(parents=True, exist_ok=True)
-    checkout, booley = versioned_case(tmp_path, "standalone")
+    checkout, booley = versioned_case(tmp_path)
     head = git(checkout, "rev-parse", "HEAD")
     store = MeasurementStore(booley)
     run = make_run(key_of(checkout, head), "r1", flow="synth")

@@ -120,7 +120,6 @@ from booley.runtime import (
     core_resolution,
     doctor_stamp,
     health,
-    project_repositories,
     runtime_context,
     session,
 )
@@ -152,7 +151,6 @@ if TYPE_CHECKING:
     from booley.config.agent import AgentSettings, DeclaredAgent
     from booley.config.agent_app import AgentAppChoice
     from booley.harness import developer_probe
-    from booley.runtime.worktrees import PairedCheckoutLeftovers
     from booley.targets.domain import TargetInput
 
 _DRY_RUN_TIMEOUT_S = 60
@@ -188,7 +186,6 @@ _PROJECT_CONTEXT_ENV = frozenset(
         "BOOLEY_CONTROL_PROJECT_ROOT",
         "BOOLEY_EXECUTION_ID",
         "BOOLEY_LOGS_DIR",
-        "BOOLEY_PAIRED_PROJECT_REPOSITORY",
         "BOOLEY_RUNTIME_DIR",
         "BOOLEY_SLUG",
         "BOOLEY_TICKET_FILE",
@@ -985,9 +982,6 @@ def _run_project_phase(
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
         reporter.diagnostics(readiness.check_guidance(project))
-        _check_project_data_destination_branch(project.project_root, reporter)
-    _check_worktree_booley_pairing(project_root, reporter)
-    _check_paired_checkout_leftovers(project_root, reporter)
     _check_common_state_in_worktrees(project_root, reporter)
     _check_worktree_prune_guard(project_root, reporter.pass_, reporter.skip_, reporter.fail_)
     reporter.diagnostics(
@@ -1001,146 +995,6 @@ def _run_project_phase(
         )
         reporter.diagnostics(readiness.check_stealth_cores(project))
     return docker_exe, project
-
-
-def _check_project_data_destination_branch(project_root: Path, reporter: _Reporter) -> None:
-    """Report whether implicit paired routing has a local Booley Directory destination."""
-    project_repo = project_repositories.resolve_inner_project_repo(project_root)
-    if project_repo is None:
-        try:
-            candidate = BooleyPaths.for_checkout(project_root).checkout_dir.resolve()
-        except (FileNotFoundError, OSError):
-            candidate = None
-        if candidate is not None and (candidate / ".git").is_dir():
-            probe = project_repositories.run_git(candidate, "rev-parse", "--show-toplevel")
-            _warn_project_data_branch_unreadable(
-                candidate, "standalone repository discovery", probe, reporter
-            )
-            return
-        reporter.skip_("Booley Directory branch alignment skipped - no standalone repository")
-        return
-    outer_branch = _outer_branch_for_project_data(project_root, project_repo, reporter)
-    if outer_branch is None:
-        return
-    expected_ref = f"refs/heads/{outer_branch}"
-    project_head = project_repositories.run_git(project_repo, "symbolic-ref", "--quiet", "HEAD")
-    if project_head.returncode == 0 and project_head.stdout.strip() == expected_ref:
-        reporter.pass_(
-            f"Booley Directory destination branch matches outer branch {outer_branch!r}"
-        )
-        return
-    expected = project_repositories.run_git(
-        project_repo, "rev-parse", "--verify", "--quiet", f"{expected_ref}^{{commit}}"
-    )
-    if expected.returncode == 0:
-        reporter.pass_(f"Booley Directory destination branch {outer_branch!r} exists")
-        return
-    if expected.returncode != 1 or (expected.stderr or expected.stdout).strip():
-        _warn_project_data_branch_unreadable(
-            project_repo, f"local branch probe for {expected_ref}", expected, reporter
-        )
-    elif project_head.returncode != 0 and (project_head.stderr or project_head.stdout).strip():
-        _warn_project_data_branch_unreadable(project_repo, "symbolic HEAD", project_head, reporter)
-    else:
-        _warn_missing_project_data_branch(project_repo, outer_branch, project_head, reporter)
-
-
-def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> None:
-    """Warn when a linked worktree holds a plain copy of a Versioned Booley Directory.
-
-    ``booley worktree prepare`` gives such a worktree a Paired Checkout. A copy
-    made by hand looks healthy, but it records no paired revision, and measurements of
-    its commits read the copy's live files instead of versioned ones.
-    """
-    from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.worktrees import primary_checkout
-
-    local = Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
-    is_copy = local.is_dir() and not (local / ".git").exists()
-    if not (project_root / ".git").is_file() or not is_copy:
-        return
-    try:
-        primary = primary_checkout(project_root)
-    except (BooleyLayoutError, OSError, subprocess.TimeoutExpired):
-        return  # Git layout problems are reported by the Git state checks.
-    versioned = primary / BOOLEY_DIR_NAME
-    if primary == project_root.resolve() or not project_repositories.is_standalone_git_repository(
-        versioned
-    ):
-        return  # A Snapshot of a non-versioned Booley Directory is the expected layout.
-    _warning_sink(reporter.warn_, "project-data.worktree-unpaired", subject="project-data")(
-        f"{local} is a plain copy, not a Paired Checkout of the Versioned Booley Directory "
-        f"{versioned}; measurements will not use its committed revisions",
-        f"save any work in {local}, move it out of the worktree, then run "
-        f"`booley worktree prepare` in {project_root}",
-    )
-
-
-def _check_paired_checkout_leftovers(project_root: Path, reporter: _Reporter) -> None:
-    """Warn about what deleted Paired Checkouts leave in the Booley Directory's repository.
-
-    These are registrations whose folders are gone and ``booley-worktree/*`` branches
-    with no registered worktree. ``booley worktree prepare`` prunes the former and
-    deletes a branch once all its commits are on the Booley Directory's branch, so a
-    branch still listed may hold work to merge or discard.
-    """
-    from booley.core.booley_dir import resolve_main_checkout_root
-    from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.worktrees import WorktreeError, inspect_paired_leftovers
-
-    try:
-        leftovers = inspect_paired_leftovers(
-            resolve_main_checkout_root(project_root),
-            check_relative_policy=not runtime_context.inside_session_runtime(),
-        )
-    except (WorktreeError, BooleyLayoutError, OSError):
-        return  # Git layout problems are reported by the Git state checks.
-    if leftovers is None:
-        return
-    _warn_deleted_paired_checkouts(leftovers, reporter)
-    repository = f"git -C {quote_arg(str(leftovers.source))}"
-    for branch in leftovers.kept_branches:
-        _warning_sink(reporter.warn_, "project-data.worktree-branch-kept", subject=branch)(
-            f"{branch} in {leftovers.source} has no worktree",
-            f"merge it with `{repository} merge {quote_arg(branch)}` or delete it with "
-            f"`{repository} branch -D {quote_arg(branch)}`",
-        )
-
-
-def _warn_deleted_paired_checkouts(
-    leftovers: PairedCheckoutLeftovers, reporter: _Reporter
-) -> None:
-    """Warn about each ``booley-worktree/*`` registration whose folder is gone.
-
-    On the host, absolute links to Sandbox paths make live checkouts look deleted,
-    so the check runs there only when ``leftovers.source`` asks Git for relative links
-    and no missing checkout is linked by an absolute path (``leftovers.absolute_missing``).
-    """
-    if not runtime_context.inside_session_runtime() and (
-        leftovers.absolute_missing or not leftovers.uses_relative_paths
-    ):
-        reporter.skip_(
-            "deleted Paired Checkouts not checked on the host - the Booley Directory's "
-            "repository may link live Sandbox checkouts by absolute paths; "
-            "run Doctor in the Sandbox"
-        )
-        return
-    prune = f"`git -C {quote_arg(str(leftovers.source))} worktree prune`"
-    fix = f"drop the registration with {prune}"
-    cut_short = [str(entry.path) for entry in leftovers.prunable if entry.path.exists()]
-    if cut_short:
-        fix = (
-            f"first remove each of {', '.join(cut_short)} or restore its .git file, because "
-            f"{prune} would drop that registration and its index too; then {fix}"
-        )
-    for entry in leftovers.prunable:
-        branch = (entry.branch or "").removeprefix("refs/heads/")
-        if branch.startswith("booley-worktree/") and not entry.path.exists():
-            _warning_sink(reporter.warn_, "project-data.worktree-prunable", subject=branch)(
-                f"{entry.path} is gone but still registered in {leftovers.source}, "
-                f"so {branch} counts as checked out",
-                fix,
-            )
 
 
 _COMMON_STATE_CHECK_ID = "project-data.common-state-in-worktree"
@@ -1214,59 +1068,6 @@ def _warn_common_state_in_worktree(
         "remove a Git worktree under worktrees/ or t3-worktrees/ with `git worktree remove`, "
         "not by deleting its directory",
     )
-
-
-def _warn_missing_project_data_branch(
-    project_repo: Path,
-    outer_branch: str,
-    project_head: subprocess.CompletedProcess[str],
-    reporter: _Reporter,
-) -> None:
-    message = (
-        f"Booley Directory's repository {project_repo} has no local branch {outer_branch!r}; "
-        "implicit Paired Checkout routing will fail"
-    )
-    command = f"git -C {quote_arg(str(project_repo))} switch -c {quote_arg(outer_branch)}"
-    fix = (
-        f"commit or otherwise clean changes to the Booley Directory, then run `{command}` and rerun "
-        "Doctor; if branch names intentionally differ, set project_destination_ref explicitly"
-    )
-    if project_head.stdout.strip() == "refs/heads/master" and outer_branch == "main":
-        fix += "; to replace legacy master instead, a Human may choose `git branch -m main`"
-    _warning_sink(
-        reporter.warn_, "project-data.destination-branch-missing", subject="project-data"
-    )(message, fix)
-
-
-def _warn_project_data_branch_unreadable(
-    project_repo: Path, probe: str, result: subprocess.CompletedProcess[str], reporter: _Reporter
-) -> None:
-    """Report a failed Git probe without misclassifying it as branch absence."""
-    detail = (result.stderr or result.stdout).strip() or f"Git exited {result.returncode}"
-    _warning_sink(
-        reporter.warn_, "project-data.destination-branch-unreadable", subject="project-data"
-    )(
-        f"could not inspect {probe} for Booley Directory's repository {project_repo}: {detail}",
-        f"inspect Git health at {project_repo} before relying on implicit paired routing",
-    )
-
-
-def _outer_branch_for_project_data(
-    project_root: Path, project_repo: Path, reporter: _Reporter
-) -> str | None:
-    """Return the attached outer branch while distinguishing Git failure from detach."""
-    branch = project_repositories.inspect_symbolic_branch(project_root)
-    if branch.branch is not None:
-        return branch.branch
-    if branch.detail:
-        _warn_project_data_branch_unreadable(
-            project_repo, "outer symbolic HEAD", branch.result, reporter
-        )
-    else:
-        reporter.skip_(
-            "Booley Directory branch alignment skipped - outer checkout has detached HEAD"
-        )
-    return None
 
 
 def _check_upgrade_review(booley_dir: Path | None, reporter: _Reporter) -> None:

@@ -161,7 +161,7 @@ def test_summary_tables_fit_the_terminal_width(columns, capsys, monkeypatch):
     monkeypatch.setattr(shutil, "get_terminal_size", lambda *_: os.terminal_size((columns, 24)))
     reporter = _reporter()
     message = "the destination branch named by project data is missing from the Project " * 2
-    reporter.warn_(doctor.warning("project-data.destination-branch-missing", message, subject="s"))
+    reporter.warn_(doctor.warning("project-data.common-state-in-worktree", message, subject="s"))
     capsys.readouterr()
     reporter.finish()
 

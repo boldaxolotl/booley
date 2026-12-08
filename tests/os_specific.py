@@ -439,7 +439,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/test_timeout_evidence.py",
     "tests/test_timeout_headroom.py",
     "tests/test_version_attribution.py",
-    "tests/test_worktree_mount_paths.py",
 )
 _REGISTERED = frozenset(OS_SPECIFIC_TESTS)
 

@@ -197,7 +197,7 @@ def test_stopped_and_cancelled_runs_are_stored_but_not_measured(tmp_path: Path) 
 
 
 def test_base_run_prefers_the_run_under_the_given_rules_tree(tmp_path: Path) -> None:
-    repo, booley = make_versioned_booley_directory(tmp_path, "standalone")
+    repo, booley = make_versioned_booley_directory(tmp_path)
     head = git(repo, "rev-parse", "HEAD")
     store = MeasurementStore(booley)
     before = key_of(repo, head)
@@ -230,7 +230,7 @@ def test_base_run_prefers_the_run_under_the_given_rules_tree(tmp_path: Path) -> 
 
 
 def test_stored_key_follows_the_exported_booley_commit(tmp_path: Path) -> None:
-    repo, booley = make_versioned_booley_directory(tmp_path, "standalone")
+    repo, booley = make_versioned_booley_directory(tmp_path)
     head = git(repo, "rev-parse", "HEAD")
     exported = key_of(repo, head)
     write(booley / "metrics.toml", "[syn]\n")
@@ -247,7 +247,7 @@ def test_stored_key_follows_the_exported_booley_commit(tmp_path: Path) -> None:
 
 
 def test_unversioned_booley_directory_without_commits_is_refused(tmp_path: Path) -> None:
-    repo, _ = make_versioned_booley_directory(tmp_path, "standalone")
+    repo, _ = make_versioned_booley_directory(tmp_path)
     empty = new_repository(tmp_path / "empty-rules")
     (repo / ".booley").rename(tmp_path / "moved")
     empty.rename(repo / ".booley")
@@ -496,7 +496,7 @@ def test_report_of_no_rules_table_is_refused(tmp_path: Path) -> None:
 
 
 def test_non_commit_booley_commit_and_non_text_timestamp_are_refused(tmp_path: Path) -> None:
-    repo, booley = make_versioned_booley_directory(tmp_path, "standalone")
+    repo, booley = make_versioned_booley_directory(tmp_path)
     head = git(repo, "rev-parse", "HEAD")
     with pytest.raises(FileCommitError, match="full canonical"):
         resolve_measurement_key(repo, head, booley_commit="HEAD")

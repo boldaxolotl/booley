@@ -27,7 +27,6 @@ from booley.config.flow_enablement import FlowConfigError, flow_enabled
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
-from booley.evidence.acceptance import PairedProjectBaseline
 from booley.flows import job_resources
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import SurfaceHelp
@@ -709,10 +708,6 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
         """
         selectors = dict.fromkeys(handle.selector for handle in handles)
         return tuple(JobRequest(self.name, selector) for selector in selectors)
-
-    @property
-    def _paired_project_baseline(self) -> PairedProjectBaseline:
-        return PairedProjectBaseline.standalone()
 
     def parse_args(self, argv: list[str] | None = None) -> RequestT:
         from booley.flows.builtin_cli import parse_request

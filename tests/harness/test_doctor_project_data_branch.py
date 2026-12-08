@@ -1,4 +1,4 @@
-"""Doctor diagnostics for outer/Booley Directory destination alignment."""
+"""Doctor checks of the Booley Directory in a Project and its linked worktrees."""
 
 from __future__ import annotations
 
@@ -10,20 +10,13 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.host_shell import quote_arg
 from booley.harness import doctor
 from booley.runtime import worktrees
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE_PATTERNS
 from booley.runtime.worktrees import untracked_common_paths
 from tests.conftest import symlink_or_skip
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.harness.doctor_run_support import (
-    enter_sandbox,
-    findings,
-    hide_booley_dir,
-    run_doctor,
-    write_project,
-)
+from tests.harness.doctor_run_support import findings, hide_booley_dir, run_doctor, write_project
 from tests.harness.git_support import git_stdout as _git
 
 
@@ -67,46 +60,25 @@ def _warnings(result: doctor.DoctorRunResult, check_id: str) -> list:
     return [f for f in findings(result, check_id) if f.severity == "warn"]
 
 
-@pytest.mark.parametrize("unreadable", [False, True], ids=["missing", "unreadable"])
-def test_unaligned_project_data_destination_warns_distinctly(tmp_path, monkeypatch, unreadable):
-    (tmp_path / "it's").mkdir()
-    root, booley_dir = _repositories(tmp_path / "it's", "main", None if unreadable else "master")
-    if unreadable:
-        (booley_dir / ".git").mkdir()
-    kind = "unreadable" if unreadable else "missing"
-
-    [finding] = _warnings(_doctor(monkeypatch, root), f"project-data.destination-branch-{kind}")
-
-    assert finding.subject == "project-data"
-    assert str(booley_dir) in finding.message
-    if unreadable:
-        assert "inspect Git health" in finding.fix
-        return
-    assert "main" in finding.message
-    assert f"git -C {quote_arg(str(booley_dir))} switch -c {quote_arg('main')}" in finding.fix
-    assert "project_destination_ref" in finding.fix
-
-
-@pytest.mark.parametrize(
-    ("outer", "inner", "existing"),
-    [("main", "main", False), ("release/next", "release/next", False), ("main", "master", True)],
-    ids=["unborn-main", "unborn-nested-name", "other-branch-checked-out"],
-)
-def test_aligned_project_data_destination_passes(tmp_path, monkeypatch, outer, inner, existing):
-    root, booley_dir = _repositories(tmp_path, outer, inner)
-    if existing:
-        _commit(booley_dir, "baseline.txt")
-        _git(booley_dir, "branch", outer)
+def test_a_booley_directory_repository_gets_only_the_leftover_warning(tmp_path, monkeypatch):
+    root, booley_dir = _repositories(tmp_path, "main", "master")
+    _commit(booley_dir, "baseline.txt")
+    _git(booley_dir, "branch", "booley-worktree/gone")
+    refs = _git(booley_dir, "for-each-ref")
 
     result = _doctor(monkeypatch, root)
 
-    expected = (
-        f"Booley Directory destination branch {outer!r} exists"
-        if existing
-        else f"Booley Directory destination branch matches outer branch {outer!r}"
+    [warning] = _warnings(result, "stealth.booley-dir-repository")
+    assert warning.subject == ".booley/.git"
+    removed = (
+        "destination-branch-missing",
+        "destination-branch-unreadable",
+        "worktree-unpaired",
+        "worktree-branch-kept",
+        "worktree-prunable",
     )
-    assert _messages(result, "pass", "Booley Directory destination branch") == [expected]
-    assert _warnings(result, "project-data.destination-branch-missing") == []
+    assert not [f for check in removed for f in findings(result, f"project-data.{check}")]
+    assert _git(booley_dir, "for-each-ref") == refs
 
 
 def _linked_project_data_worktree(tmp_path: Path) -> Path:
@@ -152,45 +124,6 @@ def test_linked_worktree_gitignore_skips_common_state_patterns(
     assert [(w.message, w.fix) for w in warnings] == ([(message, fix)] if message else [])
 
 
-def _detached_outer_checkout(tmp_path: Path) -> Path:
-    root, _booley_dir = _repositories(tmp_path, "main", "master")
-    _commit(root, "README.md")
-    _git(root, "checkout", "--detach")
-    return root
-
-
-@pytest.mark.parametrize(
-    ("build", "reason"),
-    [
-        (_detached_outer_checkout, "detached HEAD"),
-        (lambda tmp_path: _repositories(tmp_path, "main")[0], "no standalone repository"),
-        (_linked_project_data_worktree, "no standalone repository"),
-    ],
-    ids=["detached-outer", "nonstandalone", "linked-project-data-worktree"],
-)
-def test_project_data_alignment_is_skipped_when_it_does_not_apply(
-    tmp_path, monkeypatch, build, reason: str
-):
-    result = _doctor(monkeypatch, build(tmp_path))
-
-    [skipped] = _messages(result, "skip", "Booley Directory branch alignment")
-    assert reason in skipped
-    assert findings(result, "project-data.destination-branch-missing") == []
-    assert findings(result, "project-data.destination-branch-unreadable") == []
-
-
-def test_missing_destination_warning_can_be_waived(tmp_path, monkeypatch):
-    root, booley_dir = _repositories(tmp_path, "main", "master")
-    waiver = b'version = 1\n[[waiver]]\ncheck = "project-data.destination-branch-missing"\n'
-    waiver += b'subject = "project-data"\nreason = "Branches differ."\npermanent = true\n'
-    (booley_dir / "doctor-waivers.toml").write_bytes(waiver)
-
-    result = _doctor(monkeypatch, root)
-
-    [finding] = findings(result, "project-data.destination-branch-missing")
-    assert finding.severity == "waived"
-
-
 def _linked_worktree(tmp_path: Path, *, versioned: bool, paired: bool) -> Path:
     """A primary checkout with a linked worktree whose ``.booley`` is a copy or a pair."""
     root, booley_dir = _repositories(tmp_path, "main", "main")
@@ -209,24 +142,6 @@ def _linked_worktree(tmp_path: Path, *, versioned: bool, paired: bool) -> Path:
             booley_dir, worktree / ".booley", ignore=shutil.ignore_patterns(".git", "tickets")
         )
     return worktree
-
-
-@pytest.mark.parametrize(
-    ("versioned", "paired", "warns"),
-    [(True, False, True), (True, True, False), (False, False, False)],
-    ids=["plain-copy-of-versioned", "paired-checkout", "snapshot-of-unversioned"],
-)
-def test_plain_copy_of_versioned_booley_directory_in_linked_worktree_warns(
-    tmp_path, monkeypatch, versioned, paired, warns
-):
-    worktree = _linked_worktree(tmp_path, versioned=versioned, paired=paired)
-
-    found = _warnings(_doctor(monkeypatch, worktree), "project-data.worktree-unpaired")
-
-    assert bool(found) == warns
-    if warns:
-        assert "Paired Checkout" in found[0].message
-        assert "booley worktree prepare" in found[0].fix
 
 
 def _plant(path: Path, text: str = "planted\n"):
@@ -501,57 +416,3 @@ def test_tracked_paths_lookup_raises_with_git_stderr_on_failure(tmp_path: Path):
         untracked_common_paths(tmp_path, tmp_path / ".booley")
 
     assert raised.value.stderr
-
-
-def _paired_checkout(booley_dir: Path, folder: Path, name: str) -> Path:
-    """Register a Paired Checkout at *folder*/.booley on ``booley-worktree/<name>``."""
-    _git(booley_dir, "worktree", "add", "-b", f"booley-worktree/{name}", str(folder / ".booley"))
-    return folder / ".booley"
-
-
-_WARNED = ("deleted", "beside-cut-short", "in-sandbox")
-# A checkout made with absolute links keeps them when init later turns relative links on.
-_SKIPPED_ON_HOST = ("host-with-absolute-links", "host-with-an-older-absolute-link")
-
-
-@pytest.mark.parametrize("case", [*_WARNED, "folder-kept", "locked", *_SKIPPED_ON_HOST])
-def test_paired_checkout_whose_folder_is_gone_warns_until_pruned(tmp_path, monkeypatch, case):
-    root, booley_dir = _repositories(tmp_path, "main", "main")
-    _commit(booley_dir, "baseline.txt")
-    if case not in ("in-sandbox", *_SKIPPED_ON_HOST):
-        _git(booley_dir, "config", "worktree.useRelativePaths", "true")
-    folder = _paired_checkout(booley_dir, tmp_path / "t3-gone", "t3-gone")
-    if case == "host-with-an-older-absolute-link":
-        _git(booley_dir, "config", "worktree.useRelativePaths", "true")
-    if case == "beside-cut-short":
-        (_paired_checkout(booley_dir, tmp_path / "t3-cut", "t3-cut") / ".git").unlink()
-    if case == "locked":
-        _git(booley_dir, "worktree", "lock", str(folder))
-    if case == "folder-kept":
-        (folder / ".git").unlink()
-    else:
-        shutil.rmtree(folder.parent)
-    listing = _git(booley_dir, "worktree", "list", "--porcelain")
-    serve_healthy_doctor_host(monkeypatch, root)
-    if case == "in-sandbox":
-        enter_sandbox(monkeypatch)
-
-    result = run_doctor(root)
-
-    found = _warnings(result, "project-data.worktree-prunable")
-    if case not in _WARNED:
-        assert found == []
-        skipped = _messages(result, "skip", "deleted Paired Checkouts")
-        assert len(skipped) == (case in _SKIPPED_ON_HOST)
-        return
-    [warning] = found
-    assert str(folder) in warning.message and "booley-worktree/t3-gone" in warning.message
-    assert f"git -C {quote_arg(str(booley_dir))} worktree prune" in warning.fix
-    assert ("t3-cut" in warning.fix) == (case == "beside-cut-short")
-    assert _warnings(result, "project-data.worktree-branch-kept") == []
-    assert _git(booley_dir, "worktree", "list", "--porcelain") == listing
-    _git(booley_dir, "worktree", "prune")
-    pruned = run_doctor(root)
-    assert _warnings(pruned, "project-data.worktree-prunable") == []
-    kept = _warnings(pruned, "project-data.worktree-branch-kept")
-    assert "booley-worktree/t3-gone" in [w.subject for w in kept]

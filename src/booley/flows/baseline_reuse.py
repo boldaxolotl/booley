@@ -31,13 +31,7 @@ from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime.execution_identity import IdentityError
 from booley.runtime.pinned_history import FileCommitError
 
-from .baseline_worktree import (
-    BaselineWorktreeError,
-    PairedProjectBaseline,
-    git_short_sha,
-    resolve_baseline_commit,
-    resolve_paired_booley_commit,
-)
+from .baseline_worktree import BaselineWorktreeError, git_short_sha, resolve_baseline_commit
 from .implementation_comparison import TargetPairPlan
 from .implementation_report import validate_implementation_baseline
 from .request import FlowRequest
@@ -145,17 +139,11 @@ def _reconstruct_all_targets(
 
 
 def _lookup_matching_run(
-    project_root: Path,
-    baseline_ref: str,
-    paired_project: PairedProjectBaseline | None,
-    flow_tools: Collection[str],
+    project_root: Path, baseline_ref: str, flow_tools: Collection[str]
 ) -> tuple[str, str, Mapping[str, Any]] | None:
     try:
         full_sha = resolve_baseline_commit(project_root, baseline_ref)
-        booley_commit = resolve_paired_booley_commit(
-            project_root, paired_project or PairedProjectBaseline.standalone(), announce=False
-        )
-        keyed = resolve_measurement_key(project_root, full_sha, booley_commit=booley_commit)
+        keyed = resolve_measurement_key(project_root, full_sha)
         main_booley_dir = _main_booley_dir(project_root)
         if main_booley_dir is None:
             return None
@@ -186,7 +174,6 @@ def resolve_reused_baseline(
     request: object,
     request_type: type[FlowRequest],
     pairs: Sequence[TargetPairPlan],
-    paired_project: PairedProjectBaseline | None,
     flow_tools: Collection[str],
     reconstruct_metrics: Callable[[Mapping[str, Any]], MetricsT | None],
     payload_matches: Callable[[Mapping[str, Any], TargetPairPlan], bool],
@@ -199,7 +186,7 @@ def resolve_reused_baseline(
         or stealth_cores_enabled(project_root)
     ):
         return None
-    found = _lookup_matching_run(project_root, baseline_ref, paired_project, flow_tools)
+    found = _lookup_matching_run(project_root, baseline_ref, flow_tools)
     if found is None:
         return None
     run_id, full_sha, document = found

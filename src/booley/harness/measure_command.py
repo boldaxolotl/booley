@@ -260,10 +260,10 @@ def _resolve_commit(project_root: Path, request: MeasureRequest) -> str:
     return commit
 
 
-def _key_of(project_root: Path, commit: str, paired_commit: str | None = None) -> KeyedCommit:
-    """The Measurement Key of *commit*, from the Booley Directory commit it was exported with."""
+def _key_of(project_root: Path, commit: str) -> KeyedCommit:
+    """The Measurement Key of *commit*; a refusal explains why it has none."""
     try:
-        return resolve_measurement_key(project_root, commit, booley_commit=paired_commit)
+        return resolve_measurement_key(project_root, commit)
     except (RulesNotVersionedError, ValueError, FileCommitError) as exc:
         raise MeasureRefusedError(str(exc)) from exc
 
@@ -494,7 +494,7 @@ def _measure_commit(
         except CommitExportError as exc:
             raise MeasureRefusedError(f"the commit cannot be exported: {exc}") from exc
         _print_drift(project_root, commit, export.drift)
-        keyed = _key_of(project_root, commit, export.paired_commit)
+        keyed = _key_of(project_root, commit)
         rules = _load_rules(checkout, main, run_id)
         preflight = _preflight(checkout, main, hooks, rules, request.target)
         rules = preflight.rules

@@ -4911,7 +4911,7 @@ def _assert_symlink_refusal_text(text: str, entry: Path, target: Path) -> None:
         str(entry),
         str(target.resolve()),
         "booley init",
-        "Versioned Booley Directory",
+        "Project repository",
         "recreate",
     ):
         assert expected in text
@@ -4922,7 +4922,7 @@ def _assert_symlink_doctor_finding(result: doctor.DoctorRunResult, entry: Path, 
     finding = result.findings[0]
     assert finding.severity is Severity.FAIL and finding.check_id == "project.booley-dir-link"
     assert str(entry) in finding.message and str(ext.resolve()) in finding.message
-    assert all(s in finding.fix for s in ("booley init", "Versioned Booley Directory", "recreate"))
+    assert all(s in finding.fix for s in ("booley init", "Project repository", "recreate"))
     assert finding.fix not in finding.message
 
 
