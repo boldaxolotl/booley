@@ -79,7 +79,6 @@ from booley.runtime.session.devcontainer import BOOLEY_DIR_TARGET, INTERACTIVE_R
 from booley.runtime.session.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy_with_status
 
-_IS_WINDOWS = os.name == "nt"
 STAMP_VERSION = 6
 _ALLOWED_TOP_LEVEL_KEYS = frozenset(
     {
@@ -767,8 +766,8 @@ def rebuild_sandbox_spec(
 ) -> tuple[sandbox_spec.SandboxSpec, SandboxMounts]:
     """The unsealed spec `issue` would persist now, and its mounts, writing nothing.
 
-    It does not read ``devcontainer.json``; the issued record only names a
-    legacy state volume to keep.
+    It reads ``devcontainer.json`` only while the issued record is version 5,
+    and only bytes whose digest that record holds, to keep a legacy state volume.
     """
     project, sources, requirements, prepared = _prepared_issuance(request)
     spec = _sandbox_spec_from_spec(
