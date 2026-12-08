@@ -360,7 +360,6 @@ def test_category_refuses_no_core_but_diagnostic_snapshot_remains_usable(tmp_pat
 def test_snapshot_sanitizes_resolved_copy_roots_and_unregistered_scope(
     tmp_path, monkeypatch, category, external, caplog, config_name
 ):
-    from booley.core.booley_dir import reset_cache
     from tests.test_target_catalog import _category_sim_core
 
     repo = _repo(tmp_path)
@@ -370,7 +369,6 @@ def test_snapshot_sanitizes_resolved_copy_roots_and_unregistered_scope(
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(repo / "custom-logs"))
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(repo / "custom-runtime"))
-    reset_cache()
     (data / config_name).write_text(
         '[project]\nname="fixture"\n[flows.synth]\noutput_dir="custom-output"\n[flows.sim]\noutput_dir="retired-sim-output"\n'
     )
@@ -409,7 +407,6 @@ def test_snapshot_sanitizes_resolved_copy_roots_and_unregistered_scope(
         assert (root / "retired-sim-output/result.md").is_file()
     for source in roots:
         assert (source / "copied.sv").is_file()
-    reset_cache()
 
 
 def test_snapshot_refuses_tracked_file_beneath_external_symlink_parent(tmp_path):
@@ -477,7 +474,6 @@ def test_snapshot_rebases_relative_reentry_symlink_without_writing_live_files(
 def test_snapshot_sanitizes_retired_leftover_dirs_without_hiding_as_owned_copy(
     tmp_path, monkeypatch
 ):
-    from booley.core.booley_dir import reset_cache
     from tests.test_target_catalog import _category_sim_core
 
     repo = _repo(tmp_path)
@@ -486,7 +482,6 @@ def test_snapshot_sanitizes_retired_leftover_dirs_without_hiding_as_owned_copy(
     external.mkdir()
     (external / "booley.toml").write_text('[project]\nname="external"\n')
     monkeypatch.setenv("BOOLEY_DIR", str(external))
-    reset_cache()
     local = repo / ".booley"
     local.mkdir()
     (local / "booley.toml").write_text('[project]\nname="checkout"\n')
@@ -506,19 +501,16 @@ def test_snapshot_sanitizes_retired_leftover_dirs_without_hiding_as_owned_copy(
             assert (snap_dir / "source-copy.md").is_file()
             assert not (snap_dir / "copied.sv").exists()
     assert all((root / "source-copy.md").is_file() for root in (owned_root, *retired_roots))
-    reset_cache()
 
 
 def test_snapshot_hides_non_hdl_opposite_sources_in_nested_git_checkout_under_booley(
     tmp_path, monkeypatch
 ):
-    from booley.core.booley_dir import reset_cache
     from tests.test_target_catalog import _category_sim_core
 
     repo = _repo(tmp_path)
     _category_sim_core(repo)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     nested = repo / ".booley" / ".baseline-wt-old"
     (nested / "tb").mkdir(parents=True)
     (nested / ".git").write_text("gitdir: ../../.git/worktrees/old\n")
@@ -529,7 +521,6 @@ def test_snapshot_hides_non_hdl_opposite_sources_in_nested_git_checkout_under_bo
     with isolated_agent_workspace(params, "read_only", "rtl") as (isolated, _):
         assert not (Path(isolated.cwd) / ".booley" / ".baseline-wt-old").exists()
     assert (nested / "tb" / "test_dut.py").is_file()
-    reset_cache()
 
 
 _CPP_REVIEW_CORE = """CAPI=2:
@@ -571,7 +562,6 @@ _UNSCOPED_CPP = ["shared/unknown.C", "shared/unknown.HXX", "shared/backup.HPP.ba
 
 
 def _cpp_review_project(tmp_path, monkeypatch, layout="flat"):
-    from booley.core.booley_dir import reset_cache
 
     repo = _repo(tmp_path)
     if layout != "flat":
@@ -586,7 +576,6 @@ def _cpp_review_project(tmp_path, monkeypatch, layout="flat"):
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
     monkeypatch.chdir(repo)
-    reset_cache()
     visible = [
         "shared/main.cpp",
         "shared/support.c",

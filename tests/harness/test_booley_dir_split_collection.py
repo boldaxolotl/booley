@@ -25,12 +25,6 @@ _BOOLEY_DIR_DEPENDENTS = (
     "test_installed_hook_is_lf_not_crlf",
     "tests/harness/test_endpoint_help.py::test_missing_project_error_precedes_host_venue_error",
 )
-# Leaves a resolved Booley Directory cached; it must run right before the
-# test_endpoint_help dependent, which needs an empty cache.
-_CACHE_WARMER = (
-    "tests/harness/test_image_lifecycle.py::"
-    "test_incremental_plan_builds_only_wheel_overlay_for_python_change"
-)
 
 
 def test_booley_dir_dependents_pass_without_harness_conftest(tmp_path: Path) -> None:
@@ -56,9 +50,7 @@ def test_booley_dir_dependents_pass_without_harness_conftest(tmp_path: Path) -> 
             "python",
             f"--basetemp={tmp_path / 'child'}",
             *_SPLIT_PREFIX,
-            *_BOOLEY_DIR_DEPENDENTS[:-1],
-            _CACHE_WARMER,
-            _BOOLEY_DIR_DEPENDENTS[-1],
+            *_BOOLEY_DIR_DEPENDENTS,
         ],
         cwd=REPO_ROOT,
         env=environment,

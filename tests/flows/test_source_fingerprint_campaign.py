@@ -2,7 +2,6 @@
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.flows.source_fingerprint import compute_source_fingerprint
 from booley.targets.domain import UnknownTargetError
 
@@ -76,7 +75,6 @@ def test_campaign_fingerprint_uses_resolved_booley_dir(tmp_path, monkeypatch) ->
     tests = booley_dir / "tests.toml"
     tests.write_text('[sim]\ntests = ["smoke"]\n')
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    reset_cache()
 
     first = compute_source_fingerprint(checkout, target="sim")["campaign"]
     tests.write_text('[sim]\ntests = ["smoke", "corner"]\n')
@@ -107,7 +105,6 @@ def test_workload_fingerprint_tracks_pre_sim_program_not_its_arguments(tmp_path)
     output = tmp_path / "generated" / "report.py"
     output.parent.mkdir()
     output.write_text("generated\n")
-    reset_cache()
 
     workload = compute_source_fingerprint(tmp_path, target="sim")["workload"]
 
@@ -128,7 +125,6 @@ def test_workload_fingerprint_tracks_pre_sim_program_under_booley_dir(tmp_path) 
     )
     hook = data / "hooks" / "x.sh"
     hook.write_text("echo first\n")
-    reset_cache()
 
     first = compute_source_fingerprint(root, target="sim")["workload"]
     hook.write_text("echo second\n")
@@ -167,7 +163,6 @@ def _compatibility_fixture(tmp_path):
     (tmp_path / "data.hex").write_bytes(b"0011\n")
     (tmp_path / "tb.py").write_bytes(b"print('testbench')\n")
     (tmp_path / "build.py").write_bytes(b"print('build')\n")
-    reset_cache()
 
 
 def test_shared_and_selected_fingerprints_match_current_layout_golden(tmp_path):

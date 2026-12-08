@@ -74,7 +74,6 @@ from booley.core.booley_dir import (
     BooleyPaths,
     init_booley_dir_scope,
     require_supported_layout,
-    reset_cache,
 )
 from booley.core.boundary import as_dict, as_str, require_dict
 from booley.core.host_shell import quote_arg
@@ -431,7 +430,6 @@ def _step_booley_dir(ctx: InitContext) -> None:
     _backfill_fusesoc_ignore(target, ctx)
     _init_project_git_repo(target, ctx)
 
-    reset_cache()
     ok(f"Booley Directory created at {target}")
     info(
         "  config skeletons created; run the booley-setup skill starting at "

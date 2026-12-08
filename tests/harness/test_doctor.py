@@ -25,7 +25,7 @@ from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport,
 from booley.config.agent import AgentSettings
 from booley.config.sandbox import project_image_name
 from booley.core import sandbox_layout
-from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
@@ -2587,7 +2587,7 @@ class TestWorktreePortability:
         registered = {main / ".booley" / "worktrees" / ("s1" if layout == "snapshot" else "p1")}
         project = readiness.ProjectAudit(
             project_root=worktree,
-            booley_dir=resolve_checkout_booley_dir(worktree),
+            booley_dir=BooleyPaths.for_checkout(worktree).checkout_dir,
             booley_toml={},
             first_target="",
         )
@@ -5055,7 +5055,7 @@ class TestDoctorCommonStateFromWorktree:
         main, worktree = linked_worktree(tmp_path, monkeypatch, layout="snapshot", runtime="host")
         project = readiness.ProjectAudit(
             project_root=worktree,
-            booley_dir=resolve_checkout_booley_dir(worktree),
+            booley_dir=BooleyPaths.for_checkout(worktree).checkout_dir,
             booley_toml={"sandbox": {"memory": "100g"}},
             first_target="",
         )
@@ -5111,7 +5111,6 @@ def test_doctor_refuses_project_dir_key(tmp_path: Path, capsys, spelling: str) -
     value = "tools/booley" if spelling == "relative" else (tmp_path / "ext").as_posix()
     toml_path = root / "booley.toml"
     toml_path.write_bytes(f'[project]\ndir = "{value}"\n'.encode())
-    reset_cache()
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), root)
     output = capsys.readouterr().out

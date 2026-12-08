@@ -17,7 +17,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.flows import progress_lifecycle
 from booley.flows.sim.flow import SimulateFlow
 from booley.mcp import catalog, catalog_worker, endpoint_process, job_lifecycle
@@ -1402,7 +1401,6 @@ def test_endpoint_environment_without_project_uses_runtime_fallback(
         monkeypatch.delenv(name)
     if project:
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
-    reset_cache()
 
     mcp_runner_fake.call(app, "probe", {})
 
@@ -1596,7 +1594,6 @@ def test_flow_tool_call_refuses_retired_config(app, monkeypatch, tmp_path, confi
     booley_dir.mkdir()
     (booley_dir / "booley.toml").write_bytes(config)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    reset_cache()
     calls = mcp_runner_fake.install(monkeypatch)
 
     payload = mcp_runner_fake.call(app, "sim", {"target": "a"})

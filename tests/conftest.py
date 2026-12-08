@@ -672,16 +672,6 @@ def _isolate_bwave_sessions(
     monkeypatch.setattr(sessions, "_temporary_store", lambda: store)
 
 
-@pytest.fixture(autouse=True)
-def _fresh_booley_dir_selection() -> Iterator[None]:
-    """A cached selection names the previous test's tmp_path; clear it around every test (#5261)."""
-    from booley.core.booley_dir import reset_cache
-
-    reset_cache()
-    yield
-    reset_cache()
-
-
 class FeatureFlagHelper:
     """Registers test Feature Flags and enables them in a Project's ``booley.toml``."""
 

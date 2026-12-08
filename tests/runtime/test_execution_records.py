@@ -455,25 +455,19 @@ def test_cancellation_request_is_rewritten_when_the_cancel_read_stays_held(
     assert json.loads(paths.cancel.read_bytes())["reason"] == "again"
 
 
-def test_execution_paths_and_runtime_callers_ignore_warm_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+def test_execution_paths_and_runtime_callers_in_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.booley_checkouts_support import LAYOUTS, linked_worktree
     from tests.subprocess_budget import run_bounded_child
 
     from booley.agent_workspace import isolation
-    from booley.core.booley_dir import reset_cache, resolve_booley_dir
     from booley.runtime.worktrees import worktree_state_dir
 
-    request.addfinalizer(reset_cache)
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=LAYOUTS[0], runtime="host")
-    other = tmp_path / "other"
-    (other / ".booley").mkdir(parents=True)
-    (other / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "other"\n')
     (worktree / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "worktree"\n')
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    resolve_booley_dir(other)
     monkeypatch.chdir(worktree)
 
     paths = execution_paths("a" * 32)
@@ -485,22 +479,17 @@ def test_execution_paths_and_runtime_callers_ignore_warm_cache(
     assert worktree_state_dir(worktree).resolve() == (main / ".booley").resolve()
     sub = worktree / "sub"
     sub.mkdir()
-    other_booley = (other / ".booley").resolve()
     worktree_runtime = (worktree / ".booley" / ".runtime").resolve()
     for target in (worktree, sub):
         roots = {p.resolve() for p in isolation.owned_copy_roots(target)}
-        assert not any(p.is_relative_to(other_booley) for p in roots)
         assert worktree_runtime in roots
 
     script = (
         "import os, sys\n"
-        "from pathlib import Path\n"
-        "from booley.core.booley_dir import resolve_booley_dir\n"
         "from booley.runtime.shared_infra import load_rtl_config\n"
         "os.environ.pop('BOOLEY_DIR', None)\n"
-        "resolve_booley_dir(Path(sys.argv[1]))\n"
-        "os.chdir(sys.argv[2])\n"
+        "os.chdir(sys.argv[1])\n"
         "assert load_rtl_config()['project']['name'] == 'worktree'\n"
     )
-    result = run_bounded_child([sys.executable, "-c", script, str(other), str(worktree)])
+    result = run_bounded_child([sys.executable, "-c", script, str(worktree)])
     assert result.returncode == 0, result.stderr

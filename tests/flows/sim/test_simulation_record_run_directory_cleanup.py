@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import BooleyPaths, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import run_directory as run_directory_module
@@ -46,7 +46,7 @@ PARENT_MARKER = ".booley-simulation-parent.json"
 
 def _restore(run: RunDirectory, root: Path) -> RunDirectory:
     """Reconstruct a persisted run directory the way resume and prune do."""
-    project_data = resolve_checkout_booley_dir(root)
+    project_data = BooleyPaths.for_checkout(root).checkout_dir
     return restore_run_directory_from_project_data(_document(run), project_data=project_data)
 
 
@@ -539,7 +539,7 @@ def test_sweep_skips_a_busy_run_lock_without_waiting_and_ignores_other_entries(
         tmp_path, monkeypatch, tmp_path / ".booley/flow-reports"
     )
     document = json.loads(next(manifest.parent.rglob("attempt.json")).read_bytes())
-    data = resolve_checkout_booley_dir(tmp_path)
+    data = BooleyPaths.for_checkout(tmp_path).checkout_dir
     run = restore_run_directory_from_project_data(document["run_directory"], project_data=data)
     finished = reports / "sim/0/targets/sim_0/record"
     finished.mkdir(parents=True)

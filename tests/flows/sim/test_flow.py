@@ -121,13 +121,11 @@ def _preview(
 
     *targets* maps each selector to its configured Tests (empty: none configured).
     """
-    from booley.core.booley_dir import reset_cache
     from booley.flows.sim.request import SimRequest
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     data = write_sim_preview_project(tmp_path, targets)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     return SimulateFlow().execute(
         SimRequest(dry_run=True, work_dir=tmp_path, report_dir=tmp_path / "reports", **request)
     )

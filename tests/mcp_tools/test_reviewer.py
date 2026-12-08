@@ -1528,14 +1528,12 @@ def test_goal_spec_arg_ignores_ticket_document(
 def test_unbound_done_findings_do_not_claim_goal_approval(
     agent: ScriptedAgent, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, transport: bool
 ) -> None:
-    from booley.core.booley_dir import reset_cache
     from booley.flows.cli_selection import CliInvocation
 
     directory = tmp_path / ".booley"
     directory.mkdir()
     (directory / "booley.toml").write_text("[project]\n", encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(directory))
-    reset_cache()
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     agent.answer({"issues": [finding(severity="CRITICAL")]})
     argv = ["--work-dir", str(tmp_path), *BUGS]

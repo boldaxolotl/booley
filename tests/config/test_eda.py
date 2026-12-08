@@ -10,7 +10,6 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 
 from booley.config import eda, project_config, settings
-from booley.core.booley_dir import reset_cache
 
 
 @pytest.fixture
@@ -21,9 +20,7 @@ def document(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     # private: no public function empties the memoized Project configuration
     monkeypatch.setattr(project_config, "_CONFIG_CACHE", None)
-    reset_cache()
     yield booley_dir / "booley.toml"
-    reset_cache()
 
 
 @pytest.mark.parametrize(
@@ -156,24 +153,16 @@ def test_toml_error_line_reads_only_the_trailing_location_suffix():
     assert eda.toml_error_line(Old("Unclosed array (at end of document)")) is None
 
 
-def test_config_readers_ignore_warm_legacy_cache(
+def test_config_readers_read_the_target_project(
     document: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from booley.config import feature_flags, flow_enablement, protected_inputs, retired, sandbox
-    from booley.core.booley_dir import resolve_booley_dir
 
     del document
-    other, target = tmp_path / "other", tmp_path / "target"
+    target = tmp_path / "target"
     nested = target / "nested"
-    for root in (other, target):
-        (root / ".booley").mkdir(parents=True)
+    (target / ".booley").mkdir(parents=True)
     nested.mkdir()
-    (other / ".booley" / "booley.toml").write_bytes(
-        b'[project]\nname = "other"\nprotected_inputs = ["other.sv"]\n'
-        b'[eda.vivado]\nprovisioning = "host"\n[jobs]\nmax_heavy = 2\n'
-        b'[flows.sim]\nenabled = false\n[sandbox]\nimage = "other-img"\n'
-        b'[features]\nenable = ["egress-probes"]\n'
-    )
     (target / ".booley" / "booley.toml").write_bytes(
         b'[project]\nname = "target"\nprotected_inputs = ["rtl/dut.sv"]\n'
         b'[eda.vivado]\nprovisioning = "image"\n[flows.sim]\nenabled = true\n'
@@ -182,7 +171,6 @@ def test_config_readers_ignore_warm_legacy_cache(
     (target / ".booley" / "tests.toml").write_bytes(b'[t1]\ntests = ["smoke"]\n')
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    resolve_booley_dir(other)
     monkeypatch.chdir(target)
 
     assert eda.load_eda_config(target) == {"vivado": eda.EdaConfig("vivado", "image")}

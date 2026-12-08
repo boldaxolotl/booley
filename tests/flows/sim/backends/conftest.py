@@ -49,7 +49,7 @@ def instant_timer(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _set_booley_dir(tmp_path, monkeypatch):
-    """Prevent resolve_booley_dir() from failing in sim tests."""
+    """Prevent Booley Directory selection from failing in sim tests."""
     proj_dir = tmp_path / ".booley"
     proj_dir.mkdir()
     (proj_dir / "booley.toml").write_text('[flows.sim]\nsandbox = "sandboxed"\n', encoding="utf-8")

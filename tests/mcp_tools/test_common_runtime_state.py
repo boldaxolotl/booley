@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.core.directories import RemovedDirectoryError, run_roots
 from booley.core.timefmt import rfc3339_from_epoch, utc_now_rfc3339
 from booley.mcp import (
@@ -31,13 +30,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session_paths import session_jobs_dir
 from booley.runtime.worktrees import untracked_common_paths
 from tests import mcp_runner_fake
-from tests.booley_checkouts_support import (
-    enter_worktree,
-    isolate_git,
-    main_project,
-    snapshot,
-    warm_legacy_booley_cache,
-)
+from tests.booley_checkouts_support import enter_worktree, isolate_git, main_project, snapshot
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import findings, run_doctor
 from tests.mcp_tools.reviewer_support import install_agent
@@ -54,7 +47,6 @@ def worktree(tmp_path, monkeypatch) -> Iterator[tuple[Path, Path]]:
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", "")
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", "")
     yield enter_worktree(tmp_path, monkeypatch)
-    reset_cache()
 
 
 def _configure_server_logs() -> None:
@@ -106,9 +98,7 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(
     from booley.specialists.reviewer import ReviewerSpecialist
 
     main, tree = worktree
-    other, env_dir = tmp_path / "other-project", (main if sandbox_like else None)
-    (other / ".booley").mkdir(parents=True)
-    (other / ".booley" / "booley.toml").write_bytes(b"[project]\n")
+    env_dir = main if sandbox_like else None
     (tree / "rtl").mkdir()
     (tree / "rtl/dut.sv").write_bytes(b"module dut; endmodule\n")
     issue = {
@@ -127,7 +117,10 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(
     monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")  # the Sandbox spec hand-off
     agent = install_agent(monkeypatch)
     agent.answer({"issues": [issue]})
-    warm_legacy_booley_cache(other, monkeypatch, env_dir)
+    if env_dir is None:
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    else:
+        monkeypatch.setenv("BOOLEY_DIR", str(env_dir))
     for _ in range(2):
         result = ReviewerSpecialist().execute_cli(argv)
         assert result.exit_code == 0, result.outcome.report_text
@@ -141,10 +134,8 @@ def test_reviewer_writes_evidence_to_main_and_no_review_state(
         "evidence": {"file": "rtl/dut.sv", "line": 1, "reason": "ok"},
     }
     agent.answer([{"verdicts": [verdict]}])
-    warm_legacy_booley_cache(other, monkeypatch, env_dir)
     assert ReviewerSpecialist().execute_cli(["--recheck", str(evidence[0])]).exit_code == 0
     assert len(sorted((main / "reviewer-evidence").glob("*.json"))) == 3
-    assert not (other / ".booley" / "reviewer-evidence").exists()
     assert not (main / "reviewer-state").exists()
 
 
@@ -166,7 +157,6 @@ def test_job_slot_store_is_in_main(worktree, tmp_path, monkeypatch):
     main, tree = worktree
     unrelated = tmp_path / "unrelated" / ".booley"
     unrelated.mkdir(parents=True)
-    resolve_booley_dir(unrelated.parent)
 
     root = main / "runtime" / "jobs" / "slots"
     assert job_slots.slots_dir() == root
@@ -253,57 +243,46 @@ def test_long_lived_mcp_server_isolates_projects_and_worktree_routing(tmp_path, 
         monkeypatch.setenv(var, "")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("BOOLEY_MCP_NESTED", raising=False)
-    reset_cache()
-    try:
-        main_a = main_project(tmp_path / "proj-a")
-        wt_a = snapshot(main_a)
-        (wt_a / ".booley" / "booley.toml").write_text(
-            "[flows.lint]\nenabled = false\n", encoding="utf-8", newline="\n"
-        )
-        assert caller_checkout.routable_checkout(wt_a, server_cwd=main_a) == wt_a
-        assert endpoint_config.get_endpoint_config(wt_a) == ({}, {"lint": {"enabled": False}})
-        monkeypatch.chdir(wt_a)
-        assert job_slots.slots_dir() == main_a / ".booley" / "runtime" / "jobs" / "slots"
+    main_a = main_project(tmp_path / "proj-a")
+    wt_a = snapshot(main_a)
+    (wt_a / ".booley" / "booley.toml").write_text(
+        "[flows.lint]\nenabled = false\n", encoding="utf-8", newline="\n"
+    )
+    assert caller_checkout.routable_checkout(wt_a, server_cwd=main_a) == wt_a
+    assert endpoint_config.get_endpoint_config(wt_a) == ({}, {"lint": {"enabled": False}})
+    monkeypatch.chdir(wt_a)
+    assert job_slots.slots_dir() == main_a / ".booley" / "runtime" / "jobs" / "slots"
 
-        counts = {"reviewer": 0}
-        tdir = _endpoint_dispatch.resolve_transcript_dir("reviewer", counts)
-        assert tdir == main_a / ".booley" / ".runtime" / "transcripts" / "reviewer" / "1"
-        assert untracked_common_paths(wt_a, wt_a / ".booley") == []
+    counts = {"reviewer": 0}
+    tdir = _endpoint_dispatch.resolve_transcript_dir("reviewer", counts)
+    assert tdir == main_a / ".booley" / ".runtime" / "transcripts" / "reviewer" / "1"
+    assert untracked_common_paths(wt_a, wt_a / ".booley") == []
 
-        removed = tmp_path / "removed-runtime"
-        with run_roots(removed), pytest.raises(RemovedDirectoryError):
-            monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(removed))
-            _endpoint_dispatch.resolve_transcript_dir("reviewer", counts)
-        monkeypatch.setenv("BOOLEY_RUNTIME_DIR", "")
+    removed = tmp_path / "removed-runtime"
+    with run_roots(removed), pytest.raises(RemovedDirectoryError):
+        monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(removed))
+        _endpoint_dispatch.resolve_transcript_dir("reviewer", counts)
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", "")
 
-        # Warm legacy _cache to Project A, then switch to Project B without reset_cache().
-        resolve_booley_dir(main_a)
-        proj_b = tmp_path / "proj-b"
-        b_dir = proj_b / ".booley"
-        (b_dir / "mcp_tools").mkdir(parents=True)
-        (b_dir / "booley.toml").write_text(
-            "[flows.sim]\nenabled = false\n", encoding="utf-8", newline="\n"
-        )
-        (b_dir / "mcp_tools" / "broken.py").write_text(
-            "def bad(:\n", encoding="utf-8", newline="\n"
-        )
-        uninit_root = tmp_path / "uninit-root"
-        uninit_root.mkdir()
-        monkeypatch.chdir(proj_b)
-        _assert_project_b_isolated(proj_b, main_a, uninit_root, monkeypatch)
-    finally:
-        reset_cache()
+    proj_b = tmp_path / "proj-b"
+    b_dir = proj_b / ".booley"
+    (b_dir / "mcp_tools").mkdir(parents=True)
+    (b_dir / "booley.toml").write_text(
+        "[flows.sim]\nenabled = false\n", encoding="utf-8", newline="\n"
+    )
+    (b_dir / "mcp_tools" / "broken.py").write_text("def bad(:\n", encoding="utf-8", newline="\n")
+    uninit_root = tmp_path / "uninit-root"
+    uninit_root.mkdir()
+    monkeypatch.chdir(proj_b)
+    _assert_project_b_isolated(proj_b, main_a, uninit_root, monkeypatch)
 
 
-def test_detached_job_release_token_uses_common_booley_dir_without_cache(
-    worktree, tmp_path, monkeypatch
-):
+def test_detached_job_release_token_uses_common_booley_dir(worktree, tmp_path, monkeypatch):
     from booley.core.atomic_files import atomic_write_json
 
     main, tree = worktree
     unrelated = tmp_path / "unrelated" / ".booley"
     unrelated.mkdir(parents=True)
-    resolve_booley_dir(unrelated.parent)
 
     supervisor = capture_process_identity(os.getpid())
     assert supervisor is not None

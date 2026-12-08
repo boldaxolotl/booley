@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.core import booley_dir, sandbox_layout
+from booley.core import sandbox_layout
 from booley.harness import checkout_flow
 from booley.runtime.commit_export import export_commit
 from booley.runtime.runtime_context import RuntimeLocation
@@ -213,9 +213,7 @@ def poisoned_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     monkeypatch.setattr(sandbox_layout, "WORK_DIR", str(live.resolve()))
     for name in ("BOOLEY_DIR", "BOOLEY_INTERNAL_SELFTEST_KIND"):
         monkeypatch.delenv(name, raising=False)
-    booley_dir.reset_cache()
     yield PoisonedWorld(live / ".booley", checkout, tmp_path / "reports", ctl)
-    booley_dir.reset_cache()
 
 
 @linux_only
