@@ -86,14 +86,14 @@ def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
 @pytest.fixture
 def installed_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
     """A host with the Docker fake and an installed ``booley`` that issuance must not name."""
-    home = tmp_path / "installed-home"
-    launcher = home / ".local" / "bin" / ("booley.exe" if os.name == "nt" else "booley")
+    prefix = tmp_path / "host-install"
+    launcher = prefix / "bin" / ("booley.exe" if os.name == "nt" else "booley")
     launcher.parent.mkdir(parents=True)
     launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    for path in (home, launcher.parent.parent, launcher.parent, launcher):
+    for path in (prefix, launcher.parent, launcher):
         path.chmod(0o755)
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
+    # The running installation's prefix, which no test may write.
+    monkeypatch.setattr(sys, "prefix", str(prefix))
     monkeypatch.setenv("PATH", os.pathsep.join([str(launcher.parent), str(docker.path.parent)]))
 
 
