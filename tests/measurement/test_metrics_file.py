@@ -450,6 +450,19 @@ def test_bound_outside_its_metric_range_shows_in_range_line(tmp_path: Path) -> N
         parse_metrics_as_written(b"[sim_core.coverage]\nline_coverage_min = 100.01\n")
 
 
+def test_sim_metric_sentinel_may_not_reuse_a_configured_cycle_sentinel(tmp_path: Path) -> None:
+    text = '[sim_metrics.ipc]\nbetter = "higher"\nsentinel = "Cycles:"\n'
+    project = write_metrics_project(tmp_path, text)
+    config = b'[flows.sim]\ncycle_sentinels = ["Cycles:"]\n'
+    (project / ".booley" / "booley.toml").write_bytes(config)
+
+    with pytest.raises(MetricsFileError) as excinfo:
+        load_metrics_rules(project)
+
+    (error,) = excinfo.value.errors
+    assert (error.table, error.key) == ("[sim_metrics.ipc]", "sentinel")
+
+
 def test_every_load_error_is_reported(tmp_path: Path) -> None:
     text = (
         '[sim_metrics.ipc]\nbetter = "up"\n'

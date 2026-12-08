@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.metric_declarations import Better, FlowMetricValues
 from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.base import Base
 from booley.measurement.base_run import BaseRunView, MetricDelta, NoDelta, base_run_view
@@ -299,6 +299,23 @@ def test_worse_metric_is_warned_by_its_better_direction(world: World) -> None:
         ("clk_i.fmax_mhz_min", 200.0, 150.0, "higher"),
         ("wns_ns", 0.4, 0.1, "higher"),
     ]
+
+
+def test_custom_metric_in_another_unit_has_no_delta(world: World) -> None:
+    def sim(unit: str, latency: float) -> Table:
+        key = "smoke.latency"
+        entry = Entry(key, "latency", latency, prefix="smoke", test_run="smoke@1")
+        measured = values(per_test={"latency": {"smoke@1": latency}})
+        return Table(
+            "sim", (entry,), measured, custom=(CustomSimMetric("latency", Better.LOWER, unit),)
+        )
+
+    world.store_base("base", (sim("ms", 1),))
+
+    view = world.view(world.head_document("head", (sim("us", 900),), minute=1))
+
+    (delta,) = view.deltas
+    assert (delta.delta, delta.missing, view.worsened) == (None, NoDelta.UNIT_DIFFERS, ())
 
 
 def test_tests_total_drop_is_warned_even_when_not_reported(world: World) -> None:

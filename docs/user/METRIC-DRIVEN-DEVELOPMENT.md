@@ -105,11 +105,11 @@ Inside a table:
   or `<test>.<metric>`. Booley splits a key on its last dot, and the whole key
   must be quoted: `"clk_i.fmax_mhz_min" = 400`. Unquoted, TOML reads the dot
   as a nested table, which `metrics.toml` rejects as a load error.
-- A [custom metric](FLOW-SIM.md#passfail-sentinels-and-cycle-counts) is per
+- A [custom metric](FLOW-SIM.md#custom-metrics) is per
   Test: a `sim` table bounds or tracks it, `"smoke.ipc_min" = 1.2` or
   `track = ["smoke.ipc"]`. `[defaults.sim]` and `coverage` tables can't name
   one. Its `better` decides when a Measurement Report warns that it is worse
-  than the base, and its unit follows its name in the metric table.
+  than the base.
 - A `mutation` table also sets how many Mutants and which sample; see
   [Measuring the mutation score](FLOW-MUTATION.md#measuring-the-mutation-score).
 - `track = ["cell_count"]` reports a metric in every measurement without a

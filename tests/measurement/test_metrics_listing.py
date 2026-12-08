@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -98,6 +99,35 @@ def test_simulation_targets_list_a_mutation_table_with_its_settings(tmp_path: Pa
     )
     assert "[sim_icarus.mutation]" in listing
     assert "[synth_core.mutation]" not in listing
+
+
+@pytest.mark.parametrize(
+    ("declaration", "line"),
+    [
+        (
+            'better = "up"',
+            "# Custom metrics are left out: [sim_metrics.ipc] better: must be 'lower' or 'higher'",
+        ),
+        ('better = "higher', "# Custom metrics are left out: metrics.toml: invalid TOML"),
+        (
+            'better = "higher"\nunit = "instr\\ncycle"',
+            '"smoke.ipc_min" =  # instr cycle, per-test',
+        ),
+    ],
+    ids=["bad-declaration", "bad-toml", "multiline-unit"],
+)
+def test_a_declaration_never_breaks_the_listing(
+    tmp_path: Path, declaration: str, line: str
+) -> None:
+    project = write_listing_project(tmp_path)
+    text = f"[sim_metrics.ipc]\n{declaration}\n"
+    (project / ".booley" / "metrics.toml").write_bytes(text.encode())
+
+    listing = listing_of(project)
+
+    assert line in listing
+    assert "[synth_core.synth]" in listing
+    tomllib.loads(fill_listing(listing))
 
 
 def test_per_test_keys_are_quoted_selectors_of_one_test_run(tmp_path: Path) -> None:

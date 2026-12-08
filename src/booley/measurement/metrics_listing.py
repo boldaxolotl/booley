@@ -21,7 +21,11 @@ from pathlib import Path
 from booley.config.feature_flags import readable_features
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.metric_declarations import Better, MetricDeclaration, MetricKind
-from booley.flows.sim.custom_metrics import CustomSimMetric, load_custom_sim_metrics
+from booley.flows.sim.custom_metrics import (
+    CustomSimMetric,
+    CustomSimMetricsError,
+    load_custom_sim_metrics,
+)
 from booley.flows.target_test_plan import TargetTestPlan
 from booley.flows.target_test_plan_loading import load_checkout_target_test_plan
 from booley.measurement.flow_metrics import flow_settings, table_metric_declarations
@@ -48,7 +52,7 @@ def render_metrics_listing(project_root: Path) -> str:
     catalog = TargetCatalog.build(project_root)
     store = MeasurementStore(BooleyPaths.for_checkout(project_root).common_dir)
     features = readable_features(project_root)
-    custom = load_custom_sim_metrics(project_root)
+    custom, left_out = _custom_metrics(project_root)
     blocks: list[str] = []
     for handle in catalog.list():
         flows = _runnable_flows(handle)
@@ -62,7 +66,20 @@ def render_metrics_listing(project_root: Path) -> str:
         blocks.extend(
             _flow_block(store, handle, selector, flow, tests, features, custom) for flow in flows
         )
-    return "\n\n".join(blocks) if blocks else NO_TARGET_FLOW
+    listing = "\n\n".join(blocks) if blocks else NO_TARGET_FLOW
+    return f"{left_out}\n\n{listing}" if left_out else listing
+
+
+def _custom_metrics(project_root: Path) -> tuple[tuple[CustomSimMetric, ...], str]:
+    """The declared custom metrics, or a comment saying why the listing has none.
+
+    The listing is what a user writes ``metrics.toml`` from, so a broken file does not stop it.
+    """
+    try:
+        return load_custom_sim_metrics(project_root), ""
+    except CustomSimMetricsError as error:
+        reason = " ".join(str(error).split())
+        return (), f"# Custom metrics are left out: {reason}"
 
 
 def _runnable_flows(handle: TargetHandle) -> tuple[str, ...]:
@@ -192,7 +209,8 @@ def _per_clock_lines(
 def _unit_kind(declaration: MetricDeclaration) -> str:
     """``<unit>, <kind>``, or ``<kind>`` for a unitless metric: a key's comment."""
     kind = declaration.kind.value.replace("_", "-")
-    return f"{declaration.unit}, {kind}" if declaration.unit else kind
+    unit = " ".join(declaration.unit.split())  # one line: it goes in a TOML comment
+    return f"{unit}, {kind}" if unit else kind
 
 
 def _key_line(prefix: str | None, declaration: MetricDeclaration, note: str = "") -> str:

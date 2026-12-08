@@ -412,7 +412,9 @@ card and in the report.
 
 </details>
 
-**Custom metrics.** To track another number your testbench knows, such as
+## Custom metrics
+
+To track another number your testbench knows, such as
 instructions per cycle or a peak queue depth, declare it in
 `.booley/metrics.toml`:
 
@@ -426,17 +428,15 @@ better = "lower"
 sentinel = "Peak queue depth:"  # optional: a line your testbench already prints
 ```
 
-A name starts with a lowercase letter, holds only lowercase letters, digits
-and underscores, and doesn't end in `_max` or `_min`. The testbench reports
-the value as `[SIM_METRIC] <test> <metric> <value>`, for example
-`[SIM_METRIC] coremark ipc 0.92`. With a `sentinel` it prints that text
-instead, followed by `<test> <value>`. The test name is optional in both
-forms, and the value is an integer or a decimal number.
+The testbench reports the value as `[SIM_METRIC] <test> <metric> <value>`,
+for example `[SIM_METRIC] coremark ipc 0.92`. With a `sentinel` it prints that
+text instead, followed by `<test> <value>` at the end of the line. The test
+name is optional in both forms, and the value is an integer or a decimal
+number.
 
 Values appear as `ipc=0.92` beside `cycles=N` on the verdict card and in the
-report. A test has no value when its output has no record of the metric, more
-than one, one only for another test, or one without a number. To bound a
-custom metric, see
+report. A test needs exactly one such line of its own; otherwise it has no
+value, and `booley measure` says why. To bound a custom metric, see
 [Write `metrics.toml`](METRIC-DRIVEN-DEVELOPMENT.md#write-metricstoml).
 
 ## Waveforms
