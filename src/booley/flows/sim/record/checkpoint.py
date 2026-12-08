@@ -35,7 +35,9 @@ from .projection import (
 CHECKPOINT_MAX_BYTES = 64 * 1024 * 1024  # 16 MiB manifest + 1,000 results + 4,000 observations
 _MAX_INLINE_EVIDENCE_BYTES = 4 * 1024
 _MAX_INLINE_DIAGNOSTICS_BYTES = 4 * 1024
-_REQUIRED_EVIDENCE_KINDS = frozenset({"live_run_log", "trace", "coverage_record_manifest"})
+_REQUIRED_EVIDENCE_KINDS = frozenset(
+    {"live_run_log", "trace", "coverage_record_manifest", "coverage_test_run"}
+)
 _TRACE_WARNING_CODE = "trace_conversion"
 _ELAB_ONLY_MODES = frozenset(
     {SimulationMode.ELAB_ONLY.value, SimulationMode.ELAB_ONLY_STANDALONE.value}

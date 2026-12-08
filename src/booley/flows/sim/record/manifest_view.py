@@ -20,7 +20,7 @@ from .model import SimulationRecordManifest
 if TYPE_CHECKING:
     from .coordinator import SimulationRecordRecoveryStatus
 
-_COVERAGE_KIND = "coverage_aggregate"
+_COVERAGE_KINDS = frozenset({"coverage_aggregate", "coverage_test_run"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,8 +97,8 @@ class SimulationRecordManifestView:
 
     @property
     def is_coverage(self) -> bool:
-        """The one coverage rule: the first work item is a coverage aggregate."""
-        return self.work_item_kind == _COVERAGE_KIND
+        """The one coverage rule: the first work item collects coverage."""
+        return self.work_item_kind in _COVERAGE_KINDS
 
     @property
     def selected_name_groups(self) -> tuple[tuple[str, ...], ...]:

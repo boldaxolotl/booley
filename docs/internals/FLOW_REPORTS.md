@@ -74,10 +74,11 @@ run, so you can watch a run or see where an interrupted one stopped. `lint` and
 ## Dry-run plan
 
 `--dry-run` prints a JSON `FlowPlan` and writes it to
-`<report-root>/<flow>/flow_plan.json`, without a numbered directory, and runs no EDA tool. The plan's commands are templates (`template: true`): paths are relative to
-`work_dir` and the environment is left out. For `sim`, only the Elaboration
-Check prints this plan; an ordinary or coverage dry run prints its Record
-preview instead.
+`<report-root>/<flow>/flow_plan.json`, without a numbered directory, and runs no
+EDA tool. The plan's commands are templates (`template: true`): each command's
+`cwd` is relative to `work_dir`, paths in its `argv` are relative to that `cwd`,
+and the environment is left out. For `sim`, only the Elaboration Check prints
+this plan; an ordinary or coverage dry run prints its Record preview instead.
 
 ## `sim`
 

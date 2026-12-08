@@ -1827,7 +1827,7 @@ def _owned_coverage_hook_request(tmp_path):
 def test_owned_coverage_sink_crash_preserves_actual_hook_before_adapter_launch(
     tmp_path, monkeypatch, side
 ):
-    from booley.flows.sim.record.coverage_execution import _publish_hook
+    from booley.flows.sim.record.coverage_execution import _pre_sim_sink
     from tests.flows.sim.test_simulation_record_crash_matrix import (
         _CrashOnce,
         _InjectedProcessDeath,
@@ -1848,10 +1848,8 @@ def test_owned_coverage_sink_crash_preserves_actual_hook_before_adapter_launch(
             lambda _root: ("echo owned-hook",),
         )
         crash = _CrashOnce(f"{side}:pre_sim_evidence")
-        execution.set_pre_sim_evidence_sink(
-            # The crash boundary is inside the executor's hook sink, below the public execution.
-            lambda evidence: _publish_hook(request, evidence, 1)
-        )
+        # The crash boundary is inside the executor's hook sink, below the public execution.
+        execution.set_pre_sim_evidence_sink(_pre_sim_sink(request))
         with inject_faults(crash), pytest.raises(_InjectedProcessDeath):
             execution.run(_run_request(target, raw_path))
         assert crash.tripped

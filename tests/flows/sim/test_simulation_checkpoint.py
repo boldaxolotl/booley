@@ -1224,8 +1224,8 @@ def _assert_checkpoint_helper_guards(
     assert len(consumed) == 2 and len(observations) == 2
 
     cov_final = coordinator._recover_final_checkpoint(cov_st, cov_manifest)
-    cov_wid, cov_res = coordinator._committed_coverage_result(cov_final)
-    cov_dir = coordinator._coverage_attempt_directory(cov_st, cov_wid, cov_res)
+    cov_wid, cov_res = coordinator._committed_coverage_result(cov_final, cov_manifest)
+    cov_dir = coordinator.coverage_attempt_directory(cov_st, cov_wid, cov_res)
     assert cov_dir.is_dir()
 
     bad_item = dc_replace(
@@ -1240,7 +1240,7 @@ def _assert_checkpoint_helper_guards(
         {**cov_res, "attempt_id": 123},
     ):
         with pytest.raises(codec.SimulationRecordIntegrityError, match="Simulation Attempt"):
-            coordinator._coverage_attempt_directory(cov_st, cov_wid, bad_cov)
+            coordinator.coverage_attempt_directory(cov_st, cov_wid, bad_cov)
     rec = coordinator.SimulationRecord()
     nested = cov_dir / "coverage-record/coverage.json"
     for bad_pub in (
