@@ -63,7 +63,14 @@ These rules apply to you whether you type the commands or a Developer Agent runs
 - Never edit `metrics.toml` or `tests.toml` to get a met verdict, and never add tables, without approval.
 - The work is complete when the commit is Measured with a green header.
 
-`metrics.toml` holds one `[<target>.<flow>]` table per Target and Flow. A `<metric>_max` or `<metric>_min` key is an enforced bound, `track` lists metrics that are only reported, and `off` removes a bound that `[defaults.<flow>]` would add. `[defaults.<flow>]` adds bounds to every table of that Flow.
+`metrics.toml` holds one `[<target>.<flow>]` table per Target and Flow. A
+`<metric>_max` or `<metric>_min` key is an enforced bound, `track` lists metrics
+that are only reported, and `off` removes a bound that `[defaults.<flow>]` would
+add. `[defaults.<flow>]` adds bounds to every table of that Flow.
+`[sim_metrics.<name>]` (`better`, optional `unit` and `sentinel`) declares a
+number that a `sim` table can bound or track per test. Your testbench prints it
+as `[SIM_METRIC] <test> <name> <value>`, or after its `sentinel` as `<test>
+<value>`.
 
 The listing `booley cheat --metrics` prints below is `metrics.toml` text: add the blocks you keep to `.booley/metrics.toml`, give each bound you keep a number, delete the rest, and check the file with `booley measure --validate`.
 

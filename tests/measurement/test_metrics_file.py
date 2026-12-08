@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from booley.flows.metric_declarations import Better
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.metrics_file import (
     MetricsFileError,
     MetricsLoadError,
@@ -274,6 +276,31 @@ LOAD_ERRORS = {
         "Flow",
     ),
     "defaults-not-a-table": ("defaults = 1\n", "", "defaults", "holds only"),
+    "sim-metric-better": (
+        '[sim_metrics.ipc]\nbetter = "up"\n',
+        "[sim_metrics.ipc]",
+        "better",
+        "must be 'lower' or 'higher'",
+    ),
+    "sim-metrics-not-a-table": ("sim_metrics = 1\n", "", "sim_metrics", "must be a table"),
+    "sim-metric-cycle-sentinel": (
+        '[sim_metrics.ipc]\nbetter = "higher"\nsentinel = "[SIM_CYCLES]"\n',
+        "[sim_metrics.ipc]",
+        "sentinel",
+        "cycle sentinel",
+    ),
+    "custom-metric-in-defaults": (
+        '[sim_metrics.ipc]\nbetter = "higher"\n[defaults.sim]\n"smoke.ipc_min" = 1\n',
+        "[defaults.sim]",
+        "smoke.ipc_min",
+        "test prefix",
+    ),
+    "custom-metric-in-coverage": (
+        '[sim_metrics.ipc]\nbetter = "higher"\n[sim_core.coverage]\n"smoke.ipc_min" = 1\n',
+        "[sim_core.coverage]",
+        "smoke.ipc_min",
+        "unknown metric",
+    ),
 }
 
 
@@ -355,6 +382,16 @@ def test_relative_bound_shows_absolute_line(tmp_path: Path) -> None:
         assert "only absolute bounds exist" in error.message, line
         assert error.corrected_line == corrected, line
 
+    # A declared metric's own absolute bound is not relative syntax, whatever its name.
+    text = (
+        '[sim_metrics.tail_increase_at_most]\nbetter = "lower"\n'
+        '[sim_core.sim]\n"smoke.tail_increase_at_most_max" = 4\n'
+    )
+    (bound,) = _table(_load(tmp_path, text), "sim_core", "sim").bounds
+    assert (bound.metric, bound.test_run) == ("tail_increase_at_most", "smoke@1")
+    (written,) = parse_metrics_as_written(text.encode()).tables
+    assert [b.metric for b in written.bounds] == ["tail_increase_at_most"]
+
 
 def test_bound_outside_its_metric_range_shows_in_range_line(tmp_path: Path) -> None:
     cases = [
@@ -415,12 +452,14 @@ def test_bound_outside_its_metric_range_shows_in_range_line(tmp_path: Path) -> N
 
 def test_every_load_error_is_reported(tmp_path: Path) -> None:
     text = (
+        '[sim_metrics.ipc]\nbetter = "up"\n'
         "[nope.sim]\ntests_failed_max = 0\n"
         "[sim_core.sim]\nbogus_max = 1\ntests_failed_increase_at_most = 1\n"
         "[sim_core.lint]\n"
     )
     errors = _errors(tmp_path, text)
     assert [(error.table, error.key) for error in errors] == [
+        ("[sim_metrics.ipc]", "better"),
         ("[nope.sim]", None),
         ("[sim_core.sim]", "bogus_max"),
         ("[sim_core.sim]", "tests_failed_increase_at_most"),
@@ -476,7 +515,19 @@ track = ["fmax_mhz"]
 
 [sim_core.sim]
 "smoke@1.cycle_count_max" = 9
-notes = { "smoke.cycle_count_max" = "one cycle per beat" }
+"smoke.queue_depth_max" = 4
+track = ["smoke.ipc"]
+
+[sim_core.sim.notes]
+"smoke.cycle_count_max" = "one cycle per beat"
+"smoke.queue_depth_max" = "the FIFO holds four"
+
+[sim_metrics.queue_depth]
+better = "lower"
+unit = "entries"
+
+[sim_metrics.ipc]
+better = "higher"
 """
     rules = _load(tmp_path, text)
     synth = _table(rules, "synth_core", "synth")
@@ -493,9 +544,17 @@ notes = { "smoke.cycle_count_max" = "one cycle per beat" }
     fpga = _table(rules, "synth_core", "fpga")
     assert fpga.bounds == ()
     assert [m.key for m in fpga.tracked] == ["fmax_mhz"]
-    (cycles,) = _table(rules, "sim_core", "sim").bounds
+    sim = _table(rules, "sim_core", "sim")
+    cycles, queue = sim.bounds
     assert (cycles.metric, cycles.limit, cycles.value) == ("cycle_count", "max", 9)
     assert (cycles.test_run, cycles.note) == ("smoke@1", "one cycle per beat")
+    assert (queue.test_run, queue.note) == ("smoke@1", "the FIFO holds four")
+    assert [(m.metric, m.test_run) for m in sim.tracked] == [("ipc", "smoke@1")]
+    assert sim.custom_metrics == (
+        CustomSimMetric("queue_depth", Better.LOWER, "entries"),
+        CustomSimMetric("ipc", Better.HIGHER),
+    )
+    assert synth.custom_metrics == ()
 
 
 def test_unprefixed_per_test_bound_resolves_a_single_test_run(tmp_path: Path) -> None:
@@ -526,6 +585,8 @@ def test_as_written_mode_needs_no_checkout() -> None:
         '[nope.sim]\n"nosuchtest.cycle_count_max" = 10\n"smoke.cycle_count_max" = 5\n'
         'notes = { "smoke@1.cycle_count_max" = "respelled" }\n'
         '[other.sim]\noff = ["tests_failed_max"]\ntrack = ["tests_failed"]\n'
+        '[sim_metrics.ipc]\nbetter = "higher"\n'
+        '[custom.sim]\n"smoke.ipc_min" = 1\ntrack = ["nosuchtest.ipc"]\n'
     )
 
     written = parse_metrics_as_written(text.encode())
@@ -537,6 +598,11 @@ def test_as_written_mode_needs_no_checkout() -> None:
         "smoke.cycle_count_max",
     }
     assert all(bound.note is None for bound in nope.bounds)  # the respelled note is dropped
+    custom = next(table for table in written.tables if table.target == "custom")
+    assert [bound.key for bound in custom.bounds] == ["tests_failed_max", "smoke.ipc_min"]
+    assert [tracked.key for tracked in custom.tracked] == ["nosuchtest.ipc"]
+    assert custom.custom_metrics == (CustomSimMetric("ipc", Better.HIGHER),)
+    assert nope.custom_metrics == ()
     assert written.switched_off[("other", "sim")] == {("tests_failed", "max", None)}
     for bad, fragment in (
         ('[nope.sim]\n"smoke@x3.cycle_count_max" = 1\n', "random seeds"),

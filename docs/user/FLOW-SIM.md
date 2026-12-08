@@ -412,6 +412,33 @@ card and in the report.
 
 </details>
 
+**Custom metrics.** To track another number your testbench knows, such as
+instructions per cycle or a peak queue depth, declare it in
+`.booley/metrics.toml`:
+
+```toml
+[sim_metrics.ipc]
+better = "higher"      # or "lower"
+unit = "instr/cycle"   # optional
+
+[sim_metrics.queue_depth]
+better = "lower"
+sentinel = "Peak queue depth:"  # optional: a line your testbench already prints
+```
+
+A name starts with a lowercase letter, holds only lowercase letters, digits
+and underscores, and doesn't end in `_max` or `_min`. The testbench reports
+the value as `[SIM_METRIC] <test> <metric> <value>`, for example
+`[SIM_METRIC] coremark ipc 0.92`. With a `sentinel` it prints that text
+instead, followed by `<test> <value>`. The test name is optional in both
+forms, and the value is an integer or a decimal number.
+
+Values appear as `ipc=0.92` beside `cycles=N` on the verdict card and in the
+report. A test has no value when its output has no record of the metric, more
+than one, one only for another test, or one without a number. To bound a
+custom metric, see
+[Write `metrics.toml`](METRIC-DRIVEN-DEVELOPMENT.md#write-metricstoml).
+
 ## Waveforms
 
 Ask the agent to rerun a failing test with a waveform, or pass `--trace`.

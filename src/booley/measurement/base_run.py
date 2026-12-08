@@ -29,8 +29,10 @@ from pathlib import Path
 from typing import Any
 
 from booley.flows.metric_declarations import Better, MetricKind
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.base import Base
 from booley.measurement.flow_metrics import metric_declarations
+from booley.measurement.run_document import stored_custom_metrics
 from booley.measurement.run_store import MeasurementStore, MeasurementStoreError
 from booley.runtime.pinned_history import raw_git
 
@@ -114,13 +116,16 @@ class _Row:
 def _head_rows(head: Mapping[str, Any]) -> list[_Row]:
     """Every result of the head document with where to find its metric."""
     entries: dict[tuple[str, str, str], tuple[str, str | None]] = {}
+    custom: dict[tuple[str, str], tuple[CustomSimMetric, ...]] = {}
     for rules in head["rules"]:
+        custom[(rules["identity"], rules["flow"])] = stored_custom_metrics(rules)
         for entry in (*rules["bounds"], *rules["tracked"]):
             where = entry["test_run"] or entry["prefix"]
             entries[(rules["identity"], rules["flow"], entry["key"])] = (entry["metric"], where)
     rows: list[_Row] = []
     for table in head["tables"]:
-        declared = {item.name: item for item in metric_declarations(table["flow"])}
+        own = custom[(table["identity"], table["flow"])]
+        declared = {item.name: item for item in metric_declarations(table["flow"], own)}
         for result in table["results"]:
             metric, where = entries[(table["identity"], table["flow"], result["key"])]
             declaration = declared[metric]

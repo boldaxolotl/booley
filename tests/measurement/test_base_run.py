@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from booley.flows.metric_declarations import FlowMetricValues
+from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement.base import Base
 from booley.measurement.base_run import BaseRunView, MetricDelta, NoDelta, base_run_view
 from booley.measurement.metrics_file import Bound, MetricsRules, TableRules, TrackedMetric
@@ -53,6 +54,7 @@ class Table:
     values: FlowMetricValues | None = None
     identity: str = "acme:core:1.0#top"
     target: str = "core"
+    custom: tuple[CustomSimMetric, ...] = ()
 
 
 def values(
@@ -110,7 +112,14 @@ def build_run(
                 )
             )
         rules.append(
-            TableRules(table.target, table.identity, table.flow, tuple(bounds), tuple(tracked))
+            TableRules(
+                table.target,
+                table.identity,
+                table.flow,
+                tuple(bounds),
+                tuple(tracked),
+                custom_metrics=table.custom,
+            )
         )
         runs.append(TableRun(table.identity, table.flow, 1.0, table.values, tuple(results)))
     finished = EPOCH + timedelta(minutes=minute)
