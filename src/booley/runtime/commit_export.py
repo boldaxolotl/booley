@@ -2,9 +2,10 @@
 
 The export holds the commit's tracked files (and its pinned submodules), never the
 live working tree, untracked or ignored files, or ``.git``. A checkout whose
-``.booley`` has its own ``.git`` is refused. Git's built-in checkout machinery writes each blob straight to its final
-path, so no file is held in memory and none is written twice. Git LFS and other
-external filters are refused rather than approximated.
+``.booley`` has its own ``.git`` is refused. Git's built-in checkout machinery
+writes each blob straight to its final path, so no file is held in memory and none
+is written twice. Git LFS and other external filters are refused rather than
+approximated.
 
 The byte-projection pieces (:func:`shadow_repository`, :func:`pinned_attributes`, :func:`materialize_tree`,
 :func:`configured_submodule_paths`) back :func:`export_commit`, the entry
