@@ -12,7 +12,6 @@ from tests.bwave.native_binary import require_exact_binary
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
-from booley.core.booley_dir import reset_cache
 from booley.dev_support.test_profiles import native_test_binary, native_test_problem
 from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
 from booley.flows.sim.flow import SimulateFlow
@@ -106,7 +105,6 @@ def test_real_scaffold_simulation_modes(
     if trace and os.name != "posix":
         pytest.skip("real scaffold trace smoke requires POSIX FIFOs")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     _write_project(tmp_path)
     reports = tmp_path / "reports"
     result = SimulateFlow().execute(
@@ -146,7 +144,6 @@ def _assert_trace(tmp_path, reports, scaffold_native_binary):
 def test_real_scaffold_xinit_test_runs(tmp_path, monkeypatch, scaffold_native_binary):
     """Both scaffold Tests pass plain and with unreset state started at random values."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     _write_project(tmp_path)
     reports = tmp_path / "reports"
     result = SimulateFlow().execute(
@@ -179,7 +176,6 @@ def test_real_stealth_scaffold_simulation(
     if trace and os.name != "posix":
         pytest.skip("real scaffold trace smoke requires POSIX FIFOs")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     project = tmp_path / "proj"
     project.mkdir()
     _write_project(project, stealth=True)

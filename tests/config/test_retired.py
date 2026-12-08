@@ -11,7 +11,6 @@ def test_goals_section_is_no_longer_refused_while_jobs_helpers_stay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from booley.config import retired
-    from booley.core import booley_dir as booley_dir_module
 
     for removed in (
         "has_goals_section",
@@ -32,7 +31,6 @@ def test_goals_section_is_no_longer_refused_while_jobs_helpers_stay(
     booley_dir = tmp_path / "project" / ".booley"
     booley_dir.mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
-    booley_dir_module.reset_cache()
     try:
         (booley_dir / "booley.toml").write_bytes(b"[goals]\nquiet_after = 60\n")
         retired.refuse_retired_config(booley_dir.parent)
@@ -42,4 +40,3 @@ def test_goals_section_is_no_longer_refused_while_jobs_helpers_stay(
             retired.refuse_retired_config(booley_dir.parent)
     finally:
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
-        booley_dir_module.reset_cache()

@@ -45,7 +45,6 @@ from tests.time_budget import hang_guard_s
 from booley.audit.diagnostic_results import Severity
 from booley.config.host_config import host_config_path
 from booley.config.sandbox import project_image_name
-from booley.core.booley_dir import reset_cache
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
@@ -119,15 +118,11 @@ def _enable_vivado(project: Path, provisioning: str) -> None:
     (project / ".booley" / "booley.toml").write_bytes(
         f'[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "{provisioning}"\n'.encode()
     )
-    reset_cache()
 
 
 @pytest.fixture
-def licensed_project(
-    issuable_project: Path, docker: FakeDocker, request: pytest.FixtureRequest
-) -> Path:
+def licensed_project(issuable_project: Path, docker: FakeDocker) -> Path:
     """An issuable Project granted License Profile ``site``, with the relay image present."""
-    request.addfinalizer(reset_cache)
     _enable_vivado(issuable_project, "image")
     docker.images[flexnet_docker.RELAY_IMAGE] = _RELAY_ID
     profile = eda_grant_support.register_license("site")
@@ -338,7 +333,6 @@ def test_issuance_serializes_with_concurrent_grant_revoke(
 
 def _skill_mounts_enabled(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (project / ".booley" / "booley.toml").write_text("[sandbox]\nmount_host_skills = true\n")
-    reset_cache()
     home = tmp_path / "home"
     skill = home / ".agents" / "skills" / "example-skill"
     skill.mkdir(parents=True)
@@ -384,7 +378,6 @@ def test_issuance_revalidates_what_changed_while_it_ran(
         docker.wait_until_paused()
         if change == "agent-config":
             (project / ".booley" / "booley.toml").write_text('[agent]\nprovider="codex"\n')
-            reset_cache()
         elif change == "egress":
             _set_host_egress("unproxied")
         else:
@@ -644,7 +637,7 @@ def _issue_with_editor_keys(editor_keys: dict):
     ],
 )
 def test_doctor_names_repair_for_rejected_issuance(
-    issued, docker: FakeDocker, request, damage, fix, detail
+    issued, docker: FakeDocker, damage, fix, detail
 ) -> None:
     """Doctor FAILs a rejected issuance and names the repair that applies."""
     project, _spec, _path, stamp = issued
@@ -658,8 +651,6 @@ def test_doctor_names_repair_for_rejected_issuance(
         docker.answer("image", "inspect", code=1, stderr="Cannot connect to the Docker daemon")
     else:
         damage(project)
-    reset_cache()
-    request.addfinalizer(reset_cache)
     inspected = inspection.RuntimeInspectionRequest(project, "sha256:" + "a" * 64, None)
     failures = [
         finding
@@ -767,14 +758,10 @@ _CONFIG_REMEDY = "fix {toml}, then start the Sandbox again"
         ),
     ],
 )
-def test_spec_refusal_names_the_repair_for_its_cause(
-    issued, monkeypatch, request, damage, tail
-) -> None:
+def test_spec_refusal_names_the_repair_for_its_cause(issued, monkeypatch, damage, tail) -> None:
     """A Project config error says to fix the file; drift keeps its refresh remedy."""
     project, _spec, path, _stamp = issued
     damage(project, path)
-    reset_cache()
-    request.addfinalizer(reset_cache)
     toml = project / ".booley" / "booley.toml"
     with pytest.raises(session_runtime.SessionError) as raised:
         session_runtime.up(project)
@@ -875,10 +862,10 @@ def test_real_revoke_reports_withdrawal_at_enter_and_cli(
 
 
 @pytest.mark.parametrize("case", ["accept", "other-spec", "missing"])
-def test_preview_judges_the_issued_spec(issued, request: pytest.FixtureRequest, case: str) -> None:
+def test_preview_judges_the_issued_spec(issued, case: str) -> None:
     project, _spec, path, stamp = issued
     if case == "other-spec":
-        _set_toml(project, request, '[sandbox]\nmask_paths = ["x"]\n')
+        _set_toml(project, '[sandbox]\nmask_paths = ["x"]\n')
     elif case == "missing":
         path.unlink()
 
@@ -918,10 +905,8 @@ def test_recovery_snapshot_rejects_a_foreign_stamp(issued) -> None:
 
 
 def test_no_eda_issuance_and_validation_never_open_authority_store(
-    issuable_project: Path, docker: FakeDocker, request: pytest.FixtureRequest
+    issuable_project: Path, docker: FakeDocker
 ) -> None:
-    reset_cache()
-    request.addfinalizer(reset_cache)
     project = issuable_project
     registry = _corrupt_authority_store()  # opening the store raises
     registry.chmod(0o400)
@@ -954,11 +939,8 @@ def test_no_eda_issuance_and_validation_never_open_authority_store(
         pytest.param("image", id="image"),
     ],
 )
-def test_active_vivado_flow_consults_authority(
-    issuable_project: Path, request: pytest.FixtureRequest, provisioning: str
-) -> None:
+def test_active_vivado_flow_consults_authority(issuable_project: Path, provisioning: str) -> None:
     """A spec without the licence marker cannot skip the authority an active Flow needs."""
-    request.addfinalizer(reset_cache)
     project = issuable_project
     ask = runtime_spec.IssuanceRequest(project, None)
     _enable_vivado(project, provisioning)
@@ -993,13 +975,10 @@ def _run_operation(operation: str, project: Path, spec: dict, path: Path) -> run
 
 
 def test_issuance_paths_reject_any_missing_generated_bind_source(
-    issuable_project: Path,
-    tmp_path: Path,
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
+    issuable_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = issuable_project
-    _set_toml(project, request, "[sandbox]\nmount_host_skills = true\n")
+    _set_toml(project, "[sandbox]\nmount_host_skills = true\n")
     home = tmp_path / "home"
     host_skill = home / ".agents" / "skills" / "example-skill"
     host_skill.mkdir(parents=True)
@@ -1022,10 +1001,10 @@ def test_issuance_paths_reject_any_missing_generated_bind_source(
 
 @pytest.mark.parametrize("case", ["creatable", "uncreatable"])
 def test_issue_handles_the_empty_mask_source_its_spec_binds(
-    issuable_project: Path, request: pytest.FixtureRequest, case: str
+    issuable_project: Path, case: str
 ) -> None:
     # Callers no longer create it; docker --mount refuses a missing bind source.
-    _set_toml(issuable_project, request, '[sandbox]\nmask_paths = ["private"]\n')
+    _set_toml(issuable_project, '[sandbox]\nmask_paths = ["private"]\n')
     empty = config_dir() / "empty-mask"
     if case == "creatable":
         issue_project(issuable_project)
@@ -1520,15 +1499,11 @@ def test_validate_accepts_memory_limits(issued, limits: tuple[str, ...]) -> None
 
 
 @pytest.mark.skipif(os.name == "nt", reason="host provisioning is rejected on Windows")
-def test_disabled_fpga_does_not_request_host_vivado(
-    issuable_project: Path, request: pytest.FixtureRequest
-) -> None:
+def test_disabled_fpga_does_not_request_host_vivado(issuable_project: Path) -> None:
     project = issuable_project
-    request.addfinalizer(reset_cache)
     (project / ".booley" / "booley.toml").write_bytes(
         b'[flows.fpga]\nenabled = false\n\n[eda.vivado]\nprovisioning = "host"\n'
     )
-    reset_cache()
     _corrupt_authority_store()  # any authority read raises
 
     _spec, _path, stamp = issue_project(project)
@@ -2169,14 +2144,12 @@ def test_issuance_document_ignores_obsolete_keeper_image(issued) -> None:
 
 
 def test_seal_pins_project_identity_and_detects_stale_config(
-    issuable_project: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issuable_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = issuable_project
-    request.addfinalizer(reset_cache)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     config = project / ".booley" / "booley.toml"
     config.write_bytes(b'[agent.git]\nname="Mounted Agent"\nemail="mounted@example.invalid"\n')
-    reset_cache()
 
     spec, path, _stamp = issue_project(project)
 
@@ -2184,7 +2157,6 @@ def test_seal_pins_project_identity_and_detects_stale_config(
         assert spec[section]["GIT_CONFIG_VALUE_0"] == "Mounted Agent"
         assert spec[section]["GIT_CONFIG_VALUE_1"] == "mounted@example.invalid"
     config.write_bytes(b'[agent.git]\nname="Changed Agent"\n')
-    reset_cache()
     with pytest.raises(runtime_spec.RuntimeSpecError, match="identity has drifted"):
         runtime_spec.validate(project, spec, path)
 
@@ -2314,7 +2286,7 @@ def test_policy_change_requires_refresh_even_when_shell_exports_change(issued, m
 )
 @pytest.mark.parametrize("vivado_requested", [False, True])
 def test_validate_rejects_credential_policy_violations(
-    issuable_project: Path, monkeypatch, request, damage, vivado_requested
+    issuable_project: Path, monkeypatch, damage, vivado_requested
 ):
     project = issuable_project
     home = project.parent / "credential-home"
@@ -2326,8 +2298,6 @@ def test_validate_rejects_credential_policy_violations(
         '[agent]\nprovider="claude"\nauth="api_key"\n'
         + ('[eda.vivado]\nprovisioning="image"\n' if vivado_requested else "")
     )
-    reset_cache()
-    request.addfinalizer(reset_cache)
     issue_project(project)  # the undamaged spec issues
 
     def mutate(spec: dict) -> None:
@@ -2360,19 +2330,12 @@ def test_validate_rejects_credential_policy_violations(
         runtime_spec.validate(project, spec, path)
 
 
-def _set_toml(project: Path, request, toml: str) -> None:
+def _set_toml(project: Path, toml: str) -> None:
     (project / ".booley" / "booley.toml").write_text(toml)
-    reset_cache()
-    request.addfinalizer(reset_cache)
 
 
 @pytest.fixture
-def init_host(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    issuable_project: Path,
-    request: pytest.FixtureRequest,
-) -> Path:
+def init_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, issuable_project: Path) -> Path:
     """A host for the init-path builder; returns its disposable home.
 
     No Claude key and no external Booley Directory, ``TZ=UTC``, a Docker host that
@@ -2386,7 +2349,7 @@ def init_host(
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("TZ", "UTC")
     fake_docker_host(monkeypatch)
-    _set_toml(issuable_project, request, '[agent]\nprovider="claude"\n')
+    _set_toml(issuable_project, '[agent]\nprovider="claude"\n')
     return home
 
 
@@ -2424,7 +2387,6 @@ def _change_source(
         monkeypatch.setattr(
             eda_requirements, "POLICY_REVISION", eda_requirements.POLICY_REVISION + 1
         )
-    reset_cache()
 
 
 @pytest.mark.parametrize(
@@ -2476,14 +2438,14 @@ class _HeldImages(_RuntimeImages):
 
 
 def test_refresh_keeps_a_current_sandbox_and_replaces_a_drifted_one(
-    issued, init_host: Path, docker: FakeDocker, request: pytest.FixtureRequest
+    issued, init_host: Path, docker: FakeDocker
 ) -> None:
     project, _spec, path, stamp = issued
     docker.networks[dc.EGRESS_NETWORK] = {}
 
     first = session_refresh.refresh(project, _HeldImages(stamp.image_id))
     kept = session_refresh.refresh(project, _HeldImages(stamp.image_id))
-    _set_toml(project, request, _SOURCE_TOMLS["masks"])
+    _set_toml(project, _SOURCE_TOMLS["masks"])
     replaced = session_refresh.refresh(project, _HeldImages(stamp.image_id))
 
     assert first.outcome == "created"
@@ -2495,14 +2457,12 @@ def test_refresh_keeps_a_current_sandbox_and_replaces_a_drifted_one(
     runtime_spec.validate(project, reissued, path)
 
 
-def test_refresh_reissue_refuses_config_changed_since_preparation(
-    issued, init_host: Path, request: pytest.FixtureRequest
-) -> None:
+def test_refresh_reissue_refuses_config_changed_since_preparation(issued, init_host: Path) -> None:
     project, _spec, path, stamp = issued
     adapter = _HeldImages(stamp.image_id)
     adapter.prepare_spec(project, adapter.image)
     before = path.read_bytes(), runtime_spec.stamp_path(project).read_bytes()
-    _set_toml(project, request, _SOURCE_TOMLS["memory"])
+    _set_toml(project, _SOURCE_TOMLS["memory"])
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match="inputs changed"):
         adapter.reissue(project)
@@ -2511,7 +2471,7 @@ def test_refresh_reissue_refuses_config_changed_since_preparation(
 
 
 def test_refresh_reissue_refuses_config_changed_while_taking_the_lease(
-    issued, init_host: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+    issued, init_host: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project, _spec, path, stamp = issued
     adapter = _HeldImages(stamp.image_id)
@@ -2524,7 +2484,7 @@ def test_refresh_reissue_refuses_config_changed_while_taking_the_lease(
     @contextmanager
     def changing_lease(*args, **kwargs):
         with lease(*args, **kwargs) as requirements:
-            _set_toml(project, request, _SOURCE_TOMLS["memory"])
+            _set_toml(project, _SOURCE_TOMLS["memory"])
             yield requirements
 
     monkeypatch.setattr(eda_requirements, "lease_requirements", changing_lease)
@@ -2554,12 +2514,10 @@ def test_refresh_sees_relay_drift_behind_an_unchanged_spec(
     assert not refreshed.spec_is_current(project)
 
 
-def test_disabled_flow_still_checks_the_issued_grant(
-    licensed_project: Path, request: pytest.FixtureRequest
-) -> None:
+def test_disabled_flow_still_checks_the_issued_grant(licensed_project: Path) -> None:
     project = licensed_project
     _spec, path, _stamp = issue_project(project, agent_app=dc.APP_NONE)
-    _set_toml(project, request, "[flows.fpga]\nenabled = false\n")
+    _set_toml(project, "[flows.fpga]\nenabled = false\n")
     spec = json.loads(path.read_text(encoding="utf-8"))
     assert runtime_spec.validate(project, spec, path).license_profile == "site"
 
@@ -2646,7 +2604,7 @@ def _init_path_spec(project: Path, app: str) -> dict:
 
 
 def _multi_cli_host(
-    issued, monkeypatch, request, toml: str, *, env: Mapping[str, str] | None = None
+    issued, monkeypatch, toml: str, *, env: Mapping[str, str] | None = None
 ) -> tuple[Path, Path]:
     """Give the Project of *issued* the host *toml* and a login for both Agent CLIs.
 
@@ -2681,24 +2639,18 @@ def _multi_cli_host(
         login.parent.mkdir(parents=True, exist_ok=True)
         login.write_bytes(json.dumps(body).encode())
     (home / ".claude.json").write_bytes(json.dumps({"hasCompletedOnboarding": True}).encode())
-    _set_toml(project, request, toml)
+    _set_toml(project, toml)
     return project, home
 
 
 def _multi_cli_project(
-    issued,
-    monkeypatch,
-    request,
-    toml: str,
-    app: str = "claude",
-    *,
-    env: Mapping[str, str] | None = None,
+    issued, monkeypatch, toml: str, app: str = "claude", *, env: Mapping[str, str] | None = None
 ):
     """The sealed spec for *app* that the init path previews from *toml*.
 
     Returns ``(project, spec, home)``; see `_multi_cli_host` for the host.
     """
-    project, home = _multi_cli_host(issued, monkeypatch, request, toml, env=env)
+    project, home = _multi_cli_host(issued, monkeypatch, toml, env=env)
     return project, _init_path_spec(project, app), home
 
 
@@ -2718,14 +2670,14 @@ def _issued_t3_policy_file(spec: Mapping[str, object]) -> Path:
 
 
 def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
-    issued, docker: FakeDocker, monkeypatch, request
+    issued, docker: FakeDocker, monkeypatch
 ):
     image_policy = (
         b'{"limits": {"maxRuntimeMode": "approval",'
         b' "providers": {"allowedDrivers": ["claudeAgent", "codex"]}},'
         b' "settings": {"defaultProjectScripts": {"locked": true, "value": []}}}'
     )
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     docker.images = dict.fromkeys(docker.images, sandbox_image("sha256:image", image_policy))
     issued_spec, _path, _ = issue_project(project, agent_app="claude")
     policy_dir = config_dir() / "t3code-policies"
@@ -2753,7 +2705,7 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
     with pytest.raises(runtime_spec.RuntimeSpecError, match="exact read-only"):
         runtime_spec.validate(project, tampered, tampered_path)
 
-    _multi_cli_host(issued, monkeypatch, request, _CLAUDE_AND_CODEX)
+    _multi_cli_host(issued, monkeypatch, _CLAUDE_AND_CODEX)
     reissued, _, _ = issue_project(project, agent_app="claude")
     assert reissued["image"] == issued_spec["image"]
     reissued_file = _issued_t3_policy_file(reissued)
@@ -2768,8 +2720,8 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs a Windows privilege")
-def test_issuance_refuses_a_symlinked_t3_code_policy(issued, monkeypatch, request):
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+def test_issuance_refuses_a_symlinked_t3_code_policy(issued, monkeypatch):
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     preview = runtime_spec.preview_issuance(
         runtime_spec.IssuanceRequest(project, None, agent_app="claude")
     )
@@ -2783,8 +2735,8 @@ def test_issuance_refuses_a_symlinked_t3_code_policy(issued, monkeypatch, reques
 
 
 @pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs a Windows privilege")
-def test_issuance_refuses_a_symlinked_devcontainer_folder(issued, monkeypatch, request):
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+def test_issuance_refuses_a_symlinked_devcontainer_folder(issued, monkeypatch):
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     writable = project / ".booley" / "control"
     (project / ".devcontainer").rename(writable)
     (project / ".devcontainer").symlink_to(writable, target_is_directory=True)
@@ -2793,8 +2745,8 @@ def test_issuance_refuses_a_symlinked_devcontainer_folder(issued, monkeypatch, r
     assert not (writable / "t3code-policy.json").exists()
 
 
-def test_interrupted_policy_copy_leaves_the_issued_spec_alone(issued, monkeypatch, request):
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+def test_interrupted_policy_copy_leaves_the_issued_spec_alone(issued, monkeypatch):
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     answer = idk.run_docker
 
     # Every call still reaches the shared fake; only a Ctrl-C mid-copy, which a
@@ -2817,9 +2769,9 @@ def test_interrupted_policy_copy_leaves_the_issued_spec_alone(issued, monkeypatc
     ids=["missing", "unusable"],
 )
 def test_issuance_refuses_an_image_without_a_usable_t3_code_policy(
-    issued, docker: FakeDocker, monkeypatch, request, image_policy, message
+    issued, docker: FakeDocker, monkeypatch, image_policy, message
 ):
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     docker.images = dict.fromkeys(docker.images, sandbox_image("sha256:image", image_policy))
     with pytest.raises(runtime_spec.RuntimeSpecError, match=message):
         issue_project(project, agent_app="claude")
@@ -2841,10 +2793,8 @@ def _relink(policy: Path, project: Path) -> None:
 
 
 @pytest.mark.parametrize("tamper", [_loosen, _relink], ids=["rewritten", "symlinked"])
-def test_validate_refuses_a_t3_code_policy_changed_since_issuance(
-    issued, monkeypatch, request, tamper
-):
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+def test_validate_refuses_a_t3_code_policy_changed_since_issuance(issued, monkeypatch, tamper):
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     issued_spec, path, _ = issue_project(project, agent_app="claude")
     runtime_spec.validate(project, issued_spec, path)
     tamper(_issued_t3_policy_file(issued_spec), project)
@@ -2934,9 +2884,9 @@ def _mixed_toml(claude: str, codex: str) -> str:
     ],
 )
 def test_multi_cli_spec_issues_and_validates(
-    issued, monkeypatch, request, toml, app, env, edit, policies, primary
+    issued, monkeypatch, toml, app, env, edit, policies, primary
 ):
-    project, spec, _ = _multi_cli_project(issued, monkeypatch, request, toml, app, env=env)
+    project, spec, _ = _multi_cli_project(issued, monkeypatch, toml, app, env=env)
 
     assert dc.spec_cli_policies(spec) == policies
     assert spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == primary
@@ -3097,9 +3047,9 @@ _GATEWAY_DRIFT = "gateway environment has drifted"
     ],
 )
 def test_multi_cli_validate_refuses_a_smuggled_credential(
-    issued, monkeypatch, request, toml, app, env, damage, refusal
+    issued, monkeypatch, toml, app, env, damage, refusal
 ):
-    project, home = _multi_cli_host(issued, monkeypatch, request, toml, env=env)
+    project, home = _multi_cli_host(issued, monkeypatch, toml, env=env)
     issue_project(project, agent_app=app)  # the undamaged spec issues
     # Validation matches mounts by target, so `_damage`'s insert at index 1 may precede the
     # `/work/.booley` shadow bind of an issued spec.
@@ -3132,12 +3082,12 @@ def test_multi_cli_validate_refuses_a_smuggled_credential(
     ],
 )
 def test_agent_config_change_after_issuance_requires_refresh(
-    issued, monkeypatch, request, toml, changed, refusal
+    issued, monkeypatch, toml, changed, refusal
 ):
-    project, _home = _multi_cli_host(issued, monkeypatch, request, toml)
+    project, _home = _multi_cli_host(issued, monkeypatch, toml)
     issued_spec, path, _ = issue_project(project, agent_app="claude")
     runtime_spec.validate(project, issued_spec, path)
-    _set_toml(project, request, changed)
+    _set_toml(project, changed)
     with pytest.raises(runtime_spec.RuntimeSpecError, match=refusal):
         runtime_spec.validate(project, issued_spec, path)
 
@@ -3155,12 +3105,12 @@ def _hooks(spec: dict) -> str:
     return spec["postCreateCommand"] + "; " + spec["postStartCommand"]
 
 
-def test_init_path_seeds_each_listed_cli_under_its_own_policy(issued, monkeypatch, request):
+def test_init_path_seeds_each_listed_cli_under_its_own_policy(issued, monkeypatch):
     auth_token.store_token("SYNTHETIC_STORED_CODEX", "codex")
     keys = {"OPENAI_API_KEY": "SYNTHETIC_OPENAI", "ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC"}
 
     project, spec, _ = _multi_cli_project(
-        issued, monkeypatch, request, _mixed_toml("subscription", "api_key"), env=keys
+        issued, monkeypatch, _mixed_toml("subscription", "api_key"), env=keys
     )
 
     assert spec["name"] == "Booley Interactive (claude, codex)"
@@ -3185,13 +3135,9 @@ def test_init_path_seeds_each_listed_cli_under_its_own_policy(issued, monkeypatc
 
 
 @pytest.mark.parametrize("auth", ["", 'auth = "visitor"\n'], ids=["missing", "recorded-visitor"])
-def test_single_cli_spec_seeds_only_claude_as_before(issued, monkeypatch, request, auth):
+def test_single_cli_spec_seeds_only_claude_as_before(issued, monkeypatch, auth):
     project, spec, _ = _multi_cli_project(
-        issued,
-        monkeypatch,
-        request,
-        _CLAUDE_ONLY + auth,
-        env={"OPENAI_API_KEY": "SYNTHETIC_OPENAI"},
+        issued, monkeypatch, _CLAUDE_ONLY + auth, env={"OPENAI_API_KEY": "SYNTHETIC_OPENAI"}
     )
 
     assert spec["name"] == "Booley Interactive (claude)"
@@ -3213,8 +3159,8 @@ def test_single_cli_spec_seeds_only_claude_as_before(issued, monkeypatch, reques
     )
 
 
-def test_init_path_refuses_a_forbidden_cli(issued, monkeypatch, request):
-    project, _spec, _home = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_ONLY)
+def test_init_path_refuses_a_forbidden_cli(issued, monkeypatch):
+    project, _spec, _home = _multi_cli_project(issued, monkeypatch, _CLAUDE_ONLY)
 
     with pytest.raises(runtime_spec.RuntimeSpecError, match=r"codex is not in .*clis"):
         _init_path_spec(project, "codex")
@@ -3271,14 +3217,12 @@ def _claude_volume(spec: dict) -> str:
     return next(raw for raw in spec["mounts"] if "type=volume" in raw)
 
 
-def test_unset_to_explicit_subscription_reissue_keeps_the_login_volume(
-    issued, monkeypatch, request
-):
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+def test_unset_to_explicit_subscription_reissue_keeps_the_login_volume(issued, monkeypatch):
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     auto_spec, path, _ = issue_project(project, agent_app="claude")
     auto_volume = _claude_volume(auto_spec)
 
-    _multi_cli_host(issued, monkeypatch, request, _CLAUDE_SUBSCRIPTION)
+    _multi_cli_host(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)
     subscription_spec, path, _ = issue_project(project, agent_app="claude")
 
     assert dc.spec_cli_policies(subscription_spec) == {"claude": "subscription"}
@@ -3286,8 +3230,8 @@ def test_unset_to_explicit_subscription_reissue_keeps_the_login_volume(
     runtime_spec.validate(project, subscription_spec, path)
 
 
-def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch, request):
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_SUBSCRIPTION)
+def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch):
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)
     project_id = dc.canonical_project_id(project)
     legacy = dc.state_volume_mount("claude", project_id, "subscription", legacy=True)
     issue_project(project, agent_app="claude")
@@ -3303,7 +3247,7 @@ def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch, request
     runtime_spec.validate(project, legacy_spec, path)
 
     for _refresh in range(2):  # the kept volume survives every later refresh
-        spec = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_SUBSCRIPTION)[1]
+        spec = _multi_cli_project(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)[1]
         assert _claude_volume(spec) == legacy
         refreshed, path, _ = issue_project(project, agent_app="claude")
         runtime_spec.validate(project, refreshed, path)
@@ -3314,23 +3258,23 @@ def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch, request
         runtime_spec.validate(project, foreign_spec, path)
 
     # Moving the CLI off ``subscription`` takes the policy's own volume.
-    spec = _multi_cli_project(issued, monkeypatch, request, _CLAUDE_API_KEY)[1]
+    spec = _multi_cli_project(issued, monkeypatch, _CLAUDE_API_KEY)[1]
     assert _claude_volume(spec) == dc.state_volume_mount("claude", project_id, "api_key")
 
 
-def _write_agent_toml(project: Path, request, extra: str = "") -> None:
-    _set_toml(project, request, _CLAUDE_PROVIDER + extra)
+def _write_agent_toml(project: Path, extra: str = "") -> None:
+    _set_toml(project, _CLAUDE_PROVIDER + extra)
 
 
 @pytest.mark.parametrize("expected", [False, True], ids=["fresh", "expected"])
 def test_issue_never_issues_the_previews_copy(
-    issuable_project: Path, init_host: Path, request: pytest.FixtureRequest, expected: bool
+    issuable_project: Path, init_host: Path, expected: bool
 ) -> None:
     del init_host
     project = issuable_project
     ask = runtime_spec.IssuanceRequest(project, None)
     before = runtime_spec.preview_issuance(ask)
-    _write_agent_toml(project, request, '[sandbox]\nmask_paths = ["secret"]\n')
+    _write_agent_toml(project, '[sandbox]\nmask_paths = ["secret"]\n')
 
     if expected:
         with pytest.raises(runtime_spec.RuntimeSpecError, match="inputs changed after"):
@@ -3346,15 +3290,10 @@ def test_issue_never_issues_the_previews_copy(
 
 
 def test_preview_and_issue_return_the_mask_warning_and_print_nothing(
-    issuable_project: Path,
-    init_host: Path,
-    request: pytest.FixtureRequest,
-    capsys: pytest.CaptureFixture[str],
+    issuable_project: Path, init_host: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     del init_host
-    _write_agent_toml(
-        issuable_project, request, '[sandbox]\nmask_paths = ["ok/path", "../escape"]\n'
-    )
+    _write_agent_toml(issuable_project, '[sandbox]\nmask_paths = ["ok/path", "../escape"]\n')
     ask = runtime_spec.IssuanceRequest(issuable_project, None)
 
     mounts = [runtime_spec.preview_issuance(ask).mounts, runtime_spec.issue(ask).mounts]
@@ -3402,7 +3341,7 @@ def test_issue_writes_identical_bytes_and_stamp_for_the_same_inputs(
         + "mount_host_skills = true\n" * skills
     )
     env = _GATEWAY_ENV if gateway else {}
-    _, home = _multi_cli_host((project,), monkeypatch, request, toml, env=env)
+    _, home = _multi_cli_host((project,), monkeypatch, toml, env=env)
     monkeypatch.setenv("TZ", "UTC")
     if skills:
         skill = home / ".agents" / "skills" / "custom" / "SKILL.md"
@@ -3429,11 +3368,11 @@ def test_issue_writes_identical_bytes_and_stamp_for_the_same_inputs(
 
 
 def test_subscription_sandbox_never_reads_mounts_or_copies_host_login_or_claude_config(
-    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tests.harness.init_agent_support import credential_reads
 
-    project, home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_AND_CODEX)
+    project, home = _multi_cli_host(issued, monkeypatch, _CLAUDE_AND_CODEX)
     claude_stored = auth_token.config_dir() / "claude-oauth-token"
     claude_stored.parent.mkdir(parents=True, exist_ok=True)
     claude_stored.write_bytes(b"SYNTHETIC_STORED_CLAUDE\n")
@@ -3488,10 +3427,10 @@ def test_subscription_sandbox_never_reads_mounts_or_copies_host_login_or_claude_
 
 
 def test_validate_rejects_mismatched_t3_policy_digest_label(
-    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     codex_only = '[agent]\nclis = ["codex"]\n'
-    project, _ = _multi_cli_host(issued, monkeypatch, request, codex_only)
+    project, _ = _multi_cli_host(issued, monkeypatch, codex_only)
     on_spec, on_path, _ = issue_project(project, agent_app="codex")
     tampered = json.loads(json.dumps(on_spec))
     tampered["runArgs"] = [
@@ -3560,9 +3499,9 @@ def test_v6_persistence_reads_exclusively_via_project_store(issued) -> None:
 
 
 def test_t3_policy_publish_order_retry_withdrawal_and_orphan_pruning(
-    issued, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issued, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project1, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project1, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     project2 = project1.parent / "project2"
     (project2 / ".booley").mkdir(parents=True)
     (project2 / ".booley" / "booley.toml").write_bytes(_CLAUDE_ONLY.encode("utf-8"))
@@ -3578,7 +3517,7 @@ def test_t3_policy_publish_order_retry_withdrawal_and_orphan_pruning(
 
     orphan = policy1.parent / ("f" * 64 + ".json")
     orphan.write_bytes(b"{}\n")
-    _set_toml(project1, request, _CLAUDE_AND_CODEX)
+    _set_toml(project1, _CLAUDE_AND_CODEX)
     policy2 = _issued_t3_policy_file(issue_project(project1, agent_app="claude")[0])
     assert policy2 != policy1 and policy2.is_file() and policy1.is_file() and not orphan.exists()
 
@@ -3648,9 +3587,9 @@ def test_physical_disjointness_refuses_private_store_and_t3_policy_overlap(
 
 
 def test_validate_issued_returns_typed_spec_with_digest_env(
-    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     spec, path, stamp = issue_project(project, agent_app="claude")
 
     record = runtime_spec.validate_issued(project)
@@ -3669,10 +3608,10 @@ def test_validate_issued_returns_typed_spec_with_digest_env(
 
 
 def test_validate_issued_preserves_cli_order_and_rejects_drift(
-    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     non_alpha = '[agent]\nclis = ["codex", "claude"]\n'
-    project, _home = _multi_cli_host(issued, monkeypatch, request, non_alpha)
+    project, _home = _multi_cli_host(issued, monkeypatch, non_alpha)
     spec, _path, _stamp = issue_project(project, agent_app="codex")
     record = runtime_spec.validate_issued(project)
     assert list(record.spec.cli_policies) == ["codex", "claude"]
@@ -3686,7 +3625,7 @@ def test_validate_issued_preserves_cli_order_and_rejects_drift(
 
     # Unauthorized agent_app with empty cli_policies (resealed) is refused.
     stamp_file.write_bytes(saved)
-    _set_toml(project, request, _CLAUDE_ONLY)
+    _set_toml(project, _CLAUDE_ONLY)
     doc = json.loads(saved.decode("utf-8"))
     raw_spec = doc["sandbox_spec"]
     raw_spec["agent_app"] = "codex"
@@ -3702,15 +3641,15 @@ def test_validate_issued_preserves_cli_order_and_rejects_drift(
     # Invalid booley.toml [agent] raises ProjectConfigError before reading T3 policy file.
     stamp_file.write_bytes(saved)
     _issued_t3_policy_file(spec).unlink()
-    _set_toml(project, request, '[agent]\nauth = "auto"\n')
+    _set_toml(project, '[agent]\nauth = "auto"\n')
     with pytest.raises(runtime_spec.ProjectConfigError, match="booley\\.toml \\[agent\\]"):
         runtime_spec.validate_issued(project)
 
 
 def test_atomic_t3_policy_publication_0644_readable_by_container_agent(
-    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     previous_umask = os.umask(0o077)
     try:
         spec, path, _stamp = issue_project(project, agent_app="claude")
@@ -3740,9 +3679,9 @@ def test_atomic_t3_policy_publication_0644_readable_by_container_agent(
 
 
 def test_orphan_t3_policy_pruning_validates_stamp_versions(
-    issued, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issued, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project1, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project1, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     project2 = project1.parent / "project2"
     (project2 / ".booley").mkdir(parents=True)
     (project2 / ".booley" / "booley.toml").write_bytes(_CLAUDE_ONLY.encode("utf-8"))
@@ -3782,13 +3721,11 @@ def _reseal_v6_stamp(project: Path, mutate: Callable[[dict[str, Any]], None]) ->
 
 
 def test_validate_issued_accepts_memory_gateway_and_vivado_specs(
-    licensed_project: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    licensed_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fake_docker_host(monkeypatch)
     toml = _VIVADO_TOML + _GATEWAY_TOML + '[sandbox]\nmemory = "4g"\n'
-    project, _home = _multi_cli_host(
-        (licensed_project,), monkeypatch, request, toml, env=_GATEWAY_ENV
-    )
+    project, _home = _multi_cli_host((licensed_project,), monkeypatch, toml, env=_GATEWAY_ENV)
     _spec, _path, stamp = issue_project(project, agent_app="claude")
 
     record = runtime_spec.validate_issued(project)
@@ -3887,9 +3824,9 @@ def test_validate_issued_rejects_drifted_typed_mounts_env_and_labels(
 
 
 def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
-    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _GATEWAY_TOML, env=_GATEWAY_ENV)
+    project, _home = _multi_cli_host(issued, monkeypatch, _GATEWAY_TOML, env=_GATEWAY_ENV)
     issue_project(project, agent_app="claude")
     stamp_file = runtime_spec.stamp_path(project)
     saved = stamp_file.read_bytes()
@@ -3905,7 +3842,7 @@ def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
         runtime_spec.validate_issued(project)
 
     stamp_file.write_bytes(saved)
-    _set_toml(project, request, _CLAUDE_ONLY)
+    _set_toml(project, _CLAUDE_ONLY)
     with pytest.raises(runtime_spec.RuntimeSpecError, match=r"differ from \[agent\] clis"):
         runtime_spec.validate_issued(project)
 
@@ -3970,9 +3907,9 @@ def test_validate_issued_and_reissue_handle_corrupt_records_symlinks_and_alias_l
 
 
 def test_t3_policy_artifact_and_pruning_reject_invalid_inputs(
-    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, _home = _multi_cli_host(issued, monkeypatch, request, _CLAUDE_ONLY)
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
     with pytest.raises(runtime_spec.RuntimeSpecError, match="64-hex SHA-256"):
         runtime_spec.t3_policy_file("not-a-digest")
 

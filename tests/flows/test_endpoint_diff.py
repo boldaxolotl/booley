@@ -11,7 +11,6 @@ def pinned_project_root() -> None:
 
 
 def _detached_data_config(tmp_path, monkeypatch, text):
-    from booley.core.booley_dir import reset_cache
     from booley.runtime import shared_infra
 
     data = tmp_path / ".booley"
@@ -20,7 +19,6 @@ def _detached_data_config(tmp_path, monkeypatch, text):
     monkeypatch.chdir(data)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     with pytest.raises(ProjectRootDiscoveryError):

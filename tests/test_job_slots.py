@@ -17,7 +17,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core import booley_dir as runtime_booley_dir
 from booley.core.atomic_files import atomic_write_json
 from booley.runtime import admission_db, execution_records, job_slots, resource_history
 from booley.runtime.execution_records import (
@@ -93,14 +92,6 @@ def verified_inheritance(monkeypatch, world: FakeWorld, ancestors: set[tuple[int
             ancestor_check=lambda owner, ancestor: (owner, ancestor) in ancestors,
         ),
     )
-
-
-@pytest.fixture()
-def booley_dir_cache():
-    """A fresh Booley Directory resolution before and after the test."""
-    runtime_booley_dir.reset_cache()
-    yield
-    runtime_booley_dir.reset_cache()
 
 
 _ONE_MIB_CLAIM = job_slots.MemoryClaim(budget_mb=1024, reservation_mb=1)
@@ -266,9 +257,7 @@ class TestGhostReaping:
         store.release(token)
         assert store.token_absent(token) is True
 
-    def test_execution_id_is_inherited_and_persisted(
-        self, tmp_path, world, monkeypatch, booley_dir_cache
-    ):
+    def test_execution_id_is_inherited_and_persisted(self, tmp_path, world, monkeypatch):
         execution_id = "c" * 32
         project = tmp_path / ".booley"
         root = project / "runtime" / "jobs" / "slots"
@@ -349,9 +338,7 @@ class TestGhostReaping:
         "case",
         ["foreign-project", "non-ancestor", "project-unresolvable", "noncanonical-root", "none"],
     )
-    def test_inherited_execution_id_is_refused(
-        self, tmp_path, world, monkeypatch, booley_dir_cache, case
-    ):
+    def test_inherited_execution_id_is_refused(self, tmp_path, world, monkeypatch, case):
         execution_id = "7" * 32
         project = tmp_path / "current" / ".booley"
         project.mkdir(parents=True)
@@ -408,9 +395,7 @@ class TestGhostReaping:
 
     @pytest.mark.skipif(sys.platform != "linux", reason="recovery scans Linux /proc")
     @pytest.mark.parametrize("owner", ["execution-missing", "execution-unrecoverable", "process"])
-    def test_expired_lease_recovers_only_its_owner(
-        self, tmp_path, monkeypatch, booley_dir_cache, owner
-    ):
+    def test_expired_lease_recovers_only_its_owner(self, tmp_path, monkeypatch, owner):
         project = tmp_path / ".booley"
         project.mkdir()
         monkeypatch.setenv("BOOLEY_DIR", str(project))
@@ -648,7 +633,7 @@ def test_reap_removes_only_provably_stale_entries(root, world, row):
 
 
 @pytest.mark.parametrize("broken", ["directory", "bytes"])
-def test_job_budget_config_read_failure(tmp_path, monkeypatch, caplog, booley_dir_cache, broken):
+def test_job_budget_config_read_failure(tmp_path, monkeypatch, caplog, broken):
     from booley.runtime import shared_infra
 
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
@@ -745,21 +730,11 @@ class TestSlotsDir:
     this path, so "deduping" the two would have gone green."""
 
     def test_is_project_scoped_and_dotless(self, tmp_path, monkeypatch):
-        from booley.core.booley_dir import reset_cache, resolve_booley_dir
-
         monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
-        unrelated = tmp_path / "unrelated"
         target = tmp_path / "target"
-        unrelated.mkdir()
         target.mkdir()
-        reset_cache()
-        try:
-            monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
-            resolve_booley_dir()
-            monkeypatch.setenv("BOOLEY_DIR", str(target))
-            assert job_slots.slots_dir() == target / "runtime" / "jobs" / "slots"
-        finally:
-            reset_cache()
+        monkeypatch.setenv("BOOLEY_DIR", str(target))
+        assert job_slots.slots_dir() == target / "runtime" / "jobs" / "slots"
 
     def test_env_override_wins_and_resolving_it_creates_nothing(self, tmp_path, monkeypatch):
         # Readers (mcp_server._job_phase) call this on hot paths; it must not
@@ -849,7 +824,7 @@ def test_persisted_legacy_role_reloads_behind_interactive(root, world):
 
 
 def test_default_recovery_keeps_a_cancelling_holder_while_its_record_is_unreadable(
-    tmp_path, monkeypatch, booley_dir_cache
+    tmp_path, monkeypatch
 ) -> None:
     """A lasting sharing error keeps the slot: release() must never raise."""
     project = tmp_path / ".booley"

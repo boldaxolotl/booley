@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 
-from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.harness import doctor
 from booley.presentation import colors
 from tests.harness.doctor_environment_support import patch_doctor_environment
@@ -52,7 +51,7 @@ def test_doctor_drops_goal_leftover_and_goals_section_checks_while_keeping_jobs_
     assert unknown[0].severity == "warn"
 
 
-def test_doctor_ignores_warm_legacy_cache_from_another_project(tmp_path, monkeypatch):
+def test_doctor_ignores_another_project(tmp_path, monkeypatch):
     other = tmp_path / "other"
     other.mkdir()
     other_booley = write_project(other)
@@ -62,8 +61,6 @@ def test_doctor_ignores_warm_legacy_cache_from_another_project(tmp_path, monkeyp
     booley_dir = write_project(project)
     patch_doctor_environment(monkeypatch, project, booley_dir)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    assert resolve_booley_dir(other) == other_booley.resolve()
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), project)
 

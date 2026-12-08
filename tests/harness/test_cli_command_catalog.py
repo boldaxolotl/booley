@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import booley as cli
 from booley.harness.terminal_status import section_header
 from booley.presentation import colors
@@ -270,7 +269,6 @@ def test_sim_verbose_follows_the_selected_projects_removal_flag(
         endpoint = ["flow", "sim", *argv]
         words = [*endpoint, *selector] if tail else [*selector, *endpoint]
         monkeypatch.chdir(cwd)
-        reset_cache()
         code = run_booley(monkeypatch, *words)
         captured = capsys.readouterr()
         return code, captured.out, captured.err

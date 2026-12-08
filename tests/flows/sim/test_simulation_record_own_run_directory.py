@@ -865,7 +865,7 @@ def test_commit_export_builds_run_view_with_git_refused_on_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker_location: str
 ) -> None:
     """Clean commit exports (booley measure / baseline) build Run Views without calling git."""
-    from booley.core.booley_dir import checkout_runtime_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.flows.sim.record.own_run_directory import OwnRunDirectory
     from booley.measurement.environment import write_git_refusal
 
@@ -874,7 +874,9 @@ def test_commit_export_builds_run_view_with_git_refused_on_path(
     (checkout / ".booley").mkdir(parents=True)
     (checkout / "README.md").write_bytes(b"exported\n")
     if marker_location == "checkout":
-        (checkout_runtime_dir(checkout) / "commit-export").touch(exist_ok=True)
+        marker_dir = BooleyPaths.for_checkout(checkout).checkout_runtime_dir
+        marker_dir.mkdir(parents=True, exist_ok=True)
+        (marker_dir / "commit-export").touch(exist_ok=True)
     else:
         runtime_dir = tmp_path / "scratch-runtime"
         runtime_dir.mkdir()

@@ -2472,13 +2472,11 @@ def test_official_overlay_on_the_other_flavor_reacquires_the_configured_parent(
 
 
 def test_plan_never_selects_or_builds_layout_image(tmp_path, monkeypatch):
-    from booley.core.booley_dir import reset_cache
 
     root = _project(tmp_path)
     external = tmp_path / "external-booley"
     external.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(external))
-    reset_cache()
     docker = FakeDocker({})
     _wire(monkeypatch, docker)
     monkeypatch.setattr(  # boundary: Docker image layout probe
@@ -2502,7 +2500,6 @@ def test_plan_never_selects_or_builds_layout_image(tmp_path, monkeypatch):
     assert planned.nodes[-1].role is lifecycle.ImageRole.WHEEL_OVERLAY
 
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     (root / ".booley").mkdir(exist_ok=True)
     for ref in (layout_tag, layout_id):
         (root / ".booley" / "booley.toml").write_text(

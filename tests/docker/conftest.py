@@ -7,5 +7,5 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _set_booley_dir(tmp_path, monkeypatch):
-    """Prevent resolve_booley_dir() from failing in docker tests."""
+    """Prevent Booley Directory selection from failing in docker tests."""
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))

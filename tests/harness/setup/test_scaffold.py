@@ -16,7 +16,7 @@ import yaml
 
 from booley.audit import target_matrix
 from booley.config.sandbox import project_image_name
-from booley.core.booley_dir import init_booley_dir_scope, reset_cache
+from booley.core.booley_dir import init_booley_dir_scope
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.fusesoc_registry import core_schema_errors, read_core
 from booley.harness import doctor, init_cmd
@@ -85,7 +85,6 @@ def _args(**overrides) -> argparse.Namespace:
 
 def _ctx(project_root: Path, monkeypatch, **kw) -> InitContext:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     return InitContext(project_root=project_root, interactive=False, **kw)
 
 
@@ -599,7 +598,6 @@ def test_step_writes_everything_in_fresh_repo(tmp_path: Path, monkeypatch, capsy
     assert ctx.results[-1].status == "ok"
     written = {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()}
     assert written == set(scaffold_files(_choices()))
-    reset_cache()
     # The closing hint names the real Target, not a bare axis.
     assert "target 'sim_my_ip'" in capsys.readouterr().out
 
@@ -656,7 +654,6 @@ def _initialize(root: Path, ctx: InitContext) -> None:
     )
     with init_booley_dir_scope(root):
         assert init_cmd.initialize_project(ctx, request)
-    reset_cache()
 
 
 def _doctor_findings(root: Path, monkeypatch) -> list:

@@ -20,7 +20,7 @@ import pytest
 
 from booley.config.host_config import host_config_path
 from booley.config.sandbox import project_image_name
-from booley.core.booley_dir import BooleyPaths, reset_cache
+from booley.core.booley_dir import BooleyPaths
 from booley.core.project_identity import project_label_id
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.flows.implementation_comparison import target_pair_plans_for_handles
@@ -68,7 +68,6 @@ def _clear_ticket_env() -> None:
     saved = {k: os.environ.get(k) for k in _BOOLEY_ENV_VARS}
     for k in _BOOLEY_ENV_VARS:
         os.environ.pop(k, None)
-    reset_cache()
     try:
         yield
     finally:
@@ -77,7 +76,6 @@ def _clear_ticket_env() -> None:
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        reset_cache()
 
 
 def _project_with_targets(

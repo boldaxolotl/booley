@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.flows.metric_declarations import Better
 from booley.measurement.flow_metrics import metric_declarations
 from booley.measurement.metrics_file import load_metrics_rules
@@ -17,7 +16,6 @@ from booley.measurement.run_store import MeasurementStore
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, StaleTargetCatalogError, TargetHandle
-from tests.booley_checkouts_support import warm_legacy_booley_cache
 from tests.measurement.metrics_project_support import fill_listing, write_listing_project
 from tests.measurement.test_run_store import make_run
 from tests.runtime.test_commit_export import commit_all, git, new_repository, write
@@ -30,9 +28,8 @@ CLOCK_FALLBACK = (
 
 @pytest.fixture(autouse=True)
 def no_ambient_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drop the env override and the process cache another test warmed."""
+    """Drop the env override."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
 
 
 def listing_of(project: Path) -> str:
@@ -240,19 +237,16 @@ def test_linked_worktree_lists_clock_names_of_the_main_checkouts_store(
     store_synth_run(repo)
     (repo / ".booley" / "metrics.toml").write_bytes(b"[sim_core.sim]\ntests_failed_max = 0\n")
     (linked / ".booley" / "metrics.toml").write_bytes(b"[sim_core.sim]\ntests_failed_max = 2\n")
-    reset_cache()  # in real use the linked worktree is another process
 
     synth = block(listing_of(linked), "[synth_core.synth]")
     assert CLOCK_FALLBACK not in synth
     assert '"clk_i.fmax_mhz_min" =  # MHz, per-clock' in synth
     assert load_metrics_rules(linked).tables[0].bounds[0].value == 2
 
-    other = write_listing_project(tmp_path / "other")
-    (other / ".booley" / "metrics.toml").write_bytes(b"[sim_core.sim]\ntests_failed_max = 9\n")
     no_local = tmp_path / "no-local"
     git(repo, "worktree", "add", "-q", "-b", "no-local", str(no_local), head)
     shutil.rmtree(no_local / ".booley")
-    warm_legacy_booley_cache(other, monkeypatch, repo / ".booley")
+    monkeypatch.setenv("BOOLEY_DIR", str(repo / ".booley"))
     assert load_metrics_rules(no_local).tables[0].bounds[0].value == 0
     assert '"clk_i.fmax_mhz_min" =  # MHz, per-clock' in block(
         listing_of(no_local), "[synth_core.synth]"

@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.runtime.endpoint_execution import EndpointOutcome
 from tests.mcp_tools.reviewer_support import ScriptedAgent, install_agent, issue, run_review
 
@@ -29,7 +28,6 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     data.mkdir()
     (data / "booley.toml").write_text('[project]\nname="f45"\n', encoding="utf-8")
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     (tmp_path / "uart.core").write_text(
         "CAPI=2:\nname: ::f45:0\nfilesets:\n  rtl: {files: [rtl/uart.sv]}\n", encoding="utf-8"
     )

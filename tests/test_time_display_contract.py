@@ -122,8 +122,6 @@ def _protected_simulation_record(root, monkeypatch):
     monkeypatch.delenv("BOOLEY_MCP_MAX_STDOUT_BYTES", raising=False)
     monkeypatch.delenv("BOOLEY_MCP_MAX_STDERR_BYTES", raising=False)
     root.mkdir()
-    # monkeypatch restores the cache entry at teardown, so later tests do not see this root.
-    monkeypatch.setattr("booley.core.booley_dir._cache", None)
     monkeypatch.setenv("BOOLEY_DIR", str(root))
     from booley.flows.sim.record import SimulationRecordOutcomeView
 

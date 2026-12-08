@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core import booley_dir
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.booley_cli_support import record_dispatch, run_booley
 from tests.sandbox_venue_fake import place
@@ -28,7 +27,6 @@ def _project(root: Path, toml: str = JOBS) -> Path:
 def _run(root: Path, monkeypatch: pytest.MonkeyPatch, *argv: str) -> int | str | None:
     monkeypatch.chdir(root)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    booley_dir.reset_cache()
     return run_booley(monkeypatch, *argv)
 
 

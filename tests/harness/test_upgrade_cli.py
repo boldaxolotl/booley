@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import incontainer_register, upgrade_cli, upgrade_review
 from booley.runtime import sandbox_apply
 from booley.runtime.runtime_context import RuntimeLocation
@@ -197,19 +196,16 @@ def test_acknowledge_from_worktree_clears_main_review(
     changelog.write_text("# Changelog\n\n## 1.2.3 - 31 AUG 2026\n\n- Review.\n", encoding="utf-8")
     monkeypatch.setattr(upgrade_review, "changelog_path", lambda: changelog)
     assert upgrade_review.observe(common).condition is upgrade_review.ReviewCondition.PENDING
-    reset_cache()
     assert _upgrade(worktree, "acknowledge", "--expected-target", "1.2.3") == 0
 
-    reset_cache()
     assert incontainer_register.observe_upgrade(main) == "current"
     assert not (worktree / ".booley" / "runtime" / "upgrade_review.json").exists()
 
 
-def _seed_warm_cache_worktree(
+def _seed_linked_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path, Path]:
     import booley
-    from booley.core.booley_dir import resolve_booley_dir
     from booley.harness import doctor_deep
     from booley.runtime import resource_history
 
@@ -246,20 +242,15 @@ def _seed_warm_cache_worktree(
         ),
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    resolve_booley_dir(other)
     return common, worktree, other
 
 
-def test_harness_common_and_checkout_callers_ignore_warm_cache(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    request: pytest.FixtureRequest,
+def test_harness_common_and_checkout_callers_in_linked_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from booley.harness import doctor_deep, resources_cli, standalone_job
 
-    request.addfinalizer(reset_cache)
-    common, worktree, other = _seed_warm_cache_worktree(tmp_path, monkeypatch)
+    common, worktree, other = _seed_linked_worktree(tmp_path, monkeypatch)
 
     assert _upgrade(worktree, "status", "--json") == 0
     payload = json.loads(capsys.readouterr().out)

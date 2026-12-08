@@ -850,7 +850,7 @@ def test_retired_runtime_module_scanner_catches_seeded_imports(tmp_path: Path) -
         ),
         pytest.param(
             "booley_dir",
-            (("booley.core.booley_dir", ("contains", "runtime_dir", "checkout_runtime_dir")),),
+            (("booley.core.booley_dir", ("contains", "BooleyPaths")),),
             id="booley_dir",
         ),
         pytest.param(

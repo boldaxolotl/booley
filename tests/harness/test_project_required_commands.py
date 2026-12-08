@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.harness import booley as cli
 from booley.runtime.docs_links import SITE_URL
 from booley.runtime.runtime_context import RuntimeLocation
@@ -66,7 +65,6 @@ def _enter_empty_checkout(root, monkeypatch, *, git_checkout):
         (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
     for variable in ("BOOLEY_DIR", "RTL_PROJECT_ROOT", "BOOLEY_CONTAINER"):
         monkeypatch.delenv(variable, raising=False)
-    reset_cache()
 
 
 def test_required_commands_refuse_outside_project(tmp_path, monkeypatch, capsys):
@@ -112,7 +110,6 @@ def test_missing_project_with_real_parser(argv, monkeypatch, tmp_path, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     monkeypatch.setattr(sys, "argv", ["booley", *argv])
     assert cli.main() == 2
     assert "not a Booley Project" in capsys.readouterr().err
@@ -136,7 +133,9 @@ def test_init_accepts_uninitialized_folder(git_checkout, tmp_path, monkeypatch):
     assert roots == [tmp_path]
 
 
-@pytest.mark.parametrize("selection", ["explicit", "stale-env", "source-env", "warm-cache"])
+@pytest.mark.parametrize(
+    "selection", ["explicit", "stale-env", "source-env", "cwd-without-project"]
+)
 def test_invalid_project_selection_is_a_clean_cli_error(selection, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -151,11 +150,8 @@ def test_invalid_project_selection_is_a_clean_cli_error(selection, tmp_path, mon
     elif selection == "source-env":
         (target / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
         monkeypatch.setenv("BOOLEY_DIR", str(target / ".booley"))
-    reset_cache()
-    if selection == "warm-cache":
-        other = tmp_path / "other"
-        (other / ".booley").mkdir(parents=True)
-        resolve_booley_dir(other)
+    if selection == "cwd-without-project":
+        (tmp_path / "other" / ".booley").mkdir(parents=True)
         monkeypatch.chdir(target)
         # Private on purpose: prevent a base-red pass from running real Doctor probes.
         monkeypatch.setitem(cli._EARLY_COMMANDS, "doctor", lambda _args, _root: 0)
@@ -269,7 +265,6 @@ def cli_project(tmp_path, monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
     monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", lambda: False)
-    reset_cache()
     return project
 
 
@@ -311,7 +306,6 @@ def test_session_without_owner_requires_project_root(tmp_path, monkeypatch, caps
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    reset_cache()
     monkeypatch.setattr(sys, "argv", ["booley", "session", "status"])
     result = cli.main()
     text = capsys.readouterr().err
@@ -344,7 +338,6 @@ def test_linked_worktree_names_its_project_root(placement, command, tmp_path, mo
             return exists(path, **kwargs)
 
         monkeypatch.setattr(Path, "exists", denied)
-    reset_cache()
     monkeypatch.setattr(sys, "argv", ["booley", command])
     # Private on purpose: the real commands need a full Project; only the precondition is tested.
     monkeypatch.setitem(cli._EARLY_COMMANDS, command, lambda _args, _root: 0)

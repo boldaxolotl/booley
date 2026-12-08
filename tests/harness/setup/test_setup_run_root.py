@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness.setup import cleanup_cli
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
 from tests.conftest import symlink_or_skip
@@ -122,7 +121,6 @@ def test_symlinked_booley_directory_is_refused(tmp_path, capsys, monkeypatch, op
     booley_dir = project / ".booley"
     symlink_or_skip(booley_dir, store, target_is_directory=True)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
 
     code, out = _cli(project, capsys, operation, "--run-id", "r1")
 

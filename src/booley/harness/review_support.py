@@ -150,9 +150,7 @@ def load_live_settings(project_root: Path) -> None:
 def exported_commit(
     project_root: Path, commit: str, main: Path, run_id: str
 ) -> Iterator[tuple[Path, CommitExport]]:
-    """A clean, prepared export of *commit*; it and the cached Booley Directory go on exit."""
-    from booley.core.booley_dir import reset_cache
-
+    """A clean, prepared export of *commit*; it goes on exit."""
     scratch = Path(tempfile.mkdtemp(prefix="booley-review-"))
     try:
         checkout = scratch / "checkout"
@@ -163,7 +161,6 @@ def exported_commit(
         _prepare_checkout(checkout, main, run_id)
         yield checkout, export
     finally:
-        reset_cache()  # it names the export, which is deleted next
         shutil.rmtree(scratch, ignore_errors=True)
 
 

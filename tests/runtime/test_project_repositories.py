@@ -58,14 +58,12 @@ def test_inspect_symbolic_branch(
 def test_project_topology_classifies_real_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    from booley.core.booley_dir import reset_cache
     from booley.runtime.project_repositories import project_topology
 
     outer = _repository(tmp_path)
     ambient = tmp_path / "empty-project"
     ambient.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(ambient))
-    reset_cache()
     project = outer / ".booley"
     if kind != "absent":
         project.mkdir()
