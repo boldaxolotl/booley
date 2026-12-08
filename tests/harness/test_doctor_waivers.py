@@ -132,9 +132,9 @@ def test_reporter_dedupes_by_check_subject_and_key(capsys):
     )
 
 
-def test_doctor_subject_waiver_keeps_the_sibling_warning(tmp_path, monkeypatch, capsys):
+def test_doctor_subject_waiver_renders_the_waived_warning(tmp_path, monkeypatch, capsys):
     booley_dir = write_project(tmp_path)
-    # Stealth requires both entries in the exclude file, so each subject yields its own finding.
+    # Stealth requires `.booley` in the exclude file.
     with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
         stream.write("\n[stealth]\nenabled = true\n")
     (tmp_path / ".git" / "info" / "exclude").write_bytes(b"")
@@ -158,9 +158,8 @@ permanent = true
         for f in result.findings
         if f.check_id == "project.git-excludes-missing"
     }
-    assert excludes == {".devcontainer": Severity.WARN, ".booley": Severity.WAIVED}
+    assert excludes == {".booley": Severity.WAIVED}
     output = colors.strip_ansi(capsys.readouterr().out)
-    assert "  !  git info/exclude missing Booley entry: .devcontainer" in output
     assert "  ~  git info/exclude missing Booley entry: .booley" in output
     assert "project.git-excludes-missing:.booley" in output
     assert "→ reason: The project hides .booley another way." in output

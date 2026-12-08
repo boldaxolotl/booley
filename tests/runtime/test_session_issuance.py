@@ -30,7 +30,6 @@ from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.session_issuance_support import (
     PREVIOUS_EDITOR_KEYS,
-    RELEASE_051_EDITOR_KEYS,
     SANDBOX_IMAGE_ID,
     install_trusted_validator,
     issue_project,
@@ -563,11 +562,12 @@ def _move_stamp_to_legacy_location(project: Path) -> None:
 def _issue_with_retired_mcp_variable(project: Path) -> None:
     """Re-issue the Sandbox as a Booley that set only the retired MCP variable (issue 4547)."""
 
-    def retire(spec: dict) -> None:
-        spec["remoteEnv"].pop("BOOLEY_MCP_DEVELOPER_AGENT", None)
-        spec["remoteEnv"]["BOOLEY_MCP_MODE"] = "interactive"
+    def retire(document: dict) -> None:
+        env = document["sandbox_spec"]["env"]
+        env.pop("BOOLEY_MCP_DEVELOPER_AGENT", None)
+        env["BOOLEY_MCP_MODE"] = "interactive"
 
-    reseal(project, retire)
+    _reseal_v6_stamp(project, retire)
 
 
 def _issue_with_editor_keys(editor_keys: dict):
@@ -610,20 +610,8 @@ def _issue_with_editor_keys(editor_keys: dict):
         pytest.param(
             _issue_with_retired_mcp_variable,
             "booley session refresh",
-            "BOOLEY_MCP_DEVELOPER_AGENT",
+            "environment has drifted",
             id="retired-mcp-variable",
-        ),
-        pytest.param(
-            _issue_with_editor_keys(PREVIOUS_EDITOR_KEYS),
-            "booley session refresh",
-            "postAttachCommand",
-            id="pre-change-spec",
-        ),
-        pytest.param(
-            _issue_with_editor_keys(RELEASE_051_EDITOR_KEYS),
-            "booley session refresh",
-            "postAttachCommand",
-            id="release-0.5.1-spec",
         ),
         pytest.param(
             "pruned-image", "booley session refresh", "missing from Docker", id="pruned-image"
@@ -2412,11 +2400,12 @@ def test_current_spec_follows_each_source(
 ) -> None:
     """Refresh builds from these sources, so one the builder ignores keeps a stale Sandbox."""
     project = issuable_project
-    before = init_cmd.current_interactive_spec(project, "sha256:image")
+    request = runtime_spec.IssuanceRequest(project, "sha256:image")
+    before = runtime_spec.preview_issuance(request).spec
 
     _change_source(setting, project, init_host, tmp_path, monkeypatch)
 
-    after = init_cmd.current_interactive_spec(project, "sha256:image")
+    after = runtime_spec.preview_issuance(request).spec
     assert (after != before) == (setting != "unchanged")
 
 
@@ -2507,7 +2496,7 @@ def test_refresh_sees_relay_drift_behind_an_unchanged_spec(
 
     docker.images[flexnet_docker.RELAY_IMAGE] = "sha256:" + "e" * 64
 
-    issued_spec = json.loads(dc.devcontainer_path(project).read_text(encoding="utf-8"))
+    issued_spec = sandbox_spec.comparable(runtime_spec.load_issued_record(project).spec)
     assert init_cmd.current_interactive_spec(project, "sha256:image") == issued_spec
     refreshed = _HeldImages("sha256:image")
     refreshed.prepare_spec(project, refreshed.image)

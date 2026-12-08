@@ -127,7 +127,10 @@ def _local_config(root: Path, key: str) -> str:
 
 
 def test_sandbox_init_sets_up_a_fresh_project(
-    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert not (project / "AGENTS.md").exists()
     assert not (project / ".vscode").exists()
@@ -143,6 +146,8 @@ def test_sandbox_init_sets_up_a_fresh_project(
     assert _local_config(project, "worktree.useRelativePaths") in {"true", "false"}
     assert _git(project, "status", "--porcelain") == ""
     assert _git(booley_dir, "status", "--porcelain") == ""
+    for name in HOST_PRIVATE_ENVIRONMENT:
+        assert not (tmp_path / "absent" / name).exists()
 
 
 def test_second_sandbox_init_changes_nothing(
