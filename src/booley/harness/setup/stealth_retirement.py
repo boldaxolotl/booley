@@ -1,7 +1,4 @@
-"""Report what Stealth Mode and its Project Git hooks left in a Project.
-
-Read-only: ``booley doctor`` renders these findings, and nothing here changes the Project.
-"""
+"""Read-only report of what Stealth Mode and its Project Git hooks left in a Project."""
 
 from __future__ import annotations
 
