@@ -349,20 +349,25 @@ def test_invalid_mask_paths_reported_and_ignored(project: Path, capsys) -> None:
 
 
 @pytest.mark.parametrize("check_only", [False, True])
-def test_refuses_tracked_devcontainer(project: Path, check_only: bool) -> None:
+def test_tracked_devcontainer_is_issued(project: Path, check_only: bool) -> None:
     (project / ".devcontainer").mkdir()
-    (project / ".devcontainer" / "devcontainer.json").write_text("{}", encoding="utf-8")
+    (project / ".devcontainer" / "devcontainer.json").write_bytes(b"{}\n")
     git(project, "add", ".devcontainer")
 
-    assert _sandbox(project, check_only=check_only).status == "err"
+    result = _sandbox(project, check_only=check_only)
+
+    assert result.status == ("warn" if check_only else "ok")
+    assert (project / ".devcontainer" / "devcontainer.json").read_bytes() == b"{}\n"
 
 
 def _remove_spec(project: Path, _docker: FakeDocker) -> None:
-    devcontainer.devcontainer_path(project).unlink()
+    devcontainer.devcontainer_path(project).unlink(missing_ok=True)
 
 
 def _stale_spec(project: Path, _docker: FakeDocker) -> None:
-    devcontainer.devcontainer_path(project).write_bytes(b"{}\n")
+    path = devcontainer.devcontainer_path(project)
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"{}\n")
 
 
 def _drop_exclusion(project: Path, _docker: FakeDocker) -> None:
@@ -399,8 +404,8 @@ def _mutations(calls: list[list[str]]) -> list[list[str]]:
         (True, None, False, "current", "current"),
         (True, None, True, "current", "current"),
         (False, None, True, "warn", "specification/issuance"),
-        (True, _remove_spec, True, "warn", "specification/issuance"),
-        (True, _stale_spec, True, "warn", "specification/issuance"),
+        (True, _remove_spec, True, "current", "current"),
+        (True, _stale_spec, True, "current", "current"),
         (True, _drop_exclusion, True, "warn", "Git exclusions"),
         (True, _stopped_runtime, True, "warn", "stopped Sandbox resources"),
         (True, _orphaned_relay, True, "warn", "orphaned license relay"),

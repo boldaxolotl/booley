@@ -849,24 +849,31 @@ def test_real_revoke_reports_withdrawal_at_enter_and_cli(
     assert docker.calls == []
 
 
-@pytest.mark.parametrize("case", ["accept", "other-spec", "missing"])
+_HAND_WRITTEN_SPEC = b'{"name": "codespaces"}\n'
+
+
+def _write_hand_written_devcontainer(project: Path) -> Path:
+    path = dc.devcontainer_path(project)
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(_HAND_WRITTEN_SPEC)
+    return path
+
+
+@pytest.mark.parametrize("case", ["accept", "other-spec", "hand-written"])
 def test_preview_judges_the_issued_spec(issued, case: str) -> None:
-    project, _spec, path, stamp = issued
+    project, stamp = issued[0], issued[-1]
     if case == "other-spec":
         _set_toml(project, '[sandbox]\nmask_paths = ["x"]\n')
-    elif case == "missing":
-        path.unlink()
+    elif case == "hand-written":
+        _write_hand_written_devcontainer(project)
 
     preview = runtime_spec.preview_issuance(runtime_spec.IssuanceRequest(project, None))
 
-    if case == "accept":
-        assert preview.issued == stamp
-    else:
+    if case == "other-spec":
         assert preview.issued is None
-        assert (
-            "missing" if case == "missing" else "differs from the prepared"
-        ) in preview.mismatch
-    assert path.exists() is (case != "missing")
+        assert "differs from" in preview.mismatch
+    else:
+        assert preview.issued == stamp
 
 
 def test_recovery_snapshot_uses_sealed_issuance_without_current_authority(
@@ -2791,16 +2798,23 @@ def test_validate_refuses_a_t3_code_policy_changed_since_issuance(issued, monkey
         runtime_spec.validate(project, issued_spec, path)
 
 
-def test_validate_refuses_a_devcontainer_folder_tracked_by_git(issued, monkeypatch) -> None:
+def test_a_tracked_devcontainer_is_issued_and_admitted(
+    issuable_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     assert _HOST_GIT is not None, "real Git is required to track the folder"
-    project, spec, path, _stamp = issued
+    project = issuable_project
+    path = _write_hand_written_devcontainer(project)
     run_bounded_child([_HOST_GIT, "-C", str(project), "init", "-q"], check=True)
-    run_bounded_child(
-        [_HOST_GIT, "-C", str(project), "add", "-f", ".devcontainer/devcontainer.json"], check=True
-    )
+    run_bounded_child([_HOST_GIT, "-C", str(project), "add", "-f", str(path)], check=True)
     monkeypatch.setenv("PATH", os.pathsep.join((os.environ["PATH"], str(Path(_HOST_GIT).parent))))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="tracked by git"):
-        runtime_spec.validate(project, spec, path)
+    request = runtime_spec.IssuanceRequest(project, None)
+
+    preview = runtime_spec.preview_issuance(request)
+    stamp = runtime_spec.issue(request, expected=preview).issuance
+
+    assert path.read_bytes() == _HAND_WRITTEN_SPEC
+    assert runtime_spec.validate_issued(project).issuance == stamp
+    assert runtime_spec.validate(project, preview.spec) == stamp
 
 
 _GATEWAY_TOML = (
@@ -3219,32 +3233,47 @@ def test_unset_to_explicit_subscription_reissue_keeps_the_login_volume(issued, m
     runtime_spec.validate(project, subscription_spec, path)
 
 
-def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch):
+def _issued_claude_volume(project: Path) -> str:
+    mount = runtime_spec.load_issued_record(project).spec.volume_mounts[0]
+    return f"source={mount.source},target={mount.target},type=volume"
+
+
+def _record_v5_issuance(project: Path, volume: str) -> Path:
+    """Leave *project* as a v5 Booley did: a spec file mounting *volume* and its digest."""
+    request = runtime_spec.IssuanceRequest(project, None, agent_app="claude")
+    preview = runtime_spec.preview_issuance(request)
+    runtime_spec.issue(request)
+    spec = json.loads(json.dumps(preview.spec))
+    spec["mounts"][spec["mounts"].index(_claude_volume(spec))] = volume
+    path = dc.write_devcontainer(project, spec)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def to_v5(document: dict) -> None:
+        document["version"] = 5
+        document["file_sha256"] = digest
+        document.pop("sandbox_spec")
+
+    rewrite_stamp(project, to_v5)
+    return path
+
+
+@pytest.mark.parametrize("edited", [False, True], ids=["v5-spec", "v5-spec-edited"])
+def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch, edited: bool):
     project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)
     project_id = dc.canonical_project_id(project)
     legacy = dc.state_volume_mount("claude", project_id, "subscription", legacy=True)
-    issue_project(project, agent_app="claude")
+    path = _record_v5_issuance(project, legacy)
+    expected = legacy
+    if edited:
+        # Bytes the v5 record does not vouch for are no evidence: the shared volume.
+        path.write_bytes(path.read_bytes() + b"\n")
+        expected = dc.state_volume_mount("claude", project_id, "subscription")
 
-    # A spec issued before the volume was shared mounts the ``-subscription`` volume.
-    def mount(volume: str) -> Callable[[dict], None]:
-        def swap(spec: dict) -> None:
-            spec["mounts"][spec["mounts"].index(_claude_volume(spec))] = volume
-
-        return swap
-
-    legacy_spec, path = reseal(project, mount(legacy))
-    runtime_spec.validate(project, legacy_spec, path)
-
-    for _refresh in range(2):  # the kept volume survives every later refresh
-        spec = _multi_cli_project(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)[1]
-        assert _claude_volume(spec) == legacy
-        refreshed, path, _ = issue_project(project, agent_app="claude")
-        runtime_spec.validate(project, refreshed, path)
-
-    foreign = legacy.replace(project_id, "foreign-project-id")
-    foreign_spec, path = reseal(project, mount(foreign))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical Project"):
-        runtime_spec.validate(project, foreign_spec, path)
+    for _refresh in range(2):  # the v5-to-v6 re-issue, then one from the v6 record
+        runtime_spec.issue(runtime_spec.IssuanceRequest(project, None, agent_app="claude"))
+        assert _issued_claude_volume(project) == expected
+        runtime_spec.validate_issued(project)
+        path.unlink(missing_ok=True)
 
     # Moving the CLI off ``subscription`` takes the policy's own volume.
     spec = _multi_cli_project(issued, monkeypatch, _CLAUDE_API_KEY)[1]
@@ -3344,15 +3373,17 @@ def test_issue_writes_identical_bytes_and_stamp_for_the_same_inputs(
     preview = runtime_spec.preview_issuance(ask)
     first = runtime_spec.issue(ask)
     assert preview.digest == first.issuance.spec_sha256
-    document = dc.devcontainer_path(project)
-    # What the preview shows is what `issue` writes.
-    assert dc.render_devcontainer_json(preview.spec).encode("utf-8") == document.read_bytes()
-    old_bytes = (document.read_bytes(), runtime_spec.stamp_path(project).read_bytes())
-    document.unlink()
+    assert not (project / ".devcontainer").exists()
+    stamp = runtime_spec.stamp_path(project)
+    record = json.loads(stamp.read_text(encoding="utf-8"))
+    assert not {"validator_sha256", "file_sha256"} & record.keys()
+    targets = {mount["target"] for mount in record["sandbox_spec"]["bind_mounts"]}
+    assert "/work/.devcontainer" not in targets
+    old_bytes = stamp.read_bytes()
     runtime_spec.invalidate_project(str(project.resolve()))
     outcome = runtime_spec.issue(ask)
 
-    assert (document.read_bytes(), runtime_spec.stamp_path(project).read_bytes()) == old_bytes
+    assert stamp.read_bytes() == old_bytes
     assert outcome.issuance == first.issuance
 
 
