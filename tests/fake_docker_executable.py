@@ -127,6 +127,9 @@ def _container_answers(name: str, value: Any, template: str | None) -> dict[str 
     answers |= {"{{.Image}}": image, "{{json .Image}}": json.dumps(image)}
     answers["{{.State.Running}}"] = json.dumps(document["State"]["Running"])
     answers["{{json .Config.Labels}}"] = labels
+    answers["{{json .NetworkSettings.Networks}}"] = json.dumps(
+        document["NetworkSettings"]["Networks"]
+    )
     return answers | _label_answer(document["Config"], template)
 
 
@@ -271,6 +274,7 @@ _RUN_FLAGS = {
     "--detach",
     "--rm",
     "--init",
+    "--read-only",
     "-i",
     "-t",
     "--privileged",
@@ -421,8 +425,14 @@ def _network_command(state: _State, args: list[str]) -> _Result:
         state["containers"][args[-1]] = container
     else:
         record = _network(networks[name])
-        if "{{.Internal}}" in args:
-            return 0, json.dumps(record.get("Internal", False)) + "\n", ""
+        fields = {
+            "{{.Internal}}": record.get("Internal", False),
+            "{{json .Labels}}": record.get("Labels", {}),
+            "{{json .Options}}": record.get("Options", {}),
+        }
+        for template, value in fields.items():
+            if template in args:
+                return 0, json.dumps(value) + "\n", ""
         attached = {
             f"id-{n}": {"Name": n}
             for n, value in state["containers"].items()
@@ -561,6 +571,7 @@ _VERBS = {
     ("image", "ls"): _list_images,
     ("container", "ls"): _list_named,
     ("container", "create"): _create_container,
+    ("container", "run"): lambda state, args: _run(state, args[1:]),
     ("container", "cp"): _copy_out,
     ("container", "rm"): _remove_container,
     ("volume", "ls"): _list_named,

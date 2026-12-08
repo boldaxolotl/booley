@@ -17,15 +17,14 @@ from booley.eda.provisioning.licensing.flexnet_docker import RelayDockerError
 from booley.runtime import host_docker as idk
 from booley.runtime.images import DockerCapacityError
 from booley.runtime.lifecycle_lock import host_lifecycle_lock
+from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
-    _session_ops,
     issuance_invalidation,
     license_relay,
     sandbox_up,
     session_argv,
     session_issuance,
 )
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import session_runtime as sr
 
 _T = TypeVar("_T")
@@ -149,28 +148,23 @@ def _start_state(project: Path) -> str:
 def _verified_headless_container(workspace: Path, image: RefreshImage) -> str | None:
     """Return the running canonical Sandbox's ID when it already matches *image*; else None.
 
-    Read-only. It compares the container with the issued spec. A credential or gateway
-    variable the calling shell does not export is skipped (the container holds its own);
-    an exported one must match, as for ``session up``. A licensed Sandbox also needs its
-    relay running as issued.
+    Read-only. It compares the container with the issued PrivateStore SandboxSpec.
+    Forwarded gateway variables must be exported and match (fail closed); optional
+    credentials are checked when exported. A licensed Sandbox also needs its relay
+    running as issued.
     """
     from booley.runtime.session import session_issuance as runtime_spec
 
     try:
-        spec = _session_ops.load_spec(workspace)
-        issuance = runtime_spec.validate(workspace, spec, dc.devcontainer_path(workspace))
-        profile = sr.requested_issued_license(workspace, issuance)
+        issued = runtime_spec.validate_issued(workspace)
+        profile = sr.requested_issued_license(workspace, issued.issuance)
     except runtime_spec.RuntimeSpecError:
         return None
     selected = sr.resolve_running_sandbox(workspace)
     if selected is None or selected.name != dc.session_container_name(workspace):
         return None
     if not sr.container_matches_issuance(
-        selected.container_id,
-        issuance,
-        spec=spec,
-        workspace=workspace,
-        expected_id=selected.container_id,
+        selected.container_id, issued.issuance, spec=issued.spec, expected_id=selected.container_id
     ):
         return None
     try:
@@ -179,8 +173,8 @@ def _verified_headless_container(workspace: Path, image: RefreshImage) -> str | 
                 license_relay.resources(workspace),
                 selected.name,
                 profile,
-                runtime_spec.labels(issuance),
-                issuance.relay_image_id or "",
+                runtime_spec.labels(issued.issuance),
+                issued.issuance.relay_image_id or "",
             )
         sr.verify_refreshed_session(
             workspace,
@@ -212,7 +206,7 @@ def _check_refresh_start(workspace: Path) -> sandbox_up.UpRequest:
     """Prove the reissued spec can start a Sandbox here, before the old one is removed."""
     request = sandbox_up.prepare_up_request(workspace)
     # Built and discarded: it checks the gateway export and credential policy with no Docker call.
-    session_argv.docker_run_argv(request.spec, workspace, request.name)
+    session_argv.docker_run_argv_from_spec(request.spec, request.name)
     return request
 
 
