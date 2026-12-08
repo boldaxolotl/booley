@@ -19,12 +19,11 @@ MAX_MANIFEST_BYTES = 16 * 1024 * 1024
 
 @dataclass(frozen=True)
 class CoveragePointStoreReference:
-    """The point-store identity the writer recorded; readers do not re-check it."""
+    """The authenticated SQLite point-store identity recorded in ``coverage.json`` (ADR 0103)."""
 
     path: str
     sha256: str
     bytes: int
-    uncompressed_bytes: int
     point_count: int
 
 

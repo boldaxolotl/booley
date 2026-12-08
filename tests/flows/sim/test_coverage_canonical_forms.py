@@ -131,22 +131,6 @@ def _publish(tmp_path: Path):
     return publish_coverage_record(tmp_path / "record", coverage_record)
 
 
-def test_point_store_lines_golden(tmp_path: Path) -> None:
-    import gzip
-
-    from booley.flows.sim.coverage_record_store import _publish_legacy_gzip_record
-
-    coverage_record = decode_document(
-        _coverage_record_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
-    )
-    paths = _publish_legacy_gzip_record(tmp_path / "legacy", coverage_record)
-    lines = gzip.decompress(paths.points.read_bytes())
-
-    assert "zähler".encode() in lines
-    assert lines.endswith(b"\n")
-    assert _sha256_hex(lines) == "00b20bb72d9afbbe2895a1c27e6afd66f4996c0674b228916b12249f736376e9"
-
-
 def test_manifest_golden(tmp_path: Path) -> None:
     paths = _publish(tmp_path)
     raw = paths.coverage_record.read_bytes()

@@ -1,7 +1,10 @@
 """Bounded model-facing views over one fully validated Coverage Record."""
 
+import itertools
 import json
+from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from typing import get_type_hints
 
 import pytest
@@ -24,13 +27,49 @@ from booley.flows.sim.coverage_point_query import (
     CoveragePointQueryError,
     CoverageSourceView,
     IndexedCoveragePoint,
-    coverage_point_query_from_record,
     open_coverage_point_query,
 )
-from booley.flows.sim.coverage_record import DurableTargetIdentity
+from booley.flows.sim.coverage_record import (
+    CoverageCapability,
+    DurableTargetIdentity,
+    encode_coverage_point,
+    encode_coverage_point_id,
+)
+from booley.flows.sim.coverage_record_store import publish_coverage_record
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.test_coverage_record import _valid_document
 from tests.mcp_tools.test_coverage_analyst import LINE_10_SHA256, TEN_LINE_RTL, source_project
+
+_EVIDENCE_SEQ = itertools.count(1)
+
+
+def _with_valid_id(point):
+    identity_doc = encode_coverage_point(point)["identity"]
+    assert isinstance(identity_doc, dict)
+    return replace(point, id=encode_coverage_point_id(identity_doc))
+
+
+def _variant_point(point, suffix: str, **updates):
+    collector = {
+        **point.identity.collector,
+        "native_key": f"{point.identity.collector['native_key']}-{suffix}",
+    }
+    identity = replace(point.identity, collector=freeze_coverage_mapping(collector))
+    return _with_valid_id(replace(point, identity=identity, **updates))
+
+
+@contextmanager
+def _open_query(tmp_path: Path, coverage_record):
+    paths = publish_coverage_record(tmp_path / f"ev_{next(_EVIDENCE_SEQ)}", coverage_record)
+    with open_coverage_sqlite_query(paths.coverage_record) as query:
+        yield query
+
+
+@contextmanager
+def _open_session(tmp_path: Path, coverage_record, sources=None, **kwargs):
+    with _open_query(tmp_path, coverage_record) as query:
+        yield CoverageEvidenceSession(query, sources, **kwargs)
 
 
 def _coverage_record_with_waiver():
@@ -55,11 +94,10 @@ def _coverage_record_with_waiver():
     return decode_document(document, DurableTargetIdentity(document["target"]["identity"]))
 
 
-def test_points_view_keeps_complete_approved_waiver_disposition():
+def test_points_view_keeps_complete_approved_waiver_disposition(tmp_path):
     coverage_record = _coverage_record_with_waiver()
-    session = CoverageEvidenceSession(coverage_record, None)
-
-    result = session.query({"view": "points", "disposition": "waived"})
+    with _open_session(tmp_path, coverage_record, None) as session:
+        result = session.query({"view": "points", "disposition": "waived"})
 
     assert result["matched_points"] == 1
     disposition = result["points"][0]["disposition"]
@@ -69,63 +107,59 @@ def test_points_view_keeps_complete_approved_waiver_disposition():
     assert disposition["provenance"]["justification"] == "Reset prevents this state"
 
 
-def test_overview_counts_waivers_without_expanding_every_point():
-    session = CoverageEvidenceSession(_coverage_record_with_waiver(), None)
-
-    result = session.query({"view": "overview"})
+def test_overview_counts_waivers_without_expanding_every_point(tmp_path):
+    with _open_session(tmp_path, _coverage_record_with_waiver(), None) as session:
+        result = session.query({"view": "overview"})
 
     assert result["point_counts"] == {"waived": 1}
     assert result["uncovered_eligible_by_metric"] == {}
     assert result["tests"]["runs"][0]["simulation_verdict"] == "pass"
 
 
-def test_verbose_overview_falls_back_to_bounded_rollups():
+def test_verbose_overview_falls_back_to_bounded_rollups(tmp_path):
     document = _valid_document()
     document["collection"]["diagnostics"] = ["x" * 100_000]
     coverage_record = decode_document(
         document, DurableTargetIdentity(document["target"]["identity"])
     )
 
-    result = CoverageEvidenceSession(coverage_record, None).query({"view": "overview"})
+    with _open_session(tmp_path, coverage_record, None) as session:
+        result = session.query({"view": "overview"})
 
     assert result["overview_truncated"] is True
     assert result["rollups"][0]["total_points"] == 1
     assert len(json.dumps(result).encode()) <= MAX_RESPONSE_BYTES
 
 
-def test_points_filter_and_cursor_are_deterministic():
+def test_points_filter_and_cursor_are_deterministic(tmp_path):
     coverage_record = _coverage_record_with_waiver()
-    session = CoverageEvidenceSession(coverage_record, None)
-
-    first = session.query({"view": "points", "disposition": "waived", "limit": 1})
-    repeated = CoverageEvidenceSession(coverage_record, None).query(
-        {"view": "points", "disposition": "waived", "limit": 1}
-    )
+    with _open_session(tmp_path, coverage_record, None) as session:
+        first = session.query({"view": "points", "disposition": "waived", "limit": 1})
+    with _open_session(tmp_path, coverage_record, None) as session:
+        repeated = session.query({"view": "points", "disposition": "waived", "limit": 1})
 
     assert first == repeated
     assert first["next_cursor"] is None
 
 
-def test_model_facing_points_use_stable_short_references_and_audit_exact_ids():
+def test_model_facing_points_use_stable_short_references_and_audit_exact_ids(tmp_path):
     coverage_record = _coverage_record_with_waiver()
     point = coverage_record.points[0]
-    session = CoverageEvidenceSession(coverage_record, None)
+    with _open_session(tmp_path, coverage_record, None) as session:
+        first = session.query({"view": "points", "disposition": "waived"})
+        repeated = session.query({"view": "points", "disposition": "waived"})
 
-    first = session.query({"view": "points", "disposition": "waived"})
-    repeated = session.query({"view": "points", "disposition": "waived"})
-
-    assert first["points"][0]["point_ref"] == "point:1"
-    assert "id" not in first["points"][0]
-    assert repeated["points"][0]["point_ref"] == "point:1"
-    assert session.analysis_scope()["point_references"] == {"point:1": point.id}
+        assert first["points"][0]["point_ref"] == "point:1"
+        assert "id" not in first["points"][0]
+        assert repeated["points"][0]["point_ref"] == "point:1"
+        assert session.analysis_scope()["point_references"] == {"point:1": point.id}
 
 
-def test_complete_evidence_audit_is_validated_into_public_and_private_parts():
+def test_complete_evidence_audit_is_validated_into_public_and_private_parts(tmp_path):
     coverage_record = _coverage_record_with_waiver()
-    session = CoverageEvidenceSession(coverage_record, None)
-    session.query({"view": "points", "disposition": "waived"})
-
-    audit = decode_coverage_evidence_audit(session.analysis_scope())
+    with _open_session(tmp_path, coverage_record, None) as session:
+        session.query({"view": "points", "disposition": "waived"})
+        audit = decode_coverage_evidence_audit(session.analysis_scope())
 
     assert audit.analysis_scope["point_ids"] == (coverage_record.points[0].id,)
     assert audit.point_references == {"point:1": coverage_record.points[0].id}
@@ -136,29 +170,28 @@ def test_complete_evidence_audit_is_validated_into_public_and_private_parts():
     ("field", "invalid"),
     [("total_points", True), ("budget_exhausted", "false"), ("queries", [{}]), ("point_ids", [7])],
 )
-def test_evidence_audit_rejects_invalid_persisted_fields(field, invalid):
-    session = CoverageEvidenceSession(_coverage_record_with_waiver(), None)
-    session.query({"view": "points", "disposition": "waived"})
-    audit = session.analysis_scope()
+def test_evidence_audit_rejects_invalid_persisted_fields(tmp_path, field, invalid):
+    with _open_session(tmp_path, _coverage_record_with_waiver(), None) as session:
+        session.query({"view": "points", "disposition": "waived"})
+        audit = session.analysis_scope()
     audit[field] = invalid
 
     with pytest.raises(BoundaryError):
         decode_coverage_evidence_audit(audit)
 
 
-def test_rejected_delivery_does_not_authorize_point_reference():
+def test_rejected_delivery_does_not_authorize_point_reference(tmp_path):
     coverage_record = _coverage_record_with_waiver()
-    session = CoverageEvidenceSession(coverage_record, None, total_budget_bytes=1)
+    with _open_session(tmp_path, coverage_record, None, total_budget_bytes=1) as session:
+        result = session.query({"view": "points", "disposition": "waived"})
 
-    result = session.query({"view": "points", "disposition": "waived"})
-
-    assert result["error"] == "evidence_budget_exhausted"
-    assert session.analysis_scope()["point_references"] == {}
-    with pytest.raises(ValueError, match="Unknown Coverage Point reference"):
-        session.query({"view": "points", "point_refs": ["point:1"]})
+        assert result["error"] == "evidence_budget_exhausted"
+        assert session.analysis_scope()["point_references"] == {}
+        with pytest.raises(ValueError, match="Unknown Coverage Point reference"):
+            session.query({"view": "points", "point_refs": ["point:1"]})
 
 
-def test_oversized_response_does_not_authorize_point_reference():
+def test_oversized_response_does_not_authorize_point_reference(tmp_path):
     coverage_record = _coverage_record_with_waiver()
     point = coverage_record.points[0]
     identity = replace(
@@ -167,28 +200,25 @@ def test_oversized_response_does_not_authorize_point_reference():
             {"record_type": "line", "native_key": "x" * (MAX_RESPONSE_BYTES + 1)}
         ),
     )
-    session = CoverageEvidenceSession(
-        replace(coverage_record, points=(replace(point, identity=identity),)), None
+    oversized = replace(
+        coverage_record, points=(_with_valid_id(replace(point, identity=identity)),)
     )
+    with _open_session(tmp_path, oversized, None) as session:
+        with pytest.raises(ValueError, match="exceeds the response limit"):
+            session.query({"view": "points", "limit": 1})
 
-    with pytest.raises(ValueError, match="exceeds the response limit"):
-        session.query({"view": "points", "limit": 1})
-
-    assert session.analysis_scope()["point_references"] == {}
+        assert session.analysis_scope()["point_references"] == {}
 
 
-def test_points_cursor_advances_within_the_same_filtered_query():
+def test_points_cursor_advances_within_the_same_filtered_query(tmp_path):
     coverage_record = _coverage_record_with_waiver()
     point = coverage_record.points[0]
-    coverage_record = replace(
-        coverage_record, points=(point, replace(point, id=f"{point.id}-second"))
-    )
-    session = CoverageEvidenceSession(coverage_record, None)
-
-    first = session.query({"view": "points", "disposition": "waived", "limit": 1})
-    second = session.query(
-        {"view": "points", "disposition": "waived", "limit": 1, "cursor": first["next_cursor"]}
-    )
+    coverage_record = replace(coverage_record, points=(point, _variant_point(point, "second")))
+    with _open_session(tmp_path, coverage_record, None) as session:
+        first = session.query({"view": "points", "disposition": "waived", "limit": 1})
+        second = session.query(
+            {"view": "points", "disposition": "waived", "limit": 1, "cursor": first["next_cursor"]}
+        )
 
     assert first["points"][0]["point_ref"] != second["points"][0]["point_ref"]
     assert "id" not in first["points"][0]
@@ -196,41 +226,30 @@ def test_points_cursor_advances_within_the_same_filtered_query():
     assert second["next_cursor"] is None
 
 
-def test_points_cursor_cannot_be_reused_with_different_filters():
+def test_points_cursor_cannot_be_reused_with_different_filters(tmp_path):
     coverage_record = _coverage_record_with_waiver()
     point = coverage_record.points[0]
-    coverage_record = replace(
-        coverage_record, points=(point, replace(point, id=f"{point.id}-second"))
-    )
-    session = CoverageEvidenceSession(coverage_record, None)
-    first = session.query({"view": "points", "disposition": "waived", "limit": 1})
+    coverage_record = replace(coverage_record, points=(point, _variant_point(point, "second")))
+    with _open_session(tmp_path, coverage_record, None) as session:
+        first = session.query({"view": "points", "disposition": "waived", "limit": 1})
 
-    with pytest.raises(ValueError, match="does not match this query"):
-        session.query(
-            {
-                "view": "points",
-                "disposition": "eligible",
-                "limit": 1,
-                "cursor": first["next_cursor"],
-            }
-        )
+        with pytest.raises(ValueError, match="does not match this query"):
+            session.query(
+                {
+                    "view": "points",
+                    "disposition": "eligible",
+                    "limit": 1,
+                    "cursor": first["next_cursor"],
+                }
+            )
 
 
-def test_points_encode_only_returned_pages_and_reuse_filtered_selection(monkeypatch):
+def test_points_encode_only_returned_pages(tmp_path, monkeypatch):
     from booley.flows.sim import coverage_evidence
-    from tests.flows.sim.test_coverage_point_query import _CountingHits
 
     coverage_record = _coverage_record_with_waiver()
     point = coverage_record.points[0]
-    first_hits = _CountingHits({})
-    second_hits = _CountingHits({})
-    coverage_record = replace(
-        coverage_record,
-        points=(
-            replace(point, hits_by_run=first_hits),
-            replace(point, id=f"{point.id}-second", hits_by_run=second_hits),
-        ),
-    )
+    coverage_record = replace(coverage_record, points=(point, _variant_point(point, "second")))
     encode_calls = 0
     # Counts point encodings directly to prove unreturned pages are never encoded.
     encode = coverage_evidence.encode_coverage_point
@@ -241,60 +260,57 @@ def test_points_encode_only_returned_pages_and_reuse_filtered_selection(monkeypa
         return encode(item)
 
     monkeypatch.setattr(coverage_evidence, "encode_coverage_point", counted_encode)
-    query = coverage_point_query_from_record(coverage_record)
-    session = CoverageEvidenceSession(query, None)
+    with _open_session(tmp_path, coverage_record, None) as session:
+        first = session.query(
+            {"view": "points", "covered": False, "disposition": "waived", "limit": 1}
+        )
+        assert encode_calls == len(first["points"])
+        second = session.query(
+            {
+                "view": "points",
+                "covered": False,
+                "disposition": "waived",
+                "limit": 1,
+                "cursor": first["next_cursor"],
+            }
+        )
 
-    first = session.query(
-        {"view": "points", "covered": False, "disposition": "waived", "limit": 1}
-    )
-    assert (first_hits.reads, second_hits.reads) == (2, 1)
-    second = session.query(
-        {
-            "view": "points",
-            "covered": False,
-            "disposition": "waived",
-            "limit": 1,
-            "cursor": first["next_cursor"],
-        }
-    )
-
-    assert (first_hits.reads, second_hits.reads) == (2, 2)
     assert encode_calls == len(first["points"]) + len(second["points"])
 
 
-def test_points_covered_false_filter_is_not_treated_as_unfiltered():
+def test_points_covered_false_filter_is_not_treated_as_unfiltered(tmp_path):
     coverage_record = _coverage_record_with_waiver()
     point = coverage_record.points[0]
-    covered = replace(point, id=f"{point.id}-covered", hits_by_run={"run:reset": 1})
-    uncovered = replace(point, id=f"{point.id}-uncovered", hits_by_run={})
+    covered = _variant_point(point, "covered", hits_by_run={"run:reset": 1})
+    uncovered = _variant_point(point, "uncovered", hits_by_run={})
     coverage_record = replace(coverage_record, points=(covered, uncovered))
-    session = CoverageEvidenceSession(coverage_record, None)
-
-    result = session.query({"view": "points", "covered": False})
-
-    assert result["matched_points"] == 1
-    assert session.analysis_scope()["point_ids"] == [uncovered.id]
+    with _open_session(tmp_path, coverage_record, None) as session:
+        result = session.query({"view": "points", "covered": False})
+        assert result["matched_points"] == 1
+        assert session.analysis_scope()["point_ids"] == [uncovered.id]
 
 
-def test_source_view_is_limited_to_exact_coverage_record_point_ids():
+def test_source_view_is_limited_to_exact_coverage_record_point_ids(tmp_path):
     document = _valid_document()
     coverage_record = decode_document(
         document, DurableTargetIdentity(document["target"]["identity"])
     )
     source = "\n".join(f"line {line}" for line in range(1, 21)) + "\n"
     point = coverage_record.points[0]
-    point = replace(
-        point,
-        identity=replace(
-            point.identity,
-            location=freeze_coverage_mapping(
-                {
-                    "source": "rtl/counter.sv",
-                    "start": {"line": 10, "column": 3},
-                    "end": {"line": 10, "column": 28},
-                }
+    point = _with_valid_id(
+        replace(
+            point,
+            identity=replace(
+                point.identity,
+                location=freeze_coverage_mapping(
+                    {
+                        "source": "rtl/counter.sv",
+                        "start": {"line": 10, "column": 3},
+                        "end": {"line": 10, "column": 28},
+                    }
+                ),
             ),
-        ),
+        )
     )
     coverage_record = replace(coverage_record, points=(point,))
     sources = CoverageSourceClosure(
@@ -303,16 +319,15 @@ def test_source_view_is_limited_to_exact_coverage_record_point_ids():
             {"rtl/counter.sv": {"category": "rtl", "sha256": "sha256:" + "6" * 64, "text": source}}
         ),
     )
-    session = CoverageEvidenceSession(coverage_record, sources)
-
-    result = session.query({"view": "source", "point_ids": [point.id], "context_lines": 2})
+    with _open_session(tmp_path, coverage_record, sources) as session:
+        result = session.query({"view": "source", "point_ids": [point.id], "context_lines": 2})
 
     assert result["excerpts"][0]["start_line"] == 8
     assert result["excerpts"][0]["end_line"] == 12
     assert "line 10" in result["excerpts"][0]["text"]
 
 
-def test_source_view_resolves_only_previously_delivered_point_references():
+def test_source_view_resolves_only_previously_delivered_point_references(tmp_path):
     document = _valid_document()
     coverage_record = decode_document(
         document, DurableTargetIdentity(document["target"]["identity"])
@@ -324,25 +339,24 @@ def test_source_view_resolves_only_previously_delivered_point_references():
             {"rtl/counter.sv": {"category": "rtl", "sha256": "sha256:" + "6" * 64, "text": source}}
         ),
     )
-    session = CoverageEvidenceSession(coverage_record, sources)
-
-    with pytest.raises(ValueError, match="Unknown Coverage Point reference"):
-        session.query({"view": "source", "point_refs": ["point:1"]})
-    points = session.query({"view": "points", "limit": 1})
-    point_ref = points["points"][0]["point_ref"]
-    result = session.query({"view": "source", "point_refs": [point_ref]})
+    with _open_session(tmp_path, coverage_record, sources) as session:
+        with pytest.raises(ValueError, match="Unknown Coverage Point reference"):
+            session.query({"view": "source", "point_refs": ["point:1"]})
+        points = session.query({"view": "points", "limit": 1})
+        point_ref = points["points"][0]["point_ref"]
+        result = session.query({"view": "source", "point_refs": [point_ref]})
 
     assert result["excerpts"][0]["point_ref"] == point_ref
     assert "point_id" not in result["excerpts"][0]
 
 
-def test_source_view_preserves_requested_order_and_duplicates():
+def test_source_view_preserves_requested_order_and_duplicates(tmp_path):
     document = _valid_document()
     coverage_record = decode_document(
         document, DurableTargetIdentity(document["target"]["identity"])
     )
     first = coverage_record.points[0]
-    second = replace(first, id=f"{first.id}-second")
+    second = _variant_point(first, "second")
     coverage_record = replace(coverage_record, points=(first, second))
     sources = CoverageSourceClosure(
         coverage_record.target.identity,
@@ -356,19 +370,23 @@ def test_source_view_preserves_requested_order_and_duplicates():
             }
         ),
     )
-    session = CoverageEvidenceSession(coverage_record, sources)
+    with _open_session(tmp_path, coverage_record, sources) as session:
+        session.query({"view": "source", "point_ids": [second.id, first.id, second.id]})
+        assert session.analysis_scope()["queries"][-1]["point_ids"] == [
+            second.id,
+            first.id,
+            second.id,
+        ]
 
-    session.query({"view": "source", "point_ids": [second.id, first.id, second.id]})
 
-    assert session.analysis_scope()["queries"][-1]["point_ids"] == [second.id, first.id, second.id]
-
-
-def test_source_view_unknown_id_depends_on_verified_source_access():
+def test_source_view_unknown_id_depends_on_verified_source_access(tmp_path):
     coverage_record = _coverage_record_with_waiver()
 
-    assert CoverageEvidenceSession(coverage_record, None).query(
-        {"view": "source", "point_ids": ["unknown"]}
-    ) == {"source_access": "report_only", "excerpts": []}
+    with _open_session(tmp_path, coverage_record, None) as session:
+        assert session.query({"view": "source", "point_ids": ["unknown"]}) == {
+            "source_access": "report_only",
+            "excerpts": [],
+        }
 
     sources = CoverageSourceClosure(
         coverage_record.target.identity,
@@ -382,39 +400,40 @@ def test_source_view_unknown_id_depends_on_verified_source_access():
             }
         ),
     )
-    with pytest.raises(ValueError, match="Unknown Coverage Point"):
-        CoverageEvidenceSession(coverage_record, sources).query(
-            {"view": "source", "point_ids": ["unknown"]}
-        )
+    with (
+        _open_session(tmp_path, coverage_record, sources) as session,
+        pytest.raises(ValueError, match="Unknown Coverage Point"),
+    ):
+        session.query({"view": "source", "point_ids": ["unknown"]})
 
 
-def test_session_enforces_the_persisted_point_ceiling(monkeypatch):
+def test_session_enforces_the_persisted_point_ceiling(tmp_path, monkeypatch):
     from booley.flows.sim import coverage_evidence
 
     coverage_record = _coverage_record_with_waiver()
     point = coverage_record.points[0]
-    coverage_record = replace(
-        coverage_record, points=(point, replace(point, id=f"{point.id}-second"))
-    )
+    coverage_record = replace(coverage_record, points=(point, _variant_point(point, "second")))
     monkeypatch.setattr(coverage_evidence, "MAX_POINTS", 1)
 
-    with pytest.raises(ValueError, match="session limit"):
-        CoverageEvidenceSession(coverage_record, None)
+    with (
+        _open_query(tmp_path, coverage_record) as query,
+        pytest.raises(ValueError, match="session limit"),
+    ):
+        CoverageEvidenceSession(query, None)
 
 
-def test_cumulative_budget_stops_unbounded_model_retrieval():
+def test_cumulative_budget_stops_unbounded_model_retrieval(tmp_path):
     coverage_record = _coverage_record_with_waiver()
-    session = CoverageEvidenceSession(coverage_record, None, total_budget_bytes=1_500)
+    with _open_session(tmp_path, coverage_record, None, total_budget_bytes=1_500) as session:
+        first = session.query({"view": "points", "disposition": "waived"})
+        second = session.query({"view": "points", "disposition": "waived"})
 
-    first = session.query({"view": "points", "disposition": "waived"})
-    second = session.query({"view": "points", "disposition": "waived"})
-
-    assert first["points"]
-    assert second == {
-        "error": "evidence_budget_exhausted",
-        "delivered_bytes": session.delivered_bytes,
-        "total_budget_bytes": 1_500,
-    }
+        assert first["points"]
+        assert second == {
+            "error": "evidence_budget_exhausted",
+            "delivered_bytes": session.delivered_bytes,
+            "total_budget_bytes": 1_500,
+        }
 
 
 def test_bound_tool_deep_loads_coverage_record_and_publishes_audit(
@@ -502,9 +521,11 @@ def _coverage_record_with_source_gaps(count=157):
 
     coverage_record = _coverage_record_with_waiver()
     paths = [f"rtl/file_{index:04d}.sv" for index in range(count)]
-    closure = freeze_coverage_mapping(
-        {"rtl": [{"path": p, "sha256": "sha256:" + "a" * 64} for p in paths], "testbench": []}
-    )
+    rtl_entries = [
+        *({"path": p, "sha256": "sha256:" + "a" * 64} for p in paths),
+        {"path": "rtl/counter.sv", "sha256": "sha256:" + "6" * 64},
+    ]
+    closure = freeze_coverage_mapping({"rtl": rtl_entries, "testbench": []})
     unrelated = tuple(
         CoverageFinding("warning", "OTHER", "/collection", "unrelated") for _ in range(130)
     )
@@ -517,66 +538,67 @@ def _coverage_record_with_source_gaps(count=157):
     return replace(coverage_record, source_closure=closure, findings=(*unrelated, *gaps)), paths
 
 
-def test_zero_point_sources_are_fully_pageable_without_source_access_or_point_references():
+def test_zero_point_sources_are_fully_pageable_without_source_access_or_point_references(tmp_path):
     coverage_record, paths = _coverage_record_with_source_gaps()
-    session = CoverageEvidenceSession(coverage_record, None)
-    overview = session.query({"view": "overview"})["rtl_sources_without_points"]
-    assert overview["total_sources"] == len(paths)
-    assert overview["omitted"] == len(paths) - 50
-    assert overview["paths"] == paths[:50]
-    retrieved, cursor = [], None
-    for _ in range(4):
-        request = {"view": "zero_point_sources", "limit": 50}
-        if cursor:
-            request["cursor"] = cursor
-        page = session.query(request)
-        retrieved.extend(page["paths"])
-        cursor = page["next_cursor"]
-        if cursor is None:
-            break
-    assert retrieved == paths
-    removed = {"discovery_status", "comparison_status", "unusable_findings"}
-    assert not removed & overview.keys() and not removed & page.keys()
-    audit = session.analysis_scope()
-    decoded = decode_coverage_evidence_audit(audit)
-    assert decoded.analysis_scope["points_retrieved"] == 0
-    assert sum(
-        q["returned"]
-        for q in decoded.analysis_scope["queries"]
-        if q["view"] == "zero_point_sources"
-    ) == len(paths)
-    assert all(not q["point_ids"] for q in audit["queries"])
+    with _open_session(tmp_path, coverage_record, None) as session:
+        overview = session.query({"view": "overview"})["rtl_sources_without_points"]
+        assert overview["total_sources"] == len(paths)
+        assert overview["omitted"] == len(paths) - 50
+        assert overview["paths"] == paths[:50]
+        retrieved, cursor = [], None
+        for _ in range(4):
+            request = {"view": "zero_point_sources", "limit": 50}
+            if cursor:
+                request["cursor"] = cursor
+            page = session.query(request)
+            retrieved.extend(page["paths"])
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        assert retrieved == paths
+        removed = {"discovery_status", "comparison_status", "unusable_findings"}
+        assert not removed & overview.keys() and not removed & page.keys()
+        audit = session.analysis_scope()
+        decoded = decode_coverage_evidence_audit(audit)
+        assert decoded.analysis_scope["points_retrieved"] == 0
+        assert sum(
+            q["returned"]
+            for q in decoded.analysis_scope["queries"]
+            if q["view"] == "zero_point_sources"
+        ) == len(paths)
+        assert all(not q["point_ids"] for q in audit["queries"])
 
 
-def test_zero_point_sources_cursor_and_budget_preserve_audit_contract():
+def test_zero_point_sources_cursor_and_budget_preserve_audit_contract(tmp_path):
     coverage_record, _paths = _coverage_record_with_source_gaps()
-    session = CoverageEvidenceSession(coverage_record, None, total_budget_bytes=1)
-    assert session.query({"view": "zero_point_sources"})["error"] == "evidence_budget_exhausted"
-    decode_coverage_evidence_audit(session.analysis_scope())
-    session = CoverageEvidenceSession(coverage_record, None)
-    first = session.query({"view": "zero_point_sources", "limit": 10})
-    with pytest.raises(ValueError, match="cursor"):
-        session.query(
-            {
-                "view": "zero_point_sources",
-                "limit": 20,
-                "cursor": "wrong:" + first["next_cursor"].split(":")[1],
-            }
+    with _open_session(tmp_path, coverage_record, None, total_budget_bytes=1) as session:
+        assert (
+            session.query({"view": "zero_point_sources"})["error"] == "evidence_budget_exhausted"
         )
+        decode_coverage_evidence_audit(session.analysis_scope())
+    with _open_session(tmp_path, coverage_record, None) as session:
+        first = session.query({"view": "zero_point_sources", "limit": 10})
+        with pytest.raises(ValueError, match="cursor"):
+            session.query(
+                {
+                    "view": "zero_point_sources",
+                    "limit": 20,
+                    "cursor": "wrong:" + first["next_cursor"].split(":")[1],
+                }
+            )
 
 
-def test_minimal_overview_retains_count(monkeypatch):
+def test_minimal_overview_retains_count(tmp_path, monkeypatch):
     from booley.flows.sim import coverage_evidence as module
 
     coverage_record, paths = _coverage_record_with_source_gaps()
-    session = CoverageEvidenceSession(coverage_record, None)
-    full = len(json.dumps(session.query({"view": "overview"}), separators=(",", ":")))
+    with _open_session(tmp_path, coverage_record, None) as session:
+        full = len(json.dumps(session.query({"view": "overview"}), separators=(",", ":")))
     # Only an overview too large for one response is cut down to its rollups.
     monkeypatch.setattr(module, "MAX_RESPONSE_BYTES", full - 1)
 
-    minimal = CoverageEvidenceSession(coverage_record, None).query({"view": "overview"})[
-        "rtl_sources_without_points"
-    ]
+    with _open_session(tmp_path, coverage_record, None) as session:
+        minimal = session.query({"view": "overview"})["rtl_sources_without_points"]
 
     assert minimal["total_sources"] == len(paths)
     assert minimal["omitted"] == len(paths)
@@ -613,7 +635,25 @@ def _mixed_coverage_record():
         _point("rtl/b.sv", 3, "branch", subject={"outcome": "if"}),
         _point("tb/tb.sv", 4, kind="unscored"),
     )
-    return replace(coverage_record, points=points)
+    closure = freeze_coverage_mapping(
+        {
+            "rtl": [
+                {"path": "rtl/a.sv", "sha256": "sha256:" + "6" * 64},
+                {"path": "rtl/b.sv", "sha256": "sha256:" + "7" * 64},
+            ],
+            "testbench": coverage_record.source_closure["testbench"],
+        }
+    )
+    branch_cap = CoverageCapability(
+        record_class="branch",
+        status="reported",
+        attributes=freeze_coverage_mapping({"collection": "supported", "scoring": "scored_v1"}),
+    )
+    collector = replace(
+        coverage_record.collector,
+        capabilities=(*coverage_record.collector.capabilities, branch_cap),
+    )
+    return replace(coverage_record, points=points, source_closure=closure, collector=collector)
 
 
 @pytest.mark.parametrize(
@@ -621,20 +661,23 @@ def _mixed_coverage_record():
     [{}, {"metric": "branch"}, {"source": "rtl/a.sv"}, {"metric": "line", "source": "rtl/b.sv"}],
     ids=["none", "metric", "source", "both"],
 )
-def test_evidence_points_and_uncovered_command_select_the_same_points(filters):
-    from booley.flows.sim.coverage_point_query import coverage_point_query_from_record
+def test_evidence_points_and_uncovered_command_select_the_same_points(tmp_path, filters):
     from booley.harness.coverage_cli import _iter_uncovered_points
 
     coverage_record = _mixed_coverage_record()
-    session = CoverageEvidenceSession(coverage_record, None)
-
-    result = session.query(
-        {"view": "points", "covered": False, "disposition": "eligible", "limit": 100, **filters}
-    )
-
-    references = session.analysis_scope()["point_references"]
-    evidence_ids = {references[point["point_ref"]] for point in result["points"]}
-    with coverage_point_query_from_record(coverage_record) as query:
+    with _open_query(tmp_path, coverage_record) as query:
+        session = CoverageEvidenceSession(query, None)
+        result = session.query(
+            {
+                "view": "points",
+                "covered": False,
+                "disposition": "eligible",
+                "limit": 100,
+                **filters,
+            }
+        )
+        references = session.analysis_scope()["point_references"]
+        evidence_ids = {references[point["point_ref"]] for point in result["points"]}
         command_ids = {
             point.id
             for point in _iter_uncovered_points(
@@ -647,7 +690,7 @@ def test_evidence_points_and_uncovered_command_select_the_same_points(filters):
 
 
 def test_evidence_tool_keeps_no_copy_of_the_point_rules():
-    """The covered rule and the four point filters live only in coverage_point_query."""
+    """The covered rule and the four point filters are left to the point query."""
     import ast
     from pathlib import Path
 
@@ -677,11 +720,9 @@ def test_evidence_tool_keeps_no_copy_of_the_point_rules():
         for text in comparisons
         if "identity.metric" in text or "identity.source" in text or '["kind"]' in text
     ]
-    assert {
-        "CoveragePointQuery",
-        "coverage_point_query_from_record",
-        "COVERAGE_POINT_QUERY_CONTRACT",
-    } <= imported
+    assert {"CoveragePointQuery", "COVERAGE_POINT_QUERY_CONTRACT"} <= imported
+    assert "coverage_point_query_from_record" not in imported
+    assert "CoverageRecord" not in imported
     assert "coverage_point_matches" not in imported
     assert "open_coverage_point_query" in mcp_imported
     assert "read_coverage_record" not in mcp_imported
@@ -746,7 +787,7 @@ class _SpyPointQuery:
         self.close()
 
 
-def test_session_queries_through_bounded_point_query_and_closes():
+def test_session_queries_through_bounded_point_query_and_closes(tmp_path):
     document = _valid_document()
     record = decode_document(document, DurableTargetIdentity(document["target"]["identity"]))
     point = record.points[0]
@@ -762,40 +803,41 @@ def test_session_queries_through_bounded_point_query_and_closes():
             }
         ),
     )
-    spy = _SpyPointQuery(coverage_point_query_from_record(record), ordinal=42)
-    assert not hasattr(spy.metadata, "points")
-    session = CoverageEvidenceSession(spy, sources)
+    with _open_query(tmp_path, record) as inner:
+        spy = _SpyPointQuery(inner, ordinal=42)
+        assert not hasattr(spy.metadata, "points")
+        session = CoverageEvidenceSession(spy, sources)
 
-    assert session.query({"view": "overview"})["source_access"] == "verified"
-    page = session.query({"view": "points", "limit": 1})
-    assert page["points"][0]["point_ref"] == "point:42"
-    assert "id" not in page["points"][0]
-    src = session.query({"view": "source", "point_refs": ["point:42"]})
-    assert src["excerpts"][0]["point_ref"] == "point:42"
-    assert "point_id" not in src["excerpts"][0]
-    assert session.query({"view": "zero_point_sources"})["paths"] == []
-    assert spy.calls == {
-        "overview": 1,
-        "points": 1,
-        "source": 1,
-        "zero_point_sources": 1,
-        "close": 0,
-    }
+        assert session.query({"view": "overview"})["source_access"] == "verified"
+        page = session.query({"view": "points", "limit": 1})
+        assert page["points"][0]["point_ref"] == "point:42"
+        assert "id" not in page["points"][0]
+        src = session.query({"view": "source", "point_refs": ["point:42"]})
+        assert src["excerpts"][0]["point_ref"] == "point:42"
+        assert "point_id" not in src["excerpts"][0]
+        assert session.query({"view": "zero_point_sources"})["paths"] == []
+        assert spy.calls == {
+            "overview": 1,
+            "points": 1,
+            "source": 1,
+            "zero_point_sources": 1,
+            "close": 0,
+        }
 
-    spy.fail_next = "query boom"
-    with pytest.raises(CoverageEvidenceError, match="query boom"):
-        session.query({"view": "overview"})
+        spy.fail_next = "query boom"
+        with pytest.raises(CoverageEvidenceError, match="query boom"):
+            session.query({"view": "overview"})
 
-    session.close()
-    assert spy.calls["close"] == 1
-    with pytest.raises(CoverageEvidenceError, match="closed"):
-        session.query({"view": "overview"})
-    reads_before = spy.metadata_reads
-    scope = session.analysis_scope()
-    assert spy.metadata_reads == reads_before
-    assert scope["total_points"] == 1
-    assert scope["point_references"] == {"point:42": point.id}
-    assert decode_coverage_evidence_audit(scope).analysis_scope["total_points"] == 1
+        session.close()
+        assert spy.calls["close"] == 1
+        with pytest.raises(CoverageEvidenceError, match="closed"):
+            session.query({"view": "overview"})
+        reads_before = spy.metadata_reads
+        scope = session.analysis_scope()
+        assert spy.metadata_reads == reads_before
+        assert scope["total_points"] == 1
+        assert scope["point_references"] == {"point:42": point.id}
+        assert decode_coverage_evidence_audit(scope).analysis_scope["total_points"] == 1
 
 
 def _make_tracked_open(events: list[tuple[str, int]], inflate: list[bool]):

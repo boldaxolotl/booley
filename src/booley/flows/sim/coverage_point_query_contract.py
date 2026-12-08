@@ -66,6 +66,33 @@ class CoverageRecordMetadata:
     total_points: int
     summary: CoverageRecordSummary | None = None
 
+    @classmethod
+    def from_record(
+        cls, record: _cr.CoverageRecord, total_points: int, summary: CoverageRecordSummary | None
+    ) -> Self:
+        """Take every non-point fact from ``record``."""
+        return cls(
+            record.coverage_record_id,
+            record.invocation,
+            record.target,
+            record.collector,
+            record.build,
+            record.coverage_window,
+            record.fingerprints,
+            record.source_closure,
+            record.declared_tests,
+            record.selected_tests,
+            record.runs,
+            record.artifacts,
+            record.normalization,
+            record.rollups,
+            record.collection,
+            record.findings,
+            record.evaluation,
+            total_points,
+            summary,
+        )
+
 
 @dataclass(frozen=True)
 class ZeroPointSourcesPage:
@@ -147,28 +174,6 @@ class CoveragePointQuery(Protocol):
     def close(self) -> None: ...
     def __enter__(self) -> Self: ...
     def __exit__(self, exc_type: _ExcType, exc: _Exc, tb: _Tb) -> None: ...
-
-
-def coverage_point_covered(point: CoveragePoint) -> bool:
-    """A point is covered when any Test Run hit it."""
-    return sum(point.hits_by_run.values()) > 0
-
-
-def coverage_point_matches(
-    point: CoveragePoint,
-    *,
-    metric: str | None = None,
-    source: str | None = None,
-    covered: bool | None = None,
-    disposition: str | None = None,
-) -> bool:
-    """Exact match on every filter that is not ``None``."""
-    return (
-        (metric is None or point.identity.metric == metric)
-        and (source is None or point.identity.source == source)
-        and (covered is None or coverage_point_covered(point) is covered)
-        and (disposition is None or point.disposition["kind"] == disposition)
-    )
 
 
 def coverage_point_detail(point: CoveragePoint) -> str:
