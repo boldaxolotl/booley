@@ -425,13 +425,7 @@ def invalidate_project(project_root: str) -> None:
 
 def stamp_store() -> ProjectStore:
     """The per-Project issuance stamps; Doctor scans it read-only."""
-    private = PrivateStore(
-        config_dir() / "runtime" / "session-specs",
-        config_dir().parent,
-        "host-issued Sandbox spec",
-        RuntimeSpecError,
-    )
-    return ProjectStore(private, session_store_repair)
+    return sandbox_spec.issued_spec_store(RuntimeSpecError, session_store_repair)
 
 
 def t3_policy_store() -> PrivateStore:
@@ -810,20 +804,54 @@ def _sealed(prepared: _PreparedSessionSpec) -> tuple[dict[str, Any], str, Issuan
     return prepared.spec, prepared.digest, prepared.prospective_issuance
 
 
-def preview_issuance(request: IssuanceRequest) -> IssuancePreview:
-    """Build the sealed spec and judge the issued one against it, writing nothing."""
+@contextlib.contextmanager
+def _preview_errors() -> Iterator[None]:
+    try:
+        yield
+    except (BooleyLayoutError, FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
+        raise RuntimeSpecError(str(exc)) from exc
+
+
+def _prepared_issuance(
+    request: IssuanceRequest,
+) -> tuple[
+    Path, SandboxSpecSources, eda_requirements.SessionEdaRequirements, _PreparedSessionSpec
+]:
     project = request.project_root.resolve(strict=True)
     sources = _request_sources(request)
-    try:
+    with _preview_errors():
         requirements = eda_requirements.inspect_build_requirements(
             project, vivado_enabled=flow_enabled("fpga", project)
         )
         prepared = _prepare_spec(
             project, sources, requirements, expected_image_id=request.sandbox_image_id
         )
+    return project, sources, requirements, prepared
+
+
+def rebuild_sandbox_spec(
+    request: IssuanceRequest,
+) -> tuple[sandbox_spec.SandboxSpec, SandboxMounts]:
+    """The unsealed spec `issue` would persist now, and its mounts, writing nothing.
+
+    It does not read the issued record or ``devcontainer.json``.
+    """
+    project, sources, requirements, prepared = _prepared_issuance(request)
+    spec = _sandbox_spec_from_spec(
+        project,
+        prepared.spec,
+        egress=prepared.inputs.egress,
+        private_network=requirements.private_network,
+        t3_policy_sha256=prepared.t3_policy_sha256,
+    )
+    return spec, _mounts(sources)
+
+
+def preview_issuance(request: IssuanceRequest) -> IssuancePreview:
+    """Build the sealed spec and judge the issued one against it, writing nothing."""
+    project, sources, requirements, prepared = _prepared_issuance(request)
+    with _preview_errors():
         issued, mismatch = _issued_match(project, prepared, requirements)
-    except (BooleyLayoutError, FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
-        raise RuntimeSpecError(str(exc)) from exc
     return IssuancePreview(
         prepared.spec,
         prepared.digest,
@@ -2893,7 +2921,9 @@ def _file_sha256(path: Path) -> str:
         raise RuntimeSpecError(f"cannot hash generated Sandbox spec: {exc}") from exc
 
 
-def _load_issued_record(project: Path) -> IssuedSandboxSpec:
+def load_issued_record(project_root: Path) -> IssuedSandboxSpec:
+    """Load the structurally valid issued record without consulting current authority."""
+    project = project_root.resolve(strict=True)
     try:
         raw = stamp_store().read(str(project))
     except RuntimeSpecError as exc:
@@ -2918,7 +2948,7 @@ def _load_issued_record(project: Path) -> IssuedSandboxSpec:
 
 
 def _load_stamp(project: Path) -> Issuance:
-    return _load_issued_record(project).issuance
+    return load_issued_record(project).issuance
 
 
 def _write_issued_record(
@@ -3274,7 +3304,7 @@ def validate_issued(project_root: Path) -> IssuedSandboxSpec:
     """Validate the persisted v6 SandboxSpec in ProjectStore against live host authority."""
     project = project_root.resolve(strict=True)
     egress = _host_egress_mode()
-    record = _load_issued_record(project)
+    record = load_issued_record(project)
     spec, stamp = record.spec, record.issuance
     if (
         sandbox_spec.spec_digest(spec) != stamp.spec_sha256

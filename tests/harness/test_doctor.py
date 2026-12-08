@@ -44,16 +44,18 @@ from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
-from booley.runtime import auth_token, doctor_stamp, project_gitignore, sandbox_apply
+from booley.runtime import auth_token, doctor_stamp, project_gitignore, sandbox_apply, sandbox_spec
 from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     incontainer_setup,
     issuance_invalidation,
     session_admission,
+    session_issuance,
     session_runtime,
 )
 from booley.targets.catalog import TargetCatalog
@@ -67,7 +69,6 @@ from tests.booley_checkouts_support import (
     linked_worktree,
 )
 from tests.conftest import add_git_command_config
-from tests.devcontainer_spec_support import build_spec
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import docker_cli_answers, route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_docker_host, fake_sandbox_meminfo
@@ -93,6 +94,7 @@ from tests.harness.doctor_run_support import (
 )
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_REFRESH, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -276,7 +278,7 @@ def test_doctor_passes_interactive_checks_when_seeded(tmp_path, monkeypatch, cap
 
     output = capsys.readouterr().out
     assert rc == 0
-    assert "devcontainer.json matches the spec `booley init` would write" in output
+    assert "issued Sandbox spec matches the spec `booley init` would issue" in output
     assert "Booley files excluded from git" in output
     assert "Bundled VS Code extensions" not in output
 
@@ -323,7 +325,7 @@ permanent = true
     assert rc == 0
     output = capsys.readouterr().out
     # A pass row is "  ✓  <message>"; the counts table's "✓ passed" row always prints.
-    pass_row = "  ✓  devcontainer.json matches the spec `booley init` would write"
+    pass_row = "  ✓  issued Sandbox spec matches the spec `booley init` would issue"
     assert (pass_row not in colors.strip_ansi(output)) is concise
     stamp = doctor_stamp.load_stamp(booley_dir)
     assert stamp is not None, output
@@ -387,14 +389,14 @@ def test_doctor_fails_and_does_not_stamp_agent_app_drift(tmp_path, monkeypatch, 
         encoding="utf-8",
     )
     monkeypatch.setenv("OPENAI_API_KEY", "sk-fixture")
-    dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE))
+    _issue_claude_spec(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
 
     output = colors.strip_ansi(capsys.readouterr().out)
     assert rc == 1
-    assert "  ✗  devcontainer.json Agent CLIs ['claude'] (BOOLEY_AGENT_APP 'claude')" in output
+    assert "  ✗  issued Sandbox spec Agent CLIs ['claude'] (BOOLEY_AGENT_APP 'claude')" in output
     assert re.search(r"^  ✗ failed +1$", output, re.M)
     assert "[agent] clis ['codex']" in output
     assert doctor_stamp.load_stamp(booley_dir) is None
@@ -470,7 +472,7 @@ def test_mcp_checks_report_spec_issued_for_other_cli_set(tmp_path, monkeypatch, 
         ),
         encoding="utf-8",
     )
-    dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE))
+    _issue_claude_spec(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
     rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
@@ -483,29 +485,30 @@ def test_mcp_checks_report_spec_issued_for_other_cli_set(tmp_path, monkeypatch, 
     )
 
 
-def test_doctor_warns_when_devcontainer_missing(tmp_path, monkeypatch, capsys):
+def test_doctor_warns_when_no_sandbox_spec_is_issued(tmp_path, monkeypatch, capsys):
     booley_dir = write_project(tmp_path, seed_interactive=False)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
-    rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
+    doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
 
-    output = capsys.readouterr().out
-    # Configuration currency warns; the independent host issuance check fails.
-    assert rc == 1
-    assert "Sandbox host issuance is invalid" in output
-    assert "no .devcontainer/devcontainer.json" in output
+    assert "no issued Sandbox spec" in capsys.readouterr().out
+
+
+def _issue_claude_spec(root: Path) -> None:
+    """Replace the seeded issued record with one for the Claude CLI."""
+    spec = SandboxSpec(
+        image=project_image_name(root), agent_app="claude", cli_policies={"claude": "subscription"}
+    )
+    store_issued_spec(root, spec)
 
 
 def _doctor_project(root: Path) -> Path:
-    """Commit a Project with a drifted Sandbox spec and guidance; return its booley.toml."""
+    """Commit a Project with an issued Claude spec and guidance; return its booley.toml."""
     init_repo(root)
     booley_dir = write_project(root)
     toml = booley_dir / "booley.toml"
     toml.write_text(toml.read_text(encoding="utf-8") + 'default = "claude"\n', encoding="utf-8")
-    spec_path = dc.devcontainer_path(root)
-    spec = json.loads(spec_path.read_text(encoding="utf-8"))
-    spec.setdefault("remoteEnv", {})["BOOLEY_AGENT_APP"] = "auto"
-    spec_path.write_text(json.dumps(spec), encoding="utf-8")
+    _issue_claude_spec(root)
     (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
     ensure_guidance_links(root, booley_dir)
     commit_all(root)
@@ -530,7 +533,7 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     root = main if checkout == "main" else _prepared_worktree(main, tmp_path / "thread")
     if checkout == "invalid-main":
         toml.write_text("sandbox = 1\n", encoding="utf-8")
-    patch_doctor_environment(monkeypatch, root, root / ".booley")
+    patch_doctor_environment(monkeypatch, root, root / ".booley", rebuilt_memory="1g")
     git = subprocess.run.__self__  # the Git fake that environment installed
 
     result = run_doctor(root)
@@ -551,7 +554,7 @@ def test_doctor_checks_the_main_checkouts_sandbox_spec_from_a_linked_worktree(
     drift = findings(result, "interactive.devcontainer-drift")
     assert [Path(f.subject) for f in drift] == [dc.devcontainer_path(main)]
     assert findings(result, "guidance.links-unhealthy") == []
-    assert not any("no .devcontainer/devcontainer.json" in f.message for f in result.findings)
+    assert not any("no issued Sandbox spec" in f.message for f in result.findings)
     notes = [f for f in result.findings if "this is a linked worktree of" in f.message]
     assert len(notes) == (checkout == "worktree")
     # The drift remedy recreates the main checkout's Sandbox via `booley session refresh`.
@@ -768,28 +771,6 @@ def _assert_commands_run_in(commands, flows, venue: str) -> None:
     assert {_option(c, "--report-dir") for c in flows} == {f"{data}/tmp/doctor/flow-reports"}
     targets = {_option(c, "--target") for c in flows if "--dry-run" in c}
     assert "sim_cocotb" in targets
-
-
-def test_doctor_fails_when_devcontainer_tracked(tmp_path, monkeypatch, capsys):
-    booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    # Make `git ls-files -- .devcontainer` report a tracked file.
-    inner = doctor.subprocess.run
-
-    def fake_run(cmd, **kwargs):
-        if cmd[0] == "git" and "ls-files" in cmd and ".devcontainer" in cmd:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=".devcontainer/devcontainer.json\n", stderr=""
-            )
-        return inner(cmd, **kwargs)
-
-    monkeypatch.setattr(doctor.subprocess, "run", fake_run)
-
-    rc = doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
-
-    output = capsys.readouterr().out
-    assert rc == 1
-    assert ".devcontainer/ is tracked by git" in output
 
 
 _MCP_PASS_ROW = "  ✓  MCP server exposes 5 MCP tool(s)"
@@ -4646,8 +4627,9 @@ def _assert_unavailable_policy_fails_without_comparing(tmp_path, monkeypatch, da
         (data / "booley.toml").write_text(
             '[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\nauth = "subscription"\n'
         )
-    spec = build_spec("codex" if damage == "non-default-ambiguous-seed" else "claude")
-    dc.write_devcontainer(data.parent, spec)
+    app = "codex" if damage == "non-default-ambiguous-seed" else "claude"
+    spec = SandboxSpec(image="test-image", agent_app=app, cli_policies={app: "subscription"})
+    store_issued_spec(data.parent, spec)
     if damage == "invalid-policy":
         (data / "booley.toml").write_text('[agent]\nauth="invalid"\n')
     elif damage in ("ambiguous-seed", "non-default-ambiguous-seed"):
@@ -4655,19 +4637,13 @@ def _assert_unavailable_policy_fails_without_comparing(tmp_path, monkeypatch, da
     else:
         data.rename(data.with_name("moved"))
         data.write_text("directory conflict")
-    report = inspection.Findings()
     built = []
-    # Private: the public `inspect_runtime` report also carries issuance findings that FAIL for these unsigned specs; `_check_devcontainer_spec` is the only seam that returns the seed-mount policy alone.
-    monkeypatch.setattr(inspection, "_image_current", lambda *args: True)
-    inspection._check_devcontainer_spec(
-        inspection.RuntimeInspectionRequest(
-            data.parent,
-            "test-image",
-            None,
-            expected_spec=lambda image: built.append(image) or spec,
-        ),
-        report,
+    request = inspection.RuntimeInspectionRequest(
+        data.parent, "test-image", None, expected_spec=lambda image: built.append(image) or spec
     )
+    report = Findings()
+    # Private: the issuance half of `inspect_runtime` needs a Docker host and a sound layout.
+    inspection._check_sandbox_spec(request, report)
     findings = report.report().findings
     assert any(
         f.severity.value == "fail" and "expectation is unavailable" in f.message for f in findings
@@ -4677,19 +4653,22 @@ def _assert_unavailable_policy_fails_without_comparing(tmp_path, monkeypatch, da
     assert "SYNTHETIC_SECRET" not in str(findings)
 
 
-@pytest.mark.parametrize("app", ["none", "unknown"])
-def test_seed_mount_policy_no_app_does_not_inspect_invalid_policy(tmp_path, monkeypatch, app):
+def test_seed_mount_policy_no_app_does_not_inspect_invalid_policy(tmp_path, monkeypatch):
     from booley.runtime.session import inspection
 
     data = _seed_mount_policy_project(tmp_path, monkeypatch, "claude", "invalid")
-    spec = {"remoteEnv": {"BOOLEY_AGENT_APP": app}}
-    dc.write_devcontainer(data.parent, spec)
+    store_issued_spec(data.parent, SandboxSpec(image="test-image"))
     request = inspection.RuntimeInspectionRequest(
-        data.parent, "test-image", None, expected_spec=lambda _image: spec
+        data.parent,
+        "test-image",
+        None,
+        expected_spec=lambda _image: sandbox_spec.comparable(
+            session_issuance.load_issued_record(data.parent).spec
+        ),
     )
-    report = inspection.Findings()
-    # Private: the invalid-policy spec is a devcontainer state `booley init` never writes, so only this check can be shown not to inspect it.
-    inspection._check_devcontainer_spec(request, report)
+    report = Findings()
+    # Private: the issuance half of `inspect_runtime` needs a Docker host.
+    inspection._check_sandbox_spec(request, report)
     assert {f.severity.value for f in report.report().findings} == {"pass"}
 
 

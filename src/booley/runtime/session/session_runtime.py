@@ -29,7 +29,7 @@ from booley.core import docker_cli
 from booley.core.boundary import require_dict, require_str
 from booley.core.sandbox_layout import DASHBOARD_PORT
 from booley.runtime import host_docker as idk
-from booley.runtime import sandbox_apply
+from booley.runtime import sandbox_apply, sandbox_spec
 from booley.runtime.session import (
     _session_ops,
     incontainer_setup,
@@ -39,7 +39,6 @@ from booley.runtime.session import (
     session_admission,
     session_argv,
 )
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session._session_ops import (
     container_matches_issuance,
     requested_issued_license,  # noqa: F401 - public re-export for runtime callers and tests
@@ -50,7 +49,6 @@ from booley.runtime.session._session_ops import (
     stale_image_advice,  # noqa: F401 - public re-export for runtime callers and tests
     verify_refreshed_session,
 )
-from booley.runtime.session.devcontainer import session_container_name  # noqa: F401 - public re-export for harness callers and tests
 from booley.runtime.session.session_admission import Sandbox
 from booley.runtime.session_errors import (
     RecoveryPendingError,
@@ -60,11 +58,13 @@ from booley.runtime.session_errors import (
 
 if TYPE_CHECKING:
     from booley.eda.provisioning.licensing.flexnet_docker import RelayResources
-    from booley.runtime import sandbox_spec
     from booley.runtime.session.session_issuance import Issuance
     from booley.runtime.session.t3_relay import RelayObservation, RelayStart
 
 logger = logging.getLogger(__name__)
+
+# Public re-export for harness callers and tests.
+session_container_name = sandbox_spec.session_container_name
 
 # The in-Sandbox entry of the UI controls, followed by a verb.
 _T3_ENTRY = "python -m booley.harness.incontainer_t3 "
@@ -319,7 +319,7 @@ def _strict_all_sandbox_states(project_id: str) -> list[tuple[str, dict[str, Any
             "ps",
             "-a",
             "--filter",
-            f"label={dc.INTERACTIVE_ROLE_LABEL}",
+            f"label={sandbox_spec.INTERACTIVE_ROLE_LABEL}",
             "--filter",
             f"label={docker_cli.PROJECT_ID_LABEL}={project_id}",
             "--format",
@@ -351,7 +351,7 @@ def issued_runtime_drift_fix(
     workspace: Path, drifted: list[str], *, checkout: Path | None = None
 ) -> str:
     """Return the documented recreate steps for each drifted Sandbox resource."""
-    canonical = dc.session_container_name(workspace)
+    canonical = session_container_name(workspace)
     managed = session_admission.image_is_managed(workspace)
     ambiguous = [name for name in drifted if name != canonical]
     actions: list[str] = []
@@ -391,7 +391,7 @@ def plan_stopped_headless_runtime_reconciliation(
     workspace: Path, issuance: Issuance
 ) -> StoppedHeadlessRuntimePlan:
     """Inspect the cleanup ordinary init would apply, without changing Docker."""
-    name = dc.session_container_name(workspace)
+    name = session_container_name(workspace)
     project_id = _refresh_project_id(issuance)
     found = sandbox_up.probe_headless_container(workspace)
     container = None
@@ -575,7 +575,7 @@ def _down_unlocked(
     from booley.runtime.session import t3_relay
 
     selected = resolve_running_sandbox(workspace)
-    name = selected.container_id if selected is not None else dc.session_container_name(workspace)
+    name = selected.container_id if selected is not None else session_container_name(workspace)
     relay = license_relay.resources(workspace)
     session_exists = selected is not None or idk.container_exists(name)
     relay_exists = license_relay.exists(relay)
@@ -619,7 +619,7 @@ def status(workspace: Path) -> str:
     selected = resolve_running_sandbox(workspace)
     if selected is not None:
         return "running"
-    name = dc.session_container_name(workspace)
+    name = session_container_name(workspace)
     if not idk.container_exists(name):
         return "absent"
     return "running" if idk.container_running(name) else "stopped"

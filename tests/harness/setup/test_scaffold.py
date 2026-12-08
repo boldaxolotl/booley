@@ -8,6 +8,7 @@ actual writes in a tmp repo.
 from __future__ import annotations
 
 import argparse
+import os
 import tomllib
 from pathlib import Path
 
@@ -34,9 +35,16 @@ from booley.runtime.session import devcontainer as dc
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
 from tests.conftest import symlink_or_skip
-from tests.devcontainer_spec_support import build_spec
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
+from tests.docker_host_support import fake_docker_host
+from tests.fake_docker_executable import install_fake_docker
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
+from tests.session_issuance_support import (
+    SANDBOX_IMAGE_ID,
+    install_trusted_validator,
+    issue_project,
+    sandbox_image,
+)
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -656,6 +664,29 @@ def _initialize(root: Path, ctx: InitContext) -> None:
         assert init_cmd.initialize_project(ctx, request)
 
 
+def _issue_sandbox(root: Path, monkeypatch) -> None:
+    """Issue the Sandbox spec as host `booley init` does, against a fake Docker host.
+
+    The issued record outlives this call, so the host config directory stays set for Doctor;
+    it and the fakes live outside the Project, which the Sandbox mounts writable.
+    """
+    host = root.parent / f"{root.name}-issuance-host"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host / "config"))
+    with monkeypatch.context() as issuing:
+        image = sandbox_image(SANDBOX_IMAGE_ID)
+        images = {dc.SANDBOX_IMAGE: image, project_image_name(root): image}
+        layout = {"--entrypoint=python3": (0, "directory\n")}  # the image's Booley Directory
+        docker = install_fake_docker(host / "docker-bin", issuing, layout, images=images)
+        validator = install_trusted_validator(host, issuing)
+        path = (str(validator.parent), str(docker.path.parent), os.environ["PATH"])
+        issuing.setenv("PATH", os.pathsep.join(path))
+        issuing.setenv("HOME", str(host / "home"))
+        issuing.setenv("USERPROFILE", str(host / "home"))
+        issuing.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-fixture")
+        fake_docker_host(issuing)
+        issue_project(root)
+
+
 def _doctor_findings(root: Path, monkeypatch) -> list:
     """Add what host init adds after Project Initialization, run Doctor, return its findings.
 
@@ -663,7 +694,6 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
     """
     (root / ".booley" / "AGENTS.md").write_bytes(b"Run Booley Flows inside the Sandbox.\n")
     ensure_guidance_links(root, root / ".booley")  # the setup skill's guidance step
-    dc.write_devcontainer(root, build_spec(dc.APP_CLAUDE, image=project_image_name(root)))
     with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
         exclude.write("/.devcontainer\n/home/\n")  # the fake host's home is <root>/home
     config = root / ".booley" / "booley.toml"
@@ -672,6 +702,7 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
     config.write_bytes(
         config.read_bytes() + b'\n[agent]\ndefault = "claude"\nauth = "subscription"\n'
     )
+    _issue_sandbox(root, monkeypatch)
     serve_healthy_doctor_host(monkeypatch, root)
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), root, record_clean=False)
     assert not [
@@ -679,6 +710,8 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
         for f in result.findings
         if f.severity in {"warn", "fail"}
     ]
+    # Not merely quiet: Doctor read the issued record and compared it.
+    assert any("issued Sandbox spec matches" in f.message for f in result.findings)
     return list(result.findings)
 
 

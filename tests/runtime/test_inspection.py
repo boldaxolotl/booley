@@ -15,9 +15,11 @@ from tests.diagnostic_helpers import _isolate_runtime_files, _issued_runtime_sta
 from tests.fake_docker_executable import install_fake_docker
 from tests.harness import test_session_runtime as resolution_fixtures
 from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import store_issued_spec
 from tests.sharing_error_support import hold_opens
 from tests.subprocess_budget import run_bounded_child
 
+from booley.config import gateway
 from booley.config.eda import EdaConfig
 from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.licensing.flexnet_docker import (
@@ -25,10 +27,11 @@ from booley.eda.provisioning.licensing.flexnet_docker import (
     resources_for_session,
 )
 from booley.harness import doctor
-from booley.runtime import auth_token
+from booley.runtime import auth_token, sandbox_spec
 from booley.runtime import host_docker as idk
 from booley.runtime.images import image_identity, image_inspection, project_image
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.sandbox_spec import BindMount, SandboxSpec
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import inspection, license_relay, session_admission, session_runtime
 from booley.runtime.session import session_issuance as runtime_spec
@@ -61,6 +64,13 @@ def _messages(report, severity: str) -> list[str]:
     return [item.message for item in report.findings if item.severity == severity]
 
 
+def _typed(app: str, *, image: str = dc.SANDBOX_IMAGE, clis: tuple[str, ...] = ()) -> SandboxSpec:
+    clis = clis or (() if app == dc.APP_NONE else (app,))
+    return SandboxSpec(
+        image=image, agent_app=app, cli_policies=dict.fromkeys(clis, "subscription")
+    )
+
+
 def _write_spec(root: Path, spec: dict) -> None:
     path = root / ".devcontainer" / "devcontainer.json"
     path.parent.mkdir(exist_ok=True)
@@ -68,8 +78,7 @@ def _write_spec(root: Path, spec: dict) -> None:
 
 
 def test_host_doctor_rejects_unissued_session_spec(tmp_path) -> None:
-    _write_spec(tmp_path, {})
-    # The real validator refuses a spec Booley never issued; its reason reaches the FAIL.
+    # The real validator refuses a Project Booley never issued; its reason reaches the FAIL.
     (message,) = _messages(_issuance(tmp_path), "fail")
     assert "host issuance is invalid" in message
     assert "Sandbox issuance was withdrawn" in message
@@ -83,10 +92,15 @@ def docker(tmp_path, monkeypatch):
 @pytest.fixture
 def live_sandbox(tmp_path, monkeypatch, docker):
     """A running, issued Sandbox `runtime-1` served by the shared Docker fake."""
-    issuance, spec, labels, state = _issued_runtime_state(tmp_path)
-    _write_spec(tmp_path, spec)
-    # The issuance validator needs a Booley-issued spec; the stub hands back the issuance.
-    monkeypatch.setattr(runtime_spec, "validate", lambda *_args: issuance)
+    issuance, _spec, labels, state = _issued_runtime_state(tmp_path)
+    spec = SandboxSpec(
+        image=issuance.image,
+        network="booley-egress",
+        bind_mounts=(BindMount(str(tmp_path), "/work"),),
+    )
+    # The issuance validator needs a Booley-issued record; the stub hands it back.
+    issued = runtime_spec.IssuedSandboxSpec(spec, issuance)
+    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root: issued)
     labels["booley.role"] = "interactive"  # the inventory lists Sandboxes by this label
     state.update({"Id": "id-runtime-1", "Name": "/runtime-1", "State": {"Running": True}})
     return SimpleNamespace(
@@ -129,6 +143,40 @@ def test_host_doctor_rejects_full_live_runtime_state_drift(live_sandbox, drift, 
     mutate(live_sandbox.state)
     failures = _messages(_live_issuance(live_sandbox), "fail")
     assert "live Sandbox state differs from current host issuance" in failures, drift
+
+
+@pytest.mark.parametrize(
+    ("exported_url", "drifted"),
+    [(None, False), ("https://gw.example.test", False), ("https://other.example.test", True)],
+    ids=["unexported", "matching", "different"],
+)
+def test_host_doctor_compares_only_exported_gateway_variables(
+    live_sandbox, monkeypatch, exported_url, drifted
+) -> None:
+    keys = (gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_ENV)
+    spec = replace(
+        live_sandbox.spec,
+        agent_app="codex",
+        cli_policies={"codex": gateway.GATEWAY_AUTH},
+        forwarded_env_keys=keys,
+    )
+    issued = runtime_spec.IssuedSandboxSpec(spec, live_sandbox.issuance)
+    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root: issued)
+    for key in gateway.GATEWAY_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    if exported_url:
+        monkeypatch.setenv(gateway.GATEWAY_URL_ENV, exported_url)
+        monkeypatch.setenv(gateway.GATEWAY_TOKEN_ENV, "SYNTHETIC")
+    config = live_sandbox.state["Config"]
+    config["Env"] = [
+        *(config.get("Env") or []),
+        f"{gateway.GATEWAY_URL_ENV}=https://gw.example.test",
+        f"{gateway.GATEWAY_TOKEN_ENV}=SYNTHETIC",
+    ]
+
+    failures = _messages(_live_issuance(live_sandbox), "fail")
+
+    assert ("live Sandbox state differs from current host issuance" in failures) is drifted
 
 
 def test_host_doctor_ignores_a_devcontainers_container_in_drift(live_sandbox) -> None:
@@ -209,13 +257,12 @@ def test_verbose_doctor_lists_orphan_volumes(tmp_path, retained_docker, capsys) 
     assert "booley-codex-state-someoldproject" in capsys.readouterr().out
 
 
-def test_tracked_devcontainer_spec_fails(tmp_path) -> None:
+def test_tracked_devcontainer_is_not_a_sandbox_failure(tmp_path) -> None:
     _write_spec(tmp_path, {})
     for args in (["init", "-q"], ["add", ".devcontainer"]):
         run_bounded_child(["git", "-C", str(tmp_path), *args], check=True)
     request = inspection.RuntimeInspectionRequest(tmp_path, "booley-sandbox", None)
-    (failure,) = _messages(inspection.inspect_runtime(request).configuration, "fail")
-    assert ".devcontainer/ is tracked by git" in failure
+    assert _messages(inspection.inspect_runtime(request).configuration, "fail") == []
 
 
 def test_retained_resources_recognize_this_projects_resources(tmp_path, retained_docker) -> None:
@@ -243,23 +290,24 @@ def test_retained_resources_flag_other_projects_as_prunable(tmp_path, retained_d
 def _configuration(
     root: Path,
     monkeypatch,
+    spec: SandboxSpec | None,
     *,
     image: str | None = None,
     declared_provider: str | None = None,
     declared_clis: tuple[str, ...] | None = None,
     docker_exe: str | None = None,
 ) -> _Rec:
-    """Inspect the spec on disk, with that same spec standing in for what init would write.
+    """Inspect the issued *spec*, with that same spec standing in for what init would issue.
 
     The preconditions tested here (image, provider, CLI set) run before it is consulted.
     """
     # Isolate from the developer machine's own `booley auth` store, which the
     # credential-policy precondition reads.
     monkeypatch.setenv("XDG_CONFIG_HOME", str(root / "xdg-isolated"))
-    on_disk = dc.devcontainer_path(root)
+    if spec is not None:
+        store_issued_spec(root, spec)
     # idk.image_id resolves the image through Docker, which these Docker-less cases lack;
-    # the tag itself stands in for its ID. Git inspection of the temporary directory is real
-    # and reports no tracked spec.
+    # the tag itself stands in for its ID.
     monkeypatch.setattr(idk, "image_id", lambda image: image)
     rec = _Rec()
     request = inspection.RuntimeInspectionRequest(
@@ -268,7 +316,9 @@ def _configuration(
         docker_exe,
         declared_provider=declared_provider,
         **({"declared_clis": declared_clis} if declared_clis else {}),
-        expected_spec=lambda _image: json.loads(on_disk.read_text(encoding="utf-8")),
+        expected_spec=lambda _image: sandbox_spec.comparable(
+            runtime_spec.load_issued_record(root).spec
+        ),
     )
     rec.d(inspection.inspect_runtime(request).configuration)
     return rec
@@ -279,10 +329,12 @@ _OLD_ID = "sha256:" + "a" * 64
 
 
 def test_image_comparison_uses_shared_dispatch(tmp_path, monkeypatch, docker):
-    dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE, image=_OLD_ID))
     # No bare `docker` can be found: every recorded call went through the named executable.
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
-    rec = _configuration(tmp_path, monkeypatch, image="configured", docker_exe=str(docker.path))
+    spec = _typed(dc.APP_CLAUDE, image=_OLD_ID)
+    rec = _configuration(
+        tmp_path, monkeypatch, spec, image="configured", docker_exe=str(docker.path)
+    )
     inspected = [
         ["image", "inspect", i, "--format", "{{json .}}"] for i in (_OLD_ID, "configured")
     ]
@@ -293,29 +345,27 @@ def test_image_comparison_uses_shared_dispatch(tmp_path, monkeypatch, docker):
 @pytest.mark.parametrize(
     ("spec", "kwargs"),
     [
-        pytest.param(lambda: build_spec(dc.APP_CLAUDE), {}, id="fresh-or-undeclared-provider"),
+        pytest.param(_typed(dc.APP_CLAUDE), {}, id="fresh-or-undeclared-provider"),
         pytest.param(
-            lambda: build_spec(dc.APP_CLAUDE, image=_CUSTOM_IMAGE),
+            _typed(dc.APP_CLAUDE, image=_CUSTOM_IMAGE),
             {"image": _CUSTOM_IMAGE},
             id="matching-custom-image",
         ),
         pytest.param(
-            lambda: build_spec(dc.APP_CODEX),
+            _typed(dc.APP_CODEX),
             {"declared_provider": dc.APP_CODEX},
             id="app-matches-declared-provider",
         ),
     ],
 )
 def test_current_spec_passes(tmp_path, monkeypatch, spec, kwargs):
-    dc.write_devcontainer(tmp_path, spec())
-    assert _configuration(tmp_path, monkeypatch, **kwargs).kinds() == {"pass"}
+    assert _configuration(tmp_path, monkeypatch, spec, **kwargs).kinds() == {"pass"}
 
 
 def test_image_drift_warns_not_fails(tmp_path, monkeypatch):
     # Spec frozen on the base image while [sandbox].image now names a custom
     # project image (extra toolchain) — the openc910/Xuantie blocker shape.
-    dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE))
-    rec = _configuration(tmp_path, monkeypatch, image=_CUSTOM_IMAGE)
+    rec = _configuration(tmp_path, monkeypatch, _typed(dc.APP_CLAUDE), image=_CUSTOM_IMAGE)
     assert rec.fails() == []
     assert any(
         lvl == "warn" and _CUSTOM_IMAGE in m and "booley session refresh" in m
@@ -328,14 +378,15 @@ def test_immutable_image_pin_is_not_stale_when_resolution_unavailable(tmp_path, 
     # spec is already pinned to an immutable ID, but the configured tag
     # cannot be resolved there; string-comparing the ID to the tag would be
     # a false stale-image warning.
-    dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE, image=_OLD_ID))
     # The comparison needs a Docker image store; only its verdict matters here.
     monkeypatch.setattr(
         image_inspection,
         "compare_issued_selection",
         lambda *_args, **_kwargs: image_identity.Comparison(image_identity.Status.UNKNOWN),
     )
-    rec = _configuration(tmp_path, monkeypatch, image=project_image.project_image_name(tmp_path))
+    managed = project_image.project_image_name(tmp_path)
+    spec = _typed(dc.APP_CLAUDE, image=_OLD_ID)
+    rec = _configuration(tmp_path, monkeypatch, spec, image=managed)
     assert rec.fails() == []
     assert not any(level == "warn" for level, _ in rec.events)
     assert any(
@@ -345,14 +396,15 @@ def test_immutable_image_pin_is_not_stale_when_resolution_unavailable(tmp_path, 
 
 
 def test_same_source_immutable_image_tag_move_passes(tmp_path, monkeypatch):
-    dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE, image=_OLD_ID))
     # The comparison needs a Docker image store; only its verdict matters here.
     monkeypatch.setattr(
         image_inspection,
         "compare_issued_selection",
         lambda *_args, **_kwargs: image_identity.Comparison(image_identity.Status.MATCH),
     )
-    rec = _configuration(tmp_path, monkeypatch, image=project_image.project_image_name(tmp_path))
+    managed = project_image.project_image_name(tmp_path)
+    spec = _typed(dc.APP_CLAUDE, image=_OLD_ID)
+    rec = _configuration(tmp_path, monkeypatch, spec, image=managed)
     assert rec.fails() == []
     assert not any(level == "warn" for level, _message in rec.events)
 
@@ -362,107 +414,101 @@ def test_same_source_immutable_image_tag_move_passes(tmp_path, monkeypatch):
     [("compare_issued_selection", "managed"), ("compare_issued_reference", "custom-sandbox")],
 )
 def test_changed_image_warns_stale(tmp_path, monkeypatch, comparator, image):
-    dc.write_devcontainer(tmp_path, build_spec(dc.APP_CLAUDE, image=_OLD_ID))
     mismatch = image_identity.Comparison(image_identity.Status.MISMATCH)
     # image_inspection's comparators are patched because they need a live Docker image store; only
     # the one the image kind selects answers MISMATCH, so a swapped dispatch finds no warn.
     monkeypatch.setattr(image_inspection, comparator, lambda *_a, **_kw: mismatch)
     selected = project_image.project_image_name(tmp_path) if image == "managed" else image
-    rec = _configuration(tmp_path, monkeypatch, image=selected)
+    spec = _typed(dc.APP_CLAUDE, image=_OLD_ID)
+    rec = _configuration(tmp_path, monkeypatch, spec, image=selected)
     assert any(level == "warn" and "stale" in message for level, message in rec.events), comparator
 
 
 def test_agent_app_drift_fails(tmp_path, monkeypatch):
     # The picorv32 shape, hit live 2026-07-27: the project switched to
-    # `[agent] provider = "codex"` long after seeding, so the untracked spec
+    # `[agent] provider = "codex"` long after seeding, so the issued spec
     # still said claude. incontainer_register then wrote the Booley MCP
     # entry into ~/.claude.json while the Codex session — the only agent
     # actually running — saw no Booley MCP tools at all.
-    spec = build_spec(dc.APP_CLAUDE)
-    # A mismatched spec still mounts a volume for the app it *names*, so the
-    # persistence check would pass and hide the real problem: the app drift
-    # must be what the user is told to fix.
-    assert dc.spec_volume_targets(spec)
-    dc.write_devcontainer(tmp_path, spec)
-    rec = _configuration(tmp_path, monkeypatch, declared_provider=dc.APP_CODEX)
+    rec = _configuration(
+        tmp_path, monkeypatch, _typed(dc.APP_CLAUDE), declared_provider=dc.APP_CODEX
+    )
     assert rec.fails() and all("BOOLEY_AGENT_APP" in m and "codex" in m for m in rec.fails())
     assert not any(lvl == "warn" for lvl, _ in rec.events)
 
 
-def _bogus_cli_spec():
-    spec = build_spec(dc.APP_CLAUDE)
-    spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = "claude=subscription,bogus=subscription"
-    return spec
-
-
 @pytest.mark.parametrize(
-    ("spec", "kwargs", "fragments"),
+    ("app", "fragments"),
     [
-        pytest.param(
-            lambda: build_spec(dc.APP_CLAUDE),
-            {"declared_clis": ("claude", "codex")},
-            ["['claude']", "['claude', 'codex']"],
-            id="other-cli-set",
-        ),
-        pytest.param(
-            lambda: build_spec(dc.APP_NONE),
-            {"declared_clis": ("claude", "codex")},
-            ["BOOLEY_AGENT_APP 'none'"],
-            id="none-spec",
-        ),
-        pytest.param(_bogus_cli_spec, {}, ["record is malformed"], id="malformed-record"),
+        pytest.param(dc.APP_CLAUDE, ["['claude']", "['claude', 'codex']"], id="other-cli-set"),
+        pytest.param(dc.APP_NONE, ["BOOLEY_AGENT_APP 'none'"], id="none-spec"),
     ],
 )
-def test_cli_record_failures_name_the_problem(tmp_path, monkeypatch, spec, kwargs, fragments):
-    dc.write_devcontainer(tmp_path, spec())
-    rec = _configuration(tmp_path, monkeypatch, declared_provider="claude", **kwargs)
+def test_cli_record_failures_name_the_problem(tmp_path, monkeypatch, app, fragments):
+    rec = _configuration(
+        tmp_path,
+        monkeypatch,
+        _typed(app),
+        declared_provider="claude",
+        declared_clis=("claude", "codex"),
+    )
     assert any(all(fragment in m for fragment in fragments) for m in rec.fails())
     assert not any(lvl == "warn" for lvl, _ in rec.events)
 
 
+def _hand_written_failures(root: Path, monkeypatch, spec: dict) -> list[str]:
+    """Configuration failures for *spec* as a Sandbox Booley did not create ships it."""
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+    dc.write_devcontainer(root, spec)
+    request = inspection.RuntimeInspectionRequest(
+        root, dc.SANDBOX_IMAGE, None, declared_provider="claude"
+    )
+    return _messages(inspection.inspect_runtime(request).configuration, "fail")
+
+
+def test_hand_written_malformed_cli_record_fails(tmp_path, monkeypatch):
+    spec = build_spec(dc.APP_CLAUDE)
+    spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = "claude=subscription,bogus=subscription"
+
+    (failure,) = _hand_written_failures(tmp_path, monkeypatch, spec)
+
+    assert "record is malformed" in failure
+
+
 def test_handwritten_spec_primary_auth_auto_is_not_malformed(tmp_path, monkeypatch):
     # A hand-written spec has no issued record: ``BOOLEY_PRIMARY_AUTH=auto`` is the
-    # env-only visitor mode, rebuilt byte-identically, never a retired record.
+    # env-only visitor mode, never a retired record.
     spec = build_spec(dc.APP_CLAUDE, policy=auth_token.VISITOR_AUTH)
     spec["remoteEnv"].pop("BOOLEY_AGENT_CLIS", None)
     assert spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == "auto"
-    assert dc.spec_cli_policies(spec) == {"claude": auth_token.VISITOR_AUTH}
-    rebuilt = dc.sandbox_visible_expectation(spec)
-    assert rebuilt["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == "auto"
-    assert dc.sandbox_visible(rebuilt) == dc.sandbox_visible(spec)
-    dc.write_devcontainer(tmp_path, spec)
+    assert sandbox_spec.spec_cli_policies(spec) == {"claude": auth_token.VISITOR_AUTH}
 
-    rec = _configuration(tmp_path, monkeypatch, declared_provider="claude")
+    failures = _hand_written_failures(tmp_path, monkeypatch, spec)
 
-    assert not [m for m in rec.fails() if "malformed" in m]
+    assert not [m for m in failures if "malformed" in m]
 
 
 def test_spec_for_allowed_cli_set_raises_no_cli_set_failure(tmp_path, monkeypatch):
     # Either listed CLI may be the registered one: the Sandbox seeds both. (The
     # rebuild uses the [agent] default, so a non-default app is drift, not a FAIL.)
-    spec = build_spec(dc.APP_CODEX)
-    spec["name"] = "Booley Interactive (claude, codex)"
-    spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = "claude=subscription,codex=subscription"
-    dc.write_devcontainer(tmp_path, spec)
+    clis = ("claude", "codex")
+    spec = _typed(dc.APP_CODEX, clis=clis)
     rec = _configuration(
-        tmp_path, monkeypatch, declared_provider="claude", declared_clis=("claude", "codex")
+        tmp_path, monkeypatch, spec, declared_provider="claude", declared_clis=clis
     )
     assert rec.fails() == []
 
 
 def test_missing_spec_warns_run_init(tmp_path, monkeypatch):
-    rec = _configuration(tmp_path, monkeypatch)
-    assert any("no .devcontainer" in m for _, m in rec.events)
+    rec = _configuration(tmp_path, monkeypatch, None)
+    assert any("no issued Sandbox spec" in m for _, m in rec.events)
 
 
-def _resolved_issuance(fixture, workspace, monkeypatch):
+def _resolved_issuance(fixture, workspace):
     """Inspect the host issuance the shared Project Sandbox resolution fixture describes."""
     # The fixture's issuance is a bare namespace; the public path also reads its image.
-    fixture.issuance.image = fixture.dict_spec["image"]
-    _write_spec(workspace, fixture.dict_spec)
-    # inspection.py still calls legacy runtime_spec.validate until #6784.
-    monkeypatch.setattr(runtime_spec, "validate", lambda *_a, **_k: fixture.issuance)
-    return _issuance_for(workspace, fixture.dict_spec["image"])
+    fixture.issuance.image = fixture.spec.image
+    return _issuance_for(workspace, fixture.spec.image)
 
 
 def _issuance_for(root: Path, image: str):
@@ -494,12 +540,12 @@ def _duplicate_editor(fixture) -> None:
     ],
 )
 def test_host_inspection_resolves_project_sandbox(
-    workspace, project_sandbox_resolution, monkeypatch, change, expected
+    workspace, project_sandbox_resolution, change, expected
 ):
     fixture = project_sandbox_resolution
     change(fixture)
     fixture.place()
-    messages = _messages(_resolved_issuance(fixture, workspace, monkeypatch), "fail")
+    messages = _messages(_resolved_issuance(fixture, workspace), "fail")
     if expected is None:
         assert not any(
             "multiple running" in m or "differs" in m or "identity" in m for m in messages
@@ -512,7 +558,7 @@ def test_inspection_selects_drift_remedy_once(tmp_path, monkeypatch):
     remedy = Mock(return_value="run `booley session refresh` on the host")
     # The public report shows the remedy text, not how often it was chosen.
     monkeypatch.setattr(session_runtime, "sandbox_remedy", remedy)
-    # No devcontainer.json: the configuration warns and the issuance fails, both with the remedy.
+    # Nothing issued: the configuration warns and the issuance fails, both with the remedy.
     request = inspection.RuntimeInspectionRequest(tmp_path, "booley-sandbox", None)
     result = inspection.inspect_runtime(request)
     findings = result.configuration.findings + result.issuance.findings
@@ -522,31 +568,17 @@ def test_inspection_selects_drift_remedy_once(tmp_path, monkeypatch):
     remedy.assert_called_once_with(tmp_path, checkout=None)
 
 
-@pytest.mark.parametrize(
-    ("skip", "held", "part", "absent", "present", "attempts"),
-    [
-        pytest.param(
-            0, 1, "configuration", "does not parse", None, 3, id="transient-configuration"
-        ),
-        pytest.param(1, 1, "issuance", "cannot access", None, 3, id="transient-issuance"),
-        pytest.param(0, 99, "issuance", None, "cannot access", 4, id="lasting"),
-    ],
-)
-def test_spec_sharing_errors_are_retried(
-    tmp_path, monkeypatch, skip, held, part, absent, present, attempts
-):
+def test_hand_written_spec_sharing_error_is_retried(tmp_path, monkeypatch):
+    place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     _write_spec(tmp_path, {})
     spec = tmp_path / ".devcontainer" / "devcontainer.json"
-    opens = hold_opens(monkeypatch, {spec: held}, skip=skip)
+    opens = hold_opens(monkeypatch, {spec: 1})
     request = inspection.RuntimeInspectionRequest(tmp_path, "booley-sandbox", None)
-    messages = [
-        item.message for item in getattr(inspection.inspect_runtime(request), part).findings
-    ]
-    assert opens[spec] == attempts
-    if absent:
-        assert not any(absent in message for message in messages)
-    if present:
-        assert any("host issuance is invalid" in m and present in m for m in messages)
+
+    findings = inspection.inspect_runtime(request).configuration.findings
+
+    assert opens[spec] == 2
+    assert not any("does not parse" in item.message for item in findings)
 
 
 _RELAY_REPAIR = "run `booley session down`, then `booley session up --rebuild` on the host"
@@ -559,7 +591,8 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case):
     profile = SimpleNamespace(
         server_ipv4="10.0.0.1", server_hostid="h", lmgrd_port=1, vendor_port=2
     )
-    monkeypatch.setattr(runtime_spec, "validate", lambda *_args: issuance)
+    issued = runtime_spec.IssuedSandboxSpec(SandboxSpec(image=issuance.image), issuance)
+    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root: issued)
     # A licensed Sandbox needs a host EDA License Profile and a live relay that Docker validates.
     monkeypatch.setattr(runtime_spec, "requested_license", lambda _root: profile)
 
@@ -575,16 +608,15 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case):
     assert failure.fix == _RELAY_REPAIR
 
 
-@pytest.mark.parametrize("spec", [None, "{"], ids=["missing", "unparsable"])
+@pytest.mark.parametrize("record", [None, "{"], ids=["missing", "corrupt"])
 def test_spec_remedies_name_the_main_checkout_from_a_linked_worktree(
-    tmp_path, monkeypatch, spec
+    tmp_path, monkeypatch, record
 ) -> None:
     isolate_git(tmp_path, monkeypatch)
     main = main_project(tmp_path)
-    if spec is not None:
-        path = main / ".devcontainer" / "devcontainer.json"
-        path.parent.mkdir()
-        path.write_text(spec, encoding="utf-8")
+    if record is not None:
+        store_issued_spec(main, SandboxSpec(image="booley-sandbox"))
+        runtime_spec.stamp_path(main).write_text(record, encoding="utf-8")
     request = inspection.RuntimeInspectionRequest(
         main, "booley-sandbox", None, checkout=snapshot(main)
     )
@@ -592,13 +624,11 @@ def test_spec_remedies_name_the_main_checkout_from_a_linked_worktree(
     [finding] = inspection.inspect_runtime(request).configuration.findings
 
     init = f"booley init --project {quote_arg(str(main.resolve()))}"
-    if spec is None:
-        assert (
-            f"no .devcontainer/devcontainer.json - run `{init}` (or `--seed`)" in finding.message
-        )
-        assert "`booley init`" not in finding.message
-    else:
-        assert finding.fix == f"re-run {init}"
+    assert f"no issued Sandbox spec - run `{init}` (or `--seed`)" in finding.message
+    assert "`booley init`" not in finding.message
+    # A never-issued Project is not told its issuance was withdrawn; a corrupt record says so.
+    assert "withdrawn" not in finding.message
+    assert ("stamp is corrupt" in finding.message) is (record is not None)
 
 
 def test_inspection_ignores_ambiguous_host_claude_config_under_subscription(
@@ -613,10 +643,11 @@ def test_inspection_ignores_ambiguous_host_claude_config_under_subscription(
     (project / ".booley").mkdir(parents=True)
     toml = project / ".booley" / "booley.toml"
     toml.write_bytes(b'[agent]\nclis = ["claude"]\n')
-    _write_spec(project, build_spec("claude", booley_dir_source=str(project / ".booley")))
+    store_issued_spec(project, _typed("claude", image="booley-sandbox"))
 
     request = inspection.RuntimeInspectionRequest(
         project, "booley-sandbox", None, booley_dir=project / ".booley"
     )
+    monkeypatch.setattr(idk, "image_id", lambda image: image)  # boundary: Docker image lookup
     failures = _messages(inspection.inspect_runtime(request).configuration, "fail")
     assert not any("credential policy or seed could not be inspected" in msg for msg in failures)
