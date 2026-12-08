@@ -1,4 +1,4 @@
-"""Open retained regular files without following path indirection."""
+"""Open files and directories without following path indirection."""
 
 from __future__ import annotations
 

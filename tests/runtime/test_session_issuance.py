@@ -3055,6 +3055,9 @@ def test_v5_reissue_removes_the_v5_spec_file(
         "git-fails",
         "tracked",
         "tracked-gitlink",
+        "tracked-other-case",
+        "tracked-literal-pathspecs",
+        "hardlinked",
         "edited",
         "edited-during-git",
         "linked-directory",
@@ -3075,11 +3078,16 @@ def test_v5_reissue_keeps_an_unproven_spec_file(
         expected += b"\n"
     elif case != "git-missing":
         _host_git(project, monkeypatch)
-    if case == "tracked":
+    if case in {"tracked", "tracked-literal-pathspecs"}:
         git(project, "add", "-f", str(path))
-    elif case == "tracked-gitlink":
-        entry = f"160000,{'a' * 40},.devcontainer/module"
+        if case == "tracked-literal-pathspecs":
+            monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    elif case in {"tracked-gitlink", "tracked-other-case"}:
+        directory = ".devcontainer" if case == "tracked-gitlink" else ".DevContainer"
+        entry = f"160000,{'a' * 40},{directory}/module"
         git(project, "update-index", "--add", "--cacheinfo", entry)
+    elif case == "hardlinked":
+        os.link(path, tmp_path / "other-name")
     elif case == "edited":
         expected += b"\n"
         path.write_bytes(expected)
@@ -3095,6 +3103,37 @@ def test_v5_reissue_keeps_an_unproven_spec_file(
         assert stat.S_ISFIFO(path.lstat().st_mode)
     else:
         assert path.read_bytes() == expected
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("case", ["fsmonitor", "grown-huge", "no-dir-fd"])
+def test_v5_spec_cleanup_host_hazards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    project = tmp_path.resolve() / "project"
+    path = dc.devcontainer_path(project)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{}\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    git(project, "init", "-q")
+    marker = tmp_path / "monitor-ran"
+    if case == "fsmonitor":
+        monitor = tmp_path / "monitor.sh"
+        monitor.write_bytes(f"#!/bin/sh\ntouch '{marker}'\n".encode())
+        monitor.chmod(0o755)
+        git(project, "config", "core.fsmonitor", str(monitor))
+    elif case == "grown-huge":
+        os.truncate(path, 1 << 40)  # sparse; reading it whole raises MemoryError
+    else:  # what Windows reports
+        monkeypatch.setattr(os, "supports_dir_fd", frozenset())
+
+    # Imported here so the base, which lacks the module, still collects this file.
+    from booley.runtime.session import legacy_spec_file
+
+    legacy_spec_file.remove_v5_spec_file(project, digest)
+
+    assert path.exists() is (case != "fsmonitor")
+    assert not marker.exists()
 
 
 @_POSIX_ONLY

@@ -18,6 +18,8 @@ from booley.runtime.regular_file import (
 )
 
 _SPEC_FILE = devcontainer_path(Path())
+# Far above any generated spec; a writer may grow the file while issuance runs.
+_MAX_SPEC_BYTES = 1 << 20
 # Each step names an entry relative to a held directory; Windows has no ``dir_fd``.
 _DIR_FD_CALLS = frozenset({os.open, os.stat, os.unlink, os.rmdir})
 
@@ -45,7 +47,9 @@ def _remove_under(root: int, project: Path, digest: str) -> None:
         spec, hashed = open_from_pinned_root(directory, Path(_SPEC_FILE.name))
         # Held open until the unlink, so no other file can take its inode number.
         with os.fdopen(spec, "rb") as handle:
-            if hashlib.sha256(handle.read()).hexdigest() != digest:
+            if hashed.st_nlink != 1:  # also linked under another name
+                return
+            if hashlib.sha256(handle.read(_MAX_SPEC_BYTES)).hexdigest() != digest:
                 return
             if not _nothing_tracked(project):
                 return
@@ -68,7 +72,8 @@ def _nothing_tracked(project: Path) -> bool:
         ["git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--", pathspec],
         timeout=10,
         cwd=project,
-        env=inherited_git_environment(),
+        # Inherited literal mode reads the magic pathspec as a file name and lists nothing.
+        env={**inherited_git_environment(), "GIT_LITERAL_PATHSPECS": "0"},
     )
     return result.returncode == 0 and not result.stdout
 
