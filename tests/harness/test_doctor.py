@@ -1501,8 +1501,6 @@ class TestKnownTablesMatchLiveConfig:
             if table
             not in project_schema.KNOWN_BOOLEY_TOML_TABLES
             | project_schema.IGNORED_BOOLEY_TOML_TABLES
-            # Refused outright; the commit policy still reads it until #6963 deletes it.
-            | {"stealth"}
         }
         assert unknown == {}, f"live booley.toml tables doctor calls ignored: {unknown}"
 

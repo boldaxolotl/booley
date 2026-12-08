@@ -45,9 +45,8 @@ a rule blocks an import, put the shared piece in the owner named here, not behin
   inspection module, and the dedicated `bundle_store` touch the store; an AST check keeps
   `SimulationRecordStore`, `SimulatorBundleStore`, `SimulationRecordRecovery`,
   `WorkItemRecovery`, and `SharedBuildRecovery` inside them.
-- Commit policy (D32, D34): `booley.commit_policy` is the one commit-policy
-  implementation, Project Git hook modules included; `booley.dev_support` keeps only contributor
-  and CI helpers.
+- Contributor tooling (D32): `booley.dev_support` keeps only contributor and CI helpers, and
+  Runtime never imports it.
 - Presentation (D40): terminal colors, tables, and the heartbeat sit below every owner.
 
 Interface widths. A unit is a top-level package of `src/booley`, or a package directly beneath one;
@@ -201,16 +200,10 @@ DIRECTION_RULES = (
         "booley.core and never imports a Flow",
     ),
     DirectionRule(
-        "D34",
-        (prefix("booley.commit_policy"),),
-        (prefix("booley.dev_support"), prefix("booley.harness"), prefix("booley.runtime")),
-        "shared commit policy remains independent of scripts and execution composition",
-    ),
-    DirectionRule(
         "D32",
         (prefix("booley.runtime"),),
         (prefix("booley.dev_support"),),
-        "packaged execution consumes commit policy through its shared owner",
+        "packaged execution never depends on contributor and CI helpers",
     ),
     DirectionRule(
         "D31",
@@ -272,7 +265,6 @@ DIRECTION_RULES = (
                 "agent_workspace",
                 "audit",
                 "bwave",
-                "commit_policy",
                 "config",
                 "criteria",
                 "dev_support",
@@ -519,7 +511,6 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.agent_workspace": InterfaceCeiling(4, 1),
     "booley.audit": InterfaceCeiling(33, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
-    "booley.commit_policy": InterfaceCeiling(1, 2),
     "booley.config": InterfaceCeiling(144, 17),
     "booley.core": InterfaceCeiling(168, 33),
     "booley.data": InterfaceCeiling(0, 0),
