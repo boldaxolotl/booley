@@ -245,6 +245,7 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
         doc = json.loads(sim_json.read_text(encoding="utf-8"))
         for entry in doc["checkpoint"]["work_items"]:
             if entry["state"] == "pending":
+                store.allocate_attempt_directory(entry["work_item_id"], "interrupted")
                 entry["state"] = "running"
                 entry["attempt_count"] = 1
         sim_json.write_text(json.dumps(doc), encoding="utf-8")

@@ -57,7 +57,6 @@ from booley.flows.sim.live_progress import (
 )
 from booley.flows.sim.record.run_directory_sweep import sweep_dead_run_directories
 from booley.flows.sim.record_invocation import SimulationRecordInvocation
-from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import sim_result_card_links
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import AuthenticatedSimulationExecutionPort
@@ -574,9 +573,9 @@ class SimulateFlow(
             )
         )
         if prepared.resume is not None:
-            origin_manifest = prepared.resume.record_directory / "manifest.json"
+            origin_report = prepared.resume.path
             return self._attach_published_pre_sim(
-                result, origin_manifest if origin_manifest.is_file() else None
+                result, origin_report if origin_report.is_file() else None
             )
         result.detail["mode"] = self._mode.value
         return self._attach_published_pre_sim(result)
@@ -586,7 +585,7 @@ class SimulateFlow(
         self._current_published_pre_sim_keys.add(key)
 
     def _attach_published_pre_sim(
-        self, result: EndpointOutcome, origin_manifest: Path | None = None
+        self, result: EndpointOutcome, origin_report: Path | None = None
     ) -> EndpointOutcome:
         """Attach hook evidence even when no terminal Simulation Record outcome exists."""
         from .record import collect_pre_sim_firings
@@ -595,13 +594,13 @@ class SimulateFlow(
         if invocation is None:
             return result
         try:
-            paths = sorted((invocation / "targets").glob(f"*/{RECORD_DIRECTORY}/manifest.json"))
+            paths = sorted((invocation / "targets").glob("*/simulation.json"))
             if len(paths) > 4000:
                 raise SimulationRecordIntegrityError(
                     "invocation Simulation Record count exceeds bound"
                 )
-            if origin_manifest is not None:
-                paths.append(origin_manifest)
+            if origin_report is not None:
+                paths.append(origin_report)
             firings = collect_pre_sim_firings(*paths)
         except (OSError, ValueError) as exc:
             return self._retain_pre_sim_after_scan_error(result, exc)

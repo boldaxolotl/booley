@@ -403,10 +403,10 @@ def test_coverage_resume_reuses_retained_nested_simulation_record(tmp_path: Path
 def test_simulation_record_run_adds_no_recovery_scan_for_failure_facts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coverage: bool
 ) -> None:
-    """Failure-detail facts add no scan of the legacy store.
+    """A run, with its failure-detail facts, scans the legacy store not at all.
 
-    Run start, final recovery, the coverage commit, and summary publication read
-    ``simulation.json``; only Pre-Sim Commands firing collection still scans.
+    Run start, final recovery, the coverage commit, summary publication and
+    Pre-Sim Commands firing collection read ``simulation.json``.
     """
     calls: list[None] = []
     original = SimulationRecordStore.scan
@@ -425,7 +425,7 @@ def test_simulation_record_run_adds_no_recovery_scan_for_failure_facts(
             (SimulationTestOutcome(name="reset", verdict="pass", passed=True),),
         )
 
-    assert len(calls) == 1
+    assert calls == []
 
 
 def test_coverage_simulation_record_refuses_an_oversized_result_at_publication(
@@ -901,9 +901,8 @@ def _aggregate_result_bound_fixture(tmp_path, monkeypatch):
     plan, _ = _maximum_hook_selection_plan(names)
     store = SimulationRecordStore(tmp_path / "record")
     store.publish_manifest(plan.manifest)
-    request = _request(
-        store, plan.manifest, plan.manifest.document["work_items"][0], tmp_path, invocation=1
-    )
+    item = plan.manifest.document["work_items"][0]
+    request = _request(store, plan.manifest, item, tmp_path, invocation=1, checkpointed=True)
     _executor(tmp_path / "build", {}).prepare_attempt(request)
     for ordinal, name in enumerate(names[:_AGGREGATE_OVERFLOW_FIRINGS], 1):
         publish_pre_sim_firing(
@@ -940,7 +939,10 @@ def test_maximum_aggregate_result_overflow_keeps_all_authenticated_sidecars(tmp_
     with pytest.raises(SimulationRecordIntegrityError, match="byte size ceiling"):
         store.publish_result(request.work_item["work_item_id"], SimulationResult(document))
     assert not (request.attempt_directory.parent.parent / "result.json").exists()
-    assert len(collect_pre_sim_firings(store.manifest_path)) == _AGGREGATE_OVERFLOW_FIRINGS
+    assert (
+        len(collect_pre_sim_firings(store.root.parent / "simulation.json"))
+        == _AGGREGATE_OVERFLOW_FIRINGS
+    )
     without_hooks = {**document, "evidence": []}
     assert len(canonical_json_bytes(without_hooks)) < RECORD_MAX_BYTES
     assert (

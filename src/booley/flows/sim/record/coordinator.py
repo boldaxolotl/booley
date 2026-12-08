@@ -75,6 +75,7 @@ from .model import (
 )
 from .own_run_directory import plans_own_run_directory
 from .planning import manifest_digest, verify_workload
+from .pre_sim_collection import collect_pre_sim_firings
 from .pre_sim_evidence import (
     PreSimFiring,
     PreSimFiringDecoder,
@@ -99,7 +100,7 @@ from .run_directory_retention import (
     retire_kept_run_directories,
 )
 from .scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt, work_item_label
-from .store import SimulationRecordStore, collect_pre_sim_firings
+from .store import SimulationRecordStore
 from .test_run_binding import observation_test_runs
 
 logger = logging.getLogger(__name__)
@@ -296,11 +297,11 @@ class SimulationRecordOutcome:
     acceptance_facts: AcceptanceFacts
     acceptance_ready: bool
     recovery: SimulationRecordRecoveryStatus
+    manifest: SimulationRecordManifest
     diagnostics: tuple[str, ...] = ()
     pre_sim_firings: tuple[PreSimFiring, ...] = ()
     current_pre_sim_keys: frozenset[tuple[str, str, str, int]] = frozenset()
     producer_invocation_directory: Path | None = None
-    manifest: SimulationRecordManifest | None = None
     target_root: Path | None = None
 
 
@@ -1244,7 +1245,7 @@ def _outcome(
         _acceptance_ready(manifest, observations, complete, grade),
         _recovery_status(store.manifest_path, manifest_digest(manifest), recovery),
         diagnostics=warnings,
-        pre_sim_firings=collect_pre_sim_firings(store.manifest_path),
+        pre_sim_firings=collect_pre_sim_firings(_checkpoint_path(store)),
         manifest=manifest,
         target_root=store.root.parent,
     )
