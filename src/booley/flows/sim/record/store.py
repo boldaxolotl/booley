@@ -9,7 +9,7 @@ the sole completion marker for a work item.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +52,7 @@ from .model import (
     SimulationResult,
     SimulatorBundle,
     StrictGrade,
+    aggregate_grade,
 )
 from .planning import manifest_digest
 from .pre_sim_evidence import PreSimFiring, decode_pre_sim_firing
@@ -362,6 +363,38 @@ class SimulationRecordStore:
             )
         return result
 
+    def publish_summary(
+        self,
+        manifest: SimulationRecordManifest,
+        manifest_sha256: str,
+        *,
+        complete: bool,
+        aggregate_grade_value: str,
+        completed: Sequence[str],
+        interrupted: Sequence[str],
+        pending: Sequence[str],
+    ) -> Mapping[str, object]:
+        """Atomically write ``summary.json`` from already-recovered state without scanning."""
+        document: dict[str, object] = {
+            "$schema": _SUMMARY_SCHEMA,
+            "simulation_record_id": manifest.document["simulation_record_id"],
+            "manifest_sha256": manifest_sha256,
+            "workload_sha256": cast(Mapping[str, str], manifest.document["fingerprints"])[
+                "workload_sha256"
+            ],
+            "complete": complete,
+            "aggregate_grade": aggregate_grade_value,
+            "completed": list(completed),
+            "interrupted": list(interrupted),
+            "pending": list(pending),
+        }
+        raw = canonical_json_bytes(document)
+        if len(raw) > MANIFEST_MAX_BYTES:
+            raise SimulationRecordIntegrityError("summary exceeds size ceiling")
+        require_safe_parents(self.summary_path, self.root)
+        atomic_replace_bytes(self.summary_path, raw, durability=Durability.NONE)
+        return cast(Mapping[str, object], json.loads(raw))
+
     def regenerate_summary(
         self, manifest: SimulationRecordManifest | None = None, manifest_sha256: str | None = None
     ) -> Mapping[str, object]:
@@ -377,28 +410,16 @@ class SimulationRecordStore:
         valid_grades = {grade.value for grade in StrictGrade}
         if not all(isinstance(grade, str) and grade in valid_grades for grade in grades):
             raise SimulationRecordIntegrityError("Simulation Result grade is invalid")
-        aggregate = _aggregate_grade(
-            grades, complete=not recovery.pending and not recovery.interrupted
+        complete = not recovery.pending and not recovery.interrupted
+        return self.publish_summary(
+            manifest,
+            manifest_sha256,
+            complete=complete,
+            aggregate_grade_value=aggregate_grade(grades, complete=complete),
+            completed=recovery.complete,
+            interrupted=recovery.interrupted,
+            pending=recovery.pending,
         )
-        document: dict[str, object] = {
-            "$schema": _SUMMARY_SCHEMA,
-            "simulation_record_id": manifest.document["simulation_record_id"],
-            "manifest_sha256": manifest_sha256,
-            "workload_sha256": cast(Mapping[str, str], manifest.document["fingerprints"])[
-                "workload_sha256"
-            ],
-            "complete": not recovery.pending and not recovery.interrupted,
-            "aggregate_grade": aggregate,
-            "completed": list(recovery.complete),
-            "interrupted": list(recovery.interrupted),
-            "pending": list(recovery.pending),
-        }
-        raw = canonical_json_bytes(document)
-        if len(raw) > MANIFEST_MAX_BYTES:
-            raise SimulationRecordIntegrityError("summary exceeds size ceiling")
-        require_safe_parents(self.summary_path, self.root)
-        atomic_replace_bytes(self.summary_path, raw, durability=Durability.NONE)
-        return json.loads(raw)
 
 
 def collect_pre_sim_firings(*manifest_paths: Path) -> tuple[PreSimFiring, ...]:
@@ -426,16 +447,6 @@ def _require_attempt_directory_name(directory: Path, attempt: SimulationAttempt)
     document = attempt.document
     if directory.name != f"{document['attempt_ordinal']:04d}-{document['attempt_id']}":
         raise SimulationRecordIntegrityError("hook attempt directory owner disagrees")
-
-
-def _aggregate_grade(grades: tuple[str, ...], *, complete: bool) -> str:
-    if "error" in grades:
-        return "error"
-    if "fail" in grades:
-        return "fail"
-    if not complete or "inconclusive" in grades:
-        return "inconclusive"
-    return "pass"
 
 
 __all__ = [

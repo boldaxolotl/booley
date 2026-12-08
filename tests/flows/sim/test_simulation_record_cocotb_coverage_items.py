@@ -399,17 +399,14 @@ def test_coverage_resume_reuses_retained_nested_simulation_record(tmp_path: Path
     assert resumed.coverage_reference["coverage_record"]["schema"] == ("booley.coverage-record/v1")
 
 
-@pytest.mark.parametrize(
-    ("coverage", "scans"), [(True, 4), (False, 3)], ids=["coverage", "ordinary"]
-)
+@pytest.mark.parametrize("coverage", [True, False], ids=["coverage", "ordinary"])
 def test_simulation_record_run_adds_no_recovery_scan_for_failure_facts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coverage: bool, scans: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, coverage: bool
 ) -> None:
-    """Failure-detail facts reuse the coordinator's scans.
+    """Failure-detail facts add no scan of the legacy store.
 
-    Run start recovers from ``simulation.json`` without scanning the legacy store;
-    the final scan, summary regeneration, and the outcome collector scan the
-    Simulation Record (3); a coverage commit adds one (4).
+    Run start, final recovery, the coverage commit, and summary publication read
+    ``simulation.json``; only Pre-Sim Commands firing collection still scans.
     """
     calls: list[None] = []
     original = SimulationRecordStore.scan
@@ -428,7 +425,7 @@ def test_simulation_record_run_adds_no_recovery_scan_for_failure_facts(
             (SimulationTestOutcome(name="reset", verdict="pass", passed=True),),
         )
 
-    assert len(calls) == scans
+    assert len(calls) == 1
 
 
 def test_coverage_simulation_record_refuses_an_oversized_result_at_publication(

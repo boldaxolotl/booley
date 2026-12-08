@@ -188,6 +188,7 @@ def outcome_stub(selector: str, **fields: object) -> SimpleNamespace:
     return SimpleNamespace(
         **{
             "target": target,
+            "target_root": None,
             "acceptance_facts": SimpleNamespace(document=facts),
             "coverage_reference": None,
             "diagnostics": (),
@@ -275,6 +276,8 @@ def _simulation_outcome(
         facts,
         acceptance_ready,
         _recovery_status(tmp_path),
+        manifest=recorded.manifest,
+        target_root=recorded.manifest_path.parent,
     )
 
 
