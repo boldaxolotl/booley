@@ -73,8 +73,8 @@ def test_resolved_compile_surface_is_target_scoped_and_snapshot_is_walk_free(
     assert project_compile_surface(surface) == before
     config = tmp_path / ".booley/booley.toml"
     config.parent.mkdir(exist_ok=True)
-    config.write_text("[stealth]\nenabled = true\n", encoding="utf-8")
-    assert project_compile_surface(surface) != before
+    config.write_text("[flows.sim]\n", encoding="utf-8")
+    assert project_compile_surface(surface) == before
 
 
 def test_compile_surface_resolution_normalizes_a_stale_target(tmp_path: Path) -> None:

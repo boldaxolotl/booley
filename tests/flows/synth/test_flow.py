@@ -1435,49 +1435,6 @@ def test_failed_fusesoc_setup_is_recorded_as_synth_prepare(
     ) == ("synth", "syn", "synth_prepare", "exit_nonzero", 1)
 
 
-@pytest.mark.skipif(
-    shutil.which("git") is None or os.name == "nt",
-    reason="the baseline commit export runs only on POSIX with git",
-)
-@pytest.mark.parametrize("recipe_changed", [False, True])
-def test_stable_constraint_identity_preserves_selfcompare_diagnostic(
-    synth_cli: SynthCli, recipe_changed: bool
-) -> None:
-    """An unchanged recipe over identical stealth RTL keeps the no-op self-comparison warning.
-
-    The baseline side's SDC lives under its own checkout; were the constraint's
-    path part of the recipe identity, the two sides would differ and the warning
-    would vanish even though nothing changed.
-    """
-    project = synth_cli.project
-    _author_stealth_core(project, "module dut(input logic clk); endmodule\n")
-    (project / "README.md").write_text("project\n", encoding="utf-8")
-    for args in (
-        ("init",),
-        ("config", "user.name", "Test User"),
-        ("config", "user.email", "test@example.com"),
-        ("add", "README.md"),
-        ("commit", "-m", "init"),
-    ):
-        run_bounded_child(["git", *args], cwd=project, check=True)
-
-    def resolve(handle, **_kwargs):
-        project_root = handle.project_root
-        resolved = _fake_synth_resolved(Path(project_root), config=handle.selector)
-        if recipe_changed and Path(project_root).resolve() != project.resolve():
-            resolved = dataclasses.replace(
-                resolved, flow_options={**resolved.flow_options, "flatten": False}
-            )
-        return resolved
-
-    synth_cli.resolution.resolve = resolve
-
-    outcome = synth_cli.run("--baseline", "HEAD")
-
-    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
-    assert ("no-op self-comparison" in outcome.report_text) is not recipe_changed
-
-
 def test_recipe_identity_ignores_isolated_checkout_path(tmp_path: Path) -> None:
     left_root = tmp_path / "baseline"
     right_root = tmp_path / "candidate"
@@ -3330,126 +3287,6 @@ def test_baseline_timing_reports_are_published_beside_candidate(
     )
 
 
-# A minimal stealth `.core` authored under .booley/cores/ for self-compare fixtures.
-_STEALTH_CORE_TEXT = (
-    "CAPI=2:\n"
-    "name: ::stealth:0\n"
-    "filesets:\n"
-    "  rtl:\n"
-    "    files:\n"
-    "      - rtl/dut.sv: {file_type: systemVerilogSource}\n"
-    "targets:\n"
-    "  default:\n"
-    "    filesets: [rtl]\n"
-)
-
-
-def _author_stealth_core(
-    root: Path, rtl_body: str, booley_dir: str = ".booley", *, enabled: bool = True
-) -> None:
-    """Author a stealth .core + its rtl source under ``root/<booley_dir>/cores/``."""
-    cores = root / booley_dir / "cores"
-    cores.mkdir(parents=True, exist_ok=True)
-    (root / booley_dir / "booley.toml").write_bytes(
-        f"[stealth]\nenabled = {'true' if enabled else 'false'}\n".encode()
-    )
-    (cores / "design.core").write_text(_STEALTH_CORE_TEXT, encoding="utf-8")
-    rtl = cores / "rtl" / "dut.sv"
-    rtl.parent.mkdir(parents=True, exist_ok=True)
-    rtl.write_text(rtl_body, encoding="utf-8")
-
-
-def _setup_multi_target_stealth_synth(synth_cli: SynthCli, case: str) -> str:
-    project = synth_cli.project
-    (project / "rtl").mkdir(parents=True, exist_ok=True)
-    (project / "rtl" / "a.sv").write_bytes(b"module dut_a(input logic clk); endmodule\n")
-    (project / "rtl" / "b.sv").write_bytes(b"module dut_b(input logic clk); endmodule\n")
-    _git_project(project)
-    _author_stealth_core(project, "module dut(input logic clk); endmodule\n")
-    if case in ("single-target-sibling-edited", "mixed-rtl-changed"):
-        (project / "rtl" / "b.sv").write_bytes(b"module dut_b(input logic clk, rst); endmodule\n")
-    if case == "all-changed":
-        (project / "rtl" / "a.sv").write_bytes(b"module dut_a(input logic clk, rst); endmodule\n")
-
-    def resolve(handle, **_kwargs):
-        root = Path(handle.project_root)
-        resolved = _fake_synth_resolved(root, config=handle.selector)
-        src_name = "rtl/a.sv" if handle.selector == "target_a" else "rtl/b.sv"
-        (resolved.build_root / "src/syn_demo_0/rtl/dut.sv").write_bytes(
-            (root / src_name).read_bytes()
-        )
-        if (
-            case in ("mixed-recipe-changed", "all-changed")
-            and handle.selector == "target_b"
-            and root.resolve() != project.resolve()
-        ):
-            resolved = dataclasses.replace(
-                resolved, flow_options={**resolved.flow_options, "flatten": False}
-            )
-        return resolved
-
-    synth_cli.resolution.resolve = resolve
-    _by_target(synth_cli, {"target_a": _PASS_OUTPUT, "target_b": _PASS_OUTPUT})
-    return "target_a" if case == "single-target-sibling-edited" else "target_a,target_b"
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "identical",
-        "no-stealth-cores",
-        "stealth-disabled",
-        "single-target-sibling-edited",
-        "mixed-rtl-changed",
-        "mixed-recipe-changed",
-        "all-changed",
-    ],
-)
-def test_baseline_self_compare_warning(synth_cli: SynthCli, case: str) -> None:
-    if case in ("identical", "no-stealth-cores", "stealth-disabled"):
-        _git_project(synth_cli.project)
-        if case != "no-stealth-cores":
-            _author_stealth_core(
-                synth_cli.project,
-                "module dut(input logic clk); endmodule\n",
-                enabled=(case == "identical"),
-            )
-        _by_target(
-            synth_cli,
-            {"core": _PASS_OUTPUT, "slow": _ok(_YOSYS_AREA + "STA_WORST_SLACK_NS: -0.100000\n")},
-        )
-        outcome = synth_cli.run("--baseline", "HEAD", target="core,slow")
-        statuses = TestSummaryTable._status_by_target(outcome.report_text)
-        result_line = TestSummaryTable._result_line(outcome.report_text)
-        if case == "identical":
-            assert statuses == {"core": "WARN (baseline)", "slow": "WARN (baseline, timing)"}
-            assert "core, slow" in outcome.report_text
-            assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
-        else:
-            assert statuses == {"core": "PASS", "slow": "WARN (timing)"}
-            assert "no-op self-comparison" not in outcome.report_text
-            assert result_line.startswith("RESULT: WARN -- timing VIOLATED")
-        return
-
-    targets = _setup_multi_target_stealth_synth(synth_cli, case)
-    outcome = synth_cli.run("--baseline", "HEAD", target=targets)
-    statuses = TestSummaryTable._status_by_target(outcome.report_text)
-    result_line = TestSummaryTable._result_line(outcome.report_text)
-    warn_lines = [ln for ln in outcome.report_text.splitlines() if "no-op self-comparison" in ln]
-    if case == "all-changed":
-        assert statuses == {"target_a": "PASS", "target_b": "PASS"}
-        assert not warn_lines
-        assert result_line == "RESULT: PASS"
-    elif case == "single-target-sibling-edited":
-        assert statuses == {"target_a": "WARN (baseline)"}
-        assert warn_lines and "target_a" in warn_lines[0]
-        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
-    else:
-        assert statuses == {"target_a": "WARN (baseline)", "target_b": "PASS"}
-        assert warn_lines and "target_a" in warn_lines[0] and "target_b" not in warn_lines[0]
-        assert result_line.startswith("RESULT: WARN -- baseline delta not meaningful")
-
-
 _TIMING_POLICY_CASES = {
     "default": ("", -2.633, EXIT_SUCCESS, "warn", {"lite": "WARN (timing)", "ok": "PASS"}),
     "on": (
@@ -4947,21 +4784,17 @@ def test_synth_baseline_refuses_git_filter_before_build(
 
 
 def _setup_synth_reuse_project(
-    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, stealth: bool = False
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path, str, list[Path]]:
     from tests.flows.baseline_reuse_helpers import (
         install_stub_tool_versions,
         make_versioned_baseline_project,
     )
-    from tests.flows.test_baseline_worktree import _isolate_tmpdir, _make_baseline_topology_project
+    from tests.flows.test_baseline_worktree import _isolate_tmpdir
 
     temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
     install_stub_tool_versions(tmp_path, monkeypatch, {"yosys": "Yosys 0.45"})
-    project, revision, rtl_rel = (
-        _make_baseline_topology_project(tmp_path, "stealth-versioned")
-        if stealth
-        else make_versioned_baseline_project(tmp_path)
-    )
+    project, revision, rtl_rel = make_versioned_baseline_project(tmp_path)
     synth_cli.project = project
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     runs: list[Path] = []
@@ -5049,7 +4882,6 @@ def test_synth_baseline_reuses_stored_measurement_run(
         "toolchain_mismatch",
         "liberty_mismatch",
         "corrupt_store",
-        "stealth_mode",
     ],
 )
 def test_synth_baseline_falls_back_to_fresh_worktree(
@@ -5057,9 +4889,7 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
 ) -> None:
     from tests.flows.baseline_reuse_helpers import baseline_payload_from_report, seed_fallback_case
 
-    _, project, revision, runs = _setup_synth_reuse_project(
-        synth_cli, tmp_path, monkeypatch, stealth=(reason == "stealth_mode")
-    )
+    _, project, revision, runs = _setup_synth_reuse_project(synth_cli, tmp_path, monkeypatch)
     seed = synth_cli.run(
         "--baseline", revision, "--no-cache", "--report-dir", str(project / "seed")
     )

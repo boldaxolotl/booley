@@ -5,8 +5,8 @@ the baseline commit's ``MeasurementKey`` is eligible when ``--no-cache`` is off,
 no CLI Flow override is set, the ``ToolchainFingerprint`` matches, and every
 requested Target has a valid, non-errored implementation baseline payload matching
 the current Flow checks (including ``synth``'s resolved Liberty library). Any
-mismatch, missing entry, Stealth Mode checkout, or unreadable store falls back
-cleanly to a fresh baseline commit export.
+mismatch, missing entry, or unreadable store falls back cleanly to a fresh
+baseline commit export.
 """
 
 from __future__ import annotations
@@ -27,7 +27,6 @@ from booley.evidence.measurement_runs import (
     resolve_measurement_key,
     toolchain_matches,
 )
-from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.runtime.execution_identity import IdentityError
 from booley.runtime.pinned_history import FileCommitError
 
@@ -196,7 +195,6 @@ def resolve_reused_baseline(
         not pairs
         or getattr(request, "no_cache", False)
         or _has_cli_overrides(request, request_type)
-        or stealth_cores_enabled(project_root)
     ):
         return None
     found = _lookup_matching_run(project_root, baseline_ref, paired_project, flow_tools)

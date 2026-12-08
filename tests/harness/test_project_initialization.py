@@ -34,10 +34,10 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     root = tmp_path / "proj"
     root.mkdir()
     run_bounded_child(["git", "init", str(root)], check=True)
-    (root / ".booley" / "cores").mkdir(parents=True)
+    (root / ".booley").mkdir()
     (root / ".booley" / "AGENTS.md").write_text("# Project guide\n", encoding="utf-8")
     (root / ".booley" / "booley.toml").write_text("[project]\nname = 'demo'\n", encoding="utf-8")
-    (root / ".booley" / "cores" / "cpu.core").write_text(CORE_TEXT, encoding="utf-8")
+    (root / "cpu.core").write_text(CORE_TEXT, encoding="utf-8")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     # Every host-private location points at a path that does not exist.
     monkeypatch.setattr(shutil, "which", lambda _name: None)
@@ -103,12 +103,10 @@ def test_second_project_initialization_changes_nothing(project: Path) -> None:
 def test_project_initialization_runs_without_docker_or_host_private_state(
     project: Path, tmp_path: Path
 ) -> None:
-    audit = readiness.ProjectAudit(
-        project, project / ".booley", {"stealth": {"enabled": True}}, ""
-    )
+    audit = readiness.ProjectAudit(project, project / ".booley", {}, "")
 
     def readiness_findings() -> list[tuple[str | None, str]]:
-        reports = (readiness.check_guidance(audit), readiness.check_stealth_cores(audit))
+        reports = (readiness.check_guidance(audit), readiness.check_booley_dir_cores(audit))
         return [
             (finding.check_id, finding.fix)
             for report in reports

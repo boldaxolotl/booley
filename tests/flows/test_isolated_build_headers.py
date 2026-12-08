@@ -240,9 +240,9 @@ def test_isolated_include_dirs_hold_only_listed_headers(tmp_path: Path, flow_nam
 
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
-@pytest.mark.parametrize("variant", ["isolated", "projected"])
+@pytest.mark.parametrize("variant", ["plain", "isolated", "projected"])
 @pytest.mark.parametrize("folder", ["rtl/inc", "tb"])
-def test_stealth_tb_file_in_exported_sources_is_in_vivado_key(
+def test_tb_file_in_exported_sources_is_in_vivado_key(
     tmp_path: Path, variant: str, folder: str
 ) -> None:
     """A test-only header Vivado can read moves the key: via an include dir or a ``../``."""
@@ -391,7 +391,7 @@ def _export_inc(work_root: Path, target: str) -> Path:
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 @pytest.mark.usefixtures("real_fusesoc")
 def test_non_isolated_builds_are_unchanged(tmp_path: Path) -> None:
-    """AC4: build roots untouched, literal include dirs, key as before."""
+    """AC4: build roots untouched, literal include dirs, key over the reachable folders."""
     root = _write_project(tmp_path / "proj", "plain")
     fpga_root = _fpga_fusesoc_root(root)
     lint_root = work_root_for(root, "lint", "lint")
@@ -400,8 +400,6 @@ def test_non_isolated_builds_are_unchanged(tmp_path: Path) -> None:
     flow = _fpga_flow(root)
     recipe = flow._resolve_fpga_recipe("fpga")
     assert [Path(d).resolve() for d in recipe.include_dirs] == [_export_inc(fpga_root, "fpga")]
-    assert recipe.reachable_dirs == ()
-    # The key is the pre-#2893 one: computed without any reachable_dirs argument.
     with patch.object(edam_layer, "configure", side_effect=_fake_vivado_tcl):
         edam = flow._materialize_fpga_project(recipe, work_root_for(root, "fpga", "fpga"))
         prepared = flow._prepare_fpga_command("fpga")
@@ -410,6 +408,7 @@ def test_non_isolated_builds_are_unchanged(tmp_path: Path) -> None:
         edam,
         out_of_context=recipe.out_of_context,
         recipe_sha256=recipe.recipe_fingerprint,
+        reachable_dirs=recipe.reachable_dirs,
     )
     _build_root, incdirs, _vc = _lint_incdirs(root)
     assert incdirs == [_export_inc(lint_root, "lint")]

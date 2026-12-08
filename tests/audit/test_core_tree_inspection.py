@@ -476,17 +476,14 @@ def test_security_pass_needs_at_least_one_target(tmp_path):
     assert _security_report(tmp_path).findings == ()
 
 
-def test_owned_core_files_are_selected_and_state_zone_cores(tmp_path):
+def test_owned_core_files_are_the_selected_ones(tmp_path):
     selected = _write_core(tmp_path, _PROVIDER_CORE, name="selected.core")
     _write_core(tmp_path, _GOOD_CORE.replace("::demo:0", "::vendored:0"), name="vendored.core")
-    state_cores = tmp_path / ".booley" / "cores"
-    state_cores.mkdir(parents=True)
-    state = _write_core(state_cores, _GOOD_CORE.replace("::demo:0", "::state:0"), name="s.core")
 
     seeds = target_matrix.build_doctor_target_matrix(tmp_path).seed_targets
 
-    assert core_tree_inspection.owned_core_files(tmp_path, seeds) == {selected, state}
-    assert core_tree_inspection.owned_core_files(tmp_path, ("no_such_target",)) == {state}
+    assert core_tree_inspection.owned_core_files(tmp_path, seeds) == {selected}
+    assert core_tree_inspection.owned_core_files(tmp_path, ("no_such_target",)) == set()
 
 
 def test_rejected_target_core_names_the_core_fusesoc_ignores(tmp_path):

@@ -17,7 +17,6 @@ from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.fusesoc import core_security, fusesoc_registry
-from booley.fusesoc.stealth_cores import lexical_stealth_path
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 
@@ -84,8 +83,7 @@ def owned_core_files(project_root: Path, seed_targets: Iterable[str]) -> set[Pat
     """The ``.core`` files whose findings the project can act on (ADR 0036).
 
     A core is "owned" when it hosts a Target selected by Doctor metadata (the
-    project drives it, so its defects are the project's problem) or lives in the
-    state zone (``.booley/cores/`` is always Booley-authored). Everything
+    project drives it, so its defects are the project's problem). Everything
     else is vendored upstream content — advice like "fix the .core" is
     unfollowable for a repo that must stay byte-identical to upstream.
     """
@@ -93,16 +91,12 @@ def owned_core_files(project_root: Path, seed_targets: Iterable[str]) -> set[Pat
     try:
         catalog = TargetCatalog.build(project_root)
     except FuseSocError:
-        catalog = None
-    if catalog is not None:
-        for token in seed_targets:
-            try:
-                owned.add(lexical_stealth_path(project_root, catalog.select(token).core_file))
-            except FuseSocError:
-                continue  # unresolvable config tokens are their own doctor finding
-    for core_file in fusesoc_registry.discover_cores(project_root):
-        if fusesoc_registry.is_stealth_core(project_root, core_file):
-            owned.add(core_file)
+        return owned
+    for token in seed_targets:
+        try:
+            owned.add(catalog.select(token).core_file)
+        except FuseSocError:
+            continue  # unresolvable config tokens are their own doctor finding
     return owned
 
 
@@ -130,7 +124,6 @@ def rejected_target_core(
         core_file = TargetCatalog.build(project_root).select(target).core_file
     except FuseSocError:
         return None  # target-resolution diagnostics report this elsewhere
-    core_file = lexical_stealth_path(project_root, core_file)
     return core_file if core_file in rejected_cores else None
 
 

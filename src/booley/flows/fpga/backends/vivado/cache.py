@@ -122,9 +122,9 @@ def input_fingerprint(
 ) -> str:
     """Hash the resolved design intent, every input byte, and tool identity.
 
-    *reachable_dirs* (Stealth Projects only) are folders Vivado resolves a
-    relative ``include`` in; their files join the key so an edit to any header
-    Vivado can read changes it. Empty keeps the payload exactly as before.
+    *reachable_dirs* are folders Vivado resolves a relative ``include`` in; their
+    files join the key so an edit to any header Vivado can read changes it. Empty
+    leaves them out of the payload.
     """
     # The normalized recipe digest carries the resolved profile and mapping.
     # Avoid treating an explicit ``balanced`` spelling as different from its
