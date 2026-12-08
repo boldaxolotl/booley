@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from booley.core.booley_dir import BooleyPaths
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.evidence.review_vocabulary import OPEN_STATUSES, STATUS_WAIVED
 from booley.harness.review_support import (
@@ -251,14 +252,12 @@ def _refuse_changed_declarations(
 
 def verify_review(project_root: Path, request: ReviewRequest) -> int:
     """Re-check the open findings of the latest discovery run against ``<sha>``; store the run."""
-    from booley.core.booley_dir import main_booley_dir_of
-
     load_live_settings(project_root)
     started_at = datetime.now(UTC)
     sha = resolve_commit(project_root, request.revision)
     base, base_commit = resolve_base_of(project_root, sha, request.base)
     key_of(project_root, sha)
-    main = main_booley_dir_of(project_root)
+    main = BooleyPaths.for_checkout(project_root).common_dir
     history = _history(project_root, main, sha)
     discovery = _latest_discovery(history, sha, base_commit)
     proposals = _proposals(discovery, request.waive)
@@ -312,10 +311,11 @@ def _print_report(chain: list[dict[str, Any]], stored: Path, *, as_json: bool) -
 
 def review_status(project_root: Path, request: ReviewRequest) -> int:
     """Print whether ``<sha>`` is a Reviewed Commit; exit 0 when it is, 1 when it is not."""
-    from booley.core.booley_dir import main_booley_dir_of
-
     sha = resolve_commit(project_root, request.revision)
-    runs = [document for _, document in _runs_of(main_booley_dir_of(project_root), sha)]
+    runs = [
+        document
+        for _, document in _runs_of(BooleyPaths.for_checkout(project_root).common_dir, sha)
+    ]
     reviewer = reviewed_by(runs)
     short = sha[:_SHORT]
     if reviewer is not None:

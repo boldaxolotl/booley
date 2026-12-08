@@ -19,7 +19,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from booley.config.feature_flags import readable_features
-from booley.core.booley_dir import main_booley_dir_of
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.metric_declarations import Better, MetricDeclaration, MetricKind
 from booley.flows.target_test_plan import TargetTestPlan
 from booley.flows.target_test_plan_loading import load_checkout_target_test_plan
@@ -45,7 +45,7 @@ def render_metrics_listing(project_root: Path) -> str:
     ``OSError`` or ``ValueError`` when the Project's files cannot be read.
     """
     catalog = TargetCatalog.build(project_root)
-    store = MeasurementStore(main_booley_dir_of(project_root))
+    store = MeasurementStore(BooleyPaths.for_checkout(project_root).common_dir)
     features = readable_features(project_root)
     blocks: list[str] = []
     for handle in catalog.list():

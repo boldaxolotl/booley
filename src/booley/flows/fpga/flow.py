@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 import re
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -78,6 +78,7 @@ from ..base import SubprocessResult
 from ..baseline_worktree import BaselineWorktreeError, baseline_worktree, git_full_sha
 from ..implementation_comparison import (
     ImplementationComparisonError,
+    TargetPairPlan,
     baseline_execution_context,
     resolve_target_execution_ref,
 )
@@ -100,7 +101,10 @@ from .backends.vivado.metrics import (
     resolved_sources,
     unique_strings,
 )
-from .implementation_report import build_fpga_implementation_report
+from .implementation_report import (
+    build_fpga_implementation_report,
+    fpga_metrics_from_baseline_payload,
+)
 from .profiles import VIVADO_PROFILES, VivadoProfile, resolve_fpga_profile
 from .recipe import ResolvedFpgaRecipe, fpga_recipe_snapshot, fpga_recipe_snapshot_fingerprint
 
@@ -157,6 +161,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
 
     request_type = FpgaRequest
     argument_adapter = FpgaArguments
+    _baseline_reuse_tools: ClassVar[frozenset[str]] = frozenset({"vivado"})
 
     name: str = "fpga"
     description: str = (
@@ -293,19 +298,31 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 errors.append(f"candidate {target}: {exc}")
 
         baseline_ref = self.args.baseline
+        disclosures = [
+            "FuseSoC setup may run in invocation-owned disposable scratch; "
+            "EDA commands are not executed."
+        ]
         if baseline_ref:
-            baseline_units, baseline_errors = self._plan_fpga_baselines(baseline_ref)
+            baseline_units, baseline_errors, reuse_disclosures = self._plan_baseline_or_reuse(
+                baseline_ref, self._plan_fpga_baselines
+            )
             errors.extend(baseline_errors)
+            disclosures.extend(reuse_disclosures)
         return FlowPlan(
             flow="fpga",
             mode="implementation",
             work_units=(*baseline_units, *candidate_units),
             aggregate_errors=tuple(errors),
-            planning_disclosures=(
-                "FuseSoC setup may run in invocation-owned disposable scratch; "
-                "EDA commands are not executed.",
-            ),
+            planning_disclosures=tuple(disclosures),
         )
+
+    def _reconstruct_baseline_metrics(self, payload: Mapping[str, Any], /) -> FpgaMetrics | None:
+        return fpga_metrics_from_baseline_payload(payload)
+
+    def _baseline_payload_matches(
+        self, payload: Mapping[str, Any], _plan: TargetPairPlan, /
+    ) -> bool:
+        return isinstance(payload.get("recipe", {}).get("snapshot"), Mapping)
 
     def _plan_fpga_baselines(self, baseline_ref: str) -> tuple[list[WorkUnitPlan], list[str]]:
         """Resolve each unique baseline Target in a disposable commit export."""
@@ -1195,6 +1212,8 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             "run_evidence": current.run_evidence or None,
             "cache_consumer_run_id": current.cache_consumer_run_id or None,
             "baseline_ref": baseline_ref,
+            "baseline_reused": self._baseline_reused if baseline else None,
+            "baseline_measurement_run_id": self._baseline_measurement_run_id if baseline else None,
             "baseline_metrics": metrics_detail(baseline, baseline=True) if baseline else None,
             "baseline_recipe_fingerprint": baseline.recipe_fingerprint if baseline else None,
             "baseline_recipe_snapshot": baseline.recipe_snapshot if baseline else None,

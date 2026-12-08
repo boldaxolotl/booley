@@ -17,7 +17,7 @@ from time import time as wall_clock
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.timefmt import (
     format_duration,
     format_human_datetime,
@@ -154,7 +154,7 @@ def _read_jobs(reader: JobReader, worktree: Path, now: float) -> tuple[JobView, 
     # A checkout outside the Main Booley Directory keeps its Standalone Jobs' reports in
     # its own Booley Directory.
     try:
-        extra = (resolve_checkout_booley_dir(worktree).resolve(),)
+        extra = (BooleyPaths.for_checkout(worktree).checkout_dir.resolve(),)
     except (OSError, ValueError, RuntimeError):
         extra = ()
     return reader.read(now=now, artifact_roots=extra).jobs

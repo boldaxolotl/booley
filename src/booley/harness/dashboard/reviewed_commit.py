@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.config.feature_flags import feature_enabled, readable_features
-from booley.core.booley_dir import main_booley_dir_of
+from booley.core.booley_dir import BooleyPaths
 from booley.harness.dashboard.measurement import SHORT, first_parent_history
 from booley.review.review_run import load_review_runs, reviewed_by
 from booley.runtime.pinned_history import FileCommitError, raw_git
@@ -35,7 +35,7 @@ def read_review_status(
             .strip()
         )
         history = first_parent_history(worktree, head)
-        store = main_booley_dir or main_booley_dir_of(worktree)
+        store = main_booley_dir or BooleyPaths.for_checkout(worktree).common_dir
     except (FileCommitError, OSError, ValueError, RuntimeError):
         return None
     for commit, _tree in history:

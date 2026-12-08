@@ -190,6 +190,36 @@ def test_result_observations_refuses_a_malformed_observation(alter) -> None:
         result_observations(result)
 
 
+def test_result_observations_accepts_valid_and_refuses_malformed_custom_metrics() -> None:
+    valid_doc = json.loads(_simulation_result("completed"))
+    valid_doc["observations"][0]["custom_metrics"] = {
+        "loop_cycles": {"status": "observed", "value": 42},
+        "ipc": {"status": "unnamed", "value": 1.25},
+        "miss": {"status": "missing", "value": None},
+    }
+    valid_result = decode_simulation_result(canonical_json_bytes(valid_doc))
+    obs = result_observations(valid_result)
+    assert obs[0]["custom_metrics"] == valid_doc["observations"][0]["custom_metrics"]
+
+    malformed_cases: list[object] = [
+        [],
+        {"": {"status": "missing", "value": None}},
+        {"loop_cycles": "not-a-dict"},
+        {"loop_cycles": {"status": "observed"}},
+        {"loop_cycles": {"status": "bogus", "value": None}},
+        {"loop_cycles": {"status": "observed", "value": None}},
+        {"loop_cycles": {"status": "observed", "value": True}},
+        {"loop_cycles": {"status": "observed", "value": "42"}},
+        {"loop_cycles": {"status": "missing", "value": 1}},
+    ]
+    for bad in malformed_cases:
+        doc = json.loads(_simulation_result("completed"))
+        doc["observations"][0]["custom_metrics"] = bad
+        result = decode_simulation_result(canonical_json_bytes(doc))
+        with pytest.raises(SimulationRecordIntegrityError):
+            result_observations(result)
+
+
 def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> None:
     """A result whose evidence lacks a member the owner check reads is a reference error (#1744)."""
     from booley.flows.sim import coverage_reference_owner

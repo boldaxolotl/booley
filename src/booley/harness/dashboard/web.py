@@ -78,7 +78,7 @@ from starlette.staticfiles import StaticFiles
 
 from booley.bwave import view_url
 from booley.config.feature_flags import enabled_features, feature_enabled
-from booley.core.booley_dir import resolve_common_booley_dir, resolve_main_checkout_root
+from booley.core.booley_dir import BooleyPaths, resolve_main_checkout_root
 from booley.core.booley_layout import BooleyLayoutError, git_common_directory
 from booley.core.boundary import require_dict
 from booley.core.resources import package_data_dir
@@ -824,7 +824,7 @@ def serve(project_root: Path, port: int) -> int:
         features = frozenset()
     app = create_app(
         resolve_main_checkout_root(project_root),
-        resolve_common_booley_dir(project_root),
+        BooleyPaths.from_ambient(project_root).common_dir,
         features=features,
     )
     try:

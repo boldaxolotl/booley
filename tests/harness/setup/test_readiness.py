@@ -214,8 +214,7 @@ def test_tracked_scaffold_cores_warn_in_stealth(tmp_path: Path, monkeypatch):
     # "Switched to Stealth Mode" after the cores were committed.
     toml = tmp_path / ".booley/booley.toml"
     toml.write_text(
-        toml.read_text(encoding="utf-8").replace("enabled = false", "enabled = true"),
-        encoding="utf-8",
+        toml.read_text(encoding="utf-8") + "\n[stealth]\nenabled = true\n", encoding="utf-8"
     )
     monkeypatch.chdir(tmp_path.parent)  # relative git paths must not read from cwd
 

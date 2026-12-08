@@ -541,13 +541,16 @@ def test_transcript_path_exists_only_when_a_directory_is_given(tmp_path: Path, w
         assert path is None
 
 
-@pytest.mark.parametrize("where", ["logs_dir", "project_runtime", "no_project", "no_session"])
+@pytest.mark.parametrize(
+    "where", ["logs_dir", "project_runtime", "no_project", "no_session", "warm_cache"]
+)
 def test_session_id_persists_where_resume_can_find_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, where: str
 ):
     """SETUP-F-42: outside Ticket Mode there is no BOOLEY_LOGS_DIR, and returning nothing
     there silently disabled resume, so every retry round cold-started the agent."""
     from booley.core.booley_dir import reset_cache
+    from tests.booley_checkouts_support import warm_legacy_booley_cache
 
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -555,6 +558,17 @@ def test_session_id_persists_where_resume_can_find_it(
         monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
     else:
         monkeypatch.delenv("BOOLEY_LOGS_DIR", raising=False)
+    if where == "warm_cache":
+        other, active = tmp_path / "other", tmp_path / "active" / ".booley"
+        active.mkdir(parents=True)
+        warm_legacy_booley_cache(other, monkeypatch, active)
+        endpoint, expected = ReviewSpecialist(), active / ".runtime" / "sessions" / "k.session_id"
+        endpoint._last_session_id = "sess-abc-123"
+        assert endpoint._session_file_path("k") == expected and not (active / ".runtime").exists()
+        endpoint._persist_session_id("k")
+        assert expected.read_text(encoding="utf-8") == "sess-abc-123"
+        assert not (other / ".booley" / ".runtime").exists()
+        return
     if where == "no_project":
         # No ticket and no Project on disk: nowhere to persist.
         monkeypatch.delenv("BOOLEY_DIR", raising=False)

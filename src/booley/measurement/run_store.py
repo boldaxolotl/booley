@@ -29,6 +29,7 @@ from typing import Any
 from booley.core.atomic_files import WriteOnceConflictError, atomic_write_once
 from booley.core.boundary import require_dict
 from booley.core.timefmt import parse_timestamp
+from booley.evidence.measurement_runs import MeasurementStoreError
 from booley.flows.implementation_report import validate_implementation_baseline
 from booley.measurement.run_document import (
     SCHEMA,
@@ -41,10 +42,6 @@ from booley.measurement.run_document import (
 from booley.measurement.run_key import MeasurementKey
 
 REPORT_CAP_BYTES = 64 * 1024 * 1024
-
-
-class MeasurementStoreError(RuntimeError):
-    """A stored document cannot be read or has an unknown schema."""
 
 
 @dataclass(frozen=True)

@@ -25,6 +25,7 @@ from booley.flows.sim.coverage_reference import (
     encode_coverage_record_reference,
     publish_coverage_record_reference,
 )
+from booley.flows.sim.custom_metrics import validate_observation_custom_metrics
 from booley.flows.sim.execution.contract import (
     PreSimEvidence,
     PreSimScopeStoppedError,
@@ -1433,7 +1434,7 @@ def result_observations(
             raise TypeError("observation must be a mapping")
         # Facts spread each observation after the identity members, so an extra key would
         # override them.
-        if set(item) != _OBSERVATION_MEMBERS:
+        if set(item) - {"custom_metrics"} != _OBSERVATION_MEMBERS:
             raise ValueError("observation must have exactly the recorded members")
         ExecutionObservation(item["execution"])
         FunctionalObservation(item["functional"])
@@ -1445,6 +1446,8 @@ def result_observations(
         cycle_count = item["cycle_count"]
         if cycle_count is not None and (type(cycle_count) is not int or cycle_count < 0):
             raise ValueError("observation cycle count must be a nonnegative integer or null")
+        if "custom_metrics" in item:
+            validate_observation_custom_metrics(item["custom_metrics"])
         validated.append(cast(Mapping[str, object], item))
     return tuple(validated)
 
