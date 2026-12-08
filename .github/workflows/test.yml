@@ -996,7 +996,7 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: .github/ci/requirements-build.txt
+          cache-dependency-path: .github/ci/requirements-build.lock
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -1004,13 +1004,19 @@ jobs:
         timeout-minutes: 3
         run: python -m pip cache purge
 
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
       - name: Build wheel and source distribution
+        env:
+          PACKAGING_PYTHON: ${{ steps.packaging.outputs.python }}
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
-          pip install -r .github/ci/requirements-build.txt
           PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
           trap 'rm -f src/booley/_build_commit.py' EXIT
-          python -m build
-          twine check dist/*
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" "${PACKAGING_PYTHON}" -m build
+          "${PACKAGING_PYTHON}" -m twine check dist/*
 
       - name: Reject redistributed native and Nangate payloads
         run: bash .github/scripts/validate_distribution_payloads.sh dist
@@ -1073,11 +1079,17 @@ jobs:
             --inventory "${RUNNER_TEMP}/direct-wheel-files.txt" \
             --forbid-root "${GITHUB_WORKSPACE}"
 
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
       - name: Build and validate wheel from source distribution
         shell: bash
+        env:
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
           mkdir -p "${RUNNER_TEMP}/sdist-wheel"
-          python -m pip wheel --no-deps --wheel-dir "${RUNNER_TEMP}/sdist-wheel" dist/*.tar.gz
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" python -m pip wheel --no-deps --wheel-dir "${RUNNER_TEMP}/sdist-wheel" dist/*.tar.gz
           python -m venv "${RUNNER_TEMP}/sdist-wheel-venv"
           "${RUNNER_TEMP}/sdist-wheel-venv/bin/pip" install "${RUNNER_TEMP}"/sdist-wheel/*.whl
           cd "${RUNNER_TEMP}"
