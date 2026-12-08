@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.flows.base import BuiltinFlow
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.lint.flow import LintFlow
@@ -266,7 +265,6 @@ def test_ordinary_call_and_job_roots_work_without_a_project(
 ) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     context = resolve_call_context({"work_dir": str(bare_env)})
     assert context.work_dir == bare_env
     assert _job_dispatch.job_roots() == ()

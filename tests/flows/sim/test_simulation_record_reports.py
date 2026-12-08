@@ -996,14 +996,12 @@ def test_host_run_refuses_reservation_under_symlinked_booley_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reports_name: str
 ) -> None:
     """A symlinked ``.booley`` is refused at reservation for every report root."""
-    from booley.core.booley_dir import reset_cache
 
     project = tmp_path / "project"
     project.mkdir()
     symlinked_booley_dir(project, tmp_path / "external")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.chdir(project)
-    reset_cache()
     report_dir = project / ".booley" / reports_name
 
     flow = SimulateFlow()

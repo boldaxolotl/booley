@@ -774,12 +774,9 @@ def test_no_runtime_skips_slot_store(monkeypatch, tmp_path: Path):
     # No .booley above tmp_path, so project discovery fails and
     # slots_dir() returns None.
     monkeypatch.chdir(tmp_path)
-    from booley.core.booley_dir import reset_cache
 
-    reset_cache()
     endpoint = MemoryMcpTool()
     assert endpoint.main(["--work-dir", str(tmp_path)]) == EXIT_SUCCESS
-    reset_cache()  # don't leak a cached "no project" into other tests
 
 
 @pytest.mark.parametrize(

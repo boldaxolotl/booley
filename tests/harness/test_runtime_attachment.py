@@ -13,7 +13,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core import booley_dir
 from booley.runtime import execution_records, job_slots
 from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
 from booley.runtime.session import runtime_attachment
@@ -229,8 +228,8 @@ def test_sigint_during_slot_queue_wait_withdraws_waiter(project: Path) -> None:
     command = (
         "import os\n"
         "from booley.runtime import job_slots\n"
-        "from booley.core.booley_dir import resolve_booley_dir\n"
-        "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
+        "from booley.core.booley_dir import BooleyPaths\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
         "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
@@ -251,8 +250,8 @@ def test_sigint_after_promotion_allows_repeated_slot_cleanup(
     command = (
         "import os,time\n"
         "from booley.runtime import job_slots\n"
-        "from booley.core.booley_dir import resolve_booley_dir\n"
-        "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
+        "from booley.core.booley_dir import BooleyPaths\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
         "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
         "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
@@ -453,34 +452,23 @@ def test_run_command_resolution_branches_honor_checkout_and_authoritative_root(
 ) -> None:
     docker.containers["session-name"] = {"Image": "sha256:session"}
     docker.answer(*_NO_SUPERVISOR, code=127)
-    cached_project = tmp_path / "cached"
     ambient_project = tmp_path / "ambient"
     uninit_checkout = tmp_path / "uninit-checkout"
     uninit_auth = tmp_path / "uninit-auth"
-    (cached_project / ".booley").mkdir(parents=True)
     (ambient_project / ".booley").mkdir(parents=True)
     uninit_checkout.mkdir()
     uninit_auth.mkdir()
 
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    booley_dir.reset_cache()
-    try:
-        booley_dir.resolve_booley_dir(cached_project)
-        monkeypatch.setenv("BOOLEY_DIR", str(ambient_project / ".booley"))
+    monkeypatch.setenv("BOOLEY_DIR", str(ambient_project / ".booley"))
 
-        runtime_attachment.run_command(uninit_checkout, "session-name", ["true"], tty=False)
-        assert list(
-            (ambient_project / ".booley" / ".runtime" / "executions").glob(
-                "*/attachment-heartbeat"
-            )
-        )
-        assert not (cached_project / ".booley" / ".runtime" / "executions").exists()
+    runtime_attachment.run_command(uninit_checkout, "session-name", ["true"], tty=False)
+    assert list(
+        (ambient_project / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
+    )
 
-        runtime_attachment.run_command(
-            uninit_auth, "session-name", ["true"], tty=False, cwd=str(tmp_path)
-        )
-        assert list(
-            (uninit_auth / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
-        )
-    finally:
-        booley_dir.reset_cache()
+    runtime_attachment.run_command(
+        uninit_auth, "session-name", ["true"], tty=False, cwd=str(tmp_path)
+    )
+    assert list(
+        (uninit_auth / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
+    )

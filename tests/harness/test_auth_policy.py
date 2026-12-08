@@ -844,13 +844,12 @@ def test_auth_status_in_sandbox_mounted_booley_dir(clean_env, monkeypatch, capsy
     assert "revoke" not in output
 
 
-def test_auth_status_host_external_booley_dir_expands_tilde_bypasses_cache_and_rejects_retired(
+def test_auth_status_host_external_booley_dir_expands_tilde_and_rejects_retired(
     clean_env, monkeypatch, capsys
 ):
-    """Host auth --status expands ~, ignores a warmed cache, and surfaces retired-layout errors."""
+    """Host auth --status expands ~ and surfaces retired-layout errors."""
     import argparse
 
-    from booley.core import booley_dir
     from booley.core.booley_layout import BooleyLayoutError
     from booley.harness import auth_cmd
 
@@ -866,11 +865,6 @@ def test_auth_status_host_external_booley_dir_expands_tilde_bypasses_cache_and_r
     (ext / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\nauth = "subscription"\n')
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
-
-    # Warm the module cache with the local .booley directory first.
-    booley_dir.reset_cache()
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    assert booley_dir.resolve_booley_dir(root) == (root / ".booley").resolve()
 
     # Tilde-prefixed external BOOLEY_DIR must still be expanded and read.
     monkeypatch.setenv("BOOLEY_DIR", "~/ext-booley")

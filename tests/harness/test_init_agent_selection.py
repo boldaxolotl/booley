@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from booley.core.booley_dir import BooleyPaths, reset_cache, resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.harness import init_cmd
 from booley.harness.setup import git_repo_policy
 from booley.harness.setup.common import InitContext
@@ -65,14 +65,13 @@ def test_seed_retains_ancestor_project_resolution(tmp_path, monkeypatch):
     assert not (child / ".booley").exists()
 
 
-def test_seed_ignores_warm_legacy_cache_from_other_project(tmp_path, monkeypatch):
+def test_seed_ignores_other_project(tmp_path, monkeypatch):
     other_config = project_config(tmp_path / "other", b'[agent]\nprovider = "codex"\n')
     uninit = tmp_path / "uninit"
     uninit.mkdir()
     stub_host_images(monkeypatch)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    assert resolve_booley_dir(tmp_path / "other") == (tmp_path / "other" / ".booley").resolve()
+    monkeypatch.chdir(tmp_path / "other")
 
     rc = init_cmd.run_init(argparse.Namespace(seed=True, provider=None, auth=None), uninit)
 
@@ -97,8 +96,7 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
     parent_git_config = _initialize_nested_git_repositories(parent_booley_dir, child)
     parent_entries = set(parent_booley_dir.iterdir())
     monkeypatch.setenv("BOOLEY_DIR", str(parent_config.parent))
-    reset_cache()
-    assert resolve_booley_dir() == parent_config.parent.resolve()
+    assert BooleyPaths.from_ambient().checkout_dir == parent_config.parent.resolve()
 
     sandbox_calls, docker_calls = _stub_nested_init_services(tmp_path, monkeypatch)
 
@@ -121,7 +119,7 @@ def test_nested_child_run_init_isolates_every_project_write(tmp_path, monkeypatc
         assert (child / "AGENTS.md").read_bytes() == b"# Child Project\n"
     else:
         assert not (child / "AGENTS.md").exists()
-    assert resolve_booley_dir() == parent_booley_dir.resolve()
+    assert BooleyPaths.from_ambient().checkout_dir == parent_booley_dir.resolve()
     assert docker_calls == [["run", "--rm", _SANDBOX_IMAGE, "git", "--version"]]
     assert sandbox_calls == [
         {

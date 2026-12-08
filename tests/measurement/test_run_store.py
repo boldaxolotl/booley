@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -11,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.atomic_files import WriteOnceConflictError
-from booley.core.booley_dir import reset_cache, resolve_common_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.fpga import implementation_report as fpga_impl_report
 from booley.flows.metric_declarations import FlowMetricValues
 from booley.flows.synth import implementation_report as synth_impl_report
@@ -43,12 +42,9 @@ EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
-def no_ambient_booley_dir(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Drop the env override and the process-wide Booley Directory cache another test warmed."""
+def no_ambient_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop the env override."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    yield
-    reset_cache()
 
 
 def in_tree_repository(root: Path) -> tuple[Path, str]:
@@ -149,11 +145,9 @@ def test_linked_worktree_finds_the_main_checkouts_run_and_git_status_is_clean(
     git(repo, "worktree", "add", "-q", "-b", "feature", str(linked), head)
     keyed = key_of(repo, head)
 
-    main_store = MeasurementStore(resolve_common_booley_dir(repo))
+    main_store = MeasurementStore(BooleyPaths.from_ambient(repo).common_dir)
     main_store.write(make_run(keyed, "r1"), [])
-    # In real use the linked worktree is another process: it starts with a cold cache.
-    reset_cache()
-    linked_booley_dir = resolve_common_booley_dir(linked)
+    linked_booley_dir = BooleyPaths.from_ambient(linked).common_dir
     assert linked_booley_dir == repo / ".booley"
     linked_store = MeasurementStore(linked_booley_dir)
 

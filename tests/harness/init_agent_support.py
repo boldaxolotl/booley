@@ -44,7 +44,6 @@ def empty_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     ):
         monkeypatch.delenv(name, raising=False)
 
-    init_cmd.reset_cache()
     return home
 
 
@@ -102,7 +101,6 @@ def stub_host_images(
 
 def seed_init(root: Path, **flags: Any) -> int:
     """Run ``booley init --seed`` for *root* with the given argument overrides."""
-    init_cmd.reset_cache()
     values: dict[str, Any] = {"seed": True, "provider": None, "auth": None, **flags}
     return init_cmd.run_init(argparse.Namespace(**values), root)
 

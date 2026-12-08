@@ -18,7 +18,6 @@ import pytest
 
 from booley import __version__
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
-from booley.core.booley_dir import reset_cache
 from booley.core.resources import package_data_dir
 from booley.harness import doctor, host_diagnostics
 from booley.harness import image_lifecycle as harness_lifecycle
@@ -66,7 +65,6 @@ def patch_doctor_environment(
     bakes_mismatch_detail: str | None = None,
 ) -> list[list[str]]:
     """Answer a whole Doctor run's host and Sandbox as healthy; return every command it ran."""
-    reset_cache()
     route_bounded_captures_through_subprocess_run(monkeypatch)
     # Modules that import this helper lack test_doctor's autouse routing; without
     # it Doctor's container checks start real `docker run`s that can each wait 30 s.

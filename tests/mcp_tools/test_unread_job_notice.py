@@ -18,7 +18,6 @@ try:
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
 
-from booley.core.booley_dir import reset_cache
 from booley.core.timefmt import utc_now_rfc3339
 from booley.mcp import _bootstrap, _job_dispatch, server
 from booley.mcp.application import McpInputRequired
@@ -51,9 +50,6 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "jobs" / "slots"))
     monkeypatch.setattr(_job_dispatch, "is_pid_alive", lambda _pid: True)
-    reset_cache()
-    yield
-    reset_cache()
 
 
 def _application(identity: str = SERVER):

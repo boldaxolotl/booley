@@ -16,7 +16,6 @@ from tests.session_issuance_support import install_trusted_validator
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
-from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import authority
 from booley.runtime.images import image_identity
 from booley.runtime.runtime_context import RuntimeLocation
@@ -38,7 +37,6 @@ def _configured_project(tmp_path, monkeypatch, *, active: bool):
     (data / "booley.toml").write_text(
         f"[flows.fpga]\nenabled = {str(active).lower()}\n[eda.vivado]\nprovisioning = 'image'\n"
     )
-    reset_cache()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     executable = install_trusted_validator(tmp_path, monkeypatch)

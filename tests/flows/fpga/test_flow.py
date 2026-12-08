@@ -2102,7 +2102,6 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
 def test_fpga_baseline_commit_export_topologies_and_delta(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, topology: str
 ) -> None:
-    from booley.core.booley_dir import reset_cache
     from tests.flows.test_baseline_worktree import (
         _isolate_tmpdir,
         _make_baseline_topology_project,
@@ -2121,7 +2120,6 @@ def test_fpga_baseline_commit_export_topologies_and_delta(
     vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
-    reset_cache()
     seen: list[tuple[Path, bool, int]] = []
 
     def metrics(_work_root: Path, work_dir: Path) -> dict[str, int]:
@@ -2183,7 +2181,6 @@ def test_fpga_baseline_refuses_git_filter_before_build(
 def _setup_fpga_reuse_project(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, Path, str, list[Path]]:
-    from booley.core.booley_dir import reset_cache
     from tests.flows.baseline_reuse_helpers import (
         install_stub_tool_versions,
         make_versioned_baseline_project,
@@ -2203,7 +2200,6 @@ def _setup_fpga_reuse_project(
     vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
-    reset_cache()
     runs: list[Path] = []
 
     def metrics(_work_root: Path, work_dir: Path) -> dict[str, int]:

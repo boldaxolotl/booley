@@ -1497,15 +1497,13 @@ def test_raw_terminal_lines_reach_job_log_without_frames(tmp_path, monkeypatch, 
     assert log_path.read_text(encoding="utf-8") == "permanent line\n"
 
 
-def test_checkout_runtime_and_per_checkout_config_ignore_warm_legacy_cache(
+def test_checkout_runtime_and_per_checkout_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.core.booley_dir import reset_cache, resolve_booley_dir
     from booley.flows.mutation.workspace import mutation_dir
     from booley.flows.sim.config import sim_runs_root
 
-    project_a, project_b, wt = tmp_path / "a", tmp_path / "b", tmp_path / "b_wt"
-    (project_a / ".booley").mkdir(parents=True)
+    project_b, wt = tmp_path / "b", tmp_path / "b_wt"
     (project_b / ".booley").mkdir(parents=True)
     (project_b / "f.txt").write_bytes(b"v1\n")
     for args in (
@@ -1518,24 +1516,18 @@ def test_checkout_runtime_and_per_checkout_config_ignore_warm_legacy_cache(
     (wt / ".booley").mkdir()
     for name in ("BOOLEY_DIR", "BOOLEY_RUNTIME_DIR", "BOOLEY_LOGS_DIR"):
         monkeypatch.delenv(name, raising=False)
-    reset_cache()
-    try:
-        monkeypatch.chdir(project_a)
-        assert resolve_booley_dir() == (project_a / ".booley").resolve()
-        monkeypatch.chdir(wt)
-        sink = TerminalProgress("sim", "demo", wt, stream=Screen(tty=False))
-        with sink.installed():
-            sink.begin_command()
-            sink.end_command()
-        sink.close()
-        wt_runtime = (wt / ".booley" / ".runtime").resolve()
-        assert sink.log_path is not None and sink.log_path.resolve().is_relative_to(
-            wt_runtime / "flow-console"
-        )
-        assert mutation_dir() == wt_runtime / "mutation"
-        plain = tmp_path / "plain"
-        plain.mkdir()
-        monkeypatch.setenv("BOOLEY_DIR", str(wt / ".booley"))
-        assert sim_runs_root(plain).resolve() == wt_runtime / "sim-runs"
-    finally:
-        reset_cache()
+    monkeypatch.chdir(wt)
+    sink = TerminalProgress("sim", "demo", wt, stream=Screen(tty=False))
+    with sink.installed():
+        sink.begin_command()
+        sink.end_command()
+    sink.close()
+    wt_runtime = (wt / ".booley" / ".runtime").resolve()
+    assert sink.log_path is not None and sink.log_path.resolve().is_relative_to(
+        wt_runtime / "flow-console"
+    )
+    assert mutation_dir() == wt_runtime / "mutation"
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    monkeypatch.setenv("BOOLEY_DIR", str(wt / ".booley"))
+    assert sim_runs_root(plain).resolve() == wt_runtime / "sim-runs"
