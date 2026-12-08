@@ -52,7 +52,6 @@ def test_approved_cyclic_groups_are_tightened_to_actual_groups():
 SEPARATED_PACKAGES = (
     "audit",
     "bwave",
-    "commit_policy",
     "config",
     "core",
     "criteria",

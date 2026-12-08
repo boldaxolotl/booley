@@ -9,7 +9,6 @@ import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from booley.commit_policy import validate_message
 from booley.core import scope_matching
 from booley.runtime import platform_paths
 from booley.runtime.git_environment import inherited_git_environment
@@ -475,12 +474,6 @@ def commit_scope(wt: Path, scope: list[str], message: str, *, literal: bool = Fa
     scope = list(scope) if literal else expand_scope_globs(wt, list(scope))
     _stage_scope_files(wt, scope, literal=literal)
     _isolate_scope_staging(wt, scope, literal=literal)
-
-    errors = validate_message(message, project_root=wt)
-    if errors:
-        raise BlockingError(
-            f"Commit message validation failed: {'; '.join(errors)} — message={message!r}"
-        )
 
     _run_commit(wt, scope, message)
 
