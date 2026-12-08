@@ -74,7 +74,7 @@ from tests.pipe_holding_tree import (
     wait_until_heartbeat_stops,
 )
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import install_trusted_validator, issue_project, sandbox_image
+from tests.session_issuance_support import issue_project, sandbox_image
 from tests.subprocess_budget import run_bounded_child
 from tests.t3code_fake import TOKEN, echo_listener, serve_t3_code
 from tests.time_budget import hang_guard_s, scaled
@@ -4407,8 +4407,7 @@ def _real_issued_project(
     images = {dc.SANDBOX_IMAGE: image, project_image.project_image_name(project): image}
     docker = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images=images)
     docker.networks[dc.EGRESS_NETWORK] = {}
-    executable = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", os.pathsep.join((str(executable.parent), str(docker.path.parent))))
+    monkeypatch.setenv("PATH", str(docker.path.parent))
     # Restores real Docker container selection over the autouse stub.
     monkeypatch.setattr(
         _session_admission_mod, "running_project_sandboxes", real_running_project_sandboxes
@@ -4431,8 +4430,7 @@ def test_runtime_and_refresh_execute_from_private_store_sandbox_spec(
 ) -> None:
     """Session runtime, sandbox_up, and session_refresh execute from PrivateStore SandboxSpec."""
     project, docker = _real_issued_project(tmp_path, monkeypatch)
-    _spec, spec_path, stamp = issue_project(project)
-    spec_path.unlink()
+    _spec, stamp = issue_project(project)
     assert sr.validate(project) == stamp.spec_sha256
     name = sr.up(project)
     assert f"BOOLEY_SPEC_DIGEST={stamp.spec_sha256}" in docker.containers[name]["Env"]
@@ -4482,7 +4480,7 @@ def _check_env_or_gateway_case(
             b'[agent]\nprovider = "claude"\nauth = "api_key"\n'
         )
         mp.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
-        issue_project(project)[1].unlink()
+        issue_project(project)
         docker.containers.pop(name, None)
         mp.delenv("ANTHROPIC_API_KEY")
         before = sum(1 for c in docker.calls if c[:1] == ["run"])
@@ -4556,16 +4554,17 @@ def test_runtime_creation_and_resume_admission_parity(
         if case == "missing-gateway-on-resume"
         else None
     )
+    if case == "unexpected-writable-mount":
+        toml = '[sandbox]\nmask_paths = ["private"]\n'  # a read-only bind to remount
     project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
     if case == "mismatched-exported-env":
         monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OLD")
     elif case == "missing-gateway-on-resume":
         monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.invalid")
         monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GW_TOKEN")
-    _spec, spec_path, stamp = issue_project(
+    _spec, stamp = issue_project(
         project, **({"agent_app": "claude"} if case == "mismatched-exported-env" else {})
     )
-    spec_path.unlink()
     name = sr.up(project)
     assert sr.validate(project) == stamp.spec_sha256 and not sr.ensure(project, ui=False).started
     if case in {"mismatched-exported-env", "missing-gateway-on-resume"}:
@@ -4573,9 +4572,8 @@ def test_runtime_creation_and_resume_admission_parity(
     elif case == "unexpected-writable-mount":
         rec, orig = docker.containers[name], copy.deepcopy(docker.containers[name]["Mounts"])
         extra = {"Type": "bind", "Source": str(tmp_path), "Destination": "/extra", "RW": True}
-        rw = [
-            m | ({"RW": True} if m["Destination"] == "/work/.devcontainer" else {}) for m in orig
-        ]
+        rw = [m | ({"RW": True} if m["Destination"] == "/work/private" else {}) for m in orig]
+        assert rw != orig
         for mounts in (rw, [*orig, extra]):
             docker.containers[name] = rec | {"Mounts": mounts}
             _assert_resume_refused(project, stamp.image_id, docker, name)

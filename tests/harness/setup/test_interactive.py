@@ -40,7 +40,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 def test_inspect_returns_one_complete_pending_plan(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    add_git_excludes(project, (".devcontainer", ".claude"))  # init's own exclusions
+    add_git_excludes(project, (".claude",))  # init's own exclusions
     preview = _preview(mismatch="spec drifted")
     monkeypatch.setattr(session_issuance, "preview_issuance", lambda _request: preview)
     # Stopped-Sandbox planning reads Docker state; `session_runtime`'s tests own it.
@@ -86,7 +86,7 @@ def test_apply_issues_only_a_missing_plan_and_excludes_the_history_policy_names(
     assert changes.relay_removed
     assert orphan not in docker.networks
     excluded = (project / ".git" / "info" / "exclude").read_text(encoding="utf-8")
-    hidden = ["/.devcontainer", "/.claude"]
+    hidden = ["/.claude"]
     assert [line for line in excluded.splitlines() if line.startswith("/")] == hidden
 
 

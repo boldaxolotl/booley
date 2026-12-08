@@ -9,7 +9,7 @@ from booley.runtime import session
 from booley.runtime.git import add_git_excludes, git_excludes_pending
 
 # The Booley Directory is not among them: durable Project content stays trackable.
-EXCLUDE_NAMES = (".devcontainer", ".claude")
+EXCLUDE_NAMES = (".claude",)
 
 
 @dataclass(frozen=True, slots=True)

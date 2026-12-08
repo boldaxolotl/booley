@@ -337,7 +337,7 @@ def finalize_project(project: Path) -> None:
     """Reconcile the ancillary Git excludes; safe to repeat."""
     from booley.runtime.git import add_git_excludes
 
-    add_git_excludes(project, (".devcontainer", ".claude"))
+    add_git_excludes(project, (".claude",))
 
 
 def _cleanup_owned_images(project: Path) -> None:

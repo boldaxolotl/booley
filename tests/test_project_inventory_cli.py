@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import sys
 from collections.abc import Iterator
@@ -39,7 +38,7 @@ from booley.runtime.session import image_keepers as runtime_image_keepers
 from tests import eda_grant_support
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import install_trusted_validator, sandbox_image
+from tests.session_issuance_support import sandbox_image
 
 _A, _B, _C = ("sha256:" + digit * 64 for digit in "abc")
 _CONTAINER = "c" * 64
@@ -426,8 +425,7 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Forget withdraws the Project's Sandbox issuance so it must be reissued (#1112)."""
-    validator = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", os.pathsep.join((str(validator.parent), str(docker.path.parent))))
+    monkeypatch.setenv("PATH", str(docker.path.parent))
     project = _remember(tmp_path)
     (project / ".booley" / "booley.toml").write_text(
         '[agent]\nclis = ["claude"]\n', encoding="utf-8"
@@ -440,8 +438,7 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     policy_dir = config_dir() / "t3code-policies"
     policies = sorted(policy_dir.glob("*.json")) if policy_dir.is_dir() else []
     assert len(policies) == 1, "issuance must publish a digest-addressed T3 Code policy"
-    path = devcontainer.devcontainer_path(project)
-    spec = json.loads(path.read_text(encoding="utf-8"))
+    spec = session_issuance.preview_issuance(ask).spec
     docker.containers[_CONTAINER] = _A
 
     assert _cli("projects", "forget", str(project), "--json") == 0
@@ -451,13 +448,13 @@ def test_forget_withdraws_a_real_issuance_until_it_is_reissued(
     assert not session_issuance.stamp_path(project).exists()
     assert list(policy_dir.glob("*.json")) == []
     with pytest.raises(session_issuance.RuntimeSpecError, match="Sandbox issuance was withdrawn"):
-        session_issuance.validate(project, spec, path)
+        session_issuance.validate(project, spec)
     # The Session takes the withdrawn-stamp path: `booley session refresh` reissues the stamp.
     place(monkeypatch, RuntimeLocation.HOST)
     assert session_runtime.sandbox_remedy(project) == "run `booley session refresh` on the host"
     session_issuance.issue(ask)
     assert sorted(policy_dir.glob("*.json")) == policies
-    assert session_issuance.validate(project, spec, path).image_id == _A
+    assert session_issuance.validate(project, spec).image_id == _A
 
 
 @pytest.mark.usefixtures("docker")

@@ -12,11 +12,7 @@ from tests.docker_cli_guard import (
     route_docker_helper_through_subprocess_run,
 )
 from tests.sandbox_venue_fake import place
-from tests.session_issuance_support import (
-    install_trusted_validator,
-    rewrite_stamp,
-    store_issued_spec,
-)
+from tests.session_issuance_support import rewrite_stamp, store_issued_spec
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
@@ -24,7 +20,6 @@ from booley.eda.provisioning import authority
 from booley.runtime.images import image_identity
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import inspection, session_issuance
 
 
@@ -44,8 +39,7 @@ def _configured_project(tmp_path, monkeypatch, *, active: bool):
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    executable = install_trusted_validator(tmp_path, monkeypatch)
-    monkeypatch.setenv("PATH", str(executable.parent))
+    monkeypatch.setenv("PATH", str(tmp_path / "no-host-commands"))
     place(monkeypatch, RuntimeLocation.HOST)
     return project
 
@@ -145,7 +139,6 @@ def test_inspection_preserves_stamp_and_conditional_authority_effects(issued_env
 
 def test_host_issuance_check_reads_the_stored_spec(issued_environment):
     request, _, _calls = issued_environment
-    dc.devcontainer_path(request.project_root).unlink()
     report = inspection.inspect_runtime(request).issuance
     assert any("valid host issuance" in f.message for f in report.findings)
     assert all(f.severity is Severity.PASS for f in report.findings)

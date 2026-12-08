@@ -76,24 +76,18 @@ class TestBuildSpec:
         assert env["BOOLEY_MCP_DEVELOPER_AGENT"] == "1"
         assert env["BOOLEY_DIR"] == dc.BOOLEY_DIR_TARGET
 
-    def test_initialize_command_is_fixed_host_validator(self, tmp_path, monkeypatch, capsys):
+    def test_spec_names_no_host_hook(self):
         for app in dc.SUPPORTED_APPS:
-            assert build_spec(app)["initializeCommand"] == [
-                "booley",
-                "session",
-                "prepare",
-                "--project",
-                "${localWorkspaceFolder}",
-            ]
-        # Running the issued hook is the refusal that stops Reopen in Container.
+            assert "initializeCommand" not in build_spec(app)
+
+    def test_session_prepare_refuses_external_launchers(self, tmp_path, monkeypatch, capsys):
+        # A v5 devcontainer.json left in a Project still names this refusing host hook.
         isolate_session_cli(monkeypatch, tmp_path)
         monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
         monkeypatch.chdir(tmp_path)
-        hook = build_spec(dc.APP_NONE)["initializeCommand"]
-        argv = [arg.replace("${localWorkspaceFolder}", str(tmp_path)) for arg in hook[1:]]
-        result = run_cli(monkeypatch, argv)
+        result = run_cli(monkeypatch, ["session", "prepare", "--project", str(tmp_path)])
         error = capsys.readouterr().err
-        assert result == 2 and "booley session up" in error, "the issued hook must refuse"
+        assert result == 2 and "booley session up" in error, "the hook must refuse"
 
     @pytest.mark.parametrize(
         ("options", "source"),
