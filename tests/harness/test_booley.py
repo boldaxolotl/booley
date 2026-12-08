@@ -63,11 +63,8 @@ def _parse_argv(monkeypatch, *argv):
             ["init", "--provider", "codex", "--auth", "api-key"],
             {"provider": "codex", "auth": "api_key"},
         ),
-        (["init", "--scaffold", "demo"], {"stealth": False, "style_lint": None}),
-        (
-            ["init", "--scaffold", "demo", "--stealth", "--no-style-lint"],
-            {"stealth": True, "style_lint": False},
-        ),
+        (["init", "--scaffold", "demo"], {"style_lint": None}),
+        (["init", "--scaffold", "demo", "--no-style-lint"], {"style_lint": False}),
         (["init", "--scaffold", "demo", "--style-lint"], {"style_lint": True}),
         (["init", "--skip-credentials"], {"skip_credentials": True}),
         (
@@ -141,6 +138,11 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
             for removed in ["mcp-tool", "link-guidance", "tool", "chat"]
         ),
         pytest.param(["feedback"], "invalid choice", id="removed-feedback"),
+        pytest.param(
+            ["init", "--scaffold", "demo", "--stealth"],
+            "unrecognized arguments: --stealth",
+            id="removed-stealth",
+        ),
     ],
 )
 def test_usage_errors_exit_two_naming_the_problem(argv, message, monkeypatch, capsys):

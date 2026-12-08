@@ -27,6 +27,7 @@ from booley.core.host_shell import quote_arg
 from booley.fusesoc import fusesoc_registry, stealth_cores
 from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_PREFIX
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
+from booley.harness.setup import stealth_retirement
 from booley.harness.setup.git_repo_policy import (
     WORKTREE_RELATIVE_KEY,
     read_local_config,
@@ -124,6 +125,11 @@ def check_stealth_cores(project: ProjectAudit) -> DiagnosticReport:
     enabled = isinstance(stealth, Mapping) and stealth.get("enabled") is True
     _check_stealth_cores(project.project_root, project.booley_dir, report, stealth_enabled=enabled)
     return report.report()
+
+
+def inspect_stealth_leftovers(project_root: Path) -> DiagnosticReport:
+    """Report what Stealth Mode left on disk; never repairs."""
+    return stealth_retirement.inspect_stealth_leftovers(project_root)
 
 
 def inspect_line_endings(request: LineEndingInspectionRequest) -> DiagnosticReport:
@@ -514,6 +520,7 @@ def _check_project_setup(
     # Doctor reports what the refusal names.
     main_toml = resolve_toml(BooleyPaths.from_ambient(project_root).common_dir)
     _add_config_audit(project_schema.audit_retired_jobs_keys(main_toml), report)
+    _add_config_audit(project_schema.audit_retired_stealth_table(main_toml), report)
     from booley.targets.flow_names import canonicalize_config
 
     booley_toml = canonicalize_config(booley_toml)
@@ -571,7 +578,6 @@ def _validate_booley_toml(
     valid &= _add_config_audit(agent_schema.audit_agent_table(data, init=init), report)
     valid &= _add_config_audit(agent_schema.audit_models_table(data), report)
     valid &= _add_config_audit(project_schema.audit_feedback_table(data), report)
-    valid &= _add_config_audit(project_schema.audit_stealth_table(data), report)
     valid &= _add_config_audit(flow_schema.audit_flow_tables(data, _REQUIRED_FLOW_TABLES), report)
     valid &= _add_config_audit(project_schema.audit_sandbox_table(data), report)
     valid &= _add_config_audit(project_schema.audit_jobs_table(data), report)
@@ -682,8 +688,8 @@ def _check_stealth_cores(
     authored = tuple(sorted(stealth_root.rglob("*.core"))) if stealth_root.is_dir() else ()
     if stealth_enabled is False and authored:
         report.fail(
-            ".booley/cores contains authored cores while stealth mode is disabled",
-            "set [stealth] enabled = true, or move the cores into the tracked repository",
+            "authored cores are in .booley/cores, not the repository root",
+            "move the cores to the repository root and commit them",
         )
     elif stealth_enabled is True:
         _check_scaffold_root_cores(project_root, booley_dir, report)

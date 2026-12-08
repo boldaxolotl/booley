@@ -163,6 +163,11 @@ def _jobs_doctor(toml: str) -> Callable[[Env], str]:
     return trigger
 
 
+def _stealth_doctor(env: Env) -> str:
+    path = _booley_dir(env, "[stealth]\nenabled = false\n") / "booley.toml"
+    return _audit(project_schema.audit_retired_stealth_table(path))
+
+
 def _host_file(toml: str) -> Callable[[Env], Path]:
     def write(env: Env) -> Path:
         path = env.tmp / "config.toml"
@@ -413,6 +418,20 @@ CASES: list[Refusal] = [
         "max_heavy",
         None,
         _jobs_doctor("[jobs]\nmax_heavy = 1\n"),
+    ),
+    Refusal(
+        "stealth-disabled",
+        ("src/booley/config/retired.py::retired_stealth_message",),
+        "[stealth]",
+        None,
+        _refuse_config("[stealth]\nenabled = false\n"),
+    ),
+    Refusal(
+        "stealth-doctor",
+        ("src/booley/config/retired.py::retired_stealth_message",),
+        "[stealth]",
+        None,
+        _stealth_doctor,
     ),
     Refusal(
         "host-interactive",

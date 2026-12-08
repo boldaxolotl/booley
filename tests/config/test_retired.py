@@ -37,3 +37,34 @@ def test_goals_section_is_no_longer_refused_while_jobs_helpers_stay(
     (booley_dir / "booley.toml").write_bytes(b"[jobs]\nmax_heavy = 2\n")
     with pytest.raises(retired.RetiredConfigError, match="max_heavy"):
         retired.refuse_retired_config(booley_dir.parent)
+
+
+@pytest.mark.parametrize(
+    "toml",
+    [
+        "[stealth]\nenabled = false\n",
+        "[stealth.extra]\nvalue = 1\n",
+        "stealth.enabled = true\n",
+        "stealth = {}\n",
+    ],
+    ids=["table-disabled", "subtable", "dotted", "inline"],
+)
+def test_stealth_table_refusal_points_to_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, toml: str
+) -> None:
+    from booley.config import retired
+
+    booley_dir = tmp_path / ".booley"
+    booley_dir.mkdir()
+    config = booley_dir / "booley.toml"
+    monkeypatch.setenv("BOOLEY_DIR", str(booley_dir))
+    config.write_bytes(toml.encode() + b"[jobs]\nmax_heavy = 2\n")
+    with pytest.raises(retired.RetiredConfigError) as refused:
+        retired.refuse_retired_config(tmp_path)
+    message = str(refused.value)
+    for expected in ("[stealth]", "booley doctor", str(config.resolve()), "max_heavy"):
+        assert expected in message
+
+    # An unreadable document is reported where it is loaded, not refused here.
+    config.write_bytes(b"[stealth\n")
+    retired.refuse_retired_config(tmp_path)

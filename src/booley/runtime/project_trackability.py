@@ -7,8 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.commit_policy import stealth_choice_unset
-from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.core.booley_dir import BooleyPaths
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_gitignore import project_transient_pattern
@@ -32,21 +31,6 @@ def fix(checkout: Path | None = None) -> str:
     return (
         "edit the reported exclusion (including excluded ancestors) to allow the named paths, "
         f"then rerun {rerun}"
-    )
-
-
-STEALTH_UNSET = (
-    "git info/exclude hides /{name}, but booley.toml leaves [stealth] enabled unset, "
-    "so Stealth Mode is off (commit messages are not checked)"
-)
-
-
-def stealth_unset_fix(checkout: Path | None = None) -> str:
-    """Return how to record the Stealth Mode choice, naming where to rerun `booley init`."""
-    return (
-        "keep Stealth Mode: add `[stealth] enabled = true` to booley.toml and rerun "
-        f"{runtime_context.booley_init_command(checkout)}; "
-        "or record it off with `enabled = false`"
     )
 
 
@@ -293,24 +277,6 @@ def _inspect_owner(
     paths, query_errors = _query_paths(owner, tuple(candidates), links)
     errors.extend(query_errors)
     return _matches(owner, paths)
-
-
-def unrecorded_stealth_exclusions(root: Path, booley_dir: Path) -> tuple[str, ...]:
-    """Booley Directory names ``info/exclude`` hides in a Project that never chose Stealth.
-
-    Stealth Mode used to default on, so ``booley init`` hid the Booley Directory
-    without recording ``[stealth] enabled``. A missing key now means off, which
-    silently stops the commit check there. Unreadable Git metadata yields no names:
-    the trackability inspection reports repository access problems itself.
-    """
-    if not stealth_choice_unset(root, booley_dir=booley_dir):
-        return ()
-    try:
-        relative = os.fsdecode(_git(root, ["rev-parse", "--git-path", "info/exclude"]))
-        lines = (root / relative.removesuffix("\n")).read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError):
-        return ()
-    return (BOOLEY_DIR_NAME,) if f"/{BOOLEY_DIR_NAME}" in lines else ()
 
 
 def inspect_project_trackability(

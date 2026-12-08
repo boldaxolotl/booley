@@ -124,7 +124,7 @@ booley eda license register <name> \
 Do not invent those values from Project files. When the approved paid-site
 inputs are unavailable, omit the License Profile and record floating licensing
 as an experimental, unverified limitation. After the authority and host Doctor
-are clean, create the issued Sandbox and move into it as item 4 of the
+are clean, create the issued Sandbox and move into it as item 3 of the
 [execution phase](../SKILL.md#execution-phase-after-an-approved-plan) says,
 then continue the rest of this step there; in a one-step run, the skill to
 invoke again is `booley-setup 2`.
@@ -754,16 +754,6 @@ What goes here:
   `firmware/**/*.c` to `firmware/` when compilation writes into `firmware/`.
   Keep existing entries. Entry forms and refusals: `/booley-docs/CONFIG.md` → "Additional
   Protected Inputs".
-- **Stealth mode — always write what rows 16 and 20 settled.** Step 0 row 16
-  owns the merged git-history policy. Write the plan's `[stealth]` values
-  exactly, including hand-set values, volunteered exceptions, and unattended
-  fallbacks.
-  Do not omit the block: a missing `enabled` key means Stealth Mode is off,
-  so omission would silently drop a hidden answer and leave the choice
-  unrecorded (Doctor warns `stealth.enabled-unset` while `.booley/` is excluded).
-  If row 16 explicitly chose to exclude repository-native `.core` files, also
-  write `ignore_native_cores = true`; otherwise omit it (default false). This
-  switch is valid only with `enabled = true`.
 - **Agent backend — preserve row 19 exactly.** `booley init` has already written
   explicit `default` (older Projects: `provider`) and `auth` values. Carry them forward unchanged; for a
   Project with a missing field, write only the missing field settled during planning. Preserve

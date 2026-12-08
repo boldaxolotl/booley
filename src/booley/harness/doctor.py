@@ -980,6 +980,7 @@ def _run_project_phase(
         BooleyPaths.from_ambient(project_root).common_dir if booley_dir is not None else None
     )
     _check_upgrade_review(common_dir, reporter)
+    reporter.diagnostics(readiness.inspect_stealth_leftovers(project_root))
     if project is None:
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
@@ -2562,9 +2563,7 @@ def _inspect_sandbox_runtime_inside(
     )
     reporter.diagnostics(session.inspect_runtime(request).report)
     reporter.diagnostics(
-        session.inspect_interactive_git(
-            session.InteractiveGitRequest(project.project_root, project.booley_dir)
-        )
+        session.inspect_interactive_git(session.InteractiveGitRequest(project.booley_dir))
     )
 
 
@@ -3241,21 +3240,8 @@ def _check_project_gitignore(
 
 def _check_project_trackability(root: Path, booley_dir: Path, _warn: Warn) -> None:
     """Inspect durable inputs in their owning repositories, separately from outer history."""
-    from booley.commit_policy import stealth_enabled
-    from booley.runtime.project_trackability import (
-        STEALTH_UNSET,
-        fix,
-        inspect_project_trackability,
-        stealth_unset_fix,
-        unrecorded_stealth_exclusions,
-    )
+    from booley.runtime.project_trackability import fix, inspect_project_trackability
 
-    if stealth_enabled(root, booley_dir=booley_dir):
-        return
-    for name in unrecorded_stealth_exclusions(root, booley_dir):
-        _warning_sink(_warn, "stealth.enabled-unset", subject=name)(
-            STEALTH_UNSET.format(name=name), stealth_unset_fix(root)
-        )
     inspection = inspect_project_trackability(root, booley_dir)
     for group in inspection.ignored:
         _warning_sink(_warn, "project.inputs-ignored", subject=group.subject)(
