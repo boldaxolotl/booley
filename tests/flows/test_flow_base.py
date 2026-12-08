@@ -60,6 +60,30 @@ class EchoFlow(BooleyFlow):
         return McpToolResult(exit_code=EXIT_FAILURE)
 
 
+def test_child_io_runs_in_its_directory_with_one_log(tmp_path: Path) -> None:
+    # Imported here so that a tree without ChildIo still collects the other tests.
+    from booley.flows.base import ChildIo
+
+    build = tmp_path / "build"
+    build.mkdir()
+    script = (
+        "import os, sys\n"
+        "print(os.getcwd(), flush=True)\n"
+        "print('to-stderr', file=sys.stderr, flush=True)\n"
+        "print(os.environ['STAGE_VALUE'], flush=True)\n"
+    )
+    flow = EchoFlow()
+    flow.parse_args(["--target", "test", "--work-dir", str(tmp_path)])
+    child = ChildIo(directory=build, log=build / "stage.log", env={"STAGE_VALUE": "from-env"})
+
+    result = flow._execute([sys.executable, "-c", script], child=child)
+
+    assert result.returncode == 0
+    assert result.stdout == ""
+    lines = (build / "stage.log").read_text(encoding="utf-8").splitlines()
+    assert lines == [str(build.resolve()), "to-stderr", "from-env"]
+
+
 class CommandFlow(EchoFlow):
     """EchoFlow that runs its ``command`` attribute and keeps what each run produced."""
 

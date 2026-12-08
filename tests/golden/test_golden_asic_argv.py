@@ -5,14 +5,13 @@ What drift these protect against: the ``ca5adaf`` class (the retired ABC-only
 dropped or reordered token or recipe line, which a substring assert cannot see
 (see ``tests/golden/conftest.py`` for the ``BOOLEY_REGEN_GOLDEN`` convention).
 
-Each test drives the Flow's CLI over a real FuseSoC core; only the ``make`` the
-Flow launches is a fake on ``PATH``.
+Each test drives the Flow's CLI over a real FuseSoC core; only the tools the
+Flow launches are fakes on ``PATH``.
 """
 
 from __future__ import annotations
 
 import os
-import re
 import sys
 from pathlib import Path
 
@@ -92,7 +91,9 @@ def _synth(
     monkeypatch.setenv(
         "PATH", os.pathsep.join((str(Path(sys.executable).parent), os.environ["PATH"]))
     )
-    PathToolFake.install(tmp_path / "bin", "make", monkeypatch).answer("-C")
+    # Argument-prefix rules; neither fake leaves an output, so sv2v ends the run.
+    PathToolFake.install(tmp_path / "bin", "sv2v", monkeypatch).answer("-")
+    PathToolFake.install(tmp_path / "bin", "yosys", monkeypatch).answer("-s")
     _write_project(tmp_path, recipe, parameters)
     return (
         AsicSynthesizeFlow()
@@ -104,7 +105,7 @@ def _synth(
 @pytest.mark.parametrize(
     ("golden_name", "recipe"),
     [
-        # Physical: Yosys and OpenROAD stages. Logical: one make.
+        # Physical: sv2v, Yosys and OpenROAD. Logical: no OpenROAD.
         ("argv_bare.txt", ""),
         ("argv_flatten_logical.txt", ", flatten: true, synth_mode: logical"),
     ],
@@ -112,10 +113,13 @@ def _synth(
 def test_synth_planned_commands_golden(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, golden_name: str, recipe: str
 ) -> None:
-    """Snapshot every command the dry-run plans: the make stages."""
+    """Snapshot every command the dry-run plans: one per tool, run in the build dir."""
     outcome = _synth(tmp_path, monkeypatch, recipe, "--dry-run")
     assert outcome.exit_code == 0, outcome.report_text
     commands = outcome.detail["work_units"][0]["commands"]
+    assert {command["cwd"] for command in commands} == {
+        ".booley/.runtime/edalize/synth/lite/synth"
+    }
     text = "\n\n".join("\n".join(command["argv"]) for command in commands)
     assert_matches_golden(f"asic_synthesize/{golden_name}", text)
 
@@ -123,8 +127,6 @@ def test_synth_planned_commands_golden(
 @pytest.mark.parametrize(
     ("file_name", "golden_name", "recipe", "argv", "parameters"),
     [
-        # A dropped stage, a lost BOOLEY_STAGE marker or a Booley/python recipe dependency.
-        ("Makefile", "makefile_logical.txt", "", (), _PARAMETERS),
         # sv2v frontend, `synth -flatten`, chparam, balanced ABC, netlist/stat emission.
         ("synth.ys", "synth_ys_logical.txt", "", (), _PARAMETERS),
         # Unflattened `synth`, no parameters to set, the bare liberty mapping.
@@ -144,7 +146,7 @@ def test_synth_configured_build_golden(
     argv: tuple[str, ...],
     parameters: str,
 ) -> None:
-    """Snapshot what the configure half writes for the ``make -C`` it launches (logical)."""
+    """Snapshot what the configure half writes for the tools it launches (logical)."""
     text = _configured(tmp_path, monkeypatch, file_name, recipe, *argv, parameters=parameters)
     assert_matches_golden(f"asic_synthesize/{golden_name}", text)
 
@@ -185,9 +187,7 @@ def _configured(
     """Run a logical synthesis and return *file_name* from the configured build dir."""
     _synth(tmp_path, monkeypatch, f", synth_mode: logical{recipe}", *argv, parameters=parameters)
     build_dir = tmp_path / ".booley" / ".runtime" / "edalize" / "synth" / "lite" / "synth"
-    text = normalize_work_dir((build_dir / file_name).read_text(encoding="utf-8"), tmp_path)
-    # The Makefile carries the run's random attempt token: pin it for the snapshot.
-    return re.sub(r"token=[0-9a-f]{32}", "token=" + "0123456789abcdef" * 2, text)
+    return normalize_work_dir((build_dir / file_name).read_text(encoding="utf-8"), tmp_path)
 
 
 # ---- Project-path lookups the Flow-driven goldens no longer reach ----------

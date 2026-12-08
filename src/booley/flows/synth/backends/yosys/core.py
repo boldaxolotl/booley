@@ -102,8 +102,8 @@ def parse_abc_mapped_delay_ps(output: str) -> float | None:
 # ============================================================================
 
 
-# The one name every consumer of the transpile agrees on. The make-driven
-# synth recipe writes it, the synth Yosys script reads it, and the provenance
+# The one name every consumer of the transpile agrees on. The sv2v stage
+# command writes it, the synth Yosys script reads it, and the provenance
 # helper greps Yosys errors for it — a second spelling would silently break the
 # last of those.
 SV2V_OUTPUT_NAME = "sv2v_converted.v"
@@ -151,8 +151,8 @@ def sv2v_argv(
 ) -> list[str]:
     """The sv2v transpile command line: SystemVerilog in, one Verilog file out.
 
-    The single source of truth for the transpile invocation, shared by the
-    make-driven synthesis recipe (``syn_make._sv2v_recipe``).
+    The single source of truth for the transpile invocation, used by the
+    sv2v stage command (``syn_make.stage_commands``).
 
     Parameter overrides are deliberately absent: sv2v preserves parameter
     declarations, and the overrides are applied on the Yosys side

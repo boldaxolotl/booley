@@ -27,7 +27,7 @@ from .. import output_budget
 from .mode import SimulationMode
 
 if TYPE_CHECKING:
-    from booley.flows.base import SubprocessResult
+    from booley.flows.base import ChildIo, SubprocessResult
     from booley.flows.sim.request import SimRequest
     from booley.targets.domain import TargetHandle
 
@@ -313,7 +313,12 @@ class StandaloneMixin:
         def _effective_timeout_ms(self) -> int: ...
         def _get_timeout(self) -> int: ...
         def _execute(
-            self, cmd: list[str], *, timeout: int | None = None, cwd: Path | None = None
+            self,
+            cmd: list[str],
+            *,
+            timeout: int | None = None,
+            cwd: Path | None = None,
+            child: ChildIo | None = None,
         ) -> SubprocessResult: ...
         def _open_run_log(self, target: str, log_dir: Path) -> None: ...
         def _persist_elab_only_log(self, target: str, output: str) -> str: ...

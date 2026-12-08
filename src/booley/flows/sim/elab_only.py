@@ -76,7 +76,7 @@ from .test_selection import get_test_envs
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-    from booley.flows.base import SubprocessResult
+    from booley.flows.base import ChildIo, SubprocessResult
     from booley.flows.sim.mode import SimulationMode
     from booley.flows.sim.request import SimRequest
 
@@ -152,7 +152,12 @@ class ElabOnlyMixin:
             self, target: str, log_dir: Path, *, temporary: bool = False
         ) -> None: ...
         def _execute_boundary(
-            self, cmd: list[str], *, timeout: int | None = None, cwd: Path | None = None
+            self,
+            cmd: list[str],
+            *,
+            timeout: int | None = None,
+            cwd: Path | None = None,
+            child: ChildIo | None = None,
         ) -> SubprocessResult: ...
         def _dry_run_result(self, plan: object) -> EndpointOutcome: ...
 
