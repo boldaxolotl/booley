@@ -207,6 +207,7 @@ def test_coverage_card_example_matches_rendered_card(tmp_path: Path) -> None:
     outcome = outcome_stub(
         "sim_soc",
         manifest_path=root / "sim/12/targets/sim_soc/record/manifest.json",
+        target_root=root / "sim/12/targets/sim_soc",
         aggregate_grade="pass",
         coverage_reference={},
         observations=(),

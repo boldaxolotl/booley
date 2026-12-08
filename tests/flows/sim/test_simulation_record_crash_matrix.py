@@ -1258,16 +1258,13 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
     base_doc = json.loads(sim_json.read_text(encoding="utf-8"))
 
     sim_json.unlink()
-    final = store.scan(manifest)
-    with pytest.raises(SimulationRecordIntegrityError, match="checkpoint is missing"):
-        coord_mod._verify_checkpoint_coexistence(store, final)
+    with pytest.raises(SimulationRecordIntegrityError):
+        coord_mod._recover_final_checkpoint(store, manifest)
     mismatch = json.loads(json.dumps(base_doc))
-    mismatch["checkpoint"]["work_items"][0].update(
-        state="complete", attempt_count=1, result={"grade": "pass"}
-    )
+    mismatch["checkpoint"]["simulation_record_id"] = "00000000-0000-4000-8000-000000000000"
     sim_json.write_text(json.dumps(mismatch), encoding="utf-8")
-    with pytest.raises(SimulationRecordIntegrityError, match="disagree on completed"):
-        coord_mod._verify_checkpoint_coexistence(store, final)
+    with pytest.raises(SimulationRecordIntegrityError, match="disagrees with manifest"):
+        coord_mod._recover_final_checkpoint(store, manifest)
 
     wid = str(manifest.document["work_items"][0]["work_item_id"])  # type: ignore[index]
     _assert_uncommitted_result_symlink_rejected(
@@ -1295,12 +1292,13 @@ def test_coordinator_coexistence_symlink_and_v4_guards(tmp_path: Path) -> None:
         SimulationRecord(support._NoEdaExecutor()).run(request)
     SimulationRecord().publish_new(request)
     assert json.loads(sim_json.read_text(encoding="utf-8")) == legacy_v4
-    coord_mod._verify_checkpoint_coexistence(store, store.scan(manifest))
+    with pytest.raises(SimulationRecordIntegrityError, match="no versioned checkpoint"):
+        coord_mod._recover_final_checkpoint(store, manifest)
 
     elab_doc = {"flow": "sim", "mode": "elab_only", "target": "sim", "passed": True}
     sim_json.write_bytes(json.dumps(elab_doc).encode("utf-8"))
     with pytest.raises(SimulationRecordIntegrityError):
-        coord_mod._verify_checkpoint_coexistence(store, store.scan(manifest))
+        coord_mod._recover_final_checkpoint(store, manifest)
 
     _assert_probe_and_work_items_symlinks_rejected(tmp_path, store, request)
 
@@ -1310,6 +1308,7 @@ def _assert_probe_and_work_items_symlinks_rejected(
 ) -> None:
     import shutil
 
+    from booley.flows.sim.record import coordinator as coord_mod
     from booley.flows.sim.record.checkpoint import probe_simulation_checkpoint
 
     sim_json = store.root.parent / "simulation.json"
@@ -1322,6 +1321,8 @@ def _assert_probe_and_work_items_symlinks_rejected(
         return
     with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
         probe_simulation_checkpoint(sim_json)
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        coord_mod._recover_final_checkpoint(store, request.plan.manifest)
     sim_json.unlink()
 
     outside_dir = tmp_path / "missing_work_items"

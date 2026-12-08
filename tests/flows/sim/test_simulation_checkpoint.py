@@ -1314,3 +1314,116 @@ def test_dashboard_and_measurement_preserve_fields_after_simulation_json_cutover
         .exit_code
         == 2
     )
+
+
+def _assert_checkpoint_helpers_ignore_corrupt_legacy_files(
+    st: store.SimulationRecordStore,
+    manifest: model.SimulationRecordManifest,
+    cov_st: store.SimulationRecordStore,
+    cov_manifest: model.SimulationRecordManifest,
+) -> None:
+    from dataclasses import replace as dc_replace
+
+    from booley.flows.sim.record.planning import manifest_digest
+
+    for root in (st.root, cov_st.root):
+        for name in ("result.json", "attempt.json"):
+            for path in root.rglob(name):
+                path.chmod(0o600)
+                path.write_bytes(b"corrupt{")
+
+    final, digest = coordinator._recover_final_checkpoint(st, manifest)
+    assert digest == manifest_digest(manifest)
+    summary = coordinator._publish_final_summary(st, manifest, digest, final)
+    assert summary["complete"] is True and summary["aggregate_grade"] == "pass"
+    by_id = {
+        item["work_item_id"]: item
+        for item in cast(tuple[dict[str, object], ...], manifest.document["work_items"])
+    }
+    consumed, observations = coordinator.collected_result_facts(st, final, by_id)
+    assert len(consumed) == 2 and len(observations) == 2
+
+    cov_final, _ = coordinator._recover_final_checkpoint(cov_st, cov_manifest)
+    cov_wid, cov_res = coordinator._committed_coverage_result(cov_final)
+    cov_dir = coordinator._coverage_attempt_directory(cov_st, cov_wid, cov_res)
+    assert cov_dir.is_dir()
+
+    bad_item = dc_replace(
+        final.items[0], result={**cast(dict[str, object], final.items[0].result), "grade": "bogus"}
+    )
+    with pytest.raises(codec.SimulationRecordIntegrityError, match="grade is invalid"):
+        coordinator._checkpoint_grade(dc_replace(final, items=(bad_item, final.items[1])))
+    for bad_cov in (
+        {**cov_res, "attempt_ordinal": True},
+        {**cov_res, "attempt_ordinal": "1"},
+        {**cov_res, "attempt_id": ""},
+        {**cov_res, "attempt_id": 123},
+    ):
+        with pytest.raises(codec.SimulationRecordIntegrityError, match="Simulation Attempt"):
+            coordinator._coverage_attempt_directory(cov_st, cov_wid, bad_cov)
+    rec = coordinator.SimulationRecord()
+    nested = cov_dir / "coverage-record/coverage.json"
+    for bad_pub in (
+        {**cov_res, "producer_invocation_id": True},
+        {**cov_res, "producer_invocation_id": "1"},
+        {**cov_res, "attempt_id": 99},
+    ):
+        with pytest.raises(codec.SimulationRecordIntegrityError):
+            rec._publish_coverage_reference(cov_st, cov_manifest, cov_wid, bad_pub, nested)
+
+
+def test_coordinator_final_recovery_summary_coverage_and_facts_ignore_legacy_result_and_attempt_files(
+    tmp_path: Path,
+) -> None:
+    """AC1: Final recovery, summary, coverage lookup, and facts read simulation.json, ignoring legacy files."""
+    checkout, inv = tmp_path / "repo", tmp_path / "reports/sim/1"
+    manifest = support._manifest_for(("alpha", "beta"))
+    sim_json = _sim_path(inv, manifest)
+    tdir = sim_json.parent
+    st = store.SimulationRecordStore(tdir / "record")
+    req = _req(checkout, inv, manifest)
+
+    def stop_on_second(r: coordinator.WorkExecutionRequest) -> model.SimulationResult:
+        selection = cast(dict[str, Any], r.work_item["selection"])
+        if tuple(selection["names"]) == ("beta",):
+            raise _InjectedCrash("stop before beta")
+        return _pass(r)
+
+    with pytest.raises(_InjectedCrash):
+        coordinator.SimulationRecord(_CallbackExecutor(stop_on_second)).run(req)
+    for path in (*st.root.rglob("result.json"), *st.root.rglob("attempt.json")):
+        path.chmod(0o600)
+        path.unlink()
+
+    outcome = coordinator.SimulationRecord(_CallbackExecutor(_pass)).run(req)
+    assert outcome.complete is True and outcome.aggregate_grade == "pass"
+    assert outcome.manifest == manifest and outcome.target_root == tdir
+    summary = _read_json(st.summary_path)
+    assert summary["complete"] is True and summary["aggregate_grade"] == "pass"
+    assert len(summary["completed"]) == 2
+    consumed = cast(list[dict[str, Any]], outcome.acceptance_facts.document["consumed_results"])
+    assert len(consumed) == 2
+    assert all(entry["result"]["path"] == "targets/sim/simulation.json" for entry in consumed)
+
+    cov_root = tmp_path / "cov"
+    cov_root.mkdir()
+    cov_plan, cov_target = support._coverage_simulation_record_plan(cov_root)
+    cov_inv = cov_root / "reports/sim/1"
+    cov_exec = coverage_execution.CoverageAggregateExecutor(
+        plans={cov_target.handle.identity: cov_target},
+        execution_factory=lambda _p, _o, _c, _a: test_coverage_transaction.NativeExecution(),
+    )
+    cov_req = _req(cov_root, cov_inv, cov_plan.manifest)
+    cov_rec = coordinator.SimulationRecord(cov_exec)
+    cov_rec.run(cov_req)
+    cov_st = store.SimulationRecordStore(
+        record_reports.target_report_directory(cov_inv, "sim_0") / "record"
+    )
+    for path in (*cov_st.root.rglob("result.json"), *cov_st.root.rglob("attempt.json")):
+        path.chmod(0o600)
+        path.unlink()
+    cov_outcome = cov_rec.run(cov_req)
+    assert cov_outcome.complete is True and cov_outcome.coverage_reference is not None
+    assert _read_json(cov_st.summary_path)["complete"] is True
+
+    _assert_checkpoint_helpers_ignore_corrupt_legacy_files(st, manifest, cov_st, cov_plan.manifest)

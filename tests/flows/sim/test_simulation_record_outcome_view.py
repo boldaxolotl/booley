@@ -12,6 +12,37 @@ from booley.flows.sim.record import ManifestTarget
 from tests.flows.sim.test_sim_flow_metrics import _coverage_outcome, _MixedCoverageExecution
 
 
+def _assert_explicit_target_root(outcome: object, target_root: Path) -> None:
+    from dataclasses import replace
+
+    from booley.flows.sim.acceptance import publish_simulation_record_projections
+    from booley.flows.sim.record import (
+        SimulationRecordIntegrityError,
+        SimulationRecordOutcome,
+        SimulationRecordOutcomeView,
+    )
+
+    assert isinstance(outcome, SimulationRecordOutcome)
+    assert outcome.manifest is not None
+    assert outcome.target_root is not None
+    assert outcome.target_root.resolve() == target_root.resolve()
+    with pytest.raises(SimulationRecordIntegrityError, match="target root"):
+        _ = SimulationRecordOutcomeView(replace(outcome, target_root=None)).target_root
+
+    shallow_manifest = target_root / "manifest.json"
+    shallow_manifest.write_bytes(outcome.manifest_path.read_bytes())
+    try:
+        shallow = replace(outcome, manifest_path=shallow_manifest)
+        assert SimulationRecordOutcomeView(shallow).target_root.resolve() == target_root.resolve()
+        publish_simulation_record_projections((shallow,))
+        projection = (target_root / "simulation.json").read_text(encoding="utf-8")
+        assert (
+            '"booley.simulation-projection/v4"' in projection and '"complete":true' in projection
+        )
+    finally:
+        shallow_manifest.unlink(missing_ok=True)
+
+
 def test_view_types_a_coverage_outcome_and_leaves_its_documents_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -50,6 +81,7 @@ def test_view_types_a_coverage_outcome_and_leaves_its_documents_unchanged(
 
     assert {path: path.read_bytes() for path in target_root.rglob("*.json")} == stored
     assert (facts.canonical_bytes(), facts.sha256) == (bytes_before, digest_before)
+    _assert_explicit_target_root(outcome, target_root)
 
 
 @pytest.mark.parametrize(
