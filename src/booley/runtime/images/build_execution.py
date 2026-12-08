@@ -509,6 +509,10 @@ def _built_role(node: ImageNode) -> ImageRole:
     return node.role
 
 
+# A standard substrate adds about 1 MiB to its runtime base (#6670).
+_THIN_ROLES = frozenset({ImageRole.STANDARD_SUBSTRATE, ImageRole.WHEEL_OVERLAY})
+
+
 def required_capacity_gib(lifecycle_plan: LifecyclePlan) -> int | None:
     """Return the upfront GiB floor required for a lifecycle plan's BUILD steps."""
     steps = getattr(lifecycle_plan, "steps", ())
@@ -521,7 +525,7 @@ def required_capacity_gib(lifecycle_plan: LifecyclePlan) -> int | None:
     )
     if not built_roles:
         return None
-    heavy_roles = tuple(role for role in built_roles if role is not ImageRole.WHEEL_OVERLAY)
+    heavy_roles = tuple(role for role in built_roles if role not in _THIN_ROLES)
     if not heavy_roles:
         return THIN_OVERLAY_REQUIRED_GIB
     if len(heavy_roles) >= 2:
