@@ -73,6 +73,7 @@ from booley.flows.mutation.request import MutationRequest
 from booley.flows.mutation.score import default_min_detected
 from booley.flows.mutation.snippet import detection_snippet, tail, tail_snippet
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
+from booley.flows.plan import FlowPlan, WorkUnitPlan, normalize_plan_path, stable_unit_id
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.flows.run_log import persist_run_log
 from booley.flows.sim.execution import (
@@ -138,6 +139,11 @@ run_tool = functools.partial(tool_runs.run_tool, flow="mutation")
 _MUTATION_SUFFIXES = frozenset({".v", ".vh", ".sv", ".svh"})
 #: ``file_type`` prefixes of Verilog and SystemVerilog sources.
 _HDL_FILE_TYPES = ("verilogSource", "systemVerilogSource")
+#: What a Mutation plan cannot show before the run.
+_PLANNING_DISCLOSURES = (
+    "Each Mutant's build and simulation are generated when the run executes; "
+    "the plan lists no commands.",
+)
 #: Macros a simulator defines itself, by its lower-case ``eda_tool`` name: the elaboration
 #: of the Target takes the same ``ifdef`` branches as its build.
 _SIMULATOR_DEFINES = {
@@ -693,7 +699,7 @@ class CocotbSimTarget:
 class MutationRunPlan:
     """Resolved run configuration.
 
-    Bundles the scope + budget cluster computed once in ``_run`` and threaded
+    Bundles the scope + budget cluster computed once during planning and threaded
     unchanged down to result assembly, instead of re-listing the fields at
     every hop.
     """
@@ -860,6 +866,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     code_modifying: bool = False
 
     target_required: bool = True
+    target_selection_flow: ClassVar[str | None] = "sim"
     target_metavar: str = "TARGET"
     target_help: str = SurfaceHelp(
         "Exactly one Simulation Target. The CLI accepts one --target value; "
@@ -928,46 +935,39 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             )
         )
 
-    def _resolve_campaign(self, scope: str) -> TargetCampaign | EndpointOutcome:
-        """Resolve this Target's campaign for *scope*."""
+    def _resolve_campaign(self, scope: str) -> TargetCampaign | str:
+        """Resolve this Target's campaign for *scope*, or say why it cannot."""
         try:
             return resolve_target_campaign(
                 self.args.target, scope, **self._registered_tests(self.args.target)
             )
-        except UnsupportedSimTargetError as exc:
-            return _error_outcome("target", str(exc), report_text=str(exc))
-        except (NoRunnableTestsError, TargetSectionConflictError) as exc:
-            return _error_outcome("target", str(exc), report_text=f"mutation: {exc}")
+        except (
+            UnsupportedSimTargetError,
+            NoRunnableTestsError,
+            TargetSectionConflictError,
+        ) as exc:
+            return str(exc)
 
-    def _apply_campaign_defaults(self) -> EndpointOutcome | None:
+    def _apply_campaign_defaults(self) -> str | None:
         """Default the mutation controls: ``--count`` 10, and a Target's own RTL as the scope.
 
         With no ``--scope``, the scope is the Target's own RTL.
         """
-        if self.args.scope is not None and not any(
-            entry.strip() for entry in self.args.scope.split(",")
-        ):
-            message = (
-                "--scope is empty; name at least one RTL file, "
-                "or omit --scope to mutate the Target's own RTL"
-            )
-            return _error_outcome("scope", message, report_text=f"mutation: {message}")
         self._scope_defaulted = self.args.scope is None
         scope = self.args.scope
         if scope is None:
             default_scope = self._default_scope()
-            if isinstance(default_scope, EndpointOutcome):
+            if isinstance(default_scope, str):
                 return default_scope
             if not default_scope:
-                message = (
+                return (
                     f"Target {self.args.target!r} has no mutable RTL "
                     "(only testbench, vendored, generated or non-Verilog inputs); "
                     "pass --scope."
                 )
-                return _error_outcome("scope", message, report_text=f"mutation: {message}")
             scope = ",".join(default_scope)
         campaign = self._resolve_campaign(scope)
-        if isinstance(campaign, EndpointOutcome):
+        if isinstance(campaign, str):
             return campaign
         self._target_campaign = campaign
         self.args.scope = campaign.scope_arg
@@ -975,23 +975,21 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             self.args.count = 10
         return None
 
-    def _default_scope(self) -> list[str] | EndpointOutcome:
+    def _default_scope(self) -> list[str] | str:
         """The Project's own mutable RTL in the Target's closure, in Target order.
 
         "Own RTL" spans the ``depend`` closure, not only the root core's
         filesets: in a layered Project the root fileset owns the harness while
         the DUT arrives through a dependency (see :meth:`_dut_files`).  Testbench,
         vendored and generated files, include headers, inputs outside the Project
-        and non-Verilog inputs are not mutable.  A list, or a Target that
-        cannot be selected or inspected, is refused with its own error.
+        and non-Verilog inputs are not mutable.  A Target that cannot be selected
+        or inspected returns its own error text instead.
         """
-        if list_error := self._target_list_error(self.args.target):
-            return list_error
         try:
             catalog = TargetCatalog.build(self.args.work_dir)
             inspection = catalog.inspect(catalog.select(self.args.target, for_flow="sim"))
         except fusesoc_registry.FuseSocError as exc:
-            return _error_outcome("target", f"mutation: {exc}", report_text=f"mutation: {exc}")
+            return str(exc)
         inputs = inspection.inputs
         unmutable = fusesoc_registry.files_tagged(self.args.work_dir, _UNMUTATED_FILE_TAGS)
         scope: dict[str, None] = {}  # ordered set
@@ -1008,7 +1006,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 scope[path] = None
         return list(scope)
 
-    def _validate_scope_against_target(self, scope_files: list[str]) -> EndpointOutcome | None:
+    def _validate_scope_against_target(self, scope_files: list[str]) -> str | None:
         """Fail fast when a ``--scope`` entry isn't a source file of ``--target``.
 
         A plausible-but-wrong scope (classically the stealth-cores path
@@ -1024,15 +1022,8 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         """
         for entry in scope_files:
             if problem := self._scope_entry_problem(entry):
-                message = f"--scope entry '{entry}' {problem}"
-                return _error_outcome("scope", message, report_text=f"mutation: {message}")
-        target = getattr(self.args, "target", "") or ""
-        if not target:
-            return _error_outcome(
-                "scope",
-                "scope validation requires a Target",
-                report_text="mutation: scope validation requires a Target",
-            )
+                return f"--scope entry '{entry}' {problem}"
+        target = self.args.target
         try:
             catalog = TargetCatalog.build(self.args.work_dir)
             inspection = catalog.inspect(catalog.select(target))
@@ -1047,19 +1038,16 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
                 if "tb" in item.tags
             }
         except Exception as exc:  # noqa: BLE001 — boundary diagnostic refuses before model/build
-            message = f"cannot inspect Target '{target}' for scope {scope_files}: {exc}"
-            return _error_outcome("scope", message, report_text=f"mutation: {message}")
+            return f"cannot inspect Target '{target}' for scope {scope_files}: {exc}"
         if not resolved:
-            message = f"Target '{target}' has no RTL sources for scope {scope_files}"
-            return _error_outcome("scope", message, report_text=f"mutation: {message}")
+            return f"Target '{target}' has no RTL sources for scope {scope_files}"
         by_base = {Path(r).name: r for r in resolved}
         for entry in scope_files:
             problem = self._target_entry_problem(
                 entry, target, resolved, resolved_set, testbench_set, by_base
             )
             if problem:
-                message = f"--scope entry '{entry}' {problem}"
-                return _error_outcome("scope", message, report_text=f"mutation: {message}")
+                return f"--scope entry '{entry}' {problem}"
         return None
 
     def _target_entry_problem(
@@ -1103,7 +1091,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         return None
 
     def _dut_files(self) -> list[str]:
-        """Resolve the Target RTL closure, reported by the dry-run preview.
+        """Resolve the Target RTL closure, recorded in the plan's recipe.
 
         The read spans the ``depend`` closure, not just the root core's own
         filesets. In a layered repo the sim Target's root fileset owns the
@@ -1181,29 +1169,109 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             self._claims = CampaignClaims()
 
     def _run(self) -> EndpointOutcome:
-        if campaign_error := self._apply_campaign_defaults():
-            return campaign_error
-        prepared = self._prepare_run_plan()
-        if isinstance(prepared, EndpointOutcome):
-            return prepared
-        result = self._run_campaign(prepared)
-        self._add_residue_warning(result, prepared.scope_hashes, prepared.work_dir)
+        handles = self._refuse_before_planning()
+        if isinstance(handles, EndpointOutcome):
+            return handles
+        flow_plan, run_plan = self._plan_campaign(handles[0])
+        refusal = self._finish_planning(
+            flow_plan.aggregate_errors,
+            lambda: self._dry_run_result(flow_plan),
+            {"plan": flow_plan.as_dict()},
+        )
+        if refusal is not None:
+            return refusal
+        assert run_plan is not None, "a plan without errors carries the run"
+        self.args.count = run_plan.count
+        result = self._run_campaign(run_plan)
+        self._add_residue_warning(result, run_plan.scope_hashes, run_plan.work_dir)
         return result
 
-    def _prepare_run_plan(self) -> MutationRunPlan | EndpointOutcome:
+    def _refuse_request(self, handles: tuple[TargetHandle, ...]) -> EndpointOutcome | None:
+        """Refuse options no Target could make usable."""
+        if len(handles) != 1:
+            message = "--target must select exactly one Target"
+            return _error_outcome("options", message, report_text=f"mutation: {message}")
+        scope = self.args.scope
+        if scope is not None and not any(entry.strip() for entry in scope.split(",")):
+            message = (
+                "--scope is empty; name at least one RTL file, "
+                "or omit --scope to mutate the Target's own RTL"
+            )
+            return _error_outcome("scope", message, report_text=f"mutation: {message}")
+        count, min_detected = self.args.count, self.args.min_detected
+        explicit_count = count if isinstance(count, int) else None
+        if explicit_count is not None and explicit_count <= 0:
+            message = "--count must be positive"
+        elif self.args.seed < 0:
+            message = "--seed must be a non-negative integer"
+        elif min_detected is not None and (
+            min_detected < 0 or (explicit_count is not None and min_detected > explicit_count)
+        ):
+            message = "--min-detected must be between 0 and --count"
+        else:
+            return None
+        return _error_outcome("options", message, report_text=message)
+
+    def _plan_campaign(self, handle: TargetHandle) -> tuple[FlowPlan, MutationRunPlan | None]:
+        """Plan the campaign; the run configuration is ``None`` when planning failed."""
+        run_plan = self._resolve_run_plan()
+        if isinstance(run_plan, str):
+            failed = FlowPlan(
+                "mutation",
+                "mutation",
+                (),
+                aggregate_errors=(run_plan.removeprefix("mutation: "),),
+                planning_disclosures=_PLANNING_DISCLOSURES,
+            )
+            return failed, None
+        unit = self._work_unit(handle, run_plan)
+        plan = FlowPlan(
+            "mutation", "mutation", (unit,), planning_disclosures=_PLANNING_DISCLOSURES
+        )
+        return plan, run_plan
+
+    def _work_unit(self, handle: TargetHandle, plan: MutationRunPlan) -> WorkUnitPlan:
+        """The whole campaign as one unit of work, under the run's one timeout."""
+        return WorkUnitPlan(
+            unit_id=stable_unit_id("mutation", handle.selector, tuple(plan.scope_files)),
+            role="ordinary",
+            revision=None,
+            selector=handle.selector,
+            target_identity=handle.identity,
+            test_or_module_scope=tuple(
+                unit.display_name for unit in self._target_campaign.execution_units()
+            ),
+            eda_tool=self.target_eda_tool(plan.target, plan.work_dir),
+            timeout_ms=self._timeout_ms(),
+            sources=tuple(normalize_plan_path(path, plan.work_dir) for path in plan.scope_files),
+            recipe={
+                "count": plan.count,
+                "auto_mode": plan.auto_mode,
+                "formula_count": plan.formula_count,
+                "min_detected": plan.min_detected,
+                "explicit_min_detected": plan.explicit_min_detected,
+                "seed": plan.seed,
+                "tb_top": plan.tb_top,
+                "rtl_closure": self._dut_files(),
+                "source_size_budget": plan.source_size_budget,
+            },
+        )
+
+    def _resolve_run_plan(self) -> MutationRunPlan | str:
+        """The run configuration, or the first reason the campaign cannot be planned."""
+        if problem := self._apply_campaign_defaults():
+            return problem
         work_dir = self.args.work_dir
         target = self.args.target
         scope_files = self._scope_files()
-        if validation_error := self._validate_run_inputs(target, work_dir, scope_files):
-            return validation_error
+        if problem := self._validate_run_inputs(target, work_dir, scope_files):
+            return problem
         try:
             tb_top = tb_top_for_target(target, work_dir)
         except (OSError, fusesoc_registry.FuseSocError) as exc:
-            message = f"could not derive Target toplevel: {exc}"
-            return _error_outcome("target", message, report_text=f"mutation: {message}")
+            return f"could not derive Target toplevel: {exc}"
         if not tb_top:
-            message = "selected Target does not declare a toplevel"
-            return _error_outcome("target", message, report_text=f"mutation: {message}")
+            return "selected Target does not declare a toplevel"
         count, source_size_budget, formula_count, auto_mode = self._resolve_count(
             scope_files, work_dir
         )
@@ -1211,9 +1279,9 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         explicit_min_detected = min_detected is not None
         if min_detected is None:
             min_detected = default_min_detected(count)
-        if count_error := self._validate_count(count, min_detected, self.args.seed):
-            return count_error
-        plan = MutationRunPlan(
+        if min_detected > count:
+            return "--min-detected must be between 0 and --count"
+        return MutationRunPlan(
             scope_files=scope_files,
             scope_hashes=workspace.compute_scope_hashes(scope_files, work_dir),
             work_dir=work_dir,
@@ -1229,109 +1297,18 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             explicit_min_detected=explicit_min_detected,
             scope_defaulted=self._scope_defaulted,
         )
-        if getattr(self.args, "dry_run", False):
-            return self._dry_run_preview(plan)
-        self.args.count = count
-        return plan
-
-    def _dry_run_preview(self, plan: MutationRunPlan) -> EndpointOutcome:
-        """Describe the validated mutation campaign without executing it."""
-        budget = plan.source_size_budget or compute_source_size_budget(
-            plan.scope_files, plan.work_dir
-        )
-        summary = (
-            f"mutation dry-run: target={plan.target}; "
-            f"scope={len(plan.scope_files)} file(s); top={plan.tb_top}; "
-            f"count={plan.count}; min_detected={plan.min_detected}; seed={plan.seed}"
-        )
-        lines = (
-            self._auto_count_explanation(plan, budget)
-            if plan.auto_mode
-            else [f"count source: fixed; count={plan.count} (not auto-derived)"]
-        )
-        if not plan.explicit_min_detected:
-            lines.append(
-                "min_detected: default 80% of --count; if fewer Mutants are scored "
-                "than --count, it follows the number scored"
-            )
-        lines.append(summary)
-        result = self._dry_run_outcome(
-            summary="\n".join(lines),
-            detail={
-                "target": plan.target,
-                "scope": plan.scope_files,
-                "tb_top": plan.tb_top,
-                "rtl_closure": self._dut_files(),
-                "tests": [unit.display_name for unit in self._target_campaign.execution_units()],
-                "count": plan.count,
-                "min_detected": plan.min_detected,
-                "seed": plan.seed,
-                "source_size_budget": budget,
-            },
-        )
-        result.display_lines = lines
-        result.summary = summary
-        return result
-
-    @staticmethod
-    def _dry_run_outcome(*, summary: str, detail: dict[str, Any]) -> EndpointOutcome:
-        """Build the successful, non-acceptance dry-run result."""
-        return EndpointOutcome(
-            exit_code=EXIT_SUCCESS,
-            report_text=summary,
-            display_lines=[summary],
-            detail={"mode": "dry_run", **detail},
-        )
-
-    def _auto_count_explanation(self, plan: MutationRunPlan, budget: dict) -> list[str]:
-        """Render the source formula and time cap that resolved this preview's count."""
-        total = budget["source_lines"]
-        files = [
-            f"  {f['path']}: {f['source_lines']} lines ({f['source_bytes']} bytes)"
-            for f in budget["files"]
-        ]
-        return [
-            "source-size breakdown (source lines drive the count):",
-            *files,
-            f"total: {total} lines -> clamp(round(sqrt({total} or 1)), 3, 25) = {plan.formula_count}",
-            f"time cap: max(3, {budget['timeout_seconds']}s // 150) = {budget['budget_cap']}",
-            f"count (auto): min({plan.formula_count}, {budget['budget_cap']}) = {plan.count}",
-        ]
-
-    @staticmethod
-    def _validate_count(count: int, min_detected: int, seed: int) -> EndpointOutcome | None:
-        message = None
-        if count <= 0:
-            message = "--count must be positive"
-        elif seed < 0:
-            message = "--seed must be a non-negative integer"
-        elif min_detected < 0 or min_detected > count:
-            message = "--min-detected must be between 0 and --count"
-        if message is None:
-            return None
-        return _error_outcome("options", message, report_text=message)
-
-    @staticmethod
-    def _target_list_error(target: str) -> EndpointOutcome | None:
-        """Refuse a ``--target`` that does not name exactly one Target."""
-        if len([part for part in target.split(",") if part.strip()]) != 1:
-            message = "--target must select exactly one Target"
-            return _error_outcome("options", message, report_text=f"mutation: {message}")
-        return None
 
     def _validate_run_inputs(
         self, target: str, work_dir: Path, scope_files: list[str]
-    ) -> EndpointOutcome | None:
-        if list_error := self._target_list_error(target):
-            return list_error
-        if scope_error := self._validate_scope_against_target(scope_files):
-            return scope_error
+    ) -> str | None:
+        if problem := self._validate_scope_against_target(scope_files):
+            return problem
         try:
             self._validate_target_runner(target, work_dir)
             self.cocotb_target(target, work_dir)
             self._target_test_suite(target)
         except UnsupportedSimTargetError as exc:
-            return _error_outcome("target", str(exc), report_text=str(exc))
+            return str(exc)
         return None
 
     # ------------------------------------------------------------------

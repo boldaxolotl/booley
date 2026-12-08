@@ -219,32 +219,42 @@ def test_summary_classifies_every_result_state() -> None:
 
 
 def _run_count_preview(endpoint, monkeypatch):
-    """Dry-run *endpoint* on the fake Target: it creates no file and runs no build or run."""
+    """Dry-run *endpoint* on the fake Target; return the result and the plan's one work unit.
+
+    It creates no file outside the report directory and runs no build or run.
+    """
     fake = _patch_fake_simulation(monkeypatch)
-    before = set(endpoint.args.work_dir.rglob("*"))
+    root = endpoint.args.work_dir
+
+    def _tree() -> set[Path]:
+        return {p for p in root.rglob("*") if p.relative_to(root).parts[0] != "reports"}
+
+    before = _tree()
     result = endpoint.run_with_claims(CampaignClaims())
-    assert set(endpoint.args.work_dir.rglob("*")) == before
+    assert _tree() == before
     assert fake.builds == fake.runs == []
-    return result, fake
+    units = result.detail.get("work_units") or [None]
+    return result, units[0]
 
 
-def _assert_preview_lines(result, count):
-    assert result.exit_code == EXIT_SUCCESS
-    assert result.detail["mode"] == "dry_run"
-    assert result.detail["count"] == count
-    assert result.report_text == "\n".join(result.display_lines)
-    assert len(result.display_lines) > 1
-    assert all("\n" not in line for line in result.display_lines)
-    assert result.display_lines[-1].startswith("mutation dry-run:")
-    assert result.display_lines[-1].endswith(
-        f"count={count}; min_detected={_eighty_percent(count)}; seed=0"
-    )
+def _assert_plan(tmp_path, result, count):
+    assert result.exit_code == EXIT_SUCCESS, result.report_text
+    assert result.detail["flow"] == "mutation"
+    (unit,) = result.detail["work_units"]
+    assert unit["recipe"]["count"] == count
+    assert unit["recipe"]["min_detected"] == _eighty_percent(count)
+    assert unit["commands"] == []
+    assert "lists no commands" in result.detail["planning_disclosures"][0]
+    written = tmp_path / "reports" / "mutation" / "flow_plan.json"
+    assert json.loads(written.read_text(encoding="utf-8")) == result.detail
 
 
 @pytest.mark.parametrize(
     "sizes,timeout,count", [((4, 1), 1800, 3), ((100, 125), 1800, 12)], ids=["small", "time-cap"]
 )
-def test_auto_dry_run_explains_source_size_count(tmp_path, monkeypatch, sizes, timeout, count):
+def test_auto_dry_run_explains_source_size_count(
+    tmp_path, monkeypatch, capsys, sizes, timeout, count
+):
     for name, lines in zip(("mod_a.sv", "mod_b.sv"), sizes, strict=True):
         source = tmp_path / "rtl" / name
         source.parent.mkdir(exist_ok=True)
@@ -255,32 +265,36 @@ def test_auto_dry_run_explains_source_size_count(tmp_path, monkeypatch, sizes, t
         count="auto",
         extra_args=["--dry-run", "--timeout-ms", str(timeout * 1000)],
     )
-    result, _ = _run_count_preview(endpoint, monkeypatch)
-    _assert_preview_lines(result, count)
-    for name, lines in zip(("mod_a.sv", "mod_b.sv"), sizes, strict=True):
-        assert f"rtl/{name}: {lines} lines ({10 * lines} bytes)" in result.report_text
-    assert f"total: {sum(sizes)} lines" in result.report_text
-    assert f"time cap: max(3, {timeout}s // 150) = 12" in result.report_text
-    assert any(f") = {count}" in line for line in result.display_lines)
+    result, unit = _run_count_preview(endpoint, monkeypatch)
+    _assert_plan(tmp_path, result, count)
+    budget = unit["recipe"]["source_size_budget"]
+    assert budget["files"] == [
+        {"path": f"rtl/{name}", "source_lines": lines, "source_bytes": 10 * lines}
+        for name, lines in zip(("mod_a.sv", "mod_b.sv"), sizes, strict=True)
+    ]
+    assert budget["source_lines"] == sum(sizes)
+    assert (budget["timeout_seconds"], budget["budget_cap"]) == (timeout, 12)
+    assert min(budget["formula_count"], budget["budget_cap"]) == count
+    assert json.loads(capsys.readouterr().out) == result.detail
 
 
 def test_auto_count_is_case_insensitive_in_dry_run(tmp_path, monkeypatch):
-    """``--count AUTO`` prints the same auto explanation as ``--count auto``."""
+    """``--count AUTO`` plans the same recipe as ``--count auto``."""
     for name in ("mod_a.sv", "mod_b.sv"):
         source = tmp_path / "rtl" / name
         source.parent.mkdir(exist_ok=True)
         source.write_bytes(b"// source\n" * 4)
     extra_args = ["--dry-run", "--timeout-ms", "1800000"]
     baseline_endpoint = _make_endpoint(tmp_path, monkeypatch, count="auto", extra_args=extra_args)
-    baseline, _ = _run_count_preview(baseline_endpoint, monkeypatch)
-    assert "count (auto):" in baseline.report_text
+    _, baseline = _run_count_preview(baseline_endpoint, monkeypatch)
+    assert baseline["recipe"]["auto_mode"] is True
 
     for spelling in ("AUTO", "Auto", " auto "):
         endpoint = _make_endpoint(tmp_path, monkeypatch, count=spelling, extra_args=extra_args)
         assert endpoint.args.count == "auto"
-        result, _ = _run_count_preview(endpoint, monkeypatch)
+        result, unit = _run_count_preview(endpoint, monkeypatch)
         assert result.exit_code == EXIT_SUCCESS, spelling
-        assert result.report_text == baseline.report_text, spelling
+        assert unit["recipe"] == baseline["recipe"], spelling
 
 
 def test_fixed_dry_run_identifies_given_count(tmp_path, monkeypatch):
@@ -289,10 +303,10 @@ def test_fixed_dry_run_identifies_given_count(tmp_path, monkeypatch):
         source.parent.mkdir(exist_ok=True)
         source.write_bytes(b"// source\n")
     endpoint = _make_endpoint(tmp_path, monkeypatch, count=7, extra_args=["--dry-run"])
-    result, _ = _run_count_preview(endpoint, monkeypatch)
-    _assert_preview_lines(result, 7)
-    assert "count source: fixed; count=7 (not auto-derived)" in result.report_text
-    assert "source-size breakdown" not in result.report_text
+    result, unit = _run_count_preview(endpoint, monkeypatch)
+    _assert_plan(tmp_path, result, 7)
+    assert unit["recipe"]["auto_mode"] is False
+    assert unit["recipe"]["source_size_budget"] is None
 
 
 def test_auto_dry_run_with_long_scope_paths_succeeds(tmp_path, monkeypatch):
@@ -325,7 +339,7 @@ def test_auto_dry_run_with_long_scope_paths_succeeds(tmp_path, monkeypatch):
     )
 
     assert result.exit_code == EXIT_SUCCESS
-    assert result.outcome.summary.startswith("mutation dry-run:")
+    assert result.outcome.report_text == "Dry run: 1 work unit(s)"
 
 
 # ---------------------------------------------------------------------------
@@ -491,8 +505,14 @@ def _patch_resolve_target(
                 "FakeCatalog",
                 (),
                 {
+                    "project_root": Path(work_dir).resolve(),
                     "select": lambda _self, target, **kwargs: _fake_select(
                         work_dir, target, **kwargs
+                    ),
+                    "select_many": lambda _self, targets, **kwargs: tuple(
+                        _fake_select(work_dir, token.strip(), **kwargs)
+                        for token in targets.split(",")
+                        if token.strip()
                     ),
                     "core_closure": lambda _self, _handles: frozenset(),
                     "inspect": lambda _self, _handle: _fake_inspection(work_dir),
@@ -1260,7 +1280,7 @@ def test_omitted_scope_defaults_to_the_targets_own_rtl(tmp_path: Path, monkeypat
     # The testbench, the vendored and generated files, the include header and the
     # non-Verilog inputs are not mutable.
     assert result.exit_code == EXIT_SUCCESS, result.report_text
-    assert result.detail["scope"] == ["rtl/a.sv", "rtl/b.v"]
+    assert result.detail["work_units"][0]["sources"] == ["rtl/a.sv", "rtl/b.v"]
 
 
 @pytest.mark.parametrize("count, expected", [(10, 8), (15, 12), (5, 4)])
@@ -1270,9 +1290,9 @@ def test_default_threshold_is_eighty_percent_of_count(
     _prepare_scope_files(tmp_path, ["rtl/mod_a.sv", "rtl/mod_b.sv"])
     endpoint = _make_endpoint(tmp_path, monkeypatch, count=count, extra_args=["--dry-run"])
 
-    result, _ = _run_count_preview(endpoint, monkeypatch)
+    _, unit = _run_count_preview(endpoint, monkeypatch)
 
-    assert result.detail["min_detected"] == expected
+    assert unit["recipe"]["min_detected"] == expected
 
 
 def test_explicit_min_detected_overrides_the_default(tmp_path: Path, monkeypatch) -> None:
@@ -1282,18 +1302,12 @@ def test_explicit_min_detected_overrides_the_default(tmp_path: Path, monkeypatch
         tmp_path, monkeypatch, count=10, min_detected=3, extra_args=["--dry-run"]
     )
 
-    default_result, _ = _run_count_preview(omitted, monkeypatch)
-    cli_result, _ = _run_count_preview(from_cli, monkeypatch)
+    _, default_unit = _run_count_preview(omitted, monkeypatch)
+    _, cli_unit = _run_count_preview(from_cli, monkeypatch)
 
-    assert default_result.detail["min_detected"] == 8  # what the overrides replace
-    rebase_line = (
-        "min_detected: default 80% of --count; if fewer Mutants are scored than --count, "
-        "it follows the number scored"
-    )
-    assert rebase_line in default_result.display_lines[:-1]  # before the summary line
-    assert default_result.display_lines[-1].startswith("mutation dry-run:")
-    assert rebase_line not in cli_result.display_lines
-    assert cli_result.detail["min_detected"] == 3
+    default, given = default_unit["recipe"], cli_unit["recipe"]
+    assert (default["min_detected"], default["explicit_min_detected"]) == (8, False)
+    assert (given["min_detected"], given["explicit_min_detected"]) == (3, True)
 
 
 def test_survivors_are_not_detected_with_one_equivalence_note(tmp_path: Path, monkeypatch) -> None:
@@ -2185,9 +2199,9 @@ def test_refuses_when_target_unresolvable(tmp_path: Path):
     # Private seam: campaign resolution refuses an unknown Target ("Unknown target 'sim'")
     # before any scope check, so only a direct call reaches the inspection-failure refusal.
     endpoint = _make_endpoint(tmp_path, target="sim")
-    result = endpoint._validate_scope_against_target(["anything.sv"])
-    assert result is not None
-    assert "cannot inspect Target" in result.report_text
+    problem = endpoint._validate_scope_against_target(["anything.sv"])
+    assert problem is not None
+    assert "cannot inspect Target" in problem
 
 
 # ---------------------------------------------------------------------------
@@ -2426,9 +2440,9 @@ def test_scope_refuses_when_identity_resolution_fails(tmp_path: Path) -> None:
             fusesoc_registry, "canonical_project_path", side_effect=OSError("unreadable")
         ),
     ):
-        result = endpoint._validate_scope_against_target(["rtl/counter.sv"])
-        assert result is not None
-        assert "unreadable" in result.report_text
+        problem = endpoint._validate_scope_against_target(["rtl/counter.sv"])
+        assert problem is not None
+        assert "unreadable" in problem
 
 
 def test_cpp_scope_refuses_before_generation_and_build(tmp_path, monkeypatch):
@@ -2467,7 +2481,7 @@ def test_default_scope_keeps_rtl_that_shares_a_directory_with_testbench_files(
     result = _dry_run_scope(tmp_path, monkeypatch, None)
 
     assert result.exit_code == EXIT_SUCCESS, result.report_text
-    assert result.detail["scope"] == ["shared/dut.sv"]
+    assert result.detail["work_units"][0]["sources"] == ["shared/dut.sv"]
 
 
 @pytest.mark.parametrize("cocotb", [False, True])
@@ -2528,46 +2542,67 @@ def test_mutation_dir_falls_back_when_no_project_runtime_exists(
             "--min-detected must be between 0 and --count",
             "options",
         ),
-        ({"count": 3, "tb_top": ""}, "selected Target does not declare a toplevel", "target"),
+        ({"count": 3, "tb_top": ""}, "selected Target does not declare a toplevel", None),
+        (
+            {"count": "auto", "min_detected": 99},
+            "--min-detected must be between 0 and --count",
+            None,
+        ),
     ],
-    ids=["negative-seed", "min-detected-above-count", "negative-min-detected", "no-toplevel"],
+    ids=[
+        "negative-seed",
+        "min-detected-above-count",
+        "negative-min-detected",
+        "no-toplevel",
+        "min-detected-above-auto-count",
+    ],
 )
 def test_validation_errors_end_with_a_result_error_line(
-    tmp_path: Path, monkeypatch, endpoint_args: dict[str, Any], message: str, phase: str
+    tmp_path: Path, monkeypatch, endpoint_args: dict[str, Any], message: str, phase: str | None
 ) -> None:
-    """AC3: each validation refusal reports its phase on a final ``RESULT:`` line (#3979, #3962)."""
+    """Each option refusal reports its phase on a final ``RESULT:`` line (#3979, #3962).
+
+    A missing toplevel, or a threshold above the resolved ``auto`` count, fails planning.
+    """
     _prepare_scope_files(tmp_path, ["rtl/mod_a.sv", "rtl/mod_b.sv"])
     endpoint = _make_endpoint(tmp_path, monkeypatch, extra_args=["--dry-run"], **endpoint_args)
 
     result, _ = _run_count_preview(endpoint, monkeypatch)
 
     assert result.exit_code == EXIT_ERROR
+    if phase is None:
+        assert result.report_text == f"Dry-run planning failed: {message}"
+        return
     assert result.report_text.endswith(f"\n\nRESULT: ERROR ({phase}: {message})")
     assert message in result.report_text.split("\n\n")[0]
 
 
-def test_validation_refusals_without_a_public_path(tmp_path: Path, monkeypatch) -> None:
-    # Private seam: argparse refuses a non-positive ``--count`` before the run
-    # (``test_count_rejects_text_that_is_not_auto_or_an_integer``), and ``--target`` is required
-    # by the parser. With ``--scope``, campaign resolution refuses an undeclared ``a,b`` as an
-    # unknown Target first, so only a comma-named Target reaches the one-Target refusal; a
-    # direct call reaches these three.
+@pytest.mark.parametrize("count", [0, -2])
+def test_typed_non_positive_count_is_refused_before_planning(
+    tmp_path: Path, monkeypatch, count: int
+) -> None:
+    """The parser refuses these on the CLI; a typed request reaches the Flow's own check."""
+    _prepare_scope_files(tmp_path, ["rtl/mod_a.sv"])
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
+    fake = _patch_fake_simulation(monkeypatch)
+    _make_endpoint(tmp_path, monkeypatch)  # the run's environment and Target top
+    request = MutationFlow.request_type(
+        target="lite",
+        work_dir=tmp_path,
+        report_dir=tmp_path / "reports",
+        scope="rtl/mod_a.sv",
+        count=count,
+        dry_run=True,
+    )
+
+    result = MutationFlow().execute(request)
+
     message = "--count must be positive"
-    outcome = MutationFlow._validate_count(0, 0, 0)
-    assert outcome is not None
-    assert outcome.report_text == f"{message}\n\nRESULT: ERROR (options: {message})"
-
-    endpoint = _make_endpoint(tmp_path, monkeypatch)
-    outcome = endpoint._validate_run_inputs("a,b", tmp_path, [])
-    assert outcome is not None
-    message = "--target must select exactly one Target"
-    assert outcome.report_text == f"mutation: {message}\n\nRESULT: ERROR (options: {message})"
-
-    no_target = _make_endpoint(tmp_path, monkeypatch, target="")
-    outcome = no_target._validate_scope_against_target([])
-    assert outcome is not None
-    message = "scope validation requires a Target"
-    assert outcome.report_text == f"mutation: {message}\n\nRESULT: ERROR (scope: {message})"
+    assert result.exit_code == EXIT_ERROR
+    assert result.outcome.report_text.endswith(f"RESULT: ERROR (options: {message})")
+    assert not (tmp_path / "reports" / "mutation" / "flow_plan.json").exists()
+    assert fake.builds == fake.runs == []
 
 
 # ---------------------------------------------------------------------------
