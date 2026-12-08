@@ -13,7 +13,7 @@ and nested actions.
 | `booley flow` | List or directly run deterministic Booley Flows |
 | `booley measure` | Measure a commit against `metrics.toml`; `--validate` checks the file |
 | `booley specialist` | List or directly run visible Specialists |
-| `booley worktree` | Prepare a linked worktree made with Git or Booley UI (a Snapshot of its Booley Directory unless Git tracks it) |
+| `booley worktree` | Prepare a linked worktree made with Git or Booley UI (copies the main checkout's `.booley/` configuration unless Git tracks it) |
 
 #### Either-location commands
 

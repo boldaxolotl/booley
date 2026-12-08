@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_gitignore import project_transient_pattern
@@ -28,8 +28,12 @@ def fix(checkout: Path | None = None) -> str:
         rerun = "booley doctor"
     else:
         rerun = f"{runtime_context.booley_init_hint(checkout=checkout)} or booley doctor"
+    first = ""
+    if checkout is not None and os.path.lexists(checkout / BOOLEY_DIR_NAME / ".git"):
+        # Un-ignoring a repository would commit it as an embedded gitlink.
+        first = f"once {BOOLEY_DIR_NAME}/ is no longer its own repository, "
     return (
-        "edit the reported exclusion (including excluded ancestors) to allow the named paths, "
+        f"{first}edit the reported exclusion (including excluded ancestors) to allow the named paths, "
         f"then rerun {rerun}"
     )
 

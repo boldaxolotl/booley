@@ -172,6 +172,7 @@ def test_a_booley_directory_with_its_own_git_is_inspected_in_the_rtl_repository(
     assert all(g.owner == root.resolve() for g in result.ignored)
     found = {p for g in result.ignored for p in g.paths}
     assert {".booley/booley.toml", ".booley/cores/a.core"} <= found
+    assert pt.fix(root).startswith("once .booley/ is no longer its own repository, edit ")
 
 
 def test_custom_booley_dir_selection(project, monkeypatch):
