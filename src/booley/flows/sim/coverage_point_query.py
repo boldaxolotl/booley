@@ -1,7 +1,7 @@
-"""The one rule for which Coverage Points are uncovered, and the point filters.
+"""The bounded Coverage Point query interface and the opener for persisted records.
 
 The Coverage Analyst's evidence tool and ``booley coverage uncovered`` both read
-points through this module, so they never disagree about what "covered" means.
+points through this interface, so they never disagree about what "covered" means.
 """
 
 from __future__ import annotations

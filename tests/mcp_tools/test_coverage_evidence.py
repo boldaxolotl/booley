@@ -690,7 +690,7 @@ def test_evidence_points_and_uncovered_command_select_the_same_points(tmp_path, 
 
 
 def test_evidence_tool_keeps_no_copy_of_the_point_rules():
-    """The covered rule and the four point filters live only in coverage_point_query."""
+    """The covered rule and the four point filters are left to the point query."""
     import ast
     from pathlib import Path
 
