@@ -1133,7 +1133,12 @@ def _recover_final_checkpoint(
     store: SimulationRecordStore, manifest: SimulationRecordManifest
 ) -> tuple[CheckpointRecovery, str]:
     expected_sha256 = manifest_digest(manifest)
-    recovery = recover_simulation_checkpoint(_checkpoint_path(store))
+    path = _checkpoint_path(store)
+    if report_link_ancestor(path) is not None:
+        raise SimulationRecordIntegrityError(
+            f"simulation.json path must not contain links: {path}"
+        )
+    recovery = recover_simulation_checkpoint(path)
     expected_items = tuple(
         cast(str, item["work_item_id"])
         for item in cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
@@ -1371,6 +1376,7 @@ def collected_result_facts(
         document = recovered.result
         raw = canonical_json_bytes(document)
         digest = content_digest(raw)
+        # "bytes" and "sha256" describe this item's result entry in "path", not the whole file.
         reference = {
             "path_base": "origin_invocation",
             "path": checkpoint_relative,

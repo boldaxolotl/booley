@@ -1308,6 +1308,7 @@ def _assert_probe_and_work_items_symlinks_rejected(
 ) -> None:
     import shutil
 
+    from booley.flows.sim.record import coordinator as coord_mod
     from booley.flows.sim.record.checkpoint import probe_simulation_checkpoint
 
     sim_json = store.root.parent / "simulation.json"
@@ -1320,6 +1321,8 @@ def _assert_probe_and_work_items_symlinks_rejected(
         return
     with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
         probe_simulation_checkpoint(sim_json)
+    with pytest.raises(SimulationRecordIntegrityError, match="must not contain links"):
+        coord_mod._recover_final_checkpoint(store, request.plan.manifest)
     sim_json.unlink()
 
     outside_dir = tmp_path / "missing_work_items"
