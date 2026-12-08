@@ -66,6 +66,33 @@ class CoverageRecordMetadata:
     total_points: int
     summary: CoverageRecordSummary | None = None
 
+    @classmethod
+    def from_record(
+        cls, record: _cr.CoverageRecord, total_points: int, summary: CoverageRecordSummary | None
+    ) -> Self:
+        """Take every non-point fact from ``record``."""
+        return cls(
+            record.coverage_record_id,
+            record.invocation,
+            record.target,
+            record.collector,
+            record.build,
+            record.coverage_window,
+            record.fingerprints,
+            record.source_closure,
+            record.declared_tests,
+            record.selected_tests,
+            record.runs,
+            record.artifacts,
+            record.normalization,
+            record.rollups,
+            record.collection,
+            record.findings,
+            record.evaluation,
+            total_points,
+            summary,
+        )
+
 
 @dataclass(frozen=True)
 class ZeroPointSourcesPage:

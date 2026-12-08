@@ -22,12 +22,8 @@ from .coverage_point_query_contract import (
     IndexedCoveragePoint,
     SourceAccess,
     ZeroPointSourcesPage,
-    build_source_excerpt,
     coverage_point_detail,
     coverage_point_line,
-    validate_point_query_filters,
-    validate_query_int_range,
-    validate_query_point_ids,
 )
 
 __all__ = [
@@ -44,13 +40,9 @@ __all__ = [
     "IndexedCoveragePoint",
     "SourceAccess",
     "ZeroPointSourcesPage",
-    "build_source_excerpt",
     "coverage_point_detail",
     "coverage_point_line",
     "open_coverage_point_query",
-    "validate_point_query_filters",
-    "validate_query_int_range",
-    "validate_query_point_ids",
 ]
 
 

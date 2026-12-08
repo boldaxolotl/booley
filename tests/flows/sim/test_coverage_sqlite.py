@@ -650,7 +650,8 @@ def _assert_sqlite_views_and_session(
     assert src_view.source_access == "verified" and len(src_view.excerpts) == 3
     session = CoverageEvidenceSession(sq_q, sources)
     assert sum(session.query({"view": "overview"})["point_counts"].values()) == len(record.points)
-    assert len(session.query({"view": "points", "limit": 2})["points"]) <= 2
+    page = session.query({"view": "points", "limit": 2})
+    assert len(page["points"]) == min(2, len(record.points))
     assert (
         session.query({"view": "source", "point_refs": ["point:1"], "context_lines": 2})[
             "source_access"

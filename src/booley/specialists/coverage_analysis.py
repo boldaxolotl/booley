@@ -78,32 +78,6 @@ class _EligibilityMetadata(Protocol):
     def total_points(self) -> int: ...
 
 
-def _metadata_from_record(
-    coverage_record: CoverageRecord, summary: CoverageRecordSummary | None
-) -> CoverageRecordMetadata:
-    return CoverageRecordMetadata(
-        coverage_record.coverage_record_id,
-        coverage_record.invocation,
-        coverage_record.target,
-        coverage_record.collector,
-        coverage_record.build,
-        coverage_record.coverage_window,
-        coverage_record.fingerprints,
-        coverage_record.source_closure,
-        coverage_record.declared_tests,
-        coverage_record.selected_tests,
-        coverage_record.runs,
-        coverage_record.artifacts,
-        coverage_record.normalization,
-        coverage_record.rollups,
-        coverage_record.collection,
-        coverage_record.findings,
-        coverage_record.evaluation,
-        len(coverage_record.points),
-        summary,
-    )
-
-
 def _query_analysis_envelope_from_metadata(
     metadata: CoverageRecordMetadata,
 ) -> tuple[_AnalysisEnvelope, dict[str, object]]:
@@ -206,7 +180,9 @@ class CoverageAnalyzer:
         *,
         summary: CoverageRecordSummary | None = None,
     ) -> CoverageAnalysisReport:
-        metadata = _metadata_from_record(coverage_record, summary)
+        metadata = CoverageRecordMetadata.from_record(
+            coverage_record, len(coverage_record.points), summary
+        )
         if summary is not None and summary.source_schema == COVERAGE_RECORD_SCHEMA:
             envelope, target = _query_analysis_envelope_from_metadata(metadata)
         else:

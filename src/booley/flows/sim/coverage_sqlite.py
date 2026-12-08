@@ -1140,27 +1140,7 @@ def _build_record_metadata(
         manifest_sha256=content_digest(raw),
         point_store=ps_ref,
     )
-    return CoverageRecordMetadata(
-        record.coverage_record_id,
-        record.invocation,
-        record.target,
-        record.collector,
-        record.build,
-        record.coverage_window,
-        record.fingerprints,
-        record.source_closure,
-        record.declared_tests,
-        record.selected_tests,
-        record.runs,
-        record.artifacts,
-        record.normalization,
-        record.rollups,
-        record.collection,
-        record.findings,
-        record.evaluation,
-        ref.point_count,
-        summary,
-    )
+    return CoverageRecordMetadata.from_record(record, ref.point_count, summary)
 
 
 def _open_validated_sqlite(

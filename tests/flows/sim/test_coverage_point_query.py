@@ -427,6 +427,7 @@ def test_points_filters_ordering_and_stable_ordinals(tmp_path: Path) -> None:
         page1_list = query.points(covered=False, order="listing", offset=0, limit=1)
         page2_list = query.points(covered=False, order="listing", offset=1, limit=1)
 
+        assert [item.point.id for item in query.points(covered=True).items] == [p_hit.id]
         assert page1_id.matched_points == 3 and page2_id.has_more is True
         assert [page1_list.items[0].point.id, page2_list.items[0].point.id] == [
             p_alpha_early.id,

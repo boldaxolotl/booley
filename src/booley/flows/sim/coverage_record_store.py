@@ -15,15 +15,9 @@ from .coverage_record_types import (
     LoadedCoverageRecord,
 )
 
-#: The point store schema and filename (ADR 0103).
-POINT_STORE_SCHEMA = "booley.coverage-sqlite/v1"
-POINT_STORE_NAME = "coverage.sqlite"
-
 __all__ = [
     "COVERAGE_RECORD_SCHEMA",
     "MAX_MANIFEST_BYTES",
-    "POINT_STORE_NAME",
-    "POINT_STORE_SCHEMA",
     "CoveragePointStoreReference",
     "CoverageRecordPaths",
     "CoverageRecordStoreError",

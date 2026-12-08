@@ -200,14 +200,13 @@ class CoverageEvidenceSession:
 
     def __init__(
         self,
-        coverage_record: CoveragePointQuery,
+        query: CoveragePointQuery,
         sources: CoverageSourceClosure | None,
         *,
         total_budget_bytes: int = DEFAULT_TOTAL_BUDGET_BYTES,
     ) -> None:
         if total_budget_bytes <= 0:
             raise CoverageEvidenceError("Evidence budget must be positive")
-        query = coverage_record
         total_points = query.metadata.total_points
         if total_points > MAX_POINTS:
             raise CoverageEvidenceError("Coverage Point count exceeds session limit")
