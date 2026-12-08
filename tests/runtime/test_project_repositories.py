@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from tests.conftest import reset_git_command_config
-from tests.subprocess_budget import run_bounded_child
+from tests.git_support import git
 
 from booley.runtime.project_repositories import inspect_symbolic_branch
 
@@ -22,101 +22,56 @@ def _isolated_git_environment(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(variable, raising=False)
 
 
-def _git(repository: Path, *args: str) -> str:
-    result = run_bounded_child(["git", *args], cwd=repository, check=True)
-    return result.stdout.strip()
-
-
 def _repository(tmp_path: Path, branch: str = "release/next") -> Path:
     repository = tmp_path / "project"
     repository.mkdir()
-    _git(repository, "init", "-b", branch)
-    _git(repository, "config", "user.name", "Test")
-    _git(repository, "config", "user.email", "test@example.invalid")
+    git(repository, "init", "-b", branch)
     (repository / "README.md").write_text("demo\n", encoding="utf-8")
-    _git(repository, "add", "README.md")
-    _git(repository, "commit", "-m", "initial")
+    git(repository, "add", "README.md")
+    git(repository, "commit", "-m", "initial")
     return repository
 
 
-def test_inspect_symbolic_branch_returns_attached_branch(tmp_path: Path) -> None:
-    repository = _repository(tmp_path)
-
-    inspection = inspect_symbolic_branch(repository)
-
-    assert inspection.branch == "release/next"
-    assert inspection.result.returncode == 0
-
-
-def test_inspect_symbolic_branch_reports_detached_head(tmp_path: Path) -> None:
-    repository = _repository(tmp_path)
-    _git(repository, "checkout", "--detach")
-
-    inspection = inspect_symbolic_branch(repository)
-
-    assert inspection.branch is None
-    assert inspection.result.returncode != 0
-
-
-def test_inspect_symbolic_branch_ignores_same_named_tag(tmp_path: Path) -> None:
-    repository = _repository(tmp_path, "shared-name")
-    _git(repository, "tag", "shared-name")
-
-    inspection = inspect_symbolic_branch(repository)
-
-    assert inspection.branch == "shared-name"
-
-
-def test_project_topology_keeps_independent_configured_and_fixed_selections(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("branch", "then", "expected"),
+    [
+        ("release/next", (), "release/next"),
+        ("release/next", ("checkout", "--detach"), None),
+        ("shared-name", ("tag", "shared-name"), "shared-name"),
+    ],
+    ids=["attached", "detached", "same-named-tag"],
+)
+def test_inspect_symbolic_branch(
+    tmp_path: Path, branch: str, then: tuple[str, ...], expected: str | None
 ) -> None:
-    from booley.core.booley_dir import reset_cache
-    from booley.runtime.project_repositories import (
-        paired_project_repository,
-        project_topology,
-        resolve_inner_project_repo,
-    )
+    repository = _repository(tmp_path, branch)
+    if then:
+        git(repository, *then)
 
-    outer = _repository(tmp_path)
-    configured_parent = tmp_path / "configured"
-    configured_parent.mkdir()
-    standalone = _repository(configured_parent)
-    (outer / "booley.toml").write_text(
-        f'[project]\ndir = "{standalone.as_posix()}"\n', encoding="utf-8"
-    )
-    _git(standalone, "worktree", "add", "--detach", str(outer / ".booley"))
-    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "absent"))
-    reset_cache()
-    topology = project_topology(outer)
-    assert topology.paired is not None
-    assert topology.paired.worktree == outer / ".booley"
-    assert topology.standalone == standalone
-    assert paired_project_repository(outer) == topology.paired
-    assert resolve_inner_project_repo(outer) == standalone
+    inspection = inspect_symbolic_branch(repository)
+
+    assert inspection.branch == expected
+    assert (inspection.result.returncode == 0) is (expected is not None)
 
 
-@pytest.mark.parametrize("kind", ["absent", "directory", "standalone", "configured"])
+@pytest.mark.parametrize("kind", ["absent", "directory", "standalone"])
 def test_project_topology_classifies_real_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    from booley.core.booley_dir import reset_cache
     from booley.runtime.project_repositories import project_topology
 
     outer = _repository(tmp_path)
     ambient = tmp_path / "empty-project"
     ambient.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(ambient))
-    reset_cache()
-    project = outer / ("custom" if kind == "configured" else ".booley")
+    project = outer / ".booley"
     if kind != "absent":
         project.mkdir()
-    if kind in {"standalone", "configured"}:
-        _git(project, "init")
-    if kind == "configured":
-        (outer / "booley.toml").write_text('[project]\ndir = "custom"\n', encoding="utf-8")
+    if kind == "standalone":
+        git(project, "init")
     topology = project_topology(outer)
     assert topology.paired is None
-    assert topology.standalone == (project if kind in {"standalone", "configured"} else None)
+    assert topology.standalone == (project if kind == "standalone" else None)
 
 
 def test_paired_projection_never_resolves_ambient_project(
@@ -126,12 +81,14 @@ def test_paired_projection_never_resolves_ambient_project(
 
     outer = _repository(tmp_path)
 
-    def forbidden(_root):
+    def forbidden(_cls, _root):
         raise AssertionError("paired selection consulted configured Project")
 
-    monkeypatch.setattr(project_repositories, "resolve_checkout_booley_dir", forbidden)
+    # Private seam: asserts paired_project_repository never consults BooleyPaths.for_checkout;
+    # no public output distinguishes a skipped lookup from a lookup that returned None.
+    monkeypatch.setattr(project_repositories.BooleyPaths, "for_checkout", classmethod(forbidden))
     assert project_repositories.paired_project_repository(outer) is None
-    _git(outer, "config", "core.worktree", str(outer))
+    git(outer, "config", "core.worktree", str(outer))
     (outer / ".booley").mkdir()
     (outer / ".booley/.git").write_text(f"gitdir: {outer / '.git'}\n", encoding="utf-8")
     with pytest.raises(project_repositories.RepositoryCheckoutError, match="unexpected root"):
@@ -152,7 +109,7 @@ def test_paired_identity_filesystem_error_has_typed_repository_context(tmp_path,
     source_parent.mkdir()
     source = _repository(source_parent)
     paired = outer / ".booley"
-    _git(source, "worktree", "add", "--detach", str(paired))
+    git(source, "worktree", "add", "--detach", str(paired))
     samefile = Path.samefile
 
     def unavailable(path, other):
@@ -166,7 +123,7 @@ def test_paired_identity_filesystem_error_has_typed_repository_context(tmp_path,
 
 
 def test_repository_inspection_ignores_foreign_selectors(tmp_path, monkeypatch):
-    from tests.goals.test_attribute_projection import hostile
+    from tests.git_support import hostile
 
     from booley.runtime.project_repositories import git_directories, run_git
 
@@ -184,41 +141,6 @@ def test_repository_inspection_ignores_foreign_selectors(tmp_path, monkeypatch):
 
 def _pair(tmp_path: Path, location: Path) -> None:
     """Attach a Paired Checkout of a fresh project repository at *location*."""
-    project = tmp_path / "project-repo"
-    project.mkdir()
-    _git(project, "init", "-q")
-    _git(project, "config", "user.name", "Test")
-    _git(project, "config", "user.email", "test@example.invalid")
-    _git(project, "commit", "-q", "--allow-empty", "-m", "base")
-    _git(project, "worktree", "add", "--detach", str(location))
-
-
-def test_relocated_paired_checkout_prefix_names_the_configured_directory(tmp_path: Path) -> None:
-    from booley.runtime.project_repositories import paired_project_repository
-
-    outer = _repository(tmp_path)
-    (outer / "booley.toml").write_text('[project]\ndir = "state"\n', encoding="utf-8")
-    _pair(tmp_path, outer / "state")
-
-    paired = paired_project_repository(outer)
-
-    assert paired is not None
-    assert paired.worktree == outer / "state"
-    assert paired.path_prefix == "state"
-    assert paired.prefixed_path("cores/x") == "state/cores/x"
-
-
-def test_paired_checkout_keeps_the_fixed_name_when_the_configured_directory_is_not_one(
-    tmp_path: Path,
-) -> None:
-    """Pairings made by earlier Booley versions at ``.booley`` stay recognized."""
-    from booley.runtime.project_repositories import paired_project_repository
-
-    outer = _repository(tmp_path)
-    (outer / "booley.toml").write_text('[project]\ndir = "../outside"\n', encoding="utf-8")
-    assert paired_project_repository(outer) is None
-    _pair(tmp_path, outer / ".booley")
-
-    paired = paired_project_repository(outer)
-
-    assert paired is not None and paired.path_prefix == ".booley"
+    parent = tmp_path / "project-repo"
+    parent.mkdir()
+    git(_repository(parent), "worktree", "add", "--detach", str(location))

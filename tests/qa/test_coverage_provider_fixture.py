@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
+from tests.time_budget import scaled
 
 ROOT = Path(__file__).resolve().parents[2] / "qa/shared/coverage/faults"
 SPEC = importlib.util.spec_from_file_location("qa_provider", ROOT / "provider.py")
@@ -21,7 +22,7 @@ def test_burst_messages_do_not_wait_for_more_fd_input():
     os.write(writer, b'{"id":1}\n{"id":2}\n')
     with os.fdopen(reader) as stream:
         try:
-            deadline = time.monotonic() + 0.1
+            deadline = time.monotonic() + scaled(0.1)
             assert provider.receive(stream, deadline) == {"id": 1}
             assert provider.receive(stream, deadline) == {"id": 2}
         finally:
@@ -37,20 +38,20 @@ class Recorder:
         return {"points": [{"point_ref": "point:1"}], "next_cursor": "cursor"}
 
 
-def test_observed_hit_candidate_has_proof_to_isolate_contradiction():
+def test_observed_hit_candidate_queries_covered_points_without_proof():
     evidence = Recorder()
     result = provider.advisory(evidence, "observed-hit")
     assert evidence.requests[-1]["covered"] is True
-    assert result["waiver_candidates"][0]["proof_reference"] == "proof/parity.log"
+    assert "proof_reference" not in result["waiver_candidates"][0]
 
 
-def test_cross_campaign_uses_actual_foreign_selector(tmp_path, monkeypatch):
+def test_cross_simulation_record_uses_actual_foreign_selector(tmp_path, monkeypatch):
     foreign = tmp_path / "coverage.json"
     foreign.write_text("{}")
-    monkeypatch.setenv("QA_FOREIGN_CAMPAIGN", str(foreign))
+    monkeypatch.setenv("QA_FOREIGN_RECORD", str(foreign))
     evidence = Recorder()
-    provider.query_fault(evidence, "cross-campaign")
-    assert evidence.requests[-1] == {"view": "overview", "campaign": str(foreign)}
+    provider.query_fault(evidence, "cross-record")
+    assert evidence.requests[-1] == {"view": "overview", "coverage_record": str(foreign)}
     provider.query_fault(evidence, "undelivered")
     assert evidence.requests[-1] == {"view": "source", "point_refs": ["point:999999999"]}
 
@@ -96,19 +97,25 @@ def _text(value: str) -> dict:
     return {"content": [{"type": "text", "text": value}]}
 
 
-def test_plain_text_schema_rejection_is_recorded_verbatim() -> None:
-    rejection = "Invalid tool arguments at $.limit: 100000 is greater than the maximum of 100"
+@pytest.mark.parametrize(
+    ("rejection", "request_arguments"),
+    [
+        pytest.param(
+            "Invalid tool arguments at $.limit: 100000 is greater than the maximum of 100",
+            {"view": "points", "limit": 100000},
+            id="plain-text-schema-rejection",
+        ),
+        pytest.param(
+            json.dumps({"error": "coverage_evidence_rejected", "message": "Malformed cursor"}),
+            {"view": "points", "cursor": "bad"},
+            id="json-error-result",
+        ),
+    ],
+)
+def test_error_result_text_is_recorded_verbatim(rejection: str, request_arguments: dict) -> None:
     evidence = _evidence_returning({**_text(rejection), "isError": True})
     with pytest.raises(ValueError) as caught:
-        evidence.query(view="points", limit=100000)
-    assert str(caught.value) == rejection
-
-
-def test_json_error_result_is_recorded_verbatim() -> None:
-    rejection = json.dumps({"error": "coverage_evidence_rejected", "message": "Malformed cursor"})
-    evidence = _evidence_returning({**_text(rejection), "isError": True})
-    with pytest.raises(ValueError) as caught:
-        evidence.query(view="points", cursor="bad")
+        evidence.query(**request_arguments)
     assert str(caught.value) == rejection
 
 

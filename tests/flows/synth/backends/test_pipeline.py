@@ -1,11 +1,11 @@
-"""Tests for the make-driven boundary split of the synthesis flow (ADR 0037 §8).
+"""Tests for the configure, stage-command and interpret halves of synthesis (ADR 0037 §8).
 
 Covers the two in-sandbox halves in :mod:`booley.flows.synth.backends.pipeline`:
 
-* configure — script + Makefile rendering (relative script-internal paths,
-  EDA-binaries-only recipes, BOOLEY_STAGE markers, physical timing stage,
-  the read-time clock probe SDC), plus ``run_yosys_syn.resolve_spec``'s
-  root-anchored resolution;
+* configure — script rendering (relative script-internal paths, physical
+  timing stage, the read-time clock probe SDC);
+* stages — the tool commands, and the checks around them run by the Flow over
+  shell fakes of the tools;
 * interpret — file-based report reconstruction with freshness gating, the
   re-derived physical STA markers, the false-pass log scan, and the SETUP-26
   provenance hint.
@@ -16,21 +16,18 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import shutil
-import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
 
 from booley.core.boundary import BoundaryError
-from booley.flows.synth.backends import configure as run_yosys_syn
+from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys import core as syn_core
 from booley.flows.synth.timing import StaTimingConfig
+from booley.flows.target_parameters import ParameterValue
 from tests.conftest import symlink_or_skip
-from tests.subprocess_budget import run_bounded_child
 
 
 def _spec(
@@ -52,8 +49,7 @@ def _spec(
         authored_sdc = tmp_path / "constraints" / "dut.sdc"
         authored_sdc.parent.mkdir(exist_ok=True)
         authored_sdc.write_text(
-            "create_clock -name clk -period 4.0 [get_ports clk]\n",
-            encoding="utf-8",
+            "create_clock -name clk -period 4.0 [get_ports clk]\n", encoding="utf-8"
         )
         sdc = (authored_sdc,)
     return syn_make.SynthSpec(
@@ -68,16 +64,27 @@ def _spec(
         abc_recipe="balanced",
         frontend=frontend,
         slang_options=slang_options,
-        timing=StaTimingConfig(
-            mode=mode,
-            sdc=sdc,
-            repair_timing=repair_timing,
-        ),
+        timing=StaTimingConfig(mode=mode, sdc=sdc, repair_timing=repair_timing),
     )
 
 
 def _build_dir(tmp_path: Path) -> Path:
     return tmp_path / ".booley" / ".runtime" / "edalize" / "synth" / "s" / "synth"
+
+
+def _stage_argv(plan: syn_make.SynthPlan) -> dict[str, tuple[str, ...]]:
+    """Each stage's command, by tool, in run order."""
+    spec = plan.spec
+    sv2v = syn_make.Sv2vInputs(spec.sources, spec.inc_dirs, spec.defines)
+    commands = syn_make.stage_commands(spec.frontend, spec.timing.mode, sv2v, plan.build_dir)
+    return {command.tool: command.argv for command in commands}
+
+
+_SLANG_OPTIONS = ("--single-unit", "--allow-use-before-declare")
+
+
+def _synth_ys(plan: syn_make.SynthPlan) -> str:
+    return (plan.build_dir / "synth.ys").read_text(encoding="utf-8")
 
 
 # ===========================================================================
@@ -86,25 +93,35 @@ def _build_dir(tmp_path: Path) -> Path:
 
 
 class TestConfigureSynthesis:
-    def test_slang_options_reach_rendered_synth_ys(self, tmp_path: Path):
-        """spec.slang_options land on the read_slang line of synth.ys.
+    def test_declared_string_receiver_and_numeric_arguments_stay_distinct(self, tmp_path: Path):
+        """Declared strings travel escaped; numeric values stay plain; slang options pass through.
 
-        Regression (ravenoc halt #2b tail): the knob was dropped by the
-        configure path (resolve_spec -> SynthSpec -> _write_yosys_script), so
-        the rendered script silently lacked --single-unit.
+        Regression (ravenoc halt #2b tail): the slang_options knob was dropped
+        on the configure path, so the rendered script lacked --single-unit.
         """
-        plan = syn_make.configure_synthesis(
-            _spec(tmp_path, frontend="slang", slang_options=("--single-unit",)),
-            _build_dir(tmp_path),
+        params = {"NAME": ParameterValue("str", 'a" b\\c; d'), "N": "12", "B": "1", "R": "1.25"}
+        slang = dataclasses.replace(
+            _spec(tmp_path, frontend="slang", slang_options=_SLANG_OPTIONS), params=params
         )
-        script = (plan.build_dir / "synth.ys").read_text(encoding="utf-8")
-        read_line = next(l for l in script.splitlines() if l.startswith("read_slang"))
-        assert "--single-unit" in read_line
+        slang_ys = _synth_ys(syn_make.configure_synthesis(slang, _build_dir(tmp_path)))
+        read_line = next(l for l in slang_ys.splitlines() if l.startswith("read_slang"))
+        # Pin the escaped form: a readable literal would let "; " split the script.
+        assert read_line == (
+            "read_slang --top dut -I ../../../../../../rtl/include -D SYNTHESIS"
+            ' -G NAME="\\141\\042\\040\\142\\134\\143\\073\\040\\144"'
+            " -G N=12 -G B=1 -G R=1.25 --single-unit --allow-use-before-declare"
+            " ../../../../../../rtl/dut.sv"
+        )
+        sv2v = dataclasses.replace(_spec(tmp_path), params=params)
+        sv2v_ys = _synth_ys(syn_make.configure_synthesis(sv2v, _build_dir(tmp_path)))
+        assert "-set N 12 -set B 1 -set R 1.25" in sv2v_ys
+        # The string travels as its UTF-8 bytes in one sized hex literal.
+        assert "-set NAME 72'h612220625c633b2064" in sv2v_ys
 
-    def test_renders_scripts_and_makefile(self, tmp_path: Path):
+    def test_renders_scripts_without_makefile(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
         bd = plan.build_dir
-        assert (bd / "Makefile").is_file()
+        assert not (bd / "Makefile").exists()
         assert (bd / "synth.ys").is_file()
         assert not (bd / "sta_constraints.sdc").exists()
         assert (bd / "run_openroad.tcl").is_file()
@@ -121,6 +138,14 @@ class TestConfigureSynthesis:
         script = (plan.build_dir / "synth.ys").read_text(encoding="utf-8")
         assert "synth -top dut -noabc -flatten" in script
         assert script.count("abc -liberty") == 1
+
+    def test_premap_check_follows_synth_and_precedes_mapping(self, tmp_path: Path):
+        plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
+        lines = (plan.build_dir / "synth.ys").read_text(encoding="utf-8").splitlines()
+
+        synth_index = next(i for i, line in enumerate(lines) if line.startswith("synth -top"))
+        assert lines[synth_index + 1] == "tee -q -o ./premap_check_dut.txt check"
+        assert lines[synth_index + 2].startswith("dfflibmap -liberty")
 
     def test_final_mapped_netlist_gets_a_dedicated_structural_check(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
@@ -166,28 +191,13 @@ class TestConfigureSynthesis:
         assert "synth -top dut -flatten\n" in script
         assert "synth -top dut -noabc -flatten" not in script
 
-    def test_makefile_recipes_are_eda_only_with_stage_markers(self, tmp_path: Path):
-        plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
-        text = (plan.build_dir / "Makefile").read_text(encoding="utf-8")
-        # No Booley on the far side (contract clause c).
-        assert "python" not in text
-        assert "booley" not in text.replace("Booley asic_synthesize", "")
-        # Stage chaining + post-mortem attribution markers.
-        assert "all: sta" in text
-        for stage in ("sv2v", "yosys", "sta"):
-            assert f"BOOLEY_STAGE: {stage}" in text
-        # Stage stdout/stderr is captured to per-stage log files.
-        assert "> sv2v.log 2>&1" in text
-        assert "> yosys.log 2>&1" in text
-        assert "> openroad.log 2>&1" in text
-
     def test_script_paths_are_build_dir_relative(self, tmp_path: Path):
         """Script-internal paths must be relative to the boundary build dir."""
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
-        makefile = (plan.build_dir / "Makefile").read_text(encoding="utf-8")
+        sv2v = " ".join(_stage_argv(plan)["sv2v"])
         sta_tcl = (plan.build_dir / "run_openroad.tcl").read_text(encoding="utf-8")
-        assert str(tmp_path) not in makefile  # sources referenced relatively
-        assert "../" in makefile  # ... via an upward relative path
+        assert str(tmp_path) not in sv2v  # sources referenced relatively
+        assert "../" in sv2v  # ... via an upward relative path
         assert str(tmp_path) not in sta_tcl
         assert "read_verilog {sta_dut.v}" in sta_tcl
         # OpenROAD reads Booley's private SDC copy, staged in the build dir.
@@ -220,64 +230,46 @@ class TestConfigureSynthesis:
         build_dir = work / ".booley" / ".runtime" / "edalize" / "synth" / "t" / "synth"
         build_dir.mkdir(parents=True)
 
-        rel = syn_make._rel(source, build_dir)
-        # The kernel resolves the result from the physical build dir, as make -C does.
+        spec = dataclasses.replace(_spec(tmp_path, mode="logical"), sources=(source,))
+        plan = syn_make.configure_synthesis(spec, build_dir)
+        tokens = _stage_argv(plan)["sv2v"]
+        rel = tokens[tokens.index("-w") - 1]
+        # The kernel resolves the result from the physical build dir, the stages' cwd.
         assert (build_dir.resolve() / rel).resolve() == source.resolve()
-        # Without a crossed link the lexical spelling is kept unchanged.
-        plain = tmp_path / "plain" / "build"
-        plain.mkdir(parents=True)
-        assert syn_make._rel(source, plain) == os.path.relpath(source, plain).replace("\\", "/")
+
+    def test_sv2v_recipe_carries_includes_defines_sources_and_output(self, tmp_path: Path):
+        plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
+        assert " ".join(_stage_argv(plan)["sv2v"]) == (
+            "sv2v -I../../../../../../rtl/include -DSYNTHESIS"
+            " ../../../../../../rtl/dut.sv -w sv2v_converted.v"
+        )
 
     def test_logical_mode_skips_physical_timing_stage(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path, mode="logical"), _build_dir(tmp_path))
-        text = (plan.build_dir / "Makefile").read_text(encoding="utf-8")
-        assert "all: yosys" in text
-        assert "run_opensta.tcl" not in text
-        assert "run_openroad.tcl" not in text
+        assert list(_stage_argv(plan)) == ["sv2v", "yosys"]
         assert not (plan.build_dir / "run_opensta.tcl").exists()
         assert not (plan.build_dir / "run_openroad.tcl").exists()
 
     def test_physical_mode_requires_openroad_without_fallback(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
-        text = (plan.build_dir / "Makefile").read_text(encoding="utf-8")
         assert (plan.build_dir / "run_openroad.tcl").is_file()
-        assert "command -v openroad" in text
-        assert "Nangate45_tech.lef" in text
-        assert "falling back" not in text
-        assert "run_opensta.tcl" not in text
-        assert "test -f reports/timing/overall.csv.rpt" in text
-
-    @pytest.mark.skipif(os.name == "nt", reason="generated Makefile requires a POSIX shell")
-    def test_physical_mode_fails_when_openroad_is_missing(self, tmp_path: Path):
-        plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
-        fake_bin = tmp_path / "bin"
-        fake_bin.mkdir()
-        for name in ("make", "echo"):
-            (fake_bin / name).symlink_to(shutil.which(name))
-
-        result = subprocess.run(
-            ["make", "-o", "yosys", "-C", str(plan.build_dir), "sta"],
-            env={**os.environ, "PATH": str(fake_bin)},
-            capture_output=True,
-            text=True,
-            check=False,
+        assert _stage_argv(plan)["openroad"] == (
+            "openroad",
+            "-no_init",
+            "-exit",
+            "run_openroad.tcl",
         )
-
-        assert result.returncode != 0
-        assert "kind=missing_eda_tool" in result.stdout
-        assert "stage=openroad" in result.stdout
-        assert "subject=openroad" in result.stdout
 
     def test_slang_frontend_skips_sv2v_stage(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(
             _spec(tmp_path, frontend="slang"), _build_dir(tmp_path)
         )
-        makefile = (plan.build_dir / "Makefile").read_text(encoding="utf-8")
         script = (plan.build_dir / "synth.ys").read_text(encoding="utf-8")
-        assert "BOOLEY_STAGE: sv2v" not in makefile
-        assert "sv2v.log" not in makefile
-        assert "yosys:\n" in makefile  # no sv2v prerequisite
-        assert "read_slang" in script
+        assert list(_stage_argv(plan)) == ["yosys", "openroad"]
+        assert (
+            "read_slang --top dut -I ../../../../../../rtl/include -D SYNTHESIS -G WIDTH=8"
+            " ../../../../../../rtl/dut.sv"
+        ) in script.splitlines()
         assert "sv2v_converted" not in script
 
     def test_sv2v_frontend_reads_converted_file(self, tmp_path: Path):
@@ -286,33 +278,6 @@ class TestConfigureSynthesis:
         assert "read_verilog sv2v_converted.v" in script
         # ABC recipe token survives the one-command-per-line split intact.
         assert "+strash;ifraig" in script
-
-
-class TestGeneratedMakefile:
-    @pytest.mark.skipif(os.name == "nt", reason="generated Makefile requires POSIX shell")
-    def test_sv2v_success_without_output_stops_before_yosys(self, tmp_path: Path) -> None:
-        plan = syn_make.configure_synthesis(_spec(tmp_path, mode="logical"), _build_dir(tmp_path))
-        fake_bin = tmp_path / "bin"
-        fake_bin.mkdir()
-        (fake_bin / "sv2v").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        (fake_bin / "yosys").write_text(
-            f"#!/bin/sh\ntouch {tmp_path / 'yosys-ran'}\nexit 0\n", encoding="utf-8"
-        )
-        (fake_bin / "sv2v").chmod(0o755)
-        (fake_bin / "yosys").chmod(0o755)
-
-        result = subprocess.run(
-            ["make", "-C", str(plan.build_dir)],
-            env={**os.environ, "PATH": f"{fake_bin}:{os.environ['PATH']}"},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-        assert result.returncode != 0
-        assert "kind=missing_output" in result.stdout
-        assert "stage=sv2v" in result.stdout
-        assert not (tmp_path / "yosys-ran").exists()
 
     def test_missing_liberty_is_a_warning_not_an_error(self, tmp_path: Path):
         import dataclasses
@@ -325,18 +290,14 @@ class TestGeneratedMakefile:
 class TestBoundarySdc:
     def test_physical_requires_target_owned_sdc(self, tmp_path: Path):
         spec = _spec(tmp_path, mode="logical")
-        spec = dataclasses.replace(
-            spec,
-            timing=StaTimingConfig(mode="physical", sdc=()),
-        )
+        spec = dataclasses.replace(spec, timing=StaTimingConfig(mode="physical", sdc=()))
         with pytest.raises(BoundaryError, match="Target-owned SDC"):
             syn_make.configure_synthesis(spec, _build_dir(tmp_path))
 
     def test_static_when_authored_sdc_names_its_clock(self, tmp_path: Path):
         authored = tmp_path / "dut.sdc"
         authored.write_text(
-            "create_clock -name sys_clk -period 2.0 [get_ports clk]\n",
-            encoding="utf-8",
+            "create_clock -name sys_clk -period 2.0 [get_ports clk]\n", encoding="utf-8"
         )
         plan = syn_make.configure_synthesis(_spec(tmp_path, sdc=(authored,)), _build_dir(tmp_path))
         script = (plan.build_dir / "run_openroad.tcl").read_text(encoding="utf-8")
@@ -379,8 +340,10 @@ class TestBoundaryOutput:
     def test_collects_warning_summary_and_preserves_early_loop_evidence(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
         (plan.build_dir / "yosys.log").write_text(
-            "Warning: found logic loop in module dut:\n    wire \\feedback\n",
-            encoding="utf-8",
+            "Warning: found logic loop in module dut:\n    wire \\feedback\n", encoding="utf-8"
+        )
+        (plan.build_dir / "premap_check_dut.txt").write_text(
+            "Found and reported 0 problems.\n", encoding="utf-8"
         )
         (plan.build_dir / "check_dut.txt").write_text(
             "Warning: multiple conflicting drivers for dut.sig:\n"
@@ -407,23 +370,29 @@ class TestBoundaryOutput:
             if group.category == "combinational_loop"
         )
         assert "\\feedback" in loop.message
-        assert "completed final netlist check" in loop.rationale
-        assert "--- check_dut.txt ---" in outcome.text
+        assert "completed structural checks find no combinational loops" in loop.rationale
+        # Both checks reach run.log, the pre-mapping one first.
+        assert outcome.text.index("--- premap_check_dut.txt ---") < outcome.text.index(
+            "--- check_dut.txt ---"
+        )
 
-    def test_stale_final_check_is_not_complete(self, tmp_path: Path):
+    @pytest.mark.parametrize("stale_name", ["premap_check_dut.txt", "check_dut.txt"])
+    def test_stale_structural_check_is_not_complete(self, tmp_path: Path, stale_name: str):
         plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
-        check = plan.build_dir / "check_dut.txt"
-        check.write_text("Found and reported 0 problems.\n", encoding="utf-8")
+        for name in ("premap_check_dut.txt", "check_dut.txt"):
+            (plan.build_dir / name).write_text(
+                "Found and reported 0 problems.\n", encoding="utf-8"
+            )
+        stale = plan.build_dir / stale_name
 
-        outcome = syn_make.boundary_output(plan, 0, is_stale=lambda path: path == check)
+        outcome = syn_make.boundary_output(plan, 0, is_stale=lambda path: path == stale)
 
         assert outcome.diagnostics.structural.complete is False
 
     def test_emits_delay_marker_from_final_liberty_mapped_abc_log(self, tmp_path: Path):
         plan = syn_make.configure_synthesis(_spec(tmp_path, mode="logical"), _build_dir(tmp_path))
         (plan.build_dir / "log_abc_dut.txt").write_text(
-            "ABC: netlist : i/o = 4/2 area =10.0 delay =83.15 lev = 3\n",
-            encoding="utf-8",
+            "ABC: netlist : i/o = 4/2 area =10.0 delay =83.15 lev = 3\n", encoding="utf-8"
         )
 
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
@@ -443,16 +412,9 @@ class TestBoundaryOutput:
 
     def test_recipe_summary_includes_all_expert_controls(self, tmp_path: Path):
         base = _spec(tmp_path)
-        timing = base.timing._replace(
-            setup_margin_ns=0.2,
-            repair_tns_percent=75.0,
-        )
+        timing = base.timing._replace(setup_margin_ns=0.2, repair_tns_percent=75.0)
         spec = dataclasses.replace(
-            base,
-            abc_recipe=None,
-            abc_script="+strash;map",
-            abc_delay_ps=3333,
-            timing=timing,
+            base, abc_recipe=None, abc_script="+strash;map", abc_delay_ps=3333, timing=timing
         )
         plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
@@ -469,20 +431,101 @@ class TestBoundaryOutput:
         )
         outcome = syn_make.boundary_output(plan, 0, is_stale=lambda p: True)
         assert "Chip area" not in outcome.text
-        assert "kind=missing_output" in outcome.text
-        assert "subject=sv2v_converted.v" in outcome.text
+        assert outcome.stage_failure is not None
+        assert outcome.stage_failure.reason == (
+            "sv2v did not produce required output: sv2v_converted.v"
+        )
 
-    def test_rederives_sta_markers_from_log(self, tmp_path: Path):
-        plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
+    @pytest.mark.parametrize(
+        ("sdc_text", "overall", "reg2reg", "expected", "absent"),
+        [
+            pytest.param(
+                "create_clock -name clk -period 4.0 [get_ports clk]\n",
+                (1, 4.0, 2.0),
+                (1, 4.0, 2.0),
+                (
+                    "STA_CRITICAL_PATH_PS: 2000.000",
+                    "STA_FMAX_MHZ: 500.000",
+                    "STA_REG2REG_CRITICAL_PATH_PS: 2000.000",
+                    "STA_REG2REG_FMAX_MHZ: 500.000",
+                ),
+                (),
+                id="single-clock",
+            ),
+            pytest.param(
+                "create_clock -name rx_clk -period 6.4 [get_ports rx_clk]\n"
+                "create_clock -name ghost_clk -period 5.0 [get_ports ghost_clk]\n",
+                (1, 6.4, 1.429488),
+                (1, 6.4, 1.429488),
+                (
+                    "STA_CRITICAL_PATH_PS: 4970.512",
+                    "STA_FMAX_MHZ: 201.187",
+                    "STA_REG2REG_CRITICAL_PATH_PS: 4970.512",
+                    "STA_REG2REG_FMAX_MHZ: 201.187",
+                ),
+                (),
+                id="phantom-clock",
+            ),
+            pytest.param(
+                "create_clock -name rx_clk -period 6.4 [get_ports rx_clk]\n"
+                "create_clock -name ptp_sample_clk -period 8.0 [get_ports ptp_sample_clk]\n",
+                (1, 6.4, 0.9),
+                (0, 8.0, 1.429488),
+                (
+                    "STA_WORST_SLACK_NS: 0.900000",
+                    "STA_CRITICAL_PATH_PS: 5500.000",
+                    "STA_FMAX_MHZ: 181.818",
+                    "STA_REG2REG_SLACK_NS: 1.429488",
+                ),
+                ("STA_REG2REG_CRITICAL_PATH_PS", "STA_REG2REG_FMAX_MHZ"),
+                id="cross-clock-reg2reg",
+            ),
+            pytest.param(
+                "create_clock -name rx_clk -period 6.4 [get_ports rx_clk]\n"
+                "create_clock -name ptp_sample_clk -period 8.0 [get_ports ptp_sample_clk]\n",
+                (0, 8.0, 0.9),
+                (1, 6.4, 1.429488),
+                (
+                    "STA_WORST_SLACK_NS: 0.900000",
+                    "STA_REG2REG_CRITICAL_PATH_PS: 4970.512",
+                    "STA_REG2REG_FMAX_MHZ: 201.187",
+                ),
+                ("STA_CRITICAL_PATH_PS", "STA_FMAX_MHZ"),
+                id="cross-clock-overall",
+            ),
+        ],
+    )
+    def test_rederives_sta_markers_from_log(
+        self,
+        tmp_path: Path,
+        sdc_text: str,
+        overall: tuple[int, float, float],
+        reg2reg: tuple[int, float, float],
+        expected: tuple[str, ...],
+        absent: tuple[str, ...],
+    ):
+        sdc = tmp_path / "constraints" / "dut.sdc"
+        sdc.parent.mkdir(parents=True)
+        sdc.write_text(sdc_text, encoding="utf-8")
+        plan = syn_make.configure_synthesis(_spec(tmp_path, sdc=(sdc,)), _build_dir(tmp_path))
+        o_same, o_period, o_slack = overall
+        r_same, r_period, r_slack = reg2reg
         (plan.build_dir / "openroad.log").write_text(
-            "STA_WORST_SLACK_NS: 2.000000\n"
-            "STA_PERCLOCK: name=clk period_ns=4.000000 wns_ns=2.000000 whs_ns=0.1\n",
+            f"STA_WORST_SLACK_NS: {o_slack:.6f}\n"
+            f"STA_WORST_CLOCKS: same_clock={o_same} capture_period_ns={o_period:.6f}\n"
+            f"STA_REG2REG_SLACK_NS: {r_slack:.6f}\n"
+            f"STA_REG2REG_CLOCKS: same_clock={r_same} capture_period_ns={r_period:.6f}\n"
+            "STA_PERCLOCK: name=clk period_ns=4.000000 wns_ns=2.000000 whs_ns=0.1"
+            " setup_same_clock=1\n",
             encoding="utf-8",
         )
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
-        # period 4000 ps - slack 2000 ps -> crit path 2000 ps -> Fmax 500 MHz.
-        assert "STA_CRITICAL_PATH_PS: 2000.000" in outcome.text
-        assert "STA_FMAX_MHZ: 500.000" in outcome.text
+        # The path's own capture clock period minus its slack, never an SDC period.
+        derived = outcome.text.split("STA_REPORT:")[0]
+        for line in expected:
+            assert line in derived
+        for marker in absent:
+            assert f"{marker}:" not in derived
         assert "STA_REPORT:" in outcome.text
 
     def test_ignores_stale_standalone_opensta_log(self, tmp_path: Path):
@@ -505,47 +548,34 @@ class TestBoundaryOutput:
         assert outcome.forced_failure is not None
         assert "despite exit 0" in outcome.text
 
-    def test_effective_parameter_mismatch_forces_failure(self, tmp_path: Path):
+    @pytest.mark.parametrize(
+        ("literal", "forced", "fragments"),
+        [
+            pytest.param(
+                "1'0",
+                True,
+                ("effective top-level parameter mismatch", "paramtype: vlogparam"),
+                id="mismatch",
+            ),
+            pytest.param("1'1", False, ("effective_params_dut.il",), id="macro-driven"),
+            pytest.param("32'00000000000000000000000000000001", False, (), id="padded-nonzero"),
+        ],
+    )
+    def test_effective_parameter_artifact(
+        self, tmp_path: Path, literal: str, forced: bool, fragments: tuple[str, ...]
+    ):
         spec = dataclasses.replace(_spec(tmp_path), defines=("ENABLE_ZBB=1",))
         plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
         artifact = plan.build_dir / syn_core.effective_params_filename("dut")
         artifact.write_text(
-            "module \\dut\n  parameter \\ENABLE_ZBB 1'0\nend\n",
-            encoding="utf-8",
+            f"module \\dut\n  parameter \\ENABLE_ZBB {literal}\nend\n", encoding="utf-8"
         )
 
         outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
 
-        assert outcome.forced_failure is not None
-        assert "effective top-level parameter mismatch" in outcome.text
-        assert "paramtype: vlogparam" in outcome.text
-
-    def test_macro_driven_enabled_parameter_passes(self, tmp_path: Path):
-        spec = dataclasses.replace(_spec(tmp_path), defines=("ENABLE_ZBB=1",))
-        plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
-        artifact = plan.build_dir / syn_core.effective_params_filename("dut")
-        artifact.write_text(
-            "module \\dut\n  parameter \\ENABLE_ZBB 1'1\nend\n",
-            encoding="utf-8",
-        )
-
-        outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
-
-        assert outcome.forced_failure is None
-        assert "effective_params_dut.il" in outcome.text
-
-    def test_padded_nonzero_effective_parameter_passes(self, tmp_path: Path):
-        spec = dataclasses.replace(_spec(tmp_path), defines=("ENABLE_ZBB=1",))
-        plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
-        artifact = plan.build_dir / syn_core.effective_params_filename("dut")
-        artifact.write_text(
-            "module \\dut\n  parameter \\ENABLE_ZBB 32'00000000000000000000000000000001\nend\n",
-            encoding="utf-8",
-        )
-
-        outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
-
-        assert outcome.forced_failure is None
+        assert (outcome.forced_failure is not None) is forced
+        for fragment in fragments:
+            assert fragment in outcome.text
 
     def test_provenance_hint_on_failure(self, tmp_path: Path):
         spec = _spec(tmp_path)
@@ -560,230 +590,124 @@ class TestBoundaryOutput:
         assert "Source provenance" in outcome.text
         assert str(spec.sources[0]) in outcome.text
 
-
-# ===========================================================================
-# resolve_spec — root-anchored resolution of the parsed spec argv
-# ===========================================================================
-
-
-class TestResolveSpec:
-    def _args(self, tmp_path: Path, extra: list[str] | None = None):
-        sdc = tmp_path / "constraints" / "dut.sdc"
-        sdc.parent.mkdir(parents=True, exist_ok=True)
-        sdc.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
-        argv = [
-            "configure",
-            "-t",
-            "dut",
-            "--extra-rtl",
-            "rtl/dut.sv",
-            "--sta-sdc",
-            "constraints/dut.sdc",
-            "--synth-mode",
-            "physical",
-            *(extra or []),
-        ]
-        return run_yosys_syn.parse_configure_argv(argv)
-
-    def test_relative_paths_anchor_to_project_root(self, tmp_path: Path):
-        (tmp_path / "rtl").mkdir()
-        (tmp_path / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
-        lib = tmp_path / "fake.lib"
-        lib.write_text("library(fake) {}\n", encoding="utf-8")
-        spec = run_yosys_syn.resolve_spec(
-            self._args(tmp_path, ["--liberty", str(lib)]),
-            project_root=tmp_path,
-        )
-        assert spec.sources == ((tmp_path / "rtl" / "dut.sv").resolve(),)
-        assert spec.design_name == "dut"
-        assert spec.liberty_found is True
-        assert spec.timing.mode == "physical"
-        assert spec.ppa_profile == "balanced"
-        assert spec.abc_recipe == "balanced"
-        assert spec.generic_abc_before_mapping is False
-        assert spec.timing.utilization_pct == 50.0
-        assert spec.timing.placement_density == 0.80
-
-    def test_compact_profile_resolves_both_backend_recipes(self, tmp_path: Path):
-        (tmp_path / "rtl").mkdir()
-        (tmp_path / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
-        lib = tmp_path / "fake.lib"
-        lib.write_text("library(fake) {}\n", encoding="utf-8")
-        spec = run_yosys_syn.resolve_spec(
-            self._args(tmp_path, ["--liberty", str(lib), "--ppa-profile", "compact"]),
-            project_root=tmp_path,
-        )
-        assert spec.ppa_profile == "compact"
-        assert spec.abc_recipe is None
-        assert spec.timing.utilization_pct == 40.0
-        assert spec.timing.placement_density == 0.65
-
-    def test_missing_source_exits_with_error(self, tmp_path: Path):
-        with pytest.raises(SystemExit, match="Extra RTL file not found"):
-            run_yosys_syn.resolve_spec(self._args(tmp_path), project_root=tmp_path)
-
-    def test_lenient_liberty_for_runtime_diagnostic(self, tmp_path: Path, monkeypatch):
-        """require_liberty=False: a missing liberty resolves to a path + warning
-        material instead of a hard exit so the boundary run can diagnose it."""
-        monkeypatch.delenv("PRJ_LIB_DIR", raising=False)
-        (tmp_path / "rtl").mkdir()
-        (tmp_path / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
-        spec = run_yosys_syn.resolve_spec(
-            self._args(tmp_path, ["--liberty", str(tmp_path / "absent.lib")]),
-            project_root=tmp_path,
-            require_liberty=False,
-        )
-        assert spec.liberty == tmp_path / "absent.lib"
-        assert spec.liberty_found is False
-
-    def test_parse_configure_argv_strips_module_prefix(self):
-        args = run_yosys_syn.parse_configure_argv(
-            ["python3", "-m", "booley.flows.synth.backends.configure", "configure", "-t", "top"]
-        )
-        assert args.action == "configure"
-        assert args.top == "top"
-
-
-class TestSv2vRecipeSharesTheArgvBuilder:
-    """The make recipe must not hand-roll a second sv2v command line (F-31).
-
-    ``elaborate`` now runs the same transpile; two hand-rolled argvs is exactly
-    how an include path or a define quietly stops reaching one of them.
-    """
-
-    def test_recipe_matches_syn_core_sv2v_argv(self, tmp_path: Path):
-        from booley.flows.synth.backends.yosys import core as syn_core
-
+    def test_4996_provenance_names_the_project_path_of_the_declaring_file(self, tmp_path: Path):
         spec = _spec(tmp_path)
-        build_dir = tmp_path / "build"
-        recipe = syn_make._sv2v_recipe(spec, build_dir)
-        expected = syn_core.sv2v_argv(
-            [Path(syn_make._rel(f, build_dir)) for f in spec.sources],
-            [Path(syn_make._rel(d, build_dir)) for d in spec.inc_dirs],
-            list(spec.defines),
-            syn_core.SV2V_OUTPUT_NAME,
+        plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
+        (plan.build_dir / "sv2v_converted.v").write_text(
+            "module dut(input clk);\n  wire bad = ;\nendmodule\n", encoding="utf-8"
         )
-        assert recipe.split() == expected
-        # And it still carries the pieces the transpile actually needs.
-        assert "-DSYNTHESIS" in recipe
-        assert recipe.endswith("-w sv2v_converted.v")
+        (plan.build_dir / "yosys.log").write_text(
+            "ERROR: syntax error at sv2v_converted.v:2\n", encoding="utf-8"
+        )
+        paths = ProjectSourcePaths({spec.sources[0].as_posix(): "rtl/dut.sv"})
+
+        outcome = syn_make.boundary_output(plan, 1, is_stale=_fresh, project_paths=paths)
+
+        assert "Offending module 'dut' is declared in: rtl/dut.sv" in outcome.text
+        assert str(spec.sources[0]) not in outcome.text
 
 
-@pytest.mark.parametrize("empty", ["yosys.log", "stat_dut.txt", "check_dut.txt", "synth_dut.v"])
-def test_authenticated_empty_required_yosys_output_is_missing(tmp_path, empty):
-    plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
-    for name in ["yosys.log", "stat_dut.txt", "check_dut.txt", "synth_dut.v", "sv2v_converted.v"]:
-        (plan.build_dir / name).write_text("Found and reported 0 problems.\n")
-    (plan.build_dir / empty).write_text("")
-    outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh)
-    assert f"kind=missing_output stage=yosys subject={empty}" in outcome.text
-    assert not outcome.yosys_complete
+#: Fakes of the tools that leave each stage's required outputs.
+_STAGE_FAKES = {
+    "sv2v": "echo 'module dut; endmodule' > sv2v_converted.v",
+    "yosys": "echo 'Number of cells: 2' > stat_dut.txt\n"
+    "echo 'Found and reported 0 problems.' > premap_check_dut.txt\n"
+    "echo 'Found and reported 0 problems.' > check_dut.txt\n"
+    "echo 'module dut; endmodule' > synth_dut.v\n"
+    "echo done",
+    "openroad": "echo report > reports/timing/overall.rpt\n"
+    ": > reports/timing/overall.csv.rpt\n"
+    "echo 'module dut; endmodule' > openroad_dut.v",
+}
+_PDK_FILES = ("Nangate45_tech.lef", "Nangate45_stdcell.lef", "Nangate45.rc")
 
 
-@pytest.mark.parametrize(
-    "subject,stage",
-    [
-        ("sv2v_converted.v", "sv2v"),
-        ("yosys.log", "yosys"),
-        ("stat_dut.txt", "yosys"),
-        ("check_dut.txt", "yosys"),
-        ("synth_dut.v", "yosys"),
-        ("reports/timing/overall.rpt", "openroad"),
-        ("reports/timing/overall.csv.rpt", "openroad"),
-        ("openroad_dut.v", "openroad"),
-    ],
-)
-@pytest.mark.parametrize("state", ["missing", "stale", "empty"])
-def test_all_authenticated_required_artifacts(tmp_path, subject, stage, state):
-    plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
-    names = [
-        "sv2v_converted.v",
-        "yosys.log",
-        "stat_dut.txt",
-        "check_dut.txt",
-        "synth_dut.v",
-        "reports/timing/overall.rpt",
-        "reports/timing/overall.csv.rpt",
-        "openroad_dut.v",
-    ]
-    for name in names:
-        path = plan.build_dir / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("Found and reported 0 problems.\n")
-    path = plan.build_dir / subject
-    if state == "missing":
-        path.unlink()
-    elif state == "empty":
-        path.write_text("")
-    outcome = syn_make.boundary_output(plan, 0, is_stale=lambda p: state == "stale" and p == path)
-    if state == "empty" and subject.endswith(".csv.rpt"):
-        assert "kind=missing_output" not in outcome.text
-    else:
-        assert f"kind=missing_output stage={stage} subject={subject}" in outcome.text
-    assert outcome.yosys_complete is (stage != "yosys")
+def _run_fake_tools(tmp_path: Path, monkeypatch, spec, scripts: dict[str, str], *, lacks=""):
+    """Run the Flow's stages for *spec* over shell fakes of the tools, then interpret.
 
-
-@pytest.mark.skipif(os.name == "nt", reason="generated Makefile requires POSIX shell")
-@pytest.mark.parametrize("failing_stage", ["yosys", "openroad"])
-def test_generated_fake_synthesis_missing_outputs_are_infrastructure(
-    tmp_path, monkeypatch, failing_stage
-):
-    from booley.flows.base import SubprocessResult
+    *scripts* maps each installed tool to its body; *lacks* names one technology
+    file to leave out. Returns ``(plan, run, metrics, output)``.
+    """
+    from booley.flows.job_resources import judged_commands
     from booley.flows.synth.flow import AsicSynthesizeFlow
-    from booley.flows.synth.implementation_report import _run
 
-    liberty = tmp_path / "cells.lib"
-    liberty.write_text("library(cells) {}")
-    monkeypatch.setattr(
-        syn_make.openroad_timing,
-        "openroad_pdk_paths",
-        lambda: syn_make.openroad_timing.OpenRoadPdk(liberty, liberty, liberty),
-    )
-    spec = dataclasses.replace(
-        _spec(tmp_path, mode="physical" if failing_stage == "openroad" else "logical"),
-        liberty=liberty,
-        params={},
-    )
-    plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
+    pdk = tmp_path / "lib" / "nangate45"
+    pdk.mkdir(parents=True)
+    for name in ("cells.lib", *_PDK_FILES):
+        if name != lacks:
+            (pdk / name).write_text("library(cells) {}\n", encoding="utf-8")
+    monkeypatch.setenv("PRJ_LIB_DIR", str(tmp_path / "lib"))
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
-    scripts = {
-        "sv2v": '#!/bin/sh\necho "module dut; endmodule" > sv2v_converted.v\n',
-        "yosys": "#!/bin/sh\nexit 0\n"
-        if failing_stage == "yosys"
-        else '#!/bin/sh\necho "Chip area for module dut: 1000.0" > stat_dut.txt\ncat stat_dut.txt\necho "Found and reported 0 problems." > check_dut.txt\necho "module dut; endmodule" > synth_dut.v\n',
-        "openroad": "#!/bin/sh\nexit 0\n",
-    }
     for name, script in scripts.items():
-        path = fake_bin / name
-        path.write_text(script)
-        path.chmod(0o755)
-    started = time.time()
-    result = run_bounded_child(
-        ["make", "-C", str(plan.build_dir)],
-        env={**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]},
-        timeout=5,
+        # A real tool runs long enough that the coarse file clock cannot date its
+        # output before its own dispatch; an instant fake must wait to do the same.
+        (fake_bin / name).write_text(f"#!/bin/sh\n/bin/sleep 0.05\n{script}\n", encoding="utf-8")
+        (fake_bin / name).chmod(0o755)
+    # Only the fakes: a tool left out must be missing, whatever the host installs.
+    monkeypatch.setenv("PATH", str(fake_bin))
+    plan = syn_make.configure_synthesis(
+        dataclasses.replace(spec, liberty=pdk / "cells.lib"), _build_dir(tmp_path)
     )
-    assert f"kind=missing_output stage={failing_stage}" in result.stdout
     flow = AsicSynthesizeFlow()
     flow.parse_args(["--target", "dut", "--work-dir", str(tmp_path)])
-    metrics, _ = flow._interpret_boundary_run(
-        "dut",
-        plan,
-        SubprocessResult(
-            returncode=result.returncode,
-            stdout=result.stdout,
-            stderr=result.stderr,
-            dispatched_unix=started,
-        ),
-        0.1,
-    )
+    flow.begin_invocation()
+    # Private seam: the public entry point resolves a FuseSoC Target before it runs
+    # the stages; these tests start from a configured plan.
+    with judged_commands() as commands:
+        run = flow._run_synth_stages("dut", plan, None, commands)
+        metrics, output = flow._interpret_boundary_run(
+            "dut", plan, run, 0.1, commands=commands, project_paths=ProjectSourcePaths()
+        )
+    return plan, run, metrics, output
+
+
+_STAGE_CHECKS = {
+    "missing_tool": "missing tool: sv2v. Rebuild",
+    "missing_liberty": "yosys required dependency is unavailable: cells.lib",
+    "missing_pdk": "openroad required dependency is unavailable: Nangate45.rc",
+    "missing_read_slang": "yosys required dependency is unavailable: read_slang",
+    "missing_output": "sv2v did not produce required output: sv2v_converted.v",
+    "abnormal_termination": "EDA execution terminated abnormally",
+    "empty_output": "sv2v did not produce required output: sv2v_converted.v",
+}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stage fakes are POSIX shell scripts")
+@pytest.mark.parametrize("case", sorted(_STAGE_CHECKS))
+def test_stage_checks_are_classified_from_python(tmp_path, monkeypatch, case):
+    frontend = "slang" if case == "missing_read_slang" else "sv2v"
+    ran = tmp_path / "ran"
+    scripts = {tool: f"echo {tool} >> '{ran}'\n{body}" for tool, body in _STAGE_FAKES.items()}
+    if case == "missing_tool":
+        del scripts["sv2v"]
+    elif case == "missing_read_slang":
+        scripts["yosys"] = f"echo probe >> '{ran}'\necho 'No such command: read_slang'"
+    elif case == "missing_output":
+        scripts["sv2v"] = f"echo sv2v >> '{ran}'"
+    elif case == "empty_output":
+        scripts["sv2v"] = f"echo sv2v >> '{ran}'\n: > sv2v_converted.v"
+    elif case == "abnormal_termination":
+        scripts["yosys"] = f"echo yosys >> '{ran}'\nkill -TERM $$"
+    lacks = {"missing_liberty": "cells.lib", "missing_pdk": "Nangate45.rc"}.get(case, "")
+    spec = dataclasses.replace(_spec(tmp_path, frontend=frontend), params={})
+
+    _, _, metrics, output = _run_fake_tools(tmp_path, monkeypatch, spec, scripts, lacks=lacks)
+
     assert metrics.returncode == 2
-    assert failing_stage in metrics.infra_error
-    flags = _run(metrics, fatal_timing=True).completion
-    assert flags["yosys"] is (failing_stage == "openroad")
-    assert flags["timing"] is False
-    assert flags["ppa"] is False
+    assert metrics.termination == "infrastructure_error"
+    assert _STAGE_CHECKS[case] in metrics.infra_error
+    assert "BOOLEY_EDA_FAILURE" not in output
+    expected = {
+        "missing_tool": [],
+        "missing_liberty": ["sv2v"],
+        "missing_pdk": ["sv2v", "yosys"],
+        "missing_read_slang": ["probe"],
+        "missing_output": ["sv2v"],
+        "abnormal_termination": ["sv2v", "yosys"],
+        "empty_output": ["sv2v"],
+    }[case]
+    assert (ran.read_text().split() if ran.exists() else []) == expected
 
 
 @pytest.mark.parametrize("stage", ["sv2v", "yosys", "openroad"])
@@ -796,6 +720,10 @@ def test_startup_stage_requires_fresh_stage_log(tmp_path, stage):
     assert outcome.stage == stage
     outcome = syn_make.boundary_output(plan, 1, is_stale=lambda path: True)
     assert outcome.stage is None
+    # The Flow's stage owns the run even when it wrote no log.
+    outcome = syn_make.boundary_output(plan, 2, is_stale=lambda path: True, stage=stage)
+    assert (outcome.stage, outcome.stage_marker, outcome.stage_log) == (stage, stage, "")
+    assert not outcome.design_diagnostic
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -811,68 +739,34 @@ def test_openroad_generic_master_diagnostic_is_fresh_stage_owned(tmp_path, stale
     assert outcome.openroad_diagnostic == (None if stale or mode == "logical" else text.rstrip())
 
 
-@pytest.mark.skipif(os.name == "nt", reason="generated Makefile requires POSIX shell")
+@pytest.mark.skipif(os.name == "nt", reason="the stage fakes are POSIX shell scripts")
 @pytest.mark.parametrize("frontend", ["sv2v", "slang"])
 def test_generated_fake_generic_master_latch_design_failure(tmp_path, monkeypatch, frontend):
-    from booley.flows.base import SubprocessResult
-    from booley.flows.synth.flow import AsicSynthesizeFlow
-    from booley.flows.synth.implementation_report import _run
-
-    liberty = tmp_path / "cells.lib"
-    liberty.write_text("library(cells) {}")
-    monkeypatch.setattr(
-        syn_make.openroad_timing,
-        "openroad_pdk_paths",
-        lambda: syn_make.openroad_timing.OpenRoadPdk(liberty, liberty, liberty),
-    )
-    spec = dataclasses.replace(_spec(tmp_path, frontend=frontend), liberty=liberty, params={})
-    plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
-    fake_bin = _fake_generic_master_bin(tmp_path)
-    started = time.time()
-    result = run_bounded_child(
-        ["make", "-C", str(plan.build_dir)],
-        env={**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]},
-        timeout=5,
-    )
-    assert "ORD-2013" in result.stdout
-    flow = AsicSynthesizeFlow()
-    flow.parse_args(["--target", "dut", "--work-dir", str(tmp_path)])
-    metrics, _ = flow._interpret_boundary_run(
-        "dut",
-        plan,
-        SubprocessResult(
-            returncode=result.returncode,
-            stdout=result.stdout,
-            stderr=result.stderr,
-            dispatched_unix=started,
-        ),
-        0.1,
-    )
-    run = _run(metrics, fatal_timing=True)
+    scripts = {
+        "sv2v": _STAGE_FAKES["sv2v"],
+        "yosys": 'case "$*" in *read_slang*) exit 0 ;; esac\n'
+        "printf '%s\\n' '13. Printing statistics.' '=== dut ===' '  16 36.176 cells' "
+        "'  8 - $_DLATCH_P_' '  Area for cell type $_DLATCH_P_ is unknown!' > stat_dut.txt\n"
+        "while read -r line; do printf '%s\\n' \"$line\"; done < stat_dut.txt\n"
+        "echo 'Found and reported 0 problems.' > premap_check_dut.txt\n"
+        "echo 'Found and reported 0 problems.' > check_dut.txt\n"
+        "echo 'module dut; endmodule' > synth_dut.v",
+        "openroad": "echo '[ERROR ORD-2013] instance latch LEF master $_DLATCH_P_ not found.'\n"
+        "exit 1",
+    }
+    spec = dataclasses.replace(_spec(tmp_path, frontend=frontend), params={})
+    _, run, metrics, output = _run_fake_tools(tmp_path, monkeypatch, spec, scripts)
+    assert (run.stage, run.result.returncode) == ("openroad", 1)
+    assert "ORD-2013" in output
     assert metrics.returncode == 1
     assert metrics.termination == "design_failure"
     assert metrics.infra_error == ""
     assert metrics.latches == metrics.unexpected_latches == 8
-    assert "$_DLATCH_P_" in run.diagnostic_excerpt
-    assert "actual=8, expected=0, excess=8" in run.diagnostic_excerpt
-    assert run.completion["yosys"] is True
-    assert run.completion["timing"] is False
-    assert run.completion["ppa"] is False
-
-
-def _fake_generic_master_bin(tmp_path):
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    scripts = {
-        "sv2v": '#!/bin/sh\necho "module dut; endmodule" > sv2v_converted.v\n',
-        "yosys": "#!/bin/sh\ncat > stat_dut.txt <<'STAT'\n13. Printing statistics.\n=== dut ===\n  16 36.176 cells\n  8 - $_DLATCH_P_\n  Area for cell type $_DLATCH_P_ is unknown!\nSTAT\ncat stat_dut.txt\necho 'Found and reported 0 problems.' > check_dut.txt\necho 'module dut; endmodule' > synth_dut.v\n",
-        "openroad": "#!/bin/sh\necho '[ERROR ORD-2013] instance latch LEF master $_DLATCH_P_ not found.'\nexit 1\n",
-    }
-    for name, script in scripts.items():
-        executable = fake_bin / name
-        executable.write_text(script)
-        executable.chmod(0o755)
-    return fake_bin
+    assert "$_DLATCH_P_" in metrics.failure_output
+    assert "actual=8, expected=0, excess=8" in metrics.failure_output
+    assert metrics.yosys_complete is True
+    assert metrics.timing_complete is False
+    assert metrics.ppa_complete is False
 
 
 @pytest.mark.parametrize(
@@ -902,7 +796,7 @@ def _fake_generic_master_bin(tmp_path):
 def test_1095_fresh_stage_design_evidence(tmp_path, tool, diagnostic, design):
     plan = syn_make.configure_synthesis(_spec(tmp_path, mode="logical"), _build_dir(tmp_path))
     (plan.build_dir / f"{tool}.log").write_text(diagnostic)
-    outcome = syn_make.boundary_output(plan, 2, is_stale=_fresh, stdout=f"BOOLEY_STAGE: {tool}\n")
+    outcome = syn_make.boundary_output(plan, 2, is_stale=_fresh, stage=tool)
     assert outcome.stage == tool
     assert bool(outcome.design_diagnostic) is design
     assert outcome.stage_log == diagnostic
@@ -931,14 +825,9 @@ def test_1095_openroad_owner_and_internal_marker(tmp_path, marker):
     )
     (plan.build_dir / "yosys.log").write_text("dut.v:2: ERROR: syntax error\n")
     (plan.build_dir / "openroad.log").write_text(log)
-    outcome = syn_make.boundary_output(
-        plan,
-        2,
-        is_stale=_fresh,
-        stdout="BOOLEY_STAGE: yosys\nBOOLEY_STAGE: sta\nBOOLEY_STAGE: repair_design\n",
-    )
+    outcome = syn_make.boundary_output(plan, 2, is_stale=_fresh, stage="openroad")
     assert outcome.stage == "openroad"
-    assert outcome.stage_marker == (marker or "sta")
+    assert outcome.stage_marker == (marker or "openroad")
     assert outcome.stage_log == log
     assert not outcome.design_diagnostic
 
@@ -955,65 +844,29 @@ def test_1095_unconfigured_sv2v_cannot_force_slang_failure(tmp_path, stale):
     assert outcome.forced_failure is None
 
 
-@pytest.mark.parametrize("tool", ["sv2v", "yosys", "sta"])
-def test_1095_preflight_without_log_keeps_tool_owner(tmp_path, tool):
-    plan = syn_make.configure_synthesis(_spec(tmp_path), _build_dir(tmp_path))
-    outcome = syn_make.boundary_output(
-        plan, 2, is_stale=_fresh, stdout=f"BOOLEY_STAGE: {tool}\nBOOLEY_STAGE: floorplan\n"
-    )
-    assert outcome.stage == ("openroad" if tool == "sta" else tool)
-    assert outcome.stage_log == ""
-    assert not outcome.design_diagnostic
-
-
-@pytest.mark.skipif(os.name == "nt", reason="generated Makefile requires POSIX shell")
+@pytest.mark.skipif(os.name == "nt", reason="the stage fakes are POSIX shell scripts")
 @pytest.mark.parametrize("tool", ["sv2v", "yosys", "openroad"])
-def test_1095_generated_make_usage_failure(tmp_path, monkeypatch, tool):
-    liberty = tmp_path / "cells.lib"
-    liberty.write_text("library(cells) {}\n")
-    monkeypatch.setattr(
-        syn_make.openroad_timing,
-        "openroad_pdk_paths",
-        lambda: syn_make.openroad_timing.OpenRoadPdk(liberty, liberty, liberty),
-    )
+def test_1095_stage_usage_failure(tmp_path, monkeypatch, tool):
     mode = "physical" if tool == "openroad" else "logical"
-    spec = dataclasses.replace(_spec(tmp_path, mode=mode), liberty=liberty)
-    plan = syn_make.configure_synthesis(spec, _build_dir(tmp_path))
-    fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
-    for name, script in {
-        "sv2v": "echo 'module dut; endmodule' > sv2v_converted.v",
-        "yosys": "echo 'Number of cells: 2' > stat_dut.txt; echo 'Found and reported 0 problems.' > check_dut.txt; echo 'module dut; endmodule' > synth_dut.v",
-        "openroad": "exit 0",
-    }.items():
-        shim = fake_bin / name
-        shim.write_text(
-            "#!/bin/sh\n"
-            + (
-                f"echo '{name}: unrecognized option --bogus' >&2\nexit 1\n"
-                if name == tool
-                else script + "\n"
-            )
-        )
-        shim.chmod(0o755)
-    proc = run_bounded_child(
-        ["make", "-C", str(plan.build_dir)],
-        env={**os.environ, "PATH": str(fake_bin) + os.pathsep + os.environ["PATH"]},
-        timeout=5,
+    scripts = dict(_STAGE_FAKES)
+    scripts[tool] = f"echo '{tool}: unrecognized option --bogus' >&2\nexit 1"
+    plan, run, metrics, _ = _run_fake_tools(
+        tmp_path, monkeypatch, _spec(tmp_path, mode=mode), scripts
     )
-    assert proc.returncode == 2
-    outcome = syn_make.boundary_output(plan, proc.returncode, is_stale=_fresh, stdout=proc.stdout)
+    assert (run.stage, run.result.returncode) == (tool, 1)
+    outcome = syn_make.boundary_output(plan, 1, is_stale=_fresh, stage=run.stage)
     assert outcome.stage == tool
     assert f"{tool}: unrecognized option --bogus" in outcome.stage_log
     assert not outcome.design_diagnostic
+    assert metrics.infra_error == f"{tool}: unrecognized option --bogus"
 
 
 @pytest.mark.parametrize("mode", ["logical", "physical"])
 def test_1095_false_pass_uses_offending_frontend_log(tmp_path, mode):
     plan = syn_make.configure_synthesis(_spec(tmp_path, mode=mode), _build_dir(tmp_path))
-    plan = dataclasses.replace(plan, attempt_token="a" * 32)
     for name in (
         "stat_dut.txt",
+        "premap_check_dut.txt",
         "check_dut.txt",
         "synth_dut.v",
         syn_core.SV2V_OUTPUT_NAME,
@@ -1027,7 +880,7 @@ def test_1095_false_pass_uses_offending_frontend_log(tmp_path, mode):
     diagnostic = "dut.sv:2:3: Parse error: unexpected token"
     (plan.build_dir / "yosys.log").write_text("clean yosys\n")
     (plan.build_dir / "sv2v.log").write_text("ERROR: " + diagnostic)
-    outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh, stdout="BOOLEY_STAGE: yosys\n")
+    outcome = syn_make.boundary_output(plan, 0, is_stale=_fresh, stage="yosys")
     assert outcome.stage == "sv2v"
     assert outcome.design_diagnostic == "ERROR: " + diagnostic
     assert "clean yosys" not in outcome.stage_log
@@ -1035,8 +888,6 @@ def test_1095_false_pass_uses_offending_frontend_log(tmp_path, mode):
 
 @pytest.mark.parametrize("mode", ["logical", "physical"])
 def test_structural_script_keeps_complete_frontend_assignment_commands(tmp_path, mode):
-    from booley.flows.target_parameters import ParameterValue
-
     spec = dataclasses.replace(
         _spec(tmp_path, mode=mode), params={"NAME": ParameterValue("str", "a; b"), "WIDTH": "8"}
     )
@@ -1045,3 +896,65 @@ def test_structural_script_keeps_complete_frontend_assignment_commands(tmp_path,
     script = (build / "synth.ys").read_text()
     # The declared string travels byte-escaped, so the "; " split keeps the command whole.
     assert "-set NAME 32'h613b2062 -set WIDTH 8" in script
+
+
+# Real Yosys 0.70+ (28ba3cb92) ``yosys.log`` text from the bundled Sandbox
+# Image, captured through Booley's own generated script. In 0.70 the slang
+# frontend's diagnostics are Yosys log lines (``file:line: ERROR: ...``) and the
+# column is gone.
+_FIXTURES = Path(__file__).parents[1] / "fixtures"
+
+
+def _reorder_generic_banner_first(log: str) -> str:
+    """Move the generic elaboration banner above the located error line."""
+    lines = log.splitlines()
+    banner = next(line for line in lines if line.startswith("ERROR: Design elaboration failed"))
+    located = next(line for line in lines if line.startswith("bad.sv:2: ERROR:"))
+    lines.remove(banner)
+    lines.insert(lines.index(located), banner)
+    return "\n".join(lines) + "\n"
+
+
+def _yosys_failure(
+    tmp_path: Path, frontend: str, log: str, converted: str | None = None
+) -> syn_make.BoundaryOutcome:
+    """The boundary outcome of a failed Yosys stage whose fresh log is *log*."""
+    plan = syn_make.configure_synthesis(
+        _spec(tmp_path, mode="logical", frontend=frontend), _build_dir(tmp_path)
+    )
+    (plan.build_dir / "yosys.log").write_text(log)
+    if converted is not None:
+        (plan.build_dir / "sv2v_converted.v").write_text(converted)
+    return syn_make.boundary_output(plan, 2, is_stale=_fresh, stage="yosys")
+
+
+@pytest.mark.parametrize("banner_first", [False, True])
+def test_yosys_0_70_slang_error_is_a_design_diagnostic(tmp_path: Path, banner_first: bool) -> None:
+    from booley.flows.eda_failures import first_tool_diagnostic
+
+    log = (_FIXTURES / "slang_error_yosys_0_70.txt").read_text()
+    if banner_first:
+        # A ``2>&1`` file does not fix stdout/stderr order.
+        log = _reorder_generic_banner_first(log)
+
+    outcome = _yosys_failure(tmp_path, "slang", log)
+
+    # The design-failure path scans every line, so order cannot hide the located one.
+    assert outcome.design_diagnostic == "bad.sv:2: ERROR: expected ';'"
+    if not banner_first:
+        # The generic fallback reports the first error line: the located one in
+        # the real capture's order.
+        assert first_tool_diagnostic(log) == "bad.sv:2: ERROR: expected ';'"
+
+
+def test_yosys_0_70_verilog_error_is_a_design_diagnostic(tmp_path: Path) -> None:
+    log = (_FIXTURES / "verilog_error_yosys_0_70.txt").read_text()
+    converted = "// converted\nwire x;\nmodule dut(input clk);\n  wire bad = ;\nendmodule\n"
+
+    outcome = _yosys_failure(tmp_path, "sv2v", log, converted)
+
+    assert outcome.design_diagnostic is not None
+    assert outcome.design_diagnostic.endswith(
+        "sv2v_converted.v:3: ERROR: syntax error, unexpected TOK_ASSIGN"
+    )
+    assert "Offending module 'dut' is declared in:" in outcome.text

@@ -1,8 +1,8 @@
 # Booley
 
-Booley is an agentic development environment (ADE) for FPGA and ASIC
-development, written in Python: engineers direct sandboxed Developer Agents
-through simulation, synthesis, linting, and Goal workflows.
+Booley is an agentic development environment (ADE) for RTL design and verification,
+written in Python: engineers direct sandboxed Developer Agents through
+simulation, synthesis, linting, and measurement workflows.
 
 ## Repository Rules
 
@@ -23,6 +23,10 @@ through simulation, synthesis, linting, and Goal workflows.
   `escalation-required`; resolve that escalation first. Run remediation only
   for failed checks and verification commands at their reported lifecycle
   point.
+- Never run `git stash`: all worktrees share one stash, so concurrent agents
+  pop each other's changes. To check a version without your changes, use a
+  detached worktree (`git worktree add --detach <path> HEAD`) or a throwaway
+  commit.
 - Keep worktree branches local. Push a branch or create/update a pull request
   only on explicit request. A request to create/update a PR authorizes its
   required branch push; an implement, edit, or commit request does not.
@@ -42,11 +46,19 @@ through simulation, synthesis, linting, and Goal workflows.
   Mergify reports an authorized merge, delete its local branch and worktree
   and its GitHub branch.
 - Read `docs/internals/CODING_PRINCIPLES.md` before writing Python code.
+- Gate a major feature or a breaking change behind a Feature Flag, so a patch
+  release never carries it. See "Feature Flags and releases" in
+  `docs/internals/CONTRIBUTING.md` and
+  `docs/adr/0095-gate-major-features-behind-feature-flags.md`.
+- Read `docs/internals/DOCS_PRINCIPLES.md` before writing, editing, or
+  reviewing docs. For a user doc or the cheatsheet, also read
+  `docs/internals/USER_DOCS_PRINCIPLES.md`; its Scope lists those files.
 - Ruff findings are repository work: during Python work, fix every finding
-  reported for `src/` or `tests/`, including pre-existing or unrelated
-  findings. Before committing, run the complete Ruff command reported by
-  Agent Readiness and make it pass; a changed-files-only check is insufficient.
-- Keep project-specific content in the directory resolved by `booley.runtime.booley_dir`;
+  reported across the repository, including pre-existing or unrelated findings.
+  Before committing, run the complete Ruff lint command reported by Agent
+  Readiness (`ruff.ci-check`) and make it pass; a changed-files-only check is
+  insufficient.
+- Keep project-specific content in the directory resolved by `booley.core.booley_dir`;
   framework code must not hardcode project paths or names.
 - Keep implementation plans under `docs/plans/`. Plans are local-only artifacts
   and must not be committed to version control.
@@ -54,15 +66,18 @@ through simulation, synthesis, linting, and Goal workflows.
 ## Agent skills
 
 - **Confidential vocabulary:** When changing banned terms or their CI
-  configuration, follow `docs/internals/agents/confidential-content.md`.
+  configuration, follow `docs/internals/agents/confidential-vocabulary.md`.
 - **Issue tracker:** GitHub Issues stores issues and specs. See
   `docs/internals/agents/issue-tracker.md`.
-- **Triage labels:** Use the standard Matt Pocock labels. See
-  `docs/internals/agents/triage-labels.md`.
+- **Triage labels:** state labels (including `tracker`) and category labels
+  (`bug`, `enhancement`, `documentation`). See the Triage labels section of
+  `docs/internals/agents/issue-tracker.md`.
 - **Agent Briefs:** `ready-for-agent` issues need one. See
   `docs/internals/agents/agent-brief.md`.
 - **Domain docs:** Read `GLOSSARY-MAP.md`, then the glossary for each context the
-  work touches. ADR history lives under `docs/adr/`. See
-  `docs/internals/agents/domain.md`.
+  work touches and the ADRs under `docs/adr/` that cover the area. Name
+  concepts as the owning glossary does and leave out each entry's `_Avoid_`
+  words; report a missing term instead of coining one. Name any ADR the work
+  contradicts. ADR rules: `docs/adr/README.md`.
 - **Dependency updates:** Renovate opens update and security PRs. See
   `docs/internals/agents/dependency-updates.md`.

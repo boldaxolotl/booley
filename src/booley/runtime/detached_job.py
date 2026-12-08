@@ -1,29 +1,37 @@
 """Spawn a detached Job worker that outlives the process that submitted it.
 
 The submitter publishes a pid-less ``running`` Job record, then spawns
-``python -m booley.harness.standalone_worker`` in its own session with the Goal
-binding and session routing stripped. The worker stamps its PID and writes the
+``python -m booley.harness.standalone_worker`` in its own session with
+session routing stripped. The worker stamps its PID and writes the
 terminal state; this module fails the record if the worker dies first.
 
-Known limit: a new session does not escape a ``booley session`` terminal
-attachment, whose execution supervisor ends every descendant when the
-attachment's command ends. A worker spawned inside one ends with it.
+Inside a ``booley session`` terminal attachment the helper records a release
+token, so the attachment's cleanup leaves the worker running (ADR 0095).
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import secrets
 import subprocess
 import sys
 import threading
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from booley.core.booley_dir import BooleyPaths
+from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime import job_records
+from booley.runtime.execution_records import (
+    RELEASE_TOKEN_ENV,
+    RUNTIME_EXECUTION_ENV,
+    ExecutionId,
+    execution_paths,
+    record_release_token,
+    verify_inherited_execution_id,
+)
 from booley.runtime.process_group import new_group_kwargs
-from booley.runtime.timefmt import utc_now_rfc3339
 
 logger = logging.getLogger(__name__)
 
@@ -37,9 +45,6 @@ _SOURCE_ROOT = str(Path(__file__).resolve().parents[2])
 def detached_environment() -> dict[str, str]:
     """Keep EDA provisioning but remove candidate evidence and execution routing."""
     excluded = {
-        "BOOLEY_GOAL_FILE",
-        "BOOLEY_GOAL_RUN_BINDING",
-        "BOOLEY_STATE_FILE",
         "BOOLEY_SLUG",
         "BOOLEY_LOGS_DIR",
         "BOOLEY_RUNTIME_DIR",
@@ -65,27 +70,51 @@ def worker_environment() -> dict[str, str]:
     return environment
 
 
+def _release_token() -> str | None:
+    """Record and return a release token when inside a terminal attachment.
+
+    An absent or malformed inherited execution ID is outside an attachment:
+    nothing is recorded. A valid one that does not verify, or whose token
+    cannot be recorded, raises ``OSError`` so no worker starts.
+    """
+    raw = os.environ.get(RUNTIME_EXECUTION_ENV)
+    try:
+        execution_id = ExecutionId(raw)
+    except ValueError:
+        return None
+    try:
+        booley_dir = BooleyPaths.from_ambient().common_dir
+    except (RuntimeError, ValueError) as exc:
+        raise OSError(f"cannot resolve the Booley directory for execution {execution_id}") from exc
+    owner = verify_inherited_execution_id(
+        execution_id, booley_dir=booley_dir, owner_pid=os.getpid()
+    )
+    if owner is None:
+        raise OSError(
+            f"cannot record a release token with terminal attachment execution {execution_id}"
+        )
+    token = secrets.token_hex(16)
+    record_release_token(execution_paths(execution_id, booley_dir=booley_dir), token)
+    return token
+
+
 def worker_command(*args: str) -> list[str]:
     """The worker argv; recorded in the Job record and used to spawn it."""
     return [sys.executable, "-m", WORKER_MODULE, *args]
 
 
-def spawn(
-    command: list[str],
-    log_path: Path,
-    *,
-    jobs_root: Path,
-    run_id: str,
-    on_unstarted: Callable[[int], None] | None = None,
-) -> None:
+def spawn(command: list[str], log_path: Path, *, jobs_root: Path, run_id: str) -> None:
     """Start *command* detached in its own session, output appended to *log_path*.
 
     The caller already published the pid-less ``running`` record *run_id* under
     *jobs_root*. If the worker exits before stamping its PID, a daemon thread
-    calls *on_unstarted* with the exit code, then marks the record ``failed``.
+    marks the record ``failed``.
     If this process dies first too, the record stays pid-less.
     """
     environment = worker_environment()
+    token = _release_token()
+    if token is not None:
+        environment[RELEASE_TOKEN_ENV] = token
     with log_path.open("ab") as log:
         process = subprocess.Popen(
             command,
@@ -98,31 +127,21 @@ def spawn(
     # The worker stamps itself; the parent must never overwrite a terminal record.
     threading.Thread(
         target=_reap_unstarted,
-        args=(process, log_path, jobs_root, run_id, on_unstarted),
+        args=(process, log_path, jobs_root, run_id),
         daemon=True,
         name="detached-job-reaper",
     ).start()
 
 
 def _reap_unstarted(
-    process: subprocess.Popen[Any],
-    log_path: Path,
-    jobs_root: Path,
-    run_id: str,
-    on_unstarted: Callable[[int], None] | None,
+    process: subprocess.Popen[Any], log_path: Path, jobs_root: Path, run_id: str
 ) -> None:
-    """Fail a still pid-less record when its worker exits; errors are logged, never raised.
-
-    *on_unstarted* runs first, so a caller that publishes its own final state (the
-    Goal baseline request) keeps the order its readers rely on.
-    """
+    """Fail a still pid-less record when its worker exits; errors are logged, never raised."""
     code = process.wait()
     try:
         job = job_records.read_record(run_id, jobs_root)
         if job is None or job.pid is not None or job.status != job_records.STATUS_RUNNING:
             return
-        if on_unstarted is not None:
-            on_unstarted(code)
         with log_path.open("ab") as log:
             log.write(f"worker exited before initialization (exit {code})\n".encode())
         job.status, job.exit_code, job.ended_at = (

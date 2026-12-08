@@ -5,7 +5,6 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
 SCRIPT = Path(".github/scripts/isolated_host_install_smoke.py")
 _spec = importlib.util.spec_from_file_location("isolated_host_install_smoke", SCRIPT)
@@ -29,16 +28,15 @@ def test_install_guide_commands_are_the_smoke_input():
         ("<!-- booley-smoke:upgrade -->", "<!-- booley-smoke:unexpected -->"),
         ("<!-- booley-smoke:install -->", ""),
         ("<!-- /booley-smoke:install -->", ""),
+        (
+            "<!-- /booley-smoke:install -->",
+            "<!-- /booley-smoke:install --><!-- booley-smoke:install -->",
+        ),
     ],
 )
 def test_command_or_block_drift_fails_explicitly(old, new):
     with pytest.raises(ValueError):
         smoke.read_commands(GUIDE.replace(old, new))
-
-
-def test_duplicate_blocks_are_refused():
-    with pytest.raises(ValueError, match="duplicate"):
-        smoke.read_commands(GUIDE + "\n<!-- booley-smoke:install -->")
 
 
 def test_installed_probe_uses_resolved_launcher_interpreter(monkeypatch):
@@ -61,7 +59,10 @@ def test_container_mounts_only_fixture_inputs_and_bootstraps_distro_python(tmp_p
         smoke.sys, "argv", ["smoke", "--guide", "docs/user/INSTALL.md", "--wheel", str(wheel)]
     )
     smoke.main()
-    command, bounds = calls[0]
+    pull, _ = calls[0]
+    assert pull[0] == "bash"
+    assert pull[2:] == ["docker", "pull", smoke.IMAGE]
+    command, bounds = calls[-1]
     assert command[:3] == ["docker", "run", "--rm"]
     assert smoke.IMAGE == "ubuntu:26.04"
     assert smoke.IMAGE in command
@@ -70,7 +71,9 @@ def test_container_mounts_only_fixture_inputs_and_bootstraps_distro_python(tmp_p
     assert all(value.endswith(",readonly") for value in mounts)
     assert any("dst=/artifacts," in value for value in mounts)
     assert any("dst=/smoke/runner.py," in value for value in mounts)
-    assert "apt-get install -y python3" in command[command.index("-c") + 1]
+    bootstrap = command[command.index("-c") + 1]
+    assert "apt-get install -y python3" in bootstrap
+    assert "Acquire::Retries" in bootstrap
     assert "--inside" in command
     assert bounds["timeout"] == 1200
 
@@ -102,18 +105,6 @@ def test_inside_executes_install_guide_and_only_exempts_full_bootstrap(tmp_path,
     assert [item[2] for item in probes] == ["claim", "refuse", "update", "refuse"]
     assert probes[0][1] == probes[-1][1] == "/home/smoke/.local/bin/booley"
     assert any("booley --version" in item for item in commands if isinstance(item, str))
-
-
-def test_workflow_runs_distro_smoke_after_local_wheel_build_and_is_required():
-    jobs = yaml.safe_load(Path(".github/workflows/test.yml").read_text())["jobs"]
-    package = jobs["package-artifacts"]
-    names = [step.get("name") for step in package["steps"]]
-    name = "Verify Install guide isolated host install on Ubuntu 26.04"
-    assert names.index(name) > names.index("Download built distributions")
-    step = package["steps"][names.index(name)]
-    assert ".github/scripts/isolated_host_install_smoke.py" in step["run"]
-    assert '--guide docs/user/INSTALL.md --wheel "${wheels[0]}"' in step["run"]
-    assert "package-artifacts" in jobs["ci-required"]["needs"]
 
 
 def test_wheel_verification_rejects_wrong_origin_version_and_payload(tmp_path, monkeypatch):
@@ -148,33 +139,3 @@ def test_wheel_verification_rejects_wrong_origin_version_and_payload(tmp_path, m
     module.write_bytes(b"# substituted payload\n")
     with pytest.raises(AssertionError, match=r"booley/__init__\.py"):
         smoke.verify_wheel(wheel)
-
-
-def _steps_text(job):
-    return yaml.safe_dump(job["steps"])
-
-
-def test_build_dist_feeds_every_pr_dist_consumer():
-    """Issue #2867: image jobs wait on the bare build, not on package validations."""
-    jobs = yaml.safe_load(Path(".github/workflows/test.yml").read_text())["jobs"]
-    build = jobs["build-dist"]
-    names = [step.get("name") for step in build["steps"]]
-    # The payload check gates the upload, so no consumer sees a rejected dist.
-    upload = next(
-        index
-        for index, step in enumerate(build["steps"])
-        if step.get("uses", "").startswith("actions/upload-artifact@")
-    )
-    assert build["steps"][upload]["with"]["name"] == "pr-dist"
-    assert names.index("Build wheel and source distribution") < upload
-    assert names.index("Reject redistributed native and Nangate payloads") < upload
-    assert "build-dist" in jobs["ci-required"]["needs"]
-
-    for consumer in ("package-artifacts", "bwave-smoke", "riscv-image"):
-        assert jobs[consumer]["needs"] == ["changes", "build-dist"], consumer
-        assert "name: pr-dist" in _steps_text(jobs[consumer]), consumer
-
-    # package-artifacts validates the uploaded bytes; it never rebuilds them.
-    package = _steps_text(jobs["package-artifacts"])
-    assert "python -m build" not in package
-    assert "upload-artifact" not in package

@@ -8,58 +8,40 @@ from __future__ import annotations
 
 import json
 import logging
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 try:
     from mcp.types import CallToolRequestParams, CallToolResult, TextContent
-
-    from booley.mcp import server
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
 
-from booley.core.booley_dir import reset_cache
-from booley.mcp.application import McpDispatchResult, McpInputRequired
-from booley.mcp.session_registry import Attribution
+from booley.core.timefmt import utc_now_rfc3339
+from booley.mcp import _bootstrap, _job_dispatch, server
+from booley.mcp.application import McpInputRequired
+from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
-from booley.runtime.timefmt import format_clock, format_duration, parse_timestamp, utc_now_rfc3339
 
 SERVER = "mcp-stdio:developer:pid:test:1:1"
 NESTED_SERVER = "mcp-stdio:nested:pid:test:2:2"
 ME = f"{SERVER}|codex:t1"
 OTHER_TAB = f"{SERVER}|codex:t2"
 NOTICE = "UNREAD JOB RESULT:"
-# Far-future stamps end after any server start; 2026-01-01 ends before it.
-LATER = "2999-01-01T00:00:00Z"
 EARLIER = "2026-01-01T00:00:00Z"
 
 
-class Observer:
-    """Session observer: thread attribution from ``_meta.threadId`` and a canned warning."""
-
-    def __init__(self, warning: str = "") -> None:
-        self.warning = warning
-
-    async def attribution(
-        self, arguments, metadata, client_name, *, request=None, tool="request", caller=None
-    ):
-        return Attribution("codex:" + metadata.get("threadId", "unknown"), "thread", "/fx", "fx")
-
-    async def record(self, facts, tool, outcome):
-        return None
-
-    async def resolved(self, facts):
-        return facts
-
-    async def shared(self, _facts):
-        return (), self.warning
+def _context() -> Any:
+    """The SDK context of one call: no transport request, so ``_meta`` names the thread."""
+    session = SimpleNamespace(client_params=None, client_capabilities=None)
+    return SimpleNamespace(session=session, protocol_version="2026-07-28", request=None)
 
 
 @pytest.fixture(autouse=True)
 def _env(tmp_path, monkeypatch):
-    for name in ("BOOLEY_NESTED_AGENT", "BOOLEY_MCP_TOOLS", "BOOLEY_MCP_MODE"):
+    for name in ("BOOLEY_NESTED_AGENT", "BOOLEY_MCP_TOOLS", "BOOLEY_MCP_DEVELOPER_AGENT"):
         monkeypatch.delenv(name, raising=False)
     project = tmp_path / ".booley"
     project.mkdir()
@@ -67,14 +49,13 @@ def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "jobs" / "slots"))
-    monkeypatch.setattr(server, "is_pid_alive", lambda _pid: True)
-    reset_cache()
-    yield
-    reset_cache()
+    monkeypatch.setattr(_job_dispatch, "is_pid_alive", lambda _pid: True)
 
 
 def _application(identity: str = SERVER):
-    return server._build_mcp_application(
+    # Private seams: only the SDK adapter appends the notice, and no public constructor
+    # builds the application with a chosen server identity without serving it.
+    return _bootstrap.build_mcp_application(
         [], [], server._McpLifetime(None, None), server_identity=identity
     )
 
@@ -82,12 +63,13 @@ def _application(identity: str = SERVER):
 async def _call(
     application, name: str, arguments: dict[str, Any] | None = None, thread: str | None = "t1"
 ) -> CallToolResult:
-    """One tool call through the SDK adapter, as thread *thread* (None: no attribution)."""
+    """One tool call through the SDK adapter, as thread *thread* (None: no context)."""
     params = CallToolRequestParams(
         name=name, arguments=arguments or {}, _meta={"threadId": thread} if thread else None
     )
+    # Private seam: the SDK adapter is the step that appends the notice.
     result = await server._call_application_tool(
-        application, params, None, Observer() if thread else None
+        application, params, _context() if thread else None
     )
     assert isinstance(result, CallToolResult)
     return result
@@ -140,17 +122,12 @@ async def test_notice_lists_only_own_jobs():
     _write("mine-job")
     _write("other-tab-job", owner=OTHER_TAB)
     _write("nested-job", owner=NESTED_SERVER)
-    _write(
-        "baseline-job", owner=None, endpoint="sim_baseline", session_key="codex:t1", ended_at=LATER
-    )
-    _write("lint-job", owner=None, endpoint="lint", session_key="codex:t1", ended_at=LATER)
-    _write("before-start-job", owner=None, session_key="codex:t1", ended_at=EARLIER)
-    _write("legacy-mine-job", owner=None, session_key="codex:t1", ended_at=LATER)
+    _write("unowned-job", owner=None)
 
     result = await _call(_application(), "booley_targets")
 
     shown = {line.split(" · ")[0].removeprefix(NOTICE).strip() for line in _notice_lines(result)}
-    assert shown == {"mine-job", "legacy-mine-job"}
+    assert shown == {"mine-job"}
 
 
 @pytest.mark.asyncio
@@ -173,13 +150,12 @@ RESPONSE_KINDS: list[tuple[str, dict[str, Any], bool | None]] = [
     ("booley_cancel", {"run_id": "no-such-run"}, None),
     ("booley_poll", {"run_id": "foreign-running", "wait_seconds": 0}, None),
     ("booley_poll", {"wait_seconds": "x"}, True),
-    ("goal_status", {}, None),
 ]
 
 
 @pytest.mark.asyncio
 async def test_notice_on_every_response_kind(monkeypatch):
-    monkeypatch.setenv("BOOLEY_MCP_MODE", "interactive")
+    monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
     _write(
         "foreign-running",
         owner=OTHER_TAB,
@@ -203,30 +179,6 @@ async def test_notice_on_every_response_kind(monkeypatch):
         if is_error is not None:
             assert result.is_error is is_error
         assert result.structured_content == baseline.structured_content, name
-
-
-@pytest.mark.asyncio
-async def test_notice_follows_goal_worktree_warning(monkeypatch):
-    async def dispatch(*_args, **_kwargs):
-        return McpDispatchResult(
-            ([TextContent(type="text", text="Goal result")], {"facts": "kept"}),
-            False,
-            goal_aware=True,
-        )
-
-    monkeypatch.setattr(server, "_dispatch_application_tool", dispatch)
-    _write("mine-job")
-    params = CallToolRequestParams(name="booley_targets", _meta={"threadId": "t1"})
-
-    result = await server._call_application_tool(
-        _application(), params, None, Observer("WARNING: another session shares this worktree")
-    )
-
-    assert isinstance(result, CallToolResult)
-    assert _texts(result)[:2] == ["Goal result", "WARNING: another session shares this worktree"]
-    assert _texts(result)[-1].startswith(f"{NOTICE} mine-job")
-    assert len(result.content) == 3
-    assert result.structured_content == {"facts": "kept"}
 
 
 @pytest.mark.asyncio
@@ -282,18 +234,6 @@ async def test_notice_line_facts():
 
 
 @pytest.mark.asyncio
-async def test_notice_never_marks_read():
-    _write("mine-job")
-    application = _application()
-
-    first = await _call(application, "booley_targets")
-    second = await _call(application, "booley_targets")
-
-    assert len(_notice_lines(first)) == len(_notice_lines(second)) == 1
-    assert _read("mine-job").read_at is None
-
-
-@pytest.mark.asyncio
 async def test_poll_by_run_id_clears_notice():
     _write("mine-job")
     application = _application()
@@ -334,18 +274,6 @@ async def test_no_unread_leaves_response_unchanged():
 
 
 @pytest.mark.asyncio
-async def test_non_owner_poll_keeps_owner_notice():
-    _write("mine-job")
-    application = _application()
-
-    await _call(application, "booley_poll", {"run_id": "mine-job"}, thread="t2")
-    mine = await _call(application, "booley_targets", thread="t1")
-
-    assert len(_notice_lines(mine)) == 1
-    assert _read("mine-job").read_at is None
-
-
-@pytest.mark.asyncio
 async def test_notice_failure_keeps_result(monkeypatch, caplog):
     application = _application()
     baseline = await _call(application, "booley_targets")
@@ -354,7 +282,8 @@ async def test_notice_failure_keeps_result(monkeypatch, caplog):
     def broken(_self, _caller):
         raise RuntimeError("scan failed")
 
-    monkeypatch.setattr(server.job_lifecycle.JobLifecycle, "unread_owned", broken)
+    # No public hook forces unread_owned to raise during notice assembly.
+    monkeypatch.setattr(JobLifecycle, "unread_owned", broken)
     with caplog.at_level(logging.WARNING):
         result = await _call(application, "booley_targets")
 
@@ -366,10 +295,7 @@ async def test_notice_failure_keeps_result(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
-async def test_first_read_time_recorded_and_latency_visible():
-    from booley.harness.dashboard.app import job_detail
-    from booley.harness.dashboard.jobs import JobView
-
+async def test_first_read_time_is_recorded_once():
     _write("mine-job", ended_at=EARLIER)
     application = _application()
 
@@ -377,16 +303,13 @@ async def test_first_read_time_recorded_and_latency_visible():
     rec = _read("mine-job")
     assert rec.read_at is not None
     await _call(application, "booley_poll", {"run_id": "mine-job"})
-    waited = (parse_timestamp(rec.read_at) - parse_timestamp(EARLIER)).total_seconds()
-    detail = job_detail(JobView(session_jobs_dir(), rec, "completed"))
-    assert f"Read: {format_clock(rec.read_at)} · {format_duration(waited)} after end" in detail
     # The second poll did not move the first-read time.
     assert _read("mine-job").read_at == rec.read_at
 
 
 @pytest.mark.asyncio
 async def test_form_request_is_returned_unchanged():
-    """A Goal form is shown to the human, not a tool result: the hook never sees it."""
+    """A form is shown to the human, not a tool result: the hook never sees it."""
     _write("mine-job")
 
     async def form(*_args):
@@ -396,15 +319,16 @@ async def test_form_request_is_returned_unchanged():
         raise AssertionError("the response hook ran on a form request")
 
     application = server.McpApplication(
-        [{"name": "goal_propose_change", "schema": {"type": "object"}}],
+        [{"name": "probe", "schema": {"type": "object"}}],
         dispatch=form,
         request_dispatch=form,
         canonicalize=lambda value: value,
         on_discovery_error=lambda _: None,
         finalize=forbidden,
     )
-    params = CallToolRequestParams(name="goal_propose_change", _meta={"threadId": "t1"})
+    params = CallToolRequestParams(name="probe", _meta={"threadId": "t1"})
 
-    result = await server._call_application_tool(application, params, None, Observer())
+    # Private seam: the SDK adapter is the step that would run the response hook.
+    result = await server._call_application_tool(application, params, _context())
 
     assert result.request_state == "opaque-state"

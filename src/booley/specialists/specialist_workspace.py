@@ -6,10 +6,10 @@ import json
 import os
 import shutil
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import replace
-from pathlib import Path
+from dataclasses import dataclass, replace
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal
 
 from booley.agent_workspace.isolation import (
@@ -17,21 +17,38 @@ from booley.agent_workspace.isolation import (
     hide_opposite_sources,
     owned_copy_roots,
 )
+from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams, AgentResult
 from booley.runtime.owned_scratch import owned_tempdir
 
 WorkspaceAccess = Literal["read_only", "read_write"]
+MERGE_BASE_DIR_NAME = ".booley-merge-base"
+
+
+@dataclass(frozen=True)
+class MergeBaseSnapshot:
+    """Read-only merge-base copies to materialize inside a Specialist snapshot."""
+
+    source_root: Path
+    commit: str
+    paths: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _SnapshotIsolation:
+    """Snapshot layout and category-isolation context shared across preparation steps."""
+
+    snapshot: WorkspaceSnapshot
+    relative_cwd: Path
+    category: str | None
+    category_files: dict[str, tuple[str, ...]] | None
+    scope: tuple[str, ...]
+    excluded_roots: tuple[Path, ...]
 
 
 def _run_git(args: list[str], cwd: Path, *, text: bool = True) -> str | bytes:
     """Run a bounded git plumbing command or fail with its diagnostic."""
-    result = subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        check=True,
-        capture_output=True,
-        text=text,
-    )
+    result = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=text)
     return result.stdout
 
 
@@ -44,19 +61,13 @@ def _git_root(cwd: Path) -> Path:
 def _visible_paths(root: Path) -> list[Path]:
     """Return tracked and ordinary untracked paths in the current worktree."""
     output = _run_git(
-        ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        root,
-        text=False,
+        ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], root, text=False
     )
     assert isinstance(output, bytes)
     return [Path(os.fsdecode(raw)) for raw in output.split(b"\0") if raw]
 
 
-def _safe_symlink_target(
-    source: Path,
-    real_root: Path,
-    snapshot_root: Path,
-) -> Path | None:
+def _safe_symlink_target(source: Path, real_root: Path, snapshot_root: Path) -> Path | None:
     """Map an in-worktree symlink target into the snapshot."""
     try:
         relative = source.resolve(strict=False).relative_to(real_root)
@@ -65,12 +76,7 @@ def _safe_symlink_target(
     return snapshot_root / relative
 
 
-def _copy_path(
-    source: Path,
-    destination: Path,
-    real_root: Path,
-    snapshot_root: Path,
-) -> None:
+def _copy_path(source: Path, destination: Path, real_root: Path, snapshot_root: Path) -> None:
     """Copy one git-visible path without following symlinks."""
     if not source.parent.resolve().is_relative_to(real_root):
         raise ValueError(f"source parent escapes Project Root: {source.relative_to(real_root)}")
@@ -93,18 +99,17 @@ def _copy_path(
 
 def _populate_snapshot(real_root: Path, snapshot_root: Path) -> None:
     for relative in _visible_paths(real_root):
-        _copy_path(
-            real_root / relative,
-            snapshot_root / relative,
-            real_root,
-            snapshot_root,
-        )
+        _copy_path(real_root / relative, snapshot_root / relative, real_root, snapshot_root)
 
 
-def _initialize_snapshot_git(snapshot_root: Path) -> None:
-    """Record only the sources the agent is allowed to read."""
+def initialize_snapshot_git(snapshot_root: Path, *, include_ignored: bool = False) -> None:
+    """Record only the sources the agent is allowed to read.
+
+    *include_ignored* records files a ``.gitignore`` would skip too, for a tree that
+    was exported from a commit: its tracked files and its built inputs must all show.
+    """
     _run_git(["init", "--quiet"], snapshot_root)
-    _run_git(["add", "--all"], snapshot_root)
+    _run_git(["add", "--all", *(["--force"] if include_ignored else [])], snapshot_root)
     _run_git(
         [
             "-c",
@@ -165,14 +170,159 @@ def _project_category_paths(
     prefix = project_root.relative_to(repository_root)
     category_files = {
         category: tuple((prefix / path).as_posix() for path in paths)
-        for category, paths in (
-            ("rtl", sources.rtl_source_files),
-            ("tb", sources.tb_files),
-        )
+        for category, paths in (("rtl", sources.rtl_source_files), ("tb", sources.tb_files))
     }
     return category_files, tuple(
         (prefix / canonical_project_path(project_root, path)).as_posix() for path in scope
     )
+
+
+def _normalize_merge_base_path(raw_path: str) -> str:
+    """Validate and lexically normalize one project-relative merge-base path."""
+    if not raw_path or "\x00" in raw_path:
+        raise ValueError(f"merge-base path escapes Project Root: {raw_path!r}")
+    win = PureWindowsPath(raw_path)
+    cleaned = raw_path.replace("\\", "/")
+    posix = PurePosixPath(cleaned)
+    if win.drive or win.is_absolute() or posix.is_absolute() or ".." in posix.parts:
+        raise ValueError(f"merge-base path escapes Project Root: {raw_path}")
+    parts = [part for part in posix.parts if part not in ("", ".")]
+    if not parts:
+        raise ValueError(f"merge-base path escapes Project Root: {raw_path}")
+    return PurePosixPath(*parts).as_posix()
+
+
+def _authorize_merge_base_paths(
+    merge_base: MergeBaseSnapshot, isolation: _SnapshotIsolation, source_prefix: Path
+) -> dict[str, str]:
+    """Validate category, scope, and excluded-root bounds before any Git read."""
+    real_root = isolation.snapshot.real_root
+    excluded = [
+        PurePosixPath(resolved.relative_to(real_root).as_posix())
+        for path in isolation.excluded_roots
+        if (
+            resolved := (path if path.is_absolute() else real_root / path).resolve()
+        ).is_relative_to(real_root)
+    ]
+    opposite: set[str] = set()
+    own: set[str] = set()
+    if isolation.category is not None:
+        assert isolation.category_files is not None
+        opposite = set(isolation.category_files["tb" if isolation.category == "rtl" else "rtl"])
+        own = set(isolation.category_files[isolation.category]) | set(isolation.scope)
+    authorized: dict[str, str] = {}
+    for raw in merge_base.paths:
+        project_rel = _normalize_merge_base_path(raw)
+        snapshot_rel = (isolation.relative_cwd / project_rel).as_posix()
+        if isolation.category is not None:
+            if snapshot_rel in opposite:
+                raise ValueError(f"merge-base path is opposite-category source: {project_rel}")
+            if snapshot_rel not in own:
+                raise ValueError(
+                    f"merge-base path is not authorized for {isolation.category} review: {project_rel}"
+                )
+        snapshot_posix = PurePosixPath(snapshot_rel)
+        if any(snapshot_posix.is_relative_to(root) for root in excluded):
+            raise ValueError(f"merge-base path falls under excluded root: {project_rel}")
+        source_rel = (source_prefix / project_rel).as_posix()
+        authorized[source_rel] = project_rel
+    return authorized
+
+
+def _merge_base_blobs(
+    source_repo_root: Path, commit: str, source_paths: Sequence[str]
+) -> list[tuple[str, str]]:
+    """Return ``(repo_rel, blob_sha)`` for regular tracked files present at *commit*."""
+    resolved = _run_git(
+        ["rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}"], source_repo_root
+    )
+    assert isinstance(resolved, str)
+    output = _run_git(
+        ["--literal-pathspecs", "ls-tree", "-z", resolved.strip(), "--", *source_paths],
+        source_repo_root,
+        text=False,
+    )
+    assert isinstance(output, bytes)
+    allowed = set(source_paths)
+    blobs: list[tuple[str, str]] = []
+    for entry in output.split(b"\0"):
+        if not entry:
+            continue
+        header, _, raw_path = entry.partition(b"\t")
+        parts = header.split(b" ")
+        if len(parts) != 3:
+            continue
+        mode, obj_type, sha = parts
+        if mode not in (b"100644", b"100755") or obj_type != b"blob":
+            continue
+        rel_path = raw_path.decode("utf-8", errors="surrogateescape")
+        if rel_path in allowed:
+            blobs.append((rel_path, sha.decode("ascii")))
+    return blobs
+
+
+def _exclude_snapshot_path(snapshot_root: Path, relative_dir: Path) -> None:
+    """Ignore materialized merge-base copies so snapshot ``git status`` stays clean."""
+    exclude = snapshot_root / ".git" / "info" / "exclude"
+    make_directories(exclude.parent)
+    existing = exclude.read_text(encoding="utf-8") if exclude.is_file() else ""
+    prefix = "\n" if existing and not existing.endswith("\n") else ""
+    exclude.write_text(
+        f"{existing}{prefix}/{relative_dir.as_posix()}/\n", encoding="utf-8", newline="\n"
+    )
+
+
+def _materialize_merge_base(merge_base: MergeBaseSnapshot, isolation: _SnapshotIsolation) -> None:
+    """Materialize read-only merge-base copies for authorized in-scope paths."""
+    if not merge_base.paths:
+        return
+    source_root = merge_base.source_root.resolve()
+    source_repo_root = _git_root(source_root)
+    authorized = _authorize_merge_base_paths(
+        merge_base, isolation, source_root.relative_to(source_repo_root)
+    )
+    snapshot_root = isolation.snapshot.snapshot_root
+    merge_base_root = snapshot_root / isolation.relative_cwd / MERGE_BASE_DIR_NAME
+    if merge_base_root.exists() or merge_base_root.is_symlink():
+        raise ValueError(
+            f"merge-base destination already exists in snapshot: {MERGE_BASE_DIR_NAME}"
+        )
+    blobs = _merge_base_blobs(source_repo_root, merge_base.commit, sorted(authorized))
+    if not blobs:
+        return
+    merge_base_root.mkdir()
+    for source_rel, blob_sha in blobs:
+        project_rel = authorized[source_rel]
+        dest = merge_base_root / project_rel
+        make_directories(dest.parent)
+        if dest.exists():
+            raise ValueError(f"merge-base file collision: {project_rel}")
+        content = _run_git(["cat-file", "blob", blob_sha], source_repo_root, text=False)
+        assert isinstance(content, bytes)
+        dest.write_bytes(content)
+        dest.chmod(0o444)
+    _exclude_snapshot_path(snapshot_root, isolation.relative_cwd / MERGE_BASE_DIR_NAME)
+
+
+def _prepare_snapshot_workspace(
+    isolation: _SnapshotIsolation, merge_base: MergeBaseSnapshot | None
+) -> None:
+    """Populate, isolate, initialize Git, and optionally add read-only merge-base copies."""
+    snapshot = isolation.snapshot
+    _populate_snapshot(snapshot.real_root, snapshot.snapshot_root)
+    if isolation.category is not None:
+        assert isolation.category_files is not None
+        hide_opposite_sources(
+            snapshot,
+            isolation.category,
+            category_files=isolation.category_files,
+            scope=isolation.scope,
+            excluded_roots=isolation.excluded_roots,
+            cwd=snapshot.snapshot_root / isolation.relative_cwd,
+        )
+    initialize_snapshot_git(snapshot.snapshot_root)
+    if merge_base is not None:
+        _materialize_merge_base(merge_base, isolation)
 
 
 @contextmanager
@@ -182,8 +332,8 @@ def isolated_agent_workspace(
     category: str | None = None,
     *,
     scope: tuple[str, ...] = (),
-    shared_files: tuple[str, ...] = (),
     excluded_roots: tuple[Path, ...] = (),
+    merge_base: MergeBaseSnapshot | None = None,
 ) -> Iterator[tuple[AgentCallParams, WorkspaceSnapshot | None]]:
     """Point a read-only agent call at a category-isolated disposable copy."""
     if access == "read_write":
@@ -204,19 +354,17 @@ def isolated_agent_workspace(
         snapshot_root = owned.resolve() / "workspace"
         snapshot_root.mkdir()
         snapshot = WorkspaceSnapshot(real_root, snapshot_root)
-        _populate_snapshot(real_root, snapshot.snapshot_root)
-        if category is not None:
-            assert category_files is not None
-            hide_opposite_sources(
-                snapshot,
-                category,
+        _prepare_snapshot_workspace(
+            _SnapshotIsolation(
+                snapshot=snapshot,
+                relative_cwd=relative_cwd,
+                category=category,
                 category_files=category_files,
                 scope=scope,
-                shared_files=tuple((relative_cwd / name).as_posix() for name in shared_files),
                 excluded_roots=excluded_roots,
-                cwd=snapshot.snapshot_root / relative_cwd,
-            )
-        _initialize_snapshot_git(snapshot.snapshot_root)
+            ),
+            merge_base,
+        )
         old = str(real_root)
         new = str(snapshot.snapshot_root)
         isolated = replace(

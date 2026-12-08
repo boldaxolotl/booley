@@ -1,7 +1,7 @@
 """OpenROAD reuse in physical synth (#2473), driven through the real configure half.
 
-The boundary is faked: it emulates the Makefile's ``yosys`` and ``openroad``
-stages and counts OpenROAD invocations, so OpenROAD never runs. Everything
+The boundary is faked: it emulates the ``sv2v``, ``yosys`` and ``openroad``
+stage commands and counts OpenROAD invocations, so OpenROAD never runs. Everything
 else (Target resolution layout, configure, key, slot, interpretation,
 reporting) is the production code.
 """
@@ -17,6 +17,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
@@ -25,13 +26,20 @@ import booley
 from booley.core.build_paths import work_root_for
 from booley.flows.base import SubprocessResult
 from booley.flows.builtin_cli import parse_request
+from booley.flows.reservation_phases import ReservationShrinker
+from booley.flows.synth import openroad_reuse
+from booley.flows.synth.backends import pipeline
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.fusesoc import fusesoc_registry
 from booley.mcp.base import EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
-from booley.mcp.server import _params_to_argv
 from booley.targets.catalog import TargetCatalog
+from booley.targets.domain import TargetHandle
+from tests.canned_process_support import canned_command
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
+
+if TYPE_CHECKING:
+    from booley.flows.base import ChildIo
 
 pytestmark = pytest.mark.skipif(
     sys.platform != "linux", reason="OpenROAD reuse runs inside the Linux Sandbox; needs ELF/ldd"
@@ -69,13 +77,25 @@ class Bench:
     sdc: str = SDC
     netlist: str = NETLIST
     argv: list[str] = field(default_factory=list)
+    #: Every boundary command, in order, with its timeout and child I/O.
+    commands: list[list[str]] = field(default_factory=list)
+    timeouts: list[int] = field(default_factory=list)
+    children: list[ChildIo] = field(default_factory=list)
     openroad_calls: int = 0
-    #: Read the SDC in place in the Project, as projection mode (ignore_native_cores) does.
+    #: Read the SDC in place in the Project, as an SDC the export leaves in place does.
     sdc_in_place: bool = False
-    #: Runs after the Yosys stage's file writes when set.
-    on_yosys: Callable[[], None] | None = None
+    #: Runs after the sv2v stage's file writes when set.
+    on_sv2v: Callable[[], None] | None = None
+    #: Runs after the Yosys stage's file writes when set; may return a result.
+    on_yosys: Callable[[], SubprocessResult | None] | None = None
     #: Runs in place of the OpenROAD stage's file writes when set; may return a result.
     on_openroad: Callable[[Path], SubprocessResult | None] | None = None
+    #: Send each stage's result through a real child process and the measured run,
+    #: which writes the resource history record (the flow under run is in ``flow``).
+    measured: bool = False
+    flow: AsicSynthesizeFlow | None = None
+    #: The frontend the resolved Target runs; the planning catalog does not see it.
+    frontend: str = "sv2v"
 
     @property
     def lib(self) -> Path:
@@ -91,8 +111,9 @@ class Bench:
     def _build_root(self, target: str) -> Path:
         return work_root_for(self.root, "synth", target) / "dut_0" / "syn"
 
-    def resolve(self, target: str = TARGET, **_kwargs) -> fusesoc_registry.ResolvedTarget:
+    def resolve(self, handle: TargetHandle, **_kwargs) -> fusesoc_registry.ResolvedTarget:
         """Stage sources and SDC under the Target work root, as FuseSoC export does."""
+        target = handle.selector
         build_root = self._build_root(target)
         (build_root / "src").mkdir(parents=True, exist_ok=True)
         (build_root / "src" / "dut.sv").write_text("module dut(input clk); endmodule\n")
@@ -108,7 +129,7 @@ class Bench:
             vlnv="::dut:0",
             toplevel="dut",
             eda_tool="yosys",
-            flow_options={"tool": "yosys", "synth_mode": mode},
+            flow_options={"tool": "yosys", "synth_mode": mode, "frontend": self.frontend},
             files=(
                 fusesoc_registry.ResolvedFile(name="src/dut.sv", file_type="systemVerilogSource"),
                 fusesoc_registry.ResolvedFile(name=sdc, file_type="SDC"),
@@ -118,36 +139,46 @@ class Bench:
             edam_path=build_root / "dut_0.eda.yml",
         )
 
-    def boundary(self, cmd: list[str], **_kwargs) -> SubprocessResult:
-        """Emulate ``make -C <dir> [yosys|openroad]``; a bare make runs both stages."""
+    def boundary(self, cmd: list[str], *, timeout: int, child: ChildIo) -> SubprocessResult:
+        """Emulate a stage command, as a real measured process when ``measured``."""
+        self.commands.append(cmd)
+        self.timeouts.append(timeout)
+        self.children.append(child)
+        result = self._emulate(cmd[0], child.directory)
+        if not self.measured or self.flow is None or result.returncode == -1:
+            return result  # -1: the command never started, as the real run returns it
+        real = self.flow._execute(canned_command(result))
+        real.dispatched_unix = result.dispatched_unix  # the stale guard sees the bench's files
+        return real
+
+    def _emulate(self, tool: str, build: Path) -> SubprocessResult:
+        """Write what *tool* leaves in the build dir."""
         # Stamped before writing: the stale guard stays active while the coarse
         # file clock cannot make this call's own writes look stale.
         dispatched = time.time() - 1
-        build = self.root / cmd[2]
-        stage = cmd[3] if len(cmd) > 3 else "all"
-        stdout = ""
-        if stage in {"yosys", "all"}:
+        result = None
+        if tool == "sv2v":
+            (build / "sv2v.log").write_text("")
+            (build / "sv2v_converted.v").write_text("module dut(input clk); endmodule\n")
+            if self.on_sv2v:
+                self.on_sv2v()
+        elif tool == "yosys":
             for name, text in {
-                "sv2v.log": "",
-                "sv2v_converted.v": "module dut(input clk); endmodule\n",
                 "yosys.log": "Chip area for top module '\\dut': 6400.0\nNumber of cells: 100\n",
                 "stat_dut.txt": "Number of cells: 100\n",
+                "premap_check_dut.txt": "Found and reported 0 problems.\n",
                 "check_dut.txt": "Found and reported 0 problems.\n",
                 "synth_dut.v": self.netlist,
                 "sta_dut.v": self.netlist,
             }.items():
                 (build / name).write_text(text)
-            stdout += "BOOLEY_STAGE: sv2v\nBOOLEY_STAGE: yosys\n"
-            if self.on_yosys:
-                self.on_yosys()
-        if stage in {"openroad", "all"}:
+            result = self.on_yosys() if self.on_yosys else None
+        else:
             self.openroad_calls += 1
             result = self.on_openroad(build) if self.on_openroad else self._openroad(build)
-            if result is not None:
-                result.dispatched_unix = dispatched
-                return result
-            stdout += "BOOLEY_STAGE: sta\n"
-        return SubprocessResult(returncode=0, stdout=stdout, dispatched_unix=dispatched)
+        result = result or SubprocessResult(returncode=0)
+        result.dispatched_unix = dispatched
+        return result
 
     def _openroad(self, build: Path) -> SubprocessResult | None:
         timing = build / "reports" / "timing"
@@ -157,7 +188,7 @@ class Bench:
         slack = 2.0 + self.openroad_calls / 1000
         (build / "openroad.log").write_text(
             f"STA_WORST_SLACK_NS: {slack:.6f}\n"
-            f"STA_PERCLOCK: name=clk period_ns=4.000000 wns_ns={slack:.6f} whs_ns=0.1\n"
+            f"STA_PERCLOCK: name=clk period_ns=4.000000 wns_ns={slack:.6f} whs_ns=0.1 setup_same_clock=1\n"
             "Design area 7000 u^2 50% utilization.\n"
         )
         (build / "openroad_dut.v").write_text(self.netlist)
@@ -167,7 +198,7 @@ class Bench:
 
     def run(self, *argv: str, target: str = TARGET) -> tuple[object, dict]:
         """One fresh ``booley flow synth`` invocation; returns (outcome, Target report)."""
-        flow = AsicSynthesizeFlow()
+        flow = self.flow = AsicSynthesizeFlow()
         flow.parse_args(
             [
                 "--target",
@@ -180,7 +211,9 @@ class Bench:
                 *argv,
             ]
         )
-        flow.read_state()
+        # `_execute_boundary` is the faked Sandbox boundary (no OpenROAD on test
+        # hosts). `_run` rather than `execute_cli`: the CLI's Job admission sets the
+        # host's thread share, which the thread-share test below must control.
         with patch.object(flow, "_execute_boundary", side_effect=self.boundary):
             outcome = flow._run()
         report = json.loads((self.root / "reports" / f"synth_{target}.json").read_text())
@@ -220,10 +253,19 @@ def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bench:
         Path(shutil.which("true") or "/bin/true").resolve(), tmp_path / "bin" / "openroad"
     )
     (tmp_path / "bin" / "openroad").chmod(0o755)
+    for name in ("sv2v", "yosys"):  # found on PATH, never run
+        (tmp_path / "bin" / name).write_text("#!/bin/sh\n")
+        (tmp_path / "bin" / name).chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
     monkeypatch.setenv("PRJ_LIB_DIR", str(bench.lib))
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.setenv("BOOLEY_IMAGE_BUILT_AT", "2026-11-01T00:00:00Z")
+    monkeypatch.delenv("BOOLEY_IMAGE_BUILT_AT", raising=False)
+    for name, value in _IMAGE_VALUES.items():
+        monkeypatch.setenv(name, value)
+    (tmp_path / "dpkg-status").write_text("Package: base\n")
+    monkeypatch.setattr(  # boundary: the Sandbox's package database
+        openroad_reuse, "_DPKG_STATUS", tmp_path / "dpkg-status", raising=False
+    )
     for name in ("BOOLEY_RUN_ID", "LD_PRELOAD", "LD_AUDIT", "RSZ_MT_SLEW_BIAS"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("BOOLEY_STATE_FILE", str(tmp_path / "state.json"))
@@ -234,7 +276,8 @@ def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bench:
             root, selector, flow="generic", eda_tool="yosys", drivable_by=("synth",)
         ),
     )
-    monkeypatch.setattr(fusesoc_registry, "_resolve_target", bench.resolve)
+    # The public handle resolver is the seam where Target resolution is faked.
+    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", bench.resolve)
     return bench
 
 
@@ -243,6 +286,31 @@ def _without_volatile(value: object) -> object:
     if not isinstance(value, dict):
         return value
     return {k: _without_volatile(v) for k, v in value.items() if k not in _VOLATILE_REPORT_KEYS}
+
+
+def test_openroad_gets_the_job_thread_share_without_changing_the_reuse_key(bench: Bench) -> None:
+    from booley.flows.memory_admission import fixed_job_threads
+
+    plain = ["openroad", "-no_init", "-exit", "run_openroad.tcl"]
+    bench.run_fresh()
+    assert [cmd[0] for cmd in bench.commands] == ["sv2v", "yosys", "openroad"]
+    assert bench.commands[1:] == [["yosys", "-s", "synth.ys"], plain]
+    build = work_root_for(bench.root, "synth", TARGET) / "synth"
+    assert [(c.directory, c.log) for c in bench.children] == [
+        (build, build / f"{tool}.log") for tool in ("sv2v", "yosys", "openroad")
+    ]
+    # Only Yosys runs under its own short TMPDIR.
+    assert [sorted(c.env) for c in bench.children] == [[], ["TMPDIR"], []]
+    assert bench.timeouts[0] > max(bench.timeouts[1:])  # the stages share one budget
+
+    bench.commands.clear()
+    with fixed_job_threads(2):
+        bench.run_fresh("--no-cache")
+    assert bench.commands[2] == ["openroad", "-threads", "2", *plain[1:]]
+
+    # The slot stored at 2 threads (and the none before) matches at 8: same key.
+    with fixed_job_threads(8):
+        bench.run_hit()
 
 
 def test_unchanged_rerun_reuses_openroad_with_producer_label(bench: Bench) -> None:
@@ -257,6 +325,14 @@ def test_unchanged_rerun_reuses_openroad_with_producer_label(bench: Bench) -> No
     assert f"REUSED -- OpenROAD results reused from run {producer}" in outcome.report_text
     run_log = work_root_for(bench.root, "synth", TARGET) / "run.log"
     assert f"BOOLEY_OPENROAD_REUSED: run_id={producer}" in run_log.read_text()
+
+
+_IMAGE_VALUES = {
+    "BOOLEY_PAYLOAD_FINGERPRINT": "payload-1",
+    "BOOLEY_VERSION": "1.0.0",
+    "BOOLEY_SOURCE_REVISION": "abc123",
+    "BOOLEY_SANDBOX_FLAVOR": "full",
+}
 
 
 def _append(path: Path, text: str) -> None:
@@ -274,9 +350,16 @@ _KEYED_CHANGES: dict[str, Callable[[Bench, pytest.MonkeyPatch], None]] = {
     "wire_rc": lambda b, _: _append(b.lib / "nangate45/Nangate45.rc", "# changed\n"),
     "sdc_content": lambda b, _: setattr(b, "sdc", SDC.replace("4.0", "5.0")),
     "openroad_binary": lambda b, _: _append_bytes(b.root / "bin" / "openroad", b"\0"),
-    "image_identity": lambda _, mp: mp.setenv("BOOLEY_IMAGE_BUILT_AT", "2026-11-02T00:00:00Z"),
+    "package_inventory": lambda b, _: _append(b.root / "dpkg-status", "Package: extra\n"),
+    "payload_fingerprint": lambda _, mp: mp.setenv("BOOLEY_PAYLOAD_FINGERPRINT", "payload-2"),
+    "image_version": lambda _, mp: mp.setenv("BOOLEY_VERSION", "1.0.1"),
+    "revision": lambda _, mp: mp.setenv("BOOLEY_SOURCE_REVISION", "def456"),
+    "flavor": lambda _, mp: mp.setenv("BOOLEY_SANDBOX_FLAVOR", "slim"),
     "booley_version": lambda _, mp: mp.setattr(booley, "__version__", "0.0.0+changed"),
     "environment": lambda _, mp: mp.setenv("RSZ_MT_SLEW_BIAS", "1"),
+    "invocation": lambda _, mp: mp.setattr(  # the command is a constant: no input changes it
+        pipeline, "OPENROAD_ARGV", (*pipeline.OPENROAD_ARGV, "-no_splash")
+    ),
 }
 
 
@@ -295,6 +378,45 @@ def test_changing_one_keyed_input_misses(
 
     bench.run_fresh()
     bench.run_hit()
+
+
+def test_make_environment_is_not_keyed(bench: Bench, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No make runs between Booley and OpenROAD, so its variables reach no result."""
+    bench.run_fresh()
+    for name in ("MAKEFLAGS", "MAKEFILES", "GNUMAKEFLAGS", "MFLAGS"):
+        monkeypatch.setenv(name, "-j4")
+    bench.run_hit()
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("BOOLEY_CONTAINER", None),
+        ("BOOLEY_PAYLOAD_FINGERPRINT", ""),
+        ("BOOLEY_PAYLOAD_FINGERPRINT", "unknown"),
+        ("BOOLEY_VERSION", ""),
+        ("BOOLEY_VERSION", "unknown"),
+    ],
+    ids=[
+        "outside_sandbox",
+        "payload_empty",
+        "payload_unknown",
+        "version_empty",
+        "version_unknown",
+    ],
+)
+def test_unidentifiable_sandbox_never_reuses(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch, name: str, value: str | None
+) -> None:
+    monkeypatch.setenv("BOOLEY_IMAGE_BUILT_AT", "2026-11-01T00:00:00Z")  # ignored, never trusted
+    if value is None:
+        monkeypatch.delenv(name)
+    else:
+        monkeypatch.setenv(name, value)
+
+    bench.run_fresh()
+    bench.run_fresh()
+    assert not (bench.slot_root / "slot.json").exists()
 
 
 _UNPROVABLE_SDC_LINES = {
@@ -362,7 +484,7 @@ def test_project_sdc_edit_during_openroad_cannot_reach_it(bench: Bench) -> None:
         bench._openroad(build)
 
     bench.on_openroad = edit_project_sdc
-    bench.run("--fresh-openroad")
+    bench.run("--no-cache")
     bench.on_openroad = None
 
     assert (bench.slot_root / "slot.json").exists()  # stored under the bytes OpenROAD read
@@ -375,7 +497,11 @@ def test_sdc_left_in_place_never_reuses(bench: Bench) -> None:
     bench.sdc_in_place = True
     bench.sdc = SDC + "create_clock -period $p clk\n"
     in_place = bench.root / "constraints" / "dut.sdc"
-    bench.on_yosys = lambda: in_place.write_text(SDC)  # plain again before the key is computed
+
+    def plain_again() -> None:  # before the key is computed
+        in_place.write_text(SDC)
+
+    bench.on_yosys = plain_again
 
     bench.run_fresh()
     bench.run_fresh()
@@ -413,9 +539,9 @@ def test_unfinished_openroad_stage_leaves_no_hittable_slot(
     bench.on_openroad = stage
     if stage is _interrupt:
         with pytest.raises(KeyboardInterrupt):
-            bench.run("--fresh-openroad")
+            bench.run("--no-cache")
     else:
-        bench.run("--fresh-openroad")
+        bench.run("--no-cache")
     bench.on_openroad = None
 
     bench.run_fresh()
@@ -453,7 +579,7 @@ def test_input_change_during_openroad_stores_nothing(bench: Bench) -> None:
         bench._openroad(build)
 
     bench.on_openroad = edit_sdc_mid_run
-    bench.run("--fresh-openroad")
+    bench.run("--no-cache")
     bench.on_openroad = None
 
     assert not (bench.slot_root / "slot.json").exists()
@@ -474,11 +600,11 @@ def test_stale_guard_still_rejects_old_openroad_outputs(bench: Bench, case: str)
             destination = build / source.relative_to(old_outputs)
             shutil.copyfile(source, destination)
             os.utime(destination, (100, 100))  # older than this run's dispatch
-        return SubprocessResult(returncode=0, stdout="BOOLEY_STAGE: sta\n")
+        return SubprocessResult(returncode=0)
 
     bench.on_openroad = leave_old_outputs
     if case == "fresh_run":
-        _, report = bench.run("--fresh-openroad")
+        _, report = bench.run("--no-cache")
     else:
         bench.sdc = SDC.replace("4.0", "5.0")
         _, report = bench.run()
@@ -491,20 +617,22 @@ def test_stale_guard_still_rejects_old_openroad_outputs(bench: Bench, case: str)
 
 
 @pytest.mark.parametrize("surface", ["cli", "mcp"])
-def test_fresh_openroad_runs_and_refreshes_slot(bench: Bench, surface: str) -> None:
+def test_no_cache_runs_and_refreshes_slot(bench: Bench, surface: str) -> None:
     _, first = bench.run_fresh()
     bench.run_hit()
     if surface == "cli":
-        argv = ["--target", TARGET, "--fresh-openroad"]
-        assert parse_request(AsicSynthesizeFlow(), argv).fresh_openroad is True
+        argv = ["--target", TARGET, "--no-cache"]
+        assert parse_request(AsicSynthesizeFlow(), argv).no_cache is True
     else:
-        assert (
-            flow_schema(AsicSynthesizeFlow())["properties"]["fresh_openroad"]["type"] == "boolean"
-        )
-        argv = _params_to_argv({"target": TARGET, "fresh_openroad": True})
-    assert "--fresh-openroad" in argv
+        assert flow_schema(AsicSynthesizeFlow())["properties"]["no_cache"]["type"] == "boolean"
+        from booley.mcp._endpoint_dispatch import params_to_argv
 
-    _, refreshed = bench.run_fresh("--fresh-openroad")
+        # `params_to_argv` is the MCP server's argv builder; no public entry
+        # reaches it below the transport.
+        argv = params_to_argv({"target": TARGET, "no_cache": True})
+    assert "--no-cache" in argv
+
+    _, refreshed = bench.run_fresh("--no-cache")
     _, reused = bench.run_hit()
 
     producer = refreshed["run_evidence"]["run_id"]
@@ -523,3 +651,201 @@ def test_logical_mode_creates_no_slot_and_never_reports_reuse(bench: Bench) -> N
     assert not work_root_for(
         bench.root, "synth", LOGICAL_TARGET, variant="openroad_reuse"
     ).exists()
+
+
+# History in MiB; with the estimate margin of 1.25 the phases reserve 2500 / 500 / 125.
+_PHASE_HISTORY = {
+    "core": {"sv2v": 40, "yosys": 800, "openroad": 2000, "synth": 2000},
+    "core2": {"sv2v": 40, "yosys": 400, "openroad": 100, "synth": 600},
+}
+
+
+class _RecordingShrinker(ReservationShrinker):
+    """Records the held reservation after every reported end, and whether core reused OpenROAD yet."""
+
+    def __init__(self, *args: object, run_log: Path, held: Callable[[], float]) -> None:
+        super().__init__(*args)  # type: ignore[arg-type]
+        self._run_log = run_log
+        self._held = held
+        self.ends: list[tuple[str, str, float, bool]] = []
+
+    def phase_ended(self, target: str, phase: str, tests: object = ()) -> None:
+        super().phase_ended(target, phase, tests)  # type: ignore[arg-type]
+        reused = self._run_log.is_file() and "BOOLEY_OPENROAD_REUSED" in self._run_log.read_text()
+        self.ends.append((target, phase, self._held(), reused))
+
+
+def _phase_history(frontend: str) -> list[dict[str, object]]:
+    """``_PHASE_HISTORY`` as records; a slang Target never measured an sv2v phase."""
+    return [
+        {
+            "key": {"target": target, "phase": phase, "flags": [], "test_run": ""},
+            "peak_memory_mb": peak,
+            "wall_s": 1.0,
+        }
+        for target, phases in _PHASE_HISTORY.items()
+        for phase, peak in phases.items()
+        if (frontend, phase) != ("slang", "sv2v")
+    ]
+
+
+# "slang" plans sv2v but runs without it, as a --baseline Job may: until core2's Yosys ends,
+# the skipped phase holds the whole command's estimate (750). Its first command of each
+# Target is the read_slang check.
+@pytest.mark.parametrize(
+    ("scenario", "first", "core2_start"),
+    [("reuse", "sv2v", 500.0), ("yosys_fails", "sv2v", 500.0), ("slang", "yosys", 750.0)],
+    ids=["reuse", "yosys_fails", "slang"],
+)
+def test_reservation_follows_the_synthesis_phases(
+    bench: Bench, scenario: str, first: str, core2_start: float
+) -> None:
+    """A synthesis Job holds each tool's estimate and drops it as the tool, or its Target, ends."""
+    from booley.flows import reservation_phases
+    from booley.flows.memory_admission import plan_memory_claim
+    from booley.runtime import job_slots
+    from tests.test_job_slots import FakeWorld, make_store, spawn
+
+    bench.frontend = "slang" if scenario == "slang" else "sv2v"
+    bench.run_fresh()  # core's OpenROAD slot now matches a rerun
+    flow = AsicSynthesizeFlow()
+    flow.parse_args(
+        [
+            "--target",
+            f"{TARGET},core2",
+            "--work-dir",
+            str(bench.root),
+            "--report-dir",
+            str(bench.root / "r"),
+        ]
+    )
+    requests = flow.memory_job_requests(
+        tuple(TargetCatalog.build(bench.root).select(t) for t in (TARGET, "core2"))
+    )
+    plan = plan_memory_claim(requests, _phase_history(bench.frontend), 10_000.0, None)
+    assert plan.claim.reservation_mb == 2500.0
+
+    world = FakeWorld()
+    store = make_store(bench.root / "slots", world)
+    spawn(world, 101)
+    token = store.submit(job_slots.CLASS_MEMORY, pid=101, memory=plan.claim)
+    assert store.refresh(token).state == job_slots.HOLDING
+
+    def held() -> float:
+        (mine,) = (t for t in store.observe(job_slots.CLASS_MEMORY)[0] if t.pid == token.pid)
+        assert mine.memory is not None
+        assert mine.memory.reservation_mb is not None
+        return mine.memory.reservation_mb
+
+    shrinker = _RecordingShrinker(
+        reservation_phases.PhasePlan(plan.phases, plan.claim.reservation_mb),
+        store,
+        token,
+        run_log=work_root_for(bench.root, "synth", TARGET) / "run.log",
+        held=held,
+    )
+    #: The reservation and the phases ended as each command starts.
+    dispatched: list[tuple[float, list[str]]] = []
+
+    def boundary(cmd: list[str], **kwargs: Any) -> SubprocessResult:
+        dispatched.append((held(), [end[1] for end in shrinker.ends]))
+        return bench.boundary(cmd, **kwargs)
+
+    yosys_runs: list[None] = []
+
+    def fail_core_yosys() -> SubprocessResult | None:
+        yosys_runs.append(None)
+        if len(yosys_runs) == 1:  # core runs first
+            return SubprocessResult(returncode=1)
+        return None
+
+    if scenario == "yosys_fails":
+        bench.on_yosys = fail_core_yosys
+    with (
+        reservation_phases.shrinking(shrinker),
+        patch.object(flow, "_execute_boundary", side_effect=boundary),
+    ):
+        flow._run()
+
+    # core's two commands, then (core's OpenROAD ended at the reuse, or never ran) core2's three.
+    assert [held for held, _ in dispatched] == [2500.0, 2500.0, core2_start, core2_start, 125.0]
+    assert [cmd[0] for cmd in bench.commands[3:]] == [first, "yosys", first, "yosys", "openroad"]
+    # A run sv2v leaves the reservation before Yosys runs.
+    assert ("sv2v" in dispatched[1][1]) == (first == "sv2v")
+    if scenario == "reuse":
+        # The OpenROAD phase ends at the reuse, before the restored results are interpreted.
+        reuse_end = next(e for e in shrinker.ends if e[:2] == (TARGET, "openroad"))
+        assert reuse_end[2:] == (500.0, False)
+
+
+def _edit_stage_files(bench: Bench, **files: str | None) -> None:
+    """Append each text to a stage file; a ``None`` text removes the file.
+
+    ``sv2v_converted.v`` is edited as sv2v ends, every other file as Yosys ends.
+    """
+
+    def write() -> None:
+        for name, text in files.items():
+            path = bench.children[-1].directory / name
+            if text is None:
+                path.unlink()
+                continue
+            with path.open("a", encoding="utf-8") as out:
+                out.write(text)
+
+    if "sv2v_converted.v" in files:
+        bench.on_sv2v = write
+    else:
+        bench.on_yosys = write
+
+
+_CONFLICTING_DRIVERS = (
+    "Warning: multiple conflicting drivers for dut.sig:\n"
+    "    port Q[0] of cell $procdff$1 ($dff)\n"
+    "Found and reported 1 problem.\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("target", "files", "openroad_exit", "outcomes"),
+    [
+        (LOGICAL_TARGET, {"yosys.log": "ERROR: boom\n"}, 0, ["exit_zero", "exit_nonzero"]),
+        (TARGET, {"yosys.log": "ERROR: boom\n"}, None, ["exit_zero", "exit_nonzero", "exit_zero"]),
+        (
+            TARGET,
+            {"check_dut.txt": _CONFLICTING_DRIVERS},
+            None,
+            ["exit_zero", "exit_nonzero", "exit_zero"],
+        ),
+        (TARGET, {"sv2v_converted.v": None}, None, ["exit_nonzero"]),
+        (TARGET, {}, -1, ["exit_zero", "exit_zero"]),
+        (TARGET, {}, 1, ["exit_zero", "exit_zero", "exit_nonzero"]),
+    ],
+    ids=[
+        "logical",
+        "physical-yosys-log",
+        "physical-structural",
+        "physical-sv2v-output-missing",
+        "physical-openroad-not-started",
+        "physical-openroad-fails",
+    ],
+)
+def test_synth_record_outcome_follows_the_failing_stage(
+    bench: Bench,
+    tmp_path: Path,
+    target: str,
+    files: dict[str, str | None],
+    openroad_exit: int | None,
+    outcomes: list[str],
+) -> None:
+    from booley.runtime import resource_history
+
+    bench.measured = True
+    _edit_stage_files(bench, **files)
+    if openroad_exit is not None:  # -1: it never starts
+        bench.on_openroad = lambda _build: SubprocessResult(returncode=openroad_exit)
+
+    bench.run(target=target)
+
+    records = resource_history.load_records(tmp_path)
+    assert [r["outcome"] for r in records if r["key"]["phase"] == "synth"] == outcomes

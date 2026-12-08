@@ -18,22 +18,11 @@ RUN_LOG_PROGRESS_INTERVAL_S = 5.0
 TraceFileSnapshot = dict[Path, tuple[int, int, int]]
 ChildCpuSnapshot = tuple[float, float]
 RunTerminationKind = Literal[
-    "completed",
-    "timeout",
-    "disk_budget",
-    "fatal_init",
-    "sim_time_stall",
-    "trace_stall",
+    "completed", "timeout", "disk_budget", "fatal_init", "sim_time_stall", "trace_stall"
 ]
 RunFailureKind = Literal["", "timeout", "infrastructure", "missing_input"]
 SimulationFailureKind = Literal[
-    "",
-    "design",
-    "infrastructure",
-    "timeout",
-    "inconclusive",
-    "artifact",
-    "missing_input",
+    "", "design", "infrastructure", "timeout", "inconclusive", "artifact", "missing_input"
 ]
 
 _TERMINATION_FAILURE_KINDS: dict[RunTerminationKind, frozenset[SimulationFailureKind]] = {
@@ -89,10 +78,7 @@ def child_cpu_snapshot() -> ChildCpuSnapshot | None:
     return float(usage.ru_utime), float(usage.ru_stime)
 
 
-def child_cpu_marker(
-    started: ChildCpuSnapshot | None,
-    finished: ChildCpuSnapshot | None,
-) -> str:
+def child_cpu_marker(started: ChildCpuSnapshot | None, finished: ChildCpuSnapshot | None) -> str:
     """Format the stable simulator CPU marker for one supervised child run."""
     if started is None or finished is None:
         return ""
@@ -144,17 +130,17 @@ class RunLogProgress:
         if self._last_line_at - self._last_flush < RUN_LOG_PROGRESS_INTERVAL_S:
             return
         self._last_flush = self._last_line_at
-        self._write(lines)
+        self._write(self._work_dir, lines)
 
     def final_flush(self, lines: deque[str]) -> None:
         """Persist the final live tail before the completed log replaces it."""
         if self._work_dir is not None:
-            self._write(lines)
+            self._write(self._work_dir, lines)
 
-    def _write(self, lines: deque[str]) -> None:
+    def _write(self, work_dir: Path, lines: deque[str]) -> None:
         with contextlib.suppress(OSError):
             write_run_log_progress(
-                self._work_dir,
+                work_dir,
                 "".join(lines),
                 elapsed_s=time.monotonic() - self._started,
                 line_count=len(lines),
@@ -211,6 +197,8 @@ class TraceSelection:
     path: Path | None
     # Fresh declared stores when more than one exists and Booley owns none.
     ambiguous: tuple[Path, ...] = ()
+    # A declared [flows.sim].trace_files entry supplied `path`.
+    declared: bool = False
 
 
 def ambiguous_trace_reason(stores: tuple[Path, ...]) -> str:
@@ -253,8 +241,9 @@ class CurrentRunTraces:
     ) -> CurrentRunTraces:
         """Clear Booley-owned outputs, snapshot declared files in every root, then stream.
 
-        With *stream_from* (the run directory) eligible declared VCDs become
-        pipes, started after the snapshot so freshness evidence is unchanged.
+        With *stream_from* (an owned run directory), eligible declared VCDs
+        become pipes, started after the snapshot so freshness evidence is
+        unchanged.
         """
         session.reset_for_run(raw_trace_paths)
         before: TraceFileSnapshot = {}
@@ -302,14 +291,16 @@ class CurrentRunTraces:
                 if match in streamed:
                     # Publish as the session's own trace.fst, like a post-run
                     # conversion, so `bwave register/gui SIM_DIR` finds it.
-                    return TraceSelection(self.session.publish_bwave(match) or match)
-                return TraceSelection(match)
+                    return TraceSelection(
+                        self.session.publish_bwave(match, move=True) or match, declared=True
+                    )
+                return TraceSelection(match, declared=True)
             self.session.postprocess(match)
             # Owned-only lookup: the converted store, or the VCD that
             # postprocess retained when conversion failed.
             converted = self.session.find()
             if converted is not None:
-                return TraceSelection(converted)
+                return TraceSelection(converted, declared=True)
         return TraceSelection(None)
 
     def _fresh_declared(self) -> list[Path]:

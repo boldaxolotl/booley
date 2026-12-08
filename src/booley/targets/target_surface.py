@@ -9,7 +9,7 @@ Vocabulary (docs/GLOSSARY.md): a **Target** is a named FuseSoC ``.core`` build
 target, identified by ``(VLNV, name)`` (ADR 0030). "Doctor" means the Target
 selects a smoke Flow in ``flow_options.booley.doctor``; "drivable" means the
 Booley Flow *could* run it (Flow/EDA-tool compatibility), selected or not. Health auditing
-(legacy upstream FuseSoC ``tools:`` authoring, missing ``tags:[tb]``, …) stays in doctor —
+(missing ``tags:[tb]``, …) stays in doctor —
 this module only describes, it never judges.
 """
 
@@ -20,11 +20,11 @@ import subprocess
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import NotRequired, TypedDict, cast
 
+from booley.core.boundary import as_str_list
 from booley.core.build_paths import work_root_for
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.core_projection import lexical_stealth_path
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TARGET_AWARE_FLOWS, TargetHandle
 
@@ -48,19 +48,45 @@ class CoreGroup:
 
 
 @dataclass(frozen=True)
+class SynthTools:
+    """What the Synthesis Flow runs for one Target's declared options."""
+
+    synth_mode: str
+    frontend: str
+    eda_tools: tuple[str, ...]
+    """EDA programs in run order, e.g. ``("sv2v", "yosys", "openroad")``."""
+
+
+SynthToolsResolver = Callable[[Mapping[str, object], str], SynthTools]
+"""Resolve ``(flow_options, target selector)`` to :class:`SynthTools`; raises
+:class:`ValueError` for invalid options. The Synthesis Flow owns the rules and
+``booley.targets`` may not import it, so the composition layer passes it in."""
+
+
+@dataclass(frozen=True)
 class TargetSurface:
     """The whole surface: per-core groups plus non-fatal observations."""
 
     groups: tuple[CoreGroup, ...]
     warnings: tuple[str, ...]
     """Non-fatal observations produced while building the surface."""
+    flow_options: Mapping[str, Mapping[str, object]]
+    """Declared ``flow_options`` per ``TargetHandle.identity``."""
 
     def entries(self) -> Iterator[TargetHandle]:
         for group in self.groups:
             yield from group.entries
 
 
-class TargetRow(TypedDict):
+class _SynthFields(TypedDict):
+    """Synthesis-Flow facts a Target row and a Target detail both carry."""
+
+    synth_mode: str | None
+    frontend: str | None
+    eda_tools: list[str] | None
+
+
+class TargetRow(_SynthFields):
     """JSON row for one listed Target."""
 
     name: str
@@ -103,7 +129,7 @@ class ResolvedDetail(TypedDict):
     build_root: str
 
 
-class TargetDetailPayload(TypedDict):
+class TargetDetailPayload(_SynthFields):
     """JSON payload for one selected Target."""
 
     name: str
@@ -140,14 +166,14 @@ def _surface_from_catalog(catalog: TargetCatalog) -> TargetSurface:
         )
         for (vlnv, core_file), entries in sorted(grouped.items(), key=lambda kv: kv[0])
     )
-    return TargetSurface(groups=groups, warnings=())
+    flow_options = {
+        entry.identity: catalog.declared_flow_options(entry) for entry in catalog.list()
+    }
+    return TargetSurface(groups=groups, warnings=(), flow_options=flow_options)
 
 
 def filter_surface(
-    surface: TargetSurface,
-    *,
-    for_flow: str | None = None,
-    glob: str | None = None,
+    surface: TargetSurface, *, for_flow: str | None = None, glob: str | None = None
 ) -> TargetSurface:
     """Narrow *surface* to Targets *for_flow* could drive and/or a name glob.
 
@@ -166,11 +192,7 @@ def filter_surface(
         if for_flow is not None and for_flow not in entry.drivable_by:
             return False
         if glob is not None:
-            candidates = (
-                entry.name,
-                entry.selector,
-                f"{_vlnv_identity(entry.vlnv)}#{entry.name}",
-            )
+            candidates = (entry.name, entry.selector, f"{_vlnv_identity(entry.vlnv)}#{entry.name}")
             if not any(fnmatch.fnmatchcase(c, glob) for c in candidates):
                 return False
         return True
@@ -185,7 +207,9 @@ def filter_surface(
         kept = tuple(e for e in group.entries if keep(e))
         if kept:
             groups.append(replace(group, entries=kept))
-    return TargetSurface(groups=tuple(groups), warnings=surface.warnings)
+    return TargetSurface(
+        groups=tuple(groups), warnings=surface.warnings, flow_options=surface.flow_options
+    )
 
 
 def _vlnv_identity(vlnv: str) -> str:
@@ -197,7 +221,7 @@ def _vlnv_identity(vlnv: str) -> str:
 def _rel_to(path: Path, root: Path) -> str:
     """Project-relative POSIX display path (absolute when outside *root*)."""
     try:
-        return lexical_stealth_path(root, path).relative_to(root).as_posix()
+        return path.relative_to(root).as_posix()
     except ValueError:
         return str(path)
 
@@ -207,31 +231,93 @@ def _rel_to(path: Path, root: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
-def surface_payload(surface: TargetSurface, project_root: Path | str) -> SurfacePayload:
+def _synth_fields(
+    entry: TargetHandle,
+    flow_options: Mapping[str, object],
+    synth_tools: SynthToolsResolver,
+    warnings: list[str],
+) -> _SynthFields:
+    """Synth mode, frontend and EDA tools for *entry*; invalid options add a warning."""
+    none: _SynthFields = {"synth_mode": None, "frontend": None, "eda_tools": None}
+    if "synth" in entry.drivable_by:
+        try:
+            tools = synth_tools(flow_options, entry.selector)
+        except ValueError as exc:
+            warnings.append(str(exc))
+            return none
+        return {
+            "synth_mode": tools.synth_mode,
+            "frontend": tools.frontend,
+            "eda_tools": list(tools.eda_tools),
+        }
+    declared = flow_options.get("frontends")
+    if entry.flow and "fpga" not in entry.drivable_by and declared:
+        # Edalize flow API: each frontend runs before the declared tool.
+        frontends = as_str_list(
+            list(cast(tuple[object, ...], declared)) if isinstance(declared, tuple) else declared
+        )
+        none["eda_tools"] = [*frontends, *([entry.eda_tool] if entry.eda_tool else [])]
+    return none
+
+
+def surface_payload(
+    surface: TargetSurface, project_root: Path | str, *, synth_tools: SynthToolsResolver
+) -> SurfacePayload:
     """JSON-ready view of a (possibly filtered) surface."""
     root = Path(project_root)
+    warnings = list(surface.warnings)
+    cores: list[CoreRow] = []
+    for group in surface.groups:
+        targets: list[TargetRow] = []
+        for e in group.entries:
+            targets.append(
+                {
+                    "name": e.name,
+                    "selector": e.selector,
+                    "flow": e.flow,
+                    "eda_tool": e.eda_tool,
+                    "cocotb_module": e.cocotb_module,
+                    "toplevel": e.declared_toplevel or None,
+                    "doctor_flows": list(e.doctor_flows),
+                    "drivable_by": list(e.drivable_by),
+                    **_synth_fields(
+                        e, surface.flow_options.get(e.identity, {}), synth_tools, warnings
+                    ),
+                }
+            )
+        cores.append(
+            {"vlnv": group.vlnv, "core_file": _rel_to(group.core_file, root), "targets": targets}
+        )
+    return {"cores": cores, "warnings": warnings}
+
+
+def _resolved_error(
+    catalog: TargetCatalog, handle: TargetHandle, exc: fusesoc_registry.FuseSocError
+) -> str:
+    """First line of a resolution failure, plus the hint the first line would drop."""
+    message = str(exc).strip()
+    first_line = message.splitlines()[0] if message else type(exc).__name__
+    try:
+        missing = catalog.unprovided_dependencies(handle)
+    except fusesoc_registry.FuseSocError:  # catalog drifted mid-failure: keep the original line
+        return first_line
+    if missing:
+        return f"{first_line} {fusesoc_registry.unprovided_dependency_hint(missing)}"
+    return first_line
+
+
+def _resolved_detail(resolved: fusesoc_registry.ResolvedTarget, root: Path) -> ResolvedDetail:
     return {
-        "cores": [
-            {
-                "vlnv": group.vlnv,
-                "core_file": _rel_to(group.core_file, root),
-                "targets": [
-                    {
-                        "name": e.name,
-                        "selector": e.selector,
-                        "flow": e.flow,
-                        "eda_tool": e.eda_tool,
-                        "cocotb_module": e.cocotb_module,
-                        "toplevel": e.declared_toplevel or None,
-                        "doctor_flows": list(e.doctor_flows),
-                        "drivable_by": list(e.drivable_by),
-                    }
-                    for e in group.entries
-                ],
-            }
-            for group in surface.groups
-        ],
-        "warnings": list(surface.warnings),
+        "toplevel": resolved.toplevel,
+        "eda_tool": resolved.configured_eda_tool,
+        "cocotb_module": resolved.cocotb_module,
+        "parameters": dict(resolved.parameters),
+        "rtl_hdl_sources": len(resolved.rtl_hdl_source_files),
+        "rtl_include_dirs": len(resolved.rtl_include_dirs),
+        "tb_files": len(resolved.tb_files),
+        "sdc_files": [f.name for f in resolved.sdc_files],
+        "xdc_files": [f.name for f in resolved.xdc_files],
+        "build_root": _rel_to(resolved.build_root, root),
     }
 
 
@@ -240,9 +326,10 @@ def detail_payload(
     token: str,
     *,
     resolve: bool = True,
-    fusesoc_cmd: Sequence[str] = fusesoc_registry.DEFAULT_FUSESOC_CMD,
+    fusesoc_cmd: Sequence[str] | None = None,
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    synth_tools: SynthToolsResolver,
 ) -> TargetDetailPayload:
     """Everything ``booley targets <name>`` shows for one Target.
 
@@ -252,7 +339,7 @@ def detail_payload(
     ambiguous *token*\\ s DO raise (:class:`booley.targets.domain.UnknownTargetError`
     / :class:`booley.targets.domain.AmbiguousTargetError`) — their messages already
     name the candidates. The remaining keyword arguments mirror
-    :func:`fusesoc_registry.resolve_target`.
+    :func:`fusesoc_registry.resolve_target_handle`.
     """
     root = Path(project_root)
     catalog = TargetCatalog.build(root)
@@ -260,6 +347,10 @@ def detail_payload(
     surface = _surface_from_catalog(catalog)
     entry = next(e for e in surface.entries() if e.selector == handle.selector)
     selected = entry
+    warnings = list(surface.warnings)
+    synth_fields = _synth_fields(
+        entry, surface.flow_options.get(entry.identity, {}), synth_tools, warnings
+    )
 
     payload: TargetDetailPayload = {
         "name": selected.name,
@@ -272,34 +363,19 @@ def detail_payload(
         "toplevel": entry.declared_toplevel or None,
         "doctor_flows": list(entry.doctor_flows),
         "drivable_by": list(entry.drivable_by),
-        "warnings": list(surface.warnings),
+        "warnings": warnings,
+        **synth_fields,
     }
     if not resolve:
         return payload
 
-    build_root = work_root_for(root, "targets", selected.name)
+    build_root = work_root_for(root, "targets", handle.selector)
     try:
         resolved = fusesoc_registry.resolve_target_handle(
-            handle,
-            build_root=build_root,
-            fusesoc_cmd=fusesoc_cmd,
-            env=env,
-            runner=runner,
+            handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, env=env, runner=runner
         )
     except fusesoc_registry.FuseSocError as exc:
-        message = str(exc).strip()
-        payload["resolved_error"] = message.splitlines()[0] if message else type(exc).__name__
+        payload["resolved_error"] = _resolved_error(catalog, handle, exc)
     else:
-        payload["resolved"] = {
-            "toplevel": resolved.toplevel,
-            "eda_tool": resolved.configured_eda_tool,
-            "cocotb_module": resolved.cocotb_module,
-            "parameters": dict(resolved.parameters),
-            "rtl_hdl_sources": len(resolved.rtl_hdl_source_files),
-            "rtl_include_dirs": len(resolved.rtl_include_dirs),
-            "tb_files": len(resolved.tb_files),
-            "sdc_files": [f.name for f in resolved.sdc_files],
-            "xdc_files": [f.name for f in resolved.xdc_files],
-            "build_root": _rel_to(resolved.build_root, root),
-        }
+        payload["resolved"] = _resolved_detail(resolved, root)
     return payload

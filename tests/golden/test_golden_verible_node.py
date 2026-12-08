@@ -28,7 +28,7 @@ pytest.importorskip("edalize")
 
 def _load_verible_node():
     """Import the vendored node from booley's data dir (its install target is
-    the sandbox image's ``site-packages/edalize/tools/`` — see Dockerfile)."""
+    the sandbox image's ``site-packages/edalize/tools/`` — see Dockerfile.substrate)."""
     import booley
 
     src = Path(booley.__file__).parent / "data" / "edalize" / "verible.py"
@@ -46,9 +46,7 @@ def _edam(files: list[dict], eda_tool_options: dict | None = None) -> dict:
         # A vlogdefine parameter must be *tolerated* (the lint flow declares
         # the argtype) but never forwarded — verible-verilog-lint lints
         # unpreprocessed sources and has no define flag.
-        "parameters": {
-            "CFG": {"datatype": "bool", "paramtype": "vlogdefine", "default": True},
-        },
+        "parameters": {"CFG": {"datatype": "bool", "paramtype": "vlogdefine", "default": True}},
         "tool_options": {"verible": eda_tool_options or {}},
     }
 
@@ -86,10 +84,7 @@ def test_verible_node_makefile_golden(tmp_path: Path) -> None:
     )
     makefile = tmp_path / "Makefile"
     node.commands.write(str(makefile))
-    assert_matches_golden(
-        "lint/verible_node_makefile.mk",
-        makefile.read_text(encoding="utf-8"),
-    )
+    assert_matches_golden("lint/verible_node_makefile.mk", makefile.read_text(encoding="utf-8"))
 
 
 def test_verible_node_minimal_makefile_golden(tmp_path: Path) -> None:
@@ -99,23 +94,8 @@ def test_verible_node_minimal_makefile_golden(tmp_path: Path) -> None:
     makefile = tmp_path / "Makefile"
     node.commands.write(str(makefile))
     assert_matches_golden(
-        "lint/verible_node_minimal_makefile.mk",
-        makefile.read_text(encoding="utf-8"),
+        "lint/verible_node_minimal_makefile.mk", makefile.read_text(encoding="utf-8")
     )
-
-
-def test_verible_node_never_emits_lint_fatal_or_defines() -> None:
-    """``--lint_fatal`` defaults to TRUE in the binary — it must be disabled
-    explicitly or findings become a hard tool error (QA-7 misread); a
-    forwarded define would imply preprocessing Verible won't do."""
-    node = _setup(_FULL_FILESET)
-    [command] = node.commands.commands
-    argv = [str(tok) for tok in command.commands[0]]
-    assert "--parse_fatal" in argv
-    assert "--lint_fatal=false" in argv
-    assert "--lint_fatal" not in argv
-    assert not any("CFG" in tok for tok in argv)
-    assert not any(tok.startswith(("-D", "+define+")) for tok in argv)
 
 
 def test_verible_node_rejects_multiple_rules_configs() -> None:

@@ -16,8 +16,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import tomlkit
-
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_int, require_list
 from booley.core.egress_modes import EGRESS_MODES
 from booley.core.user_paths import config_dir
@@ -123,6 +121,10 @@ def plan_host_egress(mode: str, path: Path | None = None) -> HostEgressChange:
         return HostEgressChange(resolved, mode, mode, None)
     if resolved.is_symlink():
         raise HostConfigError(resolved, "", "refusing to edit symlinked host config")
+    # Lazy: only this rare edit needs tomlkit, and importing it here keeps it off the
+    # import graph of the Sandbox registrar and MCP server (see booley.runtime.mcp_config).
+    import tomlkit
+
     edited = tomlkit.parse(text)
     if "sandbox" in edited:
         edited["sandbox"]["egress"] = mode  # type: ignore[index]
@@ -147,19 +149,9 @@ def _parse_document(document: object, path: Path) -> SandboxHostPolicy:
     allowlist = _egress_allowlist(section, path, table)
     return SandboxHostPolicy(
         idle_timeout_seconds=_positive_int(
-            section,
-            "idle_timeout_seconds",
-            DEFAULT_IDLE_TIMEOUT_SECONDS,
-            path,
-            table,
+            section, "idle_timeout_seconds", DEFAULT_IDLE_TIMEOUT_SECONDS, path, table
         ),
-        max_sessions=_positive_int(
-            section,
-            "max_sessions",
-            DEFAULT_MAX_SESSIONS,
-            path,
-            table,
-        ),
+        max_sessions=_positive_int(section, "max_sessions", DEFAULT_MAX_SESSIONS, path, table),
         egress_allowlist=allowlist,
         egress=_egress_mode(section, path, table, allowlist),
     )
@@ -277,10 +269,7 @@ def retired_project_policy_message(
         reason = (
             "host policy is retired" if table == "interactive" else "contains host-only policy"
         )
-        lines = [
-            f"booley.toml [{table}] {reason}; move these fields to {target}:",
-            "[sandbox]",
-        ]
+        lines = [f"booley.toml [{table}] {reason}; move these fields to {target}:", "[sandbox]"]
         lines.extend(f"{key} = {_toml_value(raw[key])}" for key in misplaced)
         lines.extend(
             (

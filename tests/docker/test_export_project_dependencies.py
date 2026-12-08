@@ -2,122 +2,76 @@
 
 from __future__ import annotations
 
-import subprocess
 import sys
 from pathlib import Path
 
-from booley.runtime import docker_base_contract
+import pytest
+from tests.subprocess_budget import run_bounded_child
 
-_EXPORTER = Path("src/booley/data/docker/export_project_dependencies.py")
+from booley.data.docker import export_project_dependencies as exporter
+from booley.runtime.images import docker_base_contract
+
+_EXPORTER = Path(__file__).parents[2] / "src/booley/data/docker/export_project_dependencies.py"
 
 
-def test_exporter_preserves_pep508_requirements_and_markers(tmp_path: Path) -> None:
-    pyproject = tmp_path / "pyproject.toml"
+def _run_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[int, Path]:
+    """Run ``main`` here (coverage does not measure the script as a child); return its output."""
     requirements = tmp_path / "requirements.txt"
-    pyproject.write_text(
-        """\
+    argv = ["exporter", str(tmp_path / "pyproject.toml"), str(requirements)]
+    monkeypatch.setattr(sys, "argv", argv)
+    return exporter.main(), requirements
+
+
+def test_exporter_writes_each_requirement_unchanged_with_lf_endings(tmp_path, monkeypatch) -> None:
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_bytes(b"""\
 [project]
 dependencies = [
   "plain>=1.2",
   "platform-pkg==3.4; sys_platform == 'win32'",
   "extra-pkg[feature]~=5.0; python_version >= '3.13'",
 ]
-""",
-        encoding="utf-8",
-    )
-
-    result = subprocess.run(
-        [sys.executable, str(_EXPORTER), str(pyproject), str(requirements)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode == 0, result.stderr
-    assert requirements.read_text(encoding="utf-8").splitlines() == [
-        "plain>=1.2",
-        "platform-pkg==3.4; sys_platform == 'win32'",
-        "extra-pkg[feature]~=5.0; python_version >= '3.13'",
-    ]
-
-
-def test_exporter_rejects_a_non_string_dependency(tmp_path: Path) -> None:
-    pyproject = tmp_path / "pyproject.toml"
-    requirements = tmp_path / "requirements.txt"
-    pyproject.write_text("[project]\ndependencies = [42]\n", encoding="utf-8")
-
-    result = subprocess.run(
-        [sys.executable, str(_EXPORTER), str(pyproject), str(requirements)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode != 0
-    assert "project.dependencies must be a list of strings" in result.stderr
-    assert not requirements.exists()
-
-
-def test_exporter_rejects_a_non_table_project(tmp_path: Path) -> None:
-    pyproject = tmp_path / "pyproject.toml"
-    requirements = tmp_path / "requirements.txt"
-    pyproject.write_text('project = "invalid"\n', encoding="utf-8")
-
-    result = subprocess.run(
-        [sys.executable, str(_EXPORTER), str(pyproject), str(requirements)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-
-    assert result.returncode == 2
-    assert "project must be a table" in result.stderr
-    assert not requirements.exists()
-
-
-_PYPROJECT = """\
-[project]
-dependencies = ["plain>=1.2", "marker-pkg==3; sys_platform == 'win32'"]
 
 [project.optional-dependencies]
 dev = ["pytest"]
-"""
+""")
 
+    status, requirements = _run_main(tmp_path, monkeypatch)
 
-def test_contract_hashes_the_exporter_output(tmp_path: Path) -> None:
-    pyproject = tmp_path / "pyproject.toml"
-    requirements = tmp_path / "requirements.txt"
-    pyproject.write_text(_PYPROJECT, encoding="utf-8")
-    subprocess.run([sys.executable, str(_EXPORTER), str(pyproject), str(requirements)], check=True)
-
-    assert (
-        docker_base_contract.contract_contents("pyproject.toml", pyproject.read_bytes())
-        == requirements.read_bytes()
+    assert status == 0
+    assert requirements.read_bytes() == (
+        b"plain>=1.2\n"
+        b"platform-pkg==3.4; sys_platform == 'win32'\n"
+        b"extra-pkg[feature]~=5.0; python_version >= '3.13'\n"
     )
-    assert docker_base_contract.contract_contents("other.txt", b"raw") == b"raw"
+    # The base compatibility contract hashes exactly what the image build installs.
+    contents = docker_base_contract.contract_contents("pyproject.toml", pyproject.read_bytes())
+    assert contents == requirements.read_bytes()
 
 
-def test_exporter_writes_lf_requirements_in_process(tmp_path: Path) -> None:
-    from booley.data.docker import export_project_dependencies as exporter
+def test_exporter_reports_unreadable_input(tmp_path, monkeypatch, capsys) -> None:
+    status, requirements = _run_main(tmp_path, monkeypatch)
 
+    assert status == 2
+    assert "error:" in capsys.readouterr().err
+    assert not requirements.exists()
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("[project]\ndependencies = [42]\n", "project.dependencies must be a list of strings"),
+        ('project = "invalid"\n', "project must be a table"),
+    ],
+    ids=["non-string", "non-table"],
+)
+def test_exporter_script_refuses_unusable_input(tmp_path: Path, text: str, message: str) -> None:
     pyproject = tmp_path / "pyproject.toml"
     requirements = tmp_path / "requirements.txt"
-    pyproject.write_text(_PYPROJECT, encoding="utf-8")
+    pyproject.write_bytes(text.encode())
 
-    exporter.export_project_dependencies(pyproject, requirements)
+    result = run_bounded_child([sys.executable, str(_EXPORTER), str(pyproject), str(requirements)])
 
-    assert requirements.read_bytes() == b"plain>=1.2\nmarker-pkg==3; sys_platform == 'win32'\n"
-
-
-def test_exporter_main_reports_unreadable_input_in_process(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    from booley.data.docker import export_project_dependencies as exporter
-
-    missing = tmp_path / "missing.toml"
-    destination = tmp_path / "requirements.txt"
-    monkeypatch.setattr(sys, "argv", ["exporter", str(missing), str(destination)])
-
-    assert exporter.main() == 2
-    assert "error:" in capsys.readouterr().err
-    assert not destination.exists()
+    assert result.returncode == 2, result.stderr
+    assert message in result.stderr
+    assert not requirements.exists()

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
-from typing import Any, Final
+from pathlib import Path
+from typing import Any
 
 from booley.audit.config_common import (
     ConfigFinding,
@@ -11,9 +12,11 @@ from booley.audit.config_common import (
     ConfigTableAudit,
     fail_finding,
     failure,
+    pass_finding,
 )
-from booley.config.goals import parse_dashboard
-from booley.core.boundary import BoundaryError, as_dict, as_str, is_str_list, require_bool
+from booley.config.feature_flags import FEATURES_TABLE, FeatureConfigError, parse_enabled_features
+from booley.core.boundary import BoundaryError, as_dict, as_str, require_bool
+from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
 KNOWN_BOOLEY_TOML_TABLES = frozenset(
     {
@@ -26,23 +29,13 @@ KNOWN_BOOLEY_TOML_TABLES = frozenset(
         "jobs",
         "interactive",
         "feedback",
-        "goals",
-        "chat",
         "eda",
-        "stealth",
         "submodules",
         "worktree",
     }
 )
 
 IGNORED_BOOLEY_TOML_TABLES = frozenset({"developer"})
-
-#: ``(message, fix)`` for a malformed ``[feedback].redact_extra``; shared with
-#: the run-time reader so Doctor and ``booley feedback`` say the same thing.
-REDACT_EXTRA_PROBLEM: Final[tuple[str, str]] = (
-    "booley.toml [feedback].redact_extra must be a list of strings",
-    'use e.g. redact_extra = ["codename"]',
-)
 
 RETIRED_BOOLEY_TOML_TABLES = {
     "mcp_tools": (
@@ -55,7 +48,7 @@ RETIRED_BOOLEY_TOML_TABLES = {
         "retired — move deterministic settings to [flows.*] and Specialist "
         "settings to [specialists.*]"
     ),
-    "fusesoc": "removed in ADR 0030 — Target scoping now lives in .core files",
+    "fusesoc": "Target scoping now lives in .core files; delete this table",
     "sources": (
         "file sources come from the .core description (testbench filesets carry "
         "tags: [tb]); delete this table"
@@ -69,12 +62,13 @@ def audit_known_tables(data: Mapping[str, Any]) -> ConfigTableAudit:
     for key in data:
         if key in KNOWN_BOOLEY_TOML_TABLES or key in IGNORED_BOOLEY_TOML_TABLES:
             continue
+        if key == FEATURES_TABLE:  # maintainer-only; audit_features_table reports it
+            continue
+        if key == "stealth":  # audit_retired_stealth_table reports it
+            continue
         if key == "mcp_tools":
             findings.append(
-                fail_finding(
-                    "booley.toml [mcp_tools] is retired",
-                    RETIRED_BOOLEY_TOML_TABLES[key],
-                )
+                fail_finding("booley.toml [mcp_tools] is retired", RETIRED_BOOLEY_TOML_TABLES[key])
             )
             continue
         hint = RETIRED_BOOLEY_TOML_TABLES.get(key)
@@ -87,13 +81,23 @@ def audit_known_tables(data: Mapping[str, Any]) -> ConfigTableAudit:
             )
         findings.append(
             ConfigFinding(
-                ConfigFindingSeverity.WARN,
-                message,
-                check_id="config.unknown-table",
-                subject=key,
+                ConfigFindingSeverity.WARN, message, check_id="config.unknown-table", subject=key
             )
         )
     return ConfigTableAudit(tuple(findings))
+
+
+def audit_features_table(data: Mapping[str, Any]) -> ConfigTableAudit:
+    """Validate ``[features]`` and name the Feature Flags it enables."""
+    try:
+        enabled = parse_enabled_features(data)
+    except FeatureConfigError as exc:
+        return failure(str(exc), "correct [features].enable in booley.toml")
+    if not enabled:
+        return ConfigTableAudit()
+    return ConfigTableAudit(
+        (pass_finding(f"Feature Flags enabled: {', '.join(sorted(enabled))}"),)
+    )
 
 
 def audit_specialist_table(
@@ -112,7 +116,15 @@ def audit_specialist_table(
                 fail_finding(f"{field} must be a table", "use enabled = true or false")
             )
             continue
-        if specialist_names is not None and name not in specialist_names:
+        if specialist_names is not None and name in RETIRED_SPECIALIST_TO_FLOW:
+            flow = RETIRED_SPECIALIST_TO_FLOW[name]
+            findings.append(
+                fail_finding(
+                    f"{field}: {name!r} is no longer a Specialist",
+                    f"replace [specialists.{name}] with [flows.{flow}]",
+                )
+            )
+        elif specialist_names is not None and name not in specialist_names:
             findings.append(
                 fail_finding(
                     f"{field}: {name!r} is not a discovered Specialist",
@@ -148,6 +160,13 @@ def audit_project_table(data: Mapping[str, Any]) -> ConfigTableAudit:
         )
     else:
         findings.append(_project_warning("booley.toml [project].name missing or empty"))
+    if "dir" in project:
+        findings.append(
+            fail_finding(
+                "booley.toml [project].dir is removed",
+                "move the Booley Directory to .booley at the Project Root and delete the key",
+            )
+        )
     if "description" in project:
         findings.append(
             _project_warning(
@@ -170,101 +189,25 @@ def audit_project_table(data: Mapping[str, Any]) -> ConfigTableAudit:
 
 def _project_warning(message: str, *, subject: str | None = None) -> ConfigFinding:
     return ConfigFinding(
-        ConfigFindingSeverity.WARN,
-        message,
-        check_id="config.project-metadata",
-        subject=subject,
+        ConfigFindingSeverity.WARN, message, check_id="config.project-metadata", subject=subject
     )
 
 
 def audit_feedback_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Audit the live feedback redaction settings."""
-    raw_feedback = data.get("feedback")
-    if raw_feedback is None:
+    """Warn softly when a removed ``[feedback]`` entry remains in ``booley.toml``."""
+    if "feedback" not in data:
         return ConfigTableAudit()
-    feedback = as_dict(raw_feedback)
-    if feedback is None:
-        return failure(
-            "booley.toml [feedback] must be a table",
-            "rewrite [feedback] as a TOML table",
-        )
-    findings = _feedback_field_findings(feedback)
-    if findings:
-        return ConfigTableAudit(tuple(findings))
     return ConfigTableAudit(
         (
             ConfigFinding(
-                ConfigFindingSeverity.PASS,
-                "booley.toml [feedback] redaction settings valid",
+                ConfigFindingSeverity.WARN,
+                "booley.toml [feedback] was removed and is ignored",
+                "delete [feedback] from booley.toml",
+                check_id="config.ignored-table",
+                subject="feedback",
             ),
         )
     )
-
-
-def _feedback_field_findings(feedback: Mapping[str, Any]) -> list[ConfigFinding]:
-    findings: list[ConfigFinding] = []
-    if "mode" in feedback:
-        findings.append(
-            fail_finding(
-                "booley.toml [feedback].mode was removed and is ignored",
-                "delete [feedback].mode; feedback stays local and redacted files are "
-                "created only by an explicit export",
-            )
-        )
-    extra = feedback.get("redact_extra")
-    if extra is not None and not is_str_list(extra):
-        findings.append(fail_finding(*REDACT_EXTRA_PROBLEM))
-    if "redact_identifiers" in feedback and not _has_valid_bool(feedback, "redact_identifiers"):
-        findings.append(
-            fail_finding(
-                "booley.toml [feedback].redact_identifiers must be a boolean",
-                "use true or false",
-            )
-        )
-    return findings
-
-
-def audit_stealth_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Audit native-core isolation's explicit stealth-only contract."""
-    raw_stealth = data.get("stealth")
-    if raw_stealth is None:
-        return ConfigTableAudit()
-    stealth = as_dict(raw_stealth)
-    if stealth is None:
-        return failure(
-            "booley.toml [stealth] must be a table",
-            "rewrite [stealth] as a TOML table",
-        )
-    if "ignore_native_cores" not in stealth:
-        return ConfigTableAudit()
-    try:
-        ignore_native = require_bool(stealth, "ignore_native_cores")
-    except BoundaryError:
-        return failure(
-            "booley.toml [stealth].ignore_native_cores must be a boolean",
-            "use true or false",
-        )
-    if ignore_native and not _has_enabled_stealth(stealth):
-        return failure(
-            "booley.toml cannot ignore native .core files while stealth mode is disabled",
-            "set [stealth] enabled = true or ignore_native_cores = false",
-        )
-    return ConfigTableAudit()
-
-
-def _has_enabled_stealth(stealth: Mapping[str, Any]) -> bool:
-    try:
-        return require_bool(stealth, "enabled")
-    except BoundaryError:
-        return False
-
-
-def _has_valid_bool(section: Mapping[str, Any], key: str) -> bool:
-    try:
-        require_bool(section, key)
-    except BoundaryError:
-        return False
-    return True
 
 
 def audit_sandbox_table(data: Mapping[str, Any]) -> ConfigTableAudit:
@@ -275,18 +218,13 @@ def audit_sandbox_table(data: Mapping[str, Any]) -> ConfigTableAudit:
     sandbox = as_dict(raw_sandbox)
     if sandbox is None:
         return failure(
-            "booley.toml [sandbox] must be a table",
-            "rewrite [sandbox] as a TOML table",
+            "booley.toml [sandbox] must be a table", "rewrite [sandbox] as a TOML table"
         )
     if "mode" in sandbox:
         return failure(
             "booley.toml [sandbox].mode is retired; the Sandbox is always Docker",
             "delete [sandbox].mode",
         )
-    try:
-        parse_dashboard(data)
-    except BoundaryError as exc:
-        return failure(str(exc), "set [sandbox].dashboard to true or false")
     from booley.config.host_config import retired_project_policy_message
 
     migration = retired_project_policy_message({"sandbox": sandbox})
@@ -343,73 +281,91 @@ def audit_ignored_settings(data: Mapping[str, Any]) -> ConfigTableAudit:
                 subject="jobs.max_tickets",
             )
         )
+    worktree = as_dict(data.get("worktree")) or {}
+    for key in ("chat", "gc_older_than"):
+        if key in worktree:
+            findings.append(
+                ConfigFinding(
+                    ConfigFindingSeverity.WARN,
+                    f"booley.toml [worktree].{key} was removed and is ignored",
+                    f"delete {key} from [worktree] in booley.toml",
+                    check_id="config.ignored-key",
+                    subject=f"worktree.{key}",
+                )
+            )
+    if "dashboard" in (as_dict(data.get("sandbox")) or {}):
+        findings.append(
+            ConfigFinding(
+                ConfigFindingSeverity.WARN,
+                "booley.toml [sandbox].dashboard was removed and is ignored",
+                "delete dashboard from [sandbox] in booley.toml",
+                check_id="config.ignored-key",
+                subject="sandbox.dashboard",
+            )
+        )
     return ConfigTableAudit(tuple(findings))
 
 
 def audit_eda_config(data: Mapping[str, Any]) -> ConfigTableAudit:
     """Audit project EDA configuration using the authoritative parser."""
     from booley.config.eda import EdaConfigError, parse_eda_config
-    from booley.config.flow_enablement import retired_config_error
+    from booley.config.flow_enablement import retired_config_errors
     from booley.eda.provisioning.configuration import validate_host_provisioning_platform
 
-    migration = retired_config_error(data)
-    if migration:
-        # Invariant: the migration text is already a complete finding ("booley.toml
+    migrations = retired_config_errors(data)
+    if migrations:
+        # Invariant: each migration text is already a complete finding ("booley.toml
         # ..." plus the fix), so it is reported as-is, never re-wrapped.
-        return failure(migration, "delete the retired key or table the message names")
+        return ConfigTableAudit(
+            tuple(
+                fail_finding(migration, "delete the retired key or table the message names")
+                for migration in migrations
+            )
+        )
     try:
         eda_configs = parse_eda_config(data.get("eda"))
         validate_host_provisioning_platform(eda_configs)
     except EdaConfigError as exc:
-        return failure(
-            f"booley.toml {exc}",
-            "fix [eda] provisioning configuration",
-        )
-    return ConfigTableAudit()
-
-
-def audit_chat_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Validate the `[chat]` table so Doctor and `booley chat` reject the same values."""
-    from booley.config.chat import parse_chat_worktree
-
-    try:
-        parse_chat_worktree(data)
-    except ValueError as exc:
-        return failure(str(exc), 'set [chat].worktree to "auto", "always" or "never"')
-    return ConfigTableAudit()
-
-
-def audit_worktree_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Validate the ``booley worktree gc`` idle age."""
-    from booley.config.worktree import parse_gc_older_than
-
-    try:
-        parse_gc_older_than(data)
-    except ValueError as exc:
-        return failure(f"booley.toml {exc}", 'set [worktree].gc_older_than to an age such as "7d"')
+        return failure(f"booley.toml {exc}", "fix [eda] provisioning configuration")
     return ConfigTableAudit()
 
 
 def audit_jobs_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Validate the undocumented ``[jobs].memory_budget`` override."""
-    from booley.audit.resource_policy import configured_memory_budget
+    """Validate ``[jobs.seats]``."""
+    from booley.config.jobs import SeatCapError, parse_seat_caps
 
+    findings: list[Any] = []
     try:
-        configured_memory_budget(data)
-    except ValueError as exc:
-        return failure(
-            f"booley.toml {exc}",
-            'set [jobs].memory_budget to a positive size such as "24g", or delete it',
+        parse_seat_caps(data)
+    except SeatCapError as exc:
+        findings.extend(
+            failure(
+                f"booley.toml {exc}",
+                "set [jobs.seats] <tool> = <seats you own> (a positive whole number), "
+                "or delete the entry",
+            ).findings
         )
-    return ConfigTableAudit()
+    return ConfigTableAudit(tuple(findings))
 
 
-def audit_goals_table(data: Mapping[str, Any]) -> ConfigTableAudit:
-    """Validate Goal presentation knobs without inferring client lifecycle."""
-    from booley.config.goals import parse_quiet_after
+def audit_retired_jobs_keys(path: Path) -> ConfigTableAudit:
+    """One FAIL per retired ``[jobs]`` key the ``booley.toml`` at *path* still sets."""
+    from booley.config.jobs import retired_jobs_keys, retired_jobs_keys_fix
 
-    try:
-        parse_quiet_after(data)
-    except ValueError as exc:
-        return failure(str(exc), "set [goals].quiet_after to 60..604800 seconds")
-    return ConfigTableAudit()
+    return ConfigTableAudit(
+        tuple(
+            fail_finding(
+                f"booley.toml sets retired [jobs] key {found.key} (line {found.line})",
+                f"{retired_jobs_keys_fix(found)} (in {path})",
+            )
+            for found in retired_jobs_keys(path)
+        )
+    )
+
+
+def audit_retired_stealth_table(path: Path) -> ConfigTableAudit:
+    """One FAIL while the ``booley.toml`` at *path* still declares ``[stealth]``."""
+    from booley.config.retired import retired_stealth_message
+
+    refusal = retired_stealth_message(path)
+    return ConfigTableAudit() if refusal is None else failure(*refusal)

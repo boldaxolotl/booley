@@ -14,7 +14,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
-from booley.runtime.timefmt import utc_now_rfc3339
+from booley.core.boundary import (
+    BoundaryError,
+    require_bool_value,
+    require_dict,
+    require_finite_number,
+    require_int,
+    require_list,
+    require_opt_str,
+    require_str_value,
+)
+from booley.core.timefmt import utc_now_rfc3339
+from booley.evidence.timing import CLOCK_TIMING_FIELDS
 
 if TYPE_CHECKING:
     from booley.flows.implementation_comparison import TargetPairPlan
@@ -23,8 +34,13 @@ Grade = Literal["pass", "warn", "fail", "error"]
 
 SCHEMA_VERSION = 1
 ENVELOPE_KEY = "implementation"
+IMPLEMENTATION_FLOWS: frozenset[str] = frozenset({"synth", "fpga"})
 _DIAGNOSTIC_LIMIT = 4_000
 _GRADE_SEVERITY: dict[Grade, int] = {"pass": 0, "warn": 1, "fail": 2, "error": 3}
+_COMPLETED_GRADES: frozenset[str] = frozenset({"pass", "warn", "fail"})
+_WARNING_DISPOSITIONS: frozenset[str] = frozenset(
+    {"benign", "advisory", "structural", "informational"}
+)
 
 
 def _json_copy(value: Any) -> Any:
@@ -54,6 +70,8 @@ class ImplementationContext:
     candidate_target_identity: str | None = None
     requested_baseline_ref: str | None = None
     resolved_baseline_ref: str | None = None
+    baseline_reused: bool = False
+    baseline_measurement_run_id: str | None = None
     timestamp: str = field(default_factory=utc_now_rfc3339)
 
     def __post_init__(self) -> None:
@@ -69,6 +87,8 @@ def implementation_context(
     baseline_ran: bool,
     requested_baseline_ref: str | None,
     resolved_baseline_ref: str | None,
+    baseline_reused: bool = False,
+    baseline_measurement_run_id: str | None = None,
 ) -> ImplementationContext:
     """Build the report context for *target* from its validated pair *plan*.
 
@@ -87,6 +107,8 @@ def implementation_context(
         candidate_target_identity=plan.candidate.identity,
         requested_baseline_ref=requested_baseline_ref if baseline_ran else None,
         resolved_baseline_ref=resolved_baseline_ref if baseline_ran else None,
+        baseline_reused=baseline_reused if baseline_ran else False,
+        baseline_measurement_run_id=baseline_measurement_run_id if baseline_ran else None,
     )
 
 
@@ -126,6 +148,20 @@ class ImplementationRun:
             "artifacts",
         ):
             object.__setattr__(self, name, _json_copy(getattr(self, name)))
+
+    def baseline_payload(self, flow: str, *, invocation_run_id: str = "") -> dict[str, Any]:
+        """Build and validate a self-contained persisted baseline payload for *flow*."""
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "flow": flow,
+            "status": _status(self),
+            "metrics": _json_copy(self.metrics),
+            "conditions": _json_copy(self.conditions),
+            "recipe": _recipe(self),
+            "provenance": _provenance(self, invocation_run_id),
+            "cache": _json_copy(self.cache) or None,
+        }
+        return validate_implementation_baseline(payload, expected_flow=flow)
 
 
 @dataclass(frozen=True)
@@ -254,9 +290,7 @@ def _metric_delta(current: Any, baseline: Any) -> dict[str, Any]:
 
 
 def _comparison_errors(
-    current: ImplementationRun,
-    baseline: ImplementationRun,
-    policy: MetricPolicy,
+    current: ImplementationRun, baseline: ImplementationRun, policy: MetricPolicy
 ) -> list[str]:
     errors = (
         [f"baseline infrastructure error: {baseline.infra_error}"] if baseline.infra_error else []
@@ -296,6 +330,8 @@ def _comparison(
     comparison = {
         "requested_ref": context.requested_baseline_ref,
         "resolved_ref": context.resolved_baseline_ref,
+        "baseline_reused": context.baseline_reused,
+        "baseline_measurement_run_id": context.baseline_measurement_run_id,
         "baseline_target": context.baseline_target or context.target,
         "candidate_target": context.target,
         "baseline_target_identity": context.baseline_target_identity,
@@ -348,13 +384,15 @@ def build_implementation_aggregate(
     reports: Mapping[str, ImplementationReport],
     *,
     baseline_ref: str | None = None,
+    baseline_reused: bool | None = None,
+    baseline_measurement_run_id: str | None = None,
 ) -> ImplementationAggregate:
     """Build a cross-Flow run summary from policy-resolved target reports."""
     ordered = {target: reports[target].mcp_entry() for target in reports}
     grades: list[Grade] = [report.grade for report in reports.values()]
     grade = max(grades, key=_GRADE_SEVERITY.__getitem__) if grades else "error"
     exit_code = 2 if grade == "error" else 1 if grade == "fail" else 0
-    detail = {
+    detail: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "targets": list(reports),
         "grade": grade,
@@ -362,4 +400,220 @@ def build_implementation_aggregate(
         "baseline_ref": baseline_ref,
         "results": ordered,
     }
+    if baseline_ref is not None:
+        detail["baseline_reused"] = bool(baseline_reused)
+        detail["baseline_measurement_run_id"] = baseline_measurement_run_id
     return ImplementationAggregate(detail=detail, exit_code=exit_code)
+
+
+def _non_negative_int(value: Any, field: str) -> int:
+    parsed = require_int(value, field=field)
+    if parsed < 0:
+        raise BoundaryError(f"{field} must be non-negative, got {value!r}")
+    return parsed
+
+
+def _optional_finite(value: Any, field: str) -> float | None:
+    return None if value is None else require_finite_number(value, field=field)
+
+
+def _require_eq(actual: Any, expected: Any, field: str) -> None:
+    if actual != expected:
+        raise BoundaryError(f"{field} must be {expected!r}, got {actual!r}")
+
+
+def _require_true_keys(mapping: Mapping[str, Any], keys: tuple[str, ...], prefix: str) -> None:
+    for key in keys:
+        val = require_bool_value(mapping.get(key), field=f"{prefix}.{key}")
+        _require_eq(val, True, f"{prefix}.{key}")
+
+
+def _require_non_neg_ints(mapping: Mapping[str, Any], keys: tuple[str, ...], prefix: str) -> None:
+    for key in keys:
+        _non_negative_int(mapping.get(key), f"{prefix}.{key}")
+
+
+def _validate_baseline_status(raw: Any) -> dict[str, Any]:
+    st = require_dict(raw, field="status")
+    if require_str_value(st.get("grade"), field="status.grade") not in _COMPLETED_GRADES:
+        raise BoundaryError(f"invalid status.grade: {st.get('grade')!r}")
+    require_bool_value(st.get("passed"), field="status.passed")
+    _require_eq(
+        require_int(st.get("tool_returncode"), field="tool_returncode"), 0, "tool_returncode"
+    )
+    _require_eq(require_bool_value(st.get("timed_out"), field="timed_out"), False, "timed_out")
+    _require_eq(st.get("infra_error"), None, "infra_error")
+    require_finite_number(st.get("elapsed_s"), field="status.elapsed_s")
+    for key in ("termination", "diagnostic_excerpt"):
+        require_opt_str(st, key, field=f"status.{key}")
+    for key in ("warning_reasons", "failure_reasons"):
+        for item in require_list(st.get(key), field=f"status.{key}"):
+            require_str_value(item, field=f"status.{key}[]", allow_empty=True)
+    require_dict(st.get("completion"), field="status.completion")
+    resources = require_dict(st.get("resources"), field="status.resources")
+    if "peak_rss_mb" in resources:
+        _optional_finite(resources["peak_rss_mb"], "status.resources.peak_rss_mb")
+    return st
+
+
+def _validate_non_neg_count_map(raw: Any, field: str) -> None:
+    for key, value in require_dict(raw, field=field).items():
+        require_str_value(key, field=f"{field} key")
+        _non_negative_int(value, f"{field}[{key!r}]")
+
+
+def _validate_warning_group(raw: Any) -> None:
+    group = require_dict(raw, field="warning_group")
+    disp = require_str_value(group.get("disposition"), field="warning_group.disposition")
+    if disp not in _WARNING_DISPOSITIONS:
+        raise BoundaryError(f"unsupported warning disposition: {disp!r}")
+    for key in ("tool", "category", "message_sha256"):
+        require_str_value(group.get(key), field=f"warning_group.{key}")
+    require_str_value(group.get("message"), field="warning_group.message", allow_empty=True)
+    for key in ("code", "rationale"):
+        require_opt_str(group, key, field=f"warning_group.{key}")
+    _require_non_neg_ints(group, ("original_bytes", "count"), "warning_group")
+    require_bool_value(group.get("truncated"), field="warning_group.truncated")
+
+
+def _validate_warning_summary(raw: Any) -> None:
+    summary = require_dict(raw, field="conditions.warning_summary")
+    _require_non_neg_ints(summary, ("total_warnings", "unique_warnings"), "warning_summary")
+    for key in ("by_tool", "by_category", "by_disposition"):
+        _validate_non_neg_count_map(summary.get(key), f"warning_summary.{key}")
+    reps = require_list(
+        summary.get("representatives", []), field="warning_summary.representatives"
+    )
+    for item in reps:
+        _validate_warning_group(item)
+
+
+def _validate_baseline_per_clock(raw: Any) -> dict[str, dict[str, float | None]]:
+    return {
+        require_str_value(name, field="per_clock key"): {
+            k: _optional_finite(row.get(k), f"per_clock[{name!r}].{k}")
+            for k in CLOCK_TIMING_FIELDS
+        }
+        for name, row_raw in require_dict(raw, field="metrics.per_clock").items()
+        for row in (require_dict(row_raw, field=f"per_clock[{name!r}]"),)
+    }
+
+
+_STRUCTURAL_KEYS = (
+    "latches",
+    "expected_latches",
+    "unexpected_latches",
+    "comb_loops",
+    "expected_comb_loops",
+    "unexpected_comb_loops",
+    "multi_driven",
+)
+
+
+def _validate_synth_baseline(
+    status: Mapping[str, Any], metrics: Mapping[str, Any], conditions: Mapping[str, Any]
+) -> None:
+    _require_eq(status.get("termination"), "completed", "status.termination")
+    _require_true_keys(status["completion"], ("yosys", "structural_checks", "ppa"), "completion")
+    timing = require_bool_value(status["completion"].get("timing"), field="completion.timing")
+    mode = require_str_value(metrics.get("synth_mode"), field="synth_mode", allow_empty=True)
+    if mode not in {"", "physical", "logical"} or (mode == "physical" and not timing):
+        raise BoundaryError(f"invalid synth_mode/timing: {mode!r}, {timing!r}")
+    require_finite_number(metrics.get("area_kge"), field="metrics.area_kge")
+    if metrics.get("cell_count") is not None:
+        _non_negative_int(metrics["cell_count"], "metrics.cell_count")
+    _non_negative_int(metrics.get("wire_count"), "metrics.wire_count")
+    per_clock = _validate_baseline_per_clock(metrics.get("per_clock"))
+    whs_ns = _optional_finite(metrics.get("whs_ns"), "metrics.whs_ns")
+    clock_whs = [row["whs_ns"] for row in per_clock.values() if row["whs_ns"] is not None]
+    _require_eq(whs_ns, min(clock_whs) if clock_whs else None, "metrics.whs_ns")
+    for k in ("area_um2", "wns_ns", "reg2reg_slack_ns", "reg2reg_fmax_mhz", "estimated_fmax_mhz"):
+        _optional_finite(metrics.get(k), f"metrics.{k}")
+    for key in ("area_source", "cell_count_source"):
+        if key in metrics:
+            require_str_value(metrics[key], field=f"metrics.{key}", allow_empty=True)
+    require_bool_value(conditions.get("has_critical"), field="conditions.has_critical")
+    _require_non_neg_ints(conditions, (*_STRUCTURAL_KEYS, "process_count"), "conditions")
+    _validate_warning_summary(conditions.get("warning_summary"))
+
+
+def _validate_fpga_baseline(
+    status: Mapping[str, Any],
+    metrics: Mapping[str, Any],
+    conditions: Mapping[str, Any],
+    cache_raw: Any,
+) -> None:
+    _require_true_keys(status["completion"], ("route", "primary_metrics", "timing"), "completion")
+    _require_non_neg_ints(metrics, ("lut_count", "ff_count"), "metrics")
+    _optional_finite(metrics.get("bram_count"), "metrics.bram_count")
+    if metrics.get("dsp_count") is not None:
+        _non_negative_int(metrics["dsp_count"], "metrics.dsp_count")
+    for k in ("wns_ns", "whs_ns"):
+        require_finite_number(metrics.get(k), field=f"metrics.{k}")
+    _validate_baseline_per_clock(metrics.get("per_clock"))
+    require_bool_value(conditions.get("has_critical"), field="conditions.has_critical")
+    _require_non_neg_ints(conditions, _STRUCTURAL_KEYS, "conditions")
+    cache = require_dict(cache_raw, field="cache")
+    require_bool_value(cache.get("cached"), field="cache.cached")
+    require_opt_str(cache, "fingerprint", field="cache.fingerprint")
+
+
+def validate_implementation_baseline(
+    payload: Mapping[str, Any], *, expected_flow: str | None = None
+) -> dict[str, Any]:
+    """Validate one persisted implementation baseline payload and return a defensive copy."""
+    data = require_dict(payload, field="implementation_baseline")
+    _require_eq(
+        require_int(data.get("schema_version"), field="schema_version"),
+        SCHEMA_VERSION,
+        "schema_version",
+    )
+    flow = require_str_value(data.get("flow"), field="flow")
+    if flow not in IMPLEMENTATION_FLOWS:
+        raise BoundaryError(f"unsupported implementation flow: {flow!r}")
+    if expected_flow is not None:
+        _require_eq(flow, expected_flow, "flow")
+    status = _validate_baseline_status(data.get("status"))
+    metrics = require_dict(data.get("metrics"), field="metrics")
+    conditions = require_dict(data.get("conditions"), field="conditions")
+    recipe = require_dict(data.get("recipe"), field="recipe")
+    require_str_value(recipe.get("fingerprint"), field="recipe.fingerprint")
+    if not require_dict(recipe.get("snapshot"), field="recipe.snapshot"):
+        raise BoundaryError("recipe.snapshot must be non-empty")
+    prov = require_dict(data.get("provenance"), field="provenance")
+    if prov.get("producer") is not None:
+        require_dict(prov["producer"], field="provenance.producer")
+    for key in ("invocation_run_id", "consumer_run_id"):
+        require_opt_str(prov, key, field=f"provenance.{key}")
+    if flow == "synth":
+        _validate_synth_baseline(status, metrics, conditions)
+    else:
+        _validate_fpga_baseline(status, metrics, conditions, data.get("cache"))
+    return _json_copy(data)
+
+
+def extract_implementation_baseline(
+    canonical: Mapping[str, Any],
+    *,
+    expected_flow: str | None = None,
+    expected_target: str | None = None,
+    expected_run_id: str | None = None,
+) -> dict[str, Any]:
+    """Project and validate a self-contained baseline payload from a canonical report."""
+    doc = require_dict(canonical, field="canonical")
+    _require_eq(
+        require_int(doc.get("schema_version"), field="schema_version"),
+        SCHEMA_VERSION,
+        "schema_version",
+    )
+    identity = require_dict(doc.get("identity"), field="identity")
+    flow = require_str_value(identity.get("flow"), field="identity.flow")
+    if expected_target is not None:
+        _require_eq(identity.get("target"), expected_target, "identity.target")
+    if expected_run_id is not None:
+        _require_eq(
+            identity.get("invocation_run_id"), expected_run_id, "identity.invocation_run_id"
+        )
+    keys = ("status", "metrics", "conditions", "recipe", "provenance", "cache")
+    projected = {"schema_version": SCHEMA_VERSION, "flow": flow, **{k: doc.get(k) for k in keys}}
+    return validate_implementation_baseline(projected, expected_flow=expected_flow or flow)

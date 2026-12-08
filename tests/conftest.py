@@ -1,18 +1,25 @@
-"""Shared fixtures for infrastructure unit tests."""
+"""Shared fixtures for infrastructure unit tests.
+
+Stand-ins here: the terminal, the host memory, the Sandbox venue check, the native B-Wave
+binary, the Sandbox owner inventory, the Feature Flag registry and Project Root
+discovery (rows of docs/internals/TEST_FAKES.md).
+"""
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import sys
 import tempfile
-from collections.abc import Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import ExitStack
 from pathlib import Path, PureWindowsPath
 from typing import Any, BinaryIO
 
 import pytest
 
+from tests.memory_budget_support import measure_or_fall_back, pin_budget
 from tests.python_command_support import interpreter_first_path, python_path_entry
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
@@ -24,15 +31,10 @@ pytest_plugins = [
     "tests.timeout_evidence",
     "tests.timeout_headroom",
     "tests.sandbox_only",
+    "tests.os_specific",
     "tests.thread_leak_guard",
+    "tests.docker_cli_guard_plugin",
 ]
-
-# Temporary (#3329): a bare ``pytest tests/`` skips the Goal Mode unit tests; the
-# coverage omit for ``src/booley/goals`` (pyproject.toml) and the classifier
-# exemption (.github/scripts/ci_goal_tests.py) go with it. Remove all three when
-# Goal Mode is removed (#3276), or when metrics-driven development fully replaces
-# it. Naming the path still collects them: ``pytest tests/goals``.
-collect_ignore = ["goals"]
 
 
 @pytest.fixture(autouse=True)
@@ -71,8 +73,7 @@ def adapter_subprocesses_import_this_checkout(monkeypatch: pytest.MonkeyPatch) -
 # - An inherited ``GIT_CONFIG_PARAMETERS`` (what ``git -c`` exports) is read after the
 #   numbered entries, so one that sets these keys overrides them.
 # - Test helpers build a child environment from scratch instead of inheriting it, for
-#   example ``tests/dev_support/test_pre_push_hook.py::_git``,
-#   ``tests/qa/test_uart_evaluator.py`` and
+#   example ``tests/qa/test_uart_evaluator.py`` and
 #   ``tests/runtime/test_incontainer_git_identity.py``. ``sandbox_git`` in
 #   ``tests/harness/test_doctor_sandbox_git_identity.py`` clears command scope because
 #   it needs exact contents.
@@ -215,24 +216,11 @@ def symlink_or_skip(link: Path, target: Path | str, **kwargs: object) -> None:
     Developer Mode / an elevated shell (``[WinError 1314] A required privilege
     is not held``). These code paths genuinely require symlinks, so skipping is
     honest — and lossless where they run in-container (Linux) in production.
-
-    A link named ``.booley`` is also pinned, modelling a host that ran ``booley init``;
-    tests of the pin itself (unpinned, retargeted, replaced) build the link with
-    ``Path.symlink_to`` so this helper cannot mask the refusal they exercise.
     """
     try:
         link.symlink_to(target, **kwargs)  # type: ignore[arg-type]
     except OSError as exc:  # WinError 1314: needs Developer Mode / admin
         pytest.skip(f"symlink creation unavailable on this host: {exc}")
-    if link.name == ".booley":
-        pin_linked_booley_dir(link.parent)
-
-
-def pin_linked_booley_dir(project: Path) -> None:
-    """Record the host pin ``booley init`` writes for a linked ``<project>/.booley``."""
-    from booley.core import booley_dir_pin
-
-    booley_dir_pin.write_pin(project, booley_dir_pin.current_target(project / ".booley"))
 
 
 def require_symlinks(tmp_path: Path) -> None:
@@ -253,6 +241,14 @@ def require_symlinks(tmp_path: Path) -> None:
 
 # Generous per-test ceiling: only true hangs (a wedged subprocess or an
 # unbounded stall loop) exceed it, so it never flakes a healthy test.
+# CI passes --timeout=60 instead, or 120 on Windows where
+# BOOLEY_TEST_TIME_SCALE is 2 (see ``tests/time_budget.py`` and
+# ``.github/ci/README.md#test-time-budgets``); raise one test's budget with
+# ``@pytest.mark.timeout(N)``. On Windows an expired budget kills the whole xdist
+# worker with no traceback, so size N by the rule in ``tests/timeout_headroom.py``
+# (3x the slowest Windows CI duration, from the ``time`` values in the
+# ``junit-windows-*`` and ``full-junit-windows-latest-*`` artifacts). The Windows
+# legs warn above 50% of the budget; the budget itself is the hard limit.
 _DEFAULT_TEST_TIMEOUT_S = 120
 _XDIST_WORKER_TEMP: Path | None = None
 
@@ -355,14 +351,15 @@ def _native_source_test_binary(
 
         binary = native_test_binary(_SOURCE_ROOT)
         monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(binary))
+        from tests.bwave.native_binary import require_exact_binary
+
+        # Wrapper first, so its first import binds the real resolver (#5931).
+        monkeypatch.setattr(
+            "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
+        )
         monkeypatch.setattr(
             "booley.runtime.paths.native_bwave_binary",
             lambda: binary if binary.is_file() else None,
-        )
-        from tests.bwave.native_binary import require_exact_binary
-
-        monkeypatch.setattr(
-            "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
         )
 
 
@@ -395,30 +392,64 @@ def pytest_configure(config: pytest.Config) -> None:
     """
     _disable_git_auto_maintenance_for_children()
     _configure_test_profile(config)
-    _begin_coverage_stamp(config)
     prune_orphan_basetemps(config)
+    _begin_coverage_stamp(config)
     # Imported here: pytest_plugins must load it first for assertion rewriting.
     from tests.timeout_headroom import timeout_plugin_loaded
 
     _isolate_xdist_worker_temp()
-    if timeout_plugin_loaded(config):
-        from pytest_timeout import get_env_settings
+    _configure_time_budgets(config, timeout_plugin_loaded(config))
 
-        if get_env_settings(config).timeout is None:
-            config.option.timeout = _DEFAULT_TEST_TIMEOUT_S
+
+def _configure_time_budgets(config: pytest.Config, timeout_loaded: bool) -> None:
+    """Validate the time scale and keep the per-test limit above the hang guard.
+
+    A hung child can outlive its own deadline by the fixed kill-and-drain time,
+    so the per-test limit must be at least twice the hang guard (and at least
+    60 s, today's CI value, whatever the factor). Runs that execute no test
+    (``--help``) are never refused.
+    """
+    if config.option.help:
+        return
+    from tests.time_budget import TimeScaleError, hang_guard_s, time_scale
+
+    try:
+        time_scale()
+        minimum = max(2 * hang_guard_s(), 60)
+    except TimeScaleError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+    if not timeout_loaded:
+        return
+    from pytest_timeout import get_env_settings
+
+    timeout = get_env_settings(config).timeout
+    if timeout is None:
+        timeout = config.option.timeout = max(_DEFAULT_TEST_TIMEOUT_S, minimum)
+    if 0 < timeout < minimum:
+        raise pytest.UsageError(
+            f"--timeout={timeout:g} is below twice the hang guard ({hang_guard_s()} s at "
+            f"BOOLEY_TEST_TIME_SCALE={time_scale():g}); a hung child would outlive the "
+            "per-test limit and kill the worker without naming the test. "
+            f"Pass --timeout={minimum} or more."
+        )
 
 
 def prune_orphan_basetemps(config: pytest.Config) -> None:
-    """Record this checkout's tools-cache basetemp and prune those of removed checkouts.
+    """Claim and record this checkout's tools-cache basetemp; prune those of removed checkouts.
 
     Controller only: xdist workers share the controller's basetemp, and one
     prune per session is enough. See ``booley.dev_support.pytest_basetemp``.
     """
     if hasattr(config, "workerinput"):
         return
-    from booley.dev_support.pytest_basetemp import record_and_prune
+    from booley.dev_support.pytest_basetemp import BasetempLockError, record_and_prune
 
-    record_and_prune(config.option.basetemp, _SOURCE_ROOT)
+    stack = ExitStack()
+    try:
+        stack.enter_context(record_and_prune(config.option.basetemp, _SOURCE_ROOT))
+    except BasetempLockError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+    config.add_cleanup(stack.close)
 
 
 # (report, fingerprint) of a controller run that writes Cobertura XML; see
@@ -478,6 +509,7 @@ def _track_flow_invocations(request: pytest.FixtureRequest) -> Iterator[None]:
         return
 
     stacks = request.node.stash.setdefault(_FLOW_PUBLICATIONS, [])
+    # private: autouse tracking of every Flow publication; no public hook fires per invocation.
     start = getattr(BuiltinFlow, "_start_invocation", None)
     if start is None:  # a Flow without an invocation-start hook has no stack to track
         yield
@@ -488,6 +520,7 @@ def _track_flow_invocations(request: pytest.FixtureRequest) -> Iterator[None]:
         stacks.append((flow.name, flow.publication_resources))
 
     with pytest.MonkeyPatch.context() as patch:
+        # private: same hook as above, wrapped for this test only.
         patch.setattr(BuiltinFlow, "_start_invocation", tracking_start)
         yield
 
@@ -560,6 +593,44 @@ def pytest_runtest_teardown(item: pytest.Item) -> Iterator[None]:
             pytest.fail("Publication resources leaked past the test:\n" + "\n".join(leaks))
 
 
+@pytest.fixture
+def pinned_project_root(tmp_path: Path) -> Path | None:
+    """The Project Root ``pin_project_root`` answers; override with None for real discovery."""
+    return tmp_path
+
+
+@pytest.fixture
+def pin_project_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_project_root: Path | None
+) -> None:
+    """Run in tmp_path as the Booley Directory with Project Root discovery pinned."""
+    from booley.runtime import shared_infra
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
+    if pinned_project_root is not None:
+        # No public input pins the root: a synthetic tmp_path proves no checkout ownership.
+        monkeypatch.setattr(
+            shared_infra, "resolve_project_root", lambda fallback_dir=None: pinned_project_root
+        )
+    # Private seam: the project-config cache is a module global with no public reset.
+    monkeypatch.setattr(shared_infra, "_TOML_CACHE", None)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_host_config_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve Booley's host config directory inside each test's tmp_path (#3837).
+
+    ``config_dir()`` otherwise falls back to the real ``~/.config/booley``, and
+    ``booley init`` would scan and recover the developer's real issuance-
+    invalidation journals. Per test, not per session: private-store permission
+    tests need a fresh tree. Tests and fixtures that set ``XDG_CONFIG_HOME``
+    themselves run later and keep their value; tests of the ``Path.home()``
+    fallback delete it.
+    """
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+
+
 @pytest.fixture(autouse=True)
 def _isolate_host_lifecycle_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host-global mutation locks local to each test process."""
@@ -570,18 +641,125 @@ def _isolate_host_lifecycle_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 
 @pytest.fixture(autouse=True)
 def _isolate_directory_layout_metadata(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Non-Git layout gates must not create coordination state in the real host config."""
+    """Non-Git coordination locks must not create state in the real host config."""
     from booley.core import booley_layout
 
     monkeypatch.setattr(booley_layout, "config_dir", lambda: tmp_path / "layout-config" / "booley")
 
 
 @pytest.fixture(autouse=True)
-def _isolate_booley_dir_pins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Linked-entry pins must not be written to the real host config."""
-    from booley.core import booley_dir_pin
+def _isolate_bwave_sessions(
+    request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Keep the real temporary-directory bwave store out of tests.
 
-    monkeypatch.setattr(booley_dir_pin, "config_dir", lambda: tmp_path / "pin-config" / "booley")
+    A traced sim run registers into its checkout's store, but a run outside any
+    Project (and any ``bwave`` call from the Booley source checkout) falls back
+    to ``<tmp>/bwave/bwave_sessions.json``; without this a serial run would
+    write the developer's own and leave ``@<target>`` behind for later tests.
+    Tests under ``tests/bwave`` exercise that store on purpose (their child
+    processes read it) and isolate it themselves.
+    """
+    if "tests/bwave/" in request.node.nodeid.replace("\\", "/"):
+        return
+    try:
+        from booley.bwave import sessions
+    except ModuleNotFoundError:  # minimal CI images lack optional dependencies
+        return
+    store = sessions.SessionStore(tmp_path / "bwave-sessions" / "bwave_sessions.json", None)
+    # private: autouse isolation of the process-wide bwave session store.
+    monkeypatch.setattr(sessions, "_temporary_store", lambda: store)
+
+
+class FeatureFlagHelper:
+    """Registers test Feature Flags and enables them in a Project's ``booley.toml``."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._monkeypatch = monkeypatch
+
+    def register(self, *names: str) -> None:
+        # Production registers no flag and no public entry point adds one, so a
+        # test replaces the registry for its own duration.
+        from booley.config import feature_flags
+
+        self._monkeypatch.setattr(
+            feature_flags,
+            "FEATURE_FLAGS",
+            (
+                *feature_flags.FEATURE_FLAGS,
+                *(feature_flags.FeatureFlag(n, "Test flag", 1) for n in names),
+            ),
+        )
+
+    def enable(self, booley_dir: Path, *names: str) -> None:
+        self.register(*names)
+        listed = ", ".join(f'"{name}"' for name in names)
+        toml = booley_dir / "booley.toml"
+        existing = toml.read_bytes().decode("utf-8") if toml.exists() else ""
+        toml.write_bytes(f"{existing}\n[features]\nenable = [{listed}]\n".encode())
+
+
+@pytest.fixture
+def feature_flags(monkeypatch: pytest.MonkeyPatch) -> FeatureFlagHelper:
+    """Not autouse: the default suite runs with the empty production registry."""
+    return FeatureFlagHelper(monkeypatch)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_target_catalogs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start every test with an empty process-wide Target catalog cache.
+
+    The cache is keyed by Project Root and authored-input digest. A later test whose
+    ``tmp_path`` reuses a deleted earlier path (pytest before 9.2 with the "failed"
+    retention policy) and writes the same cores would otherwise get the earlier
+    test's catalog, whose FuseSoC library view was prepared once and is never
+    reconciled again. Private: no production entry point drops the cache.
+    """
+    try:
+        from booley.targets.catalog import TargetCatalog
+    except ModuleNotFoundError:  # minimal CI images lack FuseSoC dependencies
+        return
+    # private: autouse isolation of the process-wide Target catalog cache.
+    monkeypatch.setattr(TargetCatalog, "_cache", {})
+
+
+@pytest.fixture(autouse=True)
+def _memory_budget_is_measurable_everywhere(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admission tests must not depend on the host exposing ``/proc/meminfo``."""
+    measure_or_fall_back(monkeypatch)
+
+
+@pytest.fixture
+def pin_memory_budget(monkeypatch: pytest.MonkeyPatch) -> Callable[[int], None]:
+    """Return ``pin(mib)``: fix the Memory Budget admission tests see, in MiB.
+
+    The budget comes from the budget computation, never from ``booley.toml``:
+    no key there sets it, and the host's memory must not matter.
+    """
+    return lambda mib: pin_budget(monkeypatch, mib)
+
+
+@pytest.fixture(autouse=True)
+def _terminal_as_under_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Under ``pytest -s`` stdin and stdout are the terminal: start as under capture."""
+    from booley.presentation import colors
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO())
+    monkeypatch.setattr(colors, "COLORS_ENABLED", False)
+
+
+class _TerminalStdin(io.StringIO):
+    def isatty(self) -> bool:
+        return True
+
+
+def use_terminal_stdin(monkeypatch: pytest.MonkeyPatch, *answers: str) -> None:
+    """Make ``sys.stdin`` a terminal, so ``booley init`` runs interactively.
+
+    It holds *answers* as lines: ``input()`` returns each in turn, then raises EOFError.
+    """
+    lines = "".join(f"{answer}\n" for answer in answers)
+    monkeypatch.setattr(sys, "stdin", _TerminalStdin(lines))
 
 
 @pytest.fixture(autouse=True)
@@ -594,6 +772,7 @@ def _isolate_agent_session_markers(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     from booley.runtime import runtime_context
 
+    # private: autouse isolation; the marker table is the only list of agent-session variables.
     for markers in dict(runtime_context._AGENT_SESSION_MARKERS).values():
         for marker in markers:
             monkeypatch.delenv(marker, raising=False)
@@ -612,72 +791,23 @@ FST_VCDATA_BYTES = bytes([1]) + (16).to_bytes(8, "big") + b"\x00" * 8
 MINIMAL_FST_BYTES = FST_HEADER_BYTES + FST_VCDATA_BYTES
 
 
-def write_activity_signal(booley_dir: Path, key: str, state: str, at: str, tool: str = "") -> Path:
-    """Write one session-activity signal in the hook script's on-disk format."""
-    import json
-
-    from booley.runtime.session_activity import SCHEMA, ActivityStore
-
-    path = ActivityStore(booley_dir).path(key)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    signal = {"schema": SCHEMA, "key": key, "state": state, "at": at}
-    path.write_text(json.dumps(signal | ({"tool": tool} if tool else {})), encoding="utf-8")
-    return path
-
-
 @pytest.fixture(autouse=True)
-def _inline_ended_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Keep cleanup deterministic; worker tests explicitly restore the process launcher."""
-    from booley.goals import ended_records
-    from booley.goals.store import GoalStore
+def _issued_sandbox_mounts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inside a Sandbox, a test is a Booley-issued one: its mountinfo holds an issued target.
 
-    monkeypatch.setattr(
-        ended_records,
-        "_launch_cleanup",
-        lambda booley_dir, repo_dir: ended_records.sweep_ended_records(
-            GoalStore(booley_dir), repo_dir
-        ),
-    )
+    The real ``/proc/self/mountinfo`` reads as hand-written on a CI runner and as
+    issued in a dev Sandbox; ``hand_written_sandbox`` selects the other location.
+    """
+    from booley.runtime.runtime_context import RuntimeLocation
+    from tests.sandbox_venue_fake import point_mounts
 
-
-_FAKE_BWAVE = '''#!{python}
-"""Stand-in for ``bwave build``: modes come from FAKE_BWAVE_MODE."""
-import os
-import sys
-import time
-
-args = sys.argv[1:]
-store = args[args.index("-o") + 1]
-mode = os.environ.get("FAKE_BWAVE_MODE", "ok")
-if mode == "never_read":
-    time.sleep(60)
-if mode == "exit_early":
-    sys.stderr.write("fake bwave refused the input\\n")
-    sys.exit(1)
-data = sys.stdin.buffer.read()
-if b"$enddefinitions" not in data:
-    sys.stderr.write("fake bwave: no VCD header\\n")
-    sys.exit(1)
-with open(store, "wb") as out:
-    out.write({store_bytes!r})
-'''
+    point_mounts(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
 
 
 @pytest.fixture
-def fake_bwave(tmp_path, monkeypatch):
-    """A POSIX ``bwave build`` fake selected as the native binary (never via PATH).
+def hand_written_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Inside a Sandbox, this test runs in one Booley did not create: no issued mount."""
+    from booley.runtime.runtime_context import RuntimeLocation
+    from tests.sandbox_venue_fake import point_mounts
 
-    It reads stdin to EOF and writes a minimal store when it saw a VCD header,
-    else exits 1. ``FAKE_BWAVE_MODE`` = ``never_read`` (sleeps without reading
-    stdin) or ``exit_early`` (exits 1 at once).
-    """
-    from booley.bwave import waveform_store
-
-    script = tmp_path / "fake-bin" / "bwave"
-    script.parent.mkdir()
-    script.write_text(
-        _FAKE_BWAVE.format(python=sys.executable, store_bytes=MINIMAL_FST_BYTES), encoding="utf-8"
-    )
-    script.chmod(0o755)
-    monkeypatch.setattr(waveform_store, "native_bwave_binary", lambda: str(script))
-    return script
+    point_mounts(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)

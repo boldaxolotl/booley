@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s
 
 ROOT = Path(__file__).resolve().parents[2] / "qa/shared/coverage/faults"
 SPEC = importlib.util.spec_from_file_location("qa_filesystem", ROOT / "filesystem.py")
@@ -35,7 +36,7 @@ def library(tmp_path_factory):
             str(target),
             str(ROOT / "boundary.c"),
             "-ldl",
-        ],
+        ]
     )
     assert result.returncode == 0, result.stderr
     return target
@@ -62,8 +63,7 @@ os.link(p/'source',p/'coverage.json')
         "link",
         "/coverage.json",
         "any",
-        set(),
-        20,
+        hang_guard_s(),
     )
     assert code == 0
     assert (tmp_path / "coverage.json").read_text() == "unchanged"
@@ -89,8 +89,7 @@ for complete in [False,True]:
             "rename",
             "/progress.json",
             "complete",
-            set(),
-            20,
+            hang_guard_s(),
         )
         == 0
     )
@@ -149,8 +148,7 @@ for complete in [False,True]:
             "rename",
             "/progress.json",
             "complete",
-            set(),
-            20,
+            hang_guard_s(),
         )
         == 0
     )
@@ -168,42 +166,31 @@ def test_should_fail_waits_out_a_source_that_is_still_being_written(tmp_path):
     writer = threading.Thread(target=finish_write)
     writer.start()
     try:
-        assert controller.should_fail(source, "complete", set()) is True
+        assert controller.should_fail(source, "complete") is True
     finally:
         writer.join()
 
 
-def test_source_mutation_waits_for_published_event_after_snapshot_creation(tmp_path, monkeypatch):
-    """Snapshot sidecars and partial records must not trigger the event-time mutation."""
-
-    def run_with_snapshot_before_event(command, owned, control, *args):
-        control.mkdir()
-        source = owned / "temp"
-        original = json.dumps({"complete": False})
-        source.write_text(original)
-        event = control / "event-123-0"
-        snapshot = event.with_suffix(".snapshot")
-        snapshot.touch()  # The shim creates this before copying source bytes.
-        seen = set()
-        controller.service(control, "complete", set(), seen, os.getpid())
-        assert source.read_text() == original
-        assert not event.with_suffix(".reply").exists()
-        snapshot.write_text(original)
-        event.touch()  # Event publication can itself be observed before the newline.
-        controller.service(control, "complete", set(), seen, os.getpid())
-        assert source.read_text() == original
-        assert not event.with_suffix(".reply").exists()
-        event.write_text(f"rename\t{snapshot}\t{owned / 'progress.json'}\n")
-        controller.service(control, "complete", set(), seen, os.getpid())
-        assert json.loads(source.read_text()) == {"complete": True}
-        assert snapshot.read_text() == original
-        assert event.with_suffix(".reply").read_text() == "P"
-        return 0
-
-    monkeypatch.setattr(controller, "run", run_with_snapshot_before_event)
-    test_progress_gate_uses_source_bytes_from_event_time(
-        tmp_path, tmp_path / "unused.so", monkeypatch
-    )
+def test_no_reply_until_the_event_is_published_after_snapshot_creation(tmp_path):
+    """Snapshot sidecars and partial records get no reply; a published event is judged on its snapshot."""
+    control = tmp_path / "control"
+    control.mkdir()
+    original = json.dumps({"complete": False})
+    event = control / "event-123-0"
+    snapshot = event.with_suffix(".snapshot")
+    snapshot.touch()  # The shim creates this before copying source bytes.
+    seen = set()
+    controller.service(control, "complete", seen, os.getpid())
+    assert not event.with_suffix(".reply").exists()
+    snapshot.write_text(original, encoding="utf-8")
+    event.touch()  # Event publication can itself be observed before the newline.
+    controller.service(control, "complete", seen, os.getpid())
+    assert not event.with_suffix(".reply").exists()
+    event.write_text(f"rename\t{snapshot}\t{tmp_path / 'progress.json'}\n", encoding="utf-8")
+    controller.service(control, "complete", seen, os.getpid())
+    # The snapshot holds the bytes from event time (not complete), so the write may pass.
+    assert snapshot.read_text(encoding="utf-8") == original
+    assert event.with_suffix(".reply").read_text(encoding="utf-8") == "P"
 
 
 def test_unlinkat_directory_fd_is_intercepted(tmp_path, library):
@@ -225,8 +212,7 @@ finally: os.close(fd)
             "unlink",
             "/payload",
             "any",
-            set(),
-            20,
+            hang_guard_s(),
         )
         == 0
     )
@@ -234,13 +220,13 @@ finally: os.close(fd)
     # Restoration is a new ordinary operation without any injected environment.
     run_bounded_child(
         [sys.executable, "-c", "import os,sys;os.unlink(sys.argv[1])", str(tmp_path / "payload")],
-        timeout=10,
         check=True,
     )
     assert not (tmp_path / "payload").exists()
 
 
 def test_missing_interception_cannot_report_fault_success(tmp_path, library):
+    before = dict(os.environ)
     with pytest.raises(ValueError, match="not injected"):
         controller.run(
             [sys.executable, "-c", "pass"],
@@ -250,33 +236,9 @@ def test_missing_interception_cannot_report_fault_success(tmp_path, library):
             "link",
             "/coverage.json",
             "any",
-            set(),
-            10,
+            hang_guard_s(),
         )
-
-
-def test_acceptance_gate_requires_new_transaction(tmp_path):
-    source = tmp_path / "state.tmp"
-    source.write_text(json.dumps({"acceptance_transactions": ["old"]}))
-    assert not controller.should_fail(source, "acceptance", {"old"})
-    source.write_text(json.dumps({"acceptance_transactions": ["old", "new"]}))
-    assert controller.should_fail(source, "acceptance", {"old"})
-
-
-def test_controller_does_not_change_parent_environment(tmp_path, library):
-    before = dict(os.environ)
-    with pytest.raises(ValueError, match="not injected"):
-        controller.run(
-            [sys.executable, "-c", "pass"],
-            tmp_path,
-            tmp_path / "control",
-            library,
-            "link",
-            "/absent",
-            "any",
-            set(),
-            10,
-        )
+    # The controller injects its shim through the child's environment only.
     assert dict(os.environ) == before
 
 
@@ -291,8 +253,7 @@ def test_interrupt_reaps_producer_before_publication(tmp_path, library):
         "link",
         "/coverage.json",
         "interrupt",
-        set(),
-        20,
+        hang_guard_s(),
     )
     assert code == -15
     assert not (tmp_path / "coverage.json").exists()
@@ -310,7 +271,7 @@ def test_shutdown_kills_descendant_after_group_leader_exits(tmp_path):
         [sys.executable, "-c", leader_script, grandchild], start_new_session=True
     )
     try:
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + hang_guard_s()
         while not marker.exists():
             assert time.monotonic() < deadline
             time.sleep(0.01)
@@ -333,8 +294,7 @@ def test_any_gate_preserves_attempted_publication_bytes(tmp_path, library):
             "link",
             "/coverage.json",
             "any",
-            set(),
-            20,
+            hang_guard_s(),
         )
         == 0
     )

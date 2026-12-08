@@ -31,7 +31,17 @@ from booley.flows.sim.run_guard import (
     supervise_child,
 )
 from booley.flows.sim.trace_session import TraceSession
+from booley.runtime.oom_launcher import oom_launch_command
 from booley.runtime.platform_paths import kill_process_tree, popen_new_group_kwargs
+from booley.runtime.process_group import (
+    own_process_group,
+    owned_tree_running,
+    release_process_group,
+)
+
+# ``subprocess`` reports a child's death by signal N as ``returncode == -N``;
+# POSIX only (a Windows child never has a negative signal status).
+_SIGKILL = 9
 
 
 @dataclass(frozen=True)
@@ -84,7 +94,7 @@ class _Supervisor:
         self.stall.start()
 
     def _kill_at_deadline(self) -> None:
-        if self.proc.poll() is None:
+        if owned_tree_running(self.proc):
             self.timed_out = True
             kill_process_tree(self.proc)
 
@@ -93,14 +103,14 @@ class _Supervisor:
         return f"{self.launch.label} simulation timed out ({self.launch.timeout_s}s){idle}"
 
     def _kill(self, reason: str) -> bool:
-        """Kill the tree for *reason*; False when the child exited on its own first."""
+        """Kill the tree for *reason*; False when the whole tree exited on its own first."""
         trace = self.launch.trace
         incident = None
-        if self.proc.poll() is None and trace is not None:
+        if owned_tree_running(self.proc) and trace is not None:
             incident = trace.write_incident(
                 reason, sim_proc=self.proc, bwave_proc=self.launch.conversion
             )
-        if self.proc.poll() is not None:  # also after the incident write
+        if not owned_tree_running(self.proc):  # also after the incident write
             return False
         kill_process_tree(self.proc)
         self.incident = incident
@@ -110,14 +120,14 @@ class _Supervisor:
         """Kill on a fatal ``$readmemh`` (True ends the read) or a passed deadline (reads on)."""
         launch = self.launch
         missing = parse_readmemh_fatal(line)
-        if missing and self.proc.poll() is None:
+        if missing and owned_tree_running(self.proc):
             fatal = classify_readmemh_termination(missing, launch.run_cwd, launch.runtime_inputs)
             if self._kill(fatal.detail):
                 self.fatal = fatal
                 return True
         elif (
             time.monotonic() > self.deadline
-            and self.proc.poll() is None
+            and owned_tree_running(self.proc)
             # Another abort already owns the dying child: no second kill or incident.
             and self._abort() is None
             and self._kill(self._timeout_detail())
@@ -213,7 +223,7 @@ def _run(launch: SimulatorLaunch) -> tuple[deque[str], subprocess.Popen[str], Ru
     # anything dumped during it would land in the baseline free of charge (F-23).
     disk_baseline = snapshot_dir_baseline(launch.run_cwd, launch.max_rundir_bytes)
     proc = subprocess.Popen(
-        launch.command,
+        oom_launch_command(launch.command, cwd=launch.run_cwd, env=launch.env),
         cwd=str(launch.run_cwd),
         env=launch.env,
         stdout=subprocess.PIPE,
@@ -224,6 +234,22 @@ def _run(launch: SimulatorLaunch) -> tuple[deque[str], subprocess.Popen[str], Ru
         **popen_new_group_kwargs(),
         **child_death_kwargs(),
     )
+    proc.args = launch.command
+    own_process_group(proc)
+    try:
+        lines, termination = _supervise(launch, proc, disk_baseline, cpu_started)
+    finally:
+        release_process_group(proc)
+    return lines, proc, termination
+
+
+def _supervise(
+    launch: SimulatorLaunch,
+    proc: subprocess.Popen[str],
+    disk_baseline: tuple[int, float],
+    cpu_started: ChildCpuSnapshot | None,
+) -> tuple[deque[str], RunTermination]:
+    """Drain the spawned simulator under its guards and classify how it ended."""
     supervise_child(proc)
     if launch.trace is not None and launch.conversion is not None:
         launch.trace.start_monitor(launch.conversion, proc)
@@ -235,9 +261,17 @@ def _run(launch: SimulatorLaunch) -> tuple[deque[str], subprocess.Popen[str], Ru
     except BaseException:
         # Streaming did not finish: close() is about to cancel the deadline timer and
         # stop the guards, which would leave nothing bounding a silent simulator.
-        if proc.poll() is None:
+        if owned_tree_running(proc):
             kill_process_tree(proc)
         raise
     finally:
         supervisor.close(cpu_started)
-    return supervisor.lines, proc, supervisor.resolve()
+    termination = supervisor.resolve()
+    # A SIGKILL nobody in Booley sent is the OOM killer's mark: the Flow command
+    # that ran this adapter exits by verdict, so say it in its Job (ADR 0087).
+    if termination.kind == "completed" and proc.returncode == -_SIGKILL:
+        # Imported here: it pulls in the admission stack, which most runs never need.
+        from booley.flows.job_resources import report_descendant_kill
+
+        report_descendant_kill()
+    return supervisor.lines, termination

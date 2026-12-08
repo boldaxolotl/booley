@@ -9,21 +9,19 @@ _PACKAGE = _ROOT / "src/booley"
 
 
 def test_session_issuance_is_one_deep_boundary_for_independent_callers() -> None:
-    """Deleting the facade breaks four callers with distinct policy needs."""
+    """Deleting the facade breaks three callers with distinct policy needs."""
     consumers = {
-        "harness/setup/interactive.py": {"preview", "issue_prepared"},
-        "runtime/inspection.py": {"validate", "requested_license", "keeper_image"},
-        "runtime/session_runtime.py": {"validate", "labels"},
-        "runtime/session_refresh.py": {
-            "load_issued_snapshot",
-            "load_recovery_snapshot",
-            "issuance_from_document",
-        },
+        "harness/setup/interactive.py": (
+            "from booley.runtime import session",
+            {"preview_issuance", "issue"},
+        ),
+        "runtime/session/inspection.py": ("session_issuance", {"validate", "requested_license"}),
+        "runtime/session/session_runtime.py": ("session_issuance", {"validate_issued", "labels"}),
     }
-    for relative, capabilities in consumers.items():
+    for relative, (import_token, capabilities) in consumers.items():
         source = (_PACKAGE / relative).read_text(encoding="utf-8")
-        assert "session_issuance" in source
-        assert all(f".{capability}" in source for capability in capabilities)
+        assert import_token in source
+        assert all(f".{capability}(" in source for capability in capabilities)
 
     eda_provider = (_PACKAGE / "eda/provisioning/session_requirements.py").read_text(
         encoding="utf-8"

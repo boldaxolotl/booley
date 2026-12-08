@@ -44,14 +44,17 @@ The grill covers:
   Yosys + OpenROAD with constrained timing and SDC) or `logical` (Yosys mapped
   area only, no SDC). Ask this dependent choice after ASIC enablement is settled;
 - simulator (Verilator / Icarus) and testbench style (SystemVerilog / cocotb);
-- lint EDA tool (Verilator / Verible);
+- lint Targets: Verilator with `-Wall` plus Verible style lint (recommend both);
+  declining style lint passes `--no-style-lint`, declining the Verilator Target
+  passes `--lint-eda-tool verible`;
 - whether they want `AGENTS.md`;
+- enable metrics now or later? (row 6a; recommend later);
 - one merged git-history question (rows 16 + 20), asked exactly:
   **"Keep Booley out of your git history?"** Recommend No/open for a repo born
   with Booley: commit `.booley/`, use native cores, row 20 =
   `enabled = false`. Explain that Yes/hidden keeps `.booley/` untracked
   and enables stealth mode (`enabled = true`), including the commit-message
-  scrub and hidden-core projection when Booley authors cores. Record both rows
+  scrub. Record both rows
   `user-confirmed` from this single answer; preserve hand-set `[stealth]` as
   `pre-set`. Use `../GLOSSARY.md` definitions verbatim on first use. Follow
   Step 0 row 16 for volunteered scrub exceptions, explicit hybrid requests,
@@ -69,39 +72,39 @@ only):
 - **Repo not yet scaffolded** (no `.core`, no RTL): run
   `booley init --scaffold <name>` on the host, passing **every** answer as a flag
   (`booley init --scaffold` asks nothing and defaults a missing flag):
-  `--sim-eda-tool`, `--tb-style`, `--lint-eda-tool`, `--asic`/`--no-asic`,
+  `--sim-eda-tool`, `--tb-style`, `--lint-eda-tool`,
+  `--no-style-lint` (only when declined), `--asic`/`--no-asic`,
   `--synth-mode logical|physical` (only with ASIC), `--fpga-part <part>` (only
-  when FPGA is on), plus `--stealth` when the user
-  confirmed Yes/hidden in the grill (it writes `enabled = true` and puts the
-  scaffold cores under `.booley/cores/`); unattended setup omits it, since
-  row 20 keeps `enabled = false` there. Omit `--synth-mode` when
-  ASIC is disabled: an explicit mode with `--no-asic` is rejected. Do not pass
+  when FPGA is on). Omit `--synth-mode` when ASIC is
+  disabled: an explicit mode with `--no-asic` is rejected. Do not pass
   `--provider` or `--auth`: plain `booley init` already recorded `[agent]`, and
-  the scaffold keeps it without asking again. Without `--stealth`, the scaffold
-  also removes an empty inner `.booley` repository and `/.booley` git exclusion
-  that an older plain init may have set up; if it refuses because that inner
-  repository has commits, show the user its message (rerun with `--stealth`, or
-  move the history away) and change nothing yourself. Before a `--stealth`
-  scaffold over an earlier plain init, undo that init's non-Stealth line-ending
-  edit as `SKILL.md`'s Stealth footprint step describes; the scaffold's init
-  then hides `.booley/` and creates its repository. After a
-  `--stealth` scaffold, commit `.booley/` in its own repository before the
-  Doctor gate, or `project.core-file-untracked` blocks it.
+  the scaffold keeps it without asking again. The scaffold
+  removes a stray `/.booley` git exclusion when no `.booley/.git` exists; if
+  `.booley/.git` is present (even without commits), the scaffold refuses without
+  changing anything — show the user its diagnostic (inspect and remove
+  `.booley/.git` manually) and change nothing yourself.
 
   When the scaffold succeeds, record `scaffold: applied` and the exact command in
-  `SETUP-PLAN.md` §3. Then tell the user to **Reopen in Container** and re-invoke
-  `/booley-setup new` there; that session takes the first branch above.
+  `SETUP-PLAN.md` §3. Then tell the user to run `booley session up` on the
+  host, open the pairing link it prints, and re-invoke `/booley-setup new` in
+  a T3 Code thread on the main checkout; that session takes the first branch
+  above.
 - **Already scaffolded** (populated `.booley/` and a `.core`): don't
   re-ask what the scaffold already fixed — read the choices from the config,
   confirm them in the grill message as `pre-set`, and record them in SETUP-PLAN.
   Read `flow_options.synth_mode`; missing mode means the physical default.
   A request that differs from existing choices needs the existing plan/confirmation
   and Target-edit process: record the deviation, never destructively re-scaffold.
-  A hidden answer on an open scaffold is such a deviation: plan the Doctor-WARN
-  move of the scaffold cores under `.booley/cores/` (user-confirmed, because it
-  removes tracked files).
 - **Repo has existing RTL/`.core` but isn't scaffolded**: it's a port — run
   the normal plan phase instead of guessing.
+
+With row 6a `now`, apply Step 2 §2d to the scaffold's simulation Target before
+the Step 4 gate.
+
+In the container, before Step 3, reuse the **Run ID** that `SETUP-PLAN.md` §3
+records; when it records none, allocate the run's scratch root with
+`booley cleanup prepare` and record its run ID and scratch root there, as Step 0
+does. The Delivered Flow results snapshot and Step 7 use that ID.
 
 Then, in the container, run **Step 3 (optional — offer it) and Step 4
 (the doctor gate)**. Use plain `booley doctor` while fixing the scaffold, then
@@ -133,8 +136,9 @@ The scaffold is a runnable counter starter. Record each extra request in SETUP-P
 - IP name, simulator, TB style, linter, ASIC/FPGA enablement and part, optional AGENTS.md and history/stealth: use the existing choices above.
 
 After Doctor, run **Step 6 §2 (write the report), §3 (walk through it), and §5
-(close out)** per the shared **Delivered Flow results** contract in SKILL.md;
-triage and export keep Step 6's existing consent requirements. Then run **Step 7**
-for cleanup, removing the run's scratch root. The final
+(close out)** per the shared **Delivered Flow results** contract in SKILL.md,
+including its snapshot into `.booley/setup-evidence/<run-id>/`; triage and any
+`/booley-feedback` draft keep Step 6's existing consent requirements. Then run
+**Step 7** for cleanup, removing the run's scratch root. The final
 summary reuses the report's evidence rows, including unverified checks and
 deviations.

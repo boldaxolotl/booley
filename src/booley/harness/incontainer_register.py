@@ -7,10 +7,16 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from booley.config import agent_app
-from booley.config.gateway import GATEWAY_AUTH, GatewayConfigError, gateway_settings_from_env
-from booley.runtime import atomic_files, auth_token, health, incontainer_setup
-from booley.runtime.booley_dir import resolve_booley_dir, resolve_common_booley_dir
+from booley.config import agent, agent_app
+from booley.config.gateway import (
+    GATEWAY_AUTH,
+    VISITOR_AUTH,
+    GatewayConfigError,
+    gateway_settings_from_env,
+)
+from booley.core import atomic_files
+from booley.core.booley_dir import BooleyPaths
+from booley.runtime import auth_token, health, session
 
 
 def launch_auto_doctor(project_root: Path | None = None) -> str:
@@ -28,7 +34,9 @@ def observe_upgrade(project_root: Path | None = None) -> str:
     try:
         from booley.harness import upgrade_cli, upgrade_review
 
-        status = upgrade_review.observe(resolve_common_booley_dir(project_root or Path.cwd()))
+        status = upgrade_review.observe(
+            BooleyPaths.from_ambient(project_root or Path.cwd()).common_dir
+        )
         if status.condition is not upgrade_review.ReviewCondition.CURRENT:
             print(f"warning: {upgrade_cli.render_status(status)}", file=sys.stderr)
         return status.condition.value
@@ -41,24 +49,24 @@ def sandbox_trust_paths(start: Path) -> tuple[str, ...]:
 
     The Project Root is *start*, the lifecycle hook's working directory: the
     workspace folder the Sandbox mounts, Git checkout or not. The Booley
-    Directory comes from its own resolution, from the literal ``$BOOLEY_DIR``
-    spelling, and from a ``.booley`` symlink. A resolution failure keeps the
-    Project Root keys: registration must still run.
+    Directory comes from its own resolution and from a non-symlink
+    ``$BOOLEY_DIR`` spelling (such as ``/booley``). A resolution failure keeps
+    the Project Root keys: registration must still run.
     """
     candidates = [start]
     try:
-        candidates.append(resolve_booley_dir(start, cache_result=False))
+        candidates.append(BooleyPaths.from_ambient(start).checkout_dir)
     except Exception as exc:  # noqa: BLE001 -- trust for the Booley Directory is fail-soft
         print(f"warning: workspace trust for the Booley Directory skipped: {exc}", file=sys.stderr)
     if env_dir := os.environ.get("BOOLEY_DIR"):
-        candidates.append(Path(env_dir))
-    if (start / ".booley").is_symlink():
-        candidates.append(start / ".booley")
+        env_path = Path(env_dir)
+        if not env_path.is_symlink():
+            candidates.append(env_path)
     # Claude trusts everything below a trusted directory: never trust the
-    # Project Root's own ancestors (a ``.booley`` link to ``/`` or the home).
+    # Project Root's own ancestors.
     root = start.resolve()
     candidates = [path for path in candidates if path == start or not _is_ancestor(path, root)]
-    return incontainer_setup.trust_keys(candidates)
+    return session.trust_keys(candidates)
 
 
 def _is_ancestor(path: Path, descendant: Path) -> bool:
@@ -66,7 +74,7 @@ def _is_ancestor(path: Path, descendant: Path) -> bool:
     return descendant.is_relative_to(path.resolve())
 
 
-def _hook_start_directory() -> Path:
+def hook_start_directory() -> Path:
     """The hook's working directory, keeping a symlinked ``$PWD`` spelling."""
     cwd = Path.cwd()
     pwd = os.environ.get("PWD")
@@ -75,45 +83,75 @@ def _hook_start_directory() -> Path:
     return cwd
 
 
-def resolve_auto_choice() -> agent_app.AgentAppChoice:
-    """Pick the agent app for ``BOOLEY_AGENT_APP=auto`` from this start's credentials.
+def start_ui(clis: tuple[str, ...]) -> str:
+    """Start T3 Code and the web Dashboard; return ``t3:<status> dashboard:<status>``.
 
-    Order: a Claude credential, a Codex credential, a complete gateway
-    configuration (Codex), then Claude with its login offered. A visitor's own
-    credential always beats the gateway, so ``BOOLEY_PRIMARY_AUTH=gateway``
-    counts as ``auto`` here: the gateway is only the fallback. Reasons name
-    credential sources (variables and paths), never values.
+    Neither starts when this start has no UI (both ``off``) or no Agent CLI (``skipped``).
+    The Dashboard starts whatever T3 Code's own outcome is.
     """
-    raw_policy = (os.environ.get("BOOLEY_PRIMARY_AUTH") or "").strip().lower() or None
+    return session.start_incontainer_ui(hook_start_directory, clis)
+
+
+_LABELS = {auth_token.APP_CLAUDE: "Claude", auth_token.APP_CODEX: "Codex"}
+
+
+def resolve_auto_choice() -> agent_app.AgentAppChoice:
+    """Pick the agent apps for ``BOOLEY_AGENT_APP=auto`` from this start's credentials.
+
+    Every CLI with a credential is allowed, Claude first (the default), then
+    Codex. Without a ``BOOLEY_PRIMARY_AUTH`` hand-off each CLI's credential is
+    looked up under the policy the Project records. With no credential: a
+    complete gateway configuration (Codex alone, in the visitor mode), then
+    Claude alone with its login offered. A visitor's own credential always
+    beats the gateway, so ``BOOLEY_PRIMARY_AUTH=gateway`` counts as the
+    visitor mode here: the gateway is only that mode's fallback. Reasons name credential sources
+    (variables and paths), never values.
+    """
+    raw_policy = agent.env_auth_mode(os.environ.get("BOOLEY_PRIMARY_AUTH"))
     policy = None if raw_policy == GATEWAY_AUTH else raw_policy
-    lookup = policy or "auto"
+    start = hook_start_directory()
+    lookups = {app: policy or agent.unrecorded_cli_policy(app, start) for app in _LABELS}
     # Look where registration looks ($HOME), so the published reason names a
     # credential the registered app will really use.
-    home = incontainer_setup._agent_home()
-    claude = auth_token.login_credential(auth_token.APP_CLAUDE, lookup, home=home)
-    codex = auth_token.login_credential(auth_token.APP_CODEX, lookup, home=home)
-    if claude is not None:
-        reason = f"Claude credential from {claude.source}"
-        if codex is not None:
-            reason += "; a Codex credential is also present, Claude is preferred"
-        return agent_app.AgentAppChoice(auth_token.APP_CLAUDE, policy, reason)
-    if codex is not None:
-        return agent_app.AgentAppChoice(
-            auth_token.APP_CODEX, policy, f"Codex credential from {codex.source}"
+    home = session.agent_home()
+    logged_in = {
+        app: credential
+        for app in _LABELS
+        if (credential := auth_token.login_credential(app, lookups[app], home=home)) is not None
+    }
+    if logged_in:
+        clis = tuple(logged_in)
+        default = clis[0]
+        reason = "; ".join(
+            f"{_LABELS[app]} credential from {credential.source}"
+            for app, credential in logged_in.items()
         )
-    if lookup == "auto":
-        try:
-            gateway = gateway_settings_from_env()
-        except GatewayConfigError:
-            pass
-        else:
-            return agent_app.AgentAppChoice(
-                auth_token.APP_CODEX,
-                GATEWAY_AUTH,
-                f"no Claude or Codex credential; gateway at {gateway.url} ({gateway.token_source})",
-            )
+        if len(clis) > 1:
+            reason += f"; {_LABELS[default]} is the default"
+        return agent_app.AgentAppChoice(default, policy, reason, clis)
+    visitor_codex = lookups[auth_token.APP_CODEX] == VISITOR_AUTH
+    if visitor_codex and (gateway_choice := _gateway_choice()) is not None:
+        return gateway_choice
+    gateway_note = " and no gateway" if visitor_codex else ""
     return agent_app.AgentAppChoice(
-        auth_token.APP_CLAUDE, policy, "no credential and no gateway; Claude's login is offered"
+        auth_token.APP_CLAUDE,
+        policy,
+        f"no credential{gateway_note}; Claude's login is offered",
+        (auth_token.APP_CLAUDE,),
+    )
+
+
+def _gateway_choice() -> agent_app.AgentAppChoice | None:
+    """Codex on the sponsored gateway when its configuration is complete, else ``None``."""
+    try:
+        gateway = gateway_settings_from_env()
+    except GatewayConfigError:
+        return None
+    return agent_app.AgentAppChoice(
+        auth_token.APP_CODEX,
+        GATEWAY_AUTH,
+        f"no Claude or Codex credential; gateway at {gateway.url} ({gateway.token_source})",
+        (auth_token.APP_CODEX,),
     )
 
 
@@ -165,20 +203,54 @@ def _guarded_step(label: str, step: Callable[[], str]) -> str:
         return "refused"
 
 
-def _apply_issued_gateway(app: str, status: str) -> str:
-    """Per-CLI gateway steps of an issued Sandbox, appended to *status*.
+def _register_clis(clis: tuple[str, ...], trust: tuple[str, ...]) -> str:
+    """Register every allowed CLI; one CLI's refusal never stops the others.
 
-    Codex's gateway provider is written whichever app is the default; Claude's
-    settings get the gateway blanked. Each step is guarded on its own, so a refused
-    Claude registration still hides the gateway.
+    Returns the CLIs' status tokens, ``<cli>:refused`` for a refused one (an
+    unreadable user config is left untouched), or ``none`` when no CLI is allowed.
     """
-    from booley.config.agent import issued_codex_gateway
+    if not clis:
+        return session.register_incontainer_cli("none")
+    statuses: list[str] = []
+    for cli in clis:
+        try:
+            statuses.append(session.register_incontainer_cli(cli, trust_paths=trust))
+        except ValueError as exc:
+            # The rest of the hook (the other CLIs, upgrade note, auto-doctor) must
+            # still run to help diagnose it.
+            print(f"error: registration refused: {cli}: {exc}", file=sys.stderr)
+            statuses.append(f"{cli}:refused")
+    return " ".join(statuses)
 
-    tokens = [status]
-    if app != "codex" and issued_codex_gateway():
-        tokens.append(_guarded_step("gateway", incontainer_setup._apply_codex_gateway))
-    tokens.append(_guarded_step("claude-gateway", incontainer_setup.hide_gateway_from_claude))
-    return " ".join(tokens)
+
+def _hide_issued_gateway(status: str) -> str:
+    """Append the step that blanks the gateway in Claude's settings to *status*.
+
+    Guarded on its own, so a refused registration still hides the gateway. Codex's
+    gateway provider needs no step here: an issued Sandbox lists Codex whenever its
+    record routes it through the gateway, so its registration writes the provider.
+    """
+    return f"{status} {_guarded_step('claude-gateway', session.hide_gateway_from_claude)}"
+
+
+def _drop_unchosen_gateway(status: str, choice: agent_app.AgentAppChoice | None) -> str:
+    """Append the step that removes Booley's Codex gateway provider when ``auto`` skips Codex.
+
+    Codex's own registration drops the provider when Codex stays allowed; a start
+    that no longer allows Codex would keep one an earlier gateway start wrote.
+    """
+    if choice is None or auth_token.APP_CODEX in choice.clis:
+        return status
+    try:
+        return f"{status} codex-gateway:{session.drop_codex_gateway()}"
+    except ValueError:
+        # Codex is not chosen, so an unparsable config of it must not fail this start.
+        return f"{status} codex-gateway:unreadable"
+
+
+def _any_refused(status: str) -> bool:
+    """Whether a status line carries a refused registration or step."""
+    return any(token == "refused" or token.endswith(":refused") for token in status.split())
 
 
 def main() -> None:
@@ -191,29 +263,31 @@ def main() -> None:
     # Right after the record changes, so no run that already sees the new app is
     # marked stale.
     invalidation = _invalidate_health() if choice_changed else ""
-    app = choice.app if choice else os.environ.get("BOOLEY_AGENT_APP", "none")
-    server = (
-        "skipped" if app == "none" else incontainer_setup.ensure_http_server(mode="interactive")
-    )
-    trust = () if app == "none" else sandbox_trust_paths(_hook_start_directory())
-    try:
-        status = incontainer_setup.register(app, trust_paths=trust)
-    except ValueError as exc:
-        # An unreadable user config is refused untouched; the rest of the hook
-        # (upgrade note, auto-doctor) must still run to help diagnose it.
-        print(f"error: registration refused: {exc}", file=sys.stderr)
-        status = "refused"
-    status = _apply_issued_gateway(app, status)
+    clis = agent.sandbox_agent_clis()
+    server = session.ensure_http_server() if clis else "skipped"
+    ui = start_ui(clis)
+    trust = sandbox_trust_paths(hook_start_directory()) if clis else ()
+    status = _hide_issued_gateway(_register_clis(clis, trust))
+    status = _drop_unchosen_gateway(status, choice)
     upgrade = observe_upgrade()
     doctor_launch = launch_auto_doctor()
-    chosen = f" app:{choice.app} (BOOLEY_AGENT_APP=auto: {choice.reason})" if choice else ""
     print(
-        f"booley incontainer-register: server:{server} upgrade:{upgrade} health:{doctor_launch} "
-        f"{status}{chosen}{invalidation}",
+        f"booley incontainer-register: server:{server} {ui} upgrade:{upgrade} "
+        f"health:{doctor_launch} {status}{_auto_suffix(choice)}{invalidation}",
         file=sys.stderr,
     )
-    if "refused" in status.split():
+    if _any_refused(status):
         sys.exit(1)
+
+
+def _auto_suffix(choice: agent_app.AgentAppChoice | None) -> str:
+    """The status line's note on the ``auto`` choice; empty for an explicit app."""
+    if choice is None:
+        return ""
+    suffix = f" app:{choice.app} (BOOLEY_AGENT_APP=auto: {choice.reason})"
+    if len(choice.clis) > 1:
+        suffix += f" clis:{','.join(choice.clis)}"
+    return suffix
 
 
 if __name__ == "__main__":

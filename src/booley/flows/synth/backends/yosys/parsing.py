@@ -1,6 +1,6 @@
 """Result parsing for the Yosys synthesis flow.
 
-Pure text/number extraction: CLI parameter lists, chip area from Yosys
+Pure text/number extraction: chip area from Yosys
 ``stat`` output, and area-to-gate-equivalent conversion.  No subprocess or
 external-EDA-tool side effects beyond reading the stat file.  A leaf module — it
 does not import from ``syn_core``.
@@ -9,38 +9,13 @@ does not import from ``syn_core``.
 from __future__ import annotations
 
 import re
-import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from booley.core.boundary import as_float
-from booley.flows.target_parameters import ParameterValue
 
 # Nangate 45nm NAND2_X1 area in µm² — used as 1 gate equivalent (GE)
 NAND2_AREA_UM2 = 0.798
-
-
-def parse_params(
-    param_list: list[str], datatypes: list[str] | None = None
-) -> dict[str, str | ParameterValue]:
-    """
-    Parse parameter list from CLI (e.g. ['OP_W=32', 'DEPTH=4']).
-    Returns dict of {name: value}.
-    """
-    # Booley's synth flow emits NAME=DATATYPE only for declared str/file parameters.
-    types = dict(assignment.split("=", 1) for assignment in datatypes or [])
-    params = {}
-    for p in param_list:
-        if "=" not in p:
-            sys.exit(f"ERROR: Invalid parameter format '{p}'. Use NAME=VALUE (e.g. OP_W=32)")
-        name, value = p.split("=", 1)
-        name = name.strip()
-        if name not in types:
-            value = value.strip()
-        if not name:
-            sys.exit(f"ERROR: Empty parameter name in '{p}'")
-        params[name] = ParameterValue(types[name], value) if name in types else value
-    return params
 
 
 # Numeric tokens are complete fields: malformed prefixes and nonfinite values
@@ -68,8 +43,7 @@ _LATCH_RE = re.compile(
     r"\$(?:a?dlatch|dlatchsr|_DLATCH_[NP]+[01]?_|_DLATCHSR_[NP]{3}_)", re.IGNORECASE
 )
 _LATCH_MAPPING_RE = re.compile(
-    r"^\s+\\(?P<cell>\S+)\s+(?P<internal>_DLATCH(?:SR)?_[NP]+[01]?_)\s+\(",
-    re.MULTILINE,
+    r"^\s+\\(?P<cell>\S+)\s+(?P<internal>_DLATCH(?:SR)?_[NP]+[01]?_)\s+\(", re.MULTILINE
 )
 _CHIP_AREA_RE = re.compile(r"Chip area for (?P<module>[^\n:]+):\s*(?P<value>\S+)")
 

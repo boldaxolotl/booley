@@ -19,6 +19,7 @@ import pytest
 import yaml
 from tests.flows.sim.prepared_group import run_prepared_group
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.time_budget import hang_guard_s
 
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.compiler_cache import (
@@ -27,7 +28,6 @@ from booley.flows.sim.compiler_cache import (
     resolve_policy,
 )
 from booley.flows.sim.execution import SimulationExecution, SimulationOptions
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.compiler_cache import COMPILER_CACHE_RELATIVE, COMPILER_CACHE_ROOT_ENV
 from booley.targets.catalog import TargetCatalog
 
@@ -35,7 +35,7 @@ pytestmark = pytest.mark.skipif(
     shutil.which("verilator") is None or shutil.which("ccache") is None,
     reason="real smoke runs inside the pinned Booley Sandbox Image",
 )
-_TOOL_TIMEOUT_S = 300
+_TOOL_TIMEOUT_S = 10 * hang_guard_s()
 
 
 def _write_project(root: Path, revision: int) -> Path:
@@ -105,11 +105,9 @@ def _simulate(root: Path) -> str:
     """Run the ``check`` test through the real Simulation Flow; return all output."""
     outputs: list[str] = []
 
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+    def invoke(command: list[str], *, timeout: int, cwd: Path | None = None) -> SubprocessResult:
         result = run_bounded_child(
-            command,
-            cwd=root,
-            timeout=min(timeout + 120, _TOOL_TIMEOUT_S),
+            command, cwd=cwd or root, timeout=min(timeout + 4 * hang_guard_s(), _TOOL_TIMEOUT_S)
         )
         outputs.append(result.stdout + result.stderr)
         return SubprocessResult(
@@ -118,7 +116,9 @@ def _simulate(root: Path) -> str:
 
     handle = TargetCatalog.build(root).select("sim", for_flow="sim")
     result = run_prepared_group(
-        SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=30000)),
+        SimulationExecution(
+            invoke=invoke, options=SimulationOptions(timeout_ms=hang_guard_s() * 1000)
+        ),
         handle,
         ("check",),
     )
@@ -131,7 +131,6 @@ def test_rtl_edit_is_reflected_while_unchanged_objects_hit_cache(tmp_path, monke
     root = tmp_path / "project"
     data = _write_project(root, revision=1)
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     cache_dir = data / COMPILER_CACHE_RELATIVE
     monkeypatch.setenv(COMPILER_CACHE_ROOT_ENV, str(cache_dir))
 
@@ -159,10 +158,7 @@ def _cached_build(root: Path, revision: int, cache_dir: Path) -> str:
     build_root = root / "obj_dir"
     policy = resolve_policy(root, {COMPILER_CACHE_ROOT_ENV: str(cache_dir)})
     managed = compose_environment(policy, {}, ambient=os.environ, build_root=build_root)
-    environment = {
-        **os.environ,
-        **execution_environment(policy, managed, ambient=os.environ),
-    }
+    environment = {**os.environ, **execution_environment(policy, managed, ambient=os.environ)}
     assert environment["OBJCACHE"] == "ccache"
     run_bounded_child(
         [
@@ -180,7 +176,9 @@ def _cached_build(root: Path, revision: int, cache_dir: Path) -> str:
         timeout=_TOOL_TIMEOUT_S,
         check=True,
     )
-    return run_bounded_child([str(build_root / "sim")], cwd=root, timeout=60, check=True).stdout
+    return run_bounded_child(
+        [str(build_root / "sim")], cwd=root, timeout=2 * hang_guard_s(), check=True
+    ).stdout
 
 
 def test_concurrent_builds_share_cache_without_corruption(tmp_path):

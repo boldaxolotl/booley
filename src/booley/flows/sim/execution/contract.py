@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Literal
 
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
 from booley.flows.sim.build import BuildOutcome
+from booley.flows.sim.custom_metrics import CustomMetricObservation, CustomSimMetric
 from booley.flows.test_runs import TestRun, build_test_run
 
 SimulationVerdict = Literal["pass", "fail", "elab_error", "timeout", "crash", "inconclusive"]
@@ -68,17 +69,13 @@ class SimulationOptions:
     trace: bool = False
     timeout_ms: int | None = None
     build_timeout_ms: int | None = None
-    result_verbosity: str = "compact"
+    custom_metrics: tuple[CustomSimMetric, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.timeout_ms is not None and self.timeout_ms <= 0:
             raise InvalidSimulationRequestError("Simulation timeout must be positive")
         if self.build_timeout_ms is not None and self.build_timeout_ms <= 0:
             raise InvalidSimulationRequestError("Simulation build timeout must be positive")
-        if self.result_verbosity not in {"compact", "full"}:
-            raise InvalidSimulationRequestError(
-                "Simulation result verbosity must be 'compact' or 'full'"
-            )
 
 
 @dataclass(frozen=True)
@@ -112,6 +109,33 @@ class SimulationArtifactEvidence:
     top_scope: str = ""
     signal_count: int = 0
     total_ticks: int = 0
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CoverageBuildVariant:
+    """Build an ordinary group instrumented for Verilator-native coverage.
+
+    *slot* is the build slot (``coverage`` or ``trace-coverage``), so a coverage
+    build and a plain build of one Target never reuse each other's.
+    """
+
+    slot: str
+    instrumentation: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CoverageRunStep:
+    """What one coverage Test Run adds to its ordinary launch.
+
+    The raw coverage file's destination is in *plusargs*, or in BOOLEY_COVERAGE_FILE
+    of *environment* for a custom C++ main. *environment* also carries
+    BOOLEY_COVERAGE_RUN_ID, and BOOLEY_COVERAGE_HOOK_EVIDENCE when the Test Run
+    needs Coverage Window evidence.
+    """
+
+    plusargs: tuple[str, ...]
+    environment: Mapping[str, str]
 
 
 @dataclass(frozen=True)
@@ -135,6 +159,7 @@ class SimulationTestOutcome:
     build_s: float = 0.0
     cycles: int | None = None
     cycle_status: str = "missing"
+    custom_metrics: Mapping[str, CustomMetricObservation] = field(default_factory=dict)
     inconclusive: bool = False
     termination: RunTerminationKind = "completed"
     failure_kind: SimulationFailureKind = ""
@@ -149,7 +174,6 @@ class SimulationTestOutcome:
     build: BuildOutcome | None = None
     artifacts: tuple[SimulationArtifactEvidence, ...] = ()
     run_log_path: str = ""
-    workload_snapshot: Mapping[str, Any] | None = None
     phase_timings_s: Mapping[str, float] = field(default_factory=dict)
     resources: Mapping[str, float | int | None] = field(default_factory=dict)
     #: The Test Run this result observed; ``None`` when setup failed before
@@ -205,6 +229,8 @@ class SimulationPreview:
 
 
 __all__ = [
+    "CoverageBuildVariant",
+    "CoverageRunStep",
     "DefaultSelection",
     "InvalidSimulationRequestError",
     "NamedTests",

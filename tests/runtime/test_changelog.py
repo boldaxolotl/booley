@@ -7,7 +7,8 @@ from pathlib import Path
 import pytest
 
 from booley.runtime import changelog
-from booley.runtime.paths import changelog_path
+
+_PUBLIC_CHANGELOG = Path(__file__).resolve().parents[2] / "CHANGELOG.md"
 
 
 def _history() -> str:
@@ -37,48 +38,40 @@ def test_stable_version_parser_rejects_ambiguous_versions(value: str) -> None:
         changelog.parse_stable_version(value)
 
 
-def test_release_entries_are_exact_and_newest_first() -> None:
-    entries = changelog.parse_releases(_history())
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+def test_release_entries_are_exact_newest_first_and_keep_line_endings(newline: str) -> None:
+    text = _history().replace("\n", newline)
+
+    entries = changelog.parse_releases(text)
 
     assert [str(entry.version) for entry in entries] == ["1.2.0", "1.1.0"]
+    assert changelog.release_entry(text, "1.2.0") == entries[0]
     assert entries[0].heading == "## 1.2.0 - 31 AUG 2026"
-    assert entries[0].body.startswith("\n### New features")
+    assert entries[0].body.startswith(f"{newline}### New features")
     assert "Old fix" not in entries[0].body
 
 
-def test_crlf_headings_are_accepted_without_normalizing_body() -> None:
-    text = _history().replace("\n", "\r\n")
-
-    entry = changelog.release_entry(text, "1.2.0")
-
-    assert entry.heading == "## 1.2.0 - 31 AUG 2026"
-    assert entry.body.startswith("\r\n### New features")
-
-
-def test_duplicate_and_misordered_entries_are_rejected() -> None:
-    duplicate = _history() + "\n## 1.2.0 - 29 AUG 2026\n"
-    with pytest.raises(changelog.ChangelogError, match="duplicate"):
-        changelog.parse_releases(duplicate)
-
-    misordered = _history().replace("1.2.0", "1.0.0")
-    with pytest.raises(changelog.ChangelogError, match="newest first"):
-        changelog.parse_releases(misordered)
-
-
 @pytest.mark.parametrize(
-    "heading",
+    ("text", "match"),
     [
-        "## v1.2.0 - 31 AUG 2026",
-        "## 1.2 - 31 AUG 2026",
-        "## 01.2.0 - 31 AUG 2026",
-        "## 1.2.0",
-        "## 1.2.0 - 31 August 2026",
-        "## 1.2.0 - 31 FEB 2026",
+        (_history() + "\n## 1.2.0 - 29 AUG 2026\n", "duplicate"),
+        (_history().replace("1.2.0", "1.0.0"), "newest first"),
+        *(
+            (f"# Changelog\n\n{heading}\n", r"release (heading|date)")
+            for heading in (
+                "## v1.2.0 - 31 AUG 2026",
+                "## 1.2 - 31 AUG 2026",
+                "## 01.2.0 - 31 AUG 2026",
+                "## 1.2.0",
+                "## 1.2.0 - 31 August 2026",
+                "## 1.2.0 - 31 FEB 2026",
+            )
+        ),
     ],
 )
-def test_malformed_release_like_headings_are_rejected(heading: str) -> None:
-    with pytest.raises(changelog.ChangelogError, match=r"release (heading|date)"):
-        changelog.parse_releases(f"# Changelog\n\n{heading}\n")
+def test_invalid_release_headings_are_rejected(text: str, match: str) -> None:
+    with pytest.raises(changelog.ChangelogError, match=match):
+        changelog.parse_releases(text)
 
 
 def test_release_range_is_oldest_first_and_reports_history_boundary() -> None:
@@ -91,17 +84,9 @@ def test_release_range_is_oldest_first_and_reports_history_boundary() -> None:
     assert crossing.older_history_gap is True
 
 
-def test_packaged_changelog_is_byte_identical_to_public_document() -> None:
-    public = Path(__file__).resolve().parents[2] / "CHANGELOG.md"
-
-    assert changelog_path().read_bytes() == public.read_bytes()
-
-
-def test_packaged_changelog_retains_pre_review_release_history() -> None:
+def test_changelog_retains_pre_review_release_history() -> None:
     release_range = changelog.releases_between(
-        changelog_path().read_text(encoding="utf-8"),
-        "0.2.6",
-        "0.2.10",
+        _PUBLIC_CHANGELOG.read_text(encoding="utf-8"), "0.2.6", "0.2.10"
     )
 
     assert [str(entry.version) for entry in release_range.entries] == [
@@ -120,7 +105,7 @@ def test_next_release_review_lists_entries_drafted_from_unreleased() -> None:
     the section's last line, which comes from the oldest unreleased entry. It is
     taken from the changelog itself because the release drafter rewords entries.
     """
-    text = changelog_path().read_text(encoding="utf-8")
+    text = _PUBLIC_CHANGELOG.read_text(encoding="utf-8")
     repo_version = (
         (Path(__file__).resolve().parents[2] / "VERSION").read_text(encoding="utf-8").strip()
     )

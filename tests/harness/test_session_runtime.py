@@ -7,68 +7,90 @@ rather than a hand-written dict.
 
 from __future__ import annotations
 
+import copy
+import functools
 import json
-import ntpath
+import logging
 import os
+import re
+import shutil
+import socket
+import struct
 import subprocess
 import sys
 import threading
+import time
+from _thread import interrupt_main
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
+from dataclasses import replace as dc_replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar, NoReturn
-from unittest.mock import Mock, patch
+from typing import ClassVar
+from unittest.mock import Mock
 
 import pytest
 
-from booley.runtime import devcontainer as dc
-from booley.runtime import health, issuance_invalidation, platform_paths, session_spec
-from booley.runtime import session_issuance as runtime_spec
-from booley.runtime import session_runtime as sr
-from booley.runtime.session_admission import (
-    admit_start as real_admit_start,
+from booley.core.host_shell import quote_arg
+from booley.core.project_identity import project_label_id
+from booley.runtime import health, sandbox_spec
+from booley.runtime.images import image_identity, project_image
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import (
+    _session_ops,
+    issuance_invalidation,
+    sandbox_up,
+    session_argv,
+    session_refresh,
 )
-from booley.runtime.session_admission import (
-    claim_vscode_start as real_claim_vscode_start,
-)
-from booley.runtime.session_admission import (
-    clear_vscode_claim as real_clear_vscode_claim,
-)
-from booley.runtime.session_admission import (
-    has_pending_claim as real_has_pending_claim,
-)
-from booley.runtime.session_admission import (
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_admission as _session_admission_mod
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session import session_runtime as sr
+from booley.runtime.session.session_admission import (
     running_project_sandboxes as real_running_project_sandboxes,
 )
-from booley.runtime.session_admission import (
-    vscode_sandboxes as real_vscode_sandboxes,
-)
+
+# `getattr` keeps this test file importable when the red-phase check applies it to the base commit.
+_REAL_DEVCONTAINERS_CONTAINERS = getattr(_session_admission_mod, "devcontainers_containers", None)
+from booley.runtime.session.session_refresh import RefreshImage
+from tests.booley_checkouts_support import committed_linked_worktree, isolate_git
 from tests.devcontainer_spec_support import build_spec
-from tests.docker_cli_guard import assert_docker_cli_unused, forbid_docker_cli
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.flexnet_relay_topology import healthy_topology
 from tests.harness.booley_dir_support import select_booley_dir
+from tests.harness.session_support import (
+    attach_commands,
+    capture_sandbox_executions,
+    isolate_session_cli,
+    run_cli,
+)
 from tests.lifecycle_lock_support import held_lifecycle_lock, observe_lifecycle_contention
+from tests.pipe_holding_tree import (
+    heartbeat_tree,
+    parent_argv,
+    start_deadline_after_tree_start,
+    wait_until_heartbeat_stops,
+)
+from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import issue_project, sandbox_image
 from tests.subprocess_budget import run_bounded_child
-
-
-@pytest.fixture(autouse=True)
-def _no_docker_cli(monkeypatch):
-    """No test in this module may start a real ``docker`` process."""
-    forbid_docker_cli(monkeypatch)
-    yield
-    assert_docker_cli_unused()
+from tests.t3code_fake import TOKEN, echo_listener, serve_t3_code
+from tests.time_budget import hang_guard_s, scaled
 
 
 @pytest.fixture(autouse=True)
 def _isolate_session_admission(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    from booley.runtime import session_admission
+    from booley.runtime.session import session_admission
 
+    _ISSUED_SPECS.clear()
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(session_admission, "admit_start", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(session_admission, "claim_vscode_start", lambda *_args, **_kwargs: False)
-    monkeypatch.setattr(session_admission, "clear_vscode_claim", lambda *_args, **_kwargs: False)
-    monkeypatch.setattr(session_admission, "has_pending_claim", lambda *_args, **_kwargs: False)
-    monkeypatch.setattr(session_admission, "vscode_sandboxes", lambda *_args, **_kwargs: ())
+    if hasattr(session_admission, "devcontainers_containers"):
+        monkeypatch.setattr(
+            session_admission, "devcontainers_containers", lambda *_args, **_kwargs: ()
+        )
     monkeypatch.setattr(
         session_admission, "running_project_sandboxes", lambda *_args, **_kwargs: ()
     )
@@ -81,199 +103,83 @@ def workspace(tmp_path: Path) -> Path:
     return ws
 
 
+@pytest.mark.parametrize("entry", [sr.up, sr.ensure])  # `ensure` is what starts the relay
 def test_session_up_waits_for_lifecycle_lock(
     workspace: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
+    entry: Callable[[Path], object],
 ) -> None:
     lock_path = tmp_path / "host-config" / "locks" / "docker-lifecycle.lock"
     waiting = observe_lifecycle_contention(monkeypatch)
-    invoked: list[str] = []
-    monkeypatch.setattr(sr, "_recover_before_lifecycle", lambda *_args: None)
-    monkeypatch.setattr(
-        sr,
-        "_up_unlocked",
-        lambda *_args, **_kwargs: invoked.append("up") or "sandbox",
-    )
 
-    with (
-        held_lifecycle_lock(lock_path) as holder,
-        ThreadPoolExecutor(max_workers=1) as executor,
-    ):
-        result = executor.submit(sr.up, workspace)
-        assert waiting.wait(2)
+    with held_lifecycle_lock(lock_path) as holder, ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(entry, workspace)
+        assert waiting.wait(hang_guard_s())
+        # Without a spec `up` refuses at once, so only a held lock keeps it pending.
         assert not result.done()
         holder.release()
-        assert result.result(timeout=5) == "sandbox"
+        with pytest.raises(sr.SessionError, match="booley session refresh"):
+            result.result(timeout=hang_guard_s())
 
-    assert invoked == ["up"]
     assert "host Docker lifecycle is busy" in caplog.text
 
 
-def _spec(**kwargs) -> dict:
+def test_doctor_start_checks_recovery_after_taking_lifecycle_lock(
+    workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock_path = tmp_path / "host-config" / "locks" / "docker-lifecycle.lock"
+    waiting = observe_lifecycle_contention(monkeypatch)
+
+    with held_lifecycle_lock(lock_path) as holder, ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(sr.up_without_recovery, workspace)
+        assert waiting.wait(hang_guard_s())
+        issuance_invalidation.prepare(str(tmp_path / "another-project"))
+        holder.release()
+        with pytest.raises(sr.RecoveryPendingError):
+            result.result(timeout=hang_guard_s())
+
+    assert issuance_invalidation.pending_invalidations() == (str(tmp_path / "another-project"),)
+
+
+def _spec(app: str = "claude", **kwargs) -> dict:
     defaults = {
         "booley_dir_source": "/c/ws/i2c/.booley",
         "mcp_start_command": dc.mcp_post_start_command(),
     }
-    return build_spec("claude", **{**defaults, **kwargs})
-
-
-def _argv(spec: dict, workspace: Path) -> list[str]:
-    return sr.docker_run_argv(spec, workspace, "booley-session-i2c")
+    return build_spec(app, **{**defaults, **kwargs})
 
 
 def _flag_values(argv: list[str], flag: str) -> list[str]:
     return [argv[i + 1] for i, a in enumerate(argv) if a == flag]
 
 
-# ---------------------------------------------------------------------------
-# substitute()
-# ---------------------------------------------------------------------------
+def test_container_matches_issuance_ignores_leftover_claude_token(
+    pinnable: FakeDocker, workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    legacy = tmp_path / "config" / "booley" / "claude-oauth-token"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_bytes(b"SYNTHETIC_STORED_TOKEN\n")
+    (workspace / ".booley").mkdir()
+    (workspace / ".booley" / "booley.toml").write_bytes(b'[agent]\nclis = ["claude"]\n')
+    spec = _issued_spec(workspace, credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
+    state = _issued_container(spec, workspace)
+    state["Config"]["Env"] = [
+        item for item in state["Config"]["Env"] if not item.startswith("CLAUDE_CODE_OAUTH_TOKEN=")
+    ]
 
+    assert _resumes(pinnable, spec, workspace, state)
 
-class TestSubstitute:
-    def test_workspace_folder(self, workspace: Path):
-        from booley.runtime.platform_paths import docker_mount_path
-
-        out = sr.substitute("source=${localWorkspaceFolder},target=/work", workspace)
-        assert out == f"source={docker_mount_path(workspace)},target=/work"
-
-    def test_basename_is_not_eaten_by_the_shorter_key(self, workspace: Path):
-        # "${localWorkspaceFolder}" is a prefix of "${localWorkspaceFolderBasename}".
-        out = sr.substitute("booley-claude-state-${localWorkspaceFolderBasename}", workspace)
-        assert out == "booley-claude-state-i2c"
-
-    def test_local_env_resolves_from_host_env(self, workspace: Path, monkeypatch):
-        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-tok")
-        assert sr.substitute("${localEnv:CLAUDE_CODE_OAUTH_TOKEN}", workspace) == "sk-tok"
-
-    def test_local_env_unset_is_empty(self, workspace: Path, monkeypatch, tmp_path):
-        # Isolate the `booley auth` stored credential too: on a dev machine
-        # with a real token at ~/.config/booley/ it would resolve and defeat
-        # the unset case under test.
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
-        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-        assert sr.substitute("${localEnv:CLAUDE_CODE_OAUTH_TOKEN}", workspace) == ""
-
-    def test_unknown_variable_is_left_alone(self, workspace: Path):
-        # Fail loudly at docker, rather than silently mounting the wrong path.
-        assert sr.substitute("${containerEnv:HOME}", workspace) == "${containerEnv:HOME}"
-
-
-# ---------------------------------------------------------------------------
-# docker_run_argv()
-# ---------------------------------------------------------------------------
-
-
-class TestDockerRunArgv:
-    def test_names_a_detached_container(self, workspace: Path):
-        argv = _argv(_spec(), workspace)
-        assert argv[:5] == ["docker", "run", "-d", "--name", "booley-session-i2c"]
-
-    def test_ends_with_image_then_keepalive(self, workspace: Path):
-        argv = _argv(_spec(image="booley-sandbox"), workspace)
-        assert argv[-3:] == ["booley-sandbox", "sleep", "infinity"]
-
-    def test_workspace_and_booley_dir_are_mounted(self, workspace: Path):
-        from booley.runtime.platform_paths import docker_mount_path
-
-        mounts = _flag_values(_argv(_spec(), workspace), "--mount")
-        assert f"source={docker_mount_path(workspace)},target=/work,type=bind" in mounts
-        assert "source=/c/ws/i2c/.booley,target=/booley-project,type=bind" in mounts
-
-    def test_readonly_credential_mounts_survive_translation(self, workspace: Path):
-        spec = _spec(login_source="/c/home/.credentials.json")
-        mounts = _flag_values(_argv(spec, workspace), "--mount")
-        creds = [m for m in mounts if "claude-creds-seed" in m]
-        assert creds and creds[0].endswith(",readonly")
-
-    def test_state_volume_basename_is_substituted(self, workspace: Path):
-        mounts = _flag_values(_argv(_spec(), workspace), "--mount")
-        assert "source=booley-claude-state-i2c,target=/home/agent/.claude,type=volume" in mounts
-
-    def test_remote_env_becomes_e_flags(self, workspace: Path):
-        env = _flag_values(_argv(_spec(), workspace), "-e")
-        assert "BOOLEY_MCP_MODE=interactive" in env
-        assert "BOOLEY_DIR=/booley-project" in env
-        assert "BOOLEY_AGENT_APP=claude" in env
-        assert "HTTP_PROXY=http://booley-proxy:8080" in env
-
-    def test_user_and_workdir(self, workspace: Path):
-        argv = _argv(_spec(), workspace)
-        assert _flag_values(argv, "--user") == ["agent"]
-        assert _flag_values(argv, "--workdir") == ["/work"]
-
-    def test_run_args_carry_network_label_and_hardening(self, workspace: Path):
-        argv = _argv(_spec(memory="8g"), workspace)
-        assert "--init" in argv
-        assert _flag_values(argv, "--network") == [dc.EGRESS_NETWORK]
-        assert _flag_values(argv, "--label") == [dc.INTERACTIVE_ROLE_LABEL]
-        assert _flag_values(argv, "--cap-drop") == ["ALL"]
-        assert _flag_values(argv, "--security-opt") == ["no-new-privileges"]
-        assert _flag_values(argv, "--pids-limit") == [str(dc.SESSION_PIDS_LIMIT)]
-        assert _flag_values(argv, "--memory") == ["8g"]
-
-    def test_no_image_is_a_session_error(self, workspace: Path):
-        with pytest.raises(sr.SessionError, match="no 'image'"):
-            sr.docker_run_argv({}, workspace, "x")
-
-    def test_oauth_token_is_resolved_not_passed_literally(self, workspace: Path, monkeypatch):
-        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-tok")
-        spec = _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
-        argv = _argv(spec, workspace)
-        env = _flag_values(argv, "-e")
-        assert "CLAUDE_CODE_OAUTH_TOKEN" in env
-        assert "sk-tok" not in str(argv)
-        assert argv.environment["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-tok"
-
-
-class TestHookArgv:
-    def test_runs_the_hook_string_through_a_shell(self):
-        argv = sr.hook_argv("c1", "a; b")
-        assert argv == ["docker", "exec", "c1", "bash", "-lc", "a; b"]
-
-    def test_post_create_hook_from_a_real_spec_is_a_shell_string(self):
-        spec = _spec(login_source="/c/home/.credentials.json")
-        # `;`-joined, so it cannot be exec'd as argv — the shell is required.
-        assert ";" in spec["postCreateCommand"]
-        assert sr.hook_argv("c1", spec["postCreateCommand"])[3:5] == ["bash", "-lc"]
-
-
-class TestExecArgv:
-    def test_non_tty_sets_dumb_terminal(self):
-        assert sr.exec_argv("c1", ["python3", "-V"], tty=False) == [
-            "docker",
-            "exec",
-            "-e",
-            "TERM=dumb",
-            "-i",
-            "c1",
-            "python3",
-            "-V",
-        ]
-
-    def test_injects_explicit_command_environment(self):
-        argv = sr.exec_argv("c1", ["booley", "doctor"], env={"BOOLEY_TEST": "bad"})
-        assert argv == [
-            "docker",
-            "exec",
-            "-t",
-            "-e",
-            "BOOLEY_TEST=bad",
-            "-i",
-            "c1",
-            "booley",
-            "doctor",
-        ]
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED_TOKEN")
+    assert not _resumes(pinnable, spec, workspace, state)
+    state["Config"]["Env"].append("CLAUDE_CODE_OAUTH_TOKEN=SYNTHETIC_EXPORTED_TOKEN")
+    assert _resumes(pinnable, spec, workspace, state)
 
 
 class TestContainerName:
-    def test_derived_from_canonical_project(self, workspace: Path):
-        assert sr.session_container_name(workspace) == (
-            f"booley-session-{dc.canonical_project_id(workspace)}"
-        )
-
     def test_same_basename_projects_do_not_collide(self, tmp_path: Path):
         first = tmp_path / "one" / "i2c"
         second = tmp_path / "two" / "i2c"
@@ -296,811 +202,137 @@ def _test_issuance(workspace: Path) -> SimpleNamespace:
     )
 
 
-def _vscode_labels(
-    workspace: Path,
-    issuance: SimpleNamespace,
-    *,
-    spec_digest: str = "current-spec",
-) -> dict[str, str]:
-    from booley.runtime import session_issuance as runtime_spec
-
-    labels = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
-    labels.update(
-        {
-            "booley.role": "interactive",
-            "booley.spec-digest": spec_digest,
-            "devcontainer.local_folder": str(workspace),
-            "devcontainer.config_file": str(workspace / ".devcontainer" / "devcontainer.json"),
-        }
-    )
-    return labels
+_PATH_WITH_GIT = os.environ.get("PATH", "")
+_OLD_IMAGE = "sha256:" + "d" * 64
+_AMBIGUOUS = (
+    "inspect ambiguous Sandbox resource(s) 'editor'; Booley will not remove them automatically"
+)
 
 
-def _container_probe(name: str, state: dict) -> object:
-    encoded = json.dumps([state])
-
-    def docker_stdout(argv: list[str]) -> str | None:
-        if argv[:3] == ["docker", "ps", "-a"]:
-            return f"{name}\n"
-        if argv[:3] == ["docker", "ps", "--filter"]:
-            return ""
-        if argv[:3] == ["docker", "inspect", name]:
-            return encoded
-        return None
-
-    return docker_stdout
+@pytest.fixture
+def fake_docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
+    """The shared Docker CLI fake, on which a Sandbox's lifecycle commands succeed silently."""
+    replies = {"exec -lc": (0, "")}
+    return install_fake_docker(tmp_path / "docker-bin", monkeypatch, replies, images={})
 
 
-def _stub_prepare(
-    monkeypatch: pytest.MonkeyPatch,
-    workspace: Path,
-    issuance: SimpleNamespace,
-    docker_stdout: object,
-) -> None:
-    from booley.runtime import session_issuance as runtime_spec
+def _record(state: dict) -> dict:
+    """The shared fake's record of a `docker container inspect` document."""
+    record = {
+        "Image": state["Image"],
+        "Labels": state["Config"].get("Labels", {}),
+        "Mounts": state.get("Mounts", []),
+        "Networks": list(state.get("NetworkSettings", {}).get("Networks", {})),
+        "Running": state.get("State", {}).get("Running", True),
+        # `Name` follows the record, so a rename shows.
+        "Inspect": {key: value for key, value in state.items() if key != "Name"},
+    }
+    return record | {key: state[key] for key in ("Id",) if key in state}
 
-    _write_spec(workspace, _spec())
-    monkeypatch.setattr(sr, "_docker_stdout", docker_stdout)
+
+def _place(fake: FakeDocker, name: str, state: dict | str) -> None:
+    """Put *state* on the fake; a string is inspect output Docker could not encode."""
+    if isinstance(state, str):
+        fake.answer("container inspect", name, stdout=state)
+    else:
+        fake.containers[name] = _record(state)
+
+
+def _changes(fake: FakeDocker) -> list[list[str]]:
+    """The recorded Docker calls that change a container or network."""
+    return [
+        call
+        for call in fake.calls
+        if call[0] in {"run", "start", "stop", "rename", "rm", "exec"}
+        or call[:2]
+        in (
+            ["container", "run"],
+            ["container", "rm"],
+            ["network", "create"],
+            ["network", "connect"],
+            ["network", "rm"],
+        )
+    ]
+
+
+_NO_JOBS = '{"running": [], "unreadable": []}'  # the Standalone Job probe finding nothing
+
+
+def _answer_layouts(fake: FakeDocker, layouts: dict[str, str]) -> None:
+    """Answer the real Booley Directory layout probe per image from *layouts*."""
+    from booley.runtime.images import project_image
+
+    project_image.project_data_alias_capable.cache_clear()
+    for image, layout in layouts.items():
+        fake.answer("--entrypoint=python3", image, stdout=f"{layout}\n")
+
+
+@pytest.fixture
+def issued(workspace: Path, monkeypatch: pytest.MonkeyPatch, fake_docker: FakeDocker) -> Mock:
+    """A Project whose host-issued spec validates as `_test_issuance`; returns the `validate_issued` mock."""
+    (workspace / ".booley").mkdir()
+    spec = _spec()
+    _write_spec(workspace, spec)
+    fake_docker.networks[dc.EGRESS_NETWORK] = {}
+    fake_docker.images[spec["image"]] = spec["image"]
+    validate_issued = Mock(side_effect=_validate_written_spec)
+    # The host-issued authority store and its licence record, not Docker.
+    monkeypatch.setattr(runtime_spec, "validate_issued", validate_issued)
     monkeypatch.setattr(
-        runtime_spec,
-        "authorized_project_data_source",
-        lambda _path: workspace / ".booley",
+        runtime_spec, "authorized_project_data_source", lambda _path: workspace / ".booley"
     )
-    monkeypatch.setattr(runtime_spec, "validate", lambda *_args: issuance)
     monkeypatch.setattr(runtime_spec, "requested_license", lambda _path, **_kwargs: None)
-    monkeypatch.setattr(sr, "_preflight", lambda *_args, **_kwargs: None)
-
-
-def _record_successful_removals(monkeypatch: pytest.MonkeyPatch, removed: list[list[str]]) -> None:
-    monkeypatch.setattr(
-        sr,
-        "_run",
-        lambda argv, **_kwargs: (
-            removed.append(argv) or subprocess.CompletedProcess(argv, 0, "", "")
-        ),
-    )
-
-
-_OUTDATED_LAYOUT_REFUSAL = r"mount an outdated Booley Directory layout"
-
-
-class TestPrepareLegacyContainer:
-    def test_malformed_mount_inventory_fails_loudly(self) -> None:
-        with pytest.raises(sr.SessionError, match=r"cannot inspect bind mounts.*current-vscode"):
-            sr._container_has_unavailable_bind("current-vscode", {"Mounts": None})
-
-    def test_unmappable_windows_daemon_bind_is_kept(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(sr, "host_path_from_docker_mount", lambda _source: None)
-        state = {"Mounts": [{"Type": "bind", "Source": "/run/desktop/mnt/host/wsl/x"}]}
-
-        assert not sr._container_has_unavailable_bind("current-vscode", state)
-
-    @pytest.mark.parametrize("config_label", ["current", "missing", "different"])
-    def test_stopped_vscode_container_from_old_issuance_is_removed_before_create(
-        self,
-        workspace: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        config_label: str,
-    ) -> None:
-        issuance = _test_issuance(workspace)
-        container_labels = _vscode_labels(workspace, issuance, spec_digest="old-spec")
-        if config_label == "missing":
-            container_labels.pop("devcontainer.config_file")
-        elif config_label == "different":
-            container_labels["devcontainer.config_file"] = str(
-                workspace / ".devcontainer" / "legacy.json"
-            )
-        state = {
-            "State": {"Running": False},
-            "Config": {"Labels": container_labels},
-            "Mounts": [],
-        }
-        removed: list[list[str]] = []
-        _stub_prepare(monkeypatch, workspace, issuance, _container_probe("stale-vscode", state))
-        _record_successful_removals(monkeypatch, removed)
-
-        assert sr.prepare(workspace) == "current-spec"
-        assert removed == [["docker", "rm", "stale-vscode"]]
-
-    def test_stopped_current_container_with_missing_injected_bind_is_removed(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        issuance = _test_issuance(workspace)
-        state = {
-            "State": {"Running": False},
-            "Config": {"Labels": _vscode_labels(workspace, issuance)},
-            "Mounts": [
-                {
-                    "Type": "bind",
-                    "Source": str(workspace / "missing-wayland-socket"),
-                    "Destination": "/tmp/vscode-wayland.sock",
-                }
-            ],
-        }
-        removed: list[list[str]] = []
-        _stub_prepare(monkeypatch, workspace, issuance, _container_probe("current-vscode", state))
-        _record_successful_removals(monkeypatch, removed)
-
-        assert sr.prepare(workspace) == "current-spec"
-        assert removed == [["docker", "rm", "current-vscode"]]
-
-    def test_running_vscode_container_from_old_issuance_is_never_removed(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_issuance as runtime_spec
-
-        _write_spec(workspace, _spec())
-        issuance = SimpleNamespace(
-            project_root=str(workspace),
-            spec_sha256="current-spec",
-            policy_revision=1,
-            installation=None,
-            license_profile=None,
-        )
-        labels = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
-        labels["booley.spec-digest"] = "old-spec"
-        labels.update(
-            {
-                "booley.role": "interactive",
-                "devcontainer.local_folder": str(workspace),
-                "devcontainer.config_file": str(workspace / ".devcontainer" / "devcontainer.json"),
-            }
-        )
-        running = [{"State": {"Running": True}, "Config": {"Labels": labels}, "Mounts": []}]
-
-        def docker_stdout(argv: list[str]) -> str | None:
-            if argv[:3] == ["docker", "ps", "-a"]:
-                return "active-vscode\n"
-            if argv[:3] == ["docker", "ps", "--filter"]:
-                return ""
-            if argv[:3] == ["docker", "inspect", "active-vscode"]:
-                return json.dumps(running)
-            return None
-
-        monkeypatch.setattr(sr, "_docker_stdout", docker_stdout)
-        monkeypatch.setattr(
-            runtime_spec,
-            "authorized_project_data_source",
-            lambda _path: workspace / ".booley",
-        )
-        monkeypatch.setattr(runtime_spec, "validate", lambda *_args: issuance)
-        monkeypatch.setattr(sr, "_preflight", lambda *_args, **_kwargs: None)
-        remove = Mock()
-        monkeypatch.setattr(sr, "_run", remove)
-
-        with pytest.raises(sr.SessionError, match=r"running Sandbox.*older host issuance"):
-            sr.prepare(workspace)
-
-        remove.assert_not_called()
-
-    def test_headless_session_container_is_never_reconciled_for_vscode(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_issuance as runtime_spec
-
-        _write_spec(workspace, _spec())
-        issuance = SimpleNamespace(
-            project_root=str(workspace),
-            spec_sha256="current-spec",
-            policy_revision=1,
-            installation=None,
-            license_profile=None,
-        )
-        labels = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
-        labels["booley.spec-digest"] = "old-spec"
-        headless = [{"State": {"Running": False}, "Config": {"Labels": labels}, "Mounts": []}]
-        name = sr.session_container_name(workspace)
-
-        def docker_stdout(argv: list[str]) -> str | None:
-            if argv[:3] == ["docker", "ps", "-a"]:
-                return f"{name}\n"
-            if argv[:3] == ["docker", "ps", "--filter"]:
-                return ""
-            if argv[:3] == ["docker", "inspect", name]:
-                return json.dumps(headless)
-            return None
-
-        monkeypatch.setattr(sr, "_docker_stdout", docker_stdout)
-        monkeypatch.setattr(
-            runtime_spec,
-            "authorized_project_data_source",
-            lambda _path: workspace / ".booley",
-        )
-        monkeypatch.setattr(runtime_spec, "validate", lambda *_args: issuance)
-        monkeypatch.setattr(runtime_spec, "requested_license", lambda _path, **_kwargs: None)
-        monkeypatch.setattr(sr, "_preflight", lambda *_args, **_kwargs: None)
-        remove = Mock()
-        monkeypatch.setattr(sr, "_run", remove)
-
-        assert sr.prepare(workspace) == "current-spec"
-        remove.assert_not_called()
-
-    def test_inventory_is_scoped_to_the_current_project(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_issuance as runtime_spec
-
-        _write_spec(workspace, _spec())
-        issuance = SimpleNamespace(
-            project_root=str(workspace),
-            spec_sha256="current-spec",
-            policy_revision=1,
-            installation=None,
-            license_profile=None,
-        )
-        expected_project_id = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))[
-            "booley.project-id"
-        ]
-        probes: list[list[str]] = []
-
-        def docker_stdout(argv: list[str]) -> str | None:
-            if argv[:3] == ["docker", "ps", "-a"]:
-                probes.append(argv)
-                return ""
-            if argv[:3] == ["docker", "ps", "--filter"]:
-                return ""
-            return None
-
-        monkeypatch.setattr(sr, "_docker_stdout", docker_stdout)
-        monkeypatch.setattr(
-            runtime_spec,
-            "authorized_project_data_source",
-            lambda _path: workspace / ".booley",
-        )
-        monkeypatch.setattr(runtime_spec, "validate", lambda *_args: issuance)
-        monkeypatch.setattr(runtime_spec, "requested_license", lambda _path, **_kwargs: None)
-        monkeypatch.setattr(sr, "_preflight", lambda *_args, **_kwargs: None)
-
-        assert sr.prepare(workspace) == "current-spec"
-        assert probes == [
-            [
-                "docker",
-                "ps",
-                "-a",
-                "--filter",
-                f"label={dc.INTERACTIVE_ROLE_LABEL}",
-                "--filter",
-                f"label=booley.project-id={expected_project_id}",
-                "--format",
-                "{{.Names}}",
-            ]
-        ]
-
-    def test_current_container_keeps_valid_binds_and_named_volumes(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        issuance = _test_issuance(workspace)
-        state = {
-            "State": {"Running": False},
-            "Config": {"Labels": _vscode_labels(workspace, issuance)},
-            "Mounts": [
-                {"Type": "bind", "Source": str(workspace), "Destination": "/work"},
-                {
-                    "Type": "volume",
-                    "Name": "booley-claude-state-i2c",
-                    "Source": "/var/lib/docker/volumes/not-a-host-bind",
-                    "Destination": "/home/agent/.claude",
-                },
-            ],
-        }
-        _stub_prepare(monkeypatch, workspace, issuance, _container_probe("current-vscode", state))
-        remove = Mock()
-        monkeypatch.setattr(sr, "_run", remove)
-
-        assert sr.prepare(workspace) == "current-spec"
-        remove.assert_not_called()
-
-    def test_container_that_starts_during_cleanup_is_not_force_removed(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        issuance = _test_issuance(workspace)
-        state = {
-            "State": {"Running": False},
-            "Config": {"Labels": _vscode_labels(workspace, issuance, spec_digest="old-spec")},
-            "Mounts": [],
-        }
-        _stub_prepare(monkeypatch, workspace, issuance, _container_probe("racing-vscode", state))
-        remove = Mock(
-            return_value=subprocess.CompletedProcess(
-                ["docker", "rm", "racing-vscode"],
-                1,
-                "",
-                "container is running",
-            )
-        )
-        monkeypatch.setattr(sr, "_run", remove)
-
-        with pytest.raises(sr.SessionError, match=r"not force-remove.*may have become active"):
-            sr.prepare(workspace)
-
-        assert remove.call_args.args[0] == ["docker", "rm", "racing-vscode"]
-
-    def test_missing_generated_bind_names_source_and_reseed_action(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_issuance as runtime_spec
-
-        _write_spec(workspace, _spec())
-        source = "/host/skills/renamed-skill"
-        target = f"{dc.HOST_SKILLS_SIDECAR}/example-skill"
-        monkeypatch.setattr(
-            runtime_spec,
-            "authorized_project_data_source",
-            lambda _path: workspace / ".booley",
-        )
-        monkeypatch.setattr(
-            runtime_spec,
-            "validate",
-            Mock(
-                side_effect=runtime_spec.RuntimeSpecError(
-                    f"generated bind source for {target} is missing: {source}"
-                )
-            ),
-        )
-        monkeypatch.setattr(sr, "_strict_running_interactive_states", lambda: [])
-
-        with pytest.raises(sr.SessionError) as caught:
-            sr.prepare(workspace)
-
-        message = str(caught.value)
-        assert source in message
-        assert target in message
-        assert "booley init --seed" in message
-
-    def test_ambiguous_running_legacy_container_refuses_without_mutation(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _write_spec(workspace, _spec())
-        legacy = [
-            {
-                "Config": {"Labels": {"devcontainer.local_folder": str(workspace)}},
-                "Mounts": [{"Destination": "/work", "Type": "bind", "RW": True}],
-            }
-        ]
-        validate = Mock()
-        monkeypatch.setattr(
-            sr, "_strict_running_interactive_states", lambda: [("legacy", json.dumps(legacy))]
-        )
-        monkeypatch.setattr(
-            "booley.runtime.session_issuance.authorized_project_data_source",
-            lambda _path: workspace / ".booley",
-        )
-        monkeypatch.setattr("booley.runtime.session_issuance.validate", validate)
-
-        with pytest.raises(sr.SessionError, match=_OUTDATED_LAYOUT_REFUSAL) as caught:
-            sr.prepare(workspace)
-
-        message = str(caught.value)
-        assert "'legacy'" in message
-        assert "docker rm" not in message
-        assert "Booley will not remove them automatically" in message
-        validate.assert_not_called()
-
-    def test_running_dual_bind_container_allows_validation(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _write_spec(workspace, _spec())
-        source = str(workspace / ".booley")
-        current = [
-            {
-                "Mounts": [
-                    {
-                        "Destination": "/booley-project",
-                        "Source": source,
-                        "Type": "bind",
-                        "RW": True,
-                    },
-                    {
-                        "Destination": "/work/.booley",
-                        "Source": source,
-                        "Type": "bind",
-                        "RW": True,
-                    },
-                ],
-                "Config": {"Labels": {"devcontainer.local_folder": str(workspace)}},
-            }
-        ]
-        issuance = SimpleNamespace(
-            project_root=str(workspace),
-            spec_sha256="abc",
-            policy_revision=1,
-            installation=None,
-            license_profile=None,
-        )
-        monkeypatch.setattr(
-            sr, "_strict_running_interactive_states", lambda: [("current", json.dumps(current))]
-        )
-        monkeypatch.setattr(
-            "booley.runtime.session_issuance.authorized_project_data_source",
-            lambda _path: workspace / ".booley",
-        )
-        monkeypatch.setattr("booley.runtime.session_issuance.validate", lambda *_args: issuance)
-        monkeypatch.setattr(
-            "booley.runtime.session_issuance.requested_license", lambda _path, **_kwargs: None
-        )
-        monkeypatch.setattr(sr, "_preflight", lambda *_args, **_kwargs: None)
-        monkeypatch.setattr(sr, "_strict_all_interactive_states", lambda *_args: [])
-
-        assert sr.prepare(workspace) == "abc"
-
-    def test_inventory_failure_blocks_before_stamp_validation(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _write_spec(workspace, _spec())
-        validate = Mock()
-        monkeypatch.setattr(sr, "_docker_stdout", lambda _args: None)
-        monkeypatch.setattr(
-            "booley.runtime.session_issuance.authorized_project_data_source",
-            lambda _path: workspace / ".booley",
-        )
-        monkeypatch.setattr("booley.runtime.session_issuance.validate", validate)
-
-        with pytest.raises(sr.SessionError, match="cannot inventory"):
-            sr.prepare(workspace)
-
-        validate.assert_not_called()
-
-    def test_source_transition_to_local_blocks_external_container(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _write_spec(workspace, _spec())
-        external = workspace.parent / "external-project-data"
-        legacy = [
-            {
-                "Config": {"Labels": {"devcontainer.local_folder": str(workspace)}},
-                "Mounts": [
-                    {
-                        "Destination": "/booley-project",
-                        "Source": str(external),
-                        "Type": "bind",
-                        "RW": True,
-                    },
-                    {
-                        "Destination": "/work",
-                        "Source": str(workspace),
-                        "Type": "bind",
-                        "RW": True,
-                    },
-                ],
-            }
-        ]
-        monkeypatch.setattr(
-            sr, "_strict_running_interactive_states", lambda: [("legacy", json.dumps(legacy))]
-        )
-        monkeypatch.setattr(
-            "booley.runtime.session_issuance.authorized_project_data_source",
-            lambda _path: workspace / ".booley",
-        )
-
-        with pytest.raises(sr.SessionError, match=_OUTDATED_LAYOUT_REFUSAL):
-            sr.prepare(workspace)
-
-    def _legacy_vscode_state(self, workspace: Path, container_id: str) -> str:
-        """A running VS Code container that still mounts only the workspace (pre-0.3.0)."""
-        return json.dumps(
-            [
-                {
-                    "Id": container_id,
-                    "State": {"Running": True},
-                    "Config": {"Labels": _vscode_labels(workspace, _test_issuance(workspace))},
-                    "Mounts": [{"Destination": "/work", "Type": "bind", "RW": True}],
-                }
-            ]
-        )
-
-    def test_running_legacy_vscode_container_is_refused_with_repair(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_admission
-
-        issuance = _test_issuance(workspace)
-        _stub_prepare(monkeypatch, workspace, issuance, lambda _argv: None)
-        monkeypatch.setattr(
-            sr,
-            "_strict_running_interactive_states",
-            lambda: [("nifty_wright", self._legacy_vscode_state(workspace, "a" * 64))],
-        )
-        run = Mock()
-        monkeypatch.setattr(sr, "_run", run)
-        claim = Mock()
-        monkeypatch.setattr(session_admission, "claim_vscode_start", claim)
-
-        with pytest.raises(sr.SessionError) as caught:
-            sr.prepare(workspace)
-
-        message = str(caught.value)
-        assert "'nifty_wright'" in message
-        assert "close VS Code" in message
-        assert "`docker stop nifty_wright` and `docker rm nifty_wright`" in message
-        assert "`booley init --seed`" in message
-        run.assert_not_called()
-        claim.assert_not_called()
-
-    def test_legacy_container_refusal_precedes_stale_stamp_rejection(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_issuance as runtime_spec
-
-        _write_spec(workspace, _spec())
-        monkeypatch.setattr(
-            runtime_spec, "authorized_project_data_source", lambda _path: workspace / ".booley"
-        )
-        validate = Mock(
-            side_effect=runtime_spec.RuntimeSpecError(
-                "host-issued spec stamp has an unsupported version"
-            )
-        )
-        monkeypatch.setattr(runtime_spec, "validate", validate)
-        monkeypatch.setattr(
-            sr,
-            "_strict_running_interactive_states",
-            lambda: [("nifty_wright", self._legacy_vscode_state(workspace, "a" * 64))],
-        )
-        run = Mock()
-        monkeypatch.setattr(sr, "_run", run)
-
-        with pytest.raises(sr.SessionError) as caught:
-            sr.prepare(workspace)
-
-        assert "`docker rm nifty_wright`" in str(caught.value)
-        assert "`booley init --seed`" in str(caught.value)
-        validate.assert_not_called()
-        run.assert_not_called()
-
-    def test_source_transition_to_local_refuses_identified_container(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """A current-release container on an external source is outdated once the source is local."""
-        from booley.runtime import session_issuance as runtime_spec
-
-        external = workspace.parent / "external-project-data"
-        issuance = _test_issuance(workspace)
-        state = json.loads(self._legacy_vscode_state(workspace, "b" * 64))
-        state[0]["Mounts"] = [
-            {
-                "Destination": "/booley-project",
-                "Source": str(external),
-                "Type": "bind",
-                "RW": True,
-            },
-            {"Destination": "/work", "Source": str(workspace), "Type": "bind", "RW": True},
-        ]
-        _stub_prepare(monkeypatch, workspace, issuance, lambda _argv: None)
-        monkeypatch.setattr(runtime_spec, "validate", Mock())
-        monkeypatch.setattr(
-            sr, "_strict_running_interactive_states", lambda: [("editor", json.dumps(state))]
-        )
-        run = Mock()
-        monkeypatch.setattr(sr, "_run", run)
-
-        with pytest.raises(sr.SessionError, match=_OUTDATED_LAYOUT_REFUSAL) as caught:
-            sr.prepare(workspace)
-
-        assert "`docker rm editor`" in str(caught.value)
-        run.assert_not_called()
-
-    @pytest.mark.parametrize(
-        "damage",
-        [
-            {"image": 7},
-            {"mounts": "not-a-list"},
-            {"mounts": [7]},
-        ],
-        ids=["image", "mounts-type", "mount-entry"],
-    )
-    def test_unreadable_spec_is_left_to_validation(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch, damage: dict
-    ) -> None:
-        from booley.runtime import session_issuance as runtime_spec
-
-        _write_spec(workspace, {**_spec(), **damage})
-        monkeypatch.setattr(
-            sr,
-            "_strict_running_interactive_states",
-            lambda: pytest.fail("an unreadable spec must not reach the container inventory"),
-        )
-        monkeypatch.setattr(
-            runtime_spec,
-            "validate",
-            Mock(side_effect=runtime_spec.RuntimeSpecError("spec is malformed")),
-        )
-
-        with pytest.raises(
-            sr.SessionError, match="refusing Sandbox preparation: spec is malformed"
-        ):
-            sr.prepare(workspace)
-
-    def test_windows_host_paths_normalize_slashes_and_drive_case(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
-        assert platform_paths.same_host_path(
-            "c:/workplace/picorv32/.devcontainer/devcontainer.json",
-            Path(r"C:\workplace\picorv32\.devcontainer\devcontainer.json"),
-        )
+    return validate_issued
 
 
 class TestIssuedRuntimeDriftFix:
-    def _state(
-        self,
-        workspace: Path,
-        *,
-        running: bool,
-        exact_origin: bool = True,
-        pinned: bool = True,
-    ) -> dict:
-        issuance = _test_issuance(workspace)
-        labels = _vscode_labels(workspace, issuance, spec_digest="old-spec")
-        if not exact_origin:
-            labels.pop("devcontainer.local_folder")
-        # Current, pinned Booley Directory mounts: a running editor is not outdated.
-        source = str(workspace.resolve() / ".booley")
-        mounts = [
-            {"Destination": target, "Source": source, "Type": "bind", "RW": True}
-            for target in ("/booley-project", "/work/.booley")
-        ]
-        return {
-            "State": {"Running": running},
-            "Config": {"Labels": labels},
-            "Mounts": mounts if pinned else [],
-        }
-
-    def test_stopped_exact_vscode_uses_automatic_rebuild_guidance(
-        self,
-        workspace: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        state = self._state(workspace, running=False)
-        monkeypatch.setattr(sr, "_docker_stdout", lambda _argv: json.dumps([state]))
-
-        fix = sr.issued_runtime_drift_fix(
-            workspace,
-            _test_issuance(workspace),
-            ["stale-vscode"],
-        )
-
-        assert fix == "run `booley session down`, then `booley session up --rebuild`"
-
-    def test_running_exact_vscode_requires_stop_first(
-        self,
-        workspace: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        state = self._state(workspace, running=True)
-        monkeypatch.setattr(sr, "_docker_stdout", lambda _argv: json.dumps([state]))
-
-        fix = sr.issued_runtime_drift_fix(
-            workspace,
-            _test_issuance(workspace),
-            ["active-vscode"],
-        )
-
-        assert "stop VS Code Sandbox(s) 'active-vscode'" in fix
-
-    def test_running_legacy_vscode_fix_names_removal_steps(
-        self,
-        workspace: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        state = self._state(workspace, running=True, pinned=False)
-        monkeypatch.setattr(sr, "_docker_stdout", lambda _argv: json.dumps([state]))
-
-        fix = sr.issued_runtime_drift_fix(
-            workspace,
-            _test_issuance(workspace),
-            ["active-vscode"],
-        )
-
-        assert "`docker rm active-vscode`" in fix
-        assert "`booley init --seed`" in fix
-        assert "stop VS Code Sandbox(s)" not in fix
-
-    def test_failed_layout_probe_requires_manual_inspection(
-        self,
-        workspace: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        state = self._state(workspace, running=True, pinned=False)
-        monkeypatch.setattr(sr, "_docker_stdout", lambda _argv: json.dumps([state]))
-        monkeypatch.setattr(
-            sr,
-            "_project_data_mount_root_is_pinned",
-            Mock(side_effect=sr.SessionError("cannot prove Booley Directory layout")),
-        )
-
-        fix = sr.issued_runtime_drift_fix(
-            workspace,
-            _test_issuance(workspace),
-            ["active-vscode"],
-        )
-
-        assert "inspect ambiguous Sandbox resource(s) 'active-vscode'" in fix
-        assert "docker rm" not in fix
-
-    def test_ambiguous_origin_requires_manual_inspection(
-        self,
-        workspace: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        state = self._state(workspace, running=False, exact_origin=False)
-        monkeypatch.setattr(sr, "_docker_stdout", lambda _argv: json.dumps([state]))
-
-        fix = sr.issued_runtime_drift_fix(
-            workspace,
-            _test_issuance(workspace),
-            ["ambiguous-runtime"],
-        )
-
-        assert "inspect ambiguous Sandbox resource(s) 'ambiguous-runtime'" in fix
-        assert "will not remove them automatically" in fix
-
-    def test_malformed_runtime_state_requires_manual_inspection(
-        self,
-        workspace: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        state = self._state(workspace, running=False)
-        state["State"] = "unknown"
-        monkeypatch.setattr(sr, "_docker_stdout", lambda _argv: json.dumps([state]))
-
-        fix = sr.issued_runtime_drift_fix(
-            workspace,
-            _test_issuance(workspace),
-            ["malformed-runtime"],
-        )
-
-        assert "inspect ambiguous Sandbox resource(s) 'malformed-runtime'" in fix
-
-    def test_reports_running_and_ambiguous_resources_together(
-        self,
-        workspace: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        states = {
-            "active-vscode": self._state(workspace, running=True),
-            "ambiguous-runtime": self._state(
-                workspace,
-                running=False,
-                exact_origin=False,
+    @pytest.mark.parametrize(
+        ("drifted_names", "expected"),
+        [
+            pytest.param(
+                ("editor", "{canonical}"),
+                f"{_AMBIGUOUS}; run `booley session refresh` on the host",
+                id="ambiguous-and-canonical",
             ),
-        }
-        monkeypatch.setattr(
-            sr,
-            "_docker_stdout",
-            lambda argv: json.dumps([states[argv[-1]]]),
-        )
-
-        fix = sr.issued_runtime_drift_fix(
-            workspace,
-            _test_issuance(workspace),
-            list(states),
-        )
-
-        assert "inspect ambiguous Sandbox resource(s) 'ambiguous-runtime'" in fix
-        assert "stop VS Code Sandbox(s) 'active-vscode'" in fix
-
-    def test_windows_host_paths_identify_running_vscode(
-        self,
-        monkeypatch: pytest.MonkeyPatch,
+            pytest.param(("editor",), _AMBIGUOUS, id="ambiguous-only"),
+            pytest.param(
+                ("{canonical}",), "run `booley session refresh` on the host", id="canonical-only"
+            ),
+            pytest.param((), "run `booley session refresh` on the host", id="empty"),
+        ],
+    )
+    def test_names_the_repair_of_each_drifted_container(
+        self, workspace: Path, drifted_names: tuple[str, ...], expected: str
     ) -> None:
-        workspace = Path(r"C:\workplace\picorv32")
-        state = self._state(workspace, running=True)
-        labels = state["Config"]["Labels"]
-        labels["devcontainer.local_folder"] = "c:/workplace/picorv32"
-        labels["devcontainer.config_file"] = (
-            "c:/workplace/picorv32/.devcontainer/devcontainer.json"
-        )
-        monkeypatch.setattr(os.path, "normcase", ntpath.normcase)
-        monkeypatch.setattr(sr, "_docker_stdout", lambda _argv: json.dumps([state]))
-        monkeypatch.setattr(sr, "session_container_name", lambda _workspace: "canonical")
+        canonical = sr.session_container_name(workspace)
+        drifted = [canonical if name == "{canonical}" else name for name in drifted_names]
 
-        fix = sr.issued_runtime_drift_fix(
-            workspace,
-            _test_issuance(workspace),
-            ["active-vscode"],
-        )
+        fix = sr.issued_runtime_drift_fix(workspace, drifted)
 
-        assert "stop VS Code Sandbox(s) 'active-vscode'" in fix
+        assert fix == expected
+
+    def test_a_linked_worktree_remedy_names_the_main_checkout(
+        self, workspace: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        place(monkeypatch, RuntimeLocation.HOST)
+        isolate_git(tmp_path, monkeypatch)
+        location = tmp_path / "linked-thread"
+        linked = committed_linked_worktree(workspace, location, monkeypatch, _PATH_WITH_GIT)
+        canonical = sr.session_container_name(workspace)
+        scope = f" --project {quote_arg(str(workspace.resolve()))}`"
+
+        assert (
+            sr.issued_runtime_drift_fix(workspace, [canonical], checkout=linked)
+            == "run `booley session refresh` on the host"
+        )
+        (workspace / ".booley").mkdir(exist_ok=True)
+        (workspace / ".booley" / "booley.toml").write_bytes(b'[sandbox]\nimage = "own:1"\n')
+        assert f"`booley init --seed{scope}" in sr.issued_runtime_drift_fix(
+            workspace, [canonical], checkout=linked
+        )
+        assert f"`booley init --seed{scope}" in sr.issued_runtime_drift_fix(
+            workspace, [], checkout=linked
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1108,74 +340,49 @@ class TestIssuedRuntimeDriftFix:
 # ---------------------------------------------------------------------------
 
 
+_ISSUED_SPECS: dict[Path, sandbox_spec.SandboxSpec] = {}
+
+
+def _dict_to_sandbox_spec(spec: dict, workspace: Path) -> sandbox_spec.SandboxSpec:
+    """Type a test dict spec for ``validate_issued`` fixtures, parsing it as issuance does."""
+    mounts = [session_argv.substitute(raw, workspace) for raw in spec.get("mounts") or ()]
+    env, forwarded, binds, volumes = runtime_spec._spec_env_and_mounts(
+        workspace, spec | {"mounts": mounts}
+    )
+    args = spec.get("runArgs") or []
+    nets = _flag_values(args, "--network") or [dc.EGRESS_NETWORK]
+    memory, memory_swap = runtime_spec._extract_memory_limits(args)
+    return sandbox_spec.SandboxSpec(
+        image=str(spec["image"]),
+        agent_app=env.get("BOOLEY_AGENT_APP", dc.APP_NONE),
+        cli_policies=dc.spec_cli_policies(spec),
+        network=nets[0],
+        extra_networks=tuple(nets[1:]),
+        egress="unproxied" if dc.UNPROXIED_NETWORK in nets else "proxy",
+        memory=memory,
+        memory_swap=memory_swap,
+        bind_mounts=binds,
+        volume_mounts=volumes,
+        env={key: session_argv.substitute(value, workspace) for key, value in env.items()},
+        forwarded_env_keys=forwarded,
+        labels=dict(x.split("=", 1) for x in _flag_values(args, "--label") if "=" in x),
+        post_create_command=str(spec.get("postCreateCommand") or ""),
+        post_start_command=str(spec.get("postStartCommand") or ""),
+    )
+
+
+def _validate_written_spec(project: Path) -> runtime_spec.IssuedSandboxSpec:
+    spec = _ISSUED_SPECS[project.resolve()]
+    return runtime_spec.IssuedSandboxSpec(spec, _test_issuance(project))
+
+
 def _write_spec(workspace: Path, spec: dict) -> None:
     dc.write_devcontainer(workspace, spec)
-
-
-@pytest.fixture
-def wired(workspace: Path, request: pytest.FixtureRequest):
-    """A workspace with a spec on disk and mocked external boundaries."""
-    from booley.runtime import image_lifecycle
-
-    _write_spec(workspace, _spec())
-    lifecycle_reconcile = (
-        nullcontext()
-        if getattr(request, "param", None) == "real-image-lifecycle"
-        else patch.object(
-            image_lifecycle,
-            "reconcile",
-            return_value=image_lifecycle.LifecycleResult(
-                "booley-sandbox",
-                "sha256:fixture",
-                image_lifecycle.Status.CURRENT,
-            ),
-        )
-    )
-    issuance = SimpleNamespace(
-        project_root=str(workspace),
-        spec_sha256="abc",
-        policy_revision=1,
-        installation=None,
-        license_profile=None,
-        relay_image_id="sha256:" + "a" * 64,
-        project_data_source=str(workspace / ".booley"),
-        project_data_layout="legacy",
-    )
-    with (
-        patch.object(sr.idk, "network_exists", return_value=True),
-        patch.object(sr.idk, "image_exists", return_value=True),
-        # No image metadata, as when the inspect finds nothing (no Docker CLI call).
-        patch.object(sr.idk, "inspect_image_metadata", return_value=None),
-        # The stale-container probe resolves the image ID through the Docker helper.
-        patch.object(sr.idk, "image_id", return_value=None),
-        lifecycle_reconcile,
-        patch(
-            "booley.runtime.session_issuance.validate",
-            return_value=issuance,
-        ),
-        patch("booley.runtime.session_issuance.authenticate", return_value=issuance),
-        patch(
-            "booley.runtime.session_issuance.authorized_project_data_source",
-            return_value=workspace / ".booley",
-        ),
-        patch.object(sr, "_strict_running_interactive_states", return_value=[]),
-        patch.object(sr, "_strict_all_interactive_states", return_value=[]),
-        patch.object(sr, "container_matches_issuance", return_value=True),
-        patch.object(sr, "_run") as run,
-    ):
-        run.return_value = subprocess.CompletedProcess([], 0, "", "")
-        yield workspace, run
-
-
-def _argv_of(call) -> list[str]:
-    return call.args[0]
+    _ISSUED_SPECS[workspace.resolve()] = _dict_to_sandbox_spec(spec, workspace)
 
 
 def _refresh_state(
-    *,
-    running: bool = False,
-    networks: dict | None = None,
-    labels: dict | None = None,
+    *, running: bool = False, networks: dict | None = None, labels: dict | None = None
 ) -> dict:
     return {
         "Config": {
@@ -1191,1663 +398,1008 @@ def _refresh_state(
     }
 
 
+_LICENSE_PROFILE = SimpleNamespace(
+    server_ipv4="10.20.30.40", server_hostid="license-server-01", lmgrd_port=2100, vendor_port=2101
+)
+
+
+def _relay(workspace: Path):
+    """The Project's deterministic license relay objects."""
+    from booley.eda.provisioning.licensing import flexnet_docker
+
+    return flexnet_docker.resources_for_session(str(workspace.resolve()))
+
+
+def _issued_state(workspace: Path, image: str, labels: dict[str, str | None]) -> dict:
+    """Strict inspect data of a container carrying `_test_issuance`'s labels and *labels*."""
+    merged = dict(label.split("=", 1) for label in runtime_spec.labels(_test_issuance(workspace)))
+    merged.update(labels)
+    state = _refresh_state(labels={k: v for k, v in merged.items() if v is not None})
+    state.update(Id="c" * 64, Image=image)
+    return state
+
+
+def _headless_state(
+    workspace: Path, *, running: bool = True, image: str | None = None, **labels: str | None
+) -> dict:
+    """This Project's headless Sandbox, current for `_test_issuance` unless overridden."""
+    image = image or _test_issuance(workspace).image_id
+    state = _issued_state(workspace, image, {"booley.role": "interactive", **labels})
+    state["State"]["Running"] = running
+    return state
+
+
+def _relay_state(workspace: Path, *, image: str | None = None, **labels: str) -> dict:
+    """This Project's license relay, current for `_test_issuance` unless overridden."""
+    owner = {"booley.role": "license-relay", "booley.session-id": _relay(workspace).session_id}
+    image = image or _test_issuance(workspace).relay_image_id
+    return _issued_state(workspace, image, {**owner, **labels})
+
+
 class TestInitReconciliation:
-    def test_plan_reports_stopped_old_runtime_without_removing_it(self, workspace: Path) -> None:
-        issuance = SimpleNamespace(license_profile=None, relay_image_id=None)
-        state = _refresh_state(running=False)
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_refresh_candidate_matches", return_value=False),
-            patch.object(sr, "_strict_all_interactive_states", return_value=[]),
-            patch.object(sr, "_remove_stopped_session_container") as remove,
-            patch.object(sr, "_relay_objects_exist", return_value=False),
-        ):
-            plan = sr.plan_stopped_headless_runtime_reconciliation(workspace, issuance)
-
-        assert plan.pending
-        remove.assert_not_called()
-
-    def test_removes_only_a_stopped_owned_runtime_from_an_old_issuance(
-        self, workspace: Path
+    @pytest.mark.parametrize(
+        "drift",
+        [{"booley.spec-digest": "older-spec"}, {"image": _OLD_IMAGE}],
+        ids=["labels", "image"],
+    )
+    def test_plans_then_removes_stopped_runtime_from_an_old_issuance(
+        self, workspace: Path, fake_docker: FakeDocker, drift: dict
     ) -> None:
-        issuance = SimpleNamespace(license_profile=None, relay_image_id=None)
-        state = _refresh_state(running=False)
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_refresh_candidate_matches", return_value=False),
-            patch.object(sr, "_strict_all_interactive_states", return_value=[]),
-            patch.object(sr, "_remove_stopped_session_container") as remove,
-            patch.object(sr, "_relay_objects_exist", return_value=False),
-        ):
-            changed = sr.reconcile_stopped_headless_runtime(workspace, issuance)
+        name = sr.session_container_name(workspace)
+        _place(fake_docker, name, _headless_state(workspace, running=False, **drift))
+        issuance = _test_issuance(workspace)
 
-        assert changed
-        remove.assert_called_once_with(sr.session_container_name(workspace))
+        assert sr.plan_stopped_headless_runtime_reconciliation(workspace, issuance).pending
+        assert _changes(fake_docker) == []
+        assert sr.reconcile_stopped_headless_runtime(workspace, issuance)
+        assert [call[-1] for call in fake_docker.calls if call[0] == "rm"] == [name]
+        assert name not in fake_docker.containers
 
     @pytest.mark.parametrize("running", [True, False])
-    def test_preserves_current_runtime(self, workspace: Path, running: bool) -> None:
-        issuance = SimpleNamespace(license_profile=None, relay_image_id=None)
-        state = _refresh_state(running=running)
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_refresh_candidate_matches", return_value=True),
-            patch.object(sr, "_remove_stopped_session_container") as remove,
-        ):
-            changed = sr.reconcile_stopped_headless_runtime(workspace, issuance)
-
-        assert not changed
-        remove.assert_not_called()
-
-    def test_stale_running_runtime_names_grant_change_remedy(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
+    def test_preserves_current_runtime(
+        self, workspace: Path, fake_docker: FakeDocker, running: bool
     ) -> None:
-        """The refusal names the workflow Sandbox validation prints after a Grant change."""
-        from booley.runtime import runtime_context, session_issuance
+        name = sr.session_container_name(workspace)
+        _place(fake_docker, name, _headless_state(workspace, running=running))
 
-        def withdrawn(_root: Path) -> NoReturn:
-            raise session_issuance.IssuanceUnavailableError("withdrawn")
+        assert not sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace))
+        assert _changes(fake_docker) == []
 
-        monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: False)
-        monkeypatch.setattr(session_issuance, "load_issued_snapshot", withdrawn)
-        state = _refresh_state(running=True)
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_refresh_candidate_matches", return_value=False),
-            patch.object(sr, "_remove_stopped_session_container") as remove,
-            pytest.raises(sr.SessionError) as refusal,
-        ):
-            sr.reconcile_stopped_headless_runtime(workspace, SimpleNamespace())
-
-        message = str(refusal.value)
-        assert "older host issuance; stop any VS Code Sandbox through its owning app" in message
-        assert "`booley session down`, `booley init --seed`, and `booley session up`" in message
-        assert "retry `booley init`" not in message
-        remove.assert_not_called()
-
-    def test_stale_running_runtime_names_refresh_when_issuance_stands(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("withdrawn", [True, False], ids=["grant-change", "issuance-stands"])
+    def test_stale_running_runtime_names_session_refresh(
+        self,
+        workspace: Path,
+        fake_docker: FakeDocker,
+        monkeypatch: pytest.MonkeyPatch,
+        withdrawn: bool,
     ) -> None:
-        """Without a withdrawn issuance the refusal names `session refresh`, as validation does."""
-        from booley.runtime import runtime_context, session_issuance
+        """The refusal names the workflow Sandbox validation prints, also after a Grant change."""
 
-        monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: False)
-        monkeypatch.setattr(
-            session_issuance,
-            "load_issued_snapshot",
-            lambda _root: SimpleNamespace(license_profile=None),
+        def snapshot(_root: Path) -> SimpleNamespace:
+            if withdrawn:
+                raise runtime_spec.IssuanceUnavailableError("withdrawn")
+            return SimpleNamespace(license_profile=None)
+
+        # These select the remedy text, above the Docker boundary.
+        place(monkeypatch, RuntimeLocation.HOST)
+        monkeypatch.setattr(runtime_spec, "load_issued_snapshot", snapshot)
+        monkeypatch.setattr(project_image, "project_sandbox_image", lambda _root: "selected")
+        monkeypatch.setattr(project_image, "is_managed_sandbox_image", lambda *_args: True)
+        name = sr.session_container_name(workspace)
+        _place(fake_docker, name, _headless_state(workspace, image=_OLD_IMAGE))
+
+        with pytest.raises(sr.SessionError) as refusal:
+            sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace))
+
+        assert str(refusal.value).endswith(
+            "uses an older host issuance; run `booley session refresh` on the host"
         )
-        monkeypatch.setattr(sr, "vscode_session_container", lambda _root: None)
-        monkeypatch.setattr(sr.project_image, "project_sandbox_image", lambda _root: "selected")
-        monkeypatch.setattr(sr.project_image, "is_managed_sandbox_image", lambda *_args: True)
-        state = _refresh_state(running=True)
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_refresh_candidate_matches", return_value=False),
-            pytest.raises(sr.SessionError) as refusal,
+        assert _changes(fake_docker) == []
+
+    def test_other_project_session_blocks_relay_mutation(
+        self, workspace: Path, fake_docker: FakeDocker
+    ) -> None:
+        relay = _relay(workspace)
+        name = sr.session_container_name(workspace)
+        _place(fake_docker, name, _headless_state(workspace, running=False, image=_OLD_IMAGE))
+        _place(fake_docker, "vscode-session", _headless_state(workspace))
+        _place(fake_docker, relay.relay_container, _relay_state(workspace, image=_OLD_IMAGE))
+
+        with pytest.raises(
+            sr.SessionError, match="other Project Sessions exist: 'vscode-session'"
         ):
-            sr.reconcile_stopped_headless_runtime(workspace, SimpleNamespace())
+            sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace))
 
-        message = str(refusal.value)
-        assert message.endswith("run `booley session refresh` on the host")
-        assert "retry `booley init`" not in message
+        assert _changes(fake_docker) == []
 
-    def test_other_project_session_blocks_relay_mutation(self, workspace: Path) -> None:
-        state = _refresh_state(running=False)
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_refresh_candidate_matches", return_value=False),
-            patch.object(
-                sr,
-                "_strict_all_interactive_states",
-                return_value=[("vscode-session", "state")],
-            ),
-            patch.object(sr, "_remove_stopped_session_container") as remove,
-            patch.object(sr, "_remove_license_relay") as remove_relay,
-            pytest.raises(sr.SessionError, match="other Project Sessions"),
-        ):
-            sr.reconcile_stopped_headless_runtime(workspace, SimpleNamespace())
-
-        remove.assert_not_called()
-        remove_relay.assert_not_called()
-
+    @pytest.mark.parametrize(
+        ("relay_state", "stale"),
+        [
+            (None, True),
+            ({}, False),
+            ({"booley.spec-digest": "older-spec"}, True),
+            ({"image": _OLD_IMAGE}, True),
+        ],
+        ids=["only-networks-left", "current", "older-labels", "other-image"],
+    )
     def test_retry_finishes_stale_relay_cleanup_after_container_is_gone(
-        self, workspace: Path
+        self, workspace: Path, fake_docker: FakeDocker, relay_state: dict | None, stale: bool
     ) -> None:
-        relay = SimpleNamespace(relay_container="relay", session_id="project-relay")
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=None),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_relay_resources", return_value=relay),
-            patch.object(sr, "_relay_objects_exist", return_value=True),
-            patch.object(sr, "_relay_matches_issuance", return_value=False),
-            patch.object(sr, "_strict_all_interactive_states", return_value=[]),
-            patch.object(sr, "_remove_license_relay") as remove_relay,
-        ):
-            changed = sr.reconcile_stopped_headless_runtime(workspace, SimpleNamespace())
+        relay = _relay(workspace)
+        fake_docker.networks[relay.private_network] = {}
+        if relay_state is not None:
+            _place(fake_docker, relay.relay_container, _relay_state(workspace, **relay_state))
 
-        assert changed
-        remove_relay.assert_called_once_with(relay)
-
-    def test_missing_relay_container_is_not_current(self, workspace: Path) -> None:
-        relay = SimpleNamespace(relay_container="relay", session_id="project-relay")
-        with patch.object(sr, "_strict_refresh_container", return_value=None):
-            assert not sr._relay_matches_issuance(relay, _test_issuance(workspace))
-
-    def test_foreign_relay_container_is_preserved(self, workspace: Path) -> None:
-        relay = SimpleNamespace(relay_container="relay", session_id="project-relay")
-        state = {
-            "Config": {
-                "Labels": {
-                    "booley.role": "interactive",
-                    "booley.session-id": relay.session_id,
-                }
-            }
-        }
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            pytest.raises(sr.SessionError, match="not owned by this Project"),
-        ):
-            sr._relay_matches_issuance(relay, _test_issuance(workspace))
-
-    def test_relay_issuance_labels_determine_currency(self, workspace: Path) -> None:
-        relay = SimpleNamespace(relay_container="relay", session_id="project-relay")
-        issuance = _test_issuance(workspace)
-        labels = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
-        labels.update(
-            {
-                "booley.role": "license-relay",
-                "booley.session-id": relay.session_id,
-            }
+        assert sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace)) is stale
+        assert (relay.private_network in fake_docker.networks) is not stale
+        assert (relay.relay_container in fake_docker.containers) is (
+            relay_state is not None and not stale
         )
-        state = {"Image": issuance.relay_image_id, "Config": {"Labels": labels}}
-        with patch.object(sr, "_strict_refresh_container", return_value=state):
-            assert sr._relay_matches_issuance(relay, issuance)
-            labels["booley.spec-digest"] = "older-spec"
-            assert not sr._relay_matches_issuance(relay, issuance)
 
-    def test_relay_image_identity_determines_currency(self, workspace: Path) -> None:
-        relay = SimpleNamespace(relay_container="relay", session_id="project-relay")
-        issuance = _test_issuance(workspace)
-        labels = dict(label.split("=", 1) for label in runtime_spec.labels(issuance))
-        labels.update(
-            {
-                "booley.role": "license-relay",
-                "booley.session-id": relay.session_id,
-            }
-        )
-        state = {"Image": "sha256:" + "b" * 64, "Config": {"Labels": labels}}
+    @pytest.mark.parametrize("owner", ["sandbox", "relay"])
+    def test_preserves_foreign_container(
+        self, workspace: Path, fake_docker: FakeDocker, owner: str
+    ) -> None:
+        if owner == "sandbox":
+            name = sr.session_container_name(workspace)
+            state = _headless_state(workspace, running=False, **{"booley.project-id": None})
+        else:
+            name = _relay(workspace).relay_container
+            state = _relay_state(workspace, **{"booley.role": "interactive"})
+        _place(fake_docker, name, state)
 
-        with patch.object(sr, "_strict_refresh_container", return_value=state):
-            assert not sr._relay_matches_issuance(relay, issuance)
+        with pytest.raises(sr.SessionError, match="it was not modified"):
+            sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace))
 
-    def test_preserves_foreign_container(self, workspace: Path) -> None:
-        issuance = SimpleNamespace(license_profile=None, relay_image_id=None)
-        state = _refresh_state(labels={"booley.role": "interactive"})
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_remove_stopped_session_container") as remove,
-            pytest.raises(sr.SessionError, match="was not modified"),
-        ):
-            sr.reconcile_stopped_headless_runtime(workspace, issuance)
-
-        remove.assert_not_called()
-
-
-def _recorded_parked(**overrides) -> sr.ParkedSession:
-    values = {
-        "name": "session",
-        "backup": "backup",
-        "was_running": False,
-        "project_id": "project-id",
-        "reconnect_egress": False,
-        "container_id": "prior-id",
-        "image_id": "sha256:prior",
-        "egress_network_id": None,
-    }
-    values.update(overrides)
-    return sr.ParkedSession(**values)
+        assert _changes(fake_docker) == []
 
 
 class TestRefreshContainerTransactions:
-    def test_recovery_preserves_predecessor_when_rename_did_not_land(self):
-        parked = sr.ParkedSession(
-            "session",
-            "backup",
-            True,
-            project_id="project-id",
-            reconnect_egress=True,
-            container_id="prior-id",
-            image_id="sha256:prior",
-            egress_network_id="egress-id",
-        )
-        predecessor = {
-            "Id": "prior-id",
-            "Image": "sha256:prior",
-            "Config": {
-                "Labels": {
-                    "booley.role": "interactive",
-                    "booley.project-id": "project-id",
-                }
-            },
-            "State": {"Running": False},
-            "NetworkSettings": {"Networks": {dc.EGRESS_NETWORK: {"NetworkID": "egress-id"}}},
-        }
-        with (
-            patch.object(sr, "_strict_refresh_container", side_effect=[predecessor, None]),
-            patch.object(sr, "_remove_session_candidate") as remove,
-            patch.object(sr, "_start_session_container") as start,
-        ):
-            sr.restore_refresh_session(parked)
-
-        remove.assert_not_called()
-        start.assert_called_once_with("session")
-
-    def test_recovery_rejects_reused_egress_network_name(self):
-        parked = sr.ParkedSession(
-            "session",
-            "backup",
-            False,
-            project_id="project-id",
-            reconnect_egress=True,
-            container_id="prior-id",
-            image_id="sha256:prior",
-            egress_network_id="expected-egress-id",
-        )
-        predecessor = {
-            "Id": "prior-id",
-            "Image": "sha256:prior",
-            "Config": {
-                "Labels": {
-                    "booley.role": "interactive",
-                    "booley.project-id": "project-id",
-                }
-            },
-            "State": {"Running": False},
-            "NetworkSettings": {
-                "Networks": {dc.EGRESS_NETWORK: {"NetworkID": "reused-network-id"}}
-            },
-        }
-        with (
-            patch.object(sr, "_strict_refresh_container", side_effect=[predecessor, None]),
-            pytest.raises(sr.SessionError, match="network identity"),
-        ):
-            sr.restore_refresh_session(parked)
-
-    def test_recovery_preserves_unproven_canonical_container(self):
-        parked = sr.ParkedSession(
-            "session",
-            "backup",
-            False,
-            project_id="project-id",
-            container_id="prior-id",
-            image_id="sha256:prior",
-        )
-        candidate = _refresh_state()
-        candidate["Id"] = "unknown-id"
-        candidate["Image"] = "sha256:unknown"
-        predecessor = _refresh_state()
-        predecessor["Id"] = "prior-id"
-        predecessor["Image"] = "sha256:prior"
-        with (
-            patch.object(sr, "_strict_refresh_container", side_effect=[candidate, predecessor]),
-            patch.object(sr, "_remove_session_candidate") as remove,
-            pytest.raises(sr.SessionError, match=r"cannot prove.*replacement"),
-        ):
-            sr.restore_refresh_session(parked)
-
-        remove.assert_not_called()
-
-    def test_strict_inspect_accepts_complete_state_and_absence(self, monkeypatch):
-        state = _refresh_state()
-        responses = iter(
-            [
-                subprocess.CompletedProcess([], 0, json.dumps(state), ""),
-                subprocess.CompletedProcess([], 1, "", "No such container"),
-            ]
-        )
-        monkeypatch.setattr(sr, "_run", lambda *_args, **_kwargs: next(responses))
-
-        assert sr._strict_refresh_container("session") == state
-        assert sr._strict_refresh_container("missing") is None
-
     @pytest.mark.parametrize(
-        ("result", "message"),
+        ("state", "message"),
         [
-            (subprocess.CompletedProcess([], 1, "", "permission denied"), "permission denied"),
-            (subprocess.CompletedProcess([], 0, "not-json", ""), "invalid inspection"),
-            (subprocess.CompletedProcess([], 0, "[]", ""), "invalid inspection"),
+            (None, "cannot inspect Sandbox"),
+            ("not-json", "invalid inspection"),
+            ("[]", "invalid inspection"),
             (
-                subprocess.CompletedProcess(
-                    [],
-                    0,
-                    json.dumps(
-                        {
-                            "Config": {},
-                            "State": {"Running": False},
-                            "NetworkSettings": {"Networks": {}},
-                        }
-                    ),
-                    "",
+                json.dumps(
+                    {
+                        "Config": {},
+                        "State": {"Running": False},
+                        "NetworkSettings": {"Networks": {}},
+                    }
                 ),
                 "incomplete inspection",
             ),
+            (json.dumps(_refresh_state(labels={"booley.role": 7})), "invalid labels"),
         ],
+        ids=["docker-error", "not-json", "not-an-object", "incomplete", "non-string-label"],
     )
-    def test_strict_inspect_rejects_untrusted_docker_output(self, monkeypatch, result, message):
-        monkeypatch.setattr(sr, "_run", lambda *_args, **_kwargs: result)
+    def test_strict_inspect_rejects_untrusted_docker_output(
+        self, workspace: Path, fake_docker: FakeDocker, state: str | None, message: str
+    ) -> None:
+        name = sr.session_container_name(workspace)
+        if state is None:
+            fake_docker.answer("container inspect", name, code=1, stderr="daemon unavailable")
+        else:
+            _place(fake_docker, name, state)
 
         with pytest.raises(sr.SessionError, match=message):
-            sr._strict_refresh_container("session")
+            found = sandbox_up.probe_headless_container(workspace)
+            assert found is not None and found.labels  # the labels are checked when read
 
-    def test_refresh_labels_reject_non_string_values(self):
-        state = _refresh_state(labels={"booley.role": 7})
+        assert _changes(fake_docker) == []
 
-        with pytest.raises(sr.SessionError, match="invalid labels"):
-            sr._refresh_container_labels(state)
 
-    @pytest.mark.parametrize(
-        ("field", "invalid", "message"),
-        [
-            ("Id", "different-id", "recorded refresh predecessor"),
-            ("Image", "sha256:different", "wrong predecessor image"),
-        ],
+def _sandbox_state(
+    workspace: Path, *, vscode: bool = False, running: bool = True, name: str | None = None
+) -> dict:
+    """Inspect state of a Sandbox of `_test_issuance`: what the real matcher and selection accept."""
+    spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
+    issuance = _test_issuance(workspace)
+    state = _issued_container(spec, workspace, vscode=vscode)
+    state["Image"] = issuance.image_id
+    state["Config"]["Labels"].update(
+        {**dict(label.split("=", 1) for label in runtime_spec.labels(issuance))}
     )
-    def test_predecessor_verification_rejects_identity_drift(self, field, invalid, message):
-        state = _refresh_state()
-        state.update({"Id": "prior-id", "Image": "sha256:prior", field: invalid})
-
-        with pytest.raises(sr.SessionError, match=message):
-            sr._assert_refresh_predecessor("session", state, _recorded_parked())
-
-    def test_egress_verification_rejects_non_object_network_state(self):
-        state = _refresh_state(networks={dc.EGRESS_NETWORK: "invalid"})
-
-        with pytest.raises(sr.SessionError, match="invalid egress network state"):
-            sr._validate_refresh_egress(_recorded_parked(), state)
-
-    def test_candidate_match_checks_exact_image_and_all_issuance_labels(self):
-        state = _refresh_state(labels={"expected": "yes", "extra": "allowed"})
-        state["Image"] = "sha256:fresh"
-        issuance = SimpleNamespace(image_id="sha256:fresh")
-        with patch.object(runtime_spec, "labels", return_value=("expected=yes",)):
-            assert sr._refresh_candidate_matches(state, issuance)
-            state["Image"] = "sha256:different"
-            assert not sr._refresh_candidate_matches(state, issuance)
-
-    def test_shared_parking_reports_rename_and_restart_failures(self, monkeypatch):
-        parked = sr.ParkedSession("session", "session-pre-refresh", True)
-
-        def fail_rename_and_restart(argv, **_kwargs):
-            if argv[:2] == ["docker", "stop"]:
-                return subprocess.CompletedProcess(argv, 0, "", "")
-            return subprocess.CompletedProcess(argv, 1, "", f"{argv[1]} failed")
-
-        monkeypatch.setattr(sr, "_run", fail_rename_and_restart)
-
-        with pytest.raises(sr.SessionError, match=r"rename failed.*restart.*start failed"):
-            sr._park_session_container(parked)
-
-    def test_refresh_parking_without_egress_only_uses_shared_primitive(self):
-        parked = sr.ParkedSession("session", "backup", False)
-        with patch.object(sr, "_park_session_container") as park:
-            sr._park_refresh_container(parked)
-
-        park.assert_called_once_with(parked)
-
-    def test_refresh_parking_reports_egress_detach_failure(self):
-        parked = sr.ParkedSession("session", "backup", False, reconnect_egress=True)
-        failed = subprocess.CompletedProcess([], 1, "", "network busy")
-        with (
-            patch.object(sr, "_park_session_container"),
-            patch.object(sr, "_run", return_value=failed),
-            pytest.raises(sr.SessionError, match="network busy"),
-        ):
-            sr._park_refresh_container(parked)
-
-    @pytest.mark.parametrize(
-        ("state", "message"),
-        [
-            (None, "disappeared"),
-            (_refresh_state(running=True), "still running"),
-            (
-                _refresh_state(networks={dc.EGRESS_NETWORK: {}}),
-                "still attached to egress",
-            ),
-        ],
+    name = name or sr.session_container_name(workspace)
+    state["Config"]["Labels"].update(
+        {
+            "booley.role": "interactive",
+            "booley.project-id": project_label_id(str(workspace.resolve())),
+        }
     )
-    def test_refresh_park_verification_rejects_incomplete_park(self, state, message):
-        parked = sr.ParkedSession(
-            "session",
-            "backup",
-            True,
-            project_id="project-id",
-            reconnect_egress=True,
-        )
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            pytest.raises(sr.SessionError, match=message),
-        ):
-            sr._verify_refresh_park(parked)
+    state.update(Id=f"id-{name}", Name=f"/{name}", Created="2026-01-01T00:00:00Z")
+    state["State"] = {"Running": running, "StartedAt": "2026-01-01T00:00:01Z"}
+    return state
 
-    def test_incomplete_park_restores_original_when_rename_never_landed(self):
-        parked = sr.ParkedSession(
-            "session",
-            "backup",
-            True,
-            project_id="project-id",
-        )
-        with (
-            patch.object(
-                sr,
-                "_strict_refresh_container",
-                side_effect=[None, _refresh_state(running=False)],
-            ),
-            patch.object(sr, "_start_session_container") as start,
-        ):
-            sr._restore_incomplete_park(parked)
 
-        start.assert_called_once_with("session")
-
-    def test_incomplete_park_reports_reconnect_failure(self):
-        parked = sr.ParkedSession(
-            "session",
-            "backup",
-            True,
-            project_id="project-id",
-            reconnect_egress=True,
-        )
-        failed = subprocess.CompletedProcess([], 1, "", "network missing")
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=_refresh_state()),
-            patch.object(sr, "_run", return_value=failed),
-            pytest.raises(sr.SessionError, match="network missing"),
-        ):
-            sr._restore_incomplete_park(parked)
-
-    def test_incomplete_park_verifies_reconnect_landed(self):
-        parked = _recorded_parked(reconnect_egress=True, egress_network_id="egress-id")
-        state = _refresh_state()
-        state.update({"Id": "prior-id", "Image": "sha256:prior"})
-        connected = subprocess.CompletedProcess([], 0, "", "")
-        with (
-            patch.object(sr, "_strict_refresh_container", side_effect=[state, state]),
-            patch.object(sr, "_run", return_value=connected),
-            pytest.raises(sr.SessionError, match="did not reconnect"),
-        ):
-            sr._restore_incomplete_park(parked)
-
-    def test_incomplete_park_rejects_unauthorized_egress(self):
-        parked = _recorded_parked()
-        state = _refresh_state(networks={dc.EGRESS_NETWORK: {}})
-        state.update({"Id": "prior-id", "Image": "sha256:prior"})
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            pytest.raises(sr.SessionError, match="unauthorized egress"),
-        ):
-            sr._restore_incomplete_park(parked)
-
-    def test_incomplete_park_rejects_canonical_egress_drift(self):
-        parked = _recorded_parked(reconnect_egress=True)
-        state = _refresh_state()
-        state.update({"Id": "prior-id", "Image": "sha256:prior"})
-        with (
-            patch.object(sr, "_strict_refresh_container", side_effect=[None, state]),
-            pytest.raises(sr.SessionError, match="egress state changed"),
-        ):
-            sr._restore_incomplete_park(parked)
-
-    def test_refresh_plan_rejects_labels_that_differ_from_issuance(self, tmp_path: Path):
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=_refresh_state()),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(
-                runtime_spec,
-                "labels",
-                return_value=("booley.project-id=project-id", "required=yes"),
-            ),
-            pytest.raises(sr.SessionError, match="labels differ"),
-        ):
-            sr.plan_session_refresh(tmp_path, SimpleNamespace())
-
-    def test_refresh_parking_returns_none_when_session_is_absent(self, tmp_path: Path):
-        with patch.object(sr, "_strict_refresh_container", return_value=None):
-            assert sr.park_session_for_refresh(tmp_path, SimpleNamespace()) is None
-
-    def test_restore_refresh_removes_candidate_before_restoring_backup(self):
-        parked = sr.ParkedSession(
-            "session",
-            "backup",
-            True,
-            project_id="project-id",
-        )
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=_refresh_state()),
-            patch.object(sr, "_refresh_candidate_matches", return_value=True),
-            patch.object(sr, "_remove_session_candidate") as remove,
-            patch.object(sr, "_restore_incomplete_park") as restore,
-        ):
-            sr.restore_refresh_session(parked, candidate_issuance=SimpleNamespace())
-
-        remove.assert_called_once_with("session")
-        restore.assert_called_once_with(parked)
-
-    def test_restore_rejects_two_copies_of_recorded_predecessor(self):
-        parked = _recorded_parked()
-        predecessor = _refresh_state()
-        predecessor.update({"Id": "prior-id", "Image": "sha256:prior"})
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=predecessor),
-            pytest.raises(sr.SessionError, match="both canonical and recovery"),
-        ):
-            sr.restore_refresh_session(parked)
-
-    def test_restore_rejects_canonical_predecessor_egress_drift(self):
-        parked = _recorded_parked(reconnect_egress=True)
-        predecessor = _refresh_state()
-        predecessor.update({"Id": "prior-id", "Image": "sha256:prior"})
-        with (
-            patch.object(sr, "_strict_refresh_container", side_effect=[predecessor, None]),
-            pytest.raises(sr.SessionError, match="egress state changed"),
-        ):
-            sr.restore_refresh_session(parked)
-
-    @pytest.mark.parametrize(
-        ("state", "message"),
-        [
-            (None, "is missing"),
-            (_refresh_state(running=True), "running state is incorrect"),
-            (_refresh_state(), "egress state is incorrect"),
-        ],
+def _issue_spec(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Give *root* a spec on disk that validates as `_test_issuance`; return the spec's image."""
+    (root / ".booley").mkdir(exist_ok=True)
+    image = project_image.project_image_name(root)
+    _write_spec(root, _spec(image=image))
+    # The host-issued authority store and its licence record lie outside these entry points.
+    monkeypatch.setattr(runtime_spec, "validate_issued", _validate_written_spec)
+    monkeypatch.setattr(
+        runtime_spec, "authorized_project_data_source", lambda path: path / ".booley"
     )
-    def test_restored_predecessor_verification_rejects_state_drift(self, state, message):
-        reconnect = message == "egress state is incorrect"
-        parked = sr.ParkedSession(
-            "session", "backup", False, project_id="project-id", reconnect_egress=reconnect
-        )
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            pytest.raises(sr.SessionError, match=message),
-        ):
-            sr.verify_restored_refresh_session(parked)
+    monkeypatch.setattr(runtime_spec, "requested_license", lambda _path, **_kwargs: None)
+    return image
 
-    def test_validate_blocks_while_refresh_recovery_is_pending(self, tmp_path: Path):
-        with (
-            patch("booley.runtime.session_refresh.has_pending_refresh", return_value=True),
-            patch.object(sr, "_load_spec") as load_spec,
-            pytest.raises(sr.SessionError, match="recovery is pending"),
-        ):
-            sr.validate(tmp_path)
 
-        load_spec.assert_not_called()
+def _issue_on(fake: FakeDocker, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give *root* a spec on disk, and its image and the egress network on the shared fake."""
+    image = _issue_spec(root, monkeypatch)
+    fake.networks[dc.EGRESS_NETWORK] = {}
+    fake.images[image] = {"Id": _test_issuance(root).image_id}
 
-    def test_discard_refresh_session_validates_and_removes_backup(self):
-        parked = sr.ParkedSession(
-            "session",
-            "backup",
-            False,
-            project_id="project-id",
-        )
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=_refresh_state()),
-            patch.object(sr, "_remove_refresh_predecessor") as discard,
-        ):
-            sr.discard_refresh_session(parked)
 
-        discard.assert_called_once_with(parked.backup)
+@pytest.fixture
+def started(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch, fake_docker: FakeDocker
+) -> FakeDocker:
+    """A Project with a spec on disk, and the egress network and spec image on the shared fake."""
+    _issue_on(fake_docker, workspace, monkeypatch)
+    return fake_docker
 
-    def test_durable_refresh_cleanup_reports_predecessor_removal_failure(self):
-        parked = sr.ParkedSession(
-            "session",
-            "backup",
-            False,
-            project_id="project-id",
-            container_id="prior-id",
-            image_id="sha256:prior",
-        )
-        state = _refresh_state()
-        state["Id"] = "prior-id"
-        state["Image"] = "sha256:prior"
-        failed = subprocess.CompletedProcess([], 1, "", "container busy")
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            patch.object(sr, "_run", return_value=failed),
-            pytest.raises(sr.SessionError, match="container busy"),
-        ):
-            sr.discard_refresh_session(parked)
 
-    def test_discard_refresh_candidate_removes_licensed_relay(self, tmp_path: Path):
-        issuance = SimpleNamespace(license_profile="vivado", relay_image_id=None)
-        relay = object()
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=_refresh_state()),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_refresh_candidate_matches", return_value=True),
-            patch.object(sr, "_remove_session_candidate") as remove,
-            patch.object(sr, "_relay_resources", return_value=relay),
-            patch.object(sr, "_remove_license_relay") as remove_relay,
-        ):
-            sr.discard_refresh_candidate(tmp_path, issuance)
+@pytest.fixture
+def attached(started: FakeDocker, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """`started` with the real Sandbox selection and a stand-in attachment."""
+    from booley.runtime.session import session_admission
 
-        remove.assert_called_once_with(sr.session_container_name(tmp_path))
-        remove_relay.assert_called_once_with(relay)
+    # The autouse fixture stubs the selection; these tests read the fake through the real one.
+    monkeypatch.setattr(
+        session_admission, "running_project_sandboxes", real_running_project_sandboxes
+    )
+    return SimpleNamespace(docker=started, commands=attach_commands(monkeypatch))
 
-    def test_discard_refresh_candidate_preserves_unproven_identity(self, tmp_path: Path):
-        issuance = SimpleNamespace(license_profile=None, relay_image_id=None)
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=_refresh_state()),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(sr, "_refresh_candidate_matches", return_value=False),
-            patch.object(sr, "_remove_session_candidate") as remove,
-            pytest.raises(sr.SessionError, match=r"cannot prove.*replacement"),
-        ):
-            sr.discard_refresh_candidate(tmp_path, issuance)
 
-        remove.assert_not_called()
+def _configure_image(monkeypatch: pytest.MonkeyPatch, workspace: Path, image: str) -> None:
+    """Point `[sandbox].image` of the Project's real `booley.toml` at *image*."""
 
-    def test_rebuild_rejects_existing_recovery_container(self):
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            pytest.raises(sr.SessionError, match="recovery container"),
-        ):
-            sr._park_session_for_rebuild("session")
+    (workspace / ".booley" / "booley.toml").write_text(
+        f'[sandbox]\nimage = "{image}"\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("BOOLEY_DIR", str(workspace / ".booley"))
+
+
+def _add_post_setup_hook(workspace: Path) -> None:
+    hooks = workspace / ".booley" / "hooks"
+    hooks.mkdir(parents=True, exist_ok=True)
+    (hooks / "post-setup.sh").write_bytes(b"#!/bin/sh\n")
+
+
+def _setup_failed_rebuild_case(
+    workspace: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, case: str, name: str
+) -> str | None:
+    if case == "startability-refusal":
+        spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
+        spec["remoteEnv"].update({"BOOLEY_AGENT_CLIS": _GATEWAY_RECORD, **_GATEWAY_REFS})
+        _write_spec(workspace, spec)
+        _place(docker, name, _sandbox_state(workspace, running=True))
+        _export_gateway(monkeypatch, BOOLEY_GATEWAY_URL=None)
+    elif case in {"stop-fails", "rm-fails"}:
+        _place(docker, name, _sandbox_state(workspace, running=True))
+        verb = "stop" if case == "stop-fails" else "rm -f"
+        docker.answer(verb, f"id-{name}", code=1, stderr=f"{verb.split(maxsplit=1)[0]} denied")
+    elif case == "foreign-owner":
+        foreign = _sandbox_state(workspace, running=False)
+        foreign["Config"]["Labels"]["booley.project-id"] = "other-project"
+        _place(docker, name, foreign)
+    elif case == "relay-rm-fails":
+        _place(docker, name, _sandbox_state(workspace, running=False))
+        relay = _relay(workspace).relay_container
+        docker.containers[relay] = {"Id": "id-relay", "Running": False}
+        docker.answer("container rm -f", relay, code=1, stderr="relay busy")
+    elif case in {"run-fails", "state-lookup-fails"}:
+        if case == "run-fails":
+            _place(docker, name, _sandbox_state(workspace, running=True))
+        else:
+            docker.answer_in_turn("ps", answers=[(0, "", ""), (0, "", ""), (1, "", "daemon down")])
+        docker.answer("run -d --name", name, code=1, stderr="boom")
+    elif case in {"verify-image-mismatch", "verify-labels-mismatch"}:
+        replacement = _sandbox_state(workspace)
+        if case == "verify-image-mismatch":
+            _place(docker, name, _sandbox_state(workspace, running=False))
+        else:
+            replacement["Config"]["Labels"]["booley.project-id"] = "other-project"
+        docker.after_run = _record(replacement)
+        return "sha256:fresh"
+    elif case in {"candidate-cleanup-fails-running", "candidate-cleanup-fails-stopped"}:
+        running = case.endswith("running")
+        docker.after_run = _record(_sandbox_state(workspace, running=running))
+        docker.answer("rm -f", name, code=1, stderr="busy")
+        return "sha256:fresh"
+    return None
 
 
 class TestUp:
-    def test_new_sandbox_refusal_happens_before_relay_or_docker_mutation(self, wired):
-        workspace, run = wired
-        from booley.runtime import session_admission
-
-        run.reset_mock()
-        with (
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(
-                session_admission,
-                "admit_start",
-                side_effect=session_admission.AdmissionError("host is at max_sessions=1"),
-            ),
-            patch.object(sr, "_prepare_license_relay") as relay,
-            pytest.raises(sr.SessionError, match="max_sessions=1"),
-        ):
-            sr.up(workspace)
-
-        relay.assert_not_called()
-        run.assert_not_called()
-
-    @pytest.mark.parametrize(
-        "wired",
-        ["real-image-lifecycle"],
-        indirect=True,
-        ids=["real-image-lifecycle"],
-    )
-    def test_checks_project_image_provenance_before_starting(
-        self,
-        wired,
-        monkeypatch: pytest.MonkeyPatch,
+    def test_new_sandbox_refusal_happens_before_relay_or_docker_mutation(
+        self, workspace: Path, started: FakeDocker, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.runtime import image_lifecycle
+        from booley.eda.provisioning.licensing.flexnet_docker import RELAY_IMAGE
+        from booley.runtime.session import session_admission
 
-        workspace, _run = wired
-        booley_dir = workspace / ".booley"
-        booley_dir.mkdir()
-        (booley_dir / "booley.toml").write_text(
-            '[sandbox]\nimage = "custom/session"\n',
-            encoding="utf-8",
-        )
+        started.images[RELAY_IMAGE] = {"Id": _test_issuance(workspace).relay_image_id}
+        # The licence grant lives in the host authority store, not Docker.
+        monkeypatch.setattr(runtime_spec, "requested_license", lambda *_a, **_k: _LICENSE_PROFILE)
+        # The refusal text under test is the admission's; the fake Docker cannot hold a
+        # host-wide session count, so the public boundary cannot make the real admission refuse.
         monkeypatch.setattr(
-            image_lifecycle,
-            "_docker_adapter",
-            lambda: SimpleNamespace(image_id=lambda _image: None),
+            session_admission,
+            "admit_start",
+            Mock(side_effect=session_admission.AdmissionError("host is at max_sessions=1")),
         )
-        ours = sr.session_container_name(workspace)
 
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=True),
-        ):
-            assert sr.up(workspace) == ours
+        with pytest.raises(sr.SessionError, match="max_sessions=1"):
+            sr.up(workspace)
 
-    def test_creates_container_and_runs_both_hooks(self, wired):
-        workspace, run = wired
-        ours = sr.session_container_name(workspace)
-        with (
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr.idk, "container_running", return_value=False),
-        ):
-            assert sr.up(workspace) == ours
+        assert _changes(started) == []
 
-        argvs = [_argv_of(c) for c in run.call_args_list]
-        assert argvs[0][:2] == ["docker", "run"]
-        hooks = [a for a in argvs if a[:2] == ["docker", "exec"]]
-        assert len(hooks) == 2  # postCreate + postStart
-
-    def test_rebuild_removes_stopped_vscode_from_old_issuance_after_create(
-        self,
-        wired,
+    @pytest.mark.parametrize("own", [True, False], ids=["own", "other"])
+    def test_doctor_start_refuses_pending_recovery_that_up_completes(
+        self, workspace: Path, started: FakeDocker, own: bool
     ) -> None:
-        workspace, run = wired
-        issuance = runtime_spec.validate(
-            workspace,
-            json.loads((workspace / ".devcontainer" / "devcontainer.json").read_text()),
-            workspace / ".devcontainer" / "devcontainer.json",
-        )
-        state = {
-            "State": {"Running": False},
-            "Config": {"Labels": _vscode_labels(workspace, issuance, spec_digest="old-spec")},
-            "Mounts": [],
-        }
-        stale = "stale-vscode"
-        with (
-            patch.object(
-                sr, "_strict_all_interactive_states", return_value=[(stale, json.dumps([state]))]
-            ),
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr.idk, "container_running", return_value=False),
-        ):
-            sr.up(workspace, rebuild=True)
+        identity = str(workspace.resolve() if own else workspace / "other")
+        _place(started, sr.session_container_name(workspace), _sandbox_state(workspace))
+        issuance_invalidation.prepare(identity)
+        stamps = runtime_spec.stamp_store()
+        stamps.write(identity, "{}")
 
-        argvs = [_argv_of(call) for call in run.call_args_list]
-        assert argvs.index(["docker", "rm", stale]) > next(
-            index for index, argv in enumerate(argvs) if argv[:2] == ["docker", "run"]
-        )
-        assert not any(argv[:2] == ["docker", "volume"] for argv in argvs)
+        with pytest.raises(sr.RecoveryPendingError):
+            sr.up_without_recovery(workspace)
 
-    def test_session_up_preserves_current_vscode_with_unavailable_bind(
-        self,
-        wired,
-    ) -> None:
-        workspace, run = wired
-        issuance = runtime_spec.validate(
-            workspace,
-            json.loads((workspace / ".devcontainer" / "devcontainer.json").read_text()),
-            workspace / ".devcontainer" / "devcontainer.json",
-        )
-        state = {
-            "State": {"Running": False},
-            "Config": {
-                "Labels": _vscode_labels(
-                    workspace,
-                    issuance,
-                    spec_digest=issuance.spec_sha256,
-                )
-            },
-            "Mounts": [
-                {
-                    "Type": "bind",
-                    "Source": str(workspace / "missing-wayland-socket"),
-                    "Destination": "/tmp/vscode-wayland.sock",
-                }
-            ],
-        }
-        with (
-            patch.object(
-                sr,
-                "_strict_all_interactive_states",
-                return_value=[("current-vscode", json.dumps([state]))],
-            ),
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr.idk, "container_running", return_value=False),
-        ):
+        assert issuance_invalidation.pending_invalidations() == (identity,)
+        assert stamps.path(identity).read_bytes() == b"{}"
+        assert _changes(started) == []
+        with pytest.raises(sr.SessionError, match="recovered interrupted Sandbox host state"):
             sr.up(workspace)
+        assert issuance_invalidation.pending_invalidations() == ()
 
-        assert ["docker", "rm", "current-vscode"] not in [
-            _argv_of(call) for call in run.call_args_list
-        ]
-
-    def test_session_up_rejects_running_stale_vscode_before_create(
-        self,
-        wired,
-    ) -> None:
-        workspace, run = wired
-        issuance = runtime_spec.validate(
-            workspace,
-            json.loads((workspace / ".devcontainer" / "devcontainer.json").read_text()),
-            workspace / ".devcontainer" / "devcontainer.json",
-        )
-        state = {
-            "State": {"Running": True},
-            "Config": {"Labels": _vscode_labels(workspace, issuance, spec_digest="old-spec")},
-            "Mounts": [],
-        }
-        with (
-            patch.object(
-                sr,
-                "_strict_all_interactive_states",
-                return_value=[("active-vscode", json.dumps([state]))],
-            ),
-            pytest.raises(sr.SessionError, match=r"running Sandbox.*older host issuance"),
-        ):
-            sr.up(workspace)
-
-        assert not any(_argv_of(call)[:2] == ["docker", "run"] for call in run.call_args_list)
-
-    def test_existing_stopped_container_is_started_not_recreated(self, wired):
-        workspace, run = wired
-        ours = sr.session_container_name(workspace)
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=False),
-        ):
-            sr.up(workspace)
-
-        argvs = [_argv_of(c) for c in run.call_args_list]
-        assert ["docker", "start", ours] in argvs
-        assert not any(a[:2] == ["docker", "run"] for a in argvs)
-
-    def test_existing_container_with_runtime_drift_is_never_started(self, wired):
-        workspace, run = wired
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr, "container_matches_issuance", return_value=False),
-            pytest.raises(sr.SessionError, match="does not match the current host issuance"),
-        ):
-            sr.up(workspace)
-        assert not any(_argv_of(call)[:2] == ["docker", "start"] for call in run.call_args_list)
-
-    def test_running_container_only_runs_post_start(self, wired):
-        workspace, run = wired
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=True),
-        ):
-            sr.up(workspace)
-
-        argvs = [_argv_of(c) for c in run.call_args_list]
-        assert not any(a[:2] == ["docker", "run"] for a in argvs)
-        assert not any(a[:2] == ["docker", "start"] for a in argvs)
-        hooks = [a for a in argvs if a[:2] == ["docker", "exec"]]
-        assert len(hooks) == 1  # postStart only; postCreate must not re-seed
-
-    def test_post_create_does_not_rerun_on_resume(self, wired):
-        """A resumed container must not re-copy the credential seed."""
-        workspace, run = wired
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=False),
-        ):
-            sr.up(workspace)
-
-        hooks = [
-            _argv_of(c)[-1] for c in run.call_args_list if _argv_of(c)[:2] == ["docker", "exec"]
-        ]
-        assert hooks == [f"{dc.git_identity_command()} && {dc.mcp_post_start_command()}"]
-
-    def test_rebuild_parks_old_container_until_replacement_succeeds(self, wired):
-        workspace, run = wired
-        exists = iter([True, False, False])
-        with (
-            patch.object(sr.idk, "container_exists", side_effect=lambda _n: next(exists)),
-            patch.object(sr.idk, "container_running", return_value=False),
-            patch.object(
-                sr.idk,
-                "network_exists",
-                side_effect=lambda name: name == dc.EGRESS_NETWORK,
-            ),
-        ):
-            sr.up(workspace, rebuild=True)
-
-        argvs = [_argv_of(c) for c in run.call_args_list]
-        backup = f"{sr.session_container_name(workspace)}-pre-refresh"
-        assert ["docker", "rename", sr.session_container_name(workspace), backup] in argvs
-        assert any(a[:2] == ["docker", "run"] for a in argvs)
-        assert ["docker", "rm", "-f", backup] in argvs
-
-    def test_failed_refresh_probe_restores_parked_container(self, wired):
-        workspace, run = wired
-        name = sr.session_container_name(workspace)
-        backup = f"{name}-pre-refresh"
-        issuance = runtime_spec.validate(
-            workspace,
-            json.loads((workspace / ".devcontainer" / "devcontainer.json").read_text()),
-            workspace / ".devcontainer" / "devcontainer.json",
-        )
-        stale_vscode = {
-            "State": {"Running": False},
-            "Config": {"Labels": _vscode_labels(workspace, issuance, spec_digest="old-spec")},
-            "Mounts": [],
-        }
-        exists = iter([True, False, False, True])
-        with (
-            patch.object(
-                sr,
-                "_strict_all_interactive_states",
-                return_value=[("stale-vscode", json.dumps([stale_vscode]))],
-            ),
-            patch.object(sr.idk, "container_exists", side_effect=lambda _n: next(exists)),
-            patch.object(sr.idk, "container_running", return_value=False),
-            patch.object(
-                sr,
-                "verify_refreshed_session",
-                side_effect=sr.SessionError("payload mismatch"),
-            ),
-            pytest.raises(sr.SessionError, match="payload mismatch"),
-        ):
-            sr.up(
-                workspace,
-                rebuild=True,
-                expected_image_id="sha256:fresh",
-            )
-
-        argvs = [_argv_of(c) for c in run.call_args_list]
-        assert ["docker", "rm", "stale-vscode"] not in argvs
-        assert ["docker", "rename", name, backup] in argvs
-        assert ["docker", "rm", "-f", name] in argvs
-        assert ["docker", "rename", backup, name] in argvs
-        assert ["docker", "rm", "-f", backup] not in argvs
-        assert not any(argv[:2] == ["docker", "volume"] for argv in argvs)
-
-    def test_failed_probe_without_prior_runtime_removes_candidate(self, wired):
-        workspace, run = wired
-        name = sr.session_container_name(workspace)
-        exists = iter([False, False, True])
-        with (
-            patch.object(sr.idk, "container_exists", side_effect=lambda _n: next(exists)),
-            patch.object(
-                sr,
-                "verify_refreshed_session",
-                side_effect=sr.SessionError("payload mismatch"),
-            ),
-            pytest.raises(sr.SessionError, match="payload mismatch"),
-        ):
-            sr.up(
-                workspace,
-                rebuild=True,
-                expected_image_id="sha256:fresh",
-            )
-
-        assert ["docker", "rm", "-f", name] in [_argv_of(call) for call in run.call_args_list]
-
-    def test_fresh_refresh_rejects_unverified_labels_or_networks(self, wired):
-        workspace, run = wired
-        name = sr.session_container_name(workspace)
-        exists = iter([False, False, True])
-        with (
-            patch.object(sr.idk, "container_exists", side_effect=lambda _n: next(exists)),
-            patch.object(sr, "container_matches_issuance", return_value=False),
-            patch.object(sr, "verify_refreshed_session") as verify,
-            pytest.raises(sr.SessionError, match="labels or network topology"),
-        ):
-            sr.up(workspace, rebuild=True, expected_image_id="sha256:fresh")
-
-        verify.assert_not_called()
-        assert ["docker", "rm", "-f", name] in [_argv_of(call) for call in run.call_args_list]
-
-    def test_old_container_cleanup_failure_keeps_verified_replacement(self, wired, caplog):
-        workspace, run = wired
-        name = sr.session_container_name(workspace)
-        backup = f"{name}-pre-refresh"
-        exists = iter([True, False, False])
-
-        def response(argv, **_kwargs):
-            if argv == ["docker", "rm", "-f", backup]:
-                return subprocess.CompletedProcess(argv, 1, "", "busy")
-            return subprocess.CompletedProcess(argv, 0, "", "")
-
-        run.side_effect = response
-        with (
-            patch.object(sr.idk, "container_exists", side_effect=lambda _n: next(exists)),
-            patch.object(sr.idk, "container_running", return_value=False),
-            patch.object(sr, "verify_refreshed_session"),
-        ):
-            assert sr.up(workspace, rebuild=True, expected_image_id="sha256:fresh") == name
-
-        assert "replacement succeeded" in caplog.text
-
-    def test_refresh_to_unproxied_spec_needs_no_egress_network(self, wired):
-        workspace, _run = wired
-        _write_spec(workspace, _spec(egress="unproxied"))
-        name = sr.session_container_name(workspace)
-        exists = iter([False, False, False])
-        with (
-            patch.object(sr.idk, "network_exists", return_value=False),
-            patch.object(sr.idk, "ensure_unproxied_network", return_value=False) as ensure,
-            patch.object(sr.idk, "container_exists", side_effect=lambda _n: next(exists)),
-            patch.object(sr.idk, "container_running", return_value=False),
-            patch.object(sr, "verify_refreshed_session"),
-        ):
-            assert sr.up(workspace, rebuild=True, expected_image_id="sha256:fresh") == name
-        ensure.assert_called_once_with()
-
-    def test_licensed_refresh_fails_before_parking_existing_runtime(self, wired):
-        workspace, run = wired
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr, "_requested_issued_license", return_value=object()),
-            pytest.raises(sr.SessionError, match="licensed relay topology"),
-        ):
-            sr.up(workspace, rebuild=True)
-
-        assert not any(_argv_of(call)[:2] == ["docker", "rename"] for call in run.call_args_list)
-
-    def test_refresh_parking_detaches_running_session_from_egress(self, wired):
-        workspace, run = wired
-        name = sr.session_container_name(workspace)
-        backup = f"{name}-pre-refresh"
-        initial = _refresh_state(running=True, networks={dc.EGRESS_NETWORK: {}})
-        parked_state = _refresh_state(labels=initial["Config"]["Labels"])
-        with (
-            patch.object(
-                sr,
-                "_strict_refresh_container",
-                side_effect=[initial, None, parked_state],
-            ),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(
-                runtime_spec,
-                "labels",
-                return_value=(
-                    "booley.project-id=project-id",
-                    "booley.license-profile=none",
-                ),
-            ),
-            patch.object(sr, "_relay_objects_exist", return_value=False),
-        ):
-            parked = sr.park_session_for_refresh(
-                workspace,
-                SimpleNamespace(license_profile=None, relay_image_id=None),
-            )
-
-        assert parked == sr.ParkedSession(
-            name,
-            backup,
-            True,
-            project_id="project-id",
-            reconnect_egress=True,
-        )
-        argvs = [_argv_of(call) for call in run.call_args_list]
-        assert ["docker", "stop", name] in argvs
-        assert ["docker", "rename", name, backup] in argvs
-        assert ["docker", "network", "disconnect", dc.EGRESS_NETWORK, backup] in argvs
-
-    def test_refresh_restore_reconnects_exact_parked_session(self, wired):
-        workspace, run = wired
-        name = sr.session_container_name(workspace)
-        parked = sr.ParkedSession(
-            name,
-            f"{name}-pre-refresh",
-            True,
-            project_id="project-id",
-            reconnect_egress=True,
-        )
-        state = {
-            "Config": {
-                "Labels": {
-                    "booley.role": "interactive",
-                    "booley.project-id": "project-id",
-                }
-            },
-            "State": {"Running": False},
-            "NetworkSettings": {"Networks": {}},
-        }
-        reconnected = {
-            **state,
-            "NetworkSettings": {"Networks": {dc.EGRESS_NETWORK: {}}},
-        }
-        with (
-            patch.object(sr, "_strict_refresh_container", side_effect=[None, state, reconnected]),
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr.idk, "container_running", return_value=False),
-        ):
-            sr.restore_refresh_session(parked)
-
-        argvs = [_argv_of(call) for call in run.call_args_list]
-        assert [
-            "docker",
-            "network",
-            "connect",
-            dc.EGRESS_NETWORK,
-            parked.backup,
-        ] in argvs
-        assert ["docker", "rename", parked.backup, name] in argvs
-        assert ["docker", "start", name] in argvs
-
-    def test_refresh_licensed_snapshot_refuses_before_docker_mutation(self, wired):
-        workspace, run = wired
-        state = {
-            "Config": {
-                "Labels": {
-                    "booley.role": "interactive",
-                    "booley.project-id": "project-id",
-                    "booley.license-profile": "vivado",
-                }
-            },
-            "State": {"Running": True},
-            "NetworkSettings": {"Networks": {dc.EGRESS_NETWORK: {}}},
-        }
-        run.reset_mock()
-        with (
-            patch.object(sr, "_strict_refresh_container", return_value=state),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(
-                runtime_spec,
-                "labels",
-                return_value=(
-                    "booley.project-id=project-id",
-                    "booley.license-profile=vivado",
-                ),
-            ),
-            pytest.raises(sr.SessionError, match="licensed relay topology"),
-        ):
-            sr.park_session_for_refresh(
-                workspace,
-                SimpleNamespace(license_profile="vivado", relay_image_id="sha256:relay"),
-            )
-
-        run.assert_not_called()
-
-    def test_refresh_parking_reports_trigger_and_failed_compensation(self, wired):
-        workspace, _run = wired
-        name = sr.session_container_name(workspace)
-        state = {
-            "Config": {
-                "Labels": {
-                    "booley.role": "interactive",
-                    "booley.project-id": "project-id",
-                    "booley.license-profile": "none",
-                }
-            },
-            "State": {"Running": True},
-            "NetworkSettings": {"Networks": {dc.EGRESS_NETWORK: {}}},
-        }
-        parking_error = sr.SessionError("egress detach failed")
-        with (
-            patch.object(sr, "_strict_refresh_container", side_effect=[state, None]),
-            patch.object(sr, "_refresh_project_id", return_value="project-id"),
-            patch.object(
-                runtime_spec,
-                "labels",
-                return_value=(
-                    "booley.project-id=project-id",
-                    "booley.license-profile=none",
-                ),
-            ),
-            patch.object(sr, "_relay_objects_exist", return_value=False),
-            patch.object(sr, "_park_refresh_container", side_effect=parking_error),
-            patch.object(
-                sr,
-                "_restore_incomplete_park",
-                side_effect=sr.SessionError("restore rename failed"),
-            ),
-            pytest.raises(sr.SessionError, match="rollback was incomplete") as raised,
-        ):
-            sr.park_session_for_refresh(
-                workspace,
-                SimpleNamespace(license_profile=None, relay_image_id=None),
-            )
-
-        assert "egress detach failed" in str(raised.value)
-        assert "restore rename failed" in str(raised.value)
-        assert name in str(raised.value)
-        assert raised.value.__cause__ is parking_error
-
-    def test_docker_run_failure_raises(self, wired):
-        workspace, run = wired
-        run.return_value = subprocess.CompletedProcess([], 1, "", "no such network")
-        with (
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr.idk, "container_running", return_value=False),
-            pytest.raises(sr.SessionError, match="no such network"),
-        ):
-            sr.up(workspace)
-
-    def test_failing_hook_warns_but_leaves_container_up(self, wired, caplog):
-        workspace, run = wired
-        ours = sr.session_container_name(workspace)
-
-        def fake(argv, **kw):
-            rc = 1 if argv[:2] == ["docker", "exec"] else 0
-            return subprocess.CompletedProcess([], rc, "", "registrar boom")
-
-        run.side_effect = fake
-        with (
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr.idk, "container_running", return_value=False),
-        ):
-            assert sr.up(workspace) == ours
-        assert "postCreateCommand failed" in caplog.text
-
-
-class TestMountIssuance:
-    def _workspace_mount(self, workspace: Path) -> dict:
-        return {
-            "Destination": "/work",
-            "Source": str(workspace),
-            "Type": "bind",
-            "RW": True,
-        }
-
-    def _spec(self, workspace: Path) -> dict:
-        return {
-            "workspaceMount": f"source={workspace},target=/work,type=bind",
-            "mounts": [],
-        }
-
-    def test_matching_devcontainer_accepts_vscode_managed_mounts(self, workspace: Path):
-        mounts = [
-            self._workspace_mount(workspace),
-            {"Destination": "/vscode", "Name": "vscode", "Type": "volume", "RW": True},
-            {
-                "Destination": "/tmp/vscode-wayland-1234-abcd.sock",
-                "Source": "/run/user/1000/wayland-0",
-                "Type": "bind",
-                "RW": True,
-            },
-        ]
-
-        assert sr._mounts_match_spec(
-            mounts,
-            self._spec(workspace),
-            workspace,
-            allow_vscode_mounts=True,
-        )
-
+    @pytest.mark.parametrize("entry", ["up", "up_without_recovery"])
     @pytest.mark.parametrize(
-        "extra",
+        ("state", "verbs", "hooks"),
         [
-            {"Destination": "/vscode", "Name": "vscode", "Type": "volume", "RW": True},
-            {
-                "Destination": "/host-secret",
-                "Source": "/etc",
-                "Type": "bind",
-                "RW": False,
-            },
+            pytest.param(None, ["run"], ["postCreateCommand", "postStartCommand"], id="absent"),
+            pytest.param(False, ["start"], ["postStartCommand"], id="stopped"),
+            # A resumed container must not re-copy the credential seed.
+            pytest.param(True, [], ["postStartCommand"], id="running"),
         ],
     )
-    def test_unissued_extra_mounts_remain_rejected(self, workspace: Path, extra: dict):
-        mounts = [self._workspace_mount(workspace), extra]
+    @pytest.mark.parametrize("hooked", [False, True], ids=["no-hook", "hook"])
+    def test_lifecycle_verbs_and_hooks(
+        self,
+        workspace: Path,
+        started: FakeDocker,
+        caplog: pytest.LogCaptureFixture,
+        capfd: pytest.CaptureFixture[str],
+        state: bool | None,
+        verbs: list[str],
+        hooks: list[str],
+        entry: str,
+        hooked: bool,
+    ) -> None:
+        name = sr.session_container_name(workspace)
+        if state is not None:
+            _place(started, name, _sandbox_state(workspace, running=state))
+        if hooked:
+            _add_post_setup_hook(workspace)
+        hook = "booley.harness.incontainer_post_setup"
+        started.answer("exec -lc", hook, stdout="hook output\n")
+        spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
 
-        assert not sr._mounts_match_spec(mounts, self._spec(workspace), workspace)
+        assert getattr(sr, entry)(workspace) == name
 
-    def test_arbitrary_extra_mount_is_rejected_for_devcontainer(self, workspace: Path):
-        extra = {
-            "Destination": "/host-secret",
-            "Source": "/etc",
-            "Type": "bind",
-            "RW": False,
-        }
+        assert [call[0] for call in started.calls if call[0] in {"run", "start"}] == verbs
+        # Before the lifecycle commands, whose registrar launches the Automatic Doctor.
+        setup = [f"python -m {hook}"] if hooked else []
+        assert [call for call in started.calls if call[0] == "exec"] == [
+            ["exec", name, "bash", "-lc", command]
+            for command in [*setup, *(spec[key] for key in hooks)]
+        ]
+        # The hook's output and warning reach the `session up` terminal only uncaptured.
+        assert capfd.readouterr().out.count("hook output") == len(setup)
+        assert "superseded" not in caplog.text
 
-        assert not sr._mounts_match_spec(
-            [self._workspace_mount(workspace), extra],
-            self._spec(workspace),
+    def test_a_sandbox_recreated_after_down_keeps_its_t3_code_state(
+        self, workspace: Path, started: FakeDocker
+    ) -> None:
+        name = sr.session_container_name(workspace)
+        _place(started, name, _sandbox_state(workspace, running=False))
+        sr.up(workspace)
+        started.forget_calls()
+
+        sr.down(workspace)
+        sr.up(workspace)
+
+        later = started.calls
+        (created,) = [call for call in later if call[0] == "run"]
+        mounts = _flag_values(created, "--mount")
+        assert "source=booley-t3-state-i2c,target=/home/agent/.t3,type=volume" in mounts
+        assert "BOOLEY_T3_BASE_DIR=/home/agent/.t3-i2c" in _flag_values(created, "-e")
+        assert any(mount.endswith("target=/booley,type=bind") for mount in mounts)
+        assert not any(c[0] == "volume" or (c[0] == "rm" and "-v" in c) for c in later)
+
+    def test_existing_container_with_runtime_drift_is_never_started(
+        self, workspace: Path, started: FakeDocker
+    ) -> None:
+        name = sr.session_container_name(workspace)
+        _place(started, name, {**_sandbox_state(workspace, running=False), "Mounts": []})
+
+        with pytest.raises(sr.SessionError, match="does not match the current host issuance"):
+            sr.up(workspace)
+
+        assert _changes(started) == []
+
+    @pytest.mark.parametrize("running", [True, False], ids=["running", "stopped-container"])
+    def test_rebuild_rolls_forward_directly(
+        self, workspace: Path, attached: SimpleNamespace, running: bool
+    ) -> None:
+        docker = attached.docker
+        name = sr.session_container_name(workspace)
+        legacy_backup = f"{name}-pre-refresh"
+        _place(docker, name, _sandbox_state(workspace, running=running))
+        _place(docker, legacy_backup, _sandbox_state(workspace, running=False, name=legacy_backup))
+        warned: list[tuple[str, list[list[str]]]] = []
+
+        sr.ensure(
             workspace,
-            allow_vscode_mounts=True,
+            rebuild=True,
+            ui=False,
+            before_stop=lambda sandbox: warned.append((sandbox.name, _changes(docker))),
         )
 
-    @pytest.mark.parametrize("spec_source", ["/c/Users/dev/project", "/C/Users/dev/project"])
-    def test_wsl2_mount_path_matches_spec(self, monkeypatch: pytest.MonkeyPatch, spec_source: str):
-        from booley.runtime import platform_paths
+        verbs = [call for call in _changes(docker) if call[0] != "exec"]
+        assert warned == ([(name, [])] if running else [])  # warned before any change
+        assert not any(call[0] == "rename" for call in docker.calls)
+        if running:
+            assert verbs.pop(0) == ["stop", f"id-{name}"]
+        assert verbs[0] == ["rm", "-f", f"id-{name}"]
+        assert verbs[1][0] == "run"
+        assert legacy_backup in docker.containers
 
-        monkeypatch.setattr(platform_paths, "IS_WINDOWS", True)
-        spec = {
-            "workspaceMount": f"source={spec_source},target=/work,type=bind",
-            "mounts": [],
+    @pytest.mark.parametrize(
+        ("case", "expected_fragments"),
+        [
+            pytest.param(
+                "startability-refusal",
+                (
+                    "removing the previous Sandbox",
+                    "BOOLEY_GATEWAY_URL is not set",
+                    "Sandbox '{name}' is still running.",
+                    "Run `booley session up --rebuild` again",
+                ),
+                id="startability-refusal",
+            ),
+            pytest.param(
+                "stop-fails",
+                (
+                    "removing the previous Sandbox",
+                    "stop denied",
+                    "Sandbox '{name}' is still running.",
+                    "Run `booley session up --rebuild` again",
+                ),
+                id="stop-fails",
+            ),
+            pytest.param(
+                "rm-fails",
+                (
+                    "removing the previous Sandbox",
+                    "rm denied",
+                    "Container '{name}' was left in place; no Sandbox is running.",
+                    "Run `booley session up --rebuild` again",
+                ),
+                id="rm-fails",
+            ),
+            pytest.param(
+                "foreign-owner",
+                (
+                    "removing the previous Sandbox",
+                    "not this Project's headless Sandbox",
+                    "Container '{name}' was left in place; no Sandbox is running.",
+                ),
+                id="foreign-owner",
+            ),
+            pytest.param(
+                "relay-rm-fails",
+                (
+                    "removing the license relay",
+                    "could not clean up license relay",
+                    "No Sandbox is running.",
+                ),
+                id="relay-rm-fails",
+            ),
+            pytest.param(
+                "run-fails",
+                (
+                    "starting the replacement Sandbox",
+                    "docker run failed",
+                    "No Sandbox is running.",
+                    "Run `booley session up --rebuild` again",
+                ),
+                id="run-fails",
+            ),
+            pytest.param(
+                "verify-image-mismatch",
+                (
+                    "starting the replacement Sandbox",
+                    "refreshed Sandbox uses",
+                    "No Sandbox is running.",
+                ),
+                id="verify-image-mismatch",
+            ),
+            pytest.param(
+                "verify-labels-mismatch",
+                (
+                    "starting the replacement Sandbox",
+                    "labels or network topology",
+                    "No Sandbox is running.",
+                ),
+                id="verify-labels-mismatch",
+            ),
+            pytest.param(
+                "candidate-cleanup-fails-running",
+                (
+                    "starting the replacement Sandbox",
+                    "could not remove failed Session candidate",
+                    "An unverified replacement Sandbox '{name}' is running.",
+                ),
+                id="candidate-cleanup-fails-running",
+            ),
+            pytest.param(
+                "candidate-cleanup-fails-stopped",
+                (
+                    "starting the replacement Sandbox",
+                    "could not remove failed Session candidate",
+                    "An unverified Sandbox container '{name}' was left in place; no Sandbox is running.",
+                ),
+                id="candidate-cleanup-fails-stopped",
+            ),
+            pytest.param(
+                "state-lookup-fails",
+                (
+                    "starting the replacement Sandbox",
+                    "docker run failed",
+                    "The Sandbox state could not be read:",
+                ),
+                id="state-lookup-fails",
+            ),
+        ],
+    )
+    def test_failed_rebuild_reports_state_without_rollback(
+        self,
+        workspace: Path,
+        attached: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        case: str,
+        expected_fragments: tuple[str, ...],
+    ) -> None:
+        docker = attached.docker
+        name = sr.session_container_name(workspace)
+        warned: list[str] = []
+        expected_image_id = _setup_failed_rebuild_case(workspace, docker, monkeypatch, case, name)
+
+        with pytest.raises(sr.SessionError) as exc_info:
+            if expected_image_id is None:
+                sr.ensure(
+                    workspace,
+                    rebuild=True,
+                    ui=False,
+                    before_stop=lambda sandbox: warned.append(sandbox.name),
+                )
+            else:
+                sr.up(workspace, rebuild=True, expected_image_id=expected_image_id)
+
+        message = str(exc_info.value)
+        for fragment in expected_fragments:
+            assert fragment.format(name=name) in message
+        assert not any(call[0] == "rename" for call in docker.calls)
+        if case in {"startability-refusal", "foreign-owner"}:
+            assert _changes(docker) == []
+            assert warned == []
+        elif case == "stop-fails":
+            assert not any(call[0] in {"rm", "run"} for call in docker.calls)
+        elif case in {"rm-fails", "relay-rm-fails"}:
+            assert not any(call[0] in {"start", "run"} for call in docker.calls)
+        elif case in {"run-fails", "verify-image-mismatch", "verify-labels-mismatch"}:
+            assert name not in docker.containers
+            assert not any(call[0] == "start" for call in docker.calls)
+
+    @pytest.mark.parametrize(
+        ("reply", "detail"),
+        [
+            pytest.param(None, "run failed: container is running", id="stderr"),
+            pytest.param(("invalid mount config\n", ""), "invalid mount config", id="stdout-only"),
+            pytest.param(("", ""), "exit 125", id="no-output"),
+        ],
+    )
+    def test_docker_run_failure_raises(
+        self, workspace: Path, started: FakeDocker, reply: tuple[str, str] | None, detail: str
+    ) -> None:
+        code, (stdout, stderr) = (
+            (1, ("", "run failed: container is running")) if reply is None else (125, reply)
+        )
+        started.answer("run -d --name", code=code, stdout=stdout, stderr=stderr)
+
+        with pytest.raises(sr.SessionError, match=f"docker run failed: {detail}"):
+            sr.up(workspace)
+
+    def test_failing_hook_warns_but_leaves_container_up(
+        self, workspace: Path, started: FakeDocker, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _add_post_setup_hook(workspace)
+        started.answer("exec -lc", code=1, stderr="registrar boom")
+
+        assert sr.up(workspace) == sr.session_container_name(workspace)
+
+        assert "post-setup hook in the main checkout failed (exit 1)" in caplog.text
+        assert "postCreateCommand failed" in caplog.text
+        assert sr.session_container_name(workspace) in started.containers
+
+    @pytest.mark.parametrize("state", [None, False], ids=["absent", "stopped"])
+    def test_interrupted_main_checkout_hook_keeps_no_new_sandbox(
+        self, workspace: Path, started: FakeDocker, state: bool | None
+    ) -> None:
+        name = sr.session_container_name(workspace)
+        if state is not None:
+            _place(started, name, _sandbox_state(workspace, running=state))
+        _add_post_setup_hook(workspace)
+        started.pause_after("booley.harness.incontainer_post_setup")
+
+        def interrupt() -> None:
+            """Ctrl-C while the hook's `docker exec` is running."""
+            started.wait_until_paused()
+            interrupt_main()
+            started.resume()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            interrupted = executor.submit(interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                sr.up(workspace)
+        interrupted.result()
+
+        # A new Sandbox without its lifecycle commands would be reused as it is.
+        assert (name in started.containers) is (state is not None)
+
+
+def _docker_mounts(spec: dict, workspace: Path, booley_dir_target: str) -> list[dict]:
+    """Docker's view of the spec's mounts, with the Booley Directory bound at *booley_dir_target*."""
+    mounts: list[dict] = []
+    for raw in [spec["workspaceMount"], *spec["mounts"]]:
+        fields = dict(
+            f.split("=", 1) for f in session_argv.substitute(raw, workspace).split(",") if "=" in f
+        )
+        target = fields["target"]
+        mount = {
+            "Destination": booley_dir_target if target == dc.BOOLEY_DIR_TARGET else target,
+            "Source": fields["source"],
+            "Type": fields["type"],
+            "RW": "readonly" not in raw,
         }
-        mounts = [
-            {
-                "Destination": "/work",
-                "Source": "/run/desktop/mnt/host/c/Users/dev/project",
-                "Type": "bind",
-                "RW": True,
-            },
-        ]
-        workspace = Path("/c/Users/dev/project")
-
-        assert sr._mounts_match_spec(mounts, spec, workspace)
-
-
-class TestProjectDataMountPinned:
-    @staticmethod
-    def _mount_inspect_json(project_source: str, workspace_source: str) -> str:
-        state = [
-            {
-                "Mounts": [
-                    {
-                        "Destination": "/booley-project",
-                        "Source": project_source,
-                        "Type": "bind",
-                        "RW": True,
-                    },
-                    {
-                        "Destination": "/work/.booley",
-                        "Source": workspace_source,
-                        "Type": "bind",
-                        "RW": True,
-                    },
-                ],
-            }
-        ]
-        return json.dumps(state)
-
-    @staticmethod
-    def _windows_workspace() -> tuple[SimpleNamespace, Path]:
-        workspace = SimpleNamespace(resolve=lambda: Path("C:/Users/dev/project"))
-        return workspace, workspace.resolve() / ".booley"
-
-    def test_wsl2_prefixed_sources_are_recognized(self, monkeypatch: pytest.MonkeyPatch):
-        from booley.runtime import platform_paths
-
-        monkeypatch.setattr(platform_paths, "IS_WINDOWS", True)
-        workspace, pending = self._windows_workspace()
-        raw = self._mount_inspect_json(
-            "/run/desktop/mnt/host/c/Users/dev/project/.booley",
-            "/run/desktop/mnt/host/c/Users/dev/project/.booley",
-        )
-
-        assert sr._project_data_mount_root_is_pinned(
-            raw, workspace, pending, layout="legacy", image_id=""
-        )
-
-    def test_native_sources_still_match(self, monkeypatch: pytest.MonkeyPatch):
-        from booley.runtime import platform_paths
-
-        monkeypatch.setattr(platform_paths, "IS_WINDOWS", True)
-        workspace, pending = self._windows_workspace()
-        raw = self._mount_inspect_json(
-            "/c/Users/dev/project/.booley",
-            "/c/Users/dev/project/.booley",
-        )
-
-        assert sr._project_data_mount_root_is_pinned(
-            raw, workspace, pending, layout="legacy", image_id=""
-        )
-
-    def test_mismatched_sources_are_rejected(self, monkeypatch: pytest.MonkeyPatch):
-        from booley.runtime import platform_paths
-
-        monkeypatch.setattr(platform_paths, "IS_WINDOWS", True)
-        workspace, pending = self._windows_workspace()
-        raw = self._mount_inspect_json(
-            "/run/desktop/mnt/host/c/Users/dev/project/.booley",
-            "/run/desktop/mnt/host/c/Users/dev/other/.booley",
-        )
-
-        assert not sr._project_data_mount_root_is_pinned(
-            raw, workspace, pending, layout="legacy", image_id=""
-        )
-
-    def test_nonwritable_workspace_view_is_rejected(self, monkeypatch: pytest.MonkeyPatch):
-        from booley.runtime import platform_paths
-
-        monkeypatch.setattr(platform_paths, "IS_WINDOWS", True)
-        workspace, pending = self._windows_workspace()
-        raw = json.loads(
-            self._mount_inspect_json(
-                "/c/Users/dev/project/.booley",
-                "/c/Users/dev/project/.booley",
+        if fields["type"] == "volume":
+            mount.update(
+                Name=fields["source"], Source=f"/var/lib/docker/volumes/{fields['source']}"
             )
-        )
-        raw[0]["Mounts"][1]["RW"] = False
-
-        assert not sr._project_data_mount_root_is_pinned(
-            json.dumps(raw), workspace, pending, layout="legacy", image_id=""
-        )
-
-    def test_malformed_inspect_json_is_rejected(self):
-        workspace, pending = self._windows_workspace()
-
-        assert not sr._project_data_mount_root_is_pinned(
-            "not-json", workspace, pending, layout="legacy", image_id=""
-        )
-        assert sr._decode_container_inspect("not-json") is None
+        mounts.append(mount)
+    return mounts
 
 
-class TestCanonicalBindSource:
-    def test_non_string_observed_source_is_rejected(self, workspace: Path):
-        spec = {
-            "workspaceMount": f"source={workspace},target=/work,type=bind",
-            "mounts": [],
-        }
-        mounts = [{"Destination": "/work", "Source": None, "Type": "bind", "RW": True}]
+def _issued_container(spec: dict, workspace: Path, *, vscode: bool = False) -> dict:
+    """Inspect state of a container started exactly as *spec* issues it."""
+    container = {
+        key: session_argv.substitute(str(v), workspace) for key, v in spec["containerEnv"].items()
+    }
+    sections = (container,) if vscode else (spec["remoteEnv"], container)
+    environment = {key: value for section in sections for key, value in section.items()}
+    labels = dict(
+        item.split("=", 1)
+        for item in _flag_values(spec.get("runArgs", []), "--label")
+        if "=" in item
+    )
+    if vscode:
+        labels["devcontainer.local_folder"] = str(workspace)
+    return {
+        "Image": spec["image"],
+        "Config": {
+            "Image": spec["image"],
+            "User": "agent",
+            "WorkingDir": "/work",
+            "Env": [f"{key}={value}" for key, value in environment.items()],
+            "Labels": labels,
+        },
+        "HostConfig": {
+            "Init": True,
+            "CapDrop": ["ALL"],
+            "Privileged": False,
+            "PublishAllPorts": False,
+            "SecurityOpt": ["no-new-privileges"],
+            "PidsLimit": dc.SESSION_PIDS_LIMIT,
+            "Memory": 0,
+        },
+        "NetworkSettings": {
+            "Networks": {n: {} for n in _flag_values(spec["runArgs"], "--network")}
+        },
+        "Mounts": _docker_mounts(spec, workspace, dc.BOOLEY_DIR_TARGET),
+    }
 
-        assert not sr._mounts_match_spec(mounts, spec, workspace)
 
-    def test_volume_source_is_compared_by_name(self, workspace: Path):
-        spec = {
-            "workspaceMount": "source=vscode,target=/work,type=volume",
-            "mounts": [],
-        }
-        mounts = [{"Destination": "/work", "Name": "vscode", "Type": "volume", "RW": True}]
+def _resumes(
+    fake: FakeDocker, spec: dict | sandbox_spec.SandboxSpec, workspace: Path, state: dict
+) -> bool:
+    """Whether `session up` would resume *state* as the Sandbox *spec* issues."""
+    typed = _dict_to_sandbox_spec(spec, workspace) if isinstance(spec, dict) else spec
+    issuance = _test_issuance(workspace)
+    issuance.image_id = typed.image
+    state["Config"]["Labels"].update(
+        label.split("=", 1) for label in runtime_spec.labels(issuance)
+    )
+    _place(fake, "sandbox", state)
+    return sr.container_matches_issuance("sandbox", issuance, spec=typed)
 
-        assert sr._mounts_match_spec(mounts, spec, workspace)
+
+@pytest.fixture
+def pinnable(fake_docker: FakeDocker) -> FakeDocker:
+    """The shared fake holding the image `_issued_spec` pins."""
+    fake_docker.images["sha256:test"] = "sha256:test"
+    return fake_docker
+
+
+def _issued_spec(workspace: Path, **options: object) -> dict:
+    spec = build_spec(
+        "claude", image="sha256:test", booley_dir_source=str(workspace / ".booley"), **options
+    )
+    runtime_spec.pin_image(spec)
+    return spec
+
+
+_VSCODE_VOLUME = {"Destination": "/vscode", "Name": "vscode", "Type": "volume", "RW": True}
+_HOST_SECRET = {"Destination": "/host-secret", "Source": "/etc", "Type": "bind", "RW": False}
+
+
+class TestContainerResumeChecks:
+    @pytest.mark.parametrize(
+        ("edit", "matches"),
+        [
+            pytest.param(lambda mounts: None, True, id="issued"),
+            pytest.param(lambda m: m.append(_VSCODE_VOLUME), False, id="headless-vscode-volume"),
+            pytest.param(lambda m: m.append(_HOST_SECRET), False, id="headless-extra"),
+            pytest.param(lambda m: m[0].update(Source=None), False, id="unreadable-source"),
+            pytest.param(
+                lambda m: m[1].update(Destination="/former-mount"), False, id="former-booley-dir"
+            ),
+            pytest.param(lambda m: m[2].update(Name="other"), False, id="other-volume"),
+            pytest.param(lambda m: m.pop(1), False, id="missing-booley-dir"),
+        ],
+    )
+    def test_resume_accepts_only_issued_mounts(
+        self, workspace: Path, pinnable: FakeDocker, edit, matches: bool
+    ) -> None:
+        spec = _issued_spec(workspace)
+        state = _issued_container(spec, workspace)
+        edit(state["Mounts"])
+
+        assert _resumes(pinnable, spec, workspace, state) is matches
+
+    @pytest.mark.parametrize(
+        "drift",
+        [
+            None,
+            ("GIT_CONFIG_VALUE_0", None),
+            ("GIT_CONFIG_VALUE_0", "Human"),
+            ("BOOLEY_SANDBOX_IMAGE_ID", None),
+        ],
+        ids=["issued", "missing", "changed", "pre-image-identity"],
+    )
+    def test_resume_requires_issued_git_environment(
+        self, workspace: Path, pinnable: FakeDocker, drift
+    ) -> None:
+        spec = _issued_spec(workspace)
+        state = _issued_container(spec, workspace)
+        if drift is not None:
+            key, value = drift
+            env = [item for item in state["Config"]["Env"] if not item.startswith(f"{key}=")]
+            state["Config"]["Env"] = env + ([f"{key}={value}"] if value else [])
+
+        assert _resumes(pinnable, spec, workspace, state) is (drift is None)
+
+    @pytest.mark.parametrize(
+        ("network", "matches"),
+        [(dc.UNPROXIED_NETWORK, True), (dc.EGRESS_NETWORK, False)],
+        ids=["routed-network", "egress-network"],
+    )
+    def test_resume_matches_issued_egress_topology(
+        self, workspace: Path, pinnable: FakeDocker, network: str, matches: bool
+    ) -> None:
+        spec = _issued_spec(workspace, egress="unproxied")
+        state = _issued_container(spec, workspace)
+        state["NetworkSettings"]["Networks"] = {network: {}}
+
+        assert _resumes(pinnable, spec, workspace, state) is matches
+
+
+def _provisionable_relay(fake: FakeDocker, workspace: Path) -> None:
+    """Answer the relay's start, which the fake's state does not model, and its health poll."""
+    relay = _relay(workspace).relay_container
+    fake.answer("container run", relay)
+    fake.answer("network connect --alias")
+    fake.answer("inspect", relay, "{{.State.Status}}", stdout="running healthy")
+
+
+def _healthy_relay(
+    fake: FakeDocker, workspace: Path, session: str | None, issuance: SimpleNamespace | None = None
+) -> None:
+    """Answer every inspect of one issued, healthy relay topology, with *session* on it."""
+    issuance = issuance or _test_issuance(workspace)
+    topology = healthy_topology(
+        _relay(workspace), session, issuance.relay_image_id, runtime_spec.labels(issuance)
+    )
+    for words, (_code, text) in topology.items():
+        fake.answer(words, stdout=text)
+
+
+def _relay_started(fake: FakeDocker) -> bool:
+    return any(call[:2] == ["container", "run"] for call in fake.calls)
 
 
 class TestLicensedRelayLifecycle:
-    @staticmethod
-    def _profile() -> SimpleNamespace:
-        return SimpleNamespace(
-            server_ipv4="10.20.30.40",
-            server_hostid="license-server-01",
-            lmgrd_port=2100,
-            vendor_port=2101,
-        )
+    @pytest.fixture
+    def licensed(
+        self, workspace: Path, monkeypatch: pytest.MonkeyPatch, started: FakeDocker
+    ) -> FakeDocker:
+        """License the `started` Project and put the issued relay image on the fake."""
+        from booley.eda.provisioning.licensing.flexnet_docker import RELAY_IMAGE
 
-    def test_provisions_healthy_relay_before_session_and_attaches_after_create(self, wired):
-        workspace, run = wired
-        events: list[str] = []
-        relay = SimpleNamespace(relay_container="relay")
+        # The licence grant lives in the host authority store, not Docker.
+        monkeypatch.setattr(runtime_spec, "requested_license", lambda *_a, **_k: _LICENSE_PROFILE)
+        started.images[RELAY_IMAGE] = {"Id": _test_issuance(workspace).relay_image_id}
+        return started
 
-        def provision(*_args):
-            events.append("provision")
-            return relay
+    def test_relay_start_failure_prevents_session_create(
+        self, workspace: Path, licensed: FakeDocker
+    ) -> None:
+        relay = _relay(workspace)
+        licensed.answer("container run", relay.relay_container, code=1, stderr="unhealthy")
 
-        def execute(argv, **_kwargs):
-            events.append("session-create" if argv[:2] == ["docker", "run"] else "hook")
-            return subprocess.CompletedProcess([], 0, "", "")
-
-        with (
-            patch(
-                "booley.runtime.session_issuance.requested_license",
-                return_value=self._profile(),
-            ),
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr.idk, "container_running", return_value=False),
-            patch.object(sr, "_provision_license_relay", side_effect=provision),
-            patch.object(
-                sr,
-                "_connect_and_validate_license_relay",
-                side_effect=lambda *_args: events.append("connect-validate"),
-            ),
-        ):
-            run.side_effect = execute
+        with pytest.raises(sr.SessionError, match=r"could not start licensed Sandbox.*unhealthy"):
             sr.up(workspace)
 
-        assert events[:3] == ["provision", "session-create", "connect-validate"]
+        assert not any(call[0] == "run" for call in licensed.calls)
 
-    def test_relay_start_failure_prevents_session_create(self, wired):
-        workspace, run = wired
-        with (
-            patch(
-                "booley.runtime.session_issuance.requested_license",
-                return_value=self._profile(),
-            ),
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr, "_provision_license_relay", side_effect=sr.SessionError("unhealthy")),
-            pytest.raises(sr.SessionError, match="unhealthy"),
-        ):
+    @pytest.mark.parametrize(
+        ("failure", "message"),
+        [("create", "docker run failed"), ("connect", "licensed Sandbox topology failed")],
+        ids=["create", "connect"],
+    )
+    def test_failed_start_removes_session_and_relay(
+        self, workspace: Path, licensed: FakeDocker, failure: str, message: str
+    ) -> None:
+        name, relay = sr.session_container_name(workspace), _relay(workspace)
+        _provisionable_relay(licensed, workspace)
+        if failure == "create":
+            licensed.answer("run -d --name", name, code=1, stderr="create failed")
+        else:  # the new Session never joined the private license network
+            _healthy_relay(licensed, workspace, name)
+            licensed.answer("inspect", name, "{{json .NetworkSettings.Networks}}", stdout="{}")
+
+        with pytest.raises(sr.SessionError, match=message):
             sr.up(workspace)
-        assert not any(_argv_of(call)[:2] == ["docker", "run"] for call in run.call_args_list)
 
-    def test_fresh_create_replaces_deterministic_orphan_topology(self, workspace):
-        profile = self._profile()
-        expected = SimpleNamespace(relay_container="replacement")
-        with patch(
-            "booley.eda.provisioning.licensing.flexnet_docker.recreate_relay",
-            return_value=expected,
-        ) as recreate:
-            assert (
-                sr._provision_license_relay(
-                    workspace,
-                    profile,
-                    ("label=value",),
-                    "sha256:" + "a" * 64,
-                )
-                is expected
-            )
-        recreate.assert_called_once()
-        assert recreate.call_args.kwargs["issuance_labels"] == ("label=value",)
-        assert recreate.call_args.kwargs["image"] == "sha256:" + "a" * 64
+        calls = licensed.calls
+        created = next(i for i, call in enumerate(calls) if call[0] == "run")
+        for network in (relay.private_network, relay.outbound_network):
+            assert ["network", "rm", network] in calls[created:]
+        assert ["container", "rm", "-f", relay.relay_container] in calls[created:]
+        assert (["rm", "-f", name] in calls) is (failure == "connect")
 
-    def test_session_create_failure_rolls_back_relay(self, wired):
-        workspace, run = wired
-        relay = SimpleNamespace(relay_container="relay")
-        run.return_value = subprocess.CompletedProcess([], 1, "", "create failed")
-        with (
-            patch(
-                "booley.runtime.session_issuance.requested_license",
-                return_value=self._profile(),
-            ),
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr, "_provision_license_relay", return_value=relay),
-            patch.object(sr, "_remove_license_relay") as remove,
-            pytest.raises(sr.SessionError, match="create failed"),
-        ):
+    def test_resume_validates_exact_relay_before_start(
+        self, workspace: Path, licensed: FakeDocker
+    ) -> None:
+        name = sr.session_container_name(workspace)
+        _place(licensed, name, _sandbox_state(workspace, running=False))
+        _healthy_relay(licensed, workspace, name)
+
+        sr.up(workspace)
+
+        calls = licensed.calls
+        nets = "{{json .NetworkSettings.Networks}}"
+        session_networks = ["container", "inspect", name, "--format", nets]
+        assert calls.index(session_networks) < calls.index(["start", name])
+        assert not _relay_started(licensed)
+
+    def test_resume_refuses_a_drifted_relay(self, workspace: Path, licensed: FakeDocker) -> None:
+        name = sr.session_container_name(workspace)
+        _place(licensed, name, _sandbox_state(workspace, running=False))
+        _healthy_relay(licensed, workspace, name)
+        licensed.answer("inspect", name, "{{json .NetworkSettings.Networks}}", stdout="{}")
+
+        with pytest.raises(sr.SessionError, match="licensed Sandbox topology is invalid"):
             sr.up(workspace)
-        remove.assert_called_once_with(relay)
 
-    def test_private_connect_failure_removes_session_and_relay(self, wired):
-        workspace, run = wired
-        ours = sr.session_container_name(workspace)
-        relay = SimpleNamespace(relay_container="relay")
-        with (
-            patch(
-                "booley.runtime.session_issuance.requested_license",
-                return_value=self._profile(),
-            ),
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr, "_provision_license_relay", return_value=relay),
-            patch.object(
-                sr,
-                "_connect_and_validate_license_relay",
-                side_effect=sr.SessionError("connect failed"),
-            ),
-            patch.object(sr, "_remove_license_relay") as remove,
-            pytest.raises(sr.SessionError, match="connect failed"),
-        ):
-            sr.up(workspace)
-        assert ["docker", "rm", "-f", ours] in [_argv_of(call) for call in run.call_args_list]
-        remove.assert_called_once_with(relay)
+        assert ["start", name] not in licensed.calls
 
-    def test_resume_validates_exact_relay_before_start(self, wired):
-        workspace, run = wired
-        ours = sr.session_container_name(workspace)
-        relay = SimpleNamespace(relay_container="relay")
-        with (
-            patch(
-                "booley.runtime.session_issuance.requested_license",
-                return_value=self._profile(),
-            ),
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=False),
-            patch.object(sr, "_relay_resources", return_value=relay),
-            patch.object(sr, "_validate_license_relay") as validate,
-        ):
-            sr.up(workspace)
-        validate.assert_called_once()
-        assert ["docker", "start", ours] in [_argv_of(call) for call in run.call_args_list]
+    def test_licensed_rebuild_replaces_sandbox_and_relay(
+        self, workspace: Path, licensed: FakeDocker
+    ) -> None:
+        name, relay = sr.session_container_name(workspace), _relay(workspace)
+        _place(licensed, name, _sandbox_state(workspace, running=False))
+        licensed.containers[relay.relay_container] = {"Id": "id-relay", "Running": True}
+        _provisionable_relay(licensed, workspace)
+        _healthy_relay(licensed, workspace, name)
 
-    def test_vscode_prepare_provisions_relay_before_create(self, wired):
-        workspace, _run = wired
-        relay = SimpleNamespace(relay_container="relay")
-        with (
-            patch(
-                "booley.runtime.session_issuance.requested_license",
-                return_value=self._profile(),
-            ),
-            patch.object(sr, "_relay_objects_exist", return_value=False),
-            patch.object(sr, "_provision_license_relay", return_value=relay) as provision,
-        ):
-            assert sr.prepare(workspace) == "abc"
-        provision.assert_called_once()
+        assert sr.up(workspace, rebuild=True) == name
 
-    def test_vscode_prepare_validates_existing_relay_without_a_session(self, wired):
-        workspace, _run = wired
-        relay = SimpleNamespace(relay_container="relay")
-        with (
-            patch(
-                "booley.runtime.session_issuance.requested_license",
-                return_value=self._profile(),
-            ),
-            patch.object(sr, "_relay_resources", return_value=relay),
-            patch.object(sr, "_relay_objects_exist", return_value=True),
-            patch("booley.eda.provisioning.licensing.flexnet_docker.validate_relay") as validate,
-            patch.object(sr, "_provision_license_relay") as provision,
-        ):
-            assert sr.prepare(workspace) == "abc"
-        assert validate.call_args.args[1] is None
-        provision.assert_not_called()
-
-    def test_default_down_removes_relay_even_if_session_is_absent(self, workspace):
-        relay = SimpleNamespace(relay_container="relay")
-        with (
-            patch.object(sr, "_relay_resources", return_value=relay),
-            patch.object(sr.idk, "container_exists", side_effect=[False, True]),
-            patch.object(sr, "_remove_license_relay") as remove,
-        ):
-            assert sr.down(workspace).relay is True
-        remove.assert_called_once_with(relay)
+        calls = licensed.calls
+        assert ["rm", "-f", f"id-{name}"] in calls
+        assert ["container", "rm", "-f", relay.relay_container] in calls
+        assert _relay_started(licensed)
+        assert any(call[0] == "run" for call in calls)
+        assert not any(call[0] == "rename" for call in calls)
 
 
 class TestPreflight:
-    def test_missing_network_names_booley_init(self, workspace: Path):
-        _write_spec(workspace, _spec())
-        with (
-            patch.object(sr.idk, "network_exists", return_value=False),
-            pytest.raises(sr.SessionError, match="booley init"),
-        ):
+    @pytest.mark.parametrize(
+        ("missing", "message"),
+        [
+            pytest.param("network", "booley init", id="egress-network"),
+            pytest.param("image", "not built", id="sandbox-image"),
+            pytest.param("relay-image", r"license relay image.*booley init", id="relay-image"),
+        ],
+    )
+    def test_start_refused_before_create(
+        self,
+        workspace: Path,
+        started: FakeDocker,
+        monkeypatch: pytest.MonkeyPatch,
+        missing: str,
+        message: str,
+    ) -> None:
+        if missing == "network":
+            started.networks = {}
+        elif missing == "image":
+            started.images = {}
+        else:
+            # The licence grant lives in the host authority store, not Docker.
+            monkeypatch.setattr(
+                runtime_spec, "requested_license", lambda *_a, **_k: _LICENSE_PROFILE
+            )
+
+        with pytest.raises(sr.SessionError, match=message):
             sr.up(workspace)
 
-    def test_missing_image_names_booley_init(self, workspace: Path):
-        _write_spec(workspace, _spec())
-        with (
-            patch(
-                "booley.runtime.session_issuance.validate",
-                return_value=SimpleNamespace(license_profile=None),
-            ),
-            patch.object(sr.idk, "network_exists", return_value=True),
-            patch.object(sr.idk, "image_exists", return_value=False),
-            pytest.raises(sr.SessionError, match="not built"),
-        ):
+        assert _changes(started) == []
+
+    def test_missing_issued_spec_names_sandbox_remedy(self, workspace: Path):
+        with pytest.raises(sr.SessionError, match="booley session refresh"):
             sr.up(workspace)
 
-    def test_missing_license_relay_image_fails_before_session_create(self, wired):
-        workspace, run = wired
-        profile = SimpleNamespace(
-            server_ipv4="10.20.30.40",
-            server_hostid="license-server-01",
-            lmgrd_port=2100,
-            vendor_port=2101,
-        )
-        with (
-            patch("booley.runtime.session_issuance.requested_license", return_value=profile),
-            patch.object(
-                sr.idk, "image_exists", side_effect=lambda image: image != "booley-flexnet-relay:1"
-            ),
-            pytest.raises(sr.SessionError, match=r"license relay image.*booley init"),
-        ):
-            sr.up(workspace)
-        assert not any(_argv_of(call)[:2] == ["docker", "run"] for call in run.call_args_list)
+    def test_unproxied_spec_creates_routed_network_without_egress_network(
+        self, workspace: Path, started: FakeDocker
+    ) -> None:
+        image = project_image.project_image_name(workspace)
+        _write_spec(workspace, _spec(egress="unproxied", image=image))
+        started.networks = {}
 
-    def test_missing_spec_names_booley_init(self, workspace: Path):
-        with pytest.raises(sr.SessionError, match="run `booley init`"):
-            sr.up(workspace)
+        assert sr.up(workspace) == sr.session_container_name(workspace)
 
-    def test_unproxied_spec_ensures_routed_network_without_egress_network(self, wired):
-        workspace, _run = wired
-        _write_spec(workspace, _spec(egress="unproxied"))
-        with (
-            patch.object(sr.idk, "network_exists", return_value=False),
-            patch.object(sr.idk, "ensure_unproxied_network", return_value=True) as ensure,
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr.idk, "container_running", return_value=False),
-        ):
-            assert sr.up(workspace) == sr.session_container_name(workspace)
-        ensure.assert_called_once_with()
+        creates = [call for call in started.calls if call[:2] == ["network", "create"]]
+        assert [call[-1] for call in creates] == [dc.UNPROXIED_NETWORK]
+
+
+_DIGEST = "sha256:" + "a" * 64
+_OTHER_DIGEST = "sha256:" + "b" * 64
+
+
+def _provenance(fingerprint: str) -> dict:
+    """Image record of a Booley-built Sandbox Image selected by *fingerprint*."""
+    labels = {
+        "io.booley.provenance.schema": "3",
+        "io.booley.artifact.role": "wheel-overlay",
+        "io.booley.build.recipe-fingerprint": "wheel-recipe",
+        "io.booley.sandbox.selection-fingerprint": fingerprint,
+    }
+    return {"Labels": labels}
 
 
 class TestImageDriftWarning:
@@ -2856,466 +1408,1260 @@ class TestImageDriftWarning:
     WARNs on the drift; `up` must surface it inline (warn only, never rewrite
     the spec)."""
 
-    def _set_toml_image(self, workspace: Path, image: str) -> None:
-        pdir = workspace / ".booley"
-        pdir.mkdir()
-        (pdir / "booley.toml").write_text(f'[sandbox]\nimage = "{image}"\n', encoding="utf-8")
-
-    def _up_running(self, workspace: Path) -> None:
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=True),
-        ):
-            sr.up(workspace)
-
-    def test_image_comparison_uses_shared_dispatch(self, workspace, monkeypatch):
-        assert callable(getattr(sr.idk, "compare_issued_image", None)), (
-            "shared image dispatch is missing"
-        )
-        calls = []
-        monkeypatch.setattr(sr.project_image, "project_sandbox_image", lambda root: "configured")
-
-        def compare(*args, **kwargs):
-            calls.append((args, kwargs))
-            return sr.image_identity.Comparison(sr.image_identity.Status.MATCH)
-
-        monkeypatch.setattr(sr.idk, "compare_issued_image", compare)
-        sr._warn_on_image_drift({"image": "issued-tag"}, workspace)
-        assert calls == [(("issued-tag", "configured"), {"project_root": workspace})]
-
-    def test_equivalent_image_emits_one_debug_note(self, workspace, caplog, monkeypatch):
-        self.test_same_source_tag_move_is_silent(workspace, caplog, monkeypatch)
-        notes = [
-            record
-            for record in caplog.records
-            if "moved to an equivalent Sandbox Image" in record.message
-        ]
-        assert len(notes) == 1
-        assert notes[0].levelname == "DEBUG"
-        assert not any(record.levelname == "WARNING" for record in caplog.records)
-
-    def test_spec_vs_toml_drift_warns_and_names_the_fix(self, wired, caplog, monkeypatch):
-        from booley.runtime.booley_dir import reset_cache
-
-        workspace, _run = wired
-        # The spec on disk says the default 'booley-sandbox'; the toml has
-        # since been pointed at a project image.
-        self._set_toml_image(workspace, "i2c-booley-sandbox")
-        monkeypatch.setenv("BOOLEY_DIR", str(workspace / ".booley"))
-        reset_cache()
-
-        self._up_running(workspace)
-
-        assert "!= [sandbox].image 'i2c-booley-sandbox'" in caplog.text
-        assert "booley init --seed" in caplog.text
-        assert "booley session down" in caplog.text
-
-    def test_matching_image_is_silent(self, wired, caplog):
-        workspace, _run = wired
-        self._set_toml_image(workspace, "booley-sandbox")
-        _write_spec(workspace, _spec(image=sr.project_image.project_image_name(workspace)))
-
-        self._up_running(workspace)
-
-        assert "[sandbox].image" not in caplog.text
-
-    def test_pinned_digest_matching_configured_tag_is_silent(
-        self, workspace: Path, caplog, monkeypatch
-    ):
-
-        digest = "sha256:" + "a" * 64
-        monkeypatch.setattr(
-            sr.project_image,
-            "project_sandbox_image",
-            lambda _root: sr.project_image.project_image_name(workspace),
-        )
-        monkeypatch.setattr(
-            sr.idk,
-            "image_id",
-            lambda image: (
-                digest
-                if image in {digest, sr.project_image.project_image_name(workspace)}
-                else None
+    @pytest.mark.parametrize(
+        ("configured", "issued", "images", "warns", "moved"),
+        [
+            # The spec on disk says the default image; the toml was pointed at a project image.
+            pytest.param("i2c-booley-sandbox", "booley-sandbox", {}, True, 0, id="spec-vs-toml"),
+            pytest.param("booley-sandbox", None, {}, False, 0, id="matching"),
+            pytest.param(None, None, {}, False, 0, id="no-project-config"),
+            pytest.param(
+                None,
+                _DIGEST,
+                {_DIGEST: {"Id": _DIGEST}, "PROJECT": {"Id": _DIGEST}},
+                False,
+                0,
+                id="pinned-digest-same-id",
             ),
-        )
-        monkeypatch.setattr(sr.idk, "inspect_image_metadata", lambda *_a, **_kw: None)
-
-        sr._warn_on_image_drift({"image": digest}, workspace)
-
-        assert "[sandbox].image" not in caplog.text
-
-    def test_same_source_tag_move_is_silent(self, workspace: Path, caplog, monkeypatch):
-
-        digest = "sha256:" + "a" * 64
-        monkeypatch.setattr(
-            sr.project_image,
-            "project_sandbox_image",
-            lambda _root: sr.project_image.project_image_name(workspace),
-        )
-        fingerprint = "f" * 64
-
-        def inspect(reference: str, *, executable: str = "docker"):
-            del executable
-            return sr.image_identity.ImageMetadata(
-                reference,
-                digest if reference == digest else "sha256:" + "b" * 64,
+            # #786: the tag moved but the selection is the same: a DEBUG note, never a WARNING.
+            pytest.param(
+                None,
+                _DIGEST,
                 {
-                    "io.booley.provenance.schema": "3",
-                    "io.booley.artifact.role": "wheel-overlay",
-                    "io.booley.build.recipe-fingerprint": "wheel-recipe",
-                    "io.booley.sandbox.selection-fingerprint": fingerprint,
+                    _DIGEST: {"Id": _DIGEST, **_provenance("f" * 64)},
+                    "PROJECT": {"Id": _OTHER_DIGEST, **_provenance("f" * 64)},
                 },
-                {},
-                (),
-            )
-
-        monkeypatch.setattr(sr.idk, "inspect_image_metadata", inspect)
-
-        with caplog.at_level("DEBUG"):
-            sr._warn_on_image_drift({"image": digest}, workspace)
-
-        assert not any(record.levelname == "WARNING" for record in caplog.records)
-        assert "moved to an equivalent Sandbox Image" in caplog.text
-
-    def test_logically_different_configured_image_warns(
-        self, workspace: Path, caplog, monkeypatch
-    ):
-        digest = "sha256:" + "a" * 64
-        monkeypatch.setattr(
-            sr.project_image,
-            "project_sandbox_image",
-            lambda _root: sr.project_image.project_image_name(workspace),
-        )
-        monkeypatch.setattr(
-            sr.idk,
-            "compare_issued_selection",
-            lambda *_args, **_kwargs: sr.image_identity.Comparison(
-                sr.image_identity.Status.MISMATCH
+                False,
+                1,
+                id="same-selection-tag-move",
             ),
-        )
-
-        sr._warn_on_image_drift({"image": digest}, workspace)
-
-        assert (
-            f"!= [sandbox].image '{sr.project_image.project_image_name(workspace)}'" in caplog.text
-        )
-
-    def test_rebuilt_external_image_warns_despite_inherited_labels(
-        self, workspace: Path, caplog, monkeypatch
-    ):
-        digest = "sha256:" + "a" * 64
-        monkeypatch.setattr(
-            sr.project_image, "project_sandbox_image", lambda _root: "custom-sandbox"
-        )
-        monkeypatch.setattr(
-            sr.idk,
-            "compare_issued_reference",
-            lambda *_args, **_kwargs: sr.image_identity.Comparison(
-                sr.image_identity.Status.MISMATCH
+            pytest.param(
+                None,
+                _DIGEST,
+                {
+                    _DIGEST: {"Id": _DIGEST, **_provenance("f" * 64)},
+                    "PROJECT": {"Id": _OTHER_DIGEST, **_provenance("e" * 64)},
+                },
+                True,
+                0,
+                id="logically-different",
             ),
-        )
+            # 7b576678a: an external image rebuilt on the same labels is another image.
+            pytest.param(
+                "custom-sandbox",
+                _DIGEST,
+                {_DIGEST: {"Id": _DIGEST}, "custom-sandbox": {"Id": _OTHER_DIGEST}},
+                True,
+                0,
+                id="rebuilt-external",
+            ),
+        ],
+    )
+    def test_drift_warning(
+        self,
+        workspace: Path,
+        started: FakeDocker,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+        configured: str | None,
+        issued: str | None,
+        images: dict[str, dict],
+        warns: bool,
+        moved: int,
+    ) -> None:
+        project = project_image.project_image_name(workspace)
+        if configured is not None:
+            _configure_image(monkeypatch, workspace, configured)
+        spec_image = issued or project
+        stored = {project if k == "PROJECT" else k: v for k, v in images.items()}
+        started.images = {spec_image: {"Id": _DIGEST}, **stored}
+        _write_spec(workspace, _spec(image=spec_image))
 
-        sr._warn_on_image_drift({"image": digest}, workspace)
+        with caplog.at_level("DEBUG", logger=sandbox_up.logger.name):
+            sandbox_up.prepare_up_request(workspace)
 
-        assert "!= [sandbox].image 'custom-sandbox'" in caplog.text
+        expected = configured or project
+        message = f"!= [sandbox].image '{expected}'"
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert [message in r.getMessage() for r in warnings] == [True] * warns
+        if warns:
+            assert "`booley session " in caplog.text
+            assert "VS Code" not in caplog.text
+        notes = [r for r in caplog.records if "equivalent Sandbox Image" in r.getMessage()]
+        assert [r.levelname for r in notes] == ["DEBUG"] * moved
 
-    def test_no_project_config_is_silent(self, wired, caplog):
-        # No .booley at all: the resolver falls back to the base image,
-        # which is exactly what the generated spec carries — no drift.
-        workspace, _run = wired
-        _write_spec(workspace, _spec(image=sr.project_image.project_image_name(workspace)))
 
-        self._up_running(workspace)
-
-        assert "[sandbox].image" not in caplog.text
-
-    def test_warning_does_not_block_the_session(self, wired, caplog):
-        workspace, _run = wired
-        ours = sr.session_container_name(workspace)
-        self._set_toml_image(workspace, "i2c-booley-sandbox")
-
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=True),
-        ):
-            assert sr.up(workspace) == ours
+_CURRENT_BUILD_LABELS = {
+    "org.opencontainers.image.version": "1.0",
+    "org.opencontainers.image.revision": "abc123",
+    "io.booley.wheel.source-fingerprint": "current",
+}
+_STALE_BUILD_LABELS = {
+    "org.opencontainers.image.version": "1.0",
+    "org.opencontainers.image.revision": "def456",
+    "io.booley.wheel.source-fingerprint": "stale",
+}
+_STALE_REMEDY = "run `booley session refresh` on the host"
 
 
 class TestStaleBooleyBakeWarning:
-    """The stale-wheel guard: `up` compares the image's build-fingerprint label
-    against the current checkout and warns when the session would run stale
-    Booley code. Advisory only — no verdict (pip install, unlabeled image) must
-    stay silent."""
+    """Unified Sandbox startup staleness warnings: spec-image drift and stale
+    Booley code merge into at most one WARNING with one remedy, while equivalent
+    same-source rebuilds and unlabeled images stay silent."""
 
-    def test_mismatch_warns_names_fields_and_fix(self, caplog, monkeypatch):
-        expected = sr.image_identity.BooleyBuildIdentity("1.0", "abc123", None, "current")
-        observed = sr.image_identity.ImageMetadata(
-            "sha256:issued",
-            "sha256:issued",
-            {
-                "org.opencontainers.image.version": "1.0",
-                "org.opencontainers.image.revision": "def456",
-                "io.booley.wheel.source-fingerprint": "stale",
-            },
-            {},
-            (),
+    @pytest.mark.parametrize(
+        ("issued_fp", "project_fp", "labels", "drift_warns", "bake_warns", "moved"),
+        [
+            pytest.param(None, None, _STALE_BUILD_LABELS, False, True, 0, id="mismatch"),
+            pytest.param(None, None, _CURRENT_BUILD_LABELS, False, False, 0, id="match"),
+            pytest.param(None, None, {}, False, False, 0, id="unknown-identity"),
+            pytest.param(
+                "f" * 64,
+                "f" * 64,
+                _CURRENT_BUILD_LABELS,
+                False,
+                False,
+                1,
+                id="same-selection-current-code",
+            ),
+            pytest.param(
+                "f" * 64,
+                "e" * 64,
+                _CURRENT_BUILD_LABELS,
+                True,
+                False,
+                0,
+                id="spec-image-drift-only",
+            ),
+            pytest.param(
+                "f" * 64,
+                "f" * 64,
+                _STALE_BUILD_LABELS,
+                False,
+                True,
+                1,
+                id="same-selection-stale-code",
+            ),
+            pytest.param("f" * 64, "e" * 64, _STALE_BUILD_LABELS, True, True, 0, id="both-stale"),
+        ],
+    )
+    def test_warns_only_when_the_issued_image_proves_drift(
+        self,
+        workspace: Path,
+        started: FakeDocker,
+        caplog: pytest.LogCaptureFixture,
+        monkeypatch: pytest.MonkeyPatch,
+        issued_fp: str | None,
+        project_fp: str | None,
+        labels: dict[str, str],
+        drift_warns: bool,
+        bake_warns: bool,
+        moved: int,
+    ) -> None:
+        monkeypatch.setattr(  # boundary: host installation build identity
+            image_identity,
+            "current_host_build_identity",
+            lambda: image_identity.BooleyBuildIdentity("1.0", "abc123", None, "current"),
         )
-        monkeypatch.setattr(sr.image_identity, "current_host_build_identity", lambda: expected)
-        monkeypatch.setattr(sr.idk, "inspect_image_metadata", lambda *_args, **_kwargs: observed)
+        project = project_image.project_image_name(workspace)
+        if issued_fp is not None and project_fp is not None:
+            _write_spec(workspace, _spec(image=_DIGEST))
+            started.images = {
+                _DIGEST: {"Id": _DIGEST, "Labels": {**_provenance(issued_fp)["Labels"], **labels}},
+                project: {"Id": _OTHER_DIGEST, **_provenance(project_fp)},
+            }
+        else:
+            started.images[project] = {"Id": _DIGEST, "Labels": labels}
 
-        sr._warn_on_stale_booley_bake({"image": "sha256:issued"})
+        with caplog.at_level("DEBUG", logger=sandbox_up.logger.name):
+            sandbox_up.prepare_up_request(workspace)
 
-        assert "stale Booley code" in caplog.text
-        assert "revision abc123 -> def456" in caplog.text
-        assert "wheel_source_fingerprint current -> stale" in caplog.text
-        assert "booley session refresh" in caplog.text
+        warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert len(warnings) == int(drift_warns or bake_warns)
+        if warnings:
+            message = warnings[0].getMessage()
+            assert (f"!= [sandbox].image '{project}'" in message) is drift_warns
+            assert ("[sandbox].image" in message) is drift_warns
+            assert ("stale Booley code" in message) is bake_warns
+            if bake_warns:
+                assert "revision abc123 -> def456" in message
+                assert "wheel_source_fingerprint current -> stale" in message
+            assert message.count(_STALE_REMEDY) == 1
+        notes = [r for r in caplog.records if "equivalent Sandbox Image" in r.getMessage()]
+        assert [r.levelname for r in notes] == ["DEBUG"] * moved
 
-    def test_unknown_identity_is_silent(self, caplog):
-        result = sr.image_identity.Comparison(sr.image_identity.Status.UNKNOWN)
-        with patch.object(sr.idk, "compare_issued_build", return_value=result):
-            sr._warn_on_stale_booley_bake({"image": "sha256:issued"})
-        assert "stale Booley code" not in caplog.text
+    def test_no_staleness_warning_when_preflight_refuses_startup(
+        self, workspace: Path, started: FakeDocker, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        project = project_image.project_image_name(workspace)
+        _write_spec(workspace, _spec(image=_DIGEST))
+        started.images = {
+            _DIGEST: {"Id": _DIGEST, **_provenance("f" * 64)},
+            project: {"Id": _OTHER_DIGEST, **_provenance("e" * 64)},
+        }
+        started.networks = {}
 
-    def test_match_is_silent(self, caplog):
-        result = sr.image_identity.Comparison(sr.image_identity.Status.MATCH)
-        with patch.object(sr.idk, "compare_issued_build", return_value=result):
-            sr._warn_on_stale_booley_bake({"image": "sha256:issued"})
-        assert "stale Booley code" not in caplog.text
-
-
-class TestStaleSessionContainerWarning:
-    """A rebuild moves the tag, not running containers: `up` must say when the
-    live session was born from a superseded image (the previously dead
-    `sessions_on_stale_image` probe, now wired in)."""
-
-    def test_stale_container_warns_by_name(self, workspace, caplog):
-        with patch.object(sr, "sessions_on_stale_image", return_value=["booley-session-i2c"]):
-            sr._warn_on_stale_session_containers({"image": "booley-sandbox"}, workspace)
-        assert "booley-session-i2c" in caplog.text
-        assert "superseded by a rebuild" in caplog.text
-
-    def test_current_containers_are_silent(self, workspace, caplog):
-        with patch.object(sr, "sessions_on_stale_image", return_value=[]):
-            sr._warn_on_stale_session_containers({"image": "booley-sandbox"}, workspace)
-        assert "superseded" not in caplog.text
-
-    def test_up_invokes_the_probe(self, wired, caplog):
-        workspace, _run = wired
         with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=True),
-            patch.object(
-                sr, "sessions_on_stale_image", return_value=["booley-session-i2c"]
-            ) as probe,
+            caplog.at_level("WARNING", logger=sandbox_up.logger.name),
+            pytest.raises(sr.SessionError, match="booley init"),
         ):
-            sr.up(workspace)
-        probe.assert_called_once()
-        assert "superseded by a rebuild" in caplog.text
+            sandbox_up.prepare_up_request(workspace)
+
+        assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+
+
+_RELAY_SLOT_WIDTH = 16
+_RELAY_SLOTS = 300
+
+
+class TestT3CodeRelay:
+    @pytest.fixture
+    def relay_ports(self) -> Iterator[range]:
+        """Claim a port range of this test's own: concurrent test processes share the host.
+
+        The product range is 100 ports from 3780 that every test process would prefer first, so
+        one test's relay (or its "nothing listens here" probe) would answer another's. A slot's
+        lock port is held for the test, which makes its range exclusive among test processes.
+        """
+        start = os.getpid() % _RELAY_SLOTS
+        for offset in range(_RELAY_SLOTS):
+            slot = (start + offset) % _RELAY_SLOTS
+            lock = socket.socket()
+            try:
+                lock.bind(("127.0.0.1", 25000 + slot))
+            except OSError:
+                lock.close()
+                continue
+            break
+        else:  # pragma: no cover - every slot is held by another test process
+            pytest.fail("no free relay port slot")
+        with lock:
+            yield range(20000 + slot * _RELAY_SLOT_WIDTH, 20000 + (slot + 1) * _RELAY_SLOT_WIDTH)
+
+    @staticmethod
+    def relay_module(monkeypatch: pytest.MonkeyPatch, ports: range):
+        """The relay module, pointed at *ports* instead of the product range."""
+        from booley.runtime.session import t3_relay
+
+        monkeypatch.setattr(t3_relay, "PORTS", ports)
+        return t3_relay
+
+    @pytest.fixture
+    def relay_cli(
+        self,
+        started: FakeDocker,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        relay_ports: range,
+    ):
+        """Run `booley session up` and `down` on the Docker fake; stop every relay at teardown."""
+        from booley.harness import booley as cli
+        from booley.harness import doctor_deep
+
+        isolate_session_cli(monkeypatch, tmp_path)
+        # Doctor, its due check and upgrade advice need a real image and host state that the
+        # Docker fake lacks, and they are not what these tests observe.
+        monkeypatch.setattr(health, "due_reason", lambda _root: None)
+        monkeypatch.setattr(cli, "_report_upgrade_before_session", lambda _root: None)
+        monkeypatch.setattr(
+            doctor_deep,
+            "observe_deep_status",
+            lambda *_a, **_k: SimpleNamespace(render=lambda: ""),
+        )
+        # `session down` warns of Standalone Jobs.
+        started.answer("exec", "TERM=dumb", "python3", stdout=_NO_JOBS)
+        roots: dict[Path, None] = {}
+        for port in relay_ports:  # a pairing request gets a link on the relay port it names
+            self.answer_pairing(started, port, (0, self.pairing_reply(port, "t"), ""))
+
+        def run(command: list[str], root: Path) -> tuple[str, str]:
+            self.relay_module(monkeypatch, relay_ports)
+            roots[root] = None
+            assert run_cli(monkeypatch, ["-C", str(root), "session", *command]) == 0
+            captured = capsys.readouterr()
+            return captured.out, captured.err
+
+        def up(root: Path) -> tuple[int, str]:
+            out, err = run(["up"], root)
+            assert "localhost" not in out
+            match = re.search(r"T3 Code relay: 127\.0\.0\.1:(\d+)", out)
+            assert match, f"no T3 Code relay address in: {out}"
+            return int(match[1]), err
+
+        yield SimpleNamespace(up=up, run=run, down=lambda root: run(["down"], root)[0])
+        for root in roots:
+            run(["down"], root)
+
+    @staticmethod
+    def pairing_reply(port: int, token: str) -> str:
+        return json.dumps({"pairUrl": f"http://127.0.0.1:{port}/pair#token={token}"})
+
+    @staticmethod
+    def answer_pairing(fake: FakeDocker, port: int, *replies: tuple[int, str, str]) -> None:
+        """Answer the in-Sandbox pairing for the relay on *port* with *replies* in turn."""
+        fake.answer_in_turn("booley.harness.incontainer_t3", "pair", str(port), answers=replies)
+
+    linux_only = pytest.mark.skipif(
+        sys.platform != "linux", reason="the relay splices into this host; 127.0.0.2 is Linux"
+    )
+
+    @linux_only
+    def test_session_up_relays_host_loopback_into_the_sandbox_until_down(
+        self, workspace: Path, relay_cli: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def connect(host: str, port: int) -> socket.socket:
+            return socket.create_connection((host, port), timeout=hang_guard_s())
+
+        from booley.runtime.session import t3_relay
+
+        with echo_listener() as echo:
+            monkeypatch.setattr(
+                t3_relay, "T3_PORT", echo.port
+            )  # boundary: a host test cannot bind the Sandbox's port 3773
+            port, _ = relay_cli.up(workspace)
+            with connect("127.0.0.1", port) as client:
+                client.sendall(b"ping")
+                client.shutdown(socket.SHUT_WR)
+                assert b"".join(iter(lambda: client.recv(64), b"")) == b"ping"
+            with pytest.raises(
+                OSError
+            ):  # a wildcard bind would accept this other loopback address
+                connect("127.0.0.2", port)
+            down = relay_cli.down(workspace)
+
+        assert "stopped the T3 Code relay" in down
+        with pytest.raises(OSError):
+            connect("127.0.0.1", port)
+
+    @linux_only
+    def test_a_client_reset_ends_the_connection_into_the_sandbox(
+        self, workspace: Path, relay_cli: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.runtime.session import t3_relay
+
+        with echo_listener() as echo:
+            monkeypatch.setattr(
+                t3_relay, "T3_PORT", echo.port
+            )  # boundary: a host test cannot bind the Sandbox's port 3773
+            port, _ = relay_cli.up(workspace)
+            with socket.create_connection(("127.0.0.1", port), timeout=hang_guard_s()) as client:
+                client.sendall(b"ping")
+                assert client.recv(64) == b"ping"
+                # Closing with a zero linger time sends a reset, not a graceful close.
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+
+            assert echo.closed.wait(hang_guard_s())
+
+    def test_the_relay_never_imports_from_its_working_directory(
+        self, workspace: Path, tmp_path: Path, relay_ports: range, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        shadow, marker = tmp_path / "shadow", tmp_path / "ran"
+        shadow.mkdir()
+        (shadow / "booley.py").write_bytes(f"open({str(marker)!r}, 'w').close()\n".encode())
+        monkeypatch.chdir(shadow)
+        try:
+            t3_relay.start(workspace, "one")
+        finally:
+            t3_relay.stop(workspace)
+
+        assert not marker.exists()
+
+    def test_relay_starts_cleanly_under_pythonwarnings_error(
+        self, workspace: Path, relay_ports: range, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Importing booley.runtime.session must not pre-load t3_relay before runpy runs it."""
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-P",
+                "-W",
+                "error",
+                "-c",
+                "import sys, booley.runtime.session; "
+                "assert 'booley.runtime.session.t3_relay' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert probe.returncode == 0, probe.stderr
+
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        monkeypatch.setenv("PYTHONWARNINGS", "error")
+        try:
+            started = t3_relay.start(workspace, "one")
+            assert started.port in relay_ports
+        finally:
+            t3_relay.stop(workspace)
+
+    def test_start_reuses_a_running_relay_and_replaces_one_for_another_container(
+        self, workspace: Path, relay_ports: range, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+
+        def record() -> dict[str, object]:
+            document = t3_relay.relay_store().read(str(workspace.resolve()))
+            assert document is not None
+            return document
+
+        first = t3_relay.start(workspace, "one")
+        try:
+            one = record()
+            assert t3_relay.start(workspace, "one") == first
+            assert record() == one
+            # The old relay holds the port until it ends, so the same port is a new relay.
+            assert t3_relay.start(workspace, "two") == first
+            assert record()["container"] == "two"
+            assert record()["process"] != one["process"]
+        finally:
+            assert t3_relay.stop(workspace)
+
+    @pytest.mark.parametrize(
+        ("changes", "problem"),
+        [
+            ({"port": 80}, "port 80 is outside"),
+            ({"process": {"pid": 1}}, "not a process identity"),
+            ({"schema_version": 2}, "schema_version must be 1"),
+        ],
+    )
+    def test_session_up_refuses_an_invalid_relay_record(
+        self,
+        workspace: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        changes: dict[str, object],
+        problem: str,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        root = str(workspace.resolve())
+        record = {
+            "schema_version": 1,
+            "project_root": root,
+            "port": t3_relay.PORTS[0],
+            "container": "c",
+            "process": None,
+        }
+        t3_relay.relay_store().write(root, json.dumps({**record, **changes}))
+
+        assert run_cli(monkeypatch, ["-C", root, "session", "up"]) == 2
+
+        assert problem in capsys.readouterr().err
+        t3_relay.relay_store().path(root).unlink()
+
+    def test_relay_port_is_per_project_stable_and_moves_off_a_held_port(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        started: FakeDocker,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        other = tmp_path / "other"
+        other.mkdir()
+        _issue_on(started, other, monkeypatch)
+        (other / ".booley" / "booley.toml").write_text('[project]\nname = "other"\n', newline="\n")
+
+        first, _ = relay_cli.up(workspace)
+        second, _ = relay_cli.up(other)
+        relay_cli.down(other)  # stopped, its root still there: its record keeps its port
+        relay_cli.down(workspace)
+        again, notice = relay_cli.up(workspace)
+        relay_cli.down(workspace)
+        with socket.socket() as holder:
+            with suppress(OSError):  # already held by another process is as good
+                holder.bind(("127.0.0.1", first))
+                holder.listen()
+            moved, warning = relay_cli.up(workspace)
+
+        assert {first, second, moved} <= set(relay_ports)
+        assert first != second
+        assert (again, notice) == (first, "")
+        assert moved not in {first, second}
+        assert f"127.0.0.1:{first} is held" in warning
+        assert "must pair again" in warning
+        assert relay_cli.up(other) == (second, "")
+
+    def record_port(self, root: Path, port: int) -> None:
+        """Record *port* for the Project at *root*, as an earlier `session up` and `down` did."""
+        from booley.runtime.session import t3_relay
+
+        document = {
+            "schema_version": 1,
+            "project_root": str(root.resolve()),
+            "port": port,
+            "container": "c",
+            "process": None,
+        }
+        t3_relay.relay_store().write(str(root.resolve()), json.dumps(document))
+
+    @pytest.mark.parametrize("gone", ["missing-root", "no-project-file", "root-is-file"])
+    def test_session_up_drops_relay_records_of_projects_that_are_gone(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+        gone: str,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        roots = [tmp_path / "gone-a", tmp_path / "gone-b"]
+        for root in roots:
+            if gone == "no-project-file":
+                (root / ".booley" / "logs").mkdir(parents=True)
+                (root / ".booley" / "logs" / "run.log").write_bytes(b"left over\n")
+            elif gone == "root-is-file":
+                root.write_bytes(b"")
+        for root, port in zip(roots, relay_ports, strict=False):
+            self.record_port(root, port)
+
+        assert relay_cli.up(workspace) == (relay_ports[0], "")
+
+        assert not any(t3_relay.relay_store().path(str(root.resolve())).exists() for root in roots)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+    @pytest.mark.skipif(
+        sys.platform != "win32" and os.geteuid() == 0, reason="root ignores permissions"
+    )
+    def test_session_up_keeps_the_relay_record_of_an_unreadable_root(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        locked = tmp_path / "locked"
+        (locked / "project" / ".booley").mkdir(parents=True)
+        self.record_port(locked / "project", relay_ports[0])
+        locked.chmod(0)
+        try:
+            port, _ = relay_cli.up(workspace)
+        finally:
+            locked.chmod(0o700)
+
+        assert port != relay_ports[0]
+        assert t3_relay.relay_store().path(str((locked / "project").resolve())).exists()
+
+    def test_session_up_keeps_the_relay_record_of_a_running_relay_whose_root_is_gone(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        t3_relay.start(gone, "c")
+        key = str(gone.resolve())
+        gone.rmdir()
+        try:
+            relay_cli.up(workspace)
+            record = t3_relay.relay_store().read(key)
+        finally:
+            assert t3_relay.stop(gone)
+
+        assert record is not None
+        assert record["process"] is not None
+
+    def test_session_up_drops_the_relay_record_whose_process_has_exited(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from booley.core.process_identity import ProcessIdentity
+
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        gone = tmp_path / "gone"
+        gone.mkdir()
+        t3_relay.start(gone, "c")
+        key = str(gone.resolve())
+        document = t3_relay.relay_store().read(key)
+        assert document is not None
+        identity = ProcessIdentity.from_payload(document["process"])
+        assert identity is not None
+        t3_relay._terminate(identity.pid)  # the relay dies; its record still names it
+
+        assert relay_cli.up(workspace) == (relay_ports[0], "")
+
+        assert not t3_relay.relay_store().path(key).exists()
+
+    def test_session_up_keeps_the_relay_record_of_a_project_with_an_external_booley_dir(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        t3_relay = self.relay_module(monkeypatch, relay_ports)
+        external = tmp_path / "external"
+        external.mkdir()
+        (external / "booley.toml").write_text('[project]\nname = "ext"\n', newline="\n")
+        stopped = tmp_path / "stopped"
+        stopped.mkdir()
+        with monkeypatch.context() as scoped:
+            scoped.setenv("BOOLEY_DIR", str(external))
+            kept = t3_relay.start(stopped, "c").port
+            t3_relay.stop(stopped)
+
+        port, _ = relay_cli.up(workspace)
+
+        assert port != kept
+        assert t3_relay.relay_store().path(str(stopped.resolve())).exists()
+
+    def test_a_held_recorded_port_moves_to_the_next_port_up_not_the_first_free_one(
+        self, workspace: Path, relay_cli: SimpleNamespace, relay_ports: range
+    ) -> None:
+        recorded = relay_ports[10]
+        self.record_port(workspace, recorded)
+        assert relay_cli.up(workspace) == (recorded, "")
+        relay_cli.down(workspace)
+
+        with socket.socket() as holder:
+            with suppress(OSError):  # already held by another process is as good
+                holder.bind(("127.0.0.1", recorded))
+                holder.listen()
+            moved, warning = relay_cli.up(workspace)
+
+        assert moved > recorded
+        assert f"127.0.0.1:{recorded} is held" in warning
+
+    def test_a_free_recorded_port_stays_when_another_project_recorded_it_too(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        started: FakeDocker,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        other = tmp_path / "other"
+        other.mkdir()
+        _issue_on(started, other, monkeypatch)
+        recorded = relay_ports[10]
+        self.record_port(other, recorded)
+        self.record_port(workspace, recorded)
+
+        assert relay_cli.up(workspace) == (recorded, "")
+
+    def test_session_up_fails_when_the_range_has_no_free_port(
+        self,
+        workspace: Path,
+        relay_cli: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from booley.runtime.session import t3_relay
+
+        with socket.socket() as holder:
+            holder.bind(("127.0.0.1", 0))
+            holder.listen()
+            port = holder.getsockname()[1]
+            # The real range is 100 ports on a shared host: a one-port range stands in for it.
+            monkeypatch.setattr(t3_relay, "PORTS", range(port, port + 1))
+
+            assert run_cli(monkeypatch, ["-C", str(workspace), "session", "up"]) == 2
+
+        assert f"no free port in 127.0.0.1:{port}-{port}" in capsys.readouterr().err
+
+    @linux_only
+    def test_pairing_links_ui_state_and_no_ui(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        started: FakeDocker,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        from booley.runtime.session import session_admission
+
+        caplog.set_level(logging.DEBUG)
+        monkeypatch.setattr(
+            session_admission, "running_project_sandboxes", real_running_project_sandboxes
+        )
+        started.after_run = _record(_sandbox_state(workspace))
+        started.answer_in_turn(
+            "booley.harness.incontainer_t3 state",
+            answers=[(0, "off off\n", ""), (0, "running running\n", ""), (0, "running off\n", "")],
+        )
+        for port in relay_ports:
+            links = [self.pairing_reply(port, f"{TOKEN}-{number}") for number in (1, 2)]
+            self.answer_pairing(started, port, *((0, link, "") for link in links))
+
+        no_ui, _ = relay_cli.run(["up", "--no-ui"], workspace)
+        hooks = [call for call in started.calls if call[0] == "exec" and "-lc" in call]
+        off, _ = relay_cli.run(["status"], workspace)
+        up, _ = relay_cli.run(["up"], workspace)
+        pair, _ = relay_cli.run(["pair"], workspace)
+        status, _ = relay_cli.run(["status"], workspace)
+
+        assert "pair#token" not in no_ui
+        assert "T3 Code thread" in up and "T3 Code thread" not in no_ui
+        assert "booley session enter" in no_ui
+        assert any(call[1:3] == ["-e", "BOOLEY_NO_UI=1"] for call in hooks)
+        assert off == "running\nUI: off\nDashboard: off\n"
+        (port,) = re.findall(r"T3 Code relay: 127\.0\.0\.1:(\d+)", up)
+        base = f"http://127.0.0.1:{port}"
+        assert f"{base}/pair#token={TOKEN}-1" in up
+        assert f"{base}/pair#token={TOKEN}-2" in pair
+        ui = f"T3 Code: running\nT3 Code relay: 127.0.0.1:{port}\nDashboard: "
+        assert status.endswith(f"{ui}running\n")
+        # The fake's own folder holds the reply rules, which carry the token by construction.
+        files = (
+            f.read_text(errors="replace")
+            for f in tmp_path.rglob("*")
+            if f.is_file() and not f.is_relative_to(started.path.parent)
+        )
+        assert TOKEN not in "".join([caplog.text, *files])
+        dead, _ = relay_cli.run(["status"], workspace)
+        assert dead.endswith(f"{ui}not answering on 127.0.0.1:8090\n")
+
+    @linux_only
+    @pytest.mark.parametrize("running", [True, False], ids=["running", "stopped"])
+    def test_session_up_refuses_a_devcontainers_container_until_removed(
+        self,
+        workspace: Path,
+        started: FakeDocker,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        running: bool,
+    ) -> None:
+        from booley.runtime.session import session_admission
+
+        monkeypatch.setattr(
+            session_admission, "running_project_sandboxes", real_running_project_sandboxes
+        )
+        if _REAL_DEVCONTAINERS_CONTAINERS is not None:
+            monkeypatch.setattr(
+                session_admission, "devcontainers_containers", _REAL_DEVCONTAINERS_CONTAINERS
+            )
+        started.containers["editor"] = _record(
+            _sandbox_state(workspace, vscode=True, name="editor", running=running)
+        )
+        started.after_run = _record(_sandbox_state(workspace))
+
+        relay = self.relay_module(monkeypatch, relay_ports)
+        try:
+            assert run_cli(monkeypatch, ["-C", str(workspace), "session", "up"]) == 2
+        finally:
+            relay.stop(workspace)
+        err = capsys.readouterr().err
+        assert "'editor'" in err
+        assert "`docker stop editor`" in err
+        assert "`docker rm editor`" in err
+        assert "booley session up" in err
+        assert "VS Code" not in err
+        assert _changes(started) == []
+        assert "editor" in started.containers
+
+        started.containers.pop("editor")
+        out, _ = relay_cli.run(["up"], workspace)
+        assert "T3 Code relay: 127.0.0.1:" in out
+        assert "T3 Code thread" in out
+
+    @linux_only
+    def test_a_foreign_listener_on_the_t3_code_port_gets_no_pairing_link(
+        self,
+        workspace: Path,
+        started: FakeDocker,
+        relay_cli: SimpleNamespace,
+        relay_ports: range,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from booley.runtime.session import session_admission
+
+        monkeypatch.setattr(
+            session_admission, "running_project_sandboxes", real_running_project_sandboxes
+        )
+        started.after_run = _record(_sandbox_state(workspace))
+        started.answer("booley.harness.incontainer_t3 state", stdout="port-taken running\n")
+        for port in relay_ports:
+            self.answer_pairing(started, port, (1, "port-taken\n", ""))
+
+        up, warned = relay_cli.run(["up"], workspace)
+        status, _ = relay_cli.run(["status"], workspace)
+
+        held = "127.0.0.1:3773 in the Sandbox is held by another process"
+        assert "pair#token" not in up and held in warned
+        assert f"T3 Code: off ({held}" in status
+        with pytest.raises(sr.SessionError, match=held):
+            sr.pairing_link(workspace)
+
+    def test_session_up_warns_and_succeeds_when_the_pairing_link_fails(
+        self, workspace: Path, started: FakeDocker, relay_cli: SimpleNamespace, relay_ports: range
+    ) -> None:
+        for port in relay_ports:
+            self.answer_pairing(started, port, (1, TOKEN, ""))
+
+        _, err = relay_cli.up(workspace)
+
+        assert "no T3 Code pairing link: t3 auth pairing create failed (exit 1)" in err
+        assert TOKEN not in err
+
+    def test_status_and_pair_report_an_unobservable_relay(
+        self, workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.runtime.session import t3_relay
+
+        _running_headless(attached.docker, workspace)
+        attached.docker.answer("booley.harness.incontainer_t3 state", stdout="running running\n")
+        _record_relay(workspace, monkeypatch, "UNKNOWN")
+
+        status = "T3 Code: running\nT3 Code relay: unknown\nDashboard: running"
+        assert sr.ui_status(workspace) == status
+        with pytest.raises(t3_relay.T3RelayError, match="cannot tell whether"):
+            sr.pairing_link(workspace)
+
+
+@pytest.mark.parametrize(
+    ("reply", "problem"),
+    [
+        (subprocess.CompletedProcess([], 1, TOKEN, TOKEN), r"failed \(exit 1\)"),
+        (subprocess.CompletedProcess([], 0, f"not json {TOKEN}", ""), "is not a link"),
+        (
+            subprocess.CompletedProcess(
+                [], 0, json.dumps({"pairUrl": f"http://localhost:3780/pair#token={TOKEN}"}), ""
+            ),
+            "is not a link",
+        ),
+        (subprocess.TimeoutExpired("docker", 1), r"no pairing link in \d+ seconds"),
+    ],
+    ids=["exit", "not-json", "localhost", "timeout"],
+)
+def test_a_bad_pairing_reply_is_refused_without_its_token(
+    reply: subprocess.CompletedProcess[str] | Exception,
+    problem: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def answer(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    caplog.set_level(logging.DEBUG)
+    # No program can show the Docker CLI's 60 s timeout in time.
+    monkeypatch.setattr(
+        _session_ops, "run_captured_bounded", answer
+    )  # boundary: runs the Docker CLI
+
+    with pytest.raises(sr.SessionError, match=problem) as refused:
+        sr.create_pairing_link("c", 3780)
+
+    assert TOKEN not in f"{refused.value}{caplog.text}"
+
+
+@pytest.mark.parametrize("argv", [[], ["unknown"], ["pair"], ["pair", "not-a-port"]])
+def test_the_in_sandbox_t3_entry_refuses_a_bad_verb_or_port(argv: list[str]) -> None:
+    from booley.harness import incontainer_t3
+
+    with pytest.raises(SystemExit) as refused:
+        incontainer_t3.main(argv)
+
+    assert refused.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("sandbox", "problem"), [(None, "no running Sandbox"), ("headless", "the UI is off")]
+)
+def test_pair_is_refused_without_a_headless_sandbox_and_relay(
+    workspace: Path, attached: SimpleNamespace, sandbox: str | None, problem: str
+) -> None:
+    if sandbox is not None:
+        name = sr.session_container_name(workspace)
+        _place(attached.docker, name, _sandbox_state(workspace, name=name))
+
+    with pytest.raises(sr.SessionError, match=problem):
+        sr.pairing_link(workspace)
+
+
+def _record_relay(workspace: Path, monkeypatch: pytest.MonkeyPatch, process: str) -> None:
+    """Record a relay into the canonical Sandbox whose process is observed as *process*."""
+    from booley.core.process_identity import ProcessIdentity
+    from booley.runtime.pid import ProcessState, capture_process_identity
+    from booley.runtime.session import t3_relay
+
+    identity = capture_process_identity(os.getpid())
+    assert isinstance(identity, ProcessIdentity)
+    root = str(workspace.resolve())
+    record = {"schema_version": 1, "project_root": root, "port": 3780}
+    record.update(container=sr.session_container_name(workspace), process=identity.to_payload())
+    t3_relay.relay_store().write(root, json.dumps(record))
+    state = SimpleNamespace(state=ProcessState[process])
+    # The process observation is the boundary: no test starts a relay process.
+    monkeypatch.setattr(t3_relay, "observe_process", lambda _identity: state)
+
+
+def _ui_findings(workspace: Path) -> list[tuple[str, str, str]]:
+    from booley.runtime.session import t3_inspection
+
+    report = t3_inspection.inspect_ui(workspace)
+    return [(str(f.severity), f.message, f.fix) for f in report.findings]
+
+
+def _t3_not_applicable(reason: str) -> list[tuple[str, str, str]]:
+    return [
+        ("skip", f"T3 Code {check} check not applicable - {reason}", "")
+        for check in ("server", "relay")
+    ]
+
+
+_SERVER_OK = ("pass", "T3 Code answers on 127.0.0.1:3773 in the Sandbox", "")
+_SERVER_OFF = (
+    "fail",
+    "T3 Code does not answer on 127.0.0.1:3773 in the Sandbox",
+    "run `booley session up`, which starts T3 Code",
+)
+_SERVER_UNKNOWN = (
+    "fail",
+    "Doctor cannot tell whether T3 Code answers in the Sandbox",
+    "run `booley session up`, then rerun `booley doctor`",
+)
+_SERVER_TAKEN = (
+    "fail",
+    "127.0.0.1:3773 in the Sandbox is held by another process, so T3 Code is off",
+    "stop that process, then run `booley session up`",
+)
+_RELAY_OK = ("pass", "T3 Code relay runs on 127.0.0.1:3780", "")
+_RELAY_DOWN = (
+    "fail",
+    "the T3 Code relay is not running for this Sandbox",
+    "run `booley session up`, which starts the relay",
+)
+_RELAY_UNOBSERVABLE = (
+    "fail",
+    f"cannot tell whether the T3 Code relay (process {os.getpid()}) still runs; "
+    "run `booley session up` again",
+    "rerun `booley doctor` after the repair the message names",
+)
+_RELAY_UNJUDGED = (
+    "skip",
+    "T3 Code relay check skipped - no relay is recorded and Doctor cannot tell whether "
+    "T3 Code runs",
+    "",
+)
+
+
+def _dashboard_not_applicable(reason: str) -> tuple[str, str, str]:
+    return ("skip", f"Dashboard check not applicable - {reason}", "")
+
+
+_NO_UI = "the UI is off (booley session up --no-ui)"
+_UI_OFF = [*_t3_not_applicable(_NO_UI), _dashboard_not_applicable(_NO_UI)]
+_STOPPED = "the Sandbox is not running"
+_DASH_OK = ("pass", "Dashboard answers on 127.0.0.1:8090 in the Sandbox", "")
+_DASH_DOWN = ("fail", "Dashboard does not answer on 127.0.0.1:8090 in the Sandbox")
+_DASH_OFF = (*_DASH_DOWN, "run `booley session up`, which starts the Dashboard")
+_DASH_UNKNOWN = (
+    "fail",
+    "Doctor cannot tell whether the Dashboard answers in the Sandbox",
+    "run `booley session up`, then rerun `booley doctor`",
+)
+
+
+@pytest.mark.parametrize(
+    ("sandbox", "reply", "relay", "expected"),
+    [
+        pytest.param(
+            "headless",
+            "running running",
+            "RUNNING",
+            [_SERVER_OK, _RELAY_OK, _DASH_OK],
+            id="healthy",
+        ),
+        pytest.param(
+            "headless",
+            "off running",
+            "RUNNING",
+            [_SERVER_OFF, _RELAY_OK, _DASH_OK],
+            id="server-off",
+        ),
+        pytest.param(
+            "headless",
+            "running running",
+            "DEAD",
+            [_SERVER_OK, _RELAY_DOWN, _DASH_OK],
+            id="relay-died",
+        ),
+        pytest.param(
+            "headless", "off running", "DEAD", [_SERVER_OFF, _RELAY_DOWN, _DASH_OK], id="both-died"
+        ),
+        pytest.param(
+            "headless",
+            "running running",
+            "UNKNOWN",
+            [_SERVER_OK, _RELAY_UNOBSERVABLE, _DASH_OK],
+            id="relay-unobservable",
+        ),
+        pytest.param(
+            "headless",
+            "running running",
+            None,
+            [_SERVER_OK, _RELAY_DOWN, _DASH_OK],
+            id="relay-unrecorded",
+        ),
+        pytest.param(
+            "headless",
+            "",
+            None,
+            [_SERVER_UNKNOWN, _RELAY_UNJUDGED, _DASH_UNKNOWN],
+            id="server-unknown",
+        ),
+        pytest.param(
+            "headless",
+            "running off",
+            "RUNNING",
+            [_SERVER_OK, _RELAY_OK, _DASH_OFF],
+            id="dashboard-off",
+        ),
+        pytest.param(
+            "stopped",
+            "off off",
+            "RUNNING",
+            [*_t3_not_applicable(_STOPPED), _dashboard_not_applicable(_STOPPED)],
+            id="stopped",
+        ),
+        pytest.param("headless", "off off", None, _UI_OFF, id="no-ui"),
+        pytest.param(
+            "headless",
+            "port-taken running",
+            "RUNNING",
+            [_SERVER_TAKEN, _RELAY_OK, _DASH_OK],
+            id="port-taken",
+        ),
+        pytest.param("headless", "port-taken off", None, _UI_OFF, id="no-ui-port-taken"),
+        pytest.param(
+            "headless",
+            "off running",
+            None,
+            [*_t3_not_applicable(_NO_UI), _DASH_OK],
+            id="no-ui-hand-started",
+        ),
+    ],
+)
+def test_t3_code_ui_inspection(
+    workspace: Path,
+    attached: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    sandbox: str,
+    reply: str,
+    relay: str | None,
+    expected: list[tuple[str, str, str]],
+) -> None:
+    name = sr.session_container_name(workspace)
+    running = sandbox != "stopped"
+    state = _sandbox_state(workspace, running=running, name=name)
+    _place(attached.docker, name, state)
+    attached.docker.answer(
+        "booley.harness.incontainer_t3 state", code=0 if reply else 1, stdout=f"{reply}\n"
+    )
+    if relay is not None:
+        _record_relay(workspace, monkeypatch, relay)
+
+    assert _ui_findings(workspace) == expected
+
+
+@pytest.mark.parametrize(
+    ("foreign", "server", "dashboard"),
+    [
+        pytest.param(
+            False,
+            "T3 Code does not answer in the Sandbox; ",
+            ("skip", "Dashboard does not answer in the Sandbox; "),
+            id="off",
+        ),
+        pytest.param(
+            True,
+            "127.0.0.1:3773 in the Sandbox is held by",
+            ("pass", "Dashboard answers on 127.0.0.1:8090 in the Sandbox"),
+            id="port-taken",
+        ),
+    ],
+)
+def test_t3_code_inspection_in_the_sandbox_skips_an_unproven_server(
+    monkeypatch: pytest.MonkeyPatch, foreign: bool, server: str, dashboard: tuple[str, str]
+) -> None:
+    from booley.runtime.session import t3_inspection
+
+    serve_t3_code(monkeypatch, foreign=foreign).dashboard_running = foreign
+
+    report = t3_inspection.inspect_ui_in_sandbox()
+
+    first, last = report.findings[0], report.findings[-1]
+    assert [str(f.severity) for f in report.findings] == ["skip", "skip", dashboard[0]]
+    assert first.message.startswith(server)
+    assert last.message.startswith(dashboard[1])
+
+
+def test_status_shows_off_where_no_agent_cli_starts_the_dashboard(
+    workspace: Path, attached: SimpleNamespace
+) -> None:
+    name = sr.session_container_name(workspace)
+    _place(attached.docker, name, _sandbox_state(workspace, name=name))
+    attached.docker.answer("booley.harness.incontainer_t3 state", stdout="off skipped\n")
+
+    assert sr.ui_status(workspace) == "UI: off\nDashboard: off"
+
+
+def test_t3_code_ui_inspection_skips_when_the_sandbox_cannot_be_listed(
+    workspace: Path, attached: SimpleNamespace
+) -> None:
+    attached.docker.answer("ps", code=1, stderr="ps failed")
+
+    ((severity, message, _fix),) = _ui_findings(workspace)
+
+    assert severity == "skip"
+    assert message.startswith("T3 Code server and relay checks could not run: ")
+
+
+def test_no_ui_start_of_a_stopped_sandbox_leaves_no_ui_to_check(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = sr.session_container_name(workspace)
+    _place(attached.docker, name, _sandbox_state(workspace, running=False))
+    attached.docker.answer("booley.harness.incontainer_t3 state", stdout="off off\n")
+    _record_relay(workspace, monkeypatch, "DEAD")
+
+    assert sr.ensure(workspace, ui=False).started
+
+    assert _ui_findings(workspace) == _UI_OFF
+
+
+def test_no_ui_start_of_a_running_sandbox_keeps_its_relay_record(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _running_headless(attached.docker, workspace)
+    attached.docker.answer("booley.harness.incontainer_t3 state", stdout="off off\n")
+    _record_relay(workspace, monkeypatch, "DEAD")
+
+    assert not sr.ensure(workspace, ui=False).started
+
+    assert _ui_findings(workspace) == [_SERVER_OFF, _RELAY_DOWN, _DASH_OFF]
+
+
+def test_no_ui_start_fails_when_it_cannot_tell_whether_the_old_relay_runs(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime.session import t3_relay
+
+    name = sr.session_container_name(workspace)
+    _place(attached.docker, name, _sandbox_state(workspace, running=False))
+    _record_relay(workspace, monkeypatch, "UNKNOWN")
+
+    with pytest.raises(t3_relay.T3RelayError, match="cannot tell whether"):
+        sr.ensure(workspace, ui=False)
 
 
 class TestDownAndStatus:
-    def test_down_on_absent_container_is_false(self, workspace: Path):
-        with (
-            patch.object(sr.idk, "container_exists", return_value=False),
-            patch.object(sr.idk, "network_exists", return_value=False),
-        ):
-            assert not sr.down(workspace)
-
-    def test_down_never_removes_the_issuance_image_keeper(self, workspace: Path):
-        relay = SimpleNamespace(relay_container="relay")
-        with (
-            patch.object(sr, "_relay_resources", return_value=relay),
-            patch.object(sr, "_relay_objects_exist", return_value=False),
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr, "_run") as run,
-        ):
-            run.return_value = subprocess.CompletedProcess([], 0)
-            assert sr.down(workspace).headless is True
-        commands = [_argv_of(call) for call in run.call_args_list]
-        assert ["docker", "stop", sr.session_container_name(workspace)] in commands
-        assert ["docker", "rm", "-f", sr.session_container_name(workspace)] in commands
-        assert not any(command[:3] == ["docker", "image", "rm"] for command in commands)
-
-    def test_down_rejects_unproven_vscode_identity_before_mutation(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("relay_exists", [False, True], ids=["nothing", "relay-only"])
+    def test_down_without_a_sandbox_removes_only_the_relay(
+        self, workspace: Path, fake_docker: FakeDocker, relay_exists: bool
     ) -> None:
-        from booley.runtime import session_admission
+        relay = _relay(workspace)
+        if relay_exists:
+            fake_docker.networks[relay.private_network] = {}
+            _place(fake_docker, relay.relay_container, _relay_state(workspace))
+        hook = Mock()
 
-        run = Mock()
-        monkeypatch.setattr(sr, "_run", run)
-        monkeypatch.setattr(sr.idk, "container_exists", lambda _name: True)
-        monkeypatch.setattr(sr, "_relay_objects_exist", lambda _relay: False)
-        monkeypatch.setattr(
-            session_admission,
-            "running_project_sandboxes",
-            Mock(side_effect=session_admission.AdmissionError("identity disagrees")),
-        )
+        assert sr.down(workspace, before_stop=hook) == sr.DownResult(relay=relay_exists)
+
+        removed = [call for call in _changes(fake_docker) if call[:2] == ["container", "rm"]]
+        expected = [["container", "rm", "-f", relay.relay_container]]
+        assert removed == (expected if relay_exists else [])
+        assert relay.private_network not in fake_docker.networks
+        assert not any(call[0] in {"stop", "rm"} for call in fake_docker.calls)
+        hook.assert_not_called()
+
+    def test_down_refuses_before_any_mutation(
+        self, workspace: Path, fake_docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.runtime.session import session_admission
+
+        def found(*_args: object, **_kwargs: object) -> tuple[SimpleNamespace, ...]:
+            raise session_admission.AdmissionError("identity disagrees")
+
+        monkeypatch.setattr(session_admission, "running_project_sandboxes", found)
+        _place(fake_docker, sr.session_container_name(workspace), _headless_state(workspace))
+        hook = Mock()
 
         with pytest.raises(sr.SessionError, match="identity disagrees"):
-            sr.down(workspace)
+            sr.down(workspace, before_stop=hook)
 
-        run.assert_not_called()
-
-    def test_down_stops_revalidated_vscode_and_clears_claim(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_admission
-
-        item = SimpleNamespace(container_id="editor-id", name="editor", running=True, vscode=True)
-        discovered = Mock(side_effect=[(item,), (item,)])
-        monkeypatch.setattr(session_admission, "running_project_sandboxes", discovered)
-        monkeypatch.setattr(session_admission, "clear_vscode_claim", lambda _root: True)
-        monkeypatch.setattr(sr.idk, "container_exists", lambda _name: False)
-        monkeypatch.setattr(sr, "_relay_objects_exist", lambda _relay: False)
-        run = Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
-        monkeypatch.setattr(sr, "_run", run)
-
-        with pytest.raises(sr.SessionError, match="VS Code owns"):
-            sr.down(workspace)
-        run.assert_not_called()
-
-    def test_down_rejects_vscode_that_disappears_before_stop(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_admission
-
-        item = SimpleNamespace(container_id="editor-id", name="editor", running=True, vscode=True)
-        monkeypatch.setattr(
-            session_admission, "running_project_sandboxes", Mock(side_effect=[(item,), ()])
-        )
-        monkeypatch.setattr(sr.idk, "container_exists", lambda _name: False)
-        monkeypatch.setattr(sr, "_relay_objects_exist", lambda _relay: False)
-
-        with pytest.raises(sr.SessionError, match="VS Code owns"):
-            sr.down(workspace)
+        assert fake_docker.calls == []
+        hook.assert_not_called()
 
     @pytest.mark.parametrize("running", [True, False], ids=["running", "stopped-container"])
     def test_down_runs_before_stop_then_stops(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch, running: bool
+        self,
+        workspace: Path,
+        fake_docker: FakeDocker,
+        monkeypatch: pytest.MonkeyPatch,
+        running: bool,
     ) -> None:
-        from booley.runtime import session_admission
+        from booley.runtime.session import session_admission
 
-        events: list[str] = []
-        item = SimpleNamespace(container_id="sandbox-id", name="sb", running=True, vscode=False)
+        name = sr.session_container_name(workspace)
+        _place(fake_docker, name, _headless_state(workspace, running=running))
+        item = SimpleNamespace(container_id="c" * 64, name=name, running=True, vscode=False)
         found = (item,) if running else ()
         monkeypatch.setattr(
             session_admission, "running_project_sandboxes", lambda *_args, **_kwargs: found
         )
-        monkeypatch.setattr(sr.idk, "container_exists", lambda _name: True)
-        monkeypatch.setattr(sr, "_relay_objects_exist", lambda _relay: False)
-        monkeypatch.setattr(
-            sr,
-            "_run",
-            lambda argv, **_kwargs: (
-                events.append(" ".join(argv[:2])) or subprocess.CompletedProcess(argv, 0, "", "")
-            ),
-        )
+        hooked: list[tuple[object, int]] = []
 
-        result = sr.down(workspace, before_stop=lambda sandbox: events.append(f"hook {sandbox}"))
+        result = sr.down(
+            workspace, before_stop=lambda sandbox: hooked.append((sandbox, len(fake_docker.calls)))
+        )
 
         assert result.headless is True
-        assert events == [f"hook {item if running else None}", "docker stop", "docker rm"]
-
-    @pytest.mark.parametrize("case", ["no-container", "vscode-owned"])
-    def test_down_skips_before_stop_when_it_will_not_stop(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch, case: str
-    ) -> None:
-        from booley.runtime import session_admission
-
-        found = (
-            (SimpleNamespace(container_id="id", name="ed", running=True, vscode=True),)
-            if case == "vscode-owned"
-            else ()
-        )
-        monkeypatch.setattr(
-            session_admission, "running_project_sandboxes", lambda *_args, **_kwargs: found
-        )
-        monkeypatch.setattr(sr.idk, "container_exists", lambda _name: False)
-        monkeypatch.setattr(sr, "_relay_objects_exist", lambda _relay: False)
-        hook = Mock()
-
-        if case == "vscode-owned":
-            with pytest.raises(sr.SessionError, match="VS Code owns"):
-                sr.down(workspace, before_stop=hook)
-        else:
-            assert not sr.down(workspace, before_stop=hook)
-
-        hook.assert_not_called()
+        stopped = item.container_id if running else name
+        ((sandbox, at),) = hooked
+        assert sandbox == (item if running else None)
+        assert fake_docker.calls[at:] == [["stop", stopped], ["rm", "-f", stopped]]
 
     @pytest.mark.parametrize("failure", ["stop", "rm"])
     def test_down_reports_headless_docker_failure(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+        self, workspace: Path, fake_docker: FakeDocker, failure: str
     ) -> None:
-        monkeypatch.setattr(sr.idk, "container_exists", lambda _name: True)
-        monkeypatch.setattr(sr, "_relay_objects_exist", lambda _relay: False)
-
-        def run(argv: list[str], **_kwargs):
-            failed = argv[1] == failure
-            return subprocess.CompletedProcess(
-                argv, 1 if failed else 0, "", "denied" if failed else ""
-            )
-
-        monkeypatch.setattr(sr, "_run", run)
+        _place(fake_docker, sr.session_container_name(workspace), _headless_state(workspace))
+        fake_docker.answer(failure, code=1, stderr=f"{failure} failed")
 
         message = "cannot remove" if failure == "rm" else "cannot stop"
         with pytest.raises(sr.SessionError, match=message):
             sr.down(workspace)
 
-    def test_down_reports_vscode_stop_failure(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize(
+        ("running", "expected"), [(None, "absent"), (False, "stopped"), (True, "running")]
+    )
+    def test_status_reports_each_state(
+        self,
+        workspace: Path,
+        fake_docker: FakeDocker,
+        monkeypatch: pytest.MonkeyPatch,
+        running: bool | None,
+        expected: str,
     ) -> None:
-        from booley.runtime import session_admission
+        if running is not None:
+            state = _headless_state(workspace, running=running)
+            _place(fake_docker, sr.session_container_name(workspace), state)
 
-        item = SimpleNamespace(container_id="editor-id", name="editor", running=True, vscode=True)
-        monkeypatch.setattr(
-            session_admission, "running_project_sandboxes", lambda *_args, **_kwargs: (item,)
-        )
-        monkeypatch.setattr(sr.idk, "container_exists", lambda _name: False)
-        monkeypatch.setattr(sr, "_relay_objects_exist", lambda _relay: False)
-        monkeypatch.setattr(
-            sr,
-            "_run",
-            lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 1, "", "denied"),
-        )
-
-        with pytest.raises(sr.SessionError, match="VS Code owns"):
-            sr.down(workspace)
-
-    def test_status_reports_pending_editor_start(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_admission
-
-        monkeypatch.setattr(session_admission, "has_pending_claim", lambda _root: True)
-
-        assert sr.status(workspace) == "start-pending"
-
-    def test_status_reports_claim_inspection_failure(
-        self, workspace: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from booley.runtime import session_admission
-
-        def fail(_root: Path) -> bool:
-            raise session_admission.AdmissionError("claim unavailable")
-
-        monkeypatch.setattr(session_admission, "has_pending_claim", fail)
-
-        with pytest.raises(sr.SessionError, match="claim unavailable"):
-            sr.status(workspace)
-
-    def test_status_reports_three_states(self, workspace: Path):
-        with patch.object(sr.idk, "container_exists", return_value=False):
-            assert sr.status(workspace) == "absent"
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=False),
-        ):
-            assert sr.status(workspace) == "stopped"
-        with (
-            patch.object(sr.idk, "container_exists", return_value=True),
-            patch.object(sr.idk, "container_running", return_value=True),
-        ):
-            assert sr.status(workspace) == "running"
+        assert sr.status(workspace) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -3334,114 +2680,52 @@ class TestSessionsOnStaleImage:
     OLD_ID = "sha256:bbb"
     IMAGE = "i2c-booley-sandbox"
 
-    def _patch_docker(
-        self,
-        monkeypatch,
-        *,
-        names: str,
-        container_ids: dict[str, str],
-        folders: dict[str, str] | None = None,
-        image_id: str | None = NEW_ID,
-    ):
-        folders = folders or {}
+    @pytest.fixture
+    def docker(self, fake_docker: FakeDocker) -> FakeDocker:
+        fake_docker.images[self.IMAGE] = {"Id": self.NEW_ID}
+        return fake_docker
 
-        def fake_run(argv, **_kw):
-            if argv[:3] == ["docker", "image", "inspect"]:
-                if image_id is None:
-                    return subprocess.CompletedProcess([], 1, "", "no such image")
-                return subprocess.CompletedProcess([], 0, f"{image_id}\n", "")
-            if argv[:2] == ["docker", "ps"]:
-                return subprocess.CompletedProcess([], 0, names, "")
-            if argv[:2] == ["docker", "inspect"]:
-                # `docker inspect --format {{.Image}} <name>` (image ID) vs
-                # `docker inspect <name> --format {{...local_folder}}` (label).
-                if argv[2] == "--format":
-                    return subprocess.CompletedProcess([], 0, container_ids.get(argv[4], ""), "")
-                return subprocess.CompletedProcess([], 0, folders.get(argv[2], ""), "")
-            return subprocess.CompletedProcess([], 1, "", "")
+    @staticmethod
+    def _running(image: str, folder: Path | None = None) -> dict:
+        labels = {"booley.role": "interactive"}
+        if folder is not None:
+            labels["devcontainer.local_folder"] = str(folder)
+        return {"Image": image, "State": {"Running": True}, "Config": {"Labels": labels}}
 
-        monkeypatch.setattr(sr, "_run", fake_run)
-        monkeypatch.setattr(sr.idk, "image_id", lambda _image: image_id)
+    @pytest.mark.parametrize(
+        ("container", "image", "stale"),
+        [
+            pytest.param("ours", OLD_ID, True, id="ours-on-old-image"),
+            # The rebuild was a no-op (all layers cached): nothing to restart for.
+            pytest.param("ours", NEW_ID, False, id="same-image-id"),
+            pytest.param("other", OLD_ID, False, id="another-container"),
+        ],
+    )
+    def test_reports_only_containers_on_a_superseded_image(
+        self, workspace: Path, docker: FakeDocker, container: str, image: str, stale: bool
+    ) -> None:
+        name = sr.session_container_name(workspace) if container == "ours" else "goofy_ellis"
+        _place(docker, name, self._running(image))
 
-    def test_our_session_on_the_old_image_is_reported(self, workspace: Path, monkeypatch):
+        assert sr.sessions_on_stale_image(workspace, self.IMAGE) == ([name] if stale else [])
+
+    @pytest.mark.parametrize("case", ["none-running", "unbuilt-image", "vanished-container"])
+    def test_silent_without_evidence(self, workspace: Path, docker: FakeDocker, case: str) -> None:
         ours = sr.session_container_name(workspace)
-        self._patch_docker(monkeypatch, names=f"{ours}\n", container_ids={ours: self.OLD_ID})
-        assert sr.sessions_on_stale_image(workspace, self.IMAGE) == [ours]
+        if case != "none-running":
+            _place(docker, ours, self._running(self.OLD_ID))
+        if case == "unbuilt-image":
+            docker.images = {}
+        if case == "vanished-container":  # gone between `docker ps` and the inspect
+            docker.answer("container inspect", ours, code=1, stderr="No such object")
 
-    def test_vscode_container_for_this_folder_is_reported(self, workspace: Path, monkeypatch):
-        self._patch_docker(
-            monkeypatch,
-            names="goofy_ellis\n",
-            container_ids={"goofy_ellis": self.OLD_ID},
-            folders={"goofy_ellis": str(workspace)},
-        )
-        assert sr.sessions_on_stale_image(workspace, self.IMAGE) == ["goofy_ellis"]
-
-    @pytest.mark.skipif(sys.platform != "linux", reason="needs a case-sensitive filesystem")
-    def test_vscode_container_for_case_variant_folder_is_ignored(
-        self, workspace: Path, monkeypatch
-    ):
-        # `<tmp>/I2C` differs from the workspace `<tmp>/i2c` only in case: on Linux
-        # that is another directory, so its editor container is not this workspace's.
-        self._patch_docker(
-            monkeypatch,
-            names="goofy_ellis\n",
-            container_ids={"goofy_ellis": self.OLD_ID},
-            folders={"goofy_ellis": str(workspace.parent / "I2C")},
-        )
-        assert sr.sessions_on_stale_image(workspace, self.IMAGE) == []
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges on Windows")
-    def test_vscode_container_for_symlinked_folder_is_reported(self, workspace: Path, monkeypatch):
-        # A label naming the workspace through a symlink is the same directory.
-        alias = workspace.parent / "alias"
-        alias.symlink_to(workspace, target_is_directory=True)
-        self._patch_docker(
-            monkeypatch,
-            names="goofy_ellis\n",
-            container_ids={"goofy_ellis": self.OLD_ID},
-            folders={"goofy_ellis": str(alias)},
-        )
-        assert sr.sessions_on_stale_image(workspace, self.IMAGE) == ["goofy_ellis"]
-
-    def test_same_image_id_is_silent(self, workspace: Path, monkeypatch):
-        # The rebuild was a no-op (all layers cached): the tag still resolves to
-        # the very image the container runs, so there is nothing to restart for.
-        ours = sr.session_container_name(workspace)
-        self._patch_docker(monkeypatch, names=f"{ours}\n", container_ids={ours: self.NEW_ID})
-        assert sr.sessions_on_stale_image(workspace, self.IMAGE) == []
-
-    def test_no_running_container_is_silent(self, workspace: Path, monkeypatch):
-        self._patch_docker(monkeypatch, names="", container_ids={})
-        assert sr.sessions_on_stale_image(workspace, self.IMAGE) == []
-
-    def test_container_for_another_workspace_is_ignored(self, workspace: Path, monkeypatch):
-        self._patch_docker(
-            monkeypatch,
-            names="other\n",
-            container_ids={"other": self.OLD_ID},
-            folders={"other": str(workspace.parent / "elsewhere")},
-        )
-        assert sr.sessions_on_stale_image(workspace, self.IMAGE) == []
-
-    def test_unbuilt_image_is_silent(self, workspace: Path, monkeypatch):
-        ours = sr.session_container_name(workspace)
-        self._patch_docker(
-            monkeypatch, names=f"{ours}\n", container_ids={ours: self.OLD_ID}, image_id=None
-        )
         assert sr.sessions_on_stale_image(workspace, self.IMAGE) == []
 
     def test_docker_failure_warns_and_reports_no_stale_sessions(
-        self, workspace: Path, monkeypatch, caplog
-    ):
-        # Every Docker seam (sr._run, the image-ID helper's _run_docker) sees a
-        # missing Docker: the probe stays advisory, but says why it is blind.
-        def no_docker(*_a, **_k):
-            raise FileNotFoundError("docker")
-
-        monkeypatch.setattr(sr, "_run", no_docker)
-        monkeypatch.setattr(sr.idk, "_run_docker", no_docker)
-        with caplog.at_level("WARNING", logger=sr.logger.name):
+        self, workspace: Path, docker: FakeDocker, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        # The probe stays advisory, but says why it is blind.
+        with docker.absent(), caplog.at_level("WARNING", logger=_session_ops.logger.name):
             assert sr.sessions_on_stale_image(workspace, self.IMAGE) == []
         warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
         assert len(warnings) == 1
@@ -3449,374 +2733,146 @@ class TestSessionsOnStaleImage:
         assert "cannot check running Sandboxes" in warnings[0]
         assert "docker" in warnings[0]
 
-    def test_failed_container_inspect_is_silent(self, workspace: Path, monkeypatch):
-        # Container vanished between `docker ps` and the inspect: no ID to
-        # compare, so say nothing rather than guess.
-        ours = sr.session_container_name(workspace)
-        self._patch_docker(monkeypatch, names=f"{ours}\n", container_ids={})
-        assert sr.sessions_on_stale_image(workspace, self.IMAGE) == []
+    def test_stale_headless_session_is_told_to_refresh(self, workspace: Path) -> None:
+        advice = sr.stale_image_advice(workspace)
+
+        assert "booley session refresh" in advice
+        assert "session down" not in advice
 
 
-class TestMangledArgWarning:
-    """B1 (host half): `booley` is a native Windows exe, so Git Bash/MSYS
-    rewrites POSIX argv on the way in — `-- ... --report-dir /tmp/rep` arrives
-    already mangled to `C:/Users/.../Temp/rep`. We forward the command to
-    `docker exec` verbatim (we cannot know which arguments are paths), but that
-    string denotes nothing in the Linux container, so say so."""
-
-    def test_windows_path_argument_warns(self, caplog):
-        cmd = [
-            "python3",
-            "-m",
-            "booley.flows.lint",
-            "--report-dir",
-            "C:/Users/andre/AppData/Local/Temp/rep-lint",
-        ]
-        sr._warn_on_mangled_args(cmd)
-        assert "Windows host paths" in caplog.text
-        assert "MSYS_NO_PATHCONV" in caplog.text
-
-    def test_equals_form_is_caught_too(self, caplog):
-        sr._warn_on_mangled_args([r"--report-dir=C:\Temp\rep"])
-        assert "Windows host paths" in caplog.text
-
-    def test_ordinary_container_command_is_silent(self, caplog):
-        sr._warn_on_mangled_args(
-            [
-                "python3",
-                "-m",
-                "booley.flows.lint",
-                "--target",
-                "lint",
-                "--report-dir",
-                "/tmp/rep-lint",
-            ],
-        )
-        assert caplog.text == ""
-
-    def test_enter_still_forwards_the_command_verbatim(self, workspace: Path):
-        # The warning is advisory: we must not rewrite the user's argv (only the
-        # caller knows which arguments are paths). Exec gets exactly what it got.
-        cmd = ["python3", "-c", "print(1)", "--out", "C:/Temp/x"]
-        with patch.object(sr, "run_project_command", return_value=0) as run:
-            assert sr.enter(workspace, cmd, tty=False) == 0
-        run.assert_called_once_with(workspace, cmd, tty=False, cwd=None)
-
-
-class _ParallelEnterProbe:
-    def __init__(self, command_env: dict[str, str]) -> None:
-        self.command_env = command_env
-        self.first_selecting = threading.Event()
-        self.release_first = threading.Event()
-        self.second_waiting = threading.Event()
-        self.execution_barrier = threading.Barrier(2)
-        self.select_guard = threading.Lock()
-        self.select_calls = 0
-
-    def select_runtime(self, _workspace: Path) -> tuple[str, dict[str, str]]:
-        with self.select_guard:
-            self.select_calls += 1
-            call = self.select_calls
-        if call == 1:
-            self.first_selecting.set()
-            assert self.release_first.wait(timeout=2)
-        return "runtime", self.command_env
-
-    def run_command(self, *_args, **_kwargs) -> SimpleNamespace:
-        self.execution_barrier.wait(timeout=2)
-        return SimpleNamespace(exit_code=0)
+def _running_headless(fake: FakeDocker, workspace: Path) -> None:
+    _place(fake, sr.session_container_name(workspace), _sandbox_state(workspace))
 
 
 class TestRunProjectCommand:
-    COMMAND_ENV: ClassVar[dict[str, str]] = {
-        "HTTP_PROXY": dc.PROXY_URL,
-        "HTTPS_PROXY": dc.PROXY_URL,
-        "http_proxy": dc.PROXY_URL,
-        "https_proxy": dc.PROXY_URL,
-        "NO_PROXY": "localhost,127.0.0.1",
-        "BOOLEY_MCP_MODE": "interactive",
-        "BOOLEY_DIR": "/booley-project",
-        "BOOLEY_AGENT_APP": "claude",
-    }
+    COMMAND: ClassVar[list[str]] = ["claude", "setup-token"]
 
     @staticmethod
-    def _request(workspace: Path):
-        return SimpleNamespace(
-            spec={
-                "image": "booley-sandbox",
-                "remoteEnv": {
-                    **TestRunProjectCommand.COMMAND_ENV,
-                    "CLAUDE_CODE_OAUTH_TOKEN": "${localEnv:CLAUDE_CODE_OAUTH_TOKEN}",
-                },
-            },
-            issuance=object(),
-            profile=None,
-            name=sr.session_container_name(workspace),
-            labels=(),
-            relay=None,
-        )
+    def _attachments(attached: SimpleNamespace) -> list[tuple[str, list[str], dict]]:
+        return [
+            (container, command, kwargs) for _, container, command, kwargs in attached.commands
+        ]
 
-    @staticmethod
-    def _vscode_state(workspace: Path) -> str:
-        return json.dumps([{"Config": {"Labels": {"devcontainer.local_folder": str(workspace)}}}])
+    def test_starts_headless_runtime_when_none_is_running(
+        self, workspace: Path, attached: SimpleNamespace
+    ) -> None:
+        name = sr.session_container_name(workspace)
+        attached.docker.after_run = _record(_sandbox_state(workspace))
 
-    def test_reuses_valid_running_vscode_runtime(self, workspace: Path):
-        request = self._request(workspace)
-        command = ["claude", "setup-token"]
-        with (
-            patch.object(sr, "_validate_up_request", return_value=request),
-            patch.object(
-                sr,
-                "resolve_running_sandbox",
-                return_value=SimpleNamespace(
-                    name="vscode-runtime", container_id="vscode-runtime", vscode=True
-                ),
-            ),
-            patch.object(sr, "container_matches_issuance", return_value=True),
-            patch.object(sr, "_run_up_transaction") as start,
-            patch("booley.runtime.lifecycle_lock.host_lifecycle_lock", return_value=nullcontext()),
-            patch("booley.runtime.runtime_attachment.run_command") as run,
-        ):
-            run.return_value = SimpleNamespace(exit_code=0)
-            assert sr.run_project_command(workspace, command, tty=True) == 0
+        assert sr.run_project_command(workspace, self.COMMAND, tty=False) == 0
 
-        start.assert_not_called()
-        run.assert_called_once_with(
-            workspace,
-            "vscode-runtime",
-            command,
-            tty=True,
-            env=self.COMMAND_ENV,
-            cwd=None,
-        )
+        assert [call[0] for call in attached.docker.calls if call[0] == "run"] == ["run"]
+        ((container, command, kwargs),) = self._attachments(attached)
+        assert (container, command, kwargs["tty"]) == (f"id-{name}", self.COMMAND, False)
 
-    def test_starts_headless_runtime_when_none_is_running(self, workspace: Path):
-        request = self._request(workspace)
-        command = ["claude", "setup-token"]
-        with (
-            patch.object(sr, "_validate_up_request", return_value=request),
-            patch.object(
-                sr,
-                "resolve_running_sandbox",
-                side_effect=[
-                    None,
-                    None,
-                    SimpleNamespace(name=request.name, container_id=request.name, vscode=False),
-                ],
-            ),
-            patch.object(sr, "container_matches_issuance", return_value=True),
-            patch.object(sr, "_run_up_transaction") as start,
-            patch.object(sr, "_warn_on_stale_session_containers"),
-            patch("booley.runtime.lifecycle_lock.host_lifecycle_lock", return_value=nullcontext()),
-            patch("booley.runtime.runtime_attachment.run_command") as run,
-        ):
-            run.return_value = SimpleNamespace(exit_code=0)
-            assert sr.run_project_command(workspace, command, tty=False) == 0
+    def test_recovers_interrupted_invalidation_before_selecting_runtime(
+        self, workspace: Path, attached: SimpleNamespace
+    ) -> None:
+        issuance_invalidation.prepare(str(workspace.resolve()))
 
-        start.assert_called_once_with(
-            workspace,
-            request,
-            rebuild=False,
-            expected_image_id=None,
-        )
-        run.assert_called_once_with(
-            workspace,
-            request.name,
-            command,
-            tty=False,
-            env=self.COMMAND_ENV,
-            cwd=None,
-        )
+        with pytest.raises(sr.SessionError, match="recovered interrupted Sandbox host state"):
+            sr.run_project_command(workspace, self.COMMAND)
 
-    def test_ignores_running_runtime_for_another_project(self, workspace: Path):
-        request = self._request(workspace)
-        with (
-            patch.object(sr, "_validate_up_request", return_value=request),
-            patch.object(
-                sr,
-                "resolve_running_sandbox",
-                return_value=SimpleNamespace(
-                    name="vscode-runtime", container_id="vscode-runtime", vscode=True
-                ),
-            ),
-            patch.object(sr, "container_matches_issuance", return_value=True),
-            patch.object(sr, "_run_up_transaction") as start,
-            patch("booley.runtime.lifecycle_lock.host_lifecycle_lock", return_value=nullcontext()),
-            patch("booley.runtime.runtime_attachment.run_command") as run,
-        ):
-            run.return_value = SimpleNamespace(exit_code=0)
-            assert sr.run_project_command(workspace, ["claude", "setup-token"]) == 0
-
-        start.assert_not_called()
-        run.assert_called_once()
-        assert run.call_args.args[1] == "vscode-runtime"
-
-    def test_recovers_interrupted_refresh_before_selecting_runtime(self, workspace: Path):
-        select = Mock()
-        with (
-            patch.object(
-                sr,
-                "_recover_before_lifecycle",
-                side_effect=sr.SessionError("recovered interrupted refresh"),
-            ) as recover,
-            patch.object(sr, "_select_or_start_project_runtime", select),
-            patch("booley.runtime.lifecycle_lock.host_lifecycle_lock", return_value=nullcontext()),
-            pytest.raises(sr.SessionError, match="recovered interrupted refresh"),
-        ):
-            sr.run_project_command(workspace, ["claude", "setup-token"])
-
-        recover.assert_called_once_with(workspace, None)
-        select.assert_not_called()
+        assert attached.commands == []
+        assert not any(call[0] == "run" for call in attached.docker.calls)
 
     def test_parallel_enters_wait_then_execute_concurrently(
-        self,
-        workspace: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, workspace: Path, started: FakeDocker, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from booley.runtime import lifecycle_lock
+        from booley.runtime.session import session_admission
 
-        probe = _ParallelEnterProbe(self.COMMAND_ENV)
-
+        first_selecting, second_waiting = threading.Event(), threading.Event()
+        execution_barrier = threading.Barrier(2)
         real_wait = lifecycle_lock.wait_for_file_lock
 
         def observed_wait(handle, *, timeout_s, on_wait=None) -> None:
-            if probe.first_selecting.is_set():
-                probe.second_waiting.set()
+            if first_selecting.is_set():
+                second_waiting.set()
             real_wait(handle, timeout_s=timeout_s, on_wait=on_wait)
 
         monkeypatch.setattr(lifecycle_lock, "wait_for_file_lock", observed_wait)
-        monkeypatch.setattr(sr, "_recover_before_lifecycle", lambda *_args: None)
-        monkeypatch.setattr(sr, "_select_or_start_project_runtime", probe.select_runtime)
         monkeypatch.setattr(
-            "booley.runtime.runtime_attachment.run_command",
-            probe.run_command,
+            session_admission, "running_project_sandboxes", real_running_project_sandboxes
         )
+        commands = attach_commands(
+            monkeypatch, before=lambda: execution_barrier.wait(timeout=hang_guard_s())
+        )
+        _running_headless(started, workspace)
+        # Holds the first `enter` inside its Docker calls, under the lifecycle lock.
+        started.pause_after("ps")
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             first = executor.submit(sr.enter, workspace, ["bwave", "first"], tty=False)
-            assert probe.first_selecting.wait(timeout=2)
+            started.wait_until_paused()
+            first_selecting.set()
             second = executor.submit(sr.enter, workspace, ["bwave", "second"], tty=False)
-            assert probe.second_waiting.wait(timeout=2)
+            assert second_waiting.wait(timeout=hang_guard_s())
             assert not second.done()
-            probe.release_first.set()
-            assert first.result(timeout=5) == 0
-            assert second.result(timeout=5) == 0
+            started.resume()
+            assert first.result(timeout=hang_guard_s()) == 0
+            assert second.result(timeout=hang_guard_s()) == 0
 
-        assert probe.select_calls == 2
+        assert sorted(command[-1] for _, _, command, _ in commands) == ["first", "second"]
 
-    def test_stale_running_runtime_blocks_headless_creation(self, workspace: Path):
-        request = self._request(workspace)
-        with (
-            patch.object(sr, "_validate_up_request", return_value=request),
-            patch.object(
-                sr,
-                "resolve_running_sandbox",
-                return_value=SimpleNamespace(
-                    name="stale-runtime", container_id="stale-runtime", vscode=True
-                ),
-            ),
-            patch.object(sr, "container_matches_issuance", return_value=False),
-            patch.object(sr, "_run_up_transaction") as start,
-            patch("booley.runtime.lifecycle_lock.host_lifecycle_lock", return_value=nullcontext()),
-            pytest.raises(sr.SessionError, match="does not match the current host issuance"),
-        ):
-            sr.run_project_command(workspace, ["claude", "setup-token"])
+    def test_stale_running_runtime_blocks_headless_creation(
+        self, workspace: Path, attached: SimpleNamespace
+    ) -> None:
+        stale = _sandbox_state(workspace)
+        stale["Image"] = _OLD_IMAGE
+        _place(attached.docker, sr.session_container_name(workspace), stale)
 
-        start.assert_not_called()
+        with pytest.raises(sr.SessionError, match="does not match the current host issuance"):
+            sr.run_project_command(workspace, self.COMMAND)
 
-    def test_multiple_running_runtimes_are_refused(self, workspace: Path):
-        request = self._request(workspace)
-        with (
-            patch.object(sr, "_validate_up_request", return_value=request),
-            patch.object(
-                sr,
-                "resolve_running_sandbox",
-                side_effect=sr.SessionError("multiple running Sandboxes"),
-            ),
-            patch.object(sr, "container_matches_issuance", return_value=True),
-            patch.object(sr, "_run_up_transaction") as start,
-            patch("booley.runtime.lifecycle_lock.host_lifecycle_lock", return_value=nullcontext()),
-            pytest.raises(sr.SessionError, match="multiple running Sandboxes"),
-        ):
-            sr.run_project_command(workspace, ["claude", "setup-token"])
+        assert not any(call[0] == "run" for call in attached.docker.calls)
 
-        start.assert_not_called()
+    def test_multiple_running_runtimes_are_refused(
+        self, workspace: Path, attached: SimpleNamespace
+    ) -> None:
+        _running_headless(attached.docker, workspace)
+        _place(attached.docker, "other", _sandbox_state(workspace, name="other"))
 
-    def test_attachment_failure_is_reported_as_session_error(self, workspace: Path):
-        with (
-            patch.object(
-                sr,
-                "_select_or_start_project_runtime",
-                return_value=("runtime", self.COMMAND_ENV),
-            ),
-            patch.object(sr, "_recover_before_lifecycle"),
-            patch("booley.runtime.lifecycle_lock.host_lifecycle_lock", return_value=nullcontext()),
-            patch(
-                "booley.runtime.runtime_attachment.run_command",
-                side_effect=OSError("docker disappeared"),
-            ),
-            pytest.raises(sr.SessionError, match=r"could not attach.*docker disappeared"),
-        ):
-            sr.run_project_command(workspace, ["claude", "setup-token"])
+        with pytest.raises(sr.SessionError, match="multiple running Sandboxes"):
+            sr.run_project_command(workspace, self.COMMAND)
 
+        assert not any(call[0] == "run" for call in attached.docker.calls)
 
-class TestEnterAlwaysSetsTERM:
-    """F-43a: every agent-driven exec answered "TERM environment variable not set."
+    def test_attachment_failure_is_reported_as_session_error(
+        self, workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _running_headless(attached.docker, workspace)
+        attach_commands(monkeypatch, error=OSError("docker disappeared"))
 
-    `docker exec -t` is what sets TERM, and `_enter` only allocates a tty when
-    both streams are ttys — which no agent-driven caller is. So the shell in
-    the container ran with no TERM at all and said so on every command.
+        with pytest.raises(sr.SessionError, match=r"could not attach.*docker disappeared"):
+            sr.run_project_command(workspace, self.COMMAND)
 
-    Only the non-tty branch had the bug, and only it gets a value: docker's own
-    `-t` TERM=xterm resolves in the image, whereas a forwarded host TERM
-    (xterm-kitty, alacritty, xterm-ghostty) has no terminfo entry there and
-    would break clear/tput/less/vim for those users.
-    """
+    @pytest.mark.parametrize(
+        ("command", "warns"),
+        [
+            pytest.param(["python3", "-m", "x", "--report-dir", "C:/Temp/rep"], True, id="path"),
+            pytest.param(["--report-dir=C:\\Temp\\rep"], True, id="equals-form"),
+            pytest.param(["python3", "--report-dir", "/tmp/rep-lint"], False, id="container-path"),
+        ],
+    )
+    def test_mangled_arguments_warn_and_pass_verbatim(
+        self,
+        workspace: Path,
+        attached: SimpleNamespace,
+        caplog: pytest.LogCaptureFixture,
+        command: list[str],
+        warns: bool,
+    ) -> None:
+        _running_headless(attached.docker, workspace)
 
-    def _argv(self, workspace: Path, *, tty: bool, term_env: str | None) -> list[str]:
-        env = {} if term_env is None else {"TERM": term_env}
-        with (
-            patch.object(
-                sr,
-                "_select_or_start_project_runtime",
-                return_value=("booley-session-x", {}),
-            ),
-            patch.object(sr, "_recover_before_lifecycle"),
-            patch("booley.runtime.lifecycle_lock.host_lifecycle_lock", return_value=nullcontext()),
-            patch("booley.runtime.runtime_attachment.run_command") as run,
-            patch.dict(sr.os.environ, env, clear=(term_env is None)),
-        ):
-            run.return_value = SimpleNamespace(exit_code=0)
-            sr.enter(workspace, ["echo", "hi"], tty=tty)
-        command = run.call_args.args[2]
-        return sr.exec_argv("booley-session-x", command, tty=run.call_args.kwargs["tty"])
+        assert sr.enter(workspace, command, tty=False) == 0
 
-    def test_non_tty_run_gets_a_dumb_term(self, workspace: Path):
-        argv = self._argv(workspace, tty=False, term_env="xterm-256color")
-        assert "-t" not in argv
-        assert argv[argv.index("-e") + 1] == "TERM=dumb"
-
-    def test_tty_run_leaves_term_to_docker(self, workspace: Path):
-        # `docker exec -t` sets TERM=xterm itself, and the image has terminfo
-        # for it. We must not override that.
-        argv = self._argv(workspace, tty=True, term_env="xterm-256color")
-        assert "-t" in argv
-        assert "-e" not in argv
-
-    def test_tty_run_never_forwards_an_exotic_host_term(self, workspace: Path):
-        # ubuntu:24.04 ships no ncurses-term: xterm-kitty has no terminfo entry,
-        # so forwarding it would break every curses program in the container.
-        argv = self._argv(workspace, tty=True, term_env="xterm-kitty")
-        assert not any("kitty" in a for a in argv)
-
-    def test_tty_run_without_a_host_term_still_adds_nothing(self, workspace: Path):
-        argv = self._argv(workspace, tty=True, term_env=None)
-        assert "-e" not in argv
-
-    def test_the_command_still_comes_last(self, workspace: Path):
-        argv = self._argv(workspace, tty=False, term_env="vt100")
-        assert argv[-2:] == ["echo", "hi"]
-        assert "booley-session-x" in argv
+        # The warning is advisory: only the caller knows which arguments are paths.
+        assert [attached_command for _, attached_command, _ in self._attachments(attached)] == [
+            command
+        ]
+        assert ("Windows host paths" in caplog.text) is warns
+        assert ("MSYS_NO_PATHCONV" in caplog.text) is warns
 
 
 class TestSessionRefresh:
@@ -3825,47 +2881,42 @@ class TestSessionRefresh:
 
         from booley.harness import booley
 
+        # Pins source structure, which #4359 owns; the public CLI cannot reach a line count.
         assert len(inspect.getsourcelines(booley._cmd_session)[0]) <= 50
 
-    def test_parser_exposes_refresh_subcommand(self):
-        from booley.harness.booley import _build_parser
-
-        args = _build_parser().parse_args(["session", "refresh"])
-        assert args.command == "session"
-        assert args.session_command == "refresh"
+    @pytest.fixture
+    def cli_project(
+        self,
+        workspace: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        fake_docker: FakeDocker,
+    ) -> FakeDocker:
+        """A Project under isolated host state, and the Docker fake its commands reach."""
+        (workspace / ".booley").mkdir()
+        monkeypatch.delenv("BOOLEY_DIR", raising=False)
+        isolate_session_cli(monkeypatch, tmp_path)
+        # The Doctor-due check reads host health state that no session command can set up.
+        monkeypatch.setattr(health, "due_reason", lambda _root: None)
+        return fake_docker
 
     @pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
-    @pytest.mark.parametrize(
-        "command",
-        ["up", "enter", "down", "status", "validate", "prepare", "refresh"],
-    )
+    @pytest.mark.parametrize("command", ["up", "enter", "down", "status", "validate", "refresh"])
     def test_public_session_commands_report_unsafe_private_store(
         self,
         command: str,
         workspace: Path,
         tmp_path: Path,
+        cli_project: FakeDocker,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from booley.harness import booley
-        from booley.harness.booley import _build_parser
-        from booley.runtime import session_refresh
-
         issuance_invalidation.prepare(str(workspace.resolve()))
         issuance_invalidation.cancel(str(workspace.resolve()))
-        booley_config = tmp_path / "xdg" / "booley"
+        booley_config = tmp_path / "xdg-config" / "booley"
         booley_config.chmod(0o755)
-        monkeypatch.setattr(booley, "_report_upgrade_before_session", lambda _root: None)
-        monkeypatch.setattr(health, "due_reason", lambda _root: None)
-        monkeypatch.setattr(session_refresh, "has_pending_refresh", lambda _root: False)
-        monkeypatch.setattr(
-            sr,
-            "_run",
-            lambda *_a, **_kw: pytest.fail("unsafe recovery must precede Docker mutation"),
-        )
-        args = _build_parser().parse_args(["session", command])
 
-        assert booley._cmd_session(args, workspace) == 2
+        assert run_cli(monkeypatch, ["-C", str(workspace), "session", command]) == 2
 
         captured = capsys.readouterr()
         assert str(booley_config) in captured.err
@@ -3873,283 +2924,129 @@ class TestSessionRefresh:
         assert f"chmod 700 {booley_config}" in captured.err
         assert "Traceback" not in captured.out
         assert "Traceback" not in captured.err
+        assert cli_project.calls == []  # unsafe recovery must precede Docker mutation
 
-    def test_refresh_configures_progress_before_reconciling_image(self, tmp_path: Path):
-        from booley.harness import booley, session_refresh
-        from booley.harness.booley import _build_parser
-
-        args = _build_parser().parse_args(["session", "refresh"])
-        from booley.runtime.session_refresh import RefreshImage, RefreshResult
+    def test_refresh_configures_progress_before_reconciling_image(
+        self, workspace: Path, cli_project: FakeDocker, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from booley.harness import session_refresh
+        from booley.harness.setup import common as setup_common
+        from booley.runtime.session.session_refresh import RefreshResult
 
         result = RefreshResult(
-            RefreshImage("booley-sandbox", "sha256:fresh"), "replaced", "old", "new"
+            RefreshImage("sha256:fresh", None, None, False), "replaced", "old", "new"
         )
         events: list[str] = []
-        with (
-            patch.object(
-                booley,
-                "configure_progress_output",
-                side_effect=lambda: events.append("configure"),
-                create=True,
-            ),
-            patch.object(
-                session_refresh,
-                "refresh",
-                side_effect=lambda *_args, **_kwargs: events.append("reconcile") or result,
-            ),
-            patch.object(booley, "_report_session_health"),
-            patch.object(health, "due_reason", return_value=None),
-        ):
-            assert booley._session_refresh(args, tmp_path) == 0
+        # Only call order is pinned: the real refresh needs a Docker image rebuild, and the
+        # progress configuration has no public effect to observe before it runs.
+        monkeypatch.setattr(
+            setup_common, "configure_progress_output", lambda: events.append("configure")
+        )
+        monkeypatch.setattr(
+            session_refresh,
+            "refresh",
+            lambda *_args, **_kwargs: events.append("reconcile") or result,
+        )
+
+        assert run_cli(monkeypatch, ["-C", str(workspace), "session", "refresh"]) == 0
 
         assert events == ["configure", "reconcile"]
 
-    def test_small_session_handlers_delegate_and_report(
-        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    def test_enter_strips_the_separator_and_allocates_a_tty_for_two_terminals(
+        self, workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.harness import booley
+        isolate_session_cli(monkeypatch, workspace.parent)
+        # The Doctor-due check reads host health state that no session command can set up.
+        monkeypatch.setattr(health, "due_reason", lambda _root: None)
+        monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+        monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+        _running_headless(attached.docker, workspace)
 
-        with (
-            patch.object(sr, "enter", return_value=7) as enter,
-            patch.object(booley.sys.stdin, "isatty", return_value=True),
-            patch.object(booley.sys.stdout, "isatty", return_value=True),
-        ):
-            assert (
-                booley._session_enter(SimpleNamespace(exec_cmd=["--", "echo", "ready"]), tmp_path)
-                == 7
-            )
-        enter.assert_called_once_with(tmp_path, ["echo", "ready"], tty=True, cwd=None)
+        argv = ["-C", str(workspace), "session", "enter", "--", "echo", "ready"]
+        assert run_cli(monkeypatch, argv) == 0
 
-        with patch.object(sr, "down", return_value=sr.DownResult()):
-            assert booley._session_down(SimpleNamespace(), tmp_path) == 0
+        ((_, command, kwargs),) = TestRunProjectCommand._attachments(attached)
+        assert command == ["echo", "ready"]
+        assert kwargs["tty"] is True
 
-        assert capsys.readouterr().out.splitlines() == ["no Sandbox container for this Project"]
-
-    def test_refresh_refuses_active_vscode_before_reconciling_image(self, tmp_path: Path):
-        from booley.harness import booley, session_refresh
-        from booley.harness.booley import _build_parser
-
-        args = _build_parser().parse_args(["session", "refresh"])
-        with (
-            patch.object(
-                session_refresh,
-                "refresh",
-                side_effect=sr.SessionError("VS Code owns Sandbox 'vscode-owned'"),
-            ) as refresh,
-        ):
-            assert booley._cmd_session(args, tmp_path) == 2
-
-        refresh.assert_called_once_with(tmp_path, verbose=False)
-
-    def test_spec_snapshot_restores_issuance_and_keeper(self, tmp_path: Path, monkeypatch):
-        from booley.harness import init_cmd
-        from booley.runtime import session_issuance as runtime_spec
-
-        spec_path = dc.devcontainer_path(tmp_path)
-        spec_path.parent.mkdir(parents=True)
-        old_id = "sha256:" + "a" * 64
-        old_spec = json.dumps({"image": old_id}).encode()
-        spec_path.write_bytes(old_spec)
-        stamp_path = tmp_path / "host-stamp.json"
-        stamp_path.write_bytes(b"old stamp\n")
-        monkeypatch.setattr(runtime_spec, "stamp_path", lambda _root: stamp_path)
-        calls: list[list[str]] = []
-        monkeypatch.setattr(
-            init_cmd.subprocess,
-            "run",
-            lambda argv, **_kwargs: (
-                calls.append(argv) or subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+    @pytest.mark.parametrize(
+        ("expected", "output", "failure"),
+        [
+            pytest.param(
+                {"source": "wheel-source", "sha256": "b" * 64},
+                {"source": "wheel-source", "sha256": "b" * 64},
+                None,
+                id="exact-identity",
             ),
-        )
-
-        snapshot = session_spec.capture_session_spec(tmp_path)
-        spec_path.write_text('{"image": "sha256:new"}', encoding="utf-8")
-        stamp_path.write_text("new stamp\n", encoding="utf-8")
-        session_spec.restore_session_spec(tmp_path, snapshot)
-
-        assert spec_path.read_bytes() == old_spec
-        assert stamp_path.read_bytes() == b"old stamp\n"
-        assert calls == [["docker", "tag", old_id, runtime_spec.keeper_image(tmp_path)]]
-
-    def test_keeper_failure_still_restores_spec_and_stamp(self, tmp_path: Path, monkeypatch):
-        from booley.harness import init_cmd
-        from booley.runtime import session_issuance as runtime_spec
-
-        spec_path = dc.devcontainer_path(tmp_path)
-        spec_path.parent.mkdir(parents=True)
-        old_id = "sha256:" + "a" * 64
-        old_spec = json.dumps({"image": old_id}).encode()
-        spec_path.write_bytes(old_spec)
-        stamp_path = tmp_path / "host-stamp.json"
-        stamp_path.write_bytes(b"old stamp\n")
-        monkeypatch.setattr(runtime_spec, "stamp_path", lambda _root: stamp_path)
-        monkeypatch.setattr(
-            init_cmd.subprocess,
-            "run",
-            lambda argv, **_kwargs: subprocess.CompletedProcess(
-                argv, 1, stdout="", stderr="tag failed"
+            pytest.param({}, None, None, id="no-expectations"),
+            pytest.param({"source": "wheel-source"}, "not-json", "wheel identity", id="malformed"),
+            pytest.param(
+                {"source": "wheel-source", "sha256": "b" * 64},
+                {"source": "other-source", "sha256": "b" * 64},
+                "source_fingerprint wheel-source -> other-source",
+                id="other-source",
             ),
-        )
-        snapshot = session_spec.capture_session_spec(tmp_path)
-        spec_path.write_text('{"image": "sha256:new"}', encoding="utf-8")
-        stamp_path.write_text("new stamp\n", encoding="utf-8")
-
-        with pytest.raises(RuntimeError, match="Sandbox Image keeper: tag failed"):
-            session_spec.restore_session_spec(tmp_path, snapshot)
-
-        assert spec_path.read_bytes() == old_spec
-        assert stamp_path.read_bytes() == b"old stamp\n"
-
-    def test_keeper_process_error_still_restores_snapshot_files(self, tmp_path: Path, monkeypatch):
-        from booley.harness import init_cmd
-
-        spec_path = tmp_path / "devcontainer.json"
-        stamp_path = tmp_path / "stamp.json"
-        snapshot = session_spec.SessionSpecSnapshot(
-            spec_path,
-            b"old spec",
-            0o644,
-            stamp_path,
-            b"old stamp",
-            0o600,
-            "sha256:old",
-        )
-
-        def missing_docker(*_args, **_kwargs):
-            raise OSError("docker missing")
-
-        monkeypatch.setattr(init_cmd.subprocess, "run", missing_docker)
-
-        with pytest.raises(RuntimeError, match="Sandbox Image keeper: docker missing"):
-            session_spec.restore_session_spec(tmp_path, snapshot)
-
-        assert spec_path.read_bytes() == b"old spec"
-        assert stamp_path.read_bytes() == b"old stamp"
-
-    def test_snapshot_file_failures_are_aggregated(self, tmp_path: Path, monkeypatch):
-
-        snapshot = session_spec.SessionSpecSnapshot(
-            tmp_path / "devcontainer.json",
-            b"old spec",
-            0o644,
-            tmp_path / "stamp.json",
-            b"old stamp",
-            0o600,
-            None,
-        )
-        restore = Mock(side_effect=[OSError("spec busy"), None])
-        monkeypatch.setattr(session_spec, "_restore_snapshot_file", restore)
-
-        with pytest.raises(RuntimeError, match="Session spec: spec busy"):
-            session_spec.restore_session_spec(tmp_path, snapshot)
-
-        assert restore.call_count == 2
-
-    def test_runtime_probe_verifies_exact_wheel_identity(self, tmp_path: Path):
-        image_id = "sha256:" + "a" * 64
-        identity = json.dumps(
-            {
-                "source": "wheel-source",
-                "sha256": "b" * 64,
-                "package_version": "0.2.6",
-                "module_version": "0.2.6",
-            }
-        )
-        with (
-            patch.object(sr, "_docker_stdout", return_value=image_id),
-            patch.object(
-                sr,
-                "_run",
-                return_value=subprocess.CompletedProcess([], 0, identity, ""),
-            ) as run,
-        ):
-            sr.verify_refreshed_session(
-                tmp_path,
-                image_id,
-                expected_wheel_source_fingerprint="wheel-source",
-                expected_wheel_sha256="b" * 64,
-            )
-
-        assert run.call_count == 1
-        argv = run.call_args.args[0]
-        assert argv[:3] == ["docker", "exec", sr.session_container_name(tmp_path)]
-        assert argv[3:6] == ["python3", "-I", "-c"]
-
-    def test_runtime_probe_skips_optional_identity_checks_when_unrequested(
-        self, tmp_path: Path
+        ],
+    )
+    def test_verify_refreshed_session(
+        self,
+        workspace: Path,
+        fake_docker: FakeDocker,
+        expected: dict[str, str],
+        output: dict[str, str] | str | None,
+        failure: str | None,
     ) -> None:
         image_id = "sha256:" + "a" * 64
-        with (
-            patch.object(sr, "_docker_stdout", return_value=image_id),
-            patch.object(sr, "_run") as run,
-        ):
-            sr.verify_refreshed_session(tmp_path, image_id)
-        run.assert_not_called()
-
-    def test_runtime_probe_rejects_malformed_wheel_identity(self, tmp_path: Path):
-        image_id = "sha256:" + "a" * 64
-        with (
-            patch.object(sr, "_docker_stdout", return_value=image_id),
-            patch.object(
-                sr,
-                "_run",
-                return_value=subprocess.CompletedProcess([], 0, "not-json", "probe failed"),
-            ),
-            pytest.raises(sr.SessionError, match="wheel identity"),
-        ):
-            sr.verify_refreshed_session(
-                tmp_path,
-                image_id,
-                expected_wheel_source_fingerprint="wheel-source",
+        name = sr.session_container_name(workspace)
+        fake_docker.containers[name] = image_id
+        stdout = (
+            output
+            if isinstance(output, str)
+            else json.dumps(
+                {**(output or {}), "package_version": "0.2.6", "module_version": "0.2.6"}
             )
-
-    def test_runtime_probe_rejects_wheel_identity_mismatch(self, tmp_path: Path):
-        image_id = "sha256:" + "a" * 64
-        identity = json.dumps(
-            {
-                "source": "other-source",
-                "sha256": "b" * 64,
-                "package_version": "0.2.6",
-                "module_version": "0.2.6",
-            }
         )
-        with (
-            patch.object(sr, "_docker_stdout", return_value=image_id),
-            patch.object(
-                sr,
-                "_run",
-                return_value=subprocess.CompletedProcess([], 0, identity, ""),
-            ),
-            pytest.raises(sr.SessionError, match="wheel identity") as caught,
-        ):
+        fake_docker.answer("exec", name, "python3 -I -c", stdout=stdout, stderr="probe failed")
+
+        def verify() -> None:
             sr.verify_refreshed_session(
-                tmp_path,
+                workspace,
                 image_id,
-                expected_wheel_source_fingerprint="wheel-source",
-                expected_wheel_sha256="b" * 64,
+                expected_wheel_source_fingerprint=expected.get("source"),
+                expected_wheel_sha256=expected.get("sha256"),
             )
 
-        assert "source_fingerprint wheel-source -> other-source" in str(caught.value)
-        assert "wheel_sha256" not in str(caught.value)
+        if failure is None:
+            verify()
+        else:
+            with pytest.raises(sr.SessionError, match="wheel identity") as caught:
+                verify()
+            assert failure in str(caught.value)
+            assert "wheel_sha256" not in str(caught.value)
+
+        probes = [call for call in fake_docker.calls if call[0] == "exec"]
+        if expected:
+            assert [call[:2] for call in probes] == [["exec", name]]
+            assert probes[0][2:5] == ["python3", "-I", "-c"]
+        else:
+            assert probes == []
 
     def test_down_up_never_announces_persisted_stale_doctor_findings(
         self,
-        tmp_path: Path,
+        workspace: Path,
+        cli_project: FakeDocker,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        from booley.harness import booley
-        from booley.harness import doctor as doctor_module
-        from booley.harness.booley import _build_parser
+        from booley.harness import doctor_deep
 
+        down = ["-C", str(workspace), "session", "down"]
         monkeypatch.setattr(sr, "down", lambda _root, **_kwargs: sr.DownResult(headless=True))
-        monkeypatch.setattr(sr, "session_container_name", lambda _root: "session")
-        down_args = _build_parser().parse_args(["session", "down"])
-        assert booley._cmd_session(down_args, tmp_path) == 0
+        assert run_cli(monkeypatch, down) == 0
         capsys.readouterr()
 
         monkeypatch.setattr(
-            sr, "ensure", lambda *_args, **_kwargs: sr.EnsureResult("session", False, True)
+            sr, "ensure", lambda *_args, **_kwargs: sr.EnsureResult("session", True)
         )
         monkeypatch.setattr(health, "due_reason", lambda _root: "Doctor inputs changed")
         monkeypatch.setattr(
@@ -4159,145 +3056,62 @@ class TestSessionRefresh:
         )
         # The deep status would probe the Sandbox through Docker.
         monkeypatch.setattr(
-            doctor_module,
+            doctor_deep,
             "observe_deep_status",
             lambda *_args, **_kwargs: SimpleNamespace(render=lambda: "deep status"),
         )
-        up_args = _build_parser().parse_args(["session", "up"])
 
-        assert booley._cmd_session(up_args, tmp_path) == 0
+        assert run_cli(monkeypatch, ["-C", str(workspace), "session", "up"]) == 0
+
         output = capsys.readouterr()
         assert "Automatic Doctor is running" in output.err
         assert "Doctor inputs changed" in output.err
         assert "Sandbox ready: session" in output.out
 
 
-@pytest.mark.parametrize(
-    "capable,duplicate,expected", [(True, False, True), (True, True, False), (False, False, False)]
-)
-def test_canonical_pin_checks_immutable_image_and_rejects_alias_mask(
-    tmp_path, monkeypatch, capable, duplicate, expected
-):
-    import json
-
-    from booley.runtime import project_image
-
-    workspace = tmp_path / "project"
-    workspace.mkdir()
-    source = workspace / ".booley"
-    mounts = [{"Destination": "/work/.booley", "Source": str(source), "Type": "bind", "RW": True}]
-    if duplicate:
-        mounts.append(
-            {
-                "Destination": "/booley-project/secrets",
-                "Source": str(source),
-                "Type": "bind",
-                "RW": True,
-            }
-        )
-    raw = json.dumps([{"Mounts": mounts}])
-    image_id = "sha256:" + "a" * 64
-    inspected = []
-    monkeypatch.setattr(
-        project_image,
-        "project_data_alias_capable",
-        lambda image: inspected.append(image) or capable,
+def _container_matches_swap(fake, tmp_path, monkeypatch, memory_swap, swap_limit="{}"):
+    spec = sandbox_spec.SandboxSpec(
+        image="sha256:test",
+        memory="8g",
+        memory_swap="10g",
+        bind_mounts=(sandbox_spec.BindMount(str(tmp_path), "/work"),),
     )
-    assert (
-        sr._project_data_mount_root_is_pinned(
-            raw, workspace, source, layout="canonical-alias", image_id=image_id
-        )
-        is expected
-    )
-    assert inspected == [image_id]
-
-
-@pytest.mark.parametrize("vscode", [False, True])
-@pytest.mark.parametrize("drift", [None, "missing", "changed", "pre-image-identity"])
-def test_container_resume_requires_issued_git_environment(tmp_path, monkeypatch, vscode, drift):
-    spec = build_spec(dc.APP_NONE, image="sha256:test")
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda image: image)
-    runtime_spec.pin_image(spec)
-    labels = {"devcontainer.local_folder": str(tmp_path)} if vscode else {}
-    sections = (spec["containerEnv"],) if vscode else (spec["containerEnv"], spec["remoteEnv"])
-    environment = {key: value for section in sections for key, value in section.items()}
-    if drift == "missing":
-        environment.pop("GIT_CONFIG_VALUE_0")
-    elif drift == "changed":
-        environment["GIT_CONFIG_VALUE_0"] = "Human"
-    elif drift == "pre-image-identity":
-        environment.pop("BOOLEY_SANDBOX_IMAGE_ID", None)
-    state = {
-        "Image": "sha256:test",
-        "Config": {
-            "Image": "sha256:test",
-            "User": "agent",
-            "WorkingDir": "/work",
-            "Env": [f"{key}={value}" for key, value in environment.items()],
-        },
-        "HostConfig": {"Memory": 0},
-        "NetworkSettings": {
-            "Networks": {network: {} for network in sr._flag_values(spec["runArgs"], "--network")}
-        },
-    }
+    state = _issued_container(build_spec(dc.APP_NONE, image="sha256:test"), tmp_path)
+    state["Config"]["Env"] = []
+    state["Config"]["Labels"] = {}
+    state["HostConfig"] |= {"Memory": 8 * 1024**3, "MemorySwap": memory_swap}
+    state["Mounts"] = [
+        {"Type": "bind", "Source": str(tmp_path), "Destination": "/work", "RW": True}
+    ]
     monkeypatch.setattr(runtime_spec, "labels", lambda _stamp: ())
-    monkeypatch.setattr(sr, "_session_hardening_matches", lambda *_args: True)
-    monkeypatch.setattr(sr, "_mounts_match_spec", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(
-        sr,
-        "_docker_stdout",
-        lambda argv: json.dumps(labels) if "--format" in argv else json.dumps([state]),
+    _place(fake, "test", state)
+    fake.answer("info", stdout=swap_limit)
+    return sr.container_matches_issuance(
+        "test", SimpleNamespace(image_id="sha256:test"), spec=spec
     )
-    assert sr.container_matches_issuance(
-        "test", SimpleNamespace(image_id="sha256:test"), spec=spec, workspace=tmp_path
-    ) is (drift is None)
 
 
-@pytest.mark.parametrize(
-    "network_constant, matches",
-    [
-        pytest.param("UNPROXIED_NETWORK", True, id="unproxied-on-routed-network"),
-        pytest.param("EGRESS_NETWORK", False, id="unproxied-on-egress-network"),
-    ],
-)
-def test_container_resume_matches_issued_egress_topology(
-    tmp_path, monkeypatch, network_constant, matches
+def test_container_swap_limit_must_match_spec(fake_docker, tmp_path, monkeypatch):
+    """Docker's default of twice the memory and ``-1`` do not match the issued limit."""
+    matches = functools.partial(_container_matches_swap, fake_docker, tmp_path, monkeypatch)
+    assert matches(10 * 1024**3) is True
+    assert matches(16 * 1024**3) is False
+    assert matches(-1) is False
+
+
+def test_container_swap_limit_unsupported_host_reports_unlimited(
+    fake_docker, tmp_path, monkeypatch
 ):
-    spec = build_spec(dc.APP_NONE, image="sha256:test", egress="unproxied")
-    network = getattr(dc, network_constant)
-    monkeypatch.setattr(runtime_spec, "_resolve_image_id", lambda image: image)
-    runtime_spec.pin_image(spec)
-    environment = {**spec["remoteEnv"], **spec["containerEnv"]}
-    state = {
-        "Image": "sha256:test",
-        "Config": {
-            "Image": "sha256:test",
-            "User": "agent",
-            "WorkingDir": "/work",
-            "Env": [f"{key}={value}" for key, value in environment.items()],
-        },
-        "HostConfig": {"Memory": 0},
-        "NetworkSettings": {"Networks": {network: {}}},
-    }
-    monkeypatch.setattr(runtime_spec, "labels", lambda _stamp: ())
-    monkeypatch.setattr(sr, "_session_hardening_matches", lambda *_args: True)
-    monkeypatch.setattr(sr, "_mounts_match_spec", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(
-        sr,
-        "_docker_stdout",
-        lambda argv: json.dumps({}) if "--format" in argv else json.dumps([state]),
-    )
-    assert (
-        sr.container_matches_issuance(
-            "test", SimpleNamespace(image_id="sha256:test"), spec=spec, workspace=tmp_path
-        )
-        is matches
-    )
+    """A Docker host without swap-limit support drops the issued limit to ``-1``."""
+    matches = functools.partial(_container_matches_swap, fake_docker, tmp_path, monkeypatch)
+    assert matches(-1, swap_limit="false") is True
+    assert matches(-1, swap_limit="true") is False
+    assert matches(16 * 1024**3, "false") is False
 
 
 def test_docker_run_carries_literal_identity_and_cleanup_hooks(tmp_path):
     spec = build_spec(dc.APP_NONE)
-    argv = sr.docker_run_argv(spec, tmp_path, "test")
+    argv = session_argv.docker_run_argv(spec, tmp_path, "test")
     for key, value in spec["containerEnv"].items():
         if key.startswith("GIT_CONFIG_"):
             assert argv.count(f"{key}={value}") == 2
@@ -4305,198 +3119,66 @@ def test_docker_run_carries_literal_identity_and_cleanup_hooks(tmp_path):
     assert "incontainer_git_identity_cleanup" in spec["postStartCommand"]
 
 
-def test_startup_preserves_identity_drift_diagnostic(tmp_path, monkeypatch):
-    monkeypatch.setattr(sr, "_load_spec", lambda _root: {})
-
-    def refuse(*_args):
-        raise runtime_spec.RuntimeSpecError(
-            "[agent.git] Sandbox identity has drifted; refresh and recreate"
-        )
-
-    monkeypatch.setattr(runtime_spec, "validate", refuse)
-    with pytest.raises(sr.SessionError, match=r"\[agent.git\].*refresh and recreate"):
-        sr._validate_up_request(tmp_path)
-
-
-def test_startup_egress_drift_names_init_seed(tmp_path, monkeypatch):
-    monkeypatch.setattr(sr, "_load_spec", lambda _root: {})
-
-    def refuse(*_args):
-        raise runtime_spec.EgressDriftError(
-            "Sandbox spec egress mode 'proxy' differs from host [sandbox] egress = 'unproxied'"
-        )
-
-    monkeypatch.setattr(runtime_spec, "validate", refuse)
-    with pytest.raises(sr.SessionError) as raised:
-        sr._validate_up_request(tmp_path)
-    message = str(raised.value)
-    assert "egress = 'unproxied'" in message
-    assert "`booley init --seed`" in message
-    assert "`booley session down`" in message
-
-
-def test_vscode_prepare_names_init_seed_for_egress_drift(tmp_path, monkeypatch):
-    monkeypatch.setattr(sr, "_refuse_outdated_vscode_containers", lambda *_args: None)
-
-    def refuse(*_args):
-        raise runtime_spec.EgressDriftError("Sandbox spec egress mode differs from host policy")
-
-    monkeypatch.setattr(runtime_spec, "validate", refuse)
-    with pytest.raises(sr.SessionError) as raised:
-        sr._refuse_then_validate(tmp_path, {})
-    message = str(raised.value)
-    assert "`booley init --seed`" in message
-    assert "Rebuild Container" in message
-    assert "session refresh" not in message
-
-
-def test_startup_host_config_error_names_file_without_teardown(tmp_path, monkeypatch):
-    from booley.config.host_config import host_config_path
-
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    config = host_config_path()
-    config.parent.mkdir(parents=True)
-    config.write_text('[sandbox]\negress = "proxied"\n', encoding="utf-8")
-    monkeypatch.setattr(sr, "_load_spec", lambda _root: {})
-    with pytest.raises(sr.SessionError) as raised:
-        sr._validate_up_request(tmp_path)
-    message = str(raised.value)
-    assert str(config) in message
-    assert "sandbox.egress" in message
-    assert "session down" not in message
-
-
-def test_mismatched_editor_stop_remove_down_releases_capacity(tmp_path, monkeypatch):
-    from booley.runtime import session_admission as admission
-
-    monkeypatch.setattr(admission, "admit_start", real_admit_start)
-    monkeypatch.setattr(admission, "claim_vscode_start", real_claim_vscode_start)
-    monkeypatch.setattr(admission, "clear_vscode_claim", real_clear_vscode_claim)
-    monkeypatch.setattr(admission, "vscode_sandboxes", real_vscode_sandboxes)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    project = tmp_path / "project"
-    project.mkdir()
-    monkeypatch.setattr(
-        admission, "load_host_policy", lambda **kw: admission.SandboxHostPolicy(max_sessions=1)
-    )
-    documents = {}
-
-    def docker(argv, **kwargs):
-        if argv[1] == "ps":
-            rows = []
-            for key, document in documents.items():
-                if "-a" not in argv and not document["State"]["Running"]:
-                    continue
-                row = f"{key}\teditor"
-                if "-a" in argv:
-                    row += f"\t{project}"
-                rows.append(row)
-            return subprocess.CompletedProcess(argv, 0, "\n".join(rows), "")
-        return subprocess.CompletedProcess(argv, 0, json.dumps(documents[argv[3]]), "")
-
-    assert admission.claim_vscode_start(project, run=docker)
-    documents["editor-id"] = {
-        "Name": "/editor",
-        "Created": "2026-09-27T08:00:00Z",
-        "Config": {
-            "Labels": {
-                "booley.role": "interactive",
-                "booley.project-id": "wrong",
-                "devcontainer.local_folder": str(project),
-            }
-        },
-        "State": {"Running": True, "StartedAt": "2026-09-27T08:00:00Z"},
-    }
-    monkeypatch.setattr(sr, "_run", docker)
-    monkeypatch.setattr(sr.idk, "container_exists", lambda name: False)
-    monkeypatch.setattr(sr, "_relay_resources", lambda root: None)
-    monkeypatch.setattr(sr, "_relay_objects_exist", lambda relay: False)
-    with pytest.raises(sr.SessionError, match="identity disagrees"):
-        sr._down_unlocked(project)
-    documents["editor-id"]["State"]["Running"] = False
-    with pytest.raises(sr.SessionError, match="identity disagrees"):
-        sr._down_unlocked(project)
-    del documents["editor-id"]
-    assert sr._down_unlocked(project).claim_cleared
-    admission.admit_start(project, target_name="headless", run=docker)
-    assert admission.claim_vscode_start(project, run=docker)
-
-
-def test_spawn_passes_credential_in_child_env_without_secret_argv(workspace, monkeypatch):
-    captured = {}
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_SECRET")
-    command = sr.docker_run_argv(
-        _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"}), workspace, "test"
-    )
-    monkeypatch.setattr(
-        sr.subprocess, "run", lambda argv, **kwargs: captured.update(argv=argv, **kwargs)
-    )
-    sr._run(command)
-    assert "SYNTHETIC_SECRET" not in str(captured["argv"])
-    assert captured["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_SECRET"
-
-
-def test_headless_api_policy_refuses_missing_key(workspace, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    spec = _spec()
-    spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] = "api_key"
-    spec["remoteEnv"]["ANTHROPIC_API_KEY"] = "${localEnv:ANTHROPIC_API_KEY}"
-    with pytest.raises(sr.SessionError, match=r"requires.*credential"):
-        sr.docker_run_argv(spec, workspace, "test")
-
-
-@pytest.mark.parametrize("app,key", [("claude", "ANTHROPIC_API_KEY"), ("codex", "OPENAI_API_KEY")])
-def test_headless_api_policy_refuses_late_export_without_transport(
-    workspace, monkeypatch, app, key
+@pytest.mark.parametrize(
+    ("entry", "stopped_headless", "error", "remedy", "absent"),
+    [
+        pytest.param(
+            "up",
+            False,
+            runtime_spec.RuntimeSpecError(
+                "[agent.git] Sandbox identity has drifted; refresh and recreate"
+            ),
+            r"\[agent.git\].*refresh and recreate",
+            (),
+            id="identity",
+        ),
+        pytest.param(
+            "up",
+            True,
+            runtime_spec.EgressDriftError(
+                "Sandbox spec egress mode 'proxy' differs from host [sandbox] egress = 'unproxied'"
+            ),
+            r"egress = 'unproxied'.*run `booley session refresh` on the host$",
+            ("--seed", "Rebuild Container"),
+            id="headless-egress",
+        ),
+    ],
+)
+def test_startup_names_the_remedy_for_a_refused_spec(
+    workspace, fake_docker, monkeypatch, entry, stopped_headless, error, remedy, absent
 ):
-    monkeypatch.setenv(key, "SYNTHETIC_LATE_KEY")
-    spec = _spec()
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = app
-    spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] = "api_key"
-    for credential in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
-        spec["remoteEnv"].pop(credential, None)
-    with pytest.raises(sr.SessionError, match="refresh"):
-        sr.docker_run_argv(spec, workspace, "test")
+    place(monkeypatch, RuntimeLocation.HOST)
+    _write_spec(workspace, _spec())
+    Path(os.environ["BOOLEY_DIR"]).mkdir()
+    if stopped_headless:
+        fake_docker.add_headless_session(workspace, running=False)
+    # The host issuance store and its stamp lie outside these entry points.
+    monkeypatch.setattr(runtime_spec, "validate_issued", Mock(side_effect=error))
+
+    with pytest.raises(sr.SessionError, match=remedy) as raised:
+        getattr(sr, entry)(workspace)
+
+    message = str(raised.value)
+    assert str(error) in message
+    assert not [text for text in absent if text in message]
+    assert _changes(fake_docker) == []
 
 
-def test_project_sandbox_resolution_editor_status(workspace, monkeypatch):
-    from booley.core.project_identity import project_label_id as project_id
+def test_spawn_passes_credential_in_child_env_without_secret_argv(
+    workspace, monkeypatch, fake_docker
+):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_SECRET")
+    spec = _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
+    fake_docker.images[spec["image"]] = spec["image"]
+    command = session_argv.docker_run_argv(spec, workspace, "test")
+    # Only `run_argv` handing `DockerRunArgv.environment` to the child can now carry the secret.
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "changed-after-build")
 
-    container_id = "a" * 64
-    state = {
-        "Id": container_id,
-        "Name": "/editor",
-        "Created": "2026-01-01T00:00:00Z",
-        "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
-        "Config": {
-            "Labels": {
-                "booley.role": "interactive",
-                "booley.project-id": project_id(str(workspace)),
-                "devcontainer.local_folder": str(workspace),
-            }
-        },
-        "Mounts": [{"Type": "bind", "Source": str(workspace), "Destination": "/work"}],
-    }
+    assert sr.run_argv(command).returncode == 0
 
-    def run(argv, **kwargs):
-        if argv[1] == "ps":
-            output = (
-                f"{container_id}\teditor\t{workspace}\t{project_id(str(workspace))}\tinteractive"
-            )
-        elif argv[1:3] == ["container", "inspect"]:
-            output = json.dumps(state)
-        else:
-            pytest.fail(f"unexpected mutation: {argv}")
-        return subprocess.CompletedProcess(argv, 0, output, "")
-
-    from booley.runtime import session_admission
-
-    monkeypatch.setattr(
-        session_admission, "running_project_sandboxes", real_running_project_sandboxes
-    )
-    monkeypatch.setattr(sr, "_run", run)
-    monkeypatch.setattr(sr.idk, "container_exists", lambda _: False)
-    assert sr.status(workspace) == "running (owner: VS Code, name: editor)"
+    assert "SYNTHETIC_SECRET" not in str(fake_docker.calls)
+    environment = fake_docker.containers["test"]["Env"]
+    assert "CLAUDE_CODE_OAUTH_TOKEN=SYNTHETIC_SECRET" in environment
 
 
 def _project_resolution_data(workspace, issuance):
@@ -4507,13 +3189,20 @@ def _project_resolution_data(workspace, issuance):
         "workspaceMount": "source=${localWorkspaceFolder},target=/work,type=bind",
         "mounts": [],
         "containerEnv": {"CONTAINER": "yes"},
-        "remoteEnv": {"BOOLEY_DIR": "/booley-project", "CLAUDE_CODE_OAUTH_TOKEN": "secret"},
+        "remoteEnv": {
+            "BOOLEY_DIR": "/booley",
+            _CREDENTIAL_KEY: "${localEnv:" + _CREDENTIAL_KEY + "}",
+        },
         "runArgs": ["--network", "sandbox-network"],
     }
-    labels = _vscode_labels(workspace, issuance)
+    labels = {
+        "booley.role": "interactive",
+        "booley.project-id": project_label_id(str(workspace.resolve())),
+        **dict(label.split("=", 1) for label in runtime_spec.labels(issuance)),
+    }
     state = {
         "Id": "a" * 64,
-        "Name": "/editor",
+        "Name": "/" + sr.session_container_name(workspace),
         "Image": issuance.image_id,
         "Created": "2026-01-01T00:00:00Z",
         "State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"},
@@ -4522,9 +3211,14 @@ def _project_resolution_data(workspace, issuance):
             "Image": spec["image"],
             "User": "agent",
             "WorkingDir": "/work",
-            "Env": ["CONTAINER=yes"],
+            "Env": [
+                "CONTAINER=yes",
+                "BOOLEY_DIR=/booley",
+                f"{_CREDENTIAL_KEY}=container-held-secret",
+            ],
         },
         "HostConfig": {
+            "Init": True,
             "CapDrop": ["ALL"],
             "Privileged": False,
             "PublishAllPorts": False,
@@ -4538,116 +3232,138 @@ def _project_resolution_data(workspace, issuance):
     return spec, state
 
 
-def _project_resolution_transport(state):
-    documents = {state["Id"]: state}
-    calls = []
-
-    def run(argv, **kwargs):
-        calls.append(argv)
-        if argv[1] == "ps":
-            rows = []
-            for key, doc in documents.items():
-                if doc["State"].get("Running") is False:
-                    continue
-                lab = doc["Config"]["Labels"]
-                if (
-                    "label=booley.role=interactive" in argv
-                    and lab.get("booley.role") != "interactive"
-                ):
-                    continue
-                fields = [key, doc.get("Name", "").removeprefix("/")]
-                if "--no-trunc" in argv or "-a" in argv:
-                    fields.append(lab.get("devcontainer.local_folder", ""))
-                if "--no-trunc" in argv:
-                    fields.extend([lab.get("booley.project-id", ""), lab.get("booley.role", "")])
-                rows.append("\t".join(fields))
-            return subprocess.CompletedProcess(argv, 0, "\n".join(rows), "")
-        if argv[1:3] == ["container", "inspect"]:
-            return subprocess.CompletedProcess(argv, 0, json.dumps(documents[argv[3]]), "")
-        pytest.fail(f"unexpected mutation: {argv}")
-
-    def inspect(argv):
-        calls.append(argv)
-        if argv[1] == "ps":
-            return "\n".join(doc["Name"].removeprefix("/") for doc in documents.values())
-        reference = argv[2]
-        doc = documents.get(reference) or next(
-            (doc for doc in documents.values() if doc.get("Name") == "/" + reference), None
-        )
-        if doc is None:
-            return None
-        if "--format" in argv and "index .Config.Labels" in argv[-1]:
-            return doc["Config"]["Labels"].get("devcontainer.local_folder")
-        return json.dumps(doc["Config"]["Labels"]) if "--format" in argv else json.dumps([doc])
-
-    return documents, calls, run, inspect
-
-
 @pytest.fixture
-def project_sandbox_resolution(workspace, monkeypatch):
-    """Actual selection and issuance matching over deterministic Docker responses."""
-    from booley.runtime import session_admission
+def project_sandbox_resolution(workspace, monkeypatch, fake_docker):
+    """Actual selection and issuance matching over the Docker CLI fake."""
+    from booley.runtime.session import session_admission
 
     issuance = _test_issuance(workspace)
     issuance.image_id = "sha256:" + "f" * 64
-    spec, state = _project_resolution_data(workspace, issuance)
-    documents, calls, run, inspect = _project_resolution_transport(state)
+    dict_spec, state = _project_resolution_data(workspace, issuance)
+    typed_spec = dc_replace(
+        _dict_to_sandbox_spec(dict_spec, workspace),
+        agent_app="claude",
+        cli_policies={"claude": "subscription"},
+        labels=dict(state["Config"]["Labels"]),
+    )
+
+    placed: list[str] = []
+
+    def place_state() -> None:
+        """Put *state*, as a test has edited it, on the fake in place of its last copy."""
+        for name in placed:
+            fake_docker.containers.pop(name, None)
+        placed[:] = [state["Name"].removeprefix("/")]
+        _place(fake_docker, placed[0], state)
+
+    place_state()
+    fake_docker.images[dict_spec["image"]] = dict_spec["image"]
+    # Restores the real selection over the autouse stub.
     monkeypatch.setattr(
         session_admission, "running_project_sandboxes", real_running_project_sandboxes
     )
-    monkeypatch.setattr(sr, "_run", run)
-    monkeypatch.setattr(sr, "_docker_stdout", inspect)
-    monkeypatch.setattr(sr, "_recover_before_lifecycle", lambda *_: None)
-    monkeypatch.setattr(sr, "_load_spec", lambda _: spec)
-    monkeypatch.setattr(runtime_spec, "validate", lambda *_: issuance)
-    monkeypatch.setattr(
-        sr,
-        "_validate_up_request",
-        lambda *_: sr._UpRequest(
-            spec,
-            issuance,
-            None,
-            sr.session_container_name(workspace),
-            runtime_spec.labels(issuance),
-            None,
-        ),
-    )
-    return SimpleNamespace(
-        state=state, documents=documents, calls=calls, spec=spec, issuance=issuance, run=run
+    validate = Mock(return_value=issuance)
+    fixture = SimpleNamespace(
+        state=state,
+        place=place_state,
+        fake=fake_docker,
+        spec=typed_spec,
+        issuance=issuance,
+        validate=validate,
     )
 
+    def _validate_issued(project: Path) -> runtime_spec.IssuedSandboxSpec:
+        return runtime_spec.IssuedSandboxSpec(fixture.spec, validate(project))
 
-def test_project_sandbox_resolution_reuses_editor_for_up_and_both_enters(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    fixture = project_sandbox_resolution
-    attached = Mock(return_value=SimpleNamespace(exit_code=0))
-    monkeypatch.setattr("booley.runtime.runtime_attachment.run_command", attached)
-    assert sr.up(workspace) == "editor"
+    # The host issuance store and its stamp lie outside these entry points.
+    monkeypatch.setattr(runtime_spec, "validate_issued", _validate_issued)
+    return fixture
+
+
+def _answer_document(fake: FakeDocker, state: dict) -> None:
+    """Answer every whole-document inspect with *state*, which a container record cannot express."""
+    fake.answer("container inspect", "{{json .}}", stdout=json.dumps(state))
+
+
+def _place_problem(fixture: SimpleNamespace, extras: dict, *, raw: bool) -> None:
+    """Place the edited state and the *extras*; *raw* answers a state no record can express."""
+    fixture.place()
+    for name, extra in extras.items():
+        _place(fixture.fake, name, extra)
+    if raw:
+        _answer_document(fixture.fake, fixture.state)
+
+
+def _inspections(fake: FakeDocker) -> list[list[str]]:
+    return [call for call in fake.calls if call[:2] == ["container", "inspect"]]
+
+
+@pytest.mark.parametrize("action", ["up", "enter", "down", "status", "pair"])
+def test_devcontainers_container_is_never_the_sandbox(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from booley.runtime.session import session_admission
+
+    if _REAL_DEVCONTAINERS_CONTAINERS is not None:
+        monkeypatch.setattr(
+            session_admission, "devcontainers_containers", _REAL_DEVCONTAINERS_CONTAINERS
+        )
+    if action in ("up", "enter"):
+        image = project_image.project_image_name(workspace)
+        _write_spec(workspace, _spec(egress="unproxied", image=image))
+        attached.docker.networks = {}
+    attached.docker.containers["editor"] = _record(
+        _sandbox_state(workspace, vscode=True, name="editor", running=True)
+    )
+    stop_cmd = "& 'docker' 'stop' 'editor'" if os.name == "nt" else "docker stop editor"
+    rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
+
+    if action in ("up", "enter"):
+        with pytest.raises(sr.SandboxEntrySkippedError) as caught:
+            sr.up(workspace) if action == "up" else sr.enter(workspace, ["hostname"], tty=False)
+        assert type(caught.value).__name__ == "DevContainersContainerError"
+        message = str(caught.value)
+        assert "'editor'" in message
+        assert f"`{stop_cmd}`" in message
+        assert f"`{rm_cmd}`" in message
+        assert "booley session up" in message
+        assert "VS Code" not in message
+    elif action == "down":
+        assert not sr.down(workspace)
+    elif action == "status":
+        assert sr.status(workspace) == "absent"
+    else:
+        with pytest.raises(sr.SessionError) as caught:
+            sr.pairing_link(workspace)
+        assert str(caught.value) == "no running Sandbox; run `booley session up`"
+        assert "VS Code" not in str(caught.value)
+
+    assert _changes(attached.docker) == []
+    assert "editor" in attached.docker.containers
+
+
+def test_enter_attaches_to_running_headless_sandbox_alongside_devcontainers_container(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime.session import session_admission
+
+    if _REAL_DEVCONTAINERS_CONTAINERS is not None:
+        monkeypatch.setattr(
+            session_admission, "devcontainers_containers", _REAL_DEVCONTAINERS_CONTAINERS
+        )
+    headless_name = sr.session_container_name(workspace)
+    attached.docker.containers[headless_name] = _record(
+        _sandbox_state(workspace, vscode=False, name=headless_name, running=True)
+    )
+    attached.docker.containers["editor"] = _record(
+        _sandbox_state(workspace, vscode=True, name="editor", running=True)
+    )
+
     assert sr.enter(workspace, ["hostname"], tty=False) == 0
-    assert sr.enter(workspace, tty=True) == 0
-    assert [call.args[1] for call in attached.call_args_list] == ["a" * 64] * 2
-    assert attached.call_args.args[2] == ["/bin/bash", "-l"]
-    assert attached.call_args.kwargs == {
-        "tty": True,
-        "env": {"BOOLEY_DIR": "/booley-project"},
-        "cwd": None,
-    }
-    assert sr.validate(workspace) == fixture.issuance.spec_sha256
-    assert all(call[1] in ("ps", "container", "inspect") for call in fixture.calls)
-
-
-@pytest.mark.parametrize("action", ["down", "rebuild"])
-@pytest.mark.parametrize("stale", [False, True])
-def test_project_sandbox_resolution_editor_refuses_cli_mutation(
-    workspace, project_sandbox_resolution, action, stale
-):
-    fixture = project_sandbox_resolution
-    if stale:
-        fixture.state["Config"]["Labels"]["booley.spec-digest"] = "old"
-    with pytest.raises(sr.SessionError, match="VS Code owns"):
-        sr.down(workspace) if action == "down" else sr.up(workspace, rebuild=True)
-    assert all(call[1] in ("ps", "container") for call in fixture.calls)
+    assert len(attached.commands) == 1
+    assert attached.commands[0][-1]["sandbox_name"] == headless_name
+    assert _changes(attached.docker) == []
+    assert "editor" in attached.docker.containers
 
 
 @pytest.mark.parametrize("change", ["stale", "user", "workdir", "id", "stopped"])
@@ -4662,36 +3378,34 @@ def test_project_sandbox_resolution_refuses_drift_before_attachment(
         fixture.state["Config"]["User"] = "root"
     elif change == "workdir":
         fixture.state["Config"]["WorkingDir"] = "/"
-    else:
-        original = sr._docker_stdout
-
-        def replaced(argv):
-            result = original(argv)
-            if "--format" not in argv:
-                state = json.loads(result)[0]
-                state["Id"] = "b" * 64 if change == "id" else state["Id"]
-                state["State"]["Running"] = change != "stopped"
-                return json.dumps([state])
-            return result
-
-        monkeypatch.setattr(sr, "_docker_stdout", replaced)
-    attached = Mock()
-    monkeypatch.setattr("booley.runtime.runtime_attachment.run_command", attached)
+    fixture.place()
+    if change in ("id", "stopped"):
+        # The issuance check reads the labels, then the whole document: change only that one.
+        changed = copy.deepcopy(fixture.state)
+        if change == "id":
+            changed["Id"] = "b" * 64
+        else:
+            changed["State"]["Running"] = False
+        fixture.fake.answer_in_turn(
+            "container inspect",
+            "{{json .}}",
+            answers=[(0, json.dumps(d), "") for d in (fixture.state, fixture.state, changed)],
+        )
+    attached = attach_commands(monkeypatch)
     with pytest.raises(sr.SessionError, match="current host issuance"):
         if consumer == "enter":
             sr.enter(workspace, tty=False)
         else:
             sr.validate(workspace)
-    attached.assert_not_called()
+    assert attached == []
 
 
-@pytest.mark.parametrize("consumer", ["status", "up", "enter", "down", "prepare", "validate"])
+@pytest.mark.parametrize("consumer", ["status", "up", "enter", "down", "validate"])
 @pytest.mark.parametrize(
     "problem",
     [
         "duplicate",
         "project-label",
-        "root",
         "owner",
         "owner-missing",
         "canonical-owner-missing",
@@ -4705,18 +3419,17 @@ def test_project_sandbox_resolution_refuses_drift_before_attachment(
 def test_project_sandbox_resolution_fail_closed(
     workspace, project_sandbox_resolution, consumer, problem
 ):
-    import copy
-
     fixture = project_sandbox_resolution
     state = fixture.state
+    extras = {}
     if problem == "duplicate":
-        other = copy.deepcopy(state)
-        other["Id"], other["Name"] = "b" * 64, "/editor-two"
-        fixture.documents[other["Id"]] = other
+        extras["other-sandbox"] = {
+            **copy.deepcopy(state),
+            "Id": "b" * 64,
+            "Name": "/other-sandbox",
+        }
     elif problem == "project-label":
         state["Config"]["Labels"].pop("booley.project-id")
-    elif problem == "root":
-        state["Config"]["Labels"]["devcontainer.local_folder"] = str(workspace.parent)
     elif problem == "owner":
         state["Config"]["Labels"]["booley.role"] = "other"
     elif problem == "owner-missing":
@@ -4726,11 +3439,10 @@ def test_project_sandbox_resolution_fail_closed(
         state["Config"]["Labels"].clear()
     elif problem == "canonical-relay":
         state["Name"] = "/" + sr.session_container_name(workspace)
-        state["Config"]["Labels"].pop("devcontainer.local_folder")
         state["Config"]["Labels"]["booley.role"] = "license-relay"
         state["Mounts"] = []
     elif problem == "relay-owner":
-        state["Config"]["Labels"].pop("devcontainer.local_folder")
+        state["Name"] = "/other-relay"
         state["Config"]["Labels"]["booley.role"] = "license-relay"
     elif problem == "running":
         state["State"].pop("Running")
@@ -4738,194 +3450,64 @@ def test_project_sandbox_resolution_fail_closed(
         state.pop("Id")
     else:
         state["Mounts"][0]["Source"] = str(workspace.parent)
+    _place_problem(fixture, extras, raw=problem in ("running", "id"))
     with pytest.raises(sr.SessionError):
         getattr(sr, consumer)(workspace)
-    assert all(call[1] in ("ps", "container") for call in fixture.calls)
-
-
-def test_project_sandbox_resolution_prepare_allows_stale_editor_without_claim(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    fixture = project_sandbox_resolution
-    fixture.state["Config"]["Labels"]["booley.spec-digest"] = "old"
-    monkeypatch.setattr(sr, "_refuse_then_validate", lambda *_: fixture.issuance)
-    monkeypatch.setattr(sr, "_requested_issued_license", lambda *_: None)
-    monkeypatch.setattr(sr, "_preflight", lambda *_args, **_kw: None)
-    from booley.runtime import session_admission
-
-    claim = Mock()
-    monkeypatch.setattr(session_admission, "claim_vscode_start", claim)
-    assert sr.prepare(workspace) == fixture.issuance.spec_sha256
-    claim.assert_not_called()
-
-
-def test_project_sandbox_resolution_headless_prepare_refuses_before_validation(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    fixture = project_sandbox_resolution
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-    fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    validate = Mock()
-    monkeypatch.setattr(sr, "_refuse_then_validate", validate)
-    with pytest.raises(sr.SessionError, match="headless Sandbox is running"):
-        sr.prepare(workspace)
-    validate.assert_not_called()
+    assert _changes(fixture.fake) == []
 
 
 @pytest.mark.parametrize("problem", ["listing", "inspect", "malformed", "changed-id"])
 def test_project_sandbox_resolution_inventory_errors(
-    workspace, project_sandbox_resolution, monkeypatch, problem
+    workspace, project_sandbox_resolution, problem
 ):
     fixture = project_sandbox_resolution
-
-    def run(argv, **kwargs):
-        if (problem == "listing" and argv[1] == "ps") or (
-            problem == "inspect" and argv[1] == "container"
-        ):
-            return subprocess.CompletedProcess(argv, 1, "", "Docker unavailable")
-        if problem == "malformed" and argv[1] == "ps":
-            return subprocess.CompletedProcess(argv, 0, "missing-fields", "")
-        result = fixture.run(argv, **kwargs)
-        if problem == "changed-id" and argv[1] == "container":
-            document = json.loads(result.stdout)
-            document["Id"] = "c" * 64
-            return subprocess.CompletedProcess(argv, 0, json.dumps(document), "")
-        return result
-
-    monkeypatch.setattr(sr, "_run", run)
+    fake = fixture.fake
+    if problem == "listing":
+        fake.answer("ps", code=1, stderr="Docker unavailable")
+    elif problem == "inspect":
+        fake.answer("container inspect", code=1, stderr="Docker unavailable")
+    elif problem == "malformed":
+        fake.answer("ps", stdout="missing-fields")
+    else:  # the container is replaced after the listing
+        _answer_document(fake, {**fixture.state, "Id": "c" * 64})
     with pytest.raises(sr.SessionError):
         sr.up(workspace)
 
 
-def test_project_sandbox_resolution_excludes_proven_foreign_uninspectable(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    from booley.core.project_identity import project_label_id
-
-    fixture = project_sandbox_resolution
-    foreign = workspace.parent / "foreign"
-
-    def run(argv, **kwargs):
-        result = fixture.run(argv, **kwargs)
-        if argv[1] == "ps":
-            result.stdout += "\n" + "\t".join(
-                [
-                    "c" * 64,
-                    "foreign-editor",
-                    str(foreign),
-                    project_label_id(str(foreign)),
-                    "interactive",
-                ]
-            )
-        return result
-
-    monkeypatch.setattr(sr, "_run", run)
-    assert sr.resolve_running_sandbox(workspace).container_id == fixture.state["Id"]
-
-
-def test_project_sandbox_resolution_status_does_not_hide_editor_behind_claim(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    from booley.runtime import session_admission
-
-    monkeypatch.setattr(session_admission, "has_pending_claim", lambda _: True)
-    assert sr.status(workspace) == "running (owner: VS Code, name: editor)"
-
-
-def test_project_sandbox_resolution_cli_editor_reuse_reports_due(
-    workspace, project_sandbox_resolution, monkeypatch, capsys
-):
-    import argparse
-
-    from booley.harness import booley as cli
-    from booley.harness import doctor
-    from booley.runtime import health
-
-    monkeypatch.setattr(cli, "_report_upgrade_before_session", lambda _: None)
-    monkeypatch.setattr(health, "due_reason", lambda _: "expired")
-    monkeypatch.setattr(
-        doctor,
-        "observe_deep_status",
-        lambda *_a, **_kw: SimpleNamespace(render=lambda: "deep status"),
-    )
-    assert cli._session_up(argparse.Namespace(rebuild=False), workspace) == 0
-    captured = capsys.readouterr()
-    assert "Reusing Sandbox owned by VS Code: editor" in captured.out
-    assert "Automatic Doctor is due" in captured.err
-    assert "Automatic Doctor is running" not in captured.err
-
-
-def test_project_sandbox_resolution_stale_headless_rebuild_keeps_transaction(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    fixture = project_sandbox_resolution
-    fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    fixture.state["Config"]["Labels"]["booley.spec-digest"] = "stale"
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-    monkeypatch.setattr(sr, "_stopped_vscode_reconcile_candidates", lambda *_a, **_kw: [])
-    transaction = Mock()
-    monkeypatch.setattr(sr, "_run_up_transaction", transaction)
-    monkeypatch.setattr(sr, "_warn_on_stale_session_containers", lambda *_: None)
-    assert sr.up(workspace, rebuild=True) == sr.session_container_name(workspace)
-    assert transaction.call_args.kwargs["rebuild"]
-
-
-def test_project_sandbox_resolution_consumed_claim_status(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    from booley.runtime import session_admission
-
-    fixture = project_sandbox_resolution
-    state = fixture.documents.pop(fixture.state["Id"])
-    assert real_claim_vscode_start(workspace, run=fixture.run)
-    claim = session_admission.claim_store().path(str(workspace))
-    assert claim.exists()
-    fixture.documents[state["Id"]] = state
-    monkeypatch.setattr(
-        session_admission,
-        "has_pending_claim",
-        lambda root: real_has_pending_claim(root, run=fixture.run),
-    )
-    assert sr.status(workspace) == "running (owner: VS Code, name: editor)"
-    assert not claim.exists()
-
-
-def test_project_sandbox_resolution_never_touches_claim_store(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    from booley.runtime import session_admission
-
-    store = Mock(side_effect=AssertionError("structural selection must be read-only"))
-    monkeypatch.setattr(session_admission, "claim_store", store)
-    assert sr.resolve_running_sandbox(workspace).name == "editor"
-    store.assert_not_called()
+def test_project_sandbox_resolution_stale_headless_rebuild_keeps_transaction(workspace, attached):
+    name = sr.session_container_name(workspace)
+    state = _sandbox_state(workspace)
+    state["Config"]["Labels"]["booley.spec-digest"] = "stale"
+    _place(attached.docker, name, state)
+    assert sr.resolve_running_sandbox(workspace).name == name
+    assert sr.up(workspace, rebuild=True) == name
+    assert ["stop", f"id-{name}"] in attached.docker.calls
+    assert ["rm", "-f", f"id-{name}"] in attached.docker.calls
+    assert any(call[0] == "run" for call in attached.docker.calls)
+    assert not any(call[0] == "rename" for call in attached.docker.calls)
 
 
 def test_project_sandbox_resolution_current_headless_reuses_immutable_id(
     workspace, project_sandbox_resolution, monkeypatch
 ):
     fixture = project_sandbox_resolution
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-    fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    fixture.state["Config"]["Env"] += [
-        f"{key}={value}" for key, value in fixture.spec["remoteEnv"].items()
-    ]
-    attached = Mock(return_value=SimpleNamespace(exit_code=0))
-    monkeypatch.setattr("booley.runtime.runtime_attachment.run_command", attached)
+    attached = attach_commands(monkeypatch)
     assert sr.status(workspace) == "running"
     assert sr.up(workspace) == sr.session_container_name(workspace)
     assert sr.enter(workspace, ["hostname"], tty=False) == 0
-    assert attached.call_args.args[1] == fixture.state["Id"]
+    assert [container for _, container, _, _ in attached] == [fixture.state["Id"]]
 
 
 @pytest.mark.parametrize("stopped", [False, True])
 def test_project_sandbox_resolution_no_live_runtime(
-    workspace, project_sandbox_resolution, monkeypatch, stopped
+    workspace, project_sandbox_resolution, stopped
 ):
     fixture = project_sandbox_resolution
-    fixture.state["State"]["Running"] = False
-    monkeypatch.setattr(sr.idk, "container_exists", lambda _: stopped)
-    monkeypatch.setattr(sr.idk, "container_running", lambda _: False)
+    if stopped:
+        fixture.state["State"]["Running"] = False
+        fixture.place()
+    else:
+        fixture.fake.containers = {}
     assert sr.resolve_running_sandbox(workspace) is None
     assert sr.status(workspace) == ("stopped" if stopped else "absent")
 
@@ -4936,201 +3518,118 @@ def test_project_sandbox_resolution_symlink_alias(workspace, project_sandbox_res
     assert sr.resolve_running_sandbox(alias).container_id == project_sandbox_resolution.state["Id"]
 
 
-@pytest.mark.parametrize("pending", [False, True])
-def test_project_sandbox_resolution_status_ignores_uninspectable_foreign(
-    workspace, project_sandbox_resolution, monkeypatch, pending
+def test_project_sandbox_resolution_ignores_uninspectable_foreign(
+    workspace, project_sandbox_resolution
 ):
-    import copy
-
-    from booley.core.project_identity import project_label_id
-    from booley.runtime import session_admission
-
     fixture = project_sandbox_resolution
-    if pending:
-        fixture.documents.clear()
-        assert real_claim_vscode_start(workspace, run=fixture.run)
-        fixture.documents[fixture.state["Id"]] = fixture.state
     foreign = copy.deepcopy(fixture.state)
     root = workspace.parent / "foreign"
     foreign["Id"], foreign["Name"] = "c" * 64, "/foreign-editor"
     foreign["Config"]["Labels"].update(
         {"devcontainer.local_folder": str(root), "booley.project-id": project_label_id(str(root))}
     )
-    fixture.documents[foreign["Id"]] = foreign
-
-    def run(argv, **kwargs):
-        if argv[1:3] == ["container", "inspect"] and argv[3] == foreign["Id"]:
-            return subprocess.CompletedProcess(argv, 1, "", "foreign inspection denied")
-        return fixture.run(argv, **kwargs)
-
-    monkeypatch.setattr(sr, "_run", run)
-    monkeypatch.setattr(
-        session_admission, "has_pending_claim", lambda root: real_has_pending_claim(root, run=run)
+    _place(fixture.fake, "foreign-editor", foreign)
+    fixture.fake.answer(
+        "container inspect", foreign["Id"], code=1, stderr="foreign inspection denied"
     )
-    assert sr.status(workspace) == "running (owner: VS Code, name: editor)"
+    assert sr.resolve_running_sandbox(workspace).container_id == fixture.state["Id"]
+    assert sr.status(workspace) == "running"
 
 
 @pytest.mark.parametrize("kind", ["ordinary-service", "license-relay"])
 def test_project_sandbox_resolution_ignores_noninteractive_resources(
     workspace, project_sandbox_resolution, kind
 ):
-    import copy
-
     fixture = project_sandbox_resolution
     resource = copy.deepcopy(fixture.state)
     resource["Id"], resource["Name"] = "d" * 64, "/" + kind
     labels = resource["Config"]["Labels"]
-    labels.pop("devcontainer.local_folder")
     if kind == "ordinary-service":
         labels.clear()
     else:
         labels["booley.role"] = "license-relay"
     resource["Mounts"] = []
-    fixture.documents[resource["Id"]] = resource
+    _place(fixture.fake, kind, resource)
     assert sr.resolve_running_sandbox(workspace).container_id == fixture.state["Id"]
     if kind == "ordinary-service":
-        assert not any(resource["Id"] in call for call in fixture.calls if call[1] == "container")
+        assert not any(resource["Id"] in call for call in _inspections(fixture.fake))
 
 
 @pytest.mark.parametrize(
-    "state,expected",
+    "state,problem",
     [
-        ("managed", "booley session refresh"),
-        ("licensed", "booley session down"),
-        ("withdrawn", "booley init --seed"),
-        ("external", "rebuild/pull"),
-        ("vscode", "stop the Sandbox in VS Code"),
-        ("runtime", "booley session up --rebuild"),
-        ("inside", "on the host"),
+        (None, "immutable container identity"),
+        ({"Id": "", "State": {"Running": True}}, "immutable container identity"),
+        ({"Id": "immutable", "State": {"Running": False}}, "not running"),
+        ({"Id": "immutable-container", "State": {"Running": True}}, None),
     ],
-    ids=["managed", "licensed", "withdrawn", "external", "vscode", "runtime", "inside"],
 )
-def test_drift_remedy_has_one_state_appropriate_workflow(tmp_path, monkeypatch, state, expected):
-    from types import SimpleNamespace
-
-    from booley.runtime import runtime_context, session_issuance, session_runtime
-
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: state == "inside")
-    loads, probes = [], []
-
-    def issuance(_root):
-        loads.append(_root)
-        if state == "withdrawn":
-            raise session_issuance.IssuanceUnavailableError("withdrawn")
-        return SimpleNamespace(license_profile="site" if state == "licensed" else None)
-
-    def vscode_owner(_root):
-        probes.append(_root)
-        return "editor" if state == "vscode" else None
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("remedy selection must not authenticate issuance a second time")
-
-    monkeypatch.setattr(session_issuance, "load_issued_snapshot", issuance)
-    monkeypatch.setattr(session_issuance, "load_recovery_snapshot", forbidden)
-    monkeypatch.setattr(session_runtime, "vscode_session_container", vscode_owner)
-    monkeypatch.setattr(
-        session_runtime.project_image, "project_sandbox_image", lambda _root: "selected"
-    )
-    monkeypatch.setattr(
-        session_runtime.project_image,
-        "is_managed_sandbox_image",
-        lambda *_args: state != "external",
-    )
-    remedy = session_runtime.sandbox_remedy(tmp_path, runtime_only=state == "runtime")
-    assert expected in remedy
-    if state in {"managed", "licensed", "vscode", "inside"}:
-        assert remedy.count("booley session refresh") == (state in {"managed", "licensed"})
-    if state in {"managed", "licensed"}:
-        assert "init --seed" not in remedy
-    if state == "vscode":
-        assert "booley init --force" in remedy and "Dev Containers: Rebuild Container" in remedy
-    if state == "inside":
-        assert "booley doctor" in remedy
-    expected_loads = 0 if state == "inside" else 1
-    assert (len(loads), len(probes)) == (
-        expected_loads,
-        0 if state in {"inside", "withdrawn"} else 1,
-    )
-
-
-@pytest.mark.parametrize(
-    "state,expected",
-    [(None, None), ({"Id": ""}, None), ({"Id": "immutable-container"}, "immutable-container")],
-)
-def test_refresh_identity_requires_verified_immutable_container(
-    tmp_path, monkeypatch, state, expected
+def test_refresh_identity_requires_running_immutable_container(
+    workspace, fake_docker, state, problem
 ):
-    monkeypatch.setattr(sr, "_strict_refresh_container", lambda _name: state)
-    if expected is None:
-        with pytest.raises(sr.SessionError, match="immutable container identity"):
-            sr.refresh_container_id(tmp_path)
+    if state is not None:
+        document = {**state, "Image": "sha256:x", "Config": {"Labels": {}}}
+        _place(fake_docker, sr.session_container_name(workspace), document)
+    if problem is None:
+        assert sr.refresh_container_id(workspace) == "immutable-container"
     else:
-        assert sr.refresh_container_id(tmp_path) == expected
+        with pytest.raises(sr.SessionError, match=problem):
+            sr.refresh_container_id(workspace)
 
 
 @pytest.mark.parametrize("problem", ["changed-id", "malformed", "denied"])
 def test_project_sandbox_resolution_revalidation_fails_closed(
-    workspace, project_sandbox_resolution, monkeypatch, problem
+    workspace, project_sandbox_resolution, problem
 ):
     fixture = project_sandbox_resolution
-    inspections = 0
-
-    def run(argv, **kwargs):
-        nonlocal inspections
-        result = fixture.run(argv, **kwargs)
-        if argv[1:3] == ["container", "inspect"]:
-            inspections += 1
-            if inspections == 2:
-                if problem == "denied":
-                    return subprocess.CompletedProcess(argv, 1, "", "inspection denied")
-                state = json.loads(result.stdout)
-                if problem == "changed-id":
-                    state["Id"] = "b" * 64
-                else:
-                    state.pop("Mounts")
-                result.stdout = json.dumps(state)
-        return result
-
-    monkeypatch.setattr(sr, "_run", run)
+    first = (0, json.dumps(fixture.state), "")
+    changed = copy.deepcopy(fixture.state)
+    if problem == "changed-id":
+        changed["Id"] = "b" * 64
+    else:
+        changed.pop("Mounts")
+    second = (1, "", "inspection denied") if problem == "denied" else (0, json.dumps(changed), "")
+    fixture.fake.answer_in_turn("container inspect", answers=[first, second])
     with pytest.raises(sr.SessionError, match=r"identity changed|cannot revalidate"):
         sr.down(workspace)
-    assert inspections == 2
-    assert all(call[1] in ("ps", "container") for call in fixture.calls)
+    assert len(_inspections(fixture.fake)) == 2
+    assert _changes(fixture.fake) == []
 
 
-@pytest.mark.parametrize("owner", ["editor", "headless"])
 @pytest.mark.parametrize("command", [None, ["hostname"]])
 def test_enter_preserves_container_credentials_without_literal_placeholder_overrides(
-    workspace, tmp_path, request, project_sandbox_resolution, monkeypatch, owner, command
+    workspace, tmp_path, project_sandbox_resolution, monkeypatch, command
 ):
-    from booley.runtime import auth_token, runtime_attachment
+    from booley.config.gateway import GATEWAY_FORWARDED_ENV
+    from booley.runtime import auth_token
 
-    select_booley_dir(request, monkeypatch, tmp_path)
+    select_booley_dir(monkeypatch, tmp_path)
 
     fixture = project_sandbox_resolution
-    for key in auth_token.CREDENTIAL_ENV_KEYS:
-        fixture.spec["remoteEnv"][key] = "${localEnv:" + key + "}"
-    if owner == "headless":
-        fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-        fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-        fixture.state["Config"]["Env"] += [
-            f"{key}={sr.substitute(value, workspace)}"
-            for key, value in fixture.spec["remoteEnv"].items()
-        ]
-    captured = []
-
-    def run(_driver, _execution_id, argv):
-        captured.extend(argv)
-        return runtime_attachment.ExecutionResult(0, "terminal", True, "complete")
-
-    monkeypatch.setattr(runtime_attachment.SupervisedExecutionDriver, "run", run)
+    fixture.spec = dc_replace(
+        fixture.spec,
+        cli_policies={"claude": "api_key", "codex": "gateway"},
+        forwarded_env_keys=("ANTHROPIC_API_KEY", "BOOLEY_GATEWAY_URL", "BOOLEY_GATEWAY_TOKEN"),
+    )
+    _export_gateway(monkeypatch)
+    fixture.state["Config"]["Env"] = [
+        item
+        for item in fixture.state["Config"]["Env"]
+        if not item.startswith(f"{_CREDENTIAL_KEY}=")
+    ] + [
+        "ANTHROPIC_API_KEY=container-held-api-key",
+        *(f"{key}={os.environ[key]}" for key in ("BOOLEY_GATEWAY_URL", "BOOLEY_GATEWAY_TOKEN")),
+    ]
+    fixture.place()
+    runs = capture_sandbox_executions(monkeypatch)
     assert sr.enter(workspace, command, tty=False) == 0
-    overrides = [captured[index + 1] for index, value in enumerate(captured) if value == "-e"]
-    assert not any(item.split("=", 1)[0] in auth_token.CREDENTIAL_ENV_KEYS for item in overrides)
-    assert "BOOLEY_DIR=/booley-project" in overrides
-    assert fixture.state["Id"] in captured
-    assert captured[-len(command or ["/bin/bash", "-l"]) :] == (command or ["/bin/bash", "-l"])
+    argv = runs[0].argv
+    overrides = [argv[index + 1] for index, value in enumerate(argv) if value == "-e"]
+    kept_by_container = {*auth_token.CREDENTIAL_ENV_KEYS, *GATEWAY_FORWARDED_ENV}
+    assert not any(item.split("=", 1)[0] in kept_by_container for item in overrides)
+    assert "BOOLEY_DIR=/booley" in overrides
+    assert fixture.state["Id"] in argv
+    assert argv[-len(command or ["/bin/bash", "-l"]) :] == (command or ["/bin/bash", "-l"])
 
 
 def _replace_file(path, text):
@@ -5141,7 +3640,6 @@ def _replace_file(path, text):
 
 def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=False):
     from booley.harness import booley as cli
-    from booley.runtime.booley_dir import reset_cache
 
     root = tmp_path / "owner"
     root.mkdir()
@@ -5177,38 +3675,57 @@ def _linked_project(tmp_path, monkeypatch, *, external=False, sandbox_pointer=Fa
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    # Private: the gate reads the test runner's install location, which no CLI argument sets.
     monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
-    monkeypatch.setattr(
-        "booley.runtime.layout_consumers.directory_consumer", lambda *_: nullcontext()
-    )
-    monkeypatch.setattr(sr, "_recover_before_lifecycle", lambda *_: None)
     monkeypatch.setattr(
         "booley.runtime.lifecycle_lock.host_lifecycle_lock", lambda *_: nullcontext()
     )
-    reset_cache()
     monkeypatch.chdir(linked)
     return root, linked
 
 
-def _linked_cli(monkeypatch, argv):
-    import sys
+def test_ctrl_c_while_session_enter_prepares_the_sandbox_prints_one_line(
+    tmp_path, monkeypatch, capsys
+):
+    _linked_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys, "excepthook", sys.__excepthook__)
 
-    from booley.harness import booley as cli
+    def interrupted(_root):
+        raise KeyboardInterrupt
 
-    monkeypatch.setattr(sys, "argv", ["booley", *argv])
-    return cli.main()
+    # This is where the host Sandbox preparation (the Docker image checks) runs; no Docker fake
+    # can deliver a Ctrl-C into it.
+    monkeypatch.setattr(sr, "_select_or_start_project_runtime", interrupted)
+
+    with pytest.raises(KeyboardInterrupt) as raised:
+        run_cli(monkeypatch, ["session", "enter", "--", "true"])
+
+    assert type(raised.value) is KeyboardInterrupt
+    assert capsys.readouterr().err.splitlines()[-1:] == ["interrupted; session enter cancelled"]
+    sys.excepthook(KeyboardInterrupt, KeyboardInterrupt(), None)
+    assert capsys.readouterr().err == ""
 
 
-def _linked_attachment(monkeypatch):
-    calls = []
-    monkeypatch.setattr(sr, "_select_or_start_project_runtime", lambda root: ("immutable-id", {}))
+def _linked_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: Path) -> FakeDocker:
+    """A running headless Sandbox of the linked owner *root*, on the Docker CLI fake.
 
-    def attach(root, name, command, **kwargs):
-        calls.append((root, name, command, kwargs))
-        return SimpleNamespace(exit_code=7)
+    Installed only now: the store-backed fake is alone on ``PATH``, and the caller ran Git.
+    """
+    from booley.runtime.session import session_admission
 
-    monkeypatch.setattr("booley.runtime.runtime_attachment.run_command", attach)
-    return calls
+    git = shutil.which("git")
+    assert git is not None
+    replies = {"exec -lc": (0, ""), "exec --user agent": (0, "")}  # hooks and the cwd probe
+    fake = install_fake_docker(tmp_path / "docker-bin", monkeypatch, replies, images={})
+    # The CLI also runs Git; the fake stays first.
+    monkeypatch.setenv("PATH", f"{fake.path.parent}{os.pathsep}{Path(git).parent}")
+    _issue_on(fake, root, monkeypatch)
+    _running_headless(fake, root)
+    # Restores the real selection over the autouse stub.
+    monkeypatch.setattr(
+        session_admission, "running_project_sandboxes", real_running_project_sandboxes
+    )
+    return fake
 
 
 @pytest.mark.parametrize("mode", ["command", "shell"])
@@ -5216,20 +3733,22 @@ def test_session_enter_from_booley_worktree_uses_owner_and_worktree_cwd(
     tmp_path, monkeypatch, mode
 ):
     root, linked = _linked_project(tmp_path, monkeypatch, sandbox_pointer=True)
+    _linked_sandbox(tmp_path, monkeypatch, root)
     (linked / ".booley").mkdir()
     child = linked / "rtl"
     child.mkdir()
     monkeypatch.chdir(child)
-    calls = _linked_attachment(monkeypatch)
+    calls = attach_commands(monkeypatch)
     command = ["printf", "%s", "a b;$HOME"] if mode == "command" else ["/bin/bash", "-l"]
-    result = _linked_cli(
+    result = run_cli(
         monkeypatch, ["session", "enter", *(["--", *command] if mode == "command" else [])]
     )
+    container = "id-" + sr.session_container_name(root)
     observed = [(r, n, c, kw.get("cwd")) for r, n, c, kw in calls]
-    assert observed == [(root, "immutable-id", command, "/work/.booley/worktrees/goal/rtl")], (
+    assert observed == [(root, container, command, "/work/.booley/worktrees/goal/rtl")], (
         "session enter must use the owning Project and mapped worktree cwd"
     )
-    assert result == 7
+    assert result == 0
     assert calls[0][3]["tty"] is False
 
 
@@ -5242,218 +3761,174 @@ def test_session_lifecycle_from_user_worktree_uses_owner(tmp_path, monkeypatch, 
     root, _linked = _linked_project(tmp_path, monkeypatch, external=True)
     observations = []
     leaf = "up" if action in ("default", "up-rebuild") else action
+    # Private: `up`, `--rebuild` and `refresh` start T3 Code or rebuild images, which no
+    # Docker fake answers; only the Project the CLI routes to is under test.
     monkeypatch.setattr(
         cli, "_session_" + leaf, lambda args, selected: observations.append(selected) or 0
     )
     argv = ["session"] + (
         [] if action == "default" else ["up", "--rebuild"] if action == "up-rebuild" else [action]
     )
-    _linked_cli(monkeypatch, argv)
+    run_cli(monkeypatch, argv)
     assert observations == [root], "session lifecycle must use the owning Project"
 
 
 def test_session_enter_selected_worktree_ignores_unrelated_cwd(tmp_path, monkeypatch):
     root, linked = _linked_project(tmp_path, monkeypatch)
+    _linked_sandbox(tmp_path, monkeypatch, root)
     (linked / ".booley").mkdir()
     monkeypatch.chdir(tmp_path)
-    calls = _linked_attachment(monkeypatch)
-    _linked_cli(monkeypatch, ["-C", str(linked), "session", "enter", "--", "pwd"])
+    calls = attach_commands(monkeypatch)
+    run_cli(monkeypatch, ["-C", str(linked), "session", "enter", "--", "pwd"])
     assert [(r, kw.get("cwd")) for r, _, _, kw in calls] == [
         (root, "/work/.booley/worktrees/goal")
     ], "explicit worktree selection must control session cwd"
 
 
-def _linked_transport(tmp_path, monkeypatch):
-    from booley.runtime import runtime_attachment
-
-    root, linked = _linked_project(tmp_path, monkeypatch)
-    (linked / ".booley").mkdir()
-    monkeypatch.setattr(sr, "_select_or_start_project_runtime", lambda root: ("immutable-id", {}))
-    monkeypatch.setattr(
-        sr, "_run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "", "")
-    )
-    captured = []
-
-    def run(driver, execution_id, argv):
-        captured.append((driver._project_data, argv))
-        return runtime_attachment.ExecutionResult(7, "terminal", True, "complete")
-
-    monkeypatch.setattr(runtime_attachment.SupervisedExecutionDriver, "run", run)
-    _linked_cli(monkeypatch, ["session", "enter", "--", "printf", "a b;$HOME"])
-    return root, captured
-
-
 def test_enter_passes_worktree_cwd_to_docker_exec(tmp_path, monkeypatch):
-    root, captured = _linked_transport(tmp_path, monkeypatch)
-    argv = captured[0][1] if captured else []
-    assert any(
-        argv[i : i + 2] == ["--workdir", "/work/.booley/worktrees/goal"] for i in range(len(argv))
-    ), "linked worktree cwd must reach docker exec"
-    assert captured[0][0] == root / ".booley"
+    root, linked = _linked_project(tmp_path, monkeypatch)
+    docker = _linked_sandbox(tmp_path, monkeypatch, root)
+    (linked / ".booley").mkdir()
+    runs = capture_sandbox_executions(monkeypatch, exit_code=7)
+    assert run_cli(monkeypatch, ["session", "enter", "--", "printf", "a b;$HOME"]) == 7
+    container = "id-" + sr.session_container_name(root)
+    cwd = "/work/.booley/worktrees/goal"
+    argv = runs[0].argv
+    assert argv[argv.index("--workdir") + 1] == cwd, "linked worktree cwd must reach docker exec"
+    assert argv.index("--workdir") < argv.index(container)
+    # No shell starts the command, so Booley sets the PWD a shell would (Claude's header).
+    at = argv.index(f"PWD={cwd}")
+    assert argv[at - 1] == "-e"
+    assert at < argv.index(container)
     assert argv[-2:] == ["printf", "a b;$HOME"]
-    assert argv.index("--workdir") < argv.index("immutable-id")
-
-
-def test_worktree_enter_supervisor_ignores_cwd_imports(tmp_path, monkeypatch):
-    _, captured = _linked_transport(tmp_path, monkeypatch)
-    argv = captured[0][1] if captured else []
     assert any(argv[i : i + 3] == ["python3", "-P", "-m"] for i in range(len(argv))), (
         "supervisor bootstrap must ignore worktree import shadowing"
     )
+    assert runs[0].project_data == root / ".booley"
+    probe = next(c for c in docker.calls if c[0] == "exec")
+    assert probe[:9] == [
+        *("exec", "--user", "agent", "--workdir", "/"),
+        *(container, "python3", "-I", "-c"),
+    ]
+    assert probe[-1] == cwd
 
 
 @pytest.mark.parametrize("mode", ["command", "shell"])
 def test_external_worktree_enter_refuses_before_runtime(tmp_path, monkeypatch, capsys, mode):
-    _linked_project(tmp_path, monkeypatch, external=True)
-    calls = _linked_attachment(monkeypatch)
-    selected = []
-    monkeypatch.setattr(
-        sr, "_select_or_start_project_runtime", lambda root: selected.append(root) or ("id", {})
-    )
-    result = _linked_cli(
+    root, _linked = _linked_project(tmp_path, monkeypatch, external=True)
+    docker = _linked_sandbox(tmp_path, monkeypatch, root)
+    calls = attach_commands(monkeypatch)
+    result = run_cli(
         monkeypatch, ["session", "enter", *(["--", "pwd"] if mode == "command" else [])]
     )
     text = capsys.readouterr().err
     assert (
         result == 2
         and not calls
-        and not selected
+        and not docker.calls
         and "run from the Project Root" in text
         and "mount" in text
     ), "unmounted linked enter must refuse before runtime selection"
 
 
-@pytest.mark.parametrize("selection", ["implicit", "explicit"])
-def test_linked_worktree_prepare_refuses_before_validation(
-    tmp_path, monkeypatch, capsys, selection
-):
-    _, linked = _linked_project(tmp_path, monkeypatch)
-    (linked / ".booley").mkdir()
-    effects = []
-    monkeypatch.setattr(sr, "prepare", lambda root: effects.append(root) or "prepared")
-    result = _linked_cli(
-        monkeypatch,
-        ["session", "prepare", *(["--project", str(linked)] if selection == "explicit" else [])],
-    )
-    text = capsys.readouterr().err
-    assert result == 2 and not effects and "run from the Project Root" in text, (
-        "linked prepare must refuse before exact-folder admission"
-    )
+@pytest.mark.parametrize(
+    "selection", ["implicit", "explicit", "root", "legacy-flag", "bare-folder"]
+)
+def test_session_prepare_refuses_and_names_session_up(tmp_path, monkeypatch, capsys, selection):
+    """VS Code's host hook changes nothing on the host, whatever folder it runs for."""
+    if selection == "bare-folder":
+        folder = tmp_path / "folder"
+        folder.mkdir()
+        isolate_session_cli(monkeypatch, tmp_path)
+        for key in ("BOOLEY_DIR", "RTL_PROJECT_ROOT", "BOOLEY_CONTAINER"):
+            monkeypatch.delenv(key, raising=False)
+        monkeypatch.chdir(folder)
+        argv = ["--project", str(folder)]
+    else:
+        root, linked = _linked_project(tmp_path, monkeypatch)
+        (linked / ".booley").mkdir()
+        if selection == "root":
+            monkeypatch.chdir(root)
+        argv = {
+            "implicit": [],
+            "explicit": ["--project", str(linked)],
+            "root": ["--project", str(root)],
+            # The flag an earlier version's spec issued.
+            "legacy-flag": ["--project-root", str(root)],
+        }[selection]
+    before = set(tmp_path.rglob("*"))
+
+    result = run_cli(monkeypatch, ["session", "prepare", *argv])
+
+    error = capsys.readouterr().err
+    assert result == 2 and "booley session up" in error, "prepare must refuse naming session up"
+    assert len(error.splitlines()) == 1, "the refusal is the only message"
+    assert set(tmp_path.rglob("*")) == before
 
 
 def test_main_project_subdirectory_retains_work_start(tmp_path, monkeypatch):
     root, _ = _linked_project(tmp_path, monkeypatch)
+    _linked_sandbox(tmp_path, monkeypatch, root)
     child = root / "rtl"
     child.mkdir()
     monkeypatch.chdir(child)
-    calls = _linked_attachment(monkeypatch)
-    assert _linked_cli(monkeypatch, ["session", "enter", "--", "pwd"]) == 7
+    calls = attach_commands(monkeypatch)
+    assert run_cli(monkeypatch, ["session", "enter", "--", "pwd"]) == 0
     assert calls[0][0] == root
     assert calls[0][3].get("cwd") is None
 
 
-def test_project_root_prepare_validates_exact_folder(tmp_path, monkeypatch):
-    root, _ = _linked_project(tmp_path, monkeypatch)
-    monkeypatch.chdir(root)
-    calls = []
-    monkeypatch.setattr(sr, "prepare", lambda selected: calls.append(selected) or "prepared")
-    assert _linked_cli(monkeypatch, ["session", "prepare", "--project", str(root)]) == 0
-    assert calls == [root]
-
-
-@pytest.mark.parametrize("problem", ["missing", "inaccessible"])
-def test_enter_rejects_unavailable_mapped_cwd(tmp_path, monkeypatch, problem):
+def test_enter_rejects_unavailable_mapped_cwd(tmp_path, monkeypatch):
     root, linked = _linked_project(tmp_path, monkeypatch)
+    docker = _linked_sandbox(tmp_path, monkeypatch, root)
     (linked / ".booley").mkdir()
-    selected = []
-    monkeypatch.setattr(sr, "_select_or_start_project_runtime", lambda root: ("immutable-id", {}))
-    monkeypatch.setattr(
-        sr, "_run", lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "", problem)
-    )
-    monkeypatch.setattr(
-        "booley.runtime.runtime_attachment.SupervisedExecutionDriver.run",
-        lambda *_: selected.append(True),
-    )
+    docker.answer("exec --user agent", code=1, stderr="inaccessible")
+    runs = capture_sandbox_executions(monkeypatch)
     with pytest.raises(sr.SessionError, match="directory"):
         sr.enter(root, ["pwd"], tty=False, cwd="/work/.booley/worktrees/goal")
-    assert not selected
-
-
-def test_mapped_cwd_probe_is_bounded_and_isolated(monkeypatch):
-    calls = []
-
-    def run(argv, *, timeout):
-        calls.append((argv, timeout))
-        return subprocess.CompletedProcess(argv, 0, "", "")
-
-    monkeypatch.setattr(sr, "_run", run)
-    sr._probe_command_cwd("immutable-id", "/work/.booley/worktrees/goal")
-    argv, timeout = calls[0]
-    assert timeout == 10
-    assert argv[:8] == [
-        "docker",
-        "exec",
-        "--user",
-        "agent",
-        "--workdir",
-        "/",
-        "immutable-id",
-        "python3",
-    ]
-    assert argv[8:10] == ["-I", "-c"]
-    assert argv[-1] == "/work/.booley/worktrees/goal"
+    assert runs == []
 
 
 @pytest.mark.parametrize("route", ["global-long", "leaf-short", "leaf-long", "environment"])
-def test_session_owner_selection_routes(tmp_path, monkeypatch, route):
-    from booley.harness import booley as cli
-
+def test_session_owner_selection_routes(tmp_path, monkeypatch, capsys, route):
     root, linked = _linked_project(tmp_path, monkeypatch, external=True)
+    docker = _linked_sandbox(tmp_path, monkeypatch, root)
+    docker.answer("exec", "TERM=dumb", "python3", stdout=_NO_JOBS)
     monkeypatch.chdir(tmp_path)
-    selected = []
-    monkeypatch.setattr(cli, "_session_status", lambda args, owner: selected.append(owner) or 0)
-    monkeypatch.setattr(cli, "_session_down", lambda args, owner: selected.append(owner) or 0)
-    argv = ["session", "status"]
+    argv = ["session", "validate"]
     if route == "environment":
         monkeypatch.setenv("RTL_PROJECT_ROOT", str(linked))
     elif route == "global-long":
         argv = ["--project", str(linked), *argv]
     else:
-        argv = [
-            "session",
-            "down",
-            "-p" if route == "leaf-short" else "--project-root",
-            str(linked),
-        ]
-    assert _linked_cli(monkeypatch, argv) == 0
-    assert selected == [root]
+        flag = "-p" if route == "leaf-short" else "--project-root"
+        argv = ["session", "down", flag, str(linked)]
+    assert run_cli(monkeypatch, argv) == 0
+    if "validate" in argv:
+        assert capsys.readouterr().out.strip() == "current-spec"
+    else:
+        removed = [call for call in docker.calls if call[:2] == ["rm", "-f"]]
+        assert removed == [["rm", "-f", f"id-{sr.session_container_name(root)}"]]
 
 
-def _write_spec_file(workspace: Path) -> Path:
-    path = dc.devcontainer_path(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('{"image": "x"}', encoding="utf-8")
-    return path
+@pytest.mark.parametrize("held", [1, 99], ids=["transient", "lasting"])
+def test_spec_read_retries_sharing_errors(workspace, monkeypatch, fake_docker, held):
+    from tests.sharing_error_support import hold_os_opens
 
-
-def test_spec_read_survives_transient_sharing_error(tmp_path, monkeypatch):
-    from tests.sharing_error_support import hold_opens
-
-    path = _write_spec_file(tmp_path)
-    attempts = hold_opens(monkeypatch, {path: 1})
-    assert sr._load_spec(tmp_path) == {"image": "x"}
-    assert attempts[path] == 2
-
-
-def test_lasting_spec_sharing_error_is_a_session_error(tmp_path, monkeypatch):
-    from tests.sharing_error_support import hold_opens
-
-    path = _write_spec_file(tmp_path)
-    attempts = hold_opens(monkeypatch, {path: 99})
-    with pytest.raises(sr.SessionError, match="could not read") as caught:
-        sr._load_spec(tmp_path)
-    assert caught.value.__cause__.winerror == 32
-    assert attempts[path] > 1
+    root = str(workspace.resolve())
+    runtime_spec.stamp_store().write(root, json.dumps({"project_root": root}))
+    stamp = runtime_spec.stamp_path(workspace)
+    attempts = hold_os_opens(monkeypatch, {stamp: held})
+    # The stamp is incomplete, so a stamp that was read is still refused.
+    with pytest.raises(sr.SessionError) as caught:
+        sr.validate(workspace)
+    if held == 1:
+        assert "cannot read" not in str(caught.value)
+        assert attempts[stamp] >= 2
+    else:
+        assert "cannot read" in str(caught.value)
+        assert caught.value.__cause__.__cause__.winerror == 32
+        assert attempts[stamp] > 1
 
 
 def _two_cli_spec(*, app: str = "claude", record: str, **remote_env: str) -> dict:
@@ -5465,58 +3940,17 @@ def _two_cli_spec(*, app: str = "claude", record: str, **remote_env: str) -> dic
     return spec
 
 
-def test_docker_run_argv_forwards_every_listed_cli_credential(workspace, monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_OPENAI")
-    placeholder = {"OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}"}
-
-    command = sr.docker_run_argv(
-        _two_cli_spec(record="claude=auto,codex=api_key", **placeholder), workspace, "test"
-    )
-
-    assert command.environment["OPENAI_API_KEY"] == "SYNTHETIC_OPENAI"
-    assert "OPENAI_API_KEY" in _flag_values(command, "-e")
-    with pytest.raises(sr.SessionError, match="credential environment"):
-        sr.docker_run_argv(_two_cli_spec(record="claude=auto", **placeholder), workspace, "test")
-
-
-def test_docker_run_argv_requires_api_key_only_for_default_cli(workspace, monkeypatch):
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_ANTHROPIC")
-    placeholders = {
-        "OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}",
-        "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}",
-    }
-    # A missing key for the non-default Codex must not block the whole Sandbox.
-    sr.docker_run_argv(
-        _two_cli_spec(
-            record="claude=api_key,codex=api_key", **placeholders, BOOLEY_PRIMARY_AUTH="api_key"
-        ),
-        workspace,
-        "test",
-    )
-    monkeypatch.delenv("ANTHROPIC_API_KEY")
-    with pytest.raises(sr.SessionError, match=r"requires.*credential"):
-        sr.docker_run_argv(
-            _two_cli_spec(
-                record="claude=api_key,codex=api_key",
-                **placeholders,
-                BOOLEY_PRIMARY_AUTH="api_key",
-            ),
-            workspace,
-            "test",
-        )
-
-
-def test_docker_run_argv_refuses_malformed_cli_record(workspace):
-    with pytest.raises(sr.SessionError, match="Agent CLI record"):
-        sr.docker_run_argv(_two_cli_spec(record="claude=auto,bogus=auto"), workspace, "test")
-
-
 _GATEWAY_REFS = {
     "BOOLEY_GATEWAY_URL": "${localEnv:BOOLEY_GATEWAY_URL}",
     "BOOLEY_GATEWAY_TOKEN": "${localEnv:BOOLEY_GATEWAY_TOKEN}",
 }
 _GATEWAY_RECORD = "claude=subscription,codex=gateway"
+_GATEWAY_ENV = {
+    "BOOLEY_GATEWAY_URL": "https://gateway.example.test/v1",
+    "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_GATEWAY_TOKEN",
+}
+_OPENAI_REF = {"OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}"}
+_API_KEY_REFS = {**_OPENAI_REF, "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}"}
 
 
 def _gateway_spec(**remote_env: str) -> dict:
@@ -5527,8 +3961,7 @@ def _gateway_spec(**remote_env: str) -> dict:
 def _export_gateway(monkeypatch: pytest.MonkeyPatch, **overrides: str | None) -> None:
     """Export a valid gateway configuration; ``None`` in *overrides* unsets a variable."""
     values: dict[str, str | None] = {
-        "BOOLEY_GATEWAY_URL": "https://gateway.example.test/v1",
-        "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_GATEWAY_TOKEN",
+        **_GATEWAY_ENV,
         "BOOLEY_GATEWAY_TOKEN_COMMAND": None,
         **overrides,
     }
@@ -5539,55 +3972,153 @@ def _export_gateway(monkeypatch: pytest.MonkeyPatch, **overrides: str | None) ->
             monkeypatch.setenv(key, value)
 
 
-def test_docker_run_argv_refuses_gateway_spec_without_host_gateway_settings(
-    workspace, monkeypatch
-):
-    _export_gateway(monkeypatch, BOOLEY_GATEWAY_URL=None)
-    with pytest.raises(sr.SessionError, match="BOOLEY_GATEWAY_URL"):
-        sr.docker_run_argv(_gateway_spec(), workspace, "test")
+def _api_policy_spec() -> dict:
+    """A Claude-only spec that requires an API key and refers to the host's."""
+    return _two_cli_spec(
+        record="claude=api_key",
+        BOOLEY_PRIMARY_AUTH="api_key",
+        ANTHROPIC_API_KEY=_API_KEY_REFS["ANTHROPIC_API_KEY"],
+    )
+
+
+def _spec_without_transport(app: str) -> dict:
+    """A spec of *app* that requires an API key but forwards no credential."""
+    spec = _spec()
+    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = app
+    spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] = "api_key"
+    for credential in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
+        spec["remoteEnv"].pop(credential, None)
+    return spec
+
+
+def _both_api_key_spec() -> dict:
+    return _two_cli_spec(
+        record="claude=api_key,codex=api_key", BOOLEY_PRIMARY_AUTH="api_key", **_API_KEY_REFS
+    )
+
+
+def _export_only(monkeypatch: pytest.MonkeyPatch, env: dict[str, str | None]) -> None:
+    """Clear every credential and gateway variable of the host, then export *env*."""
+    from booley.config.gateway import GATEWAY_FORWARDED_ENV
+    from booley.runtime import auth_token
+
+    for key in (
+        *auth_token.CREDENTIAL_ENV_KEYS,
+        *GATEWAY_FORWARDED_ENV,
+        "BOOLEY_GATEWAY_TOKEN_COMMAND",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        if value is not None:
+            monkeypatch.setenv(key, value)
 
 
 @pytest.mark.parametrize(
-    ("overrides", "message"),
+    ("build", "env", "message"),
     [
-        # Another token source exported than the one the spec issued.
-        (
-            {"BOOLEY_GATEWAY_TOKEN": None, "BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token"},
-            "BOOLEY_GATEWAY_TOKEN is not set",
+        pytest.param(_api_policy_spec, {}, r"requires.*credential", id="api-key-missing"),
+        pytest.param(
+            lambda: _spec_without_transport("claude"),
+            {"ANTHROPIC_API_KEY": "SYNTHETIC_LATE_KEY"},
+            "refresh",
+            id="late-claude-export",
         ),
-        # Both token sources exported: the host's gateway validation refuses.
-        ({"BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token"}, "exactly one"),
-        # An invalid URL is refused before a Sandbox starts without a working gateway.
-        ({"BOOLEY_GATEWAY_URL": "http://gateway.example.test"}, "BOOLEY_GATEWAY_URL"),
+        pytest.param(
+            lambda: _spec_without_transport("codex"),
+            {"OPENAI_API_KEY": "SYNTHETIC_LATE_KEY"},
+            "refresh",
+            id="late-codex-export",
+        ),
+        pytest.param(
+            lambda: _two_cli_spec(record="claude=subscription", **_OPENAI_REF),
+            {"OPENAI_API_KEY": "SYNTHETIC_OPENAI"},
+            "credential environment",
+            id="unlisted-cli",
+        ),
+        pytest.param(_both_api_key_spec, {}, r"requires.*credential", id="default-key-missing"),
+        pytest.param(
+            lambda: _two_cli_spec(record="claude=subscription,bogus=subscription"),
+            {},
+            "Agent CLI record",
+            id="malformed-record",
+        ),
+        pytest.param(
+            lambda: _two_cli_spec(record="claude=auto"),
+            {},
+            r"retired auth 'auto'.*refresh the Sandbox",
+            id="retired-auto",
+        ),
+        pytest.param(
+            _gateway_spec,
+            {**_GATEWAY_ENV, "BOOLEY_GATEWAY_URL": None},
+            "BOOLEY_GATEWAY_URL",
+            id="gateway-url-unset",
+        ),
+        # Another token source exported than the one the spec issued.
+        pytest.param(
+            _gateway_spec,
+            {
+                **_GATEWAY_ENV,
+                "BOOLEY_GATEWAY_TOKEN": None,
+                "BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token",
+            },
+            "BOOLEY_GATEWAY_TOKEN is not set",
+            id="other-token-source",
+        ),
+        pytest.param(
+            _gateway_spec,
+            {**_GATEWAY_ENV, "BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token"},
+            "exactly one",
+            id="both-token-sources",
+        ),
+        pytest.param(
+            _gateway_spec,
+            {**_GATEWAY_ENV, "BOOLEY_GATEWAY_URL": "http://gateway.example.test"},
+            "BOOLEY_GATEWAY_URL",
+            id="invalid-gateway-url",
+        ),
+        pytest.param(
+            lambda: _gateway_spec(BOOLEY_GATEWAY_TOKEN="SYNTHETIC_LITERAL"),
+            _GATEWAY_ENV,
+            "credential environment",
+            id="literal-gateway-value",
+        ),
     ],
 )
-def test_docker_run_argv_refuses_unusable_gateway_settings(
-    workspace, monkeypatch, overrides, message
-):
-    _export_gateway(monkeypatch, **overrides)
+def test_docker_run_argv_refuses_unusable_credentials(workspace, monkeypatch, build, env, message):
+    _export_only(monkeypatch, env)
     with pytest.raises(sr.SessionError, match=message):
-        sr.docker_run_argv(_gateway_spec(), workspace, "test")
+        session_argv.docker_run_argv(build(), workspace, "test")
 
 
-def test_docker_run_argv_forwards_gateway_token_without_secret_argv(workspace, monkeypatch):
-    _export_gateway(monkeypatch)
+@pytest.mark.parametrize(
+    ("build", "env"),
+    [
+        pytest.param(
+            lambda: _two_cli_spec(record="claude=subscription,codex=api_key", **_OPENAI_REF),
+            {"OPENAI_API_KEY": "SYNTHETIC_OPENAI"},
+            id="listed-cli",
+        ),
+        # A missing key for the non-default Codex must not block the whole Sandbox.
+        pytest.param(
+            _both_api_key_spec,
+            {"ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC"},
+            id="non-default-key-missing",
+        ),
+        pytest.param(_gateway_spec, _GATEWAY_ENV, id="gateway"),
+    ],
+)
+def test_docker_run_argv_forwards_credentials_by_name(workspace, monkeypatch, build, env):
+    _export_only(monkeypatch, env)
 
-    command = sr.docker_run_argv(_gateway_spec(), workspace, "test")
+    command = session_argv.docker_run_argv(build(), workspace, "test")
 
-    assert command.environment["BOOLEY_GATEWAY_TOKEN"] == "SYNTHETIC_GATEWAY_TOKEN"
-    assert command.environment["BOOLEY_GATEWAY_URL"] == "https://gateway.example.test/v1"
     flags = _flag_values(command, "-e")
-    assert "BOOLEY_GATEWAY_TOKEN" in flags
-    assert "BOOLEY_GATEWAY_URL" in flags
-    assert "SYNTHETIC_GATEWAY_TOKEN" not in " ".join(command)
+    for key, value in env.items():
+        assert command.environment[key] == value
+        assert key in flags
+        assert value not in " ".join(command)
     assert not any("localEnv" in flag for flag in flags)
-
-
-def test_docker_run_argv_refuses_literal_gateway_value_in_gateway_spec(workspace, monkeypatch):
-    _export_gateway(monkeypatch)
-    spec = _gateway_spec(BOOLEY_GATEWAY_TOKEN="SYNTHETIC_LITERAL")
-    with pytest.raises(sr.SessionError, match="credential environment"):
-        sr.docker_run_argv(spec, workspace, "test")
 
 
 def test_docker_run_argv_keeps_literal_gateway_values_without_gateway_record(
@@ -5600,37 +4131,20 @@ def test_docker_run_argv_keeps_literal_gateway_values_without_gateway_record(
     spec["remoteEnv"].update(
         BOOLEY_GATEWAY_URL="https://gateway.example.test/v1", BOOLEY_GATEWAY_TOKEN="LITERAL"
     )
-    command = sr.docker_run_argv(spec, workspace, "test")
+    command = session_argv.docker_run_argv(spec, workspace, "test")
     assert "BOOLEY_GATEWAY_TOKEN=LITERAL" in _flag_values(command, "-e")
-
-
-def test_prepare_refuses_gateway_spec_without_vscode_gateway_settings(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    """VS Code's ``initializeCommand`` refuses without the exports and leaves no claim."""
-    fixture = project_sandbox_resolution
-    fixture.state["Config"]["Labels"]["booley.spec-digest"] = "old"
-    fixture.spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = _GATEWAY_RECORD
-    fixture.spec["remoteEnv"].update(_GATEWAY_REFS)
-    _export_gateway(monkeypatch, BOOLEY_GATEWAY_TOKEN=None)
-    monkeypatch.setattr(sr, "_refuse_then_validate", lambda *_: fixture.issuance)
-    from booley.runtime import session_admission
-
-    claim = Mock()
-    monkeypatch.setattr(session_admission, "claim_vscode_start", claim)
-    with pytest.raises(sr.SessionError, match="BOOLEY_GATEWAY_TOKEN is not set"):
-        sr.prepare(workspace)
-    claim.assert_not_called()
 
 
 def test_enter_running_headless_gateway_sandbox_without_exports_names_variable(
     workspace, project_sandbox_resolution, monkeypatch
 ):
     fixture = project_sandbox_resolution
-    fixture.spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = _GATEWAY_RECORD
-    fixture.spec["remoteEnv"].update(_GATEWAY_REFS)
-    fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
+    fixture.spec = dc_replace(
+        fixture.spec,
+        cli_policies={"claude": "subscription", "codex": "gateway"},
+        forwarded_env_keys=("BOOLEY_GATEWAY_URL", "BOOLEY_GATEWAY_TOKEN"),
+    )
+    fixture.place()
     _export_gateway(monkeypatch, BOOLEY_GATEWAY_URL=None)
 
     with pytest.raises(sr.SessionError, match="BOOLEY_GATEWAY_URL") as caught:
@@ -5638,22 +4152,441 @@ def test_enter_running_headless_gateway_sandbox_without_exports_names_variable(
     assert "does not match" not in str(caught.value)
 
 
-def test_enter_gateway_sandbox_never_overrides_container_gateway_values(
+# ---------------------------------------------------------------------------
+# Refresh steps, through session refresh (issue #3644)
+# ---------------------------------------------------------------------------
+
+_REFRESH_IMAGE_ID = "sha256:" + "f" * 64
+_CREDENTIAL_KEY = "CLAUDE_CODE_OAUTH_TOKEN"
+
+
+def _refresh_image() -> RefreshImage:
+    """The Sandbox Image facts a refresh verifies, matching the resolution fixture."""
+    return RefreshImage(_REFRESH_IMAGE_ID, None, None, False)
+
+
+def _kept_container(workspace: Path, image: RefreshImage | None = None) -> str | None:
+    """The ID refresh keeps for the running Sandbox, or None when it went on to reissue."""
+    images = Mock(spec=session_refresh.RuntimeImageOperations)
+    images.converge.return_value = image or _refresh_image()
+    images.spec_is_current.return_value = True
+    images.reissue.side_effect = RuntimeError("reissue reached")
+    try:
+        return session_refresh.refresh(workspace, images).container_id
+    except sr.SessionError as exc:
+        assert "failed while reissuing the Sandbox spec: reissue reached" in str(exc)
+        return None
+
+
+def test_refresh_keeps_sandbox_ignoring_calling_shell_env(
     workspace, project_sandbox_resolution, monkeypatch
 ):
-    """``command_env`` drops the forwarded gateway keys: no placeholder ``-e`` override."""
-    from booley.config.gateway import GATEWAY_FORWARDED_ENV  # absent before #2897
-
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
     fixture = project_sandbox_resolution
-    fixture.spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = _GATEWAY_RECORD
-    fixture.spec["remoteEnv"].update(_GATEWAY_REFS)
-    fixture.state["Config"]["Labels"].pop("devcontainer.local_folder")
-    fixture.state["Name"] = "/" + sr.session_container_name(workspace)
-    _export_gateway(monkeypatch)
-    monkeypatch.setattr(sr, "container_matches_issuance", lambda *_a, **_k: True)
+    container_id = fixture.state["Id"]
 
-    container_id, command_env = sr._select_or_start_project_runtime(workspace)
+    # A key the calling shell does not export is skipped: the container holds its own.
+    monkeypatch.delenv(_CREDENTIAL_KEY, raising=False)
+    assert _kept_container(workspace) == container_id
+    # An exported value must match, as `session up` requires; a changed one is not current.
+    monkeypatch.setenv(_CREDENTIAL_KEY, "container-held-secret")
+    assert _kept_container(workspace) == container_id
+    monkeypatch.setenv(_CREDENTIAL_KEY, "a-different-shell-value")
+    assert _kept_container(workspace) is None
+    monkeypatch.delenv(_CREDENTIAL_KEY)
 
-    assert container_id == fixture.state["Id"]
-    assert command_env["BOOLEY_DIR"] == "/booley-project"
-    assert not set(command_env) & set(GATEWAY_FORWARDED_ENV)
+    # A drifted non-`localEnv` key or another image is not current.
+    fixture.state["Config"]["Env"][1] = "BOOLEY_DIR=/elsewhere"
+    fixture.place()
+    assert _kept_container(workspace) is None
+    fixture.state["Config"]["Env"][1] = "BOOLEY_DIR=/booley"
+    fixture.place()
+    assert _kept_container(workspace) == container_id
+    other_image = RefreshImage("sha256:" + "e" * 64, None, None, False)
+    assert _kept_container(workspace, other_image) is None
+
+
+def test_refresh_keeps_licensed_sandbox_only_with_running_relay(
+    workspace, project_sandbox_resolution, monkeypatch
+):
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    fixture = project_sandbox_resolution
+    fixture.issuance.license_profile = "site"
+    # The running Sandbox carries the licensed issuance's labels.
+    fixture.state["Config"]["Labels"].update(
+        label.split("=", 1) for label in runtime_spec.labels(fixture.issuance)
+    )
+    fixture.spec = dc_replace(fixture.spec, labels=dict(fixture.state["Config"]["Labels"]))
+    fixture.place()
+    monkeypatch.setattr(runtime_spec, "requested_license", lambda *_a, **_k: _LICENSE_PROFILE)
+    issued, name = fixture.issuance.relay_image_id, sr.session_container_name(workspace)
+    fixture.fake.images[issued] = {"Id": issued}
+    _healthy_relay(fixture.fake, workspace, name, fixture.issuance)
+
+    assert _kept_container(workspace) == fixture.state["Id"]
+
+    # A stopped (or otherwise drifted) relay makes the matching Sandbox not current.
+    relay = _relay(workspace).relay_container
+    fixture.fake.answer(f"inspect {relay} {{{{.State.Health.Status}}}}", stdout="unhealthy")
+    assert _kept_container(workspace) is None
+
+
+def _refresh_request(fake: FakeDocker, workspace: Path, *, licensed: bool) -> sandbox_up.UpRequest:
+    """A reissued spec, and a fake that runs the replacement Sandbox the refresh transaction wants."""
+    spec = _ISSUED_SPECS[workspace.resolve()]
+    name = sr.session_container_name(workspace)
+    issuance = _test_issuance(workspace)
+    issuance.image_id = _REFRESH_IMAGE_ID
+    issuance.license_profile = "site" if licensed else None
+    fake.images[spec.image] = {"Id": _REFRESH_IMAGE_ID}
+    replacement = _sandbox_state(workspace)
+    replacement.update(Id="new-id", Image=_REFRESH_IMAGE_ID)
+    replacement["Config"]["Labels"].update(
+        label.split("=", 1) for label in runtime_spec.labels(issuance)
+    )
+    fake.after_run = _record(replacement)
+    profile = _LICENSE_PROFILE if licensed else None
+    labels = runtime_spec.labels(issuance)
+    return sandbox_up.UpRequest(spec, issuance, profile, name, labels, _relay(workspace))
+
+
+def test_refresh_transaction_provisions_relay_for_new_issuance(workspace, started, monkeypatch):
+    from booley.eda.provisioning.licensing.flexnet_docker import RELAY_IMAGE
+
+    request = _refresh_request(started, workspace, licensed=True)
+    # The tag has moved since issuance, so only the issued ID passes.
+    issued = request.issuance.relay_image_id
+    started.images[issued] = {"Id": issued}
+    started.images[RELAY_IMAGE] = {"Id": "sha256:" + "b" * 64}
+    _provisionable_relay(started, workspace)
+    _healthy_relay(started, workspace, request.name, request.issuance)
+
+    sandbox_up.run_up_transaction(
+        workspace, request, rebuild=False, expected_image_id=_REFRESH_IMAGE_ID
+    )
+
+    assert sr.refresh_container_id(workspace) == "new-id"
+    calls = started.calls
+    relay = _relay(workspace)
+    # Relay first, then the Sandbox, then the exact topology check.
+    (provisioned,) = [i for i, call in enumerate(calls) if call[:2] == ["container", "run"]]
+    created = next(i for i, call in enumerate(calls) if call[0] == "run")
+    network = ["network", "inspect", relay.private_network, "--format", "{{json .}}"]
+    joined = [
+        "container",
+        "inspect",
+        request.name,
+        "--format",
+        "{{json .NetworkSettings.Networks}}",
+    ]
+    assert provisioned < created < calls.index(network, created)
+    assert joined in calls[created:]
+    assert {request.issuance.relay_image_id, *request.labels} <= set(calls[provisioned])
+
+
+# ---------------------------------------------------------------------------
+# _run timeout contract (real processes, no Docker needed)
+# ---------------------------------------------------------------------------
+# `_run` is the module's only process runner, and every public entry passes it a Docker
+# argv; these tests run real non-Docker processes through it, so they call it directly.
+
+
+def test_run_timeout_kills_the_tree_and_returns_promptly(tmp_path, monkeypatch):
+    """A timed call ends with ``TimeoutExpired`` soon and leaves no descendant running."""
+    with heartbeat_tree(tmp_path) as paths:
+        argv = parent_argv(tmp_path, sys.executable, paths, "live")
+        started = start_deadline_after_tree_start(monkeypatch, paths)
+        with pytest.raises(subprocess.TimeoutExpired):
+            sr.run_argv(argv, timeout=scaled(2))
+        elapsed = time.monotonic() - started[0]
+        assert elapsed < scaled(25), f"run_argv hung {elapsed:.1f}s on a pipe held by a grandchild"
+        assert wait_until_heartbeat_stops(paths["heartbeat"]), (
+            "grandchild still running after the timeout"
+        )
+
+
+def test_run_keeps_its_result_contract():
+    """Timed and untimed calls return text, return non-zero exits, and raise on a missing program."""
+    for timeout in (None, hang_guard_s()):
+        ok = sr.run_argv(
+            [sys.executable, "-c", "import sys; print('out'); print('err', file=sys.stderr)"],
+            timeout=timeout,
+        )
+        assert (ok.returncode, ok.stdout.strip(), ok.stderr.strip()) == (0, "out", "err"), timeout
+        failed = sr.run_argv([sys.executable, "-c", "raise SystemExit(3)"], timeout=timeout)
+        assert failed.returncode == 3, timeout
+        with pytest.raises(FileNotFoundError):
+            sr.run_argv(["booley-no-such-program-3858"], timeout=timeout)
+        env = {**os.environ, "BOOLEY_TEST_3858": "seen"}
+        argv = session_argv.DockerRunArgv(
+            [sys.executable, "-c", "import os; print(os.environ['BOOLEY_TEST_3858'])"], env
+        )
+        assert sr.run_argv(argv, timeout=timeout).stdout.strip() == "seen", timeout
+
+
+@pytest.mark.parametrize("key", ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"])
+@pytest.mark.parametrize("running", [True, False], ids=["running", "stopped"])
+def test_sandbox_holding_an_api_key_is_entered_from_a_shell_without_it(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, key, running
+) -> None:
+    spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
+    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "claude" if key == "ANTHROPIC_API_KEY" else "codex"
+    spec["remoteEnv"][dc.AGENT_CLIS_ENV] = "claude=api_key,codex=api_key"
+    spec["remoteEnv"][key] = "${localEnv:" + key + "}"
+    _write_spec(workspace, spec)
+    state = _sandbox_state(workspace, running=running)
+    env = state["Config"]["Env"]
+    env[env.index(f"{key}=${{localEnv:{key}}}")] = f"{key}=SYNTHETIC_HELD"
+    _place(attached.docker, sr.session_container_name(workspace), state)
+    monkeypatch.delenv(key, raising=False)
+
+    assert sr.enter(workspace, ["hostname"], tty=False) == 0
+    assert sr.validate(workspace) == "current-spec"
+    monkeypatch.setenv(key, "SYNTHETIC_HELD")
+    assert sr.enter(workspace, ["hostname"], tty=False) == 0
+    monkeypatch.setenv(key, "SYNTHETIC_OTHER")
+    with pytest.raises(sr.SessionError, match="does not match the current host issuance"):
+        sr.enter(workspace, ["hostname"], tty=False)
+
+
+@pytest.mark.parametrize(
+    ("policy", "forwarded", "warns"),
+    [("api_key", False, True), ("api_key", True, False), ("subscription", False, False)],
+)
+def test_session_up_warns_when_an_exported_api_key_is_not_forwarded(
+    workspace, project_sandbox_resolution, monkeypatch, caplog, policy, forwarded, warns
+):
+    fixture = project_sandbox_resolution
+    fixture.spec = dc_replace(
+        fixture.spec,
+        agent_app="codex",
+        cli_policies={"codex": "subscription", "claude": policy},
+        forwarded_env_keys=("ANTHROPIC_API_KEY",) if forwarded else (),
+    )
+    fixture.state["Config"]["Env"] = [
+        item
+        for item in fixture.state["Config"]["Env"]
+        if not item.startswith(f"{_CREDENTIAL_KEY}=")
+    ]
+    if forwarded:
+        fixture.state["Config"]["Env"].append("ANTHROPIC_API_KEY=SYNTHETIC_KEY")
+    fixture.place()
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
+    with caplog.at_level("WARNING", logger=sr.logger.name):
+        assert not sr.ensure(workspace, ui=False).started
+    warned = [r.getMessage() for r in caplog.records if "ANTHROPIC_API_KEY" in r.getMessage()]
+    assert [("`booley init`" in message) for message in warned] == [True] * warns
+
+
+def test_stopped_gateway_sandbox_without_exports_is_refused_by_name(
+    workspace: Path, attached: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = json.loads(dc.devcontainer_path(workspace).read_text(encoding="utf-8"))
+    spec["remoteEnv"].update({"BOOLEY_AGENT_CLIS": _GATEWAY_RECORD, **_GATEWAY_REFS})
+    _write_spec(workspace, spec)
+    name = sr.session_container_name(workspace)
+    _place(attached.docker, name, _sandbox_state(workspace, running=False))
+    _export_gateway(monkeypatch, BOOLEY_GATEWAY_URL=None)
+
+    with pytest.raises(sr.SessionError, match="BOOLEY_GATEWAY_URL is not set"):
+        sr.ensure(workspace, ui=False)
+    assert not any(call[0] == "start" for call in attached.docker.calls)
+
+
+def _real_issued_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, toml: str | None = None
+) -> tuple[Path, FakeDocker]:
+    """Create a real issuable Project with FakeDocker and real running-sandbox selection."""
+    project = tmp_path / "project"
+    (project / ".booley").mkdir(parents=True)
+    if toml is not None:
+        (project / ".booley" / "booley.toml").write_bytes(toml.encode("utf-8"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    image = sandbox_image("sha256:image")
+    images = {dc.SANDBOX_IMAGE: image, project_image.project_image_name(project): image}
+    docker = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images=images)
+    docker.networks[dc.EGRESS_NETWORK] = {}
+    monkeypatch.setenv("PATH", str(docker.path.parent))
+    # Restores real Docker container selection over the autouse stub.
+    monkeypatch.setattr(
+        _session_admission_mod, "running_project_sandboxes", real_running_project_sandboxes
+    )
+    return project, docker
+
+
+def _keep_guard_images(image_id: str, *, allow_reissue: bool = False):
+    from tests.runtime.test_session_issuance import _HeldImages
+
+    images = _HeldImages(image_id)
+    images.spec_is_current = lambda _root: not allow_reissue  # type: ignore[method-assign]
+    if not allow_reissue:
+        images.reissue = Mock(side_effect=RuntimeError("reissue-attempted"))  # type: ignore[method-assign]
+    return images
+
+
+def test_runtime_and_refresh_execute_from_private_store_sandbox_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Session runtime, sandbox_up, and session_refresh execute from PrivateStore SandboxSpec."""
+    project, docker = _real_issued_project(tmp_path, monkeypatch)
+    _spec, stamp = issue_project(project)
+    assert sr.validate(project) == stamp.spec_sha256
+    name = sr.up(project)
+    assert f"BOOLEY_SPEC_DIGEST={stamp.spec_sha256}" in docker.containers[name]["Env"]
+    assert sr.ensure(project, ui=False) == sr.EnsureResult(name, False)
+    assert sr.validate(project) == stamp.spec_sha256
+    kept = session_refresh.refresh(project, _keep_guard_images(stamp.image_id))
+    assert (kept.outcome, kept.container_id) == ("kept", docker.containers[name].get("Id", name))
+    assert (
+        session_refresh.refresh(
+            project, _keep_guard_images(stamp.image_id, allow_reissue=True)
+        ).outcome
+        == "replaced"
+    )
+    digest = runtime_spec.validate_issued(project).issuance.spec_sha256
+    assert f"BOOLEY_SPEC_DIGEST={digest}" in docker.containers[name]["Env"]
+
+
+_MISMATCH = "does not match the current host issuance"
+
+
+def _refuse(match: str, *calls: Callable[[], object]) -> None:
+    for call in calls:
+        with pytest.raises(sr.SessionError, match=match):
+            call()
+
+
+def _assert_resume_refused(project: Path, image_id: str, docker: FakeDocker, name: str) -> None:
+    _refuse(
+        _MISMATCH,
+        lambda: sr.up(project),
+        lambda: sr.enter(project, ["true"], tty=False),
+        lambda: sr.validate(project),
+    )
+    _refuse(
+        "reissue-attempted", lambda: session_refresh.refresh(project, _keep_guard_images(image_id))
+    )
+    assert name in docker.containers
+
+
+def _check_env_or_gateway_case(
+    case: str, project: Path, image_id: str, docker: FakeDocker, name: str, mp: pytest.MonkeyPatch
+) -> None:
+    if case == "mismatched-exported-env":
+        mp.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_NEW")
+        _assert_resume_refused(project, image_id, docker, name)
+        (project / ".booley" / "booley.toml").write_bytes(
+            b'[agent]\nprovider = "claude"\nauth = "api_key"\n'
+        )
+        mp.setenv("ANTHROPIC_API_KEY", "SYNTHETIC_KEY")
+        issue_project(project)
+        docker.containers.pop(name, None)
+        mp.delenv("ANTHROPIC_API_KEY")
+        before = sum(1 for c in docker.calls if c[:1] == ["run"])
+        _refuse("API-key policy requires the launching process credential", lambda: sr.up(project))
+        assert sum(1 for c in docker.calls if c[:1] == ["run"]) == before
+        return
+    mp.delenv("BOOLEY_GATEWAY_URL")
+    mp.delenv("BOOLEY_GATEWAY_TOKEN")
+    entries = (
+        lambda: sr.up(project),
+        lambda: sr.ensure(project, ui=False),
+        lambda: sr.enter(project, ["true"], tty=False),
+    )
+    _refuse("BOOLEY_GATEWAY_URL is not set", *entries)
+    _refuse(_MISMATCH, lambda: sr.validate(project))
+    _refuse(
+        "BOOLEY_GATEWAY_URL",
+        lambda: session_refresh.refresh(project, _keep_guard_images(image_id, allow_reissue=True)),
+    )
+    assert name in docker.containers and docker.containers[name].get("Running", True)
+    docker.containers[name] = docker.containers[name] | {"Running": False}
+    _refuse("BOOLEY_GATEWAY_URL is not set", *entries)
+
+
+def _check_wrong_container_id_case(
+    project: Path, image_id: str, docker: FakeDocker, name: str
+) -> None:
+    from booley.core import docker_cli
+
+    cid = docker.containers[name].get("Id", name)
+    doc = docker_cli.inspect(_session_ops.docker_runner, "container", cid, timeout=hang_guard_s())
+    issued = runtime_spec.validate_issued(project)
+    assert not sr.container_matches_issuance(
+        cid, issued.issuance, spec=issued.spec, expected_id="wrong-id"
+    )
+    changed = copy.deepcopy(doc)
+    changed["Id"] = "wrong-id"
+    for match, call in (
+        (_MISMATCH, lambda: sr.ensure(project, ui=False)),
+        (_MISMATCH, lambda: sr.enter(project, ["true"], tty=False)),
+        (_MISMATCH, lambda: sr.validate(project)),
+        (
+            "reissue-attempted",
+            lambda: session_refresh.refresh(project, _keep_guard_images(image_id)),
+        ),
+    ):
+        docker.answer_in_turn(
+            "container inspect",
+            "{{json .}}",
+            answers=[(0, json.dumps(d), "") for d in (doc, doc, changed)],
+        )
+        _refuse(match, call)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "mismatched-exported-env",
+        "missing-gateway-on-resume",
+        "unexpected-writable-mount",
+        "elevated-host-settings",
+        "wrong-container-id",
+    ],
+)
+def test_runtime_creation_and_resume_admission_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """Creation and resume enforce PrivateStore SandboxSpec admission parity."""
+    toml = (
+        '[agent]\nclis = ["claude", "codex"]\n[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n'
+        if case == "missing-gateway-on-resume"
+        else None
+    )
+    if case == "unexpected-writable-mount":
+        toml = '[sandbox]\nmask_paths = ["private"]\n'  # a read-only bind to remount
+    project, docker = _real_issued_project(tmp_path, monkeypatch, toml=toml)
+    if case == "mismatched-exported-env":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OLD")
+    elif case == "missing-gateway-on-resume":
+        monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.invalid")
+        monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GW_TOKEN")
+    _spec, stamp = issue_project(
+        project, **({"agent_app": "claude"} if case == "mismatched-exported-env" else {})
+    )
+    name = sr.up(project)
+    assert sr.validate(project) == stamp.spec_sha256 and not sr.ensure(project, ui=False).started
+    if case in {"mismatched-exported-env", "missing-gateway-on-resume"}:
+        _check_env_or_gateway_case(case, project, stamp.image_id, docker, name, monkeypatch)
+    elif case == "unexpected-writable-mount":
+        rec, orig = docker.containers[name], copy.deepcopy(docker.containers[name]["Mounts"])
+        extra = {"Type": "bind", "Source": str(tmp_path), "Destination": "/extra", "RW": True}
+        rw = [m | ({"RW": True} if m["Destination"] == "/work/private" else {}) for m in orig]
+        assert rw != orig
+        for mounts in (rw, [*orig, extra]):
+            docker.containers[name] = rec | {"Mounts": mounts}
+            _assert_resume_refused(project, stamp.image_id, docker, name)
+    elif case == "elevated-host-settings":
+        rec, base = docker.containers[name], copy.deepcopy(docker.containers[name]["HostConfig"])
+        for key, val in (
+            ("Init", False),
+            ("UTSMode", "host"),
+            ("NetworkMode", "host"),
+            ("Privileged", True),
+            ("CapAdd", ["SYS_PTRACE"]),
+        ):
+            docker.containers[name] = rec | {"HostConfig": base | {key: val}}
+            _assert_resume_refused(project, stamp.image_id, docker, name)
+    else:
+        _check_wrong_container_id_case(project, stamp.image_id, docker, name)

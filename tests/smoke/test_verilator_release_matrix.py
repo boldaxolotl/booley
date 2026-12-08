@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s
 
 from booley.flows.sim.verilator_identity import PINNED_VERILATOR
 
@@ -33,13 +34,9 @@ pytestmark = pytest.mark.skipif(
 
 
 def _run(
-    argv: list[str],
-    cwd: Path,
-    *,
-    env: dict[str, str] | None = None,
-    check: bool = True,
+    argv: list[str], cwd: Path, *, env: dict[str, str] | None = None, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
-    result = run_bounded_child(argv, cwd=cwd, env=env, timeout=120)
+    result = run_bounded_child(argv, cwd=cwd, env=env, timeout=4 * hang_guard_s())
     if check and result.returncode != 0:
         pytest.fail(
             f"command failed ({result.returncode}): {' '.join(argv)}\n"
@@ -130,7 +127,7 @@ int main(int argc, char** argv) {
 
 
 def test_pinned_release_identity_is_immutable() -> None:
-    version = run_bounded_child(["verilator", "--version"], timeout=10, check=True).stdout
+    version = run_bounded_child(["verilator", "--version"], check=True).stdout
     provenance = Path("/usr/local/share/verilator/BOOLEY-SOURCE.txt").read_text(encoding="utf-8")
 
     assert f"Verilator {VERILATOR_VERSION}" in version
@@ -138,11 +135,13 @@ def test_pinned_release_identity_is_immutable() -> None:
     assert f"Verilator source revision: {VERILATOR_REF}" in provenance
 
 
-def test_nested_shift_compiler_correctness_regression(tmp_path: Path) -> None:
-    source = tmp_path / "shiftl_shiftl.sv"
-    source.write_text(
-        """
-module shiftl_shiftl;
+@pytest.mark.parametrize(
+    ("name", "body", "expected"),
+    [
+        # Compiler correctness regression: Verilator once miscompiled a shift of a shift.
+        (
+            "shiftl_shiftl",
+            """
   logic [31:0] a;
   logic [5:0] b, c;
   logic [31:0] middle, got, expected;
@@ -156,23 +155,12 @@ module shiftl_shiftl;
     if (got !== expected) $fatal(1, "nested shift miscompiled");
     $display("PASS nested shifts");
     $finish;
-  end
-endmodule
-""".strip()
-        + "\n",
-        encoding="utf-8",
-    )
-
-    result = _run([str(_compile_binary(source, tmp_path / "build"))], tmp_path)
-
-    assert "PASS nested shifts" in result.stdout
-
-
-def test_forceable_unpacked_array_elaborates_and_runs(tmp_path: Path) -> None:
-    source = tmp_path / "force_unpacked.sv"
-    source.write_text(
-        """
-module force_unpacked;
+  end""",
+            "PASS nested shifts",
+        ),
+        (
+            "force_unpacked",
+            """
   logic var_en [0:1] /*verilator forceable*/;
   logic sig;
   initial begin var_en[0] = 1'b0; var_en[1] = 1'b0; end
@@ -184,21 +172,24 @@ module force_unpacked;
     if (var_en[0] !== 1'b1 || var_en[1] !== 1'b0) $fatal(1, "bad force result");
     $display("PASS unpacked force");
     $finish;
-  end
-endmodule
-""".strip()
-        + "\n",
-        encoding="utf-8",
-    )
+  end""",
+            "PASS unpacked force",
+        ),
+    ],
+    ids=["nested-shift", "forceable-unpacked-array"],
+)
+def test_pinned_release_compiles_and_runs(
+    tmp_path: Path, name: str, body: str, expected: str
+) -> None:
+    source = tmp_path / f"{name}.sv"
+    source.write_text(f"module {name};{body}\nendmodule\n", encoding="utf-8")
 
     result = _run([str(_compile_binary(source, tmp_path / "build"))], tmp_path)
 
-    assert "PASS unpacked force" in result.stdout
+    assert expected in result.stdout
 
 
-def test_generated_main_native_coverage_is_per_instance_and_mergeable(
-    tmp_path: Path,
-) -> None:
+def test_generated_main_native_coverage_is_per_instance_and_mergeable(tmp_path: Path) -> None:
     source = tmp_path / "coverage_top.sv"
     _write_generated_coverage_source(source)
     binary = _compile_binary(source, tmp_path / "build", *_COVERAGE_FLAGS)
@@ -208,20 +199,12 @@ def test_generated_main_native_coverage_is_per_instance_and_mergeable(
 
     for seed, raw in (("11", raw_one), ("29", raw_two)):
         result = _run(
-            [
-                str(binary),
-                f"+verilator+seed+{seed}",
-                f"+verilator+coverage+file+{raw}",
-            ],
-            tmp_path,
+            [str(binary), f"+verilator+seed+{seed}", f"+verilator+coverage+file+{raw}"], tmp_path
         )
         assert "PASS generated coverage" in result.stdout
         assert raw.is_file()
 
-    _run(
-        ["verilator_coverage", "--write", str(merged), str(raw_one), str(raw_two)],
-        tmp_path,
-    )
+    _run(["verilator_coverage", "--write", str(merged), str(raw_one), str(raw_two)], tmp_path)
     text = merged.read_text(encoding="utf-8")
     assert text.startswith("# SystemC::Coverage-3\n")
     assert "\x01h\x02coverage_top.one" in text

@@ -15,11 +15,12 @@ import tomllib
 from collections.abc import Iterable
 from pathlib import Path
 
+from booley.core.booley_dir import BooleyPaths
+
 # ---------------------------------------------------------------------------
 # Predefined configurations (single source of truth)
 # ---------------------------------------------------------------------------
 from booley.core.config_paths import main_repository_root, resolve_toml
-from booley.runtime.booley_dir import resolve_booley_dir
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +42,7 @@ def resolve_project_root(fallback_dir: Path | None = None) -> Path:
 # ============================================================================
 
 # Module-level cache for the CWD-resolved config. ONLY consulted when no
-# project_root is threaded through — see _load_rtl_config(project_root).
+# project_root is threaded through — see load_rtl_config(project_root).
 # project_root-scoped reads bypass this cache so that one project's CWD-
 # cached toml can't leak into another project's work_dir context.
 _TOML_CACHE: dict | None = None
@@ -50,7 +51,7 @@ _TOML_CACHE: dict | None = None
 def _load_toml_from_root(root: Path) -> dict | None:
     """Load booley.toml under the checkout's Booley Directory (legacy fallback included).
 
-    The directory is ``root``'s own ``[project].dir``, else ``root/.booley``.
+    The directory is ``root/.booley``.
 
     Returns the parsed dict, or None if no readable TOML is present. A file
     that exists but fails to parse/read is logged (not silently equated with
@@ -58,9 +59,9 @@ def _load_toml_from_root(root: Path) -> dict | None:
     quiet fallback to whatever the caller does when this returns None.
     Never touches the CWD-derived module cache — pure function over *root*.
     """
-    from booley.core.booley_dir import own_booley_dir
+    from booley.core.booley_dir import BOOLEY_DIR_NAME
 
-    booley_dir = own_booley_dir(root)
+    booley_dir = Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME
     candidates = (booley_dir / "booley.toml", booley_dir / "pipeline.toml")
     for path in candidates:
         if not path.is_file():
@@ -74,7 +75,7 @@ def _load_toml_from_root(root: Path) -> dict | None:
     return None
 
 
-def _load_rtl_config(project_root: Path | None = None) -> dict | None:
+def load_rtl_config(project_root: Path | None = None) -> dict | None:
     """Load booley.toml. The single CWD-resolution path lives here.
 
     Threading rules:
@@ -98,7 +99,7 @@ def _load_rtl_config(project_root: Path | None = None) -> dict | None:
     global _TOML_CACHE
     if _TOML_CACHE is not None:
         return _TOML_CACHE
-    project_path = resolve_toml(resolve_booley_dir())
+    project_path = resolve_toml(BooleyPaths.from_ambient().checkout_dir)
     toml_path = project_path if project_path.exists() else resolve_toml(resolve_project_root())
     if not toml_path.exists():
         return None
@@ -123,7 +124,7 @@ def load_job_budget_config(
                 return {}
             with toml_path.open("rb") as handle:
                 return tomllib.load(handle)
-        return _load_rtl_config(project_root) or {}
+        return load_rtl_config(project_root) or {}
     except (OSError, tomllib.TOMLDecodeError) as exc:
         logger.warning("Failed to load the shared Project job budget: %s", exc)
         return {}
@@ -135,9 +136,7 @@ def load_job_budget_config(
 # ============================================================================
 
 
-def _core_source_dirs(
-    project_root: Path | None = None,
-) -> tuple[list[str], list[str], list[str]]:
+def _core_source_dirs(project_root: Path | None = None) -> tuple[list[str], list[str], list[str]]:
     """``(rtl_dirs, tb_dirs, tb_include_dirs)`` from the project's ``.core`` filesets.
 
     Single delegation point for every ``[sources.*]``-replacing accessor below:
@@ -146,7 +145,7 @@ def _core_source_dirs(
     used to yield. Falls back to the legacy defaults outside a ``.core``
     project — these accessors feed module-level path constants that must
     stay importable anywhere; the Source-Isolation-critical consumers
-    (mutation_tester, diff classification) call
+    (the Mutation Flow, diff classification) call
     ``fusesoc_registry.source_dirs_from_core`` directly and get the hard
     ADR 0039 no-``.core`` error instead of a guessed partition.
     """
@@ -156,7 +155,7 @@ def _core_source_dirs(
 
         return source_dirs_from_core(root)
     except Exception:  # noqa: BLE001 — no project context; legacy defaults
-        return (["rtl", "fw"], ["tb"], [])
+        return (["rtl"], ["tb"], [])
 
 
 def get_rtl_dir(project_root: Path | None = None) -> Path:
@@ -172,7 +171,7 @@ def get_rtl_dir(project_root: Path | None = None) -> Path:
 
 
 def get_rtl_source_dirs(project_root: Path | None = None) -> list[str]:
-    """RTL source entries from the ``.core`` RTL filesets (fallback: ['rtl', 'fw'])."""
+    """RTL source entries from the ``.core`` RTL filesets (fallback: ['rtl'])."""
     return _core_source_dirs(project_root)[0]
 
 
@@ -184,19 +183,17 @@ def get_tb_source_dirs(project_root: Path | None = None) -> list[str]:
 def get_syn_output_dir(project_root: Path | None = None) -> Path:
     """Synthesis output directory from [flows.synth].output_dir (fallback: 'util/syn')."""
     root = project_root or resolve_project_root()
-    cfg = _load_rtl_config(project_root)
+    cfg = load_rtl_config(project_root)
     if cfg:
+        from booley.core.boundary import require_str_value
         from booley.targets.flow_names import config_section
 
         raw = config_section(cfg.get("flows", {}), "synth").get("output_dir", "util/syn")
-        return root / raw
+        return root / require_str_value(raw, field="[flows.synth].output_dir", allow_empty=True)
     return root / "util" / "syn"
 
 
-def source_dir_prefixes(
-    names: list[str],
-    base_dir: Path | None,
-) -> tuple[str, ...]:
+def source_dir_prefixes(names: list[str], base_dir: Path | None) -> tuple[str, ...]:
     """Diff-classification prefixes for ``[sources.*].source_dirs`` entries.
 
     Each entry may name a *directory* or a *file* (ADR 0026, flat single-file
@@ -248,12 +245,9 @@ def get_rtl_prefixes(project_root: Path | None = None) -> tuple[str, ...]:
     """RTL prefixes for diff classification, from the ``.core`` RTL filesets.
 
     Directory entries yield trailing '/' and '\\' variants; file entries (ADR
-    0026 flat repos) yield an exact-path prefix. ``'fw'`` is always included as
-    an RTL prefix. Fallback: ('rtl/', 'rtl\\\\', 'fw/', 'fw\\\\').
+    0026 flat repos) yield an exact-path prefix. Fallback: ('rtl/', 'rtl\\\\').
     """
-    dirs = list(_core_source_dirs(project_root)[0])
-    if "fw" not in {d.rstrip("/\\") for d in dirs}:
-        dirs.append("fw")
+    dirs = _core_source_dirs(project_root)[0]
     return source_dir_prefixes(dirs, project_root or resolve_project_root())
 
 
@@ -274,10 +268,7 @@ def get_tb_prefixes(project_root: Path | None = None) -> tuple[str, ...]:
 
 
 def check_paths(
-    project_root: Path,
-    key_dirs: dict[str, Path],
-    *,
-    extra_checks: dict | None = None,
+    project_root: Path, key_dirs: dict[str, Path], *, extra_checks: dict | None = None
 ) -> None:
     """Verify Project Root and key directories, print JSON report.
 

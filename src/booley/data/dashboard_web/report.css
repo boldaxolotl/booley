@@ -1,0 +1,46 @@
+.report-identity { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 0.1rem; }
+.report-meta { font-size: 0.78rem; }
+.back-link { flex-shrink: 0; }
+.report-banner { display: flex; flex-direction: column; gap: 0.35rem; border-left: 3px solid var(--border); }
+.report-banner-pass { border-left-color: var(--success); }
+.report-banner-warn { border-left-color: var(--warning); background: var(--warning-surface); }
+.report-banner-fail { border-left-color: var(--destructive); background: var(--destructive-surface); }
+.report-banner-neutral { border-left-color: var(--input); }
+.report-verdict { margin: 0.15rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
+.report-banner-fail .pill-destructive, .report-table tr.row-fail .pill-destructive { background: var(--card); border: 1px solid var(--destructive); }
+.report-banner-warn .pill-warning, .report-table tr.row-warn .pill-warning { background: var(--card); border: 1px solid var(--warning); }
+.report-reason, .report-warning p { margin: 0.25rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.report-warning { border-color: var(--warning); border-left: 3px solid var(--warning); background: var(--warning-surface); color: var(--warning-foreground); }
+.overview-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0.6rem 1rem; margin: 0; }
+.overview-grid dt { font-size: 0.75rem; color: var(--muted-foreground); }
+.overview-grid dd { margin: 0.1rem 0 0; font-weight: 500; overflow-wrap: anywhere; }
+.kv-list { margin: 0; display: flex; flex-direction: column; gap: 0.35rem; }
+.kv-row { display: grid; grid-template-columns: minmax(8rem, 13rem) minmax(0, 1fr); gap: 0.25rem 0.75rem; align-items: start; padding-top: 0.3rem; border-top: 1px solid var(--border); }
+.kv-row:first-child { padding-top: 0; border-top: none; }
+.kv-row dt { font-weight: 600; color: var(--muted-foreground); overflow-wrap: anywhere; }
+.kv-row dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.table-wrap { overflow-x: auto; }
+.report-table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+.report-table th, .report-table td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--border); vertical-align: top; overflow-wrap: anywhere; }
+.report-table th { font-weight: 600; color: var(--muted-foreground); background: var(--muted); white-space: nowrap; }
+.report-list { margin: 0; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.2rem; }
+.report-list li { min-width: 0; overflow-wrap: anywhere; }
+.report-pre { margin: 0.45rem 0 0; padding: 0.65rem 0.75rem; border: 1px solid var(--border); border-radius: calc(var(--radius) - 0.125rem); background: var(--code-background); overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.8rem; }
+.raw-json { padding: 0; }
+.raw-json > summary.results-summary { margin: 0; border: none; }
+.raw-json[open] > summary.results-summary .chev { transform: rotate(90deg); }
+.raw-json-body { padding: 0.65rem 0.85rem; border-top: 1px solid var(--border); }
+.raw-json-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.report-table tr.row-fail td { background: var(--destructive-surface); }
+.report-table tr.row-fail td:first-child { border-left: 3px solid var(--destructive); }
+.report-table tr.row-warn td { background: var(--warning-surface); }
+.report-table tr.row-warn td:first-child { border-left: 3px solid var(--warning); }
+.report-list li.row-fail { padding: 0.2rem 0.45rem; border-left: 3px solid var(--destructive); background: var(--destructive-surface); border-radius: calc(var(--radius) - 0.25rem); }
+.report-list li.row-warn { padding: 0.2rem 0.45rem; border-left: 3px solid var(--warning); background: var(--warning-surface); border-radius: calc(var(--radius) - 0.25rem); }
+.report-list li.row-pass { padding: 0.2rem 0.45rem; border-left: 3px solid var(--success); background: var(--success-surface); border-radius: calc(var(--radius) - 0.25rem); }
+.report-list code.mono { padding: 0.05rem 0.3rem; border-radius: calc(var(--radius) - 0.35rem); background: var(--code-background); }
+.trunc-note { margin: 0.45rem 0 0; font-size: 0.78rem; }
+.cell-stack { display: flex; flex-direction: column; gap: 0.2rem; }
+.cell-fail { color: var(--destructive-foreground); }
+.cell-warn { color: var(--warning-foreground); }
+@media (max-width: 560px) { .kv-row { grid-template-columns: minmax(0, 1fr); } }

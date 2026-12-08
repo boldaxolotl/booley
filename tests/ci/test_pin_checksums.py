@@ -4,10 +4,10 @@ Nothing here touches the network. ``fixtures/pin_checksums/recorded.json``
 holds upstream metadata recorded on 2026-11-08 at the pins' versions (tags,
 commits, npm version and repositories are the real values). The artifacts
 themselves are up to hundreds of megabytes, so ``_stand_in`` serves small
-deterministic bodies and the recorded digest fields (GitHub ``digest``, Open
-VSX ``.sha256``, Node ``SHASUMS256.txt``) carry the stand-ins' sha256. The
+deterministic bodies and the recorded digest fields (GitHub ``digest``, Node
+``SHASUMS256.txt``) carry the stand-ins' sha256. The
 xPack stand-in is larger than one hashing chunk. ``fixtures/pin_checksums/repo``
-is a frozen excerpt of the four pinned files holding the expected values, so a
+is a frozen excerpt of the pinned files holding the expected values, so a
 future Renovate bump cannot break these tests.
 """
 
@@ -36,23 +36,22 @@ _FIXTURES = Path(__file__).parent / "fixtures/pin_checksums"
 _RECORDED: dict[str, Any] = json.loads((_FIXTURES / "recorded.json").read_text(encoding="utf-8"))
 
 _BASE = "src/booley/data/docker/Dockerfile.base"
+_MANIFEST = "src/booley/data/docker/agent-clis-package.json"
 _RISCV = "src/booley/data/docker/Dockerfile.riscv"
 _WORKFLOW = ".github/workflows/test.yml"
 _DEMO = ".github/contracts/picorv32-demo.toml"
+_SECURITY = ".github/workflows/security-scans.yml"
+_CARGO_DENY = ".github/actions/install-cargo-deny/action.yml"
 _GITHUB = frozenset({"github.com", "api.github.com"})
-_OPEN_VSX = frozenset({"open-vsx.org", "api.github.com"})
 _NODE = frozenset({"nodejs.org"})
+_CHROME = frozenset({"storage.googleapis.com"})
 _LARGE_STAND_IN = "riscv-none-elf-gcc-xpack"
-_ARTIFACT = re.compile(r"/releases/download/|\.vsix$|\.tar\.xz$")
+_ARTIFACT = re.compile(r"/releases/download/|\.tar\.xz$|/chrome-for-testing-public/")
 
 
 def _arg(*names: str) -> list[str]:
     """Return line patterns, each with one group, for ``ARG`` defaults."""
     return [rf"^ARG {name}=(.*)$" for name in names]
-
-
-def _vsix(prefix: str) -> list[str]:
-    return _arg(f"{prefix}_SHA256", f"{prefix}_SOURCE_TAG", f"{prefix}_SOURCE_COMMIT")
 
 
 # id -> (depName, version, hosts it may fetch from, {file: patterns of its rewritten values})
@@ -99,15 +98,21 @@ _CASES: dict[str, tuple[str, str, frozenset[str], dict[str, list[str]]]] = {
         _GITHUB,
         {_WORKFLOW: [r"^ +ACTIONLINT_SHA256: (.*)$"]},
     ),
-    "vaporview": ("lramseyer/vaporview", "1.6.0", _OPEN_VSX, {_BASE: _vsix("VAPORVIEW")}),
-    "veriloghdl": ("mshr-h/veriloghdl", "1.29.0", _OPEN_VSX, {_BASE: _vsix("VERILOGHDL")}),
-    "live-preview": (
-        "ms-vscode/live-server",
-        "0.4.20",
-        _OPEN_VSX,
-        {_BASE: _vsix("LIVE_PREVIEW")},
+    "trivy": ("aquasecurity/trivy", "v0.77.0", _GITHUB, {_SECURITY: [r"^ +TRIVY_SHA256: (.*)$"]}),
+    "cargo-deny": (
+        "EmbarkStudios/cargo-deny",
+        "0.22.3",
+        _GITHUB,
+        {_CARGO_DENY: [r"^ +CARGO_DENY_SHA256: (.*)$"]},
     ),
     "node": ("node", "24.21.0", _NODE, {_BASE: _arg("NODE_SHA256", "NPM_VERSION")}),
+    "chrome-headless-shell": (
+        "chrome-headless-shell",
+        "157.0.8103.78",
+        _CHROME,
+        {_BASE: _arg("CHROME_HEADLESS_SHELL_SHA256")},
+    ),
+    "t3code": ("pingdotgg/t3code", "0.1.10", _GITHUB, {_MANIFEST: [r'^    "sha256": "(.*)"$']}),
 }
 
 
@@ -118,6 +123,9 @@ _PACKAGE_FILES = {
     "riscv/riscv-debug-spec": _RISCV,
     "riscv-non-isa/riscv-elf-psabi-doc": _RISCV,
     "rhysd/actionlint": _WORKFLOW,
+    "aquasecurity/trivy": _SECURITY,
+    "EmbarkStudios/cargo-deny": _CARGO_DENY,
+    "pingdotgg/t3code": _MANIFEST,
 }
 _SESSION_CONTRACT = ".github/contracts/session-runtime.toml"
 _DATA_FILE_ENV = "RENOVATE_POST_UPGRADE_COMMAND_DATA_FILE"
@@ -239,7 +247,7 @@ def _locations(pin: Any) -> list[Any]:
     for download in pin.downloads:
         found += [*download.sha, *download.url_copies]
         found += [] if isinstance(download.url, str) else [download.url]
-    return found + ([pin.vsix.tag, pin.vsix.commit] if pin.vsix else [])
+    return found
 
 
 def test_real_files_hold_every_pin_location_once() -> None:
@@ -250,6 +258,12 @@ def test_real_files_hold_every_pin_location_once() -> None:
             tree.read(value)
         for download in pin.downloads:
             assert tree.url(download, pin.version.file).startswith("https://")
+    # A file missing here silently drops the rewritten checksum from the Renovate PR.
+    renovate = json.loads((_ROOT / ".github/renovate.json").read_text(encoding="utf-8"))
+    committed = set(renovate["postUpgradeTasks"]["fileFilters"])
+    assert {
+        value.file for pin in _script().PINS.values() for value in _locations(pin)
+    } <= committed
 
 
 def test_second_run_changes_nothing(tmp_path: Path) -> None:
@@ -260,6 +274,8 @@ def test_second_run_changes_nothing(tmp_path: Path) -> None:
     ]
     upstream = _script().Upstream(_Upstream())
 
+    # The run covers every pin the script holds.
+    assert {upgrade.dep_name for upgrade in upgrades} == set(_script().PINS)
     first = _script().rewrite(root, upgrades, upstream)
     assert first
     assert _snapshot(root) == _snapshot(_FIXTURES / "repo")
@@ -273,20 +289,8 @@ _VERIBLE_URL = (
     "verible-v0.0-4296-g0f262651-linux-static-x86_64.tar.gz"
 )
 _NODE_INDEX_URL = "https://nodejs.org/dist/index.json"
-_VAPORVIEW_META_URL = "https://open-vsx.org/api/lramseyer/vaporview/1.6.0"
 _SV2V_RELEASE_URL = "https://api.github.com/repos/zachjs/sv2v/releases/tags/v0.0.13"
 _NODE_SUMS_URL = "https://nodejs.org/dist/v24.21.0/SHASUMS256.txt"
-_VAPORVIEW_SHA_URL = (
-    "https://open-vsx.org/api/lramseyer/vaporview/1.6.0/file/lramseyer.vaporview-1.6.0.sha256"
-)
-
-
-def _vaporview_meta(repository: str | None = None, **files: str) -> dict[str, bytes | None]:
-    """Override the recorded Open VSX metadata of VaporView with different fields."""
-    meta = json.loads(json.dumps(_RECORDED[_VAPORVIEW_META_URL]))
-    meta["files"].update(files)
-    meta["repository"] = repository or meta["repository"]
-    return {_VAPORVIEW_META_URL: json.dumps(meta).encode()}
 
 
 @pytest.mark.parametrize(
@@ -295,14 +299,6 @@ def _vaporview_meta(repository: str | None = None, **files: str) -> dict[str, by
         pytest.param("verible", "sv2v", None, {_SV2V_URL: None}, None, id="download-failure"),
         pytest.param(
             "sv2v", "verible", None, {_VERIBLE_URL: b"tampered"}, None, id="digest-mismatch"
-        ),
-        pytest.param(
-            "sv2v",
-            "vaporview",
-            None,
-            {_VAPORVIEW_SHA_URL: b"0" * 64},
-            None,
-            id="openvsx-metadata-mismatch",
         ),
         pytest.param(
             "verible",
@@ -319,30 +315,6 @@ def _vaporview_meta(repository: str | None = None, **files: str) -> dict[str, by
             {},
             ("/sv2v-Linux.zip", "/sv2v-Linux-x64.zip"),
             id="download-not-in-dockerfile",
-        ),
-        pytest.param(
-            "sv2v",
-            "vaporview",
-            None,
-            _vaporview_meta(sha256="https://evil.example/x.sha256"),
-            None,
-            id="foreign-host",
-        ),
-        pytest.param(
-            "sv2v",
-            "vaporview",
-            None,
-            _vaporview_meta(repository="https://github.com/evil/vaporview"),
-            None,
-            id="openvsx-wrong-repository",
-        ),
-        pytest.param(
-            "sv2v",
-            "vaporview",
-            None,
-            _vaporview_meta(download="https://open-vsx.org/api/other.vsix"),
-            None,
-            id="openvsx-wrong-download",
         ),
         pytest.param(
             "verible",
@@ -397,7 +369,6 @@ def test_failure_exits_nonzero_and_leaves_files_unchanged(
 
     assert _snapshot(root) == before
     assert bad_dep in capsys.readouterr().err
-    assert "evil.example" not in upstream.hosts()
 
 
 def test_replace_failure_removes_temp_files(
@@ -422,11 +393,7 @@ _NO_FILE = '{"upgrades": [{"depName": "a", "newValue": "1"}]}'
 @pytest.mark.parametrize(
     "contents",
     ['{"upgrades": [', '{"upgrades": []}', _NO_FILE],
-    ids=[
-        "malformed",
-        "empty-upgrades",
-        "no-package-file",
-    ],
+    ids=["malformed", "empty-upgrades", "no-package-file"],
 )
 def test_bad_data_file_is_a_usage_error(contents: str, tmp_path: Path) -> None:
     root = _checkout(tmp_path, list(_CASES))
@@ -465,8 +432,8 @@ def test_data_file_comes_from_renovate_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Renovate hands the data file over only as an environment variable."""
-    root = _checkout(tmp_path, ["vaporview"])
-    data_file = _data_file(tmp_path, [_CASES["vaporview"][:2]])
+    root = _checkout(tmp_path, ["sv2v"])
+    data_file = _data_file(tmp_path, [_CASES["sv2v"][:2]])
     monkeypatch.setenv(_DATA_FILE_ENV, str(data_file))
 
     assert _script().main(["--root", str(root)], opener=_Upstream()) == 0
@@ -488,19 +455,14 @@ def test_literal_copies_of_a_pin_are_ignored(tmp_path: Path) -> None:
     """Renovate reports every literal copy of a pin as an upgrade of the same depName.
 
     Only the canonical one (the file holding the pin's version) is acted on: the xPack copy
-    in the session contract reports ``15.2.0`` where the pin is ``15.2.0-1``, and the
-    VaporView copies must not download the VSIX again.
+    in the session contract reports ``15.2.0`` where the pin is ``15.2.0-1``.
     """
-    root = _checkout(tmp_path, ["xpack-gcc", "vaporview"])
+    root = _checkout(tmp_path, ["xpack-gcc"])
     xpack, xpack_version = _CASES["xpack-gcc"][:2]
-    vaporview, vaporview_version = _CASES["vaporview"][:2]
     upgrades = [
         (xpack, xpack_version),
         (xpack, "15.2.0", _SESSION_CONTRACT),
         (xpack, "15.2.0", "docs/user/SUPPORTED-EDA-TOOLS.md"),
-        (vaporview, vaporview_version),
-        (vaporview, vaporview_version, "src/booley/runtime/vaporview.py"),
-        (vaporview, vaporview_version, "docs/user/VAPORVIEW.md"),
     ]
     upstream = _Upstream()
 
@@ -509,4 +471,3 @@ def test_literal_copies_of_a_pin_are_ignored(tmp_path: Path) -> None:
     assert _snapshot(root) == _snapshot(_FIXTURES / "repo")
     urls = [url for url, _ in upstream.requests]
     assert sum("/releases/download/" in url for url in urls) == 1
-    assert sum(url.endswith(".vsix") for url in urls) == 1

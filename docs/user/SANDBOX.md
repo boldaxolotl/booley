@@ -4,14 +4,19 @@ The Sandbox is the Docker container where Booley works on a Project. The
 Developer Agent, every Booley Flow, and every Specialist run inside it, one
 container per Project folder. It runs as a non-root user, without your home
 directory, SSH keys, or Docker socket, and by default its network access is
-limited to a short allowlist. So an agent mistake stays inside the container instead of
-reaching your machine; read the known escape below before you treat it as a
-security boundary.
+limited to a short allowlist. So an agent mistake stays inside the container
+instead of reaching your machine; read the
+[known escape](#known-sandbox-escape-through-shared-git-metadata) before you
+treat it as a security boundary.
 
 Everyday use needs none of this page: `booley init` and the `booley-setup`
-skill configure the Sandbox, and VS Code opens it. Come here to work without
-VS Code, change host-wide network or session limits, add Python packages or
-EDA tools to the image, or use a licensed EDA tool from the host.
+skill configure the Sandbox, and `booley session up` starts it with Booley UI,
+the web interface it serves. Come here to enter the Sandbox from a terminal,
+see what Booley UI keeps and what the Sandbox turns off in it, add Python
+packages or EDA tools to the image, use a licensed EDA tool from the host,
+change host-wide network or session limits, remove or accept a Git credential
+helper Doctor warns about, or
+apply a settings change or a Booley upgrade.
 
 ## Known Sandbox escape through shared Git metadata
 
@@ -20,7 +25,7 @@ Agent can plant Git configuration or hooks that later run as you when Git runs
 on the host, from your shell, your editor, or Booley itself. Stopping the
 Sandbox does not remove them. A planted object-store symlink can also redirect
 host Git writes outside the Project. This is
-[issue #1529](https://github.com/boldaxolotl/booley/issues/1529); a fix is
+[issue #1529](https://github.com/boldaxolotl/Booley/issues/1529); a fix is
 scheduled for reconsideration on **31 DEC 2026**, not promised for that date.
 
 Doctor does not detect the tampering, and host-side Doctor can itself trigger
@@ -39,194 +44,58 @@ Until it is fixed, after untrusted agent work:
 - For a stronger boundary, use a disposable VM or a separate machine without
   valuable credentials or data.
 
-## Entering the Sandbox without VS Code
+## Entering the Sandbox
 
-Without VS Code (for example over SSH), `booley session` starts the same
-container that **Reopen in Container** does. Run these on the host, after
-`booley init`:
+The `booley session` commands start, enter and stop the Sandbox. Run them on the
+host, after `booley init`:
 
 ```bash
-booley session up                       # create or start the Sandbox
+booley session up                       # create or start the Sandbox and print a Booley UI pairing link
+booley session up --no-ui               # the same without Booley UI, the Dashboard and the link
+booley session pair                     # print a new pairing link, for a second browser
 booley session enter                    # open a shell inside it (starts it if needed)
 booley session enter -- booley doctor   # or run one command and exit
-booley session status                   # running, stopped, absent, or a pending start/recovery
+booley session status                   # running, stopped, absent, or a pending recovery; whether Booley UI and the Dashboard run
 booley session refresh                  # rebuild the image if needed and recreate the Sandbox
 booley session down                     # stop and remove the Sandbox
 ```
 
-`session enter` behaves like a terminal inside the container, so every
-in-Sandbox command works through it. `Ctrl-C` stops everything the command
-started inside the container.
+`session up` and `session pair` print a link to Booley UI, the web interface
+the Sandbox serves. Open it in a browser on the host within 5 minutes to pair
+that browser; each command prints a new link. Treat the link like a password:
+it holds a one-time token.
 
-`up` and `enter` reuse a running Sandbox, including one VS Code opened.
-`refresh`, `down`, and `up --rebuild` refuse to touch a VS Code-owned Sandbox:
-close the window, or use **Dev Containers: Rebuild Container**.
+If Booley UI's pairing page shows "Invalid pairing token", the link was already
+used or is older than 5 minutes. Run `booley session pair` in a host terminal
+and open the new link within 5 minutes.
 
-Before stopping, `session down` warns on stderr about each running or queued
-Standalone Job (a `booley flow` or `booley specialist` run typed in a Sandbox
-shell), because it stops with the Sandbox. The warning names the Flow or
-Specialist, the Target when the run gave one, the worktree (a Sandbox path), and
-how long it has run. `down` does not ask or wait. If it cannot read the Job
-records, it says the check was skipped and still stops the Sandbox.
+`up --no-ui` is for scripted Sandboxes and starts no UI, but it doesn't stop
+one that already runs: run `session down` first. `session status` reports
+whether Booley UI and the [Dashboard](USAGE.md#the-dashboard) run.
+[What survives `session down`](#what-survives-session-down) lists what Booley
+UI keeps for the next `up`.
 
-`session refresh` rebuilds only what changed and keeps the current Sandbox if
-nothing did. If the Sandbox replacement fails or you interrupt it, Booley
-restores the previous Sandbox. The Sandbox is unavailable while the new
-container starts. Afterwards it re-applies Project Initialization (Git hooks,
-Git settings, guidance links, exclude entries and the
-Dashboard task). It never rewrites tracked files: CRLF files and pending
-`.booley/.gitignore` or `[agent]` changes are reported, and `booley init`
-applies them. If that step fails, you keep the new Sandbox and the command
-exits non-zero. A Sandbox
-using a [floating license](SUPPORTED-EDA-TOOLS.md#vivado-host-provisioning-policy)
-can't be refreshed in place; see [Applying Sandbox changes](#applying-sandbox-changes).
+Booley UI lists the Project under its `[project].name` from
+[`booley.toml`](CONFIG.md#booleytoml). Booley sets that name again each time
+the Sandbox starts, so a name you give the Project in Booley UI lasts only
+until then.
 
-## Applying Sandbox changes
+A Booley UI thread's terminal is a
+[container terminal](USAGE.md#read-this-first): it runs inside the Sandbox, so
+type in-Sandbox commands there. From a host terminal, `session enter` gets you
+in too, for example without a browser or in a script. Ending a `session enter`
+command, with `Ctrl-C` or by closing the shell, stops everything it started,
+background processes included, except a Flow or Specialist started from the
+Dashboard: that Standalone Job keeps running until it finishes or the Sandbox
+stops. `up` and `enter` reuse a running Sandbox. `session down`,
+`session up --rebuild`, and a `session refresh` that replaces
+the Sandbox also stop any `booley flow` or `booley specialist` run typed in a
+container terminal; each first prints a warning naming every Standalone Job it
+stops.
 
-Booley fixes a Sandbox's settings, `[agent]` CLIs and logins, EDA requests and
-Grants, and image when it issues the Sandbox. A running Sandbox keeps its
-previous values until you apply the change. Use the first case that applies:
-
-- **After an EDA Grant change** (`booley eda grant add` or `revoke`): Booley
-  withdraws the Sandbox's issuance, so the running Sandbox can't be refreshed. Stop
-  any VS Code Sandbox through its owning app. If you manage the image yourself,
-  rebuild or pull it. Then on the host run `booley session down`,
-  `booley init --seed`, and `booley session up`.
-- **VS Code owns the Sandbox:** stop it in VS Code, run `booley init --force`,
-  then **Dev Containers: Rebuild Container**.
-- **An image you manage yourself:** rebuild or pull it, then run
-  `booley session down`, `booley init --seed`, and `booley session up`.
-- **Floating license:** run `booley session down`, then
-  `booley session refresh`.
-- **Otherwise (headless Sandbox):** run `booley session refresh`.
-
-When `booley init` or Sandbox validation refuses a running Sandbox, its message
-names the case that applies.
-
-## Agent CLI logins in the Sandbox
-
-The Sandbox receives a login only for the Agent CLIs your Project lists in
-[`[agent] clis`](CONFIG.md#agent-clis-agent). For each listed CLI it gets:
-
-- the login you made on the host (Claude's or Codex's login file),
-- the token stored by `booley auth`,
-- the API key from your shell, forwarded for that CLI only, and
-- its own volume for session history, kept across rebuilds.
-
-An unlisted CLI gets none of these, even if you are logged in to it on the host.
-With `clis = ["claude"]` the Sandbox holds only Claude's login; with
-`clis = ["claude", "codex"]` it holds both.
-
-Each CLI follows its own [`[agent.auth]`](CONFIG.md#pinning-what-bills-agent-auth)
-policy. For example, with `claude = "subscription"` and `codex = "api_key"`, Claude's
-login is copied in and its API key is not forwarded, while Codex gets its API key
-and no login. The Developer Agent's window connects to the CLI that was `default`
-when the Sandbox was issued (run `booley session refresh` after changing `default`
-to move it); Specialists use whichever listed CLI their model needs.
-
-After you change `clis` or `auth`, or change `default` in a Project that sets
-no `clis` (the set is then just the default CLI), the Sandbox refuses to start until you run
-`booley session refresh` (see [Applying Sandbox
-changes](#applying-sandbox-changes)).
-`booley doctor` reports a Sandbox that was issued for a different set of CLIs.
-
-Adding a CLI to `clis` hands that CLI's login to the next refreshed Sandbox. The
-agent inside the Sandbox can edit `booley.toml`, so review changes to `[agent]`
-before you refresh.
-
-### Codex through a model gateway
-
-With `codex = "gateway"` under [`[agent.auth]`](CONFIG.md#pinning-what-bills-agent-auth),
-Codex bills through a model gateway your operator runs. For Codex only; Claude
-Code cannot use it. For the gateway variables and token contract, see
-[the gateway guide](../internals/GATEWAY.md).
-
-- Issuing the Sandbox reads `BOOLEY_GATEWAY_URL` and one token source
-  (`BOOLEY_GATEWAY_TOKEN` or `BOOLEY_GATEWAY_TOKEN_COMMAND`) from your shell
-  and forwards them into the Sandbox. Issuing fails naming a missing variable.
-  No Codex login or API key is copied in.
-- Interactive Codex (`codex`, `booley chat --cli codex`) uses the gateway
-  whichever CLI is `default`; Claude keeps its own login.
-- `BOOLEY_GATEWAY_TOKEN_COMMAND` runs inside the Sandbox, so it must name a
-  command that exists there.
-- Add the gateway host to `egress_allowlist` (or use an Unproxied Sandbox).
-- The values come from the launching shell, like an API key. A headless
-  `booley session` start refuses, naming the variable, when that shell lacks it,
-  and a changed URL or static token behaves like a changed API key. "Reopen in
-  Container" in VS Code reads them from VS Code's own environment, so start VS
-  Code from a shell that exports them; without them it refuses to open the
-  Sandbox. `booley session enter` into a VS Code-opened Sandbox does not carry
-  them; into a headless gateway Sandbox from a shell without them, it names the
-  missing variable.
-- `booley doctor` from a shell without them cannot check the spec for drift and
-  warns. While a headless gateway Sandbox runs, it fails with "active Sandbox
-  differs from current host issuance", as for API keys.
-- Booley removes the gateway settings from the environment of Claude sessions
-  and runs it starts. This is not isolation: other processes of the same user,
-  Claude's shell tool included, can read the token from `/proc`. A `booley`
-  command run from Claude's shell cannot reach the gateway, and Doctor run there
-  notes that the gateway is hidden. On the first start with new Claude state (a new
-  Sandbox, a changed Claude policy, or a rebuild when Claude is not listed), a
-  Claude panel opened before the start hook has written the blanks runs with the
-  values once; other starts are covered. Prefer a short-lived token through
-  `BOOLEY_GATEWAY_TOKEN_COMMAND`.
-
-## Host configuration (`config.toml`)
-
-Settings that apply to every Project on this machine live in
-`~/.config/booley/config.toml` (or `$XDG_CONFIG_HOME/booley/config.toml`).
-The file is optional, and you own it. Booley edits it only when you run
-`booley bootstrap --egress proxy` or `--egress unproxied`, which creates the
-file if needed and changes only the `[sandbox] egress` value (a symlinked
-file is refused: edit its target by hand). Without the file
-you get these defaults:
-
-```toml
-[sandbox]
-idle_timeout_seconds = 7200   # stop a Sandbox after 2 hours with no use
-max_sessions = 4              # running Sandboxes allowed on this Docker daemon
-egress_allowlist = []         # extra hostnames Sandboxes may reach
-egress = "proxy"              # "proxy" or "unproxied"
-```
-
-Booley commands that read this file (bootstrap, init, `session`, Doctor) stop
-on an unknown key or invalid value. These keys belong here only:
-`booley.toml` rejects them.
-
-- **`idle_timeout_seconds`**: a Sandbox stops after this long with no Booley
-  activity and no open editor or terminal session in it.
-- **`max_sessions`**: counts every Booley Sandbox on the Docker daemon, across
-  all Projects. At the limit, starting another one fails with a list of the
-  running Sandboxes and their ages; Booley never stops existing work to make
-  room. Free a slot with `booley session down` (headless) or by closing the VS
-  Code window, or raise the limit. An interrupted VS Code start also holds a
-  slot; cancel it in VS Code, then run the `session down` command the error
-  prints.
-- **`egress = "proxy"`** (default): Sandboxes reach the network only through
-  Booley's proxy, which allows the Claude and OpenAI API and login hosts plus
-  the hostnames in `egress_allowlist` and their subdomains. Each entry is a
-  bare hostname such as `pypi.org`: no scheme, path, port, IP address, or
-  wildcard.
-- **`egress = "unproxied"`**: Sandboxes get direct network access, including
-  to services on the host's Docker gateway address. It can't be combined with a
-  non-empty `egress_allowlist`.
-
-The policy is shared: every allowlisted hostname is reachable from every
-Project's Sandbox, in both Goal Mode and Interactive Mode.
-
-**After editing the file**, run `booley bootstrap` again. To switch `egress` in
-one step, run `booley bootstrap --egress unproxied` (or `proxy`): it records
-the mode, bootstraps under it, and names each running Sandbox still on the
-previous mode with the steps to recreate it. It refuses a result the file can't
-hold (for example `unproxied` next to a non-empty `egress_allowlist`) and a
-file that still uses the `[interactive]` table, and changes nothing in
-either case. `booley bootstrap --check-only --egress unproxied` reports the
-pending change without writing it. After switching `egress` by any route, also
-apply it in each Project: headless, run `booley session down`,
-`booley init --seed`, and `booley session up`; in VS Code, run
-`booley init --seed`, then **Dev Containers: Rebuild Container**. Until then
-the running Sandbox keeps its previous mode, and host-side Doctor warns about it; see
-[TROUBLESHOOTING](TROUBLESHOOTING.md#doctor-reports-a-sandbox-whose-egress-mode-differs-from-the-host).
+`session refresh` rebuilds only what changed and is safe to rerun after a
+failure. It doesn't touch tracked files; when it reports pending file changes,
+run `booley init`.
 
 ## Project settings (`[sandbox]`)
 
@@ -236,19 +105,26 @@ container:
 ```toml
 [sandbox]
 memory = "8g"                                  # container memory limit; unset = no limit
-# image = "booley-sandbox-riscv"               # Sandbox Image to use, see below
+# swap = "2g"                                  # swap beyond memory; default a quarter of memory
+# image = "booley-sandbox-riscv"               # Sandbox Image to use, see Custom sandbox image
 # pip_requirements = ["sim-requirements.txt"]  # Python packages to bake into the image
 # mount_host_skills = true                     # also load your own agent skills
 # mask_paths = ["private/notes"]               # directories the agent must not see
 ```
 
-`booley doctor` warns when `memory` looks too small for the
-[`[jobs]`](CONFIG.md#jobs--concurrency-jobs) limits. `[sandbox] dashboard` is
-covered in [CONFIG.md](CONFIG.md#dashboard-and-quiet-goal-presence-goals).
+`memory` sets the [Memory Budget](CONFIG.md#jobs--concurrency-jobs) that
+admits Jobs; `booley doctor` warns while it is unset.
 
-Changes to `mount_host_skills`, `mask_paths`, `image` and `pip_requirements`
-take effect once you apply them; see [Applying Sandbox
-changes](#applying-sandbox-changes).
+`swap` is the swap the Sandbox may use beyond `memory`. Unset, it is a quarter
+of `memory`, but no more than the swap your Docker host has: `memory = "12g"`
+allows 3 GiB of swap. `swap = "0"` gives a Sandbox no swap, and `swap` has no
+effect without `memory`. `booley doctor` warns when the host cannot back the
+setting. The debug shell uses the same limits, with 4 GB of memory when
+`memory` is unset. Without swap the Memory Budget is smaller; see
+[CONFIG.md](CONFIG.md#jobs--concurrency-jobs).
+
+Every `[sandbox]` change takes effect when you
+[apply it](#after-changing-sandbox-settings).
 
 ### Hiding directories (`[sandbox].mask_paths`)
 
@@ -257,7 +133,7 @@ not read: reference answers, a competing implementation, private notes. Each
 one appears empty and read-only inside the Sandbox; the files on the host are
 untouched. Paths must be relative with no `..`, and you can hide a
 subdirectory of `.booley/` but not `.booley` itself. If any entry is invalid,
-`booley init --seed` reports it and hides nothing.
+`booley init` reports it and hides nothing.
 
 Masking hides the working tree only. A file committed to Git is still
 readable from Git history, so keep files you want hidden out of the
@@ -270,27 +146,43 @@ The Sandbox carries Booley's own `booley-*` skills. Set
 personal skills from `~/.claude/skills` (Claude Code) and `~/.agents/skills`
 (Codex). Each is mounted read-only; symlinked skills work. Booley's built-in
 skills win a name clash, and so does `~/.claude/skills` over
-`~/.agents/skills`. After adding or removing a skill, apply the change as
-[Applying Sandbox changes](#applying-sandbox-changes) describes.
+`~/.agents/skills`. Adding or removing a skill is a change to apply, like any
+setting.
 
 ### Python dependencies (`[sandbox].pip_requirements`)
 
 The Sandbox has no package index access while Flows run, so a Project's Python
-packages (cocotb BFMs, test helpers) must be baked into its image. List the
-requirements files to bake; nothing is discovered automatically:
+packages (cocotb BFMs, test helpers) are baked into its image:
 
-```toml
-[sandbox]
-pip_requirements = ["sim-requirements.txt", "python/tb/requirements.txt"]
-```
+1. Put the pins in a plain requirements file in the repository, for example
+   `sim-requirements.txt`. If the upstream project keeps them in `tox.ini`,
+   `setup.py`, or a CI workflow, copy them out.
+2. List the file in `booley.toml`. Paths are relative to the Project Root, and
+   nothing is discovered automatically; if a listed file is missing, Booley
+   stops with an error.
 
-Paths are relative to the Project Root. `booley init` then builds a Project
-image on top of the selected base and switches the Project to it; you don't
-set `image` for this. If a listed file is missing, `init` stops with an error.
-Leave the key unset to use the base image unchanged.
+    ```toml
+    [sandbox]
+    pip_requirements = ["sim-requirements.txt", "python/tb/requirements.txt"]
+    ```
 
-`booley init` and `booley session refresh` leave two kinds of lines out of the
-image and print a warning naming each one:
+3. [Apply the change](#after-changing-sandbox-settings). Booley builds a
+   Project image on top of the selected base and switches to it; you don't set
+   `image`. The file is read only at build time, so apply again after each
+   edit.
+
+<details markdown>
+<summary>In stealth mode</summary>
+
+Keep the file in the Booley Directory instead, for example
+`.booley/sim-requirements.txt`, but not `.booley/docker/requirements.txt`:
+Booley generates that one. A fresh clone won't have the file, so `booley init`
+there builds without your pins. See
+[Stealth Mode: What changes](STEALTH.md#what-changes).
+
+</details>
+
+**What is left out.** Booley skips these lines and warns about each one:
 
 - Lines that need files outside the requirements: editable installs (`-e`),
   includes (`-r`, `-c`), and local or `file:` paths. Install those at runtime
@@ -298,41 +190,44 @@ image and print a warning naming each one:
 - Pins on `fusesoc`, `edalize`, and Booley itself. Booley manages these, and
   an older pin would break its Flows.
 
-Every other pin wins over the base image, including `cocotb`. `booley init`
-(without `--check`) and `booley session refresh` print a notice for each pin
-that changes a version the base image ships. The base image checks its own
-cocotb at build time; that check doesn't cover yours, so the first
-`booley flow sim` after the rebuild is your test of the combination.
-
-**Where to keep the file.** If the upstream project keeps its test pins in
-`tox.ini`, `setup.py`, or a CI workflow, copy them into a plain requirements
-file:
-
-- **In the repository** (for example `sim-requirements.txt`): reviewed and
-  cloned like any source file. Prefer this when you can add files.
-- **In the Booley Directory** (for example `.booley/sim-requirements.txt`):
-  committed with the rest of your Booley setup. Don't use
-  `.booley/docker/requirements.txt`: Booley generates that file.
+Every other pin wins over the base image, including `cocotb`, and Booley prints
+a notice for each version it changes.
 
 <details markdown>
-<summary>In stealth mode</summary>
+<summary>With a cocotb testbench</summary>
 
-A file in the Booley Directory keeps the tracked tree free of Booley files, but
-a fresh clone won't have it, so `booley init` there builds without your pins.
-See [what survives a fresh clone](STEALTH.md#what-survives-a-fresh-clone).
+The base image ships cocotb 2.x with `cocotbext-axi` and `cocotbext-uart`.
+Testbenches that need cocotb 1.x (for example for `TestFactory` or
+`cocotb.utils.get_time_from_sim_steps`) or other BFMs bake their own stack:
+
+- **Copy the project's full pinned test stack**, not just what the testbench
+  seems to use. Module-level imports such as `cocotb_test.simulator` or
+  `pytest` run when cocotb loads the testbench, so one missing package stops
+  it loading at all.
+- **Add `setuptools`** if anything fails on a missing `distutils`. The Sandbox
+  runs Python 3.14, which has no `distutils`, and cocotb-1.x-era
+  packages such as `cocotb-test` 0.2.0 still import it.
+- **Check the exact import the testbench uses.** `import cocotb_test` can
+  succeed while `import cocotb_test.simulator` fails. Check it in a container
+  terminal:
+
+    ```bash
+    python -c "import cocotb_test.simulator, cocotb; print(cocotb.__version__)"
+    ```
+
+The base image checks its own cocotb at build time, not yours, so the first
+`booley flow sim` after the rebuild is your test of the combination. A pin
+can't fix a cocotb version that doesn't work with the image's Verilator: the
+imports succeed but simulation hangs. See
+[Cocotb Targets](FLOW-SIM.md#cocotb-targets-python-testbenches).
 
 </details>
-
-The file is read only when the image is built. After changing it, rebuild
-(see [Applying Sandbox changes](#applying-sandbox-changes)). For cocotb 1.x
-and BFM packages, also read [Baking the cocotb stack into the
-image](#baking-the-cocotb-stack-into-the-image).
 
 ## Custom sandbox image
 
 To add tools that must exist in every container before anything runs, such
-as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` and run
-`booley init`:
+as an extra EDA tool, write a Dockerfile at `.booley/docker/Dockerfile` and
+[apply the change](#after-changing-sandbox-settings):
 
 ```dockerfile
 FROM booley-sandbox
@@ -346,31 +241,41 @@ USER agent
 - `FROM` must name the image the Project selects: `booley-sandbox` by
   default, `booley-sandbox-riscv` when `[sandbox] image` selects it. With a
   different `FROM`, `init` reports the mismatch and ignores the file.
-- Booley images end as the unprivileged `agent` user. Switch to `root` only to
-  install packages, then switch back.
-- Booley names and selects the built image itself; you don't need
-  `[sandbox].image`.
-- Booley never edits your Dockerfile, but rebuilds the image when the Booley
-  base image underneath it changes.
+- End as the unprivileged `agent` user. Switch to `root` only to install
+  packages, then switch back.
 - For a multi-stage Dockerfile, or one whose `FROM` uses a build argument, add
   a `# booley:parent=<image>` line naming the Booley image it builds on, so
   Booley knows when to rebuild.
 
-With `pip_requirements` set and no Dockerfile of your own, `init` generates
-`.booley/docker/Dockerfile` and `requirements.txt` and keeps them up to date.
-Once you edit either file, Booley stops regenerating it. To take over a
-generated file without editing it, add a `# booley:keep` line.
+Booley names and selects the built image itself, never edits your Dockerfile,
+and rebuilds the image when the Booley base image underneath it changes.
 
-If `[sandbox].image` names an image Booley doesn't know, Booley neither builds
-nor updates it: that image is yours to manage.
+To add tools on top of `pip_requirements`, edit the `.booley/docker/Dockerfile`
+that Booley generates for it. Booley stops regenerating a file once you edit
+it; to take over a generated file without editing it, add a `# booley:keep`
+line.
 
-For per-worktree preparation, such as building firmware, use
-[worktree setup hooks](CONFIG.md#worktree-setup-hooks) instead of the image.
+**An image you manage yourself.** If `[sandbox].image` names an image Booley
+doesn't know, Booley neither builds nor updates it; applying changes to it
+[takes different steps](#applying-sandbox-changes).
 
-### RISC-V toolchain image (`booley-sandbox-riscv`)
+For per-checkout preparation, such as building firmware, use
+[worktree setup hooks](CONFIG.md#worktree-setup-hooks-booleyhooks) instead of the image.
+
+<details markdown>
+<summary>With the RISC-V image</summary>
 
 RISC-V CPU projects compile firmware before simulating. Select the RISC-V
-image, which adds to the base Sandbox:
+image, and stack a [custom Dockerfile](#custom-sandbox-image) on it with
+`FROM booley-sandbox-riscv` if you need more:
+
+```toml
+[sandbox]
+image = "booley-sandbox-riscv"
+# pip_requirements = ["requirements.txt"]   # still works; builds on the RISC-V image
+```
+
+It adds to the base Sandbox:
 
 - a RISC-V GCC (newlib, multilib for rv32 and rv64) under both the
   `riscv64-unknown-elf-` and `riscv32-unknown-elf-` prefixes;
@@ -381,131 +286,279 @@ image, which adds to the base Sandbox:
   (`/opt/riscv-docs`): the unprivileged and privileged ISA manuals, the debug
   specification, and the ELF psABI, plus `pdftotext` to read them as text.
 
-```toml
-[sandbox]
-image = "booley-sandbox-riscv"
-# pip_requirements = ["requirements.txt"]   # still works; builds on the RISC-V image
-```
-
 Booley downloads the image that matches your Booley version; a failed
 download is an error. Exact versions are in
 [SUPPORTED-EDA-TOOLS](SUPPORTED-EDA-TOOLS.md#versions-in-the-sandbox-image),
-disk space in [INSTALL](INSTALL.md#host-bootstrap). If older firmware won't
-assemble with this GCC, see
-[TROUBLESHOOTING](TROUBLESHOOTING.md#risc-v-firmware-wont-assemble-against-the-sandbox-gcc).
+disk space in [INSTALL](INSTALL.md#host-bootstrap).
 
-## Baking the cocotb stack into the image
-
-The base image ships cocotb 2.x with `cocotbext-axi` and `cocotbext-uart`.
-Testbenches that need cocotb 1.x (for example for `TestFactory` or
-`cocotb.utils.get_time_from_sim_steps`) or other BFMs bake their own stack
-through [`[sandbox].pip_requirements`](#python-dependencies-sandboxpip_requirements):
-
-- **Copy the project's full pinned test stack**, not just what the testbench
-  seems to use. Module-level imports such as `cocotb_test.simulator` or
-  `pytest` run when cocotb loads the testbench, so one missing package stops
-  it loading at all.
-- **Add `setuptools`** if anything fails on a missing `distutils`. The Sandbox
-  runs Python 3.14, which has no `distutils`, and cocotb-1.x-era
-  packages such as `cocotb-test` 0.2.0 still import it.
-- **Check the exact import the testbench uses.** `import cocotb_test` can
-  succeed while `import cocotb_test.simulator` fails:
-
-    ```bash
-    booley session enter -- python -c "import cocotb_test.simulator, cocotb; print(cocotb.__version__)"
-    ```
-
-A pin can't fix a cocotb version that doesn't work with the image's
-Verilator: the imports succeed but simulation hangs. See
-[Simulation stalls at time zero](TROUBLESHOOTING.md#simulation-stalls-at-time-zero-without-results).
+</details>
 
 ## Commercial EDA provisioning
 
 A licensed EDA tool can't ship in the Sandbox image, so Booley can mount one
-installed on the host instead. Today this covers Vivado 2025.2 on Linux
-x86-64. The Project asks for it:
+installed on the host instead: read-only, at `/opt/booley-eda/vivado`, and the
+tool runs inside the Sandbox. Today this covers only **Vivado 2025.2 on a
+Linux x86-64 host**: not on Windows, macOS, or Arm.
+
+A host administrator registers the installation and grants it to one Project
+folder; `booley.toml` only asks for it, and never holds license servers,
+license file paths, or license environment variables.
+
+Run these commands on the host, outside the Sandbox:
+
+1. Install Vivado 2025.2.
+2. Register the installation, pointing at its release root (the directory
+    that holds `Vivado/bin/vivado`):
+
+    ```bash
+    booley eda installation register vivado-2025.2 --kind vivado --source /tools/Xilinx/2025.2
+    ```
+
+3. Grant it to the Project. A Grant is tied to the Project's exact path: a
+    moved or copied Project needs a new one.
+
+    ```bash
+    booley eda grant add /path/to/project --kind vivado --installation vivado-2025.2
+    ```
+
+4. Ask for it in the Project's `booley.toml`:
+
+    ```toml
+    [eda.vivado]
+    provisioning = "host"   # default "image"
+    ```
+
+5. [Apply the change](#after-changing-sandbox-settings).
+
+`booley projects` lists every Project on this machine with its Grants. If
+Vivado will not start, run `booley doctor` on the host.
+Flow options and optimization profiles are in [FLOW-FPGA.md](FLOW-FPGA.md).
+
+**Floating licenses are experimental.** `booley eda license register` records a
+FlexNet license server, and `booley eda grant add --license-profile` gives the
+Project access to it. This path has not been tested against real paid-seat
+checkouts, so don't rely on it yet.
+
+## Host configuration (`config.toml`)
+
+Settings for every Project on this machine live in
+`~/.config/booley/config.toml` (or `$XDG_CONFIG_HOME/booley/config.toml`).
+The file is optional; without it you get these defaults:
 
 ```toml
-[eda.vivado]
-provisioning = "host"   # default "image"
+[sandbox]
+idle_timeout_seconds = 7200   # stop a Sandbox after 2 hours with no use
+max_sessions = 4              # running Sandboxes allowed on this Docker daemon
+egress_allowlist = []         # extra hostnames Sandboxes may reach
+egress = "proxy"              # "proxy" or "unproxied"
 ```
 
-The request alone grants nothing. The host administrator registers the
-installation and grants it to this exact Project folder with `booley eda`, so
-a Project can't pick a host path or license server itself. License server
-addresses, license file paths, and license environment variables don't belong
-in `booley.toml`. The full procedure is in [Vivado host-provisioning
-policy](SUPPORTED-EDA-TOOLS.md#vivado-host-provisioning-policy).
+These keys are host-only: `booley.toml` rejects them, and Booley stops on an
+unknown key or an invalid value.
 
-## Hand-written devcontainer specs (Codespaces)
+- **`idle_timeout_seconds`**: a Sandbox stops after this long with no Booley
+  activity, no open Booley UI page and no terminal session in it. A Job started
+  from the Dashboard counts as activity while it is running or queued.
+- **`max_sessions`**: counts every Booley Sandbox on the Docker daemon, across
+  all Projects. At the limit, starting another one fails with a list of the
+  running Sandboxes; Booley never stops existing work to make room. Free a
+  slot with `booley session down`, or raise the limit.
+- **`egress = "proxy"`** (default): Sandboxes reach the network only through
+  Booley's proxy, which allows the Claude and OpenAI API and login hosts plus
+  the hostnames in `egress_allowlist` and their subdomains. Each entry is a
+  bare hostname such as `pypi.org`: no scheme, path, port, IP address, or
+  wildcard. The list is shared: every hostname on it is reachable from every
+  Project's Sandbox.
+- **`egress = "unproxied"`**: Sandboxes get direct network access, including
+  to services on the host's Docker gateway address. It can't be combined with a
+  non-empty `egress_allowlist`.
 
-`booley init` writes the devcontainer spec, so you normally set neither
-variable below. You need them only when you write the spec yourself, for
-example for a GitHub Codespace. Put them in the spec's `containerEnv`, so
-every process in the container sees them, including a plain `docker exec`.
+After editing the file, run `booley bootstrap`. A changed `egress` also needs
+[each Project's Sandbox recreated](#after-changing-sandbox-settings); until
+then a running Sandbox keeps its previous mode. Host-side Doctor warns about
+this Project's own Sandbox and notes other Projects' Sandboxes.
 
-### Sandbox egress mode (`BOOLEY_EGRESS`)
+To switch `egress` without editing the file, run
+`booley bootstrap --egress unproxied` (or `proxy`). It records the mode,
+bootstraps, and lists the running Sandboxes to recreate; add `--check-only` to
+preview the change.
 
-Inside a Sandbox, Booley routes agents and tools through its egress proxy. A
-container that can't reach that proxy, such as a Codespace, must declare
-itself an **Unproxied Sandbox**:
+## Agent CLI logins in the Sandbox
 
-| `BOOLEY_EGRESS` | Effect |
-|---|---|
-| unset or `proxy` | Default. Booley sets the `HTTP_PROXY` variables unless the environment already has them. |
-| `unproxied` | Booley sets no proxy variables; agents and tools use the network the platform gives them. |
-| anything else | `booley` and `booley-mcp` refuse to start (exit 2). `booley doctor` still runs and FAILs. |
+The Sandbox allows only the Agent CLIs listed in
+[`[agent] clis`](CONFIG.md#agent-clis-agent). Under `subscription`, the Sandbox
+never reads or copies host logins; sign each listed CLI in inside Booley UI
+(**Sign in to Claude** / **Sign in to Codex**), and the login and session
+history stay across restarts and rebuilds. Under `api_key`, keys come from your
+shell environment or, for Codex, from `booley auth --cli codex`.
 
-Booley never guesses this from the platform (for example from `CODESPACES`).
-In an Unproxied Sandbox Doctor WARNs `sandbox.unproxied`; to accept that,
-[waive the check](DOCTOR.md#doctor-waivers-doctor-waiverstoml).
+Booley's tools and skills work in every listed CLI, so a plain `claude` or
+`codex` in a container terminal has them. Specialists use the `default` CLI
+unless their model needs another listed one.
 
-### Agent app in a hand-written spec (`BOOLEY_AGENT_APP`)
+After changing `clis`, `auth`, or `default`,
+[apply the change](#after-changing-sandbox-settings). Until you do, a changed
+CLI set or `auth` stops the Sandbox from starting. Changing `clis` or `auth`
+changes which Agent CLIs Booley UI offers and which API keys the Sandbox
+receives, and the agent inside can edit `booley.toml`, so review `[agent]`
+edits before you apply them.
 
-`BOOLEY_AGENT_APP` names the agent app Booley connects to: `claude`, `codex`,
-`none`, or `auto`. With `auto`, Booley picks at every Sandbox start from the
-credentials present:
+## Git credential helpers in the Sandbox
 
-1. Claude, if there is a Claude credential (`ANTHROPIC_API_KEY`,
-   `CLAUDE_CODE_OAUTH_TOKEN`, a `booley auth` token, or a Claude login), even
-   when a Codex one is also present.
-2. Otherwise Codex, if there is a Codex credential (`OPENAI_API_KEY`, a
-   `booley auth` token, or a Codex login).
-3. Otherwise Codex through a configured model gateway.
-4. Otherwise Claude, which then asks you to log in.
+Any process in the Sandbox, the Developer Agent included, can ask a Git
+credential helper for your Git logins. `booley doctor`, run inside the Sandbox,
+warns `sandbox.git-credential-helper` for each helper in the system or global
+gitconfig. The warning's subject is the helper's `<key>=<value>`, such as
+`credential.helper=store`, with logins and passwords masked as `***`. Its fix
+says how to remove the helper, or gives the
+[waiver](DOCTOR.md#doctor-waivers-doctor-waiverstoml) that accepts it, such as
+`check = "sandbox.git-credential-helper"` with
+`subject = "credential.helper=store"`.
 
-Booley makes the choice in its start-up step, so the spec's
-`postStartCommand` (and `postCreateCommand`, if it has one) must run the
-registrar module `booley.harness.incontainer_register` with `python -m`.
+## Booley UI in the Sandbox
 
-`booley doctor` in the Sandbox shows which app `auto` picked and why. If
-[`[agent] default`](CONFIG.md#agent-clis-agent) (or the older `provider`) pins an app, set
-`BOOLEY_AGENT_APP` to that app or remove the pin. `auto` works only inside a
-container.
+Booley UI (built on open-source [T3 Code](https://github.com/pingdotgg/t3code))
+runs inside the Sandbox. Booley reaches it through a relay on the host that
+listens on `127.0.0.1` only, so only a browser on this machine can open it. A
+paired browser stays paired across `session up` unless another process has
+taken the relay's port.
 
-### Project setup in a hand-written spec (`booley init`)
+### What survives `session down`
 
-Run `booley init` in the spec's `onCreateCommand` to set up the Project
-(guidance links, Dashboard task, Git settings, line endings). Project setup
-needs no Booley module import; the registrar above is a separate start step.
-A container counts as a Sandbox when `/.dockerenv` or `/run/.containerenv`
-exists or `BOOLEY_CONTAINER=1` is set; set it in `containerEnv` for an image
-that has neither file.
+- **Threads and browser pairings** live in a Docker volume, one per Project.
+  [`booley projects forget --purge <project>`](SETUP.md#projects-on-this-machine--host)
+  removes it.
+- **Booley UI's worktrees** are in `.booley/t3-worktrees/` of the Project's
+  main checkout on the host. They stay plain Git worktrees if the volume is
+  lost, usable from a container terminal.
+- **Booley UI's logs** in that volume are capped: each time Booley UI starts,
+  the oldest are deleted until at most 200 MB remain.
 
-- In a hand-written Sandbox it does Project Initialization only: no Docker,
-  image, Sandbox Issuance, pin, or inventory work.
-- It is idempotent and exits 0 when nothing changes, so it is safe on every
-  create.
-- It never overwrites a default Agent CLI that `booley.toml` sets. Otherwise
-  it fills one from `BOOLEY_AGENT_APP` (`claude` or `codex`); `auto`, `none`,
-  or unset leave it unset, with a note.
-- `worktree.useRelativePaths` is `true` only when the container's Git is 2.48
-  or newer, else `false`. A host Git sharing the bind-mounted checkout must
-  then be 2.48+ too.
-- `--seed`, `--force`, `--repin-booley-dir`, `--scaffold`, `--provider`, and
-  `--auth` are host-only and refused here, as is a pending Booley Directory
-  migration (run `booley init` on the host).
-- A Booley-issued Sandbox refuses `booley init`; run it on the host.
+### What Booley's policy turns off
+
+Booley UI runs under a managed policy:
+
+- Telemetry, remote connections and update checks are off.
+- Threads run only with Claude or Codex, and only with those listed in
+  [`[agent] clis`](#agent-cli-logins-in-the-sandbox).
+- A thread's runtime mode is capped at `auto`, below **Full access**. In Codex
+  threads, the Sandbox itself provides filesystem and network isolation instead
+  of Codex's nested sandbox, while approval checks remain active.
+- **Start from remote** is off by default for a new thread you start, but not
+  for a scheduled task; see
+  [Starting a worktree from the remote](#starting-a-worktree-from-the-remote).
+
+Booley mounts the policy read-only, so the Developer Agent cannot change it.
+
+### Starting a worktree from the remote
+
+> **Warning: don't create a scheduled task with Booley UI's default settings.**
+> A new scheduled task starts every run in a new worktree with
+> **Start from remote** on. Under the default egress proxy, unless the proxy
+> allows your remote's host, every run then fails as described below. Booley
+> cannot prevent this: the managed UI policy can neither turn scheduled tasks
+> off nor change this default. Before you save a task, turn
+> **Start from remote** off, or allow the remote's host.
+
+A thread or scheduled task that works in a new worktree starts it from a base
+branch. Booley UI's **Start from remote** switch picks which copy of that
+branch: on, Booley UI first fetches it from your remote; off, it takes the
+branch as it is in your local repository.
+
+- **A thread you start** has the switch off. You can turn it on for that
+  thread before you send its first message.
+- **A scheduled task** has the switch on when you create it.
+- **A thread's agent** cannot start a worktree from the remote.
+
+Under the default [egress proxy](#host-configuration-configtoml), the Sandbox
+reaches your remote only if the proxy allows the remote's host. Otherwise,
+with the switch on, Booley UI reports "Worktree setup failed" at
+"Fetch base branch", and the thread or the scheduled run never starts. Fix it
+in one of two ways:
+
+- Turn **Start from remote** off. A thread keeps the setting it was sent
+  with, so start a new thread with the switch off; for a scheduled task,
+  edit the task.
+- If Git reaches the remote over HTTPS, add the remote's host, such as
+  `github.com`, to
+  [`egress_allowlist`](#host-configuration-configtoml). For an SSH remote,
+  turn the switch off.
+
+### Booley UI tools turned off in the Sandbox
+
+Booley UI gives every agent thread a set of tools of its own: starting threads,
+delegating, rendering HTML, the preview browser, and more. In the Sandbox,
+Claude and Codex threads that Booley UI starts cannot use the following tools.
+If Claude reports `No such tool available` for one of them, or Codex reports
+`The Booley Sandbox turns off the T3 Code tool`, this is why:
+
+- **Scheduled tasks:** `schedule_task`, `delete_scheduled_task`,
+  `list_scheduled_tasks`, `run_scheduled_task_now`.
+- **Linking machines:** `t3_environment_link`, `t3_environment_links`,
+  `t3_environment_unlink`.
+- **Moving a thread:** `t3_thread_transfer`, `t3_thread_handoff`.
+- **Managing UI projects:** `t3_project_create`, `t3_project_delete`,
+  `t3_project_clone`.
+- **Devices:** `device_open`, `device_close`, `device_list`,
+  `device_screenshot`.
+- **Secrets:** `request_secret`. Booley
+  [handles Agent CLI sign-in and API keys](#agent-cli-logins-in-the-sandbox)
+  itself.
+- **External tool servers:** `t3_mcp_servers_read`, `t3_mcp_server_update`.
+- **Booley UI feedback:** `t3_feedback`.
+
+### Opening files in a host editor
+
+Booley UI's **Open in VS Code** button is disabled in the Sandbox. Use your own
+editor on the host instead: open the Project Root, or a thread's worktree under
+`.booley/t3-worktrees/` in the Project's main checkout. After untrusted agent
+work, first read the advice on the
+[known escape](#known-sandbox-escape-through-shared-git-metadata).
+
+## Applying Sandbox changes
+
+A Sandbox keeps the settings and Booley version it was created with until you
+recreate it.
+
+### After changing Sandbox settings
+
+This covers `[sandbox]` and `[agent]` in `booley.toml`, a
+[custom Dockerfile](#custom-sandbox-image), `egress` in
+[`config.toml`](#host-configuration-configtoml), and
+[EDA Grants](#commercial-eda-provisioning). The other `config.toml` keys need
+only `booley bootstrap`.
+
+Run `booley session refresh` on the host.
+
+Until you do, Doctor reports that the Sandbox differs from the settings.
+
+### After upgrading Booley
+
+1. [Upgrade Booley on the host](INSTALL.md#upgrade).
+2. In each Project, recreate the Sandbox
+   [as for a settings change](#after-changing-sandbox-settings). Until you do,
+   Doctor in the Sandbox warns `upgrade.runtime-stale`.
+3. In the new Sandbox, type `/booley-heal` in a Claude Code or Codex chat. It
+   runs the [upgrade review](DOCTOR.md#upgrade-review) and applies what the
+   new release changes for this Project.
+
+<details markdown>
+<summary>With your own image</summary>
+
+These steps apply when `[sandbox].image` names an image Booley doesn't build.
+`booley session refresh` refuses such an image.
+
+After upgrading Booley, first rebuild your image with the new Booley wheel
+installed.
+
+Then recreate the Sandbox after each upgrade or settings change. Run
+`booley session down`, `booley init --seed`, and `booley session up` on the
+host.
+
+`--seed` rewrites the Sandbox's container settings without building any image.
+See [Custom sandbox image](#custom-sandbox-image).
+
+</details>
 
 ---
 

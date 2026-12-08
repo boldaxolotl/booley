@@ -3,6 +3,7 @@
 The site (website/hooks/user_docs.py, ADR 0081) renders the user docs with
 Python-Markdown, which needs list-item block content indented four spaces;
 GitHub accepts less. The hook also rewrites links so they work on the site.
+The Sandbox and reference docs name no VS Code route into the Sandbox (#5374).
 """
 
 from __future__ import annotations
@@ -18,6 +19,16 @@ from booley.runtime.docs_links import SITE_URL
 ROOT = Path(__file__).resolve().parents[2]
 _MARKER = re.compile(r"^( *)(?:[-*+]|\d+[.)]) +\S")
 _FENCE = re.compile(r"^ *(```+|~~~+)")
+_NO_VS_CODE_DOCS = (
+    "docs/user/SANDBOX.md",
+    "docs/user/DOCTOR.md",
+    "docs/user/STEALTH.md",
+    "docs/user/CONFIG.md",
+    "docs/user/CLI-REFERENCE.md",
+    "docs/user/FLOW_REFERENCE.md",
+    "docs/user/FLOW-SIM.md",
+    "src/booley/data/cheatsheet.md",
+)
 
 
 def _shallow_list_blocks(text: str) -> list[int]:
@@ -74,6 +85,16 @@ def test_user_doc_list_blocks_are_indented_four_spaces(doc: Path) -> None:
     assert _shallow_list_blocks(doc.read_text(encoding="utf-8")) == []
 
 
+@pytest.mark.parametrize("doc", _NO_VS_CODE_DOCS)
+def test_listed_docs_name_no_vs_code_route(doc: str) -> None:
+    # T3 Code's button for opening files in a host editor is host-editor wording.
+    text = (ROOT / doc).read_text(encoding="utf-8").replace("**Open in VS Code**", "")
+
+    assert (
+        re.findall(r"VS\s?Code|Dev\s+Containers?|Codespaces?|Reopen\s+in\s+Container", text) == []
+    )
+
+
 def _hook():
     spec = importlib.util.spec_from_file_location(
         "site_user_docs_hook", ROOT / "website/hooks/user_docs.py"
@@ -84,56 +105,59 @@ def _hook():
     return module
 
 
+_USER = "docs/user"
+_INTERNALS = "docs/internals"
+
+
 @pytest.mark.parametrize(
-    ("target", "expected"),
+    ("base", "target", "expected"),
     [
-        ("TESTS.md#seeds-seed-default_seed", "TESTS.md#seeds-seed-default_seed"),
-        ("../internals/WHY.md#why-docker", "{blob}docs/internals/WHY.md#why-docker"),
-        ("../../README.md", "{blob}README.md"),
-        ("https://github.com/boldaxolotl/Booley/blob/main/docs/user/USAGE.md#a", "USAGE.md#a"),
-        (f"{SITE_URL}docs/usage/#a", "USAGE.md#a"),
-        (f"{SITE_URL}docs/assets/x.png", "assets/x.png"),
-        (f"{SITE_URL}#limitations", None),  # not a user doc
-        # A published contributor doc stays on the site too.
-        ("../internals/ARCHITECTURE.md#overview", "ARCHITECTURE.md#overview"),
+        (_USER, "TESTS.md#seeds-seed-default_seed", "TESTS.md#seeds-seed-default_seed"),
         (
+            _USER,
+            "../internals/CONTRIBUTING.md#getting-set-up",
+            "{blob}docs/internals/CONTRIBUTING.md#getting-set-up",
+        ),
+        (_USER, "../../README.md", "{blob}README.md"),
+        (
+            _USER,
+            "https://github.com/boldaxolotl/Booley/blob/main/docs/user/USAGE.md#a",
+            "USAGE.md#a",
+        ),
+        (_USER, f"{SITE_URL}docs/usage/#a", "USAGE.md#a"),
+        (_USER, f"{SITE_URL}docs/assets/x.png", "assets/x.png"),
+        (_USER, f"{SITE_URL}#limitations", f"{SITE_URL}#limitations"),  # not a user doc
+        # A published contributor doc stays on the site too.
+        (_USER, "../internals/ARCHITECTURE.md#overview", "ARCHITECTURE.md#overview"),
+        (
+            _USER,
             "https://github.com/boldaxolotl/Booley/blob/main/docs/internals/ARCHITECTURE.md#overview",
             "ARCHITECTURE.md#overview",
+        ),
+        # docs/internals/ARCHITECTURE.md links published files on the site, the rest on GitHub.
+        (_INTERNALS, "../user/USAGE.md#a", "USAGE.md#a"),
+        (_INTERNALS, "../user/assets/architecture.svg", "assets/architecture.svg"),
+        (_INTERNALS, "ARCHITECTURE.md#overview", "ARCHITECTURE.md#overview"),
+        (
+            _INTERNALS,
+            "CONTRIBUTING.md#getting-set-up",
+            "{blob}docs/internals/CONTRIBUTING.md#getting-set-up",
         ),
     ],
 )
 def test_hook_points_doc_links_where_they_work_on_the_site(
-    target: str, expected: str | None
+    base: str, target: str, expected: str
 ) -> None:
-    hook = _hook()
-    expected = (expected or target).format(blob=hook.GITHUB_BLOB)
-
-    assert hook.rewrite_links(f"[x]({target})", PurePosixPath("docs/user")) == f"[x]({expected})"
-
-
-@pytest.mark.parametrize(
-    ("target", "expected"),
-    [
-        ("../user/USAGE.md#a", "USAGE.md#a"),
-        ("../user/assets/architecture.svg", "assets/architecture.svg"),
-        ("ARCHITECTURE.md#overview", "ARCHITECTURE.md#overview"),
-        ("WHY.md#why-docker", "{blob}docs/internals/WHY.md#why-docker"),
-    ],
-)
-def test_hook_points_contributor_doc_links_where_they_work_on_the_site(
-    target: str, expected: str
-) -> None:
-    """docs/internals/ARCHITECTURE.md links published files on the site, the rest on GitHub."""
     hook = _hook()
     expected = expected.format(blob=hook.GITHUB_BLOB)
 
-    rewritten = hook.rewrite_links(f"[x]({target})", PurePosixPath("docs/internals"))
+    rewritten = hook.rewrite_links(f"[x]({target})", PurePosixPath(base))
 
     assert rewritten == f"[x]({expected})"
 
 
 def test_hook_leaves_fenced_code_alone() -> None:
-    fenced = "```\n[w](../internals/WHY.md)\n```"
+    fenced = "```\n[w](../internals/CONTRIBUTING.md)\n```"
 
     assert _hook().rewrite_links(fenced, PurePosixPath("docs/user")) == fenced
 

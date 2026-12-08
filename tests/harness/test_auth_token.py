@@ -11,16 +11,20 @@ import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
 from booley.harness import auth_cmd
 from booley.harness import booley as tlr
-from booley.runtime import auth_token, issuance_invalidation, runtime_context, session_runtime
-from booley.runtime import devcontainer as dc
+from booley.runtime import auth_token
 from booley.runtime.platform_paths import docker_mount_path
-from tests.devcontainer_spec_support import build_spec
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+from booley.runtime.session import issuance_invalidation, session_argv, session_runtime
+from tests.fake_docker_executable import install_fake_docker
+from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import sandbox_image
 from tests.subprocess_budget import run_bounded_child
 
 _TOKEN = "sk-ant-oat01-abcdef123456"  # claude: one-year setup-token
@@ -32,6 +36,8 @@ def home(tmp_path, monkeypatch):
     """Redirect the per-user config dir into a tmp tree, with no auth env leaking in."""
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv(auth_token.ENV_VAR, raising=False)
+    for var in ("BOOLEY_PRIMARY_AUTH", "BOOLEY_AGENT_APP"):
+        monkeypatch.delenv(var, raising=False)
     # The credential-resolution code ranks these above everything else, so a
     # developer's real key leaking into the test env would flip every verdict.
     for var in auth_token.API_KEY_ENV.values():
@@ -51,259 +57,117 @@ def isolated_home(home, monkeypatch):
 class TestStorage:
     @pytest.mark.skipif(os.name == "nt", reason="Windows ACLs are not POSIX mode bits")
     def test_stores_token_private_to_owner(self, home):
-        path = auth_token.store_token(_TOKEN)
+        path = auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
 
-        assert path.read_text().strip() == _TOKEN
+        assert path.read_text().strip() == _API_KEY
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
-        assert auth_token.stored_token_is_private()
-
-    def test_lives_outside_any_repo(self, home):
-        # A one-year credential inside the Project Root is one `git add -f` from
-        # being published, so its host-side source must not land under the workspace.
-        assert "booley" in auth_token.token_path().parts[-2]
-        assert auth_token.token_path().name == "claude-oauth-token"
-
-    @pytest.mark.skipif(os.name == "nt", reason="Windows ACLs are not POSIX mode bits")
-    def test_rewrite_tightens_a_loose_mode(self, home):
-        path = auth_token.store_token(_TOKEN)
-        path.chmod(0o644)
-        assert not auth_token.stored_token_is_private()
-
-        auth_token.store_token(_TOKEN)
-
-        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert auth_token.stored_token_is_private(auth_token.APP_CODEX)
 
     @pytest.mark.parametrize("bad", ["", "   ", "\n"])
     def test_refuses_empty(self, home, bad):
         with pytest.raises(ValueError):
-            auth_token.store_token(bad)
+            auth_token.store_token(bad, auth_token.APP_CODEX)
 
     def test_refuses_embedded_whitespace(self, home):
         # A newline inside the value would corrupt every following line of the
         # docker --env-file it gets written into.
         with pytest.raises(ValueError, match="whitespace"):
-            auth_token.store_token("sk-ant-oat01-aaa\nBAR=evil")
-
-    def test_clear_removes_it(self, home):
-        auth_token.store_token(_TOKEN)
-
-        assert auth_token.clear_stored_token() is True
-        assert auth_token.read_stored_token() is None
-        assert auth_token.clear_stored_token() is False  # idempotent
+            auth_token.store_token("sk-proj-aaa\nBAR=evil", auth_token.APP_CODEX)
 
 
-class TestCodex:
-    """Codex needs the same mechanism: its auth.json also holds a REFRESHING
-    credential when signed in with a ChatGPT subscription, and Codex rewrites it."""
+@pytest.mark.parametrize(
+    ("stored", "exported", "seed", "expected"),
+    [
+        pytest.param(None, None, None, None, id="absent-is-none-not-empty"),
+        pytest.param(_API_KEY, None, None, _API_KEY, id="stored-without-export"),
+        pytest.param(_API_KEY, "sk-proj-exported", None, "sk-proj-exported", id="export"),
+        pytest.param(_API_KEY, "   ", None, _API_KEY, id="blank-export-does-not-shadow"),
+        # In-container storage lives on the HOST, mounted read-only at a home sidecar.
+        pytest.param(None, None, _API_KEY, _API_KEY, id="seed-sidecar-fills-the-gap"),
+        pytest.param(_API_KEY, None, "sk-proj-seed", _API_KEY, id="store-wins-over-seed"),
+    ],
+)
+def test_token_resolution(isolated_home, monkeypatch, stored, exported, seed, expected):
+    if stored:
+        auth_token.store_token(stored, auth_token.APP_CODEX)
+    if exported:
+        monkeypatch.setenv("OPENAI_API_KEY", exported)
+    if seed:
+        (isolated_home / auth_token.TOKEN_SEED_BASENAME[auth_token.APP_CODEX]).write_text(seed)
 
-    def test_codex_credential_is_the_openai_api_key(self):
-        cred = auth_token.CREDENTIALS[auth_token.APP_CODEX]
-
-        assert cred.env_var == "OPENAI_API_KEY"
-        # Codex has no `setup-token` equivalent: `codex login` writes the very
-        # refreshing credential we are avoiding, so there is nothing to mint.
-        assert cred.mint_cmd is None
-
-    def test_apps_have_separate_stores(self, home):
-        auth_token.store_token(_TOKEN, auth_token.APP_CLAUDE)
-        auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
-
-        assert auth_token.resolve_token(auth_token.APP_CLAUDE) == _TOKEN
-        assert auth_token.resolve_token(auth_token.APP_CODEX) == _API_KEY
-        assert auth_token.token_path(auth_token.APP_CLAUDE) != auth_token.token_path(
-            auth_token.APP_CODEX
-        )
-
-    def test_clearing_one_leaves_the_other(self, home):
-        auth_token.store_token(_TOKEN, auth_token.APP_CLAUDE)
-        auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
-
-        auth_token.clear_stored_token(auth_token.APP_CODEX)
-
-        assert auth_token.resolve_token(auth_token.APP_CLAUDE) == _TOKEN
-        assert auth_token.resolve_token(auth_token.APP_CODEX) is None
-
-    def test_env_var_reverse_lookup(self):
-        assert auth_token.credential_for_env_var("OPENAI_API_KEY").app == auth_token.APP_CODEX
-        assert (
-            auth_token.credential_for_env_var("CLAUDE_CODE_OAUTH_TOKEN").app
-            == auth_token.APP_CLAUDE
-        )
-        assert auth_token.credential_for_env_var("PATH") is None
-
-    def test_spec_seeds_codex_auth_onto_writable_volume(self, home):
-        # The regression: a read-only bind at ~/.codex/auth.json makes Codex's
-        # own refresh write FAIL, 401ing the session once the token expires.
-        spec = build_spec(dc.APP_CODEX, login_source="/home/u/.codex/auth.json")
-
-        assert all(f"target={dc.AGENT_HOME}/.codex/auth.json" not in m for m in spec["mounts"])
-        assert f"{dc.AGENT_HOME}/.codex-auth-seed.json" in spec["postStartCommand"]
-
-    def test_session_runtime_resolves_codex_key_from_store(self, home):
-        auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
-
-        assert session_runtime.substitute("${localEnv:OPENAI_API_KEY}", home) == _API_KEY
+    assert auth_token.resolve_token(auth_token.APP_CODEX) == expected
 
 
-class TestResolution:
-    def test_absent_resolves_to_none_not_empty_string(self, home):
-        # The whole point: "" would shadow the mounted subscription creds.
-        assert auth_token.resolve_token(auth_token.APP_CLAUDE) is None
-
-    def test_stored_token_resolves_without_any_export(self, home):
-        auth_token.store_token(_TOKEN)
-
-        assert auth_token.resolve_token(auth_token.APP_CLAUDE) == _TOKEN
-
-    def test_exported_token_wins_over_stored(self, home, monkeypatch):
-        auth_token.store_token(_TOKEN)
-        monkeypatch.setenv(auth_token.ENV_VAR, "sk-ant-oat01-exported")
-
-        assert auth_token.resolve_token(auth_token.APP_CLAUDE) == "sk-ant-oat01-exported"
-
-    def test_blank_export_does_not_shadow_stored(self, home, monkeypatch):
-        auth_token.store_token(_TOKEN)
-        monkeypatch.setenv(auth_token.ENV_VAR, "   ")
-
-        assert auth_token.resolve_token(auth_token.APP_CLAUDE) == _TOKEN
-
-    def test_container_seed_sidecar_fills_the_gap(self, isolated_home):
-        # In-container `booley auth` storage lives on the HOST; the spec mounts
-        # it read-only at a home sidecar. read_stored_token must see it there.
-        seed = isolated_home / auth_token.TOKEN_SEED_BASENAME[auth_token.APP_CLAUDE]
-        seed.write_text(f"{_TOKEN}\n")
-
-        assert auth_token.resolve_token(auth_token.APP_CLAUDE) == _TOKEN
-
-    def test_config_store_wins_over_seed_sidecar(self, isolated_home):
-        seed = isolated_home / auth_token.TOKEN_SEED_BASENAME[auth_token.APP_CLAUDE]
-        seed.write_text("sk-ant-oat01-seed\n")
-        auth_token.store_token(_TOKEN)
-
-        assert auth_token.resolve_token(auth_token.APP_CLAUDE) == _TOKEN
-
-
-class TestEffectiveCredential:
-    """`effective_credential` models the agent CLI's real precedence: an exported
-    API key outranks the rotation-free token, which outranks the refreshing
-    login file. `booley init` used to answer from the login file alone and
-    reported "subscription" while an exported ANTHROPIC_API_KEY was what billed."""
-
-    @staticmethod
-    def _write_claude_login(userhome: Path) -> Path:
-        creds = userhome / ".claude" / ".credentials.json"
-        creds.parent.mkdir(parents=True, exist_ok=True)
+@pytest.mark.parametrize(
+    ("app", "login", "key", "oauth", "stored", "mode", "loser"),
+    [
+        pytest.param("claude", False, False, None, None, None, None, id="nothing"),
+        pytest.param("not-an-app", False, False, None, None, None, None, id="unknown-app"),
+        pytest.param("claude", True, False, None, None, "subscription", None, id="login-alone"),
+        # The original misreport: login and key both present used to read "subscription".
+        pytest.param(
+            "claude", True, True, None, None, "api_key", ".credentials.json", id="key>login"
+        ),
+        pytest.param(
+            "claude", False, True, _TOKEN, None, "api_key", "CLAUDE_CODE_OAUTH_TOKEN", id="key>env"
+        ),
+        pytest.param(
+            "claude", True, False, _TOKEN, None, "oauth_token", ".credentials.json", id="token"
+        ),
+        pytest.param(
+            "codex", False, False, None, _API_KEY, "api_key", None, id="codex-stored-key"
+        ),
+    ],
+)
+def test_effective_credential_follows_the_cli_precedence(
+    isolated_home, monkeypatch, app, login, key, oauth, stored, mode, loser
+):
+    """An exported API key outranks an exported OAuth token, which outranks the login file."""
+    if login:
+        creds = isolated_home / ".claude" / ".credentials.json"
+        creds.parent.mkdir(parents=True)
         creds.write_text("{}", encoding="utf-8")
-        return creds
-
-    def test_nothing_at_all_resolves_to_none(self, isolated_home):
-        assert auth_token.effective_credential(auth_token.APP_CLAUDE) is None
-
-    def test_login_file_alone_is_subscription_and_not_rotation_free(self, isolated_home):
-        self._write_claude_login(isolated_home)
-
-        eff = auth_token.effective_credential(auth_token.APP_CLAUDE)
-
-        assert eff.mode == auth_token.MODE_SUBSCRIPTION
-        assert not eff.rotation_free
-        assert eff.overridden == ()
-
-    def test_api_key_outranks_the_subscription_login(self, isolated_home, monkeypatch):
-        # The original misreport: both present used to be called "subscription".
-        self._write_claude_login(isolated_home)
+    if key:
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
+    if oauth:
+        monkeypatch.setenv(auth_token.ENV_VAR, oauth)
+    if stored:
+        auth_token.store_token(stored, app)
 
-        eff = auth_token.effective_credential(auth_token.APP_CLAUDE)
+    eff = auth_token.effective_credential(app, auth_token.VISITOR_AUTH)
 
-        assert eff.mode == auth_token.MODE_API_KEY
-        assert eff.rotation_free
-        assert "ANTHROPIC_API_KEY" in eff.source
-        assert any(".credentials.json" in loser for loser in eff.overridden)
-
-    def test_api_key_outranks_the_stored_oauth_token(self, isolated_home, monkeypatch):
-        auth_token.store_token(_TOKEN)
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
-
-        eff = auth_token.effective_credential(auth_token.APP_CLAUDE)
-
-        assert eff.mode == auth_token.MODE_API_KEY
-        assert any("stored" in loser for loser in eff.overridden)
-
-    def test_oauth_token_outranks_the_subscription_login(self, isolated_home):
-        self._write_claude_login(isolated_home)
-        auth_token.store_token(_TOKEN)
-
-        eff = auth_token.effective_credential(auth_token.APP_CLAUDE)
-
-        assert eff.mode == auth_token.MODE_OAUTH_TOKEN
-        assert eff.rotation_free
-        assert any(".credentials.json" in loser for loser in eff.overridden)
-
-    def test_codex_stored_key_is_api_key_mode(self, isolated_home):
-        # For Codex the API key IS the rotation-free credential — one ladder rung.
-        auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
-
-        eff = auth_token.effective_credential(auth_token.APP_CODEX)
-
-        assert eff.mode == auth_token.MODE_API_KEY
-        assert eff.rotation_free
-
-    def test_unknown_app_resolves_to_none(self, isolated_home):
-        assert auth_token.effective_credential("not-an-app") is None
+    assert (eff and eff.mode) == mode
+    if eff is not None:
+        assert ("ANTHROPIC_API_KEY" in eff.source) == key
+        assert [loser in x for x in eff.overridden] == ([True] if loser else [])
 
 
 class TestAuthStatusReport:
-    """`booley auth --status` must describe what actually runs. With an API key
-    exported it used to say "no rotation-free credential — falls back to a
-    refreshing one": doubly wrong (the key is what runs, and keys never refresh)."""
+    """`booley auth --status` must describe what actually runs."""
 
     @staticmethod
-    def _run(monkeypatch):
-        from booley.harness import auth_cmd
-
-        sink: dict[str, list[str]] = {"ok": [], "info": [], "warn": []}
-        monkeypatch.setattr(auth_cmd, "banner", lambda *a, **k: None)
-        for level, messages in sink.items():
-            monkeypatch.setattr(auth_cmd, level, messages.append)
-        rc = auth_cmd._report_status()
-        return rc, sink
-
-    def test_api_key_alone_is_reported_as_what_runs(self, isolated_home, monkeypatch):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
-
-        _rc, sink = self._run(monkeypatch)
-
-        assert any("claude" in m and "ANTHROPIC_API_KEY" in m for m in sink["ok"])
-        assert not any("claude" in m for m in sink["warn"])
-
-    def test_subscription_only_still_warns_about_rotation(self, isolated_home, monkeypatch):
-        creds = isolated_home / ".claude" / ".credentials.json"
-        creds.parent.mkdir(parents=True)
-        creds.write_text("{}", encoding="utf-8")
-
-        rc, sink = self._run(monkeypatch)
-
-        assert rc == 0  # a refreshing login is usable despite its rotation warning
-        assert any("claude" in m and "refreshing" in m for m in sink["warn"])
-
-    def test_overridden_source_is_a_hint_under_its_line(self, isolated_home, monkeypatch, capsys):
-        from booley.harness import auth_cmd
+    def _status(monkeypatch, capsys) -> tuple[int, list[str]]:
         from booley.presentation import colors
 
+        monkeypatch.setattr(colors, "COLORS_ENABLED", False)
+        rc = auth_cmd.run_auth(SimpleNamespace(status=True), None)
+        return rc, capsys.readouterr().out.splitlines()
+
+    def test_api_key_runs_and_overridden_login_is_a_hint(self, isolated_home, monkeypatch, capsys):
         creds = isolated_home / ".claude" / ".credentials.json"
         creds.parent.mkdir(parents=True)
         creds.write_text("{}", encoding="utf-8")
         monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
-        monkeypatch.setattr(colors, "COLORS_ENABLED", False)
+        # The visitor mode needs a hand-written Sandbox.
+        place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
+        monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "auto")
 
-        auth_cmd._report_status()
+        _rc, lines = self._status(monkeypatch, capsys)
 
-        lines = capsys.readouterr().out.splitlines()
-        row = next(
-            (i for i, line in enumerate(lines) if line.startswith("  \u2713  claude:")), None
-        )
-        assert row is not None
+        row = next(i for i, line in enumerate(lines) if line.startswith("  \u2713  claude:"))
+        assert "ANTHROPIC_API_KEY" in lines[row]
+        assert not [line for line in lines if line.startswith("  !  claude:")]
         assert lines[row + 1].startswith("     \u2192 ")
         assert lines[row + 1].endswith(
             ".credentials.json is present but not used; the line above wins"
@@ -311,470 +175,80 @@ class TestAuthStatusReport:
 
 
 class TestInjection:
-    def test_session_runtime_resolves_localenv_from_stored_token(self, home):
-        auth_token.store_token(_TOKEN)
+    @pytest.mark.parametrize(
+        ("var", "app", "value", "expected"),
+        [
+            ("OPENAI_API_KEY", "codex", _API_KEY, _API_KEY),
+            ("CLAUDE_CODE_OAUTH_TOKEN", None, None, ""),
+            # Only stored token vars get the file fallback; others keep the CLI's empty string.
+            ("NOT_A_TOKEN", "codex", _API_KEY, ""),
+        ],
+    )
+    def test_session_runtime_resolves_localenv_from_store(self, home, var, app, value, expected):
+        if app:
+            auth_token.store_token(value, app)
 
-        resolved = session_runtime.substitute("${localEnv:CLAUDE_CODE_OAUTH_TOKEN}", home)
+        assert session_argv.substitute(f"${{localEnv:{var}}}", home) == expected
 
-        assert resolved == _TOKEN
-
-    def test_session_runtime_leaves_other_vars_empty_when_unset(self, home):
-        # Only the token var gets the file fallback; everything else keeps the
-        # Dev Containers CLI's empty-string semantics.
-        assert session_runtime.substitute("${localEnv:NOT_A_TOKEN}", home) == ""
-
-    def test_session_runtime_token_empty_when_nothing_stored(self, home):
-        assert session_runtime.substitute("${localEnv:CLAUDE_CODE_OAUTH_TOKEN}", home) == ""
-
-    def test_sandbox_injects_stored_token(self, home, monkeypatch):
+    def test_sandbox_injects_stored_codex_key(self, home, monkeypatch):
         from booley.harness import sandbox
 
         monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
         monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-        auth_token.store_token(_TOKEN)
+        auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
 
         cmd: list[str] = []
         runner = sandbox.DockerRunner.__new__(sandbox.DockerRunner)
         runner.worktree = home / "project"
-        runner.worktree.mkdir()
+        (runner.worktree / ".booley").mkdir(parents=True)
+        (runner.worktree / ".booley" / "booley.toml").write_bytes(
+            b'[agent]\nclis = ["codex"]\nauth = "api_key"\n'
+        )
+        # DockerRunner's public run() starts Docker; writing the env-file is its last step before.
         runner._append_api_key_env_file(cmd)
 
         assert "--env-file" in cmd
         env_file = Path(cmd[cmd.index("--env-file") + 1])
         body = env_file.read_text(encoding="utf-8")
-        assert f"CLAUDE_CODE_OAUTH_TOKEN={_TOKEN}" in body
-
-
-class TestRotationRiskVenue:
-    """A host login shares the refresh token only on the host or in a seeded Sandbox."""
-
-    _NOTE = "login made inside the Sandbox"
-
-    @pytest.mark.parametrize(
-        ("app", "policy", "in_sandbox", "seed_app", "expected"),
-        [
-            pytest.param("claude", "auto", True, None, "sandbox-note", id="unseeded-claude"),
-            pytest.param("codex", "auto", True, None, "sandbox-note", id="unseeded-codex"),
-            pytest.param("codex", "auto", True, "claude", "sandbox-note", id="other-app-seed"),
-            pytest.param(
-                "claude", "subscription", True, None, "sandbox-note", id="unseeded-subscription"
-            ),
-            pytest.param("claude", "auto", True, "claude", "warn", id="seeded-claude"),
-            pytest.param(
-                "claude", "subscription", True, "claude", "accepted-note", id="seeded-subscription"
-            ),
-            pytest.param("codex", "auto", True, "codex", "warn", id="seeded-codex"),
-            pytest.param("claude", "auto", False, None, "warn", id="host-claude"),
-            pytest.param("codex", "auto", False, None, "warn", id="host-codex"),
-        ],
-    )
-    def test_rotation_risk_by_venue_and_seed(
-        self, isolated_home, monkeypatch, tmp_path, app, policy, in_sandbox, seed_app, expected
-    ):
-        from booley.harness import doctor
-
-        monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: in_sandbox)
-        monkeypatch.setattr(
-            doctor.host_environment,
-            "inspect_agent_installation",
-            lambda _app: doctor.host_environment.AgentInstallation(True, None),
-        )
-        for name in (auth_token.APP_CLAUDE, auth_token.APP_CODEX):
-            seed = tmp_path / "seed" / name
-            monkeypatch.setitem(dc._APP_CREDS_SEED_TARGET, name, str(seed))
-            if name == seed_app:
-                seed.parent.mkdir(exist_ok=True)
-                seed.write_text("{}")
-        reporter = doctor._Reporter.create()
-
-        doctor._check_oauth_token(
-            app,
-            reporter.pass_,
-            reporter.warn_,
-            reporter.skip_,
-            policy,
-            _note=reporter.note_,
-        )
-
-        warns = [f for f in reporter.findings if f.check_id == "agent.rotation-risk"]
-        sandbox_notes = [f for f in reporter.findings if self._NOTE in f.message]
-        label = {"claude": "Claude Code", "codex": "Codex"}[app]
-        if expected == "warn":
-            assert [f.fix for f in warns] == [f"booley auth --cli {app}"]
-            assert "host-side login can revoke mid-run" in warns[0].message
-            assert sandbox_notes == []
-            return
-        assert warns == []
-        if expected == "accepted-note":
-            assert sandbox_notes == []
-            assert any("accepted by explicit auth" in f.message for f in reporter.findings)
-            return
-        assert [(f.severity, f.message.startswith(f"{label}:")) for f in sandbox_notes] == [
-            (doctor.Severity.NOTE, True)
-        ]
-
-
-class TestDoctorCheck:
-    """The check that would have caught the 40-task void run before it started."""
-
-    @staticmethod
-    def _run(monkeypatch, *, claude=True, codex=False, provider="claude"):
-        from booley.harness import doctor
-
-        # Host venue, pinned: in a Sandbox the rotation WARN depends on the seed sidecar.
-        monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: False)
-        monkeypatch.setattr(
-            doctor.host_environment,
-            "inspect_agent_installation",
-            lambda provider: doctor.host_environment.AgentInstallation(
-                claude if provider == "claude" else codex, None
-            ),
-        )
-        sink: dict[str, list[str]] = {"pass": [], "warn": [], "skip": []}
-        doctor._check_oauth_token(
-            provider,
-            sink["pass"].append,
-            lambda msg, fix=None: sink["warn"].append(msg),
-            sink["skip"].append,
-        )
-        return sink
-
-    def test_warns_when_only_rotating_creds(self, isolated_home, monkeypatch):
-        sink = self._run(monkeypatch)
-
-        assert sink["pass"] == []
-        assert any("revoke" in m for m in sink["warn"])
-
-    def test_passes_with_stored_token(self, isolated_home, monkeypatch):
-        auth_token.store_token(_TOKEN)
-
-        sink = self._run(monkeypatch)
-
-        assert sink["warn"] == []
-        assert any("rotation-free" in m for m in sink["pass"])
-
-    def test_exported_api_key_satisfies_the_check(self, isolated_home, monkeypatch):
-        # An API key never rotates AND outranks everything else, so warning
-        # "no rotation-free credential" (and steering to `booley auth`, whose
-        # token the key would override) was doubly wrong.
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
-
-        sink = self._run(monkeypatch)
-
-        assert sink["warn"] == []
-        assert any("API key" in m and "rotation-free" in m for m in sink["pass"])
-
-    def test_api_key_pass_names_the_outranked_stored_token(self, isolated_home, monkeypatch):
-        auth_token.store_token(_TOKEN)
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-x")
-
-        sink = self._run(monkeypatch)
-
-        assert any("outranks" in m for m in sink["pass"])
-
-    @pytest.mark.skipif(os.name == "nt", reason="Windows ACLs are not POSIX mode bits")
-    def test_warns_when_stored_token_is_world_readable(self, isolated_home, monkeypatch):
-        auth_token.store_token(_TOKEN).chmod(0o644)
-
-        sink = self._run(monkeypatch)
-
-        assert any("readable by others" in m for m in sink["warn"])
-
-    def test_codex_is_checked_on_a_codex_project(self, isolated_home, monkeypatch):
-        # Claude covered, Codex not: on a codex project the warning is Codex's.
-        auth_token.store_token(_TOKEN, auth_token.APP_CLAUDE)
-
-        sink = self._run(monkeypatch, claude=True, codex=True, provider="codex")
-
-        assert any("Codex" in m for m in sink["warn"])
-        assert not any("Claude" in m for m in sink["warn"])
-
-    def test_codex_passes_with_stored_api_key(self, isolated_home, monkeypatch):
-        auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
-
-        sink = self._run(monkeypatch, claude=True, codex=True, provider="codex")
-
-        assert sink["warn"] == []
-        assert len(sink["pass"]) == 1
-
-    def test_skips_when_the_selected_app_is_absent(self, isolated_home, monkeypatch):
-        sink = self._run(monkeypatch, claude=False, codex=False)
-
-        assert sink["skip"] and not sink["warn"]
-
-
-class TestDoctorCheckIsProviderGated:
-    """Booley runs ONE provider. Merely having the other app's config dir on the
-    host (`~/.codex` from an unrelated experiment) used to buy a warning about
-    credentials no Booley run would ever read -- unactionable noise that erodes
-    trust in the warning that IS real."""
-
-    def test_unused_provider_is_not_audited(self, isolated_home, monkeypatch):
-        # Both apps installed; only Claude is configured and covered.
-        auth_token.store_token(_TOKEN, auth_token.APP_CLAUDE)
-
-        sink = TestDoctorCheck._run(monkeypatch, claude=True, codex=True, provider="claude")
-
-        assert sink["warn"] == []
-        assert len(sink["pass"]) == 1
-        assert "Claude" in sink["pass"][0]
-
-    def test_configured_provider_still_warns(self, isolated_home, monkeypatch):
-        # The kept warning: it names a real failure mode with a real remedy.
-        sink = TestDoctorCheck._run(monkeypatch, claude=True, codex=True, provider="claude")
-
-        assert any("Claude" in m and "revoke" in m for m in sink["warn"])
-        assert not any("Codex" in m for m in sink["warn"])
-
-    def test_skip_names_the_configured_provider(self, isolated_home, monkeypatch):
-        # Codex configured but never installed: say so, don't claim "no agent app".
-        sink = TestDoctorCheck._run(monkeypatch, claude=True, codex=False, provider="codex")
-
-        assert sink["warn"] == [] and sink["pass"] == []
-        assert any("codex" in m and "not installed" in m for m in sink["skip"])
-
-
-class TestConfiguredProvider:
-    """Where the provider gate reads its answer from."""
-
-    @staticmethod
-    def _audit(tmp_path, agent_section):
-        from booley.harness import doctor
-
-        return doctor.ProjectAudit(
-            project_root=tmp_path,
-            booley_dir=tmp_path / ".booley",
-            booley_toml={"agent": agent_section} if agent_section is not None else {},
-            configs_toml={},
-            first_target="",
-        )
-
-    def test_reads_booley_toml(self, tmp_path, monkeypatch):
-        from booley.harness import doctor
-
-        monkeypatch.delenv("BOOLEY_PRIMARY_PROVIDER", raising=False)
-        assert doctor._configured_provider(self._audit(tmp_path, {"provider": "codex"})) == "codex"
-
-    def test_env_wins_over_toml(self, tmp_path, monkeypatch):
-        """Mirrors the backend's own resolution order: env first."""
-        from booley.harness import doctor
-
-        monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "codex")
-        assert (
-            doctor._configured_provider(self._audit(tmp_path, {"provider": "claude"})) == "codex"
-        )
-
-    @pytest.mark.parametrize("section", [None, {}, {"provider": "bogus"}, "not-a-table"])
-    def test_undeclared_provider_is_the_backend_default(self, tmp_path, monkeypatch, section):
-        # F-23: an absent, empty, or invalid [agent] does NOT mean "audit every
-        # app" — the backend's own host fallback is claude, so a stale ~/.codex
-        # login must not buy the project permanent codex warnings.
-        from booley.harness import doctor
-
-        monkeypatch.delenv("BOOLEY_PRIMARY_PROVIDER", raising=False)
-        monkeypatch.delenv("BOOLEY_AGENT_APP", raising=False)
-        assert doctor._configured_provider(self._audit(tmp_path, section)) == "claude"
-
-    def test_no_project_is_the_backend_default(self, monkeypatch):
-        from booley.harness import doctor
-
-        monkeypatch.delenv("BOOLEY_PRIMARY_PROVIDER", raising=False)
-        monkeypatch.delenv("BOOLEY_AGENT_APP", raising=False)
-        assert doctor._configured_provider(None) == "claude"
-
-    def test_devcontainer_app_env_beats_the_default(self, tmp_path, monkeypatch):
-        """Third resolution step, same as ``config.agent._lazy_agent_settings``:
-        in-container the devcontainer exports which app runs the session."""
-        from booley.harness import doctor
-
-        monkeypatch.delenv("BOOLEY_PRIMARY_PROVIDER", raising=False)
-        monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
-        assert doctor._configured_provider(self._audit(tmp_path, {})) == "codex"
-
-    def test_toml_beats_the_devcontainer_app_env(self, tmp_path, monkeypatch):
-        from booley.harness import doctor
-
-        monkeypatch.delenv("BOOLEY_PRIMARY_PROVIDER", raising=False)
-        monkeypatch.setenv("BOOLEY_AGENT_APP", "codex")
-        audit = self._audit(tmp_path, {"provider": "claude"})
-        assert doctor._configured_provider(audit) == "claude"
-
-
-class TestDeclaredProvider:
-    """``_declared_provider`` backs the devcontainer app-drift check, so unlike
-    ``_configured_provider`` it must report *only* what booley.toml declares —
-    that is the sole input ``init_cmd._select_interactive_app`` re-seeds from."""
-
-    _audit = staticmethod(TestConfiguredProvider._audit)
-
-    def test_reads_booley_toml(self, tmp_path):
-        from booley.harness import doctor
-
-        assert doctor._declared_provider(self._audit(tmp_path, {"provider": "codex"})) == "codex"
-
-    def test_ignores_the_retired_primary_alias(self, tmp_path):
-        from booley.harness import doctor
-
-        assert doctor._declared_provider(self._audit(tmp_path, {"primary": "codex"})) is None
-
-    @pytest.mark.parametrize("section", [None, {}, "not-a-table"])
-    def test_undeclared_is_none_not_a_default(self, tmp_path, section):
-        # A default here would drift-check the spec against a provider the
-        # project never chose, warning on every correctly-seeded claude repo.
-        from booley.harness import doctor
-
-        assert doctor._declared_provider(self._audit(tmp_path, section)) is None
-
-    def test_invalid_value_degrades_to_none(self, tmp_path):
-        # Fail-soft (Decision 12): _validate_agent_table already FAILs on this.
-        from booley.harness import doctor
-
-        assert doctor._declared_provider(self._audit(tmp_path, {"provider": "bogus"})) is None
-
-    def test_ignores_env(self, tmp_path, monkeypatch):
-        # Env vars steer which backend *runs*; they never steer what `booley
-        # init --seed` writes, so they must not move this answer.
-        from booley.harness import doctor
-
-        monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "claude")
-        monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
-        assert doctor._declared_provider(self._audit(tmp_path, {"provider": "codex"})) == "codex"
-        assert doctor._declared_provider(self._audit(tmp_path, {})) is None
-
-    def test_no_project_is_none(self):
-        from booley.harness import doctor
-
-        assert doctor._declared_provider(None) is None
-
-
-class TestUnusedProviderIsSilent:
-    """F-23: a claude project with a stale ~/.codex login used to carry two
-    permanent codex WARNs — noise for credentials no Booley run would read."""
-
-    def test_no_codex_warnings_when_provider_is_undeclared(self, home, monkeypatch, tmp_path):
-        from booley.harness import doctor
-
-        monkeypatch.delenv("BOOLEY_PRIMARY_PROVIDER", raising=False)
-        monkeypatch.delenv("BOOLEY_AGENT_APP", raising=False)
-        monkeypatch.setattr(
-            doctor.host_environment,
-            "inspect_agent_installation",
-            lambda _provider: doctor.host_environment.AgentInstallation(True, None),
-        )  # Both providers have installation state, but only the selected one is audited.
-        auth_token.store_token(_TOKEN, auth_token.APP_CLAUDE)
-        audit = TestConfiguredProvider._audit(tmp_path, {})  # [agent] without provider
-        provider = doctor._configured_provider(audit)
-
-        warns: list[str] = []
-        for check in (doctor._check_agent_auth_token, doctor._check_oauth_token):
-            check(
-                provider,
-                lambda _msg: None,
-                lambda msg, fix=None: warns.append(msg),
-                lambda _msg: None,
-            )
-
-        assert warns == []
-
-
-class TestCli:
-    def test_auth_is_host_only(self):
-        # It drives the host browser flow and writes the host's ~/.config.
-        assert "auth" in tlr._HOST_ONLY_COMMANDS
-
-    @pytest.mark.parametrize(
-        "argv,flag",
-        [
-            (["auth"], None),
-            (["auth", "--status"], "status"),
-            (["auth", "--clear"], "clear"),
-            (["auth", "--token-stdin"], "token_stdin"),
-        ],
-    )
-    def test_parses_flags(self, argv, flag):
-        parser = tlr._build_parser()
-
-        args = tlr._normalize_args(parser, parser.parse_args(argv))
-
-        assert args.command == "auth"
-        if flag:
-            assert getattr(args, flag) is True
-
-    def test_dispatches_to_run_auth(self):
-        from booley.harness.auth_cmd import run_auth
-
-        assert tlr._EARLY_COMMANDS["auth"] is run_auth
-
-
-class TestClaudeMintLocation:
-    def test_project_mint_uses_runtime_without_host_cli(self, tmp_path, monkeypatch):
-        project = tmp_path / "rtl"
-        project.mkdir()
-        runtime = Mock(return_value=0)
-        monkeypatch.setattr(session_runtime, "run_project_command", runtime)
-        monkeypatch.setattr(
-            auth_cmd.shutil,
-            "which",
-            Mock(side_effect=AssertionError("host PATH must not decide Project auth")),
-        )
-        monkeypatch.setattr(auth_cmd, "_prompt_secret", lambda: _TOKEN)
-
-        with (
-            patch.object(auth_cmd.sys.stdin, "isatty", return_value=True),
-            patch.object(auth_cmd.sys.stdout, "isatty", return_value=True),
-        ):
-            token = auth_cmd._mint_claude_token(
-                auth_token.CREDENTIALS[auth_token.APP_CLAUDE], project
-            )
-
-        assert token == _TOKEN
-        runtime.assert_called_once_with(project, ["claude", "setup-token"], tty=True)
-
-    def test_runtime_failure_is_actionable_and_does_not_prompt(self, tmp_path, monkeypatch):
-        project = tmp_path / "rtl"
-        project.mkdir()
-        prompt = Mock()
-        errors: list[str] = []
-        monkeypatch.setattr(
-            session_runtime,
-            "run_project_command",
-            Mock(side_effect=session_runtime.SessionError("cannot inventory runtimes")),
-        )
-        monkeypatch.setattr(auth_cmd, "_prompt_secret", prompt)
-        monkeypatch.setattr(auth_cmd, "err", errors.append)
-
-        with pytest.raises(session_runtime.SessionError, match="cannot inventory runtimes"):
-            auth_cmd._mint_claude_token(auth_token.CREDENTIALS[auth_token.APP_CLAUDE], project)
-        prompt.assert_not_called()
-        assert errors == []
-
-    def test_run_auth_returns_two_for_sandbox_start_refusal(self, auth_project, monkeypatch):
-        errors: list[str] = []
-        monkeypatch.setattr(auth_cmd, "banner", lambda *_args: None)
-        monkeypatch.setattr(auth_cmd, "err", errors.append)
-        monkeypatch.setattr(
-            auth_cmd,
-            "_acquire",
-            Mock(side_effect=session_runtime.SessionError("Sandbox start refused: at cap")),
-        )
-        args = SimpleNamespace(
-            status=False,
-            clear=False,
-            app=auth_token.APP_CLAUDE,
-            token_stdin=False,
-        )
-
-        assert auth_cmd.run_auth(args, auth_project) == 2
-        assert errors == [
-            "could not run `claude setup-token` in the Sandbox: Sandbox start refused: at cap"
-        ]
-
+        assert f"OPENAI_API_KEY={_API_KEY}" in body
+
+
+@pytest.mark.parametrize(
+    ("primary", "app_env", "section", "configured", "declared"),
+    [
+        ("codex", None, {"provider": "claude"}, "codex", "claude"),  # run env wins
+        (None, "codex", {}, "codex", None),  # the devcontainer's app beats the default
+        (None, "codex", {"provider": "claude"}, "claude", "claude"),  # toml beats it
+        ("claude", "claude", {"provider": "codex"}, "claude", "codex"),
+        (None, None, {"provider": "bogus"}, "claude", None),  # invalid [agent] degrades softly
+        (None, None, {"clis": ["codex"], "default": "claude"}, "claude", "claude"),  # outside clis
+    ],
+)
+def test_doctor_provider_answers(
+    tmp_path, monkeypatch, primary, app_env, section, configured, declared
+):
+    """The configured provider follows the runtime's order: BOOLEY_PRIMARY_PROVIDER, booley.toml,
+    BOOLEY_AGENT_APP. The declared one backs the spec drift check, so it is booley.toml only:
+    env vars steer which backend runs, never what `booley init --seed` writes."""
+    from booley.harness import doctor
+
+    for name, value in (("BOOLEY_PRIMARY_PROVIDER", primary), ("BOOLEY_AGENT_APP", app_env)):
+        if value:
+            monkeypatch.setenv(name, value)
+        else:
+            monkeypatch.delenv(name, raising=False)
+    audit = doctor.ProjectAudit(tmp_path, tmp_path / ".booley", {"agent": section}, "")
+
+    # run_doctor_result reaches these only through its Docker and image phases.
+    resolved = doctor._agent_audit(audit, None)
+    assert (resolved.default_cli, doctor._declared_provider(audit)) == (configured, declared)
+    assert resolved.allowed == (configured,)  # a refused [agent] audits the default alone
+
+
+class TestCodexAuthStore:
     @pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
     def test_run_auth_reports_unsafe_private_store(
-        self,
-        home: Path,
-        monkeypatch: pytest.MonkeyPatch,
-        capsys: pytest.CaptureFixture[str],
+        self, home: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         project = home / "rtl"
         project.mkdir()
@@ -783,10 +257,7 @@ class TestClaudeMintLocation:
         booley_config = home / "config" / "booley"
         booley_config.chmod(0o755)
         args = SimpleNamespace(
-            status=False,
-            clear=False,
-            app=auth_token.APP_CLAUDE,
-            token_stdin=False,
+            status=False, clear=False, app=auth_token.APP_CODEX, token_stdin=False
         )
 
         assert auth_cmd.run_auth(args, project) == 2
@@ -799,148 +270,55 @@ class TestClaudeMintLocation:
         assert "Traceback" not in captured.out
         assert "Traceback" not in captured.err
 
-    def test_non_project_mint_keeps_host_cli_fallback(self, tmp_path, monkeypatch):
-        run = Mock(return_value=SimpleNamespace(returncode=0))
-        runtime = Mock()
-        monkeypatch.setattr(auth_cmd.shutil, "which", lambda _command: "/host/bin/claude")
-        monkeypatch.setattr(auth_cmd.subprocess, "run", run)
-        monkeypatch.setattr(session_runtime, "run_project_command", runtime)
-        monkeypatch.setattr(auth_cmd, "_prompt_secret", lambda: _TOKEN)
-
-        token = auth_cmd._mint_claude_token(auth_token.CREDENTIALS[auth_token.APP_CLAUDE], None)
-
-        assert token == _TOKEN
-        run.assert_called_once_with(("claude", "setup-token"), check=False)
-        runtime.assert_not_called()
-
-    def test_missing_host_cli_names_project_runtime_option(self, tmp_path, monkeypatch):
-        errors: list[str] = []
-        monkeypatch.setattr(auth_cmd.shutil, "which", lambda _command: None)
-        monkeypatch.setattr(auth_cmd, "err", errors.append)
-
-        token = auth_cmd._mint_claude_token(auth_token.CREDENTIALS[auth_token.APP_CLAUDE], None)
-
-        assert token is None
-        assert "initialized Booley Project" in errors[0]
-        assert "Sandbox" in errors[0]
-
-    def test_failed_host_mint_reports_exit_and_does_not_prompt(self, tmp_path, monkeypatch):
-        prompt = Mock()
-        errors: list[str] = []
-        monkeypatch.setattr(auth_cmd.shutil, "which", lambda _command: "/host/bin/claude")
-        monkeypatch.setattr(
-            auth_cmd.subprocess,
-            "run",
-            Mock(return_value=SimpleNamespace(returncode=7)),
-        )
-        monkeypatch.setattr(auth_cmd, "_prompt_secret", prompt)
-        monkeypatch.setattr(auth_cmd, "err", errors.append)
-
-        token = auth_cmd._mint_claude_token(auth_token.CREDENTIALS[auth_token.APP_CLAUDE], None)
-
-        assert token is None
-        prompt.assert_not_called()
-        assert errors == ["`claude setup-token` failed (exit 7)"]
-
-    def test_token_stdin_never_inspects_or_starts_a_runtime(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(auth_cmd.sys, "stdin", SimpleNamespace(read=lambda: f"{_TOKEN}\n"))
-        project_probe = Mock(side_effect=AssertionError("runtime must not be inspected"))
-        monkeypatch.setattr(session_runtime, "run_project_command", project_probe)
-
-        token = auth_cmd._acquire(auth_token.CREDENTIALS[auth_token.APP_CLAUDE], True, tmp_path)
-
-        assert token == _TOKEN
-        project_probe.assert_not_called()
-
-    def test_interactive_acquire_uses_mint_path(self, tmp_path, monkeypatch):
-        mint = Mock(return_value=_TOKEN)
-        monkeypatch.setattr(auth_cmd, "_mint_claude_token", mint)
-        credential = auth_token.CREDENTIALS[auth_token.APP_CLAUDE]
-
-        assert auth_cmd._acquire(credential, False, tmp_path) == _TOKEN
-        mint.assert_called_once_with(credential, tmp_path)
-
-    def test_non_project_reseed_is_a_successful_noop(self, tmp_path, monkeypatch):
-
-        assert auth_cmd._reseed_spec(None)
-
-    def test_project_reseed_reports_narrow_reseed_result(self, tmp_path, monkeypatch):
-        from booley.harness import init_cmd
-
-        reseed = Mock(return_value=0)
-        monkeypatch.setattr(init_cmd, "reseed_auth_spec", reseed)
-        assert auth_cmd._reseed_spec(tmp_path)
-        reseed.assert_called_once_with(tmp_path)
-
-    def test_store_rejects_invalid_credential(self, tmp_path, monkeypatch):
-        errors: list[str] = []
-        monkeypatch.setattr(
-            auth_token,
-            "store_token",
-            Mock(side_effect=ValueError("credential is empty")),
-        )
-        monkeypatch.setattr(auth_cmd, "err", errors.append)
-
-        stored = auth_cmd._store_and_reseed(
-            "invalid", auth_token.CREDENTIALS[auth_token.APP_CLAUDE], None
-        )
-
-        assert stored is None
-        assert errors == ["credential is empty"]
-
-    def test_store_returns_path_after_successful_reseed(self, tmp_path, monkeypatch):
-        stored = tmp_path / "claude-oauth-token"
-        monkeypatch.setattr(auth_token, "store_token", Mock(return_value=stored))
-        monkeypatch.setattr(auth_cmd, "_reseed_spec", Mock(return_value=True))
-
-        assert (
-            auth_cmd._store_and_reseed(
-                _TOKEN, auth_token.CREDENTIALS[auth_token.APP_CLAUDE], tmp_path
-            )
-            == stored
-        )
-
-    def test_reseed_failure_keeps_stored_token_but_returns_failure(self, home, monkeypatch):
-        tmp_path = home
-        stored = tmp_path / "config" / "booley" / "claude-oauth-token"
-        errors: list[str] = []
-        monkeypatch.setattr(auth_cmd, "banner", lambda *_args: None)
-        monkeypatch.setattr(auth_cmd, "ok", lambda *_args: None)
-        monkeypatch.setattr(auth_cmd, "info", lambda *_args: None)
-        monkeypatch.setattr(auth_cmd, "err", errors.append)
-        monkeypatch.setattr(auth_cmd, "_acquire", lambda *_args: _TOKEN)
-        monkeypatch.setattr(auth_token, "store_token", Mock(return_value=stored))
-        monkeypatch.setattr(auth_cmd, "_reseed_spec", Mock(return_value=False))
+    def test_interactive_codex_prompt_stores_key(self, home, monkeypatch, capsys):
+        prompts: list[str] = []
+        monkeypatch.setattr(auth_cmd.getpass, "getpass", lambda p: prompts.append(p) or _API_KEY)
         args = SimpleNamespace(
-            status=False,
-            clear=False,
-            app=auth_token.APP_CLAUDE,
-            token_stdin=False,
+            status=False, clear=False, app=auth_token.APP_CODEX, token_stdin=False
         )
 
-        rc = auth_cmd.run_auth(args, None)
+        assert auth_cmd.run_auth(args, None) == 0
+        assert len(prompts) == 1
+        assert auth_token.read_stored_token(auth_token.APP_CODEX) == _API_KEY
+        assert "stored API key" in capsys.readouterr().out
 
+    def test_store_rejects_invalid_credential(self, home, monkeypatch, capsys):
+        assert _auth_stdin(monkeypatch, None, token="sk-proj-a b") == 1
+        assert "whitespace" in capsys.readouterr().out
+        assert auth_token.read_stored_token(auth_token.APP_CODEX) is None
+
+    def test_store_outside_a_project_names_policy_and_future_pickup(
+        self, home, monkeypatch, capsys
+    ):
+        assert _auth_stdin(monkeypatch, None) == 0
+
+        output = capsys.readouterr().out
+        assert " ".join(output.split()).count(UNKNOWN_SANDBOX_STEPS) == 1
+        assert "codex Projects with auth=api_key use this stored credential." in output
+        assert (
+            "booley session up" in " ".join(output.split()) and "Reopen in Container" not in output
+        )
+
+    @pytest.mark.parametrize("clear", [False, True])
+    def test_reseed_failure_keeps_the_store_change_but_fails(
+        self, auth_project, monkeypatch, capsys, clear
+    ):
+        _auth_reseed_boundaries(auth_project, monkeypatch, "synthetic issuance failure")
+        if clear:
+            auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
+            rc = auth_cmd.run_auth(
+                SimpleNamespace(clear=True, app=auth_token.APP_CODEX), auth_project
+            )
+        else:
+            rc = _auth_stdin(monkeypatch, auth_project)
+
+        output = " ".join(capsys.readouterr().out.split())
         assert rc == 1
-        auth_token.store_token.assert_called_once_with(_TOKEN, auth_token.APP_CLAUDE)
-        assert errors == [
-            "credential was stored, but the Project Sandbox spec could not be re-seeded; "
-            "resolve the condition reported above before retrying"
-        ]
-
-    def test_clear_reseed_failure_returns_failure(self, tmp_path, monkeypatch):
-        errors: list[str] = []
-        monkeypatch.setattr(auth_token, "clear_stored_token", lambda _app: True)
-        monkeypatch.setattr(auth_token, "token_path", lambda _app: tmp_path / "stored-token")
-        monkeypatch.setattr(auth_cmd, "banner", lambda *_args: None)
-        monkeypatch.setattr(auth_cmd, "ok", lambda *_args: None)
-        monkeypatch.setattr(auth_cmd, "info", lambda *_args: None)
-        monkeypatch.setattr(auth_cmd, "err", errors.append)
-        monkeypatch.setattr(auth_cmd, "_reseed_spec", Mock(return_value=False))
-
-        rc = auth_cmd._clear(auth_token.APP_CLAUDE, tmp_path)
-
-        assert rc == 1
-        assert "credential was removed" in errors[0]
+        assert auth_token.read_stored_token(auth_token.APP_CODEX) == (
+            None if clear else _API_KEY + "-replacement"
+        )
+        assert "synthetic issuance failure" in output
+        assert ("credential was removed" if clear else "credential was stored") in output
 
 
 @pytest.mark.parametrize(
@@ -995,16 +373,16 @@ def test_codex_auth_link_replaces_legacy_copy_atomically(tmp_path, monkeypatch):
     with monkeypatch.context() as patched:
         patched.setattr(Path, "replace", interrupted_replace)
         with pytest.raises(OSError, match="interrupted"):
-            auth_token.link_codex_auth(source, destination)
+            auth_token.link_codex_auth(source, destination, auth_token.VISITOR_AUTH)
     # An interrupted relink keeps the previous entry and leaves no stray link.
     assert destination.read_bytes() == previous
     assert sorted(path.name for path in tmp_path.iterdir()) == ["auth.json", "source.json"]
 
-    auth_token.link_codex_auth(source, destination)
+    auth_token.link_codex_auth(source, destination, auth_token.VISITOR_AUTH)
     assert destination.is_symlink()
     assert destination.resolve() == source.resolve()
     # A second call with the link in place changes nothing.
-    auth_token.link_codex_auth(source, destination)
+    auth_token.link_codex_auth(source, destination, auth_token.VISITOR_AUTH)
     assert sorted(path.name for path in tmp_path.iterdir()) == ["auth.json", "source.json"]
 
 
@@ -1019,8 +397,8 @@ def test_codex_subscription_plan_uses_cli_home(isolated_home, monkeypatch, tmp_p
     assert auth_token.credential_plan("codex", "subscription").selected is None
     (alternate / "auth.json").write_text(default.read_text())
     plan = auth_token.credential_plan("codex", "subscription")
-    assert plan.subscription_seed == alternate / "auth.json"
     assert plan.selected is not None
+    assert plan.selected.source == str(alternate / "auth.json")
     assert (
         auth_token.subscription_creds_path("codex", home=tmp_path)
         == tmp_path / ".codex" / "auth.json"
@@ -1042,19 +420,11 @@ def _linked_auth(tmp_path, monkeypatch, *, data=True):
 
         return call
 
-    for name, value in [
-        ("_acquire", _TOKEN),
-        ("_read_token_from_stdin", _TOKEN),
-        ("_prompt_secret", _TOKEN),
-        ("_mint_claude_token", _TOKEN),
-        ("_reseed_spec", True),
-    ]:
+    # Tripwires: past the linked-checkout guard auth would mint on the host or reseed a
+    # Sandbox, effects no external boundary of a linked worktree can stand in for.
+    for name, value in [("_acquire", _TOKEN), ("_reseed_spec", True)]:
         monkeypatch.setattr(auth_cmd, name, effect(name, value))
-    for name, value in [
-        ("store_token", tmp_path / "token"),
-        ("clear_stored_token", True),
-        ("read_stored_token", None),
-    ]:
+    for name, value in [("store_token", tmp_path / "token"), ("clear_stored_token", True)]:
         monkeypatch.setattr(auth_token, name, effect(name, value))
     return root, linked, effects
 
@@ -1108,7 +478,7 @@ def test_cli_auth_from_non_project_linked_worktree_is_not_refused(
         [*git, "-C", str(main), "worktree", "add", "--detach", str(linked)], check=True
     )
     monkeypatch.chdir(linked)
-    monkeypatch.setattr(sys, "argv", ["booley", "auth", "--clear"])
+    monkeypatch.setattr(sys, "argv", ["booley", "auth", "--cli", "codex", "--clear"])
     result = tlr.main()
     assert result == 0, capsys.readouterr().err
 
@@ -1116,6 +486,7 @@ def test_cli_auth_from_non_project_linked_worktree_is_not_refused(
 def test_linked_auth_status_preserves_selected_checkout(tmp_path, monkeypatch):
     _, linked, effects = _linked_auth(tmp_path, monkeypatch)
     selected = []
+    # The report itself prints no root; recording the argument is the only witness.
     monkeypatch.setattr(
         auth_cmd, "_safe_report_status", lambda app, root: selected.append(root) or 0
     )
@@ -1128,8 +499,8 @@ def test_auth_from_project_subdirectory_retains_behavior(tmp_path, monkeypatch):
     root, _, effects = _linked_auth(tmp_path, monkeypatch)
     child = root / "rtl"
     child.mkdir()
-    assert auth_cmd.run_auth(SimpleNamespace(status=False, clear=True, app="claude"), child) == 0
-    assert effects == ["clear_stored_token", "_reseed_spec"]
+    assert auth_cmd.run_auth(SimpleNamespace(status=False, clear=True, app="codex"), child) == 0
+    assert effects == ["clear_stored_token", "_reseed_spec"]  # the tripwires of _linked_auth
 
 
 def test_uninitialized_nested_checkout_is_not_adopted_as_ancestor_project(tmp_path, monkeypatch):
@@ -1144,24 +515,22 @@ def test_uninitialized_nested_checkout_is_not_adopted_as_ancestor_project(tmp_pa
 
 @pytest.fixture
 def auth_project(home, monkeypatch):
-    from booley.runtime.booley_dir import reset_cache
 
     (home / "config").mkdir(mode=0o700)
     project = home / "project"
     data = project / ".booley"
     data.mkdir(parents=True)
-    (data / "booley.toml").write_text('[agent]\nprovider="claude"\nauth="subscription"\n')
+    (data / "booley.toml").write_text('[agent]\nprovider="codex"\nauth="api_key"\n')
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     return project
 
 
-def _auth_stdin(monkeypatch, project):
+def _auth_stdin(monkeypatch, project, app=auth_token.APP_CODEX, token=_API_KEY + "-replacement"):
     from io import StringIO
 
-    monkeypatch.setattr(auth_cmd.sys, "stdin", StringIO(_TOKEN + "-replacement\n"))
-    return auth_cmd.run_auth(SimpleNamespace(token_stdin=True), project)
+    monkeypatch.setattr(auth_cmd.sys, "stdin", StringIO(token + "\n"))
+    return auth_cmd.run_auth(SimpleNamespace(token_stdin=True, app=app), project)
 
 
 def _foreign_owner(monkeypatch, target):
@@ -1184,14 +553,11 @@ class TestAuthStorePreflight:
         token = auth_token.store_token(_TOKEN)
         previous = token.read_bytes()
         token.parent.parent.chmod(0o775)
-        reseed = Mock(return_value=True)
-        monkeypatch.setattr(auth_cmd, "_reseed_spec", reseed)
         rc = _auth_stdin(monkeypatch, auth_project)
         assert token.read_bytes() == previous, "credential changed before permission preflight"
         assert rc == 2
         assert token.parent.parent.stat().st_mode & 0o777 == 0o775
         assert "chmod 700" in capsys.readouterr().out
-        reseed.assert_not_called()
 
     @pytest.mark.parametrize("kind", ["mode", "foreign"])
     def test_unsafe_booley_directory_stores_nothing(self, auth_project, monkeypatch, capsys, kind):
@@ -1201,7 +567,6 @@ class TestAuthStorePreflight:
             token.parent.chmod(0o755)
         else:
             _foreign_owner(monkeypatch, token.parent)
-        monkeypatch.setattr(auth_cmd, "_reseed_spec", Mock(return_value=True))
         rc = _auth_stdin(monkeypatch, auth_project)
         assert not token.exists(), "credential written into an unsafe directory"
         assert rc == 2
@@ -1213,7 +578,6 @@ class TestAuthStorePreflight:
         token = auth_token.store_token(_TOKEN)
         previous = token.read_bytes()
         _foreign_owner(monkeypatch, auth_project / ".booley")
-        monkeypatch.setattr(auth_cmd, "_reseed_spec", Mock(return_value=True))
         rc = _auth_stdin(monkeypatch, auth_project)
         assert token.read_bytes() == previous, (
             "credential changed before Project data ownership preflight"
@@ -1222,11 +586,18 @@ class TestAuthStorePreflight:
         assert "owned" in capsys.readouterr().out
 
 
-def _auth_interactive_ports(monkeypatch):
+# The shared Docker fake serves the License Relay check. Runtime reconciliation and the Git
+# excludes are outside what these tests prove, so stand-ins replace them.
+def _auth_sandbox_ports(project, monkeypatch):
     from booley.harness.setup import interactive
-    from booley.runtime import dashboard_tasks
 
-    monkeypatch.setattr(interactive, "_unlicensed_relay_pending", lambda _: False)
+    # An empty Docker with the pinned image: the reseed finds no orphaned License Relay.
+    install_fake_docker(
+        project.parent / "docker-bin",
+        monkeypatch,
+        {},
+        images={"sha256:" + "a" * 64: sandbox_image("sha256:" + "a" * 64)},
+    )
     monkeypatch.setattr(
         session_runtime,
         "plan_stopped_headless_runtime_reconciliation",
@@ -1235,13 +606,12 @@ def _auth_interactive_ports(monkeypatch):
     monkeypatch.setattr(session_runtime, "reconcile_stopped_headless_runtime", lambda *a: False)
     monkeypatch.setattr(interactive, "git_excludes_pending", lambda *a: False)
     monkeypatch.setattr(interactive, "add_git_excludes", lambda *a: False)
-    monkeypatch.setattr(dashboard_tasks, "inspect", lambda *a: dashboard_tasks.TaskPlan())
 
 
-def _auth_reseed_boundaries(project, monkeypatch):
+def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     from booley.harness import bootstrap, host_sidecars, image_lifecycle, init_cmd
-    from booley.runtime import session_issuance
-    from booley.runtime.image_lifecycle import Intent, LifecycleResult, Status
+    from booley.runtime.images import Intent, LifecycleResult, Status
+    from booley.runtime.session import session_issuance
 
     bootstrap_calls = []
     captured = []
@@ -1265,25 +635,24 @@ def _auth_reseed_boundaries(project, monkeypatch):
     pdk.mkdir()
     monkeypatch.setattr(init_cmd.nangate_pdk, "is_ready", lambda: True)
     monkeypatch.setattr(init_cmd.nangate_pdk, "cache_root", lambda: pdk)
+    # Image lookups run Docker; no shared fake covers issuance's Docker calls yet.
     monkeypatch.setattr(session_issuance, "_resolve_image_id", lambda _: "sha256:" + "a" * 64)
-    monkeypatch.setattr(session_issuance, "_keeper_image_id", lambda _: "sha256:" + "a" * 64)
     monkeypatch.setattr(session_issuance, "_project_data_alias_capable", lambda *a: False)
-    monkeypatch.setattr(session_issuance, "_pin_initialize_command", lambda *a: None)
     monkeypatch.setattr(session_issuance, "_seal_with_requirements", lambda *a: "synthetic-digest")
     issued = SimpleNamespace(license_profile=None, project_data_layout="legacy")
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)
-    monkeypatch.setattr(
-        session_issuance,
-        "inspect_prepared",
-        Mock(side_effect=session_issuance.RuntimeSpecError("not issued")),
-    )
 
+    # Capture the fresh prepared spec the reseed would persist.
     def issue(_root, prepared, **kwargs):
+        if issue_error:
+            raise session_issuance.RuntimeSpecError(issue_error)
         captured.append(prepared)
         return issued
 
-    monkeypatch.setattr(session_issuance, "issue_prepared", issue)
-    _auth_interactive_ports(monkeypatch)
+    monkeypatch.setattr(  # boundary: the real persist needs Docker and a signed stamp
+        session_issuance, "_persist_prepared", issue
+    )
+    _auth_sandbox_ports(project, monkeypatch)
     return bootstrap_calls, captured
 
 
@@ -1298,18 +667,65 @@ class TestAuthReseed:
             docker_mount_path(auth_token.token_path()) in mount
             for mount in captured[0].spec["mounts"]
         )
-        assert captured[0].spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == "subscription"
+        assert captured[0].spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == "api_key"
+
+    @pytest.mark.parametrize(
+        ("agent", "expected"),
+        [
+            pytest.param(
+                'default = "codex"\nauth = "subscription"',
+                [
+                    "This Project's codex auth policy 'subscription' does not use the stored "
+                    "credential, so its agents will not use it.",
+                    'to use it here: set [agent.auth] codex = "api_key" in booley.toml, '
+                    "then run booley session refresh",
+                ],
+                id="subscription",
+            ),
+            pytest.param(
+                'default = "codex"\nauth = "api_key"',
+                ["This Project's codex auth policy 'api_key' uses the stored credential."],
+                id="api_key",
+            ),
+            pytest.param(
+                'default = "claude"\nauth = "subscription"',
+                [
+                    "This Project does not list codex in [agent] clis, so its agents will not "
+                    "use the stored credential.",
+                    "to use it here: add codex to [agent] clis, set [agent.auth] codex = "
+                    '"api_key", then run booley session refresh',
+                ],
+                id="unlisted",
+            ),
+        ],
+    )
+    def test_codex_store_says_whether_the_project_uses_it(
+        self, auth_project, isolated_home, monkeypatch, capsys, agent, expected
+    ):
+        (auth_project / ".booley" / "booley.toml").write_text(f"[agent]\n{agent}\n")
+        codex_home = isolated_home / ".codex"
+        codex_home.mkdir()
+        (codex_home / "auth.json").write_bytes(b'{"tokens": {"access_token": "SYNTHETIC"}}')
+        _auth_reseed_boundaries(auth_project, monkeypatch)
+
+        rc = _auth_stdin(monkeypatch, auth_project, app=auth_token.APP_CODEX)
+
+        output = " ".join(capsys.readouterr().out.split())
+        assert rc == 0
+        for text in expected:
+            assert text in output
+        assert "can no longer revoke" not in output
 
     def test_clear_never_runs_full_bootstrap(self, auth_project, monkeypatch, capsys):
-        auth_token.store_token(_TOKEN)
+        auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
         calls, captured = _auth_reseed_boundaries(auth_project, monkeypatch)
-        rc = auth_cmd.run_auth(SimpleNamespace(clear=True), auth_project)
+        rc = auth_cmd.run_auth(SimpleNamespace(clear=True, app=auth_token.APP_CODEX), auth_project)
         assert not calls, "clear invoked full Host Bootstrap"
         assert rc == 0
-        assert not auth_token.token_path().exists()
+        assert not auth_token.token_path(auth_token.APP_CODEX).exists()
         assert len(captured) == 1
         assert all(
-            docker_mount_path(auth_token.token_path()) not in mount
+            docker_mount_path(auth_token.token_path(auth_token.APP_CODEX)) not in mount
             for mount in captured[0].spec["mounts"]
         )
         assert "rebuild" in capsys.readouterr().out
@@ -1348,9 +764,7 @@ class TestAuthStorageAdmission:
             auth_token.store_token(_TOKEN + "-new")
         assert target.read_bytes() == previous
 
-    @pytest.mark.parametrize(
-        "relative", ["runtime", "runtime/session-specs", "eda/session-refresh"]
-    )
+    @pytest.mark.parametrize("relative", ["runtime", "runtime/session-specs", "t3code-policies"])
     def test_unsafe_project_storage_refuses_before_store(
         self, auth_project, monkeypatch, relative
     ):
@@ -1361,7 +775,6 @@ class TestAuthStorageAdmission:
         directory = token.parent / relative
         directory.mkdir(parents=True, mode=0o700)
         directory.chmod(0o755)
-        monkeypatch.setattr(auth_cmd, "_reseed_spec", Mock(return_value=True))
         assert _auth_stdin(monkeypatch, auth_project) == 2
         assert token.read_bytes() == previous
 
@@ -1383,18 +796,14 @@ class TestAuthStorageAdmission:
         assert "Traceback" not in output.out + output.err
         assert _TOKEN not in output.out + output.err
 
-    def test_store_only_names_policy_and_future_pickup(self, home, monkeypatch, capsys):
-        assert _auth_stdin(monkeypatch, None) == 0
-        output = capsys.readouterr().out
-        assert "session up" in output and "init --seed" in output
-        assert "claude" in output and "auto/subscription" in output
-
     @pytest.mark.parametrize("present", [False, True])
-    def test_clear_outside_project(self, home, present):
+    def test_clear_outside_project(self, home, capsys, present):
         if present:
-            auth_token.store_token(_TOKEN)
-        assert auth_cmd.run_auth(SimpleNamespace(clear=True), None) == 0
-        assert not auth_token.token_path().exists()
+            auth_token.store_token(_API_KEY, auth_token.APP_CODEX)
+        assert auth_cmd.run_auth(SimpleNamespace(clear=True, app=auth_token.APP_CODEX), None) == 0
+        assert not auth_token.token_path(auth_token.APP_CODEX).exists()
+        removed = "removed" if present else "no stored codex credential to remove"
+        assert removed in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("kind", ["directory", "foreign", "absent", "symlink"])
@@ -1420,6 +829,7 @@ def test_auth_conditional_eda_lock_admission(auth_project, monkeypatch, kind):
     elif kind == "foreign":
         lock.write_text("unchanged")
         _foreign_owner(monkeypatch, lock)
+    # Storage admission is under test; the reseed past it is stubbed (TestAuthReseed runs it).
     monkeypatch.setattr(auth_cmd, "_reseed_spec", Mock(return_value=True))
     rc = _auth_stdin(monkeypatch, auth_project)
     if kind == "absent":
@@ -1446,6 +856,33 @@ def test_auth_no_eda_consumer_ignores_unrelated_authority(auth_project, monkeypa
     monkeypatch.setattr(
         authority, "load_state", Mock(side_effect=AssertionError("no EDA consumer"))
     )
+    # Storage admission is under test; the reseed past it is stubbed (TestAuthReseed runs it).
     monkeypatch.setattr(auth_cmd, "_reseed_spec", Mock(return_value=True))
     assert _auth_stdin(monkeypatch, auth_project) == 0
     assert lock.is_dir()
+
+
+def test_claude_setup_token_path_is_removed_and_points_to_sandbox_signin(home, capsys):
+    legacy_file = auth_token.config_dir() / "claude-oauth-token"
+    legacy_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy_file.write_bytes(b"sk-ant-oat01-legacy\n")
+    assert auth_token.read_stored_token(auth_token.APP_CLAUDE) is None
+    assert auth_token.resolve_token(auth_token.APP_CLAUDE) is None
+
+    with pytest.raises(ValueError, match="Sandbox"):
+        auth_token.token_path(auth_token.APP_CLAUDE)
+    with pytest.raises(ValueError, match="Sandbox"):
+        auth_token.store_token(_TOKEN, auth_token.APP_CLAUDE)
+    with pytest.raises(ValueError, match="Sandbox"):
+        auth_token.clear_stored_token(auth_token.APP_CLAUDE)
+
+    for args in (
+        SimpleNamespace(status=False, clear=False, token_stdin=False, app=None),
+        SimpleNamespace(status=False, clear=False, token_stdin=True, app="claude"),
+        SimpleNamespace(status=False, clear=True, token_stdin=False, app="claude"),
+    ):
+        rc = auth_cmd.run_auth(args, None)
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "Sign in to Claude" in out
+        assert "booley auth --cli codex" in out

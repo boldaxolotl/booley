@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import shutil
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,21 +11,16 @@ import yaml
 from fusesoc.vlnv import Vlnv
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, snapshot
 from tests.conftest import symlink_or_skip
-from tests.fusesoc_test_support import symlinked_booley_dir
 from tests.subprocess_budget import run_bounded_child
 
-from booley.dev_support.mutation_build_sources import (
+from booley.flows.mutation.build_sources import (
     materialize_build_mutation,
     validate_mutation_closure,
 )
-from booley.dev_support.mutation_variants import MutationVariantError, MutationVariantPlan
-from booley.specialists.mutation_tester import (
-    _RUNTIME_INPUTS_MARKER,
-    MutationSpec,
-    MutationTesterSpecialist,
-    UnsupportedSimTargetError,
-    _record_build_markers,
-)
+from booley.flows.mutation.flow import MutationFlow, MutationSpec
+from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
+from booley.flows.sim.build import prepare_simulation_build
+from booley.targets.catalog import TargetCatalog
 
 
 def _fixture(tmp_path, header=False, copyto=None, eda_tool=None, name=None, defect=None):
@@ -163,7 +157,7 @@ def test_identical_basename_dependency_uses_declaring_core_identity(tmp_path, de
 
 
 # ---------------------------------------------------------------------------
-# #2851: ignore_native_cores Projects mutate a private mirror, never the checkout
+# #2851: ignore_native_cores Projects mutate the build export, never the checkout
 # ---------------------------------------------------------------------------
 
 _DUT = "module dut; initial begin $display(`MESSAGE); $finish; end endmodule\n"
@@ -183,18 +177,19 @@ _STEALTH_CORE = {
 }
 
 
-def _write_ignore_native_project(root: Path) -> None:
-    """Write sources, a native core (ignored) and one stealth-authored core."""
+def _write_ignore_native_project(root: Path, *, ignore_native: bool = True) -> None:
+    """Write sources and one stealth-authored core, and, to be ignored, a broken native core."""
     (root / "rtl" / "inc").mkdir(parents=True, exist_ok=True)
     (root / "rtl" / "dut.sv").write_text(_DUT, encoding="utf-8")
     (root / "rtl" / "inc" / "message.svh").write_text(_HEADER, encoding="utf-8")
-    native = {**_STEALTH_CORE, "name": "native:lib:dut:1"}
-    (root / "native.core").write_text("CAPI=2:\n" + yaml.safe_dump(native), encoding="utf-8")
+    if ignore_native:
+        (root / "native.core").write_text("CAPI=2:\nname: [broken\n", encoding="utf-8")
     booley = root / ".booley"
     (booley / "cores").mkdir(parents=True, exist_ok=True)
-    (booley / "booley.toml").write_text(
-        "[stealth]\nenabled = true\nignore_native_cores = true\n", encoding="utf-8"
+    toml = "[stealth]\nenabled = true\n" + (
+        "ignore_native_cores = true\n" if ignore_native else ""
     )
+    (booley / "booley.toml").write_text(toml, encoding="utf-8")
     (booley / "cores" / "dut.core").write_text(
         "CAPI=2:\n" + yaml.safe_dump(_STEALTH_CORE), encoding="utf-8"
     )
@@ -212,106 +207,76 @@ def _tree_snapshot(root: Path, excluded: Path) -> dict[Path, bytes]:
     }
 
 
-def _ignore_native_layout(tmp_path: Path, monkeypatch, layout: str) -> tuple[Path, Path]:
+def _ignore_native_layout(
+    tmp_path: Path, monkeypatch, layout: str, *, ignore_native: bool = True
+) -> tuple[Path, Path]:
     """Return ``(project root, build path)`` for one Project layout."""
     isolate_git(tmp_path, monkeypatch)
-    if layout == "symlinked-booley-dir":
-        root = tmp_path / "proj"
-        root.mkdir()
-        symlinked_booley_dir(root, tmp_path / "external-booley")
-        _write_ignore_native_project(root)
-        return root, root / ".booley" / ".runtime" / "mutant_1"
     if layout == "main":
         root = tmp_path / "main"
         init_repo(root)
-        _write_ignore_native_project(root)
+        _write_ignore_native_project(root, ignore_native=ignore_native)
         return root, root / ".booley" / ".runtime" / "mutant_1"
     main = tmp_path / "main"
     init_repo(main)
-    _write_ignore_native_project(main)
+    _write_ignore_native_project(main, ignore_native=ignore_native)
     (main / ".gitignore").write_text(".booley/\n", encoding="utf-8")
     commit_all(main)
     worktree = snapshot(main, name="wt")
-    # Goal runs place the variant build under the main Booley Directory,
+    # Runs from a linked worktree place the variant build under the main Booley Directory,
     # outside the worktree root.
     return worktree, main / ".booley" / ".runtime" / "mutant_1"
 
 
-@pytest.mark.parametrize("layout", ["main", "symlinked-booley-dir", "linked-worktree"])
+def _prepare_variant(target, root, build_path, mutation=None):
+    """The preparation ``SimulationExecution.build`` runs, then the replacement's private copy.
+
+    private: ``MutationFlow._materialize_mutant`` is the seam, since ``run_with_claims`` needs
+    a full Session runtime.
+    """
+    handle = TargetCatalog.build(root).select(target, for_flow="sim")
+    prepared = prepare_simulation_build(handle, build_root=build_path, lane_kind="unreserved")
+    if mutation is not None:
+        MutationFlow._materialize_mutant(mutation, root, prepared)
+    return handle, prepared
+
+
+@pytest.mark.parametrize("layout", ["main", "linked-worktree"])
 def test_ignore_native_cores_mutation_writes_only_private_export(tmp_path, monkeypatch, layout):
     root, build_path = _ignore_native_layout(tmp_path, monkeypatch, layout)
-    resolve = MutationTesterSpecialist._resolve_elab_target
-    # First use projects the shared registry; that is not a mutation side effect.
+    resolve = _prepare_variant
     resolve("sim", root, tmp_path / "pristine-build")
-    # The pristine baseline builds from the same kind of private mirror, so it
-    # cannot pass on a header only the checkout holds.
-    assert (tmp_path / "pristine-build" / "core-mirror").is_dir()
     spec = MutationSpec(1, "literal", "rtl/inc/message.svh", 1, "BASELINE", "MUTANT")
     variants = MutationVariantPlan.resolve([spec], root, ["rtl/inc/message.svh"])
     before = _tree_snapshot(root, excluded=build_path)
-    before_external = _tree_snapshot(tmp_path / "external-booley", build_path)
     _handle, prepared = resolve("sim", root, build_path, (variants, 1))
     exported = list(Path(prepared.resolved.build_root).rglob("message.svh"))
     assert exported
-    assert (build_path / "core-mirror").is_dir()
     assert all(b"MUTANT" in path.read_bytes() for path in exported)
     assert all(path.resolve().is_relative_to(build_path.resolve()) for path in exported)
     assert _tree_snapshot(root, excluded=build_path) == before
-    assert _tree_snapshot(tmp_path / "external-booley", build_path) == before_external
     assert (root / "rtl" / "inc" / "message.svh").read_text() == _HEADER
     if shutil.which("iverilog"):
         _run(["make", "all"], Path(prepared.resolved.build_root))
         assert "MUTANT" in _run(["make", "run"], Path(prepared.resolved.build_root))
 
 
-def test_isolated_mutant_marker_skips_uncopied_user_files(tmp_path, monkeypatch):
-    """Only ``copyto`` inputs are staged into the run folder; a mirrored user file is not."""
-    root, build_path = _ignore_native_layout(tmp_path, monkeypatch, "main")
-    (root / "data").mkdir()
-    for name in ("plain.hex", "copied.hex"):
-        (root / "data" / name).write_text("00\n", encoding="utf-8")
-    core = root / ".booley" / "cores" / "dut.core"
-    body = yaml.safe_load(core.read_text(encoding="utf-8"))
-    body["filesets"]["rtl"]["files"] += [
-        {"data/plain.hex": {"file_type": "user"}},
-        {"data/copied.hex": {"file_type": "user", "copyto": "copied.hex"}},
-    ]
-    core.write_text("CAPI=2:\n" + yaml.safe_dump(body), encoding="utf-8")
-    spec = MutationSpec(1, "literal", "rtl/inc/message.svh", 1, "BASELINE", "MUTANT")
-    variants = MutationVariantPlan.resolve([spec], root, ["rtl/inc/message.svh"])
-    _handle, prepared = MutationTesterSpecialist._resolve_elab_target(
-        "sim", root, build_path, (variants, 1)
+@pytest.mark.parametrize("ignore_native", [True, False], ids=["isolated", "stealth"])
+def test_out_of_checkout_link_mutates_only_the_export(tmp_path, monkeypatch, ignore_native):
+    root, build_path = _ignore_native_layout(
+        tmp_path, monkeypatch, "main", ignore_native=ignore_native
     )
-    _record_build_markers(build_path, prepared, root)
-    marker = build_path / _RUNTIME_INPUTS_MARKER
-    assert json.loads(marker.read_text(encoding="utf-8")) == ["copied.hex"]
-
-
-def test_pinned_build_fallback_refuses_in_isolated_project(tmp_path, monkeypatch):
-    """A lost baseline marker must not re-resolve into (and clear) the built image."""
-    root, _build_path = _ignore_native_layout(tmp_path, monkeypatch, "main")
-    build_path = tmp_path / "baseline-build"
-    build_path.mkdir()
-    image = build_path / "compiled" / "image"
-    image.parent.mkdir()
-    image.write_text("built\n", encoding="utf-8")
-    specialist = MutationTesterSpecialist.__new__(MutationTesterSpecialist)
-    with pytest.raises(UnsupportedSimTargetError, match="baseline build marker missing"):
-        specialist._pinned_build("sim", root, build_path)
-    assert image.read_text(encoding="utf-8") == "built\n"
-
-
-def test_ignore_native_cores_guard_refuses_out_of_checkout_source(tmp_path, monkeypatch):
-    root, build_path = _ignore_native_layout(tmp_path, monkeypatch, "main")
     outside = tmp_path / "outside.sv"
     outside.write_text(_DUT, encoding="utf-8")
     symlink_or_skip(root / "rtl" / "ext.sv", outside)
     core = root / ".booley" / "cores" / "dut.core"
     data = yaml.safe_load(core.read_text(encoding="utf-8"))
+    data.pop("CAPI=2")  # FuseSoC reads this core itself and rejects the header as a key
     data["filesets"]["rtl"]["files"].append("rtl/ext.sv")
     core.write_text("CAPI=2:\n" + yaml.safe_dump(data), encoding="utf-8")
     spec = MutationSpec(1, "literal", "rtl/ext.sv", 1, "$finish", "$stop")
     variants = MutationVariantPlan.resolve([spec], root, ["rtl/ext.sv"])
-    with pytest.raises(MutationVariantError, match="absolute mutation export"):
-        MutationTesterSpecialist._resolve_elab_target("sim", root, build_path, (variants, 1))
+    _handle, prepared = _prepare_variant("sim", root, build_path, (variants, 1))
+    (exported,) = Path(prepared.resolved.build_root).rglob("ext.sv")
+    assert "$stop" in exported.read_text(encoding="utf-8")
     assert outside.read_text(encoding="utf-8") == _DUT

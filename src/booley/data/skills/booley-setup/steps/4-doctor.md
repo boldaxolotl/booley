@@ -1,6 +1,9 @@
 # Step 4 — Doctor (final audit)
 
-> Part of the `booley-setup` skill. Run in order, or invoke this step alone with `booley-setup 4`. This step is a plain `booley doctor` in a container terminal (doctor is context-aware — it checks whichever side it runs on, but setup runs it in the devcontainer).
+> Part of the `booley-setup` skill. Run in order, or invoke this step alone
+> with `booley-setup 4`. This step is a plain `booley doctor` in a container
+> terminal (doctor is context-aware — it checks whichever side it runs on, but
+> setup runs it in the Sandbox).
 
 Use this as the last Booley setup skill. The goal is a fully clean Doctor:
 zero failures and zero active (unwaived) warnings in every required invocation.
@@ -53,7 +56,13 @@ over that severity bug with a project waiver.
    Sandbox-specific SKIPs on each side; a *FAIL* that exists on one side only
    is real. The host-session reminder is a PASS: Project Setup planning expects a
    Claude Code or Codex session on the host, while Booley Flows and MCP tools live only in the Sandbox. It needs
-   no waiver. Resolve or waive other host-only warnings before continuing.
+   no waiver. Resolve host warnings about this Project. A host finding about
+   state this Project does not own belongs to the user: never waive it in this
+   Project's waiver file and do not run its remedy. Another Project's leftovers
+   show as notes: they do not block setup, so list each with its `→` remedy for
+   the final report. A host-wide warning or failure (Host Bootstrap, the host
+   clock) and another Project's unusable claim or journal file keep their
+   severity: hand each to the user with its remedy.
 7. Run plain `booley doctor` **once more** in the container after the footprint
    and host findings are settled. Host-side waiver changes must land before this
    point.
@@ -74,9 +83,9 @@ over that severity bug with a project waiver.
 - **Simulation**: one full Simulation smoke is the authoritative elaboration
   plus runtime check. Doctor does not run a redundant elab-only smoke.
 - **FPGA**: plain Doctor runs the marked FPGA Targets through the real setup and
-  source-inspection path and probes Vivado. Deep Doctor does not launch a full
-  implementation; each marked Target gets an explicit SKIP with the exact
-  `booley flow fpga --target ...` command to run manually.
+  source-inspection path and probes Vivado. Deep Doctor runs a full
+  implementation on each marked Target, which can take a long time; tell the
+  user before launching it, and fix a failure like any other deep failure.
 - **fail-path self-test**: each verification Flow WARNs
   `fail-path unvalidated` until its conventional project-owned bad fixture
   exists. Doctor infers the good case from the first marked Doctor Target and
@@ -100,14 +109,13 @@ Doctor runs every Target whose `flow_options.booley.doctor` contains `synth`.
 Mark the complete supported synthesis matrix; do not finish setup while an
 intended matrix member is unmarked.
 
-The run must reach a terminal, completed PPA report. After it passes, Doctor
-records each synthesis boundary's process-tree peak RSS, retains the largest,
-and adds 15% rounded-up headroom to the HEAVY
-job reservation. Re-run plain Doctor and use its memory-invariant arithmetic to
-settle both `[jobs].heavy_memory` and `[sandbox].memory`, then recreate the
+The run must reach a terminal, completed PPA report. After it passes, read the
+largest synthesis peak memory from `booley resources`, add 15% rounded-up
+headroom, and set `[sandbox].memory` to cover it plus the agents. Re-run plain
+Doctor, which warns while `[sandbox].memory` is unset, then recreate the
 Sandbox if the container limit changed and repeat the heaviest synthesis.
 
-- `termination = "oom"`: increase the container limit and HEAVY reservation
+- `termination = "oom"`: increase the container limit
   when the host has capacity, recreate the Sandbox, and rerun. If the
   host cannot provide the required memory, stop and report setup blocked; do
   not waive a target that the project claims to support.
@@ -194,20 +202,21 @@ the user report.
 
 Setup is not finished until `.booley/` has a decided home in git.
 Leaving it merely untracked-and-unmentioned is wrong in both modes: the config,
-hooks, Goalsets, and authored cores under it are real work, and nothing is
+hooks and authored cores under it are real work, and nothing is
 versioning them. The plan's row 16 says which of the two outcomes applies. Do
 this once, at the end, when the config has stopped moving.
 
 Row 16 decides the git footprint. If it places authored cores under
-`.booley/cores/`, row 20 must enable stealth so Booley projects those
-cores into the repository root. An open footprint uses tracked native cores.
+`.booley/cores/`, row 20 must enable stealth so Booley uses those
+cores in place. An open footprint uses tracked native cores.
 
 **Hybrid port/integration footprint.** When row 16 explicitly selected the
 hybrid, follow the hidden procedure for `.booley/`, but commit only the
 row's named repository-native integration artifacts. Keep the selected native
 `.core` authoritative, and keep a real tracked root `AGENTS.md` whose content
-matches `<booley_dir>/AGENTS.md`; current init/Doctor preserves that durable
-file and generates only the optional `CLAUDE.md` link. Verify the tracked
+matches `<booley_dir>/AGENTS.md`; `booley init` preserves that durable
+file and generates only the optional `CLAUDE.md` link, and Doctor reports a
+missing link. Verify the tracked
 allowlist exactly—hybrid does not authorize committing operational state.
 
 **Hidden (default) — exclude it in the *parent repo's* `.git/info/exclude`.**
@@ -217,33 +226,22 @@ allowlist exactly—hybrid does not authorize committing operational state.
   line in it is committed, shows up in every diff and blame, and advertises
   Booley in exactly the history stealth mode exists to keep clean.
   `info/exclude` is local to the clone and travels nowhere.
-- With `[stealth] enabled = true`, the execution phase's host Stealth
-  footprint step re-ran `booley init`, which wrote `/.devcontainer`,
-  `/.booley`, and `/.claude` there, so normally you are only **verifying**:
-  `git check-ignore -v .booley` should name `.git/info/exclude`, and `git
-  status --porcelain` must not list `.booley/` or a Booley-added root
-  `.gitattributes`. Repair a missing entry by running that host step
-  (idempotent), not by hand-editing. A fresh init records no Stealth choice,
-  so it never hides `.booley/` itself.
-  Worktree gotcha: git honors `info/exclude` only from `$GIT_COMMON_DIR`, so
-  check there, not in `.git/worktrees/<id>/info/`.
-- **Hidden without the scrub** (row 20 `enabled = false`): init never hides
-  `.booley/` then. Add `/.booley` under the `# Booley (generated; local,
-  uncommitted)` header in `$(git rev-parse --git-common-dir)/info/exclude`
-  yourself. Doctor then warns `project.inputs-ignored` for the excluded
-  configuration; waive it under **Using Doctor waivers**, citing row 16.
+- `booley init` never hides `.booley/`. Add `/.booley` under the `# Booley
+  (generated; local, uncommitted)` header in
+  `$(git rev-parse --git-common-dir)/info/exclude` yourself. Doctor then warns
+  `project.inputs-ignored` for the excluded configuration; waive it under
+  **Using Doctor waivers**, citing row 16.
 - Hidden is not unversioned. Offer to give `.booley/` **its own git
   repo** (`git init` inside it, commit) — this keeps hidden
   authored cores under `.booley/cores/`, which are versioned nowhere
-  otherwise. Hidden authored cores require `[stealth] enabled = true`; with
-  it, `booley init` creates the inner repo and ignored root-level projections.
+  otherwise.
   Its `.gitignore` (written by `booley init`) already keeps the
-  transient state — `tmp/`, `.runtime/`, `worktrees/`, Goal logs and locks —
+  transient state — `tmp/`, `.runtime/`, `worktrees/`, and logs and locks —
   out. The inner repo is invisible to the parent, which sees only an excluded
   directory.
 - Also confirm the RTL repo's own `.gitignore` picked up **no** Booley lines
   during setup, and that the root `AGENTS.md`/`CLAUDE.md` links are excluded
-  the same way (Step 3; plain `booley doctor` repairs them).
+  the same way (Step 3; `booley init` repairs them).
 
 **Open — commit `.booley/` to the RTL repo.**
 
@@ -254,21 +252,7 @@ allowlist exactly—hybrid does not authorize committing operational state.
   migration; row 16 does not authorize deleting that history.
 - When preserving an independently versioned Booley Directory, retain its Git
   metadata and the outer exclusion when present; leave an already absent
-  exclusion absent. Read the current checkout's non-concise Doctor result:
-  - For an actual `goals.history-ignored:independent-booley-history` **WARN**,
-    record the accepted preservation policy using **Using Doctor waivers**:
-    copy that exact check and subject into a waiver, explain the independent
-    history and local-summary policy, and use `permanent = true` for that stable
-    project decision. Commit the waiver in the independent Booley repository so
-    future Paired Checkouts receive it and their inner checkout stays clean.
-    Rerun the warning's original command and verify the `!` row becomes a `~` row.
-  - An unexcluded authenticated Paired Checkout reports **PASS**:
-    `Goal summaries remain local; Paired Checkout preserves independent Booley history`.
-    That result needs no preservation waiver. A standalone current checkout's
-    unchanged `Goal history is eligible for commits` **PASS** also needs no
-    waiver; it describes that checkout, not a later Paired Checkout. If the
-    preservation warning became a PASS, remove its now-unmatched waiver using
-    the existing waiver cleanup and commit that change in independent history.
+  exclusion absent.
   Complete the existing final Doctor invocations with zero failures and active
   warnings. Continue below only after the human's chosen history migration into
   the RTL repository is complete.
@@ -277,8 +261,8 @@ allowlist exactly—hybrid does not authorize committing operational state.
   the destination is absent first) and report that recovery path. Preserve the
   backup.
 - Once the files belong to the RTL repository, drop the `/.booley` line
-  from `.git/info/exclude` (leave `/.devcontainer` and `/.claude` there unless the
-  user asks otherwise — those are machine-specific runtime config).
+  from `.git/info/exclude` (leave init's other generated entries there unless
+  the user asks otherwise — they name local generated files).
 - After migration, ensure the inner Git metadata is backed up outside these
   files: the RTL repository must track regular files, not an embedded-repository
   gitlink. Then `git add .booley`; inspect `git ls-files --stage
@@ -287,7 +271,7 @@ allowlist exactly—hybrid does not authorize committing operational state.
   is to track the directory, not to re-hide it.
 - Verify what landed with `git ls-files .booley | head`: the inner
   `.gitignore` should have kept `tmp/`, `.runtime/`, `worktrees/`, and the
-  Goal logs/locks out. If transient state slipped in, unstage it and fix the
+  logs/locks out. If transient state slipped in, unstage it and fix the
   inner `.gitignore` before committing — a committed `.runtime/` churns every
   run.
 - Rerun Doctor. With Stealth off, removing the Booley exclusion requires no
@@ -305,7 +289,7 @@ the RTL repo's tracked tree.
 The Doctor command owns its Flow output locations, so do not redirect them with
 invented environment variables. Write only setup-authored command captures and
 exit-code sidecars beneath the run's scratch root; nothing is registered. Flow
-output, Job state, clean stamps, Goal Records, worktrees, and reusable
+output, Job state, clean stamps, worktrees, and reusable
 `.runtime/edalize` slots stay where Doctor writes them and are never removed by
 Step 7.
 
@@ -324,6 +308,7 @@ Once all three final invocations are green:
   changed.
 - Report every waiver with its check ID, subject (if any), reason, and expiry or
   permanent status. There must be no warning merely "left for later."
+- List each host finding left for the user in step 6, with its `→` remedy.
 - Set `status: complete` in `SETUP-PLAN.md`, and include the plan's §3
   deviation log plus (unattended mode) any `review`-flagged decision rows the
   user should audit.

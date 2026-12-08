@@ -4,65 +4,77 @@ from __future__ import annotations
 
 import hashlib
 import importlib.metadata
+import logging
 import os
 import re
 import shlex
+import sys
 import time
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, TypeGuard
 
 from fusesoc.vlnv import Vlnv
 
 from booley.config.project_config import load_test_configuration_field, lookup_target_section
 from booley.config.tests_toml_rules import (
-    VARIANT_SEPARATOR,
+    RESERVED_VARIANT_OPTIONS,
     TestVariantError,
     adapter_argument,
     option_key,
     validate_env_table,
 )
-from booley.core.booley_dir import in_checkout_booley_dir
-from booley.core.booley_dir_links import lexical_booley_path
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.flows import edam as edam_layer
+from booley.flows import source_paths
 from booley.flows.base import SubprocessResult
 from booley.flows.eda_failures import find_missing_executable, new_attempt_token
-from booley.flows.job_resources import resolved_source_bytes
+from booley.flows.job_resources import (
+    judged_commands_failing_on_error,
+    repeated_commands,
+    resolved_source_bytes,
+)
 from booley.flows.run_log import RunLogIdentity, write_run_log
-from booley.flows.sim import trace_overlay
+from booley.flows.sim import trace_patch
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
     AdapterTransportIdentity,
     partial_result_identity,
 )
-from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
 from booley.flows.sim.build import (
     BuildOutcome,
     PreparedSimulationBuild,
     SimulationBuildPreparationError,
     build_failure_report,
     classify_build_outcome,
+    measured_setup_runner,
     prepare_simulation_build,
+    setup_timeout_s,
     simulation_build_script,
     simulation_setup_command,
 )
+from booley.flows.sim.build_parallelism import LaneKind
 from booley.flows.sim.build_session import (
     SimulationBuildSession,
     SimulationBuildSlotError,
+    TargetBuildLease,
     TargetCompileSurface,
     preview_generation_root,
     project_compile_surface,
     resolve_target_compile_surface,
+    simulation_build_slot,
     snapshot_build_inputs,
     snapshot_generation_files,
     verify_existing_build_inputs,
 )
-from booley.flows.sim.campaign_reports import simulation_booley_dir
 from booley.flows.sim.config import (
     DEFAULT_SIM_BUILD_TIMEOUT_MS,
+    configured_run_cwd,
+    own_run_cwd,
+    parse_run_cwd_template,
     resolve_cycle_sentinels,
     resolve_max_rundir_bytes,
     resolve_pre_sim_commands,
@@ -73,30 +85,33 @@ from booley.flows.sim.config import (
     resolve_sim_trace_convert_timeout_ms,
     resolve_trace_args,
     resolve_trace_files,
+    run_view_cwd,
+    unfilled_run_cwd,
 )
-from booley.flows.sim.live_progress import attempt_scope, observe_stage, prepare_attempt_log
+from booley.flows.sim.coverage_patch import coverage_option_patch
+from booley.flows.sim.custom_metrics import (
+    CustomSimMetric,
+    extract_custom_metrics,
+    load_custom_sim_metrics,
+)
+from booley.flows.sim.live_progress import (
+    attempt_scope,
+    end_phase,
+    observe_stage,
+    prepare_attempt_log,
+)
 from booley.flows.sim.runtime_inputs import (
+    RuntimeInputError,
     declared_runtime_inputs,
+    materialize_runtime_inputs,
     preview_runtime_inputs,
 )
 from booley.flows.sim.trace_recipe import TraceMode
-from booley.flows.sim.workload import build_workload_snapshot, capture_workload_inputs
-from booley.flows.simulator_family import normalize_eda_tool
-from booley.flows.target_test_plan import (
-    TargetTestPlan,
-    TestRunLaunch,
-    batch_test_runs,
-)
-from booley.flows.target_test_plan_loading import (
-    launches_cocotb,
-    load_target_test_plan,
-    plusarg_parameter_names,
-    simulation_adapter_kind,
-)
-from booley.flows.terminal_progress import announce_unit
+from booley.flows.target_test_plan import TargetTestPlan, TestRunLaunch, batch_test_runs
+from booley.flows.target_test_plan_loading import load_target_test_plan, plusarg_parameter_names
+from booley.flows.terminal_progress import announce_unit, observe_source_names
 from booley.flows.test_runs import TestRun
 from booley.fusesoc import fusesoc_registry, selftest_overlay
-from booley.runtime.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
@@ -107,8 +122,16 @@ from .attempt import (
     ProcessInvoker,
     execute_adapter_attempt,
 )
-from .composition import UnsupportedSimulationAdapterError, prepare_adapter_invocation
+from .composition import (
+    SimulationAdapter,
+    UnsupportedSimulationAdapterError,
+    prepare_adapter_invocation,
+    select_adapter_for_build,
+    select_adapter_for_inspection,
+)
 from .contract import (
+    CoverageBuildVariant,
+    CoverageRunStep,
     DefaultSelection,
     NamedTests,
     SelectedTestRuns,
@@ -119,19 +142,19 @@ from .contract import (
     SimulationSelection,
     SimulationTargetOutcome,
     SimulationTestOutcome,
+    SimulationVerdict,
 )
-from .freshness import (
-    ArtifactValidationError,
-    validate_fresh_artifact,
-)
+from .freshness import ArtifactValidationError, validate_fresh_artifact
 from .pre_sim import test_run_environment
 from .telemetry import parse_build_seconds, parse_run_seconds, process_resources
 
 _DEFAULT_CYCLE_SENTINEL = "[SIM_CYCLES]"
+logger = logging.getLogger(__name__)
 _CYCLE_COUNT_RE = re.compile(r"[0-9]+")
 # Fixed seconds added under --trace after the simulation timeout and the
 # conversion budget: FIFO closure, publishing the converted store, and reports.
 TRACE_CLEANUP_MARGIN_S = 90
+BUILD_LEASE_ENDED = "ordinary Simulation build lease has ended"
 _NO_SENTINEL = "no pass/fail sentinel detected, simulation exited cleanly"
 _NO_WAVEFORM = "the simulation passed, but --trace produced no queryable waveform"
 _NO_WAVEFORM_REMEDY = (
@@ -139,35 +162,12 @@ _NO_WAVEFORM_REMEDY = (
 )
 # Cap on listed candidate dump files: the reason lands on one RESULT line.
 _MAX_TRACE_CANDIDATES = 5
-_PACKAGED_DUMP_IDENTITY = Path("booley-package/refs/booley_vcd_dump.sv")
 
 
-def _is_packaged_dump_source(attempt: _Attempt, source: Path, project_root: Path) -> bool:
-    if source.is_relative_to(project_root):
-        return False
-    if not (attempt.trace_requested and attempt.prepared.eda_tool == "icarus"):
-        return False
-    try:
-        return source == trace_overlay.packaged_vcd_dump_source()
-    except fusesoc_registry.FuseSocError as exc:
-        raise SimulationBuildSlotError(str(exc)) from exc
-
-
-def _prepared_source_identity(
-    name: str,
-    source: Path,
-    project_root: Path,
-    *,
-    is_packaged_dump: bool,
-    mirrored: str | None,
-) -> Path:
-    """Name one prepared source; *mirrored* is its Project-relative private-mirror path."""
+def _prepared_source_identity(name: str, source: Path, project_root: Path) -> Path:
+    """Name one prepared source by its path in the Project, or as FuseSoC exported it."""
     declared = Path(name)
-    if is_packaged_dump:
-        relative = _PACKAGED_DUMP_IDENTITY
-    elif mirrored is not None:
-        relative = Path(mirrored)
-    elif declared.is_absolute():
+    if declared.is_absolute():
         relative = source.relative_to(project_root)
     else:
         relative = declared
@@ -196,12 +196,7 @@ def _source_declarations(handle: TargetHandle) -> tuple[_SourceDeclaration, ...]
     catalog = TargetCatalog.build(handle.project_root)
     inspection = catalog.inspect(handle)
     root = handle.project_root.resolve()
-    core_roots = {
-        str(Vlnv(str(fusesoc_registry.read_core(core)["name"]))): fusesoc_registry.core_files_root(
-            core, root
-        )
-        for core in catalog.core_closure((handle,)) or ()
-    }
+    core_roots = source_paths.core_files_roots(catalog, handle)
     result = []
     for item in inspection.inputs:
         source = _safe_declared_path(root, item.path)
@@ -242,15 +237,15 @@ class _Attempt:
     prepared: PreparedSimulationBuild
     identity: AdapterTransportIdentity
     test_names: tuple[str, ...]
-    adapter: str
+    adapter: SimulationAdapter
     trace_requested: bool
     work: PreparedSimulationWork
     wrapper_timeout_s: int
     pre_sim_commands: tuple[str, ...]
     simulator_environment: tuple[tuple[str, str], ...]
     cycle_sentinels: tuple[str, ...]
-    workload_inputs: tuple[Mapping[str, Any], ...]
     setup_s: float
+    custom_metrics: tuple[CustomSimMetric, ...] = ()
     log: RunLogIdentity | None = None
     build_inputs: Mapping[str, str] = field(default_factory=dict)
     cache_key: str | None = None
@@ -262,6 +257,46 @@ class _Attempt:
     history_tests: tuple[str, ...] = ()
     #: Size of the Target's resolved source files; ``None`` when unknown.
     source_bytes: int | None = None
+    #: Project path of each build-tree source name the Target's tools print.
+    project_paths: source_paths.ProjectSourcePaths = field(
+        default_factory=source_paths.ProjectSourcePaths
+    )
+    #: Set only for one coverage Test Run's launch.
+    coverage: CoverageRunStep | None = None
+
+
+def _wrapper_timeout_s(
+    work: PreparedSimulationWork, trace: bool, coverage: CoverageRunStep | None
+) -> int:
+    """The launch wrapper's deadline: the simulation, any trace conversion, and the margin.
+
+    A coverage launch keeps the margin without a trace, because its simulator
+    writes the raw coverage file as it exits.
+    """
+    conversion = work.trace_convert_timeout_s if trace else 0
+    margin = TRACE_CLEANUP_MARGIN_S if trace or coverage is not None else 0
+    return work.timeout_s + conversion + margin
+
+
+def _open_preparation_log(
+    handle: TargetHandle,
+    prepared: PreparedSimulationBuild,
+    identity: AdapterTransportIdentity,
+    test_names: tuple[str, ...],
+) -> RunLogIdentity | None:
+    """Open the generation's preparation log and report that the attempt is preparing."""
+    log = prepare_attempt_log(
+        prepared.build_root, handle.selector, identity.attempt_token, handle.project_root
+    )
+    observe_stage(
+        handle.selector,
+        "preparing",
+        evidence_root=prepared.build_root,
+        attempt_token=identity.attempt_token,
+        log=log,
+        tests=test_names,
+    )
+    return log
 
 
 def _require_attempt_log(handle: TargetHandle, attempt: _Attempt) -> None:
@@ -293,18 +328,61 @@ def _export_line(name: str, value: str) -> str:
     return f"export {name}={shlex.quote(value)}"
 
 
-def _adapter_shell_command(attempt: _Attempt) -> tuple[str, str, str]:
-    """Preserve the Target environment when build and run use separate processes."""
-    exports = "".join(
-        f"{_export_line(name, value)}\n"
-        for name, value in _launch_environment(attempt.simulator_environment, attempt.work)
-    )
-    invocation = shlex.join(prepare_adapter_invocation(attempt.work))
-    return "sh", "-c", f"{exports}{invocation}"
+def _adapter_shell_command(attempt: _Attempt, *, in_place: bool = False) -> tuple[str, str, str]:
+    """Preserve the Target environment when build and run use separate processes.
+
+    *in_place* runs the adapter in this interpreter and in the shell's own
+    process, so a signal that kills it reaches the invoker as that signal and
+    not as the shell's ``128 + n`` exit status.
+    """
+    pairs = _launch_environment(attempt.simulator_environment, attempt.work)
+    if attempt.coverage is not None:
+        pairs = (*pairs, *attempt.coverage.environment.items())  # last, so coverage wins
+    exports = "".join(f"{_export_line(name, value)}\n" for name, value in pairs)
+    command = prepare_adapter_invocation(attempt.work)
+    if in_place:
+        command = ["exec", sys.executable, *command[1:]]
+    return "sh", "-c", exports + shlex.join(command)
 
 
 class SimulationArtifactPersistenceError(RuntimeError):
     """A completed attempt could not preserve its required run evidence."""
+
+
+@dataclass(frozen=True)
+class SimulationBuildHandle:
+    """A compiled image under a caller-owned build root; opaque to callers.
+
+    Launches only read it, so one handle may be launched any number of times,
+    one launch at a time: launches share its runtime-input overlay and the
+    Project's run directory.
+    """
+
+    _target: TargetHandle
+    _prepared: PreparedSimulationBuild
+    _trace_mode: TraceMode
+    _build: BuildOutcome
+    _adapter: SimulationAdapter
+
+
+@dataclass(frozen=True)
+class SimulationBuildResult:
+    """A private build's outcome, with its handle only when it passed."""
+
+    build: BuildOutcome
+    handle: SimulationBuildHandle | None = None
+
+
+@dataclass(frozen=True)
+class SimulationLaunch:
+    """One launch's Test Run verdicts and the raw evidence behind them."""
+
+    outcome: SimulationTargetOutcome
+    #: The launch process; ``None`` only when staging the runtime inputs failed,
+    #: so nothing was launched.
+    process: SubprocessResult | None = None
+    #: The authenticated adapter result, kept when evidence processing fails.
+    adapter: AdapterResult | None = None
 
 
 class PreparedOrdinaryGroup:
@@ -313,8 +391,8 @@ class PreparedOrdinaryGroup:
     Instances are yielded by :meth:`SimulationExecution.ordinary_group`.  The
     caller may inspect ``build_root`` and run a legacy build-aware hook before
     :meth:`compile`.  Compilation must happen while the context is active so
-    the Target build lease protects preparation and authentication.  Snapshot
-    creation and :meth:`launch_snapshot` happen after leaving the context; the
+    the Target build lease protects preparation and authentication.
+    :meth:`launch_bundle` happens after leaving the context; the
     simulator therefore never needs the broad Target lease.
     """
 
@@ -331,6 +409,8 @@ class PreparedOrdinaryGroup:
         prepared_inputs: Mapping[str, str],
         generation_before: Mapping[str, str],
         source_declarations: tuple[_SourceDeclaration, ...],
+        *,
+        lease_active: bool = True,
     ) -> None:
         self._execution = execution
         self._handle = handle
@@ -345,10 +425,16 @@ class PreparedOrdinaryGroup:
         # Command ran; a hook that wrote into the candidate forbids reuse.
         self._generation_before = generation_before
         self._source_declarations = source_declarations
-        self._lease_active = True
+        self._lease_active = lease_active
         self._build_process: SubprocessResult | None = None
         self._build: BuildOutcome | None = None
         self._artifact_paths: tuple[Path, ...] = ()
+        self._disclosure: dict[str, object] | None = None
+
+    @property
+    def prepared(self) -> PreparedSimulationBuild:
+        """The prepared build; after a reuse hit, the retained generation."""
+        return self._attempt.prepared
 
     @property
     def build_root(self) -> Path:
@@ -381,7 +467,7 @@ class PreparedOrdinaryGroup:
         if not selftest_overlay.bad_selftest_requested(os.environ):
             yield run_cwd
             return
-        booley_dir = resolve_booley_dir(self._handle.project_root)
+        booley_dir = BooleyPaths.for_checkout(self._handle.project_root).checkout_dir
         with selftest_overlay.managed_runtime_view(
             self._handle.project_root,
             booley_dir,
@@ -402,18 +488,10 @@ class PreparedOrdinaryGroup:
         identities: set[Path] = set()
         root = self._attempt.prepared.build_root.resolve()
         project_root = self._handle.project_root.resolve()
-        # The Booley Directory entry spelled under the resolved root, so sources that
-        # physically sit behind a symlinked entry stay project-relative (#2191).
-        entry = simulation_booley_dir(self._handle.project_root)
-        booley_dir = None if entry is None else entry.parent.resolve() / entry.name
         for item in self._attempt.prepared.resolved.files:
             source = item.absolute(root)
-            source = lexical_booley_path(booley_dir, source)
             try:
-                is_packaged_dump = _is_packaged_dump_source(self._attempt, source, project_root)
-                if not source.is_file() or not (
-                    is_packaged_dump or source.is_relative_to(project_root)
-                ):
+                if not source.is_file() or not source.is_relative_to(project_root):
                     raise SimulationBuildSlotError(
                         f"unsafe prepared Simulation source: {item.name}"
                     )
@@ -422,13 +500,7 @@ class PreparedOrdinaryGroup:
                 raise SimulationBuildSlotError(
                     f"cannot authenticate prepared Simulation source: {item.name}: {exc}"
                 ) from exc
-            relative = _prepared_source_identity(
-                item.name,
-                source,
-                project_root,
-                is_packaged_dump=is_packaged_dump,
-                mirrored=fusesoc_registry.mirrored_source_path(project_root, item),
-            )
+            relative = _prepared_source_identity(item.name, source, project_root)
             if relative in identities:
                 raise SimulationBuildSlotError(
                     f"duplicate prepared Simulation source identity: {relative.as_posix()}"
@@ -453,13 +525,70 @@ class PreparedOrdinaryGroup:
         self._session.discard_candidate(self._attempt.prepared.work_root)
 
     def planning_disclosure(self) -> dict[str, object]:
-        """Describe this preparation using the campaign planning contract."""
-        return _planning_disclosure(self.prepared_source_entries())
+        """Describe this preparation using the record planning contract.
+
+        The first call, made under the lease, is kept: a group made by
+        :meth:`for_work_item` reports its parent's disclosure when the parent computed one.
+        """
+        if self._disclosure is None:
+            self._disclosure = _planning_disclosure(self.prepared_source_entries())
+        return self._disclosure
+
+    def for_work_item(
+        self,
+        test_names: tuple[str, ...],
+        test_runs: tuple[TestRun, ...] | None,
+        *,
+        coverage: CoverageRunStep | None = None,
+    ) -> PreparedOrdinaryGroup:
+        """Prepare another work item's launch from this retained preparation, without the lease.
+
+        Only the test-specific launch preparation is redone; the build and its
+        FuseSoC setup are this group's own. The result reads this group's
+        immutable state, so concurrent lanes may each derive from one group.
+        """
+        build_process, build = self._compiled()
+        handle = self._handle
+        with attempt_scope(handle.selector, identity=handle.identity, tests=test_names):
+            attempt = self._execution._prepare_attempt(
+                handle,
+                test_names,
+                prepared_override=(
+                    self._attempt.prepared,
+                    TraceMode(self._attempt.work.trace_mode),
+                ),
+                adapter_override=self._attempt.adapter,
+                test_runs=test_runs,
+                open_log=False,
+                coverage=coverage,
+                custom_metrics=self._attempt.custom_metrics,
+            )
+        # Measured while the generation existed; stat-ing it now would find it pruned.
+        attempt = replace(attempt, source_bytes=self._attempt.source_bytes)
+        derived = PreparedOrdinaryGroup(
+            self._execution,
+            handle,
+            attempt,
+            self._session,
+            time.monotonic(),
+            self._compile_surface,
+            self._sources_before,
+            self._prepared_surface,
+            self._prepared_inputs,
+            self._generation_before,
+            self._source_declarations,
+            lease_active=False,
+        )
+        derived._build_process = build_process
+        derived._build = build
+        derived._artifact_paths = self._artifact_paths
+        derived._disclosure = self._disclosure
+        return derived
 
     def compile(self) -> BuildOutcome:
         """Compile and authenticate this group while its build lease is held."""
         if not self._lease_active:
-            raise SimulationBuildSlotError("ordinary Simulation build lease has ended")
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
         if self._build is not None:
             raise SimulationBuildSlotError("ordinary Simulation group was already compiled")
         attempt = self._attempt
@@ -468,17 +597,13 @@ class PreparedOrdinaryGroup:
             raise SimulationBuildSlotError(
                 "Project compile inputs changed during setup or Pre-Sim Commands; rerun the attempt"
             )
-        if (
-            project_compile_surface(self._compile_surface, include_operational_cores=True)
-            != self._prepared_surface
-        ):
+        if project_compile_surface(self._compile_surface) != self._prepared_surface:
             raise SimulationBuildSlotError(
                 "Project compile inputs changed during Pre-Sim Commands"
             )
         attempt = self._execution._select_generation_for_group(
             self._handle, attempt, self._generation_before
         )
-        attempt = _with_workload_inputs(self._handle, attempt)
         self._attempt = attempt
         if attempt.reused:
             return self._adopt_retained_image(attempt)
@@ -495,31 +620,30 @@ class PreparedOrdinaryGroup:
     def _build_fresh_image(self, attempt: _Attempt) -> BuildOutcome:
         """Compile the candidate generation and retain it when its key is proven."""
         inputs = attempt.build_inputs or self._session.capture_inputs(attempt.prepared)
-        script = simulation_build_script(attempt.prepared, attempt.identity.attempt_token)
-        timeout_s = self._execution._build_timeout_s()
-        announce_unit("build/elaboration", target=self._handle.selector)
-        observe_stage(
-            self._handle.selector,
-            "building",
-            evidence_root=attempt.prepared.build_root,
-            attempt_token=attempt.identity.attempt_token,
+
+        def _record_compiled(process: SubprocessResult, build: BuildOutcome) -> None:
+            self._build_process = process
+            self._build = build
+            if build.passed and process.returncode == 0 and not process.timed_out:
+                self._artifact_paths = self._session.authorize_fresh_image(
+                    attempt.prepared, inputs, attempt.cache_key
+                )
+
+        _, build = self._execution._compile_prepared(
+            self._handle,
+            attempt.prepared,
+            attempt.identity.attempt_token,
             source_bytes=attempt.source_bytes,
+            cache_decision=attempt.cache_decision,
+            on_compiled=_record_compiled,
         )
-        process = self._execution._invoke(["sh", "-c", script], timeout=timeout_s)
-        build = _fresh_build_outcome(attempt, process, timeout_s)
-        self._build_process = process
-        self._build = build
-        if build.passed and process.returncode == 0 and not process.timed_out:
-            self._artifact_paths = self._session.authorize_fresh_image(
-                attempt.prepared, inputs, attempt.cache_key
-            )
         return build
 
     def finish_build_failure(self) -> SimulationTargetOutcome:
         """Normalize a failed build without launching a simulator."""
         process, build = self._compiled()
         if build.passed:
-            raise SimulationBuildSlotError("successful build requires a snapshot launch")
+            raise SimulationBuildSlotError("successful build requires a bundle launch")
         executed = AdapterAttemptOutcome(process, None, None)
         early = _adapter_failure_outcome(
             self._handle, self._attempt, executed, build, self._started
@@ -570,13 +694,13 @@ class PreparedOrdinaryGroup:
         }
 
     def bind_authenticated_bundle(self, evidence: Mapping[str, object]) -> None:
-        """Mark preparation ready to launch a campaign-authenticated bundle.
+        """Mark preparation ready to launch a record-authenticated bundle.
 
         The durable Build Result has already authenticated the compiler outcome,
         so only the test-specific adapter preparation is reconstructed.
         """
         if not self._lease_active:
-            raise SimulationBuildSlotError("ordinary Simulation build lease has ended")
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
         if self._build is not None:
             raise SimulationBuildSlotError("ordinary Simulation group already has a build")
         process = evidence["process"]
@@ -593,27 +717,41 @@ class PreparedOrdinaryGroup:
         self._build_process = recovered_process
         self._build = recovered_build
 
-    def launch_snapshot(self, snapshot_root: Path, run_cwd: Path) -> SimulationTargetOutcome:
-        """Observe one isolated launch until all evidence processing returns."""
-        with attempt_scope(
-            self._handle.selector,
-            identity=self._handle.identity,
-            tests=self._attempt.test_names,
-        ):
-            return self._launch_snapshot(snapshot_root, run_cwd)
+    def launch_bundle(
+        self, bundle_root: Path, evidence_root: Path, run_cwd: Path
+    ) -> SimulationTargetOutcome:
+        """Observe one launch from *bundle_root* until all evidence processing returns.
 
-    def _launch_snapshot(self, snapshot_root: Path, run_cwd: Path) -> SimulationTargetOutcome:
-        """Launch only the supplied snapshot and normalize the resulting evidence."""
+        Every file the attempt writes goes under *evidence_root*, never into the bundle.
+        """
+        with (
+            attempt_scope(
+                self._handle.selector,
+                identity=self._handle.identity,
+                tests=self._attempt.test_names,
+            ),
+            judged_commands_failing_on_error() as commands,
+        ):
+            outcome = self._launch_bundle(bundle_root, evidence_root, run_cwd)
+            commands.judge(_published_pass(outcome))
+            return outcome
+
+    def _launch_bundle(
+        self, bundle_root: Path, evidence_root: Path, run_cwd: Path
+    ) -> SimulationTargetOutcome:
+        """Launch only the supplied bundle and normalize the resulting evidence."""
         if self._lease_active:
             raise SimulationBuildSlotError(
-                "leave ordinary_group before launching its executable snapshot"
+                "leave ordinary_group before launching its simulator bundle"
             )
         build_process, build = self._compiled()
         if not build.passed:
             raise SimulationBuildSlotError("cannot launch a failed Simulation build")
-        attempt = self._snapshot_attempt(snapshot_root, run_cwd)
-        trace_policy, compatibility_policy = _artifact_policies(self._handle, attempt)
-        executed = self._launch(attempt)
+        attempt = _relocated_attempt(
+            self._handle, self._attempt, bundle_root, evidence_root, run_cwd
+        )
+        policies = _artifact_policies(self._handle, attempt)
+        executed = self._execution._launch_attempt(self._handle, attempt, in_place=False)
         process = replace(
             executed.process,
             stdout=build_process.stdout + "\n" + executed.process.stdout,
@@ -621,78 +759,52 @@ class PreparedOrdinaryGroup:
             duration_s=build_process.duration_s + executed.process.duration_s,
         )
         executed = replace(executed, process=process)
-        early = _adapter_failure_outcome(self._handle, attempt, executed, build, self._started)
-        if early is not None:
-            return early
-        adapter = None if build.design_failed else executed.result
-        try:
-            outcome = self._execution._completed_group(
-                self._handle,
-                attempt,
-                process,
-                build,
-                adapter,
-                trace_policy,
-                compatibility_policy,
-                self._started,
-            )
-            return _with_cleanup_diagnostic(outcome, executed)
-        except SimulationArtifactPersistenceError as exc:
-            return _infrastructure_outcome(
-                self._handle, attempt, build, "artifact_persistence", str(exc), self._started
-            )
+        return self._execution._executed_outcome(
+            self._handle, attempt, executed, build, policies, self._started
+        )
 
     def _compiled(self) -> tuple[SubprocessResult, BuildOutcome]:
         if self._build_process is None or self._build is None:
             raise SimulationBuildSlotError("ordinary Simulation group is not compiled")
         return self._build_process, self._build
 
-    def _snapshot_attempt(self, snapshot_root: Path, run_cwd: Path) -> _Attempt:
-        if not snapshot_root.is_absolute() or not run_cwd.is_absolute():
-            raise SimulationBuildSlotError("snapshot and run cwd must be absolute paths")
-        evidence_root = snapshot_root.parent / "execution-evidence"
-        evidence_root.mkdir(mode=0o700, exist_ok=True)
-        identity = replace(
-            self._attempt.identity,
-            result_path=evidence_root / f"adapter-{self._attempt.identity.attempt_token}.json",
-        )
-        work = replace(
-            self._attempt.work,
-            build_dir=str(snapshot_root),
-            run_cwd=str(run_cwd),
-            work_dir=str(evidence_root),
-            adapter_result_path=str(identity.result_path),
-        )
-        log = prepare_attempt_log(
-            evidence_root, self._handle.selector, identity.attempt_token, self._handle.project_root
-        )
-        observe_stage(
-            self._handle.selector,
-            "preparing",
-            evidence_root=evidence_root,
-            attempt_token=identity.attempt_token,
-            log=log,
-        )
-        prepared = replace(self._attempt.prepared, build_root=evidence_root)
-        return replace(
-            self._attempt,
-            prepared=prepared,
-            identity=identity,
-            work=work,
-            log=log,
-        )
-
-    def _launch(self, attempt: _Attempt) -> AdapterAttemptOutcome:
-        request = AdapterAttemptRequest(
-            _adapter_shell_command(attempt),
-            attempt.wrapper_timeout_s,
-            attempt.identity,
-            attempt.identity.result_path.parent,
-        )
-        return self._execution._observed_adapter(self._handle, attempt, request)
-
     def _release_lease(self) -> None:
         self._lease_active = False
+
+
+def _relocated_attempt(
+    handle: TargetHandle, attempt: _Attempt, bundle_root: Path, evidence_root: Path, run_cwd: Path
+) -> _Attempt:
+    """*attempt* launching from *bundle_root*, with every file it writes under *evidence_root*."""
+    if not (bundle_root.is_absolute() and evidence_root.is_absolute() and run_cwd.is_absolute()):
+        raise SimulationBuildSlotError("bundle, evidence and run cwd must be absolute paths")
+    evidence_root.mkdir(mode=0o700, exist_ok=True)
+    identity = replace(
+        attempt.identity,
+        result_path=evidence_root / f"adapter-{attempt.identity.attempt_token}.json",
+    )
+    from booley.flows.sim.record.run_directory import is_owned_run_directory
+
+    work = replace(
+        attempt.work,
+        build_dir=str(bundle_root),
+        run_cwd=str(run_cwd),
+        work_dir=str(evidence_root),
+        adapter_result_path=str(identity.result_path),
+        stream_declared_traces=is_owned_run_directory(run_cwd),
+    )
+    log = prepare_attempt_log(
+        evidence_root, handle.selector, identity.attempt_token, handle.project_root
+    )
+    observe_stage(
+        handle.selector,
+        "preparing",
+        evidence_root=evidence_root,
+        attempt_token=identity.attempt_token,
+        log=log,
+    )
+    prepared = replace(attempt.prepared, build_root=evidence_root)
+    return replace(attempt, prepared=prepared, identity=identity, work=work, log=log)
 
 
 _REUSE_REASON = "verified Simulation build reuse"
@@ -713,16 +825,6 @@ def _reused_build_outcome(attempt: _Attempt) -> BuildOutcome:
     )
 
 
-def _fresh_build_outcome(
-    attempt: _Attempt, process: SubprocessResult, timeout_s: int
-) -> BuildOutcome:
-    """Classify a real compiler run and stamp the cache decision that caused it."""
-    return replace(
-        classify_build_outcome(process, attempt.identity.attempt_token, timeout_s=timeout_s),
-        cache_decision=attempt.cache_decision,
-    )
-
-
 def _planning_disclosure(entries: tuple[dict[str, object], ...]) -> dict[str, object]:
     try:
         version = importlib.metadata.version("fusesoc")
@@ -732,27 +834,22 @@ def _planning_disclosure(entries: tuple[dict[str, object], ...]) -> dict[str, ob
         "planner": "fusesoc_setup",
         "scratch_inputs": [],
         "generated_files": list(entries),
-        "tool_provenance": {
-            "kind": "fusesoc",
-            "version": version,
-            "contract_version": "2",
-        },
+        "tool_provenance": {"kind": "fusesoc", "version": version, "contract_version": "2"},
         "cleanup": {"removed": True},
     }
 
 
 class SimulationExecution:
-    """Preview, plan and prepare ordinary Simulation groups of one Target."""
+    """Preview, plan and prepare ordinary Simulation groups of one Target.
 
-    def __init__(
-        self,
-        *,
-        invoke: ProcessInvoker,
-        options: SimulationOptions,
-    ) -> None:
+    A caller that keeps no Simulation Record uses :meth:`build` and :meth:`launch`.
+    """
+
+    def __init__(self, *, invoke: ProcessInvoker, options: SimulationOptions) -> None:
         self._invoke = invoke
         self._options = options
         self._build_session: SimulationBuildSession | None = None
+        self._coverage: CoverageBuildVariant | None = None
 
     @contextmanager
     def ordinary_group(
@@ -760,15 +857,25 @@ class SimulationExecution:
         handle: TargetHandle,
         test_names: tuple[str, ...],
         test_runs: tuple[TestRun, ...] | None = None,
+        *,
+        planning: bool = False,
+        coverage: CoverageBuildVariant | None = None,
     ) -> Iterator[PreparedOrdinaryGroup]:
         """Observe preparation and compilation within one owned group.
 
         *test_runs* are the concrete Test Runs the group launches; without
         them each Test runs its default Variant at the Default Seed.
+        Unless *planning*, the group repeats the preparation this Job's
+        planning already recorded: only a failed repeat is recorded again.
+        With *coverage* the group builds that instrumented variant in its own
+        slot, and its setup is recorded like a first preparation, since
+        coverage planning runs none.
         """
         with (
             attempt_scope(handle.selector, identity=handle.identity, tests=test_names),
-            self._ordinary_group(handle, test_names, test_runs) as group,
+            self._ordinary_group(
+                handle, test_names, test_runs, planning=planning, coverage=coverage
+            ) as group,
         ):
             yield group
 
@@ -778,13 +885,16 @@ class SimulationExecution:
         handle: TargetHandle,
         test_names: tuple[str, ...],
         test_runs: tuple[TestRun, ...] | None = None,
+        *,
+        planning: bool = False,
+        coverage: CoverageBuildVariant | None = None,
     ) -> Iterator[PreparedOrdinaryGroup]:
         """Prepare one ordinary-HDL group for separately controlled build and launch.
 
         The yielded group owns a freshly allocated private generation.  Its
         ``compile()`` method must be called before this context exits.  Exiting
-        releases the Target build lease; only then may ``launch_snapshot()``
-        run a caller-supplied attempt-local copy of the authenticated artifacts.
+        releases the Target build lease; only then may ``launch_bundle()``
+        run the caller-supplied authenticated bundle in place.
         Project Pre-Sim policy intentionally remains with the caller.
         """
         if self._build_session is not None:
@@ -794,11 +904,15 @@ class SimulationExecution:
         sources_before = project_compile_surface(compile_surface)
         source_declarations = _source_declarations(handle)
         announce_unit("configure", target=handle.selector)
-        with SimulationBuildSession(handle, _build_variant(self._options.trace)) as session:
+        slot = coverage.slot if coverage is not None else _build_variant(self._options.trace)
+        with SimulationBuildSession(handle, slot, wait_s=self._build_timeout_s()) as session:
             self._build_session = session
+            self._coverage = coverage
             group: PreparedOrdinaryGroup | None = None
             try:
-                attempt = self._prepare_attempt(handle, test_names, test_runs=test_runs)
+                repeats_planning = not planning and coverage is None
+                with repeated_commands() if repeats_planning else nullcontext():
+                    attempt = self._prepare_attempt(handle, test_names, test_runs=test_runs)
                 _require_attempt_log(handle, attempt)
                 group = PreparedOrdinaryGroup(
                     self,
@@ -808,7 +922,7 @@ class SimulationExecution:
                     started,
                     compile_surface,
                     sources_before,
-                    project_compile_surface(compile_surface, include_operational_cores=True),
+                    project_compile_surface(compile_surface),
                     snapshot_build_inputs(attempt.prepared),
                     snapshot_generation_files(attempt.prepared),
                     source_declarations,
@@ -818,19 +932,253 @@ class SimulationExecution:
                 if group is not None:
                     group._release_lease()
                 self._build_session = None
+                self._coverage = None
 
-    def preview(
+    def build(
         self,
         handle: TargetHandle,
-        selection: SimulationSelection,
-    ) -> SimulationPreview:
+        *,
+        build_root: Path,
+        prepare_sources: Callable[[PreparedSimulationBuild], None] | None = None,
+    ) -> SimulationBuildResult:
+        """Build one Target under the caller's private *build_root*, for callers with no Record.
+
+        *prepare_sources* edits the prepared sources before the compile. The
+        Target build lease covers preparation and compile only and is released
+        before this returns. No shared build slot is taken and nothing is
+        reused. A failed preparation or compile is returned, not raised.
+
+        The build has no admitted core share, so it prepares on the unreserved lane.
+        """
+        slot = simulation_build_slot(handle, _build_variant(self._options.trace))
+        with (
+            attempt_scope(handle.selector, identity=handle.identity),
+            TargetBuildLease(slot, wait_s=self._build_timeout_s()),
+        ):
+            try:
+                prepared, trace_mode = self._prepare_build(
+                    handle, build_root=build_root, lane_kind="unreserved"
+                )
+                adapter = _select_adapter(prepared)
+            except (SimulationBuildPreparationError, fusesoc_registry.FuseSocError) as exc:
+                failed = BuildOutcome(
+                    ran=False, verdict=None, failure_kind="infrastructure", reason=str(exc)
+                )
+                return SimulationBuildResult(failed)
+            if prepare_sources is not None:
+                prepare_sources(prepared)
+            build = self._compile_private(handle, prepared)
+        if not build.passed:
+            return SimulationBuildResult(build)
+        return SimulationBuildResult(
+            build, SimulationBuildHandle(handle, prepared, trace_mode, build, adapter)
+        )
+
+    def launch(
+        self, build: SimulationBuildHandle, test_runs: tuple[TestRun, ...]
+    ) -> SimulationLaunch:
+        """Launch one simulator process of *test_runs* on a built image, without a lease.
+
+        Each launch keeps its adapter result and run log in its own folder
+        under the build's root. An HDL process runs one Test Run: raises
+        :class:`ValueError` for more, which would drop each one's arguments.
+        """
+        if len(test_runs) > 1 and not build._adapter.batches_test_runs:
+            raise ValueError("one HDL launch runs one Test Run; launch each separately")
+        handle = build._target
+        names = _group_names(test_runs)
+        with attempt_scope(handle.selector, identity=handle.identity, tests=names):
+            started = time.monotonic()
+            attempt = self._private_attempt(build, names, test_runs)
+            return self._launch_private(build, attempt, started)
+
+    def build_and_launch(
+        self,
+        handle: TargetHandle,
+        test_runs: tuple[TestRun, ...],
+        *,
+        build_root: Path,
+        prepare_sources: Callable[[PreparedSimulationBuild], None] | None = None,
+    ) -> tuple[SimulationBuildResult, SimulationLaunch | None]:
+        """:meth:`build`, then :meth:`launch` when the build passed."""
+        result = self.build(handle, build_root=build_root, prepare_sources=prepare_sources)
+        if result.handle is None:
+            return result, None
+        return result, self.launch(result.handle, test_runs)
+
+    def _compile_prepared(
+        self,
+        handle: TargetHandle,
+        prepared: PreparedSimulationBuild,
+        token: str,
+        *,
+        source_bytes: int | None = None,
+        cache_decision: str = "",
+        on_compiled: Callable[[SubprocessResult, BuildOutcome], None] | None = None,
+    ) -> tuple[SubprocessResult, BuildOutcome]:
+        script = simulation_build_script(prepared, token)
+        timeout_s = self._build_timeout_s()
+        announce_unit("build/elaboration", target=handle.selector)
+        observe_stage(
+            handle.selector,
+            "building",
+            evidence_root=prepared.build_root,
+            attempt_token=token,
+            source_bytes=source_bytes,
+        )
+        with judged_commands_failing_on_error() as commands:
+            process = self._invoke(["sh", "-c", script], timeout=timeout_s)
+            build = classify_build_outcome(process, token, timeout_s=timeout_s)
+            if cache_decision:
+                build = replace(build, cache_decision=cache_decision)
+            if on_compiled is not None:
+                on_compiled(process, build)
+            commands.judge(build.passed)
+        return process, build
+
+    def _compile_private(
+        self, handle: TargetHandle, prepared: PreparedSimulationBuild
+    ) -> BuildOutcome:
+        _, build = self._compile_prepared(
+            handle,
+            prepared,
+            new_attempt_token(),
+            source_bytes=resolved_source_bytes(prepared.resolved),
+        )
+        return build
+
+    def _private_attempt(
+        self, build: SimulationBuildHandle, names: tuple[str, ...], test_runs: tuple[TestRun, ...]
+    ) -> _Attempt:
+        handle, prepared = build._target, build._prepared
+        attempt = self._prepare_attempt(
+            handle,
+            names,
+            prepared_override=(prepared, build._trace_mode),
+            adapter_override=build._adapter,
+            test_runs=test_runs,
+            open_log=False,
+            custom_metrics=(),
+        )
+        launches = prepared.work_root / "launches"
+        launches.mkdir(mode=0o700, exist_ok=True)
+        return _relocated_attempt(
+            handle,
+            attempt,
+            prepared.build_root,
+            launches / attempt.identity.attempt_token,
+            handle.project_root / attempt.work.run_cwd,
+        )
+
+    def _launch_private(
+        self, build: SimulationBuildHandle, attempt: _Attempt, started: float
+    ) -> SimulationLaunch:
+        """Launch in the attempt's run directory, claimed (and removed after) when templated."""
+        handle = build._target
+        stack = ExitStack()
+        try:
+            run_cwd = stack.enter_context(
+                private_run_directory(handle, attempt.work, attempt.identity.attempt_token)
+            )
+        except (ValueError, OSError) as exc:  # an unusable run directory, not a Target defect
+            return SimulationLaunch(
+                _infrastructure_outcome(
+                    handle, attempt, build._build, "run_directory", str(exc), started
+                )
+            )
+        from booley.flows.sim.record.run_directory import is_owned_run_directory
+
+        work = replace(
+            attempt.work,
+            run_cwd=str(run_cwd),
+            stream_declared_traces=is_owned_run_directory(run_cwd),
+        )
+        launch: SimulationLaunch | None = None
+        try:
+            with stack:
+                launch = self._launch_in_run_directory(build, replace(attempt, work=work), started)
+        except (ValueError, OSError) as exc:
+            if launch is None:
+                raise
+            # Removing the owned directory failed after the launch finished; do not lose it.
+            return SimulationLaunch(
+                _infrastructure_outcome(
+                    handle, attempt, build._build, "run_directory", str(exc), started
+                )
+            )
+        return launch
+
+    def _launch_in_run_directory(
+        self, build: SimulationBuildHandle, attempt: _Attempt, started: float
+    ) -> SimulationLaunch:
+        handle = build._target
+        policies = _artifact_policies(handle, attempt)
+        try:
+            with materialize_runtime_inputs(
+                build._prepared.build_root, Path(attempt.work.run_cwd), attempt.work.runtime_inputs
+            ):
+                executed = self._launch_attempt(handle, attempt, in_place=True)
+        except RuntimeInputError as exc:
+            return SimulationLaunch(
+                _infrastructure_outcome(
+                    handle, attempt, build._build, "runtime_inputs", str(exc), started
+                )
+            )
+        try:
+            outcome = self._executed_outcome(
+                handle, attempt, executed, build._build, policies, started
+            )
+        except ArtifactValidationError as exc:
+            outcome = _infrastructure_outcome(
+                handle, attempt, build._build, "adapter_protocol", str(exc), started
+            )
+        return SimulationLaunch(outcome, executed.process, executed.result)
+
+    def _launch_attempt(
+        self, handle: TargetHandle, attempt: _Attempt, *, in_place: bool = False
+    ) -> AdapterAttemptOutcome:
+        request = AdapterAttemptRequest(
+            _adapter_shell_command(attempt, in_place=in_place),
+            attempt.wrapper_timeout_s,
+            attempt.identity,
+            attempt.identity.result_path.parent,
+        )
+        return self._observed_adapter(handle, attempt, request)
+
+    def _executed_outcome(
+        self,
+        handle: TargetHandle,
+        attempt: _Attempt,
+        executed: AdapterAttemptOutcome,
+        build: BuildOutcome,
+        policies: tuple[TraceArtifactPolicy | None, CompatibilityArtifactPolicy],
+        started: float,
+    ) -> SimulationTargetOutcome:
+        """Normalize one finished launch process into Test Run verdicts."""
+        early = _adapter_failure_outcome(handle, attempt, executed, build, started)
+        if early is not None:
+            return early
+        adapter = None if build.design_failed else executed.result
+        try:
+            outcome = self._completed_group(
+                handle, attempt, executed.process, build, adapter, *policies, started
+            )
+        except SimulationArtifactPersistenceError as exc:
+            return _infrastructure_outcome(
+                handle, attempt, build, "artifact_persistence", str(exc), started
+            )
+        return _with_cleanup_diagnostic(outcome, executed)
+
+    def preview(self, handle: TargetHandle, selection: SimulationSelection) -> SimulationPreview:
         """Describe the same work grouping and adapter rendering without side effects."""
         inspection = TargetCatalog.build(handle.project_root).inspect(handle)
-        cocotb = launches_cocotb(inspection.flow_options)
-        run_groups = _selection_run_groups(handle, inspection, selection)
+        adapter, eda_tool = select_adapter_for_inspection(
+            inspection.eda_tool, inspection.flow_options, target=handle.selector
+        )
+        run_groups = _selection_run_groups(handle, inspection, selection, adapter)
         groups = tuple(_group_names(group) for group in run_groups)
         commands = tuple(
-            self._preview_group(handle, inspection, _group_names(runs), cocotb, runs)
+            self._preview_group(handle, inspection, _group_names(runs), adapter, eda_tool, runs)
             for runs in run_groups
         )
         inputs = getattr(inspection, "inputs", ())
@@ -860,16 +1208,13 @@ class SimulationExecution:
         *test_runs* are the concrete Test Runs the group launches; without
         them each Test is prepared as its default Variant at the Default Seed.
         """
-        with self.ordinary_group(handle, test_names, test_runs) as group:
+        with self.ordinary_group(handle, test_names, test_runs, planning=True) as group:
             disclosure = group.planning_disclosure()
             group.discard_prepared_generation()
         return disclosure
 
     def _select_generation_for_group(
-        self,
-        handle: TargetHandle,
-        attempt: _Attempt,
-        generation_before: Mapping[str, str],
+        self, handle: TargetHandle, attempt: _Attempt, generation_before: Mapping[str, str]
     ) -> _Attempt:
         """Resolve a post-hook cache decision without leaking candidate paths.
 
@@ -900,6 +1245,7 @@ class SimulationExecution:
             handle,
             attempt.test_names,
             prepared_override=(selected, TraceMode(attempt.work.trace_mode)),
+            adapter_override=attempt.adapter,
             test_runs=attempt.test_runs,
         )
         session.discard_candidate(candidate)
@@ -924,6 +1270,7 @@ class SimulationExecution:
         try:
             return execute_adapter_attempt(self._invoke, request)
         finally:
+            end_phase(handle.selector, "sim_run", tests=attempt.history_tests)
             observe_stage(
                 handle.selector,
                 "postprocessing",
@@ -934,25 +1281,25 @@ class SimulationExecution:
                 source_bytes=attempt.source_bytes,
             )
 
-    def _prepare_attempt(
+    def _resolve_custom_metrics(
+        self, handle: TargetHandle, override: tuple[CustomSimMetric, ...] | None
+    ) -> tuple[CustomSimMetric, ...]:
+        if override is not None:
+            return override
+        if self._options.custom_metrics is not None:
+            return self._options.custom_metrics
+        return load_custom_sim_metrics(handle.project_root)
+
+    def _attempt_work(
         self,
         handle: TargetHandle,
-        test_names: tuple[str, ...],
-        *,
-        prepared_override: tuple[PreparedSimulationBuild, TraceMode] | None = None,
-        test_runs: tuple[TestRun, ...] | None = None,
-    ) -> _Attempt:
-        """Prepare a fresh candidate, or rebind *prepared_override*'s retained image.
-
-        The override carries the candidate's resolved trace mode: a retained
-        image was built from the same trace recipe, so it must launch with it.
-        """
-        started = time.monotonic()
-        observe_stage(handle.selector, "preparing", tests=test_names)
-        prepared, trace_mode = prepared_override or self._prepare_build(handle)
-        adapter = "cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool
-        configured_run_cwd = _configured_run_cwd(handle.project_root)
-        identity = _adapter_identity(handle, prepared, test_names, adapter)
+        prepared: PreparedSimulationBuild,
+        identity: AdapterTransportIdentity,
+        trace_mode: TraceMode,
+        coverage: CoverageRunStep | None,
+        test_runs: tuple[TestRun, ...] | None,
+        adapter: SimulationAdapter,
+    ) -> PreparedSimulationWork:
         work = prepare_simulation_work(
             handle,
             prepared,
@@ -960,21 +1307,42 @@ class SimulationExecution:
             self._options,
             trace=self._options.trace,
             trace_mode=trace_mode.value,
-            configured_run_cwd=configured_run_cwd,
+            configured_run_cwd=_configured_run_cwd(handle.project_root),
+            plusargs_suffix=() if coverage is None else coverage.plusargs,
             test_runs=test_runs,
+            adapter=adapter,
         )
         _adapter_invocation(work)  # fail unsupported adapters before any build starts
-        log = prepare_attempt_log(
-            prepared.build_root, handle.selector, identity.attempt_token, handle.project_root
+        return work
+
+    def _prepare_attempt(
+        self,
+        handle: TargetHandle,
+        test_names: tuple[str, ...],
+        *,
+        prepared_override: tuple[PreparedSimulationBuild, TraceMode] | None = None,
+        adapter_override: SimulationAdapter | None = None,
+        test_runs: tuple[TestRun, ...] | None = None,
+        open_log: bool = True,
+        coverage: CoverageRunStep | None = None,
+        custom_metrics: tuple[CustomSimMetric, ...] | None = None,
+    ) -> _Attempt:
+        """Prepare a fresh candidate, or rebind *prepared_override*'s retained image.
+
+        The override carries the candidate's resolved trace mode: a retained
+        image was built from the same trace recipe, so it must launch with it.
+        Without *open_log* the generation's preparation log is left alone: the
+        launch opens its own under the item's evidence.
+        """
+        started = time.monotonic()
+        observe_stage(handle.selector, "preparing", tests=test_names)
+        prepared, trace_mode = prepared_override or self._prepare_build(handle)
+        adapter = adapter_override or _select_adapter(prepared)
+        identity = _adapter_identity(handle, prepared, test_names, adapter.kind)
+        work = self._attempt_work(
+            handle, prepared, identity, trace_mode, coverage, test_runs, adapter
         )
-        observe_stage(
-            handle.selector,
-            "preparing",
-            evidence_root=prepared.build_root,
-            attempt_token=identity.attempt_token,
-            log=log,
-            tests=test_names,
-        )
+        log = _open_preparation_log(handle, prepared, identity, test_names) if open_log else None
         return _Attempt(
             log=log,
             prepared=prepared,
@@ -983,43 +1351,48 @@ class SimulationExecution:
             adapter=adapter,
             trace_requested=self._options.trace,
             work=work,
-            wrapper_timeout_s=work.timeout_s
-            + (
-                work.trace_convert_timeout_s + TRACE_CLEANUP_MARGIN_S if self._options.trace else 0
-            ),
+            wrapper_timeout_s=_wrapper_timeout_s(work, self._options.trace, coverage),
             pre_sim_commands=tuple(resolve_pre_sim_commands(handle.project_root)),
             simulator_environment=tuple(simulation_target_environment(handle).items()),
             cycle_sentinels=tuple(resolve_cycle_sentinels(handle.project_root)),
-            workload_inputs=(),
             setup_s=time.monotonic() - started,
+            custom_metrics=self._resolve_custom_metrics(handle, custom_metrics),
             test_runs=test_runs,
-            history_tests=history_test_names(handle, prepared, work.test_runs),
+            history_tests=history_test_names(handle, prepared, work.test_runs, adapter),
             source_bytes=resolved_source_bytes(prepared.resolved),
+            project_paths=_observe_attempt_paths(handle, prepared),
+            coverage=coverage,
         )
 
-    def _prepare_build(self, handle: TargetHandle) -> tuple[PreparedSimulationBuild, TraceMode]:
+    def _prepare_build(
+        self,
+        handle: TargetHandle,
+        *,
+        build_root: Path | None = None,
+        lane_kind: LaneKind = "admitted",
+    ) -> tuple[PreparedSimulationBuild, TraceMode]:
+        """Prepare into *build_root*, else into a new generation of the leased slot."""
         announce_unit("configure", target=handle.selector)
-        variant = _build_variant(self._options.trace)
-        build_root = self._leased_session().new_generation()
-        overlay = _trace_overlay(handle) if self._options.trace else None
-        try:
-            prepared = prepare_simulation_build(
-                handle,
-                variant=variant,
-                build_root=build_root,
-                resolution_vlnv=overlay.vlnv if overlay is not None else None,
-                environment=simulation_target_environment(handle),
-            )
-            if overlay is not None and prepared.resolved.cocotb_module:
-                trace_overlay.validate_cocotb_trace_mode(
-                    handle.selector,
-                    overlay.mode,
-                )
-            mode = overlay.mode if overlay is not None else TraceMode.VCD_FIFO
-            return prepared, mode
-        finally:
-            if overlay is not None:
-                overlay.cleanup()
+        coverage = self._coverage
+        variant = coverage.slot if coverage is not None else _build_variant(self._options.trace)
+        build_root = build_root or self._leased_session().new_generation()
+        option_patch, mode = _build_patch(handle, coverage, trace=self._options.trace)
+        prepared = prepare_simulation_build(
+            handle,
+            variant=variant,
+            build_root=build_root,
+            option_patch=option_patch,
+            environment=simulation_target_environment(handle),
+            lane_kind=lane_kind,
+            setup_runner=measured_setup_runner(
+                self._invoke,
+                target=handle.selector,
+                timeout_s=setup_timeout_s(self._build_timeout_s()),
+            ),
+        )
+        if self._options.trace:
+            _select_adapter(prepared).validate_trace_mode(handle.selector, mode)
+        return prepared, mode
 
     def _completed_group(
         self,
@@ -1057,23 +1430,9 @@ class SimulationExecution:
             adapter = _with_trace_diagnosis(
                 adapter, _trace_candidates_clause(handle, attempt, trace_policy)
             )
-        tests = _test_outcomes(
-            handle,
-            attempt,
-            process,
-            build,
-            adapter,
-            output,
-            logs,
-            trace,
-        )
+        tests = _test_outcomes(handle, attempt, process, build, adapter, output, logs, trace)
         tests = _attach_group_telemetry(
-            tests,
-            attempt,
-            process,
-            build,
-            output,
-            time.monotonic() - processing_started,
+            tests, attempt, process, build, output, time.monotonic() - processing_started
         )
         artifacts = (*logs, *compatibility, *((trace,) if trace is not None else ()))
         return _group_outcome(
@@ -1092,19 +1451,18 @@ class SimulationExecution:
         handle: TargetHandle,
         inspection: Any,
         test_names: tuple[str, ...],
-        cocotb: bool,
+        adapter: SimulationAdapter,
+        eda_tool: str,
         test_runs: tuple[TestRun, ...] | None = None,
     ) -> tuple[str, ...]:
         root = handle.project_root
         announce_unit("configure", target=handle.selector)
         build_root = preview_generation_root(handle, _build_variant(self._options.trace))
-        setup = simulation_setup_command(
-            handle,
-            build_root=build_root,
-            inspection=inspection,
-        )
+        setup = simulation_setup_command(handle, build_root=build_root, inspection=inspection)
         rel = edam_layer.relpath_for_make(build_root, root)
-        work = _preview_work(self, handle, inspection, test_names, cocotb, rel, test_runs)
+        work = _preview_work(
+            self, handle, inspection, test_names, adapter, eda_tool, rel, test_runs
+        )
         steps = [
             *_preview_exports(handle, test_names, build_root, work.test_runs),
             shlex.join(setup),
@@ -1159,12 +1517,42 @@ def _build_variant(trace: bool) -> str:
     return "-".join(variants)
 
 
-def _trace_overlay(handle: TargetHandle) -> Any:
-    return trace_overlay.write_trace_overlay(handle)
+def _build_patch(
+    handle: TargetHandle, coverage: CoverageBuildVariant | None, *, trace: bool
+) -> tuple[fusesoc_registry.OptionPatch | None, TraceMode]:
+    """The launcher patch the build applies to the authored Target, and the trace mode."""
+    if coverage is not None:
+        patch = coverage_option_patch(
+            handle, instrumentation=coverage.instrumentation, trace=trace
+        )
+    elif trace:
+        patch = trace_patch.trace_option_patch(handle)
+    else:
+        return None, TraceMode.VCD_FIFO
+    return patch.option_patch, patch.mode
+
+
+def _select_adapter(prepared: PreparedSimulationBuild) -> SimulationAdapter:
+    """Resolve the adapter for *prepared*, mapping unsupported kinds to preparation errors."""
+    try:
+        return select_adapter_for_build(prepared)
+    except UnsupportedSimulationAdapterError as exc:
+        raise SimulationBuildPreparationError(str(exc)) from exc
+
+
+def _observe_attempt_paths(
+    handle: TargetHandle, prepared: PreparedSimulationBuild
+) -> source_paths.ProjectSourcePaths:
+    paths = source_paths.ProjectSourcePaths.for_target(handle, prepared.resolved)
+    observe_source_names(paths)
+    return paths
 
 
 def history_test_names(
-    handle: TargetHandle, prepared: PreparedSimulationBuild, runs: tuple[TestRun, ...]
+    handle: TargetHandle,
+    prepared: PreparedSimulationBuild,
+    runs: tuple[TestRun, ...],
+    adapter: SimulationAdapter,
 ) -> tuple[str, ...]:
     """Resource History Test names of *runs*: ``test`` or ``test+variant``, no seed.
 
@@ -1172,17 +1560,9 @@ def history_test_names(
     keys written before Variants were told apart still match.
     """
     plan = target_test_plan(
-        handle,
-        "cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool,
-        prepared.resolved.parameters,
+        handle, adapter.kind, prepared.resolved.parameters, eda_tool=prepared.eda_tool
     )
-    return tuple(
-        run.test
-        if _runs_default_variant(plan, run)
-        else f"{run.test}{VARIANT_SEPARATOR}{run.variant}"
-        for run in runs
-        if run.test is not None
-    )
+    return tuple(plan.history_test_name(run) for run in runs if run.test is not None)
 
 
 def _group_names(runs: tuple[TestRun, ...]) -> tuple[str, ...]:
@@ -1191,23 +1571,24 @@ def _group_names(runs: tuple[TestRun, ...]) -> tuple[str, ...]:
 
 
 def _selection_run_groups(
-    handle: TargetHandle, inspection: Any, selection: SimulationSelection
+    handle: TargetHandle,
+    inspection: Any,
+    selection: SimulationSelection,
+    adapter: SimulationAdapter,
 ) -> tuple[tuple[TestRun, ...], ...]:
     """Resolve *selection* to concrete Test Runs, grouped by simulator process."""
-    cocotb = launches_cocotb(inspection.flow_options)
     plan = target_test_plan(
-        handle,
-        simulation_adapter_kind(inspection.eda_tool, inspection.flow_options),
-        getattr(inspection, "parameters", {}),
+        handle, adapter.kind, getattr(inspection, "parameters", {}), eda_tool=inspection.eda_tool
     )
     if isinstance(selection, DefaultSelection):
-        return (group_test_runs(plan, (), None),)
+        runs = plan.default_runs() or group_test_runs(plan, (), None)
+        return batch_test_runs(runs, one_process_per_run=not adapter.batches_test_runs)
     if isinstance(selection, SelectedTestRuns):
-        return batch_test_runs(selection.runs, one_process_per_run=not cocotb)
+        return batch_test_runs(selection.runs, one_process_per_run=not adapter.batches_test_runs)
     if not isinstance(selection, NamedTests):
         raise TypeError(f"unsupported Simulation selection: {type(selection).__name__}")
     runs = group_test_runs(plan, selection.names, None)
-    return batch_test_runs(runs, one_process_per_run=not cocotb)
+    return batch_test_runs(runs, one_process_per_run=not adapter.batches_test_runs)
 
 
 def simulation_target_environment(handle: TargetHandle) -> dict[str, str]:
@@ -1236,7 +1617,11 @@ def _launch_environment(
 
 
 def target_test_plan(
-    handle: TargetHandle, adapter: str, parameters: Mapping[str, Any]
+    handle: TargetHandle,
+    adapter: str,
+    parameters: Mapping[str, Any],
+    *,
+    eda_tool: str | None = None,
 ) -> TargetTestPlan:
     """Build the Test Run plan of one resolved Target from its checkout."""
     return load_target_test_plan(
@@ -1245,13 +1630,12 @@ def target_test_plan(
         identity=handle.identity,
         adapter=adapter,
         target_plusargs=plusarg_parameter_names(parameters),
+        eda_tool=eda_tool,
     )
 
 
 def group_test_runs(
-    plan: TargetTestPlan,
-    test_names: tuple[str, ...],
-    test_runs: tuple[TestRun, ...] | None,
+    plan: TargetTestPlan, test_names: tuple[str, ...], test_runs: tuple[TestRun, ...] | None
 ) -> tuple[TestRun, ...]:
     """The Test Runs of one simulator process.
 
@@ -1274,45 +1658,25 @@ def simulation_plusargs(launch: TestRunLaunch, parameters: Mapping[str, Any]) ->
     A Target plusarg that ``select`` or the ``seed`` template also sets is
     dropped: the rendered argument is the one value the testbench must see.
     Nothing else replaces a Target plusarg. Raises :class:`TestVariantError`
-    when a Test Variant argument sets an option that the Target, ``select`` or
-    the seed owns: such a run would launch other inputs than it records.
+    when a Test Variant argument sets an option that the Target, ``select``,
+    the seed, or Booley owns: such a run would launch other inputs than it
+    records.
     """
     rendered = _parameter_plusargs(parameters)
     booley_keys = {option_key(argument) for argument in launch.booley_arguments}
-    owned = booley_keys | {option_key(f"+{name}") for name in plusarg_parameter_names(parameters)}
+    owned = (
+        booley_keys
+        | RESERVED_VARIANT_OPTIONS.keys()
+        | {option_key(f"+{name}") for name in plusarg_parameter_names(parameters)}
+    )
     for argument in launch.variant_arguments:
         if option_key(argument) in owned:
             raise TestVariantError(
                 f"Test Variant argument {argument!r} sets an option that the Target, "
-                "the select template or the seed already sets; the launch is refused"
+                "the select template, the seed, or Booley already sets; the launch is refused"
             )
     kept = [value for value in rendered if option_key(value) not in booley_keys]
     return kept + [adapter_argument(argument) for argument in launch.arguments]
-
-
-def _artifact_group(plan: TargetTestPlan, runs: tuple[TestRun, ...], cocotb: bool) -> str:
-    """Directory name of one process's evidence among its Target's.
-
-    An HDL process is named by its Test Run (``stress+soak@42``), or by the
-    Target for the unnamed invocation. A Cocotb batch of default Test Runs is
-    ``batch``. Any other batch is named by a digest of its Test Run names: a
-    request names each Test Run once and batches share none, so two batches
-    never share a directory, and the same batch always gets the same one.
-    """
-    first = runs[0]
-    if not cocotb:
-        return first.name if first.test is not None else ""
-    plain = first.seed == plan.default_seed and not first.env
-    if plain and all(_runs_default_variant(plan, run) for run in runs):
-        return "batch"
-    names = "\n".join(run.name for run in runs)
-    return "batch-" + hashlib.sha256(names.encode("utf-8")).hexdigest()[:12]
-
-
-def _runs_default_variant(plan: TargetTestPlan, run: TestRun) -> bool:
-    """Whether *run* is its Test's default Test Variant (or the Test declares none)."""
-    table = plan.variants_of(run.test) if run.test is not None else None
-    return run.variant is None if table is None else run.variant == table.default
 
 
 def _parameter_plusargs(parameters: Mapping[str, Any]) -> list[str]:
@@ -1334,8 +1698,100 @@ def _parameter_plusargs(parameters: Mapping[str, Any]) -> list[str]:
 
 
 def _configured_run_cwd(root: Path) -> Path:
-    """Freeze the configured source runtime directory for one attempt."""
-    return (root / resolve_run_cwd(root)).resolve()
+    """Freeze the configured source runtime directory for one attempt.
+
+    A templated value keeps its placeholders as ``<name>``: the attempt that
+    launches claims the filled directory. A relative literal value is placed inside
+    each attempt's Run View.
+    """
+    return (root / _unfilled_view_run_cwd(root)).resolve()
+
+
+def _unfilled_view_run_cwd(root: Path) -> str:
+    """The configured run directory with each placeholder shown as ``<name>``."""
+    shown = unfilled_run_cwd(own_run_cwd(root) or resolve_run_cwd(root))
+    view = run_view_cwd(root)
+    return f"{shown}/{view}" if view else shown
+
+
+def _private_run_view_fallback(root: Path) -> Path | None:
+    """Return the shared run directory when Run View symlinks fail; ``None`` otherwise."""
+    from booley.flows.sim.record.own_run_directory import (
+        probe_run_view_symlinks,
+        run_view_fallback_warning,
+    )
+
+    reason = probe_run_view_symlinks(root)
+    if reason is None:
+        return None
+    shared = configured_run_cwd(root) or "."
+    logger.warning("%s", run_view_fallback_warning(shared, reason))
+    return root / shared
+
+
+@contextmanager
+def private_run_directory(
+    handle: TargetHandle, work: PreparedSimulationWork, attempt_token: str
+) -> Iterator[Path]:
+    """Yield the directory a private launch runs in; claim and later remove a templated one.
+
+    ``{target}`` is filled as for a Simulation Record; ``{record}``, ``{test}`` and
+    ``{attempt}`` take *attempt_token*, which keeps each launch's directory its own.
+    """
+    root = handle.project_root
+    if selftest_overlay.bad_selftest_requested(os.environ):
+        yield root / work.run_cwd
+        return
+    own = own_run_cwd(root)
+    if own is not None:
+        fallback = _private_run_view_fallback(root)
+        if fallback is not None:
+            yield fallback
+            return
+    configured = own or resolve_run_cwd(root)
+    if not parse_run_cwd_template(configured):
+        yield root / work.run_cwd
+        return
+    # Imported here: ``booley.flows.sim.record`` imports this module.
+    from booley.flows.sim.record.run_directory import (
+        claimed_run_directory,
+        expand_run_directory,
+        target_run_key,
+    )
+
+    run = expand_run_directory(
+        configured,
+        project_root=root,
+        simulation_record_id=attempt_token,
+        target_key=target_run_key(handle.selector),
+        work_item_key=attempt_token,
+        attempt_key=attempt_token,
+    )
+    identity = {
+        "simulation_record_id": attempt_token,
+        "work_item_id": attempt_token,
+        "attempt_id": attempt_token,
+    }
+    with claimed_run_directory(run, identity=identity) as path:
+        if own is not None:
+            cwd = PurePosixPath(run_view_cwd(root) or ".")
+            _build_own_run_directory(handle, work, path, cwd)
+            yield path / cwd
+        else:
+            yield path
+
+
+def _build_own_run_directory(
+    handle: TargetHandle, work: PreparedSimulationWork, path: Path, cwd: PurePosixPath
+) -> None:
+    """Fill the claimed Run View of a private launch (#6424, #6413)."""
+    from booley.flows.sim.record.own_run_directory import OwnRunDirectoryError, own_run_directory
+
+    view = own_run_directory(path, handle.project_root, work.runtime_inputs, work.trace_files, cwd)
+    try:
+        view.build()
+    except OwnRunDirectoryError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _simulation_run_cwd(
@@ -1354,7 +1810,7 @@ def _simulation_run_cwd(
             .as_posix()
         )
     if configured_run_cwd is None:
-        return resolve_run_cwd(root)
+        return _unfilled_view_run_cwd(root)
     try:
         return configured_run_cwd.relative_to(root).as_posix() or "."
     except ValueError:
@@ -1363,30 +1819,31 @@ def _simulation_run_cwd(
 
 def _process_launch_fields(
     handle: TargetHandle,
-    adapter: str,
+    adapter: SimulationAdapter,
     parameters: Mapping[str, Any],
     test_names: tuple[str, ...],
     test_runs: tuple[TestRun, ...] | None,
     plusargs_suffix: tuple[str, ...] = (),
+    *,
+    eda_tool: str | None = None,
 ) -> dict[str, Any]:
     """The fields of one simulator process that its Test Runs decide.
 
     Run-time inputs only (ADR 0072): the plusargs, the Test Variant's
-    environment, the Cocotb seed, the Test Runs and their evidence directory.
-    Raises ``ValueError`` for a ``tests.toml`` declaration this Target cannot
-    apply.
+    environment, the adapter work seed, the Test Runs and their evidence
+    directory. Raises ``ValueError`` for a ``tests.toml`` declaration this
+    Target cannot apply.
     """
-    cocotb = adapter == "cocotb"
-    plan = target_test_plan(handle, adapter, parameters)
+    plan = target_test_plan(handle, adapter.kind, parameters, eda_tool=eda_tool)
     runs = group_test_runs(plan, test_names, test_runs)
     launch = plan.launch(runs)
     return {
-        "adapter": adapter,
+        "adapter": adapter.kind,
         "plusargs": (*simulation_plusargs(launch, parameters), *plusargs_suffix),
         "environment": launch.environment,
-        "cocotb_seed": launch.seed if cocotb else None,
+        "cocotb_seed": adapter.work_seed(launch.seed),
         "test_runs": runs,
-        "artifact_group": _artifact_group(plan, runs, cocotb),
+        "artifact_group": adapter.artifact_group(plan, runs),
         "tests": test_names,
     }
 
@@ -1416,6 +1873,7 @@ def prepare_simulation_work(
     configured_run_cwd: Path | None = None,
     plusargs_suffix: tuple[str, ...] = (),
     test_runs: tuple[TestRun, ...] | None = None,
+    adapter: SimulationAdapter | None = None,
 ) -> PreparedSimulationWork:
     """Shape one prepared build through the shared Simulation adapter contract.
 
@@ -1423,11 +1881,16 @@ def prepare_simulation_work(
     Tests; without them each Test runs its default Variant at the Default Seed.
     """
     root = handle.project_root
-    adapter = "cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool
-    parameters = prepared.resolved.parameters
+    resolved_adapter = adapter or _select_adapter(prepared)
     try:
         launch_fields = _process_launch_fields(
-            handle, adapter, parameters, identity.selected_tests, test_runs, plusargs_suffix
+            handle,
+            resolved_adapter,
+            prepared.resolved.parameters,
+            identity.selected_tests,
+            test_runs,
+            plusargs_suffix,
+            eda_tool=prepared.eda_tool,
         )
     except ValueError as exc:
         # A tests.toml declaration this Target cannot apply: nothing may launch.
@@ -1445,10 +1908,9 @@ def prepare_simulation_work(
         trace=trace,
         trace_mode=trace_mode,
         trace_scope=prepared.toplevel,
-        runtime_inputs=declared_runtime_inputs(prepared.resolved, root),
+        runtime_inputs=declared_runtime_inputs(prepared.resolved),
         top=prepared.toplevel,
         cocotb_module=prepared.resolved.cocotb_module or "",
-        result_verbosity=options.result_verbosity,
         adapter_result_path=str(identity.result_path),
         attempt_token=identity.attempt_token,
         target_identity=identity.target_identity,
@@ -1462,19 +1924,12 @@ def _preview_work(
     handle: TargetHandle,
     inspection: Any,
     test_names: tuple[str, ...],
-    cocotb: bool,
+    adapter: SimulationAdapter,
+    eda_tool: str,
     rel: str,
     test_runs: tuple[TestRun, ...] | None = None,
 ) -> PreparedSimulationWork:
     root = handle.project_root
-    try:
-        eda_tool = normalize_eda_tool(inspection.eda_tool)
-    except ValueError as exc:
-        raise ValueError(
-            f"Simulation Target {handle.selector!r} has no supported declared simulator; "
-            "declare either `flow: sim` with `flow_options.tool`, or legacy "
-            "`default_tool`"
-        ) from exc
     return PreparedSimulationWork(
         build_dir=rel,
         run_cwd=_simulation_run_cwd(root, root / rel),
@@ -1485,23 +1940,15 @@ def _preview_work(
         runtime_inputs=preview_runtime_inputs(getattr(inspection, "inputs", ())),
         top=inspection.toplevel,
         cocotb_module=str(inspection.flow_options.get("cocotb_module") or ""),
-        result_verbosity=execution._options.result_verbosity,
         **_process_launch_fields(
-            handle,
-            "cocotb" if cocotb else eda_tool,
-            inspection.parameters,
-            test_names,
-            test_runs,
+            handle, adapter, inspection.parameters, test_names, test_runs, eda_tool=eda_tool
         ),
         **_project_run_fields(root),
     )
 
 
 def _preview_exports(
-    handle: TargetHandle,
-    names: tuple[str, ...],
-    build_root: Path,
-    test_runs: tuple[TestRun, ...],
+    handle: TargetHandle, names: tuple[str, ...], build_root: Path, test_runs: tuple[TestRun, ...]
 ) -> list[str]:
     root = handle.project_root
     values = {
@@ -1509,7 +1956,7 @@ def _preview_exports(
         "BOOLEY_TARGET": handle.selector,
         "BOOLEY_TEST_NAMES": " ".join(names),
         "BOOLEY_PROJECT_ROOT": str(root),
-        "BOOLEY_RUN_CWD": str((root / resolve_run_cwd(root)).resolve()),
+        "BOOLEY_RUN_CWD": str(_configured_run_cwd(root)),
         "BOOLEY_BUILD_ROOT": str(build_root),
     }
     if len(names) == 1:
@@ -1519,11 +1966,11 @@ def _preview_exports(
 
 
 def _artifact_policies(
-    handle: TargetHandle,
-    attempt: _Attempt,
+    handle: TargetHandle, attempt: _Attempt
 ) -> tuple[TraceArtifactPolicy | None, CompatibilityArtifactPolicy]:
     trace = _trace_artifact_policy(handle, attempt) if attempt.trace_requested else None
-    compatibility = CompatibilityArtifactPolicy.capture(Path(attempt.work.build_dir))
+    watched = attempt.adapter.compatibility_artifact_root(attempt.work)
+    compatibility = CompatibilityArtifactPolicy.capture(watched)
     return trace, compatibility
 
 
@@ -1578,7 +2025,7 @@ def _infrastructure_outcome(
             kind,
             build.reason,
             missing_executable=find_missing_executable(build.output) or "",
-            detail=build_failure_report(build),
+            detail=build_failure_report(build, attempt.project_paths),
         )
     else:
         failure = SimulationInfrastructureFailure(kind, detail, detail=detail)
@@ -1619,6 +2066,20 @@ def _adapter_invocation(work: PreparedSimulationWork) -> tuple[str, ...]:
         return tuple(prepare_adapter_invocation(work))
     except UnsupportedSimulationAdapterError as exc:
         raise SimulationBuildPreparationError(str(exc)) from exc
+
+
+def _published_pass(outcome: SimulationTargetOutcome) -> bool:
+    """Whether the Simulation Record publishes every Test Run of *outcome* as passed.
+
+    Not ``outcome.passed``: that also needs the adapter aggregate to pass, which
+    a cocotb batch can miss after every test passed (a disk budget tripped at the
+    end), while the Test Runs are still published as passed.
+    """
+    return (
+        outcome.infrastructure_failure is None
+        and bool(outcome.tests)
+        and all(test.passed for test in outcome.tests)
+    )
 
 
 def _group_outcome(
@@ -1664,9 +2125,7 @@ def _group_infrastructure_failure(
     if aborted is None:
         return None
     return SimulationInfrastructureFailure(
-        aborted.termination,
-        aborted.reason,
-        detail=aborted.reason,
+        aborted.termination, aborted.reason, detail=aborted.reason
     )
 
 
@@ -1679,8 +2138,7 @@ def _group_verdict(failure, passed: bool, inconclusive: bool):
 
 
 def _target_phase_timings(
-    tests: tuple[SimulationTestOutcome, ...],
-    elapsed_s: float,
+    tests: tuple[SimulationTestOutcome, ...], elapsed_s: float
 ) -> dict[str, float]:
     phases: dict[str, float] = {}
     for test in tests:
@@ -1689,6 +2147,31 @@ def _target_phase_timings(
     phases["unattributed"] = max(0.0, elapsed_s - sum(phases.values()))
     phases["execution_total"] = elapsed_s
     return {name: round(duration, 3) for name, duration in phases.items()}
+
+
+def _resolve_test_verdict(
+    item: Any, adapter: AdapterResult | None, process: SubprocessResult
+) -> SimulationVerdict:
+    if item:
+        return item.verdict
+    # A completed result with a trace incident and no per-test row is the
+    # pending partial of an unnamed invocation killed mid-conversion: keep
+    # the simulation verdict, never timeout or crash.
+    sim_finished = (
+        adapter is not None
+        and adapter.termination == "completed"
+        and adapter.trace is not None
+        and adapter.trace.status == "incident"
+    )
+    if sim_finished:
+        return _adapter_verdict(adapter)
+    # A native adapter that times out writes no per-test entry; its termination
+    # (not the wrapper exit status) decides the timeout verdict then.
+    if process.timed_out or (adapter is not None and adapter.termination == "timeout"):
+        return "timeout"
+    if process.returncode < 0:
+        return "crash"
+    return _adapter_verdict(adapter)
 
 
 def _test_outcomes(
@@ -1706,64 +2189,49 @@ def _test_outcomes(
         return (_build_failure_test(handle, attempt, process, build, _run_log_for(logs, name)),)
     names = _outcome_names(handle, attempt, adapter)
     by_name = {test.name: test for test in adapter.test_results} if adapter else {}
-    # A native adapter that times out writes no per-test entry; its termination
-    # (not the wrapper exit status) decides the timeout verdict then.
+    custom_sentinels = tuple(
+        spec.sentinel for spec in attempt.custom_metrics if spec.sentinel is not None
+    )
     results = []
     for index, name in enumerate(names):
         item = by_name.get(name)
-        # A completed result with a trace incident and no per-test row is the
-        # pending partial of an unnamed invocation killed mid-conversion: keep
-        # the simulation verdict, never timeout or crash.
-        sim_finished = (
-            adapter is not None
-            and adapter.termination == "completed"
-            and adapter.trace is not None
-            and adapter.trace.status == "incident"
+        verdict = _resolve_test_verdict(item, adapter, process)
+        cycle = cycle_observation(
+            output, name, attempt.cycle_sentinels, ignored_sentinels=custom_sentinels
         )
-        verdict = (
-            item.verdict
-            if item
-            else _adapter_verdict(adapter)
-            if sim_finished
-            else "timeout"
-            if process.timed_out or (adapter is not None and adapter.termination == "timeout")
-            else "crash"
-            if process.returncode < 0
-            else _adapter_verdict(adapter)
+        custom = extract_custom_metrics(
+            output, name, attempt.custom_metrics, cycle_sentinels=attempt.cycle_sentinels
         )
-        cycle_status, cycles = _cycle_observation(output, name, attempt.cycle_sentinels)
         results.append(
-            _test_outcome(
-                handle,
-                attempt,
-                process,
-                build,
-                adapter,
-                item,
-                name,
-                verdict,
-                cycle_status,
-                cycles,
-                _run_log_for(logs, name),
-                trace if index == 0 else None,
-                adapter.sva_errors if adapter is not None and index == 0 else 0,
+            replace(
+                _test_outcome(
+                    attempt,
+                    process,
+                    build,
+                    adapter,
+                    item,
+                    name,
+                    verdict,
+                    cycle,
+                    _run_log_for(logs, name),
+                    trace if index == 0 else None,
+                    adapter.sva_errors if adapter is not None and index == 0 else 0,
+                ),
+                custom_metrics=custom,
             )
         )
     return tuple(results)
 
 
 def _outcome_names(
-    handle: TargetHandle,
-    attempt: _Attempt,
-    adapter: AdapterResult | None,
+    handle: TargetHandle, attempt: _Attempt, adapter: AdapterResult | None
 ) -> tuple[str, ...]:
     if adapter and adapter.test_results:
         return tuple(test.name for test in adapter.test_results)
-    fallback = "" if attempt.adapter == "cocotb" else handle.selector
-    return attempt.test_names or (fallback,)
+    return attempt.test_names or (attempt.adapter.fallback_test_name(handle.selector),)
 
 
-def _adapter_verdict(adapter: AdapterResult | None) -> str:
+def _adapter_verdict(adapter: AdapterResult | None) -> SimulationVerdict:
     if adapter is None:
         return "fail"
     if adapter.passed:
@@ -1772,16 +2240,14 @@ def _adapter_verdict(adapter: AdapterResult | None) -> str:
 
 
 def _test_outcome(
-    handle: TargetHandle,
     attempt: _Attempt,
     process: SubprocessResult,
     build: BuildOutcome,
     adapter: AdapterResult | None,
     item: Any,
     name: str,
-    verdict: str,
-    cycle_status: str,
-    cycles: int | None,
+    verdict: SimulationVerdict,
+    cycle: tuple[str, int | None],
     log: SimulationArtifactEvidence | None,
     trace: SimulationArtifactEvidence | None,
     sva_errors: int,
@@ -1807,21 +2273,20 @@ def _test_outcome(
         verdict=verdict,
         passed=passed,
         elapsed_s=item.elapsed_s if item and item.elapsed_s else process.duration_s,
-        cycles=cycles,
-        cycle_status=cycle_status,
+        cycles=cycle[1],
+        cycle_status=cycle[0],
         inconclusive=inconclusive,
         termination=termination,
         failure_kind=failure_kind,
         simulator_returncode=simulator_returncode,
         reason=reason,
         sva_errors=sva_errors,
-        error_tail="" if passed else reason or _output_tail(process, build.design_failed),
+        error_tail="" if passed else reason or _output_tail(attempt, process, build.design_failed),
         timed_out=verdict == "timeout",
         crashed=verdict == "crash",
         build=build,
         artifacts=tuple(item for item in (log, trace) if item is not None),
         run_log_path=log.path if log is not None else "",
-        workload_snapshot=_workload_snapshot(handle, attempt, name),
     )
 
 
@@ -1855,6 +2320,7 @@ def _test_reason(
     trace,
     failure_kind=None,
 ) -> str:
+    detail = attempt.project_paths.project_text(detail or "")
     if (
         termination != "completed"
         and detail
@@ -1893,44 +2359,16 @@ def _build_failure_test(
         verdict="elab_error",
         passed=False,
         elapsed_s=process.duration_s,
-        error_tail=_output_tail(process, True),
+        error_tail=_output_tail(attempt, process, True),
         elab_failed=True,
         build=build,
         artifacts=(log,) if log is not None else (),
         run_log_path=log.path if log is not None else "",
-        workload_snapshot=_workload_snapshot(handle, attempt, name),
-    )
-
-
-def _with_workload_inputs(handle: TargetHandle, attempt: _Attempt) -> _Attempt:
-    inputs = capture_workload_inputs(handle.project_root, attempt.prepared.resolved)
-    return replace(attempt, workload_inputs=inputs)
-
-
-def _workload_snapshot(
-    handle: TargetHandle,
-    attempt: _Attempt,
-    name: str,
-) -> Mapping[str, Any]:
-    controls = {
-        "cycle_sentinels": list(attempt.cycle_sentinels),
-        "pre_run_commands": list(attempt.pre_sim_commands),
-        "run_cwd": attempt.work.run_cwd,
-        "environment": dict(_launch_environment(attempt.simulator_environment, attempt.work)),
-    }
-    return build_workload_snapshot(
-        handle.project_root,
-        handle.selector,
-        name,
-        attempt.prepared.resolved,
-        controls=controls,
-        inputs=attempt.workload_inputs,
     )
 
 
 def _run_log_for(
-    artifacts: tuple[SimulationArtifactEvidence, ...],
-    name: str,
+    artifacts: tuple[SimulationArtifactEvidence, ...], name: str
 ) -> SimulationArtifactEvidence | None:
     return next(
         (item for item in artifacts if item.kind == "live_run_log" and name in item.test_names),
@@ -1939,6 +2377,9 @@ def _run_log_for(
 
 
 def _persist_run_logs(attempt: _Attempt, output: str) -> tuple[SimulationArtifactEvidence, ...]:
+    """Keep the final run log of a plain launch; a coverage Test Run keeps none."""
+    if attempt.coverage is not None:
+        return ()
     build_root = attempt.prepared.build_root
     try:
         live_path = write_run_log(build_root, output)
@@ -1952,9 +2393,7 @@ def _persist_run_logs(attempt: _Attempt, output: str) -> tuple[SimulationArtifac
 
 
 def _trace_artifact(
-    attempt: _Attempt,
-    adapter: AdapterResult | None,
-    trace_policy: TraceArtifactPolicy | None,
+    attempt: _Attempt, adapter: AdapterResult | None, trace_policy: TraceArtifactPolicy | None
 ) -> SimulationArtifactEvidence | None:
     trace = adapter.trace if adapter is not None else None
     if trace_policy is None or trace is None or trace.status != "ok":
@@ -1971,12 +2410,12 @@ def _trace_artifact(
         trace.top_scope,
         trace.signal_count,
         trace.total_ticks,
+        trace.warnings,
     )
 
 
 def _compatibility_artifacts(
-    attempt: _Attempt,
-    policy: CompatibilityArtifactPolicy,
+    attempt: _Attempt, policy: CompatibilityArtifactPolicy
 ) -> tuple[SimulationArtifactEvidence, ...]:
     return tuple(
         SimulationArtifactEvidence(kind, str(item.path), item.size, attempt.test_names)
@@ -1984,17 +2423,12 @@ def _compatibility_artifacts(
     )
 
 
-def _trace_artifact_policy(
-    handle: TargetHandle,
-    attempt: _Attempt,
-) -> TraceArtifactPolicy:
+def _trace_artifact_policy(handle: TargetHandle, attempt: _Attempt) -> TraceArtifactPolicy:
     run_cwd = Path(attempt.work.run_cwd)
     if not run_cwd.is_absolute():
         run_cwd = handle.project_root / run_cwd
     return TraceArtifactPolicy.capture(
-        run_cwd=run_cwd,
-        build_root=attempt.prepared.build_root,
-        patterns=attempt.work.trace_files,
+        run_cwd=run_cwd, build_root=attempt.prepared.build_root, patterns=attempt.work.trace_files
     )
 
 
@@ -2020,9 +2454,7 @@ def _is_artifact_failure(adapter: AdapterResult | None) -> TypeGuard[AdapterResu
 
 
 def _trace_candidates_clause(
-    handle: TargetHandle,
-    attempt: _Attempt,
-    trace_policy: TraceArtifactPolicy,
+    handle: TargetHandle, attempt: _Attempt, trace_policy: TraceArtifactPolicy
 ) -> str:
     """Name waveform files this attempt wrote that no trace setting declared.
 
@@ -2031,15 +2463,11 @@ def _trace_candidates_clause(
     root = handle.project_root
     work_dir = Path(attempt.work.work_dir or attempt.work.build_dir)
     work_dir = (work_dir if work_dir.is_absolute() else root / work_dir).resolve()
-    owned = {work_dir / "trace.fst", work_dir / "trace.vcd"}
-    if attempt.work.adapter in {"icarus", "cocotb"}:
-        owned.add(trace_policy.run_cwd / BOOLEY_DUMP_VCD_NAME)
-    ignored = {(in_checkout_booley_dir(root) / ".runtime").resolve()}
-    ignored.add((resolve_checkout_booley_dir(root) / ".runtime").resolve())
+    owned = attempt.adapter.owned_trace_paths(work_dir, trace_policy.run_cwd)
+    ignored = {(root / BOOLEY_DIR_NAME / ".runtime").resolve()}
+    ignored.add(BooleyPaths.for_checkout(root).checkout_runtime_dir.resolve())
     listed, omitted = trace_policy.fresh_candidates(
-        owned=frozenset(owned),
-        ignored_dirs=tuple(sorted(ignored)),
-        limit=_MAX_TRACE_CANDIDATES,
+        owned=owned, ignored_dirs=tuple(sorted(ignored)), limit=_MAX_TRACE_CANDIDATES
     )
     if not listed:
         return ""
@@ -2070,10 +2498,12 @@ def _with_trace_diagnosis(adapter: AdapterResult, clause: str) -> AdapterResult:
     return replace(adapter, detail=adapter.detail + clause, test_results=tests)
 
 
-def _cycle_observation(
+def cycle_observation(
     output: str,
     name: str,
     configured_sentinels: tuple[str, ...],
+    *,
+    ignored_sentinels: Sequence[str] = (),
 ) -> tuple[str, int | None]:
     """Classify the Cycle Count records of *output* for test *name*.
 
@@ -2086,7 +2516,7 @@ def _cycle_observation(
     # A line matches the longest sentinel it contains, so a sentinel that is a
     # prefix of another cannot swallow its longer sibling.
     sentinels = sorted(configured_sentinels or (_DEFAULT_CYCLE_SENTINEL,), key=len, reverse=True)
-    records = _cycle_records(output, sentinels)
+    records = _cycle_records(output, sentinels, ignored_sentinels)
     named = [parts for parts in records if len(parts) >= 2 and " ".join(parts[:-1]) == name]
     legacy = [parts[0] for parts in records if len(parts) == 1]
     if len(named) == 1:
@@ -2107,12 +2537,17 @@ def _counted(status: str, count: str) -> tuple[str, int | None]:
     return status, int(count)
 
 
-def _cycle_records(output: str, sentinels: Sequence[str]) -> list[list[str]]:
+def _cycle_records(
+    output: str, sentinels: Sequence[str], ignored_sentinels: Sequence[str] = ()
+) -> list[list[str]]:
+    candidates: list[tuple[str, bool]] = [(value, True) for value in sentinels]
+    candidates.extend((value, False) for value in ignored_sentinels if value)
+    candidates.sort(key=lambda item: len(item[0]), reverse=True)
     records: list[list[str]] = []
     for line in output.splitlines():
-        sentinel = next((value for value in sentinels if value in line), None)
-        if sentinel is not None:
-            records.append(line.split(sentinel, 1)[1].strip().split())
+        matched = next(((value, keep) for value, keep in candidates if value in line), None)
+        if matched is not None and matched[1]:
+            records.append(line.split(matched[0], 1)[1].strip().split())
     return records
 
 
@@ -2146,10 +2581,10 @@ def _attach_group_telemetry(
     return (first, *tests[1:])
 
 
-def _output_tail(process: SubprocessResult, build_failed: bool) -> str:
+def _output_tail(attempt: _Attempt, process: SubprocessResult, build_failed: bool) -> str:
     combined = process.stdout + ("\n" + process.stderr if process.stderr else "")
     source = combined if build_failed or not process.stdout.strip() else process.stdout
-    return "\n".join(source.strip().splitlines()[-50:])
+    return attempt.project_paths.project_text("\n".join(source.strip().splitlines()[-50:]))
 
 
 __all__ = ["PreparedOrdinaryGroup", "SimulationExecution"]

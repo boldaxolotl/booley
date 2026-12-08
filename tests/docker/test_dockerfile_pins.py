@@ -52,7 +52,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.runtime import dockerfile_syntax
+from booley.dev_support import dockerfile_syntax
 
 _DOCKER_DIR = Path("src/booley/data/docker")
 
@@ -63,7 +63,6 @@ _SYMBOLIC_PARENTS = frozenset(
         "booley-standard-substrate",
         "booley-substrate",
         "booley-project-parent",
-        "booley-layout-parent",
     }
 )
 
@@ -88,15 +87,11 @@ _MANUAL_PINS: dict[str, tuple[str, frozenset[str], frozenset[str]]] = {
             }
         ),
         frozenset({"docker.io/openroad/ubuntu26.04", "docker.io/openroad/ubuntu26.04-dev"}),
-    ),
+    )
 }
 
 # Build inputs with a default that name no upstream dependency.
-_NOT_PINS = {
-    ("Dockerfile.project-data-layout", "BOOLEY_LAYOUT_USER"): (
-        "build input: src/booley/harness/image_lifecycle.py always passes it as a build argument"
-    ),
-}
+_NOT_PINS: dict[tuple[str, str], str] = {}
 
 
 def _is_real_default(default: str | None) -> bool:
@@ -166,6 +161,8 @@ def test_sandbox_dockerfile_pins_are_annotated_or_allowlisted() -> None:
     problems = [problem for name, text in contents.items() for problem in pin_problems(name, text)]
 
     assert not problems, "\n".join(problems)
+    # Renovate's config defines no Open VSX datasource: a pin naming it would never update.
+    assert [name for name, text in contents.items() if "datasource=custom.openvsx" in text] == []
 
     # Stale exemptions: every exempt name still has a default in its own
     # Dockerfile, and every allowlisted image still appears in a FROM there.
@@ -205,14 +202,8 @@ _FIXTURES = {
         "# renovate: datasource=github-tags\nARG TOOL_VERSION=1.2.3\n",
         "ARG TOOL_VERSION malformed '# renovate:' annotation",
     ),
-    "exemption-in-other-file": (
-        "ARG OPENROAD_VERSION=1\n",
-        "ARG OPENROAD_VERSION has no",
-    ),
-    "arg-on-first-line": (
-        "ARG TOOL_VERSION=1.2.3\n",
-        "1: ARG TOOL_VERSION has no",
-    ),
+    "exemption-in-other-file": ("ARG OPENROAD_VERSION=1\n", "ARG OPENROAD_VERSION has no"),
+    "arg-on-first-line": ("ARG TOOL_VERSION=1.2.3\n", "1: ARG TOOL_VERSION has no"),
 }
 
 

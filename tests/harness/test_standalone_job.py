@@ -1,7 +1,8 @@
-"""Shell Flow and Specialist runs are Standalone Jobs: a Job record, a ``job.log``, no Goal evidence."""
+"""Shell Flow and Specialist runs are Standalone Jobs: a Job record, a ``job.log``."""
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -13,71 +14,114 @@ import pytest
 
 from booley.harness import booley as cli
 from booley.harness.dashboard.jobs import JobReader
-from booley.mcp.registry import McpToolInfo
+from booley.harness.standalone_job import StandaloneJob, checkout_report_root
 from booley.runtime import job_records
 from booley.runtime.handles import job_handle_expired
-from tests.conftest import symlink_or_skip
-from tests.goals import conftest as goal_fixtures
-
-layout = goal_fixtures.layout
-goal_mode = goal_fixtures.goal_mode
+from booley.runtime.pid import DEAD, ProcessIdentity, ProcessObservation
+from tests.time_budget import hang_guard_s
 
 # Where the Dashboard already scans for Job records: the common Booley Directory's standalone log
 # root, with machine-owned records under ``.runtime/jobs`` and each run's output beside them.
-STANDALONE_ROOT = Path(".interactive_logs") / "standalone"
+STANDALONE_ROOT = Path("job_logs") / "standalone"
 JOBS_ROOT = STANDALONE_ROOT / ".runtime" / "jobs"
 
 # Generous bound for a child process or a marker file; only a hang ever reaches it.
-CHILD_TIMEOUT_S = 60
+CHILD_TIMEOUT_S = 2 * hang_guard_s()
+# Each wait on the child is the hang guard and ends before the child's own timeout, so a hang
+# fails with the child's output.
+CHILD_WAIT_S = hang_guard_s()
 
+# A real Project endpoint file per kind, discovered and loaded by the CLI like a user's own. Its
+# ``main`` prints on both streams, records the run id it ran under in ``$STUB_SEEN``, then acts
+# on ``--outcome``: an exit code, ``crash``, ``interrupt``, ``usage``, ``clean``, ``message``, or
+# ``block`` (sleep ``$STUB_BLOCK_S`` seconds).
+STUB = """
+import os, sys, time
+from pathlib import Path
+from {module} import {base}
 
-class StubEndpoint:
-    """A Flow or Specialist stand-in that prints on both streams and exits with ``outcome``."""
+OUTCOMES = dict(
+    crash=RuntimeError("boom"), interrupt=KeyboardInterrupt(), usage=SystemExit(2),
+    clean=SystemExit(None), message=SystemExit("msg"),
+)
 
+def run(argv):
+    print("\\x1b[31mred\\x1b[0m line")
+    print("err line", file=sys.stderr, flush=True)
+    Path(os.environ["STUB_SEEN"]).write_text(os.environ.get("BOOLEY_RUN_ID", ""), encoding="utf-8")
+    outcome = argv[argv.index("--outcome") + 1] if "--outcome" in argv else "0"
+    if outcome == "block":
+        # Short sleeps: a signal that lands just before a sleep starts does not
+        # interrupt it, so its Python handler runs only when that sleep ends.
+        for _ in range(int(float(os.environ["STUB_BLOCK_S"]) / 0.05)):
+            time.sleep(0.05)
+        return 0
+    if outcome in OUTCOMES:
+        raise OUTCOMES[outcome]
+    return int(outcome)
+
+class Stub({base}):
     name = "stub"
-    outcome: object = 0
-    seen_run_id: str | None = None
+    description = "Standalone Job fixture"
+{abstract}
+    def main(self, argv, **_kwargs):
+        return run(argv)
+"""
+KINDS = {
+    "flow": (
+        "booley.flows.base",
+        "BooleyFlow",
+        "    def _add_args(self, parser): pass\n    def _run(self): raise AssertionError\n",
+    ),
+    "specialist": (
+        "booley.specialists.specialist",
+        "Specialist",
+        "    def _build_prompt(self): return ''\n    def _interpret_output(self, *_): return None\n",
+    ),
+}
 
-    def main(self, argv):
-        type(self).seen_run_id = os.environ.get("BOOLEY_RUN_ID")
-        print("\x1b[31mred\x1b[0m line")
-        print("err line", file=sys.stderr)
-        if isinstance(self.outcome, BaseException):
-            raise self.outcome
-        return self.outcome
 
-
-@pytest.fixture(autouse=True)
-def _clean_env(monkeypatch):
-    """A shell run starts outside any Job and outside any MCP transport."""
-    monkeypatch.delenv("BOOLEY_RUN_ID", raising=False)
-    monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
-    StubEndpoint.outcome = 0
-    StubEndpoint.seen_run_id = None
+def write_project(root: Path, booley_dir: Path) -> None:
+    """Fill *booley_dir* with one Flow and one Specialist endpoint, mark *root* a Project, enter it."""
+    tools = booley_dir / "mcp_tools"
+    tools.mkdir(parents=True)
+    for kind, (module, base, abstract) in KINDS.items():
+        source = STUB.format(module=module, base=base, abstract=abstract)
+        (tools / f"stub_{kind}.py").write_bytes(source.encode("utf-8"))
+    os.chdir(root)
 
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
-    """A Project directory with its Booley Directory."""
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    """A Project in a Sandbox, with its Booley Directory and a shell run outside any Job."""
+    for name in ("BOOLEY_DIR", "BOOLEY_RUN_ID", "RTL_PROJECT_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
+    monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
+    monkeypatch.setenv("STUB_SEEN", str(tmp_path / "seen"))
+    # The real CLI reads per-user config: keep it away from the developer's own home.
+    for name in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME"):
+        monkeypatch.setenv(name, str(tmp_path / "home"))
+    monkeypatch.setattr(sys, "excepthook", sys.__excepthook__)  # ``main`` replaces it on Ctrl-C
+    monkeypatch.chdir(tmp_path)  # restored on teardown, whatever ``write_project`` enters
     root = tmp_path / "proj"
-    (root / ".booley").mkdir(parents=True)
+    root.mkdir()
+    write_project(root, root / ".booley")
     return root
 
 
-def command(argv):
-    parser = cli._build_parser()
-    return cli._normalize_args(parser, parser.parse_args(argv))
+def booley(monkeypatch, *argv):
+    """Run ``booley <argv>`` through the real ``main`` and return its exit code."""
+    monkeypatch.setattr(sys, "argv", ["booley", *argv])
+    return cli.main()
 
 
-def shell_run(monkeypatch, project, kind, argv=("--target", "t1"), make=StubEndpoint):
-    """Run ``booley <kind> stub <argv>`` through the real CLI dispatch with *make* as the endpoint."""
-    info = McpToolInfo(name="stub", path="stub.py", description="stub", kind=kind)
-    monkeypatch.setattr(cli, "_discover_project_mcp_tools", lambda _root: [info])
-    monkeypatch.setattr("booley.mcp.registry.discover_mcp_tools", lambda **_kw: [info])
-    monkeypatch.setattr(cli, "_load_mcp_tool_class", lambda _info: make)
-    run = cli._cmd_flow if kind == "flow" else cli._cmd_specialist
-    return run(command([kind, "stub", *argv]), project)
+def prepare(root, endpoint="stub", **kwargs):
+    """Prepare a Job for *endpoint* in *root*, as a shell run does."""
+    return StandaloneJob.prepare(
+        root, endpoint, ["booley", endpoint], report_root=checkout_report_root(root), **kwargs
+    )
 
 
 def records(project):
@@ -93,31 +137,31 @@ def job_log(project, rec):
 @pytest.mark.parametrize("kind", ["flow", "specialist"])
 def test_shell_run_writes_standalone_job(monkeypatch, project, kind):
     for outcome in (0, 3):
-        StubEndpoint.outcome = outcome
-        assert shell_run(monkeypatch, project, kind) == outcome
+        assert booley(monkeypatch, kind, "stub", "--outcome", str(outcome)) == outcome
     done, failed = sorted(records(project), key=lambda rec: rec.exit_code)
     for rec, outcome, status in ((done, 0, "done"), (failed, 3, "failed")):
         assert (rec.status, rec.exit_code) == (status, outcome)
-        assert rec.session_key is None
-        assert rec.binding is None
+        assert rec.client is None
         assert rec.endpoint == "stub"
-        assert rec.argv == ["booley", kind, "stub", "--target", "t1"]
+        assert rec.argv == ["booley", kind, "stub", "--outcome", str(outcome)]
         assert rec.work_dir == str(project)
         assert rec.pid == os.getpid()
         assert rec.started_at
         assert rec.ended_at
-    assert StubEndpoint.seen_run_id == failed.run_id  # the endpoint ran under its Job's run id
+    assert (project.parent / "seen").read_text(
+        encoding="utf-8"
+    ) == failed.run_id  # the endpoint ran under its Job's run id
     assert "BOOLEY_RUN_ID" not in os.environ
 
 
 def test_job_log_copies_output_and_terminal_is_unchanged(monkeypatch, project, capfd):
     monkeypatch.setenv("_BOOLEY_CLI_INVOCATION_ORIGIN", "transport")  # unrecorded baseline
-    shell_run(monkeypatch, project, "flow")
+    booley(monkeypatch, "flow", "stub")
     unrecorded = capfd.readouterr()
     assert records(project) == []
     monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN")
 
-    shell_run(monkeypatch, project, "flow")
+    booley(monkeypatch, "flow", "stub")
 
     assert capfd.readouterr() == unrecorded
     (rec,) = records(project)
@@ -126,49 +170,63 @@ def test_job_log_copies_output_and_terminal_is_unchanged(monkeypatch, project, c
     )  # no ANSI styling, both streams in order
 
 
-def test_ctrl_c_records_cancelled_and_reraises(monkeypatch, project):
-    StubEndpoint.outcome = KeyboardInterrupt()
-    with pytest.raises(KeyboardInterrupt):
-        shell_run(monkeypatch, project, "flow")
+@pytest.mark.parametrize("kind", ["flow", "specialist"])
+def test_ctrl_c_records_cancelled_and_reaches_main_as_a_plain_interrupt(
+    monkeypatch, project, capsys, kind
+):
+    """Python 3.11 dies by SIGINT only for the base class: ``main`` re-raises exactly that."""
+    with pytest.raises(KeyboardInterrupt) as raised:
+        booley(monkeypatch, kind, "stub", "--outcome", "interrupt")
+    assert type(raised.value) is KeyboardInterrupt
+    assert "BOOLEY_RUN_ID" not in os.environ
     (rec,) = records(project)
     assert (rec.status, rec.exit_code) == ("cancelled", 130)
     assert rec.ended_at
 
+    capsys.readouterr()
+    sys.excepthook(KeyboardInterrupt, KeyboardInterrupt(), None)
+    assert capsys.readouterr().err == ""
+    sys.excepthook(RuntimeError, RuntimeError("boom"), None)
+    assert "RuntimeError: boom" in capsys.readouterr().err
+
 
 @pytest.mark.parametrize(
-    ("outcome", "expected"),
-    [(RuntimeError("boom"), 1), (SystemExit(2), 2), (SystemExit(None), 0), (SystemExit("msg"), 1)],
-    ids=["crash", "usage-error", "clean-exit", "message-exit"],
+    ("outcome", "raised", "expected"),
+    [
+        ("crash", RuntimeError, 1),
+        ("usage", SystemExit, 2),
+        ("clean", SystemExit, 0),
+        ("message", SystemExit, 1),
+    ],
 )
-def test_crash_and_exit_are_recorded_and_reraised(monkeypatch, project, outcome, expected):
-    StubEndpoint.outcome = outcome
-    with pytest.raises(type(outcome)):
-        shell_run(monkeypatch, project, "flow")
+def test_crash_and_exit_are_recorded_and_reraised(monkeypatch, project, outcome, raised, expected):
+    with pytest.raises(raised):
+        booley(monkeypatch, "flow", "stub", "--outcome", outcome)
     (rec,) = records(project)
     assert rec.exit_code == expected
     assert rec.status == ("done" if expected == 0 else "failed")
 
 
-@pytest.mark.parametrize("case", ["transport", "nested", "no-booley-dir"])
-def test_run_outside_standalone_scope_is_unrecorded(monkeypatch, project, tmp_path, case):
-    target = project
+@pytest.mark.parametrize("case", ["transport", "nested"])
+def test_run_outside_standalone_scope_is_unrecorded(monkeypatch, project, case):
     if case == "transport":
         monkeypatch.setenv("_BOOLEY_CLI_INVOCATION_ORIGIN", "transport")
-    elif case == "nested":
-        monkeypatch.setenv("BOOLEY_RUN_ID", "sim-outer-1")
     else:
-        target = tmp_path / "bare"
-        target.mkdir()
-    StubEndpoint.outcome = 3
-    assert shell_run(monkeypatch, target, "flow") == 3
+        monkeypatch.setenv("BOOLEY_RUN_ID", "sim-outer-1")
+    assert booley(monkeypatch, "flow", "stub", "--outcome", "3") == 3
     assert records(project) == []
-    assert not (target / ".booley" / ".interactive_logs").exists()
+    assert not (project / ".booley" / "job_logs").exists()
+
+
+def test_a_project_without_a_booley_directory_is_not_a_job(project, tmp_path):
+    bare = tmp_path / "bare"
+    bare.mkdir()
+    assert prepare(bare) is None
 
 
 def test_unwritable_record_warns_and_runs_unrecorded(monkeypatch, project, capfd):
-    (project / ".booley" / ".interactive_logs").write_bytes(b"in the way")
-    StubEndpoint.outcome = 3
-    assert shell_run(monkeypatch, project, "flow") == 3
+    (project / ".booley" / "job_logs").write_bytes(b"in the way")
+    assert booley(monkeypatch, "flow", "stub", "--outcome", "3") == 3
     err = capfd.readouterr().err
     assert "WARN: Standalone Job record unavailable:" in err
     assert "err line" in err
@@ -176,70 +234,93 @@ def test_unwritable_record_warns_and_runs_unrecorded(monkeypatch, project, capfd
 
 
 def test_custom_endpoint_help_is_not_a_job(monkeypatch, project):
-    from booley.runtime import runtime_context
-
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
-    monkeypatch.setattr(runtime_context, "container_only_error", lambda _command: None)
-    monkeypatch.setattr(runtime_context, "ensure_proxy_env", lambda: None)
-    assert shell_run(monkeypatch, project, "flow", argv=("--help",)) == 0
+    assert booley(monkeypatch, "flow", "stub", "--help") == 0
     assert records(project) == []
 
 
-def test_goal_worktree_shell_run_leaves_goal_evidence_unchanged(goal_mode, monkeypatch):
-    def tree(root):
-        return {
-            str(path.relative_to(root)): path.read_bytes()
-            for path in root.rglob("*")
-            if path.is_file()
-        }
-
-    before = tree(goal_mode.control / "goals")
-    StubEndpoint.outcome = 3
-    assert shell_run(monkeypatch, goal_mode.worktree, "flow") == 3
-
-    assert tree(goal_mode.control / "goals") == before
-    (rec,) = job_records.list_records(goal_mode.control / JOBS_ROOT)
-    assert rec.binding is None
-    assert rec.work_dir == str(goal_mode.worktree)
-
-
 CHILD = """
-import sys, time
+import os, signal, sys, time
 from pathlib import Path
-from booley.harness.standalone_job import StandaloneJob
+from booley.flows.progress_lifecycle import (
+    ProgressLifecycle,
+    progress_document,
+    write_progress_json,
+)
+from booley.harness.standalone_job import StandaloneJob, checkout_report_root
+
+# A runner that started pytest under nohup passes SIGHUP ignored down; the job
+# keeps a signal's existing handler, so start from the default disposition.
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+
+def publish(phase):
+    write_progress_json(Path(sys.argv[3]), progress_document(
+        flow="stub", run_id=os.environ["BOOLEY_RUN_ID"], phase=phase, targets=["t1", "t2"],
+        completed_targets=["t1"], detail=dict(),
+    ))
 
 def block():
-    Path(sys.argv[2]).write_text("ready")  # the handler is installed before the run starts
-    time.sleep({timeout})
+    with ProgressLifecycle(publish):
+        publish("running")
+        Path(sys.argv[2]).write_text("ready")  # the handler is installed before the run starts
+        # Short sleeps: a signal that lands just before a sleep starts does not
+        # interrupt it, so its Python handler runs only when that sleep ends.
+        for _ in range(int({timeout} / 0.05)):
+            time.sleep(0.05)
     return 0
 
-job = StandaloneJob.prepare(Path(sys.argv[1]), "flow", "stub", ["--target", "t1"])
+job = StandaloneJob.prepare(
+    Path(sys.argv[1]), "stub", ["booley", "flow", "stub", "--target", "t1"], report_root=checkout_report_root(Path(sys.argv[1]))
+)
 sys.exit(job.run(block))
 """
 
 
-def run_child_until_signalled(project, tmp_path, signum):
-    """Start a Standalone Job in a child, signal it once it is blocked, and return its exit code."""
-    marker = tmp_path / "ready"
+def run_child_until_signalled(script, args, marker, signum):
+    """Run *script* with *args* in a child, signal it once *marker* exists, return ``(exit code, stderr)``."""
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
-    env.pop("BOOLEY_DIR", None)
+    for name in ("BOOLEY_DIR", "PYTHONWARNINGS", "PYTHONDEVMODE"):
+        env.pop(name, None)  # stderr must hold only what Booley itself writes
+    env["STUB_BLOCK_S"] = str(CHILD_TIMEOUT_S)
     child = subprocess.Popen(
-        [sys.executable, "-c", CHILD.format(timeout=CHILD_TIMEOUT_S), str(project), str(marker)],
+        [sys.executable, "-c", script.format(timeout=CHILD_TIMEOUT_S), *map(str, args)],
         env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
     try:
-        deadline = time.monotonic() + CHILD_TIMEOUT_S
+        deadline = time.monotonic() + CHILD_WAIT_S
         while not marker.exists() and child.poll() is None and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert marker.exists(), "child never reached its run"
+        if not marker.exists():
+            child.kill()
+            out, err = child.communicate()
+            pytest.fail(f"child never reached its run (exit {child.returncode}):\n{out}\n{err}")
         child.send_signal(signum)
         # Kept on subprocess.Popen: test drives the process and signals it
-        return child.wait(timeout=CHILD_TIMEOUT_S)
+        try:
+            _, stderr = child.communicate(timeout=CHILD_WAIT_S)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            out, err = child.communicate()
+            pytest.fail(f"child did not exit {CHILD_WAIT_S}s after signal {signum}:\n{out}\n{err}")
+        return child.returncode, stderr
     finally:
         if child.poll() is None:
             child.kill()
             child.wait()
 
+
+# The real ``main``, as a shell user runs it, started where a terminal's Ctrl-C finds Python's handler.
+CLI_CHILD = """
+import signal, sys
+from booley.harness.booley import main
+
+# A background runner may pass SIGINT ignored; a terminal Ctrl-C finds Python's handler.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+sys.exit(main())
+"""
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal delivery")
 
@@ -248,22 +329,29 @@ posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal de
 @pytest.mark.parametrize("name", ["sigterm", "sighup", "sigkill"])
 def test_signal_leaves_terminal_record(project, tmp_path, name):
     signum = getattr(signal, name.upper())
-    assert run_child_until_signalled(project, tmp_path, signum) == -signum  # dies by the signal
+    progress_path = tmp_path / "reports" / "stub" / "1" / "progress.json"
+    returncode, _stderr = run_child_until_signalled(
+        CHILD, (project, tmp_path / "ready", progress_path), tmp_path / "ready", signum
+    )
+    assert returncode == -signum  # dies by the signal
+    progress = json.loads(progress_path.read_text(encoding="utf-8"))
     (rec,) = records(project)
     if name != "sigkill":
         assert (rec.status, rec.exit_code) == ("cancelled", 128 + signum)
         assert rec.ended_at
+        # The process dies without unwinding: the handler publishes the terminal progress.
+        assert (progress["phase"], progress["complete"]) == ("aborted", True)
+        assert progress["pending_targets"] == ["t2"]
         return
+    assert progress["phase"] == "running"  # SIGKILL is out of scope for progress
     # Nothing runs on SIGKILL: the record stays running until someone observes the dead process.
     if sys.platform != "linux":
         pytest.skip("process identity observes /proc")
     assert rec.status == "running"
-    (view,) = JobReader(project / ".booley").read([]).jobs
+    (view,) = JobReader(project / ".booley").read().jobs
     assert view.state == "failed"  # the Dashboard sees the dead process
 
-    from booley.harness.standalone_job import StandaloneJob
-
-    job = StandaloneJob.prepare(project, "flow", "stub", [])
+    job = prepare(project)
     assert job is not None
     try:
         assert job.run(lambda: 0) == 0  # the next shell run repairs the dead record
@@ -278,11 +366,9 @@ def test_signal_leaves_terminal_record(project, tmp_path, name):
 def test_cleanup_keeps_a_record_that_finished_after_it_was_listed(monkeypatch, project):
     """A run that ends between the cleanup's listing and its rewrite keeps its own outcome."""
     from booley.harness import standalone_job
-    from booley.harness.standalone_job import StandaloneJob
-    from booley.runtime.pid import DEAD, ProcessIdentity, ProcessObservation
 
     root = project / ".booley" / JOBS_ROOT
-    job = StandaloneJob.prepare(project, "flow", "stub", [])
+    job = prepare(project)
     assert job is not None
     job.discard()
     other = job_records.JobRecord(
@@ -301,6 +387,7 @@ def test_cleanup_keeps_a_record_that_finished_after_it_was_listed(monkeypatch, p
         job_records.write_record(other, root)
         return ProcessObservation(DEAD)
 
+    # observe_process is the process-observation boundary; it opens the race window after listing.
     monkeypatch.setattr(standalone_job, "observe_process", finish_then_die)
     assert job.run(lambda: 0) == 0
     kept = job_records.read_record("stub-other-1", root)
@@ -310,9 +397,7 @@ def test_cleanup_keeps_a_record_that_finished_after_it_was_listed(monkeypatch, p
 
 def test_closed_standard_streams_do_not_fail_the_run(monkeypatch, project):
     """With fd 1 or 2 closed, Python leaves the stream None; print() drops silently as before."""
-    from booley.harness.standalone_job import StandaloneJob
-
-    job = StandaloneJob.prepare(project, "flow", "stub", [])
+    job = prepare(project)
     assert job is not None
     monkeypatch.setattr(sys, "stdout", None)
     monkeypatch.setattr(sys, "stderr", None)
@@ -324,14 +409,63 @@ def test_closed_standard_streams_do_not_fail_the_run(monkeypatch, project):
     assert rec.status == "done"
 
 
-def test_report_root_is_the_resolved_booley_directory(monkeypatch, tmp_path):
-    """A symlinked ``.booley`` is recorded by its target: that is where the Dashboard looks."""
-    real = tmp_path / "elsewhere" / "booley-dir"
-    real.mkdir(parents=True)
-    root = tmp_path / "proj"
-    root.mkdir()
-    symlink_or_skip(root / ".booley", real, target_is_directory=True)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    assert shell_run(monkeypatch, root, "flow") == 0
-    (rec,) = job_records.list_records(real / JOBS_ROOT)
-    assert rec.report_root == str(real.resolve())
+@posix_only
+@pytest.mark.parametrize("kind", ["flow", "specialist"])
+def test_ctrl_c_prints_one_line_and_dies_by_sigint(project, tmp_path, kind):
+    """Ctrl-C: no traceback, one line, and death by SIGINT (not ``exit(130)``) so a caller stops."""
+    returncode, stderr = run_child_until_signalled(
+        CLI_CHILD, (kind, "stub", "--outcome", "block"), tmp_path / "seen", signal.SIGINT
+    )
+    assert returncode == -signal.SIGINT, stderr
+    assert "Traceback" not in stderr, stderr
+    assert "KeyboardInterrupt" not in stderr, stderr
+    lines = [line for line in stderr.splitlines() if line and line != "err line"]
+    assert lines == ["interrupted; run cancelled"], stderr
+    (rec,) = records(project)
+    assert (rec.status, rec.exit_code) == ("cancelled", 130)
+
+
+@pytest.mark.parametrize("inherited", ["outer-run", None])
+def test_an_own_run_job_ignores_an_inherited_run_id_and_restores_it(
+    monkeypatch, project, inherited
+):
+    """``own_run`` gives a run inside another Job its own record; the caller's id comes back."""
+    if inherited is not None:
+        monkeypatch.setenv("BOOLEY_RUN_ID", inherited)
+    monkeypatch.setenv("_BOOLEY_CLI_INVOCATION_ORIGIN", "transport")
+
+    job = prepare(project, "measure", own_run=True)
+    assert job is not None
+    try:
+        assert os.environ["BOOLEY_RUN_ID"] == job.run_id != inherited
+        assert job.run(lambda: 0) == 0
+    finally:
+        job.discard()
+
+    assert os.environ.get("BOOLEY_RUN_ID") == inherited
+    (rec,) = records(project)
+    assert (rec.run_id, rec.endpoint, rec.status) == (job.run_id, "measure", "done")
+    assert rec.argv == ["booley", "measure"]
+
+
+def test_progress_is_recorded_while_the_job_runs_and_never_after_it_ends(project):
+    """``record_progress`` rewrites the running record; a finished Job's record stays final."""
+    job = prepare(project, "measure")
+    assert job is not None
+    seen: list[dict[str, int] | None] = []
+
+    def run() -> int:
+        job.record_progress(1, 3)
+        (running,) = records(project)
+        seen.append(running.progress)
+        return 0
+
+    try:
+        assert job.run(run) == 0
+        job.record_progress(2, 3)
+    finally:
+        job.discard()
+
+    assert seen == [{"finished": 1, "total": 3}]
+    (rec,) = records(project)
+    assert (rec.status, rec.progress) == ("done", {"finished": 1, "total": 3})

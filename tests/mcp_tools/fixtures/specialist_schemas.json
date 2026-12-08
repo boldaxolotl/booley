@@ -2,71 +2,28 @@
   "coverage_analyst": {
     "additionalProperties": false,
     "properties": {
-      "campaign": {
-        "description": "Exact canonical coverage.json path",
-        "type": "string"
-      },
-      "diagnostic": {
-        "default": false,
-        "description": "Run without satisfying Goals. Use for a Flow/Target combination outside the active Goal definition.",
-        "type": "boolean"
-      },
       "instruction": {
         "default": "",
         "description": "Freeform instruction for the Specialist (e.g. distilled plan)",
         "type": "string"
       },
+      "record": {
+        "description": "Exact canonical coverage.json path",
+        "type": "string"
+      },
+      "wait_seconds": {
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s).",
+        "maximum": 270,
+        "minimum": 0,
+        "type": "number"
+      },
       "work_dir": {
-        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo \u2014 create one under .booley/worktrees/ with `booley worktree new <name>`. Omit to use the current workspace.",
+        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo, such as a T3 Code thread's worktree. Omit to use the current workspace.",
         "type": "string"
       }
     },
     "required": [
-      "campaign"
-    ],
-    "type": "object"
-  },
-  "mutation_tester": {
-    "additionalProperties": false,
-    "properties": {
-      "count": {
-        "description": "Number of Mutants: integer or 'auto' (default: 10)",
-        "type": "string"
-      },
-      "diagnostic": {
-        "default": false,
-        "description": "Run without satisfying Goals. Use for a Flow/Target combination outside the active Goal definition.",
-        "type": "boolean"
-      },
-      "dry_run": {
-        "default": false,
-        "description": "Validate inputs and preview planned work without invoking Specialists or EDA tools",
-        "type": "boolean"
-      },
-      "min_detected": {
-        "description": "Pass threshold: minimum Mutants that must be detected (default: ceil(0.8 x --count); some survivors may be equivalent Mutants). Raise it to demand more, lower it to accept less.",
-        "type": "integer"
-      },
-      "scope": {
-        "description": "Comma-separated RTL files eligible for mutation (default: the Target's own RTL, without testbench, vendored and generated files)",
-        "type": "string"
-      },
-      "seed": {
-        "default": 0,
-        "description": "Non-negative integer that selects the Mutants (default: 0). The same RTL, --count and --seed give the same Mutants.",
-        "type": "integer"
-      },
-      "target": {
-        "description": "Exactly one Simulation Target. The CLI accepts one --target value; MCP accepts one Target selector string.",
-        "type": "string"
-      },
-      "work_dir": {
-        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo \u2014 create one under .booley/worktrees/ with `booley worktree new <name>`. Omit to use the current workspace.",
-        "type": "string"
-      }
-    },
-    "required": [
-      "target"
+      "record"
     ],
     "type": "object"
   },
@@ -84,11 +41,6 @@
           "tb"
         ],
         "type": "string"
-      },
-      "diagnostic": {
-        "default": false,
-        "description": "Run without satisfying Goals. Use for a Flow/Target combination outside the active Goal definition.",
-        "type": "boolean"
       },
       "dry_run": {
         "default": false,
@@ -108,8 +60,12 @@
         "description": "Review focus category. RTL: bugs, code_style, optimization, protocol, security, spec. TB: quality.",
         "type": "string"
       },
+      "recheck": {
+        "description": "Re-check the open findings of the Reviewer evidence file at PATH, which an earlier review or re-check wrote, against the current sources: each becomes fixed, still open or can't tell, and no new finding is reported. Category, focus and scope come from the file.",
+        "type": "string"
+      },
       "scope": {
-        "description": "Interactive Mode: comma-separated review files",
+        "description": "Comma-separated review files. RTL: .v, .vh, .sv, .svh. TB: .v, .vh, .sv, .svh, .py and C/C++ (.c, .cc, .cpp, .cxx, .h, .hh, .hpp, .hxx).",
         "type": "string"
       },
       "spec": {
@@ -127,14 +83,14 @@
         },
         "type": "array"
       },
-      "verify": {
-        "default": false,
-        "description": "Verify only the latest review call's open findings; no discovery",
-        "type": "boolean"
+      "wait_seconds": {
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s).",
+        "maximum": 270,
+        "minimum": 0,
+        "type": "number"
       },
       "waive": {
-        "default": [],
-        "description": "Propose a waiver during --verify; repeatable",
+        "description": "Propose waiving the open finding FINDING_ID for REASON, only with --recheck; repeatable. The Reviewer may refuse a waiver. Over MCP, pass [finding ID, reason] pairs.",
         "items": {
           "items": {
             "type": "string"
@@ -146,7 +102,7 @@
         "type": "array"
       },
       "work_dir": {
-        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo \u2014 create one under .booley/worktrees/ with `booley worktree new <name>`. Omit to use the current workspace.",
+        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo, such as a T3 Code thread's worktree. Omit to use the current workspace.",
         "type": "string"
       }
     },

@@ -14,11 +14,14 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.bwave.native_binary import fake_native_binary
+from tests.time_budget import hang_guard_s, scaled
 
+from booley.bwave import waveform_store
 from booley.flows.run_log import RUN_LOG_IN_PROGRESS_PREFIX, begin_run_log
 from booley.flows.sim.backends import shared
 from booley.flows.sim.backends import supervision as sup
-from booley.flows.sim.backends.declared_streams import DeclaredTraceStreams, _Stream
+from booley.flows.sim.backends.declared_streams import DeclaredTraceStreams
 from booley.flows.sim.backends.supervision import SimulatorLaunch, run_supervised
 from booley.flows.sim.run_guard import SIM_TIME_STALL_MARKER
 from booley.flows.sim.trace_session import TraceSession
@@ -28,7 +31,7 @@ FATAL_LINE = "%Warning: tb.sv:9: $readmemh: Cannot open memory.hex"
 SLEEP = "import time; time.sleep(60)"
 FATAL_THEN_SLEEP = f"import time; print({FATAL_LINE!r}, flush=True); time.sleep(60)"
 # Generous wall-clock bound for runs the runner must end in about a second.
-KILLED_WITHIN_S = 20
+KILLED_WITHIN_S = scaled(20)
 
 
 def _launch(tmp_path: Path, script: str, **overrides: Any) -> SimulatorLaunch:
@@ -40,9 +43,19 @@ def _launch(tmp_path: Path, script: str, **overrides: Any) -> SimulatorLaunch:
         "command": [sys.executable, "-u", "-c", script],
         "run_cwd": run_cwd,
         "env": os.environ.copy(),
-        "timeout_s": 30,
+        "timeout_s": hang_guard_s(),
     }
     return SimulatorLaunch(**{**fields, **overrides})
+
+
+def _orphaning(then: str) -> str:
+    """A launcher that exits, leaving a descendant on its stdout that then runs *then*."""
+    # The descendant's stdin reaches end of file when the launcher has exited.
+    child = "import os, sys, time; sys.stdin.read(); print('orphaned', flush=True); "
+    child += f"{then}; time.sleep({hang_guard_s()})"
+    # os._exit: shutdown would close the pipe milliseconds before the launcher is gone.
+    popen = f"s.Popen([sys.executable, '-c', {child!r}], stdin=s.PIPE)"
+    return f"import os, subprocess as s, sys; {popen}; os._exit(0)"
 
 
 def _guard(message: str | None = None, *, finish: Any = None) -> SimpleNamespace:
@@ -85,30 +98,26 @@ class _FakeTrace:
 # --- precedence: $readmemh fatal > disk budget > sim-time stall > trace stall > timeout ---
 
 
-def test_readmemh_fatal_beats_disk_budget(tmp_path: Path, monkeypatch):
-    _guards(monkeypatch, disk="DISK")
+@pytest.mark.parametrize(
+    ("disk", "stall", "trace_stall", "script", "kind", "fragment"),
+    [
+        ("DISK", None, None, FATAL_THEN_SLEEP, "fatal_init", "missing $readmemh"),
+        ("DISK", "STALL", None, "print('x')", "disk_budget", ""),
+        (None, SIM_TIME_STALL_MARKER, "TRACE", "print('x')", "sim_time_stall", ""),
+    ],
+)
+def test_the_higher_precedence_abort_is_reported(
+    tmp_path: Path, monkeypatch, disk, stall, trace_stall, script, kind, fragment
+):
+    _guards(monkeypatch, disk=disk, stall=stall)
+    trace = _FakeTrace(tmp_path, stall_message=trace_stall) if trace_stall else None
 
-    lines, _, termination = run_supervised(_launch(tmp_path, FATAL_THEN_SLEEP))
+    lines, _, termination = run_supervised(_launch(tmp_path, script, trace=trace))
 
-    assert termination.kind == "fatal_init"
-    assert "missing $readmemh" in "".join(lines)
-
-
-def test_disk_budget_beats_sim_time_stall(tmp_path: Path, monkeypatch):
-    _guards(monkeypatch, disk="DISK", stall="STALL")
-
-    _, _, termination = run_supervised(_launch(tmp_path, "print('x')"))
-
-    assert (termination.kind, termination.detail) == ("disk_budget", "DISK")
-
-
-def test_sim_time_stall_beats_trace_stall(tmp_path: Path, monkeypatch):
-    _guards(monkeypatch, stall=SIM_TIME_STALL_MARKER)
-    trace = _FakeTrace(tmp_path, stall_message="TRACE")
-
-    _, _, termination = run_supervised(_launch(tmp_path, "print('x')", trace=trace))
-
-    assert termination.kind == "sim_time_stall"
+    assert termination.kind == kind
+    assert fragment in "".join(lines)
+    if kind == "disk_budget":
+        assert termination.detail == "DISK"
 
 
 def test_trace_stall_beats_timeout(tmp_path: Path, instant_timer):
@@ -133,14 +142,68 @@ def test_deadline_line_leaves_a_dying_child_to_the_abort_that_started_it(
     assert trace.incidents == []
 
 
-def test_silent_simulator_is_killed_by_the_timer(tmp_path: Path):
-    """F-13/F-21: a sim that prints nothing is still killed at its budget."""
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+def test_simulator_killed_by_booley_is_not_reported(tmp_path: Path, monkeypatch):
+    report = tmp_path / "kills"
+    monkeypatch.setenv("BOOLEY_JOB_KILL_REPORT", str(report))
+    # Ignores SIGTERM, so the deadline's kill ends in SIGKILL, sent by Booley.
+    booley_killed = (
+        "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print('ready', flush=True); time.sleep(60)"
+    )
+    self_killed = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
+
+    _, proc, termination = run_supervised(_launch(tmp_path, booley_killed, timeout_s=scaled(3)))
+    assert (proc.returncode, termination.kind) == (-signal.SIGKILL, "timeout")
+    _, proc, termination = run_supervised(_launch(tmp_path, self_killed))
+    assert (proc.returncode, termination.kind) == (-signal.SIGKILL, "completed")
+
+    # Only the second death, which nobody in Booley caused, was reported.
+    assert len(report.read_text(encoding="utf-8").splitlines()) == 1
+
+
+CLOSED_STDOUT = (
+    "import os, time; null = os.open(os.devnull, os.O_WRONLY); "
+    "os.dup2(null, 1); os.dup2(null, 2); time.sleep(60)"
+)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [SLEEP, CLOSED_STDOUT, _orphaning("pass")],
+    ids=["silent", "closed-stdout", "launcher-exited"],
+)
+def test_a_quiet_simulator_is_killed_at_the_deadline(tmp_path: Path, script: str):
+    """F-13/F-21: a sim that prints nothing, or closes stdout, is still killed at its budget."""
     start = time.monotonic()
-    lines, _, termination = run_supervised(_launch(tmp_path, SLEEP, timeout_s=1))
+    # The launcher-exited case starts two interpreters before the deadline.
+    budget = scaled(1 if script in (SLEEP, CLOSED_STDOUT) else 5)
+    lines, _, termination = run_supervised(_launch(tmp_path, script, timeout_s=budget))
 
     assert time.monotonic() - start < KILLED_WITHIN_S
     assert (termination.kind, termination.failure_kind) == ("timeout", "timeout")
-    assert "printed NO output at all" in "".join(lines)
+    if script == SLEEP:
+        assert "printed NO output at all" in "".join(lines)
+    assert "orphaned\n" in lines or script in (SLEEP, CLOSED_STDOUT)
+
+
+@pytest.mark.parametrize(
+    ("line", "limits", "kind"),
+    [(FATAL_LINE, {}, "fatal_init"), ("x", {"timeout_s": 0}, "timeout")],
+    ids=["readmemh-fatal", "past-deadline"],
+)
+def test_a_line_after_the_launcher_exited_stops_the_tree(
+    tmp_path: Path, never_firing_timer, line: str, limits: dict[str, Any], kind: str
+):
+    trace = _FakeTrace(tmp_path)
+    script = _orphaning(f"print({line!r}, flush=True)")
+
+    start = time.monotonic()
+    _, _, termination = run_supervised(_launch(tmp_path, script, trace=trace, **limits))
+
+    assert time.monotonic() - start < KILLED_WITHIN_S
+    assert termination.kind == kind
+    assert len(trace.incidents) == 1
 
 
 def test_lines_buffered_behind_the_deadline_kill_are_still_read(
@@ -152,19 +215,6 @@ def test_lines_buffered_behind_the_deadline_kill_are_still_read(
 
     assert termination.kind == "timeout"
     assert list(lines)[:2] == ["a\n", "b\n"]
-
-
-def test_child_that_closes_stdout_is_killed_at_the_deadline(tmp_path: Path):
-    """EOF on stdout must not end supervision while the child is still alive."""
-    script = (
-        "import os, time; null = os.open(os.devnull, os.O_WRONLY); "
-        "os.dup2(null, 1); os.dup2(null, 2); time.sleep(60)"
-    )
-    start = time.monotonic()
-    _, _, termination = run_supervised(_launch(tmp_path, script, timeout_s=1))
-
-    assert time.monotonic() - start < KILLED_WITHIN_S
-    assert termination.kind == "timeout"
 
 
 def test_disk_baseline_is_taken_before_the_spawn(tmp_path: Path, monkeypatch):
@@ -195,9 +245,10 @@ def test_kill_reaches_the_whole_process_group(tmp_path: Path):
         "import subprocess, sys, time\n"
         "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
         "print(child.pid, flush=True)\n"
+        f"print({FATAL_LINE!r}, flush=True)\n"  # ends the run once the pid is out, at any load
         "time.sleep(60)\n"
     )
-    lines, _, _ = run_supervised(_launch(tmp_path, script, timeout_s=1))
+    lines, _, _ = run_supervised(_launch(tmp_path, script))
 
     grandchild = int(lines[0])
     deadline = time.monotonic() + KILLED_WITHIN_S
@@ -287,7 +338,14 @@ def test_streaming_failure_kills_the_simulator_and_reraises(
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="the pid probe below is POSIX-only")
-def test_streaming_failure_kills_the_whole_process_group(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    ("orphaned", "error_type"),
+    [(False, RuntimeError), (True, RuntimeError), (True, KeyboardInterrupt)],
+    ids=["leader-alive-error", "launcher-exited-error", "launcher-exited-interrupt"],
+)
+def test_streaming_failure_kills_the_whole_process_group(
+    tmp_path: Path, monkeypatch, orphaned: bool, error_type: type[BaseException]
+):
     """#3183: the exception-path kill is a tree kill, not a leader-only kill."""
     spawned = _record_spawned(monkeypatch)
     script = (
@@ -296,14 +354,17 @@ def test_streaming_failure_kills_the_whole_process_group(tmp_path: Path, monkeyp
         "print(child.pid, flush=True)\n"
         "time.sleep(60)\n"
     )
+    if orphaned:
+        script = _orphaning("print(os.getpid(), flush=True)")
     grandchildren: list[int] = []
 
     def record_then_raise(line: str) -> None:
-        grandchildren.append(int(line))
-        raise RuntimeError("streaming boom")
+        if line != "orphaned\n":
+            grandchildren.append(int(line))
+            raise error_type("streaming boom")
 
     try:
-        with pytest.raises(RuntimeError, match="streaming boom"):
+        with pytest.raises(error_type, match="streaming boom"):
             run_supervised(_launch(tmp_path, script, on_line=record_then_raise))
 
         deadline = time.monotonic() + KILLED_WITHIN_S
@@ -319,19 +380,34 @@ def test_streaming_failure_kills_the_whole_process_group(tmp_path: Path, monkeyp
         _reap(spawned)
 
 
-def test_disk_runaway_kills_a_silent_simulator(tmp_path: Path, monkeypatch):
+_FILL = "open('big.bin', 'wb').write(b'0' * 200_000)"
+_ZERO_NS = "print('     0.00ns INFO     cocotb   running', flush=True)"
+_DISK = ("DiskBudgetGuard", {"max_rundir_bytes": 1024}, "disk_budget", "max_rundir_bytes")
+_CLOCK = ("SimTimeStallGuard", {"sim_time_grace_s": 0.05}, "sim_time_stall", SIM_TIME_STALL_MARKER)
+
+
+@pytest.mark.parametrize(
+    ("guard", "limits", "kind", "fragment", "script"),
+    [
+        (*_DISK, f"import time; {_FILL}; time.sleep(60)"),
+        (*_DISK, _orphaning(_FILL)),
+        (*_CLOCK, _orphaning(_ZERO_NS)),
+    ],
+    ids=["disk-silent", "disk-launcher-exited", "frozen-clock-launcher-exited"],
+)
+def test_a_tripped_guard_stops_the_simulator_tree(
+    tmp_path: Path, monkeypatch, guard, limits, kind, fragment, script
+):
     """SETUP-25: the watchdog polls while the stdout loop is blocked."""
-    monkeypatch.setattr(
-        sup, "DiskBudgetGuard", functools.partial(sup.DiskBudgetGuard, interval=0.02)
-    )
-    script = "import time; open('big.bin', 'wb').write(b'0' * 200_000); time.sleep(60)"
+    # SimulatorLaunch has no field for a guard's poll interval.
+    monkeypatch.setattr(sup, guard, functools.partial(getattr(sup, guard), interval=0.02))
 
     start = time.monotonic()
-    lines, _, termination = run_supervised(_launch(tmp_path, script, max_rundir_bytes=1024))
+    lines, _, termination = run_supervised(_launch(tmp_path, script, **limits))
 
     assert time.monotonic() - start < KILLED_WITHIN_S
-    assert termination.kind == "disk_budget"
-    assert "max_rundir_bytes" in "".join(lines)
+    assert termination.kind == kind
+    assert fragment in "".join(lines)
 
 
 @pytest.mark.parametrize("returncode", [0, 1])
@@ -416,6 +492,8 @@ class _FirstPollAlive:
 @pytest.mark.parametrize("ending", ["completed", "timeout", "on_line_raises"])
 def test_no_stall_monitor_outlives_the_run(tmp_path: Path, monkeypatch, request, ending: str):
     """AC1: however the run ends, its stall-monitor thread is gone when run_supervised returns."""
+    # Private seam: the monitor thread is private to `TraceSession`; the test must wrap
+    # `_monitor_stalls` to hold its thread and slow its poll.
     monitors: list[tuple[threading.Thread, subprocess.Popen[str]]] = []
     real_monitor = TraceSession._monitor_stalls
 
@@ -462,15 +540,44 @@ def test_no_stall_monitor_outlives_the_run(tmp_path: Path, monkeypatch, request,
             sim_proc.wait(timeout=KILLED_WITHIN_S)
 
 
-def test_declared_stream_monitor_stops_with_the_run(tmp_path: Path, request):
+def test_declared_stream_monitor_stops_with_the_run(tmp_path: Path, request, monkeypatch):
     """Declared streams run without a trace session on the launch; their monitor must still end."""
     request.getfixturevalue("instant_timer")
+    fake_native_binary(tmp_path / "bwave", monkeypatch).answer("build", hang_s=hang_guard_s())
+    monkeypatch.setattr(waveform_store, "can_stream_waveform", lambda: True)  # sim conftest: off
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
     session = TraceSession(tmp_path / "work")
-    streams = DeclaredTraceStreams(session)
-    streams._streams.append(_Stream("fpu.vcd", tmp_path / "fpu.sidecar", _IdleConversion()))  # type: ignore[arg-type]
+    streams = DeclaredTraceStreams.start(session, ("fpu.vcd",), run_dir)
+    before = set(threading.enumerate())
 
-    _, _, termination = run_supervised(_launch(tmp_path, SLEEP, streams=streams))
+    try:
+        _, _, termination = run_supervised(_launch(tmp_path, SLEEP, streams=streams))
+        # The default poll interval is 2 s, so an unstopped monitor is still asleep here.
+        leaked = [t.name for t in set(threading.enumerate()) - before if t.is_alive()]
+    finally:
+        session.start_conversion_budget(0)
+        streams.close_inputs()
+        streams.finish()
 
     assert termination.kind == "timeout"
-    # The default poll interval is 2 s, so an unstopped monitor is still asleep here.
-    assert [t.name for t in threading.enumerate() if "_monitor_stalls" in t.name] == []
+    assert leaked == []
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="oom_score_adj is a Linux /proc file"
+)
+def test_supervised_simulator_launch_inherits_static_oom_score_adj(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.runtime.test_oom_launcher import (
+        CHILD_AND_GRANDCHILD_SCRIPT,
+        select_target_oom_score_adj,
+    )
+
+    proc_oom = Path("/proc/self/oom_score_adj")
+    parent_before, target_adj = select_target_oom_score_adj(monkeypatch)
+    lines, proc, termination = run_supervised(_launch(tmp_path, CHILD_AND_GRANDCHILD_SCRIPT))
+    assert (proc.returncode, termination.kind) == (0, "completed")
+    assert lines[0].strip() == f"{target_adj},{target_adj}"
+    assert int(proc_oom.read_text(encoding="utf-8").strip()) == parent_before

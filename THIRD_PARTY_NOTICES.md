@@ -1,28 +1,32 @@
 # Third-Party Notices
 
-Booley is licensed under Apache-2.0. The distribution also contains the
-`bwave` components identified below under their own terms. Those terms apply
-only to the identified third-party material and are not replaced by Booley's
-license.
+Booley is licensed under Apache-2.0. This document covers third-party notices
+for the Sandbox Image electronic design automation (EDA) tools, setup
+downloads, and `bwave` components identified below, each governed by its own
+terms. Those terms apply only to the identified third-party material and are
+not replaced by Booley's license.
 
 Python packages installed as dependencies are separate distributions and carry
-their own metadata and license files. Tools installed while building the
-sandbox image likewise retain the notices shipped by their operating-system or
+their own metadata and license files. Programs installed while building the
+Sandbox Image likewise retain the notices shipped by their operating-system or
 upstream packages.
 
 ## Sandbox tool: OpenROAD and OpenSTA
 
-The sandbox image includes the OpenROAD executable from the official,
-digest-pinned `openroad/ubuntu26.04` OCI artifact. The selected artifact maps
-to OpenROAD 26Q4 source commit
+The Sandbox Image includes the OpenROAD executable from the official,
+digest-pinned `openroad/ubuntu26.04` Open Container Initiative (OCI) artifact.
+The selected artifact maps to OpenROAD 26Q4 source commit
 `c4d317e4fa2398b9880920a1411c20258a2175a9`. Its Corresponding Source
-(excluding build outputs) accompanies the executable
-at `/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.gz`,
+(excluding build/install outputs and regression-fixture data) accompanies the
+executable at
+`/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.xz`,
 with recursive revisions in `source-manifest.json` in the same directory.
 The licenses are `/usr/local/share/doc/openroad/LICENSE` and
-`/usr/local/share/doc/openroad/OpenSTA-LICENSE`. The immutable upstream artifact
-and source directions are also recorded in
-`/usr/local/share/doc/openroad/BOOLEY-SOURCE.txt`.
+`/usr/local/share/doc/openroad/OpenSTA-LICENSE`.
+`/usr/local/share/doc/openroad/BOOLEY-SOURCE.txt` records the source commit
+revision and the in-image Corresponding Source archive, recursive source
+manifest, and license paths; the pinned OCI artifact digest is recorded in the
+`io.booley.openroad.builder-artifact` image label.
 
 OpenROAD's top-level code is BSD-3-Clause. Its binary links OpenSTA, whose
 open-source license is GPL-3.0; a separate commercial OpenSTA license is
@@ -62,10 +66,11 @@ POSSIBILITY OF SUCH DAMAGE.
 ## Optional setup download: Nangate Open Cell Library
 
 Booley does **not** distribute the Nangate Open Cell Library in its repository,
-Python packages, or sandbox image. `booley init` can download four files from a
-pinned OpenROAD revision into the user's local Booley cache for the ASIC timing
-flow. The cache is mounted read-only into the Sandbox and includes this
-license statement:
+Python packages, or Sandbox Image. `booley bootstrap` downloads four files from
+a pinned OpenROAD revision into the user's local Booley cache for the
+application-specific integrated circuit (ASIC) synthesis flow. The cache is
+mounted read-only into the Sandbox, includes the license statement below, and
+holds these four files:
 
 - `Nangate45_typ.lib`
 - `Nangate45_stdcell.lef`
@@ -77,7 +82,7 @@ members and is not intended for commercial use. Demonstrations of commercial
 EDA tools must identify Nangate as the library's developer. Benchmarking it
 against another library or standard-cell set is prohibited except in
 collaboration with Nangate or another provider of an optimized,
-production-ready PDK.
+production-ready process design kit (PDK).
 
 ### LicenseRef-Nangate-OCL-1.0
 
@@ -113,12 +118,12 @@ THE LIBRARY.
 
 The `bwave` executable statically links Rust crates recorded in
 `crates/bwave/Cargo.lock`. The dependency versions below describe the lockfile at
-Booley 0.4.0. Where a crate offers a choice of licenses, this distribution uses
+Booley 0.5.1. Where a crate offers a choice of licenses, this distribution uses
 the license named by the group.
 
 ### BSD-3-Clause
 
-- `fst-reader 0.17.0` — Copyright (c) 2023, The Regents of the University of California
+- `fst-reader 0.17.1` — Copyright (c) 2023, The Regents of the University of California
 - `fst-writer 0.3.1` — Copyright (c) 2024, Cornell University
 
 Redistribution and use in source and binary forms, with or without
@@ -146,9 +151,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### MIT
 
-- `aho-corasick 1.1.4`, `globset 0.4.18`, and `memchr 2.8.0` — Copyright (c) 2015 Andrew Gallant
+- `aho-corasick 1.1.4`, `globset 0.4.21`, and `memchr 2.8.3` — Copyright (c) 2015 Andrew Gallant
 - `include_dir 0.7.4` and `include_dir_macros 0.7.4`
 - `lz4_flex 0.11.6` and `lz4_flex 0.13.1` — Copyright (c) 2020 Pascal Seitz
+- `schemars 1.2.3` and `schemars_derive 1.2.3` — Copyright (c) 2019 Graham Esau
 - `strsim 0.11.1` — Copyright (c) 2015 Danny Guo; Copyright (c) 2016 Titus Wormer; Copyright (c) 2018 Akash Kurdekar
 - `twox-hash 2.1.2` — Copyright (c) 2015 Jake Goulding
 - `winnow 1.0.3`
@@ -182,16 +188,17 @@ Apache-2.0 terms are in the repository's `LICENSE` file.
 - `bitflags 2.11.1`
 - `bstr 1.12.1`
 - `cfg-if 1.0.4`
-- `clap 4.6.0`, `clap_builder 4.6.0`, `clap_derive 4.6.0`, and `clap_lex 1.1.0`
+- `clap 4.6.7`, `clap_builder 4.6.7`, `clap_derive 4.6.7`, and `clap_lex 1.1.0`
 - `crossbeam-deque 0.8.6`, `crossbeam-epoch 0.9.18`, and `crossbeam-utils 0.8.21`
-- `fastrand 2.4.1`, `getrandom 0.4.2`, `libc 0.2.186`, `once_cell 1.21.4`, and `tempfile 3.27.0`
+- `fastrand 2.4.1`, `getrandom 0.4.2`, `libc 0.2.191`, `once_cell 1.21.4`, and `tempfile 3.27.0`
 - `rustix 1.1.4` and `linux-raw-sys 0.12.1`
+- `dyn-clone 1.0.20`, `ref-cast 1.0.27`, `ref-cast-impl 1.0.27`, and `serde_derive_internals 0.30.0`
 - `either 1.15.0`, `equivalent 1.0.2`, `hashbrown 0.17.1`, `heck 0.5.0`, and `indexmap 2.14.0`
 - `itoa 1.0.18`, `log 0.4.29`, `miniz_oxide 0.8.9`, and `miniz_oxide 0.9.1`
-- `num_enum 0.7.6`, `num_enum_derive 0.7.6`, `proc-macro-crate 3.5.0`, `proc-macro2 1.0.106`, `quote 1.0.45`, and `syn 2.0.117`
+- `num_enum 0.7.6`, `num_enum_derive 0.7.6`, `proc-macro-crate 3.5.0`, `proc-macro2 1.0.106`, `quote 1.0.45`, `syn 2.0.117`, and `syn 3.0.10`
 - `rayon 1.12.0` and `rayon-core 1.13.0`
-- `regex-automata 0.4.14`, `regex-syntax 0.8.10`, `rustc-hash 2.1.2`, and `rustversion 1.0.22`
-- `serde 1.0.228`, `serde_core 1.0.228`, `serde_derive 1.0.228`, and `serde_json 1.0.149`
+- `regex-automata 0.4.18`, `regex-syntax 0.8.10`, `rustc-hash 2.1.3`, and `rustversion 1.0.22`
+- `serde 1.0.229`, `serde_core 1.0.229`, `serde_derive 1.0.229`, and `serde_json 1.0.154`
 - `thiserror 2.0.18` and `thiserror-impl 2.0.18`
 - `toml_datetime 1.1.1+spec-1.1.0`, `toml_edit 0.25.12+spec-1.1.0`, and `toml_parser 1.1.2+spec-1.1.0`
 - `unicode-ident 1.0.24` and `utf8parse 0.2.2`

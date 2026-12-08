@@ -8,17 +8,13 @@ from dataclasses import dataclass
 from functools import cache
 from itertools import chain
 from pathlib import Path, PurePosixPath
+from typing import Literal, overload
 
-from booley.core.booley_dir import (
-    BOOLEY_DIR_NAME,
-    own_booley_dir,
-    resolve_authoritative_booley_dir,
-)
-from booley.core.booley_dir_pin import BooleyDirPinError
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError, require_project_checkout
-from booley.runtime.booley_dir import contains
-from booley.runtime.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
+from booley.core.sandbox_layout import BOOLEY_DIR_TARGET, WORK_DIR
+from booley.runtime.runtime_context import located_worktree_owner
 
 
 class ProjectRootDiscoveryError(RuntimeError):
@@ -39,31 +35,13 @@ def has_git_worktree_marker(path: Path) -> bool:
         return False
 
 
-def _is_configured_booley_dir(path: Path) -> bool:
-    """Whether *path* is the Booley Directory its nearest strict Git ancestor configures.
-
-    The ``.booley`` name rule cannot recognize a directory that ``[project].dir``
-    relocated (or the Paired Checkout inside it). Only the nearest checkout
-    ancestor is consulted, and read errors mean "not one".
-    """
-    location = path.absolute()
-    for ancestor in location.parents:
-        if has_git_worktree_marker(ancestor):
-            try:
-                return own_booley_dir(ancestor) == location
-            except (BooleyLayoutError, OSError):
-                return False
-    return False
-
-
 def _data_root(
     start: Path, checkouts: list[Path], checkout_data: Callable[[Path], Path | None]
 ) -> Path | None:
     for parent in (start, *start.parents):
-        if (
-            parent.name == BOOLEY_DIR_NAME
-            and (parent != Path.home() / BOOLEY_DIR_NAME or has_git_worktree_marker(parent.parent))
-        ) or _is_configured_booley_dir(parent):
+        if parent.name == BOOLEY_DIR_NAME and (
+            parent != Path.home() / BOOLEY_DIR_NAME or has_git_worktree_marker(parent.parent)
+        ):
             return parent
         if parent in checkouts:
             break
@@ -107,7 +85,6 @@ def _checkout_candidates(start: Path | None) -> tuple[Path, list[Path]]:
             for p in paths
             if has_git_worktree_marker(p)
             and not (p.name == BOOLEY_DIR_NAME and has_git_worktree_marker(p.parent))
-            and not _is_configured_booley_dir(p)
         )
     )
     return current, checkouts
@@ -129,18 +106,46 @@ def _owning_checkouts(
     return owners
 
 
+def _reraise_owning_layout_error(data: Path, layout_errors: dict[Path, BooleyLayoutError]) -> None:
+    for root, exc in layout_errors.items():
+        try:
+            candidate_dir = root / BOOLEY_DIR_NAME
+            if candidate_dir.exists() and candidate_dir.samefile(data):
+                raise exc
+        except OSError:
+            pass
+
+
+@overload
+def discover_project_root(
+    start: Path | None = None,
+    *,
+    required: Literal[False] = False,
+    explicit_selection: bool = False,
+) -> Path: ...
+
+
+@overload
+def discover_project_root(
+    start: Path | None = None, *, required: bool, explicit_selection: bool = False
+) -> Path | None: ...
+
+
 def discover_project_root(
     start: Path | None = None, *, required: bool = False, explicit_selection: bool = False
 ) -> Path | None:
     """Resolve explicit selection or an independently proven owning checkout."""
 
+    layout_errors: dict[Path, BooleyLayoutError] = {}
+
     @cache
-    def checkout_data(root):
+    def checkout_data(root: Path) -> Path | None:
         try:
-            return resolve_authoritative_booley_dir(require_project_checkout(root))
-        except (SourceCheckoutProjectError, BooleyDirPinError):
-            # An unpinned or retargeted linked entry is no match here; commands
-            # run inside that Project are refused by the dispatch guard.
+            return BooleyPaths.for_authoritative_root(root).checkout_dir
+        except BooleyLayoutError as exc:
+            layout_errors[root] = exc
+            return None
+        except SourceCheckoutProjectError:
             return None
 
     current, checkouts = _checkout_candidates(start)
@@ -167,6 +172,8 @@ def discover_project_root(
             owners = _owning_checkouts(cwd_checkouts, data, checkout_data)
         if len(owners) == 1 and explicit is None:
             return owners.pop()
+        if not owners and explicit is None:
+            _reraise_owning_layout_error(data, layout_errors)
         raise ProjectRootDiscoveryError(
             "Cannot determine Project Root from Booley Directory; "
             "run from the Project Root or set RTL_PROJECT_ROOT to it."
@@ -200,18 +207,9 @@ def _session_owner(checkout: Path) -> Path:
     """
     from booley.runtime.project_repositories import GitDirectoryInspectionError, git_directories
 
-    for candidate in checkout.parents:
-        # Worktrees made before ``[project].dir`` was honored live under ``.booley``.
-        try:
-            configured = own_booley_dir(candidate)
-        except BooleyLayoutError:
-            configured = candidate / BOOLEY_DIR_NAME  # Unusable configuration: legacy name only.
-        namespaces = (configured / "worktrees", candidate / BOOLEY_DIR_NAME / "worktrees")
-        if (
-            any(checkout.parent == namespace.resolve() for namespace in namespaces)
-            and resolve_authoritative_booley_dir(candidate).is_dir()
-        ):
-            return candidate
+    owner = located_worktree_owner(checkout, ("worktrees",))
+    if owner is not None:
+        return owner
     try:
         common = git_directories(checkout).common_dir
     except GitDirectoryInspectionError:
@@ -222,26 +220,64 @@ def _session_owner(checkout: Path) -> Path:
     return common.parent
 
 
-def _session_checkout(selected: Path) -> Path:
+def _session_checkout(selected: Path | None) -> Path:
     current, checkouts = _checkout_candidates(selected)
     if checkouts:
         return checkouts[0]
     # Initialized non-Git Projects retain ordinary directory discovery.
     for parent in (current, *current.parents):
-        if parent != Path.home() and resolve_authoritative_booley_dir(parent).is_dir():
+        if (
+            parent != Path.home()
+            and BooleyPaths.for_authoritative_root(parent).checkout_dir.is_dir()
+        ):
             return parent
     raise _session_error()
 
 
+def _has_own_booley_dir(root: Path) -> bool:
+    """Whether *root* itself (never an ancestor, never ``BOOLEY_DIR``) has a Booley Directory."""
+    try:
+        return (Path(os.path.normpath(root.absolute())) / BOOLEY_DIR_NAME).is_dir()
+    except OSError:
+        return False
+
+
+def _is_linked_worktree_pointer(checkout: Path) -> bool:
+    """Whether *checkout*'s ``.git`` pointer names a linked worktree, not a submodule."""
+    try:
+        pointer = (checkout / ".git").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False  # A ``.git`` directory is a standalone repository.
+    return "/worktrees/" in pointer.replace("\\", "/")
+
+
+def session_store_checkout(selected: Path) -> Path | None:
+    """The Project checkout whose Booley Directory holds the bwave store, or ``None``.
+
+    The nearest enclosing checkout with a Booley Directory of its own. A nested
+    Git repository without one (a submodule, vendored IP) is skipped so the
+    enclosing Project is found; a linked worktree is never skipped, so one
+    without its own Booley Directory never borrows the main checkout's.
+    """
+    current, checkouts = _checkout_candidates(selected)
+    for checkout in checkouts:
+        if _has_own_booley_dir(checkout) or _is_linked_worktree_pointer(checkout):
+            return checkout
+    # Initialized non-Git Projects: the nearest ancestor that owns a Booley Directory.
+    for parent in (current, *current.parents):
+        if parent != Path.home() and _has_own_booley_dir(parent):
+            return parent
+    return None
+
+
 def discover_session_context(
-    selected: Path, *, invocation_cwd: Path | None = None
+    selected: Path | None, *, invocation_cwd: Path | None = None
 ) -> SessionContext:
     """Resolve host session ownership without changing general design discovery."""
     checkout = _session_checkout(selected)
     require_project_checkout(checkout)
     owner = _session_owner(checkout) if (checkout / ".git").is_file() else checkout
-    require_project_checkout(owner)
-    data = resolve_authoritative_booley_dir(owner)
+    data = BooleyPaths.for_authoritative_root(owner).checkout_dir
     if not data.is_dir():
         raise _session_error()
     cwd = None
@@ -249,26 +285,27 @@ def discover_session_context(
         location = checkout
         if invocation_cwd is not None and invocation_cwd.resolve().is_relative_to(checkout):
             location = invocation_cwd.resolve()
-        for source, target in ((owner, WORK_DIR), (data.resolve(), BOOLEY_DIR_TARGET)):
-            if location.is_relative_to(source):
-                # Container paths are POSIX even when the host is Windows.
-                cwd = PurePosixPath(target, *location.relative_to(source).parts).as_posix()
-                break
+        cwd = sandbox_mount_path(owner, data, location)
     return SessionContext(owner, checkout, data, cwd)
 
 
-def linked_auth_error(selected: Path) -> str | None:
-    """Refuse host credential mutation only for a proven linked Project checkout."""
-    if os.environ.get("BOOLEY_CONTAINER") == "1":
-        return None
+def sandbox_mount_path(project_root: Path, booley_dir: Path, location: Path) -> str | None:
+    """Map resolved host *location* into the Project's Sandbox mounts, or ``None`` outside them."""
+    mounts = ((project_root, WORK_DIR), (booley_dir.resolve(), BOOLEY_DIR_TARGET))
+    for source, target in mounts:
+        if location.is_relative_to(source):
+            # Container paths are POSIX even when the host is Windows.
+            return PurePosixPath(target, *location.relative_to(source).parts).as_posix()
+    return None
+
+
+def linked_project_owner(selected: Path | None) -> Path | None:
+    """Return the Project Root owning a linked worktree, or ``None`` if none is proven."""
     _current, checkouts = _checkout_candidates(selected)
     if not checkouts or not (checkouts[0] / ".git").is_file():
         return None
     try:
         context = discover_session_context(selected)
     except (ProjectRootDiscoveryError, SourceCheckoutProjectError):
-        # Not a Booley Project worktree: auth keeps its Project-independent behavior.
         return None
-    if context.project_root != context.checkout:
-        return "Auth mutation from a linked worktree is unsupported; run from the Project Root."
-    return None
+    return context.project_root if context.project_root != context.checkout else None

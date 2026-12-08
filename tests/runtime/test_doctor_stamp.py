@@ -7,34 +7,29 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import store_issued_spec
 
-from booley.runtime import doctor_stamp
-from booley.runtime.booley_dir import reset_cache
-
-
-@pytest.fixture(autouse=True)
-def isolate_project_cache():
-    """Environment monkeypatch restoration must also release the resolver's cached Project."""
-    reset_cache()
-    yield
-    reset_cache()
+from booley.runtime import doctor_stamp, sandbox_spec, session
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.sandbox_spec import SandboxSpec
 
 
 def _write_project(root: Path) -> Path:
-    """Minimal project layout: booley.toml + seeded devcontainer.json."""
+    """Minimal project layout: booley.toml."""
     booley_dir = root / ".booley"
     booley_dir.mkdir()
     (booley_dir / "booley.toml").write_text('[project]\nname = "unit"\n', encoding="utf-8")
-    dc_dir = root / ".devcontainer"
-    dc_dir.mkdir()
-    (dc_dir / "devcontainer.json").write_text('{"image": "booley-sandbox"}\n', encoding="utf-8")
     return booley_dir
 
 
 class TestRecordAndLoad:
-    def test_round_trip(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize(("container", "venue"), [("0", "host"), ("1", "session-runtime")])
+    def test_round_trip_records_venue(
+        self, tmp_path, monkeypatch, hand_written_sandbox, container, venue
+    ):
         booley_dir = _write_project(tmp_path)
-        monkeypatch.setattr(doctor_stamp.runtime_context, "inside_session_runtime", lambda: False)
+        monkeypatch.setenv("BOOLEY_CONTAINER", container)
 
         path = doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=True)
 
@@ -42,18 +37,10 @@ class TestRecordAndLoad:
         stamp = doctor_stamp.load_stamp(booley_dir)
         assert stamp is not None
         assert stamp["deep"] is True
-        assert stamp["runtime"] == "host"
+        assert stamp["runtime"] == venue
         assert stamp["fingerprint"] == doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
         # Timestamp parses back in the format check_stamp expects.
         datetime.strptime(stamp["passed_at"], "%Y-%m-%dT%H:%M:%SZ")
-
-    def test_records_session_runtime_venue(self, tmp_path, monkeypatch):
-        booley_dir = _write_project(tmp_path)
-        monkeypatch.setattr(doctor_stamp.runtime_context, "inside_session_runtime", lambda: True)
-
-        doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
-
-        assert doctor_stamp.load_stamp(booley_dir)["runtime"] == "session-runtime"
 
     def test_record_is_fail_soft_when_state_dir_unwritable(self, tmp_path):
         booley_dir = _write_project(tmp_path)
@@ -74,13 +61,6 @@ class TestRecordAndLoad:
 
 
 class TestCheckStamp:
-    def test_missing_stamp_nags(self, tmp_path):
-        booley_dir = _write_project(tmp_path)
-        msg = doctor_stamp.check_stamp(booley_dir, tmp_path)
-        assert msg is not None
-        assert "no warning-free `booley doctor` run is stamped" in msg
-        assert "zero FAILs and zero active WARNs" in msg
-
     def test_fresh_matching_stamp_is_quiet(self, tmp_path):
         booley_dir = _write_project(tmp_path)
         doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
@@ -114,55 +94,6 @@ class TestCheckStamp:
         assert msg is not None
         assert f"{doctor_stamp.MAX_AGE_DAYS + 3}d ago" in msg
 
-    def test_edited_booley_toml_invalidates_stamp(self, tmp_path):
-        booley_dir = _write_project(tmp_path)
-        doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
-        before = doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
-        (booley_dir / "booley.toml").write_text('[project]\nname = "edited"\n', encoding="utf-8")
-        after = doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
-
-        msg = doctor_stamp.check_stamp(booley_dir, tmp_path)
-
-        assert msg is not None
-        assert "changed since the last clean" in msg
-        assert f"booley_toml_sha256 {before['booley_toml_sha256']} -> " in msg
-        assert str(after["booley_toml_sha256"]) in msg
-        assert "doctor_waivers_sha256" not in msg
-        assert "devcontainer_json_sha256" not in msg
-
-    def test_regenerated_devcontainer_invalidates_stamp(self, tmp_path):
-        booley_dir = _write_project(tmp_path)
-        doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
-        before = doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
-        (tmp_path / ".devcontainer" / "devcontainer.json").write_text(
-            '{"image": "rebuilt"}\n', encoding="utf-8"
-        )
-        after = doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
-
-        msg = doctor_stamp.check_stamp(booley_dir, tmp_path)
-
-        assert msg is not None
-        assert "changed since the last clean" in msg
-        assert f"devcontainer_json_sha256 {before['devcontainer_json_sha256']} -> " in msg
-        assert str(after["devcontainer_json_sha256"]) in msg
-        assert "booley_toml_sha256" not in msg
-        assert "doctor_waivers_sha256" not in msg
-
-    def test_edited_doctor_waivers_invalidates_stamp(self, tmp_path):
-        booley_dir = _write_project(tmp_path)
-        doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
-        (booley_dir / "doctor-waivers.toml").write_text("version = 1\n", encoding="utf-8")
-        after = doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
-
-        msg = doctor_stamp.check_stamp(booley_dir, tmp_path)
-
-        assert msg is not None
-        assert "changed since the last clean" in msg
-        assert "doctor_waivers_sha256 <none> -> " in msg
-        assert str(after["doctor_waivers_sha256"]) in msg
-        assert "booley_toml_sha256" not in msg
-        assert "devcontainer_json_sha256" not in msg
-
     def test_malformed_fingerprint_does_not_echo_unknown_values(self, tmp_path):
         booley_dir = _write_project(tmp_path)
         doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
@@ -178,17 +109,6 @@ class TestCheckStamp:
         assert "OPENAI_API_KEY" not in msg
         assert "should-not-appear" not in msg
 
-    def test_mismatch_wins_over_staleness(self, tmp_path):
-        """Config drift is the stronger signal; report it even when also stale."""
-        booley_dir = _write_project(tmp_path)
-        doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
-        (booley_dir / "booley.toml").write_text('[project]\nname = "edited"\n', encoding="utf-8")
-
-        later = datetime.now(tz=UTC) + timedelta(days=30)
-        msg = doctor_stamp.check_stamp(booley_dir, tmp_path, now=later)
-
-        assert "changed since the last clean" in msg
-
     def test_unparsable_timestamp_nags(self, tmp_path):
         booley_dir = _write_project(tmp_path)
         path = doctor_stamp.stamp_path(booley_dir)
@@ -199,6 +119,78 @@ class TestCheckStamp:
 
         assert msg is not None
         assert "unreadable" in msg
+
+
+@pytest.mark.parametrize(
+    ("edit", "key"),
+    [
+        (
+            lambda root: (root / ".booley/booley.toml").write_text(
+                '[project]\nname = "edited"\n', encoding="utf-8"
+            ),
+            "booley_toml_sha256",
+        ),
+        (lambda root: store_issued_spec(root, SandboxSpec(image="new")), "sandbox_spec_sha256"),
+        (
+            lambda root: (root / ".booley/doctor-waivers.toml").write_text(
+                "version = 1\n", encoding="utf-8"
+            ),
+            "doctor_waivers_sha256",
+        ),
+    ],
+    ids=["booley-toml", "sandbox-spec", "waivers"],
+)
+def test_edited_input_invalidates_stamp(tmp_path, monkeypatch, edit, key):
+    place(monkeypatch, RuntimeLocation.HOST)
+    booley_dir = _write_project(tmp_path)
+    store_issued_spec(tmp_path, SandboxSpec(image="booley-sandbox"))
+    doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
+    before = doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
+    edit(tmp_path)
+
+    # Also stale: config drift is the stronger signal and is the one reported.
+    later = datetime.now(tz=UTC) + timedelta(days=doctor_stamp.MAX_AGE_DAYS + 3)
+    msg = doctor_stamp.check_stamp(booley_dir, tmp_path, now=later)
+
+    assert msg is not None
+    assert "changed since the last clean" in msg
+    after = doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
+    assert f"{key} {before.get(key) or '<none>'} -> " in msg
+    assert str(after[key]) in msg
+    others = {"booley_toml_sha256", "sandbox_spec_sha256", "doctor_waivers_sha256"}
+    assert not [other for other in others - {key} if other in msg]
+
+
+@pytest.mark.parametrize(
+    "venue",
+    [RuntimeLocation.HOST, RuntimeLocation.ISSUED_SANDBOX, RuntimeLocation.HAND_WRITTEN_SANDBOX],
+    ids=["host", "issued", "hand-written"],
+)
+def test_sandbox_spec_fingerprint_follows_the_venue(tmp_path, monkeypatch, venue):
+    """The host reads the issued record, an issued Sandbox its environment, others nothing."""
+    booley_dir = _write_project(tmp_path)
+    digest = "d" * 64
+    # Each venue also sees the other source, which it must not read.
+    if venue is not RuntimeLocation.ISSUED_SANDBOX:
+        digest = store_issued_spec(tmp_path, SandboxSpec(image="booley-sandbox")).spec_sha256
+    monkeypatch.setenv(
+        sandbox_spec.SPEC_DIGEST_ENV, "e" * 64 if venue is RuntimeLocation.HOST else digest
+    )
+    place(monkeypatch, venue)
+
+    fingerprint = doctor_stamp.compute_fingerprint(booley_dir, tmp_path)
+
+    expected = None if venue is RuntimeLocation.HAND_WRITTEN_SANDBOX else digest
+    assert fingerprint["sandbox_spec_sha256"] == expected
+
+
+def test_unreadable_issued_record_gives_no_sandbox_spec_digest(tmp_path, monkeypatch):
+    place(monkeypatch, RuntimeLocation.HOST)
+    booley_dir = _write_project(tmp_path)
+    store_issued_spec(tmp_path, SandboxSpec(image="booley-sandbox"))
+    session.stamp_store().path(str(tmp_path.resolve())).write_bytes(b"{not-json\n")
+
+    assert doctor_stamp.compute_fingerprint(booley_dir, tmp_path)["sandbox_spec_sha256"] is None
 
 
 def test_stamp_read_survives_transient_sharing_error(tmp_path, monkeypatch):
@@ -214,15 +206,21 @@ def test_stamp_read_survives_transient_sharing_error(tmp_path, monkeypatch):
     assert attempts[path] == 2
 
 
-def test_stamp_write_survives_transient_replace_sharing_error(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("holds", "written"), [(1, True), (1000, False)], ids=["brief", "lasting"]
+)
+def test_stamp_write_sharing_error(tmp_path, monkeypatch, holds, written):
+    """A brief sharing violation is retried; a lasting one stays fail-soft."""
     from tests.sharing_error_support import hold_replaces
 
     booley_dir = _write_project(tmp_path)
     doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
     path = doctor_stamp.stamp_path(booley_dir)
-    attempts = hold_replaces(monkeypatch, {path: 1})
-    assert doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=True) == path
-    assert doctor_stamp.load_stamp(booley_dir)["deep"] is True
+    attempts = hold_replaces(monkeypatch, {path: holds})
+    assert doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=True) == (
+        path if written else None
+    )
+    assert doctor_stamp.load_stamp(booley_dir)["deep"] is written
     assert attempts[path] == 2
 
 
@@ -260,14 +258,3 @@ def test_posix_unreadable_stamp_reads_as_absent(tmp_path, monkeypatch):
     advisory = doctor_stamp.check_stamp_advisory(booley_dir, tmp_path)
     assert advisory is not None
     assert "no warning-free" in advisory.message
-
-
-def test_stamp_write_lasting_sharing_error_stays_fail_soft(tmp_path, monkeypatch):
-    from tests.sharing_error_support import hold_replaces
-
-    booley_dir = _write_project(tmp_path)
-    doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=False)
-    path = doctor_stamp.stamp_path(booley_dir)
-    hold_replaces(monkeypatch, {path: 1000})
-    assert doctor_stamp.record_clean_run(booley_dir, tmp_path, deep=True) is None
-    assert doctor_stamp.load_stamp(booley_dir)["deep"] is False

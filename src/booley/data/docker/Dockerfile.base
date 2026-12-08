@@ -12,17 +12,59 @@ FROM docker.io/openroad/ubuntu26.04@sha256:c3185708e2f1cdb4fed9fb4d84d2882d36a1f
 
 USER root
 ARG OPENROAD_SOURCE_REF
-# Corresponding Source excludes build outputs. Since 26Q4 the builder also
-# leaves an install prefix whose ./install/bin/openroad duplicates the shipped
-# executable (~58 MB compressed), so both trees stay out and the archive
-# listing must prove it before the archive leaves this stage.
-RUN archive="/tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz" \
+# Corresponding Source excludes build/install outputs and individually verified
+# regression-fixture data. Build-loaded files (test/regression.bzl, BUILD,
+# CMakeLists.txt, scripts, C/C++ sources, third-party submodules, and licenses)
+# stay in the archive so OpenROAD builds cleanly from the extracted tarball.
+RUN archive="/tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz" \
+    && ( \
+        printf '%s\n' \
+            ./build ./install \
+            ./test/Nangate45 ./test/Nangate45_io ./test/asap7 \
+            ./test/asap7_augmented ./test/gf180 ./test/gt2n_data \
+            ./test/ihp-sg13g2 ./test/sky130hd ./test/sky130hs \
+            ./test/sky130hvl ./test/upf; \
+        cd /OpenROAD && find ./test ./src/*/test ./src/sta/*/test \
+            \( \
+                -path './test/Nangate45' -o -path './test/Nangate45_io' \
+                -o -path './test/asap7' -o -path './test/asap7_augmented' \
+                -o -path './test/gf180' -o -path './test/gt2n_data' \
+                -o -path './test/ihp-sg13g2' -o -path './test/sky130hd' \
+                -o -path './test/sky130hs' -o -path './test/sky130hvl' \
+                -o -path './test/upf' \
+                -o -path './src/web/test' -o -path './src/tst/test' \
+            \) -prune -o \
+            \( -type f -o -type l \) \
+            ! \( \
+                -name 'BUILD' -o -name 'BUILD.bazel' -o -name 'CMakeLists.txt' \
+                -o -name 'LICENSE*' -o -name 'COPYING*' \
+                -o -name 'synthetic_linear.lib' \
+                -o -name '*.bzl' -o -name '*.cmake' \
+                -o -name '*.c' -o -name '*.cc' -o -name '*.cpp' -o -name '*.cxx' \
+                -o -name '*.h' -o -name '*.hh' -o -name '*.hpp' -o -name '*.hxx' \
+                -o -name '*.tcl' -o -name '*.py' -o -name '*.sh' \
+            \) -print \
+    ) > /tmp/openroad-exclude.txt \
     && tar --sort=name --mtime='UTC 2026-10-01' --owner=0 --group=0 --numeric-owner \
-        --exclude='./build' --exclude='./install' -C /OpenROAD -czf "$archive" . \
-    && tar -tzf "$archive" > /tmp/openroad-source-listing.txt \
-    && grep -Fx './src/rsz/src/Resizer.tcl' /tmp/openroad-source-listing.txt >/dev/null \
+        --no-wildcards --anchored --exclude-from=/tmp/openroad-exclude.txt \
+        -C /OpenROAD -cJf "$archive" . \
+    && tar -tJf "$archive" > /tmp/openroad-source-listing.txt \
+    && for required in \
+        ./src/rsz/src/Resizer.tcl \
+        ./test/regression.bzl \
+        ./test/BUILD \
+        ./test/CMakeLists.txt \
+        ./src/web/test/pnpm-lock.yaml \
+        ./src/dbSta/test/synthetic_linear.lib \
+        ./third-party/abc/src/base/test/test.c \
+        ./LICENSE \
+        ./src/sta/LICENSE; do \
+        grep -Fx "$required" /tmp/openroad-source-listing.txt >/dev/null || exit 1; \
+    done \
     && ! grep -Eq '^\./(build|install)(/|$)' /tmp/openroad-source-listing.txt \
-    && rm /tmp/openroad-source-listing.txt
+    && ! grep -Eq '^\./test/(Nangate45|Nangate45_io|asap7|asap7_augmented|gf180|gt2n_data|ihp-sg13g2|sky130hd|sky130hs|sky130hvl|upf)(/|$)' /tmp/openroad-source-listing.txt \
+    && ! grep -Eq '^\./(test|src/[^/]+/test|src/sta/[^/]+/test)/.*\.(def|defok|lef|lefok|v|vok|ok|odb|spef|spefok)$' /tmp/openroad-source-listing.txt \
+    && rm /tmp/openroad-source-listing.txt /tmp/openroad-exclude.txt
 
 FROM docker.io/openroad/ubuntu26.04-dev@sha256:a971c4db78c9a4a8db18a9fe136c9731c613e4582a5093180bc7c07e24351e09 AS eda-artifacts
 
@@ -30,6 +72,19 @@ FROM docker.io/openroad/ubuntu26.04-dev@sha256:a971c4db78c9a4a8db18a9fe136c9731c
 # runtime below receives only the installed EDA artifacts.
 USER root
 WORKDIR /
+
+# Retry transient apt and git failures (#4420); the helper lives in this throwaway stage.
+RUN printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/99-network-retries \
+    && printf '%s\n' '#!/bin/sh' \
+        '# Run "$@"; retry a failure up to 8 times, 30 s apart.' \
+        'attempt=1' \
+        'until "$@"; do' \
+        '    test "$attempt" -le 8 || exit 1' \
+        '    echo "booley-retry: $1 failed (attempt $attempt); retrying in 30 s" >&2' \
+        '    attempt=$((attempt + 1))' \
+        '    sleep 30' \
+        'done' > /usr/local/bin/booley-retry \
+    && chmod 0755 /usr/local/bin/booley-retry
 
 # Yosys + ABC + native slang frontend, built from source.
 #
@@ -43,9 +98,9 @@ WORKDIR /
 # fetched full (NOT --shallow-submodules): sv-elab/slang pin non-tip commits a
 # shallow submodule fetch can miss.
 # renovate: datasource=github-tags depName=YosysHQ/yosys
-ARG YOSYS_VERSION=v0.69
+ARG YOSYS_VERSION=v0.71
 # pin-companion: YOSYS_VERSION
-ARG YOSYS_REF=9f75ca1f9834a39a863915b5dae0c7b1e33533bc
+ARG YOSYS_REF=b4c586fd37d0ec61bb38fc1a85fd6a2fde48fcd1
 RUN echo ">>> Building Yosys ${YOSYS_VERSION} (${YOSYS_REF}) + slang from source (this takes a while)..." \
     && apt-get update && apt-get install -y --no-install-recommends \
         cmake gawk pkg-config tcl-dev libreadline-dev libffi-dev zlib1g-dev \
@@ -53,10 +108,10 @@ RUN echo ">>> Building Yosys ${YOSYS_VERSION} (${YOSYS_REF}) + slang from source
     && git init /tmp/yosys \
     && cd /tmp/yosys \
     && git remote add origin https://github.com/YosysHQ/yosys.git \
-    && git -c protocol.version=0 fetch --depth 1 origin "${YOSYS_REF}" \
+    && booley-retry git -c protocol.version=0 fetch --depth 1 origin "${YOSYS_REF}" \
     && git checkout --detach FETCH_HEAD \
     && test "$(git rev-parse HEAD)" = "${YOSYS_REF}" \
-    && git -c protocol.version=0 submodule update --init --recursive \
+    && booley-retry git -c protocol.version=0 submodule update --init --recursive \
     && cmake -B build -S . \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER=gcc \
@@ -79,7 +134,7 @@ RUN echo ">>> Building Icarus Verilog ${ICARUS_VERSION} (${ICARUS_REF}) from sou
     && git init /tmp/iverilog \
     && cd /tmp/iverilog \
     && git remote add origin https://github.com/steveicarus/iverilog.git \
-    && git -c protocol.version=0 fetch --depth 1 origin "${ICARUS_REF}" \
+    && booley-retry git -c protocol.version=0 fetch --depth 1 origin "${ICARUS_REF}" \
     && git checkout --detach FETCH_HEAD \
     && test "$(git rev-parse HEAD)" = "${ICARUS_REF}" \
     && sh autoconf.sh \
@@ -105,14 +160,27 @@ RUN echo ">>> Building Verilator ${VERILATOR_VERSION} (${VERILATOR_REF}) from so
     && git init /tmp/verilator \
     && cd /tmp/verilator \
     && git remote add origin https://github.com/verilator/verilator.git \
-    && git -c protocol.version=0 fetch --depth 1 origin "${VERILATOR_REF}" \
+    && booley-retry git -c protocol.version=0 fetch --depth 1 origin "${VERILATOR_REF}" \
     && git checkout --detach FETCH_HEAD \
     && test "$(git rev-parse HEAD)" = "${VERILATOR_REF}" \
     && autoconf && ./configure --prefix=/usr/local \
     && make -j4 && make install \
+    && test -f /usr/local/bin/verilator_bin \
+    && test -f /usr/local/bin/verilator_coverage_bin \
+    && test -f /usr/local/bin/verilator_bin_dbg \
+    && test -f /usr/local/bin/verilator_coverage_bin_dbg \
+    && rm -f /usr/local/bin/verilator_bin_dbg \
+        /usr/local/bin/verilator_coverage_bin_dbg \
+        /usr/local/share/verilator/bin/verilator_bin_dbg \
+        /usr/local/share/verilator/bin/verilator_coverage_bin_dbg \
+    && test ! -e /usr/local/bin/verilator_bin_dbg \
+    && test ! -e /usr/local/bin/verilator_coverage_bin_dbg \
+    && test ! -e /usr/local/share/verilator/bin/verilator_bin_dbg \
+    && test ! -e /usr/local/share/verilator/bin/verilator_coverage_bin_dbg \
     && find /usr/local/bin -maxdepth 1 -type f -name 'verilator*_bin*' \
         -exec strip --strip-unneeded {} + \
     && verilator --version | grep -F "Verilator ${VERILATOR_VERSION#v}" \
+    && verilator_coverage --version | grep -F "Verilator ${VERILATOR_VERSION#v}" \
     && printf '%s\n' \
         "Verilator release: ${VERILATOR_VERSION}" \
         "Verilator source revision: ${VERILATOR_REF}" \
@@ -122,10 +190,10 @@ RUN echo ">>> Building Verilator ${VERILATOR_VERSION} (${VERILATOR_REF}) from so
 # Minimal Sandbox. The immutable upstream development image remains the
 # EDA builder, but none of its compilers, Docker tooling, Pandoc, LLVM, CMake,
 # headers, or build caches become runtime layers.
-FROM docker.io/library/ubuntu:26.04@sha256:f144425ff09be612d6d9ad965196e9cdc23dae1f42110a8a11a3e9a8198759f7
+FROM docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    TZ=America/Los_Angeles \
+    TZ=UTC \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8
 
@@ -136,19 +204,26 @@ WORKDIR /
 # Docker Desktop/WSL2 VM inherits the host clock; a skewed host (common on
 # dual-boot RTC-vs-UTC setups) makes apt reject freshly-published Release
 # files as "not valid yet". Package integrity remains GPG-verified.
-RUN printf 'Acquire::Check-Date "false";\n' > /etc/apt/apt.conf.d/99-tolerate-clock-skew
+RUN printf 'Acquire::Check-Date "false";\n' > /etc/apt/apt.conf.d/99-tolerate-clock-skew \
+    && printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/99-network-retries
 
 # Development support intentionally stops at the native C/C++ toolchain and
 # headers needed by project and Verilator builds. The remaining packages are
-# the audited runtime closure for OpenROAD, Yosys, Icarus, Python, and Booley.
+# the audited runtime closure for OpenROAD (its directly NEEDED X11/xcb/dbus/
+# fontconfig/xkbcommon libraries; OR-Tools/Qt5/OpenGL/yaml-cpp/pixman are
+# statically linked), Yosys, Icarus, Python, Booley, and host-provisioned
+# Vivado (libpixman-1-0, libudev1, locales).
 RUN echo ">>> Installing minimal runtime dependencies and Python 3.14..." \
     && apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates ccache curl file g++ gcc git gnu-coreutils jq locales make \
         ripgrep time unzip xz-utils zlib1g-dev \
         libbz2-1.0 libffi8 libgomp1 liblz4-dev libpixman-1-0 libpython3.14 \
-        libreadline8t64 libtcl8.6 libudev1 libyaml-cpp0.8 tcl tcllib zlib1g \
-        libgl1 libopengl0 libqt5charts5 libqt5core5t64 libqt5gui5t64 \
-        libqt5widgets5t64 libxcb-cursor0 qt5-image-formats-plugins \
+        libreadline8t64 libtcl8.6 libudev1 tcl tcllib zlib1g \
+        libdbus-1-3 libfontconfig1 libice6 libsm6 libx11-6 libx11-xcb1 \
+        libxcb1 libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+        libxcb-randr0 libxcb-render0 libxcb-render-util0 libxcb-shape0 \
+        libxcb-shm0 libxcb-sync1 libxcb-util1 libxcb-xfixes0 libxcb-xkb1 \
+        libxkbcommon0 libxkbcommon-x11-0 \
         python3.14 python3.14-dev python3.14-venv python3-pip \
     && locale-gen en_US.UTF-8 \
     && rm -rf /var/lib/apt/lists/* \
@@ -178,22 +253,26 @@ COPY --from=eda-artifacts /usr/local/share/man/man1/iverilog* /usr/local/share/m
 COPY --from=eda-artifacts /usr/local/share/man/man1/verilator* /usr/local/share/man/man1/
 
 # OpenROAD — physical synthesis: placement, buffering/sizing, and estimated
-# wire RC. The binary remains byte-identical to the digest-pinned builder. Its
-# runtime receives only the OR-Tools library closure, not its 177 MB development
-# headers, examples, executables, or CMake metadata.
+# wire RC. The binary remains byte-identical to the digest-pinned builder and
+# statically links OR-Tools, Qt5, OpenGL, yaml-cpp, and pixman, so /opt/or-tools
+# is omitted from the Sandbox Image.
 ARG OPENROAD_VERSION=26Q4
 ARG OPENROAD_SOURCE_REF
 ARG OPENROAD_BINARY_VERSION=26Q3-2927-gc4d317e4fa
 ARG OPENROAD_SOURCE_SENTINEL_SHA256=8f72ff3a40bf361df9eee1d4a6ecf163285ebabca3d49c0f8eb958810f65a590
 COPY --from=openroad-artifacts /OpenROAD/build/bin/openroad /usr/bin/openroad
-COPY --from=openroad-artifacts /opt/or-tools/lib/ /opt/or-tools/lib/
 COPY --from=openroad-artifacts /OpenROAD/LICENSE /usr/local/share/doc/openroad/LICENSE
 COPY --from=openroad-artifacts /OpenROAD/src/sta/LICENSE /usr/local/share/doc/openroad/OpenSTA-LICENSE
-COPY --from=openroad-artifacts /tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz /usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz
+COPY --from=openroad-artifacts /tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz /usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz
 COPY src/booley/data/docker/openroad-source-manifest.json /usr/local/share/doc/openroad/source-manifest.json
 RUN echo ">>> Verifying OpenROAD ${OPENROAD_VERSION} (${OPENROAD_SOURCE_REF})..." \
+    && test ! -e /opt/or-tools \
+    && for bin in /usr/bin/openroad /usr/local/bin/yosys /usr/local/bin/iverilog /usr/local/bin/vvp /usr/local/bin/verilator_bin; do \
+        out="$(ldd "$bin" 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }; \
+        if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; \
+    done \
     && test "$(/usr/bin/openroad -version | xargs)" = "${OPENROAD_BINARY_VERSION}" \
-    && test "$(tar -xOf "/usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz" \
+    && test "$(tar -xJOf "/usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz" \
         ./src/rsz/src/Resizer.tcl | sha256sum | awk '{print $1}')" = \
         "${OPENROAD_SOURCE_SENTINEL_SHA256}" \
     && python3 -c 'import json; manifest=json.load(open("/usr/local/share/doc/openroad/source-manifest.json")); import sys; assert manifest["revision"] == sys.argv[1]; assert len(manifest["submodules"]) == 5' "${OPENROAD_SOURCE_REF}" \
@@ -202,7 +281,7 @@ RUN echo ">>> Verifying OpenROAD ${OPENROAD_VERSION} (${OPENROAD_SOURCE_REF})...
     && ln -s /usr/bin/openroad /usr/local/bin/openroad \
     && printf '%s\n' \
         "OpenROAD source revision: ${OPENROAD_SOURCE_REF}" \
-        "Corresponding Source: /usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.gz" \
+        "Corresponding Source: /usr/local/share/doc/openroad/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz" \
         'Recursive source manifest: /usr/local/share/doc/openroad/source-manifest.json' \
         'OpenROAD license: /usr/local/share/doc/openroad/LICENSE' \
         'OpenSTA license: /usr/local/share/doc/openroad/OpenSTA-LICENSE' \
@@ -224,7 +303,7 @@ ARG SV2V_VERSION=v0.0.13
 # pin-companion: SV2V_VERSION
 ARG SV2V_SHA256=552799a1d76cd177b9b4cc63a3e77823a3d2a6eb4ec006569288abeff28e1ff8
 RUN echo ">>> Installing sv2v ${SV2V_VERSION}..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/zachjs/sv2v/releases/download/${SV2V_VERSION}/sv2v-Linux.zip" \
+    && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "https://github.com/zachjs/sv2v/releases/download/${SV2V_VERSION}/sv2v-Linux.zip" \
     -o /tmp/sv2v.zip \
     && echo "${SV2V_SHA256}  /tmp/sv2v.zip" | sha256sum -c - \
     && unzip -o /tmp/sv2v.zip -d /tmp/sv2v \
@@ -234,157 +313,90 @@ RUN echo ">>> Installing sv2v ${SV2V_VERSION}..." \
 # Verible (pinned prebuilt static binary — the sv2v pattern). Bundled
 # lint EDA tool for .core lint Targets with flow_options.tool: verible (ADR 0033).
 # renovate: datasource=github-releases depName=chipsalliance/verible versioning=regex:^v(?<major>\d+)\.(?<minor>\d+)-(?<patch>\d+)-g[0-9a-f]+$
-ARG VERIBLE_VERSION=v0.0-4298-g085eef05
+ARG VERIBLE_VERSION=v0.0-4306-g230db676
 # pin-companion: VERIBLE_VERSION
-ARG VERIBLE_SHA256=ca83778c7c2b73272277bd670d1851c8caf973fd3283688aeb0d36d4b3598a90
+ARG VERIBLE_SHA256=8d9b868f57b092511e94a9e5706de718fa95bae6a48f8aeb3c297323760d4203
 RUN echo ">>> Installing Verible ${VERIBLE_VERSION}..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL "https://github.com/chipsalliance/verible/releases/download/${VERIBLE_VERSION}/verible-${VERIBLE_VERSION}-linux-static-x86_64.tar.gz" \
+    && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "https://github.com/chipsalliance/verible/releases/download/${VERIBLE_VERSION}/verible-${VERIBLE_VERSION}-linux-static-x86_64.tar.gz" \
     -o /tmp/verible.tar.gz \
     && echo "${VERIBLE_SHA256}  /tmp/verible.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/verible.tar.gz -C /tmp \
-    && cp /tmp/verible-${VERIBLE_VERSION}/bin/* /usr/local/bin/ \
-    && strip --strip-unneeded /usr/local/bin/verible-* \
+    && cp /tmp/verible-${VERIBLE_VERSION}/bin/verible-verilog-lint \
+        /tmp/verible-${VERIBLE_VERSION}/bin/verible-verilog-format \
+        /usr/local/bin/ \
+    && strip --strip-unneeded /usr/local/bin/verible-verilog-lint /usr/local/bin/verible-verilog-format \
     && rm -rf /tmp/verible.tar.gz /tmp/verible-${VERIBLE_VERSION} \
-    && verible-verilog-lint --version
+    && verible-verilog-lint --version \
+    && verible-verilog-format --version
 
-# VaporView (pinned official VSIX). The Waveform Viewer extension (ADR 0078)
-# installs by file path from the generated devcontainer spec: an egress-locked
-# local Sandbox cannot reach any extension gallery, and VS Code cannot relay a
-# versioned gallery ID to the client. A VSIX install is also recorded as pinned,
-# so auto-update never replaces it. VAPORVIEW_VERSION must equal
-# booley.runtime.vaporview.VERIFIED_VERSION (tests enforce the lockstep).
-# VaporView is GPL-3.0: the unmodified VSIX ships with its license and a pointer
-# to its corresponding source.
-# renovate: datasource=custom.openvsx depName=lramseyer/vaporview
-ARG VAPORVIEW_VERSION=1.6.0
-# pin-companion: VAPORVIEW_VERSION
-ARG VAPORVIEW_SHA256=c1d2972d131613711e26f941ba694c4592ccbe18771b35cf24a4f23ffefa1b3a
-# pin-companion: VAPORVIEW_VERSION
-ARG VAPORVIEW_SOURCE_TAG=1.6.0-rel
-# pin-companion: VAPORVIEW_VERSION
-ARG VAPORVIEW_SOURCE_COMMIT=d401914c3021596fccf343603aa5a8208c21d28c
-RUN echo ">>> Bundling VaporView ${VAPORVIEW_VERSION} VSIX..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL "https://open-vsx.org/api/lramseyer/vaporview/${VAPORVIEW_VERSION}/file/lramseyer.vaporview-${VAPORVIEW_VERSION}.vsix" \
-    -o /tmp/vaporview.vsix \
-    && echo "${VAPORVIEW_SHA256}  /tmp/vaporview.vsix" | sha256sum -c - \
-    && install -d -m 0755 /usr/local/libexec/booley /usr/local/share/booley/licenses/vaporview \
-    && install -m 0644 /tmp/vaporview.vsix "/usr/local/libexec/booley/vaporview-${VAPORVIEW_VERSION}.vsix" \
-    && unzip -p /tmp/vaporview.vsix extension/LICENSE.txt \
-        > /usr/local/share/booley/licenses/vaporview/LICENSE.txt \
-    && grep -q "GNU GENERAL PUBLIC LICENSE" /usr/local/share/booley/licenses/vaporview/LICENSE.txt \
-    && printf '%s\n' \
-        "VaporView ${VAPORVIEW_VERSION} (lramseyer.vaporview), GPL-3.0, see LICENSE.txt." \
-        "Redistributed unmodified as /usr/local/libexec/booley/vaporview-${VAPORVIEW_VERSION}.vsix" \
-        "(Open VSX build, sha256 ${VAPORVIEW_SHA256})." \
-        "Corresponding source: https://github.com/Lramseyer/vaporview" \
-        "  tag ${VAPORVIEW_SOURCE_TAG}, commit ${VAPORVIEW_SOURCE_COMMIT}" \
-        "Booley's attach hook applies a small compatibility edit to the installed copy;" \
-        "see booley/runtime/incontainer_vaporview.py in the Booley distribution." \
-        > /usr/local/share/booley/licenses/vaporview/SOURCE.txt \
-    && chmod 0644 /usr/local/share/booley/licenses/vaporview/LICENSE.txt \
-        /usr/local/share/booley/licenses/vaporview/SOURCE.txt \
-    && rm -f /tmp/vaporview.vsix
-
-# Verilog-HDL and Live Preview (pinned MIT VSIXs). Like VaporView above, they
-# install by file path from the generated devcontainer spec, so an egress-locked
-# local Sandbox needs no extension gallery and VS Code pins the install. Each
-# VERILOGHDL_VERSION / LIVE_PREVIEW_VERSION must equal the version in the
-# matching booley.runtime.devcontainer VSIX path (tests enforce the lockstep).
-# Both are MIT: the build fails unless the shipped LICENSE.txt says so, and the
-# license, third-party notices and a source pointer ship beside the image.
-# renovate: datasource=custom.openvsx depName=mshr-h/veriloghdl
-ARG VERILOGHDL_VERSION=1.29.0
-# pin-companion: VERILOGHDL_VERSION
-ARG VERILOGHDL_SHA256=fd52004fd9e70c6e7627387e8f4134dfc3528e82c25d9495452bc659739ebae6
-# pin-companion: VERILOGHDL_VERSION
-ARG VERILOGHDL_SOURCE_TAG=v1.29.0
-# pin-companion: VERILOGHDL_VERSION
-ARG VERILOGHDL_SOURCE_COMMIT=53484f7c5bc6313cf648955d050dbffcd3fe6855
-RUN echo ">>> Bundling Verilog-HDL ${VERILOGHDL_VERSION} VSIX..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL "https://open-vsx.org/api/mshr-h/veriloghdl/${VERILOGHDL_VERSION}/file/mshr-h.veriloghdl-${VERILOGHDL_VERSION}.vsix" \
-    -o /tmp/veriloghdl.vsix \
-    && echo "${VERILOGHDL_SHA256}  /tmp/veriloghdl.vsix" | sha256sum -c - \
-    && install -d -m 0755 /usr/local/libexec/booley /usr/local/share/booley/licenses/veriloghdl \
-    && unzip -p /tmp/veriloghdl.vsix extension/LICENSE.txt \
-        > /usr/local/share/booley/licenses/veriloghdl/LICENSE.txt \
-    && unzip -p /tmp/veriloghdl.vsix extension/THIRD_PARTY_NOTICES.md \
-        > /usr/local/share/booley/licenses/veriloghdl/THIRD_PARTY_NOTICES.md \
-    && grep -q "MIT License" /usr/local/share/booley/licenses/veriloghdl/LICENSE.txt \
-    && grep -q "Permission is hereby granted, free of charge" /usr/local/share/booley/licenses/veriloghdl/LICENSE.txt \
-    && install -m 0644 /tmp/veriloghdl.vsix "/usr/local/libexec/booley/veriloghdl-${VERILOGHDL_VERSION}.vsix" \
-    && printf '%s\n' \
-        "Verilog-HDL ${VERILOGHDL_VERSION} (mshr-h.veriloghdl), MIT, see LICENSE.txt and THIRD_PARTY_NOTICES.md." \
-        "Redistributed unmodified as /usr/local/libexec/booley/veriloghdl-${VERILOGHDL_VERSION}.vsix" \
-        "(Open VSX build, sha256 ${VERILOGHDL_SHA256})." \
-        "Source: https://github.com/mshr-h/vscode-verilog-hdl-support" \
-        "  tag ${VERILOGHDL_SOURCE_TAG}, commit ${VERILOGHDL_SOURCE_COMMIT}" \
-        > /usr/local/share/booley/licenses/veriloghdl/SOURCE.txt \
-    && chmod 0644 /usr/local/share/booley/licenses/veriloghdl/LICENSE.txt \
-        /usr/local/share/booley/licenses/veriloghdl/THIRD_PARTY_NOTICES.md \
-        /usr/local/share/booley/licenses/veriloghdl/SOURCE.txt \
-    && rm -f /tmp/veriloghdl.vsix
-
-# renovate: datasource=custom.openvsx depName=ms-vscode/live-server
-ARG LIVE_PREVIEW_VERSION=0.4.20
-# pin-companion: LIVE_PREVIEW_VERSION
-ARG LIVE_PREVIEW_SHA256=672ff5bbed08a3d2387a63837c0087ba95108db1ca3f4656837cace48884a133
-# pin-companion: LIVE_PREVIEW_VERSION
-ARG LIVE_PREVIEW_SOURCE_TAG=v0.4.20
-# pin-companion: LIVE_PREVIEW_VERSION
-ARG LIVE_PREVIEW_SOURCE_COMMIT=5b3ce20cdd17ca462825606863a1b95f368695fc
-RUN echo ">>> Bundling Live Preview ${LIVE_PREVIEW_VERSION} VSIX..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL "https://open-vsx.org/api/ms-vscode/live-server/${LIVE_PREVIEW_VERSION}/file/ms-vscode.live-server-${LIVE_PREVIEW_VERSION}.vsix" \
-    -o /tmp/live-server.vsix \
-    && echo "${LIVE_PREVIEW_SHA256}  /tmp/live-server.vsix" | sha256sum -c - \
-    && install -d -m 0755 /usr/local/libexec/booley /usr/local/share/booley/licenses/live-server \
-    && unzip -p /tmp/live-server.vsix extension/LICENSE.txt \
-        > /usr/local/share/booley/licenses/live-server/LICENSE.txt \
-    && unzip -p /tmp/live-server.vsix extension/out/extension.js.LICENSE.txt \
-        > /usr/local/share/booley/licenses/live-server/extension.js.LICENSE.txt \
-    && grep -q "MIT License" /usr/local/share/booley/licenses/live-server/LICENSE.txt \
-    && grep -q "Permission is hereby granted, free of charge" /usr/local/share/booley/licenses/live-server/LICENSE.txt \
-    && install -m 0644 /tmp/live-server.vsix "/usr/local/libexec/booley/live-server-${LIVE_PREVIEW_VERSION}.vsix" \
-    && printf '%s\n' \
-        "Live Preview ${LIVE_PREVIEW_VERSION} (ms-vscode.live-server), MIT, see LICENSE.txt and extension.js.LICENSE.txt." \
-        "Redistributed unmodified as /usr/local/libexec/booley/live-server-${LIVE_PREVIEW_VERSION}.vsix" \
-        "(Open VSX build, sha256 ${LIVE_PREVIEW_SHA256})." \
-        "Source: https://github.com/microsoft/vscode-livepreview" \
-        "  tag ${LIVE_PREVIEW_SOURCE_TAG}, commit ${LIVE_PREVIEW_SOURCE_COMMIT}" \
-        > /usr/local/share/booley/licenses/live-server/SOURCE.txt \
-    && chmod 0644 /usr/local/share/booley/licenses/live-server/LICENSE.txt \
-        /usr/local/share/booley/licenses/live-server/extension.js.LICENSE.txt \
-        /usr/local/share/booley/licenses/live-server/SOURCE.txt \
-    && rm -f /tmp/live-server.vsix
+# Headless Chrome for T3 Code's preview panel: every Sandbox
+# Image carries it. Chrome for Testing's headless shell at the version T3
+# Code pins (apps/server/src/preview/PreviewBrowser.ts). Sandbox start links
+# it into T3 Code's tools directory when the VERSION record written here
+# matches T3 Code's, so T3 Code attempts no download, which the egress rules
+# block (#5906). --version loads every shared library, so a missing one fails
+# the build.
+# The T3 Code release in agent-clis-package.json pins this version; hold
+# 158.0.8127.88 and move the hold in .github/renovate.json with each bump.
+# renovate: datasource=custom.chrome-for-testing depName=chrome-headless-shell versioning=regex:^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)\.(?<build>\d+)$
+ARG CHROME_HEADLESS_SHELL_VERSION=158.0.8127.88
+# pin-companion: CHROME_HEADLESS_SHELL_VERSION
+ARG CHROME_HEADLESS_SHELL_SHA256=63401333cc587645bfaeea7f0c90958b327d249251e23954a47f30112ca23d5b
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 \
+        libgbm1 libnspr4 libnss3 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+    && rm -rf /var/lib/apt/lists/*
+RUN echo ">>> Installing chrome-headless-shell ${CHROME_HEADLESS_SHELL_VERSION}..." \
+    && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_HEADLESS_SHELL_VERSION}/linux64/chrome-headless-shell-linux64.zip" \
+    -o /tmp/chrome-headless-shell.zip \
+    && echo "${CHROME_HEADLESS_SHELL_SHA256}  /tmp/chrome-headless-shell.zip" | sha256sum -c - \
+    && unzip -q /tmp/chrome-headless-shell.zip -d /tmp/chrome-headless-shell \
+    && mv /tmp/chrome-headless-shell/chrome-headless-shell-linux64 /opt/chrome-headless-shell \
+    && ln -s /opt/chrome-headless-shell/chrome-headless-shell /usr/local/bin/chrome-headless-shell \
+    && rm -rf /tmp/chrome-headless-shell.zip /tmp/chrome-headless-shell \
+    && test "$(chrome-headless-shell --version)" = "Google Chrome for Testing ${CHROME_HEADLESS_SHELL_VERSION}" \
+    && printf '%s\n' "${CHROME_HEADLESS_SHELL_VERSION}" > /opt/chrome-headless-shell/VERSION
 
 # Node.js 24 LTS + agent CLIs. Download exact publisher artifacts and verify
 # them before execution; neither a mutable setup script nor semver ranges are
 # allowed in the release image.
 # renovate: datasource=node-version depName=node
-ARG NODE_VERSION=24.21.0
+ARG NODE_VERSION=24.22.3
 # pin-companion: NODE_VERSION
-ARG NPM_VERSION=11.19.0
+ARG NPM_VERSION=11.19.1
 # pin-companion: NODE_VERSION
-ARG NODE_SHA256=fd8e59d5a511510f6a298afb548f18c7d2b1be404d8b4a27d94fbe49f56cb2d6
+ARG NODE_SHA256=4f2b175a6d53a5c617a80dba2676238a0688cef28c6da4eba35c7d844e66fcfb
 COPY src/booley/data/docker/agent-clis-package.json /opt/agent-clis/package.json
 COPY src/booley/data/docker/agent-clis-package-lock.json /opt/agent-clis/package-lock.json
 RUN echo ">>> Installing Node.js ${NODE_VERSION} and exact agent CLIs..." \
-    && curl --proto '=https' --tlsv1.2 -fsSL \
+    && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors \
         "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" \
         -o /tmp/node.tar.xz \
     && echo "${NODE_SHA256}  /tmp/node.tar.xz" | sha256sum -c - \
     && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 --no-same-owner \
     && rm -f /tmp/node.tar.xz \
+    && test -d /usr/local/include/node \
+    && rm -rf /usr/local/include/node \
+    && test ! -e /usr/local/include/node \
     && test "$(npm --version)" = "${NPM_VERSION}" \
     && apt-get update \
     && apt-get install -y --no-install-recommends bubblewrap \
-    && npm ci --prefix /opt/agent-clis --omit=dev --no-audit --no-fund \
+    && npm ci --prefix /opt/agent-clis --cache /tmp/npm-cache --omit=dev --no-audit --no-fund --fetch-retries 5 \
+    && rm -rf /tmp/npm-cache /root/.npm \
+    && test ! -e /tmp/npm-cache \
+    && test ! -e /root/.npm \
     && CLAUDE_GLIBC=/opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64/claude \
     && CLAUDE_ACTIVE=/opt/agent-clis/node_modules/@anthropic-ai/claude-code/bin/claude.exe \
     && CLAUDE_MUSL=/opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64-musl \
     && test "$CLAUDE_GLIBC" -ef "$CLAUDE_ACTIVE" \
-    && test -x "$CLAUDE_MUSL/claude" \
     && rm -rf "$CLAUDE_MUSL" \
     && test ! -e "$CLAUDE_MUSL" \
+    && CODEX_VENDOR=/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl \
+    && CODEX_VOICE_HOST="$CODEX_VENDOR/codex-resources/voice/bin/codex-voice-host" \
+    && test -f "$CODEX_VOICE_HOST" \
+    && test -x "$CODEX_VENDOR/codex-path/rg" \
+    && rm -f "$CODEX_VOICE_HOST" \
+    && test ! -e "$CODEX_VOICE_HOST" \
     && ln -s /opt/agent-clis/node_modules/.bin/claude /usr/local/bin/claude \
     && ln -s /opt/agent-clis/node_modules/.bin/codex /usr/local/bin/codex \
     && command -v bwrap \
@@ -396,24 +408,61 @@ RUN agent_cli_pin() { python3 -I -c 'import json, sys; print(json.load(open(sys.
     && test "$(claude --version | awk '{print $1}')" = "$(agent_cli_pin @anthropic-ai/claude-code)" \
     && test "$(codex --version | awk '{print $2}')" = "$(agent_cli_pin @openai/codex)"
 
+# T3 Code ships as a release tarball: its npm package downloads the real binary
+# on first run, which the Sandbox egress rules block. The manifest holds the
+# version and sha256. The launcher gives every way of starting T3 Code, and so
+# its child processes, NODE_USE_ENV_PROXY=1 (Node's fetch ignores HTTPS_PROXY
+# without it); an image-level ENV would reach every other Node program too.
+# T3 Code names no preview browser version in its CLI, so the build reads it
+# from the executable; a release that holds none or several fails here.
+RUN t3code_pin() { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["t3code"][sys.argv[2]])' /opt/agent-clis/package.json "$1"; } \
+    && T3CODE_VERSION="$(t3code_pin version)" \
+    && T3CODE_SHA256="$(t3code_pin sha256)" \
+    && echo ">>> Installing T3 Code ${T3CODE_VERSION}..." \
+    && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors \
+        "https://github.com/pingdotgg/t3code/releases/download/v${T3CODE_VERSION}/t3-${T3CODE_VERSION}-linux-x64.tar.gz" \
+        -o /tmp/t3code.tar.gz \
+    && echo "${T3CODE_SHA256}  /tmp/t3code.tar.gz" | sha256sum -c - \
+    && install -d -m 0755 /opt/t3code \
+    && tar -xzf /tmp/t3code.tar.gz -C /opt/t3code --strip-components=1 --no-same-owner \
+    && rm -f /tmp/t3code.tar.gz \
+    && T3_FFF_GNU=/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so \
+    && T3_FFF_MUSL=/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-musl \
+    && test -f "$T3_FFF_GNU" \
+    && test ! -e "$T3_FFF_MUSL" \
+    && printf '%s\n' '#!/bin/sh' 'export NODE_USE_ENV_PROXY=1' 'exec /opt/t3code/t3 "$@"' \
+        > /usr/local/bin/t3 \
+    && chmod 0755 /usr/local/bin/t3 \
+    && test "$(t3 --version)" = "t3 v${T3CODE_VERSION}" \
+    && LC_ALL=C grep -aoE 'VERSION = "[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' /opt/t3code/t3 \
+        | cut -d'"' -f2 | sort -u > /opt/t3code/preview-browser-version \
+    && test "$(wc -l < /opt/t3code/preview-browser-version)" -eq 1
+
 # The container's network namespace is not the whole agent boundary: both
 # clients can expose provider-hosted web MCP tools whose requests never originate
 # in Docker. Enforce the offline contract in each client's system policy so
 # user/project config and full-access modes cannot turn those MCP tools back on.
 COPY src/booley/data/docker/codex-requirements.toml /etc/codex/requirements.toml
 COPY src/booley/data/docker/claude-managed-settings.json /etc/claude-code/managed-settings.json
-# Both policy files also run this hook on client lifecycle events so the
-# Dashboard can show session activity (ADR 0068). It is a standalone
-# standard-library script, not a `booley` import: the client waits for it on
-# every prompt and tool call.
-COPY src/booley/data/docker/session_activity_hook.py /usr/local/libexec/booley/session_activity_hook.py
+COPY src/booley/data/docker/t3code-policy.json /etc/t3code/policy.json
+# T3 Code refuses to start (exit 77) on a policy it cannot use: fail the build instead.
+RUN chmod 0755 /etc/t3code \
+    && chmod 0644 /etc/t3code/policy.json \
+    && t3 policy check /etc/t3code/policy.json
+# Codex's requirements run this hook to block the T3 Code tools the list names.
+COPY src/booley/data/docker/t3code_tool_deny_hook.py /usr/local/libexec/booley/t3code_tool_deny_hook.py
+COPY src/booley/data/docker/t3code-denied-tools.txt /usr/local/libexec/booley/t3code-denied-tools.txt
+# Managed Codex app-server launcher for Booley UI (uses outer Docker Sandbox instead of nested bwrap).
+COPY src/booley/data/docker/t3code_codex_launcher.py /usr/local/libexec/booley/t3code_codex_launcher.py
+RUN chmod 0755 /usr/local/libexec/booley /usr/local/libexec/booley/t3code_codex_launcher.py \
+    && test "$(/usr/local/libexec/booley/t3code_codex_launcher.py --version)" = "$(codex --version)"
 
 # Non-root user for agent execution.
 # Pin agent to uid/gid 1000 so it matches the typical first host user on native
 # Linux; the base ubuntu:26.04 image already occupies 1000 with its default
 # "ubuntu" user, so remove that first. Without this, bind-mounted project files
 # (owned by host uid 1000) are unwritable by the container and the MCP server
-# fails to create its .interactive_logs dir.
+# fails to create its job_logs dir.
 RUN userdel -r ubuntu 2>/dev/null || true \
     && groupadd -g 1000 agent \
     && useradd -m -s /bin/bash -u 1000 -g 1000 agent
@@ -514,6 +563,13 @@ ENV PYTHONUSERBASE="/home/agent/.local"
 # for containers from images built before this was added.
 ENV BOOLEY_CONTAINER=1
 
+# Chrome's own sandbox needs user namespaces, which the Sandbox's
+# hardened flags (--cap-drop ALL, no-new-privileges, Docker's seccomp
+# profile) do not allow: it exits with "No usable sandbox!". T3 Code reads
+# this and runs its headless browser with --no-sandbox; the Sandbox
+# itself is the boundary.
+ENV T3CODE_SERVER_BROWSER_SANDBOX=0
+
 # Claude Code kills an MCP tool call at 60s by default (measured on 2.1.205;
 # ADR 0027 amendment 2026-07-09). 2h matches the Codex tool_timeout_sec the
 # registrar writes. NOTE: the effective ceiling is still ~300s — the client's
@@ -521,7 +577,7 @@ ENV BOOLEY_CONTAINER=1
 # booley server (json_response=True) sends headers only on completion — so
 # server-side waits are capped at 270s; this ENV removes the 60s MCP-level
 # kill underneath that. Image-level ENV so it reaches every entry path —
-# tabs, docker exec, Goal sessions — even when a stale devcontainer
+# tabs, docker exec — even when a stale devcontainer
 # spec predates it.
 ENV MCP_TOOL_TIMEOUT=7200000
 
@@ -537,6 +593,9 @@ ENV CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS=7200000
 
 # The stable image must never accidentally acquire candidate application code.
 RUN python -c 'import importlib.util; assert importlib.util.find_spec("booley") is None' \
+    && test ! -e /opt/or-tools \
+    && { out="$(ldd /opt/chrome-headless-shell/chrome-headless-shell 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }; \
+        if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; } \
     && yosys -V \
     && iverilog -V \
     && verilator --version \
@@ -548,9 +607,9 @@ COPY src/booley/data/docker/vivado-wrapper /usr/local/bin/vivado
 RUN chmod 755 /usr/local/bin/vivado
 USER agent
 
-# Pre-create writable dirs for agent CLIs (bind-mounting individual files into a
-# non-existent directory would create it as root and prevent agent writes).
-RUN mkdir -p /home/agent/.codex /home/agent/.claude
+# Pre-create writable dirs for agent CLIs and T3 Code (mounting into a non-existent
+# directory would create it as root and prevent agent writes).
+RUN mkdir -p /home/agent/.codex /home/agent/.claude /home/agent/.t3
 
 # Resolved package inventory (#829): the final runtime base's installed dpkg
 # packages plus exact Python and pip versions. This layer must stay after every
@@ -569,17 +628,13 @@ USER agent
 RUN python -I /usr/local/libexec/booley/base_package_inventory.py validate \
         /usr/local/share/booley/base-package-inventory.json
 
-ARG BOOLEY_BASE_SOURCE_REVISION=unknown
 ARG BOOLEY_BASE_CONTRACT=unknown
-ARG BOOLEY_BASE_BUILT_AT=unknown
 LABEL org.opencontainers.image.source=https://github.com/boldaxolotl/booley \
-      org.opencontainers.image.revision=${BOOLEY_BASE_SOURCE_REVISION} \
-      org.opencontainers.image.created=${BOOLEY_BASE_BUILT_AT} \
       io.booley.runtime-base.contract=${BOOLEY_BASE_CONTRACT} \
       io.booley.runtime-base.package-inventory=/usr/local/share/booley/base-package-inventory.json \
       io.booley.openroad.source-revision=${OPENROAD_SOURCE_REF} \
       io.booley.openroad.builder-artifact=docker.io/openroad/ubuntu26.04@sha256:c3185708e2f1cdb4fed9fb4d84d2882d36a1f1f6af90959ceb07dcb7416fe49d \
       io.booley.eda.builder-artifact=docker.io/openroad/ubuntu26.04-dev@sha256:a971c4db78c9a4a8db18a9fe136c9731c613e4582a5093180bc7c07e24351e09 \
-      io.booley.openroad.runtime-parent-artifact=docker.io/library/ubuntu:26.04@sha256:f144425ff09be612d6d9ad965196e9cdc23dae1f42110a8a11a3e9a8198759f7
+      io.booley.openroad.runtime-parent-artifact=docker.io/library/ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
 
 WORKDIR /work

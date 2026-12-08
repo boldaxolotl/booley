@@ -2,68 +2,44 @@
 
 from __future__ import annotations
 
-import argparse
 import re
 
 import pytest
 
-from booley.harness import booley as tlr
+from booley.harness import booley as cli
+from tests.harness.booley_cli_support import run_booley
 
 
-def _get_subparsers_action(parser: argparse.ArgumentParser) -> argparse._SubParsersAction:
-    for action in parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            return action
-    raise AssertionError(f"No subparsers action found on {parser}")
-
-
-def _metavar_tokens(action: argparse._SubParsersAction) -> set[str]:
-    assert action.metavar is not None, f"Subparser {action} missing metavar"
-    return set(re.findall(r"[\w-]+", str(action.metavar)))
-
-
-def _public_commands(action: argparse._SubParsersAction, *, hidden: set[str]) -> set[str]:
-    """Commands without help remain public unless deliberately hidden."""
-    suppressed = {
-        choice.dest for choice in action._choices_actions if choice.help == argparse.SUPPRESS
-    }
-    return set(action.choices) - hidden - suppressed
-
-
-@pytest.fixture
-def parser() -> argparse.ArgumentParser:
-    return tlr._build_parser()
-
-
-def test_top_level_subcommand_metavar_matches_command_locations(
-    parser: argparse.ArgumentParser,
-) -> None:
-    sub = _get_subparsers_action(parser)
-    assert _metavar_tokens(sub) == set(tlr.command_locations())
-
-
-def test_top_level_subcommand_metavar_matches_public_subparsers(
-    parser: argparse.ArgumentParser,
-) -> None:
-    sub = _get_subparsers_action(parser)
-    assert _metavar_tokens(sub) == _public_commands(
-        sub, hidden={"shell", "feedback", "cleanup", "upgrade", "session", "goal"}
-    )
-
-
-def test_top_level_usage_is_short(
-    parser: argparse.ArgumentParser, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The command listing replaces the choices list in the usage line."""
-    # Python 3.14 argparse colours `usage:` by itself; pin plain output.
+@pytest.fixture(autouse=True)
+def plain_argparse(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Python 3.14 argparse colours usage and errors by itself; pin plain output.
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     monkeypatch.delenv("PYTHON_COLORS", raising=False)
-    assert parser.format_usage() == "usage: booley [options] <command> [args]\n"
+
+
+def _words(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *route: str
+) -> tuple[set[str], set[str]]:
+    """The advertised and registered commands below *route*, from argparse's own refusal."""
+    assert run_booley(monkeypatch, *route, "no-such-command") == 2
+    err = capsys.readouterr().err
+    found = re.search(r"argument \{(.*?)\}: invalid choice: .*?\(choose from (.*?)\)", err)
+    assert found, err
+    advertised, registered = (set(re.findall(r"[\w-]+", group)) for group in found.groups())
+    return advertised, registered
+
+
+def test_top_level_metavar_is_the_command_catalog(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    advertised, registered = _words(monkeypatch, capsys)
+    assert advertised == set(cli.command_locations())
+    assert advertised == registered - {"shell", "cleanup", "upgrade", "session"}
 
 
 @pytest.mark.parametrize(
-    ("path", "hidden"),
+    ("route", "hidden"),
     [
         (("session",), {"prepare"}),  # Hidden lifecycle compatibility command.
         (("upgrade",), set()),
@@ -72,12 +48,19 @@ def test_top_level_usage_is_short(
     ],
 )
 def test_audited_subcommand_metavars_match_public_subparsers(
-    parser: argparse.ArgumentParser, path: tuple[str, ...], hidden: set[str]
+    route: tuple[str, ...],
+    hidden: set[str],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Each audited subgroup must advertise all its registered public commands."""
-    for segment in path:
-        sub = _get_subparsers_action(parser)
-        parser = sub.choices[segment]
+    advertised, registered = _words(monkeypatch, capsys, *route)
+    assert advertised == registered - hidden
 
-    target_sub = _get_subparsers_action(parser)
-    assert _metavar_tokens(target_sub) == _public_commands(target_sub, hidden=hidden)
+
+def test_top_level_usage_is_short(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The command listing replaces the choices list in the usage line."""
+    assert run_booley(monkeypatch, "--help") == 0
+    assert capsys.readouterr().out.startswith("usage: booley [options] <command> [args]\n")

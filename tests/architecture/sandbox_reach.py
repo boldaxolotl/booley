@@ -4,7 +4,7 @@ Backs ``test_sandbox_only_tests.py``. A module is *host reachable* when a comman
 on the host (``HOST`` or ``EITHER`` in ``COMMAND_LOCATIONS``) can import it. Host code runs on
 Windows, so a module that only Sandbox-only tests cover would lose all Windows coverage.
 Graph semantics are those of ``import_graph``; this module adds the cut from the Sandbox
-command handlers and a few declared Sandbox-only lazy imports.
+command handlers.
 """
 
 from __future__ import annotations
@@ -18,11 +18,7 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-from tests.architecture.import_graph import (
-    SourceModule,
-    SourceTreeAnalysis,
-    analyze_source_tree,
-)
+from tests.architecture.import_graph import SourceModule, SourceTreeAnalysis, analyze_source_tree
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_ROOT = REPOSITORY_ROOT / "src" / "booley"
@@ -40,83 +36,6 @@ NON_COVERING_TEST_DIRECTORIES = ("tests/architecture/",)
 _IMPORT_SITES = "import-sites"
 _MODULE_NAME = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-
-
-@dataclass(frozen=True)
-class LazyImportCut:
-    """Function-level imports that run only on the Sandbox MCP call path.
-
-    ``callers`` is the exact set of host-reachable modules (other than ``source``) that
-    reference any function in ``functions`` by name. A new caller changes the set and fails
-    the guard until the cut is re-justified or dropped. ``internal_callers`` is the exact set
-    of top-level names inside ``source`` (``"<module>"`` for module-level statements) that
-    reference those functions from outside them; each was read to confirm it runs only on the
-    Sandbox MCP call path. Direct references only: an indirect host caller through one of
-    these modules is a reviewed residual risk.
-    """
-
-    source: str
-    targets: tuple[str, ...]
-    functions: tuple[str, ...]
-    callers: frozenset[str]
-    reason: str
-    internal_callers: frozenset[str] = frozenset()
-
-
-# Each cut was confirmed by reading every caller of its enclosing functions.
-SANDBOX_ONLY_LAZY_IMPORTS: tuple[LazyImportCut, ...] = (
-    LazyImportCut(
-        source="booley.mcp.catalog",
-        targets=("booley.goals.rules", "booley.mcp.flow_adapter", "booley.mcp.goal_tools"),
-        functions=(
-            "_default_interactive_definitions",
-            "_find_mcp_tool_class_in_module",
-            "_import_and_extract",
-            "visible_definitions",
-            "work_dir_guidance",
-        ),
-        callers=frozenset({"booley.mcp.call_context"}),
-        internal_callers=frozenset({"discover_builtin_definitions"}),
-        reason=(
-            "MCP server catalog build (mcp/server.py, mcp/catalog_worker.py) and the Goal "
-            "work-dir refusal raised inside an MCP call (mcp/call_context.py)"
-        ),
-    ),
-    LazyImportCut(
-        source="booley.mcp.flow_execution_selection",
-        targets=(
-            "booley.flows.sim.unpublished_results",
-            "booley.goals.flow_execution",
-            "booley.mcp.goal_freshness",
-        ),
-        functions=("_goal_acceptance_recorder",),
-        callers=frozenset(),
-        internal_callers=frozenset({"select_flow_execution"}),
-        reason=(
-            "the Goal recorder builder runs only for a Goal-bound MCP call; the unbound "
-            "recorder is not cut because every McpTool constructor builds it on the host"
-        ),
-    ),
-    LazyImportCut(
-        source="booley.mcp.call_context",
-        targets=("booley.mcp.sim_baseline_jobs",),
-        functions=("_goal_call_context",),
-        callers=frozenset(),
-        internal_callers=frozenset({"resolve_call_context"}),
-        reason="builds the call context of an MCP tool call bound to a Goal",
-    ),
-    LazyImportCut(
-        source="booley.flows.endpoint_acceptance",
-        targets=("booley.criteria.actions",),
-        functions=("_pending_criterion_invocations",),
-        callers=frozenset(),
-        internal_callers=frozenset({"_criterion_binding_gate"}),
-        reason=(
-            "endpoint acceptance during execution, which Doctor runs only through a Sandbox "
-            "subprocess"
-        ),
-    ),
-)
 
 
 @dataclass(frozen=True)
@@ -242,6 +161,7 @@ def _literal_assignment(tree: ast.Module, name: str) -> ast.expr:
 
 def pre_venue_commands(tree: ast.Module) -> frozenset[str]:
     """Commands whose endpoint help runs on the host: the set literal in the help check."""
+    # Private name: the reach model reads the harness module's top-level functions by name.
     function = _top_level_functions(tree)["_endpoint_help_candidate"]
     literals = [node for node in ast.walk(function) if isinstance(node, ast.Set)]
     assert len(literals) == 1, "_endpoint_help_candidate must name its commands in one set"
@@ -254,6 +174,7 @@ def pre_venue_commands(tree: ast.Module) -> frozenset[str]:
 
 def sandbox_handlers(tree: ast.Module, session_runtime_commands: Iterable[str]) -> frozenset[str]:
     """Names of the handlers that dispatch ``SESSION_RUNTIME`` commands and run no help early."""
+    # Private name: no public alias exposes the harness module's command dispatch table.
     dispatch = _literal_assignment(tree, "_EARLY_COMMANDS")
     assert isinstance(dispatch, ast.Dict)
     handlers: dict[str, str] = {}
@@ -316,7 +237,7 @@ class HostReach:
     harness_functions: frozenset[str]
 
 
-def host_reach(cuts: Iterable[LazyImportCut] | None = None) -> HostReach:
+def host_reach() -> HostReach:
     """Compute host reachability from the harness, endpoint help, and host entry points."""
     from booley.harness.booley import COMMAND_LOCATIONS, CommandLocation
 
@@ -328,16 +249,8 @@ def host_reach(cuts: Iterable[LazyImportCut] | None = None) -> HostReach:
         if location is CommandLocation.SESSION_RUNTIME
     ]
     functions = reachable_harness_functions(tree, sandbox_handlers(tree, session_runtime))
-    removed = {
-        (cut.source, target, function)
-        for cut in (SANDBOX_ONLY_LAZY_IMPORTS if cuts is None else cuts)
-        for target in cut.targets
-        for function in cut.functions
-    }
     adjacency: dict[str, set[str]] = {}
     for edge in graph.edges:
-        if (edge.source, edge.target, edge.function) in removed:
-            continue
         if edge.source == HARNESS_MODULE and edge.function and edge.function not in functions:
             continue
         adjacency.setdefault(edge.source, set()).add(edge.target)
@@ -466,53 +379,3 @@ def uncovered_host_modules(
         for module, tests in sorted(coverage.items())
         if module in reachable and all(is_sandbox_only(test) for test in tests)
     }
-
-
-# --- Cut checks ------------------------------------------------------------------------
-
-
-@cache
-def _names_by_module() -> dict[str, frozenset[str]]:
-    """Every name each source module references: names, attributes, and imported aliases."""
-    names: dict[str, frozenset[str]] = {}
-    for module in _module_names():
-        parts = module.split(".")[1:]
-        path = SOURCE_ROOT.joinpath(*parts)
-        file = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
-        tree = ast.parse(file.read_text(encoding="utf-8"))
-        aliases = {
-            alias.name
-            for node in ast.walk(tree)
-            if isinstance(node, ast.ImportFrom)
-            for alias in node.names
-        }
-        names[module] = frozenset(_referenced_names(tree) | aliases)
-    return names
-
-
-def referencing_modules(
-    reachable: Iterable[str], source: str, functions: Iterable[str]
-) -> frozenset[str]:
-    """Host-reachable modules other than ``source`` that name any of ``functions``."""
-    wanted = set(functions)
-    names = _names_by_module()
-    return frozenset(
-        module
-        for module in reachable
-        if module != source and wanted & names.get(module, frozenset())
-    )
-
-
-def internal_callers(source: str, functions: Iterable[str]) -> frozenset[str]:
-    """Top-level names of ``source`` outside ``functions`` that reference any of them."""
-    wanted = set(functions)
-    path = SOURCE_ROOT.joinpath(*source.split(".")[1:])
-    file = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
-    callers: set[str] = set()
-    for node in ast.parse(file.read_text(encoding="utf-8")).body:
-        if isinstance(node, _FUNCTIONS):
-            if node.name not in wanted and wanted & _referenced_names(node):
-                callers.add(node.name)
-        elif wanted & _referenced_names(node):
-            callers.add("<module>")
-    return frozenset(callers)

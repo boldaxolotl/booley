@@ -1,8 +1,7 @@
 # Public QA glossary
 
 This is the canonical vocabulary for Booley's public QA missions. Shared
-product concepts are defined in the [shared glossary](../docs/GLOSSARY.md), and
-**Finding** is defined in the [Feedback glossary](../src/booley/feedback/GLOSSARY.md).
+product concepts are defined in the [shared glossary](../docs/GLOSSARY.md).
 
 ## Language
 
@@ -23,6 +22,24 @@ One execution of a Mission against an exact Booley build on one host and agent
 client. It preserves Findings, a running log, owned-resource cleanup state, and
 local evidence under its run directory.
 _Avoid_: Scenario Run, Qualification, certification
+
+**QA Host**:
+A privileged Docker-in-Docker container with its own Docker daemon, `HOME`,
+and config home, where a candidate Booley build runs host commands without
+replacing the canonical host install. Persistent volumes keep its images and
+install for reuse ([RUNBOOK.md](shared/qa-host/RUNBOOK.md)).
+_Avoid_: QA VM, candidate host, test daemon
+
+**Operator**:
+The agent that executes a QA Run from the host. It drives Booley, records
+Findings, and owns the run's cleanup; it starts Developer Agent children but
+never does their design work.
+_Avoid_: tester, driver, QA agent
+
+**Finding**:
+One product, documentation, usability, wish, or QA-mission observation recorded
+during a QA Run, with its severity, evidence, and triage outcome.
+_Avoid_: ticket, bug report, friction item
 
 **Release Smoke List**:
 The small must-pass list run before a release. Unlike a Mission, it has a binary

@@ -16,11 +16,50 @@ from booley.core.boundary import (
     require_list,
     require_str_value,
 )
+from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
 from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.result import format_infra_error
+from booley.flows.sim.trace_recipe import TraceMode, require_cocotb_trace_mode
 from booley.flows.test_runs import TestRun, test_run_document, test_run_from_document
 
 AdapterKind = Literal["verilator", "icarus", "cocotb"]
+
+
+@dataclass(frozen=True)
+class AdapterCapabilities:
+    """Simulator-specific facts owned by one concrete Simulation adapter."""
+
+    kind: AdapterKind
+    module: str
+    batches_test_runs: bool = False
+    uses_work_seed: bool = False
+    compatibility_artifacts_in_work_dir: bool = False
+    fallback_test_name_uses_target: bool = True
+    owned_run_cwd_traces: tuple[str, ...] = ()
+    supported_trace_modes: tuple[TraceMode, ...] = (TraceMode.VCD_FIFO,)
+    validate_trace_mode: Callable[[str, TraceMode], None] | None = None
+
+
+VERILATOR_CAPABILITIES = AdapterCapabilities(
+    kind="verilator",
+    module="booley.flows.sim.backends.verilator",
+    supported_trace_modes=(TraceMode.VCD_FIFO, TraceMode.NATIVE_FST),
+)
+ICARUS_CAPABILITIES = AdapterCapabilities(
+    kind="icarus",
+    module="booley.flows.sim.backends.icarus",
+    owned_run_cwd_traces=(BOOLEY_DUMP_VCD_NAME,),
+)
+COCOTB_CAPABILITIES = AdapterCapabilities(
+    kind="cocotb",
+    module="booley.flows.sim.backends.cocotb",
+    batches_test_runs=True,
+    uses_work_seed=True,
+    compatibility_artifacts_in_work_dir=True,
+    fallback_test_name_uses_target=False,
+    owned_run_cwd_traces=(BOOLEY_DUMP_VCD_NAME,),
+    validate_trace_mode=require_cocotb_trace_mode,
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +89,8 @@ class PreparedSimulationWork:
     trace_scope: str = ""
     trace_args: tuple[str, ...] = ()
     trace_files: tuple[str, ...] = ()
+    #: Stream declared VCD traces through FIFOs (only safe inside a Booley-owned run directory).
+    stream_declared_traces: bool = True
     #: Budget of every post-run trace conversion in this attempt (seconds).
     trace_convert_timeout_s: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
     runtime_inputs: tuple[str, ...] = ()
@@ -58,7 +99,6 @@ class PreparedSimulationWork:
     top: str = ""
     cocotb_module: str = ""
     tests: tuple[str, ...] = ()
-    result_verbosity: str = "compact"
     sim_time_grace_s: float = 0.0
     adapter_result_path: str = ""
     attempt_token: str = ""
@@ -193,7 +233,11 @@ def run_adapter_entry(argv: list[str], run: Callable[[PreparedSimulationWork], i
 
 
 __all__ = [
+    "COCOTB_CAPABILITIES",
+    "ICARUS_CAPABILITIES",
     "SIMULATION_WORK_SCHEMA",
+    "VERILATOR_CAPABILITIES",
+    "AdapterCapabilities",
     "AdapterKind",
     "PreparedSimulationWork",
     "SimulationWorkError",

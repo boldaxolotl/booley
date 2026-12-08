@@ -11,10 +11,12 @@ from pathlib import Path
 
 import pytest
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.time_budget import hang_guard_s
 
-from booley.harness import init_cmd
-from booley.harness.setup.common import InitContext
-from booley.runtime import auth_token, session_issuance, session_runtime
+from booley.runtime import auth_token, host_docker
+from booley.runtime.session import session_argv, session_issuance
+
+pytestmark = pytest.mark.docker_cli  # a real Docker integration test
 
 
 @pytest.fixture(scope="module")
@@ -26,7 +28,7 @@ def transport_image():
         found = subprocess.run(
             ["docker", "image", "inspect", "booley-sandbox:latest"],
             capture_output=True,
-            timeout=20,
+            timeout=hang_guard_s(),
             check=False,
         )
     except subprocess.TimeoutExpired:
@@ -34,11 +36,15 @@ def transport_image():
     if found.returncode:
         pytest.skip("Docker daemon or local booley-sandbox:latest unavailable")
     image = f"booley-auth-transport-{uuid.uuid4().hex[:12]}:test"
-    # The available image predates the canonical .booley alias; change only that link.
+    # The available image may predate the canonical .booley alias and the T3 Code policy
+    # Session Issuance reads out of it; change that link and add only a missing policy.
     # Kept on subprocess.run: feeds the Dockerfile on stdin.
     built = subprocess.run(
         ["docker", "build", "--network", "none", "--pull=false", "-t", image, "-"],
-        input="FROM booley-sandbox:latest\nUSER root\nRUN ln -sfn /work/.booley /booley-project\n",
+        input="FROM booley-sandbox:latest\nUSER root\nRUN ln -sfn /work/.booley /booley && "
+        "mkdir -p /etc/t3code && { test -f /etc/t3code/policy.json || "
+        """echo '{"limits":{"providers":{"allowedDrivers":["claudeAgent","codex"]}}}' """
+        "> /etc/t3code/policy.json; }\n",
         capture_output=True,
         text=True,
         timeout=SUBPROCESS_TIMEOUT_S,
@@ -80,7 +86,10 @@ def _issued_transport_spec(root, image, app, policy, monkeypatch):
     data.mkdir(parents=True)
     (data / "booley.toml").write_text(f'[agent]\nprovider="{app}"\nauth="{policy}"\n')
     monkeypatch.setenv(auth_token.API_KEY_ENV[app], "SYNTHETIC_API_KEY")
-    auth_token.store_token("SYNTHETIC_STORED", app)
+    if app == "claude":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_OAUTH")
+    else:
+        auth_token.store_token("SYNTHETIC_STORED", app)
     login = auth_token.subscription_creds_path(app)
     login.parent.mkdir(parents=True)
     login.write_text(
@@ -91,25 +100,13 @@ def _issued_transport_spec(root, image, app, policy, monkeypatch):
         )
     )
     if app == "claude":
-        (Path.home() / ".claude.json").write_text(
-            json.dumps(
-                {
-                    "hasCompletedOnboarding": True,
-                    **(
-                        {"customApiKeyResponses": {"rejected": ["SYNTHETIC_API_KEY"]}}
-                        if policy == "auto"
-                        else {}
-                    ),
-                }
-            )
-        )
-    sources = init_cmd._interactive_spec_sources(
-        InitContext(project_root=project), init_cmd._NANGATE_PDK_NOT_REQUESTED, app, image
-    )
-    prepared = session_issuance.preview(project, sources.build)
-    session_issuance.issue_prepared(project, prepared)
-    session_issuance.inspect_prepared(project, prepared)
-    return project, prepared.spec
+        (Path.home() / ".claude.json").write_text(json.dumps({"hasCompletedOnboarding": True}))
+    image_id = host_docker.image_id(image)
+    assert image_id is not None
+    ask = session_issuance.IssuanceRequest(project, image_id, agent_app=app)
+    outcome = session_issuance.issue(ask)
+    assert session_issuance.preview_issuance(ask).issued == outcome.issuance
+    return project, session_issuance.preview_issuance(ask).spec
 
 
 def _probe_spec(spec, root):
@@ -133,8 +130,6 @@ def _exec(name, *command):
 @pytest.mark.parametrize(
     "route, policy, app",
     [
-        pytest.param("headless", "auto", "claude", id="headless-auto-claude"),
-        pytest.param("headless", "auto", "codex", id="headless-auto-codex"),
         pytest.param("headless", "subscription", "claude", id="headless-subscription-claude"),
         pytest.param(
             "headless",
@@ -145,8 +140,6 @@ def _exec(name, *command):
         ),
         pytest.param("headless", "api_key", "claude", id="headless-api_key-claude"),
         pytest.param("headless", "api_key", "codex", id="headless-api_key-codex"),
-        pytest.param("editor-contract", "auto", "claude", id="editor-contract-auto-claude"),
-        pytest.param("editor-contract", "auto", "codex", id="editor-contract-auto-codex"),
         pytest.param(
             "editor-contract", "subscription", "claude", id="editor-contract-subscription-claude"
         ),
@@ -162,7 +155,7 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
     project, issued = _issued_transport_spec(root, image, app, policy, monkeypatch)
     spec = _probe_spec(issued, root)
     name = f"booley-auth-probe-{uuid.uuid4().hex[:12]}"
-    argv = session_runtime.docker_run_argv(spec, project, name)
+    argv = session_argv.docker_run_argv(spec, project, name)
     environment = argv.environment
     if route == "editor-contract":
         # VS Code resolves localEnv against its own process env, with no store fallback.
@@ -188,10 +181,13 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
         )
         assert observed["key"] == (policy != "subscription")
         assert observed["oauth"] == (app == "claude" and policy != "api_key")
-        assert (
-            ".claude-creds-seed.json" in observed["seeds"]
-            or ".codex-auth-seed.json" in observed["seeds"]
-        ) == (policy != "api_key")
+        assert ".claude-creds-seed.json" not in observed["seeds"]
+        assert ".codex-auth-seed.json" not in observed["seeds"]
+        assert ".claude-config-seed.json" not in observed["seeds"]
+        assert ".booley-oauth-token-seed" not in observed["seeds"]
+        assert (".booley-api-key-seed" in observed["seeds"]) == (
+            app == "codex" and policy == "api_key"
+        )
         fragments = spec["postCreateCommand"].split("; ")[:-1]
         if fragments:
             _exec(name, "sh", "-c", "; ".join(fragments))
@@ -199,7 +195,7 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
             name,
             "python3",
             "-c",
-            f'from pathlib import Path;from booley.runtime.incontainer_setup import apply_stored_credential;print(apply_stored_credential({app!r},Path("/home/agent")))',
+            f'from pathlib import Path;from booley.runtime.session.incontainer_setup import apply_stored_credential;print(apply_stored_credential({app!r},Path("/home/agent")))',
         )
         if app == "claude" and policy != "subscription":
             auth = json.loads(_exec(name, "claude", "auth", "status", "--json"))
@@ -207,7 +203,6 @@ def test_actual_local_credential_transport(transport_host, monkeypatch, app, pol
             assert auth["apiKeySource"] == "ANTHROPIC_API_KEY"
     finally:
         run_bounded_child(["docker", "rm", "-f", name])
-        run_bounded_child(["docker", "image", "rm", session_issuance.keeper_image(project)])
 
 
 def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
@@ -215,7 +210,7 @@ def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
     project, issued = _issued_transport_spec(root, image, "claude", "api_key", monkeypatch)
     spec = _probe_spec(issued, root)
     name = f"booley-auth-probe-{uuid.uuid4().hex[:12]}"
-    argv = session_runtime.docker_run_argv(spec, project, name)
+    argv = session_argv.docker_run_argv(spec, project, name)
     environment = {**argv.environment, "ANTHROPIC_API_KEY": ""}
     try:
         result = run_bounded_child(argv, env=environment)
@@ -224,29 +219,10 @@ def test_editor_missing_api_key_cannot_fall_back(transport_host, monkeypatch):
             name,
             "python3",
             "-c",
-            'from pathlib import Path;from booley.runtime.incontainer_setup import apply_stored_credential;apply_stored_credential("claude",Path("/home/agent"))',
+            'from pathlib import Path;from booley.runtime.session.incontainer_setup import apply_stored_credential;apply_stored_credential("claude",Path("/home/agent"))',
         )
         result = run_bounded_child(["docker", "exec", name, "claude", "auth", "status", "--json"])
         assert not json.loads(result.stdout)["loggedIn"]
         assert result.returncode != 0
     finally:
         run_bounded_child(["docker", "rm", "-f", name])
-        run_bounded_child(["docker", "image", "rm", session_issuance.keeper_image(project)])
-
-
-@pytest.mark.parametrize("phase", ["inspect", "build"])
-def test_transport_prerequisite_timeout_skips_only_unavailable_inspection(monkeypatch, phase):
-    monkeypatch.setattr(shutil, "which", lambda _name: "/synthetic/docker")
-
-    def docker(command, **kwargs):
-        if command[1:3] == ["image", "inspect"]:
-            assert kwargs["timeout"] == 20
-            if phase == "inspect":
-                raise subprocess.TimeoutExpired(command, 20)
-            return subprocess.CompletedProcess(command, 0)
-        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-
-    monkeypatch.setattr(subprocess, "run", docker)
-    expected = pytest.skip.Exception if phase == "inspect" else subprocess.TimeoutExpired
-    with pytest.raises(expected, match="timed out"):
-        next(transport_image.__wrapped__())

@@ -19,28 +19,25 @@ logger = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-CATEGORY_DIRS_DEFAULT: dict[str, tuple[str, ...]] = {
-    "rtl": ("rtl/", "fw/", "util/", "data/"),
-    "tb": ("tb/", "data/"),
-}
+# Legacy fallback when no ``.core`` is authored. Category membership otherwise
+# comes only from the ``.core`` filesets; no project directory is special-cased.
+CATEGORY_DIRS_DEFAULT: dict[str, tuple[str, ...]] = {"rtl": ("rtl/",), "tb": ("tb/",)}
 
 # ---------------------------------------------------------------------------
 # Category directory resolution
 # ---------------------------------------------------------------------------
 
 
-def get_category_dirs(work_dir: Path | None = None) -> dict[str, tuple[str, ...]]:
-    """Resolve category source prefixes in *work_dir*, merging with defaults.
+def get_category_dirs(work_dir: Path) -> dict[str, tuple[str, ...]]:
+    """Resolve category source prefixes in *work_dir* from its ``.core`` filesets.
 
-    Reads the worktree's authored cores directly so isolation works even
-    when the shared_infra module's CWD-based resolution would miss it.
-    Falls back to the main Project Root (for git worktrees where
-    .booley/ is gitignored), then shared_infra, then hardcoded defaults.
-    Directory prefixes end in ``/``; root-level flat-repository files are exact
-    paths so snapshot isolation can remove the file itself.
+    Falls back to the main Project Root (for git worktrees where .booley/ is
+    gitignored), then to hardcoded defaults. Directory prefixes end in ``/``;
+    root-level flat-repository files are exact paths so snapshot isolation can
+    remove the file itself.
     """
-    parsed = read_source_dirs_from_toml(work_dir) if work_dir else None
-    if parsed is None and work_dir is not None:
+    parsed = read_source_dirs_from_toml(work_dir)
+    if parsed is None:
         main_root = main_repository_root(work_dir)
         if main_root is not None:
             parsed = read_source_dirs_from_toml(main_root)
@@ -51,41 +48,15 @@ def get_category_dirs(work_dir: Path | None = None) -> dict[str, tuple[str, ...]
                     main_root,
                     work_dir,
                 )
-    if parsed is None and work_dir is not None:
-        # Caller explicitly scoped to work_dir and neither it nor its main
-        # Project Root had usable TOML — use hardcoded defaults rather than
-        # falling back to a CWD-resolved config that may belong to a
-        # different project entirely.
-        return CATEGORY_DIRS_DEFAULT
     if parsed is None:
-        # No work_dir was supplied — caller is operating in pure CWD mode
-        # (legacy human-mode invocation). It is safe to consult the
-        # CWD-resolved shared_infra cache here.
-        try:
-            from booley.runtime.shared_infra import get_rtl_source_dirs, get_tb_source_dirs
-
-            parsed = get_rtl_source_dirs(), get_tb_source_dirs()
-        except (
-            Exception  # legacy CWD fallback must remain best-effort
-        ):  # legacy CWD path unavailable; warn and fall back to default category dirs
-            logger.warning(
-                "Could not resolve category dirs from project config — "
-                "falling back to defaults; isolation may miss project-specific "
-                "TB directories (e.g. verif/)",
-                exc_info=True,
-            )
-            return CATEGORY_DIRS_DEFAULT
+        return CATEGORY_DIRS_DEFAULT
 
     from booley.runtime.shared_infra import source_dir_prefixes
 
     rtl_dirs, tb_dirs = parsed
-    rtl_extra = tuple(p for p in source_dir_prefixes(rtl_dirs, work_dir) if "\\" not in p)
-    rtl_merged = set(CATEGORY_DIRS_DEFAULT["rtl"]) | set(rtl_extra)
-    tb_extra = tuple(p for p in source_dir_prefixes(tb_dirs, work_dir) if "\\" not in p)
-    tb_merged = set(CATEGORY_DIRS_DEFAULT["tb"]) | set(tb_extra)
     return {
-        "rtl": tuple(sorted(rtl_merged)),
-        "tb": tuple(sorted(tb_merged)),
+        "rtl": tuple(sorted(p for p in source_dir_prefixes(rtl_dirs, work_dir) if "\\" not in p)),
+        "tb": tuple(sorted(p for p in source_dir_prefixes(tb_dirs, work_dir) if "\\" not in p)),
     }
 
 
@@ -105,15 +76,16 @@ def _validate_snapshot_path(root: Path, path: Path) -> None:
         raise ValueError(f"source parent escapes the disposable snapshot: {path}")
 
 
-_SOURCE_SUFFIXES = frozenset(
-    {".v", ".vh", ".sv", ".svh", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".py"}
-)
+# Undeclared HDL-named files (stray copies, backups) stay hidden from both
+# Reviewers: they may be RTL or TB sources no fileset admits. Every other
+# undeclared file is readable context.
+_HDL_SUFFIXES = frozenset({".v", ".vh", ".sv", ".svh"})
 
 
-def _source_like(path: Path) -> bool:
-    return bool(
-        {suffix.lower() for suffix in path.suffixes} & _SOURCE_SUFFIXES
-    ) or path.name.lower().rstrip("~").endswith(tuple(_SOURCE_SUFFIXES))
+def _hdl_like(path: Path) -> bool:
+    return bool({suffix.lower() for suffix in path.suffixes} & _HDL_SUFFIXES) or (
+        path.name.lower().rstrip("~").endswith(tuple(_HDL_SUFFIXES))
+    )
 
 
 def _configured_outputs(value: object, table: tuple[str, ...] = ()) -> list[Path]:
@@ -135,12 +107,7 @@ def _configured_outputs(value: object, table: tuple[str, ...] = ()) -> list[Path
 
 def _booley_copy_roots(directory: Path) -> list[Path]:
     """Known disposable copies in one authoritative or checkout Booley Directory."""
-    from booley.core.booley_layout import (
-        GOAL_RECORD_LOGS_DIR,
-        GOALS_DIR_NAME,
-        is_goal_record_name,
-    )
-    from booley.runtime.session_paths import RUNTIME_DIR
+    from booley.core.booley_layout import BOOLEY_DIR_NAME, JOB_LOGS_DIR_NAME
 
     roots = [
         directory / name
@@ -149,24 +116,23 @@ def _booley_copy_roots(directory: Path) -> list[Path]:
             "runtime",
             "selftest",
             "worktrees",
+            "t3-worktrees",
             "flow-reports",
             "logs",
-            ".interactive_logs",
+            JOB_LOGS_DIR_NAME,
         )
     ]
-    roots.extend(directory.glob(".baseline-wt-*"))
-    goals = directory / GOALS_DIR_NAME
-    for child in goals.iterdir() if goals.is_dir() else ():
-        if not is_goal_record_name(child.name):
-            continue  # history and locks are not per-Goal artifact trees
-        roots.extend((child / RUNTIME_DIR, child / GOAL_RECORD_LOGS_DIR))
+    if directory.name == BOOLEY_DIR_NAME and directory.is_dir():
+        for child in directory.iterdir():
+            if not child.is_symlink() and child.is_dir() and (child / ".git").exists():
+                roots.append(child)
     return roots
 
 
 def owned_copy_roots(real_root: Path) -> tuple[Path, ...]:
     """Read artifact authorities without creating runtime state in the live tree."""
+    from booley.core.booley_dir import BooleyPaths
     from booley.core.config_paths import resolve_toml
-    from booley.runtime.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
 
     roots = [
         Path(value)
@@ -174,9 +140,9 @@ def owned_copy_roots(real_root: Path) -> tuple[Path, ...]:
         if (value := os.environ.get(key))
     ]
     directories: set[Path] = set()
-    for resolver in (resolve_booley_dir, resolve_checkout_booley_dir):
+    for resolve_paths in (BooleyPaths.from_ambient, BooleyPaths.for_checkout):
         try:
-            directories.add(resolver(real_root))
+            directories.add(resolve_paths(real_root).checkout_dir)
         except FileNotFoundError:
             continue
     for directory in directories:
@@ -238,10 +204,7 @@ def _snapshot_removals(
             # has no source suffix. Remove the alias without following it.
             paths.add(path)
         elif (
-            path.is_file()
-            and relative not in own
-            and relative not in opposite
-            and _source_like(path)
+            path.is_file() and relative not in own and relative not in opposite and _hdl_like(path)
         ):
             paths.add(path)
     return paths
@@ -266,18 +229,9 @@ def _remove_snapshot_paths(root: Path, paths: set[Path], category: str) -> list[
 
 
 def _category_membership(
-    root: Path,
-    category: str,
-    category_files: dict[str, tuple[str, ...]],
-    scope: tuple[str, ...],
-    shared_files: tuple[str, ...] = (),
+    root: Path, category: str, category_files: dict[str, tuple[str, ...]], scope: tuple[str, ...]
 ) -> tuple[set[str], set[str]]:
-    """Validate exact declarations and grant only explicit unregistered files.
-
-    ``shared_files`` are exact non-HDL files both categories may read; they leave
-    the opposite set and join the own set, so they are neither hidden nor
-    removed as undeclared sources.
-    """
+    """Validate exact declarations and grant only explicit unregistered files."""
     if category not in ("rtl", "tb"):
         raise ValueError(f"unknown isolation category {category!r}")
     opposite = set(category_files["tb" if category == "rtl" else "rtl"])
@@ -290,8 +244,6 @@ def _category_membership(
         if name in opposite:
             raise ValueError(f"explicit scope is opposite-category source: {name}")
         own.add(name)  # unregistered explicit scope is a narrow own-category grant
-    opposite.difference_update(shared_files)
-    own.update(shared_files)
     return own, opposite
 
 
@@ -302,7 +254,6 @@ def hide_opposite_sources(
     category_files: dict[str, tuple[str, ...]],
     cwd: Path | None = None,
     scope: tuple[str, ...] = (),
-    shared_files: tuple[str, ...] = (),
     excluded_roots: tuple[Path, ...] = (),
 ) -> list[str]:
     """Sanitize exact sources and owned copies before recording snapshot history."""
@@ -310,7 +261,7 @@ def hide_opposite_sources(
     real = snapshot.real_root.resolve()
     if root.is_relative_to(real) or real.is_relative_to(root):
         raise ValueError("disposable snapshot must be separate from the live worktree")
-    own, opposite = _category_membership(root, category, category_files, scope, shared_files)
+    own, opposite = _category_membership(root, category, category_files, scope)
     excluded = []
     for path in excluded_roots:
         resolved = (path if path.is_absolute() else real / path).resolve()

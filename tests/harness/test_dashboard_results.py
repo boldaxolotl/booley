@@ -1,43 +1,18 @@
-"""Human result contracts at the existing Dashboard boundary and pure projection."""
+"""The headline and result word the web Dashboard and the Job notice read from a report."""
 
-from dataclasses import replace
-from pathlib import Path
-from types import SimpleNamespace
+from __future__ import annotations
 
-from rich.console import Console
-from rich.style import Style
+import pytest
 
-import booley.harness.dashboard.app as module
-from booley.criteria.presentation import CriterionPresentation
-from booley.harness.dashboard.app import (
-    SEMANTIC_STYLE,
-    DashboardApp,
-    Navigation,
-    _evidence_detail,
-    job_detail,
-    job_paths,
+from booley.presentation.report_results import (
+    ResultLine,
+    literal,
+    present_job_report,
+    present_report,
 )
-from booley.harness.dashboard.jobs import JobView
-from booley.harness.dashboard.links import linked_text
-from booley.harness.dashboard.model import GoalDetail
-from booley.presentation.report_results import present_report, project_facts
-from booley.review.goal_package import proposal_facts
-from booley.runtime.job_records import JobRecord
-
-STAMP = "2026-10-08T10:00:00Z"
 
 
-def job(report=None, exit_code=0, endpoint="sim", **kwargs):
-    return JobView(
-        Path("/jobs"),
-        JobRecord("one", endpoint, STAMP, 60, status="done", exit_code=exit_code, ended_at=STAMP),
-        "completed",
-        report=report,
-        **kwargs,
-    )
-
-
-def campaign(passed=2, failed=0):
+def simulation_record(passed=2, failed=0):
     return {
         "grade": "fail" if failed else "pass",
         "observation_counts": {
@@ -79,103 +54,136 @@ def implementation(grade="pass"):
     }
 
 
-def proposal_app(monkeypatch, facts):
-
-    view = SimpleNamespace(
-        proposal=SimpleNamespace(id="p"), state="pending", closed_by_abandonment=False
-    )
-    goal = SimpleNamespace(status=SimpleNamespace(proposals=[view]))
-    app = DashboardApp(lambda: None)
-    app.navigation = Navigation("proposal", selected="p")
-    monkeypatch.setattr(app, "_session", lambda: ("", goal))
-    monkeypatch.setattr(module, "proposal_presentation", lambda _: facts)
-    return app, goal
+def report_of(endpoint, detail, exit_code=0):
+    key = "flow" if endpoint in {"sim", "lint", "synth", "fpga", "mutation"} else "mcp_tool"
+    return {key: endpoint, "exit_code": exit_code, "detail": detail}
 
 
-def test_details_never_dump_structures(monkeypatch):
-    goal = GoalDetail(
-        "key",
-        "passing",
-        CriterionPresentation("Human Goal", "", "", "", ""),
-        {"recorded_at": STAMP, "detail": {"warnings": 2, "unknown": {"arbitrary": "secret"}}},
-        ({"producer": "sim", "detail": {"passed": True}},),
-    )
-    app, selected = proposal_app(
-        monkeypatch,
+HEADLINES = [
+    (
+        "sim",
+        {"records": {"top": {**simulation_record(), "grade": "inconclusive"}}},
+        "grade inconclusive",
+    ),
+    ("sim", {"coverage": True, "targets": ["alpha", "beta"]}, "Coverage: evaluation unavailable"),
+    *[
+        (
+            "reviewer",
+            {"contract": {"mode": "done"}, "review_outcome": outcome, "issues": 0},
+            f"Review: {outcome}",
+        )
+        for outcome in ("advisory", "corrective", "no_findings")
+    ],
+    ("sim", {"records": {"top": simulation_record()}}, "2/2 tests passed"),
+    (
+        "sim",
+        {"mode": "elab-only", "targets": [{"target": "top", "passed": True}]},
+        "1/1 Targets elaborated",
+    ),
+    (
+        "sim",
         {
-            "kind": "retarget",
-            "state": "pending",
-            "before": "Old",
-            "after": "New",
-            "rationale": "scope",
-            "unknown": {"secret": 1},
+            "targets": 2,
+            "targets_passed": 1,
+            "elab_failed": True,
+            "cycle_counts": [
+                {"target": "top", "test": "legacy_bad", "verdict": "FAIL", "cycles": None}
+            ],
         },
-    )
-    texts = [
-        job_detail(
-            job(
-                {
-                    "detail": {"arbitrary": {"secret": 1}},
-                    "report_text": "{\"bad\": 1}\n{'bad': 2}\n\x1b[31mbad",
-                }
-            )
-        ),
-        _evidence_detail(goal),
-        app._selected_proposal_detail(),
-        app._session_activity(selected, app._session_row()[0])[0][1],
-    ]
-    for text in texts:
-        assert "{'" not in text and '{"' not in text and "json.dumps" not in text, (
-            "structured data must become readable facts"
-        )
-        assert "\x1b" not in text
-    assert "Extra data in report" in _evidence_detail(goal)
+        "1/2 Targets passed",
+    ),
+    (
+        "sim",
+        {
+            "coverage": True,
+            "targets": {
+                "top": {"simulation": "pass", "collection": "complete", "evaluation": "fail"}
+            },
+            "records": {"top": simulation_record(1, 1)},
+        },
+        "Coverage: 0/1 Targets met",
+    ),
+    (
+        "lint",
+        {"targets": ["top"], "total_warnings": 3, "eda_tools": {"top": "verilator"}},
+        "Lint: 3 warnings",
+    ),
+    ("synth", {"implementation": implementation()}, "Synthesis: 1 Target"),
+    (
+        "fpga",
+        {
+            "implementation": {
+                "grade": "fail",
+                "results": {
+                    "top": {
+                        "status": {"grade": "fail", "failure_reasons": ["timing missed"]},
+                        "metrics": {
+                            "lut_count": 10,
+                            "ff_count": 20,
+                            "bram_count": 2,
+                            "dsp_count": 3,
+                            "per_clock": {"clk": {"wns_ns": -1, "fmax_mhz": 100}},
+                        },
+                    }
+                },
+            }
+        },
+        "FPGA: 1 Target",
+    ),
+    (
+        "reviewer",
+        {"mode": "clean", "gate_passed": True, "issues": 0, "CRITICAL": 0},
+        "Review: 0 pending",
+    ),
+    (
+        "reviewer",
+        {
+            "mode": "done",
+            "review_outcome": "advisory",
+            "issues": 2,
+            "MAJOR": 1,
+            "gate_passed": True,
+        },
+        "Review: advisory",
+    ),
+    (
+        "mutation",
+        {
+            "detected": 3,
+            "not_detected": 1,
+            "total_valid": 4,
+            "min_detected": 3,
+            "classified": [
+                {"status": "not_detected", "category": "logic", "file": "unit.sv", "line": 12}
+            ],
+        },
+        "Mutation: 3/4 detected",
+    ),
+    (
+        "coverage_analyst",
+        {
+            "closure_recommendation": "coverage_not_ready",
+            "eligibility": "eligible",
+            "recommendations": ["change workload"],
+            "waiver_candidates": ["w"],
+            "hypotheses": ["h1", "h2"],
+        },
+        "Coverage analysis: coverage_not_ready",
+    ),
+]
 
-    assert (
-        present_report({"flow": "unknown", "report_text": '{"secret": 1}'}).result_rows[0].value
-        == "Summary unavailable"
-    )
 
-
-def test_flow_and_criterion_are_independent():
-    report = {
-        "flow": "sim",
-        "exit_code": 0,
-        "criterion_key": "coverage_top",
-        "criterion_met": False,
-    }
-    text = job_detail(job(report))
-    assert "Flow result: PASSED" in text, "exit success must remain separate from Criterion"
-    assert "Criterion: coverage_top · not met" in text
-    assert text.splitlines()[0].startswith("Flow result:")
-
-    result = present_report(report)
-    assert result.flow_result.semantic == "pass" and result.criterion.semantic == "fail"
-    styled = DashboardApp(lambda: None)._job_detail(job(report))
-    assert styled.get_style_at_offset(Console(), styled.plain.index("PASSED")) == Style.parse(
-        SEMANTIC_STYLE["pass"]
-    )
-    assert styled.get_style_at_offset(Console(), styled.plain.index("not met")) == Style.parse(
-        SEMANTIC_STYLE["fail"]
-    )
-
-
-def test_criterion_hidden():
-    for criterion in [
-        {},
-        {"criterion_key": "", "criterion_met": False},
-        {"criterion_met": True},
-        {"criterion_key": "sim_top", "criterion_met": None},
-        {"criterion_key": "sim_top"},
-        {"criterion_key": "", "criterion_met": True, "detail": {"targets": 2}},
-    ]:
-        text = job_detail(job({"flow": "sim", **criterion}))
-        assert "Flow result: PASSED" in text, (
-            "unbound results still need an execution-derived Flow result"
-        )
-        assert "Criterion:" not in text
-
-        assert present_report({"exit_code": 0, **criterion}).criterion is None
+def test_each_flow_report_headline():
+    for endpoint, detail, headline in HEADLINES:
+        result = present_report(report_of(endpoint, detail))
+        assert headline in result.flow_result.value, "each Flow needs its own compact headline"
+        assert headline in result.headline, "each Flow needs its own compact headline"
+        assert "{'" not in result.flow_result.value and '{"' not in result.flow_result.value
+        assert "{'" not in result.headline and '{"' not in result.headline
+        if endpoint == "coverage_analyst" or (
+            endpoint == "reviewer" and detail.get("mode") == "done"
+        ):
+            assert not result.flow_result.value.startswith("PASSED")
 
 
 def test_exit_taxonomy_and_soft_warnings():
@@ -212,478 +220,1133 @@ def test_exit_taxonomy_and_soft_warnings():
             "unknown",
         ),
     ]:
-        report = {
-            "flow" if endpoint in {"sim", "lint", "synth", "fpga"} else "mcp_tool": endpoint,
-            "exit_code": 0 if code != 0 else 1,
-            "passed": code != 0,
-            "detail": detail,
-        }
-        item = job(report, code, endpoint)
-        assert f"Flow result: {word}" in job_detail(item), (
-            "JobRecord exit owns the result taxonomy"
-        )
-
-        assert present_report({**report, "exit_code": code}).flow_result.semantic == semantic
-        app = DashboardApp(lambda: None)
-        styled = app._job_detail(item)
-        assert styled.get_style_at_offset(Console(), styled.plain.index(word)) == Style.parse(
-            SEMANTIC_STYLE[semantic]
-        )
+        result = present_report(report_of(endpoint, detail, code))
+        assert result.flow_word.value == word, "the exit code owns the result taxonomy"
+        assert result.flow_result.semantic == semantic
 
 
-ROWS = [
-    (
-        "sim",
-        {"campaigns": {"top": {**campaign(), "grade": "inconclusive"}}},
-        "grade inconclusive",
-        [],
-    ),
-    (
-        "sim",
-        {"coverage": True, "targets": ["alpha", "beta"]},
-        "Coverage: evaluation unavailable",
-        ["alpha", "beta"],
-    ),
-    *[
-        (
-            "reviewer",
-            {"contract": {"mode": "done"}, "review_outcome": outcome, "issues": 0},
-            f"Review: {outcome}",
-            [],
-        )
-        for outcome in ("advisory", "corrective", "no_findings")
-    ],
-    ("sim", {"campaigns": {"top": campaign()}}, "2/2 tests passed", ["top"]),
-    (
-        "sim",
-        {"mode": "elab-only", "targets": [{"target": "top", "passed": True}]},
-        "1/1 Targets elaborated",
-        ["top"],
-    ),
-    (
-        "sim",
-        {
-            "targets": 2,
-            "targets_passed": 1,
-            "elab_failed": True,
-            "cycle_counts": [
-                {"target": "top", "test": "legacy_bad", "verdict": "FAIL", "cycles": None}
-            ],
-        },
-        "1/2 Targets passed",
-        ["legacy_bad", "Elaboration failed: yes"],
-    ),
-    (
-        "sim",
-        {
-            "coverage": True,
-            "targets": {
-                "top": {"simulation": "pass", "collection": "complete", "evaluation": "fail"}
-            },
-            "campaigns": {"top": campaign(1, 1)},
-        },
-        "Coverage: 0/1 Targets met",
-        ["evaluation fail", "1/2 tests passed", "test_bad", "23"],
-    ),
-    (
-        "lint",
-        {"targets": ["top"], "total_warnings": 3, "eda_tools": {"top": "verilator"}},
-        "Lint: 3 warnings",
-        ["verilator"],
-    ),
-    (
-        "synth",
-        {"implementation": implementation()},
-        "Synthesis: 1 Target",
-        ["Area: 12", "WNS: -0.2", "Fmax: 190", "Latches: 1", "Critical: yes"],
-    ),
-    (
-        "fpga",
-        {
-            "implementation": {
-                "grade": "fail",
-                "results": {
-                    "top": {
-                        "status": {"grade": "fail", "failure_reasons": ["timing missed"]},
-                        "metrics": {
-                            "lut_count": 10,
-                            "ff_count": 20,
-                            "bram_count": 2,
-                            "dsp_count": 3,
-                            "per_clock": {"clk": {"wns_ns": -1, "fmax_mhz": 100}},
-                        },
-                    }
-                },
-            }
-        },
-        "FPGA: 1 Target",
-        ["timing missed", "LUTs: 10", "FFs: 20", "BRAMs: 2", "DSPs: 3", "WNS: -1"],
-    ),
-    (
-        "reviewer",
-        {"mode": "clean", "gate_passed": True, "issues": 0, "CRITICAL": 0},
-        "Review: 0 pending",
-        ["Gate: passed"],
-    ),
-    (
-        "reviewer",
-        {
-            "mode": "done",
-            "review_outcome": "advisory",
-            "issues": 2,
-            "MAJOR": 1,
-            "gate_passed": True,
-        },
-        "Review: advisory",
-        ["Major: 1", "Gate: passed"],
-    ),
-    (
-        "mutation_tester",
-        {
-            "detected": 3,
-            "not_detected": 1,
-            "invalid": 2,
-            "total_valid": 4,
-            "min_detected": 3,
-            "classified": [
-                {"status": "not_detected", "category": "logic", "file": "unit.sv", "line": 12}
-            ],
-        },
-        "Mutation: 3/4 detected",
-        ["Invalid: 2", "unit.sv:12", "min 3"],
-    ),
-    (
-        "coverage_analyst",
-        {
-            "closure_recommendation": "coverage_not_ready",
-            "eligibility": "eligible",
-            "recommendations": ["change workload"],
-            "waiver_candidates": ["w"],
-            "hypotheses": ["h1", "h2"],
-        },
-        "Coverage analysis: coverage_not_ready",
-        ["Waiver candidates: 1", "Hypotheses: 2", "Eligibility: eligible", "Recommendations: 1"],
-    ),
-]
+def test_headlines_aggregate_over_every_target():
+    records = {f"t{i}": simulation_record(2, 1 if i < 5 else 0) for i in range(8)}
+    result = present_report(report_of("sim", {"records": records}))
+    assert "16/21 tests passed" in result.flow_result.value
 
-
-def test_each_flow_report_row():
-    for endpoint, detail, headline, required in ROWS:
-        report = {
-            "flow" if endpoint in {"sim", "lint", "synth", "fpga"} else "mcp_tool": endpoint,
-            "exit_code": 0,
-            "detail": detail,
-        }
-        text = job_detail(job(report, endpoint=endpoint))
-        assert headline in text, "each Flow needs its own compact human headline"
-        assert all(part in text for part in required)
-        assert "{'" not in text and '{"' not in text
-
-        result = present_report(report)
-        if endpoint == "coverage_analyst" or (
-            endpoint == "reviewer" and detail.get("mode") == "done"
-        ):
-            assert not result.flow_result.value.startswith("PASSED")
-        pure = "\n".join(
-            f"{line.label}: {line.value}" for line in (result.flow_result, *result.result_rows)
-        )
-        assert headline in pure and all(part in pure for part in required)
-
-
-def test_report_locations_and_coverage_miss():
-    for key in [False, True]:
-        for evaluation in ["pass", "fail", "blocked"]:
-            report = {
-                "flow": "sim",
-                "exit_code": 0,
-                "detail": {
-                    "coverage": True,
-                    "targets": {
-                        "top": {"evaluation": evaluation},
-                        "other": {"evaluation": "pass"},
-                    },
-                    "campaigns": {"top": campaign()},
-                },
-            }
-            if key:
-                report.update(criterion_key="coverage_top", criterion_met=evaluation == "pass")
-            text = job_detail(job(report))
-            assert "Flow result: PASSED" in text and f"evaluation {evaluation}" in text
-            assert ("Criterion:" in text) == key
-
-            assert present_report(report).flow_result.semantic == "pass"
-
-
-def test_multitarget_and_list_caps():
-    campaigns = {f"t{i}": campaign(2, 1) for i in range(8)}
-    report = {"flow": "sim", "detail": {"campaigns": campaigns}}
-    text = job_detail(job(report))
-    assert "16/24 tests passed" in text, "aggregate counts must use canonical observation counts"
-    assert "3 more Targets" in text and "t7:" not in text
-    campaigns = {
-        "top": {
-            "observation_counts": {"functional": {"pass": 2, "fail": 8}},
-            "observations": [{"test": f"bad{i}", "functional": "fail"} for i in range(7)],
-            "observations_truncated": True,
-        }
-    }
-    text = job_detail(job({"flow": "sim", "detail": {"campaigns": campaigns}}))
-    assert "3 more failures" in text and "bad6" not in text
-    assert "preview" in text
-
-    result = present_report({"flow": "sim", "detail": {"campaigns": {"top": {}}}})
+    result = present_report(report_of("sim", {"records": {"top": {}}}))
     assert "unavailable" in result.flow_result.value
-    assert len(result.result_rows) <= 24
     targets = {
         "one": {"status": {"grade": "pass"}},
         "two": {"status": {"grade": "warn"}},
         "three": {"status": {"grade": "fail"}},
     }
-    result = present_report({"flow": "synth", "detail": {"implementation": {"results": targets}}})
+    result = present_report(report_of("synth", {"implementation": {"results": targets}}))
     assert "2/3 Targets passed" in result.flow_result.value
-    assert [line.label for line in result.result_rows[:3]] == ["  one", "  two", "  three"]
 
 
-def test_configuration_and_artifact_links():
-    item = job(
-        {"detail": {}},
-        artifacts=("/a/log", "/a/log", "/a/two", "/a/three", "/a/four"),
-        report_path=Path("/a/report"),
+@pytest.mark.parametrize(
+    "endpoint", ["sim", "synth", "lint", "reviewer", "mutation", "coverage_analyst"]
+)
+@pytest.mark.parametrize(
+    "detail",
+    [{"eda_tool_error": "launch failed"}, {"total_warnings": {"bad": 1}}, {"issues": None}],
+)
+def test_unrecognized_detail_adds_no_headline(endpoint, detail):
+    result = present_report(report_of(endpoint, detail, 2))
+    assert result.flow_result.value == "ERROR"
+    assert result.headline == ""
+
+
+def test_lint_preparation_failure_adds_no_headline():
+    detail = {"plan": {}, "metrics": {"t0": {"unavailable": "lint setup failed: boom"}}}
+    result = present_report(report_of("lint", detail, 2))
+    assert result.flow_result.value == "ERROR"
+    assert result.headline == ""
+
+
+@pytest.mark.parametrize(
+    "endpoint,detail,headline",
+    [
+        ("lint", {"eda_tools": {"t": "verible"}}, "Lint: warning count unavailable · verible"),
+        ("lint", {"eda_tools": {"t": "v\nb\tc"}}, "Lint: warning count unavailable · v b c"),
+        ("lint", {"eda_tools": {"t": "\x1b[31mv"}}, "Lint: warning count unavailable"),
+        ("lint", {"total_warnings": "many"}, "Lint: warning count unavailable"),
+        ("lint", {"targets": ["t"]}, "Lint: warning count unavailable"),
+        ("reviewer", {"MAJOR": 1}, "Review: unavailable pending"),
+        ("reviewer", {"gate_passed": False}, "Review: unavailable pending"),
+        ("mutation", {"total_valid": 4}, "Mutation: unavailable/4 detected"),
+        ("mutation", {"not_detected": 1}, "Mutation: unavailable/unavailable detected"),
+        ("mutation", {"min_detected": 3}, "Mutation: unavailable/unavailable detected (min 3)"),
+        ("mutation", {"survivors": ["m1"]}, "Mutation: unavailable/unavailable detected"),
+        (
+            "mutation",
+            {"classified": [{"status": "not_detected"}]},
+            "Mutation: unavailable/unavailable detected",
+        ),
+        ("coverage_analyst", {"eligibility": "eligible"}, "Coverage analysis: unavailable"),
+        ("coverage_analyst", {"hypotheses": []}, "Coverage analysis: unavailable"),
+    ],
+)
+def test_partial_report_keeps_a_headline(endpoint, detail, headline):
+    result = present_report(report_of(endpoint, detail, 2))
+    assert result.flow_result.value == f"ERROR · {headline}"
+
+
+def test_simulation_record_result_rows_and_failure_axes():
+    passing = simulation_record(2, 0)
+    passing["observations"] = [
+        {"test": "t1", "functional": "pass", "cycle_count": 10},
+        {"test": "t2", "functional": "pass", "cycle_count": 20},
+    ]
+    ok = present_report(report_of("sim", {"records": {"top": passing}}))
+    assert ok.result_rows == (
+        ResultLine("top", "2/2 tests passed · grade pass", ""),
+        ResultLine("  Cycles", "10, 20", ""),
     )
-    item = replace(
-        item,
-        record=replace(
-            item.record,
-            ended_at="",
-            argv=[
-                "python",
-                "-m",
-                "private.module",
-                "--target",
-                "top",
-                "--tests",
-                "a,b",
-                "--mode",
-                "run",
-                "--report-dir",
-                "/internal",
-            ],
+
+    axes_record = {
+        "grade": "inconclusive",
+        "observation_counts": {
+            "functional": {"pass": 1, "fail": 5, "inconclusive": 1, "not_observed": 1},
+            "execution": {"completed": 4, "crash": 1, "timeout": 1},
+            "assertions": {"pass": 3, "dirty": 1},
+        },
+        "observations": [
+            {
+                "test": "t_fn",
+                "functional": "fail",
+                "failure_kind": "mismatch",
+                "failure_class": "rtl",
+                "cycle_count": 10,
+            },
+            {
+                "test": "t_inc",
+                "functional": "inconclusive",
+                "failure_kind": "\x1b[31mbad",
+                "failure_class": "tb_err",
+                "cycle_count": 20,
+            },
+            {"test": "t_no", "functional": "not_observed", "cycle_count": True},
+            {"test": "t_ex", "execution": "crash", "failure_class": "segfault", "cycle_count": -5},
+            {"test": "t_as", "assertions": "dirty", "cycle_count": "\x0b99"},
+            {"test": "t_to", "execution": "timeout", "cycle_count": 30},
+            {"test": "t_c4", "functional": "pass", "cycle_count": 40},
+            {"test": "t_c5", "functional": "pass", "cycle_count": 50},
+            {"test": "t_c6", "functional": "pass", "cycle_count": 60},
+            {"test": "t_c7", "functional": "pass", "cycle_count": 70},
+        ],
+        "observations_truncated": True,
+    }
+    res = present_report(report_of("sim", {"records": {"top": axes_record}}, 1))
+    assert res.result_rows == (
+        ResultLine("top", "1/8 tests passed · grade inconclusive", "fail"),
+        ResultLine("  Failed", "t_fn · mismatch", "fail"),
+        ResultLine("  Failed", "t_inc · tb_err", "fail"),
+        ResultLine("  Failed", "t_no", "fail"),
+        ResultLine("  Failed", "t_ex · segfault", "fail"),
+        ResultLine("  Failed", "t_as", "fail"),
+        ResultLine("  Failures", "at least 2 more failures in report", ""),
+        ResultLine(
+            "  Observations", "truncated preview; full report has remaining observations", ""
+        ),
+        ResultLine("  Cycles", "10, 20, 30, 40, 50 (+2 more)", ""),
+    )
+
+    exact5 = {
+        "grade": "fail",
+        "observation_counts": {"functional": {"pass": 0, "fail": 5}},
+        "observations": [{"test": f"f{i}", "functional": "fail"} for i in range(5)],
+        "observations_truncated": False,
+    }
+    res5 = present_report(report_of("sim", {"records": {"top": exact5}}, 1))
+    assert all(row.label not in {"  Failures", "  Observations"} for row in res5.result_rows)
+
+    exec_dom = {
+        "grade": "error",
+        "observation_counts": {"execution": {"timeout": 3, "crash": 2}},
+        "observations": [{"test": "t0", "execution": "timeout"}],
+        "observations_truncated": False,
+    }
+    exec_rows = present_report(report_of("sim", {"records": {"top": exec_dom}}, 1)).result_rows
+    assert ResultLine("  Failures", "at least 4 more failures in report", "") in exec_rows
+    assert (
+        ResultLine(
+            "  Observations", "truncated preview; full report has remaining observations", ""
+        )
+        in exec_rows
+    )
+    assert_dom = {
+        "grade": "fail",
+        "observation_counts": {"assertions": {"fail": 2, "dirty": 2}},
+        "observations": [{"test": "t0", "assertions": "dirty"}],
+    }
+    assert_rows = present_report(report_of("sim", {"records": {"top": assert_dom}}, 1)).result_rows
+    assert ResultLine("  Failures", "at least 3 more failures in report", "") in assert_rows
+    trunc_only = {
+        "grade": "fail",
+        "observation_counts": {"functional": {"pass": 1, "fail": 1}},
+        "observations": [{"test": "t0", "functional": "fail"}],
+        "observations_truncated": True,
+    }
+    trunc_rows = present_report(report_of("sim", {"records": {"top": trunc_only}}, 1)).result_rows
+    assert all(r.label != "  Failures" for r in trunc_rows)
+    assert (
+        ResultLine(
+            "  Observations", "truncated preview; full report has remaining observations", ""
+        )
+        in trunc_rows
+    )
+
+    multi = present_report(
+        report_of(
+            "sim", {"records": {"a": simulation_record(1, 1), "b": simulation_record(2, 0)}}, 1
+        )
+    )
+    assert ResultLine("  a · Failed", "test_bad · assertion", "fail") in multi.result_rows
+    assert ResultLine("  a · Cycles", "23", "") in multi.result_rows
+
+    old = present_report(report_of("sim", {"campaigns": {"top": {}}}, 2))
+    assert old.result_rows == (
+        ResultLine(
+            "Result",
+            "delete its Simulation invocation directory and start a fresh run",
+            "attention",
         ),
     )
-    text = job_detail(item)
-    assert "python -m" not in text, "configuration exposes public selection flags only"
-    assert "Target: top" in text and "Tests: a,b" in text and "Mode: run" in text
-    assert "1 more artifacts" in text and text.splitlines()[-1] == str(Path("/a/report"))
-    for field in ("Peak memory:", "Stage:", "End:", "EDA tool:"):
-        assert field not in text
-    assert job_paths(item) == ("/a/log", "/a/two", "/a/three", str(Path("/a/report")))
-    links = linked_text(text, job_paths(item))
-    assert len(links.spans) == 4
 
-
-def test_goal_proposal_facts_preserved(monkeypatch):
-    facts = {
-        "kind": "retarget",
-        "state": "pending",
-        "before": "Old Goal",
-        "after": "New Goal",
-        "rationale": "new scope",
-        "review_retarget_effect": "Discards prior evidence",
-        "waiver": {
-            "candidate_id": "w1",
-            "candidate": {"scope": "line", "reason": "unreachable"},
-            "policy": {"enabled": True, "config": {"anchor": "project", "directory": "waivers"}},
-            "approval_root": "hidden",
-        },
-        "decision": {
-            "decision": "approve",
-            "reason": "accepted scope",
-            "source": "chat",
-            "payload_digest": "hidden",
-        },
+    malformed = {
+        "grade": "error",
+        "observations": [
+            {"test": "bad", "functional": [], "execution": {"x": 1}, "assertions": {}}
+        ],
     }
-    app, selected = proposal_app(monkeypatch, facts)
-    text = app._selected_proposal_detail()
-    assert "Before: Old Goal" in text, "proposal approval facts need labeled human text"
-    for part in (
-        "New Goal",
-        "new scope",
-        "Discards",
-        "unreachable",
-        "enabled",
-        "waivers",
-        "accepted scope",
-        "Approval remains in chat",
+    for pres in (
+        present_report(report_of("sim", {"records": {"top": malformed}}, 2)),
+        present_job_report(
+            {"detail": {"records": {"top": malformed}}},
+            endpoint="sim",
+            exit_code=2,
+            argv=["--target", "top"],
+        ),
     ):
-        assert part in text
-    assert "hidden" not in text
-    inline = app._session_activity(selected, app._session_row()[0])[0][1]
+        assert pres.result_rows == (
+            ResultLine("top", "test counts unavailable · grade error", "fail"),
+        )
+    job = present_job_report(
+        {"detail": {"records": {"top": passing}}},
+        endpoint="sim",
+        exit_code=0,
+        argv=["--target", "top"],
+    )
+    assert job.result_rows == ok.result_rows
+    assert job.args == (ResultLine("Target", "top"),)
+
+
+def test_coverage_result_rows_and_metrics():
+    detail = {
+        "coverage": True,
+        "targets": {
+            "alpha": {
+                "simulation": "pass",
+                "collection": "complete",
+                "evaluation": "fail",
+                "coverage_metrics": {
+                    "line": {"percent": 100.0, "threshold": None, "met": None},
+                    "expression": {"percent": 100.0, "threshold": 90.0, "met": True},
+                    "branch": {"percent": 82.5, "threshold": 85.0, "met": False},
+                    "toggle": {"percent": None, "threshold": 50.0, "met": False},
+                    "fsm": {"percent": 75.0, "threshold": 70.0, "met": None},
+                    "cond": {"percent": 66.67, "threshold": None, "met": True},
+                    "cover_property": {"percent": 40.0, "threshold": 80.0, "met": False},
+                },
+            },
+            "beta": {
+                "simulation": "pass",
+                "collection": "complete",
+                "evaluation": "pass",
+                "error": "\x1b[31mmerge failed",
+            },
+            "gamma": {
+                "simulation": "pass",
+                "collection": "complete",
+                "evaluation": "pass",
+                "error": False,
+            },
+            "delta": {"simulation": "pass", "collection": "complete", "evaluation": "blocked"},
+        },
+        "records": {"alpha": simulation_record(1, 1)},
+    }
+    res = present_report(report_of("sim", detail, 1))
     assert (
-        "Old Goal" in inline
-        and "New Goal" in inline
-        and "pending" in inline
-        and "\n" not in inline
+        ResultLine("alpha", "simulation pass · collection complete · evaluation fail", "fail")
+        in res.result_rows
     )
-    goal = GoalDetail(
-        "key",
-        "passing",
-        CriterionPresentation("Human Goal", "", "", "", ""),
-        {"recorded_at": STAMP, "detail": {"passed": True, "warnings": 2}},
-        ({"producer": "sim", "recorded_at": STAMP, "detail": {"passed": False}},),
-        artifacts=("/a/evidence",),
-        test_runs=("Test Run frozen -> rerun exact",),
-    )
-    text = _evidence_detail(goal)
-    assert text.startswith("Test Run frozen -> rerun exact\n")
     assert (
-        "Immutable derivation provenance" in text
-        and "sim" in text
-        and STAMP in text
-        and "/a/evidence" in text
+        ResultLine("beta", "simulation pass · collection complete · evaluation pass", "fail")
+        in res.result_rows
+    )
+    assert (
+        ResultLine("gamma", "simulation pass · collection complete · evaluation pass", "pass")
+        in res.result_rows
+    )
+    assert (
+        ResultLine(
+            "delta", "simulation pass · collection complete · evaluation blocked", "unknown"
+        )
+        in res.result_rows
+    )
+    assert ResultLine("  alpha · Coverage line", "100%", "") in res.result_rows
+    assert (
+        ResultLine("  alpha · Coverage expression", "100% (min 90%, met)", "pass")
+        in res.result_rows
+    )
+    assert (
+        ResultLine("  alpha · Coverage branch", "82.5% (min 85%, missed)", "fail")
+        in res.result_rows
+    )
+    assert (
+        ResultLine("  alpha · Coverage toggle", "n/a (min 50%, missed)", "fail") in res.result_rows
+    )
+    assert ResultLine("  alpha · Coverage fsm", "75% (min 70%)", "") in res.result_rows
+    assert (
+        ResultLine("  alpha · Coverage cover_property", "40% (min 80%, missed)", "fail")
+        in res.result_rows
+    )
+    assert (
+        ResultLine("  alpha · Coverage metrics", "1 more metrics in report", "") in res.result_rows
+    )
+    assert ResultLine("Simulation Record", "1/2 tests passed · grade fail", "") in res.result_rows
+    assert ResultLine("  Failed", "test_bad · assertion", "fail") in res.result_rows
+
+    bare = present_report(report_of("sim", {"coverage": True, "targets": ["alpha", "beta"]}))
+    assert bare.headline == "Coverage: evaluation unavailable"
+    assert bare.result_rows == (
+        ResultLine("alpha", "evaluation unavailable", "unknown"),
+        ResultLine("beta", "evaluation unavailable", "unknown"),
     )
 
+    partial = present_report(
+        report_of(
+            "sim",
+            {
+                "coverage": True,
+                "targets": {
+                    "top": {
+                        "simulation": "fail",
+                        "collection": "skipped",
+                        "coverage_metrics": {"line": {"percent": 0.0, "met": True}},
+                    }
+                },
+                "records": {"top": simulation_record(0, 1)},
+            },
+            1,
+        )
+    )
+    assert partial.headline == "Coverage: evaluation unavailable"
+    assert (
+        ResultLine(
+            "top", "simulation fail · collection skipped · evaluation unavailable", "unknown"
+        )
+        in partial.result_rows
+    )
+    assert ResultLine("  Coverage line", "0% (met)", "pass") in partial.result_rows
+    assert ResultLine("  Failed", "test_bad · assertion", "fail") in partial.result_rows
 
-def test_campaign_producer_failure_axes_are_visible():
 
-    for execution, functional, assertions in [
-        ("crash", "not_observed", "not_observed"),
-        ("aborted", "not_observed", "not_observed"),
-        ("setup_error", "not_observed", "not_observed"),
-        ("blocked_by_build", "not_observed", "not_observed"),
-        ("not_run", "not_observed", "not_observed"),
-        ("timeout", "not_observed", "not_observed"),
-        ("completed", "pass", "dirty"),
-        ("completed", "inconclusive", "clean"),
-    ]:
-        observation = {
-            "test": "producer_failure",
-            "execution": execution,
-            "functional": functional,
-            "assertions": assertions,
-            "failure_class": "infrastructure" if execution == "aborted" else "design",
-            "assertion_count": 1 if assertions == "dirty" else 0,
-            "detail": {"reason": "producer diagnostic"},
-            "cycle_count": None,
+def test_elab_only_and_legacy_simulation_result_rows():
+    elab = present_report(
+        report_of(
+            "sim",
+            {
+                "mode": "elab-only",
+                "targets": [
+                    {"target": "ok_t", "passed": True},
+                    {
+                        "target": "bad_t",
+                        "passed": False,
+                        "verdict": "fail",
+                        "failure_class": "syntax",
+                        "reason": "bad port",
+                    },
+                ],
+            },
+            1,
+        )
+    )
+    assert elab.result_rows == (
+        ResultLine("ok_t", "elaborated", ""),
+        ResultLine("bad_t", "fail · Failure class: syntax · Reason: bad port", "fail"),
+    )
+
+    legacy = present_report(
+        report_of(
+            "sim",
+            {
+                "targets": 2,
+                "targets_passed": 1,
+                "elab_failed": True,
+                "cycle_counts": [
+                    {"target": "ok", "test": "t_pass", "verdict": "PASS"},
+                    *[{"target": "top", "test": f"t{i}", "verdict": "FAIL"} for i in range(6)],
+                ],
+            },
+            1,
+        )
+    )
+    assert legacy.result_rows == (
+        ResultLine("Targets", "1/2 passed", ""),
+        ResultLine("Elaboration failed", "yes", ""),
+        *[ResultLine("  Failed", f"top · t{i} · FAIL", "fail") for i in range(5)],
+        ResultLine("Failures", "1 more in report", ""),
+    )
+    legacy_counts = present_report(report_of("sim", {"targets": 2, "targets_passed": 1}, 1))
+    assert legacy_counts.result_rows == (ResultLine("Targets", "1/2 passed", ""),)
+
+
+def test_failure_reason_fallback_and_sanitization_rows():
+    with_reason = present_report(
+        {"flow": "sim", "exit_code": 2, "detail": {}, "failure_reason": "tool\tcrashed\nnow"}
+    )
+    assert with_reason.result_rows == (ResultLine("Failure reason", "tool crashed now", "fail"),)
+    job_reason = present_job_report(
+        {"detail": {}, "failure_reason": "bad"}, endpoint="sim", exit_code=2, argv=[]
+    )
+    assert job_reason.result_rows == (ResultLine("Failure reason", "bad", "fail"),)
+    ignored = present_report(
+        {"flow": "sim", "exit_code": 2, "detail": {}, "failure_reason": "\x1b[31merr"}
+    )
+    assert ignored.result_rows == (ResultLine("Result", "Summary unavailable", "unknown"),)
+
+    long_line = "x" * 140
+    mixed_text = "\n".join(
+        [
+            '{"status": "failed"}',
+            "{'k': 1}",
+            '{ "spaced": true }',
+            '{ "msg": "' + "a" * 120 + '" }',
+            '["a", "b"]',
+            '["' + "a" * 130 + '"]',
+            "{",
+            '  "field": "value",',
+            "}",
+            "json.dumps(x)",
+            "\x1b[31mred",
+            "bad\x0bline",
+            "bad\x85line",
+            "   ",
+            "[drc] 0 violations",
+            long_line,
+            "line three",
+            "line four ignored",
+        ]
+    )
+    custom = present_report(
+        {"flow": "drc", "exit_code": 0, "detail": {}, "report_text": mixed_text}
+    )
+    assert custom.result_rows == (
+        ResultLine("Report", "[drc] 0 violations", ""),
+        ResultLine("Report", "x" * 120 + "…", ""),
+        ResultLine("Report", "line three", ""),
+    )
+
+    for raw_json in (
+        '{\n  "status": "failed"\n}',
+        '{ "status": "failed" }',
+        '["a", "b"]',
+        "[" * 10000 + "0" + "]" * 10000,
+        "",
+    ):
+        res = present_report(
+            {"mcp_tool": "custom_check", "exit_code": 2, "detail": {}, "report_text": raw_json}
+        )
+        assert res.result_rows == (ResultLine("Result", "Summary unavailable", "unknown"),)
+
+    assert literal("a\r\nb\nc\td") == "a b c d"
+    assert literal("a\x1bb") == ""
+    assert literal("z" * 200) == "z" * 180 + "…"
+    assert literal("z" * 20, limit=10) == "z" * 10 + "…"
+
+
+def test_row_cap_and_failed_target_preservation():
+    mixed_cov = {
+        f"t{i}": {
+            "simulation": "pass",
+            "collection": "complete",
+            "evaluation": "pass",
+            "coverage_metrics": {
+                "line": {"percent": 100.0, "threshold": 90.0, "met": True},
+                "branch": {"percent": 95.0, "threshold": 90.0, "met": True},
+                "expression": {"percent": 92.0, "threshold": 90.0, "met": True},
+                "toggle": {"percent": 91.0, "threshold": 90.0, "met": True},
+                "cover_property": {"percent": 40.0, "threshold": 80.0, "met": False},
+            },
         }
-        counts = {
-            axis: {observation[axis]: 1} for axis in ("execution", "functional", "assertions")
-        }
-        report = {
+        for i in range(5)
+    }
+    capped = present_report(
+        {
             "flow": "sim",
             "exit_code": 1,
+            "detail": {"coverage": True, "targets": mixed_cov},
+            "failure_reason": "boom",
+        }
+    )
+    assert len(capped.result_rows) == 24
+    assert capped.result_rows[-1] == ResultLine("More", "8 facts in report", "")
+    fail_rows = [r for r in capped.result_rows if r.semantic == "fail"]
+    assert [r.label for r in fail_rows] == [
+        *(f"  t{i} · Coverage cover_property" for i in range(5)),
+        "Failure reason",
+    ]
+
+    all_fail = present_report(
+        report_of(
+            "sim",
+            {
+                "mode": "elab-only",
+                "targets": [
+                    {"target": f"f{i}", "passed": False, "verdict": "fail"} for i in range(26)
+                ],
+            },
+            1,
+        )
+    )
+    assert len(all_fail.result_rows) == 26
+    assert all(r.label != "More" for r in all_fail.result_rows)
+
+    over_fail_plus_ok = present_report(
+        report_of(
+            "sim",
+            {
+                "mode": "elab-only",
+                "targets": [
+                    {"target": "ok0", "passed": True},
+                    {"target": "ok1", "passed": True},
+                    *[{"target": f"f{i}", "passed": False, "verdict": "fail"} for i in range(25)],
+                ],
+            },
+            1,
+        )
+    )
+    assert len(over_fail_plus_ok.result_rows) == 26
+    assert over_fail_plus_ok.result_rows[-1] == ResultLine("More", "2 facts in report", "")
+    assert sum(r.semantic == "fail" for r in over_fail_plus_ok.result_rows) == 25
+
+    sim_records = {
+        f"t{i}": {**simulation_record(1, 0), "grade": "inconclusive"}
+        if i == 6
+        else simulation_record(1, 0)
+        for i in range(7)
+    }
+    sim_res = present_report(report_of("sim", {"records": sim_records}, 1))
+    assert any(r.label == "t6" and r.semantic == "fail" for r in sim_res.result_rows)
+    assert all(r.label != "t5" for r in sim_res.result_rows)
+    assert ResultLine("Targets", "1 more Targets in report", "") in sim_res.result_rows
+
+    cov_targets = {
+        f"t{i}": {
+            "simulation": "pass",
+            "collection": "complete",
+            "evaluation": "fail" if i == 6 else "pass",
+            **({"error": "\x1b[31mmerge failed"} if i == 7 else {}),
+        }
+        for i in range(8)
+    }
+    cov_res = present_report(report_of("sim", {"coverage": True, "targets": cov_targets}, 1))
+    assert any(r.label == "t6" and r.semantic == "fail" for r in cov_res.result_rows)
+    assert any(r.label == "t7" and r.semantic == "fail" for r in cov_res.result_rows)
+    assert ResultLine("Targets", "1 more Targets in report", "") in cov_res.result_rows
+
+    all_late_fail = present_report(
+        report_of(
+            "sim",
+            {
+                "mode": "elab-only",
+                "targets": [
+                    {"target": f"t{i}", "passed": i < 5, "verdict": "fail"} for i in range(7)
+                ],
+            },
+            1,
+        )
+    )
+    assert len(all_late_fail.result_rows) == 7
+    assert all(r.label != "Targets" for r in all_late_fail.result_rows)
+
+    _assert_flow_row_caps()
+
+
+def _assert_flow_row_caps():
+    synth_t = {
+        f"t{i}": {
+            "status": {
+                "grade": "fail" if i == 6 else "pass",
+                "failure_reasons": ["timing"] if i == 6 else [],
+            },
+            "metrics": {"area_kge": i, "cell_count": 1, "wire_count": 2, "wns_ns": 0, "whs_ns": 0},
+        }
+        for i in range(7)
+    }
+    synth_cap = present_report(
+        {
+            "flow": "synth",
+            "exit_code": 1,
+            "detail": {"implementation": {"results": synth_t}},
+            "failure_reason": "synth failed",
+        }
+    )
+    assert len(synth_cap.result_rows) == 24 and synth_cap.result_rows[-1].label == "More"
+    assert [r.label for r in synth_cap.result_rows if r.semantic == "fail"] == [
+        "t6",
+        "  t6 · Failure reason",
+        "Failure reason",
+    ]
+    assert ResultLine("Targets", "1 more Targets in report", "") in synth_cap.result_rows
+
+    fpga_t = {
+        f"f{i}": {
+            "status": {
+                "grade": "error" if i == 0 else "fail" if i == 1 else "pass",
+                "infra_error": "vivado crashed" if i == 0 else "",
+                "failure_reasons": [f"r{k}" for k in range(6)] if i == 1 else [],
+            },
+            "metrics": {
+                "lut_count": i,
+                "ff_count": 2,
+                "bram_count": 1,
+                "dsp_count": 2,
+                "wns_ns": 0,
+            },
+        }
+        for i in range(5)
+    }
+    fpga_cap = present_report(
+        {
+            "flow": "fpga",
+            "exit_code": 2,
+            "detail": {"implementation": {"results": fpga_t}},
+            "failure_reason": "fpga failed",
+        }
+    )
+    assert len(fpga_cap.result_rows) == 24 and fpga_cap.result_rows[-1].label == "More"
+    assert [r.label for r in fpga_cap.result_rows if r.semantic == "fail"] == [
+        "f0",
+        "f1",
+        "  f0 · Infra error",
+        *(["  f1 · Failure reason"] * 5),
+        "  f1 · Failure reasons",
+        "Failure reason",
+    ]
+
+    lint_cap = present_report(
+        {
+            "flow": "lint",
+            "exit_code": 1,
             "detail": {
-                "campaigns": {
+                "eda_tools": {f"ok{i}": "verilator" for i in range(2)}
+                | {f"b{i}": "verible" for i in range(14)},
+                "metrics": {f"b{i}": {"unavailable": f"e{i}"} for i in range(14)},
+                "total_warnings": 0,
+            },
+            "failure_reason": "lint failed",
+        }
+    )
+    assert sum(r.semantic == "fail" for r in lint_cap.result_rows) == 29
+    assert lint_cap.result_rows[-1] == ResultLine("More", "3 facts in report", "")
+
+
+def test_lint_result_rows_errors_and_overflow():
+    detail = {
+        "eda_tools": {f"t{i}": "verilator" if i % 2 == 0 else "verible" for i in range(7)},
+        "metrics": {
+            "t1": {"unavailable": "tool missing"},
+            "t2": {"counted_items": {"errors": ["syntax error"]}},
+            "t4": {"unavailable": "\x1b[31mbad", "plain": {"errors": 1}},
+        },
+        "findings": [
+            {"severity": "warning", "target": "t3", "message": "unused wire"},
+            {"severity": "error", "target": "t3", "message": "undriven net"},
+        ],
+        "findings_by_target": {"t6": {"errors": 2}},
+        "total_warnings": 3,
+    }
+    res = present_report(report_of("lint", detail, 1))
+    assert res.result_rows == (
+        ResultLine("t0", "verilator", ""),
+        ResultLine("t1", "verible", "fail"),
+        ResultLine("t2", "verilator", "fail"),
+        ResultLine("t3", "verible", "fail"),
+        ResultLine("t4", "verilator", "fail"),
+        ResultLine("t6", "verilator", "fail"),
+        ResultLine("Targets", "1 more Targets in report", ""),
+        ResultLine("  t1 · Error", "tool missing", "fail"),
+        ResultLine("  t2 · Error", "syntax error", "fail"),
+        ResultLine("  t3 · Error", "undriven net", "fail"),
+        ResultLine("  t4 · Error", "error message not in report", "fail"),
+        ResultLine("  t6 · Error", "error message not in report", "fail"),
+        ResultLine("Warnings", "3", ""),
+    )
+
+    prep = present_report(
+        report_of("lint", {"plan": {}, "metrics": {"prep_t": {"unavailable": "setup failed"}}}, 2)
+    )
+    assert prep.headline == ""
+    assert prep.result_rows == (
+        ResultLine("prep_t", "unavailable", "fail"),
+        ResultLine("  Error", "setup failed", "fail"),
+    )
+
+    long_t = "t" * 190
+    long_d = {"eda_tools": {long_t: "verilator"}, "metrics": {long_t: {"unavailable": "long err"}}}
+    assert present_report(report_of("lint", long_d, 1)).result_rows == (
+        ResultLine("t" * 180 + "…", "verilator", "fail"),
+        ResultLine("  Error", "long err", "fail"),
+    )
+
+    fb = present_report(
+        report_of("lint", {"targets": [f"ft{i}" for i in range(7)], "total_warnings": 1}, 0)
+    )
+    assert len(fb.result_rows) < 24 and fb.result_rows == (
+        ResultLine("Warnings", "1", ""),
+        *[ResultLine("Target", f"ft{i}", "") for i in range(5)],
+        ResultLine("Targets", "2 more Targets in report", ""),
+    )
+
+
+def test_implementation_result_rows_and_overflow():
+    metrics = {
+        "area_kge": 12.5,
+        "area_um2": 1000,
+        "cell_count": 50,
+        "cells": 49,
+        "wire_count": 60,
+        "lut_count": 10,
+        "ff_count": 20,
+        "bram_count": 2,
+        "dsp_count": 3,
+        "wns_ns": -0.2,
+        "whs_ns": 0.1,
+        "reg2reg_slack_ns": 0.3,
+        "reg2reg_fmax_mhz": 250,
+        "estimated_fmax_mhz": 240,
+        "fmax_mhz": 200,
+        "critical_path_ps": 4000,
+        "per_clock": {"clk": {"period_ns": 5, "wns_ns": -0.2}},
+    }
+    synth_rep = {
+        "flow": "synth",
+        "exit_code": 2,
+        "warnings": 4,
+        "detail": {
+            "implementation": {
+                "grade": "error",
+                "results": {
                     "top": {
-                        "grade": "fail",
-                        "observation_counts": counts,
-                        "observations": [observation],
+                        "status": {"grade": "error", "infra_error": "license timeout"},
+                        "metrics": metrics,
                     }
+                },
+            }
+        },
+    }
+    synth = present_report(synth_rep)
+    assert len(synth.result_rows) == 20
+    for expected in (
+        ResultLine("top", "error", "fail"),
+        ResultLine("Area", "12.5", ""),
+        ResultLine("Area µm²", "1000", ""),
+        ResultLine("Cells", "49", ""),
+        ResultLine("  Clock clk", "WNS: -0.2 · Period: 5", ""),
+        ResultLine("  Infra error", "license timeout", "fail"),
+        ResultLine("Warnings", "4", ""),
+    ):
+        assert expected in synth.result_rows
+    assert (
+        present_job_report(synth_rep, endpoint="synth", exit_code=2, argv=[]).result_rows
+        == synth.result_rows
+    )
+
+    ov_detail = {
+        "implementation": {
+            "grade": "fail",
+            "results": {
+                "top": {
+                    "status": {
+                        "grade": "fail",
+                        "infra_error": "\x1b[31minfra",
+                        "failure_reasons": [f"f{i}" for i in range(6)],
+                        "warning_reasons": [f"w{i}" for i in range(6)],
+                    },
+                    "metrics": {
+                        "per_clock": {
+                            "empty": {},
+                            **{f"c{i}": {"period_ns": 10 + i} for i in range(6)},
+                        }
+                    },
                 }
             },
         }
-        result = present_report(report)
-        text = "\n".join(f"{row.label}: {row.value}" for row in result.result_rows)
-        assert "producer_failure" in text, "producer failure test name must remain visible"
-        assert observation["failure_class"] in text
-
-
-def test_multitarget_implementation_metrics_keep_target_names():
-
-    for endpoint in ("synth", "fpga"):
-        targets = {
-            name: {
-                "status": {"grade": "fail", "failure_reasons": [reason]},
-                "metrics": {"area_kge": area, "per_clock": {"clk": {"wns_ns": slack}}},
-            }
-            for name, area, slack, reason in (
-                ("alpha", 12, -1, "alpha timing"),
-                ("beta", 24, -2, "beta timing"),
-            )
-        }
-        result = present_report(
-            {"flow": endpoint, "exit_code": 1, "detail": {"implementation": {"results": targets}}}
-        )
-        text = "\n".join(f"{row.label}: {row.value}" for row in result.result_rows)
-        for name, area, slack, reason in (
-            ("alpha", 12, -1, "alpha timing"),
-            ("beta", 24, -2, "beta timing"),
-        ):
-            assert f"{name} · Area: {area}" in text, (
-                "implementation metrics must identify their Target"
-            )
-            assert f"{name} · Clock clk: WNS: {slack}" in text
-            assert f"{name} · Failure reason: {reason}" in text
-
-
-def test_known_endpoint_unknown_detail_uses_safe_fallback():
-
-    for endpoint in ("lint", "reviewer", "mutation_tester", "coverage_analyst"):
-        for detail in (
-            {"eda_tool_error": "launch failed"},
-            {"total_warnings": {"bad": 1}},
-            {"issues": None},
-        ):
-            report = {
-                "flow" if endpoint == "lint" else "mcp_tool": endpoint,
-                "exit_code": 2,
-                "detail": detail,
-                "report_text": 'Executable unavailable\n{"secret": 1}\n\x1b[31mbad',
-            }
-            result = present_report(report)
-            text = "\n".join(f"{row.label}: {row.value}" for row in result.result_rows)
-            assert "Executable unavailable" in text, (
-                "unrecognized endpoint detail must retain fallback diagnostics"
-            )
-            assert '{"' not in text and "\x1b" not in text
-            assert result.flow_result.value == "ERROR"
-
-
-def test_goal_metric_evidence_keeps_measurements_and_omission_marker():
-
-    facts = {
-        "producer": "synth",
-        "detail": {
-            "area_kge": 12,
-            "cells": 42,
-            "wns_ns": -0.2,
-            "per_clock": {"clk": {"fmax_mhz": 210}},
-            "novel_metric": 99,
-        },
     }
-    rows = project_facts(facts)
-    text = "\n".join(f"{row.label}: {row.value}" for row in rows)
-    assert "Area: 12" in text, "Goal evidence must preserve producer measurements"
-    assert "Cells: 42" in text and "WNS: -0.2" in text
-    assert "Fmax: 210" in text and "clk" in text
-    assert "Extra data in report" in text
+    ov = present_report(report_of("fpga", ov_detail, 1))
+    assert len(ov.result_rows) < 24
+    for expected in (
+        ResultLine("  Clock c0", "Period: 10", ""),
+        ResultLine("  Clocks", "1 more clocks in report", ""),
+        ResultLine("  Infra error", "unavailable", "fail"),
+        ResultLine("  Failure reasons", "1 more failure reasons in report", "fail"),
+        ResultLine("  Warnings", "1 more warnings in report", ""),
+    ):
+        assert expected in ov.result_rows
+
+    multi_detail = {
+        "implementation": {
+            "grade": "fail",
+            "results": {
+                "a": {
+                    "status": {
+                        "grade": "fail",
+                        "infra_error": "place failed",
+                        "failure_reasons": ["timing"],
+                        "warning_reasons": ["high fanout"],
+                    },
+                    "metrics": {"lut_count": 100, "per_clock": {"clk": {"fmax_mhz": 150}}},
+                    "conditions": {
+                        "latches": 1,
+                        "unexpected_latches": 0,
+                        "comb_loops": 0,
+                        "unexpected_comb_loops": 0,
+                        "multi_driven": 0,
+                        "has_critical": True,
+                    },
+                },
+                "b": {"status": {"grade": "pass"}, "metrics": {"dsp_count": 4}},
+            },
+        }
+    }
+    multi = present_report(report_of("fpga", multi_detail, 1))
+    for expected in (
+        ResultLine("a", "fail", "fail"),
+        ResultLine("b", "pass", ""),
+        ResultLine("  a · LUTs", "100", ""),
+        ResultLine("  a · Critical", "yes", ""),
+        ResultLine("  a · Clock clk", "Fmax: 150", ""),
+        ResultLine("  a · Infra error", "place failed", "fail"),
+        ResultLine("  a · Failure reason", "timing", "fail"),
+        ResultLine("  a · Warning", "high fanout", ""),
+        ResultLine("  b · DSPs", "4", ""),
+    ):
+        assert expected in multi.result_rows
+
+    custom = present_report(
+        {"mcp_tool": "custom", "exit_code": 0, "detail": {}, "warnings": 2, "report_text": "ok"}
+    )
+    assert custom.result_rows == (ResultLine("Report", "ok", ""),)
 
 
-def test_multiline_proposal_facts_preserve_human_text():
-
-    for key in ("rationale", "reason", "quote"):
-        rows = project_facts({key: "first line\nsecond\tpart", "source": "human"})
-        text = "\n".join(f"{row.label}: {row.value}" for row in rows)
-        assert "first line second part" in text, (
-            "ordinary multiline human facts must remain readable"
+def test_mutation_and_specialist_result_rows():
+    mc = present_report(
+        report_of(
+            "mutation",
+            {
+                "detected": 3,
+                "not_detected": 6,
+                "total_valid": 9,
+                "min_detected": 5,
+                "invalid": 2,
+                "classified": [
+                    {"status": "detected", "category": "arith", "file": "a.sv", "line": 1},
+                    *[
+                        {"status": "not_detected", "category": "logic", "file": "u.sv", "line": i}
+                        for i in range(6)
+                    ],
+                ],
+            },
+            1,
         )
-        assert "\t" not in text
-    assert "danger" not in str(project_facts({"rationale": "\x1b[31mdanger"}))
+    )
+    assert mc.headline == "Mutation: 3/9 detected (min 5)"
+    assert all("invalid" not in r.label.lower() for r in mc.result_rows)
+    assert mc.result_rows == (
+        ResultLine("Not detected", "6", ""),
+        ResultLine("Minimum detected", "5", ""),
+        *[ResultLine("Survivor", f"logic · u.sv:{i}", "") for i in range(5)],
+        ResultLine("Survivors", "1 more in report", ""),
+    )
+
+    ms = present_report(
+        report_of(
+            "mutation",
+            {"detected": 1, "total_valid": 7, "survivors": [f"m{i}" for i in range(6)]},
+            1,
+        )
+    )
+    assert ms.result_rows == (
+        *[ResultLine("Survivor", f"m{i}", "") for i in range(5)],
+        ResultLine("Survivors", "1 more in report", ""),
+    )
+
+    mb_detail = {
+        "classified": [
+            {"status": "not_detected", "category": "c", "file": "f.sv", "line": i}
+            for i in range(3)
+        ],
+        "survivors": [f"s{i}" for i in range(4)],
+    }
+    assert present_report(report_of("mutation", mb_detail, 1)).result_rows[-1] == ResultLine(
+        "Survivors", "2 more in report", ""
+    )
+
+    rev_d = {
+        "mode": "done",
+        "review_outcome": "advisory",
+        "CRITICAL": 0,
+        "MAJOR": 1,
+        "MINOR": 2,
+        "observation_count": 3,
+        "gate_passed": True,
+    }
+    assert present_report(report_of("reviewer", rev_d, 0)).result_rows == (
+        ResultLine("Critical", "0", ""),
+        ResultLine("Major", "1", ""),
+        ResultLine("Minor", "2", ""),
+        ResultLine("Observations", "3", ""),
+        ResultLine("Gate", "passed", "pass"),
+    )
+    assert present_report(report_of("reviewer", {"gate_passed": False}, 1)).result_rows == (
+        ResultLine("Gate", "failed", "fail"),
+    )
+    assert (
+        present_report(report_of("reviewer", {"issues": 1, "gate_passed": "yes"}, 0)).result_rows
+        == ()
+    )
+
+    cov_d = {
+        "closure_recommendation": "coverage_not_ready",
+        "eligibility": "eligible",
+        "recommendations": ["r1"],
+        "waiver_candidates": [],
+        "hypotheses": ["h1", "h2"],
+    }
+    cov = present_report(report_of("coverage_analyst", cov_d, 0))
+    assert cov.result_rows == (
+        ResultLine("Eligibility", "eligible", ""),
+        ResultLine("Recommendations", "1", ""),
+        ResultLine("Waiver candidates", "0", ""),
+        ResultLine("Hypotheses", "2", ""),
+    )
+    assert present_report(
+        report_of("coverage_analyst", {"eligibility": "eligible", "hypotheses": "not_a_list"}, 0)
+    ).result_rows == (ResultLine("Eligibility", "eligible", ""),)
+    assert (
+        present_job_report(
+            {"detail": cov_d}, endpoint="coverage_analyst", exit_code=0, argv=[]
+        ).result_rows
+        == cov.result_rows
+    )
 
 
-def test_retarget_warning_preserves_required_followup():
-
-    facts = proposal_facts(
-        {
-            "id": "p",
-            "kind": "retarget",
-            "before": None,
-            "after": {"family": "review"},
-            "rationale": "scope",
+def test_report_presentation_metrics_highlights():
+    assert present_report(
+        report_of("sim", {"records": {"top": simulation_record(2, 0)}}, 0)
+    ).metrics == (ResultLine("Tests", "2/2 passed", "pass"),)
+    assert present_report(
+        report_of("sim", {"records": {"top": simulation_record(1, 1)}}, 1)
+    ).metrics == (
+        ResultLine("Tests", "1/2 passed", "fail"),
+        ResultLine("Cycles", "23", ""),
+        ResultLine("Failed", "test_bad · assertion", "fail"),
+    )
+    exec_only = {
+        "grade": "fail",
+        "observation_counts": {"execution": {"timeout": 1}},
+        "observations": [{"test": "t0", "execution": "timeout", "failure_kind": "timeout"}],
+    }
+    assert present_report(report_of("sim", {"records": {"top": exec_only}}, 1)).metrics == (
+        ResultLine("Failed", "t0 · timeout", "fail"),
+    )
+    cov_detail = {
+        "coverage": True,
+        "targets": {
+            "top": {
+                "simulation": "pass",
+                "collection": "complete",
+                "evaluation": "fail",
+                "coverage_metrics": {
+                    "line": {"percent": 82.5, "threshold": 90.0, "met": False},
+                    "toggle": {"percent": 95.0, "threshold": 80.0, "met": True},
+                },
+            }
         },
-        lambda _: "Review",
+        "records": {"top": simulation_record(3, 0)},
+    }
+    assert present_report(report_of("sim", cov_detail, 1)).metrics == (
+        ResultLine("Coverage toggle", "95% (min 80%, met)", "pass"),
+        ResultLine("Tests", "3/3 passed", "pass"),
+        ResultLine("Coverage line", "82.5% (min 90%, missed)", "fail"),
     )
-    rows = project_facts(facts)
-    warning = next(row.value for row in rows if row.label == "Review retarget effect")
-    assert warning.endswith("A new discovery review is required after approval."), (
-        "retarget safety warning must remain complete"
+    assert present_report(
+        report_of("sim", {"mode": "elab-only", "targets": [{"target": "top", "passed": True}]}, 0)
+    ).metrics == (ResultLine("Elaborated", "1/1 Targets", "pass"),)
+    assert present_report(
+        report_of("lint", {"targets": ["top"], "total_warnings": 3, "eda_tools": {"top": "v"}}, 0)
+    ).metrics == (ResultLine("Warnings", "3", "warn"),)
+    lint_err = {
+        "total_warnings": 1,
+        "eda_tools": {"top": "verilator"},
+        "metrics": {"top": {"unavailable": "tool crashed"}},
+    }
+    assert present_report(report_of("lint", lint_err, 2)).metrics == (
+        ResultLine("Warnings", "1", "warn"),
+        ResultLine("Error", "tool crashed", "fail"),
     )
+    synth_detail = {
+        "implementation": {
+            "grade": "error",
+            "results": {
+                "top": {
+                    "status": {
+                        "grade": "error",
+                        "infra_error": "yosys OOM",
+                        "failure_reasons": [],
+                    },
+                    "metrics": {
+                        "area_kge": 12,
+                        "wns_ns": -0.2,
+                        "fmax_mhz": 190,
+                        "cell_count": 400,
+                        "cells": 400,
+                    },
+                }
+            },
+        }
+    }
+    synth = present_report(report_of("synth", synth_detail, 2))
+    assert len(synth.metrics) == 4 and synth.metrics[-1] == ResultLine(
+        "Infra error", "yosys OOM", "fail"
+    )
+    assert [m.label for m in synth.metrics[:3]] == ["Area", "WNS", "Fmax"]
+    fpga_detail = {
+        "implementation": {
+            "grade": "fail",
+            "results": {
+                "top": {
+                    "status": {"grade": "fail", "failure_reasons": ["timing missed"]},
+                    "metrics": {
+                        "lut_count": 100,
+                        "ff_count": 200,
+                        "per_clock": {"clk": {"wns_ns": -1.0, "fmax_mhz": 90}},
+                    },
+                }
+            },
+        }
+    }
+    assert present_report(report_of("fpga", fpga_detail, 1)).metrics == (
+        ResultLine("LUTs", "100", ""),
+        ResultLine("FFs", "200", ""),
+        ResultLine("Clock clk", "WNS: -1.0 · Fmax: 90", ""),
+        ResultLine("Failure reason", "timing missed", "fail"),
+    )
+    assert present_report(
+        report_of(
+            "mutation", {"detected": 3, "not_detected": 1, "total_valid": 4, "min_detected": 3}, 0
+        )
+    ).metrics == (
+        ResultLine("Detected", "3/4 (min 3)", "pass"),
+        ResultLine("Not detected", "1", "warn"),
+    )
+    rev_d = {
+        "mode": "done",
+        "review_outcome": "corrective",
+        "gate_passed": False,
+        "CRITICAL": 1,
+        "MAJOR": 2,
+    }
+    assert present_job_report(
+        {"detail": rev_d}, endpoint="reviewer", exit_code=1, argv=[]
+    ).metrics == (
+        ResultLine("Verdict", "corrective", "fail"),
+        ResultLine("Critical", "1", "fail"),
+        ResultLine("Major", "2", "warn"),
+        ResultLine("Gate", "failed", "fail"),
+    )
+    ca_d = {
+        "closure_recommendation": "coverage_not_ready",
+        "eligibility": "eligible",
+        "recommendations": ["r1"],
+    }
+    assert present_job_report(
+        {"detail": ca_d}, endpoint="coverage_analyst", exit_code=0, argv=[]
+    ).metrics == (
+        ResultLine("Verdict", "coverage_not_ready", ""),
+        ResultLine("Eligibility", "eligible", ""),
+        ResultLine("Recommendations", "1", ""),
+    )
+    assert present_report(
+        {"flow": "sim", "exit_code": 2, "failure_reason": "docker lost"}
+    ).metrics == (ResultLine("Failure reason", "docker lost", "fail"),)
+    assert present_report({"flow": "sim", "exit_code": 0}).metrics == ()
+    assert present_report(report_of("sim", {"campaigns": {"c": {}}}, 2)).metrics == (
+        ResultLine(
+            "Result",
+            "delete its Simulation invocation directory and start a fresh run",
+            "attention",
+        ),
+    )
+    assert present_report(report_of("sim", {"targets": 2, "targets_passed": 1}, 1)).metrics == (
+        ResultLine("Targets", "1/2 passed", "fail"),
+    )
+    assert present_report(
+        report_of("sim", {"coverage": True, "targets": {"top": {"evaluation": "fail"}}}, 1)
+    ).metrics == (
+        ResultLine("Coverage", "0/1 Targets met", "fail"),
+        ResultLine(
+            "top", "simulation unavailable · collection unavailable · evaluation fail", "fail"
+        ),
+    )
+    synth_warn = {
+        "implementation": {
+            "grade": "warn",
+            "results": {
+                "top": {
+                    "status": {"grade": "warn", "warning_reasons": [f"warn_{i}" for i in range(6)]}
+                }
+            },
+        }
+    }
+    assert present_report(report_of("synth", synth_warn, 0)).metrics == (
+        ResultLine("Warning", "warn_0", "warn"),
+    )
+    synth_warn_count = {
+        "implementation": {
+            "grade": "warn",
+            "results": {
+                "top": {
+                    "status": {"grade": "warn", "warning_reasons": ["high fanout"]},
+                    "metrics": {"warnings": 4},
+                }
+            },
+        }
+    }
+    assert present_report(report_of("synth", synth_warn_count, 0)).metrics == (
+        ResultLine("Warnings", "4", "warn"),
+    )
+    mixed_fail = {
+        "implementation": {
+            "grade": "error",
+            "results": {
+                "a": {
+                    "status": {"grade": "fail", "failure_reasons": ["timing missed", "drc err"]}
+                },
+                "b": {
+                    "status": {
+                        "grade": "error",
+                        "infra_error": "yosys crash",
+                        "failure_reasons": ["late fail"],
+                    }
+                },
+            },
+        }
+    }
+    assert present_report(report_of("synth", mixed_fail, 2)).metrics == (
+        ResultLine("b · Infra error", "yosys crash", "fail"),
+        ResultLine("a · Failure reason", "timing missed", "fail"),
+    )
+    assert present_job_report(
+        {"detail": {"mode": "clean", "issues": 2}}, endpoint="reviewer", exit_code=0, argv=[]
+    ).metrics == (ResultLine("Pending", "2", "warn"),)

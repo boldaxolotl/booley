@@ -9,7 +9,7 @@ from pathlib import Path
 _ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(_ROOT / "src"))
 
-from booley.runtime.docker_base_contract import (
+from booley.runtime.images.docker_base_contract import (
     PROJECT_METADATA,
     contract_contents,
     main,

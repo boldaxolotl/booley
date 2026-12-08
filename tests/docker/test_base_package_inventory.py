@@ -17,28 +17,22 @@ def _build(*rows: str) -> str:
     return inventory.build_document("\n".join(rows), "3.13.15", "26.2.1")
 
 
-def test_installed_rows_are_kept_and_absent_rows_are_dropped() -> None:
-    text = _build(
-        "gcc\t13\tamd64\tinstalled", "a\t1\tamd64\tnot-installed", "b\t2\tamd64\tconfig-files"
+def test_document_keeps_installed_rows_in_name_and_architecture_order() -> None:
+    rows = (
+        "libc6\t2\ti386\tinstalled",
+        "gone\t1\tamd64\tnot-installed",
+        "gcc\t13\tamd64\tinstalled",
+        "libc6\t2\tamd64\tinstalled",
+        "purged\t2\tamd64\tconfig-files",
     )
+    text = _build(*rows)
 
+    assert _build(*reversed(rows)) == text
     assert json.loads(text)["packages"] == [
-        {"architecture": "amd64", "name": "gcc", "version": "13"}
+        {"architecture": "amd64", "name": "gcc", "version": "13"},
+        {"architecture": "amd64", "name": "libc6", "version": "2"},
+        {"architecture": "i386", "name": "libc6", "version": "2"},
     ]
-
-
-def test_multiarch_rows_stay_separate() -> None:
-    rows = json.loads(_build("libc6\t2\ti386\tinstalled", "libc6\t2\tamd64\tinstalled"))[
-        "packages"
-    ]
-
-    assert [row["architecture"] for row in rows] == ["amd64", "i386"]
-
-
-def test_reordered_dpkg_input_gives_identical_bytes() -> None:
-    rows = ("zlib1g\t1:1.3\tamd64\tinstalled", "bash\t5.2\tamd64\tinstalled")
-
-    assert _build(*rows) == _build(*reversed(rows))
 
 
 @pytest.mark.parametrize(

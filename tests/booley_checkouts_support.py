@@ -38,7 +38,7 @@ def main_project(tmp_path: Path, *, relative: str = ".booley", toml: str = "") -
     init_repo(main)
     (main / relative).mkdir(parents=True)
     (main / relative / "booley.toml").write_text("", encoding="utf-8")
-    (main / "README.md").write_text("fixture\n", encoding="utf-8")
+    (main / "fixture.txt").write_text("fixture\n", encoding="utf-8")
     if toml:
         (main / "booley.toml").write_text(toml, encoding="utf-8")
     if relative == ".booley":
@@ -96,7 +96,6 @@ def linked_worktree(
     Booley Directory by walk-up; ``"sandbox"`` selects main's through
     ``BOOLEY_DIR``, as the Sandbox does.
     """
-    from booley.runtime.booley_dir import reset_cache
 
     isolate_git(tmp_path, monkeypatch)
     main = main_project(tmp_path)
@@ -110,22 +109,36 @@ def linked_worktree(
         devcontainer.write_text(f'{{"name": "{root.name}"}}\n', encoding="utf-8")
     if runtime == "sandbox":
         monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
-    reset_cache()
     return main, worktree
 
 
 def enter_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     """Work from a linked Snapshot worktree on the host: ``(Main Booley Directory, worktree)``.
 
-    No ``BOOLEY_DIR`` is set, the CWD is the worktree, and the resolver cache is
-    cleared, so the selected directory is the worktree's own and only the Common
-    resolver reaches main.
+    No ``BOOLEY_DIR`` is set and the CWD is the worktree, so the selected directory is
+    the worktree's own and only Common Booley State reaches main.
     """
-    from booley.runtime.booley_dir import reset_cache
 
     isolate_git(tmp_path, monkeypatch)
     main = main_project(tmp_path)
     worktree = snapshot(main)
     monkeypatch.chdir(worktree)
-    reset_cache()
     return main / ".booley", worktree
+
+
+def committed_linked_worktree(
+    root: Path, location: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> Path:
+    """Commit *root* as a Git checkout and add a detached linked worktree at *location*.
+
+    *path* is the search path with Git, for tests whose Docker fake replaced it.
+    """
+    from tests.project_runtime_git_support import git
+
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", path)
+        init_repo(root)
+        (root / "fixture.txt").write_bytes(b"fixture\n")
+        commit_all(root)
+        git(root, "worktree", "add", "-q", "--detach", str(location))
+    return location

@@ -5,8 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from booley.runtime import build_stamp
-from booley.runtime.timefmt import format_human_datetime
+from booley.core.timefmt import format_human_datetime
 
 
 @dataclass(frozen=True)
@@ -16,17 +15,25 @@ class BuildMetadata:
     version: str
     revision: str
     source_updated_at: str
-    image_built_at: str
     payload_fingerprint: str
 
 
 def _baked_revision() -> str:
     """Read the legacy wheel-build revision stamp when available."""
     try:
-        from booley._build_commit import COMMIT
+        from booley._build_commit import COMMIT  # pyright: ignore[reportMissingImports]
     except (ImportError, AttributeError):
         return ""
     return COMMIT
+
+
+def embedded_payload_fingerprint() -> str | None:
+    """Return the canonical fingerprint embedded in an installed wheel, if any."""
+    try:
+        from booley._build_commit import PAYLOAD_FINGERPRINT  # pyright: ignore[reportMissingImports]
+    except (ImportError, AttributeError):
+        return None
+    return PAYLOAD_FINGERPRINT or None
 
 
 def current_build_metadata() -> BuildMetadata:
@@ -55,9 +62,8 @@ def current_build_metadata() -> BuildMetadata:
             checkout_updated_at
             or (image_updated_at if is_distribution and package_matches_image else "")
         ),
-        image_built_at=os.environ.get("BOOLEY_IMAGE_BUILT_AT", ""),
         payload_fingerprint=(
-            (build_stamp.embedded_payload_fingerprint() if is_distribution else "")
+            (embedded_payload_fingerprint() if is_distribution else "")
             or (
                 os.environ.get("BOOLEY_PAYLOAD_FINGERPRINT", "")
                 if is_distribution and package_matches_image
@@ -83,6 +89,5 @@ def format_status_line() -> str:
     revision = f" ({metadata.revision})" if metadata.revision else ""
     return (
         f"Booley: {metadata.version}{revision}; last updated "
-        f"{_format_timestamp(metadata.source_updated_at)}; sandbox image built "
-        f"{_format_timestamp(metadata.image_built_at)}."
+        f"{_format_timestamp(metadata.source_updated_at)}."
     )

@@ -1,8 +1,13 @@
-"""Shared FuseSoC core fixtures for adapter and Simulation tests."""
+"""Shared FuseSoC core fixtures for adapter and Simulation tests.
+
+``fusesoc_setup_runner`` fakes the ``fusesoc run --setup`` command.
+"""
 
 from __future__ import annotations
 
+import subprocess
 import textwrap
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from booley.fusesoc.fusesoc_registry import read_core
@@ -35,6 +40,35 @@ CORE_TEXT = textwrap.dedent(
           tool: verilator
         filesets: [rtl, tb]
         toplevel: tb_counter
+    """
+)
+
+# #5077: children merge a base with ``<<:`` and add their own ``flow_options`` keys.
+INHERITED_CORE_TEXT = textwrap.dedent(
+    """\
+    CAPI=2:
+    name: booley::inherit:0
+    filesets:
+      rtl:
+        files: [rtl/top.sv]
+    targets:
+      synth_base: &synth_base
+        flow: generic
+        filesets: [rtl]
+        flow_options:
+          synth_mode: logical
+          frontend: slang
+          booley: {doctor: [synth]}
+      synth_child:
+        <<: *synth_base
+        flow_options: {tool: yosys, arch: xilinx}
+      sim_base: &sim_base
+        flow: sim
+        filesets: [rtl]
+        flow_options: {cocotb_module: test_top, verilator_options: [--timing]}
+      sim_child:
+        <<: *sim_base
+        flow_options: {tool: verilator}
     """
 )
 
@@ -76,6 +110,38 @@ def write_core(directory: Path, text: str = CORE_TEXT, *, create_sources: bool =
     return core
 
 
+def shadowed_stealth_project(
+    project: Path, shape: str, *, beside: bool = True, rooted: bool = True, name: str = "x.sv"
+) -> Path:
+    """A Stealth Project whose core names ``rtl/<name>`` in the way *shape* says.
+
+    The file sits beside the core, at the Project Root, or both. Returns the
+    core directory, ``.booley/cores``.
+    """
+    cores = project / ".booley" / "cores"
+    cores.mkdir(parents=True)
+    (project / ".booley" / "booley.toml").write_text(
+        "[stealth]\nenabled = true\n", encoding="utf-8"
+    )
+    fileset = f"files_append: ['tool_verilator ? (rtl/{name})']"
+    if shape != "conditional-append":
+        fileset = f"files: ['rtl/{name}']"
+    core_name = {"dependency-core": "dep", "virtual-provider": "impl"}.get(shape, "top")
+    stealth = f"CAPI=2:\nname: ::{core_name}:0\n"
+    if shape == "virtual-provider":
+        stealth += "virtual: ['::dep:0']\n"
+    stealth += f"filesets:\n  rtl: {{{fileset}}}\ntargets:\n  sim: {{filesets: [rtl]}}\n"
+    (cores / "stealth.core").write_text(stealth, encoding="utf-8")
+    if shape in {"dependency-core", "virtual-provider"}:
+        top = "CAPI=2:\nname: ::top:0\ntargets:\n  sim: {depend: ['::dep:0']}\n"
+        (project / "top.core").write_text(top, encoding="utf-8")
+    for there, make in ((cores, beside), (project, rooted)):
+        if make:
+            (there / "rtl").mkdir(exist_ok=True)
+            (there / "rtl" / name).write_text(f"// {there.name}\n", encoding="utf-8")
+    return cores
+
+
 def symlinked_booley_dir(project: Path, external: Path) -> Path:
     """Make ``<project>/.booley`` a directory symlink to *external* (#2157).
 
@@ -87,13 +153,43 @@ def symlinked_booley_dir(project: Path, external: Path) -> Path:
     return external
 
 
-def relocated_project(project: Path, directory: str = "state") -> Path:
-    """Relocate *project*'s Booley Directory to ``<project>/<directory>`` (#2917).
+def fusesoc_setup_runner(
+    *,
+    edam: tuple[Path, str] | None = None,
+    edams: Mapping[str, tuple[str, str]] | None = None,
+    returncode: int = 0,
+    stderr: str = "",
+    error: OSError | None = None,
+    calls: list[dict[str, object]] | None = None,
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """Stand-in for the ``fusesoc run --setup`` subprocess.
 
-    Writes the root ``booley.toml`` ``[project].dir`` entry and creates the
-    directory. Returns it.
+    Records each call (``cmd`` plus keywords) in *calls*, raises *error* when
+    given, else writes ``edam`` (path, text) as FuseSoC would and returns
+    *returncode* with *stderr*. *edams* maps each core VLNV (the positional
+    argument) to an EDAM (path relative to the command's ``--build-root``,
+    text), written only for the core being set up.
     """
-    booley_dir = project / directory
-    booley_dir.mkdir(parents=True, exist_ok=True)
-    (project / "booley.toml").write_text(f'[project]\ndir = "{directory}"\n', encoding="utf-8")
-    return booley_dir
+
+    def run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if calls is not None:
+            calls.append({"cmd": cmd, **kwargs})
+        if error is not None:
+            raise error
+        if edam is not None:
+            path, text = edam
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        if edams is not None and cmd[-1] in edams:
+            relative, text = edams[cmd[-1]]
+            path = Path(cmd[cmd.index("--build-root") + 1]) / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, returncode, stdout="", stderr=stderr)
+
+    return run
+
+
+def is_fusesoc_command(command: list[str]) -> bool:
+    """Whether *command* is ``fusesoc`` or Booley's launcher (ADR 0099); it must not import FuseSoC."""
+    return any(Path(arg).stem in {"fusesoc", "launcher"} for arg in command[:3])

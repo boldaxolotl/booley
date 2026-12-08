@@ -3,26 +3,29 @@
 from __future__ import annotations
 
 import asyncio
-import collections
-import json
+from collections.abc import Callable
 from pathlib import Path
-from types import MappingProxyType
 
 import pytest
 
-from booley.mcp import (
-    endpoint_process,
-)
-from booley.mcp.call_context import CallContext, resolve_call_context, resolve_work_dir
+from booley.flows.base import BuiltinFlow
+from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
+from booley.flows.lint.flow import LintFlow
+from booley.flows.synth.flow import AsicSynthesizeFlow
+from booley.mcp.call_context import resolve_call_context, resolve_work_dir
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
+from tests import mcp_runner_fake
+from tests.sharing_error_support import hold_opens
+from tests.time_budget import hang_guard_s
 
-try:
-    from booley.mcp import server as mcp_server
-except ImportError:
-    pytest.skip("mcp package not installed", allow_module_level=True)
+pytest.importorskip("mcp", reason="mcp package not installed")
 
-_CALL_ENV = ("BOOLEY_LOGS_DIR", "BOOLEY_RUNTIME_DIR", "BOOLEY_STATE_FILE")
+from booley.mcp import _endpoint_dispatch, _job_dispatch
+from booley.mcp.application import McpApplication, McpToolPayload
+from tests.mcp_tools.test_mcp_dispatch import _run_id_from
+
+_CALL_ENV = ("BOOLEY_LOGS_DIR", "BOOLEY_RUNTIME_DIR")
 
 
 @pytest.fixture
@@ -34,375 +37,234 @@ def bare_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+@pytest.fixture
+def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> McpApplication:
+    """The MCP application with its own slot store; a started Job is handed off at once."""
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "slots"))
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")
+    monkeypatch.delenv("BOOLEY_TICKET_FILE", raising=False)
+    return mcp_runner_fake.application(monkeypatch, tmp_path)
+
+
 def _deleted_cwd() -> Path:
     raise FileNotFoundError("server cwd was deleted")
 
 
-class _Lifetime:
-    """Minimal stand-in for the server lifetime a job manager holds busy."""
-
-    def mark_mcp_endpoint_start(self) -> None:
-        pass
-
-    def mark_mcp_endpoint_end(self) -> None:
-        pass
+def _text(payload: McpToolPayload) -> str:
+    return "\n".join(block.text for block in payload.content)
 
 
-class TestWorkDir:
-    def test_omitted_work_dir_is_the_server_cwd(self, bare_env: Path) -> None:
-        arguments: dict[str, object] = {}
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param(lambda base: ({}, base), id="omitted"),
+        pytest.param(lambda base: ({"work_dir": None}, base), id="none"),
+        pytest.param(lambda base: ({"work_dir": ""}, base), id="empty"),
+        pytest.param(lambda base: ({"work_dir": str(base / "wt")}, base / "wt"), id="absolute"),
+        # Resolving a relative path is the reader's job.
+        pytest.param(lambda _base: ({"work_dir": "wt"}, Path("wt")), id="relative"),
+    ],
+)
+def test_work_dir_resolution(
+    bare_env: Path, case: Callable[[Path], tuple[dict[str, object], Path]]
+) -> None:
+    arguments, expected = case(bare_env)
 
-        context = resolve_call_context(arguments)
-
-        assert context.work_dir == bare_env
-        assert resolve_work_dir(arguments) == context.work_dir
-
-    @pytest.mark.parametrize("value", [None, ""])
-    def test_empty_work_dir_falls_back_to_cwd(self, bare_env: Path, value: object) -> None:
-        assert resolve_call_context({"work_dir": value}).work_dir == bare_env
-
-    def test_explicit_work_dir_is_used_verbatim(self, bare_env: Path, tmp_path: Path) -> None:
-        raw = str(tmp_path / "wt")
-        arguments = {"work_dir": raw}
-
-        context = resolve_call_context(arguments)
-
-        assert context.work_dir == Path(raw)
-
-    def test_relative_work_dir_stays_relative(self, bare_env: Path) -> None:
-        # The old reads passed the raw string to Path; resolution was the reader's job.
-        assert resolve_call_context({"work_dir": "wt"}).work_dir == Path("wt")
-
-    def test_cwd_default_is_read_only_when_work_dir_is_read(
-        self, bare_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(Path, "cwd", staticmethod(_deleted_cwd))
-
-        context = resolve_call_context({})
-
-        assert context.explicit_work_dir is None
-        with pytest.raises(FileNotFoundError):
-            _ = context.work_dir
-        explicit = resolve_call_context({"work_dir": str(bare_env)})
-        assert explicit.work_dir == explicit.explicit_work_dir == bare_env
-
-    @pytest.mark.parametrize("flow", ["lint", "synth"])
-    def test_requested_timeout_budget_never_reads_cwd(
-        self, bare_env: Path, monkeypatch: pytest.MonkeyPatch, flow: str
-    ) -> None:
-        # resolve_timeout_ms applies the cwd default itself, and only for config lookup.
-        monkeypatch.setattr(Path, "cwd", staticmethod(_deleted_cwd))
-
-        timeout = mcp_server._mcp_tool_timeout_seconds(
-            flow, {"timeout_ms": 1_000}, {"default_timeout": 60}
-        )
-
-        assert timeout >= 60
+    assert resolve_call_context(arguments).work_dir == expected
+    assert resolve_work_dir(arguments) == expected
 
 
-class TestEnvironmentFacts:
-    def test_unset_environment_resolves_to_none(self, bare_env: Path) -> None:
-        context = resolve_call_context({})
+def test_cwd_default_is_read_only_when_work_dir_is_read(
+    bare_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "cwd", staticmethod(_deleted_cwd))
 
-        assert context.jobs_root is None
-        assert context.state_path is None
-        assert context.logs_dir is None
-        assert context.runtime_dir is None
+    context = resolve_call_context({})
 
-    def test_empty_variables_resolve_like_unset(
-        self, bare_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        for name in _CALL_ENV:
-            monkeypatch.setenv(name, "")
+    assert context.explicit_work_dir is None
+    with pytest.raises(FileNotFoundError):
+        _ = context.work_dir
+    explicit = resolve_call_context({"work_dir": str(bare_env)})
+    assert explicit.work_dir == explicit.explicit_work_dir == bare_env
 
-        context = resolve_call_context({})
 
-        assert (context.jobs_root, context.state_path) == (None, None)
-        assert (context.logs_dir, context.runtime_dir) == (None, None)
+@pytest.mark.parametrize(
+    ("flow", "expected"), [(LintFlow, 31), (AsicSynthesizeFlow, 181)], ids=["lint", "synth"]
+)
+def test_requested_timeout_budget_never_reads_cwd(
+    bare_env: Path, monkeypatch: pytest.MonkeyPatch, flow: type[BuiltinFlow], expected: int
+) -> None:
+    # resolve_timeout_ms applies the cwd default itself, and only for config lookup.
+    monkeypatch.setattr(Path, "cwd", staticmethod(_deleted_cwd))
 
-    def test_logs_dir_alone_derives_the_jobs_root(
-        self, bare_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        logs = bare_env / "logs"
-        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
+    # Private seam: the server chooses which of the context's directories the budget gets.
+    arguments = {"timeout_ms": 1_000}
+    definition = {"default_timeout": 10, "job_time_budget": flow.job_time_budget_s}
+    context = resolve_call_context(arguments)
 
-        context = resolve_call_context({})
+    timeout = _endpoint_dispatch.mcp_tool_timeout_seconds(arguments, definition, context=context)
 
-        assert context.jobs_root == logs / ".runtime" / "jobs"
-        assert context.logs_dir == logs
+    assert timeout == expected
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        pytest.param({}, (None, None, None), id="unset"),
+        pytest.param(dict.fromkeys(_CALL_ENV, ""), (None, None, None), id="empty"),
         # runtime_dir mirrors the variable itself, not the logs-derived fallback.
-        assert context.runtime_dir is None
+        pytest.param(
+            {"BOOLEY_LOGS_DIR": "logs"}, ("logs/.runtime/jobs", "logs", None), id="logs-only"
+        ),
+        pytest.param(
+            {"BOOLEY_LOGS_DIR": "logs", "BOOLEY_RUNTIME_DIR": "rt"},
+            ("rt/jobs", "logs", "rt"),
+            id="logs-and-runtime",
+        ),
+        pytest.param({"BOOLEY_RUNTIME_DIR": "rt"}, (None, None, "rt"), id="runtime-only"),
+    ],
+)
+def test_environment_facts(
+    bare_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    expected: tuple[str | None, str | None, str | None],
+) -> None:
+    for name, value in env.items():
+        monkeypatch.setenv(name, str(bare_env / value) if value else "")
 
-    def test_every_variable_set(self, bare_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        logs, runtime, state = bare_env / "logs", bare_env / "rt", bare_env / "state.json"
-        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
-        monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(runtime))
-        monkeypatch.setenv("BOOLEY_STATE_FILE", str(state))
+    context = resolve_call_context({})
 
-        context = resolve_call_context({"work_dir": str(bare_env)})
-
-        assert context.jobs_root == runtime / "jobs"
-        assert context.state_path == state
-        assert (context.logs_dir, context.runtime_dir) == (logs, runtime)
-        assert context.work_dir == bare_env
-
-    def test_runtime_dir_without_logs_dir_has_no_jobs_root(
-        self, bare_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(bare_env / "rt"))
-
-        context = resolve_call_context({})
-
-        assert context.jobs_root is None
-        assert context.runtime_dir == bare_env / "rt"
-
-    def test_default_overrides_are_empty_and_immutable(self, bare_env: Path) -> None:
-        context = resolve_call_context({})
-
-        assert dict(context.subprocess_env_overrides) == {}
-        with pytest.raises(TypeError):
-            context.subprocess_env_overrides["X"] = "1"  # type: ignore[index]
+    assert (context.jobs_root, context.logs_dir, context.runtime_dir) == tuple(
+        None if value is None else bare_env / value for value in expected
+    )
 
 
-class TestLocateJob:
-    def test_returns_the_record_the_direct_read_returned(
-        self, bare_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(bare_env / "logs"))
-        rec = jobrec.JobRecord(
-            run_id="sim-20261005T000000Z-1",
-            endpoint="sim",
-            started_at="2026-10-05T00:00:00Z",
-            timeout_s=60,
-            argv=["python", "-m", "booley.flows.sim"],
-        )
-        jobrec.write_record(rec, root=session_jobs_dir())
+@pytest.mark.parametrize(
+    ("case", "answer"),
+    [
+        ("written", "EXIT_CODE: 0"),
+        ("unknown", "Unknown run_id 'nope-1'"),
+        ("no-jobs-root", "Unknown run_id"),
+        # Terminal, cancel and reconcile writes share this lookup: a record held
+        # open must read as "not found", not raise.
+        ("held", "Unknown run_id"),
+    ],
+)
+def test_poll_by_run_id_reads_the_record_where_it_is_written(
+    app: McpApplication, monkeypatch: pytest.MonkeyPatch, case: str, answer: str
+) -> None:
+    record = jobrec.JobRecord(
+        run_id="sim-20261005T000000Z-1",
+        endpoint="sim",
+        started_at="2026-10-05T00:00:00Z",
+        timeout_s=60,
+        status=jobrec.STATUS_DONE,
+        exit_code=0,
+    )
+    root = session_jobs_dir()
+    assert root is not None
+    jobrec.write_record(record, root=root)
+    if case == "no-jobs-root":
+        for name in _CALL_ENV:
+            monkeypatch.delenv(name)
+    if case == "held":
+        hold_opens(monkeypatch, {root / f"{record.run_id}.json": 100})
+    run_id = "nope-1" if case == "unknown" else record.run_id
 
-        located = mcp_server._locate_job(rec.run_id)
+    payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": run_id, "wait_seconds": 0})
 
-        assert located is not None
-        assert located.record == jobrec.read_record(rec.run_id, root=session_jobs_dir())
-        assert located.root == session_jobs_dir()
-        assert located.record.to_dict() == rec.to_dict()
-
-    def test_unknown_run_id_is_none(self, bare_env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(bare_env / "logs"))
-
-        assert mcp_server._locate_job("nope-1") is None
-
-    def test_unreadable_record_never_blocks_the_lookup(
-        self, bare_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Terminal, cancel and reconcile writes resolve their root through this
-        # lookup; a record held open must read as "not found", not raise.
-        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(bare_env / "logs"))
-
-        def held(_run_id: str, root: Path | None = None) -> None:
-            raise PermissionError("record held open")
-
-        monkeypatch.setattr(jobrec, "read_record", held)
-
-        assert mcp_server._locate_job("sim-1") is None
-
-    def test_unconfigured_root_is_none(self, bare_env: Path) -> None:
-        assert jobrec.read_record("sim-1", root=session_jobs_dir()) is None
-        assert mcp_server._locate_job("sim-1") is None
+    assert answer in _text(payload)
 
 
-class TestServerConsumers:
-    def test_baseline_check_reads_the_context_state_path(
-        self, bare_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        state = bare_env / "state.json"
-        state.write_text(
-            json.dumps(
-                {"criteria": {"synthesis_ok_core": {"params": {"_baseline_ref": "a" * 40}}}}
-            ),
-            encoding="utf-8",
-        )
-        monkeypatch.setenv("BOOLEY_STATE_FILE", str(state))
-        state_path = resolve_call_context({}).state_path
+def test_endpoint_child_env_keeps_the_server_env_and_marks_the_transport(
+    app: McpApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("BOOLEY_R1_PROBE", "server")
+    calls = mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False))
 
-        assert mcp_server._baseline_required("synthesis_ok_", state_path) is True
-        assert mcp_server._baseline_required("fpga_impl_ok_", state_path) is False
-        assert mcp_server._baseline_required("synthesis_ok_", None) is False
+    mcp_runner_fake.call(app, "reviewer", {})
 
-    def test_subprocess_env_layers_context_then_per_run_overrides(
-        self, bare_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setenv("BOOLEY_R1_PROBE", "server")
-        base = resolve_call_context({})
-        context = CallContext(
-            explicit_work_dir=base.explicit_work_dir,
-            jobs_root=base.jobs_root,
-            state_path=base.state_path,
-            logs_dir=base.logs_dir,
-            runtime_dir=base.runtime_dir,
-            subprocess_env_overrides=MappingProxyType(
-                {"BOOLEY_R1_PROBE": "context", "BOOLEY_R1_ONLY": "context"}
-            ),
-        )
-
-        plain = endpoint_process._endpoint_subprocess_env(base)
-        layered = endpoint_process._endpoint_subprocess_env(context, BOOLEY_R1_ONLY="run")
-
-        assert plain["BOOLEY_R1_PROBE"] == "server"
-        assert "BOOLEY_R1_ONLY" not in plain
-        assert layered["BOOLEY_R1_PROBE"] == "context"
-        assert layered["BOOLEY_R1_ONLY"] == "run"
-        from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
-
-        assert plain[INVOCATION_ORIGIN_ENV] == "transport"
-        assert layered[INVOCATION_ORIGIN_ENV] == "transport"
+    env = calls[0].kwargs["env"]
+    assert env["BOOLEY_R1_PROBE"] == "server"
+    assert env[INVOCATION_ORIGIN_ENV] == "transport"
 
 
-@pytest.fixture
-def job_env(bare_env: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Server environment with a configured jobs root and a pinned slot store."""
-    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(bare_env / "logs"))
-    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(bare_env / "rt"))
-    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(bare_env / "slots"))
-    monkeypatch.delenv("BOOLEY_TICKET_FILE", raising=False)
-    return bare_env
+def test_call_without_work_dir_runs_with_the_cwd_gone(
+    app: McpApplication, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A deleted cwd must not stop a work_dir-less Specialist call: the
+    # transcript dir, timeout, and attach scan come from the environment.
+    release = asyncio.Event()
+    mcp_runner_fake.install(monkeypatch, (0, "DONE", "", False), gate=release)
+    monkeypatch.setattr(Path, "cwd", staticmethod(_deleted_cwd))
+
+    async def scenario() -> tuple[str, str]:
+        first = await app.call_tool("reviewer", {})
+        second = await app.call_tool("reviewer", {})
+        release.set()
+        return _text(first), _text(second)
+
+    first, second = asyncio.run(scenario())
+
+    assert "RUNNING" in first, first
+    assert "attached to it" in second, second
+    (record,) = jobrec.list_records(session_jobs_dir())
+    assert record.work_dir is None
 
 
-class TestDispatchWithoutCwd:
-    def test_specialist_without_work_dir_starts_and_attaches_with_cwd_gone(
-        self, job_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # On main a work_dir-less Specialist call never read the cwd: the
-        # transcript dir, timeout, and attach scan come from the environment.
-        release = asyncio.Event()
+def test_poll_and_cancel_use_the_submit_root_after_the_env_moves(
+    app: McpApplication, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A run the server started is read where it is written, whatever the env says now."""
+    gates = {"done": asyncio.Event(), "live": asyncio.Event()}
+    started = asyncio.Event()
 
-        async def run(_cmd, *, timeout, on_spawn=None, **_kwargs):
-            on_spawn(4242)
-            await release.wait()
-            return 0, "DONE", "", False
-
-        monkeypatch.setattr(mcp_server, "_run_subprocess", run)
-        monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-        monkeypatch.setattr(jobrec, "derive_status", lambda rec, _alive, **_kw: rec.status)
-        monkeypatch.setattr(jobrec, "is_active", lambda _rec, _alive, **_kw: True)
-        monkeypatch.setattr(Path, "cwd", staticmethod(_deleted_cwd))
-        definition = {
-            "module": "reviewer",
-            "module_path": "booley.specialists.reviewer",
-            "is_specialist": True,
-            "default_timeout": 60,
-        }
-
-        async def scenario() -> tuple[str, str]:
-            jobs = mcp_server._JobManager(_Lifetime())
-            counts: collections.defaultdict[str, int] = collections.defaultdict(int)
-            first = await mcp_server._dispatch_booley_mcp_tool(
-                "reviewer", {}, definition, counts, jobs
-            )
-            second = await mcp_server._dispatch_booley_mcp_tool(
-                "reviewer", {}, definition, counts, jobs
-            )
-            release.set()
-            return first[0].text, second[0].text
-
-        first, second = asyncio.run(scenario())
-
-        assert "RUNNING: 'reviewer'" in first
-        assert "attached to it" in second
-
-
-class TestManagerReadsPinnedRoot:
-    """A run the manager started is read where it is written, whatever the env says now."""
-
-    @staticmethod
-    def _spy_reads(monkeypatch: pytest.MonkeyPatch) -> list[Path | None]:
-        roots: list[Path | None] = []
-        real_read = jobrec.read_record
-
-        def read(run_id: str, root: Path | None) -> jobrec.JobRecord | None:
-            roots.append(root)
-            return real_read(run_id, root)
-
-        monkeypatch.setattr(jobrec, "read_record", read)
-        return roots
-
-    def test_completion_rendering_reads_the_submit_root(
-        self, job_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        async def run(_cmd, *, timeout, on_spawn=None, **_kwargs):
-            on_spawn(4242)
-            return 0, "DONE", "", False
-
-        monkeypatch.setattr(mcp_server, "_run_subprocess", run)
-        pinned = session_jobs_dir()
-
-        async def scenario() -> tuple[mcp_server._JobManager, str]:
-            jobs = mcp_server._JobManager(_Lifetime())
-            run_id = jobs.submit("sim", ["c"], 60, context=resolve_call_context({}))
-            await jobs._tasks[run_id]
-            return jobs, run_id
-
-        jobs, run_id = asyncio.run(scenario())
-        monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(job_env / "other-runtime"))
-        roots = self._spy_reads(monkeypatch)
-
-        text = jobs.result_text(run_id)
-
-        assert "EXIT_CODE: 0" in text
-        assert roots and set(roots) <= {pinned, job_env / "other-runtime" / "jobs"}
-        record = jobrec.read_record(run_id, root=pinned)
-        assert record is not None and record.status == jobrec.STATUS_DONE
-
-    def test_cancel_finds_the_submit_root_after_the_env_moves(
-        self, job_env: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        started = asyncio.Event()
-
-        async def run(_cmd, *, timeout, on_spawn=None, **_kwargs):
-            on_spawn(4242)
+    async def child(cmd: list[str], **_kwargs: object) -> tuple[int, str, str, bool]:
+        target = cmd[cmd.index("--target") + 1]
+        if target == "live":
             started.set()
-            await asyncio.Event().wait()
+        await gates[target].wait()
+        return (0, f"OUT-{target}", "", False)
 
-        monkeypatch.setattr(mcp_server, "_run_subprocess", run)
-        monkeypatch.setattr(
-            jobrec, "derive_status", lambda _rec, _alive, **_kw: jobrec.STATUS_RUNNING
+    mcp_runner_fake.install(monkeypatch, child)
+    pinned = session_jobs_dir()
+    assert pinned is not None
+
+    async def finished(run_id: str) -> None:
+        while True:
+            record = jobrec.read_record(run_id, root=pinned)
+            if record is not None and record.status == jobrec.STATUS_DONE:
+                return
+            await asyncio.sleep(0.01)
+
+    async def scenario() -> tuple[str, str, str]:
+        done_id = _run_id_from(_text(await app.call_tool("sim", {"target": "done"})))
+        gates["done"].set()
+        live_id = _run_id_from(_text(await app.call_tool("sim", {"target": "live"})))
+        await asyncio.wait_for(
+            asyncio.gather(started.wait(), finished(done_id)), timeout=hang_guard_s()
         )
-        pinned = session_jobs_dir()
+        monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "other-runtime"))
+        monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "other-logs"))
+        polled = await app.call_tool("booley_poll", {"run_id": done_id, "wait_seconds": 0})
+        cancelled = await app.call_tool("booley_cancel", {"run_id": live_id})
+        return live_id, _text(polled), _text(cancelled)
 
-        async def scenario() -> tuple[str | None, str, str]:
-            jobs = mcp_server._JobManager(_Lifetime())
-            run_id = jobs.submit("sim", ["c"], 60, context=resolve_call_context({}))
-            await started.wait()
-            monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(job_env / "other-runtime"))
-            phase = await jobs.cancel(run_id)
-            return phase, run_id, jobs.result_text(run_id)
+    live_id, polled, cancelled = asyncio.run(scenario())
 
-        phase, run_id, text = asyncio.run(scenario())
-
-        assert phase == "running"
-        assert "CANCELLED" in text
-        record = jobrec.read_record(run_id, root=pinned)
-        assert record is not None and record.status == jobrec.STATUS_CANCELLED
-        assert not (job_env / "other-runtime" / "jobs").exists()
+    assert "EXIT_CODE: 0" in polled
+    assert "CANCELLED" in cancelled
+    record = jobrec.read_record(live_id, root=pinned)
+    assert record is not None and record.status == jobrec.STATUS_CANCELLED
+    assert not (tmp_path / "other-runtime" / "jobs").exists()
 
 
-def test_ordinary_call_and_job_roots_work_without_a_project(bare_env, monkeypatch):
-    from booley.runtime.booley_dir import reset_cache
-
+def test_ordinary_call_and_job_roots_work_without_a_project(
+    bare_env: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     context = resolve_call_context({"work_dir": str(bare_env)})
-    assert context.binding is None
     assert context.work_dir == bare_env
-    assert mcp_server.job_roots() == ()
-
-
-def test_ordinary_call_uses_non_git_work_dir_with_project(bare_env, monkeypatch):
-    from booley.runtime.booley_dir import reset_cache
-
-    project = bare_env / ".booley"
-    project.mkdir()
-    monkeypatch.setenv("BOOLEY_DIR", str(project))
-    reset_cache()
-    context = resolve_call_context({"work_dir": str(bare_env)})
-    assert context.binding is None
-    assert dict(context.subprocess_env_overrides) == {}
+    assert _job_dispatch.job_roots() == ()

@@ -8,24 +8,31 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from booley.config.feature_flags import readable_features
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.cli_selection import CliInvocation
-from booley.flows.endpoint_cli import add_common_args, apply_environment, normalize_target_arg
+from booley.flows.endpoint_cli import (
+    ReportDirError,
+    add_common_args,
+    apply_environment,
+    normalize_target_arg,
+)
 from booley.flows.request import FlowRequest, RequestFieldError
 from booley.runtime.endpoint_execution import ExecutionResult
 
 if TYPE_CHECKING:
     from booley.flows.base import BuiltinFlow
-    from booley.flows.execution_persistence import FlowExecutionAdapter
 
 
 def build_parser(
-    flow: BuiltinFlow, *, human: bool = False, project: Path | None = None
+    flow: BuiltinFlow,
+    *,
+    human: bool = False,
+    project: Path | None = None,
+    features: frozenset[str] | None = None,
 ) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog=flow.name,
-        description=flow.description,
-        allow_abbrev=False,
+        prog=flow.name, description=flow.description, allow_abbrev=False
     )
     target_help = flow.target_help
     if flow.name == "sim":
@@ -40,10 +47,11 @@ def build_parser(
         target_required=flow.target_required,
         accepts_target=flow.accepts_target,
         target_help=target_help,
+        target_metavar=flow.target_metavar,
         human=human,
     )
     flow.argument_adapter.add_common_args(parser, human=human)
-    flow.argument_adapter.add_args(parser)
+    flow.argument_adapter.add_args(parser, readable_features() if features is None else features)
     if human:
         from booley.flows.cli_arguments import add_human_options
         from booley.flows.cli_help import present_command, project_help, shared_help
@@ -65,7 +73,9 @@ def build_cli_parser(
 
     invocation = invocation or CliInvocation.of(flow)
     human = not invocation.transport
-    parser = build_parser(flow, human=human, project=invocation.project)
+    parser = build_parser(
+        flow, human=human, project=invocation.project, features=invocation.features
+    )
     add_quiet(parser, human=human)
     return parser
 
@@ -102,7 +112,10 @@ def prepare_request(
 
 def _parse_cli(flow: BuiltinFlow, argv: list[str] | None, invocation: CliInvocation):
     request, quiet = prepare_request(flow, argv, invocation)
-    apply_environment(request, flow.endpoint_kind)
+    try:
+        apply_environment(request, flow.endpoint_kind)
+    except ReportDirError as exc:
+        build_cli_parser(flow, invocation).error(str(exc))
     return request, quiet
 
 
@@ -110,40 +123,23 @@ def parse_request(flow: BuiltinFlow, argv: list[str] | None = None) -> FlowReque
     return _parse_cli(flow, argv, CliInvocation.of(flow))[0]
 
 
-def execute_cli(
-    flow: BuiltinFlow,
-    argv: list[str] | None = None,
-    *,
-    adapter: FlowExecutionAdapter | None = None,
-) -> ExecutionResult:
-    from booley.flows.execution_persistence import StandaloneFlowExecution
-
+def execute_cli(flow: BuiltinFlow, argv: list[str] | None = None) -> ExecutionResult:
     invocation = CliInvocation.of(flow)
     request, quiet = _parse_cli(flow, argv, invocation)
-    flow._start_invocation(adapter or StandaloneFlowExecution(), request)
-    if (
-        not invocation.transport
-        and not flow._acceptance_recorder.acceptance_identity()
-        and invocation.goal_recording_advisory is not None
-    ):
-        invocation.goal_recording_advisory(request.work_dir)
+    flow._start_invocation(request)
     flow._raw_argv = argv if argv is not None else sys.argv[1:]
     flow._console_publication_requested = True
     if (
         quiet
         or invocation.transport
         or os.environ.get("BOOLEY_RUNTIME_DIR")
-        or not isinstance(flow.execution_adapter, StandaloneFlowExecution)
         or getattr(request, "dry_run", False)
     ):
         return flow.execute_prepared()
     from booley.flows.terminal_progress import TerminalProgress
 
     observer = TerminalProgress(
-        flow.name,
-        request.target or "(selection)",
-        request.work_dir,
-        stream=sys.stderr,
+        flow.name, request.target or "(selection)", request.work_dir, stream=sys.stderr
     )
     flow.terminal_progress = observer
     try:

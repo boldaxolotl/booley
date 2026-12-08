@@ -31,7 +31,10 @@ import math
 import re
 import uuid
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from typing import TypeGuard
 
 __all__ = [
     "BoundaryError",
@@ -165,7 +168,7 @@ def require_uuid4(value: Any, *, field: str = "value") -> str:
     return parsed_value
 
 
-def is_str_list(value: Any) -> bool:
+def is_str_list(value: Any) -> TypeGuard[list[str]]:
     """Return True iff *value* is a list whose every element is a ``str``.
 
     Strict predicate (the duplicated ``_is_string_list`` shape): a bare string
@@ -287,7 +290,10 @@ def as_float(value: Any, default: float | None = None) -> float | None:
     """
     number = _finite_number(value)
     if number is not None:
-        return float(number)
+        try:
+            return float(number)
+        except OverflowError:
+            return default
     if isinstance(value, str):
         try:
             parsed = float(value)
@@ -323,13 +329,12 @@ def require_finite_number_value(value: Any, *, field: str) -> int | float:
     return number
 
 
-def as_positive_int(value: Any, default: int, *, field: str | None = None) -> int:
+def as_positive_int(value: Any, default: int) -> int:
     """Return *value* as a strictly-positive ``int``, else *default* (mirrors ``_coerce_positive_int``).
 
     Rejects ``bool`` and non-int types outright (no string coercion — config
-    knobs are typed in TOML) and rejects ``value <= 0``. When *field* is given,
-    a rejected non-``None`` value is a caller concern, so return the default;
-    callers that want to warn should compare the result to *value*.
+    knobs are typed in TOML) and rejects ``value <= 0``. Callers that want to
+    warn about a rejected value should compare the result to *value*.
     """
     if isinstance(value, bool) or not isinstance(value, int):
         return default

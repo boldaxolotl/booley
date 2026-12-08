@@ -1,4 +1,6 @@
-"""Warn, before ``booley session down`` stops a Sandbox, about Standalone Jobs it will kill.
+"""Warn, before a Sandbox is stopped, about Standalone Jobs that will be killed.
+
+``booley session down``, ``session up --rebuild`` and a replacing ``session refresh`` use it.
 
 A Standalone Job (a ``booley flow`` / ``booley specialist`` run typed in a Sandbox shell)
 dies with its Sandbox. Only the Sandbox can say which of its Job records are still live: the
@@ -6,7 +8,7 @@ PIDs and the PID namespace are the Sandbox's, and the records live under the Boo
 the Sandbox itself mounts (``$BOOLEY_DIR``). So one ``docker exec`` runs a stdlib-only probe
 that lists the live running records; this module formats them for the host user.
 
-The check never blocks: when it cannot read the records it says so and ``session down``
+The check never blocks: when it cannot read the records it says so and the command
 proceeds.
 """
 
@@ -18,12 +20,12 @@ from pathlib import Path
 from time import time as wall_clock
 
 from booley.core.boundary import BoundaryError, as_str_list, require_dict
+from booley.core.timefmt import format_duration
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import job_records
 from booley.runtime.job_records import JobRecord, JobRecordError, target_arg
-from booley.runtime.session_admission import Sandbox
-from booley.runtime.session_runtime import exec_argv
-from booley.runtime.timefmt import format_duration
+from booley.runtime.platform_paths import run_captured_bounded
+from booley.runtime.session import Sandbox, exec_argv
 
 _PROBE_TIMEOUT_S = 15
 _SKIPPED = "warning: skipped the running Standalone Job check: "
@@ -90,14 +92,7 @@ def _run_probe(sandbox: Sandbox) -> subprocess.CompletedProcess[str]:
     argv = exec_argv(
         sandbox.container_id, ["python3", "-I", "-c", _PROBE, _RECORDS_RELPATH], tty=False
     )
-    return subprocess.run(
-        argv,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=_PROBE_TIMEOUT_S,
-    )
+    return run_captured_bounded(argv, timeout=_PROBE_TIMEOUT_S, stdin=subprocess.DEVNULL)
 
 
 def _parse_probe(stdout: str) -> tuple[list[JobRecord], list[str]]:

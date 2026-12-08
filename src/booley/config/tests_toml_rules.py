@@ -24,7 +24,9 @@ from __future__ import annotations
 import re
 import string
 import unicodedata
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 from typing import cast
 
 from booley.core.boundary import BoundaryError, as_dict, is_str_list, require_int
@@ -60,6 +62,19 @@ MAX_SEED = 2**31 - 1
 #: The option Verilator's runtime reads its seed from. Booley renders it for
 #: every seeded Verilator Test Run, so no declared argument may use it.
 VERILATOR_SEED_OPTION = "+verilator+seed+"
+#: The option Verilator's runtime writes coverage data to; Booley's coverage
+#: collector owns it.
+VERILATOR_COVERAGE_FILE_OPTION = "+verilator+coverage+file+"
+#: Waveform tracing plusarg; Booley owns tracing flags.
+TRACE_OPTION = "+trace"
+#: Options Booley's runtime overlays own; no Test Variant may set them.
+RESERVED_VARIANT_OPTIONS: Mapping[str, str] = MappingProxyType(
+    {
+        VERILATOR_SEED_OPTION: "Booley passes the Verilator seed option itself",
+        VERILATOR_COVERAGE_FILE_OPTION: "Booley passes the Verilator coverage file option itself",
+        TRACE_OPTION: "Booley owns +trace for waveform tracing",
+    }
+)
 
 # Characters with a meaning in the selector grammar, in a shell, or in the
 # ``<default>`` display of the unnamed invocation.
@@ -251,16 +266,18 @@ def option_key(token: str) -> str:
 
     ``+iters=5``, ``+iters`` and the adapter form ``iters=5`` (a plusarg
     without its ``+``, see :func:`adapter_argument`) all give ``+iters``;
-    ``--mem=a,b`` gives ``--mem``. A ``+verilator+seed+<n>`` token gives the
-    seed option itself, whatever the number. Two tokens with one key set the
-    same option. Validation and launch rendering both compare this key, so a
-    token cannot pass one and mean something else at the other.
+    ``--mem=a,b`` gives ``--mem``. ``+verilator+seed+<n>`` and
+    ``+verilator+coverage+file+<path>`` give their option prefixes whatever
+    value follows. Two tokens with one key set the same option. Validation
+    and launch rendering both compare this key, so a token cannot pass one
+    and mean something else at the other.
     """
     if token.startswith("-"):
         return token.partition("=")[0]
     plusarg = token if token.startswith("+") else f"+{token}"
-    if plusarg.startswith(VERILATOR_SEED_OPTION):
-        return VERILATOR_SEED_OPTION
+    for prefix in (VERILATOR_SEED_OPTION, VERILATOR_COVERAGE_FILE_OPTION):
+        if plusarg.startswith(prefix):
+            return prefix
     return plusarg.partition("=")[0]
 
 
@@ -301,7 +318,7 @@ def _parse_variant_args(raw: object, where: str) -> tuple[str, ...]:
     """Validate a Variant's argument list: one option token per entry."""
     if not is_str_list(raw):
         raise TestVariantError(f"{where} arguments must be a list of strings")
-    arguments = cast(list[str], raw)
+    arguments = raw
     for argument in arguments:
         problem = argument_token_problem(argument)
         if problem:

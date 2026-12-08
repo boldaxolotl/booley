@@ -12,8 +12,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import own_booley_dir_repo_path
-from booley.core.booley_layout import BooleyLayoutError
+from booley.core.booley_layout import BOOLEY_DIR_NAME, BooleyLayoutError, require_current_layout
 from booley.core.differences import format_differences
 from booley.core.private_store import PrivateStore
 from booley.core.user_paths import config_dir
@@ -200,12 +199,7 @@ def remove_installation(name: str) -> None:
 
 
 def register_license(
-    name: str,
-    *,
-    server_ipv4: str,
-    server_hostid: str,
-    lmgrd_port: int,
-    vendor_port: int,
+    name: str, *, server_ipv4: str, server_hostid: str, lmgrd_port: int, vendor_port: int
 ) -> LicenseProfile:
     """Validate and atomically register one fixed FlexNet topology."""
     _validate_name(name, "license profile")
@@ -261,10 +255,7 @@ def _prepare_add_grant(
 
 
 @contextlib.contextmanager
-def _prepare_revoke_grant(
-    project_root: str,
-    kind: str,
-) -> Iterator[Callable[[], ProjectGrant]]:
+def _prepare_revoke_grant(project_root: str, kind: str) -> Iterator[Callable[[], ProjectGrant]]:
     """Validate revocation under EDA's lock, then expose its commit step."""
     removed: ProjectGrant | None = None
     with _locked_state() as state:
@@ -315,8 +306,7 @@ def resolve_license(project_root: Path, kind: str = VIVADO_KIND) -> LicenseProfi
 
 
 def resolve_for_inspection(
-    project_root: Path,
-    host_provisioning: bool,
+    project_root: Path, host_provisioning: bool
 ) -> tuple[Installation | None, LicenseProfile | None]:
     """Resolve one atomic authority snapshot without creating host state."""
     project = _canonical_project(project_root)
@@ -325,8 +315,7 @@ def resolve_for_inspection(
 
 @contextlib.contextmanager
 def resolve_for_issuance(
-    project_root: Path,
-    host_provisioning: bool,
+    project_root: Path, host_provisioning: bool
 ) -> Iterator[tuple[Installation | None, LicenseProfile | None]]:
     """Resolve one coherent authority snapshot while holding the registry lock.
 
@@ -345,9 +334,7 @@ def resolve_for_issuance(
 
 
 def _resolve_issuance_records(
-    project: Path,
-    host_provisioning: bool,
-    state: AuthorityState,
+    project: Path, host_provisioning: bool, state: AuthorityState
 ) -> tuple[Installation | None, LicenseProfile | None]:
     matches = [grant for grant in state.grants if _grant_key(grant) == (str(project), VIVADO_KIND)]
     if len(matches) > 1:
@@ -497,10 +484,8 @@ def _validate_new_grant_project(project: Path) -> None:
     if _paths_overlap(project, authority_root):
         raise AuthorityError(f"Project Root overlaps the private EDA authority: {project}")
     try:
-        # ``.git`` or the Project's own Booley Directory (``.booley`` unless relocated).
-        has_marker = (project / ".git").exists() or (
-            project / own_booley_dir_repo_path(project)
-        ).exists()
+        require_current_layout(project)
+        has_marker = (project / ".git").exists() or (project / BOOLEY_DIR_NAME).exists()
     except BooleyLayoutError as exc:
         raise AuthorityError(str(exc)) from exc
     if not has_marker:

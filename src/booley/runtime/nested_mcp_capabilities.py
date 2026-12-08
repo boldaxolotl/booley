@@ -9,7 +9,7 @@ let the sub-agent re-invoke its own parent (Specialist → MCP → Specialist �
 
 This module is the single source of truth for "which MCP tools does
 specialist X want its nested sub-agent to see?". The developer-side
-spawn path (``harness._codex_backend._ensure_nested_codex_home``) bakes
+spawn path (``booley.runtime.agents._codex_backend._ensure_nested_codex_home``) bakes
 the allowlist into ``BOOLEY_NESTED_MCP_TOOLS`` env on the nested Codex
 config; the nested MCP server reads that env on startup and filters
 MCP-tool discovery accordingly.
@@ -29,11 +29,10 @@ from __future__ import annotations
 # this dict contains a specialist's own name (or any other specialist's
 # name).
 NESTED_MCP_CAPABILITIES: dict[str, tuple[str, ...]] = {
-    # The report-driven Analyst gets one Campaign-scoped, read-only evidence tool.
+    # The report-driven Analyst gets one Coverage Record-scoped, read-only evidence tool.
     "coverage_analyst": ("coverage_evidence",),
     # No MCP needed for these — they reason over text, not the design.
     "reviewer": (),
-    "mutation_tester": (),
 }
 
 

@@ -10,6 +10,8 @@ env:
   IMAGE_NAME: boldaxolotl/booley-sandbox
   BASE_IMAGE_NAME: boldaxolotl/booley-sandbox-base
   RISCV_IMAGE_NAME: boldaxolotl/booley-sandbox-riscv
+  # Network retries for package downloads (#4420): pip backs off about 4 minutes.
+  PIP_RETRIES: "10"
 
 # Push runs (release tags) share one group: a newer release cancels an
 # older in-flight run before its promotion job can move `latest`
@@ -22,7 +24,141 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Selects the runtime base every image of this run builds on. A release-tag
+  # push must find a published `:contract-<hash>` or `:main` base compatible
+  # with this tree and fails here otherwise. A dispatch builds, pushes and
+  # verifies its own candidate-scoped base when neither carries this tree's
+  # contract, so a branch that changes the base can still produce candidate
+  # images. The candidate build only reads the shared runtime-base cache scope:
+  # `docker-base-publish.yml` is its only writer, and nothing here moves `:main`
+  # or `:contract-<hash>`.
+  runtime-base:
+    name: Stable runtime base
+    runs-on: ubuntu-latest
+    # A cold base build compiles the EDA stack from source (~57 min measured).
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.selected.outputs.image }}
+      source: ${{ steps.selected.outputs.source }}
+      candidate-tag: ${{ steps.selected.outputs.candidate-tag }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Dispatch only: a release-tag push never builds a base, so it always
+      # reaches the resolver below and a mismatch stops the run before any image.
+      # A registry error counts as "lacks this contract" (fail toward rebuild).
+      - name: Decide whether the published base carries this contract
+        id: decide
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          BASE_REF: ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}:main
+        run: >-
+          python .github/scripts/docker_base_contract.py --repo .
+          --publish-decision "${BASE_REF}"
+          --try-contract-tag
+          --github-output "${GITHUB_OUTPUT}"
+
+      - name: Resolve compatible stable runtime base
+        id: published
+        if: steps.decide.outputs.publish != 'true'
+        # A dispatch builds a candidate base when this second lookup fails; a
+        # release-tag push never does, so its mismatch or registry error stops it.
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
+        shell: bash
+        env:
+          BASE_REF: ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}:main
+        run: >-
+          python .github/scripts/docker_base_contract.py --repo .
+          --resolver remote --resolve-image "${BASE_REF}"
+          --try-contract-tag
+          --github-output "${GITHUB_OUTPUT}"
+
+      - name: Compute candidate stable-base metadata
+        id: candidate-metadata
+        if: steps.decide.outputs.publish == 'true' || steps.published.outcome == 'failure'
+        run: |
+          {
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
+            echo "tag=candidate-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          } >> "${GITHUB_OUTPUT}"
+
+      # Same recipe, build arguments and labels as docker-base-publish.yml, but
+      # pushed only under a candidate-scoped tag and without a cache write.
+      - name: Build and push candidate stable runtime base
+        id: candidate-build
+        if: steps.decide.outputs.publish == 'true' || steps.published.outcome == 'failure'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: src/booley/data/docker/Dockerfile.base
+          push: true
+          sbom: true
+          tags: >-
+            ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}:${{ steps.candidate-metadata.outputs.tag }}
+          build-args: |
+            BOOLEY_BASE_SOURCE_REVISION=${{ github.sha }}
+            BOOLEY_BASE_CONTRACT=${{ steps.decide.outputs.contract }}
+            BOOLEY_BASE_BUILT_AT=${{ steps.candidate-metadata.outputs.built_at }}
+          labels: |
+            io.booley.provenance.schema=3
+            io.booley.artifact.role=runtime-base
+            io.booley.artifact.effective-inputs=${{ steps.decide.outputs.contract }}
+            io.booley.build.recipe-fingerprint=${{ steps.candidate-metadata.outputs.recipe_fingerprint }}
+            io.booley.build.origin=registry
+          cache-from: type=gha,scope=sandbox-runtime-base
+
+      - name: Verify candidate stable runtime base
+        id: candidate-verify
+        if: steps.decide.outputs.publish == 'true' || steps.published.outcome == 'failure'
+        shell: bash
+        env:
+          BASE_IMAGE: ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ steps.candidate-build.outputs.digest }}
+        run: >-
+          python .github/scripts/docker_base_contract.py --repo .
+          --resolver remote --resolve-image "${BASE_IMAGE}"
+          --github-output "${GITHUB_OUTPUT}"
+
+      - name: Report selected stable runtime base
+        id: selected
+        shell: bash
+        env:
+          PUBLISHED_IMAGE: ${{ steps.published.outputs.image }}
+          CANDIDATE_IMAGE: ${{ steps.candidate-verify.outputs.image }}
+          CANDIDATE_TAG: ${{ steps.candidate-metadata.outputs.tag }}
+        run: |
+          if [ -n "${CANDIDATE_IMAGE}" ]; then
+            source=candidate
+            image="${CANDIDATE_IMAGE}"
+            line="Stable runtime base: candidate built from source, tag ${CANDIDATE_TAG}, ${image}"
+          else
+            source=published
+            image="${PUBLISHED_IMAGE}"
+            line="Stable runtime base: published ${image}"
+          fi
+          {
+            echo "image=${image}"
+            echo "source=${source}"
+            echo "candidate-tag=${CANDIDATE_TAG}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "${line}"
+          echo "${line}" >> "${GITHUB_STEP_SUMMARY}"
+
   build-and-push:
+    needs: runtime-base
     runs-on: ubuntu-latest
     # Cold-cache build compiles the EDA stack from source (~57 min measured)
     # plus a multi-GB push to GHCR; 90 minutes was too tight.
@@ -32,7 +168,9 @@ jobs:
       packages: write
     outputs:
       image-digest: ${{ steps.build.outputs.digest }}
-      runtime-base: ${{ steps.runtime-base.outputs.image }}
+      runtime-base: ${{ needs.runtime-base.outputs.image }}
+      base-source: ${{ needs.runtime-base.outputs.source }}
+      candidate-tag: ${{ needs.runtime-base.outputs.candidate-tag }}
       substrate-digest: ${{ steps.substrate.outputs.digest }}
       wheel-sha256: ${{ steps.wheel.outputs.wheel_sha256 }}
       version: ${{ steps.version.outputs.version }}
@@ -47,12 +185,11 @@ jobs:
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
             echo "source_updated_at=$(git log -1 --format=%cI HEAD)"
-            echo "image_built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
-            echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
-            echo "substrate_inputs=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-            echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.substrate"),)))')"
-            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
+            echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+            echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
+            echo "substrate_inputs=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
+            echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.substrate"),)))')"
+            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           } >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
@@ -72,7 +209,7 @@ jobs:
         id: wheel
         run: |
           pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
           trap 'rm -f src/booley/_build_commit.py' EXIT
           rm -rf build/
           python -m build --wheel --outdir dist/
@@ -93,16 +230,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Resolve compatible stable runtime base
-        id: runtime-base
-        shell: bash
-        env:
-          BASE_REF: ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}:main
-        run: >-
-          python .github/scripts/docker_base_contract.py --repo .
-          --resolver remote --resolve-image "${BASE_REF}"
-          --github-output "${GITHUB_OUTPUT}"
-
       - name: Build and publish standard substrate
         id: substrate
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -110,18 +237,21 @@ jobs:
           context: .
           file: src/booley/data/docker/Dockerfile.substrate
           build-contexts: |
-            booley-runtime-base=docker-image://${{ steps.runtime-base.outputs.image }}
+            booley-runtime-base=docker-image://${{ needs.runtime-base.outputs.image }}
           push: true
           sbom: true
+          # Only an explicit `published` base uses the shared content-addressed
+          # tag; a candidate base gets a candidate-scoped tag, and an unknown
+          # source falls to an invalid tag instead of overwriting a shared one.
           tags: >-
-            ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}:standard-${{ steps.version.outputs.substrate_inputs }}
+            ${{ needs.runtime-base.outputs.source == 'published' && format('{0}/{1}:standard-{2}', env.REGISTRY, env.BASE_IMAGE_NAME, steps.version.outputs.substrate_inputs) || format('{0}/{1}:{2}-standard', env.REGISTRY, env.BASE_IMAGE_NAME, needs.runtime-base.outputs.candidate-tag) }}
           labels: |
             io.booley.provenance.schema=3
             io.booley.artifact.role=standard-substrate
             io.booley.artifact.effective-inputs=${{ steps.version.outputs.substrate_inputs }}
             io.booley.build.recipe-fingerprint=${{ steps.version.outputs.substrate_recipe_fingerprint }}
             io.booley.build.parent-artifact-kind=registry-digest
-            io.booley.build.parent-artifact=${{ steps.runtime-base.outputs.image }}
+            io.booley.build.parent-artifact=${{ needs.runtime-base.outputs.image }}
             io.booley.build.origin=registry
           cache-from: type=gha,scope=sandbox-substrate
 
@@ -141,7 +271,6 @@ jobs:
             BOOLEY_VERSION=${{ steps.version.outputs.version }}
             BOOLEY_SOURCE_REVISION=${{ steps.version.outputs.revision }}
             BOOLEY_SOURCE_UPDATED_AT=${{ steps.version.outputs.source_updated_at }}
-            BOOLEY_IMAGE_BUILT_AT=${{ steps.version.outputs.image_built_at }}
             BOOLEY_PAYLOAD_FINGERPRINT=${{ steps.version.outputs.wheel_source_fingerprint }}
             BOOLEY_WHEEL_SHA256=${{ steps.wheel.outputs.wheel_sha256 }}
           labels: |
@@ -185,12 +314,11 @@ jobs:
             echo "version=$(cat VERSION)"
             echo "revision=$(git rev-parse --short HEAD)"
             echo "source_updated_at=$(git log -1 --format=%cI HEAD)"
-            echo "image_built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
-            echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
-            echo "standard_substrate_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-            echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.riscv"),)))')"
-            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
+            echo "wheel_source_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+            echo "runtime_base_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
+            echo "standard_substrate_contract=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
+            echo "substrate_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.riscv"),)))')"
+            echo "overlay_recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           } >> "$GITHUB_OUTPUT"
 
       - name: Restore exact release wheel
@@ -211,6 +339,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # The substrate tag names the recipe and the first 16 hex of the exact
+      # parent digest; the full parent digest stays in the
+      # io.booley.build.parent-artifact label.
+      - name: Derive RISC-V substrate tag key from its parent digest
+        id: parent-key
+        env:
+          STANDARD_SUBSTRATE_DIGEST: ${{ needs.build-and-push.outputs.substrate-digest }}
+        run: |
+          if [[ ! "${STANDARD_SUBSTRATE_DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::standard-substrate digest is not sha256:<64 hex>: '${STANDARD_SUBSTRATE_DIGEST}'"
+            exit 1
+          fi
+          echo "key=${STANDARD_SUBSTRATE_DIGEST:7:16}" >> "${GITHUB_OUTPUT}"
+
       - name: Build and publish RISC-V substrate
         id: substrate
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -221,8 +363,9 @@ jobs:
           sbom: true
           build-contexts: |
             booley-standard-substrate=docker-image://${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}@${{ needs.build-and-push.outputs.substrate-digest }}
+          # Same fail-closed rule as the standard substrate.
           tags: >-
-            ${{ env.REGISTRY }}/${{ env.BASE_IMAGE_NAME }}:riscv-${{ steps.version.outputs.substrate_recipe_fingerprint }}
+            ${{ needs.build-and-push.outputs.base-source == 'published' && format('{0}/{1}:riscv-{2}-parent-{3}', env.REGISTRY, env.BASE_IMAGE_NAME, steps.version.outputs.substrate_recipe_fingerprint, steps.parent-key.outputs.key) || format('{0}/{1}:{2}-riscv', env.REGISTRY, env.BASE_IMAGE_NAME, needs.build-and-push.outputs.candidate-tag) }}
           labels: |
             io.booley.provenance.schema=3
             io.booley.artifact.role=riscv-substrate
@@ -234,7 +377,7 @@ jobs:
           # No GHA cache here: the riscv image is ~10 GB, larger than the
           # repo's entire 10 GB Actions cache budget — writing it would evict
           # the per-PR sandbox cache that bwave-smoke depends on, for a build
-          # that only runs on release tags anyway.
+          # that runs on release tags and manual dispatches.
 
       - name: Build complete RISC-V image
         id: build
@@ -252,7 +395,6 @@ jobs:
             BOOLEY_VERSION=${{ steps.version.outputs.version }}
             BOOLEY_SOURCE_REVISION=${{ steps.version.outputs.revision }}
             BOOLEY_SOURCE_UPDATED_AT=${{ steps.version.outputs.source_updated_at }}
-            BOOLEY_IMAGE_BUILT_AT=${{ steps.version.outputs.image_built_at }}
             BOOLEY_PAYLOAD_FINGERPRINT=${{ steps.version.outputs.wheel_source_fingerprint }}
             BOOLEY_WHEEL_SHA256=${{ steps.wheel.outputs.wheel_sha256 }}
           labels: |
@@ -291,7 +433,7 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image-digest }}
         run: |
-          docker pull "${IMAGE}"
+          bash .github/scripts/retry.sh docker pull "${IMAGE}"
           docker tag "${IMAGE}" booley-sandbox
       # The standard image must carry the selected runtime base's exact inventory
       # bytes (#829). The base's layers are a prefix of the already pulled
@@ -303,7 +445,7 @@ jobs:
         run: |
           evidence="${RUNNER_TEMP}/standard-image-evidence"
           mkdir -p "${evidence}"
-          docker pull "${RUNTIME_BASE}"
+          bash .github/scripts/retry.sh docker pull "${RUNTIME_BASE}"
           docker run --rm --network none --entrypoint cat "${RUNTIME_BASE}" /usr/local/share/booley/base-package-inventory.json > "${evidence}/base-package-inventory.json"
           docker run --rm --network none --entrypoint cat "${IMAGE}" /usr/local/share/booley/base-package-inventory.json > "${evidence}/package-inventory.json"
           cmp "${evidence}/base-package-inventory.json" "${evidence}/package-inventory.json"
@@ -315,10 +457,10 @@ jobs:
           EXPECTED_WHEEL_SHA256: ${{ needs.build-and-push.outputs.wheel-sha256 }}
         run: |
           mkdir -p "${RUNNER_TEMP}/standard-image-evidence"
-          expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
-          expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
-          expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
+          expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+          expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
+          expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
+          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           python .github/scripts/release_validation/image_provenance.py \
             --image "${IMAGE}" --candidate-sha "${GITHUB_SHA}" \
             --image-digest "${IMAGE_DIGEST}" --expected-wheel-source "${expected_wheel_source}" \
@@ -371,12 +513,12 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image-digest }}
         run: |
-          docker pull "${IMAGE}"
+          bash .github/scripts/retry.sh docker pull "${IMAGE}"
           docker tag "${IMAGE}" booley-sandbox
       - name: Provision pinned Nangate45 PDK
         id: nangate
         run: |
-          PDK_ROOT="$(PYTHONPATH=src python -c 'from booley.harness import nangate_pdk as p; root = p.cache_root(); p.fetch(root) if not p.is_ready(root) else None; assert p.is_ready(root); print(root)')"
+          PDK_ROOT="$(bash .github/scripts/retry.sh env PYTHONPATH=src python -c 'from booley.harness import nangate_pdk as p; root = p.cache_root(); p.fetch(root) if not p.is_ready(root) else None; assert p.is_ready(root); print(root)')"
           echo "root=${PDK_ROOT}" >> "${GITHUB_OUTPUT}"
       - name: Verify OpenROAD physical runtime
         env:
@@ -432,7 +574,7 @@ jobs:
       - name: Build official-release wheel from the candidate
         run: |
           pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.OFFICIAL_RELEASE)'
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.OFFICIAL_RELEASE)'
           trap 'rm -f src/booley/_build_commit.py' EXIT
           rm -rf build/
           python -m build --wheel --outdir dist/
@@ -444,7 +586,7 @@ jobs:
           mkdir -p "${root}/home" "${root}/evidence" "${root}/project"
           PYTHONUSERBASE="${root}/home/.local" python -m pip install --user dist/booley_rtl-*.whl
           test -x "${root}/home/.local/bin/booley"
-          docker pull "${IMAGE}"
+          bash .github/scripts/retry.sh docker pull "${IMAGE}"
           docker tag "${IMAGE}" booley-sandbox
           doctor_gid="$(getent passwd 1000 | cut -d: -f4)"
           test -n "${doctor_gid}"
@@ -524,9 +666,9 @@ jobs:
             --name booley-release-${{ github.run_id }}-${{ github.run_attempt }}-simulation \
             --mount type=bind,src="${{ github.workspace }}",dst=/booley-source,readonly \
             --mount type=bind,src="${RUNNER_TEMP}/simulation-project",dst=/work \
-            --mount type=bind,src="${RUNNER_TEMP}/simulation-project/.booley",dst=/booley-project \
+            --mount type=bind,src="${RUNNER_TEMP}/simulation-project/.booley",dst=/booley \
             --mount type=bind,src="${RUNNER_TEMP}/simulation-evidence",dst=/evidence \
-            -w /work -e BOOLEY_DIR=/booley-project -e BOOLEY_IN_SANDBOX=1 \
+            -w /work -e BOOLEY_DIR=/booley -e BOOLEY_IN_SANDBOX=1 \
             -e BOOLEY_EGRESS=unproxied \
             -e PYTHONPATH=/booley-source/.github/scripts \
             "${IMAGE}" python3 -m release_validation.simulation_selftest \
@@ -601,16 +743,16 @@ jobs:
         run: |
           evidence="${RUNNER_TEMP}/riscv-image-evidence"
           mkdir -p "${evidence}"
-          docker pull "${BASE_IMAGE}"
-          docker pull "${STANDARD_SUBSTRATE}"
-          docker pull "${RISCV_IMAGE}"
+          bash .github/scripts/retry.sh docker pull "${BASE_IMAGE}"
+          bash .github/scripts/retry.sh docker pull "${STANDARD_SUBSTRATE}"
+          bash .github/scripts/retry.sh docker pull "${RISCV_IMAGE}"
           docker run --rm --network none --entrypoint cat "${BASE_IMAGE}" /usr/local/share/booley/base-package-inventory.json > "${evidence}/standard-package-inventory.json"
           docker run --rm --network none --entrypoint cat "${RISCV_IMAGE}" /usr/local/share/booley/base-package-inventory.json > "${evidence}/package-inventory.json"
           cmp "${evidence}/standard-package-inventory.json" "${evidence}/package-inventory.json"
-          expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
-          expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
-          expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
-          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
+          expected_wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+          expected_runtime_base_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import source_image_build_contracts; print(source_image_build_contracts(Path.cwd()).runtime_base)')"
+          expected_standard_substrate_contract="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_build_contracts import standard_substrate_contract; print(standard_substrate_contract(Path.cwd()))')"
+          expected_recipe="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.wheel"),)))')"
           python .github/scripts/release_validation/image_provenance.py \
             --image "${RISCV_IMAGE}" --candidate-sha "${GITHUB_SHA}" \
             --image-digest "${RISCV_DIGEST}" --expected-wheel-source "${expected_wheel_source}" \
@@ -641,8 +783,8 @@ jobs:
           path: ${{ runner.temp }}/riscv-image-evidence/
           if-no-files-found: error
 
-  demo-goal-surface:
-    name: Demo Goal surface
+  demo-surface:
+    name: Demo surface
     needs: [build-and-push, build-and-push-riscv]
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -662,7 +804,7 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Validate Goal surface round trip
+      - name: Validate demo surface
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.RISCV_IMAGE_NAME }}@${{ needs.build-and-push-riscv.outputs.image-digest }}
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}
@@ -675,13 +817,13 @@ jobs:
             --name booley-release-${{ github.run_id }}-${{ github.run_attempt }}-demo-surface \
             --mount type=bind,src="${{ github.workspace }}",dst=/booley-source,readonly \
             --mount type=bind,src="${{ github.workspace }}/demo",dst=/work \
-            --mount type=bind,src="${{ github.workspace }}/demo/.booley",dst=/booley-project \
+            --mount type=bind,src="${{ github.workspace }}/demo/.booley",dst=/booley \
             --mount type=bind,src="${RUNNER_TEMP}/demo-surface-evidence",dst=/evidence \
-            -w /work -e BOOLEY_DIR=/booley-project -e BOOLEY_IN_SANDBOX=1 \
-            -e BOOLEY_MCP_MODE=interactive \
+            -w /work -e BOOLEY_DIR=/booley -e BOOLEY_IN_SANDBOX=1 \
+            -e BOOLEY_MCP_DEVELOPER_AGENT=1 \
             -e PYTHONPATH=/booley-source/.github/scripts \
             "${IMAGE}" python3 -m release_validation.demo_surface \
-            --project /work --project-state /booley-project \
+            --project /work --project-state /booley \
             --expected-version "${EXPECTED_VERSION}" \
             --candidate-sha "${GITHUB_SHA}" \
             --image-digest "${{ needs.build-and-push-riscv.outputs.image-digest }}" \
@@ -692,11 +834,11 @@ jobs:
           for path in demo "${RUNNER_TEMP}/demo-surface-evidence"; do
             if test -e "${path}"; then sudo chown -R "$(id -u):$(id -g)" "${path}"; fi
           done
-      - name: Retain demo Goal evidence
+      - name: Retain demo surface evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-demo-goal-${{ github.run_id }}-${{ github.run_attempt }}
+          name: release-demo-surface-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/demo-surface-evidence/
           if-no-files-found: error
 
@@ -719,7 +861,7 @@ jobs:
       - name: Provision pinned Nangate45 PDK
         id: nangate
         run: |
-          PDK_ROOT="$(PYTHONPATH=src python -c 'from booley.harness import nangate_pdk as p; root = p.cache_root(); p.fetch(root) if not p.is_ready(root) else None; assert p.is_ready(root); print(root)')"
+          PDK_ROOT="$(bash .github/scripts/retry.sh env PYTHONPATH=src python -c 'from booley.harness import nangate_pdk as p; root = p.cache_root(); p.fetch(root) if not p.is_ready(root) else None; assert p.is_ready(root); print(root)')"
           echo "root=${PDK_ROOT}" >> "${GITHUB_OUTPUT}"
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -739,12 +881,13 @@ jobs:
             --name booley-release-${{ github.run_id }}-${{ github.run_attempt }}-picorv32 \
             --mount type=bind,src="${{ github.workspace }}",dst=/booley-source,readonly \
             --mount type=bind,src="${{ github.workspace }}/demo",dst=/work \
-            --mount type=bind,src="${{ github.workspace }}/demo/.booley",dst=/booley-project \
+            --mount type=bind,src="${{ github.workspace }}/demo/.booley",dst=/booley \
             --mount type=bind,src="${{ steps.nangate.outputs.root }}",dst=/opt/pdk,readonly \
             --mount type=bind,src="${RUNNER_TEMP}/picorv32-evidence",dst=/evidence \
-            -w /work -e BOOLEY_DIR=/booley-project -e BOOLEY_IN_SANDBOX=1 \
-            -e BOOLEY_MCP_MODE=interactive \
-            -e BOOLEY_GOAL_READINESS_EVIDENCE=/evidence/goal-readiness.json -e BOOLEY_RUN_PICORV32_FLOWS "${IMAGE}" bash -euo pipefail -c \
+            -w /work -e BOOLEY_DIR=/booley -e BOOLEY_IN_SANDBOX=1 \
+            -e BOOLEY_MCP_DEVELOPER_AGENT=1 \
+            -e BOOLEY_IMAGE_DIGEST="${{ needs.build-and-push-riscv.outputs.image-digest }}" \
+            -e BOOLEY_MEASUREMENT_EVIDENCE=/evidence/measurement.json -e BOOLEY_RUN_PICORV32_FLOWS "${IMAGE}" bash -euo pipefail -c \
             'bash /booley-source/.github/scripts/verify_picorv32_demo.sh'
       - name: Restore demo ownership
         if: always()
@@ -756,12 +899,12 @@ jobs:
         env:
           IMAGE_DIGEST: ${{ needs.build-and-push-riscv.outputs.image-digest }}
         run: |
-          python .github/scripts/release_validation/goal_readiness.py \
-            --contract .github/contracts/picorv32-demo.toml \
-            --readiness "${RUNNER_TEMP}/picorv32-evidence/goal-readiness.json"
+          python .github/scripts/release_validation/measurement_evidence.py \
+            --evidence "${RUNNER_TEMP}/picorv32-evidence/measurement.json" \
+            --image-digest "${IMAGE_DIGEST}"
           python .github/scripts/release_validation/evidence.py \
             --candidate-sha "${GITHUB_SHA}" --image "riscv=${IMAGE_DIGEST}" \
-            --check picorv32.goal-ready --check picorv32.contract \
+            --check picorv32.measured --check picorv32.contract \
             --check picorv32.lint --check picorv32.simulation \
             --uid 1000 --gid 1000 --cleanup container-removed \
             --cleanup workspace-ownership-restored \
@@ -849,7 +992,7 @@ jobs:
       - simulation-selftest-overlay
       - helper-image-metadata
       - riscv-image-contract
-      - demo-goal-surface
+      - demo-surface
       - picorv32-demo-flows
       - ibex-lint-demo
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

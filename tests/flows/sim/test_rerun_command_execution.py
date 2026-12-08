@@ -1,6 +1,6 @@
 """A printed rerun command, executed, runs the same Test Run again (ADR 0072).
 
-Each case fails one Test Run on the Simulation Campaign path with a fake
+Each case fails one Test Run on the Simulation Record path with a fake
 simulator, takes the rerun command from the report, executes it as a new
 invocation through the production CLI parser, and compares what reached the
 simulator: the same arguments, the same Test Variant environment, the same
@@ -21,7 +21,7 @@ from booley.flows.base import SubprocessResult
 from booley.flows.builtin_cli import parse_request
 from booley.flows.sim.request import SimRequest
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_FAILURE
-from tests.flows.sim.campaign_boundary import Launch, run_campaign_sim
+from tests.flows.sim.simulation_record_boundary import Launch, run_simulation_record_sim
 from tests.flows.sim.test_cocotb import _cocotb_output
 from tests.flows.sim.test_flow import (
     SimulateFlow,
@@ -64,7 +64,7 @@ def _invoke(
     exit_code: int = EXIT_FAILURE,
     stdout: str = "[SIM_RESULT] FAILED\n",
 ):
-    """Run one campaign invocation that fails every launch; return its outcome and launches.
+    """Run one record invocation that fails every launch; return its outcome and launches.
 
     *registry* is the catalog handed to the harness and the ``tests.toml`` text
     written over it (a Target without registered Tests has an empty catalog).
@@ -82,14 +82,8 @@ def _invoke(
     def fail(_launch: Launch) -> SubprocessResult:
         return SubprocessResult(returncode=1, stdout=stdout, duration_s=0.1)
 
-    run = run_campaign_sim(
-        root,
-        monkeypatch,
-        catalog,
-        fail,
-        files=files,
-        build=build,
-        **_request_fields(argv),
+    run = run_simulation_record_sim(
+        root, monkeypatch, catalog, fail, files=files, build=build, **_request_fields(argv)
     )
     assert run.result.exit_code == exit_code, run.result.outcome.report_text
     (report_path,) = (root / "reports/sim/1/targets").glob("*/simulation.json")
@@ -269,10 +263,7 @@ _DISCOVERED = [("found_a", "pass", ""), ("found_b", "fail", "boom"), ("found_c",
 
 @pytest.mark.parametrize(
     ("argv", "seed"),
-    [
-        pytest.param(["--seed", "9"], 9, id="seeded"),
-        pytest.param([], 1, id="default-seed"),
-    ],
+    [pytest.param(["--seed", "9"], 9, id="seeded"), pytest.param([], 1, id="default-seed")],
 )
 def test_executing_the_batch_rerun_command_of_failed_discovered_tests_reruns_the_batch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str], seed: int
@@ -302,7 +293,7 @@ def test_executing_the_batch_rerun_command_of_failed_discovered_tests_reruns_the
     lines = first.report_text.splitlines()
     header = (
         "  Rerun the whole batch with the same seed "
-        "(register its test functions as Tests in tests.toml to rerun one alone):"
+        "(register its test IDs as Tests in tests.toml to rerun one alone):"
     )
     assert header in lines, first.report_text
     batch = lines[lines.index(header) + 1 :]

@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
 import runpy
-import shlex
 import subprocess
 import sys
 import threading
@@ -14,50 +12,49 @@ from pathlib import Path
 from queue import Queue
 
 import pytest
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.time_budget import hang_guard_s, scaled
 
-from booley.runtime import docker_build, docker_capacity
-from booley.runtime.docker_build import run_docker_build
-from booley.runtime.docker_capacity import (
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCacheEvidence,
+from booley.runtime.images import docker_build, docker_capacity
+from booley.runtime.images.docker_build import DockerBuildResult, run_docker_build
+
+_GUIDANCE = (
+    "Docker storage filled during the build; free unused cache with "
+    "`docker builder prune` only if appropriate; pruning may evict layers "
+    "the retry would otherwise reuse."
 )
 
 
 class _RecordingOutput:
-    def __init__(self, *, tty: bool = False) -> None:
-        self._tty = tty
+    def __init__(self) -> None:
         self._condition = threading.Condition()
-        self._text = ""
-
-    def isatty(self) -> bool:
-        return self._tty
+        self._captured = ""
 
     def write(self, text: str) -> int:
         with self._condition:
-            self._text += text
+            self._captured += text
             self._condition.notify_all()
         return len(text)
 
     def flush(self) -> None:
         pass
 
-    def wait_for(self, text: str, timeout: float = 5.0) -> bool:
+    def wait_for(self, text: str, timeout: float = hang_guard_s()) -> bool:
         with self._condition:
-            return self._condition.wait_for(lambda: text in self._text, timeout=timeout)
+            return self._condition.wait_for(lambda: text in self._captured, timeout=timeout)
 
     @property
     def text(self) -> str:
         with self._condition:
-            return self._text
+            return self._captured
 
 
 class _BrokenOutput:
-    def isatty(self) -> bool:
-        return False
+    def __init__(self) -> None:
+        self.attempts = 0
 
     def write(self, _text: str) -> int:
+        self.attempts += 1
         raise OSError("redirect closed")
 
     def flush(self) -> None:
@@ -87,54 +84,24 @@ class _ExitedProcess:
         return self.returncode
 
 
-def _install_fake_docker(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    cached: bool,
-    build_cache: str = "20GB",
-    info_failure: bool = False,
-) -> tuple[Path, str]:
-    marker = tmp_path / "build-started"
-    fake_docker = tmp_path / "fake_docker.py"
-    fake_docker.write_text(
-        "from pathlib import Path\n"
-        "import sys\n"
-        f"marker = Path({str(marker)!r})\n"
-        f"cache = {build_cache!r}\n"
-        f"cached = {cached!r}\n"
-        f"info_failure = {info_failure!r}\n"
-        "command = sys.argv[1:]\n"
-        "if command and command[0] == 'info':\n"
-        "    if info_failure:\n"
-        "        print('Docker daemon unavailable', file=sys.stderr)\n"
-        "        raise SystemExit(1)\n"
-        f"    print({str(tmp_path)!r})\n"
-        "elif command and command[0] == 'image':\n"
-        "    if cached:\n"
-        "        print('sha256:cached')\n"
-        "    else:\n"
-        "        print('Error response from daemon: No such image', file=sys.stderr)\n"
-        "        raise SystemExit(1)\n"
-        "elif command and command[0] == 'system':\n"
-        "    print(f'Build Cache\\t{cache}\\t18GB')\n"
-        "elif command and command[0] == 'build':\n"
-        "    marker.touch()\n",
-        encoding="utf-8",
+def _docker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **replies: tuple[int, str]
+) -> FakeDocker:
+    """The fake Docker CLI answering the storage-root probe; *replies* override its table."""
+    table = {"info": (0, str(tmp_path))}
+    return install_fake_docker(tmp_path, monkeypatch, table | replies)
+
+
+def _build(docker: FakeDocker | str, image: str = "booley-sandbox", **kwargs) -> DockerBuildResult:
+    name = docker if isinstance(docker, str) else docker.name
+    return run_docker_build(
+        [name, "build", "-t", image, "."],
+        image=image,
+        verbose=False,
+        timeout=hang_guard_s(),
+        output=_RecordingOutput(),
+        **kwargs,
     )
-    if os.name == "nt":
-        docker = tmp_path / "docker.cmd"
-        docker.write_text(f'@"{sys.executable}" "{fake_docker}" %*\r\n', encoding="utf-8")
-    else:
-        docker = tmp_path / "docker"
-        docker.write_text(
-            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} "
-            f'{shlex.quote(str(fake_docker))} "$@"\n',
-            encoding="utf-8",
-        )
-        docker.chmod(0o755)
-    monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
-    return marker, docker.name
 
 
 def _set_free_space(monkeypatch: pytest.MonkeyPatch, gib: int) -> None:
@@ -142,348 +109,31 @@ def _set_free_space(monkeypatch: pytest.MonkeyPatch, gib: int) -> None:
     monkeypatch.setattr("shutil.disk_usage", lambda _path: disk_usage(100, 88, gib * 2**30))
 
 
-def test_redirected_progress_is_visible_before_build_completes(tmp_path: Path) -> None:
-    release = tmp_path / "release"
-    child = (
-        "import pathlib, sys, time; "
-        "gate = pathlib.Path(sys.argv[1]); "
-        "print('>>> Building Yosys from source', flush=True); "
-        "\nwhile not gate.exists(): time.sleep(0.01)"
-    )
-    output = _RecordingOutput()
-    results = []
-    worker = threading.Thread(
-        target=lambda: results.append(
-            run_docker_build(
-                [sys.executable, "-c", child, str(release)],
-                image="booley-sandbox",
-                verbose=False,
-                timeout=10,
-                output=output,
-            )
-        )
-    )
-
-    worker.start()
-    try:
-        assert output.wait_for(">>> Building Yosys from source")
-        assert worker.is_alive()
-    finally:
-        release.touch()
-        worker.join(timeout=5)
-
-    assert not worker.is_alive()
-    assert results[0].returncode == 0
-
-
-def test_docker_build_refuses_low_capacity_before_starting(tmp_path: Path, monkeypatch) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=False)
-    _set_free_space(monkeypatch, 12)
-
-    with pytest.raises(OSError) as raised:
-        run_docker_build(
-            [docker, "build", "-t", "booley-sandbox", "."],
-            image="booley-sandbox",
-            verbose=False,
-            timeout=10,
-            output=_RecordingOutput(),
-        )
-
-    message = str(raised.value)
-    assert "12.0 GiB available" in message
-    assert "35.0 GiB required" in message
-    assert "30.0 GiB cold temporary peak" in message
-    assert "5.0 GiB safety reserve" in message
-    assert "16.8 GiB reclaimable" in message
-    assert "docker builder prune" in message
-    assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in message
-    assert not marker.exists()
-
-
-def test_sequence_capacity_refuses_before_first_build(tmp_path: Path, monkeypatch) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=False)
-    _set_free_space(monkeypatch, 39)
-    runtime = DockerBuildRequest(
-        "runtime base", "booley-runtime-base:local", BuildEstimateClass.HEAVYWEIGHT
-    )
-    sandbox = DockerBuildRequest("Sandbox Image", "booley-sandbox", BuildEstimateClass.HEAVYWEIGHT)
-    plan = DockerBuildPlan((runtime, sandbox))
-
-    with pytest.raises(OSError) as raised:
-        run_docker_build(
-            [docker, "build", "-t", runtime.output_tag, "."],
-            image=runtime.output_tag,
-            verbose=False,
-            timeout=10,
-            output=_RecordingOutput(),
-            current_request=runtime,
-            remaining_plan=plan,
-        )
-
-    message = str(raised.value)
-    assert "runtime base -> Sandbox Image" in message
-    assert "40.0 GiB required" in message
-    assert "runtime base: 30.0 GiB cold temporary peak, 5.0 GiB retained growth" in message
-    assert "Sandbox Image: 30.0 GiB cold temporary peak, 5.0 GiB retained growth" in message
-    assert message.count("5.0 GiB safety reserve") == 1
-    assert not marker.exists()
-
-
-def test_remaining_tail_does_not_charge_completed_headroom(tmp_path: Path, monkeypatch) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=False)
-    observations = iter((35, 11))
-    disk_usage = namedtuple("usage", "total used free")
-    monkeypatch.setattr(
-        "shutil.disk_usage",
-        lambda _path: disk_usage(100, 0, next(observations) * 2**30),
-    )
-    base = DockerBuildRequest("runtime base", "base", BuildEstimateClass.HEAVYWEIGHT)
-    overlay = DockerBuildRequest("wheel overlay", "candidate", BuildEstimateClass.THIN_OVERLAY)
-
-    first = run_docker_build(
-        [docker, "build", "-t", base.output_tag, "."],
-        image=base.output_tag,
-        verbose=False,
-        timeout=10,
-        output=_RecordingOutput(),
-        current_request=base,
-        remaining_plan=DockerBuildPlan((base, overlay)),
-    )
-    second = run_docker_build(
-        [docker, "build", "-t", overlay.output_tag, "."],
-        image=overlay.output_tag,
-        verbose=False,
-        timeout=10,
-        output=_RecordingOutput(),
-        current_request=overlay,
-        remaining_plan=DockerBuildPlan((overlay,)),
-    )
-
-    assert first.returncode == second.returncode == 0
-    assert marker.exists()
-
-
-def test_candidate_overlay_uses_explicit_thin_estimate(tmp_path: Path, monkeypatch) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=False)
-    _set_free_space(monkeypatch, 10)
-    request = DockerBuildRequest(
-        "wheel overlay",
-        "booley-lifecycle-transaction-wheel-overlay:candidate",
-        BuildEstimateClass.THIN_OVERLAY,
-    )
-
-    result = run_docker_build(
-        [docker, "build", "-t", request.output_tag, "."],
-        image=request.output_tag,
-        verbose=False,
-        timeout=10,
-        output=_RecordingOutput(),
-        current_request=request,
-        remaining_plan=DockerBuildPlan((request,)),
-    )
-
-    assert result.returncode == 0
-    assert marker.exists()
-
-
-def test_standard_sequence_uses_one_peak_instead_of_summed_peaks() -> None:
-    plan = DockerBuildPlan(
-        (
-            DockerBuildRequest("runtime base", "base"),
-            DockerBuildRequest("standard substrate", "substrate"),
-            DockerBuildRequest("wheel overlay", "sandbox", BuildEstimateClass.THIN_OVERLAY),
-        )
-    )
-
-    assert docker_capacity.required_sequence_headroom(plan) == 40 * 2**30
-    assert docker_capacity.required_sequence_headroom(plan) < 3 * 30 * 2**30
-
-
-def test_capacity_plan_rejects_empty_and_unknown_tail() -> None:
-    with pytest.raises(ValueError, match="at least one request"):
-        DockerBuildPlan(())
-
-    plan = DockerBuildPlan((DockerBuildRequest("base", "base"),))
-    with pytest.raises(ValueError, match="no request for output tag"):
-        plan.tail_from_output("missing")
-
-
-def test_sequence_headroom_requires_one_warm_state_per_request() -> None:
-    plan = DockerBuildPlan((DockerBuildRequest("base", "base"),))
-
-    with pytest.raises(ValueError, match="warm state count"):
-        docker_capacity.required_sequence_headroom(plan, warm=())
-
-
-def test_capacity_preflight_rejects_inconsistent_request_arguments() -> None:
-    base = DockerBuildRequest("base", "base")
-    overlay = DockerBuildRequest("overlay", "overlay")
-
-    with pytest.raises(ValueError, match="image or current_request"):
-        docker_capacity.ensure_docker_build_capacity(["docker", "build"])
-    with pytest.raises(ValueError, match="must be first"):
-        docker_capacity.ensure_docker_build_capacity(
-            ["docker", "build"],
-            current_request=base,
-            remaining_plan=DockerBuildPlan((overlay,)),
-        )
-    with pytest.raises(ValueError, match="match the current request"):
-        docker_capacity.ensure_docker_build_capacity(
-            ["docker", "build"], image="other", current_request=base
-        )
-
-
-def test_cached_docker_build_uses_smaller_headroom(tmp_path: Path, monkeypatch) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=True)
-    _set_free_space(monkeypatch, 16)
-
-    request = DockerBuildRequest(
-        "booley-sandbox",
-        "booley-sandbox",
-        cache_evidence=DockerCacheEvidence("booley-sandbox", (("expected", "sha256:cached"),)),
-    )
-    result = run_docker_build(
-        [docker, "build", "-t", "booley-sandbox", "."],
-        image="booley-sandbox",
-        verbose=False,
-        timeout=10,
-        output=_RecordingOutput(),
-        current_request=request,
-        remaining_plan=DockerBuildPlan((request,)),
-    )
-
-    assert result.returncode == 0
-    assert marker.exists()
-
-
-def test_cached_docker_build_preserves_five_gib_safety_reserve(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize(
+    ("announce", "chatter"), [(True, ""), (True, "compiler chatter"), (False, "")]
+)
+def test_live_build_shows_progress_and_heartbeat_before_it_ends(
+    tmp_path: Path, monkeypatch, announce: bool, chatter: str
 ) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=True)
-    _set_free_space(monkeypatch, 14)
-    request = DockerBuildRequest(
-        "booley-sandbox",
-        "booley-sandbox",
-        cache_evidence=DockerCacheEvidence("booley-sandbox", (("expected", "sha256:cached"),)),
-    )
-
-    with pytest.raises(OSError, match=r"15\.0 GiB required") as raised:
-        run_docker_build(
-            [docker, "build", "-t", "booley-sandbox", "."],
-            image="booley-sandbox",
-            verbose=False,
-            timeout=10,
-            output=_RecordingOutput(),
-            current_request=request,
-            remaining_plan=DockerBuildPlan((request,)),
-        )
-
-    assert "10.0 GiB warm temporary peak" in str(raised.value)
-    assert not marker.exists()
-
-
-def test_target_without_build_cache_uses_cold_build_headroom(tmp_path: Path, monkeypatch) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=True, build_cache="0B")
-    _set_free_space(monkeypatch, 16)
-
-    with pytest.raises(OSError, match=r"35\.0 GiB required") as raised:
-        run_docker_build(
-            [docker, "build", "-t", "booley-sandbox", "."],
-            image="booley-sandbox",
-            verbose=False,
-            timeout=10,
-            output=_RecordingOutput(),
-        )
-
-    assert "30.0 GiB cold temporary peak" in str(raised.value)
-    assert not marker.exists()
-
-
-def test_disk_preflight_override_allows_expert_build(tmp_path: Path, monkeypatch) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=False)
-    _set_free_space(monkeypatch, 1)
-    monkeypatch.setenv("BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT", "1")
-
-    result = run_docker_build(
-        [docker, "build", "-t", "booley-sandbox", "."],
-        image="booley-sandbox",
-        verbose=False,
-        timeout=10,
-        output=_RecordingOutput(),
-    )
-
-    assert result.returncode == 0
-    assert marker.exists()
-
-
-def test_disk_preflight_override_accepts_only_one(tmp_path: Path, monkeypatch) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=False)
-    _set_free_space(monkeypatch, 1)
-    monkeypatch.setenv("BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT", "true")
-
-    with pytest.raises(OSError, match="Insufficient disk capacity"):
-        run_docker_build(
-            [docker, "build", "-t", "booley-sandbox", "."],
-            image="booley-sandbox",
-            verbose=False,
-            timeout=10,
-            output=_RecordingOutput(),
-        )
-
-    assert not marker.exists()
-
-
-def test_redirected_silent_build_emits_bounded_heartbeat(tmp_path: Path, monkeypatch) -> None:
     release = tmp_path / "release"
     child = (
         "import pathlib, sys, time; "
-        "gate = pathlib.Path(sys.argv[1]); "
-        "\nwhile not gate.exists(): time.sleep(0.01)"
+        "gate = pathlib.Path(sys.argv[1])\n"
+        "if sys.argv[3]: print('>>> Building Yosys from source', flush=True)\n"
+        "while not gate.exists():\n"
+        "    if sys.argv[2]: print(sys.argv[2], flush=True)\n"
+        "    time.sleep(0.01)"
     )
     output = _RecordingOutput()
-    results = []
-    monkeypatch.setattr(docker_build, "HEARTBEAT_INTERVAL_S", 0.05, raising=False)
-    worker = threading.Thread(
-        target=lambda: results.append(
-            run_docker_build(
-                [sys.executable, "-c", child, str(release)],
-                image="booley-sandbox",
-                verbose=False,
-                timeout=10,
-                output=output,
-            )
-        )
-    )
-
-    worker.start()
-    try:
-        assert output.wait_for("[booley-sandbox build] elapsed:")
-        assert worker.is_alive()
-    finally:
-        release.touch()
-        worker.join(timeout=5)
-
-    assert not worker.is_alive()
-    assert results[0].returncode == 0
-
-
-def test_tty_silent_build_emits_bounded_heartbeat(tmp_path: Path, monkeypatch) -> None:
-    release = tmp_path / "release"
-    child = (
-        "import pathlib, sys, time; "
-        "gate = pathlib.Path(sys.argv[1]); "
-        "\nwhile not gate.exists(): time.sleep(0.01)"
-    )
-    output = _RecordingOutput(tty=True)
     results = []
     monkeypatch.setattr(docker_build, "HEARTBEAT_INTERVAL_S", 0.05)
     worker = threading.Thread(
         target=lambda: results.append(
             run_docker_build(
-                [sys.executable, "-c", child, str(release)],
+                [sys.executable, "-c", child, str(release), chatter, "1" if announce else ""],
                 image="booley-sandbox",
                 verbose=False,
-                timeout=10,
+                timeout=2 * hang_guard_s(),
                 output=output,
             )
         )
@@ -491,35 +141,173 @@ def test_tty_silent_build_emits_bounded_heartbeat(tmp_path: Path, monkeypatch) -
 
     worker.start()
     try:
+        if announce:
+            assert output.wait_for(">>> Building Yosys from source")
         assert output.wait_for("[booley-sandbox build] elapsed:")
         assert worker.is_alive()
+        assert "compiler chatter" not in output.text
     finally:
         release.touch()
-        worker.join(timeout=5)
+        worker.join(timeout=hang_guard_s())
 
     assert not worker.is_alive()
     assert results[0].returncode == 0
 
 
+def test_fake_build_inherits_the_layers_of_a_base_given_by_id(tmp_path: Path, monkeypatch) -> None:
+    docker = install_fake_docker(tmp_path / "bin", monkeypatch, {}, images={"base:v1": "sha256:a"})
+    recipe = tmp_path / "Dockerfile"
+    recipe.write_bytes(b"FROM base:v1\n")
+
+    subprocess.run(["docker", "build", "-f", str(recipe), "-t", "out:v1", "."], check=True)
+
+    assert docker.images["out:v1"]["Layers"] == ["sha256:a"]
+
+
+def test_docker_build_refuses_low_capacity_before_starting(tmp_path: Path, monkeypatch) -> None:
+    docker = _docker(tmp_path, monkeypatch)
+    _set_free_space(monkeypatch, 12)
+
+    with pytest.raises(OSError) as raised:
+        _build(docker)
+
+    message = str(raised.value)
+    assert "12.0 GiB available" in message
+    assert "35.0 GiB required" in message
+    assert "docker builder prune" in message
+    assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in message
+    assert not docker.built
+
+
+def test_removed_capacity_planning_symbols_and_df_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime import images as runtime_images
+    from booley.runtime.images import _capacity
+
+    removed = (
+        "DockerBuildPlan",
+        "DockerBuildRequest",
+        "DockerCacheEvidence",
+        "BuildEstimateClass",
+        "plan_from_file",
+        "required_sequence_headroom",
+        "COLD_BUILD_HEADROOM",
+        "CACHED_BUILD_HEADROOM",
+        "THIN_BUILD_HEADROOM",
+        "HEAVY_RETAINED_GROWTH",
+        "THIN_RETAINED_GROWTH",
+        "SAFETY_RESERVE",
+        "host_capacity_requests",
+    )
+    for module in (docker_capacity, _capacity, runtime_images):
+        for symbol in removed:
+            assert not hasattr(module, symbol), f"{module.__name__} still exports {symbol}"
+
+    docker = _docker(tmp_path, monkeypatch)
+    _set_free_space(monkeypatch, 10)
+    docker_capacity.ensure_docker_build_capacity(
+        docker_capacity.THIN_OVERLAY_REQUIRED_GIB,
+        command=(docker.name, "build", "."),
+        image="booley-sandbox",
+    )
+    assert docker.calls == [["info", "--format", "{{.DockerRootDir}}"]]
+
+
+@pytest.mark.parametrize(
+    ("floor_name", "expected_gib"),
+    [
+        ("THIN_OVERLAY_REQUIRED_GIB", 10),
+        ("HEAVY_BUILD_REQUIRED_GIB", 35),
+        ("STANDARD_BUILD_REQUIRED_GIB", 43),
+        ("RISCV_BUILD_REQUIRED_GIB", 47),
+    ],
+)
+def test_docker_build_enforces_explicit_capacity_floors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, floor_name: str, expected_gib: int
+) -> None:
+    floor = getattr(docker_capacity, floor_name)
+    assert floor == expected_gib
+    docker = _docker(tmp_path, monkeypatch)
+    _set_free_space(monkeypatch, expected_gib - 1)
+    with pytest.raises(
+        docker_capacity.DockerCapacityError, match=rf"{expected_gib}\.0 GiB required"
+    ):
+        _build(docker, required_gib=floor)
+    assert not docker.built
+
+    _set_free_space(monkeypatch, expected_gib)
+    assert _build(docker, required_gib=floor).returncode == 0
+    assert docker.built
+
+
+def test_ensure_docker_build_capacity_validates_floor_and_skips_non_builds() -> None:
+    for bad in (0, True, "40"):
+        with pytest.raises(ValueError, match="required_gib"):
+            docker_capacity.ensure_docker_build_capacity(bad)
+
+    docker_capacity.ensure_docker_build_capacity(
+        docker_capacity.THIN_OVERLAY_REQUIRED_GIB, command=("echo", "not-a-build")
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "fault", "builds"),
+    [
+        ("1", "low-space", True),
+        ("1", "unobservable", True),
+        ("true", "low-space", False),
+        ("true", "unobservable", False),
+    ],
+)
+def test_disk_preflight_override_accepts_only_one(
+    tmp_path: Path, monkeypatch, value: str, fault: str, builds: bool
+) -> None:
+    replies = {"info": (1, "daemon down")} if fault == "unobservable" else {}
+    docker = _docker(tmp_path, monkeypatch, **replies)
+    _set_free_space(monkeypatch, 1)
+    monkeypatch.setenv("BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT", value)
+    floor = docker_capacity.STANDARD_BUILD_REQUIRED_GIB
+
+    if builds:
+        assert _build(docker, required_gib=floor).returncode == 0
+    else:
+        expected = (
+            "could not query Docker storage root"
+            if fault == "unobservable"
+            else "Insufficient disk capacity"
+        )
+        with pytest.raises(docker_capacity.DockerCapacityError, match=expected):
+            _build(docker, required_gib=floor)
+
+    assert docker.built is builds
+
+
 def test_pump_deadline_bounds_an_exited_process_without_eof() -> None:
+    # Private seam on purpose: through run_docker_build a build whose parent exits while a
+    # descendant holds the output pipe returns only when that descendant ends, because
+    # _close_capture closes the pipe the reader thread is blocked on, so no public call
+    # reaches the deadline path alone. Follow-up bug: run_docker_build outlives its timeout.
     records: Queue[object] = Queue()
     output = _RecordingOutput()
     now = time.monotonic()
-    state = docker_build._ProgressState(
+    state = docker_build._ProgressState(  # private: see the comment above
         "booley-sandbox", False, output, now - 1, now - 0.5, now - 1
     )
     results = []
     worker = threading.Thread(
-        target=lambda: results.append(docker_build._pump(_ExitedProcess(), records, state))
+        target=lambda: results.append(
+            docker_build._pump(_ExitedProcess(), records, state)  # private: see above
+        )
     )
 
     worker.start()
-    worker.join(timeout=0.1)
+    worker.join(timeout=scaled(0.1))
     try:
         assert not worker.is_alive()
     finally:
-        records.put(docker_build._EOF)
-        worker.join(timeout=1)
+        records.put(docker_build._EOF)  # private: see above
+        worker.join(timeout=hang_guard_s())
 
     assert results == [False]
 
@@ -549,7 +337,7 @@ def test_failure_retains_early_error_despite_noisy_cleanup() -> None:
         [sys.executable, "-c", child],
         image="booley-sandbox",
         verbose=False,
-        timeout=10,
+        timeout=hang_guard_s(),
         output=_RecordingOutput(),
     )
 
@@ -558,325 +346,162 @@ def test_failure_retains_early_error_despite_noisy_cleanup() -> None:
     assert len(result.diagnostics) <= 120
 
 
-def test_capacity_exhaustion_after_preflight_has_cleanup_guidance() -> None:
+@pytest.mark.parametrize("verbose", [False, True])
+def test_capacity_exhaustion_after_preflight_has_cleanup_guidance(verbose: bool) -> None:
     result = run_docker_build(
-        [
-            sys.executable,
-            "-c",
-            "print('ERROR: no space left on device'); raise SystemExit(1)",
-        ],
+        [sys.executable, "-c", "print('ERROR: no space left on device'); raise SystemExit(1)"],
         image="booley-sandbox",
-        verbose=False,
-        timeout=10,
+        verbose=verbose,
+        timeout=hang_guard_s(),
         output=_RecordingOutput(),
     )
 
     assert result.returncode == 1
-    assert result.diagnostics[-1] == (
-        "Docker storage filled during the build; free unused cache with "
-        "`docker builder prune` only if appropriate; pruning may evict layers "
-        "the retry would otherwise reuse."
-    )
-
-
-def test_capacity_exhaustion_in_verbose_tty_has_cleanup_guidance() -> None:
-    output = _RecordingOutput(tty=True)
-    result = run_docker_build(
-        [
-            sys.executable,
-            "-c",
-            "print('ERROR: no space left on device'); raise SystemExit(1)",
-        ],
-        image="booley-sandbox",
-        verbose=True,
-        timeout=10,
-        output=output,
-    )
-
-    assert result.returncode == 1
-    assert result.diagnostics == (
-        "Docker storage filled during the build; free unused cache with "
-        "`docker builder prune` only if appropriate; pruning may evict layers "
-        "the retry would otherwise reuse.",
-    )
-
-
-def test_capacity_probe_failure_stops_build_before_starting(tmp_path: Path, monkeypatch) -> None:
-    marker, docker = _install_fake_docker(tmp_path, monkeypatch, cached=False, info_failure=True)
-
-    with pytest.raises(OSError, match="could not query Docker storage root"):
-        run_docker_build(
-            [docker, "build", "-t", "booley-sandbox", "."],
-            image="booley-sandbox",
-            verbose=False,
-            timeout=10,
-            output=_RecordingOutput(),
-        )
-
-    assert not marker.exists()
-
-
-def test_capacity_probe_process_failure_is_fail_closed(monkeypatch) -> None:
-    def fail(*_args, **_kwargs):
-        raise OSError("probe unavailable")
-
-    monkeypatch.setattr(docker_capacity.subprocess, "run", fail)
-
-    with pytest.raises(
-        docker_capacity.DockerCapacityError, match="could not run Docker capacity probe"
-    ):
-        docker_capacity._run_docker_probe(["docker", "info"])
-
-
-def test_capacity_probe_rejects_invalid_storage_root(monkeypatch) -> None:
-    result = subprocess.CompletedProcess(["docker"], 0, stdout="relative", stderr="")
-    monkeypatch.setattr(docker_capacity, "_run_docker_probe", lambda _command: result)
-
-    with pytest.raises(docker_capacity.DockerCapacityError, match="invalid storage root"):
-        docker_capacity._docker_storage("docker")
-
-
-def test_capacity_probe_rejects_malformed_external_sizes() -> None:
-    with pytest.raises(docker_capacity.DockerCapacityError, match="invalid size"):
-        docker_capacity._size_bytes("unknown")
-
-
-def test_capacity_probe_rejects_cache_query_failures(monkeypatch) -> None:
-    failed = subprocess.CompletedProcess(["docker"], 1, stdout="", stderr="daemon down")
-    monkeypatch.setattr(docker_capacity, "_run_docker_probe", lambda _command: failed)
-
-    with pytest.raises(
-        docker_capacity.DockerCapacityError, match="could not query Docker build cache"
-    ):
-        docker_capacity._build_cache("docker")
-
-
-def test_capacity_probe_rejects_missing_cache_report(monkeypatch) -> None:
-    result = subprocess.CompletedProcess(["docker"], 0, stdout="Images\t1GB\t0B", stderr="")
-    monkeypatch.setattr(docker_capacity, "_run_docker_probe", lambda _command: result)
-
-    with pytest.raises(docker_capacity.DockerCapacityError, match="did not report build-cache"):
-        docker_capacity._build_cache("docker")
-
-
-def test_capacity_probe_reports_storage_usage_failure(monkeypatch) -> None:
-    monkeypatch.delenv(docker_capacity.SKIP_PREFLIGHT_ENV, raising=False)
-    monkeypatch.setattr(docker_capacity, "_docker_storage", lambda _docker: Path("/storage"))
-    monkeypatch.setattr(
-        docker_capacity.shutil,
-        "disk_usage",
-        lambda _path: (_ for _ in ()).throw(OSError("usage unavailable")),
-    )
-
-    with pytest.raises(
-        docker_capacity.DockerCapacityError, match="could not inspect Docker storage"
-    ):
-        docker_capacity.ensure_docker_build_capacity(["docker", "build"], image="image")
-
-
-def test_capacity_cli_handles_success_and_failure(monkeypatch, capsys) -> None:
-    monkeypatch.setattr(
-        docker_capacity, "ensure_docker_build_capacity", lambda *_args, **_kwargs: None
-    )
-    assert docker_capacity.main(["--image", "image", "--", "docker", "build"]) == 0
-
-    def fail(*_args, **_kwargs):
-        raise docker_capacity.DockerCapacityError("not enough space")
-
-    monkeypatch.setattr(docker_capacity, "ensure_docker_build_capacity", fail)
-    assert docker_capacity.main(["--image", "image", "--", "docker", "build"]) == 1
-    assert "Docker image-build preflight failed: not enough space" in capsys.readouterr().err
-
-
-def test_capacity_cli_passes_validated_remaining_plan(tmp_path: Path, monkeypatch) -> None:
-    plan_file = tmp_path / "plan.json"
-    plan_file.write_text(
-        '{"requests":['
-        '{"managed_image":"base","output_tag":"base","estimate_class":"heavyweight"},'
-        '{"managed_image":"overlay","output_tag":"overlay","estimate_class":"thin-overlay"}'
-        "]}",
-        encoding="utf-8",
-    )
-    observed = []
-    monkeypatch.setattr(
-        docker_capacity,
-        "ensure_docker_build_capacity",
-        lambda *_args, **kwargs: observed.extend(kwargs["remaining_plan"].requests),
-    )
-
-    result = docker_capacity.main(
-        [
-            "--image",
-            "overlay",
-            "--plan-file",
-            str(plan_file),
-            "--current-index",
-            "1",
-            "--",
-            "docker",
-            "build",
-        ]
-    )
-
-    assert result == 0
-    assert [request.managed_image for request in observed] == ["overlay"]
+    expected = (_GUIDANCE,) if verbose else ("ERROR: no space left on device", _GUIDANCE)
+    assert result.diagnostics == expected
 
 
 @pytest.mark.parametrize(
-    ("contents", "index", "message"),
+    ("replies", "fault", "message"),
     [
-        ("{", 0, "invalid Docker build plan file"),
-        ('{"requests":[]}', -1, "current index must not be negative"),
-        ('{"requests":[]}', 0, "no request at the current index"),
+        ({"info": (1, "Docker daemon unavailable")}, "", "could not query Docker storage root"),
+        ({"info": (0, "relative")}, "", "invalid storage root"),
+        ({"info": (0, "   ")}, "", "invalid storage root"),
+        ({}, "blocked", "could not run Docker capacity probe"),
+        ({}, "usage", "could not inspect Docker storage"),
     ],
 )
-def test_capacity_plan_file_rejects_invalid_documents(
-    tmp_path: Path, contents: str, index: int, message: str
+def test_capacity_probe_failure_stops_build_before_starting(
+    tmp_path: Path, monkeypatch, replies, fault: str, message: str
 ) -> None:
-    plan_file = tmp_path / "plan.json"
-    plan_file.write_text(contents, encoding="utf-8")
+    docker = _docker(tmp_path, monkeypatch, **replies)
+    program = docker.name
+    if fault == "blocked":
+        # A directory cannot be started: an OSError other than FileNotFoundError.
+        program = str(tmp_path / "blocked" / "docker")
+        Path(program).mkdir(parents=True)
+    if fault == "usage":
+
+        def unavailable(_path):
+            raise OSError("usage unavailable")
+
+        monkeypatch.setattr("shutil.disk_usage", unavailable)
 
     with pytest.raises(docker_capacity.DockerCapacityError, match=message):
-        docker_capacity._plan_from_file(plan_file, index)
+        _build(program)
+
+    assert not docker.built
 
 
-def test_capacity_cli_rejects_plan_output_mismatch(tmp_path: Path, capsys) -> None:
-    plan_file = tmp_path / "plan.json"
-    plan_file.write_text(
-        '{"requests":['
-        '{"managed_image":"base","output_tag":"base","estimate_class":"heavyweight"}'
-        "]}",
-        encoding="utf-8",
+@pytest.mark.parametrize(("free_gib", "status"), [(40, 0), (39, 1)])
+def test_capacity_cli_handles_success_and_failure(
+    tmp_path: Path, monkeypatch, capsys, free_gib: int, status: int
+) -> None:
+    _docker(tmp_path, monkeypatch)
+    _set_free_space(monkeypatch, free_gib)
+
+    result = docker_capacity.main(["--required-gib", "40", "--image", "booley-sandbox"])
+
+    assert result == status
+    stderr = capsys.readouterr().err
+    assert ("Docker image-build preflight failed: Insufficient disk capacity" in stderr) is bool(
+        status
     )
 
-    result = docker_capacity.main(
-        [
-            "--image",
-            "different",
-            "--plan-file",
-            str(plan_file),
-            "--",
-            "docker",
-            "build",
-        ]
-    )
 
-    assert result == 1
-    assert "current plan output tag does not match" in capsys.readouterr().err
+@pytest.mark.parametrize(
+    ("argv", "expected_stderr"),
+    [
+        ([], "the following arguments are required: --required-gib"),
+        (["--required-gib", "0"], "must be a positive integer"),
+        (["--required-gib", "-5"], "must be a positive integer"),
+        (["--required-gib", "abc"], "must be a positive integer"),
+        (
+            [
+                "--image",
+                "x",
+                "--plan-file",
+                "p.json",
+                "--current-index",
+                "0",
+                "--required-gib",
+                "40",
+                "--",
+                "docker",
+                "build",
+            ],
+            "unrecognized arguments: --plan-file",
+        ),
+    ],
+)
+def test_capacity_cli_rejects_invalid_arguments(
+    capsys: pytest.CaptureFixture[str], argv: list[str], expected_stderr: str
+) -> None:
+    try:
+        docker_capacity.main(argv)
+    except SystemExit as caught:
+        code = caught.code
+    else:
+        code = None
+
+    assert code == 2
+    assert expected_stderr in capsys.readouterr().err
 
 
-def test_capacity_cli_requires_a_build_command() -> None:
-    with pytest.raises(SystemExit):
-        docker_capacity.main(["--image", "image"])
-
-
-def test_capacity_module_entrypoint_runs(monkeypatch) -> None:
-    monkeypatch.setattr(sys, "argv", ["docker_capacity.py", "--image", "image", "--", "echo"])
-    with pytest.raises(SystemExit, match="0"):
+def test_capacity_module_entrypoint_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(docker_capacity.SKIP_PREFLIGHT_ENV, "1")
+    monkeypatch.setattr(sys, "argv", ["docker_capacity.py", "--required-gib", "10"])
+    with pytest.raises(SystemExit) as caught:
         runpy.run_path(docker_capacity.__file__, run_name="__main__")
+    assert caught.value.code == 0
 
 
-def test_closed_progress_sink_does_not_fail_a_healthy_build() -> None:
-    result = run_docker_build(
-        [sys.executable, "-c", "print('>>> Building image', flush=True)"],
-        image="booley-sandbox",
-        verbose=False,
-        timeout=10,
-        output=_BrokenOutput(),
-    )
-
-    assert result.returncode == 0
-
-
-def test_timeout_still_applies_after_child_closes_output_pipe() -> None:
-    child = "import os, time; os.close(1); os.close(2); time.sleep(10)"
+def test_closed_progress_sink_does_not_fail_a_healthy_build_or_retry_a_failed_write() -> None:
+    header, resolved = _PARALLEL_PROGRESS_RECORDS[0].rstrip("\n"), _PARALLEL_PROGRESS_RECORDS[2]
+    child = f"for _ in range(3): print({header!r}); print({resolved.rstrip()!r})"
+    output = _BrokenOutput()
 
     result = run_docker_build(
         [sys.executable, "-c", child],
         image="booley-sandbox",
         verbose=False,
-        timeout=0.1,
+        timeout=hang_guard_s(),
+        output=output,
+    )
+
+    assert result.returncode == 0
+    assert output.attempts == 1
+
+
+@pytest.mark.parametrize(
+    ("child", "verbose"),
+    [
+        ("import os, time; os.close(1); os.close(2); time.sleep(10)", False),
+        ("import time; time.sleep(10)", True),
+    ],
+)
+def test_timeout_uses_one_result_contract(child: str, verbose: bool) -> None:
+    result = run_docker_build(
+        [sys.executable, "-c", child],
+        image="booley-sandbox",
+        verbose=verbose,
+        timeout=scaled(0.1),
         output=_RecordingOutput(),
     )
 
     assert result.timed_out
     assert result.returncode is None
-
-
-def test_verbose_tty_timeout_uses_the_same_result_contract() -> None:
-    result = run_docker_build(
-        [sys.executable, "-c", "import time; time.sleep(10)"],
-        image="booley-sandbox",
-        verbose=True,
-        timeout=0.1,
-        output=_RecordingOutput(tty=True),
-    )
-
-    assert result.timed_out
-    assert result.returncode is None
-
-
-def test_hidden_chatter_does_not_postpone_redirected_heartbeat(
-    tmp_path: Path, monkeypatch
-) -> None:
-    release = tmp_path / "release"
-    child = (
-        "import pathlib, sys, time; "
-        "gate = pathlib.Path(sys.argv[1]); "
-        "\nwhile not gate.exists(): print('compiler chatter', flush=True); time.sleep(0.01)"
-    )
-    output = _RecordingOutput()
-    monkeypatch.setattr(docker_build, "HEARTBEAT_INTERVAL_S", 0.05)
-    worker = threading.Thread(
-        target=lambda: run_docker_build(
-            [sys.executable, "-c", child, str(release)],
-            image="booley-sandbox",
-            verbose=False,
-            timeout=10,
-            output=output,
-        )
-    )
-
-    worker.start()
-    try:
-        assert output.wait_for("[booley-sandbox build] elapsed:")
-        assert "compiler chatter" not in output.text
-    finally:
-        release.touch()
-        worker.join(timeout=5)
-
-    assert not worker.is_alive()
-
-
-def test_tty_non_verbose_preserves_first_seen_progress_order() -> None:
-    child = (
-        "print('>>> first', flush=True); print('>>> first', flush=True); "
-        "print('hidden chatter', flush=True); print('>>> second', flush=True); "
-        "print('>>> first', flush=True)"
-    )
-    output = _RecordingOutput(tty=True)
-
-    result = run_docker_build(
-        [sys.executable, "-c", child],
-        image="booley-sandbox",
-        verbose=False,
-        timeout=10,
-        output=output,
-    )
-
-    assert result.returncode == 0
-    assert output.text.splitlines() == [">>> first", ">>> second"]
 
 
 def test_failure_diagnostics_do_not_repeat_visible_progress() -> None:
     child = "print('>>> compiling', flush=True); print('ERROR: compile failed'); exit(1)"
-    output = _RecordingOutput(tty=True)
+    output = _RecordingOutput()
 
     result = run_docker_build(
         [sys.executable, "-c", child],
         image="booley-sandbox",
         verbose=False,
-        timeout=10,
+        timeout=hang_guard_s(),
         output=output,
     )
 
@@ -895,7 +520,7 @@ def test_redirected_verbose_failure_streams_complete_output_once() -> None:
         [sys.executable, "-c", child],
         image="booley-sandbox",
         verbose=True,
-        timeout=10,
+        timeout=hang_guard_s(),
         output=output,
     )
 
@@ -905,18 +530,17 @@ def test_redirected_verbose_failure_streams_complete_output_once() -> None:
 
 
 _PARALLEL_PROGRESS_RECORDS = (
-    '#7 [yosys 1/1] RUN echo ">>> Building Yosys v0.69..." \\\n',
+    '#7 [yosys 1/1] RUN echo ">>> Building Yosys vX.Y..." \\\n',
     '#11 [runtime 1/1] RUN echo ">>> Installing runtime..." \\\n',
-    "#7 0.1 >>> Building Yosys v0.69...\n",
+    "#7 0.1 >>> Building Yosys vX.Y...\n",
     "#11 0.1 >>> Installing runtime...\n",
 )
 
 
-@pytest.mark.parametrize("tty", [False, True])
-def test_progress_state_deduplicates_parallel_stage_announcements(monkeypatch, tty) -> None:
-    monkeypatch.setattr(docker_build, "monotonic", lambda: 0.0)
-    output = _RecordingOutput(tty=tty)
-    state = docker_build._ProgressState("image", False, output, 0.0, 1000.0, 0.0)
+@pytest.mark.parametrize("verbose", [False, True])
+def test_parallel_stage_announcements_are_deduplicated_per_build(
+    tmp_path: Path, verbose: bool
+) -> None:
     records = (
         *_PARALLEL_PROGRESS_RECORDS,
         *_PARALLEL_PROGRESS_RECORDS[:2],
@@ -928,49 +552,42 @@ def test_progress_state_deduplicates_parallel_stage_announcements(monkeypatch, t
         '#7 RUN echo ">>> Building Yosys ${YOSYS_VERSION}..." \\\n',
         '#7 RUN echo ">>> Building Yosys ${YOSYS_VERSION}..." \\\n',
     )
-    for record in records:
-        state.accept(record)
-
-    assert output.text.splitlines() == [
-        ">>> Building Yosys v0.69...",
+    path = tmp_path / "records.txt"
+    path.write_bytes("".join(records).encode("utf-8"))
+    child = "import pathlib, sys; sys.stdout.write(pathlib.Path(sys.argv[1]).read_text('utf-8'))"
+    first_seen = [
+        ">>> Building Yosys vX.Y...",
         ">>> Installing runtime...",
         ">>> third",
         ">>> fourth",
         ">>> Building Yosys ${YOSYS_VERSION}...",
     ]
 
-
-@pytest.mark.parametrize("tty", [False, True])
-def test_progress_state_seen_announcements_are_isolated_per_build(monkeypatch, tty) -> None:
-    monkeypatch.setattr(docker_build, "monotonic", lambda: 0.0)
-    for _ in range(2):
-        output = _RecordingOutput(tty=tty)
-        state = docker_build._ProgressState("image", False, output, 0.0, 1000.0, 0.0)
-        for record in _PARALLEL_PROGRESS_RECORDS:
-            state.accept(record)
-        assert output.text.splitlines() == [
-            ">>> Building Yosys v0.69...",
-            ">>> Installing runtime...",
-        ]
-
-
-@pytest.mark.parametrize("tty", [False, True])
-def test_progress_state_verbose_preserves_all_parallel_records(monkeypatch, tty) -> None:
-    monkeypatch.setattr(docker_build, "monotonic", lambda: 0.0)
-    output = _RecordingOutput(tty=tty)
-    state = docker_build._ProgressState("image", True, output, 0.0, 1000.0, 0.0)
-    records = (*_PARALLEL_PROGRESS_RECORDS, "hidden chatter\n", *_PARALLEL_PROGRESS_RECORDS)
-    for record in records:
-        state.accept(record)
-    assert output.text == "".join(records)
+    # A second build with a fresh sink shows the same announcements again.
+    for _ in range(1 if verbose else 2):
+        output = _RecordingOutput()
+        result = run_docker_build(
+            [sys.executable, "-c", child, str(path)],
+            image="booley-sandbox",
+            verbose=verbose,
+            timeout=hang_guard_s(),
+            output=output,
+        )
+        assert result.returncode == 0
+        if verbose:
+            assert output.text == "".join(records)
+        else:
+            assert output.text.splitlines() == first_seen
 
 
-@pytest.mark.parametrize("tty", [False, True])
-def test_progress_state_duplicates_do_not_postpone_heartbeat(monkeypatch, tty) -> None:
+def test_duplicate_announcements_do_not_postpone_heartbeat(monkeypatch) -> None:
+    # Private seam on purpose: the heartbeat's minute boundary (59 s against 60 s) and its
+    # "1m 00s" / "2m 40s" text need a clock controlled over minutes, which a live build
+    # read through run_docker_build cannot provide.
     now = 0.0
     monkeypatch.setattr(docker_build, "monotonic", lambda: now)
-    output = _RecordingOutput(tty=tty)
-    state = docker_build._ProgressState("image", False, output, 0.0, 1000.0, 0.0)
+    output = _RecordingOutput()
+    state = docker_build._ProgressState("image", False, output, 0.0, 1000.0, 0.0)  # private: above
     for record in _PARALLEL_PROGRESS_RECORDS:
         state.accept(record)
     announcements = output.text
@@ -989,23 +606,3 @@ def test_progress_state_duplicates_do_not_postpone_heartbeat(monkeypatch, tty) -
     assert output.text == visible
     state.heartbeat(160.0)
     assert output.text == visible + "  * [image build] elapsed: 2m 40s\n"
-
-
-class _CountingBrokenOutput(_BrokenOutput):
-    def __init__(self) -> None:
-        self.attempts = 0
-
-    def write(self, text: str) -> int:
-        self.attempts += 1
-        return super().write(text)
-
-
-def test_progress_state_failed_announcement_is_attempted_once(monkeypatch) -> None:
-    monkeypatch.setattr(docker_build, "monotonic", lambda: 30.0)
-    output = _CountingBrokenOutput()
-    state = docker_build._ProgressState("image", False, output, 0.0, 1000.0, 0.0)
-    for _ in range(3):
-        state.accept(_PARALLEL_PROGRESS_RECORDS[0])
-        state.accept(_PARALLEL_PROGRESS_RECORDS[2])
-    assert output.attempts == 1
-    assert state.last_visible == 0.0

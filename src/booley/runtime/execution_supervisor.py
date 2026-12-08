@@ -3,7 +3,8 @@
 The host-side Sandbox Attachment owns a durable record and requests cancellation
 through a sibling control file.  This in-Sandbox supervisor is a Linux
 subreaper: descendants that outlive their immediate parent are adopted here,
-so a child that calls ``setsid()`` cannot escape scoped cleanup.
+so a child that calls ``setsid()`` cannot escape scoped cleanup.  Adopted
+orphans are reaped as they exit, so none stays a zombie while the command runs.
 """
 
 from __future__ import annotations
@@ -15,29 +16,30 @@ import os
 import signal
 import subprocess
 import sys
-import threading
 import time
 from dataclasses import dataclass
 from types import FrameType
 from typing import Any
 
+from booley.core.atomic_files import atomic_write_json
 from booley.core.boundary import BoundaryError, as_float, as_str, require_int
+from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
+    RELEASE_TOKEN_ENV,
     ExecutionId,
     ExecutionPaths,
-    atomic_write_json,
     child_context_matches,
     execution_paths,
     force_cancellation_requested,
     read_attachment_heartbeat,
     read_json,
+    read_release_tokens,
     request_cancellation,
 )
-from booley.runtime.heartbeat import touch_reaper_heartbeat
+from booley.runtime.heartbeat import reaper_heartbeat
 from booley.runtime.pid import ProcessIdentity, capture_process_identity
-from booley.runtime.process_tree import descendant_pids
-from booley.runtime.timefmt import utc_now_rfc3339
+from booley.runtime.process_tree import descendant_pids, environment_value, is_zombie_child_of
 
 _PR_SET_CHILD_SUBREAPER = 36
 _POLL_SECONDS = 0.02
@@ -53,43 +55,6 @@ class _RuntimeSignals:
     def receive(self, signum: int, _frame: FrameType | None) -> None:
         self.signum = self.signum or signum
         self.count += 1
-
-
-class _ExecutionHeartbeat:
-    """Keep protected Sandbox activity visible for the complete supervisor lifetime."""
-
-    def __init__(self, interval: float | None = None) -> None:
-        self._interval = _EXECUTION_HEARTBEAT_SECONDS if interval is None else interval
-        self._stop_event = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> None:
-        _touch_reaper_heartbeat()
-        self._stop_event.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True)
-        self._thread.start()
-
-    def stop(self) -> None:
-        self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join()
-
-    def _run(self) -> None:
-        while not self._stop_event.wait(self._interval):
-            _touch_reaper_heartbeat()
-
-    def __enter__(self) -> _ExecutionHeartbeat:
-        self.start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.stop()
-
-
-def _touch_reaper_heartbeat() -> None:
-    """Refresh lifecycle safety without allowing heartbeat I/O to affect work."""
-    with contextlib.suppress(OSError):
-        touch_reaper_heartbeat()
 
 
 @contextlib.contextmanager
@@ -142,22 +107,56 @@ def _signal_processes(pids: set[int], signum: int) -> None:
             os.kill(pid, signum)
 
 
-def _signal_owned_tree(signum: int) -> set[int]:
-    pids = set(descendant_pids(os.getpid()))
+def _owned_pids(paths: ExecutionPaths) -> list[int]:
+    """Descendants cleanup ends: all, except processes carrying a recorded release token.
+
+    The filter is per process: a live process below a released one that carries
+    no recorded token stays owned. An exited process whose released parent has
+    not collected it is not: it cannot run, and only that parent can reap it.
+    """
+    pids = descendant_pids(os.getpid())
+    tokens = read_release_tokens(paths)
+    if not tokens:
+        return pids
+    released = {pid for pid in pids if environment_value(pid, RELEASE_TOKEN_ENV) in tokens}
+    return [pid for pid in pids if pid not in released and not is_zombie_child_of(pid, released)]
+
+
+def _signal_owned_tree(signum: int, paths: ExecutionPaths) -> set[int]:
+    pids = set(_owned_pids(paths))
     _signal_processes(pids, signum)
     return pids
 
 
 def _reap_adopted(child: subprocess.Popen[Any]) -> None:
+    """Reap every exited adopted orphan, never the uncollected direct child.
+
+    While ``Popen`` has not collected the direct child, peek with ``WNOWAIT``
+    and stop when the peek reports the direct child: ``Popen`` must collect
+    it to keep its exit status. Polling, not a ``SIGCHLD`` handler, avoids
+    racing ``Popen``'s own wait.
+    """
     child.poll()
-    if child.returncode is None:
-        return
-    reaped_pid = 1
-    while reaped_pid > 0:
+    while (orphan_pid := _exited_orphan_pid(child)) is not None:
         try:
-            reaped_pid, _status = os.waitpid(-1, os.WNOHANG)
+            reaped_pid, _status = os.waitpid(orphan_pid, os.WNOHANG)
         except ChildProcessError:
             return
+        if reaped_pid == 0:
+            return
+
+
+def _exited_orphan_pid(child: subprocess.Popen[Any]) -> int | None:
+    """Return an exited child's PID unless it is the uncollected direct child."""
+    try:
+        exited = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return None
+    if exited is None:
+        return None
+    if child.returncode is None and exited.si_pid == child.pid:
+        return None
+    return exited.si_pid
 
 
 def _wait_for_tree_exit(
@@ -171,12 +170,12 @@ def _wait_for_tree_exit(
 ) -> tuple[bool, bool]:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        current = set(descendant_pids(os.getpid()))
+        current = set(_owned_pids(paths))
         targets = current if repeated_signal == signal.SIGKILL else current - signaled
         _signal_processes(targets, repeated_signal)
         signaled.update(current)
         _reap_adopted(child)
-        if not descendant_pids(os.getpid()):
+        if not _owned_pids(paths):
             return True, False
         cancel = read_json(paths.cancel)
         if watch_force and (
@@ -186,7 +185,7 @@ def _wait_for_tree_exit(
             return False, True
         time.sleep(_POLL_SECONDS)
     _reap_adopted(child)
-    return not descendant_pids(os.getpid()), False
+    return not _owned_pids(paths), False
 
 
 def _terminate_tree(
@@ -207,7 +206,7 @@ def _terminate_tree(
         ]
     )
     for signum, timeout_s in stages:
-        signaled = _signal_owned_tree(signum)
+        signaled = _signal_owned_tree(signum, paths)
         terminal, force_requested = _wait_for_tree_exit(
             child,
             timeout_s,
@@ -219,7 +218,7 @@ def _terminate_tree(
         if terminal:
             return True
         if force_requested:
-            signaled = _signal_owned_tree(signal.SIGKILL)
+            signaled = _signal_owned_tree(signal.SIGKILL, paths)
             terminal, _unused = _wait_for_tree_exit(
                 child,
                 _FORCE_REAP_SECONDS,
@@ -265,11 +264,7 @@ def _cancellation_request(paths: ExecutionPaths) -> tuple[str, bool, int] | None
         signum = require_int(cancel.get("signum"), field="cancellation signum")
     except BoundaryError:
         signum = signal.SIGINT
-    return (
-        reason,
-        cancel.get("force") is True or force,
-        signum if signum > 0 else signal.SIGINT,
-    )
+    return (reason, cancel.get("force") is True or force, signum if signum > 0 else signal.SIGINT)
 
 
 def _wait_until_stop(
@@ -294,14 +289,13 @@ def _wait_until_stop(
             last_change = time.monotonic()
         if time.monotonic() - last_change >= attachment_timeout_s:
             return "attachment_expired", False, signal.SIGINT
+        _reap_adopted(child)
         time.sleep(_POLL_SECONDS)
     return "exited", False, signal.SIGTERM
 
 
 def _finish_prestart_cancellation(
-    paths: ExecutionPaths,
-    supervisor: ProcessIdentity | None,
-    cancellation: tuple[str, bool, int],
+    paths: ExecutionPaths, supervisor: ProcessIdentity | None, cancellation: tuple[str, bool, int]
 ) -> int:
     reason, _force, signum = cancellation
     exit_code = 128 + signum
@@ -359,11 +353,7 @@ def _finish_owned_tree(
         atomic_write_json(paths.record, cancelling)
     root_returncode = child.returncode
     tree_terminal = _terminate_tree(
-        child,
-        paths,
-        grace_seconds=grace_seconds,
-        initial_signal=requested_signal,
-        force=force,
+        child, paths, grace_seconds=grace_seconds, initial_signal=requested_signal, force=force
     )
     child.poll()
     root_returncode = child.returncode if root_returncode is None else root_returncode
@@ -405,7 +395,7 @@ def supervise(
     supervisor = capture_process_identity(os.getpid())
     starting = _execution_record(state="starting", supervisor=supervisor, leader=None)
     atomic_write_json(paths.record, starting)
-    with _ExecutionHeartbeat():
+    with reaper_heartbeat(_EXECUTION_HEARTBEAT_SECONDS):
         if read_attachment_heartbeat(paths) is None:
             failed = _execution_record(
                 state="unrecoverable",
@@ -430,14 +420,7 @@ def supervise(
             running = _execution_record(state="running", supervisor=supervisor, leader=leader)
             atomic_write_json(paths.record, running)
             stop = _wait_until_stop(child, paths, attachment_timeout_s, pending)
-        return _finish_owned_tree(
-            child,
-            paths,
-            supervisor,
-            leader,
-            stop,
-            grace_seconds,
-        )
+        return _finish_owned_tree(child, paths, supervisor, leader, stop, grace_seconds)
 
 
 @contextlib.contextmanager

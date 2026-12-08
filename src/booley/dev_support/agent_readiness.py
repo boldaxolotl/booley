@@ -21,10 +21,11 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from booley.core.host_probes import ProbeState, probe_docker
 from booley.dev_support.test_profiles import BWAVE_BUILD, native_test_problem
+from booley.runtime.platform_paths import run_captured_bounded
 
 SCHEMA_VERSION = 1
 # The runners whose exact versions the shared tools environment must hold. Only
@@ -176,12 +177,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         result = run_phase(args)
     except ReadinessUsageError as error:
-        check = Check(
-            "repository.source-marker",
-            Status.BLOCKED,
-            True,
-            str(error)[:240],
-        )
+        check = Check("repository.source-marker", Status.BLOCKED, True, str(error)[:240])
         result = Result(
             args.phase,
             Status.BLOCKED,
@@ -687,10 +683,7 @@ def validate_environment(
 
 def _docker_check(required: bool) -> Check:
     observation = probe_docker(
-        which=shutil.which,
-        run=subprocess.run,
-        probe_daemon=required,
-        cwd=Path.cwd(),
+        which=shutil.which, run=run_captured_bounded, probe_daemon=required, cwd=Path.cwd()
     )
     if observation.state is ProbeState.MISSING:
         return Check(
@@ -742,55 +735,52 @@ def _native_test_check(root: Path) -> Check:
     )
 
 
-def _verification_commands(
-    python: Path,
-    root: Path,
-    test_profile: str = "python",
-    native_ready: bool = True,
-) -> tuple[Command, ...]:
-    common = (str(python), "-m")
-    lint = (
+def _source_check_commands(python: Path, root: Path) -> tuple[Command, ...]:
+    return (
+        # The same launcher is CI's required "Check Markdown line length" step in docs-check.
         Command(
-            "ruff.agent-gate",
-            (*common, "ruff", "check", "src/", "tests/"),
+            "markdown.line-length",
+            (str(python), "-B", str(root / ".github/scripts/markdown_line_length.py")),
             str(root),
             "lint",
             "before-commit",
         ),
-        Command("ruff.ci-check", (*common, "ruff", "check", "."), str(root), "lint", "handoff"),
+        # CI's lint-job function length step, against the newest merge base.
         Command(
-            "ruff.ci-format",
-            (*common, "ruff", "format", "--check", "."),
-            str(root),
-            "format",
-            "handoff",
-        ),
-        # CI's "Pyright strict boundary checks" step runs bare `pyright`, which
-        # reads [tool.pyright] from this checkout's pyproject.toml. --pythonpath
-        # pins third-party import resolution to the shared environment instead
-        # of whatever `python` is first on PATH.
-        Command(
-            "pyright.ci-check",
-            (*common, "pyright", "--pythonpath", str(python)),
-            str(root),
-            "typecheck",
-            "handoff",
-        ),
-        # Fails in seconds when a packaged doc copy or the packaged CHANGELOG
-        # mirror is stale. The launcher imports this checkout's src/, which the
-        # shared environment never installs; -B keeps bytecode out of the checkout.
-        Command(
-            "packaged-copies.check",
-            (str(python), "-B", str(root / ".github/scripts/sync_packaged_copies.py"), "--check"),
+            "function-length.check",
+            (str(python), "-B", str(root / ".github/scripts/check_function_length.py")),
             str(root),
             "lint",
             "before-commit",
+        ),
+        # CI's test-ratio patch-count gate (coding principle 14), on committed HEAD.
+        Command(
+            "patch-count.check",
+            (
+                str(python),
+                "-B",
+                str(root / ".github/scripts/ci_patch_count.py"),
+                "--repo",
+                str(root),
+            ),
+            str(root),
+            "lint",
+            "handoff",
         ),
     )
-    if not native_ready:
-        return lint
+
+
+def _test_verification_commands(
+    common: tuple[str, ...], python: Path, root: Path, test_profile: str
+) -> tuple[Command, ...]:
     return (
-        *lint,
+        Command(
+            "architecture.dependency-contract",
+            (*common, "pytest", "tests/architecture/test_source_dependency_contract.py", "-q"),
+            str(root),
+            "test",
+            "handoff",
+        ),
         Command(
             "pytest.broad",
             (
@@ -828,6 +818,39 @@ def _verification_commands(
     )
 
 
+def _verification_commands(
+    python: Path, root: Path, test_profile: str = "python", native_ready: bool = True
+) -> tuple[Command, ...]:
+    common = (str(python), "-m")
+    lint = (
+        Command(
+            "ruff.ci-check", (*common, "ruff", "check", "."), str(root), "lint", "before-commit"
+        ),
+        Command(
+            "ruff.ci-format",
+            (*common, "ruff", "format", "--check", "."),
+            str(root),
+            "format",
+            "handoff",
+        ),
+        # CI's "Pyright strict boundary checks" step runs bare `pyright`, which
+        # reads [tool.pyright] from this checkout's pyproject.toml. --pythonpath
+        # pins third-party import resolution to the shared environment instead
+        # of whatever `python` is first on PATH.
+        Command(
+            "pyright.ci-check",
+            (*common, "pyright", "--pythonpath", str(python)),
+            str(root),
+            "typecheck",
+            "handoff",
+        ),
+        *_source_check_commands(python, root),
+    )
+    if not native_ready:
+        return lint
+    return (*lint, *_test_verification_commands(common, python, root, test_profile))
+
+
 # Local full-suite trials on a 24-CPU host: serial 18m25s, four workers 5m55s,
 # eight workers 4m15s. CI keeps its own four-worker setting for its smaller
 # runners; this cap only bounds local hosts with more CPUs.
@@ -845,12 +868,7 @@ def _broad_pytest_options(root: Path) -> tuple[str, ...]:
     can fill. Windows keeps pytest's default, which ``tests/conftest.py``
     already keeps on the checkout's drive for FuseSoC.
     """
-    options = (
-        "-n",
-        "auto",
-        f"--maxprocesses={_BROAD_PYTEST_MAX_WORKERS}",
-        "--dist=loadscope",
-    )
+    options = ("-n", "auto", f"--maxprocesses={_BROAD_PYTEST_MAX_WORKERS}", "--dist=loadscope")
     if sys.platform == "win32":
         return options
     return (*options, f"--basetemp={pytest_basetemp(root)}")
@@ -930,5 +948,7 @@ def _run_process(
         return None
 
 
-def _successful(result: subprocess.CompletedProcess[str] | None) -> bool:
+def _successful(
+    result: subprocess.CompletedProcess[str] | None,
+) -> TypeGuard[subprocess.CompletedProcess[str]]:
     return result is not None and result.returncode == 0

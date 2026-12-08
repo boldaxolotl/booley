@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Booley Dashboard</title>
+<link rel="stylesheet" href="/assets/dashboard.css">
+<script src="/assets/dashboard.js" defer></script>
+<script src="/assets/run.js" defer></script>
+</head>
+<body>
+<header id="topbar" class="topbar">
+<div class="topbar-inner">
+<div class="topbar-row">
+<div id="worktree-header" class="wt-identity"><span class="brand">Booley Dashboard</span></div>
+<div class="topbar-actions">
+<a id="worktree-switch" class="btn wt-switch" href="/" title="Switch worktree" hidden>Worktrees</a>
+<button id="run-button" class="primary" type="button"
+  aria-expanded="false" aria-controls="run">Run</button>
+</div>
+</div>
+<div id="worktree-status" class="topbar-status" hidden></div>
+<div id="worktree-stats" class="topbar-stats" hidden></div>
+</div>
+</header>
+<section id="run" class="run-form" hidden aria-label="Run a Booley Flow or Specialist">
+<label class="run-entry-label">Run <select id="run-entry"></select></label>
+<p id="run-problem" class="error" hidden></p>
+<button id="run-reread" type="button" hidden>Read the Targets again</button>
+<div id="run-fields"></div>
+<ul id="run-review" class="run-review" hidden aria-label="Review"></ul>
+<div class="run-command"><code id="run-command"></code>
+<button id="run-copy" type="button" disabled>Copy</button></div>
+<p id="run-error" class="error" hidden></p>
+<div class="run-actions"><button id="run-check" type="button" disabled>Review</button>
+<button id="run-submit" class="primary" type="button" disabled>Submit</button>
+<button id="run-cancel" type="button">Cancel</button></div>
+</section>
+<main>
+<div id="live"><p>Loading</p></div>
+<details id="results-section" hidden>
+<summary id="results-summary" class="results-summary"></summary>
+<div id="results-toolbar" class="results-toolbar" role="search" aria-label="Filter finished Jobs">
+<div class="results-search-row">
+<input id="results-search" type="text" placeholder="Search handle, flow, target, owner, headline…" aria-label="Search finished Jobs">
+<span id="results-match-count" class="muted results-match-count" hidden></span>
+<button id="results-clear" type="button" hidden>Clear filters</button>
+</div>
+<div class="results-filters">
+<label class="filter-field"><span class="filter-label">Status</span><select id="results-filter-status">
+<option value="">All</option>
+<option value="passed">Passed</option>
+<option value="failed">Failed</option>
+</select></label>
+<label class="filter-field"><span class="filter-label">Flow / Specialist</span><select id="results-filter-flow">
+<option value="">All</option>
+</select></label>
+<label class="filter-field"><span class="filter-label">Owner</span><select id="results-filter-owner">
+<option value="">All</option>
+</select></label>
+</div>
+</div>
+<div id="results-list"></div>
+<div id="results-footer" class="results-footer" hidden></div>
+</details>
+</main>
+</body>
+</html>

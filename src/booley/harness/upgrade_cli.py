@@ -8,8 +8,9 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core.booley_dir import BooleyPaths
 from booley.harness import upgrade_review
-from booley.runtime.booley_dir import resolve_common_booley_dir
+from booley.runtime.sandbox_apply import in_sandbox_steps
 
 
 @dataclass(frozen=True)
@@ -24,18 +25,13 @@ class StatusPresentation:
 def add_subparser(subparsers: argparse._SubParsersAction) -> None:
     """Register ``booley upgrade`` and its status/acknowledge commands."""
     parser = subparsers.add_parser(
-        "upgrade",
-        help="Inspect or acknowledge version-upgrade review state",
+        "upgrade", help="Inspect or acknowledge version-upgrade review state"
     )
-    commands = parser.add_subparsers(
-        dest="upgrade_command",
-        metavar="{status,acknowledge}",
-    )
+    commands = parser.add_subparsers(dest="upgrade_command", metavar="{status,acknowledge}")
     status = commands.add_parser("status", help="Report pending version review state")
     status.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     acknowledge = commands.add_parser(
-        "acknowledge",
-        help="Acknowledge the exact reviewed target after successful verification",
+        "acknowledge", help="Acknowledge the exact reviewed target after successful verification"
     )
     acknowledge.add_argument("--expected-target", required=True)
     acknowledge.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
@@ -58,7 +54,7 @@ def status_presentation(status: upgrade_review.ReviewStatus) -> StatusPresentati
         return StatusPresentation(
             f"This Sandbox has Booley {status.running_version}, behind review target {target}",
             "upgrade.runtime-stale",
-            "invoke /booley-heal",
+            f"recreate the Sandbox first ({in_sandbox_steps()}), then invoke /booley-heal",
         )
     check_id = {
         upgrade_review.ReviewCondition.CORRUPT: "upgrade.review-state-corrupt",
@@ -77,13 +73,13 @@ def render_status(status: upgrade_review.ReviewStatus) -> str:
     presentation = status_presentation(status)
     if presentation.action is None:
         return f"{presentation.summary}."
-    return f"{presentation.summary}. {presentation.action.capitalize()}."
+    return f"{presentation.summary}. {presentation.action[:1].upper() + presentation.action[1:]}."
 
 
 def run(args: argparse.Namespace, project_root: Path) -> int:
     """Execute one upgrade review subcommand."""
     # The review is Common Booley State: one record per Project, whichever checkout runs this.
-    booley_dir = resolve_common_booley_dir(project_root)
+    booley_dir = BooleyPaths.from_ambient(project_root).common_dir
     command = getattr(args, "upgrade_command", None) or "status"
     is_status = command == "status"
     if is_status:

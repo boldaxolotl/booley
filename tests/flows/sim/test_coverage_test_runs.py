@@ -1,4 +1,4 @@
-"""A coverage campaign collects several Test Runs of one Test (ADR 0072).
+"""A Coverage Record collects several Test Runs of one Test (ADR 0072).
 
 Two Test Variants of one Test, a pinned seed and ``test@xN`` are each one
 simulator process in the one ``coverage_aggregate`` work item; the merged
@@ -9,30 +9,31 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from booley.criteria.state import DevelopmentState
-from booley.flows.sim.coverage_campaign_store import load_coverage_campaign
 from booley.flows.sim.coverage_invocation import (
     CoverageInvocationRequest,
     prepare_coverage_invocation,
 )
 from booley.flows.sim.coverage_json import coverage_mapping_document
+from booley.flows.sim.coverage_record_store import load_coverage_record
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import (
     SelectedCoverageRun,
+    SimulationBuildResult,
     SimulationRunResult,
 )
 from booley.flows.target_test_plan import MAX_TEST_RUNS_PER_REQUEST
 from booley.flows.target_test_plan_loading import load_target_test_plan
 from booley.flows.test_runs import TestRun, build_test_run, test_run_document
 from tests.flows.sim.test_coverage_flow import (
-    _AcceptanceAdapter,
-    _prepare_atomic_coverage_state,
+    _coverage,
+    _pin_revision,
+    _prepare_sim_custom_project,
     _SplitMetricsExecution,
 )
 from tests.flows.sim.test_coverage_invocation import project
@@ -116,8 +117,8 @@ def test_two_variants_and_a_seed_count_are_one_process_each(tmp_path, monkeypatc
     ]
     assert all(_WINDOWS_SAFE_NAME.match(request.raw_path.name) for request in execution.runs)
 
-    document = json.loads(outcome.campaign_path.read_text())
-    assert document["$schema"] == "booley.coverage-campaign/v5"
+    document = json.loads(outcome.coverage_record_path.read_text())
+    assert document["$schema"] == "booley.coverage-record/v1"
     assert document["tests"]["selected"] == ["reset", "wrap"]
     assert [(run["test"], run["test_run"]) for run in document["tests"]["runs"]] == [
         ("reset", "reset+soak@1"),
@@ -130,8 +131,8 @@ def test_two_variants_and_a_seed_count_are_one_process_each(tmp_path, monkeypatc
         run.fingerprint for run in plan.test_runs
     ]
     # The merged result is the union: every run contributes its own hits.
-    campaign = load_coverage_campaign(outcome.campaign_path).campaign
-    assert dict(campaign.points[0].hits_by_run) == {
+    coverage_record = load_coverage_record(outcome.coverage_record_path).coverage_record
+    assert dict(coverage_record.points[0].hits_by_run) == {
         f"run:{index:03d}:{name}": 2 for index, name in enumerate(names, start=1)
     }
     rows = coverage_mapping_document(outcome.detail)["tests"]
@@ -144,7 +145,7 @@ def test_two_variants_and_a_seed_count_are_one_process_each(tmp_path, monkeypatc
     ]
 
 
-def test_one_failing_run_fails_the_coverage_campaign(tmp_path, monkeypatch):
+def test_one_failing_run_fails_the_coverage_simulation_record(tmp_path, monkeypatch):
     context = _project(tmp_path, monkeypatch)
     plan = _target_plan(tmp_path, context, _runs(tmp_path, "reset", "reset+soak", "wrap"))
 
@@ -159,19 +160,6 @@ def test_one_failing_run_fails_the_coverage_campaign(tmp_path, monkeypatch):
         ("reset+soak@1", False),
         ("wrap@1", True),
     ]
-
-
-def test_a_run_name_outside_the_safe_set_becomes_a_digest_not_a_lossy_name(tmp_path):
-    from booley.flows.sim.verilator_coverage import _run_id, _run_stem
-
-    plain = SelectedCoverageRun("smoke test")
-    other = SelectedCoverageRun("smoke_test")
-
-    assert _run_stem(1, plain).startswith("001-~sha256-")
-    assert _run_stem(1, plain) != _run_stem(1, other) == "001-smoke_test"
-    seeded = SelectedCoverageRun("stress", build_test_run("stress", variant="soak", seed=42))
-    assert _run_stem(7, seeded) == "007-stress+soak@42"
-    assert _run_id(7, seeded) == "run:007:stress+soak@42"
 
 
 def test_a_selected_run_must_be_a_run_of_its_test():
@@ -189,30 +177,29 @@ def test_preflight_refuses_runs_of_an_unregistered_test(tmp_path, monkeypatch):
 
     assert prepared.plan is None
     assert [finding.code for finding in prepared.findings] == ["COV_SUITE_INVALID"]
+    assert prepared.findings[0].message.endswith("does not register for the Target: ghost")
 
 
-def _flow_result(tmp_path: Path, execution: NativeExecution, *tests: str):
-    return SimulateFlow(
-        coverage_execution=lambda _handle, _options, _commands, _access: execution
-    ).execute(
-        SimRequest(
-            target="sim_0",
-            work_dir=tmp_path,
-            coverage=True,
-            report_dir=tmp_path / "reports",
-            test=tests or None,
-        )
+def test_preflight_names_the_tests_when_the_registry_is_emptied(tmp_path, monkeypatch):
+    context = replace(_project(tmp_path, monkeypatch), test_names={})
+    runs = _runs(tmp_path, "reset")
+
+    prepared = prepare_coverage_invocation(
+        CoverageInvocationRequest(("sim_0",), test_runs={"sim_0": runs}), context
     )
+
+    assert prepared.plan is None
+    assert prepared.findings[0].message.endswith("does not register for the Target: reset")
 
 
 def test_flow_records_every_test_run_in_one_coverage_aggregate(tmp_path, monkeypatch):
     _project(tmp_path, monkeypatch)
     execution = NativeExecution()
 
-    result = _flow_result(tmp_path, execution, "reset+short", "reset+soak", "wrap@x3")
+    result = _coverage(tmp_path, execution, test=("reset+short", "reset+soak", "wrap@x3"))
 
     assert result.exit_code == 0, result.outcome
-    manifest = json.loads(next((tmp_path / "reports").rglob("campaign/manifest.json")).read_text())
+    manifest = json.loads(next((tmp_path / "reports").rglob("record/manifest.json")).read_text())
     (item,) = manifest["work_items"]
     assert item["kind"] == "coverage_aggregate"
     assert item["selection"]["names"] == ["reset", "wrap"]
@@ -222,60 +209,38 @@ def test_flow_records_every_test_run_in_one_coverage_aggregate(tmp_path, monkeyp
     assert all(name.startswith("wrap@") for name in recorded[2:])
     # Each simulator process is one recorded Test Run, in the recorded order.
     assert [request.test.run_name for request in execution.runs] == recorded
-    campaign = result.outcome.detail["campaigns"]["sim_0"]
+    simulation_record = result.outcome.detail["records"]["sim_0"]
     stored = json.loads(next((tmp_path / "reports").rglob("work-items/*/result.json")).read_text())
     assert [row["test_run"] for row in stored["observations"]] == recorded
-    assert [row["name"] for row in campaign["test_runs"]] == recorded
-    assert [(row["variant"], row["grade"]) for row in campaign["test_runs"][:2]] == [
+    assert [row["name"] for row in simulation_record["test_runs"]] == recorded
+    assert [(row["variant"], row["grade"]) for row in simulation_record["test_runs"][:2]] == [
         ("short", "pass"),
         ("soak", "pass"),
     ]
     for name in recorded:
         assert name in result.outcome.report_text
     nested = json.loads(
-        next((tmp_path / "reports").rglob("coverage-campaign/coverage.json")).read_text()
+        next((tmp_path / "reports").rglob("coverage-record/coverage.json")).read_text()
     )
     assert [run["test_run"] for run in nested["tests"]["runs"]] == recorded
 
 
-def _ticket_coverage_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *tests: str):
-    """Run Ticket-backed coverage of ``sim_custom`` (one Test, ``gap``) with *tests*."""
-    state_path, initial_state = _prepare_atomic_coverage_state(tmp_path, monkeypatch)
-    adapter = _AcceptanceAdapter(
-        log_dir=tmp_path / "logs",
-        identity={"generation": "d" * 32, "authored_sha256": "e" * 64},
-    )
-    result = SimulateFlow(
-        coverage_execution=lambda _handle, _options, _commands, _access: _SplitMetricsExecution()
-    ).execute(
-        SimRequest(
-            target="sim_custom",
-            work_dir=tmp_path,
-            coverage=True,
-            report_dir=tmp_path / "reports",
-            test=tests or None,
-        ),
-        adapter=adapter,
-    )
-    return result, state_path, initial_state
-
-
 @pytest.mark.parametrize("tests", [(), ("gap",), ("gap@1",)])
-def test_default_coverage_runs_keep_recording_goal_evidence(tmp_path, monkeypatch, tests):
-    result, state_path, initial_state = _ticket_coverage_result(tmp_path, monkeypatch, *tests)
+def test_default_coverage_runs_keep_recording_evidence(tmp_path, monkeypatch, tests):
+    _prepare_sim_custom_project(tmp_path, monkeypatch)
+    result = _coverage(tmp_path, _SplitMetricsExecution(), target="sim_custom", test=tests or None)
 
-    assert "diagnostic_test_runs" not in result.outcome.detail  # outside Goal Mode
-    assert state_path.read_bytes() != initial_state
-    assert len(DevelopmentState.load(state_path).acceptance_transactions) == 1
+    assert "diagnostic_test_runs" not in result.outcome.detail
+    assert list((tmp_path / "reports").rglob("simulation.json"))
 
 
 def test_flow_fails_when_one_of_several_runs_of_a_test_fails(tmp_path, monkeypatch):
     _project(tmp_path, monkeypatch)
 
-    result = _flow_result(tmp_path, _FailingRun("reset+soak@1"), "reset", "reset+soak")
+    result = _coverage(tmp_path, _FailingRun("reset+soak@1"), test=("reset", "reset+soak"))
 
     assert result.exit_code == 1, result.outcome
-    rows = result.outcome.detail["campaigns"]["sim_0"]["test_runs"]
+    rows = result.outcome.detail["records"]["sim_0"]["test_runs"]
     assert [(row["name"], row["grade"]) for row in rows] == [
         ("reset+short@1", "pass"),
         ("reset+soak@1", "fail"),
@@ -287,7 +252,7 @@ def test_coverage_refuses_more_test_runs_than_one_request_allows(tmp_path, monke
     _project(tmp_path, monkeypatch)
     execution = NativeExecution()
 
-    result = _flow_result(tmp_path, execution, "wrap@x1000", "reset")
+    result = _coverage(tmp_path, execution, test=("wrap@x1000", "reset"))
 
     assert result.exit_code != 0
     assert f"more than {MAX_TEST_RUNS_PER_REQUEST} Test Runs" in result.outcome.report_text
@@ -308,71 +273,78 @@ class _InterruptedAfterFirstRun(NativeExecution):
 
 def _resumable_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The multi-Variant Project at one fixed revision, as resume requires."""
-    revision = "c" * 40
-    monkeypatch.setattr("booley.flows.sim.flow.git_full_sha", lambda *_args: revision)
-    monkeypatch.setattr("booley.flows.sim.campaign.resume.git_full_sha", lambda *_args: revision)
+    _pin_revision(monkeypatch, "c" * 40)
     _project(tmp_path, monkeypatch)
 
 
 def _recorded_runs(manifest: Path) -> list[dict]:
-    (item,) = json.loads(manifest.read_bytes())["work_items"]
-    return item["test_runs"]
+    items = json.loads(manifest.read_bytes())["work_items"]
+    return [run for item in items for run in item["test_runs"]]
 
 
 def _forbid_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A resumed campaign must never resolve or draw Test Runs again."""
+    """A resumed record must never resolve or draw Test Runs again."""
 
     def refuse(*_args, **_kwargs):
-        raise AssertionError("a resumed campaign resolved its Test Runs again")
+        raise AssertionError("a resumed record resolved its Test Runs again")
 
+    # A deterministic re-resolution gives the same Test Runs; only this patch shows resume never resolves again.
     monkeypatch.setattr(SimulateFlow, "_resolve_test_runs", refuse)
     monkeypatch.setattr("booley.flows.test_runs.secrets.SystemRandom", refuse)
 
 
-def test_interrupted_multi_run_collection_names_its_frozen_test_runs_for_the_new_run(
-    tmp_path, monkeypatch
+@pytest.mark.parametrize("flagged", [False, True], ids=["aggregate", "per-test-run"])
+@pytest.mark.parametrize("interruption", ["collection", "publication"])
+def test_interrupted_multi_run_coverage_names_its_frozen_test_runs_for_the_new_run(
+    tmp_path, monkeypatch, feature_flags, interruption, flagged
 ):
-    """A collection cut after its first run is not resumed; its seeds are not lost.
+    """An interrupted coverage run is not resumed; its seeds are not lost.
 
-    Resuming an unfinished coverage collection is refused by design (it would
-    re-run every Test Run). The refusal's command names the frozen Test Runs,
-    so the new run repeats the drawn seeds instead of drawing three others.
+    The refusal's command names the frozen Test Runs, so the new run repeats
+    the drawn seeds instead of drawing three others.
     """
     _resumable_project(tmp_path, monkeypatch)
+    if flagged:
+        feature_flags.enable(tmp_path / ".booley", "coverage-resume")
     reports = tmp_path / "reports"
-    execution = _InterruptedAfterFirstRun()
-    with pytest.raises(KeyboardInterrupt):
-        SimulateFlow(coverage_execution=lambda *_args: execution).execute(
-            SimRequest(
-                target="sim_0",
-                work_dir=tmp_path,
-                coverage=True,
-                report_dir=reports,
-                test=_MULTI_RUN,
-            )
-        )
-    assert len(execution.runs) == 1
-    manifest = reports / "sim/1/targets/sim_0/campaign/manifest.json"
+
+    def crash(boundary):
+        if boundary == "before:summary_replace":
+            raise OSError("injected crash before:summary_replace")
+
+    if interruption == "collection":
+        execution = _InterruptedAfterFirstRun()
+        with pytest.raises(KeyboardInterrupt):
+            _coverage(tmp_path, execution, test=_MULTI_RUN)
+        assert len(execution.runs) == 1
+    else:
+        execution = NativeExecution()
+        crashed = _coverage(tmp_path, execution, checkpoint=crash, test=_MULTI_RUN)
+        assert crashed.exit_code == 2 and len(execution.runs) == 5
+    manifest = reports / "sim/1/targets/sim_0/record/manifest.json"
+    sim_json = reports / "sim/1/targets/sim_0/simulation.json"
     frozen = manifest.read_bytes()
     names = [run["name"] for run in _recorded_runs(manifest)]
+    kinds = {item["kind"] for item in json.loads(frozen)["work_items"]}
+    assert kinds == (
+        {"coverage_test_run", "coverage_merge"} if flagged else {"coverage_aggregate"}
+    )
     assert names[:2] == ["reset+short@1", "reset+soak@1"] and len(set(names)) == 5
     _forbid_resolution(monkeypatch)
 
-    resumed = SimulateFlow(coverage_execution=lambda *_args: NativeExecution()).execute(
-        SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
-    )
+    refused = _coverage(tmp_path, resume_from=sim_json)
 
-    assert resumed.exit_code == 2, resumed.outcome.report_text
+    assert refused.exit_code == 2, refused.outcome.report_text
     assert manifest.read_bytes() == frozen
     command = next(
         line.strip()
-        for line in resumed.outcome.report_text.splitlines()
+        for line in refused.outcome.report_text.splitlines()
         if line.strip().startswith("booley flow sim")
     )
     assert command == (
         "booley flow sim --target sim_0 "
         + " ".join(f"--test={name}" for name in names)
-        + " --coverage"
+        + f" --coverage --report-dir {shlex.quote(str(reports))}"
     )
     # The named command resolves to exactly the frozen Test Runs: nothing is drawn.
     replayed = load_target_test_plan(
@@ -383,49 +355,83 @@ def test_interrupted_multi_run_collection_names_its_frozen_test_runs_for_the_new
     )
 
 
-def test_resumed_multi_run_coverage_replays_the_frozen_test_runs_byte_identically(
-    tmp_path, monkeypatch
+class _SecondRunCase(NativeExecution):
+    """The build, or the second Test Run, behaves as *case* says; everything else passes."""
+
+    def __init__(self, case: str) -> None:
+        super().__init__(missing=case == "missing-native", cycles=7)
+        self.case = case
+
+    def build(self, request):
+        if self.case == "build-failure":
+            return SimulationBuildResult(False, "rtl/counter.sv:1: syntax error")
+        return super().build(request)
+
+    def run(self, request):
+        result = super().run(request)
+        if len(self.runs) != 2:
+            return result
+        if self.case == "failing-run":
+            return SimulationRunResult("fail", "scoreboard mismatch", cycles=3)
+        if self.case == "missing-input":
+            return SimulationRunResult(
+                "fail",
+                "Cannot open memory.hex",
+                termination="fatal_init",
+                failure_kind="missing_input",
+            )
+        if self.case == "infrastructure-abort":
+            return SimulationRunResult("inconclusive", "simulator lost", infrastructure_error=True)
+        return result
+
+
+def _published(root: Path, result, execution: NativeExecution) -> dict[str, object]:
+    """What a coverage run publishes, without its record and attempt identities."""
+    nested = next((root / "reports").rglob("coverage-record/coverage.json"))
+    record = load_coverage_record(nested).coverage_record
+    target = result.outcome.detail["targets"]["sim_0"]
+    facts = ("passed", "simulation", "collection", "evaluation", "coverage_metrics", "tests")
+    return {
+        "exit_code": result.exit_code,
+        "processes": [request.test.run_name for request in execution.runs],
+        "runs": record.runs,
+        "points": record.points,
+        "collection": record.collection,
+        "evaluation": record.evaluation,
+        "target": {key: target.get(key) for key in facts},
+        # A failed Target's rows are in its error detail, a recorded one's in its record.
+        "rows": [
+            (row["name"], row["grade"])
+            for row in result.outcome.detail["records"].get("sim_0", target)["test_runs"]
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "pass",
+        "failing-run",
+        "missing-input",
+        "infrastructure-abort",
+        "build-failure",
+        "missing-native",
+    ],
+)
+def test_flagged_coverage_publishes_what_the_aggregate_publishes(
+    tmp_path, monkeypatch, feature_flags, case
 ):
-    """A collected campaign cut during publication resumes from its own manifest."""
-    _resumable_project(tmp_path, monkeypatch)
-    reports = tmp_path / "reports"
-    execution = NativeExecution()
-    armed = [True]
-
-    def crash(boundary):
-        if armed[0] and boundary == "before:summary_replace":
-            armed[0] = False
-            raise OSError("injected crash before:summary_replace")
-
-    interrupted = SimulateFlow(
-        coverage_execution=lambda *_args: execution, campaign_publication_checkpoint=crash
-    ).execute(
-        SimRequest(
-            target="sim_0", work_dir=tmp_path, coverage=True, report_dir=reports, test=_MULTI_RUN
-        )
-    )
-    assert interrupted.exit_code == 2
-    manifest = reports / "sim/1/targets/sim_0/campaign/manifest.json"
-    frozen = manifest.read_bytes()
-    recorded = _recorded_runs(manifest)
-    names = [run["name"] for run in recorded]
-    launched = [request.test.run_name for request in execution.runs]
-    assert launched == names and len(names) == 5
-    _forbid_resolution(monkeypatch)
-
-    resumed = SimulateFlow(coverage_execution=lambda *_args: execution).execute(
-        SimRequest(resume_from=manifest, work_dir=tmp_path, report_dir=reports)
-    )
-
-    assert resumed.exit_code == 0, resumed.outcome.report_text
-    assert manifest.read_bytes() == frozen
-    # Nothing ran again, and every published record names the frozen Test Runs.
-    assert [request.test.run_name for request in execution.runs] == launched
-    rows = resumed.outcome.detail["campaigns"]["sim_0"]["test_runs"]
-    assert [{key: row[key] for key in recorded[0]} for row in rows] == recorded
-    nested = json.loads(next(reports.rglob("coverage-campaign/coverage.json")).read_text())
-    assert [(run["test_run"], run["fingerprint"]) for run in nested["tests"]["runs"]] == [
-        (run["name"], run["fingerprint"]) for run in recorded
-    ]
-    projection = json.loads((reports / "sim/1/targets/sim_0/simulation.json").read_text())
-    assert [row["name"] for row in projection["test_runs"]] == names
+    published = {}
+    for flagged in (False, True):
+        root = tmp_path / ("flagged" if flagged else "aggregate")
+        root.mkdir()
+        _project(root, monkeypatch)
+        if flagged:
+            feature_flags.enable(root / ".booley", "coverage-resume")
+        execution = _SecondRunCase(case)
+        result = _coverage(root, execution, test=("reset+short", "reset+soak", "wrap@5"))
+        published[flagged] = _published(root, result, execution)
+        checkpoint = json.loads(next((root / "reports").rglob("simulation.json")).read_text())
+        kinds = [item["kind"] for item in checkpoint["checkpoint"]["work_items"]]
+    assert kinds == ["coverage_test_run"] * 3 + ["coverage_merge"]
+    assert published[True] == published[False]

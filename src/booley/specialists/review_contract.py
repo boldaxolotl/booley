@@ -3,13 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 
-_CPP_SUFFIXES = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"})
-_HDL_SUFFIXES = frozenset({".v", ".vh", ".sv", ".svh"})
-
-# Booley already treats ``fw/`` as the firmware directory (always an RTL prefix).
-FIRMWARE_DIR = "fw"
+_CPP_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx")
+_HDL_SUFFIXES = (".v", ".vh", ".sv", ".svh")
 
 
 class ReviewContractError(ValueError):
@@ -40,7 +37,7 @@ class ReviewScopeContract:
 
     @property
     def simulation_sources(self) -> tuple[str, ...]:
-        """Sorted scoped HDL, cocotb, and C/C++ files; Goal support files are omitted."""
+        """Sorted scoped HDL, cocotb, and C/C++ files; support files are omitted."""
         cpp = {
             path
             for path in self.support_files
@@ -68,6 +65,22 @@ def normalize_scope_path(path: str) -> str:
     return str(PurePosixPath(value))
 
 
+def reviewable(path: str, category: str) -> bool:
+    """Whether a ``--scope`` of *category* accepts the file kind of *path*."""
+    suffix = PurePosixPath(normalize_scope_path(path)).suffix.lower()
+    if suffix in _HDL_SUFFIXES:
+        return True
+    return category == "tb" and (suffix == ".py" or suffix in _CPP_SUFFIXES)
+
+
+def accepted_scope_kinds(category: str) -> str:
+    """Return the file kinds ``--scope`` accepts for *category*, for messages and help."""
+    hdl = ", ".join(_HDL_SUFFIXES)
+    if category != "tb":
+        return hdl
+    return f"{hdl}, .py and C/C++ ({', '.join(_CPP_SUFFIXES)})"
+
+
 def resolve_review_scope(
     scope: list[str], *, category: str, allow_support: bool = False
 ) -> ReviewScopeContract:
@@ -81,42 +94,21 @@ def resolve_review_scope(
     for raw_path in scope:
         path = normalize_scope_path(raw_path)
         suffix = PurePosixPath(path).suffix.lower()
-        if suffix == ".py" and category == "tb":
+        if not reviewable(path, category):
+            unsupported.append(path)
+        elif suffix == ".py":
             cocotb.add(path)
         elif suffix in _HDL_SUFFIXES:
             hdl.add(path)
-        elif category == "tb" and suffix in _CPP_SUFFIXES:
-            support.add(path)
         else:
-            unsupported.append(path)
+            support.add(path)
     if unsupported and not allow_support:
         raise ReviewContractError(
             f"Unsupported {category.upper()} source kind in --scope: "
             + ", ".join(sorted(unsupported))
-            + ". Interactive review accepts .v, .vh, .sv, .svh"
-            + (
-                ", .py and C/C++ (.c, .cc, .cpp, .cxx, .h, .hh, .hpp, .hxx) for category=tb"
-                if category == "tb"
-                else ""
-            )
-            + "; see CLI-REFERENCE.md (host doc, not shipped). Goal Mode also accepts explicitly scoped support files."
+            + f". Interactive review accepts {accepted_scope_kinds(category)} "
+            + f"for category={category}."
         )
     return ReviewScopeContract(
         frozenset(cocotb), frozenset(hdl), frozenset(support | set(unsupported))
     )
-
-
-def is_firmware_path(work_dir: Path | str, path: Path | str) -> bool:
-    """Whether *path* is firmware: a non-HDL file under the project's ``fw/`` directory.
-
-    HDL under ``fw/`` stays RTL so Specialist Source Isolation still hides it from
-    the testbench Reviewer. Absolute, ``./``, ``..`` and symlinked spellings
-    resolve to one project-relative path; outside-project paths are never firmware.
-    """
-    from booley.fusesoc.fusesoc_registry import canonical_project_path
-
-    relative = PurePosixPath(canonical_project_path(work_dir, path))
-    # Any HDL suffix keeps a file RTL, as Source Isolation's source detection does, so
-    # backups such as ``rom.sv.orig`` or ``rom.sv~`` never become firmware.
-    hdl_named = any(suffix.lower().rstrip("~") in _HDL_SUFFIXES for suffix in relative.suffixes)
-    return not relative.is_absolute() and relative.parts[:1] == (FIRMWARE_DIR,) and not hdl_named

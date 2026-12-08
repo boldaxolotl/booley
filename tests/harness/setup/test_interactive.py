@@ -1,152 +1,112 @@
-"""Tests for the Interactive Mode Project Initialization planning seam."""
+"""Tests for the Sandbox Project Initialization planning seam."""
 
 from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
+from booley.harness import session_refresh
 from booley.harness.setup import interactive
-from booley.runtime import session_issuance
+from booley.runtime.git import add_git_excludes
+from booley.runtime.session import session_issuance, session_runtime
+from tests.fake_docker_executable import install_fake_docker
+from tests.git_support import repository
 
 
-def _request(tmp_path: Path, builder: Mock) -> interactive.InteractiveInitRequest:
-    return interactive.InteractiveInitRequest(tmp_path, builder)
-
-
-def _prepared(tmp_path: Path) -> session_issuance.PreparedSessionSpec:
-    return session_issuance.PreparedSessionSpec(
+def _preview(issued: object | None = None, mismatch: str = "") -> session_issuance.IssuancePreview:
+    return session_issuance.IssuancePreview(
         {"image": "sha256:prepared", "runArgs": []},
         "prepared-digest",
-        session_issuance.SessionSpecInputs(tmp_path, (), (), None, None),
-        SimpleNamespace(),
+        SimpleNamespace(license_profile=None),
+        issued,
+        mismatch,
+        session_issuance.SandboxMounts("claude", (), (), ""),
     )
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A Git checkout on a host without Docker; Booley's exclude writer falls back to files."""
+    root = repository(tmp_path / "project")
+    (root / ".booley").mkdir()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.setenv("PATH", str(tmp_path / "no-tools"))
+    return root
 
 
 def test_inspect_returns_one_complete_pending_plan(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    builder = Mock()
-    prepared = _prepared(tmp_path)
-    monkeypatch.setattr(
-        interactive.session_issuance, "preview", lambda *_args, **_kwargs: prepared
-    )
-    monkeypatch.setattr(
-        interactive.session_issuance,
-        "inspect_prepared",
-        Mock(side_effect=session_issuance.RuntimeSpecError("spec drifted")),
-    )
-    monkeypatch.setattr(interactive, "git_excludes_pending", lambda *_args: True)
-    monkeypatch.setattr(interactive.shutil, "which", lambda _name: None)
+    add_git_excludes(project, (".claude",))  # init's own exclusions
+    preview = _preview(mismatch="spec drifted")
+    monkeypatch.setattr(session_issuance, "preview_issuance", lambda _request: preview)
+    # Stopped-Sandbox planning reads Docker state; `session_runtime`'s tests own it.
     runtime_plan = Mock(return_value=SimpleNamespace(pending=True))
     monkeypatch.setattr(
-        interactive.session_runtime,
-        "plan_stopped_headless_runtime_reconciliation",
-        runtime_plan,
+        session_runtime, "plan_stopped_headless_runtime_reconciliation", runtime_plan
     )
 
-    plan = interactive.inspect(_request(tmp_path, builder))
+    request = session_issuance.IssuanceRequest(project, None)
+    plan = interactive.inspect(request)
 
-    assert plan.prepared is prepared
+    assert plan.preview is preview
     assert plan.pending_details == (
         "Sandbox specification/issuance (spec drifted)",
-        "Git exclusions",
         "stopped Sandbox resources",
     )
-    runtime_plan.assert_called_once_with(tmp_path, prepared.prospective_issuance)
+    runtime_plan.assert_called_once_with(project, preview.prospective_issuance)
 
 
-def test_apply_persists_the_exact_prepared_plan_without_rebuilding(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("current", [False, True], ids=["missing", "current"])
+def test_apply_issues_only_a_missing_plan_and_excludes_the_history_policy_names(
+    project: Path, monkeypatch: pytest.MonkeyPatch, current: bool
 ) -> None:
-    builder = Mock()
-    prepared = _prepared(tmp_path)
-    request = _request(tmp_path, builder)
-    plan = interactive.InteractiveInitPlan(request, prepared, None, "missing")
+    from booley.runtime.session import license_relay
+
+    docker = install_fake_docker(project.parent / "docker-bin", monkeypatch, {}, images={})
+    orphan = license_relay.resources(project).private_network
+    docker.networks[orphan] = {}
     issuance = SimpleNamespace(license_profile=None)
-    persist = Mock(return_value=issuance)
-    monkeypatch.setattr(interactive.session_issuance, "issue_prepared", persist)
-    monkeypatch.setattr(interactive.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(
-        interactive.session_runtime,
-        "reconcile_stopped_headless_runtime",
-        lambda *_args: False,
-    )
-    monkeypatch.setattr(interactive, "add_git_excludes", lambda *_args: False)
+    preview = _preview(issuance if current else None)
+    persist = Mock(return_value=session_issuance.IssuedSandbox(issuance, preview.mounts))
+    monkeypatch.setattr(session_issuance, "issue", persist)
+    # Stopped-Sandbox removal drives Docker; `session_runtime`'s tests own it.
+    monkeypatch.setattr(session_runtime, "reconcile_stopped_headless_runtime", lambda *_a: False)
+    request = session_issuance.IssuanceRequest(project, None)
+    plan = interactive.InteractiveInitPlan(request, preview)
 
     changes = interactive.apply(plan)
 
-    persist.assert_called_once_with(tmp_path, prepared, force_dependencies=False)
-    builder.assert_not_called()
-    assert changes.issuance is issuance
-    assert changes.issued is True
-
-
-@pytest.mark.parametrize("stealth", [False, True])
-def test_inspect_and_apply_use_the_same_history_visibility_policy(tmp_path, monkeypatch, stealth):
-    prepared = _prepared(tmp_path)
-    issuance = SimpleNamespace(license_profile=None)
-    monkeypatch.setattr(interactive, "stealth_enabled", lambda _root: stealth)
-    monkeypatch.setattr(interactive.session_issuance, "preview", lambda *_a, **_kw: prepared)
-    monkeypatch.setattr(interactive, "_inspect_issuance", lambda *_a: (issuance, ""))
-    monkeypatch.setattr(interactive.shutil, "which", lambda _name: None)
-    monkeypatch.setattr(
-        interactive.session_runtime,
-        "plan_stopped_headless_runtime_reconciliation",
-        lambda *_a: SimpleNamespace(pending=False),
-    )
-    monkeypatch.setattr(
-        interactive.session_runtime,
-        "reconcile_stopped_headless_runtime",
-        lambda *_a: False,
-    )
-    inspect_exclusions = Mock(return_value=False)
-    apply_exclusions = Mock(return_value=False)
-    monkeypatch.setattr(interactive, "git_excludes_pending", inspect_exclusions)
-    monkeypatch.setattr(interactive, "add_git_excludes", apply_exclusions)
-    plan = interactive.inspect(_request(tmp_path, Mock()))
-    interactive.apply(plan)
-    expected = (".devcontainer", ".claude", ".booley") if stealth else (".devcontainer", ".claude")
-    inspect_exclusions.assert_called_once_with(tmp_path, expected)
-    apply_exclusions.assert_called_once_with(tmp_path, expected)
+    expected_issue = [] if current else [call(request, force=False)]
+    assert persist.call_args_list == expected_issue
+    assert (changes.issuance, changes.issued) == (issuance, not current)
+    assert changes.relay_removed
+    assert orphan not in docker.networks
+    excluded = (project / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    hidden = ["/.claude"]
+    assert [line for line in excluded.splitlines() if line.startswith("/")] == hidden
 
 
 def test_refresh_preview_does_not_plan_or_apply_stopped_runtime_cleanup(tmp_path, monkeypatch):
+    # private: `_RuntimeImages` is the refresh adapter `booley session refresh` builds inside a
+    # Docker image rebuild.
     from booley.harness.session_refresh import _RuntimeImages
-    from booley.runtime.session_refresh import RefreshImage
+    from booley.runtime.session.session_refresh import RefreshImage
 
-    forbidden = Mock(
-        side_effect=AssertionError("init cleanup must not run while refresh parks predecessor")
-    )
+    forbidden = Mock(side_effect=AssertionError("init cleanup must not run during refresh"))
     monkeypatch.setattr(interactive, "inspect", forbidden)
     monkeypatch.setattr(interactive, "apply", forbidden)
-    sources = Mock()
-    sources.runtime_image_id = "sha256:prepared"
     adapter = _RuntimeImages()
-    monkeypatch.setattr(adapter, "_current_sources", lambda *_args: sources)
-    preview = Mock(return_value=_prepared(tmp_path))
-    monkeypatch.setattr(session_issuance, "preview", preview)
-    adapter.prepare_spec(tmp_path, RefreshImage("booley-sandbox", "sha256:prepared"))
-    preview.assert_called_once_with(tmp_path, sources.build, expected_image_id="sha256:prepared")
-    forbidden.assert_not_called()
-
-
-def test_exclude_names_cover_relocated_booley_dir_in_stealth(tmp_path, monkeypatch):
-    from booley.runtime.booley_dir import reset_cache
-
-    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    (tmp_path / "tools/booley").mkdir(parents=True)
-    reset_cache()
-    monkeypatch.setattr(interactive, "stealth_enabled", lambda _root: True)
-
-    assert interactive.exclude_names(tmp_path) == (
-        ".devcontainer",
-        ".claude",
-        ".booley",
-        "tools/booley",
+    monkeypatch.setattr(  # boundary: host Nangate45 cache, not set up here
+        session_refresh.nangate_pdk, "ready_cache_root", lambda: None
     )
-    reset_cache()
+    preview = Mock(return_value=_preview())
+    monkeypatch.setattr(session_issuance, "preview_issuance", preview)
+    adapter.prepare_spec(tmp_path, RefreshImage("sha256:prepared", None, None, True))
+    preview.assert_called_once_with(
+        session_issuance.IssuanceRequest(tmp_path, "sha256:prepared", nangate_pdk_root=None)
+    )
+    forbidden.assert_not_called()

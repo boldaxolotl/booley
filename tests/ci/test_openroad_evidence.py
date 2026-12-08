@@ -12,19 +12,6 @@ from tests.subprocess_budget import run_bounded_child
 _ROOT = Path(__file__).parents[2]
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell runtime probe")
-@pytest.mark.parametrize("blocked_export", [False, True])
-def test_openroad_failure_exports_partial_logs_and_removes_scratch(
-    tmp_path: Path, blocked_export: bool
-) -> None:
-    result, evidence = _run_staged_probe(tmp_path, "gui", blocked_export)
-    assert result.returncode == 17, result.stdout + result.stderr
-    if blocked_export:
-        assert "Could not retain all OpenROAD runtime evidence" in result.stderr
-    else:
-        assert (evidence / "openroad-gui.log").read_text() == "probe failed with diagnostics\n"
-
-
 _FAKE_PYTHON = r"""#!/usr/bin/env bash
 work="$2"
 # The probe's closing report check takes only the work dir; the fake OpenROAD
@@ -32,9 +19,9 @@ work="$2"
 if (( $# == 2 )); then
   exit 0
 fi
-mkdir -p "$work/abc-control" "$work/collision-preserve" "$work/collision-attribute"
+mkdir -p "$work/abc-control" "$work/collision-preserve" "$work/collision-attribute" "$work/comb-loop"
 mkdir -p "$work/repair-off/reports" "$work/repair-on/reports"
-for path in synth.ys synth-undriven.ys abc-control/synth.ys collision-preserve/synth.ys collision-attribute/synth.ys run_openroad-repair-off.tcl run_openroad-repair-on.tcl repair-off/run_openroad.tcl repair-on/run_openroad.tcl; do
+for path in synth.ys synth-undriven.ys abc-control/synth.ys collision-preserve/synth.ys collision-attribute/synth.ys comb-loop/synth.ys run_openroad-repair-off.tcl run_openroad-repair-on.tcl repair-off/run_openroad.tcl repair-on/run_openroad.tcl; do
   echo generated > "$work/$path"
 done
 """
@@ -52,8 +39,13 @@ case "$work" in
     echo 'Assertion failed'
     exit 1
     ;;
+  */comb-loop)
+    printf 'Warning: found logic loop in module dut:\nFound and reported 1 problems.\n' > "$work/premap_check_dut.txt"
+    echo 'Found and reported 0 problems.' > "$work/check_dut.txt"
+    ;;
   *)
     echo healthy > "$work/log_abc_dut.txt"
+    echo 'Found and reported 0 problems.' > "$work/premap_check_dut.txt"
     if [[ "$PROBE_FAILURE" == synthesis ]]; then
       echo 'primary synthesis diagnostic' > "$work/check_dut.txt"
     elif [[ "$3" == *synth-undriven.ys ]]; then
@@ -127,44 +119,49 @@ def _run_staged_probe(
             "TMPDIR": str(scratch),
             "PROBE_FAILURE": failure,
         },
-        timeout=10,
         check=False,
     )
     assert not list(scratch.iterdir())
     return result, evidence
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell runtime probe")
-@pytest.mark.parametrize("failure,expected", [("synthesis", 1), ("placement", 19)])
-def test_openroad_later_failures_export_primary_diagnostics(
-    tmp_path: Path, failure: str, expected: int
-) -> None:
-    result, evidence = _run_staged_probe(tmp_path, failure, False)
-    assert result.returncode == expected, result.stdout + result.stderr
-    if failure == "synthesis":
-        assert (evidence / "check_dut.txt").read_text() == "primary synthesis diagnostic\n"
-    else:
-        assert (
-            evidence / "repair-off/reports/placement.txt"
-        ).read_text() == "placement diagnostic\n"
-        assert (evidence / "repair-off/openroad_dut.v").read_text() == "placed netlist\n"
+_EVIDENCE = {
+    "gui": {"openroad-gui.log": "probe failed with diagnostics\n"},
+    "synthesis": {"check_dut.txt": "primary synthesis diagnostic\n"},
+    "placement": {
+        "repair-off/reports/placement.txt": "placement diagnostic\n",
+        "repair-off/openroad_dut.v": "placed netlist\n",
+    },
+    # A successful probe: these files exist, whatever they hold.
+    "none": dict.fromkeys(
+        ("check_dut_driven.txt", "check_dut_undriven.txt", "premap_check_dut.txt")
+    )
+    | dict.fromkeys(("comb-loop/premap_check_dut.txt", "repair-on/reports/placement.txt")),
+}
+_UNRETAINED = "Could not retain all OpenROAD runtime evidence"
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX shell runtime probe")
-@pytest.mark.parametrize("blocked_export", [False, True])
-def test_successful_openroad_probe_requires_successful_export(
-    tmp_path: Path, blocked_export: bool
+@pytest.mark.parametrize(
+    ("failure", "blocked_export", "returncode", "message"),
+    [
+        ("gui", False, 17, ""),
+        ("gui", True, 17, _UNRETAINED),
+        ("synthesis", False, 1, ""),
+        ("placement", False, 19, ""),
+        ("none", False, 0, ""),
+        ("none", True, 1, ""),
+        ("missing-export", False, 1, _UNRETAINED),
+    ],
+)
+def test_openroad_probe_exit_and_evidence(
+    tmp_path: Path, failure: str, blocked_export: bool, returncode: int, message: str
 ) -> None:
-    result, evidence = _run_staged_probe(tmp_path, "none", blocked_export)
-    assert result.returncode == int(blocked_export), result.stdout + result.stderr
+    result, evidence = _run_staged_probe(tmp_path, failure, blocked_export)
+
+    assert result.returncode == returncode, result.stdout + result.stderr
+    assert message in result.stderr
     if not blocked_export:
-        assert (evidence / "check_dut_driven.txt").is_file()
-        assert (evidence / "check_dut_undriven.txt").is_file()
-        assert (evidence / "repair-on/reports/placement.txt").is_file()
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX shell runtime probe")
-def test_successful_openroad_probe_requires_all_export_groups(tmp_path: Path) -> None:
-    result, _ = _run_staged_probe(tmp_path, "missing-export", False)
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "Could not retain all OpenROAD runtime evidence" in result.stderr
+        for name, text in _EVIDENCE.get(failure, {}).items():
+            assert (evidence / name).is_file(), name
+            assert text is None or (evidence / name).read_text() == text, name

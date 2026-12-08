@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import os
 import threading
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, ClassVar
 
-from booley.core.booley_dir import own_booley_dir
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.target_inspection import (
     # Intentional private adapter seam: TargetCatalog is the only production
@@ -31,6 +30,7 @@ from booley.targets.domain import (
     TargetRef,
     TargetResolutionError,
     flow_can_drive,
+    immutable_mapping,
 )
 from booley.targets.selection import minimal_selector, resolve, split_selector, vlnv_matches
 
@@ -62,12 +62,10 @@ class _OperationalState:
 
 @dataclass(frozen=True)
 class TargetCompileSurface:
-    """A resolved Target's immutable authored and prepared compile paths."""
+    """A resolved Target's immutable authored compile paths."""
 
     project_root: Path
     authored_paths: tuple[Path, ...]
-    operational_paths: tuple[Path, ...]
-    optional_paths: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -149,11 +147,7 @@ class TargetCatalog:
             )
         frozen = tuple((name, tuple(refs)) for name, refs in sorted(declarations.items()))
         catalog = cls(
-            root,
-            snapshot_id,
-            frozen,
-            doctor_private,
-            _OperationalState(documents=documents),
+            root, snapshot_id, frozen, doctor_private, _OperationalState(documents=documents)
         )
         with cls._cache_lock:
             existing = cls._cache.get(cache_key)
@@ -219,10 +213,7 @@ class TargetCatalog:
         return self._handle(ref, declarations[ref.name])
 
     def select_many(
-        self,
-        target_arg: str | None,
-        *,
-        for_flow: str | None = None,
+        self, target_arg: str | None, *, for_flow: str | None = None
     ) -> tuple[TargetHandle, ...]:
         """Resolve a comma-separated endpoint Target argument."""
         tokens = [token.strip() for token in (target_arg or "").split(",") if token.strip()]
@@ -252,10 +243,7 @@ class TargetCatalog:
             self._state.inspector = _TargetSourceInspector(self.project_root)
         return self._state.inspector.inspect_catalog_handle(handle)
 
-    def core_closure(
-        self,
-        handles: Collection[TargetHandle],
-    ) -> frozenset[Path] | None:
+    def core_closure(self, handles: Collection[TargetHandle]) -> frozenset[Path] | None:
         """Return dependency cores reachable from selected handles."""
         self._require_fresh()
         if not handles:
@@ -265,12 +253,31 @@ class TargetCatalog:
         # Intentional private adapter seam: handles are authorized above and the
         # walker receives only this catalog's frozen declaration documents.
         closure = fusesoc_registry._selectable_core_closure_for_refs(  # pyright: ignore[reportPrivateUsage]
-            self.project_root,
-            handles,
-            documents=self._state.documents,
+            self.project_root, handles, documents=self._state.documents
         )
         self._require_fresh()
         return closure
+
+    def declared_flow_options(self, handle: TargetHandle) -> Mapping[str, object]:
+        """Return the Target's declared ``flow_options`` from the snapshot's parsed ``.core``."""
+        self._require_handle(handle)
+        document = self._state.documents.get(handle.core_file)
+        if document is None:
+            raise RuntimeError(
+                f"Target catalog snapshot omitted declaration document {handle.core_file}"
+            )
+        return immutable_mapping(fusesoc_registry.core_target_flow_options(document, handle.name))
+
+    def unprovided_dependencies(self, handle: TargetHandle) -> tuple[str, ...]:
+        """Return ``depend:`` entries in the handle's closure that no Project core provides."""
+        self._require_handle(handle)
+        self._require_fresh()
+        # Intentional private adapter seam, as in :meth:`core_closure`.
+        missing = fusesoc_registry._unprovided_dependencies(  # pyright: ignore[reportPrivateUsage]
+            self.project_root, (handle,), documents=self._state.documents
+        )
+        self._require_fresh()
+        return missing
 
     def compile_inputs(self, handle: TargetHandle) -> TargetCompileSurface:
         """Resolve one immutable Target-scoped compile-input set."""
@@ -278,9 +285,6 @@ class TargetCatalog:
         self._require_fresh()
         inspection = self.inspect(handle)
         closure = self.core_closure((handle,)) or frozenset()
-        inspector = self._state.inspector
-        assert inspector is not None, "inspection must prepare the shared library view"
-        operational = inspector.operational_cores(closure)
         selected = tuple(
             sorted(
                 {
@@ -290,21 +294,9 @@ class TargetCatalog:
                 }
             )
         )
-        projection_config = own_booley_dir(self.project_root) / "booley.toml"
         self._require_fresh()
         return TargetCompileSurface(
-            project_root=self.project_root,
-            authored_paths=tuple(sorted({*selected, *closure})),
-            operational_paths=tuple(
-                sorted(
-                    {
-                        operational_path
-                        for authored_path, operational_path in operational
-                        if operational_path != authored_path
-                    }
-                )
-            ),
-            optional_paths=(projection_config,),
+            project_root=self.project_root, authored_paths=tuple(sorted({*selected, *closure}))
         )
 
     def _visible(self, refs: tuple[TargetRef, ...]) -> tuple[TargetRef, ...]:

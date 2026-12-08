@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -17,7 +17,7 @@ NAMED_HOTSPOTS = (
     "booley.flows.synth.flow",
     "booley.mcp.server",
     "booley.flows.fpga.flow",
-    "booley.specialists.mutation_tester",
+    "booley.flows.mutation.flow",
     "booley.specialists.coverage_analyst",
 )
 
@@ -31,6 +31,17 @@ class Dependency:
     path: Path
     line: int
     column: int
+    names: tuple[str, ...] = ()
+    """The names taken from ``target``; empty for a whole-module import."""
+
+
+@dataclass(frozen=True)
+class InterfaceWidth:
+    """How much of one unit the modules outside it import."""
+
+    unit: str
+    names: int
+    modules: int
 
 
 @dataclass(frozen=True)
@@ -113,6 +124,7 @@ class SourceTreeAnalysis:
 
     dependencies: tuple[Dependency, ...]
     scan_findings: tuple[tuple[str, tuple[str, ...]], ...]
+    modules: tuple[SourceModule, ...]
 
     def findings(self, scan: str) -> tuple[str, ...]:
         """Return one named scan's findings in module path order."""
@@ -132,14 +144,15 @@ def analyze_source_tree(
         for node in ast.walk(tree):
             targets = _node_targets(node, source, known_modules)
             dependencies.update(
-                Dependency(source.name, target, source.path, node.lineno, node.col_offset)
-                for target in targets
+                Dependency(source.name, target, source.path, node.lineno, node.col_offset, names)
+                for target, names in targets
             )
         for name, scan in scans.items():
             findings[name].extend(scan(source, tree))
     return SourceTreeAnalysis(
         tuple(sorted(dependencies, key=_dependency_key)),
         tuple((name, tuple(found)) for name, found in findings.items()),
+        tuple(modules[name] for name in sorted(modules)),
     )
 
 
@@ -148,10 +161,25 @@ def analyze_imports(source_root: Path) -> tuple[Dependency, ...]:
     return analyze_source_tree(source_root).dependencies
 
 
+def interface_widths(analysis: SourceTreeAnalysis) -> tuple[InterfaceWidth, ...]:
+    """Return every unit's names and modules widths, in unit order."""
+    units = {module.name: _interface_unit(module) for module in analysis.modules}
+    imported: dict[str, set[tuple[str, str]]] = {
+        unit: set() for unit in units.values() if unit is not None
+    }
+    for dependency in analysis.dependencies:
+        unit = units[dependency.target]
+        if unit is None or unit == units[dependency.source]:
+            continue
+        imported[unit].update((dependency.target, name) for name in dependency.names or ("",))
+    return tuple(
+        InterfaceWidth(unit, len(pairs), len({module for module, _ in pairs}))
+        for unit, pairs in sorted(imported.items())
+    )
+
+
 def dependency_graph_snapshot(
-    source_root: Path,
-    *,
-    named_hotspots: tuple[str, ...] = NAMED_HOTSPOTS,
+    source_root: Path, *, named_hotspots: tuple[str, ...] = NAMED_HOTSPOTS
 ) -> DependencyGraphSnapshot:
     """Analyze one package tree into immutable comparison diagnostics."""
     modules = tuple(sorted(_discover_modules(source_root)))
@@ -170,17 +198,14 @@ def dependency_graph_snapshot(
 
 
 def compare_dependency_graphs(
-    before: DependencyGraphSnapshot,
-    after: DependencyGraphSnapshot,
+    before: DependencyGraphSnapshot, after: DependencyGraphSnapshot
 ) -> DependencyGraphDiff:
     """Return a pure, deterministic comparison of two graph snapshots."""
     before_membership = dict(before.scc_membership)
     after_membership = dict(after.scc_membership)
     transitions = tuple(
         SccMembershipTransition(
-            package,
-            before_membership.get(package),
-            after_membership.get(package),
+            package, before_membership.get(package), after_membership.get(package)
         )
         for package in sorted(before_membership.keys() | after_membership.keys())
         if before_membership.get(package) != after_membership.get(package)
@@ -202,41 +227,17 @@ def compare_dependency_graphs(
     )
 
 
-def select_dependencies(
-    dependencies: tuple[Dependency, ...],
-    *,
-    source_prefixes: tuple[str, ...] = (),
-    target_prefixes: tuple[str, ...] = (),
-) -> tuple[Dependency, ...]:
-    """Select dependencies whose ends match the supplied module prefixes."""
-    return tuple(
-        dependency
-        for dependency in dependencies
-        if _matches_any(dependency.source, source_prefixes)
-        and _matches_any(dependency.target, target_prefixes)
-    )
-
-
-def top_level_package_sccs(
-    dependencies: tuple[Dependency, ...],
-) -> tuple[tuple[str, ...], ...]:
+def top_level_package_sccs(dependencies: tuple[Dependency, ...]) -> tuple[tuple[str, ...], ...]:
     """Return deterministic SCCs after projection to ``booley.<package>`` owners."""
-    adjacency = _package_adjacency(dependencies)
-    finishing_order = _finishing_order(adjacency)
-    reverse = _reverse_adjacency(adjacency)
-    assigned: set[str] = set()
-    groups: list[tuple[str, ...]] = []
-    for package in reversed(finishing_order):
-        if package in assigned:
-            continue
-        members = _reachable(package, reverse, assigned)
-        groups.append(tuple(sorted(members)))
-    return tuple(sorted(groups))
+    return _strongly_connected_components(_package_adjacency(dependencies))
 
 
-def mutual_package_pairs(
-    dependencies: tuple[Dependency, ...],
-) -> tuple[tuple[str, str], ...]:
+def module_sccs(dependencies: tuple[Dependency, ...]) -> tuple[tuple[str, ...], ...]:
+    """Return deterministic module-level SCCs across all resolved dependencies."""
+    return _strongly_connected_components(_module_adjacency(dependencies))
+
+
+def mutual_package_pairs(dependencies: tuple[Dependency, ...]) -> tuple[tuple[str, str], ...]:
     """Return top-level package pairs with direct edges in both directions."""
     adjacency = _package_adjacency(dependencies)
     return tuple(
@@ -274,26 +275,32 @@ def _discover_modules(source_root: Path) -> dict[str, SourceModule]:
     return modules
 
 
+def _interface_unit(module: SourceModule) -> str | None:
+    """Return the root plus the first two directories of a module, if it has any."""
+    parts = module.name.split(".")
+    directories = parts[1:] if module.is_package else parts[1:-1]
+    return ".".join((parts[0], *directories[:2])) if directories else None
+
+
 def _node_targets(
-    node: ast.AST,
-    source: SourceModule,
-    known_modules: frozenset[str],
-) -> tuple[str, ...]:
+    node: ast.AST, source: SourceModule, known_modules: frozenset[str]
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Return each imported module with the names the statement takes from it."""
     if isinstance(node, ast.Import):
-        return tuple(alias.name for alias in node.names if alias.name in known_modules)
+        return tuple((alias.name, ()) for alias in node.names if alias.name in known_modules)
     if not isinstance(node, ast.ImportFrom):
         return ()
     base = _from_base(node, source)
     if not base:
         return ()
-    targets = []
+    targets: dict[str, list[str]] = {}
     for alias in node.names:
         candidate = f"{base}.{alias.name}"
         if alias.name != "*" and candidate in known_modules:
-            targets.append(candidate)
+            targets.setdefault(candidate, [])
         elif base in known_modules:
-            targets.append(base)
-    return tuple(targets)
+            targets.setdefault(base, []).append(alias.name)
+    return tuple((target, tuple(names)) for target, names in targets.items())
 
 
 def _from_base(node: ast.ImportFrom, source: SourceModule) -> str | None:
@@ -308,12 +315,6 @@ def _from_base(node: ast.ImportFrom, source: SourceModule) -> str | None:
     if node.module:
         base.extend(node.module.split("."))
     return ".".join(base)
-
-
-def _matches_any(module: str, prefixes: tuple[str, ...]) -> bool:
-    return not prefixes or any(
-        module == prefix or module.startswith(f"{prefix}.") for prefix in prefixes
-    )
 
 
 def _dependency_key(dependency: Dependency) -> tuple[str, str, str, int, int]:
@@ -346,6 +347,29 @@ def _package_adjacency(dependencies: tuple[Dependency, ...]) -> dict[str, set[st
     return dict(adjacency)
 
 
+def _module_adjacency(dependencies: tuple[Dependency, ...]) -> dict[str, set[str]]:
+    adjacency: dict[str, set[str]] = defaultdict(set)
+    for dependency in dependencies:
+        adjacency[dependency.source]
+        adjacency[dependency.target]
+        if dependency.source != dependency.target:
+            adjacency[dependency.source].add(dependency.target)
+    return dict(adjacency)
+
+
+def _strongly_connected_components(adjacency: dict[str, set[str]]) -> tuple[tuple[str, ...], ...]:
+    finishing_order = _finishing_order(adjacency)
+    reverse = _reverse_adjacency(adjacency)
+    assigned: set[str] = set()
+    groups: list[tuple[str, ...]] = []
+    for node in reversed(finishing_order):
+        if node in assigned:
+            continue
+        members = _reachable(node, reverse, assigned)
+        groups.append(tuple(sorted(members)))
+    return tuple(sorted(groups))
+
+
 def _scc_memberships(
     modules: tuple[str, ...], dependencies: tuple[Dependency, ...]
 ) -> dict[str, tuple[str, ...]]:
@@ -362,17 +386,21 @@ def _scc_memberships(
 def _finishing_order(adjacency: dict[str, set[str]]) -> list[str]:
     visited: set[str] = set()
     order: list[str] = []
-
-    def visit(package: str) -> None:
-        visited.add(package)
-        for target in sorted(adjacency[package]):
-            if target not in visited:
-                visit(target)
-        order.append(package)
-
-    for package in sorted(adjacency):
-        if package not in visited:
-            visit(package)
+    for start in sorted(adjacency):
+        if start in visited:
+            continue
+        visited.add(start)
+        stack: list[tuple[str, Iterator[str]]] = [(start, iter(sorted(adjacency[start])))]
+        while stack:
+            node, targets = stack[-1]
+            for target in targets:
+                if target not in visited:
+                    visited.add(target)
+                    stack.append((target, iter(sorted(adjacency[target]))))
+                    break
+            else:
+                stack.pop()
+                order.append(node)
     return order
 
 

@@ -1,11 +1,14 @@
-"""Candidate image identity and Goal round-trip evidence without subprocesses."""
+"""Candidate image identity and Project registration evidence from a fake interpreter."""
 
 from __future__ import annotations
 
+import json
+import os
 import sys
 from pathlib import Path
 
 import pytest
+from tests.path_tool_fake import PathToolFake
 
 ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
@@ -17,108 +20,70 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _validate(root: Path) -> dict[str, object]:
-    return demo_surface.validate(
-        project=root,
-        project_state=root / "state",
-        expected_version="1.2.3",
-        python=Path(sys.executable),
-        candidate_sha="candidate",
-        image_digest="sha256:image",
-    )
+def _python(tmp_path: Path, *, version: str = "1.2.3", registration: int = 0) -> PathToolFake:
+    """The image's interpreter: it answers the version query and the registration module."""
+    (tmp_path / "bin").mkdir()
+    fake = PathToolFake(tmp_path / "bin", "python")
+    fake.answer("-c", stdout=f"{version}\n")
+    fake.answer("booley.harness.incontainer_register", returncode=registration)
+    return fake
 
 
-def test_demo_surface_records_candidate_and_requires_finished_goal(tmp_path, monkeypatch) -> None:
-    commands = []
-    captured = {}
-
-    def run(command, **kwargs):
-        commands.append((command, kwargs))
-        return "1.2.3"
-
-    def driver(**kwargs):
-        captured.update(kwargs)
-        return _proof()
-
-    monkeypatch.setattr(demo_surface, "_run", run)
-    monkeypatch.setattr(demo_surface.goal_mode_driver, "validate", driver)
-    result = _validate(tmp_path)
-    assert captured["goals"][0].family.value == "lint"
-    assert captured["goals"][0].target == "lint_core"
-    assert captured["python"] == Path(sys.executable)
-    assert commands[-1][0][-1] == "booley.harness.incontainer_register"
-    assert result["candidate"] == {"sha": "candidate", "image_digest": "sha256:image"}
-    assert result["checks"][-1] == {"id": "demo.goal-finish", "status": "pass"}
-
-
-@pytest.mark.parametrize("state", ["active", None])
-def test_demo_surface_refuses_unfinished_driver_result(tmp_path, monkeypatch, state) -> None:
-    monkeypatch.setattr(demo_surface, "_run", lambda *_args, **_kwargs: "1.2.3")
-    monkeypatch.setattr(
-        demo_surface.goal_mode_driver, "validate", lambda **_kwargs: {"state": state}
-    )
-    with pytest.raises(RuntimeError, match="did not finish"):
-        _validate(tmp_path)
-
-
-def test_demo_surface_rejects_wrong_installed_version_before_driver(tmp_path, monkeypatch) -> None:
-    monkeypatch.setattr(demo_surface, "_run", lambda *_args, **_kwargs: "wrong")
-    monkeypatch.setattr(
-        demo_surface.goal_mode_driver, "validate", lambda **_kwargs: pytest.fail("driver ran")
-    )
-    with pytest.raises(RuntimeError, match="image version differs"):
-        _validate(tmp_path)
-
-
-def test_demo_surface_main_defaults_to_running_python(tmp_path, monkeypatch) -> None:
-    captured = {}
-
-    def validate(**kwargs):
-        captured.update(kwargs)
-        return {"schema": 1}
-
-    monkeypatch.setattr(demo_surface, "validate", validate)
+def test_demo_surface_main_records_candidate_version_and_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without ``--python`` the running interpreter is checked, not a fixed path."""
+    fake = _python(tmp_path)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_IN_SANDBOX", raising=False)
+    monkeypatch.setattr(sys, "executable", str(fake.executable))
     evidence = tmp_path / "result.json"
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "demo_surface.py",
-            "--project",
-            str(tmp_path),
-            "--project-state",
-            str(tmp_path),
-            "--expected-version",
-            "1.2.3",
-            "--image-digest",
-            "sha256:image",
-            "--evidence",
-            str(evidence),
-        ],
-    )
-    assert demo_surface.main() == 0
-    assert captured["python"] == Path(sys.executable)
-    assert evidence.is_file()
-
-
-def _proof():
-    return {
-        "state": "finished",
-        "goals": {"lint_clean_lint_core": "met"},
-        "steps": {
-            name: {"status": "pass", "response": f"observed {name}"}
-            for name in ("goal_enter", "lint", "goal_status", "goal_finish")
-        },
+    arguments = {
+        "--project": tmp_path,
+        "--project-state": tmp_path,
+        "--expected-version": "1.2.3",
+        "--candidate-sha": "candidate",
+        "--image-digest": "sha256:image",
+        "--evidence": evidence,
     }
+    argv = ["demo_surface.py", *(str(word) for pair in arguments.items() for word in pair)]
+    monkeypatch.setattr(sys, "argv", argv)
+
+    assert demo_surface.main() == 0
+
+    document = json.loads(evidence.read_text(encoding="utf-8"))
+    assert document["candidate"] == {"sha": "candidate", "image_digest": "sha256:image"}
+    assert document["identity"] == {"uid": os.getuid(), "gid": os.getgid()}
+    assert document["checks"] == [
+        {"id": "demo.version", "status": "pass"},
+        {"id": "demo.registration", "status": "pass"},
+    ]
+    version, registration = fake.calls()
+    assert version.args == ["-I", "-c", "import booley; print(booley.__version__)"]
+    assert registration.args == ["-I", "-m", "booley.harness.incontainer_register"]
+    assert "BOOLEY_IN_SANDBOX" not in version.env
+    assert {"BOOLEY_DIR", "BOOLEY_IN_SANDBOX"} <= set(registration.env)
 
 
-@pytest.mark.parametrize("step", ["goal_enter", "lint", "goal_status", "goal_finish"])
-def test_finished_state_without_each_step_proof_is_not_a_passing_surface(
-    tmp_path, monkeypatch, step
-):
-    result = _proof()
-    result["steps"].pop(step)
-    monkeypatch.setattr(demo_surface, "_run", lambda *_args, **_kwargs: "1.2.3")
-    monkeypatch.setattr(demo_surface.goal_mode_driver, "validate", lambda **_kwargs: result)
-    with pytest.raises(ValueError, match=step):
-        _validate(tmp_path)
+@pytest.mark.parametrize(
+    ("version", "registration", "message", "calls"),
+    [
+        pytest.param("wrong", 0, "image version differs", 1, id="wrong-version"),
+        pytest.param("1.2.3", 1, "command failed", 2, id="registration-fails"),
+    ],
+)
+def test_demo_surface_refuses_a_failing_image(
+    tmp_path: Path, version: str, registration: int, message: str, calls: int
+) -> None:
+    fake = _python(tmp_path, version=version, registration=registration)
+
+    with pytest.raises(RuntimeError, match=message):
+        demo_surface.validate(
+            project=tmp_path,
+            project_state=tmp_path / "state",
+            expected_version="1.2.3",
+            python=fake.executable,
+            candidate_sha="candidate",
+            image_digest="sha256:image",
+        )
+    assert len(fake.calls()) == calls

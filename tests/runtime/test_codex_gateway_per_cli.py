@@ -1,7 +1,8 @@
 """A Booley-issued Sandbox can put Codex alone on the gateway (#2897).
 
-Specs are built through the real init path (``_interactive_spec_sources``) against a
-disposable host home holding a login for both Agent CLIs, as in ``test_multi_cli_sandbox``.
+Specs are built through the real sources (``session_issuance.current_sandbox_spec_sources``) against a
+disposable host home holding a login for both Agent CLIs, as in the multi-CLI section of
+``test_session_issuance``.
 """
 
 from __future__ import annotations
@@ -10,16 +11,26 @@ import json
 import tomllib
 from pathlib import Path
 
+import anyio
 import pytest
+from tests.claude_cli_fake import record_sdk_options
+from tests.runtime import test_session_issuance as issuance_fixtures
+from tests.sandbox_venue_fake import place
 
 from booley.config import agent as agent_config
-from booley.harness import init_cmd
-from booley.harness.setup.common import InitContext
-from booley.runtime import _claude_backend, auth_token, session_issuance
-from booley.runtime import devcontainer as dc
+from booley.core.models import AgentCallParams
+from booley.runtime import auth_token
+from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import session_issuance
+
+# The sealed preview pins an image and a trusted launcher on the Docker fake.
+docker = issuance_fixtures.docker
+installed_host = issuance_fixtures.installed_host
+pytestmark = pytest.mark.usefixtures("installed_host")
 
 _CLAUDE_CREDS_SEED = f"{dc.AGENT_HOME}/.claude-creds-seed.json"
-_CODEX_CREDS_SEED = f"{dc.AGENT_HOME}/.codex-auth-seed.json"
 _GATEWAY_URL = "https://gw.example/v1"
 _GATEWAY_KEYS = (
     "BOOLEY_GATEWAY_URL",
@@ -66,16 +77,19 @@ def _host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codex: str = "gateway
 
 
 def _issue(project: Path) -> dict:
-    """The spec ``booley init`` would write for Claude (built, not sealed)."""
-    sources = init_cmd._interactive_spec_sources(
-        InitContext(project_root=project), init_cmd._NANGATE_PDK_NOT_REQUESTED, "claude", None
-    )
-    inputs = session_issuance.SessionSpecInputs(sources.project_data_source, (), (), None, None)
-    return sources.build(inputs)
+    """The sealed spec ``booley init`` would write for Claude."""
+    ask = session_issuance.IssuanceRequest(project, None, agent_app="claude")
+    return session_issuance.preview_issuance(ask).spec
 
 
 def _targets(spec: dict) -> list[str]:
-    return [dc._parse_mount(mount).get("target", "") for mount in spec["mounts"]]
+    """The ``target=`` of each mount string."""
+    return [
+        part.removeprefix("target=")
+        for mount in spec["mounts"]
+        for part in mount.split(",")
+        if part.startswith("target=")
+    ]
 
 
 def _hooks(spec: dict) -> str:
@@ -100,16 +114,19 @@ def test_issuance_forwards_gateway_refs_and_seeds_no_codex_login(tmp_path, monke
     }
     assert "OPENAI_API_KEY" not in remote
     targets = _targets(spec)
-    assert _CLAUDE_CREDS_SEED in targets
-    assert _CODEX_CREDS_SEED not in targets
-    assert dc._APP_TOKEN_SEED_TARGET["codex"] not in targets
+    assert _CLAUDE_CREDS_SEED not in targets
+    assert not [t for t in targets if t.endswith(auth_token.TOKEN_SEED_BASENAME["codex"])]
     assert ".codex/auth.json" not in _hooks(spec)
     project_id = dc.canonical_project_id(project)
-    volumes = [m for m in spec["mounts"] if dc._parse_mount(m).get("type") == "volume"]
+    volumes = [m for m in spec["mounts"] if "type=volume" in m.split(",")]
     assert volumes == [
         dc.state_volume_mount("claude", project_id, "subscription"),
         dc.state_volume_mount("codex", project_id, "gateway"),
+        dc.t3_state_volume_mount(project_id),
     ]
+    assert dc.state_volume_name("codex", project_id, "gateway") in dc.state_volume_names(
+        project_id
+    )
     assert "SYNTHETIC" not in json.dumps(spec)  # references only, never a value
 
 
@@ -138,14 +155,8 @@ def test_issuance_without_host_gateway_settings_fails_naming_the_variable(tmp_pa
         _issue(project)
 
 
-def test_gateway_state_volume_belongs_to_the_project():
-    project_id = "abc123"
-    gateway_volume = dc.state_volume_name("codex", project_id, "gateway")
-    assert gateway_volume == f"booley-codex-state-{project_id}-gateway"
-    assert gateway_volume in dc.state_volume_names(project_id)
-
-
 def test_issued_sandbox_routes_codex_through_gateway_and_never_claude(tmp_path, monkeypatch):
+    sdk_options = record_sdk_options(monkeypatch)
     project = _host(tmp_path, monkeypatch)
     monkeypatch.setenv("BOOLEY_GATEWAY_URL", _GATEWAY_URL)
     monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_TOKEN")
@@ -153,18 +164,23 @@ def test_issued_sandbox_routes_codex_through_gateway_and_never_claude(tmp_path, 
     toml_data = tomllib.loads((project / ".booley" / "booley.toml").read_text(encoding="utf-8"))
 
     # Resolve the spec's ``${localEnv:KEY}`` references the way VS Code does, then act as
-    # the Sandbox: inside a container, with the default CLI's policy as the hand-off.
+    # the Sandbox, with the default CLI's policy as the hand-off.
     host_env = {"BOOLEY_GATEWAY_URL": _GATEWAY_URL, "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_TOKEN"}
     for key, value in spec["remoteEnv"].items():
         monkeypatch.setenv(key, host_env.get(key, value) if "localEnv" in value else value)
-    monkeypatch.setattr(agent_config, "_inside_container", lambda: True)
+    # Only a Sandbox honors the gateway.
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     assert spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == "subscription"
 
     settings = agent_config.settings_from_data(toml_data, lazy=True)
     assert settings.auth_for("codex") == "gateway"
     assert settings.auth_for("claude") == "subscription"
     assert agent_config.gateway_handoff_active()  # Codex's own policy, not the default CLI's
-    overrides = _claude_backend._claude_env_overrides("subscription")
-    assert overrides["BOOLEY_GATEWAY_URL"] == ""
-    assert overrides["BOOLEY_GATEWAY_TOKEN"] == ""
-    assert overrides["BOOLEY_HIDDEN_GATEWAY"] == "1"
+    anyio.run(
+        ClaudeSDKBackend(auth_mode="subscription").call,
+        AgentCallParams(prompt="p", model="claude-test", cwd=tmp_path),
+    )
+    env = sdk_options[0].env
+    assert env["BOOLEY_GATEWAY_URL"] == ""
+    assert env["BOOLEY_GATEWAY_TOKEN"] == ""
+    assert env["BOOLEY_HIDDEN_GATEWAY"] == "1"

@@ -4,10 +4,10 @@
 //! by a simulator) and presents it through the exact same `ColumnCache`
 //! surface the ten `*_from_cache` query functions consume. The disk format is
 //! pure FST — no sidecars, no custom attributes — so every trace bwave
-//! produces opens directly in GTKWave and VaporView.
+//! produces opens directly in GTKWave and Surfer.
 //!
 //! Metadata that `.bwave` v7 headers carried (clock table, sampling edge,
-//! first-rise tick, clock-before-reset flag, cycle-rebased sim start) is
+//! first-rise tick, clock-before-reset flag) is
 //! re-derived here at load time from the FST content itself. FST stores full
 //! async transitions losslessly, so everything the VCD streaming path
 //! computed is recomputable — with one documented exception: VCD *line order
@@ -35,7 +35,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cache::{CachedSignal, ClockEntry, ColumnCache};
 use crate::format::format_value;
-use crate::parser::{TimestampError, VcdHeader, VcdParseError};
+use crate::parser::{
+    body_comment_continues, find_standalone_end, SkippedValueChanges, TimestampError, VcdHeader,
+    VcdParseError,
+};
 #[cfg(feature = "profile")]
 use crate::profile::thread_cpu_seconds;
 use crate::signal::signals_in_scope;
@@ -212,6 +215,11 @@ impl FstBacking {
             .unwrap_or(false)
     }
 
+    /// The FST handle index of stored signal `sig_idx`.
+    pub(crate) fn handle_of(&self, sig_idx: usize) -> usize {
+        self.handles[sig_idx]
+    }
+
     /// Bulk-decode the `[0, max_tick]` prefix of many signals in ONE file
     /// pass (each fst-reader pass re-decodes the time table and block
     /// metadata, so per-signal passes dominate point-query latency). Called
@@ -343,22 +351,62 @@ impl FstBacking {
         split_window(&all, tick_min, tick_max)
     }
 
+    /// Stream every change of `handles` in `(start, end]`, plus the values in
+    /// effect at `start`, in one pass that begins at the block holding
+    /// `start`: earlier blocks are skipped, and the vendored reader supplies
+    /// that block's frame. Nothing is kept: `sink(handle, tick, value)` sees
+    /// each write in file order, frame and earlier changes of the first block
+    /// first (they carry ticks `<= start`). A read error ends the stream, as
+    /// for the other query-time reads.
+    pub(crate) fn read_window(
+        &self,
+        handles: &[usize],
+        start: u64,
+        end: u64,
+        mut sink: impl FnMut(usize, u64, String),
+    ) {
+        let filter: Vec<FstSignalHandle> = handles
+            .iter()
+            .map(|&h| FstSignalHandle::from_index(h))
+            .collect();
+        let mut reader = self.reader.lock().unwrap();
+        let _ = reader.read_signals(
+            &FstFilter::new(start, end, filter),
+            |time, h, value| -> Result<(), ()> {
+                let index = h.get_index();
+                if time <= end {
+                    // The empty marker is a never-initialized real's frame
+                    // slot, which `strip_real_frame_garbage` drops.
+                    let is_real = self.handle_is_real(index);
+                    let canon = canon_value(&value, is_real);
+                    if let Some(v) = canon.filter(|v| !(is_real && v.is_empty())) {
+                        sink(index, time, v);
+                    }
+                }
+                Ok(())
+            },
+        );
+    }
+
     /// One batched pass over several signals (used for clock/reset
     /// re-derivation at load). Returns raw transition lists per handle index.
+    ///
+    /// Unlike the query-time reads above, a failure here is reported: it means
+    /// the store is corrupt, and `load_fst` must say so instead of loading.
     fn read_many(
         reader: &mut FstReader<BufReader<File>>,
         handle_indices: &[usize],
-    ) -> rustc_hash::FxHashMap<usize, Vec<(u64, String)>> {
+    ) -> Result<rustc_hash::FxHashMap<usize, Vec<(u64, String)>>, String> {
         let mut by_handle: rustc_hash::FxHashMap<usize, Vec<(u64, String)>> =
             rustc_hash::FxHashMap::default();
         if handle_indices.is_empty() {
-            return by_handle;
+            return Ok(by_handle);
         }
         let handles: Vec<FstSignalHandle> = handle_indices
             .iter()
             .map(|&i| FstSignalHandle::from_index(i))
             .collect();
-        let _ = reader.read_signals(
+        let read = reader.read_signals(
             &FstFilter::filter_signals(handles),
             |time, h, value| -> Result<(), ()> {
                 if let Some(v) = canon_value(&value, false) {
@@ -367,7 +415,17 @@ impl FstBacking {
                 Ok(())
             },
         );
-        by_handle
+        match read {
+            Ok(()) => Ok(by_handle),
+            // Name the inner reader error: the wrapper's own text is the
+            // generic "Failed to read FST file.".
+            Err(error) => {
+                use std::error::Error;
+                Err(error
+                    .source()
+                    .map_or_else(|| error.to_string(), error_chain))
+            }
+        }
     }
 }
 
@@ -509,20 +567,134 @@ fn timescale_str_from_exponent(exp: i8) -> String {
     "1ns".to_string()
 }
 
+/// Why a waveform store could not be loaded. The payload is the rendered
+/// cause (see `error_chain`), ready to print.
+#[derive(Debug)]
+pub enum StoreLoadError {
+    /// The file does not exist (`io::ErrorKind::NotFound` on open).
+    Missing(String),
+    /// The file exists but cannot be opened, parsed or read as a complete FST
+    /// (truncated, corrupt, not an FST, permission denied, ...).
+    Unreadable(String),
+}
+
+impl std::fmt::Display for StoreLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StoreLoadError::Missing(cause) | StoreLoadError::Unreadable(cause) => {
+                f.write_str(cause)
+            }
+        }
+    }
+}
+
+impl std::error::Error for StoreLoadError {}
+
+/// Render an error and its `source()` chain as `a: b: c`. Trailing periods
+/// are trimmed and a source already quoted in its parent's text is skipped
+/// (some libraries repeat the cause in both places).
+fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string().trim_end_matches('.').to_string();
+    let mut source = error.source();
+    while let Some(inner) = source {
+        let part = inner.to_string().trim_end_matches('.').to_string();
+        if !part.is_empty() && !text.contains(&part) {
+            text.push_str(": ");
+            text.push_str(&part);
+        }
+        source = inner.source();
+    }
+    text
+}
+
+/// Fail if any FST block declares more bytes than the file holds.
+///
+/// An FST is a chain of blocks: a 1-byte type, then a big-endian u64 length
+/// that counts its own 8 bytes plus the payload. A truncated store usually
+/// still opens and lists its hierarchy (those blocks come first), so the
+/// truncation would otherwise surface only as silently empty query results.
+/// The walk reads one 9-byte header per block; it never decodes values.
+fn check_block_lengths(file: &mut File, size: u64) -> Result<(), String> {
+    use std::io::{ErrorKind, Read, Seek, SeekFrom};
+    let mut offset: u64 = 0;
+    while offset < size {
+        let mut header = [0u8; 9];
+        file.seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read_exact(&mut header))
+            .map_err(|error| {
+                // Only a short read means truncation; anything else (a
+                // directory, a permission error) keeps its own cause.
+                if error.kind() == ErrorKind::UnexpectedEof {
+                    format!("store is truncated: block header at byte {offset} is cut short")
+                } else {
+                    error_chain(&error)
+                }
+            })?;
+        // The first block of every FST is the header block (type 0). Anything
+        // else (e.g. VCD text saved as .fst) is not an FST, whatever its
+        // bytes decode to as a length.
+        if offset == 0 && header[0] != 0 {
+            return Err(format!(
+                "not an FST file (first block type {:#04x}, expected 0x00)",
+                header[0]
+            ));
+        }
+        let length = u64::from_be_bytes(header[1..9].try_into().expect("8-byte slice"));
+        if length < 8 {
+            return Err(format!(
+                "store is corrupt: block at byte {offset} declares an invalid length {length}"
+            ));
+        }
+        // `offset + 1 + length` is the end of the block; saturate so a
+        // garbage length cannot overflow.
+        if offset.saturating_add(1).saturating_add(length) > size {
+            return Err(format!(
+                "store is truncated: block at byte {offset} declares {length} bytes but the file has {size}"
+            ));
+        }
+        offset += 1 + length;
+    }
+    Ok(())
+}
+
 /// Load a plain FST file behind the `ColumnCache` interface.
-/// Returns `None` if the file is missing or not a readable FST.
-pub fn load_fst(path: &Path) -> Option<ColumnCache> {
-    let file = File::open(path).ok()?;
-    let mut reader = FstReader::open(BufReader::new(file)).ok()?;
+/// Returns the cause if the file is missing, truncated or not a readable FST.
+pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
+    load_fst_with(path, true)
+}
+
+/// `load_fst`, and with `probe` off no signal is read at load: no clock
+/// period, no reset.
+pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, StoreLoadError> {
+    let mut file = File::open(path).map_err(|error| {
+        let cause = error_chain(&error);
+        if error.kind() == std::io::ErrorKind::NotFound {
+            StoreLoadError::Missing(cause)
+        } else {
+            StoreLoadError::Unreadable(cause)
+        }
+    })?;
+    let size = file
+        .metadata()
+        .map_err(|error| StoreLoadError::Unreadable(error_chain(&error)))?
+        .len();
+    check_block_lengths(&mut file, size).map_err(StoreLoadError::Unreadable)?;
+    let mut reader = FstReader::open(BufReader::new(file))
+        .map_err(|error| StoreLoadError::Unreadable(error_chain(&error)))?;
     let header = reader.get_header();
 
     // -- signal directory from the raw FST hierarchy -----------------------
     let mut vars: Vec<VarEntry> = Vec::new();
     let mut scope_stack: Vec<String> = Vec::new();
+    let mut scopes = crate::scope_index::ScopeIndex::new();
     reader
         .read_hierarchy(|entry| match entry {
-            FstHierarchyEntry::Scope { name, .. } => scope_stack.push(name),
+            FstHierarchyEntry::Scope { name, .. } => {
+                scopes.enter(&name);
+                scope_stack.push(name);
+            }
             FstHierarchyEntry::UpScope => {
+                scopes.leave();
                 scope_stack.pop();
             }
             FstHierarchyEntry::Var {
@@ -569,6 +741,7 @@ pub fn load_fst(path: &Path) -> Option<ColumnCache> {
                         is_real = first.is_real;
                     }
                 }
+                scopes.add_signal(vars.len());
                 vars.push(VarEntry {
                     name: full,
                     width,
@@ -579,7 +752,7 @@ pub fn load_fst(path: &Path) -> Option<ColumnCache> {
             }
             _ => {}
         })
-        .ok()?;
+        .map_err(|error| StoreLoadError::Unreadable(error_chain(&error)))?;
 
     let signals: Vec<CachedSignal> = vars
         .iter()
@@ -590,23 +763,21 @@ pub fn load_fst(path: &Path) -> Option<ColumnCache> {
             // aliases share the FST handle; queries dedup alias groups by
             // group_id, so expose the handle index there.
             group_id: v.handle_idx as u64,
+            slice: None,
         })
         .collect();
 
     // -- clock + reset re-derivation ---------------------------------------
     // Mirrors the VCD streaming path's detection (extract.rs detect_clock):
     // candidates are 1-bit signals whose bracket-stripped name contains
-    // "clk" (resp. "rst"), sorted by (scope depth, name).
+    // "clk", sorted by (scope depth, name). The reset comes from the one
+    // reset rule in `crate::reset`.
     let mut clock_candidates: Vec<usize> = Vec::new();
-    let mut reset_candidates: Vec<usize> = Vec::new();
     for (i, v) in vars.iter().enumerate() {
-        if v.width == 1 && !v.is_real {
+        if probe && v.width == 1 && !v.is_real {
             let stripped = v.name.split('[').next().unwrap_or(&v.name).to_lowercase();
             if stripped.contains("clk") {
                 clock_candidates.push(i);
-            }
-            if stripped.contains("rst") {
-                reset_candidates.push(i);
             }
         }
     }
@@ -616,16 +787,21 @@ pub fn load_fst(path: &Path) -> Option<ColumnCache> {
         da.cmp(&db).then(vars[*a].name.cmp(&vars[*b].name))
     };
     clock_candidates.sort_by(by_depth_then_name);
-    reset_candidates.sort_by(by_depth_then_name);
+    let reset_index = if probe {
+        crate::reset::candidate(&signals, None)
+    } else {
+        None
+    };
 
     // one batched read for every candidate signal
     let mut probe_handles: Vec<usize> = Vec::new();
-    for &i in clock_candidates.iter().chain(reset_candidates.iter()) {
+    for &i in clock_candidates.iter().chain(reset_index.iter()) {
         probe_handles.push(vars[i].handle_idx);
     }
     probe_handles.sort_unstable();
     probe_handles.dedup();
-    let probe_data = FstBacking::read_many(&mut reader, &probe_handles);
+    let probe_data =
+        FstBacking::read_many(&mut reader, &probe_handles).map_err(StoreLoadError::Unreadable)?;
     let empty: Vec<(u64, String)> = Vec::new();
     let trans_of = |var_idx: usize| -> &Vec<(u64, String)> {
         probe_data.get(&vars[var_idx].handle_idx).unwrap_or(&empty)
@@ -672,78 +848,6 @@ pub fn load_fst(path: &Path) -> Option<ColumnCache> {
     // clock meta at all, which matches primary_clock = None here unless a
     // later candidate toggles. The differential harness arbitrates.
 
-    // reset: first candidate; active-low from the leaf name
-    let mut reset_deassert_tick: Option<u64> = None;
-    let mut reset_transitions: Option<&Vec<(u64, String)>> = None;
-    let mut reset_active_low = false;
-    if let Some(&ri) = reset_candidates.first() {
-        let leaf = vars[ri]
-            .name
-            .split('[')
-            .next()
-            .unwrap_or(&vars[ri].name)
-            .split('.')
-            .next_back()
-            .unwrap_or(&vars[ri].name)
-            .to_lowercase();
-        reset_active_low = leaf.ends_with('n') || leaf.contains("_n");
-        let rt = trans_of(ri);
-        reset_transitions = Some(rt);
-        // builder starts with reset_active = true; the deassert tick is the
-        // first 0/1 transition observed in the deasserted state
-        for (t, v) in rt {
-            let asserted = if reset_active_low { v == "0" } else { v == "1" };
-            if v == "0" || v == "1" {
-                if !asserted {
-                    reset_deassert_tick = Some(*t);
-                    break;
-                }
-            }
-        }
-    }
-    // reset asserted-state after all events at `tick` (builder evaluates at
-    // the following timestamp boundary): last 0/1 value at or before tick,
-    // initial state = asserted
-    let reset_asserted_after = |tick: u64| -> bool {
-        match reset_transitions {
-            None => false, // no reset signal — builder counts every edge
-            Some(rt) => {
-                let mut asserted = true;
-                for (t, v) in rt {
-                    if *t > tick {
-                        break;
-                    }
-                    if v == "0" || v == "1" {
-                        asserted = if reset_active_low { v == "0" } else { v == "1" };
-                    }
-                }
-                asserted
-            }
-        }
-    };
-
-    // clock-before-reset flag (approximation, see module docs)
-    let mut clock_before_reset_at_deassert = false;
-    if let (Some(dt), Some(&ci)) = (reset_deassert_tick, clock_candidates.first()) {
-        clock_before_reset_at_deassert = trans_of(ci).iter().any(|(t, _)| *t == dt);
-    }
-
-    // sim range: end = last time in the file; start = first counted cycle
-    // (first primary-clock rising edge with reset inactive after that tick),
-    // falling back to the header start time
-    let sim_end_tick = header.end_time;
-    let mut sim_start_tick = header.start_time;
-    if let Some(&ci) = clock_candidates.first() {
-        let mut prev = "x";
-        for (t, v) in trans_of(ci) {
-            if v == "1" && prev == "0" && !reset_asserted_after(*t) {
-                sim_start_tick = *t;
-                break;
-            }
-            prev = v;
-        }
-    }
-
     let (clock_period_ticks, first_rise_tick, clock_id) = match primary_clock {
         Some((p, f, name)) => (p, f, name),
         None => (
@@ -755,6 +859,7 @@ pub fn load_fst(path: &Path) -> Option<ColumnCache> {
         ),
     };
 
+    let sim_end_tick = header.end_time;
     let ticks_to_ns = 10f64.powi(header.timescale_exponent as i32 + 9);
     let timescale_str = timescale_str_from_exponent(header.timescale_exponent);
 
@@ -781,9 +886,8 @@ pub fn load_fst(path: &Path) -> Option<ColumnCache> {
         prefix: Mutex::new(None),
     };
 
-    Some(ColumnCache::new_fst_backed(
+    let mut cache = ColumnCache::new_fst_backed(
         signals,
-        sim_start_tick,
         sim_end_tick,
         ticks_to_ns,
         Some(header.timescale_exponent),
@@ -791,15 +895,20 @@ pub fn load_fst(path: &Path) -> Option<ColumnCache> {
         first_rise_tick,
         timescale_str,
         clock_id,
-        clock_before_reset_at_deassert,
         clock_table,
         backing,
-    ))
+        scopes,
+    );
+    cache.set_reset(reset_index, false);
+    Ok(cache)
 }
 
 // ---------------------------------------------------------------- writing
 
 const NO_GROUP: u32 = u32::MAX;
+/// A declared identifier `--scope` leaves out: its value changes are skipped
+/// without being counted.
+const OUT_OF_SCOPE_GROUP: u32 = u32::MAX - 1;
 const MAX_DENSE_IDS: usize = 1_000_000;
 
 fn decode_canonical_numeric_id(id: &[u8]) -> Option<usize> {
@@ -1070,6 +1179,41 @@ impl SignalSchema {
             _ => self.multi_char_idx.get(id).copied().unwrap_or(NO_GROUP),
         }
     }
+
+    /// Store `group` for `id` in the slot `lookup_group` reads.
+    fn insert_id(&mut self, id: &[u8], group: u32) {
+        match id.len() {
+            1 => self.single_char_idx[id[0] as usize] = group,
+            2 => match (dense_vcd_id_index(id, 2), self.two_char_idx.as_mut()) {
+                (Some(index), Some(table)) => table[index] = group,
+                _ => {
+                    self.multi_char_idx.insert(id.to_vec(), group);
+                }
+            },
+            3 => match (dense_vcd_id_index(id, 3), self.three_char_idx.as_mut()) {
+                (Some(index), Some(table)) => table[index] = group,
+                _ => {
+                    self.multi_char_idx.insert(id.to_vec(), group);
+                }
+            },
+            _ => {
+                self.multi_char_idx.insert(id.to_vec(), group);
+            }
+        }
+    }
+}
+
+/// Split a `b`/`B`/`r`/`R` line into its value text and identifier: the
+/// separator is the first space or tab, and one more space or tab may follow.
+#[inline(always)]
+fn vector_value_and_id(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let separator = memchr2(b' ', b'\t', line)?;
+    let id_start = if separator + 1 < line.len() && matches!(line[separator + 1], b' ' | b'\t') {
+        separator + 2
+    } else {
+        separator + 1
+    };
+    Some((&line[1..separator], &line[id_start..]))
 }
 
 struct ConversionState {
@@ -1077,6 +1221,8 @@ struct ConversionState {
     last_written_time: u64,
     any_time_written: bool,
     in_dumpoff: bool,
+    in_comment: bool,
+    skipped: SkippedValueChanges,
     val_buf: Vec<u8>,
     overwide_values: u64,
     write_error: Option<String>,
@@ -1109,6 +1255,11 @@ struct ChunkEvents {
     enabled_overwide_values: u64,
     max_timestamp: Option<u64>,
     final_dump_enabled: Option<bool>,
+    /// Skipped lines read before this chunk knew whether it started inside a
+    /// `$comment` block; counted only when it did not.
+    prefix_skipped: SkippedValueChanges,
+    skipped: SkippedValueChanges,
+    final_in_comment: Option<bool>,
     recycle_chain_slots: Vec<u32>,
     #[cfg(feature = "profile")]
     input_event_count: usize,
@@ -1322,6 +1473,10 @@ struct ChunkParser<'a> {
     fragment_raw_ranges: Vec<(u32, u32)>,
     fragment_mode: bool,
     local_dump_enabled: Option<bool>,
+    /// Whether the line being read is inside a `$comment` block; `None`
+    /// until this chunk's lines settle it.
+    local_comment: Option<bool>,
+    first_comment_end: usize,
     last_timestamp: Option<u64>,
     current_time_ordinal: u32,
 }
@@ -1361,6 +1516,9 @@ impl<'a> ChunkParser<'a> {
                 enabled_overwide_values: 0,
                 max_timestamp: None,
                 final_dump_enabled: None,
+                prefix_skipped: SkippedValueChanges::default(),
+                skipped: SkippedValueChanges::default(),
+                final_in_comment: None,
                 recycle_chain_slots: Vec::new(),
                 #[cfg(feature = "profile")]
                 input_event_count: 0,
@@ -1378,6 +1536,8 @@ impl<'a> ChunkParser<'a> {
             fragment_raw_ranges: buffers.raw_ranges,
             fragment_mode,
             local_dump_enabled: None,
+            local_comment: None,
+            first_comment_end: find_standalone_end(&chunk.bytes).unwrap_or(usize::MAX),
             last_timestamp: None,
             current_time_ordinal: fst_writer::FST_FRAME_TIME_INDEX,
         }
@@ -1395,8 +1555,10 @@ impl<'a> ChunkParser<'a> {
             start = line_end + 1;
         }
         if start < chunk.bytes.len() {
+            self.ir.skipped.unterminated_final_line = Some(chunk.start_offset + start as u64);
             self.parse_line_ending_at(chunk, start, chunk.bytes.len())?;
         }
+        self.ir.final_in_comment = self.local_comment;
         #[cfg(feature = "profile")]
         {
             self.ir.parse_cpu_seconds = thread_cpu_seconds() - cpu_started;
@@ -1447,9 +1609,25 @@ impl<'a> ChunkParser<'a> {
             end -= 1;
         }
         if end > start {
-            self.parse_line(&chunk.bytes[start..end], chunk.start_offset + start as u64)?;
+            let line = &chunk.bytes[start..end];
+            self.parse_line(line, chunk.start_offset + start as u64)?;
+            self.local_comment = match self.local_comment {
+                Some(inside) => Some(body_comment_continues(line, inside)),
+                None if self.first_comment_end < end => Some(false),
+                None if line.starts_with(b"$comment") => Some(true),
+                None => None,
+            };
         }
         Ok(())
+    }
+
+    /// Record an unusable value-change line unless it is comment text.
+    fn skip_line(&mut self, record: impl FnOnce(&mut SkippedValueChanges)) {
+        match self.local_comment {
+            Some(false) => record(&mut self.ir.skipped),
+            None => record(&mut self.ir.prefix_skipped),
+            Some(true) => {}
+        }
     }
 
     fn parse_line(&mut self, line: &[u8], input_offset: u64) -> Result<(), VcdParseError> {
@@ -1462,9 +1640,9 @@ impl<'a> ChunkParser<'a> {
             }
             b'0' | b'1' | b'x' | b'z' | b'X' | b'Z' => {
                 let value = [line[0].to_ascii_lowercase()];
-                self.push_change(&line[1..], &value, true)?;
+                self.push_change(&line[1..], &value, true, input_offset)?;
             }
-            b'b' | b'B' | b'r' | b'R' => self.parse_vector(line)?,
+            b'b' | b'B' | b'r' | b'R' => self.parse_vector(line, input_offset)?,
             b'$' if line.starts_with(b"$dumpoff") => {
                 self.local_dump_enabled = Some(false);
                 self.ir.final_dump_enabled = Some(false);
@@ -1498,22 +1676,26 @@ impl<'a> ChunkParser<'a> {
         Ok(())
     }
 
-    fn parse_vector(&mut self, line: &[u8]) -> Result<(), VcdParseError> {
-        let Some(separator) = memchr2(b' ', b'\t', line) else {
+    fn parse_vector(&mut self, line: &[u8], line_offset: u64) -> Result<(), VcdParseError> {
+        let Some((value, id)) = vector_value_and_id(line) else {
+            self.skip_line(|skipped| skipped.skip_malformed(line_offset));
             return Ok(());
         };
-        let id_start = if separator + 1 < line.len() && matches!(line[separator + 1], b' ' | b'\t')
-        {
-            separator + 2
-        } else {
-            separator + 1
-        };
-        self.push_change(&line[id_start..], &line[1..separator], false)
+        self.push_change(id, value, false, line_offset)
     }
 
-    fn push_change(&mut self, id: &[u8], raw: &[u8], ready: bool) -> Result<(), VcdParseError> {
+    fn push_change(
+        &mut self,
+        id: &[u8],
+        raw: &[u8],
+        ready: bool,
+        line_offset: u64,
+    ) -> Result<(), VcdParseError> {
         let group = self.schema.lookup_group(id);
-        if group == NO_GROUP {
+        if group >= OUT_OF_SCOPE_GROUP {
+            if group == NO_GROUP {
+                self.skip_line(|skipped| skipped.skip_unresolved(id, line_offset));
+            }
             return Ok(());
         }
         let meta = self.schema.groups[group as usize];
@@ -1678,6 +1860,8 @@ impl ConversionState {
             last_written_time: 0,
             any_time_written: false,
             in_dumpoff: false,
+            in_comment: false,
+            skipped: SkippedValueChanges::default(),
             val_buf: Vec::with_capacity(256),
             overwide_values: 0,
             write_error: None,
@@ -2002,18 +2186,22 @@ impl FstBuildHandler {
         // Emit vars in exact VCD declaration order, streaming scope
         // transitions between consecutive signals. The first declaration of
         // a VCD id becomes the FST signal, later declarations alias it.
-        let mut single_char_idx = [NO_GROUP; 256];
-        let mut two_char_idx =
-            Some(vec![NO_GROUP; VCD_ID_ALPHABET * VCD_ID_ALPHABET].into_boxed_slice());
-        let mut three_char_idx = signals
+        let three_char_idx = signals
             .iter()
             .any(|signal| dense_vcd_id_index(signal.id.as_bytes(), 3).is_some())
             .then(|| {
                 vec![NO_GROUP; VCD_ID_ALPHABET * VCD_ID_ALPHABET * VCD_ID_ALPHABET]
                     .into_boxed_slice()
             });
-        let mut multi_char_idx = FxHashMap::<Vec<u8>, u32>::default();
-        let mut groups: Vec<GroupMeta> = Vec::new();
+        let mut schema = SignalSchema {
+            single_char_idx: [NO_GROUP; 256],
+            two_char_idx: Some(
+                vec![NO_GROUP; VCD_ID_ALPHABET * VCD_ID_ALPHABET].into_boxed_slice(),
+            ),
+            three_char_idx,
+            multi_char_idx: FxHashMap::<Vec<u8>, u32>::default(),
+            groups: Vec::new(),
+        };
         let mut current_scope: Vec<String> = Vec::new();
         for sig in &signals {
             let mut parts: Vec<&str> = sig.name.split('.').collect();
@@ -2027,18 +2215,9 @@ impl FstBuildHandler {
                 fst_writer::FstSignalType::bit_vec(sig.width)
             };
             let id_bytes = sig.id.as_bytes();
-            let existing = match id_bytes.len() {
-                1 => single_char_idx[id_bytes[0] as usize],
-                2 => dense_vcd_id_index(id_bytes, 2)
-                    .and_then(|index| two_char_idx.as_ref().map(|table| table[index]))
-                    .unwrap_or_else(|| multi_char_idx.get(id_bytes).copied().unwrap_or(NO_GROUP)),
-                3 => dense_vcd_id_index(id_bytes, 3)
-                    .and_then(|index| three_char_idx.as_ref().map(|table| table[index]))
-                    .unwrap_or_else(|| multi_char_idx.get(id_bytes).copied().unwrap_or(NO_GROUP)),
-                _ => multi_char_idx.get(id_bytes).copied().unwrap_or(NO_GROUP),
-            };
+            let existing = schema.lookup_group(id_bytes);
             let alias = if existing != NO_GROUP {
-                Some(groups[existing as usize].fst_id)
+                Some(schema.groups[existing as usize].fst_id)
             } else {
                 None
             };
@@ -2052,7 +2231,8 @@ impl FstBuildHandler {
                 )
                 .map_err(|e| format!("fst var '{}': {e}", sig.name))?;
             if existing == NO_GROUP {
-                let frame_offset = groups
+                let frame_offset = schema
+                    .groups
                     .last()
                     .map(|group| {
                         group.frame_offset
@@ -2063,32 +2243,20 @@ impl FstBuildHandler {
                             }
                     })
                     .unwrap_or(0);
-                groups.push(GroupMeta {
+                schema.groups.push(GroupMeta {
                     fst_id,
                     width: sig.width,
                     is_real,
                     frame_offset,
                 });
-                let g = (groups.len() - 1) as u32;
-                match id_bytes.len() {
-                    1 => single_char_idx[id_bytes[0] as usize] = g,
-                    2 => {
-                        if let Some(index) = dense_vcd_id_index(id_bytes, 2) {
-                            two_char_idx.as_mut().expect("two-character table")[index] = g;
-                        } else {
-                            multi_char_idx.insert(id_bytes.to_vec(), g);
-                        }
-                    }
-                    3 => {
-                        if let Some(index) = dense_vcd_id_index(id_bytes, 3) {
-                            three_char_idx.as_mut().expect("three-character table")[index] = g;
-                        } else {
-                            multi_char_idx.insert(id_bytes.to_vec(), g);
-                        }
-                    }
-                    _ => {
-                        multi_char_idx.insert(id_bytes.to_vec(), g);
-                    }
+                schema.insert_id(id_bytes, (schema.groups.len() - 1) as u32);
+            }
+        }
+        if scope.is_some() {
+            for signal in &header.signals {
+                let id = signal.id.as_bytes();
+                if schema.lookup_group(id) == NO_GROUP {
+                    schema.insert_id(id, OUT_OF_SCOPE_GROUP);
                 }
             }
         }
@@ -2097,7 +2265,8 @@ impl FstBuildHandler {
         let (encoder, writer) = hw
             .finish_split()
             .map_err(|e| format!("fst header finish: {e}"))?;
-        let frame_bytes = groups
+        let frame_bytes = schema
+            .groups
             .last()
             .map(|group| {
                 group.frame_offset
@@ -2113,14 +2282,12 @@ impl FstBuildHandler {
             writer,
             output_path: output_path.to_path_buf(),
             body_offset: header.body_offset,
-            schema: SignalSchema {
-                single_char_idx,
-                two_char_idx,
-                three_char_idx,
-                multi_char_idx,
-                groups,
+            schema,
+            state: {
+                let mut state = ConversionState::new(frame_bytes);
+                state.skipped.unterminated_final_line = header.unterminated_final_line;
+                state
             },
-            state: ConversionState::new(frame_bytes),
             sections_encoded_externally: false,
         })
     }
@@ -2296,50 +2463,27 @@ impl FstBuildHandler {
                 // stragglers attribute to the previous max tick
                 self.apply_timestamp(tick);
             }
-            b'0' | b'1' | b'x' | b'z' | b'X' | b'Z' if !self.state.in_dumpoff => {
-                let group = self.schema.lookup_group(&line[1..]);
-                if group != NO_GROUP {
-                    let v = [line[0].to_ascii_lowercase()];
-                    // 1-bit fast path: value is already canonical
-                    if self.schema.groups[group as usize].width == 1
-                        && !self.schema.groups[group as usize].is_real
-                    {
-                        self.emit_change(group, true, &v);
-                    } else {
-                        self.emit_change(group, false, &v);
+            b'0' | b'1' | b'x' | b'z' | b'X' | b'Z' => {
+                if let Some(group) = self.resolve_group(&line[1..], line_offset) {
+                    if !self.state.in_dumpoff {
+                        let v = [line[0].to_ascii_lowercase()];
+                        // 1-bit fast path: value is already canonical
+                        let meta = self.schema.groups[group as usize];
+                        self.emit_change(group, meta.width == 1 && !meta.is_real, &v);
                     }
                 }
             }
-            b'b' | b'B' if !self.state.in_dumpoff => {
-                if let Some(sep) = memchr2(b' ', b'\t', line) {
-                    let bits = &line[1..sep];
-                    let id_start =
-                        if sep + 1 < end && (line[sep + 1] == b' ' || line[sep + 1] == b'\t') {
-                            sep + 2
-                        } else {
-                            sep + 1
-                        };
-                    let group = self.schema.lookup_group(&line[id_start..]);
-                    if group != NO_GROUP {
-                        self.emit_change(group, false, bits);
+            b'b' | b'B' | b'r' | b'R' => match vector_value_and_id(line) {
+                Some((bits, id)) => {
+                    if let Some(group) = self.resolve_group(id, line_offset) {
+                        if !self.state.in_dumpoff {
+                            self.emit_change(group, false, bits);
+                        }
                     }
                 }
-            }
-            b'r' | b'R' if !self.state.in_dumpoff => {
-                if let Some(sep) = memchr2(b' ', b'\t', line) {
-                    let bits = &line[1..sep];
-                    let id_start =
-                        if sep + 1 < end && (line[sep + 1] == b' ' || line[sep + 1] == b'\t') {
-                            sep + 2
-                        } else {
-                            sep + 1
-                        };
-                    let group = self.schema.lookup_group(&line[id_start..]);
-                    if group != NO_GROUP {
-                        self.emit_change(group, false, bits);
-                    }
-                }
-            }
+                None if !self.state.in_comment => self.state.skipped.skip_malformed(line_offset),
+                None => {}
+            },
             b'$' => {
                 // Blackout sections are skipped without x-filling: the
                 // The builder holds the last value through $dumpoff, and
@@ -2356,7 +2500,22 @@ impl FstBuildHandler {
             }
             _ => {}
         }
+        self.state.in_comment = body_comment_continues(line, self.state.in_comment);
         Ok(())
+    }
+
+    /// Look up an identifier: the group to emit into, or `None` for a line
+    /// skipped (counted unless it is comment text or `--scope` left it out).
+    #[inline(always)]
+    fn resolve_group(&mut self, id: &[u8], line_offset: u64) -> Option<u32> {
+        let group = self.schema.lookup_group(id);
+        if group < OUT_OF_SCOPE_GROUP {
+            return Some(group);
+        }
+        if group == NO_GROUP && !self.state.in_comment {
+            self.state.skipped.skip_unresolved(id, line_offset);
+        }
+        None
     }
 
     fn encode_section_start(&self, sequence: u64) -> EncodeSectionStart {
@@ -2371,6 +2530,13 @@ impl FstBuildHandler {
     }
 
     fn reconcile_chunk_events(&mut self, ir: &ChunkEvents) {
+        if !self.state.in_comment {
+            self.state.skipped.merge(&ir.prefix_skipped);
+        }
+        self.state.skipped.merge(&ir.skipped);
+        if let Some(inside) = ir.final_in_comment {
+            self.state.in_comment = inside;
+        }
         let incoming_dumpoff = self.state.in_dumpoff;
         self.state.overwide_values += ir.enabled_overwide_values;
         if !incoming_dumpoff {
@@ -2453,6 +2619,7 @@ impl FstBuildHandler {
             start = line_end + 1;
         }
         if start < chunk.bytes.len() {
+            self.state.skipped.unterminated_final_line = Some(chunk.start_offset + start as u64);
             let mut end = chunk.bytes.len();
             if chunk.bytes[end - 1] == b'\r' {
                 end -= 1;
@@ -2934,6 +3101,7 @@ impl FstBuildHandler {
 
     /// Finish the FST and patch the header after every body write succeeded.
     pub fn finalize_and_write(mut self) -> Result<(), String> {
+        self.state.skipped.warn();
         if self.state.overwide_values > 0 {
             eprintln!(
                 "WARNING: {} value(s) wider than their declared width were truncated",
@@ -3150,6 +3318,96 @@ $enddefinitions $end\n";
                 assert_eq!(cache.timescale_str, "1ns");
             }
         }
+    }
+
+    /// Build a small store in `dir`; `signal` names its one 1-bit variable.
+    fn build_tiny_store(dir: &Path, signal: &str) -> std::path::PathBuf {
+        let path = dir.join("tiny.fst");
+        let vcd = format!("$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! {signal} $end\n$upscope $end\n$enddefinitions $end\n#0\n0!\n#10\n1!\n#20\n0!\n#30\n1!\n");
+        let mut reader = std::io::BufReader::new(vcd.as_bytes());
+        let header = crate::parser::parse_header(&mut reader);
+        let mut handler = FstBuildHandler::new(&header, None, &path).unwrap();
+        handler.parse_bytes(&mut reader, None).unwrap();
+        handler.finalize_and_write().unwrap();
+        path
+    }
+
+    fn unreadable_cause(path: &Path) -> String {
+        match load_fst(path) {
+            Err(StoreLoadError::Unreadable(cause)) => cause,
+            other => panic!("expected Unreadable, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn truncated_store_without_clock_or_reset_fails_to_load() {
+        let dir = tempfile::tempdir().unwrap();
+        // No clk/rst candidate, so the clock probe reads nothing: only the
+        // structural block-length check can notice the truncation.
+        let path = build_tiny_store(dir.path(), "data");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(load_fst(&path).is_ok());
+        for keep in [bytes.len() / 2, bytes.len() - 1] {
+            std::fs::write(&path, &bytes[..keep]).unwrap();
+            assert!(unreadable_cause(&path).contains("store is truncated"));
+        }
+    }
+
+    #[test]
+    fn block_length_check_rejects_cut_headers_and_bad_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("blocks.fst");
+        // A block header cut short (type byte plus 3 length bytes).
+        std::fs::write(&path, [0u8, 0, 0, 0]).unwrap();
+        assert!(unreadable_cause(&path).contains("block header at byte 0 is cut short"));
+        // A length below its own 8 bytes can never be valid.
+        let mut invalid = vec![0u8];
+        invalid.extend_from_slice(&3u64.to_be_bytes());
+        std::fs::write(&path, invalid).unwrap();
+        assert!(unreadable_cause(&path).contains("invalid length 3"));
+        // Text saved as .fst is not an FST, whatever its bytes decode to.
+        std::fs::write(&path, b"$date today $end\n").unwrap();
+        assert!(unreadable_cause(&path).contains("not an FST file"));
+        // A directory keeps its own read error instead of "truncated".
+        let directory = dir.path().join("dir.fst");
+        std::fs::create_dir(&directory).unwrap();
+        assert!(!unreadable_cause(&directory).contains("truncated"));
+        // An empty file has no blocks; FST open itself rejects it.
+        std::fs::write(&path, []).unwrap();
+        assert!(!unreadable_cause(&path).is_empty());
+    }
+
+    #[test]
+    fn missing_store_is_reported_as_missing_with_os_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        match load_fst(&dir.path().join("nope.fst")) {
+            Err(StoreLoadError::Missing(cause)) => assert!(!cause.is_empty()),
+            other => panic!("expected Missing, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn error_chain_joins_sources_and_skips_repeats() {
+        #[derive(Debug)]
+        struct Layer(&'static str, Option<Box<Layer>>);
+        impl std::fmt::Display for Layer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Layer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|inner| inner as _)
+            }
+        }
+        let inner = Layer("disk gone.", None);
+        let outer = Layer("read failed.", Some(Box::new(inner)));
+        assert_eq!(error_chain(&outer), "read failed: disk gone");
+        let repeated = Layer(
+            "read failed: disk gone",
+            Some(Box::new(Layer("disk gone", None))),
+        );
+        assert_eq!(error_chain(&repeated), "read failed: disk gone");
     }
 
     #[test]

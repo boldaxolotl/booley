@@ -6,6 +6,7 @@ import errno
 import gc
 import io
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,13 +14,6 @@ from tests.file_lock_probe import invocation_lock_paths
 from tests.subprocess_budget import run_bounded_child
 
 from booley.core import file_lock
-
-
-def test_runtime_compatibility_imports_preserve_lock_identity():
-    from booley.runtime import file_lock as compatibility
-
-    for name in compatibility.__all__:
-        assert getattr(compatibility, name) is getattr(file_lock, name)
 
 
 class _MemoryFile(io.StringIO):
@@ -40,8 +34,22 @@ def _install_fake_lock_module(
     monkeypatch.setitem(sys.modules, name, module)
 
 
-def test_windows_lock_seeds_empty_file_and_uses_byte_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    handle = _MemoryFile()
+class _MemoryBinaryFile(io.BytesIO):
+    def fileno(self) -> int:
+        return 7
+
+
+@pytest.mark.parametrize(
+    ("new_handle", "seed"),
+    [(_MemoryFile, "\0"), (_MemoryBinaryFile, b"\0")],
+    ids=["text", "binary"],  # a binary-mode lock file (``open("a+b")``) gets a byte seed
+)
+def test_windows_lock_seeds_empty_file_and_uses_byte_zero(
+    monkeypatch: pytest.MonkeyPatch,
+    new_handle: type[_MemoryFile] | type[_MemoryBinaryFile],
+    seed: str | bytes,
+) -> None:
+    handle = new_handle()
     calls: list[tuple[int, int, int, int]] = []
 
     def locking(fd: int, mode: int, count: int) -> None:
@@ -51,48 +59,21 @@ def test_windows_lock_seeds_empty_file_and_uses_byte_zero(monkeypatch: pytest.Mo
     _install_fake_lock_module(monkeypatch, "win32", "msvcrt", fake_msvcrt)
 
     with file_lock.nonblocking_file_lock(handle):
-        assert handle.getvalue() == "\0"
+        assert handle.getvalue() == seed
         assert handle.tell() == 0
 
     assert calls == [(7, 1, 1, 0), (7, 2, 1, 0)]
 
 
-class _MemoryBinaryFile(io.BytesIO):
-    def fileno(self) -> int:
-        return 7
-
-
-def test_windows_lock_seeds_empty_binary_file(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Binary-mode lock files (``open("a+b")``) get a byte, not a str, seed."""
-    handle = _MemoryBinaryFile()
-    calls: list[tuple[int, int, int]] = []
-
-    def locking(fd: int, mode: int, count: int) -> None:
-        calls.append((fd, mode, count))
-
-    fake_msvcrt = SimpleNamespace(LK_NBLCK=1, LK_UNLCK=2, locking=locking)
-    _install_fake_lock_module(monkeypatch, "win32", "msvcrt", fake_msvcrt)
-
-    with file_lock.nonblocking_file_lock(handle):
-        assert handle.getvalue() == b"\0"
-        assert handle.tell() == 0
-
-    assert calls == [(7, 1, 1), (7, 2, 1)]
-
-
-def test_lock_contention_has_specific_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    def flock(_fd: int, _flags: int) -> None:
-        raise OSError(errno.EAGAIN, "busy")
-
-    fake_fcntl = SimpleNamespace(LOCK_EX=1, LOCK_NB=2, LOCK_UN=4, flock=flock)
-    _install_fake_lock_module(monkeypatch, "linux", "fcntl", fake_fcntl)
-
-    with pytest.raises(file_lock.LockContentionError):
-        file_lock.acquire_file_lock(_MemoryFile("x"))
-
-
-def test_unrelated_lock_error_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
-    error = OSError(errno.EIO, "broken filesystem")
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [(errno.EAGAIN, file_lock.LockContentionError), (errno.EIO, OSError)],
+    ids=["contention", "unrelated"],
+)
+def test_flock_error_is_contention_or_propagates(
+    monkeypatch: pytest.MonkeyPatch, code: int, expected: type[OSError]
+) -> None:
+    error = OSError(code, "flock failed")
 
     def flock(_fd: int, _flags: int) -> None:
         raise error
@@ -100,10 +81,10 @@ def test_unrelated_lock_error_propagates(monkeypatch: pytest.MonkeyPatch) -> Non
     fake_fcntl = SimpleNamespace(LOCK_EX=1, LOCK_NB=2, LOCK_UN=4, flock=flock)
     _install_fake_lock_module(monkeypatch, "linux", "fcntl", fake_fcntl)
 
-    with pytest.raises(OSError) as raised:
+    with pytest.raises(expected) as raised:
         file_lock.acquire_file_lock(_MemoryFile("x"))
 
-    assert raised.value is error
+    assert (raised.value is error) is (expected is OSError)
 
 
 def test_try_lock_does_not_swallow_errors_from_the_protected_body(tmp_path) -> None:
@@ -123,19 +104,18 @@ def test_wait_rejects_invalid_timeout(timeout_s: float) -> None:
         file_lock.wait_for_file_lock(_MemoryFile("x"), timeout_s=timeout_s)
 
 
-def test_wait_timeout_reports_contention(monkeypatch: pytest.MonkeyPatch) -> None:
-    def contend(_handle) -> None:
-        raise file_lock.LockContentionError("busy")
-
-    monotonic = iter((0.0, 0.0, 0.0))
+def test_wait_timeout_reports_contention(tmp_path: Path) -> None:
     reports: list[bool] = []
-    monkeypatch.setattr(file_lock, "acquire_file_lock", contend)
-    monkeypatch.setattr(file_lock, "monotonic", lambda: next(monotonic))
+    path = tmp_path / "lock"
 
-    with pytest.raises(file_lock.LockTimeoutError, match="remained busy"):
-        file_lock.wait_for_file_lock(
-            _MemoryFile("x"), timeout_s=0.0, on_wait=lambda: reports.append(True)
-        )
+    # Two handles of one process contend under both flock and msvcrt.locking.
+    with (
+        path.open("a+", encoding="utf-8") as holder,
+        path.open("a+", encoding="utf-8") as waiter,
+        file_lock.nonblocking_file_lock(holder),
+        pytest.raises(file_lock.LockTimeoutError, match="remained busy"),
+    ):
+        file_lock.wait_for_file_lock(waiter, timeout_s=0.0, on_wait=lambda: reports.append(True))
 
     assert reports == [True]
 
@@ -168,8 +148,6 @@ def test_windows_preserved_empty_lock_uses_byte_zero_without_padding(monkeypatch
 
 
 def test_preserved_empty_lock_contends_across_processes(tmp_path):
-    from pathlib import Path
-
     path = tmp_path / "existing.lock"
     path.touch()
     probe = """
@@ -194,9 +172,9 @@ with open(sys.argv[1], 'r+') as handle:
     ]
     with path.open("r+") as handle:
         file_lock.wait_for_file_lock(handle, timeout_s=0, preserve_contents=True)
-        blocked = run_bounded_child(command, check=True, timeout=20)
+        blocked = run_bounded_child(command, check=True)
         assert blocked.stdout.strip() == "busy"
         file_lock.release_file_lock(handle)
-    available = run_bounded_child(command, check=True, timeout=20)
+    available = run_bounded_child(command, check=True)
     assert available.stdout.strip() == "acquired"
     assert path.read_bytes() == b""

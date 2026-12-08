@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import re
 from pathlib import Path
 
@@ -11,11 +12,15 @@ import pytest
 from booley.harness import booley as cli
 from booley.harness.terminal_status import section_header
 from booley.presentation import colors
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.harness.booley_cli_support import actions, root_parser, run_booley
+from tests.harness.doctor_run_support import write_project
+from tests.sandbox_venue_fake import place
 
 PUBLIC_COMMANDS: list[str] = [
-    "chat",
     "dashboard",
     "flow",
+    "measure",
     "specialist",
     "worktree",
     "cheat",
@@ -67,23 +72,9 @@ def _grouped_rows(help_text: str) -> tuple[dict[str, list[str]], set[int]]:
 
 
 def _run_cli(monkeypatch: pytest.MonkeyPatch, capsys, *argv: str) -> str:
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: False)
-    monkeypatch.setattr("sys.argv", ["booley", *argv])
-    with pytest.raises(SystemExit) as exc:
-        cli._parse_cli()
-    assert exc.value.code == 0
+    place(monkeypatch, RuntimeLocation.HOST)
+    assert run_booley(monkeypatch, *argv) == 0
     return capsys.readouterr().out
-
-
-def test_help_groups_public_commands_by_location(plain) -> None:
-    help_text = cli._build_parser().format_help()
-    groups, columns = _grouped_rows(help_text)
-    assert groups == GROUPS
-    assert len(columns) == 1, "descriptions start at one shared column"
-    assert "{" not in help_text and "positional arguments" not in help_text
-    assert max(map(len, help_text.splitlines())) <= 100, "a pipe wraps at the cap"
-    for hidden in ("feedback", "cleanup", "upgrade", "session", "goal", "shell"):
-        assert not re.search(rf"^  {hidden}\s", help_text, re.M)
 
 
 @pytest.mark.parametrize(
@@ -91,21 +82,27 @@ def test_help_groups_public_commands_by_location(plain) -> None:
     [["--help"], ["-h"], ["help"], ["help", "-h"], []],
     ids=["--help", "-h", "help", "help -h", "bare-host"],
 )
-def test_root_help_is_the_same_for_every_entry_point(
+def test_help_groups_public_commands_by_location(
     argv: list[str], plain, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
-    out = _run_cli(monkeypatch, capsys, *argv)
-    help_text = cli._build_parser().format_help()
-    assert out.startswith(help_text)
-    assert _grouped_rows(out)[0] == GROUPS
+    help_text = _run_cli(monkeypatch, capsys, "--help")
+    groups, columns = _grouped_rows(help_text)
+    assert groups == GROUPS
+    assert len(columns) == 1, "descriptions start at one shared column"
+    assert "{" not in help_text and "positional arguments" not in help_text
+    assert max(map(len, help_text.splitlines())) <= 100, "a pipe wraps at the cap"
+    for hidden in ("cleanup", "upgrade", "session", "shell"):
+        assert not re.search(rf"^  {hidden}\s", help_text, re.M)
+    # Every entry point prints the same listing, then whatever it appends.
+    assert _run_cli(monkeypatch, capsys, *argv).startswith(help_text)
 
 
 @pytest.mark.parametrize("tty", [True, False], ids=["tty", "pipe"])
 def test_root_help_headers_use_the_accent_only_on_a_tty(
-    tty: bool, plain, monkeypatch: pytest.MonkeyPatch
+    tty: bool, plain, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     monkeypatch.setattr(colors, "COLORS_ENABLED", tty)
-    lines = cli._build_parser().format_help().splitlines()
+    lines = _run_cli(monkeypatch, capsys, "--help").splitlines()
     for title in GROUPS:
         assert section_header(title) in lines
     assert any("\x1b[" in line for line in lines) is tty
@@ -117,23 +114,22 @@ def test_root_help_fits_the_width_without_cutting(
 ) -> None:
     """A terminal of *columns* never sees a line past 100, or a cut word."""
     monkeypatch.setattr(cli, "width_budget", lambda: columns)
-    parser = cli._build_parser()
-    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    commands = next(a for a in actions(root_parser()) if isinstance(a, argparse._SubParsersAction))
+    # argparse keeps each subcommand's registered help only there.
+    registered = [" ".join(a.help.split()) for a in commands._choices_actions]
     for argv in (["--help"], []):
         out = _run_cli(monkeypatch, capsys, *argv)
         assert max(map(len, out.splitlines())) <= min(columns, 100)
         flat = " ".join(out.split())
         assert "…" not in flat
-        for action in sub._choices_actions:
-            assert " ".join(action.help.split()) in flat
+        for help_line in registered:
+            assert help_line in flat
 
 
 def test_cli_reference_has_the_same_public_inventory() -> None:
     reference = Path(__file__).parents[2] / "docs/user/CLI-REFERENCE.md"
     rows = re.findall(
-        r"^\| (Sandbox|Either|Host-only) \| ([^|]+) \|$",
-        reference.read_text(),
-        re.M,
+        r"^\| (Sandbox|Either|Host-only) \| ([^|]+) \|$", reference.read_text(), re.M
     )
     assert [(location, re.findall(r"`(\w+)`", commands)) for location, commands in rows] == [
         ("Sandbox", PUBLIC_COMMANDS[:5]),
@@ -142,76 +138,148 @@ def test_cli_reference_has_the_same_public_inventory() -> None:
     ]
 
 
-@pytest.mark.parametrize("command", ["feedback", "cleanup", "upgrade", "session", "goal", "shell"])
-def test_skill_commands_are_hidden_but_remain_registered(command: str) -> None:
-    parser = cli._build_parser()
-    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
-    assert command in sub.choices
-    assert command not in re.findall(r"\w+", str(sub.metavar))
-    assert not re.search(rf"^ +{command}\s", parser.format_help(), re.M)
-
-
-COMMAND_LOCATION_TABLE = [
-    ("chat", "Sandbox"),
-    ("dashboard", "Sandbox"),
-    ("flow", "Sandbox"),
-    ("specialist", "Sandbox"),
-    ("worktree", "Sandbox"),
-    ("goal", "Sandbox"),
-    ("cheat", "either"),
-    ("coverage", "either"),
-    ("doctor", "either"),
-    ("help", "either"),
-    ("feedback", "either"),
-    ("cleanup", "either"),
-    ("upgrade", "either"),
-    ("resources", "either"),
-    ("targets", "either"),
-    ("init", "either"),
-    ("auth", "host"),
-    ("bootstrap", "host"),
-    ("eda", "host"),
-    ("projects", "host"),
-    ("session", "host"),
-]
+# The boundary audited by ADR 0028.
+COMMAND_LOCATION_TABLE = {
+    "Sandbox": "dashboard flow specialist measure review worktree",
+    "either": "cheat coverage doctor help cleanup upgrade resources targets init",
+    "host": "auth bootstrap eda projects session",
+}
 
 
 def test_command_locations_enforce_the_audited_boundary(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    for command, location in COMMAND_LOCATION_TABLE:
+    table = [
+        (name, loc) for loc, names in COMMAND_LOCATION_TABLE.items() for name in names.split()
+    ]
+    assert set(cli.COMMAND_LOCATIONS) == {name for name, _ in table}
+    for command, location in table:
         for inside in (False, True):
-            monkeypatch.setattr(
-                cli.runtime_context, "inside_session_runtime", lambda inside=inside: inside
-            )
-            monkeypatch.setattr("sys.argv", ["booley", command])
+            place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
+            monkeypatch.setattr("sys.argv", ["booley", command])  # the refusal names it
             assert cli.COMMAND_LOCATIONS[command].value == location, command
             refused = (location == "Sandbox" and not inside) or (location == "host" and inside)
-            if refused:
-                with pytest.raises(SystemExit) as exc:
-                    cli._enforce_runtime_location(command)
-                assert exc.value.code == 2, (command, inside)
-                assert f"booley {command}" in capsys.readouterr().err
-            else:
+            outcome = pytest.raises(SystemExit) if refused else contextlib.nullcontext()
+            with outcome as exc:
+                # The check runs right before the real handler (`dashboard` serves until
+                # stopped, `session` starts Docker), so `main()` cannot show an allowed
+                # command without running it.
                 cli._enforce_runtime_location(command)
-                assert capsys.readouterr().err == "", (command, inside)
+            err = capsys.readouterr().err
+            if refused:
+                assert exc.value.code == 2, (command, inside)
+                assert f"booley {command}" in err
+            else:
+                assert err == "", (command, inside)
 
 
 def test_sandbox_init_is_documented_for_hand_written_specs() -> None:
     """Spec authors are told to run `booley init` from `onCreateCommand`."""
-    guide = (Path(__file__).parents[2] / "docs/user/SANDBOX.md").read_text(encoding="utf-8")
-    heading = "### Project setup in a hand-written spec (`booley init`)"
+    guide = (Path(__file__).parents[2] / "docs/internals/HAND-WRITTEN-SPECS.md").read_text(
+        encoding="utf-8"
+    )
+    heading = "## Project setup in a hand-written spec (`booley init`)"
     assert heading in guide
     start = guide.index(heading)
     section = guide[start : guide.find("\n#", start + len(heading))]
     assert "`booley init`" in section
     assert "onCreateCommand" in section
-    assert "## Hand-written devcontainer specs" in guide[:start]
+    assert "# Hand-written devcontainer specs" in guide[:start]
 
 
-def test_init_help_says_it_runs_in_a_hand_written_sandbox() -> None:
-    parser = cli._build_parser()
-    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
-    help_text = " ".join(sub.choices["init"].format_help().split())
+def test_init_help_says_it_runs_in_a_hand_written_sandbox(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    help_text = " ".join(_run_cli(monkeypatch, capsys, "init", "--help").split())
     assert "hand-written Sandbox" in help_text
     assert "Booley-issued Sandbox refuses it" in help_text
+
+
+def test_gated_command_exists_only_while_its_flag_is_on(
+    plain,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    feature_flags,
+) -> None:
+    # `cheat` is an existing Project-independent command. Production registers no
+    # gate and no public entry point adds one, so the test gates it directly.
+    monkeypatch.setitem(cli.GATED_COMMANDS, "cheat", "test-flag")
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    booley_dir = tmp_path / ".booley"
+    booley_dir.mkdir()
+    (booley_dir / "booley.toml").write_bytes(b'[project]\nname = "unit"\n')
+    monkeypatch.chdir(tmp_path)
+    feature_flags.register("test-flag")
+
+    assert not re.search(r"^  cheat\s", _run_cli(monkeypatch, capsys, "--help"), re.M)
+    assert run_booley(monkeypatch, "cheat", "--list") == 2
+    gated_err = capsys.readouterr().err
+    assert run_booley(monkeypatch, "no-such-command") == 2
+    unknown_err = capsys.readouterr().err
+    assert "invalid choice: 'cheat'" in gated_err
+    assert "invalid choice: 'no-such-command'" in unknown_err
+
+    feature_flags.enable(booley_dir, "test-flag")
+    assert re.search(r"^  cheat\s", _run_cli(monkeypatch, capsys, "--help"), re.M)
+    assert run_booley(monkeypatch, "cheat", "--list") == 0
+    assert capsys.readouterr().out.strip()
+
+
+def test_dispatch_refuses_a_gated_command_the_selected_project_keeps_off(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    feature_flags,
+) -> None:
+    # Production registers no gate and no public entry point adds one, so the
+    # test gates the Project-bound `targets` command directly.
+    monkeypatch.setitem(cli.GATED_COMMANDS, "targets", "test-flag")
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    on_root, off_root = tmp_path / "on", tmp_path / "off"
+    for root in (on_root, off_root):
+        (root / ".booley").mkdir(parents=True)
+        (root / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "unit"\n')
+    feature_flags.enable(on_root / ".booley", "test-flag")
+    # The ambient Project enables the flag, so parsing accepts `targets`; the
+    # selected Project keeps it off, so dispatch must refuse it.
+    monkeypatch.chdir(on_root)
+    assert run_booley(monkeypatch, "-C", str(off_root), "targets") == 2
+    assert "invalid choice: 'targets'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("tail", [False, True], ids=["outer", "tail"])
+def test_sim_verbose_follows_the_selected_projects_removal_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    feature_flags,
+    tail: bool,
+) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    on, off = tmp_path / "on", tmp_path / "off"
+    for root in (on, off):
+        root.mkdir()
+        write_project(root)
+    feature_flags.enable(on / ".booley", "sim-verbose-removal")
+
+    def run(cwd: Path, selected: Path, *argv: str) -> tuple[object, str, str]:
+        selector = ["-C", str(selected)]
+        endpoint = ["flow", "sim", *argv]
+        words = [*endpoint, *selector] if tail else [*selector, *endpoint]
+        monkeypatch.chdir(cwd)
+        code = run_booley(monkeypatch, *words)
+        captured = capsys.readouterr()
+        return code, captured.out, captured.err
+
+    dry_run = ("--target", "nope", "--dry-run")
+    plain_code, _, plain_err = run(on, off, *dry_run)
+    code, _, err = run(on, off, *dry_run, "--verbose")
+    assert (code, err) == (plain_code, plain_err)
+    assert "--verbose" in run(on, off, "--help")[1]
+
+    code, _, err = run(off, on, *dry_run, "--verbose")
+    assert "unrecognized arguments: --verbose" in err
+    assert code == 2
+    assert "--verbose" not in run(off, on, "--help")[1]

@@ -1,0 +1,30 @@
+#!/bin/sh
+# Booley commit-msg policy adapter.
+# Managed bundle: project-git-hooks.pyz; command: commit-msg; owner: commit_msg_hook.py
+ROOT=$(git rev-parse --show-toplevel) || { echo 'booley project-git-hooks.pyz commit-msg: repository root not found' >&2; exit 0; }
+BUNDLE="$ROOT/.booley/.managed/project-git-hooks.pyz"
+if [ ! -f "$BUNDLE" ]; then
+    COMMON=$(cd "$ROOT" && git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || COMMON=
+    case "$COMMON" in
+        '') ;;
+        /*) BUNDLE="$(dirname "$COMMON")/.booley/.managed/project-git-hooks.pyz" ;;
+        [A-Za-z]:/*) BUNDLE="$(dirname "$COMMON")/.booley/.managed/project-git-hooks.pyz" ;;
+        *) BUNDLE="$(dirname "$ROOT/$COMMON")/.booley/.managed/project-git-hooks.pyz" ;;
+    esac
+fi
+if [ ! -f "$BUNDLE" ]; then
+    echo 'booley project-git-hooks.pyz commit-msg: bundle not found at' "$BUNDLE" >&2
+    echo 'Skipping this local commit; run `booley init` to restore the bundle.' >&2
+    exit 0
+fi
+# Probe the same isolated interpreter mode used for the real invocation.
+PY=
+for cand in python3 python; do
+    if "$cand" -I -S -c '' >/dev/null 2>&1; then PY=$cand; break; fi
+done
+if [ -z "$PY" ] && py -3 -I -S -c '' >/dev/null 2>&1; then PY='py -3'; fi
+if [ -z "$PY" ]; then
+    echo 'booley project-git-hooks.pyz commit-msg: no usable isolated Python found (tried python3, python, py -3)' >&2
+    exit 1
+fi
+exec $PY -I -S "$BUNDLE" commit-msg "$@"

@@ -7,6 +7,7 @@ import json
 import pytest
 
 from booley.bwave.contract import decode_list_metadata
+from booley.bwave.waveform_store import decode_trace_info
 from booley.core.boundary import BoundaryError
 
 
@@ -43,3 +44,19 @@ def test_list_metadata_decoder_rejects_boolean_counts() -> None:
                 }
             )
         )
+
+
+def _listing(**data: object) -> str:
+    base = {"scope_prefix": "", "root_scopes": ["tb"], "signal_count": 1, "total_ticks": 4}
+    signals = [{"name": "tb.clk", "width": 1, "var_type": "wire"}]
+    return json.dumps({"data": {**base, "signals": signals, **data}})
+
+
+def test_trace_info_decoder_names_signals_in_full_and_refuses_a_cut_listing() -> None:
+    info = decode_trace_info(_listing(time_unit=None))
+    assert (info.time_unit, info.total_ticks, info.widths) == (None, 4, {"tb.clk": 1})
+
+    with pytest.raises(BoundaryError, match="holds 1 of 3 signals"):
+        decode_trace_info(_listing(time_unit=None, signal_count=3))
+    with pytest.raises(BoundaryError, match="update the engine"):
+        decode_trace_info(_listing())

@@ -23,9 +23,10 @@ import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
+from booley.core.atomic_files import atomic_replace_bytes
+from booley.core.directories import safe_rmtree
 from booley.core.process_identity import ProcessIdentity
 
-from .filesystem_utils import safe_rmtree
 from .pid import DEAD, REUSED, ZOMBIE, capture_process_identity, observe_process
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,8 @@ OWNED_PREFIXES = (
     "codex-nested-home-",
     "booley-specialist-ro-",
     "booley-coverage-analysis-",
+    "booley-coverage-record-",
+    # Swept only, never created: leftovers of a Booley 0.4.0 coverage analysis.
     "booley-coverage-campaign-",
     "booley-developer-probe-",
 )
@@ -63,10 +66,9 @@ def mark_owned(directory: Path) -> None:
         logger.debug("No process identity; %s stays unmarked", directory)
         return
     marker = {"kind": MARKER_KIND, "version": MARKER_VERSION, "owner": identity.to_payload()}
-    staging = directory / f"{OWNER_MARKER}.tmp"
-    staging.write_text(json.dumps(marker), encoding="utf-8")
-    # Publish atomically so a concurrent sweep never reads a partial marker.
-    staging.replace(directory / OWNER_MARKER)
+    # Publish atomically (each call stages under its own name) so a concurrent
+    # sweep never reads a partial marker and parallel marks never collide.
+    atomic_replace_bytes(directory / OWNER_MARKER, json.dumps(marker).encode("utf-8"))
 
 
 def remove_owned(directory: Path) -> None:

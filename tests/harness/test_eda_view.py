@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from argparse import ArgumentParser
 from pathlib import Path
 
@@ -9,49 +10,39 @@ import pytest
 
 from booley.eda import cli as eda_cli
 from booley.eda.provisioning import authority
-from booley.harness import booley
+from booley.harness import eda_view
+from booley.harness.eda_grants import COORDINATOR
 from booley.presentation import colors
+from tests import eda_grant_support
 
-_LONG_SOURCE = "/opt/Xilinx/" + "a" * 50
-
-_STATE = authority.AuthorityState(
-    installations={
-        "vivado_2025_2": authority.Installation(
-            "vivado_2025_2", "vivado", _LONG_SOURCE, "2025.2", "x86_64", 3
-        )
-    },
-    licenses={
-        "site": authority.LicenseProfile("site", "vivado", "10.0.0.1", "0123456789ab", 2100, 2101)
-    },
-    grants=(),
-)
-_EMPTY = authority.AuthorityState(installations={}, licenses={}, grants=())
+# A share path is absolute on Linux and on Windows, and long enough to be cut in a table.
+_LONG_SOURCE = "//nas/Xilinx/" + "a" * 50
 
 _INSTALLATION_TABLE = [
-    "  Name            Kind     Version   Arch     Source",
-    "  ─────────────   ──────   ───────   ──────   " + "─" * 48,
-    "  vivado_2025_2   vivado   2025.2    x86_64   /opt/Xilinx/" + "a" * 35 + "…",
+    "  Name            Kind     Version   Arch           Source",
+    "  ─────────────   ──────   ───────   ────────────   " + "─" * 48,
+    "  vivado_2025_2   vivado   2025.2    linux-x86_64   //nas/Xilinx/" + "a" * 34 + "…",
 ]
 _LICENSE_TABLE = [
-    "  Name   Kind     Server     Host ID        lmgrd port   Vendor port",
-    "  ────   ──────   ────────   ────────────   ──────────   ───────────",
-    "  site   vivado   10.0.0.1   0123456789ab   2100         2101",
+    "  Name   Kind             Server      Host ID        lmgrd port   Vendor port",
+    "  ────   ──────────────   ─────────   ────────────   ──────────   ───────────",
+    "  site   xilinx-flexnet   192.0.2.1   license-host   27000        27001",
 ]
 _INSTALLATION_SHOW = [
     "EDA installation vivado_2025_2",
     "  kind             vivado",
     "  source           " + _LONG_SOURCE,
     "  version          2025.2",
-    "  architecture     x86_64",
-    "  policy revision  3",
+    "  architecture     linux-x86_64",
+    "  policy revision  1",
 ]
 _LICENSE_SHOW = [
     "License Profile site",
-    "  kind           vivado",
-    "  server ipv4    10.0.0.1",
-    "  server hostid  0123456789ab",
-    "  lmgrd port     2100",
-    "  vendor port    2101",
+    "  kind           xilinx-flexnet",
+    "  server ipv4    192.0.2.1",
+    "  server hostid  license-host",
+    "  lmgrd port     27000",
+    "  vendor port    27001",
 ]
 _SHOW_LABELS = {
     "installation": ("kind", "source", "version", "architecture", "policy revision"),
@@ -64,33 +55,51 @@ def _plain_colors(monkeypatch):
     monkeypatch.setattr(colors, "COLORS_ENABLED", False)
 
 
-def _eda(monkeypatch, capsys, state, *argv: str) -> str:
-    """Run ``booley eda *argv`` through the harness against *state*."""
-    monkeypatch.setattr(authority, "load_state", lambda **_kwargs: state)
+def _register() -> None:
+    """Store one License Profile and one installation in the real EDA authority registry."""
+    eda_grant_support.register_license("site")
+    # Registering an installation inspects a real Vivado release, whose fake runs on
+    # Linux x86-64 only, so the record goes into the stored registry directly.
+    path = authority.state_path()
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["installations"]["vivado_2025_2"] = {
+        "name": "vivado_2025_2",
+        "kind": "vivado",
+        "source": _LONG_SOURCE,
+        "version": "2025.2",
+        "architecture": "linux-x86_64",
+        "policy_revision": 1,
+    }
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def _eda(capsys, *argv: str) -> str:
+    """Run ``booley eda *argv`` with the harness views and return its stdout."""
     parser = ArgumentParser()
     eda_cli.add_subparser(parser.add_subparsers(dest="command"))
     args = parser.parse_args(["eda", *argv])
     capsys.readouterr()
-    assert booley._cmd_eda(args, Path("/project")) == 0
+    assert (
+        eda_cli.run(args, Path("/project"), grant_mutator=COORDINATOR, record_view=eda_view) == 0
+    )
     return capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
-    ("group", "state", "expected"),
+    ("group", "registered", "expected"),
     [
-        pytest.param("installation", _STATE, _INSTALLATION_TABLE, id="installation"),
-        pytest.param("license", _STATE, _LICENSE_TABLE, id="license"),
+        pytest.param("installation", True, _INSTALLATION_TABLE, id="installation"),
+        pytest.param("license", True, _LICENSE_TABLE, id="license"),
         pytest.param(
-            "installation",
-            _EMPTY,
-            ["No EDA installations registered."],
-            id="installation-empty",
+            "installation", False, ["No EDA installations registered."], id="installation-empty"
         ),
-        pytest.param("license", _EMPTY, ["No License Profiles registered."], id="license-empty"),
+        pytest.param("license", False, ["No License Profiles registered."], id="license-empty"),
     ],
 )
-def test_list_renders_a_table(monkeypatch, capsys, group, state, expected):
-    assert _eda(monkeypatch, capsys, state, group, "list").splitlines() == expected
+def test_list_renders_a_table(capsys, group, registered, expected):
+    if registered:
+        _register()
+    assert _eda(capsys, group, "list").splitlines() == expected
 
 
 @pytest.mark.parametrize(
@@ -101,11 +110,12 @@ def test_list_renders_a_table(monkeypatch, capsys, group, state, expected):
     ],
 )
 def test_show_aligns_dimmed_labels(monkeypatch, capsys, group, name, expected):
-    plain = _eda(monkeypatch, capsys, _STATE, group, "show", name)
+    _register()
+    plain = _eda(capsys, group, "show", name)
     assert plain.splitlines() == expected
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-    colored = _eda(monkeypatch, capsys, _STATE, group, "show", name)
+    colored = _eda(capsys, group, "show", name)
 
     for label in _SHOW_LABELS[group]:
         assert f"\x1b[2m{label}\x1b[0m" in colored
@@ -113,29 +123,29 @@ def test_show_aligns_dimmed_labels(monkeypatch, capsys, group, name, expected):
 
 
 _INSTALLATION_JSON = f"""{{
-  "architecture": "x86_64",
+  "architecture": "linux-x86_64",
   "kind": "vivado",
   "name": "vivado_2025_2",
-  "policy_revision": 3,
+  "policy_revision": 1,
   "source": "{_LONG_SOURCE}",
   "version": "2025.2"
 }}
 """
 _LICENSE_JSON = """{
-  "kind": "vivado",
-  "lmgrd_port": 2100,
+  "kind": "xilinx-flexnet",
+  "lmgrd_port": 27000,
   "name": "site",
-  "server_hostid": "0123456789ab",
-  "server_ipv4": "10.0.0.1",
-  "vendor_port": 2101
+  "server_hostid": "license-host",
+  "server_ipv4": "192.0.2.1",
+  "vendor_port": 27001
 }
 """
 _INSTALLATION_LIST_JSON = f"""[
   {{
-    "architecture": "x86_64",
+    "architecture": "linux-x86_64",
     "kind": "vivado",
     "name": "vivado_2025_2",
-    "policy_revision": 3,
+    "policy_revision": 1,
     "source": "{_LONG_SOURCE}",
     "version": "2025.2"
   }}
@@ -143,12 +153,12 @@ _INSTALLATION_LIST_JSON = f"""[
 """
 _LICENSE_LIST_JSON = """[
   {
-    "kind": "vivado",
-    "lmgrd_port": 2100,
+    "kind": "xilinx-flexnet",
+    "lmgrd_port": 27000,
     "name": "site",
-    "server_hostid": "0123456789ab",
-    "server_ipv4": "10.0.0.1",
-    "vendor_port": 2101
+    "server_hostid": "license-host",
+    "server_ipv4": "192.0.2.1",
+    "vendor_port": 27001
   }
 ]
 """
@@ -165,5 +175,6 @@ _LICENSE_LIST_JSON = """[
         pytest.param(("license", "show", "site"), _LICENSE_JSON, id="license-show"),
     ],
 )
-def test_json_output_is_byte_identical(monkeypatch, capsys, argv, golden):
-    assert _eda(monkeypatch, capsys, _STATE, *argv, "--json") == golden
+def test_json_output_is_byte_identical(capsys, argv, golden):
+    _register()
+    assert _eda(capsys, *argv, "--json") == golden

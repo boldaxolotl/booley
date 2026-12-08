@@ -4,16 +4,11 @@
     "properties": {
       "work_dir": {
         "type": "string",
-        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo \u2014 create one under .booley/worktrees/ with `booley worktree new <name>`. Omit to use the current workspace."
+        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo, such as a T3 Code thread's worktree. Omit to use the current workspace."
       },
       "target": {
         "type": "string",
         "description": "FuseSoC .core Target name(s) this run applies to. The CLI flag may be repeated or its value comma-separated; MCP accepts one comma-separated string. List available Targets with `booley targets`. When omitted, exactly one eligible Target is selected and announced; zero or multiple eligible Targets fail and list the eligible Targets."
-      },
-      "diagnostic": {
-        "type": "boolean",
-        "default": false,
-        "description": "Run without satisfying Goals. Use for a Flow/Target combination outside the active Goal definition."
       },
       "dry_run": {
         "type": "boolean",
@@ -22,13 +17,19 @@
       },
       "timeout_ms": {
         "type": "integer",
-        "description": "Active-time budget in milliseconds for each Flow work unit. Overrides [flows.<name>].timeout_ms.",
-        "minimum": 1
+        "minimum": 1,
+        "description": "Active-time budget in milliseconds for each Flow work unit. Overrides [flows.<name>].timeout_ms."
       },
       "scope": {
         "type": "string",
         "description": "Comma-separated file paths to filter warnings",
         "default": ""
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
       }
     },
     "additionalProperties": false
@@ -38,16 +39,11 @@
     "properties": {
       "work_dir": {
         "type": "string",
-        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo \u2014 create one under .booley/worktrees/ with `booley worktree new <name>`. Omit to use the current workspace."
+        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo, such as a T3 Code thread's worktree. Omit to use the current workspace."
       },
       "target": {
         "type": "string",
         "description": "FuseSoC .core Target name(s) this run applies to. The CLI flag may be repeated or its value comma-separated; MCP accepts one comma-separated string. List available Targets with `booley targets`. When omitted, exactly one eligible Target is selected and announced; zero or multiple eligible Targets fail and list the eligible Targets. For sim resume, the manifest owns selection."
-      },
-      "diagnostic": {
-        "type": "boolean",
-        "default": false,
-        "description": "Run without satisfying Goals. Use for a Flow/Target combination outside the active Goal definition."
       },
       "dry_run": {
         "type": "boolean",
@@ -62,12 +58,12 @@
       "coverage": {
         "type": "boolean",
         "default": false,
-        "description": "Collect a native Verilator Coverage Campaign for each selected Target"
+        "description": "Collect a native Verilator Coverage Record for each selected Target"
       },
       "no_waivers": {
         "type": "boolean",
         "default": false,
-        "description": "With --coverage, report raw coverage without applying approved waivers; with a Coverage Criterion also requires --diagnostic"
+        "description": "With --coverage, report raw coverage without applying approved waivers"
       },
       "mode": {
         "type": "string",
@@ -106,31 +102,28 @@
       },
       "resume_from": {
         "type": "string",
-        "description": "Resume one exact Simulation Campaign manifest.json"
+        "description": "Resume one exact Simulation Record simulation.json"
       },
       "verbose": {
         "type": "boolean",
         "default": false,
-        "description": "Include full Simulation Campaign resume mismatch pointers and values"
+        "description": "Deprecated: has no effect; removed in the next minor release"
       },
       "trace": {
         "type": "boolean",
         "default": false,
         "description": "Enable waveform trace (debugging only \u2014 do not use for pass/fail checks)"
       },
-      "result_verbosity": {
-        "type": "string",
-        "enum": [
-          "compact",
-          "full"
-        ],
-        "description": "Cocotb result detail on stdout; full XML/JSON artifacts are always retained",
-        "default": "compact"
-      },
       "no_kill": {
         "type": "boolean",
         "default": false,
         "description": "Skip zombie process cleanup"
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
       }
     },
     "additionalProperties": false
@@ -140,16 +133,11 @@
     "properties": {
       "work_dir": {
         "type": "string",
-        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo \u2014 create one under .booley/worktrees/ with `booley worktree new <name>`. Omit to use the current workspace."
+        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo, such as a T3 Code thread's worktree. Omit to use the current workspace."
       },
       "target": {
         "type": "string",
         "description": "FuseSoC .core Target name(s) this run applies to. The CLI flag may be repeated or its value comma-separated; MCP accepts one comma-separated string. List available Targets with `booley targets`. When omitted, exactly one eligible Target is selected and announced; zero or multiple eligible Targets fail and list the eligible Targets."
-      },
-      "diagnostic": {
-        "type": "boolean",
-        "default": false,
-        "description": "Run without satisfying Goals. Use for a Flow/Target combination outside the active Goal definition."
       },
       "dry_run": {
         "type": "boolean",
@@ -158,8 +146,8 @@
       },
       "timeout_ms": {
         "type": "integer",
-        "description": "Active-time budget in milliseconds for each Flow work unit. Overrides [flows.<name>].timeout_ms.",
-        "minimum": 1
+        "minimum": 1,
+        "description": "Active-time budget in milliseconds for each Flow work unit. Overrides [flows.<name>].timeout_ms."
       },
       "baseline": {
         "type": "string",
@@ -177,7 +165,7 @@
         ],
         "description": "RTL frontend: 'sv2v' (transpile + read_verilog) or 'slang' (native Yosys read_slang, requires the Yosys>=0.67 sandbox image). Overrides the selected Target's flow_options.frontend (default sv2v)."
       },
-      "fresh_openroad": {
+      "no_cache": {
         "type": "boolean",
         "default": false,
         "description": "Run OpenROAD even when its inputs match the last run of this Target, and replace the stored OpenROAD result."
@@ -239,6 +227,12 @@
       "repair_tns_percent": {
         "type": "number",
         "description": "Expert OpenROAD violating-endpoint repair percentage"
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
       }
     },
     "additionalProperties": false
@@ -248,16 +242,11 @@
     "properties": {
       "work_dir": {
         "type": "string",
-        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo \u2014 create one under .booley/worktrees/ with `booley worktree new <name>`. Omit to use the current workspace."
+        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo, such as a T3 Code thread's worktree. Omit to use the current workspace."
       },
       "target": {
         "type": "string",
         "description": "FuseSoC .core Target name(s) this run applies to. The CLI flag may be repeated or its value comma-separated; MCP accepts one comma-separated string. List available Targets with `booley targets`. When omitted, exactly one eligible Target is selected and announced; zero or multiple eligible Targets fail and list the eligible Targets."
-      },
-      "diagnostic": {
-        "type": "boolean",
-        "default": false,
-        "description": "Run without satisfying Goals. Use for a Flow/Target combination outside the active Goal definition."
       },
       "dry_run": {
         "type": "boolean",
@@ -266,8 +255,8 @@
       },
       "timeout_ms": {
         "type": "integer",
-        "description": "Active-time budget in milliseconds for each Flow work unit. Overrides [flows.<name>].timeout_ms.",
-        "minimum": 1
+        "minimum": 1,
+        "description": "Active-time budget in milliseconds for each Flow work unit. Overrides [flows.<name>].timeout_ms."
       },
       "baseline": {
         "type": "string",
@@ -286,8 +275,64 @@
           "max_frequency"
         ],
         "description": "Override the Target's portable FPGA optimization profile for this call"
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
       }
     },
+    "additionalProperties": false
+  },
+  "mutation": {
+    "type": "object",
+    "properties": {
+      "work_dir": {
+        "type": "string",
+        "description": "Run the endpoint against this checkout instead of the session workspace. Must be the root of a linked git worktree of the workspace repo, such as a T3 Code thread's worktree. Omit to use the current workspace."
+      },
+      "target": {
+        "type": "string",
+        "description": "Exactly one Simulation Target. The CLI accepts one --target value; MCP accepts one Target selector string."
+      },
+      "dry_run": {
+        "type": "boolean",
+        "default": false,
+        "description": "Resolve and validate the requested work without executing EDA tools"
+      },
+      "timeout_ms": {
+        "type": "integer",
+        "minimum": 1,
+        "description": "Active-time budget in milliseconds for each Flow work unit. Overrides [flows.<name>].timeout_ms."
+      },
+      "scope": {
+        "type": "string",
+        "description": "Comma-separated RTL files eligible for mutation (default: the Target's own RTL, without testbench, vendored and generated files)"
+      },
+      "count": {
+        "type": "string",
+        "description": "Number of Mutants: a positive integer or 'auto' (default: 10)"
+      },
+      "min_detected": {
+        "type": "integer",
+        "description": "Pass threshold: minimum Mutants that must be detected (default: ceil(0.8 x --count); some survivors may be equivalent Mutants). Raise it to demand more, lower it to accept less."
+      },
+      "seed": {
+        "type": "integer",
+        "description": "Non-negative integer that selects the Mutants (default: 0). The same RTL, --count and --seed give the same Mutants.",
+        "default": 0
+      },
+      "wait_seconds": {
+        "type": "number",
+        "minimum": 0,
+        "maximum": 270,
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s)."
+      }
+    },
+    "required": [
+      "target"
+    ],
     "additionalProperties": false
   }
 }

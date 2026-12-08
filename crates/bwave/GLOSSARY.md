@@ -1,6 +1,7 @@
 # B-Wave glossary
 
-This is the canonical vocabulary for B-Wave. Shared Booley concepts such as
+This is the canonical vocabulary for B-Wave, for contributors and agents
+working on Booley's waveform queries and viewing. Shared Booley concepts such as
 **Trace Artifact** and **EDA tool** are defined in the
 [shared glossary](../../docs/GLOSSARY.md); detailed commands and behavior belong
 in the [B-Wave documentation](docs/public/intro.md).
@@ -26,7 +27,3 @@ _Avoid_: bookmark, event, signal
 **Waveform Viewer**:
 The human-facing GUI for visually exploring a Trace Artifact, distinct from B-Wave's agent-facing query surface.
 _Avoid_: waveform renderer, waveform GUI, wave window, B-Wave display
-
-**Viewer Bridge**:
-The per-window service, run by the Booley Sandbox Integration VS Code extension, through which `bwave gui` opens a trace in the Waveform Viewer, applies a requested view, and reads the result back.
-_Avoid_: WCP server, viewer server, dashboard extension

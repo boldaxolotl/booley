@@ -1,26 +1,15 @@
-"""Advisory interpretation of immutable native Coverage Campaign evidence."""
+"""Advisory interpretation of immutable native Coverage Record evidence."""
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import cast
+from typing import Protocol, cast
 
 from booley.core.boundary import BoundaryError, as_str, require_dict, require_list, require_str
 from booley.flows.sim.coverage_analysis_input import (
     CoverageAnalysisError,
     CoverageSourceClosure,
     verified_source_snapshot,
-)
-from booley.flows.sim.coverage_campaign import (
-    CoverageCampaign,
-    CoveragePoint,
-    decode_coverage_point_id,
-    encode_coverage_campaign,
-    encode_coverage_point,
-)
-from booley.flows.sim.coverage_campaign_store import (
-    CAMPAIGN_SCHEMA_V5,
-    CoverageCampaignSummary,
 )
 from booley.flows.sim.coverage_evidence import is_coverage_point_reference
 from booley.flows.sim.coverage_json import (
@@ -30,6 +19,20 @@ from booley.flows.sim.coverage_json import (
     coverage_mapping_document,
     freeze_coverage_mapping,
 )
+from booley.flows.sim.coverage_point_query import (
+    COVERAGE_POINT_QUERY_CONTRACT,
+    CoveragePointQuery,
+    CoverageRecordMetadata,
+)
+from booley.flows.sim.coverage_record import (
+    DOCUMENT_SCHEMA,
+    CoveragePoint,
+    CoverageRecord,
+    decode_coverage_point_id,
+    encode_coverage_point,
+    encode_coverage_record,
+)
+from booley.flows.sim.coverage_record_store import COVERAGE_RECORD_SCHEMA, CoverageRecordSummary
 from booley.flows.sim.coverage_waivers import waivable_point_problem
 
 
@@ -55,49 +58,97 @@ class CoverageModelResult:
 @dataclass(frozen=True)
 class _AnalysisEnvelope:
     schema: str
-    model_campaign: Mapping[str, object]
+    model_coverage_record: Mapping[str, object]
     observed_evidence: object
 
 
-def _analysis_envelope(
-    campaign: CoverageCampaign, summary: CoverageCampaignSummary | None
+class _CollectorFormat(Protocol):
+    @property
+    def native_format(self) -> Mapping[str, FrozenJson]: ...
+
+
+class _EligibilityMetadata(Protocol):
+    @property
+    def collector(self) -> _CollectorFormat: ...
+    @property
+    def collection(self) -> Mapping[str, FrozenJson]: ...
+    @property
+    def normalization(self) -> Mapping[str, FrozenJson]: ...
+    @property
+    def total_points(self) -> int: ...
+
+
+def _query_analysis_envelope_from_metadata(
+    metadata: CoverageRecordMetadata,
 ) -> tuple[_AnalysisEnvelope, dict[str, object]]:
+    summary = metadata.summary
+    if (
+        summary is None
+        or summary.source_schema != COVERAGE_RECORD_SCHEMA
+        or summary.point_store is None
+    ):
+        raise CoverageAnalysisError(
+            "Bounded Coverage Analysis requires a persisted Coverage Record summary"
+        )
     target: dict[str, object] = {
-        "identity": campaign.target.identity,
-        "selector": campaign.target.selector,
+        "identity": metadata.target.identity,
+        "selector": metadata.target.selector,
     }
-    storage_schema = "booley.coverage-campaign/v1"
-    point_store = None
-    manifest = None
-    if summary is not None:
-        storage_schema = summary.source_schema
-        manifest = coverage_mapping_document(summary.document)
-        point_store = manifest.get("point_store")
+    manifest = coverage_mapping_document(summary.document)
+    point_store = manifest.get("point_store")
     reference = {
-        "campaign_reference": {
-            "campaign_id": campaign.campaign_id,
+        "coverage_record_reference": {
+            "coverage_record_id": metadata.coverage_record_id,
             "target": target,
-            "point_count": len(campaign.points),
-            "storage_schema": storage_schema,
+            "point_count": metadata.total_points,
+            "storage_schema": summary.source_schema,
             **({"point_store": point_store} if point_store is not None else {}),
         }
     }
-    if summary is None or summary.source_schema != CAMPAIGN_SCHEMA_V5:
-        observed = encode_coverage_campaign(campaign)
-        return _AnalysisEnvelope("booley.coverage-analysis/v1", reference, observed), target
-    assert manifest is not None
-    assert summary.point_store is not None
     return (
         _AnalysisEnvelope(
-            "booley.coverage-analysis/v2",
+            "booley.coverage-analysis/v4",
             reference,
             {
-                "campaign_manifest": manifest,
+                "coverage_record_manifest": manifest,
                 "point_store_sha256": summary.point_store.sha256,
             },
         ),
         target,
     )
+
+
+def _lookup_record_points(
+    points: Sequence[CoveragePoint], point_ids: Sequence[str]
+) -> dict[str, CoveragePoint]:
+    if not point_ids:
+        return {}
+    wanted = set(point_ids)
+    return {point.id: point for point in points if point.id in wanted}
+
+
+def _record_analysis_envelope(
+    coverage_record: CoverageRecord, summary: CoverageRecordSummary | None
+) -> tuple[_AnalysisEnvelope, dict[str, object]]:
+    target: dict[str, object] = {
+        "identity": coverage_record.target.identity,
+        "selector": coverage_record.target.selector,
+    }
+    storage_schema = DOCUMENT_SCHEMA if summary is None else summary.source_schema
+    point_store = (
+        None if summary is None else coverage_mapping_document(summary.document).get("point_store")
+    )
+    reference = {
+        "coverage_record_reference": {
+            "coverage_record_id": coverage_record.coverage_record_id,
+            "target": target,
+            "point_count": len(coverage_record.points),
+            "storage_schema": storage_schema,
+            **({"point_store": point_store} if point_store is not None else {}),
+        }
+    }
+    observed = encode_coverage_record(coverage_record)
+    return _AnalysisEnvelope("booley.coverage-analysis/v3", reference, observed), target
 
 
 class CoverageAnalyzer:
@@ -106,37 +157,78 @@ class CoverageAnalyzer:
     def __init__(self, model: Callable[[str], object]) -> None:
         self._model = model
 
-    def analyze_coverage_campaign(
+    def analyze_coverage_query(
+        self, query: CoveragePointQuery, sources: CoverageSourceClosure | None, instruction: str
+    ) -> CoverageAnalysisReport:
+        """Analyze one persisted Coverage Record through a caller-owned open query."""
+        metadata = query.metadata
+        envelope, target = _query_analysis_envelope_from_metadata(metadata)
+        return self._analyze(
+            metadata,
+            lambda ids: _fetch_points_by_id(query, ids),
+            sources,
+            instruction,
+            envelope=envelope,
+            target=target,
+        )
+
+    def analyze_coverage_record(
         self,
-        campaign: CoverageCampaign,
+        coverage_record: CoverageRecord,
         sources: CoverageSourceClosure | None,
         instruction: str,
         *,
-        summary: CoverageCampaignSummary | None = None,
+        summary: CoverageRecordSummary | None = None,
     ) -> CoverageAnalysisReport:
-        envelope, target = _analysis_envelope(campaign, summary)
-        eligibility, limitations = _eligibility(campaign)
-        sources = verified_source_snapshot(campaign, sources)
+        metadata = CoverageRecordMetadata.from_record(
+            coverage_record, len(coverage_record.points), summary
+        )
+        if summary is not None and summary.source_schema == COVERAGE_RECORD_SCHEMA:
+            envelope, target = _query_analysis_envelope_from_metadata(metadata)
+        else:
+            envelope, target = _record_analysis_envelope(coverage_record, summary)
+        return self._analyze(
+            metadata,
+            lambda ids: _lookup_record_points(coverage_record.points, ids),
+            sources,
+            instruction,
+            envelope=envelope,
+            target=target,
+        )
+
+    def _analyze(
+        self,
+        metadata: CoverageRecordMetadata,
+        fetch_points: Callable[[Sequence[str]], dict[str, CoveragePoint]],
+        sources: CoverageSourceClosure | None,
+        instruction: str,
+        *,
+        envelope: _AnalysisEnvelope,
+        target: dict[str, object],
+    ) -> CoverageAnalysisReport:
+        eligibility, limitations = _eligibility(metadata)
+        sources = verified_source_snapshot(metadata, sources)
         if sources is None:
             limitations.append(
                 "Sources unavailable, unsafe, or stale; analysis uses normalized report evidence only."
             )
+        model_result = self._model(_analysis_prompt(envelope, sources, instruction))
+        points = fetch_points(_candidate_point_ids(model_result))
         response, analysis_scope = _model_response(
-            self._model(_analysis_prompt(envelope, sources, instruction)), campaign
+            model_result, metadata.total_points, set(points), _CANDIDATE_FIELDS
         )
-        points = {point.id: point for point in campaign.points}
         response = _validate_response(response, points)
         response["waiver_candidates"] = _screen_candidates(
-            response["waiver_candidates"], campaign, points, sources
+            response["waiver_candidates"], metadata, points, sources
         )
         report = {
             "$schema": envelope.schema,
-            "campaign_id": campaign.campaign_id,
+            "coverage_record_id": metadata.coverage_record_id,
             "target": target,
             "eligibility": eligibility,
             "source_access": "report_only" if sources is None else "verified",
             "limitations": limitations,
-            "closure_recommendation": _RECOMMENDATIONS[str(campaign.evaluation["status"])],
+            "closure_recommendation": _RECOMMENDATIONS[str(metadata.evaluation["status"])],
             "observed_evidence": envelope.observed_evidence,
             **response,
         }
@@ -145,15 +237,93 @@ class CoverageAnalyzer:
         return CoverageAnalysisReport(freeze_coverage_mapping(report))
 
 
+def _add_candidate_point_id(value: object, seen: set[str], collected: list[str]) -> None:
+    if (
+        isinstance(value, str)
+        and value
+        and value not in seen
+        and decode_coverage_point_id(value) is not None
+    ):
+        seen.add(value)
+        collected.append(value)
+
+
+def _collect_entry_point_ids(
+    entries: object,
+    keys: tuple[str, ...],
+    *,
+    nested_lists: bool,
+    seen: set[str],
+    collected: list[str],
+) -> None:
+    if not isinstance(entries, list):
+        return
+    for entry in cast(list[object], entries):
+        if not isinstance(entry, Mapping):
+            continue
+        entry_map = cast(Mapping[object, object], entry)
+        for key in keys:
+            value = entry_map.get(key)
+            if nested_lists:
+                if isinstance(value, list):
+                    for item in cast(list[object], value):
+                        _add_candidate_point_id(item, seen, collected)
+            else:
+                _add_candidate_point_id(value, seen, collected)
+
+
+def _candidate_point_ids(model_result: object) -> tuple[str, ...]:
+    seen: set[str] = set()
+    collected: list[str] = []
+    response: object = model_result
+    if isinstance(model_result, CoverageModelResult):
+        if isinstance(model_result.point_references, Mapping):
+            for point_id in model_result.point_references.values():
+                _add_candidate_point_id(point_id, seen, collected)
+        response = model_result.response
+    if not isinstance(response, Mapping):
+        return tuple(collected)
+    response_map = cast(Mapping[object, object], response)
+    for category in ("hypotheses", "recommendations"):
+        _collect_entry_point_ids(
+            response_map.get(category),
+            ("point_ids", "point_refs"),
+            nested_lists=True,
+            seen=seen,
+            collected=collected,
+        )
+    _collect_entry_point_ids(
+        response_map.get("waiver_candidates"),
+        ("point_id", "point_ref"),
+        nested_lists=False,
+        seen=seen,
+        collected=collected,
+    )
+    return tuple(collected)
+
+
+def _fetch_points_by_id(
+    query: CoveragePointQuery, point_ids: Sequence[str]
+) -> dict[str, CoveragePoint]:
+    if not point_ids:
+        return {}
+    batch_size = COVERAGE_POINT_QUERY_CONTRACT.max_point_limit
+    fetched: dict[str, CoveragePoint] = {}
+    for start in range(0, len(point_ids), batch_size):
+        batch = point_ids[start : start + batch_size]
+        page = query.points(point_ids=batch, offset=0, limit=len(batch))
+        for item in page.items:
+            fetched[item.point.id] = item.point
+    return fetched
+
+
 def _analysis_prompt(
-    envelope: _AnalysisEnvelope,
-    sources: CoverageSourceClosure | None,
-    instruction: str,
+    envelope: _AnalysisEnvelope, sources: CoverageSourceClosure | None, instruction: str
 ) -> str:
     return json.dumps(
         coverage_mapping_document(
             {
-                **envelope.model_campaign,
+                **envelope.model_coverage_record,
                 "evidence_access": (
                     "Use the coverage_evidence tool for overview, zero_point_sources, points, and verified source "
                     "excerpts. Begin with overview, retrieve only evidence needed for the "
@@ -166,20 +336,23 @@ def _analysis_prompt(
     )
 
 
+_CANDIDATE_FIELDS = {"reason", "evidence"}
+
+
 def _model_response(
-    model_result: object, campaign: CoverageCampaign
+    model_result: object, total_points: int, known_points: set[str], fields: set[str]
 ) -> tuple[object, dict[str, object] | None]:
     if not isinstance(model_result, CoverageModelResult):
         return model_result, None
     scope = {
-        "total_points": len(campaign.points),
+        "total_points": total_points,
         "points_retrieved": 0,
         "point_ids": [],
         "queries": [],
         **model_result.analysis_scope,
     }
     response = _normalize_scoped_response(
-        model_result.response, campaign, model_result.point_references, scope
+        model_result.response, known_points, model_result.point_references, scope, fields
     )
     return response, scope
 
@@ -193,34 +366,39 @@ class _ReferenceIssue:
 
 def _normalize_scoped_response(
     value: object,
-    campaign: CoverageCampaign,
+    points: set[str],
     point_references: Mapping[str, str],
     analysis_scope: Mapping[str, object],
+    fields: set[str],
 ) -> dict[str, object]:
-    response = require_dict(value)
-    if set(response) != {"hypotheses", "recommendations", "waiver_candidates"}:
-        raise CoverageAnalysisError(
-            "Model must return only hypotheses, recommendations and waiver_candidates"
+    try:
+        response = require_dict(value)
+        if set(response) != {"hypotheses", "recommendations", "waiver_candidates"}:
+            raise CoverageAnalysisError(
+                "Model must return only hypotheses, recommendations and waiver_candidates"
+            )
+        delivered = set(cast(list[str], analysis_scope.get("point_ids", [])))
+        references = _validated_reference_map(point_references, points, delivered)
+        issues: list[_ReferenceIssue] = []
+        normalized: dict[str, object] = {}
+        for category, text_key in (("hypotheses", "explanation"), ("recommendations", "action")):
+            normalized[category] = _normalize_scoped_records(
+                response[category], category, text_key, references, points, delivered, issues
+            )
+        normalized["waiver_candidates"] = _normalize_scoped_candidates(
+            response["waiver_candidates"], references, points, delivered, issues, fields
         )
-    points = {point.id for point in campaign.points}
-    delivered = set(cast(list[str], analysis_scope.get("point_ids", [])))
-    references = _validated_reference_map(point_references, points, delivered)
-    issues: list[_ReferenceIssue] = []
-    normalized: dict[str, object] = {}
-    for category, text_key in (("hypotheses", "explanation"), ("recommendations", "action")):
-        normalized[category] = _normalize_scoped_records(
-            response[category], category, text_key, references, points, delivered, issues
-        )
-    normalized["waiver_candidates"] = _normalize_scoped_candidates(
-        response["waiver_candidates"], references, points, delivered, issues
-    )
-    _raise_reference_issues(issues)
-    return normalized
+        _raise_reference_issues(issues)
+        return normalized
+    except BoundaryError as exc:
+        raise CoverageAnalysisError(f"Malformed model response: {exc}") from exc
 
 
 def _validated_reference_map(
     references: Mapping[str, str], points: set[str], delivered: set[str]
 ) -> dict[str, str]:
+    # A point_ref is usable only after its exact point was delivered within the
+    # evidence budgets: the model must never invent or guess a point ID.
     valid = {}
     for point_ref, point_id in references.items():
         if (
@@ -271,9 +449,9 @@ def _normalize_scoped_candidates(
     points: set[str],
     delivered: set[str],
     issues: list[_ReferenceIssue],
+    fields: set[str],
 ) -> list[dict[str, object]]:
     normalized = []
-    fields = {"reason", "evidence", "proof_reference"}
     for index, item in enumerate(require_list(value)):
         record = require_dict(item)
         reference_key = next(
@@ -329,10 +507,7 @@ def _resolve_references(
 
 
 def _resolve_reference(
-    value: object,
-    references: Mapping[str, str],
-    points: set[str],
-    delivered: set[str] | None,
+    value: object, references: Mapping[str, str], points: set[str], delivered: set[str] | None
 ) -> tuple[str | None, str | None]:
     point_id = None
     category = None
@@ -349,7 +524,7 @@ def _resolve_reference(
         if decode_coverage_point_id(value) is None:
             category = "malformed_cp1"
         elif value not in points:
-            category = "cp1_not_in_campaign"
+            category = "cp1_not_in_record"
         elif delivered is not None and value not in delivered:
             category = "cp1_not_delivered"
         else:
@@ -381,30 +556,30 @@ _RECOMMENDATIONS = {
 }
 
 
-def _eligibility(campaign: CoverageCampaign) -> tuple[str, list[str]]:
-    if campaign.collector.native_format.get("compatibility") != "compatible":
+def _eligibility(metadata: _EligibilityMetadata) -> tuple[str, list[str]]:
+    if metadata.collector.native_format.get("compatibility") != "compatible":
         raise CoverageAnalysisError("Incompatible native evidence cannot be analyzed")
-    if campaign.collection["status"] not in {"complete", "incomplete"}:
-        reason = campaign.collection["status"]
+    if metadata.collection["status"] not in {"complete", "incomplete"}:
+        reason = metadata.collection["status"]
         raise CoverageAnalysisError(
-            f"Campaign scoring is invalid because collection status is {reason!r}; "
+            f"Coverage Record scoring is invalid because collection status is {reason!r}; "
             "repair the collector failure and recollect coverage"
         )
-    if campaign.normalization["status"] not in {
+    if metadata.normalization["status"] not in {
         "complete",
         "complete_with_unknown_records",
         "partial",
     }:
-        raise CoverageAnalysisError("Campaign normalization is not usable")
-    if not campaign.points:
-        raise CoverageAnalysisError("Campaign has no normalized Coverage Points")
+        raise CoverageAnalysisError("Coverage Record normalization is not usable")
+    if metadata.total_points <= 0:
+        raise CoverageAnalysisError("Coverage Record has no normalized Coverage Points")
     limitations = []
     if (
-        campaign.collection["status"] != "complete"
-        or campaign.normalization["status"] == "partial"
+        metadata.collection["status"] != "complete"
+        or metadata.normalization["status"] == "partial"
     ):
         limitations.append("Collection is incomplete; gaps may reflect missing evidence.")
-    if campaign.normalization.get("unrecognized_records"):
+    if metadata.normalization.get("unrecognized_records"):
         limitations.append("Unknown native records are retained but cannot be interpreted.")
     return ("eligible_with_limits" if limitations else "eligible"), limitations
 
@@ -442,25 +617,18 @@ def _validate_response(value: object, points: Mapping[str, CoveragePoint]) -> di
 
 def _screen_candidates(
     value: object,
-    campaign: CoverageCampaign,
+    metadata: CoverageRecordMetadata,
     points: Mapping[str, CoveragePoint],
     sources: CoverageSourceClosure | None,
 ) -> list[dict[str, object]]:
     rtl = {
         record["path"]: record["sha256"]
-        for record in cast(tuple[Mapping[str, str], ...], campaign.source_closure["rtl"])
+        for record in cast(tuple[Mapping[str, str], ...], metadata.source_closure["rtl"])
     }
     screened = []
     seen = set()
     for value_item in require_list(value):
-        try:
-            item = require_dict(value_item)
-            if set(item) != {"point_id", "reason", "evidence", "proof_reference"}:
-                raise CoverageAnalysisError("Malformed waiver candidate")
-            if any(not isinstance(value, str) for value in item.values()):
-                raise CoverageAnalysisError("Candidate fields must be strings")
-        except BoundaryError as exc:
-            raise CoverageAnalysisError(f"Malformed waiver candidate: {exc}") from exc
+        item = _candidate_item(value_item, _CANDIDATE_FIELDS | {"point_id"})
         point = points.get(item["point_id"])
         screening, detail = _candidate_screen(item, point, rtl, sources)
         if item["point_id"] in seen:
@@ -469,15 +637,36 @@ def _screen_candidates(
         screened.append(
             {
                 **item,
-                "target_identity": campaign.target.identity,
+                "target_identity": metadata.target.identity,
                 "point_identity": encode_coverage_point(point)["identity"] if point else None,
                 "source_fingerprint": rtl.get(point.identity.source) if point else None,
                 "screening": screening,
                 "screening_reason": detail,
-                "approval": "not_approved",
+                **_candidate_status(point, sources),
             }
         )
     return screened
+
+
+def _candidate_item(value: object, fields: set[str]) -> dict[str, str]:
+    try:
+        item = require_dict(value)
+        if set(item) != fields:
+            raise CoverageAnalysisError("Malformed waiver candidate")
+        if any(not isinstance(field, str) for field in item.values()):
+            raise CoverageAnalysisError("Candidate fields must be strings")
+    except BoundaryError as exc:
+        raise CoverageAnalysisError(f"Malformed waiver candidate: {exc}") from exc
+    return cast(dict[str, str], item)
+
+
+def _candidate_status(
+    point: CoveragePoint | None, sources: CoverageSourceClosure | None
+) -> dict[str, str | None]:
+    digest = None
+    if point is not None and sources is not None:
+        digest = sources.point_source_lines_sha256(point)
+    return {"source_lines_sha256": digest}
 
 
 def _candidate_screen(item, point, rtl, sources) -> tuple[str, str]:
@@ -485,17 +674,15 @@ def _candidate_screen(item, point, rtl, sources) -> tuple[str, str]:
     if point is None or (problem is not None and problem != "ineligible"):
         return "forbidden", "Candidate must identify an exact RTL Coverage Point"
     if problem == "ineligible" or item["reason"] not in {"excluded", "unreachable"}:
-        return "forbidden", "Point is not eligible or reason is not an allowed approval reason"
+        return "forbidden", "Point is not eligible or reason is not an allowed waiver reason"
     if sources is None or not item["evidence"].strip():
         return (
             "investigate",
-            "Verified sources and supporting evidence are required for human review",
+            "Verified sources and supporting evidence are required before writing a waiver entry",
         )
     if item["reason"] == "unreachable" and sum(point.hits_by_run.values()) > 0:
-        # ADR 0066: a human review proof is written at approval, so a model
-        # proof reference is optional; observed hits still contradict the claim.
         return "investigate", "Unreachability is contradicted by observed hits"
     return (
         "ready_for_human_review",
-        "A human must accept or reject this candidate through a Goal Change Proposal",
+        "A person or the Developer Agent may write this waiver entry",
     )

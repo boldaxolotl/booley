@@ -10,25 +10,30 @@ from __future__ import annotations
 
 import ast
 import re
+from functools import cache
 from pathlib import Path
 
 import pytest
 from markdown_it import MarkdownIt
-from tests.docs.test_links import _markdown_anchors
+from tests.docs.test_links import _text_anchors
+from tests.shipped_docs_support import rendered_shipped_docs
 
-from booley.dev_support import reference_docs
-from booley.harness.init_cmd import BOOLEY_TOML_SKELETON, TESTS_TOML_SKELETON
-from booley.harness.setup.scaffold import ScaffoldChoices, _booley_toml
+from booley.harness.init_cmd import (
+    BOOLEY_TOML_SKELETON,
+    METRICS_TOML_SKELETON,
+    TESTS_TOML_SKELETON,
+)
+from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 from booley.runtime import docs_links
+from booley.runtime.images import packaged_docs
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "src/booley/data"
-PACKAGED = DATA / "docs"
 SKILLS = DATA / "skills"
 # Python modules whose string literals are agent-facing runtime messages.
 MESSAGE_MODULES = (
     ROOT / "src/booley/specialists/review_contract.py",
-    ROOT / "src/booley/runtime/project_worktree_pairing.py",
+    ROOT / "src/booley/runtime/worktrees/_pairing.py",
 )
 
 _FIXED_PATH = re.compile(r"/booley-docs/(?P<name>[\w-]+\.md)(?:#(?P<anchor>[\w-]+))?")
@@ -43,14 +48,25 @@ _HOST_LOCATION_WINDOW = 200
 def _doc_file_names() -> set[str]:
     """Return every user-doc file name, shipped or not (a bare mention is a citation)."""
     names = {doc.file for doc in docs_links.USER_DOCS}
-    names |= {Path(source).name for source in reference_docs.SHIPPED_DOCS}
-    names |= {Path(target).name for target in reference_docs.PLAIN_TEXT_TARGETS}
+    names |= {Path(source).name for source in packaged_docs.SHIPPED_DOCS}
+    names |= {Path(target).name for target in packaged_docs.PLAIN_TEXT_TARGETS}
     return names
+
+
+@cache
+def _rendered_doc(name: str) -> str:
+    """Return one shipped doc, by packaged file name, as the build renders it from its source.
+
+    The packaged directory is Git-ignored build output, so it is never read (#3658).
+    """
+    return next(
+        text for source, text in rendered_shipped_docs(ROOT).items() if Path(source).name == name
+    )
 
 
 def _headings(name: str) -> list[str]:
     """Return the lower-cased heading texts of one packaged doc (fenced ``#`` lines excluded)."""
-    tokens = MarkdownIt().parse((PACKAGED / name).read_text(encoding="utf-8"))
+    tokens = MarkdownIt().parse(_rendered_doc(name))
     return [
         "".join(child.content for child in tokens[index + 1].children or []).lower()
         for index, token in enumerate(tokens)
@@ -60,7 +76,7 @@ def _headings(name: str) -> list[str]:
 
 def _is_marked(after: str) -> bool:
     """Return whether the text right after a citation carries the host-side marker."""
-    marker = re.escape(reference_docs.NOT_SHIPPED_MARKER)
+    marker = re.escape(packaged_docs.NOT_SHIPPED_MARKER)
     pattern = (
         r"""^[`*_)\]"'”\u2019.,;:\s]*(?:→\s*(?:"[^"]*"|“[^”]*”|`[^`]*`)[`*_)\]\s.,;:]*)?"""
         + marker
@@ -70,14 +86,14 @@ def _is_marked(after: str) -> bool:
 
 def _fixed_path_problems(text: str, label: str) -> list[str]:
     problems: list[str] = []
-    shipped = {Path(source).name for source in reference_docs.SHIPPED_DOCS}
+    shipped = {Path(source).name for source in packaged_docs.SHIPPED_DOCS}
     for match in _FIXED_PATH.finditer(text):
         name, anchor = match["name"], match["anchor"]
         cite = f"{label}: {match.group(0)}"
         if name not in shipped:
             problems.append(f"{cite} is not a shipped doc")
             continue
-        if anchor and anchor not in _markdown_anchors(PACKAGED / name):
+        if anchor and anchor not in _text_anchors(_rendered_doc(name)):
             problems.append(f"{cite} has no such anchor")
         after = text[match.end() :]
         if section := _SECTION.match(after):
@@ -98,7 +114,7 @@ def _bare_name_problems(text: str, label: str) -> list[str]:
     matches = [*bare.finditer(text), *repo_path.finditer(text)]
     problems = [
         f"{label}: {match.group(0)} is not cited as /booley-docs/<FILE> or marked "
-        f"{reference_docs.NOT_SHIPPED_MARKER}"
+        f"{packaged_docs.NOT_SHIPPED_MARKER}"
         for match in matches
         if not _is_marked(text[match.end() :])
     ]
@@ -108,14 +124,14 @@ def _bare_name_problems(text: str, label: str) -> list[str]:
 def _site_url_problems(text: str, label: str) -> list[str]:
     problems: list[str] = []
     slug_to_file = {doc.slug: doc.file for doc in docs_links.USER_DOCS}
-    shipped = {Path(source).name for source in reference_docs.SHIPPED_DOCS}
+    shipped = {Path(source).name for source in packaged_docs.SHIPPED_DOCS}
     for match in _SITE_URL.finditer(text):
         file = slug_to_file.get(match["slug"])
         window = text[max(0, match.start() - _HOST_LOCATION_WINDOW) : match.start()]
         host_location = file in shipped and f"/booley-docs/{file}" in window
         if not host_location and not _is_marked(text[match.end() :]):
             problems.append(
-                f"{label}: {match.group(0)} needs {reference_docs.NOT_SHIPPED_MARKER}, "
+                f"{label}: {match.group(0)} needs {packaged_docs.NOT_SHIPPED_MARKER}, "
                 "or the /booley-docs/<FILE> citation of the same shipped doc just before it"
             )
     return problems
@@ -138,10 +154,20 @@ def citation_problems(text: str, label: str, *, skill: bool = False) -> list[str
 
 def _string_literals(module: Path) -> list[str]:
     tree = ast.parse(module.read_text(encoding="utf-8"))
+    path_args = {
+        id(arg)
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "sandbox_doc_path"
+        for arg in call.args
+    }  # checked by test_sandbox_doc_path_calls_name_shipped_docs
     return [
         node.value
         for node in ast.walk(tree)
-        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in path_args
     ]
 
 
@@ -160,11 +186,14 @@ def _scanned_texts() -> list[tuple[str, str, bool]]:
         for path in sorted((DATA / "refs").rglob("*.md"))
         if path.name != "CHANGELOG.md"
     )
-    scaffold = _booley_toml(ScaffoldChoices("my_ip", "verilator", "sv", "verilator", True, None))
+    scaffold = scaffold_files(
+        ScaffoldChoices("my_ip", "verilator", "sv", "verilator", True, None)
+    )[".booley/booley.toml"]
     texts.extend(
         [
             ("BOOLEY_TOML_SKELETON", BOOLEY_TOML_SKELETON, False),
             ("TESTS_TOML_SKELETON", TESTS_TOML_SKELETON, False),
+            ("METRICS_TOML_SKELETON", METRICS_TOML_SKELETON, False),
             ("scaffold booley.toml", scaffold, False),
         ]
     )
@@ -220,7 +249,7 @@ def test_guard_rejects_unmarked_unshipped_citation_and_missing_section() -> None
         "the install guide at https://booley.dev/docs/install/ (host doc, not shipped),",
         '`SETUP.md` → "First run" (host doc, not shipped)',
         'see `/booley-docs/CONFIG.md` → "Additional Protected Inputs".',
-        "see /booley-docs/CONFIG.md → “Feedback”",
+        "see /booley-docs/CONFIG.md → “Worktrees”",
         "see /booley-docs/CONFIG.md#additional-protected-inputs-projectprotected_inputs",
         "`/booley-docs/CONFIG.md` (online: https://booley.dev/docs/config/)",
         "the docs site https://booley.dev/docs/ has one page per doc",
@@ -239,8 +268,9 @@ def test_setup_step0_and_booley_toml_cite_the_fixed_path() -> None:
     assert "docs/user/" not in step0
     assert fixed("CONFIG.md") in setup
     assert fixed("FLOW-SIM.md") in BOOLEY_TOML_SKELETON
-    scaffold = _booley_toml(ScaffoldChoices("my_ip", "verilator", "sv", "verilator", True, None))
+    scaffold = scaffold_files(
+        ScaffoldChoices("my_ip", "verilator", "sv", "verilator", True, None)
+    )[".booley/booley.toml"]
     assert f"# Knob reference: {fixed('CONFIG.md')}" in scaffold
-    for skill in ("booley-heal", "booley-goal"):
-        text = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
-        assert fixed("TROUBLESHOOTING.md") in text, skill
+    heal = (SKILLS / "booley-heal/SKILL.md").read_text(encoding="utf-8")
+    assert fixed("TROUBLESHOOTING.md") in heal

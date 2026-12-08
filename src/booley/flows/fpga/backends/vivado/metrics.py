@@ -2,7 +2,7 @@
 
 Leaf utilities extracted from :mod:`booley.flows.fpga.flow` (SRP, principle 8):
 the normalized :class:`FpgaMetrics` record plus the metric-detail, delta,
-display, vlogdefine, source-split, and CSV helpers it depends on. No behavior
+display, source-split, and CSV helpers it depends on. No behavior
 change — a pure move + re-export.
 """
 
@@ -12,32 +12,93 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from booley.evidence.timing import ClockTiming, per_clock_to_json
+from booley.core.boundary import as_dict, as_float, as_int, as_str
+from booley.evidence.timing import ClockTiming, per_clock_from_json, per_clock_to_json
+from booley.flows.edam import EdamFile
 from booley.flows.metric_declarations import (
     Better,
     CostTier,
     FlowMetricValues,
     MetricDeclaration,
     MetricKind,
+    MetricsUnavailable,
     metric_values,
 )
 
-# Metrics the FPGA implementation Flow declares; names are the ones Goal thresholds are built from.
-# Per-clock wns_ns/whs_ns cover intra-clock paths only, unlike the design-wide Goal fields.
+# Metrics the FPGA implementation Flow declares; names are the ones ``metrics.toml`` bounds use.
+# Per-clock wns_ns/whs_ns cover intra-clock paths only, unlike the design-wide fields.
 _FPGA_COST_TIER = CostTier.HIGH
 FPGA_METRIC_DECLARATIONS: tuple[MetricDeclaration, ...] = (
-    MetricDeclaration("lut_count", "LUTs", Better.LOWER, _FPGA_COST_TIER, MetricKind.PLAIN),
-    MetricDeclaration("ff_count", "FFs", Better.LOWER, _FPGA_COST_TIER, MetricKind.PLAIN),
-    # Vivado reports fractional BRAM tiles (a RAMB18 is half a tile).
-    MetricDeclaration("bram_count", "BRAM tiles", Better.LOWER, _FPGA_COST_TIER, MetricKind.PLAIN),
-    MetricDeclaration("dsp_count", "DSPs", Better.LOWER, _FPGA_COST_TIER, MetricKind.PLAIN),
-    MetricDeclaration("fmax_mhz", "MHz", Better.HIGHER, _FPGA_COST_TIER, MetricKind.PER_CLOCK),
     MetricDeclaration(
-        "critical_path_ps", "ps", Better.LOWER, _FPGA_COST_TIER, MetricKind.PER_CLOCK
+        "lut_count", "LUTs", Better.LOWER, _FPGA_COST_TIER, MetricKind.PLAIN, minimum=0
+    ),
+    MetricDeclaration(
+        "ff_count", "FFs", Better.LOWER, _FPGA_COST_TIER, MetricKind.PLAIN, minimum=0
+    ),
+    # Vivado reports fractional BRAM tiles (a RAMB18 is half a tile).
+    MetricDeclaration(
+        "bram_count", "BRAM tiles", Better.LOWER, _FPGA_COST_TIER, MetricKind.PLAIN, minimum=0
+    ),
+    MetricDeclaration(
+        "dsp_count", "DSPs", Better.LOWER, _FPGA_COST_TIER, MetricKind.PLAIN, minimum=0
+    ),
+    MetricDeclaration(
+        "fmax_mhz", "MHz", Better.HIGHER, _FPGA_COST_TIER, MetricKind.PER_CLOCK, minimum=0
+    ),
+    MetricDeclaration(
+        "critical_path_ps", "ps", Better.LOWER, _FPGA_COST_TIER, MetricKind.PER_CLOCK, minimum=0
     ),
     MetricDeclaration("wns_ns", "ns", Better.HIGHER, _FPGA_COST_TIER, MetricKind.PER_CLOCK),
     MetricDeclaration("whs_ns", "ns", Better.HIGHER, _FPGA_COST_TIER, MetricKind.PER_CLOCK),
 )
+
+
+def _incomplete_reason(entry: object) -> str | None:
+    """Why a Target's implementation run did not complete, or ``None`` when it did."""
+    status = as_dict((as_dict(entry) or {}).get("status")) or {}
+    reason = as_str(status.get("infra_error")) or None
+    if status.get("timed_out") is True:
+        text = "the FPGA implementation timed out"
+        return f"{text}: {reason}" if reason else text
+    if reason:
+        return reason
+    if (as_dict(status.get("completion")) or {}).get("route") is not True:
+        return "Vivado did not complete route_design"
+    return None
+
+
+def report_metric_values(
+    detail: dict[str, Any],
+) -> dict[str, FlowMetricValues | MetricsUnavailable]:
+    """Read each Target's :data:`FPGA_METRIC_DECLARATIONS` values from an aggregate *detail*.
+
+    Reads the implementation block's per-Target ``metrics``, mirroring
+    :meth:`FpgaMetrics.flow_metrics`. A Target without that block is skipped; one that
+    timed out, hit an infrastructure error, or did not route is
+    :class:`MetricsUnavailable` with the reason.
+    """
+    implementation = as_dict(detail.get("implementation")) or {}
+    results = as_dict(implementation.get("results")) or {}
+    values: dict[str, FlowMetricValues | MetricsUnavailable] = {}
+    for target, entry in results.items():
+        metrics = as_dict((as_dict(entry) or {}).get("metrics"))
+        if metrics is None:
+            continue
+        reason = _incomplete_reason(entry)
+        if reason is not None:
+            values[str(target)] = MetricsUnavailable(reason)
+            continue
+        values[str(target)] = metric_values(
+            FPGA_METRIC_DECLARATIONS,
+            plain={
+                "lut_count": as_int(metrics.get("lut_count")),
+                "ff_count": as_int(metrics.get("ff_count")),
+                "bram_count": as_float(metrics.get("bram_count")),
+                "dsp_count": as_int(metrics.get("dsp_count")),
+            },
+            per_clock=per_clock_from_json(metrics.get("per_clock")),
+        )
+    return values
 
 
 @dataclass
@@ -61,6 +122,11 @@ class FpgaMetrics:
     latches: int = 0
     comb_loops: int = 0
     multi_driven: int = 0
+    #: Latches / combinational loops the design is declared to contain on
+    #: purpose (``[flows.fpga].expected_latches`` / ``expected_comb_loops``).
+    #: Raw counts are always reported; only the excess is critical.
+    expected_latches: int = 0
+    expected_comb_loops: int = 0
     returncode: int = 0
     route_completed: bool = False
     timed_out: bool = False
@@ -69,8 +135,8 @@ class FpgaMetrics:
     # the report instead of hiding behind the concise infra_error reason.
     failure_output: str = ""
     # Project-relative path of the persisted full run log (route reports + make
-    # log/stderr), written on pass AND fail. Empty when no log was persisted
-    # (e.g. a baseline worktree run, whose log dir is destroyed).
+    # log/stderr), written on pass AND fail — including baseline runs, which
+    # persist under the Project's baseline work root before the export is removed.
     log_path: str = ""
     # Work-dir-relative directories holding this run's artifacts (``build``,
     # ``impl``, ``synth``). The report names directories, not a file inventory
@@ -115,8 +181,37 @@ class FpgaMetrics:
         )
 
     @property
+    def unexpected_latches(self) -> int:
+        """Latches beyond the declared intentional count (never negative)."""
+        return max(0, self.latches - self.expected_latches)
+
+    @property
+    def unexpected_comb_loops(self) -> int:
+        """Combinational loops beyond the declared count (never negative)."""
+        return max(0, self.comb_loops - self.expected_comb_loops)
+
+    @property
     def has_critical(self) -> bool:
-        return self.latches > 0 or self.comb_loops > 0 or self.multi_driven > 0
+        return (
+            self.unexpected_latches > 0 or self.unexpected_comb_loops > 0 or self.multi_driven > 0
+        )
+
+    def critical_summary(self) -> str:
+        """Name each critical structural count with its actual, expected, and excess."""
+        parts = []
+        if self.unexpected_latches:
+            parts.append(
+                f"{self.latches} latches (actual={self.latches}, "
+                f"expected={self.expected_latches}, excess={self.unexpected_latches})"
+            )
+        if self.unexpected_comb_loops:
+            parts.append(
+                f"{self.comb_loops} comb loops (actual={self.comb_loops}, "
+                f"expected={self.expected_comb_loops}, excess={self.unexpected_comb_loops})"
+            )
+        if self.multi_driven:
+            parts.append(f"{self.multi_driven} multi-driven")
+        return ", ".join(parts)
 
     @property
     def passed(self) -> bool:
@@ -130,24 +225,20 @@ class FpgaMetrics:
         )
 
 
-def _metrics_detail(
-    metrics: FpgaMetrics | None, *, baseline: bool = False
-) -> dict[str, Any] | None:
+def metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str, Any]:
     """Detail dict for one run's metrics; *baseline* suppresses the pointers.
 
-    A ``--baseline`` run happens inside a throwaway git worktree that is
+    A ``--baseline`` run happens inside a throwaway commit export that is
     deleted on context exit, and its report paths were relativized against
     THAT root — so the same relative string, read back against the real
     Project Root, lands on the CURRENT run's report files. Not a dangling
     path: a silently wrong one, which would make a baseline-vs-current
     comparison read two copies of the same numbers.
 
-    ``log_path`` is already blanked for baseline runs upstream for exactly
-    this reason; ``dirs`` is not, so the artifact block is suppressed here
-    instead of being filtered key by key.
+    ``log_path`` for baseline runs points at the log persisted under the
+    Project's baseline work root; ``dirs`` points inside the deleted export,
+    so the artifact block is suppressed here instead of being filtered key by key.
     """
-    if metrics is None:
-        return None
     pointers: dict[str, Any] = (
         {}
         if baseline
@@ -181,13 +272,13 @@ def _metrics_detail(
     }
 
 
-def _delta_pct(current: int | float | None, baseline: int | float | None) -> float | None:
+def delta_pct(current: int | float | None, baseline: int | float | None) -> float | None:
     if current is None or baseline is None or baseline == 0:
         return None
     return ((current - baseline) / baseline) * 100.0
 
 
-def _first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) -> list[str]:
+def first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) -> list[str]:
     for cfg in configs:
         metrics = results[cfg]
         if metrics.lut_count is not None and metrics.wns_ns is not None:
@@ -195,48 +286,21 @@ def _first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) ->
     return []
 
 
-def _vlogdefine_args(parameters: Any) -> list[str]:
-    """Map a resolved Target's ``vlogdefine`` params to Verilog define strings.
+def resolved_sources(resolved: Any) -> tuple[list[EdamFile], list[Path]]:
+    """Return a resolved Target's HDL sources and include dirs for Vivado.
 
-    A bool-true define becomes a bare ``NAME``; any other concrete value becomes
-    ``NAME=value``; a false/absent default is left undefined (matching Verilog
-    ``ifdef`` semantics — an undefined macro, not ``NAME=0``). These feed
-    :func:`fpga_edam.build_fpga_edam`'s ``defines`` (decision 8), replacing the
-    legacy ``get_config_defines`` lookup.
+    Shared by the real Vivado run and the dry-run preview. Sources keep the
+    Target's order and the ``file_type`` its ``.core`` declares, whatever the
+    file name; each path is absolute under the FuseSoC build root.
     """
-    defines: list[str] = []
-    for name, spec in (parameters or {}).items():
-        if not isinstance(spec, dict) or spec.get("paramtype") != "vlogdefine":
-            continue
-        default = spec.get("default")
-        if default is True:
-            defines.append(str(name))
-        elif default not in (False, None, ""):
-            defines.append(f"{name}={default}")
-    return defines
+    sources = [
+        EdamFile(f.absolute(resolved.build_root), f.file_type)
+        for f in resolved.rtl_hdl_source_files
+    ]
+    return sources, list(resolved.rtl_include_dirs)
 
 
-def _split_resolved_sources(resolved: Any) -> tuple[list[Path], list[Path], list[Path]]:
-    """Split a resolved Target's RTL sources into (.sv, .v, include dirs).
-
-    Shared by :meth:`FpgaImplFlow._prepare_fpga_command` (the real Vivado run)
-    and :meth:`FpgaImplFlow._resolve_fpga_summary` (the dry-run preview) off the
-    ``.core``-resolved file list (decision 4): each source is an absolute path
-    under the FuseSoC build root, so it crosses into the vivado template the
-    same way the legacy ``build_file_list`` paths did.
-    """
-    sv_files: list[Path] = []
-    v_files: list[Path] = []
-    for f in resolved.rtl_source_files:
-        path = f.absolute(resolved.build_root)
-        if path.suffix == ".sv":
-            sv_files.append(path)
-        elif path.suffix == ".v":
-            v_files.append(path)
-    return sv_files, v_files, list(resolved.rtl_include_dirs)
-
-
-def _unique_strings(values: list[Any]) -> list[str]:
+def unique_strings(values: list[Any]) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for value in values:

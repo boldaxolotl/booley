@@ -5,28 +5,33 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
+import os
+import shutil
 import subprocess
-import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from booley.audit import host_environment
-from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
-from booley.audit.doctor_waivers import load_doctor_waivers
+from booley.audit.diagnostic_results import Severity
 from booley.config.host_config import SandboxHostPolicy
-from booley.config.project_config import normalize_tests_toml
-from booley.harness import doctor, host_diagnostics
-from booley.harness.setup import readiness
-from booley.runtime import doctor_stamp, inspection, session_admission, vaporview
+from booley.core.host_shell import quote_arg
+from booley.harness import auto_doctor, doctor, host_diagnostics
+from booley.presentation import colors
+from booley.runtime import doctor_stamp, platform_paths
+from booley.targets.catalog import TargetCatalog
+from booley.targets.domain import StaleTargetCatalogError
+from tests.conftest import symlink_or_skip
 from tests.diagnostic_helpers import _Rec
-from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
-from tests.harness.test_doctor import (
-    _disable_line_ending_stealth,
-    _patch_environment,
-    _write_project,
+from tests.docker_cli_guard import (
+    route_bounded_captures_through_subprocess_run,
+    route_docker_helper_through_subprocess_run,
 )
+from tests.harness.doctor_environment_support import patch_doctor_environment
+from tests.harness.doctor_host_support import answer_doctor_commands, hide_container_cli
+from tests.harness.doctor_run_support import run_doctor, write_project
+from tests.subprocess_budget import run_bounded_child
 
 
 @pytest.fixture(autouse=True)
@@ -42,7 +47,7 @@ _INVENTORY_ARGV = [
     "--filter",
     "label=booley.role=interactive",
     "--format",
-    "{{.ID}}\t{{.Names}}",
+    '{{.ID}}\t{{.Names}}\t{{.Label "devcontainer.local_folder"}}',
 ]
 
 
@@ -59,8 +64,11 @@ def _canonical_host_installation():
 
 def _use_real_host_checks(monkeypatch, root, booley_dir, bootstrap_result):
     """Run Doctor with the real host checks over a stubbed Bootstrap result."""
+    # init_cmd binds reconcile_bootstrap at import; a first import under the patch below would
+    # keep the stub for every later test in the process.
+    importlib.import_module("booley.harness.init_cmd")
     inspect_host = host_diagnostics.inspect_host
-    calls = _patch_environment(monkeypatch, root, booley_dir)
+    calls = patch_doctor_environment(monkeypatch, root, booley_dir)
     monkeypatch.setattr(host_diagnostics, "inspect_host", inspect_host)
     monkeypatch.setattr(host_diagnostics, "load_host_installation", _canonical_host_installation)
     monkeypatch.setattr(
@@ -81,11 +89,9 @@ def _use_real_host_checks(monkeypatch, root, booley_dir, bootstrap_result):
     return calls
 
 
-def _sandbox_document(name: str, project_root: Path, *, editor: bool, egress: str | None) -> dict:
+def _sandbox_document(name: str, project_root: Path, *, egress: str | None) -> dict:
     """A running Booley Sandbox as `docker container inspect` reports it."""
     labels = {"booley.role": "interactive", "booley.project-id": f"id-{name}"}
-    if editor:
-        labels["devcontainer.local_folder"] = str(project_root)
     env = ["PATH=/usr/bin", "BOOLEY_CONTAINER=1"]
     if egress is not None:
         env.append(f"BOOLEY_EGRESS={egress}")
@@ -100,27 +106,62 @@ def _sandbox_document(name: str, project_root: Path, *, editor: bool, egress: st
 
 
 def _run_host_doctor(
-    monkeypatch, root, *, egress: str, sandboxes: dict[str, dict], listing_fails: bool = False
+    monkeypatch,
+    root,
+    *,
+    egress: str,
+    sandboxes: dict[str, dict],
+    listing_fails: bool = False,
+    devcontainers: dict[str, str] | None = None,
+    setup_project: bool = True,
+    real_lazy_start: bool = False,
 ):
     """Run the real Doctor reporter on the host with a fixture Sandbox inventory."""
-    booley_dir = _write_project(root)
+    from booley.runtime.session import session_runtime
+
+    booley_dir = write_project(root) if setup_project else root / ".booley"
     bootstrap = host_diagnostics.bootstrap
     result = bootstrap.BootstrapResult(
         host_diagnostics.Intent.CHECK,
         (bootstrap.BootstrapFinding("docker", bootstrap.BootstrapState.CURRENT, "ok"),),
         policy=SandboxHostPolicy(egress=egress),
     )
+    real_up = session_runtime.up_without_recovery
     _use_real_host_checks(monkeypatch, root, booley_dir, result)
+    if real_lazy_start:
+        monkeypatch.setattr(session_runtime, "up_without_recovery", real_up)
     fixture_run = subprocess.run
     inventory_calls = []
+    devc_argv = [
+        "docker",
+        "ps",
+        "-a",
+        "--filter",
+        "label=booley.role=interactive",
+        "--filter",
+        "label=devcontainer.local_folder",
+        "--format",
+        '{{.Names}}\t{{.Label "devcontainer.local_folder"}}',
+    ]
 
     def run(cmd, **kwargs):
         argv = [str(part) for part in cmd]
-        if argv == _INVENTORY_ARGV:
+        if argv == devc_argv:
+            if listing_fails:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon unavailable")
+            rows = "".join(f"{name}\t{folder}\n" for name, folder in (devcontainers or {}).items())
+            return subprocess.CompletedProcess(cmd, 0, stdout=rows, stderr="")
+        if argv[:4] == ["docker", "ps", "--filter", "label=booley.role=interactive"] and argv[
+            4:5
+        ] == ["--format"]:
             inventory_calls.append(argv)
             if listing_fails:
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon unavailable")
-            listing = "".join(f"id-{name}\t{name}\n" for name in sandboxes)
+            with_folder = "devcontainer.local_folder" in argv[5]
+            listing = "".join(
+                f"id-{name}\t{name}\t\n" if with_folder else f"id-{name}\t{name}\n"
+                for name in sandboxes
+            )
             return subprocess.CompletedProcess(cmd, 0, stdout=listing, stderr="")
         if argv[:3] == ["docker", "container", "inspect"] and argv[3].startswith("id-"):
             document = sandboxes[argv[3].removeprefix("id-")]
@@ -128,7 +169,72 @@ def _run_host_doctor(
         return fixture_run(cmd, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
-    return doctor.run_doctor_result(argparse.Namespace(deep=False), root), inventory_calls
+    route_bounded_captures_through_subprocess_run(monkeypatch)
+    return run_doctor(root, record_clean=True), inventory_calls
+
+
+@pytest.mark.parametrize("case", ["this-folder", "other-folder", "linked-worktree"])
+def test_host_doctor_fails_once_for_a_devcontainers_container(tmp_path, monkeypatch, case):
+    from tests.git_support import git, repository
+
+    if case == "linked-worktree":
+        main = repository(tmp_path / "main")
+        write_project(main)
+        git(main, "add", "-A")
+        git(main, "commit", "-q", "-m", "init")
+        target = tmp_path / "wt"
+        git(main, "worktree", "add", "-q", str(target), "-b", "wt-branch")
+        if not (target / ".booley").exists():
+            shutil.copytree(main / ".booley", target / ".booley")
+        devcontainers, setup_project = {"editor": str(main)}, False
+    else:
+        target = tmp_path / "project"
+        target.mkdir()
+        folder = target if case == "this-folder" else tmp_path / "other"
+        folder.mkdir(exist_ok=True)
+        devcontainers, setup_project = {"editor": str(folder)}, True
+
+    result, _ = _run_host_doctor(
+        monkeypatch,
+        target,
+        egress="proxy",
+        sandboxes={},
+        devcontainers=devcontainers,
+        setup_project=setup_project,
+    )
+    stop_cmd = "& 'docker' 'stop' 'editor'" if os.name == "nt" else "docker stop editor"
+    rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
+    expected_fix = f"on the host run `{stop_cmd}` and `{rm_cmd}`, then run `booley session up`"
+    if case == "other-folder":
+        assert not [f for f in result.findings if "editor" in f.message]
+        passed = [f.message for f in result.findings if f.severity == Severity.PASS]
+        assert "no container that Dev Containers created for this Project" in passed
+    else:
+        failures = [f for f in result.findings if f.severity == Severity.FAIL]
+        editor_fails = [f for f in failures if "editor" in f.message]
+        assert len(editor_fails) == 1, result.findings
+        assert editor_fails[0].fix == expected_fix
+        assert len(failures) == 1, failures
+
+
+def test_host_doctor_lazy_start_skips_flow_checks_on_devcontainers_container(
+    tmp_path, monkeypatch
+):
+    target = tmp_path / "project"
+    target.mkdir()
+    result, _ = _run_host_doctor(
+        monkeypatch,
+        target,
+        egress="proxy",
+        sandboxes={},
+        devcontainers={"editor": str(target)},
+        real_lazy_start=True,
+    )
+    failures = [f for f in result.findings if f.severity == Severity.FAIL]
+    assert len(failures) == 1, failures
+    assert "editor" in failures[0].message
+    skips = [f for f in result.findings if f.severity == Severity.SKIP and "editor" in f.message]
+    assert skips, result.findings
 
 
 @pytest.mark.parametrize("egress", ["proxy", "unproxied"])
@@ -141,61 +247,100 @@ def test_host_doctor_reports_host_egress_mode(egress, tmp_path, monkeypatch):
     assert inventory_calls == [_INVENTORY_ARGV]
 
 
-@pytest.mark.parametrize(
-    ("host", "editor", "stale", "fix_commands"),
-    [
-        pytest.param(
-            "unproxied",
-            False,
-            None,
-            (
-                ["booley", "session", "down", "--project"],
-                ["booley", "init", "--seed", "--project"],
+_MISMATCH_CASES = [
+    # (host egress, stale Sandbox egress, recreate commands)
+    ("unproxied", None, (["booley", "session", "refresh", "--project"],)),
+    ("proxy", "unproxied", (["booley", "session", "refresh", "--project"],)),
+]
+
+
+def test_host_doctor_reports_each_mismatched_running_sandbox(tmp_path, monkeypatch):
+    """Another Project's mismatched Sandbox is a NOTE; this Project's own stays a WARN."""
+    for number, (owner, case) in enumerate(
+        (owner, case) for owner in ("other", "this") for case in _MISMATCH_CASES
+    ):
+        host, stale, fix_commands = case
+        doctor_root = tmp_path / f"doctor-{number}"
+        doctor_root.mkdir()
+        stale_root = doctor_root if owner == "this" else tmp_path / f"stale-{number}"
+        stale_root.mkdir(exist_ok=True)
+        current_root = tmp_path / f"current-{number}"
+        current_egress = "unproxied" if host == "unproxied" else None
+        sandboxes = {
+            "stale-sandbox": _sandbox_document("stale-sandbox", stale_root, egress=stale),
+            "current-sandbox": _sandbox_document(
+                "current-sandbox", current_root, egress=current_egress
             ),
-            id="host-unproxied-headless-proxy",
-        ),
-        pytest.param(
-            "proxy",
-            True,
-            "unproxied",
-            (["booley", "init", "--seed", "--project"],),
-            id="host-proxy-editor-unproxied",
-        ),
-    ],
-)
-def test_host_doctor_warns_for_each_mismatched_running_sandbox(
-    host, editor, stale, fix_commands, tmp_path, monkeypatch
-):
-    stale_root = tmp_path / "stale-project"
-    current_root = tmp_path / "current-project"
-    current_egress = "unproxied" if host == "unproxied" else None
-    sandboxes = {
-        "stale-sandbox": _sandbox_document(
-            "stale-sandbox", stale_root, editor=editor, egress=stale
-        ),
-        "current-sandbox": _sandbox_document(
-            "current-sandbox", current_root, editor=not editor, egress=current_egress
-        ),
-    }
-    result, inventory_calls = _run_host_doctor(
-        monkeypatch, tmp_path, egress=host, sandboxes=sandboxes
-    )
-    mismatches = [f for f in result.findings if f.check_id == "host.sandbox-egress-mismatch"]
-    assert len(mismatches) == 1, result.findings
-    finding = mismatches[0]
-    sandbox_mode = "proxy" if stale is None else stale
-    assert (finding.severity, finding.subject) == ("warn", str(stale_root.resolve()))
-    assert finding.message == (
-        f"Sandbox stale-sandbox (Project {stale_root.resolve()}) runs with egress "
-        f"'{sandbox_mode}' but host [sandbox] egress = '{host}'"
-    )
-    # Each recreate command names the stale Project, quoted for the host shell
-    # (POSIX shells or PowerShell on Windows).
-    for command in fix_commands:
-        assert session_admission._command([*command, str(stale_root.resolve())]) in finding.fix
-    assert ("Rebuild Container" in finding.fix) is editor
-    assert result.exit_code == 0
-    assert inventory_calls == [_INVENTORY_ARGV]
+        }
+        with monkeypatch.context() as case_patch:
+            result, inventory_calls = _run_host_doctor(
+                case_patch, doctor_root, egress=host, sandboxes=sandboxes
+            )
+        sandbox_mode = "proxy" if stale is None else stale
+        message = (
+            f"Sandbox stale-sandbox (Project {stale_root.resolve()}) runs with egress "
+            f"'{sandbox_mode}' but host [sandbox] egress = '{host}'"
+        )
+        mismatches = [f for f in result.findings if "stale-sandbox" in f.message]
+        assert len(mismatches) == 1, result.findings
+        finding = mismatches[0]
+        assert finding.message == message
+        if owner == "this":
+            assert (finding.severity, finding.check_id) == ("warn", "host.sandbox-egress-mismatch")
+            assert finding.subject == str(stale_root.resolve())
+        else:
+            assert (finding.severity, finding.check_id) == ("note", None)
+            assert not [f for f in result.findings if f.check_id == "host.sandbox-egress-mismatch"]
+        # Each recreate command names the stale Project, quoted for the host shell
+        # (POSIX shells or PowerShell on Windows).
+        for command in fix_commands:
+            words = " ".join(command)
+            assert f"`{words} {quote_arg(str(stale_root.resolve()))}`" in finding.fix
+        assert "Rebuild Container" not in finding.fix
+        assert "--seed" not in finding.fix
+        assert inventory_calls == [_INVENTORY_ARGV]
+
+
+def test_host_doctor_notes_orphan_stamps_until_prune_stamps(tmp_path, monkeypatch, capsys):
+    """Orphan stamps of deleted Projects are a NOTE, and the stamp-only remedy clears it."""
+    from booley.projects import cli as projects_cli
+    from booley.projects import inventory
+    from booley.runtime.session import image_keepers, session_issuance
+
+    xdg_home = tmp_path / "config"
+    xdg_home.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_home))
+    orphans = [str(tmp_path / "gone-a"), str(tmp_path / "gone-b")]
+    for root in orphans:
+        document = json.dumps({"project_root": root})
+        session_issuance.stamp_store().write(root, document)
+    for name in ("project-a", "project-b"):
+        (tmp_path / name).mkdir()
+    first, _ = _run_host_doctor(monkeypatch, tmp_path / "project-a", egress="proxy", sandboxes={})
+
+    notes = [f for f in first.findings if "belong to deleted Projects" in f.message]
+    assert len(notes) == 1, first.findings
+    assert notes[0].severity == "note"
+    command = " ".join(quote_arg(root) for root in orphans)
+    assert f"booley projects prune-stamps {command}" in notes[0].fix
+    first_active = [
+        (f.severity, f.message) for f in first.findings if f.severity in ("fail", "warn")
+    ]
+
+    parser = argparse.ArgumentParser()
+    projects_cli.add_subparser(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(["projects", "prune-stamps", *orphans])
+    assert projects_cli.run(args, keeper_operations=image_keepers, leftovers_view=str) == 0
+    capsys.readouterr()
+    assert inventory.known_roots() == frozenset()
+
+    second, _ = _run_host_doctor(monkeypatch, tmp_path / "project-b", egress="proxy", sandboxes={})
+
+    assert not [f for f in second.findings if "belong to deleted Projects" in f.message]
+    second_active = [
+        (f.severity, f.message) for f in second.findings if f.severity in ("fail", "warn")
+    ]
+    assert second_active == first_active
 
 
 def test_host_doctor_fails_when_sandbox_inventory_is_unreadable(tmp_path, monkeypatch):
@@ -210,6 +355,10 @@ def test_host_doctor_fails_when_sandbox_inventory_is_unreadable(tmp_path, monkey
     ]
     assert len(failures) == 1, result.findings
     assert "daemon unavailable" in failures[0].message
+    assert any(
+        f.severity == "fail" and "cannot list containers that Dev Containers created" in f.message
+        for f in result.findings
+    )
     assert result.exit_code != 0
     assert inventory_calls == [_INVENTORY_ARGV]
 
@@ -218,8 +367,7 @@ def test_host_doctor_fails_when_sandbox_inventory_is_unreadable(tmp_path, monkey
 def test_pending_bootstrap_completes_with_waivable_warning_and_correct_health(
     waived, tmp_path, monkeypatch
 ):
-    booley_dir = _write_project(tmp_path)
-    _disable_line_ending_stealth(tmp_path)
+    booley_dir = write_project(tmp_path)
     bootstrap = host_diagnostics.bootstrap
     _use_real_host_checks(
         monkeypatch,
@@ -247,7 +395,7 @@ def test_pending_bootstrap_completes_with_waivable_warning_and_correct_health(
             'subject = "skills"\nreason = "Reviewed temporary gap"\npermanent = true\n'
         )
     (booley_dir / "doctor-waivers.toml").write_text(waivers)
-    result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
+    result = run_doctor(tmp_path, record_clean=True)
     finding = next(f for f in result.findings if f.check_id == "host.bootstrap-pending")
     assert (finding.severity, finding.subject) == ("waived" if waived else "warn", "skills")
     assert result.exit_code == 0
@@ -255,216 +403,93 @@ def test_pending_bootstrap_completes_with_waivable_warning_and_correct_health(
     assert doctor_stamp.stamp_path(booley_dir).exists() is waived
 
 
-def test_typed_report_preserves_warning_deduplication_and_machine_fields():
-    reporter = doctor._Reporter.create()
-    first = DiagnosticFinding(
-        Severity.WARN, "first wording", "repair", "project.example", "target", "same"
-    )
-    second = DiagnosticFinding(
-        Severity.WARN, "new wording", "repair", "project.example", "target", "same"
-    )
-    reporter.diagnostics(DiagnosticReport((first, second)))
-    result = reporter.result(0)
-    assert result.counts["warn"] == 1
-    assert result.findings == (
-        DiagnosticFinding(Severity.WARN, "first wording", "repair", "project.example", "target"),
-    )
+_OBSERVATIONS = [
+    ("config", lambda f: f.message in {"booley.toml parses", "booley.toml missing"}),
+    ("upgrade", lambda f: f.message.startswith("Booley release review current")),
+    ("guidance", lambda f: f.check_id == "guidance.links-unhealthy"),
+    ("project-data-branch", lambda f: f.message.startswith("Booley Directory branch alignment")),
+    ("prune", lambda f: "gc.worktreePruneExpire" in f.message),
+    ("line-endings", lambda f: "working tree is container-safe" in f.message),
+    ("shadow", lambda f: f.check_id == "fusesoc.worktree-core-shadow"),
+]
 
 
-@pytest.mark.parametrize("read_only", [False, True])
 @pytest.mark.parametrize("valid", [False, True])
-def test_project_observations_and_repairs_keep_the_existing_order(
-    tmp_path, monkeypatch, read_only, valid
-):
-    booley_dir = _write_project(tmp_path)
+def test_project_observations_keep_the_existing_order(tmp_path, monkeypatch, valid):
+    booley_dir = write_project(tmp_path)
     (booley_dir / "AGENTS.md").write_text("# Project guidance\n")
+    with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write("\n[stealth]\nenabled = true\n")
     if not valid:
         (booley_dir / "booley.toml").unlink()
-    _patch_environment(monkeypatch, tmp_path, booley_dir)
-    events = []
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
-    def trace(module, name, label):
-        original = getattr(module, name)
+    result = run_doctor(tmp_path, record_clean=True)
 
-        def run(*args, **kwargs):
-            events.append(label)
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(module, name, run)
-
-    trace(readiness, "load_project", "config")
-    trace(doctor, "_check_upgrade_review", "upgrade")
-    trace(readiness, "check_guidance", "guidance")
-    trace(doctor, "_check_project_data_destination_branch", "project-data-branch")
-    trace(doctor, "_check_worktree_prune_guard", "prune")
-    trace(readiness, "inspect_line_endings", "line-endings")
-    trace(doctor, "_check_worktree_core_shadow_guard", "shadow")
-    trace(readiness, "check_stealth_cores", "projections")
-    doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path, read_only=read_only)
-    expected = [
-        "config",
-        "upgrade",
-        "guidance",
-        "project-data-branch",
-        "prune",
-        "line-endings",
-        "shadow",
-        "projections",
-    ]
+    first_rows = {}
+    for name, matches in _OBSERVATIONS:
+        index = next((i for i, f in enumerate(result.findings) if matches(f)), None)
+        if index is not None:
+            first_rows[name] = index
+    expected = [name for name, _matches in _OBSERVATIONS]
     if not valid:
         expected = ["config", "upgrade", "prune", "line-endings"]
-    assert events == expected
-    assert (tmp_path / "AGENTS.md").exists() is (valid and not read_only)
+    assert sorted(first_rows, key=first_rows.__getitem__) == expected
+    assert not (tmp_path / "AGENTS.md").exists()
 
 
-def _owner_frame(messages: list[str], owner: str) -> tuple[int, int]:
-    """Indices of the Doctor rows that bracket an owner's rows in the rendered report."""
-    if owner == "cocotb":
-        # Real Doctor rows frame the owner: Targets are enumerated first and the
-        # Target source checks follow, with the owner's rows contiguous between.
-        before = next(
-            i for i, m in enumerate(messages) if m.startswith(".core Targets enumerated")
-        )
-        after = next(
-            i for i, m in enumerate(messages) if m == "sim Target 'sim_fast' TB fileset tagged"
-        )
-        return before, after
-    return messages.index("before-marker"), messages.index("after-marker")
+# Doctor's own evidence and scratch output stay writable; nothing else may change.
+_DOCTOR_WRITABLE_PREFIXES = (".git/", ".booley/runtime/", ".booley/tmp/")
 
 
-@pytest.mark.parametrize("owner", ["line-endings", "interactive-git", "cocotb", "viewer-bridge"])
-def test_doctor_renders_owner_report_in_place(tmp_path, monkeypatch, owner):
-    """An owner's report is rendered where the old inline check ran, waivers applied."""
-    booley_dir = _write_project(tmp_path)
-    _patch_environment(monkeypatch, tmp_path, booley_dir)
+def _project_files(root: Path) -> dict[str, bytes]:
+    files = {
+        path.relative_to(root).as_posix(): path.read_bytes()
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    return {
+        name: data
+        for name, data in files.items()
+        if not name.startswith(_DOCTOR_WRITABLE_PREFIXES)
+    }
 
-    def marker(label):
-        return DiagnosticReport((DiagnosticFinding(Severity.PASS, label),))
 
-    if owner == "line-endings":
-        check_id, subject = "git.line-endings-unreadable", "project-checkout"
-        stub = lambda *_a, **_k: _owner_report(check_id, subject)  # noqa: E731
-        monkeypatch.setattr(readiness, "inspect_line_endings", stub)
-        monkeypatch.setattr(
-            doctor, "_check_worktree_prune_guard", lambda _root, ok, *_a: ok("before-marker")
-        )
-        monkeypatch.setattr(
-            doctor,
-            "_check_worktree_core_shadow_guard",
-            lambda _dir, ok, *_a, **_k: ok("after-marker"),
-        )
-    elif owner == "cocotb":
-        check_id, subject = "cocotb.tb-tag-missing", "sim_fast"
-        monkeypatch.setattr(
-            _cocotb_owner(),
-            "inspect_cocotb_targets",
-            lambda _request: _owner_report(check_id, subject),
-        )
-    elif owner == "viewer-bridge":
-        check_id, subject = "project.git-excludes-missing", ".booley"
-        requests: list[vaporview.ViewerBridgeRequest] = []
-
-        def inspect_bridge(request):
-            requests.append(request)
-            return _owner_report(check_id, subject)
-
-        monkeypatch.setattr(vaporview, "inspect_viewer_bridge", inspect_bridge)
-        # Public owner calls bracket the Viewer Bridge (credential checks sit between).
-        monkeypatch.setattr(
-            inspection, "inspect_interactive_git", lambda *_a, **_k: marker("before-marker")
-        )
-        monkeypatch.setattr(
-            inspection, "inspect_retained_resources", lambda *_a, **_k: marker("after-marker")
-        )
-    else:
-        check_id, subject = "project.git-excludes-missing", ".booley"
-        stub = lambda *_a, **_k: _owner_report(check_id, subject)  # noqa: E731
-        monkeypatch.setattr(inspection, "inspect_interactive_git", stub)
-        monkeypatch.setattr(
-            inspection,
-            "inspect_runtime",
-            lambda _request: SimpleNamespace(report=marker("before-marker")),
-        )
-        monkeypatch.setattr(
-            doctor, "_run_agent_credential_checks", lambda _p, r: r.pass_("after-marker")
-        )
-    (booley_dir / "doctor-waivers.toml").write_text(
-        f'version = 1\n[[waiver]]\ncheck = "{check_id}"\nsubject = "{subject}"\n'
-        'reason = "Accepted for this fixture"\npermanent = true\n'
+def test_manual_and_automatic_doctor_agree_and_write_no_project_file(tmp_path, monkeypatch):
+    booley_dir = write_project(tmp_path)
+    (booley_dir / "AGENTS.md").write_text("# Project guidance\n")
+    with (booley_dir / "booley.toml").open("a") as stream:
+        stream.write("\n[stealth]\nenabled = true\n")
+    (booley_dir / "cores").mkdir()
+    (booley_dir / "cores" / "hidden.core").write_text("CAPI=2:\nname: ::hidden:0\n")
+    # A copy an older version wrote: Doctor, read-only, leaves it.
+    (tmp_path / ".booley-projected-old.core").write_text(
+        "CAPI=2:\n# Booley stealth core projection: .booley/cores/old.core\n"
     )
+    run_bounded_child(["git", "init", "-q", str(tmp_path)], check=True)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    before = _project_files(tmp_path)
 
-    result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
+    automatic = auto_doctor.run_if_due(tmp_path, trigger="test")
+    assert _project_files(tmp_path) == before
+    manual = run_doctor(tmp_path, record_clean=True)
+    assert _project_files(tmp_path) == before
 
-    messages = [f.message for f in result.findings]
-    owned_pass, owned_warn = messages.index("owner pass"), messages.index("owner warn")
-    before, after = _owner_frame(messages, owner)
-    if owner == "cocotb":
-        assert owned_warn == owned_pass + 1
-    assert before < owned_pass < owned_warn < after
-    waived = result.findings[owned_warn]
-    assert (waived.severity, waived.check_id, waived.subject) == (
-        Severity.WAIVED,
-        check_id,
-        subject,
-    )
-    assert result.exit_code == 0
-    if owner == "viewer-bridge":
-        assert requests == [vaporview.ViewerBridgeRequest(tmp_path, "docker")]
-
-
-def test_doctor_renders_tests_toml_report_after_core_security(tmp_path, monkeypatch):
-    """The tests.toml owner's report follows the core security finding, waived through Doctor."""
-    # Imported here so an absent owner fails this test body, not the module's collection.
-    from booley.flows import target_test_plan_inspection
-
-    booley_dir = _write_project(tmp_path)
-    _patch_environment(monkeypatch, tmp_path, booley_dir)
-    check_id, subject = "sim.tests-toml-fixture", "tests.toml"
-    requests = []
-
-    def stub(request):
-        requests.append(request)
-        return _owner_report(check_id, subject)
-
-    monkeypatch.setattr(target_test_plan_inspection, "inspect_target_test_plans", stub)
-    (booley_dir / "doctor-waivers.toml").write_text(
-        f'version = 1\n[[waiver]]\ncheck = "{check_id}"\nsubject = "{subject}"\n'
-        'reason = "Accepted for this fixture"\npermanent = true\n'
-    )
-
-    result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
-
-    # The request carries the checkout's Project Root and Booley Directory only.
-    assert requests == [
-        target_test_plan_inspection.TargetTestPlanInspectionRequest(tmp_path, booley_dir)
-    ]
-    messages = [f.message for f in result.findings]
-    owned_pass, owned_warn = messages.index("owner pass"), messages.index("owner warn")
-    assert owned_warn == owned_pass + 1
-    # The finding right before the owner's is the real core-audit security finding.
-    assert messages[owned_pass - 1].startswith(".core security validation passed (")
-    waived = result.findings[owned_warn]
-    assert (waived.severity, waived.check_id, waived.subject) == (
-        Severity.WAIVED,
-        check_id,
-        subject,
-    )
-    assert result.exit_code == 0
+    assert automatic is not None
+    graded = [f for f in manual.findings if f.severity in {"warn", "fail"}]
+    links = next(f for f in graded if f.check_id == "guidance.links-unhealthy")
+    assert "booley init" in links.fix
+    assert [
+        (f["severity"], f["check_id"], f["message"], f["fix"])
+        for f in automatic["findings"]
+        if f["severity"] in {"warn", "fail"}
+    ] == [(f.severity, f.check_id, f.message, f.fix) for f in graded]
+    assert {k: automatic["counts"][k] for k in ("warn", "fail")} == {
+        k: manual.counts[k] for k in ("warn", "fail")
+    }
 
 
-def _owner_report(check_id: str, subject: str) -> DiagnosticReport:
-    """A PASS followed by a subject-scoped WARN, as an owner would return them."""
-    return DiagnosticReport(
-        (
-            DiagnosticFinding(Severity.PASS, "owner pass"),
-            DiagnosticFinding(
-                Severity.WARN, "owner warn", "owner fix", check_id=check_id, subject=subject
-            ),
-        )
-    )
-
-
-_COCOTB_AUDIT_CORE = """\
+_COCOTB_CORE = """\
 CAPI=2:
 name: ::demo:0
 filesets:
@@ -485,76 +510,50 @@ targets:
 """
 
 
-def _cocotb_audit_project(root: Path) -> doctor.ProjectAudit:
-    """A Project with two cocotb Targets that between them earn every cocotb row kind.
-
-    ``sim_a`` has a tagged module that defines only ``test_reset`` yet a
-    qualified tests.toml section names ``test_typo`` too and declares ``select``;
-    ``sim_b`` sits in an untagged fileset and its module is not on disk.
-    """
-    booley_dir = root / ".booley"
-    booley_dir.mkdir()
-    (root / "design.core").write_text(_COCOTB_AUDIT_CORE, encoding="utf-8", newline="\n")
-    (root / "rtl").mkdir()
-    (root / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
-    (root / "tb").mkdir()
-    (root / "tb" / "test_a.py").write_text(
-        "import cocotb\n\n@cocotb.test()\nasync def test_reset(dut):\n    pass\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    tests_toml = '["demo#sim_a"]\nselect = "+t={name}"\ntests = ["test_reset", "test_typo"]\n'
-    (booley_dir / "tests.toml").write_text(tests_toml, encoding="utf-8", newline="\n")
-    (booley_dir / "doctor-waivers.toml").write_text(
-        'version = 1\n[[waiver]]\ncheck = "cocotb.tb-tag-missing"\nsubject = "sim_b"\n'
-        'reason = "Accepted for this fixture"\npermanent = true\n',
-        encoding="utf-8",
-        newline="\n",
-    )
-    return doctor.ProjectAudit(
-        project_root=root,
-        booley_dir=booley_dir,
-        booley_toml={},
-        configs_toml={"x": {}},
-        first_target="x",
-    )
-
-
-def _cocotb_owner():
-    """The cocotb owner module, imported where used."""
-    return importlib.import_module("booley.flows.sim.backends.cocotb_target_checks")
-
-
-def test_cocotb_core_audit_output_is_pinned(tmp_path):
+@pytest.mark.parametrize("cocotb", [False, True])
+def test_doctor_reports_cocotb_targets(tmp_path, monkeypatch, cocotb):
     """The cocotb rows keep their text, severity, IDs, subjects, order, waiver and exit code.
 
-    The literals were captured from Doctor's own cocotb checks before they moved
-    to their Flow owner and are unchanged by the move.
+    ``sim_a`` has a tagged module that defines only ``test_reset`` yet a qualified
+    tests.toml section names ``test_typo`` too and declares ``select``; ``sim_b`` sits
+    in an untagged fileset and its module is not on disk. Without a cocotb Target Doctor
+    neither checks the container for cocotb nor reports a cocotb row.
     """
-    project = _cocotb_audit_project(tmp_path)
-    reporter = doctor._Reporter.create(load_doctor_waivers(project.booley_dir))
-    doctor._run_core_audit(
-        project,
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        reporter.fail_,
-        _note=reporter.note_,
-        _diagnostics=reporter.diagnostics,
-    )
-    exit_code = reporter.finish()
+    booley_dir = write_project(tmp_path)
+    if cocotb:
+        (tmp_path / "demo.core").write_text(_COCOTB_CORE, encoding="utf-8", newline="\n")
+        (tmp_path / "tb" / "test_a.py").write_text(
+            "import cocotb\n\n@cocotb.test()\nasync def test_reset(dut):\n    pass\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        tests_toml = '["demo#sim_a"]\nselect = "+t={name}"\ntests = ["test_reset", "test_typo"]\n'
+        (booley_dir / "tests.toml").write_text(tests_toml, encoding="utf-8", newline="\n")
+        (booley_dir / "doctor-waivers.toml").write_text(
+            'version = 1\n[[waiver]]\ncheck = "cocotb.tb-tag-missing"\nsubject = "sim_b"\n'
+            'reason = "Accepted for this fixture"\npermanent = true\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
 
-    rows = [(f.severity, f.message, f.fix, f.check_id, f.subject) for f in reporter.findings]
-    last_before = (Severity.PASS, "2 Verilator sim Target(s) trace-capable (own a --exe main)")
-    first_after = (Severity.PASS, "sim Target 'sim_a' TB fileset tagged")
-    start = [row[:2] for row in rows].index(last_before)
-    assert rows[start + 6][:2] == first_after
-    assert rows[start + 1 : start + 6] == [
+    result = run_doctor(tmp_path, record_clean=True)
+
+    rows = [
+        (f.severity, f.message, f.fix, f.check_id, f.subject)
+        for f in result.findings
+        if f.message.startswith("cocotb")
+    ]
+    if not cocotb:
+        assert rows == []
+        return
+    assert rows == [
+        (Severity.PASS, "cocotb in container (a Cocotb Target exists)", "", None, None),
         (
             Severity.FAIL,
             "cocotb Target 'sim_a' declares a tests.toml `select` plusarg template",
             "remove `select` — cocotb test selection is the COCOTB_TEST_FILTER env var "
-            "built from the `tests` list (ADR 0034)",
+            "built from the `tests` list",
             None,
             None,
         ),
@@ -583,70 +582,392 @@ def test_cocotb_core_audit_output_is_pinned(tmp_path):
             "sim_b",
         ),
     ]
-    assert reporter.counts["waived"] == 1
-    assert exit_code == 1
+    assert result.counts["waived"] == 1
+    assert result.exit_code == 1
 
 
-def test_core_audit_renders_the_owner_report_unchanged(tmp_path, monkeypatch):
-    """Doctor builds the owner's request, hands over its report once, and adds no cocotb row."""
-    project = _cocotb_audit_project(tmp_path)
-    report = DiagnosticReport((DiagnosticFinding(Severity.PASS, "owner-row"),))
-    requests = []
+_CORE_TREE_SECTION_HEADER = "FuseSoC .core checks"
 
-    def spy(request):
-        requests.append(request)
-        return report
 
-    monkeypatch.setattr(_cocotb_owner(), "inspect_cocotb_targets", spy)
-    rendered = []
-    rec = _Rec()
-    doctor._run_core_audit(
-        project, rec.p, rec.w, rec.s, rec.f, _note=rec.n, _diagnostics=rendered.append
+def _core_tree_project(root: Path) -> Path:
+    """A Project whose ``.core`` tree trips every moved rule once."""
+    booley_dir = write_project(root)
+    # Owned (a Doctor-selected sim Target) and schema-invalid: one schema FAIL.
+    (root / "design.core").write_text(
+        "CAPI=2:\n"
+        "name: ::bad_depend:0\n"
+        "filesets:\n"
+        "  tb:\n"
+        "    files: [tb/tb.sv: {file_type: systemVerilogSource}]\n"
+        "    depend: not_a_list\n"
+        "targets:\n"
+        "  sim_bad:\n"
+        "    flow: sim\n"
+        "    flow_options: {tool: verilator, booley: {doctor: [sim]}}\n"
+        "    filesets: [tb]\n"
+        "    toplevel: tb\n",
+        encoding="utf-8",
+        newline="\n",
     )
-
-    (request,) = requests
-    assert [target.name for target in request.targets] == ["sim_a", "sim_b"]
-    assert request.tests_sections == normalize_tests_toml(
-        tomllib.loads((project.booley_dir / "tests.toml").read_text(encoding="utf-8"))
+    # An `expression` parameter is a hard structural security FAIL; generator scripts
+    # no longer emit `core.security-scope-advisory`, so the waiver below goes unmatched.
+    (root / "sec.core").write_text(
+        "CAPI=2:\n"
+        "name: ::sec:0\n"
+        "filesets:\n"
+        "  rtl: {files: [rtl/dut.sv: {file_type: systemVerilogSource}]}\n"
+        "  tb: {files: [tb/tb.sv: {file_type: systemVerilogSource}], tags: [tb]}\n"
+        "parameters:\n"
+        "  width: {datatype: expression, paramtype: vlogparam}\n"
+        "generators:\n"
+        "  gen: {command: rtl/gen.py}\n"
+        "targets:\n"
+        "  sim_sec:\n"
+        "    flow: sim\n"
+        "    flow_options: {tool: verilator, booley: {doctor: [sim]}}\n"
+        "    filesets: [rtl, tb]\n"
+        "    toplevel: tb\n",
+        encoding="utf-8",
+        newline="\n",
     )
-    # The Test Run plan owner also reports through the same path, after the cocotb owner.
-    assert [item for item in rendered if item is report] == [report]
-    assert rendered[0] is report
-    assert not any(message.startswith("cocotb Target") for _level, message in rec.events)
-
-
-def test_container_tools_ask_the_owner_for_cocotb(tmp_path, monkeypatch):
-    """The conditional cocotb container check is gated by the owner's answer."""
-    booley_dir = _write_project(tmp_path)
-    project = doctor.ProjectAudit(
-        project_root=tmp_path,
-        booley_dir=booley_dir,
-        booley_toml={},
-        configs_toml={},
-        first_target="sim_fast",
+    (root / "rtl" / "gen.py").write_text("print('generated')\n", encoding="utf-8", newline="\n")
+    # Vendored (no Doctor Target) with a provider block, at the root so its
+    # relative path has no separator: a NOTE.
+    (root / "upstream.core").write_text(
+        "CAPI=2:\n"
+        "name: ::upstream:0\n"
+        "provider: {name: github, user: acme, repo: demo}\n"
+        "targets:\n"
+        "  default: {}\n",
+        encoding="utf-8",
+        newline="\n",
     )
-    asked = []
+    (booley_dir / "doctor-waivers.toml").write_text(
+        'version = 1\n[[waiver]]\ncheck = "core.security-scope-advisory"\n'
+        'subject = "sec.core:-"\nreason = "Accepted for this fixture"\npermanent = true\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    library = root / "lib00"
+    library.mkdir()
+    symlink_or_skip(library / "self", "..", target_is_directory=True)
+    return booley_dir
 
-    def owner_says_yes(project_root):
-        asked.append(project_root)
-        return True
 
-    monkeypatch.setattr(_cocotb_owner(), "project_has_cocotb_target", owner_says_yes)
-    checks = []
+def _core_tree_section(output: str, root: Path) -> str:
+    """The ``.core`` checks section with machine-specific paths normalized."""
+    lines = output.splitlines()
+    start = lines.index(_CORE_TREE_SECTION_HEADER)
+    end = next((i for i in range(start, len(lines)) if not lines[i].strip()), len(lines))
+    return "\n".join(lines[start:end]).replace(str(root.resolve()), "<root>").replace("\\", "/")
 
-    def record(description, argv, fix):
-        checks.append((description, argv, fix))
 
-    doctor._run_container_tool_checks(project, record)
-    assert asked == [project.project_root]
+_CORE_TREE_SECTION = """\
+FuseSoC .core checks
+  ·  vendored .core upstream.core has a provider block, but no Doctor Target selects it
+  ✗  FuseSoC recursive symlinks: 1 link resolves to ancestor <root> (lib00/self)
+     → add a FUSESOC_IGNORE marker in each link's containing directory or an enclosing subtree (excludes all cores there); ensure markers are present in worktrees too, or remove the links
+    recursive symlink lib00/self: directory link resolves to ancestor <root>
+  ✗  .core schema design.core: filesets.tb.depend must be array
+     → fix the .core — FuseSoC's CAPI2 schema requires this (caught here so it does not only surface under --deep)
+  ✗  .core schema sec.core: parameters.width.datatype must be one of ['bool', 'file', 'int', 'real', 'str'] — FuseSoC ignores this whole .core, so none of its Targets resolve
+     → fix the .core — FuseSoC's CAPI2 schema requires this (caught here so it does not only surface under --deep)
+  ·  .core schema upstream.core: provider cannot be validated by any definition — FuseSoC ignores this whole .core, so none of its Targets resolve — vendored core, no Doctor Target selects it; FuseSoC skips it at resolve, so only that core's own Targets are unusable
+  ✓  .core Targets enumerated: lint_fast, sim_bad, sim_fast, sim_sec, synth_fast
+  ✓  Doctor Target matrix valid: 5 Target/Flow pair(s)
+  ✓  synth Target 'synth_fast' (yosys) declares flow_options.arch
+  ✓  3 Verilator sim Target(s) trace-capable (own a --exe main)
+  ✓  sim Target 'sim_fast' TB fileset tagged
+  ✓  sim Target 'sim_fast' TB emits a recognized pass sentinel
+  ✓  lint Target 'lint_fast' toplevel 'dut' elaborates standalone
+  ✓  generic Target 'synth_fast' toplevel 'dut' elaborates standalone
+  !  2 .core-referenced file(s) exist on disk but are untracked by git (rtl/dut.sv, tb/tb.sv) — if gitignored (vendored firmware / build artifact), force-add with `git add -f <file>` and verify with `git ls-files <file>`; a fresh clone or CI checkout will lack them  project.core-file-untracked:rtl/dut.sv,tb/tb.sv
+  ✗  .core security [expr_param] sec.core: parameter 'width' declares datatype 'expression', which is not a CAPI2 literal (bool/file/int/real/str). An HDL expression cannot be a faithful -G vlogparam and Booley ships no evaluator.
+     → give parameter 'width' a literal datatype (bool, file, int, real or str) and the literal value as its default
+  ·  tests.toml not present (each sim Target runs its testbench's default test)
+"""
+
+
+def test_core_tree_section_output_is_pinned(tmp_path, monkeypatch, capsys):
+    """The .core checks section keeps its text, order, check IDs and exit code.
+
+    The literals were captured from Doctor's own core-tree checks before they
+    moved to their owner and are unchanged by the move.
+    """
+    booley_dir = _core_tree_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    result = run_doctor(tmp_path, verbose=True, record_clean=True)
+    output = capsys.readouterr().out
+    section = _core_tree_section(output, tmp_path)
+    assert section == _CORE_TREE_SECTION.rstrip("\n")
+    assert result.counts["waived"] == 0
     assert (
-        "cocotb in container (a Cocotb Target exists)",
-        ["cocotb-config", "--version"],
-        "sandbox image predates cocotb support — rebuild the sandbox image",
-    ) in checks
+        "Doctor waiver did not match an active warning: "
+        "core.security-scope-advisory subject='sec.core:-'"
+    ) in output
+    assert result.exit_code == 1
 
-    asked.clear()
-    checks.clear()
-    doctor._run_container_tool_checks(None, record)
-    assert asked == []
-    assert not any(argv[0] == "cocotb-config" for _description, argv, _fix in checks)
+
+def _core_hygiene_project(root: Path) -> Path:
+    """A real Git Project that trips each hygiene rule once.
+
+    ``tb/tb.sv`` (a ``.core``-referenced file) and ``fw/boot.vmem`` (its
+    ``$readmemh`` target, listed in no ``.core``) are untracked; the committed
+    ``firmware/firmware.hex`` sits next to its ``hello.c`` source.
+    """
+    run_bounded_child(["git", "init", "-q"], cwd=root, check=True)
+    booley_dir = write_project(root)
+    core = root / "unit.core"
+    text = core.read_text(encoding="utf-8")
+    text = text.replace(
+        "targets:\n",
+        "  fw:\n    files:\n      - firmware/firmware.hex: {file_type: user}\ntargets:\n",
+        1,
+    ).replace("    filesets: [rtl, tb]\n", "    filesets: [rtl, tb, fw]\n", 1)
+    core.write_text(text, encoding="utf-8", newline="\n")
+    (root / "tb" / "tb.sv").write_text(
+        'module tb; reg [7:0] mem[0:255];\n  initial $display("[SIM_RESULT] PASSED");\n'
+        '  initial $readmemh("fw/boot.vmem", mem);\nendmodule\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (root / "fw").mkdir()
+    (root / "fw" / "boot.vmem").write_text("00\n", encoding="utf-8", newline="\n")
+    (root / "firmware").mkdir()
+    (root / "firmware" / "firmware.hex").write_text("00\n", encoding="utf-8", newline="\n")
+    (root / "firmware" / "hello.c").write_text("int main(){}\n", encoding="utf-8", newline="\n")
+    run_bounded_child(
+        [
+            "git",
+            "add",
+            "-f",
+            "unit.core",
+            "rtl/dut.sv",
+            "firmware/firmware.hex",
+            "firmware/hello.c",
+        ],
+        cwd=root,
+        check=True,
+    )
+    # The index is exactly the tracked set the pin below relies on.
+    index = run_bounded_child(["git", "ls-files"], cwd=root, check=True).stdout.split()
+    assert sorted(index) == [
+        "firmware/firmware.hex",
+        "firmware/hello.c",
+        "rtl/dut.sv",
+        "unit.core",
+    ]
+    return booley_dir
+
+
+_CORE_HYGIENE_SECTION = """\
+FuseSoC .core checks
+  ✓  .core tree has no provider or recursive-symlink setup hazards
+  ✓  .core CAPI2 schema valid
+  ✓  .core Targets enumerated: lint_fast, sim_fast, synth_fast
+  ✓  Doctor Target matrix valid: 3 Target/Flow pair(s)
+  ✓  synth Target 'synth_fast' (yosys) declares flow_options.arch
+  ✓  1 Verilator sim Target(s) trace-capable (own a --exe main)
+  ✓  sim Target 'sim_fast' TB fileset tagged
+  ✓  sim Target 'sim_fast' TB emits a recognized pass sentinel
+  ✓  lint Target 'lint_fast' toplevel 'dut' elaborates standalone
+  ✓  generic Target 'synth_fast' toplevel 'dut' elaborates standalone
+  !  1 .core-referenced file(s) exist on disk but are untracked by git (tb/tb.sv) — if gitignored (vendored firmware / build artifact), force-add with `git add -f <file>` and verify with `git ls-files <file>`; a fresh clone or CI checkout will lack them  project.core-file-untracked:tb/tb.sv
+  !  1 $readmemh/$readmemb memory image(s) exist on disk but are untracked by git (fw/boot.vmem) — if gitignored (vendored firmware / build output), force-add with `git add -f <file>`; a fresh clone or CI checkout will lack them and the sim boots uninitialized RAM  project.memory-image-untracked:fw/boot.vmem
+  !  1 committed artifact(s) look built from in-repo source (firmware/firmware.hex) — ship the toolchain in the sandbox image and rebuild on demand (project Dockerfile + post-setup hook) instead of committing a frozen blob (booley-setup SKILL.md)  project.committed-build-artifact:firmware/firmware.hex
+  ✓  .core security validation passed (no fpga hooks / expr-params)
+  ·  tests.toml not present (each sim Target runs its testbench's default test)
+"""
+
+
+def test_core_repository_hygiene_section_output_is_pinned(
+    tmp_path, monkeypatch, capsys, isolated_git_attributes
+):
+    """The hygiene lines keep their text, order, check IDs, position and exit code.
+
+    The literals were captured from Doctor's own hygiene checks before they moved
+    to their owner and are unchanged by the move. Only the owner's Git queries reach
+    real Git; the fixture's fake answers every other Doctor command.
+    """
+    real_run = subprocess.run
+    real_bounded = platform_paths.run_captured_bounded
+    booley_dir = _core_hygiene_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    owner = importlib.import_module("booley.runtime.core_repository_hygiene")
+    monkeypatch.setattr(
+        owner,
+        "subprocess",
+        SimpleNamespace(run=real_run, SubprocessError=subprocess.SubprocessError),
+    )
+    monkeypatch.setattr(
+        owner, "platform_paths", SimpleNamespace(run_captured_bounded=real_bounded)
+    )
+    result = run_doctor(tmp_path, verbose=True, record_clean=True)
+    section = _core_tree_section(capsys.readouterr().out, tmp_path)
+    assert section == _CORE_HYGIENE_SECTION.rstrip("\n")
+    assert result.exit_code == 0
+
+
+@pytest.mark.parametrize("case", ["no-core", "enumeration-error"])
+def test_core_audit_stops_when_targets_cannot_be_enumerated(tmp_path, monkeypatch, case):
+    """With no enumerated Target the audit reports a FAIL and runs no Target check.
+
+    That is a Project with no ``.core`` at all, and a Target listing that raises. Private:
+    `_run_core_audit` is called directly so both cases share one stop assertion on its
+    recorder; the no-core case alone could run through ``run_doctor_result``.
+    """
+    booley_dir = write_project(tmp_path)
+    project = doctor.ProjectAudit(
+        project_root=tmp_path, booley_dir=booley_dir, booley_toml={}, first_target="x"
+    )
+    if case == "no-core":
+        (tmp_path / "unit.core").unlink()
+    else:
+        # Patched: no public entry point reaches this branch. A `.core` that makes
+        # `TargetCatalog.build` raise crashes Doctor earlier, in the core-tree owner, and
+        # `list` fails alone only when the Target inputs change between `build` and `list`.
+        def stale(_catalog, **_kwargs):
+            raise StaleTargetCatalogError("catalog unavailable")
+
+        monkeypatch.setattr(TargetCatalog, "list", stale)
+    rec = _Rec()
+    reports = []
+
+    doctor._run_core_audit(
+        project, rec.p, rec.w, rec.s, rec.f, _note=rec.n, _diagnostics=reports.append
+    )
+
+    failure = "project has no .core" if case == "no-core" else ".core enumeration failed"
+    assert any(failure in message for level, message in rec.events if level == "fail")
+    if case == "enumeration-error":
+        # Only the core-tree report was rendered before the audit stopped.
+        assert len(reports) == 1
+
+
+_CORE_RESOLUTION_BLOCK = [
+    "  ✓  .core Target 'lint_fast' resolves",
+    "  ✗  .core Target 'sim_fast' fails to resolve",
+    "     → fix unit.core (declares Target 'sim_fast') or its depends graph",
+    "      Parse error. Ignoring file /work/unit.core:",
+    "      filesets.tb.depend must be array",
+    "      second line",
+    "  ✓  .core Target 'synth_fast' resolves",
+]
+
+
+def test_core_resolution_deep_output_is_pinned(tmp_path, monkeypatch, capsys):
+    """The deep ``.core`` resolution rows keep their text, order and excerpt.
+
+    The literal was captured from Doctor's own resolution before it moved to its
+    owner; only the failing Target's fix changed (it names the ``.core``). The
+    excerpt is shown without ``--verbose``.
+    """
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    err = "Parse error. Ignoring file /work/unit.core:\nfilesets.tb.depend must be array\nsecond line"
+
+    def sandbox_resolves_all_but_sim_fast(argv, _env):
+        if "CORE_RESOLVE_JSON" not in " ".join(argv):
+            return None
+        verdicts = [
+            {"selector": item["selector"], "ok": item["selector"] != "sim_fast", "err": err}
+            for item in json.loads(argv[-1])
+        ]
+        return subprocess.CompletedProcess(
+            argv, 0, "[[CORE_RESOLVE_JSON]]" + json.dumps(verdicts), ""
+        )
+
+    answer_doctor_commands(monkeypatch, sandbox_resolves_all_but_sim_fast)
+
+    result = run_doctor(tmp_path, deep=True, record_clean=True)
+
+    lines = colors.strip_ansi(capsys.readouterr().out).splitlines()
+    start = lines.index(_CORE_RESOLUTION_BLOCK[0])
+    assert lines[start : start + len(_CORE_RESOLUTION_BLOCK)] == _CORE_RESOLUTION_BLOCK
+    assert [f.message for f in result.findings if f.message.endswith("fails to resolve")] == [
+        ".core Target 'sim_fast' fails to resolve"
+    ]
+    assert not result.clean
+
+
+_FPGA_CORE = (
+    "CAPI=2:\nname: ::design:0\ntargets:\n  fpga_board:\n    flow: generic\n"
+    "    flow_options: {tool: verilator, part: xc7a35tcsg324-1, booley: {doctor: [fpga]}}\n"
+)
+_BAKE_REMEDY = "run `booley session refresh` on the host"
+_RUNTIME_ROWS = {
+    "binary missing": (
+        "lint",
+        1,
+        [
+            "  ✓  lint executes in the Sandbox",
+            "  ✗  lint: 'verilator' is not on the issued Sandbox PATH",
+            "     → bake verilator into the Sandbox Image, then recreate the Sandbox: "
+            + _BAKE_REMEDY,
+            "  ✓  lint dry-run [lint_fast] passed",
+        ],
+    ),
+    "runtime unavailable": (
+        "lint",
+        0,
+        [
+            "  ✓  lint executes in the Sandbox",
+            "  ·  lint: 'verilator' on the Sandbox PATH - container runtime unavailable",
+            "  ·  lint dry-run [lint_fast] skipped - 'docker' runtime not available",
+        ],
+    ),
+    "vivado inner timeout": (
+        "fpga",
+        1,
+        [
+            "  ✓  fpga executes in the Sandbox",
+            "  ✗  fpga: Vivado batch startup: Vivado did not start within 27s",
+            "     → verify Vivado runtime dependencies in the Sandbox Image",
+            "  ✓  fpga dry-run [fpga_board] passed",
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("scenario", _RUNTIME_ROWS)
+def test_flow_runtime_rows_render_unchanged(tmp_path, monkeypatch, capsys, scenario):
+    """The Flow runtime rows keep their text, position and exit code.
+
+    Each scenario sits between the Flow's ``executes in the Sandbox``
+    row and its dry-run row, and the exit code follows the severity.
+    """
+    flow, exit_code, rows = _RUNTIME_ROWS[scenario]
+    booley_dir = write_project(tmp_path)
+    if flow == "fpga":
+        (tmp_path / "design.core").write_text(_FPGA_CORE, encoding="utf-8", newline="\n")
+        with (booley_dir / "booley.toml").open("a", encoding="utf-8", newline="\n") as stream:
+            stream.write("\n[flows.fpga]\n")
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    if scenario == "binary missing":
+        answer_doctor_commands(
+            monkeypatch,
+            lambda argv, _env: (
+                subprocess.CompletedProcess(argv, 1, "", "")
+                if argv[-3:] == ["sh", "-c", "command -v verilator"]
+                else None
+            ),
+        )
+    elif scenario == "runtime unavailable":
+        hide_container_cli(monkeypatch)
+    else:
+        answer_doctor_commands(
+            monkeypatch,
+            lambda argv, _env: (
+                subprocess.CompletedProcess(argv, 124, "", "")
+                if "BOOLEY_VIVADO_STARTUP_" in " ".join(argv)
+                else None
+            ),
+        )
+
+    result = run_doctor(tmp_path, record_clean=True)
+
+    lines = colors.strip_ansi(capsys.readouterr().out).splitlines()
+    start = lines.index(f"  ✓  {flow} executes in the Sandbox")
+    end = next(i for i in range(start, len(lines)) if " dry-run" in lines[i])
+    assert lines[start : end + 1] == rows
+    assert result.exit_code == exit_code

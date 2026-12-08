@@ -17,6 +17,7 @@ from booley.audit import project_schema
 from booley.audit.config_common import ConfigFindingSeverity
 from booley.config import agent as bc
 from booley.config.agent import AgentSettings, BackendConfigError, load_agent_settings
+from tests.harness.agent_auth_support import pin_venue
 
 # Booley's built-in models per Agent CLI: (Specialist model, internal model, Specialist effort).
 _BUILTIN = {
@@ -27,7 +28,7 @@ _BUILTIN = {
 
 # Literal (not bc.SPECIALISTS) so collection works on any version; the drift guard
 # below keeps the Specialist vocabulary itself honest.
-_SPECIALIST_NAMES = ("coverage_analyst", "mutation_tester", "reviewer")
+_SPECIALIST_NAMES = ("coverage_analyst", "reviewer")
 
 
 @pytest.fixture(autouse=True)
@@ -40,9 +41,10 @@ def _clean_env(monkeypatch):
         "BOOLEY_AGENT_APP",
     ):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(bc, "_agent_settings", None)
-    monkeypatch.setattr(bc, "_inside_container", lambda: False)
+    bc.set_agent_settings(None)
+    pin_venue(monkeypatch, inside=False)
     yield
+    bc.set_agent_settings(None)
 
 
 def _write_toml(root: Path, body: str) -> Path:
@@ -56,149 +58,166 @@ def _write_toml(root: Path, body: str) -> Path:
 # --- load path ---------------------------------------------------------------
 
 
-_PROVIDER_AND_STRING_AUTH_RESOLVE_AS_TODAY_CASES = ["claude", "codex"]
-
-
-def test_provider_and_string_auth_resolve_as_today(tmp_path):
+@pytest.mark.parametrize("cli", ["claude", "codex"])
+def test_provider_and_string_auth_resolve_as_today(tmp_path, cli):
     """A pre-existing ``provider`` + string ``auth`` config keeps today's models."""
-    for cli in _PROVIDER_AND_STRING_AUTH_RESOLVE_AS_TODAY_CASES:
-        _write_toml(tmp_path, f'[agent]\nprovider = "{cli}"\nauth = "subscription"\n')
-        settings = load_agent_settings(tmp_path)
-        specialist_model, internal_model, effort = _BUILTIN[cli]
+    _write_toml(tmp_path, f'[agent]\nprovider = "{cli}"\nauth = "subscription"\n')
+    settings = load_agent_settings(tmp_path)
+    specialist_model, internal_model, effort = _BUILTIN[cli]
 
-        assert settings.default_cli == cli
-        assert settings.auth_for(cli) == "subscription"
-        for name in sorted(bc.SPECIALISTS):
-            assert settings.cli_for_specialist(name) == cli
-            assert settings.model_for_specialist(name) == specialist_model
-        assert settings.internal_model() == internal_model
-        assert settings.effort_for(cli) == effort
-
-
-_INVALID_CONFIG_FAILS_LOADING_NAMING_KEY_CASES = [
-    ('[models]\nreviwer = "claude-opus-5-5"\n', ("reviwer",)),
-    ('[models]\nreviewer = "o3-mini"\n', ("reviewer",)),
-    ('[agent]\ndefault = "claude"\n\n[models]\nreviewer = "gpt-6-luna"\n', ("reviewer", "codex")),
-    ('[agent]\ndefault = "claude"\nprovider = "codex"\n', ("default", "provider")),
-    ('[agent.auth]\nclaude = "gateway"\n', ("[agent.auth] claude",)),
-    ('[agent]\nclis = ["claude", "codex"]\nauth = "gateway"\n', ("[agent] auth", "claude")),
-]
-
-
-def test_invalid_config_fails_loading_naming_key(tmp_path):
-    """Loading and Doctor's audit refuse the same config with the same message."""
-    for body, keys in _INVALID_CONFIG_FAILS_LOADING_NAMING_KEY_CASES:
-        from booley.audit.agent_schema import audit_agent_table, audit_models_table
-
-        _write_toml(tmp_path, body)
-        with pytest.raises(BackendConfigError) as excinfo:
-            load_agent_settings(tmp_path)
-        message = str(excinfo.value)
-        for key in keys:
-            assert key in message
-
-        data = tomllib.loads(body)
-        findings = audit_agent_table(data).findings + audit_models_table(data).findings
-        fails = [f.message for f in findings if f.severity is ConfigFindingSeverity.FAIL]
-        assert fails == [message]
-
-
-_RETIRED_MODEL_KEYS_FAIL_WITH_MIGRATION_ENTRIES_CASES = [
-    (
-        '[models]\nstandard = "claude-sonnet-5-5"\n',
-        ["[models]", *(f'{n} = "claude-sonnet-5-5"' for n in _SPECIALIST_NAMES)],
-    ),
-    (
-        '[agent]\ndefault = "claude"\n\n[models.roles]\nreviewer = "gpt-6-luna"\n',
-        [
-            "[models]",
-            'reviewer = "gpt-6-luna"',
-            'mutation_tester = "claude-opus-5-5"',
-            "[agent]",
-            'clis = ["claude", "codex"]',
-        ],
-    ),
-]
-
-
-def test_retired_model_keys_fail_with_migration_entries(tmp_path):
-    """Tier keys and ``[models.roles]`` fail, showing the equivalent new lines."""
-    for body, expected in _RETIRED_MODEL_KEYS_FAIL_WITH_MIGRATION_ENTRIES_CASES:
-        _write_toml(tmp_path, body)
-        with pytest.raises(BackendConfigError) as excinfo:
-            load_agent_settings(tmp_path)
-        lines = str(excinfo.value).splitlines()
-        for line in expected:
-            assert line in lines
-
-
-_EAGER_AND_LAZY_RESOLVE_THE_SAME_DEFAULT_CLI_CASES = [
-    (
-        {"BOOLEY_PRIMARY_PROVIDER": "codex"},
-        '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n',
-        "codex",
-    ),
-    ({"BOOLEY_AGENT_APP": "codex"}, "", "codex"),
-    ({"BOOLEY_AGENT_APP": "none"}, "", "claude"),
-    ({}, '[agent]\ndefault = "codex"\n', "codex"),
-    ({}, '[agent]\nclis = ["codex", "claude"]\n', "codex"),
-]
-
-
-def test_eager_and_lazy_resolve_the_same_default_cli(tmp_path, monkeypatch):
-    """The MCP server's eager loader and a Specialist's lazy loader agree on the CLI."""
-    for env, body, expected in _EAGER_AND_LAZY_RESOLVE_THE_SAME_DEFAULT_CLI_CASES:
-        for name in ("BOOLEY_PRIMARY_PROVIDER", "BOOLEY_AGENT_APP", "BOOLEY_DIR"):
-            monkeypatch.delenv(name, raising=False)
-        for name, value in env.items():
-            monkeypatch.setenv(name, value)
-        _write_toml(tmp_path, body)
-
-        eager = load_agent_settings(tmp_path).default_cli
-        monkeypatch.setattr(bc, "_agent_settings", None)
-        monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
-        lazy = bc.get_agent_settings().default_cli
-
-        assert (eager, lazy) == (expected, expected)
+    assert settings.default_cli == cli
+    assert settings.auth_for(cli) == "subscription"
+    for name in sorted(bc.SPECIALISTS):
+        assert settings.cli_for_specialist(name) == cli
+        assert settings.model_for_specialist(name) == specialist_model
+    assert settings.internal_model() == internal_model
+    assert settings.effort_for(cli) == effort
 
 
 @pytest.mark.parametrize(
-    ("model_pin", "expected"),
+    ("body", "keys"),
     [
-        pytest.param(
-            None,
-            {
-                "claude-opus-5-5": ("[models] coverage_analyst", "[models] mutation_tester"),
-                "gpt-6-luna": ("[models] reviewer",),
-            },
-            id="pins",
+        ('[models]\nreviewer = "o3-mini"\n', ("reviewer",)),
+        (
+            '[agent]\ndefault = "claude"\n\n[models]\nreviewer = "gpt-6-luna"\n',
+            ("reviewer", "codex"),
         ),
-        pytest.param(
-            "gw-model",
-            {
-                "claude-opus-5-5": ("[models] coverage_analyst", "[models] mutation_tester"),
-                "gw-model": ("BOOLEY_GATEWAY_MODEL",),
-            },
-            id="gateway-pin-codex-only",
+        ('[agent]\ndefault = "claude"\nprovider = "codex"\n', ("default", "provider")),
+        ('[agent.auth]\nclaude = "gateway"\n', ("[agent.auth] claude",)),
+        ('[agent]\nclis = ["claude", "codex"]\nauth = "gateway"\n', ("[agent] auth", "claude")),
+    ],
+)
+def test_invalid_config_fails_loading_naming_key(tmp_path, body, keys):
+    """Loading and Doctor's audit refuse the same config with the same message."""
+    from booley.audit.agent_schema import audit_agent_table, audit_models_table
+
+    _write_toml(tmp_path, body)
+    with pytest.raises(BackendConfigError) as excinfo:
+        load_agent_settings(tmp_path)
+    message = str(excinfo.value)
+    for key in keys:
+        assert key in message
+
+    data = tomllib.loads(body)
+    findings = audit_agent_table(data).findings + audit_models_table(data).findings
+    fails = [f.message for f in findings if f.severity is ConfigFindingSeverity.FAIL]
+    assert fails == [message]
+
+
+def test_stale_mutation_tester_key_reports_retired_flow(tmp_path):
+    """A ``[models] mutation_tester`` left from an older release is reported as retired."""
+    from booley.audit.agent_schema import audit_models_table
+
+    expected = (
+        "booley.toml [models] mutation_tester is retired: the mutation_tester Specialist "
+        "is now the mutation Flow and uses no model; delete the key."
+    )
+    body = '[models]\nmutation_tester = "claude-opus-5-5"\n'
+    _write_toml(tmp_path, body)
+
+    with pytest.raises(BackendConfigError) as excinfo:
+        load_agent_settings(tmp_path)
+    assert str(excinfo.value) == expected
+
+    (finding,) = audit_models_table(tomllib.loads(body)).findings
+    assert finding.severity is ConfigFindingSeverity.FAIL
+    assert finding.message == expected
+    assert "delete [models] mutation_tester" in finding.fix
+
+
+def test_unknown_models_key_says_delete_without_rename(tmp_path):
+    """A typo'd ``[models]`` key gets delete-only advice, identical in loader and Doctor."""
+    from booley.audit.agent_schema import audit_models_table
+
+    expected = (
+        "booley.toml [models] has an unknown key 'reviwer'; "
+        "valid keys are coverage_analyst, reviewer; delete [models] reviwer."
+    )
+    body = '[models]\nreviwer = "claude-opus-5-5"\n'
+    _write_toml(tmp_path, body)
+
+    with pytest.raises(BackendConfigError) as excinfo:
+        load_agent_settings(tmp_path)
+    assert str(excinfo.value) == expected
+    assert "rename" not in str(excinfo.value)
+
+    (finding,) = audit_models_table(tomllib.loads(body)).findings
+    assert finding.message == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (
+            '[models]\nstandard = "claude-sonnet-5-5"\n',
+            ["[models]", *(f'{n} = "claude-sonnet-5-5"' for n in _SPECIALIST_NAMES)],
+        ),
+        (
+            '[agent]\ndefault = "claude"\n\n[models.roles]\nreviewer = "gpt-6-luna"\n',
+            [
+                "[models]",
+                'reviewer = "gpt-6-luna"',
+                'coverage_analyst = "claude-opus-5-5"',
+                "[agent]",
+                'clis = ["claude", "codex"]',
+            ],
         ),
     ],
 )
-def test_model_settings_maps_each_model_to_its_keys(model_pin, expected):
-    """Every Specialist model maps to the key selecting it; the gateway pin hits Codex only."""
+def test_retired_model_keys_fail_with_migration_entries(tmp_path, body, expected):
+    """Tier keys and ``[models.roles]`` fail, showing the equivalent new lines."""
+    _write_toml(tmp_path, body)
+    with pytest.raises(BackendConfigError) as excinfo:
+        load_agent_settings(tmp_path)
+    lines = str(excinfo.value).splitlines()
+    for line in expected:
+        assert line in lines
+
+
+@pytest.mark.parametrize(
+    ("env", "body", "expected"),
+    [
+        (
+            {"BOOLEY_PRIMARY_PROVIDER": "codex"},
+            '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n',
+            "codex",
+        ),
+        ({"BOOLEY_AGENT_APP": "codex"}, "", "codex"),
+        ({"BOOLEY_AGENT_APP": "none"}, "", "claude"),
+        ({}, '[agent]\ndefault = "codex"\n', "codex"),
+        ({}, '[agent]\nclis = ["codex", "claude"]\n', "codex"),
+    ],
+)
+def test_eager_and_lazy_resolve_the_same_default_cli(tmp_path, monkeypatch, env, body, expected):
+    """The MCP server's eager loader and a Specialist's lazy loader agree on the CLI."""
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    _write_toml(tmp_path, body)
+
+    eager = load_agent_settings(tmp_path).default_cli
+    bc.set_agent_settings(None)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    lazy = bc.get_agent_settings().default_cli
+
+    assert (eager, lazy) == (expected, expected)
+
+
+def test_model_settings_maps_each_model_to_its_keys():
+    """Every Specialist model maps to the key selecting it."""
     settings = AgentSettings(
-        clis=("claude", "codex"),
-        specialist_models={"reviewer": "gpt-6-luna"},
-        model_pin=model_pin,
+        clis=("claude", "codex"), specialist_models={"reviewer": "gpt-6-luna"}
     )
-    assert settings.model_settings() == expected
+    assert settings.model_settings() == {
+        "claude-opus-5-5": ("[models] coverage_analyst",),
+        "gpt-6-luna": ("[models] reviewer",),
+    }
 
 
-def test_project_credential_policy_accepts_codex_gateway(tmp_path):
+def test_project_cli_policies_accept_codex_gateway(tmp_path):
     """A Booley-issued Sandbox may route Codex through the gateway; Claude never."""
     _write_toml(tmp_path, '[agent]\nprovider = "codex"\nauth = "gateway"\n')
-    assert bc.project_credential_policy(tmp_path, booley_dir=tmp_path / ".booley") == (
-        "codex",
-        "gateway",
+    assert bc.project_cli_policies(tmp_path, booley_dir=tmp_path / ".booley") == (
+        ("codex", "gateway"),
     )
 
     _write_toml(
@@ -206,9 +225,9 @@ def test_project_credential_policy_accepts_codex_gateway(tmp_path):
         '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n\n'
         '[agent.auth]\nclaude = "subscription"\ncodex = "gateway"\n',
     )
-    assert bc.project_credential_policy(tmp_path, booley_dir=tmp_path / ".booley") == (
-        "claude",
-        "subscription",
+    assert bc.project_cli_policies(tmp_path, booley_dir=tmp_path / ".booley") == (
+        ("claude", "subscription"),
+        ("codex", "gateway"),
     )
     assert bc.project_credential_policies(tmp_path, booley_dir=tmp_path / ".booley").policies == {
         "claude": "subscription",
@@ -217,16 +236,20 @@ def test_project_credential_policy_accepts_codex_gateway(tmp_path):
 
     _write_toml(tmp_path, '[agent]\nclis = ["claude"]\n\n[agent.auth]\nclaude = "gateway"\n')
     with pytest.raises(BackendConfigError, match="gateway"):
-        bc.project_credential_policy(tmp_path, booley_dir=tmp_path / ".booley")
+        bc.project_cli_policies(tmp_path, booley_dir=tmp_path / ".booley")
 
     _write_toml(
         tmp_path,
         '[agent]\nclis = ["claude", "codex"]\ndefault = "codex"\n\n'
         '[agent.auth]\nclaude = "api_key"\ncodex = "subscription"\n',
     )
-    assert bc.project_credential_policy(tmp_path, booley_dir=tmp_path / ".booley") == (
-        "codex",
-        "subscription",
+    booley_dir = tmp_path / ".booley"
+    assert bc.project_cli_policies(tmp_path, booley_dir=booley_dir) == (
+        ("codex", "subscription"),
+        ("claude", "api_key"),
+    )
+    assert bc.project_cli_policies(tmp_path, booley_dir=booley_dir, cli="claude") == (
+        ("claude", "api_key"),
     )
 
 
@@ -281,27 +304,34 @@ def test_models_is_a_recognized_top_level_table():
     assert audit.findings == ()
 
 
-def test_sandbox_settings_take_each_cli_policy_from_spec_record(tmp_path, monkeypatch):
-    """A Specialist subprocess reads each listed CLI's policy from the issued spec record."""
-    data = {
-        "agent": {"clis": ["claude", "codex"], "default": "claude"},
-    }
-    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "claude=subscription,codex=api_key")
-    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "subscription")
-
-    settings = bc.settings_from_data(data, lazy=True)
-
-    assert dict(settings.auth) == {"claude": "subscription", "codex": "api_key"}
-
-
-def test_malformed_spec_record_falls_back_to_the_default_cli_hand_off(monkeypatch):
+@pytest.mark.parametrize(
+    ("record", "hand_off", "expected"),
+    [
+        (
+            "claude=subscription,codex=api_key",
+            "subscription",
+            {"claude": "subscription", "codex": "api_key"},
+        ),
+        (
+            "claude=gateway,codex=subscription",  # malformed: Claude never takes the gateway
+            "api_key",
+            {"claude": "api_key", "codex": "subscription"},
+        ),
+    ],
+    ids=["spec-record", "malformed-record"],
+)
+def test_sandbox_settings_take_each_cli_policy_from_spec_record(
+    monkeypatch, record, hand_off, expected
+):
+    """A Specialist subprocess reads each listed CLI's policy from the issued spec record,
+    and falls back to the default CLI's hand-off when the record is malformed."""
     data = {"agent": {"clis": ["claude", "codex"], "default": "claude"}}
-    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "claude=gateway,codex=auto")
-    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", record)
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", hand_off)
 
     settings = bc.settings_from_data(data, lazy=True)
 
-    assert dict(settings.auth) == {"claude": "api_key", "codex": "auto"}
+    assert dict(settings.auth) == expected
 
 
 @pytest.mark.parametrize(
@@ -309,10 +339,11 @@ def test_malformed_spec_record_falls_back_to_the_default_cli_hand_off(monkeypatc
     [
         "claude",
         "claude=bogus",
-        "gemini=auto",
-        "claude=auto,claude=auto",
+        "gemini=subscription",
+        "claude=subscription,claude=subscription",
         "claude=gateway",
-        "=auto",
+        "=subscription",
+        "claude=auto",
     ],
 )
 def test_cli_record_decoding_is_strict(raw):
@@ -321,7 +352,7 @@ def test_cli_record_decoding_is_strict(raw):
 
 
 def test_cli_record_round_trips_in_order():
-    policies = {"codex": "api_key", "claude": "auto"}
+    policies = {"codex": "api_key", "claude": "subscription"}
     assert bc.decode_cli_policies(bc.encode_cli_policies(policies)) == policies
     assert bc.decode_cli_policies("") == {}
 
@@ -336,7 +367,7 @@ def test_project_credential_policies_name_the_set_default_and_each_policy(tmp_pa
     assert (found.clis, found.default, dict(found.policies)) == (
         ("codex", "claude"),
         "claude",
-        {"codex": "api_key", "claude": "auto"},
+        {"codex": "api_key", "claude": "subscription"},
     )
 
 
@@ -354,24 +385,28 @@ def test_project_credential_policies_use_the_selected_cli_when_undeclared(tmp_pa
 
 # --- hidden [models] fallback list (#2836, ADR 0084 amendment) -------------------
 
-_MODEL_LIST_SHAPE_ERRORS_FAIL_LOADING_NAMING_KEY_CASES = [
-    ("reviewer = []", "[models] reviewer is an empty list"),
-    ("reviewer = [1]", "[models] reviewer entry 1 must be a model ID string"),
-    ('reviewer = [["gpt-6-luna"]]', "[models] reviewer entry 1 must be a model ID string"),
-    ('reviewer = ["claude-opus-5-5", ""]', "[models] reviewer entry 2 must be a model ID string"),
-    ('reviewer = ["llama-3"]', "[models] reviewer entry 'llama-3' names no known Agent CLI"),
-]
 
-
-def test_model_list_shape_errors_fail_loading_naming_key(tmp_path):
+@pytest.mark.parametrize(
+    ("line", "fragment"),
+    [
+        ("reviewer = []", "[models] reviewer is an empty list"),
+        ("reviewer = [1]", "[models] reviewer entry 1 must be a model ID string"),
+        ('reviewer = [["gpt-6-luna"]]', "[models] reviewer entry 1 must be a model ID string"),
+        (
+            'reviewer = ["claude-opus-5-5", ""]',
+            "[models] reviewer entry 2 must be a model ID string",
+        ),
+        ('reviewer = ["llama-3"]', "[models] reviewer entry 'llama-3' names no known Agent CLI"),
+    ],
+)
+def test_model_list_shape_errors_fail_loading_naming_key(tmp_path, line, fragment):
     """An empty list or a bad entry fails loading and names the ``[models]`` key."""
-    for line, fragment in _MODEL_LIST_SHAPE_ERRORS_FAIL_LOADING_NAMING_KEY_CASES:
-        _write_toml(tmp_path, f"[models]\n{line}\n")
+    _write_toml(tmp_path, f"[models]\n{line}\n")
 
-        with pytest.raises(BackendConfigError) as excinfo:
-            load_agent_settings(tmp_path)
+    with pytest.raises(BackendConfigError) as excinfo:
+        load_agent_settings(tmp_path)
 
-        assert fragment in str(excinfo.value)
+    assert fragment in str(excinfo.value)
 
 
 def test_model_list_entry_outside_clis_loads(tmp_path):
@@ -387,7 +422,7 @@ def test_model_list_entry_outside_clis_loads(tmp_path):
     assert settings.model_candidates("reviewer") == ("claude-opus-5-5", "gpt-6-luna")
     assert settings.model_for_specialist("reviewer") == "claude-opus-5-5"
     assert settings.cli_for_specialist("reviewer") == "claude"
-    assert settings.model_candidates("mutation_tester") is None
+    assert settings.model_candidates("coverage_analyst") is None
     assert settings.model_settings()["gpt-6-luna"] == ("[models] reviewer",)
 
     _write_toml(tmp_path, '[agent]\ndefault = "claude"\n\n[models]\nreviewer = "gpt-6-luna"\n')
@@ -405,3 +440,38 @@ def test_model_list_gateway_pin_replaces_codex_entries(tmp_path):
     )
 
     assert settings.model_candidates("reviewer") == ("gpt-6-luna", "claude-opus-5-5")
+
+
+def test_worktree_resolver_reads_the_checkout_without_installing(tmp_path, monkeypatch):
+    """The read-only resolver gives a checkout's pins and auth and leaves the cache alone."""
+    checkout = tmp_path / "checkout"
+    _write_toml(
+        checkout,
+        '[agent]\nclis = ["claude", "codex"]\ndefault = "claude"\n\n'
+        '[agent.auth]\nclaude = "subscription"\n\n[models]\nreviewer = "claude-pinned-test"\n',
+    )
+    monkeypatch.setenv("BOOLEY_AGENT_CLIS", "codex=api_key")
+    sentinel = bc.settings_from_data({"agent": {"default": "claude"}}, lazy=False)
+    bc.set_agent_settings(sentinel)
+    try:
+        settings = bc.worktree_agent_settings(checkout)
+        assert bc.get_agent_settings() is sentinel
+    finally:
+        bc.set_agent_settings(None)
+
+    assert settings.model_for_specialist("reviewer") == "claude-pinned-test"
+    assert settings.default_cli == "claude"
+    assert settings.auth_for("claude") == "subscription"
+    assert settings.auth_for("codex") == "api_key"
+
+    other_project = tmp_path / "other"
+    _write_toml(
+        other_project,
+        '[agent]\nclis = ["codex"]\ndefault = "codex"\n\n[models]\nreviewer = "gpt-6-other"\n',
+    )
+    uninit = tmp_path / "uninit"
+    uninit.mkdir()
+    monkeypatch.setenv("BOOLEY_DIR", str(other_project / ".booley"))
+    assert bc.worktree_agent_settings(uninit).model_for_specialist("reviewer") == "gpt-6-other"
+    assert bc.project_credential_policies(uninit).clis == ("claude",)
+    assert not (uninit / ".booley").exists()

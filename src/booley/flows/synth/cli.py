@@ -7,7 +7,7 @@ import logging
 
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import BASELINE_HELP, EXPERT_GUIDANCE, PPA_HELP, HelpGroup, HelpOption
-from booley.flows.synth.backends.configure import FRONTEND_CHOICES
+from booley.flows.synth.backends.yosys.core import FRONTEND_CHOICES
 from booley.flows.synth.ppa_config import add_ppa_arguments
 
 logger = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ class SynthArguments(BuiltinArguments):
                 ),
                 PPA_HELP,
                 HelpOption(
-                    "fresh_openroad",
+                    "no_cache",
                     "When omitted, reuse the stored OpenROAD result when every OpenROAD input matches.",
                 ),
             ),
@@ -106,11 +106,9 @@ class SynthArguments(BuiltinArguments):
     )
 
     @staticmethod
-    def add_args(parser: argparse.ArgumentParser) -> None:
+    def add_args(parser: argparse.ArgumentParser, features: frozenset[str]) -> None:  # noqa: ARG004 — implements BuiltinArguments.add_args
         parser.add_argument(
-            "--baseline",
-            default=None,
-            help="Baseline git ref (SHA/branch/tag) for comparison",
+            "--baseline", default=None, help="Baseline git ref (SHA/branch/tag) for comparison"
         )
         # ADR 0029 decision 7: flatten is an A/B experiment toggle, so it lives
         # on the Flow CLI. Tri-state: unset (None) means "use the selected
@@ -143,8 +141,8 @@ class SynthArguments(BuiltinArguments):
             "Overrides the selected Target's flow_options.frontend (default sv2v).",
         )
         parser.add_argument(
-            "--fresh-openroad",
-            dest="fresh_openroad",
+            "--no-cache",
+            dest="no_cache",
             action="store_true",
             help="Run OpenROAD even when its inputs match the last run of this Target, "
             "and replace the stored OpenROAD result.",

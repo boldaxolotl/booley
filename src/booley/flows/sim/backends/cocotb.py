@@ -38,9 +38,9 @@ XML cannot see: ``count_sva_errors`` still runs (the RTL under a cocotb TB can
 pass** — the exit code alone decides nothing (a failing cocotb test exits 0).
 
 **Trace** (decision 12, spikes S2/S3): file → postprocess, no FIFO. Icarus
-reuses the trace-overlay ``booley_vcd_dump`` second top (``+trace`` plusarg →
+reuses Booley's ``booley_vcd_dump`` second top (``+trace`` plusarg →
 ``dump.vcd`` in the run cwd); Verilator uses cocotb's built-in main flags
-(``--trace --trace-file dump.vcd`` — the overlay's ``--trace`` build enables
+(``--trace --trace-file dump.vcd`` — Booley's ``--trace`` build enables
 ``VM_TRACE``). Both feed the same ``TraceSession`` VCD→bwave postprocess the
 Icarus run-half already uses.
 """
@@ -55,13 +55,20 @@ import subprocess
 import sys
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from booley.config.tests_toml_rules import VERILATOR_SEED_OPTION
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
 from booley.flows.run_log import write_run_log
-from booley.flows.sim.adapter_contract import PreparedSimulationWork, run_adapter_entry
+from booley.flows.sim.adapter_contract import (
+    COCOTB_CAPABILITIES,
+    PreparedSimulationWork,
+    run_adapter_entry,
+)
 from booley.flows.sim.adapter_transport import (
+    AdapterFailureKind,
     AdapterResult,
     AdapterTestResult,
     AdapterTraceResult,
@@ -75,6 +82,8 @@ from booley.flows.sim.backends.cocotb_results import (
     TIMEOUT_ACTIVE_DETAIL,
     VERDICT_PASS,
     CocotbResults,
+    SkipLogCollector,
+    attach_skip_causes,
     compact_results,
     decode_results_payload,
     find_import_failure,
@@ -104,6 +113,8 @@ from booley.flows.sim.run_guard import DEFAULT_SIM_TIME_GRACE_S, find_sim_time_s
 from booley.flows.sim.trace_session import TraceSession
 from booley.runtime.python_artifacts import python_artifact_root, relocate_python_artifacts
 
+ADAPTER_CAPABILITIES = COCOTB_CAPABILITIES
+
 
 def _publish_adapter_result(
     identity: AdapterTransportIdentity | None,
@@ -111,7 +122,7 @@ def _publish_adapter_result(
     passed: bool,
     *,
     results: CocotbResults | None,
-    failure_kind: str = "",
+    failure_kind: AdapterFailureKind = "",
     detail: str = "",
     trace: AdapterTraceResult | None = None,
     termination: RunTermination | None = None,
@@ -142,7 +153,7 @@ def _cocotb_adapter_result(
     output: str,
     results: CocotbResults | None,
     passed: bool,
-    failure_kind: str,
+    failure_kind: AdapterFailureKind,
     detail: str,
     trace: AdapterTraceResult | None,
     termination: RunTermination,
@@ -155,7 +166,7 @@ def _cocotb_adapter_result(
     test_results = _apply_batch_termination(_adapter_test_results(results, names), termination)
     test_results = _apply_design_evidence(test_results, sva_errors, failure_kind, detail)
     test_results, detail, trace_failed, functional_failed = _cocotb_evidence(
-        test_results, trace, detail, failure_kind
+        test_results, trace, detail, failure_kind, termination.aborted
     )
     inconclusive = _cocotb_inconclusive(test_results, termination, passed, results)
     timed_out = any(test.verdict == "timeout" for test in test_results)
@@ -185,9 +196,10 @@ def _cocotb_adapter_result(
     )
 
 
-def _cocotb_evidence(test_results, trace, detail, failure_kind):
+def _cocotb_evidence(test_results, trace, detail, failure_kind, aborted):
     functional_failed = any(test.verdict == "fail" for test in test_results)
-    preserve_failure = functional_failed or failure_kind in {"design", "timeout"}
+    # An abort ends the batch, not the tests that already finished: keep their verdicts.
+    preserve_failure = functional_failed or aborted or failure_kind == "design"
     test_results, detail, trace_failed = _apply_trace_evidence(
         test_results, trace, detail, preserve_failure=preserve_failure
     )
@@ -230,10 +242,7 @@ def _extra_test_diagnostics(extras: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _apply_design_evidence(
-    tests: tuple[AdapterTestResult, ...],
-    sva_errors: int,
-    failure_kind: str,
-    detail: str,
+    tests: tuple[AdapterTestResult, ...], sva_errors: int, failure_kind: str, detail: str
 ) -> tuple[AdapterTestResult, ...]:
     if sva_errors:
         reason = describe_error_message_count(sva_errors)
@@ -254,9 +263,10 @@ def _apply_trace_evidence(
     *,
     preserve_failure: bool,
 ) -> tuple[tuple[AdapterTestResult, ...], str, bool]:
-    trace_failed = trace is not None and trace.status == "incident"
-    if not trace_failed or preserve_failure:
-        return tests, detail, trace_failed
+    if trace is None or trace.status != "incident":
+        return tests, detail, False
+    if preserve_failure:
+        return tests, detail, True
     normalized = tuple(
         replace(test, verdict="inconclusive", detail=trace.detail)
         if test.verdict == "pass"
@@ -267,11 +277,8 @@ def _apply_trace_evidence(
 
 
 def _cocotb_failure_kind(
-    timed_out: bool,
-    functional_failed: bool,
-    trace_failed: bool,
-    inconclusive: bool,
-) -> str:
+    timed_out: bool, functional_failed: bool, trace_failed: bool, inconclusive: bool
+) -> AdapterFailureKind:
     if timed_out:
         return "timeout"
     if functional_failed:
@@ -282,8 +289,7 @@ def _cocotb_failure_kind(
 
 
 def _adapter_test_results(
-    results: CocotbResults | None,
-    names: tuple[str, ...],
+    results: CocotbResults | None, names: tuple[str, ...]
 ) -> tuple[AdapterTestResult, ...]:
     """Normalize Cocotb's result line into the shared per-test transport."""
     if results is None:
@@ -322,9 +328,7 @@ COCOTB_CONFIG_MISSING_MSG = (
 
 
 def _partial_result_publisher(
-    identity: AdapterTransportIdentity | None,
-    selected: list[str],
-    results_file: Path,
+    identity: AdapterTransportIdentity | None, selected: list[str], results_file: Path
 ) -> Callable[[str], None] | None:
     """Publish authenticated Cocotb progress while terminal cleanup is pending."""
     if identity is None:
@@ -338,11 +342,7 @@ def _partial_result_publisher(
         if line and "cocotb.regression" not in line:
             return
         output = "".join(lines)
-        recovered = recover_timeout_progress(
-            output,
-            selected,
-            parse_results_xml(results_file),
-        )
+        recovered = recover_timeout_progress(output, selected, parse_results_xml(results_file))
         names = tuple(selected) or tuple(test.name for test in recovered.tests)
         tests = _adapter_test_results(recovered, names)
         write_adapter_result(
@@ -359,10 +359,7 @@ def _partial_result_publisher(
                     test
                     if test.verdict in {"pass", "fail"}
                     else replace(
-                        test,
-                        verdict="timeout",
-                        termination="timeout",
-                        failure_kind="timeout",
+                        test, verdict="timeout", termination="timeout", failure_kind="timeout"
                     )
                     for test in tests
                 ),
@@ -400,18 +397,17 @@ def _cocotb_config(arg_sets: list[list[str]]) -> list[str]:
     """
     outputs: list[str] = []
     for args in arg_sets:
-        proc = subprocess.run(
-            ["cocotb-config", *args],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
+        proc = subprocess.run(["cocotb-config", *args], capture_output=True, text=True, check=True)
         outputs.append(proc.stdout.strip())
     return outputs
 
 
 class CocotbSeedError(RuntimeError):
     """A seeded Cocotb run cannot tell which seed variable the installed cocotb reads."""
+
+
+# The pre-2.1 environment contract applies when the version probe fails.
+_FALLBACK_COCOTB_VERSION: tuple[int, int] = (2, 0)
 
 
 def _probe_cocotb_version() -> tuple[int, int] | None:
@@ -433,7 +429,7 @@ def _cocotb_version() -> tuple[int, int]:
     probe is required before emitting ``GPI_USERS`` because older
     ``cocotb-config`` versions do not provide ``--pygpi-entry-point``.
     """
-    return _probe_cocotb_version() or (2, 0)
+    return _probe_cocotb_version() or _FALLBACK_COCOTB_VERSION
 
 
 #: cocotb's seed variable by major version: 2.x reads ``COCOTB_RANDOM_SEED``
@@ -483,11 +479,7 @@ def _gpi_users(libpython: str, existing: str) -> str:
 
 
 def _build_cocotb_env(
-    build_dir: Path,
-    module: str,
-    tests: list[str],
-    results_file: Path,
-    seed: int | None = None,
+    build_dir: Path, module: str, tests: list[str], results_file: Path, seed: int | None = None
 ) -> dict[str, str]:
     """The cocotb run environment (decision 9's run-stage glue).
 
@@ -496,7 +488,7 @@ def _build_cocotb_env(
     """
     libpython, python_bin = _cocotb_config([["--libpython"], ["--python-bin"]])
     probed_version = _probe_cocotb_version()
-    cocotb_version = probed_version or (2, 0)
+    cocotb_version = probed_version or _FALLBACK_COCOTB_VERSION
     env = os.environ.copy()
     if seed is not None:
         env.pop(COCOTB_SEED_VARIABLE, None)
@@ -525,18 +517,15 @@ def _build_cocotb_env(
 
 
 def _build_run_cmd(
-    *,
-    eda_tool: str,
-    build_dir: Path,
-    plusargs: list[str],
-    vcd: bool,
+    *, eda_tool: str, build_dir: Path, plusargs: list[str], vcd: bool, seed: int | None = None
 ) -> list[str] | None:
     """Assemble the sim invocation for one cocotb run; None when unbuilt.
 
     Plusargs follow SETUP-7: a ``+…`` token is a plusarg, a ``-…`` token is
     forwarded verbatim. Trace flags are owned here (mirroring the other
-    run-halves): Icarus gets ``+trace`` (fires the overlay's dump module),
-    Verilator gets cocotb's ``--trace --trace-file`` main flags.
+    run-halves): Icarus gets ``+trace`` (fires the traced build's dump module),
+    Verilator gets cocotb's ``--trace --trace-file`` main flags and, when
+    seeded, ``+verilator+seed+<seed>``.
     """
     plus = [pa if pa.startswith(("+", "-")) else f"+{pa}" for pa in plusargs]
     if eda_tool == "icarus":
@@ -545,15 +534,7 @@ def _build_run_cmd(
             return None
         (libpath,) = _cocotb_config([["--lib-name-path", "vpi", "icarus"]])
         vvp_bin = shutil.which("vvp") or "vvp"
-        cmd = [
-            vvp_bin,
-            "-n",
-            f"-M{build_dir}",
-            "-m",
-            libpath,
-            str(build_dir / image),
-            *plus,
-        ]
+        cmd = [vvp_bin, "-n", f"-M{build_dir}", "-m", libpath, str(build_dir / image), *plus]
         if vcd and not any(p.lstrip("+") == "trace" for p in plus):
             cmd.append("+trace")
         return cmd
@@ -561,6 +542,8 @@ def _build_run_cmd(
     if exe is None:
         return None
     cmd = [str(exe), *plus]
+    if seed is not None:
+        cmd.append(f"{VERILATOR_SEED_OPTION}{seed}")
     if vcd:
         cmd += ["--trace", "--trace-file", _DEFAULT_VCD_NAME]
     return cmd
@@ -595,16 +578,13 @@ class _CocotbRun:
     env: dict[str, str]
     command: list[str]
     current: CurrentRunTraces | None
+    skip_log: SkipLogCollector = field(default_factory=SkipLogCollector)
 
 
 def _persist_result_transport(
-    results: CocotbResults,
-    work_dir: Path,
-    selected: list[str],
-    focused: bool,
-    result_verbosity: str,
+    results: CocotbResults, work_dir: Path, selected: list[str], focused: bool
 ) -> tuple[str, CocotbResults | None, int]:
-    """Write lossless JSON; return the stdout line, what it carries, and the skip count.
+    """Write lossless JSON; return the stdout line, what it carries, and the unselected skip count.
 
     The second value is the line's payload decoded back (``None`` when the
     decoder rejects it, e.g. a non-finite time) so the adapter publishes exactly
@@ -612,18 +592,14 @@ def _persist_result_transport(
     """
     full = results_payload(results)
     (work_dir / FULL_RESULTS_JSON_NAME).write_text(
-        json.dumps(full, indent=2) + "\n",
-        encoding="utf-8",
+        json.dumps(full, indent=2) + "\n", encoding="utf-8"
     )
-    compact = compact_results(results, selected) if focused else None
-    carried = compact if compact is not None and result_verbosity == "compact" else results
-    payload = full if carried is results else results_payload(carried)
     try:
-        transported = decode_results_payload(payload)
+        transported = decode_results_payload(full)
     except BoundaryError:
         transported = None
-    skipped_unselected = compact.skipped_unselected if compact is not None else 0
-    return format_results_line(payload), transported, skipped_unselected
+    skipped_unselected = compact_results(results, selected).skipped_unselected if focused else 0
+    return format_results_line(full), transported, skipped_unselected
 
 
 def _selected_verdicts(tests: list[str], results) -> tuple[bool, list[str], list[tuple]]:
@@ -634,17 +610,17 @@ def _selected_verdicts(tests: list[str], results) -> tuple[bool, list[str], list
 
 
 def _load_cocotb_results(
-    results_file: Path,
-    output: str,
-    timed_out: bool,
-    tests: list[str],
+    results_file: Path, output: str, timed_out: bool, tests: list[str], skip_log: str = ""
 ) -> CocotbResults:
-    """Load current results and replace generic missing-file diagnostics."""
+    """Load current results and replace generic missing-file diagnostics.
+
+    *skip_log* is the skip lines kept past the output's tail cap; the tail follows it.
+    """
     results = _recover_partial_timeout_results(
         parse_results_xml(results_file), output, timed_out, tests
     )
     if results.state == STATE_OK:
-        return results
+        return attach_skip_causes(results, skip_log + output)
     detail = find_import_failure(output) or find_sim_time_stall(output)
     return replace(results, detail=detail) if detail else results
 
@@ -724,9 +700,9 @@ def _evaluate_verdict(
     work_dir: Path,
     results_file: Path,
     tests: list[str],
-    result_verbosity: str = "compact",
     infrastructure_error: str = "",
     termination: RunTermination | None = None,
+    skip_log: str = "",
 ) -> tuple[str, bool, CocotbResults | None]:
     """Parse results.xml, print the verdict sentinels, persist result files.
 
@@ -743,16 +719,12 @@ def _evaluate_verdict(
         if timed_out
         else RunTermination()
     )
-    results = _load_cocotb_results(results_file, output, termination.aborted, tests)
+    results = _load_cocotb_results(results_file, output, termination.aborted, tests, skip_log)
     focused, assessment = _assess_verdict(
         results, output, returncode, termination, tests, infrastructure_error
     )
     results_line, transported, skipped_unselected = _persist_result_transport(
-        results,
-        work_dir,
-        list(assessment.selected),
-        focused,
-        result_verbosity,
+        results, work_dir, list(assessment.selected), focused
     )
     output = _persist_cocotb_verdict(
         output,
@@ -827,15 +799,12 @@ def _prepare_invocation(
     Every failure here is *infrastructure*, not the design: the sim never
     started, so the run observed nothing. Each path emits the shared
     ``[SIM_INFRA_ERROR]`` marker alongside its message so a grading caller
-    (mutation_tester) records "no observation" rather than a verdict.
+    (the Mutation Flow) records "no observation" rather than a verdict.
     """
     try:
         env = _build_cocotb_env(build_dir, cocotb_module, tests, results_file, seed)
         cmd = _build_run_cmd(
-            eda_tool=eda_tool,
-            build_dir=build_dir,
-            plusargs=plusargs,
-            vcd=vcd,
+            eda_tool=eda_tool, build_dir=build_dir, plusargs=plusargs, vcd=vcd, seed=seed
         )
     except FileNotFoundError:
         return _reported_infra_failure(work_dir, COCOTB_CONFIG_MISSING_MSG)
@@ -913,7 +882,7 @@ def _prepare_cocotb_run(
     build = Path(build_dir).resolve()
     run = Path(run_cwd).resolve() if run_cwd is not None else build
     work = Path(work_dir).resolve() if work_dir is not None else build
-    work.mkdir(parents=True, exist_ok=True)
+    make_directories(work)
     results = _reset_result_transports(work)
     if vcd and not trace_scope.strip():
         detail = (
@@ -956,6 +925,13 @@ def _execute_cocotb_run(
     transport: AdapterTransportIdentity | None,
     runtime_inputs: tuple[str, ...],
 ):
+    publish = _partial_result_publisher(transport, run.tests, run.results_file)
+
+    def observe(line: str) -> None:
+        run.skip_log.feed(line)
+        if publish is not None:
+            publish(line)
+
     return run_supervised(
         SimulatorLaunch(
             label="cocotb",
@@ -967,7 +943,7 @@ def _execute_cocotb_run(
             max_rundir_bytes=max_rundir_bytes,
             runtime_inputs=runtime_inputs,
             sim_time_grace_s=sim_time_grace_s,
-            on_line=_partial_result_publisher(transport, run.tests, run.results_file),
+            on_line=observe,
         )
     )
 
@@ -981,22 +957,26 @@ def _pending_trace_publisher(
 ) -> Callable[[AdapterTraceResult], None] | None:
     """Publish the simulation's verdict plus a trace incident before conversion starts.
 
-    A kill or crash during conversion then still leaves the verdict (never
-    ``timeout``) behind. Written in addition to the mid-simulation progress partial.
+    It uses the terminal publish's failure kind for the run's real *termination*,
+    so a kill or crash during conversion still leaves that verdict behind, a test
+    passed before an abort included. Written in addition to the mid-simulation
+    progress partial.
     """
     if transport is None:
         return None
     partial = partial_result_identity(transport)
 
     def publish(pending: AdapterTraceResult) -> None:
-        results = _load_cocotb_results(run.results_file, output, termination.aborted, run.tests)
-        ran_clean = returncode == 0 and not count_sva_errors(output)
+        results = _load_cocotb_results(
+            run.results_file, output, termination.aborted, run.tests, run.skip_log.text()
+        )
+        failure_kind = _failure_kind(termination, returncode, output)
         _publish_adapter_result(
             partial,
             output,
-            ran_clean and results.state == STATE_OK,
+            not failure_kind and results.state == STATE_OK,
             results=results,
-            failure_kind="" if ran_clean else "design",
+            failure_kind=failure_kind,
             trace=pending,
             termination=termination,
             simulator_returncode=returncode,
@@ -1005,12 +985,17 @@ def _pending_trace_publisher(
     return publish
 
 
+def _failure_kind(termination: RunTermination, returncode: int, output: str) -> AdapterFailureKind:
+    if termination.aborted:
+        return termination.failure_kind
+    return "design" if returncode != 0 or count_sva_errors(output) else ""
+
+
 def _complete_cocotb_run(
     run: _CocotbRun,
     lines,
     proc,
     termination: RunTermination,
-    result_verbosity: str,
     transport: AdapterTransportIdentity | None,
     trace_convert_timeout: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S,
 ) -> int:
@@ -1037,17 +1022,11 @@ def _complete_cocotb_run(
         run.work_dir,
         run.results_file,
         run.tests,
-        result_verbosity,
         trace_failure,
         termination=termination,
+        skip_log=run.skip_log.text(),
     )
-    failure_kind = (
-        termination.failure_kind
-        if termination.aborted
-        else "design"
-        if proc.returncode != 0 or count_sva_errors(output)
-        else ""
-    )
+    failure_kind = _failure_kind(termination, proc.returncode, output)
     _publish_adapter_result(
         transport,
         output,
@@ -1074,14 +1053,17 @@ def run_cocotb_sim(
     timeout: int = 600,
     max_rundir_bytes: int = 0,
     sim_time_grace_s: float = DEFAULT_SIM_TIME_GRACE_S,
-    result_verbosity: str = "compact",
     expected_trace_scope: str = "",
     runtime_inputs: tuple[str, ...] = (),
     transport: AdapterTransportIdentity | None = None,
     seed: int | None = None,
     trace_convert_timeout: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S,
 ) -> int:
-    """Run the edalize-built Cocotb simulator once; *seed* seeds cocotb's Python side."""
+    """Run the edalize-built Cocotb simulator once.
+
+    *seed* seeds cocotb's Python side and, on Verilator, Verilator's
+    ``+verilator+seed+<seed>``.
+    """
     tests = list(tests or [])
     run = _prepare_cocotb_run(
         build_dir,
@@ -1102,16 +1084,9 @@ def run_cocotb_sim(
         return 1
     _print_run_banner(run.env, run.command, run.run_cwd, cocotb_module, eda_tool, tests)
     lines, proc, termination = _execute_cocotb_run(
-        run,
-        timeout,
-        max_rundir_bytes,
-        sim_time_grace_s,
-        transport,
-        runtime_inputs,
+        run, timeout, max_rundir_bytes, sim_time_grace_s, transport, runtime_inputs
     )
-    return _complete_cocotb_run(
-        run, lines, proc, termination, result_verbosity, transport, trace_convert_timeout
-    )
+    return _complete_cocotb_run(run, lines, proc, termination, transport, trace_convert_timeout)
 
 
 def _run_work(work: PreparedSimulationWork) -> int:
@@ -1122,12 +1097,12 @@ def _run_work(work: PreparedSimulationWork) -> int:
         cocotb_module=work.cocotb_module,
         tests=list(work.tests),
         run_cwd=Path(work.run_cwd) if work.run_cwd else None,
+        work_dir=Path(work.work_dir) if work.work_dir else None,
         vcd=work.trace,
         plusargs=list(work.plusargs),
         timeout=work.timeout_s,
         max_rundir_bytes=work.max_rundir_bytes,
         sim_time_grace_s=work.sim_time_grace_s,
-        result_verbosity=work.result_verbosity,
         expected_trace_scope=work.trace_scope if work.trace else "",
         runtime_inputs=work.runtime_inputs,
         transport=work_transport_identity(work),

@@ -10,21 +10,12 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
+from booley.dev_support.dockerfile_syntax import build_context_imports
 from booley.harness.setup import docker_image as idi
-from booley.runtime import project_image as pi
-from booley.runtime.dockerfile_syntax import build_context_imports
-from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
-
-
-@pytest.fixture(autouse=True)
-def _docker_helper_uses_subprocess_run(monkeypatch):
-    """This module fakes the Docker CLI through ``subprocess.run``."""
-    route_docker_helper_through_subprocess_run(monkeypatch)
-
+from booley.runtime.images import project_image as pi
+from booley.runtime.paths import docker_data_dir
 
 FLAVOR = "booley-sandbox-riscv"
 
@@ -36,7 +27,7 @@ def test_remote_tag_derives_the_flavor_repo():
 
 class TestShippedFlavorFiles:
     def test_every_flavor_dockerfile_is_shipped(self):
-        docker_dir = idi.docker_data_dir()
+        docker_dir = docker_data_dir()
         for image, dockerfile in idi.FLAVOR_IMAGES.items():
             assert (docker_dir / dockerfile).is_file(), f"{image} has no shipped {dockerfile}"
 
@@ -45,7 +36,7 @@ class TestShippedFlavorFiles:
         pip-installed Booley (no Booley repository root) can build it — a COPY would break
         that silently, at build time, on someone else's machine. Copying from
         a stage defined in the same file reads no build context (ADR 0070)."""
-        docker_dir = idi.docker_data_dir()
+        docker_dir = docker_data_dir()
         for dockerfile in idi.FLAVOR_IMAGES.values():
             body = (docker_dir / dockerfile).read_text(encoding="utf-8")
             offenders = [item.value for item in build_context_imports(body)]

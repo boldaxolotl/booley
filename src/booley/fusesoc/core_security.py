@@ -1,27 +1,17 @@
-"""core_security.py — ``.core`` provenance + confinement validation (ADR 0022 dec 21).
+"""core_security.py — structural ``.core`` security validation (ADR 0022 dec 21).
 
-ADR 0022 decision 21 permits a ``.core``'s imperative sections (``generators`` and
-``hooks``) **iff** they are (a) out of the agent's write Scope and read-only-mounted
-— so the agent can neither author nor edit them — and (b) Session-Runtime-confined;
-and it **rejects every ``fpga_impl`` hook** outright, because implementation Targets
-may use a privileged commercial-tool policy. It also rejects **expr-params**
-(decision 8: an SV expression cannot be a
-faithful ``-G`` vlogparam, and Booley ships no expression evaluator).
+Enforces two deterministic structural rules on authored ``.core`` files:
 
-This module is the validator that enforces those three rules. Read this line and
-believe it: **"validated" here means provenance + confinement, NOT a content-safety
-proof.** We do not read what a generator script *does* — only *who controls it* (is
-it out of the agent's mutable Scope?) and *where it runs* (inside the Session
-Runtime). The Sandbox is the security boundary; a generator
-running inside it is no more dangerous than the simulator binary beside it. The real
-agent-immutability guarantee is the Scope pre-commit hook — this validator only
-*verifies* the provenance that hook mechanically enforces, closing the authoring
-window (decision 21's TOCTOU note).
+- **Reject ``fpga`` implementation hooks** (decision 21): implementation Targets
+  may use a privileged commercial-tool policy, so per-Target ``hooks:`` blocks
+  are rejected at the design-description boundary.
+- **Reject expr-params** (decision 8): an SV expression cannot be a faithful
+  ``-G`` vlogparam, and Booley ships no expression evaluator.
 
 The validator builds on the cheap, subprocess-free ``.core`` reader in
-:mod:`booley.fusesoc.fusesoc_registry` (``discover_cores`` / ``read_core`` /
-``enumerate_targets``): it parses the YAML to *validate* (reject implementation hooks, reject
-expr-params, enforce read-only provenance), never to silently strip.
+:mod:`booley.fusesoc.fusesoc_registry` (``discover_cores`` / ``read_core``): it
+parses the YAML to *validate* (reject implementation hooks and expr-params),
+never to silently strip.
 """
 
 from __future__ import annotations
@@ -32,9 +22,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
-from booley.core.scope_matching import scope_matches_file
 from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
     core_target_eda_tool,
@@ -56,14 +43,6 @@ _HOOK_PHASES: tuple[str, ...] = ("pre_build", "post_build", "pre_run", "post_run
 # way, in case a hand-migration transcribed it verbatim into the ``.core``.
 _CAPI2_PARAM_DATATYPES: frozenset[str] = frozenset({"bool", "file", "int", "real", "str"})
 
-# File extensions that mark a referenced token as a script/program file (used to
-# pull the script path out of a ``cmd``/``command`` so its provenance can be
-# checked). Not exhaustive — a token that resolves to an existing file is treated
-# as a script regardless of extension.
-_SCRIPT_EXTENSIONS: frozenset[str] = frozenset(
-    {".py", ".sh", ".tcl", ".pl", ".rb", ".js", ".bash"}
-)
-
 
 # ---------------------------------------------------------------------------
 # Violations
@@ -72,22 +51,23 @@ _SCRIPT_EXTENSIONS: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class CoreViolation:
-    """One ``.core`` security-validation failure (provenance/confinement, not content)."""
+    """One structural ``.core`` security-validation failure."""
 
     kind: str
-    """Machine-readable category: ``fpga_hook`` | ``expr_param`` | ``in_scope_script``
-    | ``unconfinable_script`` (scope is the wildcard, so
-    nothing can be confined)."""
+    """Machine-readable category: ``fpga_hook`` | ``expr_param``."""
 
     core_file: Path
     """The ``.core`` that carries the offending section."""
 
     message: str
-    """Human-facing explanation + the decision-21/-8 remediation guidance."""
+    """Human-facing explanation of the rule the ``.core`` breaks."""
+
+    fix: str
+    """The concrete ``.core`` change that clears the violation."""
 
     target: str | None = None
     """The Target the violation belongs to, when target-scoped (hooks); ``None``
-    for core-level findings (expr-params, scripts)."""
+    for core-level findings (expr-params)."""
 
 
 # ---------------------------------------------------------------------------
@@ -126,8 +106,11 @@ def _check_fpga_hooks(core_doc: Mapping[str, Any], core_file: Path) -> list[Core
                 message=(
                     f"fpga Target (resolution tool '{eda_tool}') declares hooks "
                     f"({', '.join(declared)}); implementation hooks are rejected "
-                    "at the design-description boundary. Move the work into a "
-                    "resolution-time generator or out of the .core entirely."
+                    "at the design-description boundary."
+                ),
+                fix=(
+                    f"delete `hooks:` from Target '{name}'; run that step from a "
+                    "`generators:` entry or outside the .core"
                 ),
             )
         )
@@ -163,8 +146,11 @@ def _check_expr_params(core_doc: Mapping[str, Any], core_file: Path) -> list[Cor
                     f"parameter '{name}' declares datatype '{datatype}', which is "
                     "not a CAPI2 literal (bool/file/int/real/str). An HDL "
                     "expression cannot be a faithful -G vlogparam and Booley ships "
-                    "no evaluator: resolve it to a literal, or convert it to a "
-                    "vlogdefine (decision 8)."
+                    "no evaluator."
+                ),
+                fix=(
+                    f"give parameter '{name}' a literal datatype (bool, file, int, "
+                    "real or str) and the literal value as its default"
                 ),
             )
         )
@@ -188,170 +174,40 @@ def _param_datatype(spec: Any) -> str | None:
     return str(kind) if kind else None
 
 
-def _check_script_provenance(
-    core_doc: Mapping[str, Any],
-    core_file: Path,
-    project_root: Path,
-    scope: list[str],
-) -> list[CoreViolation]:
-    """Require every ``scripts:``/``generators:`` file to be out of the write Scope.
-
-    A script *inside* the Scope is plainly agent-authored, so its provenance
-    cannot be trusted → rejected. A wildcard Scope (the agent may write
-    anything) means *nothing* can be confined → every imperative script is
-    rejected.
-
-    An out-of-Scope script is not physically immutable: the agent can edit it
-    in the worktree. The commit boundary preserves that edit for triage instead
-    of putting it on the ticket branch. Genuine immutability still needs a
-    read-only mount, which decision 21 named and Booley does not yet implement.
-    """
-    script_specs = _imperative_specs(core_doc)
-    if not script_specs:
-        return []  # the common case: no imperative sections, nothing to confine
-
-    wildcard = scope == ["*"]
-    violations: list[CoreViolation] = []
-    for section, spec_name, spec in script_specs:
-        for rel in _script_paths(spec, core_file, project_root):
-            if wildcard:
-                violations.append(
-                    CoreViolation(
-                        kind="unconfinable_script",
-                        core_file=core_file,
-                        message=(
-                            f"{section} '{spec_name}' references '{rel}', but the "
-                            "agent's write Scope is unrestricted ('*'), so the "
-                            "script cannot be guaranteed read-only/immutable. "
-                            "Imperative .core sections are only permitted with a "
-                            "bounded Scope that excludes the script (decision 21)."
-                        ),
-                    )
-                )
-            elif scope_matches_file(scope, rel):
-                violations.append(
-                    CoreViolation(
-                        kind="in_scope_script",
-                        core_file=core_file,
-                        message=(
-                            f"{section} '{spec_name}' references '{rel}', which is "
-                            "inside the agent's write Scope and therefore mutable. "
-                            "generators/hooks scripts must be out-of-Scope and "
-                            "read-only-mounted so the agent cannot author or edit "
-                            "them (decision 21)."
-                        ),
-                    )
-                )
-    return violations
-
-
-def _imperative_specs(
-    core_doc: Mapping[str, Any],
-) -> list[tuple[str, str, Mapping[str, Any]]]:
-    """Yield ``(section, name, spec)`` for every top-level script and generator."""
-    specs: list[tuple[str, str, Mapping[str, Any]]] = []
-    for section in ("scripts", "generators"):
-        block = core_doc.get(section)
-        if not isinstance(block, Mapping):
-            continue
-        for name, spec in block.items():
-            if isinstance(spec, Mapping):
-                specs.append((section.rstrip("s"), str(name), spec))
-    return specs
-
-
-def _script_paths(spec: Mapping[str, Any], core_file: Path, project_root: Path) -> list[str]:
-    """Extract project-root-relative paths of the files a script/generator runs.
-
-    CAPI2 ``scripts`` use ``cmd: [...]``; ``generators`` use ``command:`` (+ an
-    optional ``interpreter``). We pull out file-like tokens — those that resolve
-    to a real file under the core dir, or carry a script extension — and return
-    them relative to *project_root* so they compare against Scope entries (which
-    are project-root-relative). Tokens that escape the project (``..``) are kept
-    as their resolved absolute string so they still surface in a violation.
-    """
-    rels: list[str] = []
-    for token in _command_tokens(spec):
-        if token.startswith("-") or ("/" not in token and not _looks_like_script(token)):
-            continue
-        candidate = (core_file.parent / token).resolve()
-        if not (candidate.exists() or _looks_like_script(token)):
-            continue
-        # A symlinked ``.booley`` resolves outside the Project; report it as ``.booley/...``.
-        candidate = lexical_booley_path(project_root / BOOLEY_DIR_NAME, candidate)
-        try:
-            rel = candidate.relative_to(project_root).as_posix()
-        except ValueError:
-            rel = str(candidate)  # outside the project tree
-        if rel not in rels:
-            rels.append(rel)
-    return rels
-
-
-def _command_tokens(spec: Mapping[str, Any]) -> list[str]:
-    """Flatten a script/generator command spec into individual tokens."""
-    tokens: list[str] = []
-    for key in ("cmd", "command"):
-        value = spec.get(key)
-        if isinstance(value, str):
-            tokens.extend(value.split())
-        elif isinstance(value, (list, tuple)):
-            tokens.extend(str(t) for t in value)
-    return tokens
-
-
-def _looks_like_script(token: str) -> bool:
-    """True when a token's suffix marks it as a script/program file."""
-    return Path(token).suffix in _SCRIPT_EXTENSIONS
-
-
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
 
 def validate_core(
-    core_doc: Mapping[str, Any],
-    *,
-    core_file: Path | str | None = None,
-    project_root: Path | str | None = None,
-    scope: list[str] | None = None,
+    core_doc: Mapping[str, Any], *, core_file: Path | str | None = None
 ) -> list[CoreViolation]:
-    """Validate one parsed ``.core`` for provenance + confinement (decision 21).
+    """Validate one parsed ``.core`` against structural security rules (decision 21).
 
-    Always runs the two scope-independent structural checks — reject
-    ``fpga_impl`` hooks, reject expr-params. The script-provenance check
-    (generators/hooks must be out-of-Scope) runs only when *project_root* and
-    *scope* are both supplied; without a Scope there is nothing to check
-    provenance *against*, so it is skipped (the caller is doing a structural-only
-    pass). Returns the list of violations — empty means the ``.core`` passed.
+    Runs the two deterministic structural checks: reject ``fpga`` implementation
+    hooks and reject expr-params. Returns the list of violations — empty means
+    the ``.core`` passed.
     """
     cf = Path(core_file) if core_file is not None else Path("<unknown.core>")
     violations = _check_fpga_hooks(core_doc, cf)
     violations += _check_expr_params(core_doc, cf)
-    if project_root is not None and scope is not None:
-        violations += _check_script_provenance(core_doc, cf, Path(project_root), scope)
     return violations
 
 
 def validate_project_cores(
-    project_root: Path | str,
-    *,
-    scope: list[str] | None = None,
-    audit_scope: Collection[Path] | None = None,
+    project_root: Path | str, *, audit_scope: Collection[Path] | None = None
 ) -> list[CoreViolation]:
     """Validate the authored ``.core`` files under *project_root* (decision 21).
 
     Discovers cores via :func:`fusesoc_registry.discover_cores` (generated build
-    trees skipped) and aggregates the violations across them. Pass *scope* (the
-    agent's write Scope) to additionally enforce script provenance; omit it for a
-    structural-only audit.
+    trees skipped) and aggregates structural violations (``fpga_hook`` and
+    ``expr_param``) across them.
 
     When *audit_scope* contains the catalog-computed dependency closure, the
-    audit is restricted to those cores — on a 208-core monorepo an
-    unselectable core's in-Scope generator script must not FAIL doctor (SETUP-19).
-    With no seed the closure is ``None`` and every discovered core is audited,
-    exactly as before.
+    audit is restricted to those cores — on a multi-core repository an
+    unreachable core's structural violation must not FAIL doctor (SETUP-19).
+    With no seed Targets the closure is ``None`` and every discovered core is
+    audited.
     """
     root = Path(project_root)
     selected = frozenset(audit_scope) if audit_scope is not None else None
@@ -364,5 +220,5 @@ def validate_project_cores(
         except FuseSocError as exc:
             logger.debug("skipping unreadable .core %s: %s", core_file, exc)
             continue
-        violations += validate_core(doc, core_file=core_file, project_root=root, scope=scope)
+        violations += validate_core(doc, core_file=core_file)
     return violations

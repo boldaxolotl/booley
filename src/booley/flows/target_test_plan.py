@@ -26,6 +26,8 @@ from typing import Literal, cast
 from booley.config.project_config import DEFAULT_TEST_SELECT
 from booley.config.tests_toml_rules import (
     DEFAULT_SEED,
+    RESERVED_VARIANT_OPTIONS,
+    VARIANT_SEPARATOR,
     VERILATOR_SEED_OPTION,
     SeedConfigurationError,
     TestVariantError,
@@ -35,6 +37,7 @@ from booley.config.tests_toml_rules import (
     option_key,
     parse_test_variants,
 )
+from booley.flows.simulator_family import normalize_eda_tool
 from booley.flows.test_runs import (
     SEED_REQUEST_RANDOM,
     SEED_WITH_SEEDED_SELECTOR,
@@ -63,7 +66,7 @@ __all__ = [
     "seed_mechanism",
 ]
 
-#: Most Test Runs one request may ask of one Target (the Simulation Campaign
+#: Most Test Runs one request may ask of one Target (the Simulation Record
 #: work-item limit: an ordinary HDL Test Run is one work item).
 MAX_TEST_RUNS_PER_REQUEST = 1000
 
@@ -77,6 +80,16 @@ _ICARUS = "icarus"
 #: Simulation Flow launches no other simulator with a seed, so a Target of any
 #: other simulator is unseeded whatever its ``tests.toml`` declares.
 _TEMPLATE_ADAPTERS = (_VERILATOR, _ICARUS)
+
+
+def _normalize_plan_eda_tool(adapter: str, eda_tool: str | None) -> str:
+    """Canonical underlying simulator family for a Target's plan."""
+    if eda_tool is None:
+        return "" if adapter == _COCOTB else adapter
+    try:
+        return normalize_eda_tool(eda_tool)
+    except ValueError:
+        return eda_tool.strip().lower()
 
 
 class UnknownTestError(ValueError):
@@ -197,12 +210,14 @@ class TargetTestPlan:
     default_seed: int | None
     #: Names of the plusarg parameters the resolved ``.core`` Target declares.
     target_plusargs: tuple[str, ...] = ()
+    #: Canonical underlying simulator family (e.g. ``verilator``, ``icarus``).
+    eda_tool: str = ""
 
     def owned_options(self) -> dict[str, str]:
         """Options no Test Variant argument may set here, each with its owner."""
         owned = {
             option_key(self.select.format(index=0, name="probe")): "the select template sets it",
-            VERILATOR_SEED_OPTION: "Booley passes the Verilator seed option itself",
+            **RESERVED_VARIANT_OPTIONS,
         }
         if self.mechanism.template is not None:
             seed_key = option_key(self.mechanism.template.format(seed=DEFAULT_SEED))
@@ -216,6 +231,23 @@ class TargetTestPlan:
     def variants_of(self, test: str) -> TestVariantTable | None:
         """The Variant table *test* declares, or ``None``."""
         return next((table for table in self.variant_tables if table.test == test), None)
+
+    def runs_default_variant(self, run: TestRun) -> bool:
+        """Whether *run* is its Test's default Test Variant (or the Test declares none)."""
+        table = self.variants_of(run.test) if run.test is not None else None
+        return run.variant is None if table is None else run.variant == table.default
+
+    def history_test_name(self, run: TestRun) -> str:
+        """Resource History name of a named *run*: ``test`` or ``test+variant``, no seed.
+
+        A default Variant (or a Test without Variants) keeps the bare Test name,
+        so keys written before Variants were told apart still match.
+        """
+        if run.test is None:
+            raise ValueError("the unnamed invocation has no Test name")
+        if self.runs_default_variant(run):
+            return run.test
+        return f"{run.test}{VARIANT_SEPARATOR}{run.variant}"
 
     def unseeded_cause(self) -> str:
         """In a few words, why this Target is unseeded (for a Doctor line)."""
@@ -345,11 +377,7 @@ class TargetTestPlan:
         ]
 
     def _runs_of(
-        self,
-        selector: TestSelector,
-        seed: SeedRequest,
-        draw: SeedDraw,
-        earlier: Sequence[TestRun],
+        self, selector: TestSelector, seed: SeedRequest, draw: SeedDraw, earlier: Sequence[TestRun]
     ) -> list[TestRun]:
         """The Test Runs one selector stands for."""
         form = selector.seed_form
@@ -393,7 +421,7 @@ class TargetTestPlan:
         """Refuse a Test Run resolved elsewhere that this Target cannot apply as recorded.
 
         A Test Run can be carried to another checkout of the Target: a
-        resumed campaign, or the baseline revision of a Cycle Count
+        resumed record, or the baseline revision of a Cycle Count
         comparison. If the Target is unseeded there, the recorded seed would
         be dropped silently; if it owns an option one of the run's arguments
         sets, the run would launch with other inputs than it records. Raises
@@ -403,8 +431,20 @@ class TargetTestPlan:
             raise UnseededTargetError(
                 f"Test Run {run.name!r} has a seed, but {self.unseeded_reason()}"
             )
+        if self.adapter == _COCOTB and self.eda_tool != _VERILATOR and run.args:
+            raise TestVariantError(
+                f"Test Run {run.name!r} of Target {self.target!r} carries arguments, "
+                "but a Cocotb Target's Test Variants carry environment only; "
+                "move the values into env"
+            )
         owned = self.owned_options()
         for argument in run.args:
+            if self.adapter == _COCOTB and not argument.startswith("+"):
+                raise TestVariantError(
+                    f"Test Run {run.name!r} of Target {self.target!r}: argument "
+                    f"{argument!r} is not allowed on a Cocotb Verilator Target: "
+                    "only runtime plusargs ('+...') are accepted"
+                )
             problem = argument_token_problem(argument)
             owner = owned.get(option_key(argument))
             if problem or owner:
@@ -416,23 +456,25 @@ class TargetTestPlan:
     def launch(self, runs: Sequence[TestRun]) -> TestRunLaunch:
         """What one simulator process needs to run *runs*.
 
-        A process that runs exactly one Test Run gets ``select``, the Test
-        Variant's arguments and the seed arguments, in that order. A Cocotb
-        batch of several selects by filter and gets none.
+        An HDL process runs one Test Run with ``select``, the Test Variant's
+        arguments and the seed arguments, in that order. A Cocotb process
+        selects by filter (never ``select``) and forwards shared Test Variant
+        arguments.
 
-        Raises :class:`ValueError` when *runs* differ in seed or environment:
-        such Test Runs never share a process.
+        Raises :class:`ValueError` when *runs* differ in arguments, environment
+        or seed: such Test Runs never share a process.
         """
-        if len({(run.seed, run.env) for run in runs}) != 1:
+        if len({(run.args, run.env, run.seed) for run in runs}) != 1:
             raise ValueError(
-                f"Test Runs of Target {self.target!r} that differ in seed or environment "
-                "cannot share one simulator process"
+                f"Test Runs of Target {self.target!r} that differ in arguments, "
+                "environment or seed cannot share one simulator process"
             )
         first = runs[0]
+        cocotb = self.adapter == _COCOTB
         alone = len(runs) == 1
         return TestRunLaunch(
-            select=self._select_argument(first) if alone else None,
-            variant_arguments=first.args if alone else (),
+            select=None if cocotb or not alone else self._select_argument(first),
+            variant_arguments=first.args,
             seed_arguments=self.mechanism.arguments(first.seed) if alone else (),
             environment=first.env,
             seed=first.seed,
@@ -484,22 +526,36 @@ def _check_variants_against_target(
     adapter: str,
     target_plusargs: Collection[str],
     where: str,
+    *,
+    eda_tool: str = "",
 ) -> None:
     """Refuse Variant arguments the resolved Target cannot take."""
+    cocotb_verilator = adapter == _COCOTB and eda_tool == _VERILATOR
     owned = {option_key(f"+{name}") for name in target_plusargs}
     for table in tables:
         for variant in table.variants:
             spot = f"{where}.variants.{table.test}.{variant.name}"
-            if adapter == _COCOTB and variant.args:
+            if adapter == _COCOTB and not cocotb_verilator and variant.args:
                 raise TestVariantError(
                     f"{spot} carries arguments, but a Cocotb Target's Test Variants "
                     "carry environment only; move the values into env"
                 )
             for argument in variant.args:
-                if option_key(argument) in owned:
+                if cocotb_verilator and not argument.startswith("+"):
+                    raise TestVariantError(
+                        f"{spot} argument {argument!r} is not allowed on a Cocotb "
+                        "Verilator Target: only runtime plusargs ('+...') are accepted"
+                    )
+                key = option_key(argument)
+                if key in owned:
                     raise TestVariantError(
                         f"{spot} argument {argument!r} overrides a plusarg the Target "
                         "declares; the Target owns its parameter values"
+                    )
+                if key in RESERVED_VARIANT_OPTIONS:
+                    raise TestVariantError(
+                        f"{spot} argument {argument!r} is not allowed: "
+                        f"{RESERVED_VARIANT_OPTIONS[key]}"
                     )
 
 
@@ -509,23 +565,27 @@ def build_target_test_plan(
     *,
     adapter: str,
     target_plusargs: Collection[str] = (),
+    eda_tool: str | None = None,
 ) -> TargetTestPlan:
     """Build the plan of *target* from its normalized ``tests.toml`` section.
 
     *adapter* is ``cocotb`` for a Cocotb Target, otherwise the simulator.
     *target_plusargs* are the names of the plusarg parameters the ``.core``
-    Target declares.
+    Target declares. *eda_tool* is the underlying simulator family when known.
 
     Raises :class:`TestVariantError`, :class:`SeedConfigurationError` or
     :class:`UnseededTargetError` for a declaration this Target cannot apply.
     """
     section = section or {}
     where = f"tests.toml [{target}]"
+    resolved_eda_tool = _normalize_plan_eda_tool(adapter, eda_tool)
     template = section.get("seed")
     assert template is None or isinstance(template, str)
     mechanism = seed_mechanism(adapter, template, where=where)
     tables = _variant_tables(section, where)
-    _check_variants_against_target(tables, adapter, target_plusargs, where)
+    _check_variants_against_target(
+        tables, adapter, target_plusargs, where, eda_tool=resolved_eda_tool
+    )
     declared_default = section.get("default_seed")
     plan = TargetTestPlan(
         target=target,
@@ -537,6 +597,7 @@ def build_target_test_plan(
         mechanism=mechanism,
         default_seed=None,
         target_plusargs=tuple(target_plusargs),
+        eda_tool=resolved_eda_tool,
     )
     if not mechanism.seeded:
         if declared_default is not None:
@@ -560,9 +621,9 @@ def batch_test_runs(
 
     Test Runs that differ in arguments, environment or seed never share a
     process. An HDL Target (*one_process_per_run*) launches one process per
-    Test Run. A Cocotb Target batches Test Runs with the same environment and
-    seed, and a Test appears at most once in a batch because the batch selects
-    by Test name.
+    Test Run. A Cocotb Target batches Test Runs with the same arguments,
+    environment and seed, and a Test appears at most once in a batch because
+    the batch selects by Test name.
     """
     if one_process_per_run:
         return tuple((run,) for run in runs)
@@ -572,7 +633,7 @@ def batch_test_runs(
             (
                 batch
                 for batch in batches
-                if (batch[0].env, batch[0].seed) == (run.env, run.seed)
+                if (batch[0].args, batch[0].env, batch[0].seed) == (run.args, run.env, run.seed)
                 and all(other.test != run.test for other in batch)
             ),
             None,

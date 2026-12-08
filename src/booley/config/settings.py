@@ -1,7 +1,6 @@
 """Harness configuration — MCP capability sets and re-exports.
 
 Submodules own their concerns; this facade re-exports for backward compat:
-  - _limits: iteration caps
   - agent: AgentSettings, SandboxConfig, and validated config loading
 """
 
@@ -23,32 +22,11 @@ from .agent import (  # noqa: F401 — re-exported as public API of configuratio
     AgentSettings,
     BackendConfigError,
     SandboxConfig,
-    _parse_sandbox_config,
     get_agent_settings,
     load_agent_settings,
+    parse_sandbox_config,
     set_agent_settings,
-)
-
-# --- Re-exports: editor for Console clickable links (always VS Code) ---
-from .editor import (  # noqa: F401 — re-exported as public API of configuration settings
-    VSCODE_EDITOR,
-    ResolvedEditor,
-    resolve_editor,
-)
-
-# --- Re-exports: harness limits (owned by _limits.py) ---
-from .limits import (  # noqa: F401 — re-exported as public API of configuration settings
-    HARD_MAX_COMPILE_RETRIES,
-    HARD_MAX_DEBUG_ROUNDS,
-    HARD_MAX_MUTATION_ITERATIONS,
-    MAX_COMPILE_RETRIES,
-    MAX_DEBUG_ROUNDS,
-    MAX_FIX_LINES,
-    MAX_JUDGE_RETRIES,
-    MAX_LINT_ITERATIONS,
-    MAX_MUTATION_ITERATIONS,
-    MAX_POST_REVIEW_SIM_ITERATIONS,
-    MUTATION_TESTING_PASS_THRESHOLD,
+    worktree_agent_settings,
 )
 
 # --- booley.toml loader ---
@@ -115,12 +93,6 @@ def load_submodule_config(project_root: Path) -> SubmoduleConfig:
 
 # --- Host-owned [sandbox] config compatibility exports ---
 
-from .host_config import (
-    DEFAULT_IDLE_TIMEOUT_SECONDS as DEFAULT_INTERACTIVE_IDLE_TIMEOUT_S,  # noqa: F401 - compatibility re-export
-)
-from .host_config import (  # noqa: F401 - compatibility re-export
-    DEFAULT_MAX_SESSIONS as DEFAULT_INTERACTIVE_MAX_SESSIONS,
-)
-from .host_config import (
-    SandboxHostPolicy as InteractiveConfig,  # noqa: F401 - compatibility re-export
-)
+from .host_config import DEFAULT_IDLE_TIMEOUT_SECONDS as DEFAULT_INTERACTIVE_IDLE_TIMEOUT_S  # noqa: F401 - compatibility re-export
+from .host_config import DEFAULT_MAX_SESSIONS as DEFAULT_INTERACTIVE_MAX_SESSIONS  # noqa: F401 - compatibility re-export
+from .host_config import SandboxHostPolicy as InteractiveConfig  # noqa: F401 - compatibility re-export

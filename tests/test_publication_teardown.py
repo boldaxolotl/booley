@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.subprocess_budget import run_nested_pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 _CHILD_TESTS = """
 from pathlib import Path
 from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.campaign_reports import campaign_invocation_lock
+from booley.flows.sim.record_reports import simulation_record_invocation_lock
 
 marker = Path(__MARKER__)
 reservation = None
@@ -42,11 +42,11 @@ def test_leak(tmp_path):
     elif __LEAK__ == "lock":
         tmp_path.mkdir(exist_ok=True)
         reservation = tmp_path / "1"
-        campaign_invocation_lock_context = campaign_invocation_lock(reservation)
-        campaign_invocation_lock_context.__enter__()
+        simulation_record_invocation_lock_context = simulation_record_invocation_lock(reservation)
+        simulation_record_invocation_lock_context.__enter__()
         probe = _lock_probe(reservation)
         # Retain it outside the Flow so the independent probe is tested.
-        resources = campaign_invocation_lock_context
+        resources = simulation_record_invocation_lock_context
     else:
         with resources:
             if __LEAK__ == "none":
@@ -110,11 +110,8 @@ def _run_child_pytest(tmp_path: Path, source: str) -> subprocess.CompletedProces
     environment["PYTHONPATH"] = os.pathsep.join((str(REPO_ROOT / "src"), str(REPO_ROOT)))
     for name in ("PYTEST_ADDOPTS", "PYTEST_XDIST_WORKER", "PYTEST_XDIST_TESTRUNUID"):
         environment.pop(name, None)
-    return run_bounded_child(
+    return run_nested_pytest(
         [
-            sys.executable,
-            "-m",
-            "pytest",
             "-q",
             # Run under the repository's real pytest configuration (retention
             # policy, warning filters) while rootdir and cache stay in tmp_path.
@@ -128,7 +125,6 @@ def _run_child_pytest(tmp_path: Path, source: str) -> subprocess.CompletedProces
         ],
         cwd=tmp_path,
         env=environment,
-        timeout=SUBPROCESS_TIMEOUT_S,
     )
 
 

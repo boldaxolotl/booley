@@ -44,17 +44,12 @@ def builtin_types() -> list[type[BuiltinFlow]]:
 
 
 FLOWS = builtin_types()
-PAIRS = (
-    "flatten",
-    "generic-abc-before-mapping",
-    "repair-setup",
-    "repair-hold",
-    "gate-cloning",
-)
+PAIRS = ("flatten", "generic-abc-before-mapping", "repair-setup", "repair-hold", "gate-cloning")
 # These are the entire human compatibility exception, not a blanket SUPPRESS exemption.
 HIDDEN = {"--work-dir", "--timeout-ms", "--elab-only", "--build-only", "--standalone"}
 
 
+# Private seam: argparse has no public accessor for one option's help text and group.
 @pytest.mark.parametrize("flow_type", FLOWS)
 @pytest.mark.parametrize("cli", [False, True])
 def test_complete_grouped_help(flow_type: type[BuiltinFlow], cli: bool) -> None:
@@ -96,6 +91,7 @@ def test_complete_grouped_help(flow_type: type[BuiltinFlow], cli: bool) -> None:
         assert all("Defaults are tuned" in g.description for g in named[-2:])
 
 
+# Private seam: argparse has no public accessor for one option's help text and group.
 @pytest.mark.parametrize("width", [46, 100])
 def test_pair_rendering(width: int) -> None:
     flow = next(cls() for cls in FLOWS if cls.name == "synth")
@@ -133,38 +129,47 @@ def test_pair_parsing_and_typed_normalization(
     assert getattr(request, name.replace("-", "_")) is expected
 
 
-@pytest.mark.parametrize("flow_type", FLOWS)
-@pytest.mark.parametrize("human_first", [False, True])
-def test_projection_isolation(flow_type: type[BuiltinFlow], human_first: bool) -> None:
-    flow = flow_type()
-    expected = json.loads((Path(__file__).parent / "fixtures/builtin_schemas.json").read_text())[
-        flow.name
-    ]
-    parsers = []
-    for _ in range(2):
-        for human in (human_first, not human_first):
-            parser = build_parser(flow, human=human)
-            parser.format_help()
-            parsers.append(parser)
-            assert flow_schema(flow) == expected
-    assert parsers[0].format_help() == parsers[2].format_help()
-    assert parsers[1].format_help() == parsers[3].format_help()
-    transport = build_cli_parser(flow, CliInvocation(transport=True))
-    assert "--work-dir" in transport._option_string_actions
-    assert "--project" not in transport._option_string_actions
-    assert transport.parse_args(["--target", "example", "-q"])._console_quiet
+def test_projection_isolation(capsys: pytest.CaptureFixture[str]) -> None:
+    for flow_type in FLOWS:
+        for human_first in (False, True):
+            flow = flow_type()
+            expected = json.loads(
+                (Path(__file__).parent / "fixtures/builtin_schemas.json").read_text()
+            )[flow.name]
+            parsers = []
+            for _ in range(2):
+                for human in (human_first, not human_first):
+                    parser = build_parser(flow, human=human)
+                    parser.format_help()
+                    parsers.append(parser)
+                    assert flow_schema(flow) == expected
+            assert parsers[0].format_help() == parsers[2].format_help()
+            assert parsers[1].format_help() == parsers[3].format_help()
+            transport = build_cli_parser(flow, CliInvocation(transport=True))
+            assert transport.parse_args(["--target", "example", "--work-dir", "w"]).work_dir
+            with pytest.raises(SystemExit):
+                transport.parse_args(["--target", "example", "--project", "w"])
+            assert "unrecognized arguments: --project" in capsys.readouterr().err
+            assert transport.parse_args(["--target", "example", "-q"])._console_quiet
 
 
+# Private seam: argparse has no public accessor for one option's help text and group.
 def test_resume_and_required_target_guidance() -> None:
     for cls in FLOWS:
         parser = build_parser(cls(), human=True)
         actions = parser._option_string_actions
         if cls.name == "sim":
             assert "manifest owns" in actions["--target"].help
+            assert "resume restores the manifest" in actions["--trace"].help
+            for flag in ("--coverage", "--no-waivers"):
+                assert "never resumes" in actions[flag].help
             for flag in ("--coverage", "--trace", "--no-waivers"):
-                assert "resume restores the manifest" in actions[flag].help
                 assert "rejects this flag" in actions[flag].help
             assert "omission is required" in actions["--mode"].help
+        elif cls.name == "mutation":
+            # Mutation judges one simulation Target and never auto-selects it.
+            assert "Required: omission is a parse error" in actions["--target"].help
+            assert actions["--target"].required
         else:
             assert "exactly one eligible Target" in actions["--target"].help
             assert "zero or multiple" in actions["--target"].help
@@ -173,9 +178,12 @@ def test_resume_and_required_target_guidance() -> None:
 
 
 TARGET_OMISSION = "When omitted, exactly one eligible Target is selected and announced"
+# Mutation requires its one Target instead of auto-selecting.
+MUTATION_TARGET_RULE = "Required: omission is a parse error."
 DEFAULT_MARKERS = ("When omitted", "Default:", "(default ")
 
 
+# Private seam: argparse has no public accessor for one option's help text and group.
 def test_target_help_states_each_rule_once() -> None:
     """Every Built-in Flow's human `--target` help says the omission rule once."""
     for cls in FLOWS:
@@ -183,15 +191,23 @@ def test_target_help_states_each_rule_once() -> None:
         parsers = (build_parser(flow, human=True), build_cli_parser(flow, CliInvocation()))
         for parser in parsers:
             help_text = parser._option_string_actions["--target"].help
+            if flow.name == "mutation":
+                assert help_text.count(MUTATION_TARGET_RULE) == 1, (flow.name, help_text)
+                assert TARGET_OMISSION not in help_text, help_text
+                continue
             assert help_text.count(TARGET_OMISSION) == 1, (flow.name, help_text)
             if flow.name == "sim":
                 assert help_text.count("manifest owns") == 1, help_text
                 assert help_text.count("conflicts with --resume-from") == 1, help_text
         # Check the rendered text too; whitespace-normalize since argparse wraps lines.
         rendered = " ".join(parsers[0].format_help().split())
-        assert rendered.count(TARGET_OMISSION) == 1, flow.name
+        rule = MUTATION_TARGET_RULE if flow.name == "mutation" else TARGET_OMISSION
+        assert rendered.count(rule) == 1, flow.name
+        metavar = "TARGET" if flow.name == "mutation" else "TARGET[,TARGET...]"
+        assert f"--target {metavar} " in rendered, flow.name
 
 
+# Private seam: argparse has no public accessor for one option's help text and group.
 def test_human_help_states_each_default_once() -> None:
     """Each human option's omission/default text appears once, not in its description too."""
     for cls in FLOWS:
@@ -222,10 +238,7 @@ def test_module_help_outside_project(tmp_path: Path) -> None:
     }
     env["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
     result = run_bounded_child(
-        [sys.executable, "-m", "booley.flows.synth", "--help"],
-        cwd=tmp_path,
-        env=env,
-        timeout=20,
+        [sys.executable, "-m", "booley.flows.synth", "--help"], cwd=tmp_path, env=env
     )
     assert result.returncode == 0, result.stderr
     assert "Common:" in result.stdout and "Expert: OpenROAD:" in result.stdout
@@ -239,7 +252,7 @@ def test_expert_pairs_defer_and_override_configuration(
     name: str, configured: bool, explicit: bool | None
 ) -> None:
     from booley.flows.synth.mode import SynthMode
-    from booley.flows.synth.ppa_config import append_ppa_args
+    from booley.flows.synth.ppa_config import resolve_ppa_recipe
     from booley.flows.synth.request import SynthRequest
 
     dest = name.replace("-", "_")
@@ -248,13 +261,11 @@ def test_expert_pairs_defer_and_override_configuration(
         if name == "generic-abc-before-mapping"
         else "advanced_settings_openroad"
     )
-    cmd = []
-    append_ppa_args(
-        cmd,
+    cmd = resolve_ppa_recipe(
         {section: {dest: configured}},
         SynthRequest(target="synth_example", **{dest: explicit}),
         synth_mode=SynthMode.PHYSICAL,
-    )
+    ).args()
     flags = [flag for flag in cmd if flag in {f"--{name}", f"--no-{name}"}]
     expected = configured if explicit is None else explicit
     assert flags[-1] == f"--{'' if expected else 'no-'}{name}"

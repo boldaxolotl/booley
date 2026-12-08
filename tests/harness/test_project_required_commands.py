@@ -4,15 +4,22 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 import pytest
 
 from booley.harness import booley as cli
-from booley.runtime.booley_dir import reset_cache
 from booley.runtime.docs_links import SITE_URL
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.harness.test_session_runtime import _linked_project
+from tests.sandbox_venue_fake import place
+
+_NO_PROJECT = "ERROR: not a Booley Project; cd into one or run `booley init`.\n"
 
 
 def _command_paths(parser, prefix=()):
+    # Private argparse attributes: no public interface lists the command paths a parser
+    # accepts, and the sweep below must cover each one the parser adds.
     arguments = []
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
@@ -39,6 +46,8 @@ def _command_paths(parser, prefix=()):
     ]
 
 
+# Private on purpose: no public interface lists every command path or resolves its
+# per-invocation Project binding, and this sweep must cover each one the parser adds.
 REQUIRED_PATHS = [
     path
     for path in _command_paths(cli._build_parser())
@@ -56,15 +65,15 @@ def _enter_empty_checkout(root, monkeypatch, *, git_checkout):
         (root / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
     for variable in ("BOOLEY_DIR", "RTL_PROJECT_ROOT", "BOOLEY_CONTAINER"):
         monkeypatch.delenv(variable, raising=False)
-    reset_cache()
-    monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
 
 
 def test_required_commands_refuse_outside_project(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(
-        cli.runtime_context, "runtime_location", lambda: cli.runtime_context.RuntimeLocation.HOST
-    )
-    cases = [(path, git) for path in REQUIRED_PATHS for git in (False, True) if path[0] != "init"]
+    place(monkeypatch, RuntimeLocation.HOST)
+    # `session prepare` refuses before Project selection, in any folder.
+    skipped = {("init",), ("session", "prepare")}
+    cases = [
+        (path, git) for path in REQUIRED_PATHS for git in (False, True) if path not in skipped
+    ]
     for number, (path, git_checkout) in enumerate(cases):
         _enter_empty_checkout(tmp_path / f"case{number}", monkeypatch, git_checkout=git_checkout)
         monkeypatch.setattr(sys, "argv", ["booley", *path])
@@ -80,7 +89,7 @@ def test_required_commands_refuse_outside_project(tmp_path, monkeypatch, capsys)
 
 def test_missing_project_hint_names_where_to_run_init(tmp_path, monkeypatch, capsys):
     """Both missing-Project refusals (command and explicit selection) read per location."""
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: False)
+    place(monkeypatch, RuntimeLocation.HOST)
     hints = {
         "HOST": "run `booley init`.",
         "HAND_WRITTEN_SANDBOX": "run `booley init` in this Sandbox.",
@@ -88,8 +97,7 @@ def test_missing_project_hint_names_where_to_run_init(tmp_path, monkeypatch, cap
     }
     for number, (location, hint) in enumerate(hints.items()):
         _enter_empty_checkout(tmp_path / f"case{number}", monkeypatch, git_checkout=True)
-        kind = cli.runtime_context.RuntimeLocation[location]
-        monkeypatch.setattr(cli.runtime_context, "runtime_location", lambda kind=kind: kind)
+        place(monkeypatch, RuntimeLocation[location])
         for argv in (["targets"], ["targets", "--project", str(tmp_path / f"case{number}")]):
             monkeypatch.setattr(sys, "argv", ["booley", *argv])
             assert cli.main() == 2, (location, argv)
@@ -98,10 +106,10 @@ def test_missing_project_hint_names_where_to_run_init(tmp_path, monkeypatch, cap
 
 @pytest.mark.parametrize("argv", [["targets"], ["upgrade", "status"]])
 def test_missing_project_with_real_parser(argv, monkeypatch, tmp_path, capsys):
+    """Named commands, so a binding the sweep derives its cases from cannot drop them."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    reset_cache()
     monkeypatch.setattr(sys, "argv", ["booley", *argv])
     assert cli.main() == 2
     assert "not a Booley Project" in capsys.readouterr().err
@@ -115,7 +123,9 @@ def test_init_accepts_uninitialized_folder(git_checkout, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["booley", "init"])
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: False)
+    place(monkeypatch, RuntimeLocation.HOST)
+    # Private on purpose: a source checkout is never the installed wheel host init requires,
+    # and the handler records the root it would initialize instead of running init.
     monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
     roots = []
     monkeypatch.setitem(cli._EARLY_COMMANDS, "init", lambda _args, root: roots.append(root) or 0)
@@ -123,7 +133,9 @@ def test_init_accepts_uninitialized_folder(git_checkout, tmp_path, monkeypatch):
     assert roots == [tmp_path]
 
 
-@pytest.mark.parametrize("selection", ["explicit", "stale-env", "source-env"])
+@pytest.mark.parametrize(
+    "selection", ["explicit", "stale-env", "source-env", "cwd-without-project"]
+)
 def test_invalid_project_selection_is_a_clean_cli_error(selection, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -135,10 +147,13 @@ def test_invalid_project_selection_is_a_clean_cli_error(selection, tmp_path, mon
         argv += ["--project", str(target)]
     elif selection == "stale-env":
         monkeypatch.setenv("BOOLEY_DIR", str(target / "missing"))
-    else:
+    elif selection == "source-env":
         (target / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
         monkeypatch.setenv("BOOLEY_DIR", str(target / ".booley"))
-    reset_cache()
+    if selection == "cwd-without-project":
+        monkeypatch.chdir(target)
+        # Private on purpose: prevent a base-red pass from running real Doctor probes.
+        monkeypatch.setitem(cli._EARLY_COMMANDS, "doctor", lambda _args, _root: 0)
     monkeypatch.setattr(sys, "argv", argv)
     assert cli.main() == 2
     captured = capsys.readouterr()
@@ -154,10 +169,11 @@ def test_project_selection_permission_error_is_clean(tmp_path, monkeypatch, caps
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
     monkeypatch.setattr(sys, "argv", ["booley", "doctor"])
 
-    def refuse(_root):
+    def refuse(_cls, _root):
         raise PermissionError("Booley Directory is not readable")
 
-    monkeypatch.setattr("booley.runtime.booley_dir.resolve_checkout_booley_dir", refuse)
+    # Patch Booley boundary: chmod cannot reliably trigger PermissionError on Windows or as root.
+    monkeypatch.setattr("booley.core.booley_dir.BooleyPaths.for_checkout", classmethod(refuse))
     assert cli.main() == 2
     assert capsys.readouterr().err == (
         "ERROR: cannot access Booley Directory: Booley Directory is not readable\n"
@@ -184,61 +200,57 @@ def test_bare_host_help_precedes_project_and_runtime_work(
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "stale"))
     monkeypatch.setenv("RTL_PROJECT_ROOT", str(tmp_path / "missing"))
     monkeypatch.setattr(sys, "argv", ["booley", *argv])
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: False)
+    place(monkeypatch, RuntimeLocation.HOST)
     monkeypatch.setattr(cli, "find_project_root", _unexpected_runtime_work)
-    monkeypatch.setattr(cli, "_resolve_cli_selection", _unexpected_runtime_work)
     monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", _unexpected_runtime_work)
     with pytest.raises(SystemExit) as error:
-        cli.main()
+        cli.main()  # resolving the stale selections above would refuse instead of helping
     assert error.value.code == 0
     output = capsys.readouterr()
     assert output.err == ""
+    help_text = " ".join(output.out.split())  # the hint wraps to the terminal width
     for text in (
         "usage: booley",
-        "chat",
         "board",
         "doctor",
         "booley bootstrap",
         "booley init",
-        "devcontainer",
+        "booley session up",
+        "T3 Code thread",
         f"{SITE_URL}docs/setup/",
     ):
-        assert text in output.out
+        assert text in help_text
+    assert "devcontainer" not in help_text
 
 
 @pytest.mark.parametrize("inside", [False, True])
 @pytest.mark.parametrize(
-    "flag", ["--board", "-b", "--cheat", "--doctor", "--unknown", "--project"]
+    ("flag", "code", "error"),
+    [
+        ("--help", 0, ""),
+        ("--version", 0, ""),
+        ("--board", 2, "unrecognized arguments"),
+        ("-b", 2, "unrecognized arguments"),
+        ("--cheat", 2, "unrecognized arguments"),
+        ("--doctor", 2, "unrecognized arguments"),
+        ("--unknown", 2, "unrecognized arguments"),
+        ("--project", 2, "expected one argument"),
+    ],
 )
-def test_invalid_top_level_options_fail_before_dispatch(inside, flag, monkeypatch, capsys):
+def test_top_level_options_exit_before_project_work(
+    inside, flag, code, error, monkeypatch, capsys
+):
     monkeypatch.setattr(sys, "argv", ["booley", flag])
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: inside)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
+    # Tripwires: no output shows that the parser exits before project or runtime work.
     monkeypatch.setattr(cli, "find_project_root", _unexpected_runtime_work)
     monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", _unexpected_runtime_work)
-    monkeypatch.setattr(cli, "_handle_early_exits", _unexpected_runtime_work)
-    with pytest.raises(SystemExit) as error:
+    with pytest.raises(SystemExit) as exited:
         cli.main()
-    assert error.value.code == 2
+    assert exited.value.code == code
     output = capsys.readouterr()
-    assert output.out == ""
-    assert (
-        "expected one argument" if flag == "--project" else "unrecognized arguments"
-    ) in output.err
-
-
-@pytest.mark.parametrize("inside", [False, True])
-@pytest.mark.parametrize("flag", ["--help", "--version"])
-def test_information_options_need_no_project(inside, flag, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["booley", flag])
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: inside)
-    monkeypatch.setattr(cli, "find_project_root", _unexpected_runtime_work)
-    monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", _unexpected_runtime_work)
-    with pytest.raises(SystemExit) as error:
-        cli.main()
-    assert error.value.code == 0
-    output = capsys.readouterr()
-    assert output.out
-    assert output.err == ""
+    assert bool(output.out) is (code == 0)
+    assert (error in output.err) if error else not output.err
 
 
 @pytest.fixture
@@ -252,82 +264,18 @@ def cli_project(tmp_path, monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
     monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", lambda: False)
-    reset_cache()
     return project
 
 
-@pytest.mark.parametrize("selector", [False, True])
-def test_bare_sandbox_dispatches_chat_with_selected_project(
-    selector, cli_project, tmp_path, monkeypatch
-):
-    argv = ["booley"]
-    if selector:
-        monkeypatch.chdir(tmp_path)
-        argv += ["--project", str(cli_project)]
-    monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: True)
-    calls = []
-    monkeypatch.setitem(
-        cli._EARLY_COMMANDS, "chat", lambda args, root: calls.append((args.command, root)) or 17
-    )
-    assert cli.main() == 17
-    assert calls == [("chat", cli_project)]
-
-
-def test_bare_and_explicit_chat_keep_launch_argv(cli_project, monkeypatch):
-    from booley.harness import chat_cmd
-
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: True)
-    monkeypatch.setattr(chat_cmd, "resolve_checkout_booley_dir", lambda root: root)
-    monkeypatch.setattr(chat_cmd, "load_agent_settings", lambda _root, *, booley_dir: None)
-    monkeypatch.setattr(
-        chat_cmd, "get_agent_settings", type("Config", (), {"default_cli": "claude"})
-    )
-    # The chat launcher resolves the CLI first; CI hosts have no claude on PATH.
-    monkeypatch.setattr(chat_cmd.shutil, "which", lambda provider, **_kw: f"/bin/{provider}")
-    monkeypatch.setattr(chat_cmd, "capture_process_identity", lambda _pid: object())
-    monkeypatch.setattr(chat_cmd, "process_session_key", lambda _identity: "key")
-    monkeypatch.setattr(chat_cmd, "reserve_session_handle", lambda *_args, **_kwargs: "S17")
-    executed = []
-
-    def execute(executable, argv):
-        executed.append((executable, argv))
-        raise SystemExit(0)
-
-    monkeypatch.setattr(chat_cmd.os, "execvp", execute)
-    # Run the launch in-process: the mocked exec must not fork pytest.
-    monkeypatch.setattr(chat_cmd, "run_foreground_child", lambda launch, **_kw: launch())
-    for argv in (["booley"], ["booley", "chat"]):
-        monkeypatch.setattr(sys, "argv", argv)
-        with pytest.raises(SystemExit):
-            cli.main()
-    assert executed == [("claude", ["S17", "-n", "S17"])] * 2
-
-
-@pytest.mark.parametrize("source", [False, True])
-def test_bare_sandbox_preserves_project_guards(source, tmp_path, monkeypatch, capsys):
-    if source:
-        (tmp_path / "pyproject.toml").write_text("[tool.booley]\nsource_checkout = true\n")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("RTL_PROJECT_ROOT", raising=False)
-    monkeypatch.setattr(sys, "argv", ["booley"])
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: True)
-    monkeypatch.setitem(cli._EARLY_COMMANDS, "chat", _unexpected_runtime_work)
-    assert cli.main() == 2
-    assert capsys.readouterr().err
-
-
 @pytest.mark.parametrize(
-    ("command", "inside"),
-    [("goal", True), ("cheat", False), ("cheat", True), ("doctor", False), ("doctor", True)],
+    ("command", "inside"), [("cheat", False), ("cheat", True), ("doctor", False), ("doctor", True)]
 )
 def test_canonical_replacements_dispatch(command, inside, cli_project, monkeypatch):
-    monkeypatch.setattr(
-        sys, "argv", ["booley", command, *(["status"] if command == "goal" else [])]
-    )
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: inside)
+    monkeypatch.setattr(sys, "argv", ["booley", command])
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
     calls = []
+    # Private on purpose: the handler records how the command was routed; the real
+    # Doctor and cheatsheet would test themselves, not this dispatch.
     monkeypatch.setitem(
         cli._EARLY_COMMANDS, command, lambda args, root: calls.append((args.command, root)) or 19
     )
@@ -336,12 +284,11 @@ def test_canonical_replacements_dispatch(command, inside, cli_project, monkeypat
     assert calls == [(command, expected_root)]
 
 
-@pytest.mark.parametrize("command", ["chat", "goal", "dashboard"])
+@pytest.mark.parametrize("command", ["dashboard"])
 def test_explicit_sandbox_commands_still_refuse_host(command, cli_project, monkeypatch, capsys):
-    monkeypatch.setattr(
-        sys, "argv", ["booley", command, *(["status"] if command == "goal" else [])]
-    )
-    monkeypatch.setattr(cli.runtime_context, "inside_session_runtime", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["booley", command])
+    place(monkeypatch, RuntimeLocation.HOST)
+    # Private on purpose: without the refusal the real dashboard would start its server.
     monkeypatch.setitem(cli._EARLY_COMMANDS, command, _unexpected_runtime_work)
     with pytest.raises(SystemExit) as error:
         cli.main()
@@ -358,15 +305,39 @@ def test_session_without_owner_requires_project_root(tmp_path, monkeypatch, caps
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
-    reset_cache()
-    effects = []
-    monkeypatch.setattr(cli, "_host_install_authority_error", lambda *_: None)
-    monkeypatch.setitem(cli._EARLY_COMMANDS, "session", lambda *_: effects.append("dispatch") or 0)
     monkeypatch.setattr(sys, "argv", ["booley", "session", "status"])
     result = cli.main()
     text = capsys.readouterr().err
     assert "run from the Project Root" in text, (
         "unresolvable session must direct the user to the Project Root"
     )
-    assert result == 2 and not effects
+    assert result == 2
     assert "booley init" not in text and "Traceback" not in text
+
+
+@pytest.mark.parametrize("command", ["doctor", "targets"])
+@pytest.mark.parametrize(
+    "placement", ["outside", "outside-unprojected-main", "outside-unreadable-main", "under-root"]
+)
+def test_linked_worktree_names_its_project_root(placement, command, tmp_path, monkeypatch, capsys):
+    place(monkeypatch, RuntimeLocation.HOST)
+    root, _ = _linked_project(tmp_path, monkeypatch, external=placement.startswith("outside"))
+    main = root.resolve()
+    hint = f"ERROR: this is a linked worktree of {main}; run from the Project Root {main}.\n"
+    expected = {"outside": (2, hint), "under-root": (0, "")}.get(placement, (2, _NO_PROJECT))
+    if placement == "outside-unprojected-main":
+        (root / ".booley").rmdir()
+    elif placement == "outside-unreadable-main":
+        # Before Python 3.14, an unreadable main checkout raises here probing `.booley`.
+        exists, marker = Path.exists, main / ".booley"
+
+        def denied(path, **kwargs):
+            if path == marker:
+                raise PermissionError(13, "Permission denied", str(path))
+            return exists(path, **kwargs)
+
+        monkeypatch.setattr(Path, "exists", denied)
+    monkeypatch.setattr(sys, "argv", ["booley", command])
+    # Private on purpose: the real commands need a full Project; only the precondition is tested.
+    monkeypatch.setitem(cli._EARLY_COMMANDS, command, lambda _args, _root: 0)
+    assert (cli.main(), capsys.readouterr().err) == expected

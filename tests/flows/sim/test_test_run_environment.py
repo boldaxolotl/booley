@@ -11,18 +11,22 @@ import pytest
 from booley.flows import artifacts as flow_artifacts
 from booley.flows.sim.execution import SimulationOptions
 from booley.flows.sim.execution.artifacts import artifact_path_component
+
+# Private seam: the adapter identity is built inside a real build; run-time inputs are compared on it.
 from booley.flows.sim.execution.engine import (
     _adapter_identity,
     prepare_simulation_work,
     simulation_target_environment,
     target_test_plan,
 )
+
+# Private seam: the hook environment is visible only inside a real pre-run shell.
 from booley.flows.sim.execution.pre_sim import (
     TEST_RUN_VARIABLES,
     _pre_sim_environment,
     test_run_environment,
 )
-from booley.flows.sim.flow import resolve_sim_campaign_work_units
+from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.flows.test_runs import build_test_run
 from booley.targets.catalog import TargetCatalog
 from tests.flows.sim.test_execution_engine import _handle, _prepared
@@ -62,6 +66,7 @@ class TestPreSimVariables:
         assert test_run_environment(()) == {}
 
     def _environment(self, tmp_path: Path, monkeypatch, names, runs):
+        # inside a real build.
         for name in TEST_RUN_VARIABLES:
             monkeypatch.setenv(name, "stale")
         return _pre_sim_environment(
@@ -108,9 +113,14 @@ class TestEvidencePaths:
         assert artifact_path_component(name) == name
         assert flow_artifacts.path_component(name) == name
 
-    @pytest.mark.parametrize("name", ["<default>@1", "a/b@1", "..", "+lead", "@lead", "a b"])
+    @pytest.mark.parametrize(
+        "name", ["<default>@1", "a/b@1", "..", "+lead", "@lead", "a b", "../../outside/reports"]
+    )
     def test_other_names_are_still_hashed(self, name: str):
-        assert artifact_path_component(name).startswith("~sha256-")
+        encoded = artifact_path_component(name)
+        assert encoded.startswith("~sha256-")
+        assert "/" not in encoded
+        assert encoded != artifact_path_component(name + "x")
 
     def test_published_evidence_lands_in_the_run_directory(self, tmp_path: Path):
         relative = flow_artifacts.publish_bytes(
@@ -121,6 +131,7 @@ class TestEvidencePaths:
 
 
 def _work(root: Path, run):
+    # a real build.
     handle = _handle(root, eda_tool="verilator")
     prepared = dataclasses.replace(_prepared(handle, cocotb=False), eda_tool="verilator")
     identity = _adapter_identity(handle, prepared, ("stress",), "verilator")
@@ -161,71 +172,10 @@ class TestRunTimeInputsAreNotBuildInputs:
         assert works["stress+fault@7"].environment == (("FAULT_MODE", "1"),)
         assert works["stress+soak@1"].artifact_group == "stress+soak@1"
 
-    def test_two_variants_and_two_seeds_have_one_real_reuse_key(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ):
-        """The Simulator Bundle key itself is compared, not only the build description.
-
-        The key is the real ``SimulationBuildSession.reusable_key`` of the
-        ordinary Icarus recipe (only the installed-tool probes are pinned).
-        It is the same for the default Test Run, another Test Variant, a
-        Test Variant with its own environment and other seeds, and it does
-        change with the Target's own environment, so equality is not vacuous.
-        """
-        from booley.flows.sim import build_session
-        from booley.flows.sim.build_session import SimulationBuildSession
-
-        root = _project(
-            tmp_path,
-            '[sim]\ntests = ["stress"]\nselect = "+test={name}"\nseed = "+seed={seed}"\n'
-            + _VARIANTS,
-        )
-        core = root / "demo.core"
-        core.write_text("CAPI=2:\nname: acme:lib:demo:1\n", encoding="utf-8")
-        monkeypatch.setattr(build_session, "_eligible_core_file", lambda *_args: core)
-        monkeypatch.setattr(build_session, "_icarus_tool_identity", lambda: {"iverilog": "12"})
-        monkeypatch.setattr(build_session, "_python_recipe_identity", lambda: {"recipe": "1"})
-        handle = _handle(root, eda_tool="icarus")
-        plan = target_test_plan(handle, "icarus", {})
-        runs = (
-            None,
-            plan.run("stress", "soak"),
-            plan.run("stress", "fault", 7),
-            plan.run("stress", seed=9),
-        )
-        inputs = {"rtl/demo.sv": "sha256:" + "1" * 64}
-        keys: dict[str, str | None] = {}
-        with SimulationBuildSession(handle) as session:
-            for run in runs:
-                prepared = _prepared(handle, cocotb=False)
-                identity = _adapter_identity(handle, prepared, ("stress",), "icarus")
-                work = prepare_simulation_work(
-                    handle,
-                    prepared,
-                    identity,
-                    SimulationOptions(),
-                    trace=False,
-                    trace_mode="vcd_fifo",
-                    test_runs=None if run is None else (run,),
-                )
-                keys[work.test_runs[0].name] = session.reusable_key(prepared, inputs, hooks=False)
-            flavored = dataclasses.replace(
-                _prepared(handle, cocotb=False), environment={"FLAVOR": "wide"}
-            )
-            other = session.reusable_key(flavored, inputs, hooks=False)
-
-        assert list(keys) == [
-            "stress+short@1",
-            "stress+soak@1",
-            "stress+fault@7",
-            "stress+short@9",
-        ]
-        (key,) = set(keys.values())
-        assert key is not None and len(key) == 64
-        assert other is not None and other != key
-
     def test_the_build_is_prepared_before_any_test_run_is_known(self, tmp_path: Path):
         """``prepare_simulation_build`` gets the Target's environment, never a Variant's."""
+        # Private seam: Cocotb identity, the build session key and the prepared build exist only
+        # inside a real build.
         from booley.flows.sim.execution import SimulationExecution, engine
 
         root = _project(
@@ -259,8 +209,10 @@ class TestWatchdogSizing:
         ],
     )
     def test_hdl_target_counts_one_process_per_test_run(self, project, selectors, units):
-        with patch("booley.flows.sim.flow._target_is_cocotb", return_value=False):
-            assert resolve_sim_campaign_work_units(project, "sim", selectors) == units
+        # Private seam: Cocotb identity, the build session key and the prepared build exist only
+        # inside a real build.
+        with patch("booley.flows.sim.watchdog_sizing._target_is_cocotb", return_value=False):
+            assert resolve_simulation_record_work_units(project, "sim", selectors) == units
 
     @pytest.fixture
     def cocotb_project(self, tmp_path: Path) -> Path:
@@ -290,34 +242,68 @@ class TestWatchdogSizing:
     def test_cocotb_target_counts_its_resolved_batches(
         self, cocotb_project, selectors, seed, units
     ):
-        with patch("booley.flows.sim.flow._target_is_cocotb", return_value=True):
-            counted = resolve_sim_campaign_work_units(cocotb_project, "sim", selectors, seed=seed)
+        # Private seam: Cocotb identity, the build session key and the prepared build exist only
+        # inside a real build.
+        with patch("booley.flows.sim.watchdog_sizing._target_is_cocotb", return_value=True):
+            counted = resolve_simulation_record_work_units(
+                cocotb_project, "sim", selectors, seed=seed
+            )
         assert counted == units
 
     def test_cocotb_default_suite_whose_default_variants_differ_in_env_needs_several(
         self, tmp_path: Path
     ):
         """No selector at all: the default suite already splits by environment."""
+        # Private seam: Cocotb identity, the build session key and the prepared build exist only
+        # inside a real build.
         project = _project(
             tmp_path,
             '[sim]\ntests = ["a", "b", "c"]\n'
             '[sim.variants.a]\ndefault = "x"\nx = { env = { MODE = "A" } }\n'
             '[sim.variants.b]\ndefault = "y"\ny = { env = { MODE = "B" } }\n',
         )
-        with patch("booley.flows.sim.flow._target_is_cocotb", return_value=True):
-            assert resolve_sim_campaign_work_units(project, "sim") == 3
-            assert resolve_sim_campaign_work_units(project, "sim", ["a", "b"]) == 2
-            assert resolve_sim_campaign_work_units(project, "sim", ["c"]) == 1
+        with patch("booley.flows.sim.watchdog_sizing._target_is_cocotb", return_value=True):
+            assert resolve_simulation_record_work_units(project, "sim") == 3
+            assert resolve_simulation_record_work_units(project, "sim", ["a", "b"]) == 2
+            assert resolve_simulation_record_work_units(project, "sim", ["c"]) == 1
+
+    def test_cocotb_default_suite_whose_default_variants_differ_in_args_needs_several(
+        self, tmp_path: Path
+    ):
+        """Plusarg-bearing Cocotb+Verilator default Variants split batches by arguments."""
+        project = _project(
+            tmp_path,
+            '[sim]\ntests = ["a", "b", "c"]\n'
+            '[sim.variants.a]\ndefault = "r1"\nr1 = ["+verilator+rand+reset+1"]\n'
+            '[sim.variants.b]\ndefault = "r2"\nr2 = ["+verilator+rand+reset+2"]\n'
+            '[sim.variants.c]\ndefault = "r1"\nr1 = ["+verilator+rand+reset+1"]\n',
+        )
+        (project / "sim.core").write_text(
+            "CAPI=2:\nname: ::sim:0\ntargets:\n  sim:\n    flow: sim\n"
+            "    flow_options: {tool: verilator, cocotb_module: test_dut}\n"
+            "    toplevel: tb\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert resolve_simulation_record_work_units(project, "sim") == 2
+        assert resolve_simulation_record_work_units(project, "sim", ["a", "c"]) == 1
+        assert resolve_simulation_record_work_units(project, "sim", ["a", "b"]) == 2
 
     @pytest.mark.parametrize(("seed", "units"), [("random", 2), (9, 2), ("bogus", 2), (0, 2)])
     def test_hdl_target_counts_do_not_depend_on_the_seed(self, project, seed, units):
-        with patch("booley.flows.sim.flow._target_is_cocotb", return_value=False):
-            assert resolve_sim_campaign_work_units(project, "sim", seed=seed) == units
+        # Private seam: Cocotb identity, the build session key and the prepared build exist only
+        # inside a real build.
+        with patch("booley.flows.sim.watchdog_sizing._target_is_cocotb", return_value=False):
+            assert resolve_simulation_record_work_units(project, "sim", seed=seed) == units
 
     def test_a_request_the_flow_refuses_is_counted_from_the_registry(self, cocotb_project):
-        with patch("booley.flows.sim.flow._target_is_cocotb", return_value=True):
-            assert resolve_sim_campaign_work_units(cocotb_project, "sim", ["nope+x@x3"]) == 1
-            assert resolve_sim_campaign_work_units(cocotb_project, "sim", ["stress+nope"]) == 1
+        # Private seam: Cocotb identity, the build session key and the prepared build exist only
+        # inside a real build.
+        with patch("booley.flows.sim.watchdog_sizing._target_is_cocotb", return_value=True):
+            assert resolve_simulation_record_work_units(cocotb_project, "sim", ["nope+x@x3"]) == 1
+            assert (
+                resolve_simulation_record_work_units(cocotb_project, "sim", ["stress+nope"]) == 1
+            )
 
 
 def test_target_environment_is_never_another_cores_env(tmp_path):

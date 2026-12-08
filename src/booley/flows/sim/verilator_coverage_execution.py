@@ -2,90 +2,78 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import os
+import posixpath
 import re
 import shlex
-import shutil
 import stat
-from collections.abc import Callable, Mapping
+import uuid
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import cast
+from typing import Any, cast
 
 from fusesoc.vlnv import Vlnv
 
-from booley.core.build_paths import work_root_for
-from booley.flows.base import DEFAULT_TIMEOUT_S
-from booley.flows.eda_failures import new_attempt_token
+from booley.core.directories import make_directories
+from booley.flows import source_paths
+from booley.flows.base import DEFAULT_TIMEOUT_S, SubprocessResult
+from booley.flows.job_estimates import sim_resource_flags
 from booley.flows.job_resources import resolved_source_bytes
-from booley.flows.sim import trace_overlay
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
-from booley.flows.sim.adapter_transport import AdapterResult, AdapterTransportIdentity
-from booley.flows.sim.build import (
-    PreparedSimulationBuild,
-    SimulationBuildPreparationError,
-    build_failure_report,
-    classify_build_outcome,
-    prepare_simulation_build,
-    simulation_build_script,
-)
+from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
 from booley.flows.sim.build_session import (
-    SimulationBuildSession,
     SimulationBuildSlotError,
     project_compile_surface,
     resolve_target_compile_surface,
     snapshot_build_inputs,
     verify_existing_build_inputs,
 )
-from booley.flows.sim.config import (
-    DEFAULT_SIM_BUILD_TIMEOUT_MS,
-    resolve_pre_sim_build_access,
-    resolve_pre_sim_commands,
-)
-from booley.flows.sim.coverage_campaign import CoverageFinding
-from booley.flows.sim.coverage_overlay import (
-    CoverageOverlay,
-    coverage_overlay_vlnv,
-    write_coverage_overlay,
-)
-from booley.flows.sim.execution.attempt import (
-    AdapterAttemptOutcome,
-    AdapterAttemptRequest,
-    ProcessInvoker,
-    execute_adapter_attempt,
-)
-from booley.flows.sim.execution.composition import prepare_adapter_invocation
+from booley.flows.sim.config import resolve_pre_sim_build_access, resolve_pre_sim_commands
+from booley.flows.sim.coverage_record import CoverageFinding
+from booley.flows.sim.custom_metrics import CustomSimMetricsError
+from booley.flows.sim.execution.attempt import ProcessInvoker
 from booley.flows.sim.execution.contract import (
+    CoverageBuildVariant,
+    CoverageRunStep,
     PreSimEvidence,
     SimulationOptions,
+    SimulationTargetOutcome,
     pre_sim_failure_message,
 )
 from booley.flows.sim.execution.engine import (
-    history_test_names,
-    launch_environment,
-    prepare_simulation_work,
-    simulation_adapter_kind,
+    BUILD_LEASE_ENDED,
+    PreparedOrdinaryGroup,
+    SimulationExecution,
+    private_run_directory,
     simulation_target_environment,
     target_test_plan,
 )
-from booley.flows.sim.execution.freshness import ArtifactStamp, snapshot_artifact
-from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
-from booley.flows.sim.live_progress import observe_stage, prepare_attempt_log
+from booley.flows.sim.execution.freshness import (
+    ArtifactStamp,
+    ArtifactValidationError,
+    snapshot_artifact,
+)
+from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
+from booley.flows.sim.live_progress import observe_stage
+from booley.flows.target_test_plan_loading import simulation_adapter_kind
 from booley.flows.terminal_progress import announce_unit
 from booley.flows.test_runs import TestRun
 from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
+    canonical_project_path,
     core_target_coverage_errors,
     coverage_target_metadata_errors,
-    mirrored_export_name,
-    native_cores_ignored,
 )
+from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 
-from .coverage_campaign import SimulationVerdict
+from .coverage_record import SimulationVerdict
 from .verilator_coverage import (
     PINNED_VERILATOR,
     CoverageCollectionRequest,
@@ -106,7 +94,10 @@ from .verilator_coverage import (
 
 _PROVENANCE_PATH = Path("/usr/local/share/verilator/BOOLEY-SOURCE.txt")
 _VERSION_RE = re.compile(r"\bVerilator (?P<version>[0-9]+\.[0-9]+)\b")
-_ADAPTER_CLEANUP_MARGIN_S = 90
+
+
+class _PreSimStateChangedError(SimulationBuildSlotError):
+    """A Pre-Sim firing changed protected coverage state."""
 
 
 @dataclass(frozen=True)
@@ -121,6 +112,18 @@ class _PreSimSnapshot:
     hook: ArtifactStamp | None
 
 
+@contextmanager
+def _coverage_run_directory(
+    handle: TargetHandle, attempt_run_cwd: Path | None, work: PreparedSimulationWork
+) -> Iterator[Path]:
+    """Yield the directory a coverage attempt runs in, claiming a Run View when direct."""
+    if attempt_run_cwd is not None:
+        yield attempt_run_cwd
+        return
+    with private_run_directory(handle, work, uuid.uuid4().hex[:12]) as run_cwd:
+        yield run_cwd
+
+
 class VerilatorCoverageExecution:
     """Bind the collector port to Booley's ordinary build and run adapters."""
 
@@ -130,33 +133,57 @@ class VerilatorCoverageExecution:
         *,
         invoke: ProcessInvoker,
         options: SimulationOptions,
-        provenance_path: Path = _PROVENANCE_PATH,
+        provenance_path: Path | None = None,
         pre_sim_commands: tuple[str, ...] | None = None,
         pre_sim_build_access: str | None = None,
     ) -> None:
         self._handle = handle
         self._invoke = invoke
         self._options = options
-        self._provenance_path = provenance_path
+        self._provenance_path = provenance_path or _PROVENANCE_PATH
         self._pre_sim_commands = pre_sim_commands
         self._pre_sim_build_access = pre_sim_build_access
         self._prepared: PreparedSimulationBuild | None = None
+        self._group: PreparedOrdinaryGroup | None = None
         self._artifact_paths: tuple[Path, ...] = ()
-        self._build_variant: str | None = None
-        self._trace_mode = "vcd_fifo"
         self._attempt_run_cwd: Path | None = None
-        self._snapshot_bound = False
+        self._bundle_bound = False
+        self._evidence_root: Path | None = None
+        self._verify_bundle: Callable[[], None] | None = None
         # Size of the resolved Target's files, labelled on every later command.
         self._source_bytes: int | None = None
+        # Set by ``retaining_build_lease``; ``build`` then enters its group here.
+        self._retained_lease: ExitStack | None = None
+        # Whether the successful build's slot lease is still held for an unbound run.
+        self._lease_held = False
+
+    @contextmanager
+    def retaining_build_lease(self) -> Iterator[None]:
+        """Keep each build's slot lease until the context ends, then prune the slot.
+
+        The caller copies the built image inside the context. A run that is
+        not bound to a Simulator Bundle must also happen inside it: without
+        it the slot lease ends when ``build`` returns, and ``run`` refuses.
+        """
+        with ExitStack() as stack:
+            self._retained_lease = stack
+            try:
+                yield
+            finally:
+                self._retained_lease = None
+                self._lease_held = False
 
     def build(self, request: SimulationBuildRequest) -> SimulationBuildResult:
         """Prepare and compile the collector-selected isolated build variant."""
         observe_stage(self._handle.selector, "preparing")
         self._prepared = None
+        self._group = None
         self._artifact_paths = ()
-        self._build_variant = None
+        self._lease_held = False
         self._attempt_run_cwd = None
-        self._snapshot_bound = False
+        self._bundle_bound = False
+        self._evidence_root = None
+        self._verify_bundle = None
         self._source_bytes = None
         commands = self._commands()
         if commands and self._build_access() == "legacy-per-test":
@@ -171,284 +198,138 @@ class VerilatorCoverageExecution:
         if identity is None:
             return SimulationBuildResult(False, version_output, infrastructure_error=True)
         try:
-            compile_surface = resolve_target_compile_surface(self._handle)
-            sources_before = project_compile_surface(compile_surface)
-            with SimulationBuildSession(self._handle, request.variant.name) as session:
-                candidate = session.new_generation()
-                prepared = self._prepare_build(request, build_root=candidate)
-                if isinstance(prepared, str):
-                    return SimulationBuildResult(False, prepared)
-                self._source_bytes = resolved_source_bytes(prepared.resolved)
-                if project_compile_surface(compile_surface) != sources_before:
-                    raise SimulationBuildSlotError(
-                        "Project compile inputs changed during coverage preparation"
-                    )
-                inputs = session.capture_inputs(prepared)
-                prepared, result = self._reuse_or_build(session, prepared, inputs, identity)
-                if result.success:
-                    self._build_variant = request.variant.name
-                return result
-        except SimulationBuildSlotError as exc:
-            self._prepared = None
+            with ExitStack() as local:
+                retained = self._retained_lease
+                stack = retained if retained is not None else local
+                return self._build_group(stack, request, identity)
+        except (SimulationBuildPreparationError, FuseSocError) as exc:
+            return SimulationBuildResult(False, str(exc))
+        except (SimulationBuildSlotError, CustomSimMetricsError) as exc:
             return SimulationBuildResult(False, str(exc), infrastructure_error=True)
 
-    def _reuse_or_build(
+    def _build_group(
         self,
-        session: SimulationBuildSession,
-        candidate: PreparedSimulationBuild,
-        inputs: Mapping[str, str],
-        identity: VerilatorCollectorIdentity,
-    ) -> tuple[PreparedSimulationBuild, SimulationBuildResult]:
-        """Launch a verified retained image when one matches, else compile fresh."""
-        key = session.reusable_key(candidate, inputs, hooks=False)
-        retained = session.try_reuse(candidate, key)
-        if retained is None:
-            result = self._execute_build(candidate, identity)
-            if result.success:
-                self._artifact_paths = session.authorize_fresh_image(candidate, inputs, key)
-            return candidate, result
-        session.discard_candidate(candidate.work_root)
-        self._prepared = retained
-        self._artifact_paths = session.retained_artifacts(retained)
-        announce_unit("coverage: verified build reuse", target=self._handle.selector)
-        reason = f"verified Simulation build reuse ({session.cache_decision})"
-        return retained, SimulationBuildResult(True, reason, identity)
-
-    def _prepare_build(
-        self, request: SimulationBuildRequest, *, build_root: Path | None = None
-    ) -> PreparedSimulationBuild | str:
-        announce_unit("coverage: configure", target=self._handle.selector)
-        variant = request.variant.name
-        if build_root is None:
-            build_root = work_root_for(
-                self._handle.project_root, "sim", self._handle.selector, variant=variant
-            )
-            try:
-                shutil.rmtree(build_root)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                return f"could not reset coverage build root: {exc}"
-
-        overlay: CoverageOverlay | None = None
-        try:
-            overlay = write_coverage_overlay(
-                self._handle,
-                instrumentation=request.instrumentation,
-                trace=request.variant.trace,
-            )
-            prepared = prepare_simulation_build(
-                self._handle,
-                variant=variant,
-                build_root=build_root,
-                resolution_vlnv=overlay.vlnv,
-                environment=simulation_target_environment(self._handle),
-            )
-            if prepared.resolved.cocotb_module and request.variant.trace:
-                trace_overlay.validate_cocotb_trace_mode(
-                    self._handle.selector,
-                    overlay.trace_mode,
-                )
-            self._trace_mode = overlay.trace_mode.value
-        except (SimulationBuildPreparationError, FuseSocError) as exc:
-            return str(exc)
-        finally:
-            if overlay is not None:
-                overlay.cleanup()
-        return prepared
-
-    def _execute_build(
-        self,
-        prepared: PreparedSimulationBuild,
-        identity: VerilatorCollectorIdentity,
+        stack: ExitStack,
+        request: SimulationBuildRequest,
+        collector: VerilatorCollectorIdentity,
     ) -> SimulationBuildResult:
-        token = new_attempt_token()
-        script = simulation_build_script(prepared, token)
-        script = _in_directory_script(self._handle.project_root, script)
-        timeout_ms = self._options.build_timeout_ms or DEFAULT_SIM_BUILD_TIMEOUT_MS
-        timeout_s = max(1, timeout_ms // 1000)
-        observe_stage(
-            self._handle.selector,
-            "building",
-            evidence_root=prepared.build_root,
-            attempt_token=token,
-            log=prepare_attempt_log(
-                prepared.build_root, self._handle.selector, token, self._handle.project_root
-            ),
-            source_bytes=self._source_bytes,
+        """Build the coverage variant as an ordinary group held open on *stack*."""
+        execution = SimulationExecution(
+            invoke=self._launch_invoke, options=replace(self._options, trace=request.variant.trace)
         )
-        announce_unit("coverage: build/elaboration", target=self._handle.selector)
-        process = self._invoke(["sh", "-c", script], timeout=timeout_s)
-        outcome = classify_build_outcome(process, token, timeout_s=timeout_s)
-        if outcome.failure_kind == "infrastructure":
+        variant = CoverageBuildVariant(request.variant.name, request.instrumentation)
+        group = stack.enter_context(execution.ordinary_group(self._handle, (), coverage=variant))
+        build = group.compile()
+        if not build.passed:
+            return _failed_build_result(group.finish_build_failure(), collector)
+        if not group.artifact_paths:
+            # A killed or nonzero compiler process authorizes no image: the plain run's refusal.
             return SimulationBuildResult(
                 False,
-                build_failure_report(outcome),
-                identity,
+                "successful build has no authenticated image",
+                collector,
                 infrastructure_error=True,
-                reason=outcome.reason,
             )
-        if not outcome.passed:
-            return SimulationBuildResult(False, outcome.output or outcome.reason, identity)
+        prepared = group.prepared
         self._prepared = prepared
-        return SimulationBuildResult(True, outcome.output, identity)
+        self._artifact_paths = group.artifact_paths
+        self._group = group
+        self._source_bytes = resolved_source_bytes(prepared.resolved)
+        self._lease_held = self._retained_lease is not None
+        return SimulationBuildResult(True, build.output or build.reason, collector)
 
     def run(self, request: SimulationRunRequest) -> SimulationRunResult:
-        """Run one selected test in one process through the authenticated adapter."""
-        prepared = self._prepared
-        variant = self._build_variant
-        if prepared is None or variant is None:
-            return SimulationRunResult("inconclusive", "coverage build was not completed")
-        if request.target.identity != self._handle.identity:
-            return SimulationRunResult("inconclusive", "coverage Target identity mismatch")
+        """Run one selected test in one process through the ordinary launch path."""
+        assert self._group is not None, "a coverage run follows a successful build"
         try:
-            if self._snapshot_bound:
-                return self._run_prepared(request, prepared)
-            with SimulationBuildSession(self._handle, variant):
-                return self._run_prepared(request, prepared)
+            return self._run_prepared(request, self._group)
         except SimulationBuildSlotError as exc:
-            return SimulationRunResult(
-                "inconclusive",
-                f"coverage build slot unavailable: {exc}",
-                infrastructure_error=True,
-            )
+            return _launch_failure(exc)
 
     def set_pre_sim_evidence_sink(self, sink: Callable[[PreSimEvidence], None]) -> None:
         """Install an attempt-owned publisher before any coverage run starts."""
         self._pre_sim_evidence_sink = sink
 
     def _run_prepared(
-        self,
-        request: SimulationRunRequest,
-        prepared: PreparedSimulationBuild,
+        self, request: SimulationRunRequest, built: PreparedOrdinaryGroup
     ) -> SimulationRunResult:
-        _prepare_artifact_directories(request)
-        token = new_attempt_token()
-        adapter = "cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool
-        test_names = (request.test.name,)
-        transport = AdapterTransportIdentity(
-            adapter=adapter,
-            attempt_token=token,
-            target_identity=self._handle.identity,
-            selected_tests=test_names,
-            result_path=prepared.build_root / f".booley-coverage-adapter-{token}.json",
+        if not (self._bundle_bound or self._lease_held):
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
+        prepared = self._prepared
+        assert prepared is not None, "a built group has a prepared image"
+        runs = None if request.test.run is None else (request.test.run,)
+        group = built.for_work_item(
+            (request.test.name,),
+            runs,
+            coverage=CoverageRunStep(request.argv_suffix, request.environment),
         )
-        work = self._prepare_work(request, prepared, transport)
-        before = _snapshot_pre_sim_state(self._handle, prepared, request, self._artifact_paths)
-        pre_sim = self._run_pre_sim(prepared, test_names, work.run_cwd, work.test_runs)
-        sink = getattr(self, "_pre_sim_evidence_sink", None)
-        if pre_sim is not None and sink is not None:
-            sink(pre_sim)
-        try:
-            _verify_pre_sim_state(prepared, request, self._artifact_paths, before)
-        except SimulationBuildSlotError as exc:
-            return SimulationRunResult(
-                "inconclusive",
-                f"coverage image verification failed: {exc}",
-                pre_sim,
-                infrastructure_error=True,
-            )
-        if pre_sim is not None and pre_sim.status != "passed":
-            return SimulationRunResult(
-                "elab_error",
-                pre_sim_failure_message(pre_sim.status, pre_sim.detail),
-                pre_sim,
-                infrastructure_error=pre_sim.status == "spawn_error",
-            )
-        return self._execute_run(request, prepared, transport, work, pre_sim)
+        _prepare_artifact_directories(request)
+        evidence_root = self._evidence_root or prepared.build_root
+        with _coverage_run_directory(self._handle, self._attempt_run_cwd, group.work) as run_cwd:
+            work = replace(group.work, run_cwd=str(run_cwd))
+            fired: list[PreSimEvidence] = []
+            try:
+                pre_sim = self._fire_pre_sim(request, prepared, work, evidence_root, fired)
+            except _PreSimStateChangedError as exc:
+                return SimulationRunResult(
+                    "inconclusive",
+                    f"coverage image verification failed: {exc}",
+                    fired[0] if fired else None,
+                    infrastructure_error=True,
+                )
+            if pre_sim is not None and pre_sim.status != "passed":
+                return SimulationRunResult(
+                    "elab_error",
+                    pre_sim_failure_message(pre_sim.status, pre_sim.detail),
+                    pre_sim,
+                    infrastructure_error=pre_sim.status == "spawn_error",
+                )
+            if self._verify_bundle is not None:
+                # Pre-Sim Commands and the run before this one could change the bundle.
+                self._verify_bundle()
+            result = _launch_run(group, prepared.build_root, evidence_root, run_cwd)
+            return replace(result, pre_sim=pre_sim)
 
-    def _prepare_work(
+    def _fire_pre_sim(
         self,
         request: SimulationRunRequest,
         prepared: PreparedSimulationBuild,
-        transport: AdapterTransportIdentity,
-    ) -> PreparedSimulationWork:
-        work = prepare_simulation_work(
-            self._handle,
-            prepared,
-            transport,
-            self._options,
-            trace=request.trace,
-            trace_mode=self._trace_mode,
-            plusargs_suffix=request.argv_suffix,
-            # The run's Test Variant arguments, environment and seed are
-            # rendered by the launch path every Simulation shares.
-            test_runs=None if request.test.run is None else (request.test.run,),
-        )
-        return replace(work, run_cwd=str(self._attempt_run_cwd)) if self._attempt_run_cwd else work
-
-    def _run_pre_sim(
-        self,
-        prepared: PreparedSimulationBuild,
-        test_names: tuple[str, ...],
-        run_cwd: str,
-        test_runs: tuple[TestRun, ...] = (),
+        work: PreparedSimulationWork,
+        evidence_root: Path,
+        fired: list[PreSimEvidence],
     ) -> PreSimEvidence | None:
-        return run_pre_sim_commands(
+        """Fire once for this Test Run under the coverage guard, keeping any evidence."""
+        fire = functools.partial(
+            run_pre_sim_commands,
             self._handle,
-            test_names=test_names,
-            build_root=prepared.build_root,
+            test_names=(request.test.name,),
+            test_runs=work.test_runs,
+            build_root=evidence_root,
             eda_tool=prepared.eda_tool,
             timeout_s=DEFAULT_TIMEOUT_S,
             simulator_environment=simulation_target_environment(self._handle),
             commands=self._commands(),
-            run_cwd=run_cwd,
+            run_cwd=Path(work.run_cwd),
             working_directory=self._handle.project_root,
-            expose_build_root=False,
-            test_runs=test_runs,
+            resource_flags=sim_resource_flags(coverage=True, trace=work.trace),
+        )
+        return run_immutable_pre_sim(
+            fire,
+            publish=functools.partial(self._publish_pre_sim, fired),
+            guard=functools.partial(
+                _coverage_pre_sim_guard, self._handle, prepared, request, self._artifact_paths
+            ),
         )
 
-    def _execute_run(
-        self,
-        request: SimulationRunRequest,
-        prepared: PreparedSimulationBuild,
-        transport: AdapterTransportIdentity,
-        work: PreparedSimulationWork,
-        pre_sim: PreSimEvidence | None,
-    ) -> SimulationRunResult:
-        invocation = prepare_adapter_invocation(work)
-        environment = {
-            **launch_environment(simulation_target_environment(self._handle), work.environment),
-            **request.environment,
-        }
-        script = _environment_script(environment, invocation)
-        script = _in_directory_script(self._handle.project_root, script)
-        observe_stage(
-            self._handle.selector,
-            "executing",
-            evidence_root=prepared.build_root,
-            attempt_token=transport.attempt_token,
-            log=prepare_attempt_log(
-                prepared.build_root,
-                self._handle.selector,
-                transport.attempt_token,
-                self._handle.project_root,
-            ),
-            tests=(request.test.name,),
-            history_tests=history_test_names(self._handle, prepared, work.test_runs),
-            source_bytes=self._source_bytes,
-        )
-        try:
-            executed = execute_adapter_attempt(
-                self._invoke,
-                AdapterAttemptRequest(
-                    ("sh", "-c", script),
-                    work.timeout_s
-                    + (work.trace_convert_timeout_s if work.trace else 0)
-                    + _ADAPTER_CLEANUP_MARGIN_S,
-                    transport,
-                    prepared.build_root,
-                ),
-            )
-        finally:
-            observe_stage(
-                self._handle.selector,
-                "postprocessing",
-                evidence_root=prepared.build_root,
-                attempt_token=transport.attempt_token,
-                source_bytes=self._source_bytes,
-            )
-        return replace(_simulation_run_result(executed, request.test.name), pre_sim=pre_sim)
+    def _publish_pre_sim(self, fired: list[PreSimEvidence], evidence: PreSimEvidence) -> None:
+        fired.append(evidence)
+        sink = getattr(self, "_pre_sim_evidence_sink", None)
+        if sink is not None:
+            sink(evidence)
+
+    def _launch_invoke(self, command: list[str], **kwargs: Any) -> SubprocessResult:
+        """The current invoker, in the Project root unless the caller names a directory."""
+        return self._invoke(command, **{"cwd": self._handle.project_root, **kwargs})
 
     def _commands(self) -> tuple[str, ...]:
         if self._pre_sim_commands is not None:
@@ -464,7 +345,7 @@ class VerilatorCoverageExecution:
         """Run one collector utility in its requested artifact directory."""
         observe_stage(self._handle.selector, "postprocessing", source_bytes=self._source_bytes)
         announce_unit(f"coverage: {request.argv[0]}", target=self._handle.selector)
-        request.output_path.parent.mkdir(parents=True, exist_ok=True)
+        make_directories(request.output_path.parent)
         script = f"cd {shlex.quote(str(request.cwd))}\nexec {shlex.join(request.argv)}"
         result = self._invoke(["sh", "-c", script], timeout=DEFAULT_TIMEOUT_S)
         return SimulationCommandResult(result.returncode, result.stdout, result.stderr)
@@ -478,33 +359,40 @@ class VerilatorCoverageExecution:
             raise SimulationBuildSlotError("coverage simulator image has no artifacts")
         return prepared.build_root, self._artifact_paths
 
-    def bind_authenticated_attempt(self, snapshot_root: Path, run_cwd: Path) -> None:
-        """Execute only from the campaign-owned snapshot and claimed run directory."""
+    def bind_authenticated_attempt(
+        self,
+        bundle_root: Path,
+        evidence_root: Path,
+        run_cwd: Path,
+        verify_bundle: Callable[[], None],
+    ) -> None:
+        """Execute from the record's bundle, writing only to *evidence_root*.
+
+        *verify_bundle* runs before every launch, after the run's Pre-Sim Commands.
+        """
         prepared = self._prepared
         if prepared is None:
             raise SimulationBuildSlotError("coverage simulator image is not authorized")
         try:
             rebound_paths = tuple(
-                snapshot_root / path.relative_to(prepared.build_root)
+                bundle_root / path.relative_to(prepared.build_root)
                 for path in self._artifact_paths
             )
         except ValueError as exc:
             raise SimulationBuildSlotError("coverage image escapes its authorized root") from exc
-        self._prepared = replace(
-            prepared,
-            work_root=snapshot_root,
-            build_root=snapshot_root,
-        )
+        self._prepared = replace(prepared, work_root=bundle_root, build_root=bundle_root)
         self._artifact_paths = rebound_paths
         self._attempt_run_cwd = run_cwd
-        self._snapshot_bound = True
+        self._evidence_root = evidence_root
+        self._verify_bundle = verify_bundle
+        self._bundle_bound = True
 
     def _collector_identity(self) -> tuple[VerilatorCollectorIdentity | None, str]:
         version = self._invoke(["verilator", "--version"], timeout=30)
         output = version.stdout + ("\n" + version.stderr if version.stderr else "")
         match = _VERSION_RE.search(output)
         expected = f"{PINNED_VERILATOR.tag} @ {PINNED_VERILATOR.commit}"
-        guidance = "rebuild the Sandbox image (booley session refresh)"
+        guidance = f"recreate the Sandbox on a rebuilt Sandbox Image: {UNKNOWN_SANDBOX_STEPS}"
         if version.returncode != 0 or version.timed_out or match is None:
             message = (
                 "Verilator coverage collector version could not be determined "
@@ -554,7 +442,8 @@ def prepare_coverage_collection(
     coverage_errors = core_target_coverage_errors(handle.core_file, handle.name)
     if coverage_errors:
         raise ValueError("; ".join(coverage_errors))
-    inspection = TargetCatalog.build(handle.project_root).inspect(handle)
+    catalog = TargetCatalog.build(handle.project_root)
+    inspection = catalog.inspect(handle)
     if inspection.eda_tool != "verilator":
         raise ValueError("Verilator-native coverage requires a Verilator sim Target")
     resolved_errors = _resolved_coverage_errors(inspection, handle.name)
@@ -570,9 +459,8 @@ def prepare_coverage_collection(
             selector=handle.selector,
             toplevel=inspection.toplevel,
             harness=harness,
-            sources=tuple(_coverage_source(item) for item in inspection.inputs if _is_hdl(item)),
+            sources=_coverage_sources(catalog, handle, inspection),
             custom_main_hooks=hooks,
-            foreign_paths=MappingProxyType(_mirror_export_paths(handle, inspection, trace=trace)),
         ),
         selected_tests=_selected_runs(handle, inspection, selected_tests, test_runs),
         artifact_root=artifact_root,
@@ -587,12 +475,14 @@ def _selected_runs(
     selected_tests: tuple[str, ...],
     test_runs: tuple[TestRun, ...] | None,
 ) -> tuple[SelectedCoverageRun, ...]:
-    """One collector process per Test Run, in the order the campaign records them."""
+    """One collector process per Test Run, in the order the Coverage Record records them."""
     if test_runs is None and not selected_tests:
         return ()
     if test_runs is None:
         adapter = simulation_adapter_kind(inspection.eda_tool, inspection.flow_options)
-        plan = target_test_plan(handle, adapter, inspection.parameters)
+        plan = target_test_plan(
+            handle, adapter, inspection.parameters, eda_tool=inspection.eda_tool
+        )
         test_runs = plan.default_runs_for(selected_tests)
     names = [run.name for run in test_runs]
     tests = tuple(dict.fromkeys(run.test for run in test_runs))
@@ -626,7 +516,8 @@ def collect_target_coverage(
         test_runs=test_runs,
     )
     execution = VerilatorCoverageExecution(handle, invoke=invoke, options=options)
-    return collect(request, execution)
+    with execution.retaining_build_lease():
+        return collect(request, execution)
 
 
 def _coverage_metadata(inspection: TargetInspection) -> Mapping[str, object]:
@@ -663,61 +554,130 @@ def _coverage_harness(inspection: TargetInspection) -> CoverageHarness:
 
 def _is_hdl(item: TargetInput) -> bool:
     return (
-        item.file_type
-        in {
-            "verilogSource",
-            "systemVerilogSource",
-            "vhdlSource",
-            "vhdlSource-2008",
-        }
+        item.file_type in {"verilogSource", "systemVerilogSource", "vhdlSource", "vhdlSource-2008"}
         and not item.is_include
     )
 
 
-def _mirror_export_paths(
-    handle: TargetHandle, inspection: TargetInspection, *, trace: bool
-) -> dict[str, str]:
-    """Map each input's private-mirror export name to its Project-relative path.
-
-    Empty unless the Project isolates native cores. The coverage build resolves
-    the Target's own core under the coverage overlay VLNV, so its files export
-    under that name; dependency cores keep their own.
-    """
-    if not native_cores_ignored(handle.project_root):
-        return {}
-    target_core = str(Vlnv(handle.vlnv))
-    overlay_core = coverage_overlay_vlnv(handle.vlnv, trace=trace)
-    return {
-        mirrored_export_name(
-            overlay_core if str(Vlnv(item.core)) == target_core else item.core, item.path
-        ): item.path
-        for item in inspection.inputs
-    }
-
-
 def _coverage_source(item: TargetInput) -> CoverageSource:
     return CoverageSource(
-        native_path=item.path,
-        path=item.path,
-        kind="testbench" if "tb" in item.tags else "rtl",
+        native_path=item.path, path=item.path, kind="testbench" if "tb" in item.tags else "rtl"
     )
 
 
-def _environment_script(environment: Mapping[str, str], invocation: list[str]) -> str:
-    exports = "".join(
-        f"export {name}={shlex.quote(value)}\n" for name, value in environment.items()
+def _coverage_sources(
+    catalog: TargetCatalog, handle: TargetHandle, inspection: TargetInspection
+) -> tuple[CoverageSource, ...]:
+    sources = [_coverage_source(item) for item in inspection.inputs if _is_hdl(item)]
+    compiled_paths = {posixpath.normpath(source.path.replace("\\", "/")) for source in sources}
+    seen_headers: set[tuple[str, str]] = set()
+    root = handle.project_root.resolve()
+    core_roots = source_paths.core_files_roots(catalog, handle, include_providers=False)
+    for item in inspection.inputs:
+        if not item.is_include or item.file_type in {"cSource", "cppSource"}:
+            continue
+        for header in _exported_header_sources(item, root, core_roots, compiled_paths):
+            key = (header.native_path, header.path)
+            if key not in seen_headers:
+                seen_headers.add(key)
+                sources.append(header)
+    return tuple(sources)
+
+
+def _header_copyto_path(item: TargetInput, project_path: str) -> str | None:
+    copyto = item.attributes.get("copyto")
+    if not isinstance(copyto, str) or not copyto:
+        return None
+    raw = copyto.replace("\\", "/")
+    if raw.endswith("/"):
+        raw = f"{raw}{PurePosixPath(project_path).name}"
+    if (
+        PurePosixPath(raw).is_absolute()
+        or Path(raw).is_absolute()
+        or ".." in PurePosixPath(raw).parts
+    ):
+        return None
+    normalized = posixpath.normpath(raw)
+    return None if normalized == "." else normalized
+
+
+def _exported_header_sources(
+    item: TargetInput, root: Path, core_roots: Mapping[str, Path], compiled_paths: set[str]
+) -> tuple[CoverageSource, ...]:
+    raw_path = item.path.replace("\\", "/")
+    if (
+        not raw_path
+        or PurePosixPath(raw_path).is_absolute()
+        or Path(raw_path).is_absolute()
+        or ".." in PurePosixPath(raw_path).parts
+    ):
+        return ()
+    project_path = posixpath.normpath(raw_path)
+    if project_path == "." or project_path in compiled_paths:
+        return ()
+    candidate = root / project_path
+    if not candidate.is_file() or Path(canonical_project_path(root, candidate)).is_absolute():
+        return ()
+    core_vlnv = Vlnv(item.core)
+    files_root = core_roots.get(str(core_vlnv))
+    if files_root is None:
+        return ()
+    try:
+        rel_to_core = os.path.relpath(candidate, files_root.resolve()).replace("\\", "/")
+    except ValueError:
+        return ()
+    export_path = posixpath.normpath(f"src/{core_vlnv.sanitized_name}/{rel_to_core}")
+    mappings: list[CoverageSource] = []
+    if not export_path.startswith("..") and export_path != ".":
+        mappings.append(
+            CoverageSource(
+                native_path=export_path, path=project_path, kind="foreign", export_qualified=True
+            )
+        )
+    copyto_path = _header_copyto_path(item, project_path)
+    if copyto_path is not None:
+        mappings.append(
+            CoverageSource(
+                native_path=copyto_path, path=project_path, kind="foreign", export_qualified=True
+            )
+        )
+    return tuple(mappings)
+
+
+def _failed_build_result(
+    outcome: SimulationTargetOutcome, collector: VerilatorCollectorIdentity
+) -> SimulationBuildResult:
+    """A failed build's result, with the ordinary wording and classification."""
+    failure = outcome.infrastructure_failure
+    if failure is None:
+        return SimulationBuildResult(False, outcome.tests[0].error_tail, collector)
+    return SimulationBuildResult(
+        False, failure.detail, collector, infrastructure_error=True, reason=failure.message
     )
-    return f"{exports}exec {shlex.join(invocation)}"
-
-
-def _in_directory_script(directory: Path, script: str) -> str:
-    return f"cd {shlex.quote(str(directory))}\n{script}"
 
 
 def _prepare_artifact_directories(request: SimulationRunRequest) -> None:
-    request.raw_path.parent.mkdir(parents=True, exist_ok=True)
+    make_directories(request.raw_path.parent)
     if request.hook_evidence_path is not None:
-        request.hook_evidence_path.parent.mkdir(parents=True, exist_ok=True)
+        make_directories(request.hook_evidence_path.parent)
+
+
+def _coverage_pre_sim_guard(
+    handle: TargetHandle,
+    prepared: PreparedSimulationBuild,
+    request: SimulationRunRequest,
+    artifact_paths: tuple[Path, ...],
+) -> Callable[[], None]:
+    """Snapshot the protected coverage state and return the check after the firing."""
+    before = _snapshot_pre_sim_state(handle, prepared, request, artifact_paths)
+
+    def check() -> None:
+        try:
+            _verify_pre_sim_state(prepared, request, artifact_paths, before)
+        except SimulationBuildSlotError as exc:
+            raise _PreSimStateChangedError(str(exc)) from exc
+
+    return check
 
 
 def _snapshot_pre_sim_state(
@@ -729,7 +689,7 @@ def _snapshot_pre_sim_state(
     surface = resolve_target_compile_surface(handle)
     return _PreSimSnapshot(
         compile_surface=surface,
-        compile_hashes=project_compile_surface(surface, include_operational_cores=True),
+        compile_hashes=project_compile_surface(surface),
         build_inputs=snapshot_build_inputs(prepared),
         image=_image_identity(prepared.build_root, artifact_paths),
         raw=snapshot_artifact(request.raw_path),
@@ -748,10 +708,7 @@ def _verify_pre_sim_state(
     before: _PreSimSnapshot,
 ) -> None:
     verify_existing_build_inputs(prepared, before.build_inputs)
-    if (
-        project_compile_surface(before.compile_surface, include_operational_cores=True)
-        != before.compile_hashes
-    ):
+    if project_compile_surface(before.compile_surface) != before.compile_hashes:
         raise SimulationBuildSlotError("Project compile inputs changed during Pre-Sim Commands")
     if _image_identity(prepared.build_root, artifact_paths) != before.image:
         raise SimulationBuildSlotError("coverage image changed during Pre-Sim Commands")
@@ -785,48 +742,52 @@ def _image_identity(root: Path, paths: tuple[Path, ...]) -> tuple[tuple[str, int
         raise SimulationBuildSlotError(f"cannot verify coverage image: {exc}") from exc
 
 
-def _simulation_run_result(attempt: AdapterAttemptOutcome, test_name: str) -> SimulationRunResult:
-    process = attempt.process
-    output = process.stdout + ("\n" + process.stderr if process.stderr else "")
-    cleanup = attempt.error_kind == "cleanup" and attempt.result is not None
-    if (attempt.error is not None and not cleanup) or attempt.result is None:
-        verdict: SimulationVerdict = "timeout" if process.timed_out else "inconclusive"
-        return SimulationRunResult(verdict, f"{output}\n{attempt.error or ''}".strip())
-    test = next(item for item in attempt.result.test_results if item.name == test_name)
-    detail = attempt.result.detail or output
-    if cleanup:
-        detail += f"\nartifact_persistence: {attempt.error or attempt.cleanup_error}"
+def _launch_run(
+    group: PreparedOrdinaryGroup, bundle_root: Path, evidence_root: Path, run_cwd: Path
+) -> SimulationRunResult:
+    """Launch through the ordinary path; a launch it refuses is an infrastructure error."""
+    try:
+        return _run_result(group.launch_bundle(bundle_root, evidence_root, run_cwd))
+    except (SimulationBuildSlotError, ArtifactValidationError) as exc:
+        return _launch_failure(exc)
+
+
+def _launch_failure(exc: Exception) -> SimulationRunResult:
+    return SimulationRunResult("inconclusive", str(exc), infrastructure_error=True)
+
+
+def _run_result(outcome: SimulationTargetOutcome) -> SimulationRunResult:
+    """Project the ordinary launch outcome of one Test Run onto the collector's port."""
+    failure = outcome.infrastructure_failure
+    if not outcome.tests:
+        assert failure is not None, "an outcome without tests records why"
+        return SimulationRunResult(
+            "inconclusive", failure.detail or failure.message, infrastructure_error=True
+        )
+    (test,) = outcome.tests
+    # A Coverage Record has no "crash" verdict; the process kill is recorded as inconclusive.
+    verdict = "inconclusive" if test.verdict == "crash" else test.verdict
+    prefix = "artifact_persistence: "
     return SimulationRunResult(
-        _adapter_verdict(attempt.result, test_name),
-        detail,
+        cast(SimulationVerdict, verdict),
+        test.error_tail,
         infrastructure_error=test.failure_kind == "infrastructure",
         termination=test.termination,
         failure_kind=test.failure_kind,
-        simulator_returncode=attempt.result.simulator_returncode,
-        diagnostics=(
+        simulator_returncode=test.simulator_returncode,
+        cycles=test.cycles,
+        custom_metrics=test.custom_metrics,
+        diagnostics=tuple(
             CoverageFinding(
                 "warning",
                 "COV_ARTIFACT_PERSISTENCE_CLEANUP_FAILED",
                 "/tests/runs",
-                attempt.error or attempt.cleanup_error or "adapter partial cleanup failed",
-            ),
-        )
-        if cleanup
-        else (),
+                item.removeprefix(prefix),
+            )
+            for item in outcome.diagnostics
+            if item.startswith(prefix)
+        ),
     )
 
 
-def _adapter_verdict(
-    result: AdapterResult,
-    test_name: str,
-) -> SimulationVerdict:
-    test = next((item for item in result.test_results if item.name == test_name), None)
-    assert test is not None, "authenticated coverage result must include the selected test"
-    return cast(SimulationVerdict, test.verdict)
-
-
-__all__ = [
-    "VerilatorCoverageExecution",
-    "collect_target_coverage",
-    "prepare_coverage_collection",
-]
+__all__ = ["VerilatorCoverageExecution", "collect_target_coverage", "prepare_coverage_collection"]

@@ -15,6 +15,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
+from starlette.datastructures import QueryParams
 
 from booley.bwave.contract import (
     BEYOND_RANGE_MARKER,
@@ -27,9 +29,18 @@ from booley.bwave.contract import (
     BWaveListMetadata,
     decode_list_metadata,
 )
+from booley.bwave.waveform_store import decode_trace_info, window_options
 from booley.flows.sim.trace_session import TraceSession
+from booley.harness.dashboard.web_waveform import (
+    EngineQueries,
+    RecordedTraces,
+    WindowQuery,
+    point,
+    window_command,
+)
 from tests.bwave.native_binary import require_native_binary as _native_bwave_binary
 from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s
 
 BOOLEY_ROOT = Path(__file__).resolve().parent.parent.parent
 FIXTURE_DIR = BOOLEY_ROOT / "crates" / "bwave" / "tests" / "fixtures"
@@ -44,7 +55,7 @@ EMPTY_VCD = (
 
 
 def _run(*args: str) -> subprocess.CompletedProcess[str]:
-    return run_bounded_child([str(_native_bwave_binary()), *args], timeout=60)
+    return run_bounded_child([str(_native_bwave_binary()), *args], timeout=2 * hang_guard_s())
 
 
 def _build_store(vcd: Path, out: Path) -> Path:
@@ -87,9 +98,93 @@ def test_native_list_metadata_crosses_single_root_python_decoder(store: Path) ->
     assert len(signals) == 1
 
 
-def test_native_list_metadata_crosses_multi_root_python_decoder(
-    multi_root_store: Path,
+def test_native_list_crosses_trace_info_python_decoder(store: Path) -> None:
+    result = _run("list", str(store), "--format", "json")
+    assert result.returncode == EXIT_OK, result.stderr
+
+    info = decode_trace_info(result.stdout)
+
+    assert (info.time_unit, info.total_ticks) == ("1ns", 200)
+    assert info.widths["tb.data[7:0]"] == 8
+
+
+def test_native_window_answers_the_dashboard_window_command(store: Path) -> None:
+    options = window_options(("tb.data[7:0]%h", "tb.clk%b"), "0:200", "4")
+    command = window_command("bwave", store, WindowQuery("v", options))
+
+    result = _run(*command[1:])
+
+    assert result.returncode == EXIT_OK, result.stderr
+    window = json.loads(result.stdout)
+    assert (window["start"], window["end"], window["columns"]) == (0, 200, 4)
+    assert [row["name"] for row in window["rows"]] == ["tb.data[7:0]", "tb.clk"]
+
+
+def test_native_point_returns_exact_value_inside_a_thinned_column(
+    store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(_native_bwave_binary()))
+    win = json.loads(
+        _run(
+            *window_command(
+                "bwave",
+                store,
+                WindowQuery("v", window_options(("tb.data[7:0]%h", "tb.clk%b"), "0:200", "4")),
+            )[1:]
+        ).stdout
+    )
+    assert (
+        win["rows"][0]["changes"][0]["count"] > 1 and win["rows"][0]["changes"][0]["value"] == "4"
+    )
+
+    u64_max = (1 << 64) - 1
+    big_vcd = tmp_path / "big.vcd"
+    big_vcd.write_bytes(
+        (
+            "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! en $end\n$upscope $end\n"
+            f"$enddefinitions $end\n#0\n0!\n#{(1 << 63) - 1}\n1!\n#{1 << 63}\n0!\n#{u64_max}\n1!\n"
+        ).encode()
+    )
+    big = _build_store(big_vcd, tmp_path / "big.fst")
+
+    class _NamedTraces(RecordedTraces):
+        def __init__(self, traces: frozenset[Path]) -> None:
+            self._traces = traces
+
+        def named(self, worktree: Path) -> frozenset[Path]:
+            return self._traces
+
+    queries = EngineQueries()
+    recorded = _NamedTraces(frozenset({store.resolve(), big.resolve()}))
+
+    def query_point(target: Path, rows: tuple[str, ...], tick: int) -> dict[str, object]:
+        params = QueryParams(
+            [
+                ("trace", str(target)),
+                ("view", "v"),
+                ("tick", str(tick)),
+                *(("row", r) for r in rows),
+            ]
+        )
+        return point(queries, recorded, tmp_path, params)
+
+    at_35 = query_point(store, ("tb.data[7:0]%h", "tb.clk%b"), 35)
+    assert [(r["value"], r["bits"]) for r in at_35["rows"]] == [("2", "00000010"), ("1", "1")]
+    at_20 = query_point(store, ("tb.data[7:0]%h", "tb.clk%b"), 20)
+    assert [(r["value"], r["bits"]) for r in at_20["rows"]] == [("1", "00000001"), ("0", "0")]
+
+    assert query_point(big, ("tb.en%b",), (1 << 63) - 1)["rows"][0]["value"] == "1"
+    assert query_point(big, ("tb.en%b",), 1 << 63)["rows"][0]["value"] == "0"
+    assert query_point(big, ("tb.en%b",), u64_max)["rows"][0]["value"] == "1"
+    fit = _run(
+        *window_command(
+            "bwave", big, WindowQuery("v", window_options(("tb.en%b",), f"0:{u64_max}", "4"))
+        )[1:]
+    )
+    assert fit.returncode == EXIT_OK, fit.stderr
+
+
+def test_native_list_metadata_crosses_multi_root_python_decoder(multi_root_store: Path) -> None:
     """Regression for 7146fc1d: multiple roots are not an empty store."""
     metadata, signals = _list_metadata(multi_root_store)
 
@@ -101,14 +196,11 @@ def test_native_list_metadata_crosses_multi_root_python_decoder(
 
 
 def test_trace_session_accepts_native_multi_root_store(
-    multi_root_store: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    multi_root_store: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     work_dir = tmp_path / "run"
     monkeypatch.setattr(
-        "booley.bwave.waveform_store.native_bwave_binary",
-        lambda: str(_native_bwave_binary()),
+        "booley.bwave.waveform_store.native_bwave_binary", lambda: str(_native_bwave_binary())
     )
 
     inspection = TraceSession(work_dir, trace_scope="uart16550").inspect(multi_root_store)
@@ -187,9 +279,12 @@ def test_native_open_ended_range_includes_tail_clock_events(
 ) -> None:
     from booley.bwave import cli
 
-    monkeypatch.setattr(cli, "_load_sessions", lambda: {})
+    # Private: `_TickResolver` converts the `--time` viewport of scoped `bwave gui`, which
+    # #4757 replaces; no public entry stops before the viewer bridge. `_load_sessions` is
+    # stubbed so the resolver takes no Markers from the host's session file.
+    monkeypatch.setattr(cli, "_load_sessions", lambda *_args: {})
     monkeypatch.setattr(cli, "native_bwave_binary", _native_bwave_binary)
-    resolver = cli._TickResolver(str(store), "test")
+    resolver = cli.TickResolver(str(store), "test")
     assert resolver.range_to_ticks("170ns:") == (170, 200)
     result = _run(
         "find", str(store), "clk", "rising", "--async", "-t", "170t:200t", "--format", "json"
@@ -197,3 +292,45 @@ def test_native_open_ended_range_includes_tail_clock_events(
     assert result.returncode == EXIT_OK, result.stderr
     times = [match["time"] for match in json.loads(result.stdout)["data"]["matches"]]
     assert times == [175, 185, 195]
+
+
+RESET_VCD = (
+    "$timescale 1ns $end\n$scope module tb $end\n"
+    '$var wire 1 ! clk $end\n$var wire 1 " rst_n $end\n$var wire 1 # flag $end\n'
+    "$upscope $end\n$enddefinitions $end\n"
+    '#0\n0!\n0"\n0#\n#5\n1!\n#10\n0!\n1#\n#15\n1!\n#20\n0!\n0#\n'
+    '#25\n1!\n1"\n#30\n0!\n#35\n1!\n#40\n0!\n'
+)
+NO_RESET_VCD = (
+    RESET_VCD.replace('$var wire 1 " rst_n $end\n', "").replace('0"\n', "").replace('1"\n', "")
+)
+
+
+def test_reset_object_validates_against_published_schema(tmp_path: Path) -> None:
+    schema = json.loads(
+        (BOOLEY_ROOT / "crates" / "bwave" / "schema" / "bwave.json").read_text(encoding="utf-8")
+    )
+    validator = Draft202012Validator(schema)
+    with_reset = tmp_path / "with_reset.vcd"
+    with_reset.write_bytes(RESET_VCD.encode())
+    without_reset = tmp_path / "without_reset.vcd"
+    without_reset.write_bytes(NO_RESET_VCD.encode())
+    stores = {
+        "with": _build_store(with_reset, tmp_path / "with_reset.fst"),
+        "without": _build_store(without_reset, tmp_path / "without_reset.fst"),
+    }
+    cases = [
+        (stores["with"], ["find", "flag", "'b1"], "tb.rst_n", 2, False),
+        (stores["with"], ["overview"], "tb.rst_n", 2, False),
+        (stores["with"], ["find", "flag", "'b1", "--with-reset"], "tb.rst_n", 0, True),
+        (stores["without"], ["overview"], None, 0, False),
+    ]
+    for path, command, signal, skipped, with_flag in cases:
+        result = _run(command[0], str(path), *command[1:], "--format", "json")
+        assert result.returncode == EXIT_OK, result.stderr
+        payload = json.loads(result.stdout)
+        assert list(validator.iter_errors(payload)) == []
+        reset = payload["reset"]
+        assert reset["skipped_cycles"] == skipped
+        assert reset["with_reset"] is with_flag
+        assert reset["signal"] == signal

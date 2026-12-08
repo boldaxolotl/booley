@@ -1,147 +1,131 @@
-"""Tests for egress_proxy — allowlist, url, auth, _is_allowed, DEFAULT_ALLOWLIST, tunneling."""
+"""Tests for the egress proxy: allowlist, credential and tunneling, over real sockets."""
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import gc
+import socket
+import warnings
 
 import pytest
+from tests.time_budget import hang_guard_s
 
-from booley.docker.egress_proxy import DEFAULT_ALLOWLIST, EgressProxy
+from booley.docker.egress_proxy import EgressProxy
 
-# ---------------------------------------------------------------------------
-# EgressProxy.__init__
-# ---------------------------------------------------------------------------
-
-
-class TestEgressProxyInit:
-    def test_default_allowlist(self):
-        proxy = EgressProxy()
-        assert proxy.allowlist == set(DEFAULT_ALLOWLIST)
-
-    def test_custom_allowlist_extends_defaults(self):
-        # Caller-supplied domains extend (not replace) DEFAULT_ALLOWLIST — see the
-        # "extend not replace" semantics documented in EgressProxy.__init__.
-        proxy = EgressProxy(allowlist=["example.com", "foo.org"])
-        assert proxy.allowlist == set(DEFAULT_ALLOWLIST) | {"example.com", "foo.org"}
+_CREDENTIAL = base64.b64encode(b"booley:private-token").decode()
+_VALID = f"Proxy-Authorization: Basic {_CREDENTIAL}"
 
 
-# ---------------------------------------------------------------------------
-# EgressProxy.url property
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def serve():
+    """Start loopback proxies through the public API and stop each at teardown."""
+    proxies: list[EgressProxy] = []
+
+    def start(**options) -> EgressProxy:
+        proxy = EgressProxy(host="127.0.0.1", **options)
+        proxy.start()
+        proxies.append(proxy)
+        return proxy
+
+    yield start
+    for proxy in proxies:
+        proxy.stop()
 
 
-class TestUrl:
-    def test_url_format_after_port_set(self):
-        proxy = EgressProxy()
-        proxy.port = 9999
-        assert proxy.url == "http://host.docker.internal:9999"
+@pytest.fixture
+def refused_targets(monkeypatch):
+    """Stand in for the network: record each target the proxy opens and refuse it."""
+    targets: list[tuple[str, int]] = []
 
-    def test_authenticated_url_carries_private_proxy_credential(self):
-        proxy = EgressProxy(auth_token="private-token")
-        proxy.port = 1234
-        assert proxy.url == "http://booley:private-token@host.docker.internal:1234"
+    async def refuse(host, port):
+        targets.append((host, port))
+        raise ConnectionRefusedError
 
-
-class TestProxyAuthentication:
-    def test_no_configured_token_accepts_missing_header(self):
-        assert EgressProxy()._proxy_authorized([]) is True
-
-    def test_matching_basic_credential_is_accepted(self):
-        proxy = EgressProxy(auth_token="private-token")
-        encoded = base64.b64encode(b"booley:private-token")
-        assert proxy._proxy_authorized([b"Proxy-Authorization: Basic " + encoded + b"\r\n"])
-
-    def test_missing_invalid_and_duplicate_credentials_are_rejected(self):
-        proxy = EgressProxy(auth_token="private-token")
-        valid = b"Proxy-Authorization: Basic " + base64.b64encode(b"booley:private-token")
-        assert proxy._proxy_authorized([]) is False
-        assert proxy._proxy_authorized([b"Proxy-Authorization: Basic wrong\r\n"]) is False
-        assert proxy._proxy_authorized([valid, valid]) is False
+    monkeypatch.setattr(asyncio, "open_connection", refuse)
+    return targets
 
 
-# ---------------------------------------------------------------------------
-# EgressProxy._is_allowed
-# ---------------------------------------------------------------------------
+def _connect(proxy: EgressProxy, target: str, headers: tuple[str, ...] = ()) -> bytes:
+    """Send one CONNECT request and return the whole response."""
+    lines = [f"CONNECT {target}:443 HTTP/1.1", *headers, "", ""]
+    with socket.create_connection(("127.0.0.1", proxy.port), timeout=hang_guard_s()) as client:
+        client.sendall("\r\n".join(lines).encode())
+        with client.makefile("rb") as response:
+            return response.read()
 
 
-class TestIsAllowed:
-    def test_subdomain_match(self):
-        proxy = EgressProxy(allowlist=["example.com"])
-        assert proxy._is_allowed("sub.example.com") is True
-        assert proxy._is_allowed("deep.sub.example.com") is True
-
-    def test_case_insensitivity(self):
-        proxy = EgressProxy(allowlist=["Example.COM"])
-        assert proxy._is_allowed("example.com") is True
-        assert proxy._is_allowed("EXAMPLE.COM") is True
-        assert proxy._is_allowed("Example.Com") is True
-
-    def test_dot_stripping(self):
-        """Trailing dots (FQDN notation) should be stripped."""
-        proxy = EgressProxy(allowlist=["example.com"])
-        assert proxy._is_allowed("example.com.") is True
-
-    def test_dot_stripping_in_allowlist(self):
-        """Allowlist entries with trailing dots should still match."""
-        proxy = EgressProxy(allowlist=["example.com."])
-        assert proxy._is_allowed("example.com") is True
-
-    def test_rejection_of_non_allowed_domain(self):
-        proxy = EgressProxy(allowlist=["example.com"])
-        assert proxy._is_allowed("evil.com") is False
-        assert proxy._is_allowed("notexample.com") is False
-
-    def test_multiple_allowlist_entries(self):
-        proxy = EgressProxy(allowlist=["a.com", "b.org", "c.io"])
-        assert proxy._is_allowed("a.com") is True
-        assert proxy._is_allowed("sub.b.org") is True
-        assert proxy._is_allowed("c.io") is True
-        assert proxy._is_allowed("d.net") is False
+@pytest.mark.parametrize(
+    "token,url",
+    [
+        (None, "http://host.docker.internal:{port}"),
+        ("private-token", "http://booley:private-token@host.docker.internal:{port}"),
+    ],
+)
+def test_url_names_the_bound_port_and_credential(serve, token, url):
+    proxy = serve(auth_token=token)
+    assert proxy.port != 0
+    assert proxy.url == url.format(port=proxy.port)
 
 
-# ---------------------------------------------------------------------------
-# DEFAULT_ALLOWLIST contents
-# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "allowlist,target,allowed",
+    [
+        pytest.param(["example.com"], "sub.example.com", True, id="subdomain"),
+        pytest.param(["example.com"], "deep.sub.example.com", True, id="deep-subdomain"),
+        pytest.param(["Example.COM"], "EXAMPLE.com", True, id="mixed-case"),
+        pytest.param(["example.com"], "example.com.", True, id="host-trailing-dot"),
+        pytest.param(["example.com."], "example.com", True, id="entry-trailing-dot"),
+        pytest.param(["a.example", "b.example"], "x.b.example", True, id="second-entry"),
+        pytest.param(["example.com"], "notexample.com", False, id="suffix-only"),
+        pytest.param(["example.com"], "evil.invalid", False, id="unlisted"),
+        # Caller entries extend the defaults rather than replacing them.
+        pytest.param(["example.com"], "api.anthropic.com", True, id="defaults-extended"),
+        pytest.param(None, "api.anthropic.com", True, id="anthropic-inference"),
+        pytest.param(None, "api.openai.com", True, id="openai-inference"),
+        # Login hosts: without auth.openai.com a Codex sign-in ends in "token_exchange_failed".
+        pytest.param(None, "auth.anthropic.com", True, id="anthropic-login"),
+        pytest.param(None, "claude.ai", True, id="claude-login"),
+        pytest.param(None, "auth.openai.com", True, id="openai-login"),
+        pytest.param(None, "sentry.io", True, id="error-reporting"),
+    ],
+)
+def test_allowlist_decides_which_targets_open(serve, refused_targets, allowlist, target, allowed):
+    response = _connect(serve(allowlist=allowlist), target)
+
+    # An allowed target is opened (and refused here: 502); a blocked one never is.
+    assert response.split(b" ")[1] == (b"502" if allowed else b"403")
+    assert refused_targets == ([(target, 443)] if allowed else [])
 
 
-class TestDefaultAllowlist:
-    def test_expected_domains_present(self):
-        expected = [
-            "api.anthropic.com",
-            "api.openai.com",
-            "auth.anthropic.com",
-            "sentry.io",
-        ]
-        for domain in expected:
-            assert domain in DEFAULT_ALLOWLIST, f"{domain} missing from DEFAULT_ALLOWLIST"
+@pytest.mark.parametrize(
+    "token,headers,status",
+    [
+        pytest.param(None, (), b"403", id="no-token-configured"),
+        pytest.param("private-token", (_VALID,), b"403", id="valid"),
+        pytest.param("private-token", (), b"407", id="missing"),
+        pytest.param("private-token", ("Proxy-Authorization: Basic wrong",), b"407", id="wrong"),
+        pytest.param("private-token", (_VALID, _VALID), b"407", id="duplicate"),
+    ],
+)
+def test_proxy_credential_gates_requests_without_disclosure(serve, token, headers, status):
+    # The target is not allowed, so an authorized request reaches the allowlist (403).
+    proxy = serve(auth_token=token)
 
-    def test_oauth_login_endpoints_present(self):
-        """Both backends' *login* hosts, not just their inference hosts.
+    response = _connect(proxy, "unlisted.invalid", headers)
 
-        A missing auth host fails silently until a user tries to sign in, and
-        then only at the final token-exchange step — the failure mode that cost
-        us a Codex sign-in ("token_exchange_failed" against auth.openai.com).
-        """
-        for domain in ("auth.anthropic.com", "claude.ai", "auth.openai.com"):
-            assert domain in DEFAULT_ALLOWLIST, f"{domain} missing from DEFAULT_ALLOWLIST"
-
-    def test_no_scheme_prefixes(self):
-        """Entries should be bare hostnames, not URLs."""
-        for domain in DEFAULT_ALLOWLIST:
-            assert "://" not in domain, f"{domain} looks like a URL, not a hostname"
-
-
-# ---------------------------------------------------------------------------
-# CONNECT tunnel — regression for indefinitely-idle streaming directions
-# ---------------------------------------------------------------------------
+    assert response.split(b" ")[1] == status
+    assert b"private-token" not in response
+    assert _CREDENTIAL.encode() not in response
+    assert proxy.stats.blocked == 1
 
 
 async def _drain_line(reader: asyncio.StreamReader) -> bytes:
-    return await asyncio.wait_for(reader.readline(), timeout=5)
+    return await asyncio.wait_for(reader.readline(), timeout=hang_guard_s())
 
 
-class TestTunnelIdleDirection:
+@pytest.mark.asyncio
+async def test_idle_request_direction_does_not_kill_response_stream(serve):
     """A CONNECT tunnel must survive a direction that stays idle for a long time.
 
     Regression for the container hang where Claude Code sat "thinking" forever:
@@ -150,87 +134,72 @@ class TestTunnelIdleDirection:
     the peer used to tear that live stream down mid-response.
     """
 
-    @pytest.mark.asyncio
-    async def test_missing_proxy_auth_is_rejected_without_secret_disclosure(self):
-        proxy = EgressProxy(
-            allowlist=["127.0.0.1"],
-            host="127.0.0.1",
-            auth_token="private-token",
-        )
-        proxy._server = await asyncio.start_server(proxy._handle_client, "127.0.0.1", 0)
-        proxy.port = proxy._server.sockets[0].getsockname()[1]
-
-        async with proxy._server:
-            reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
-            writer.write(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\n")
+    async def upstream_handler(reader, writer):
+        # Read the initial request bytes the client sends once, then stream.
+        await reader.read(1)
+        for i in range(3):
+            writer.write(f"chunk{i}\n".encode())
             await writer.drain()
-            status = await _drain_line(reader)
-            assert b"407" in status
-            assert b"private-token" not in status
-            assert proxy.stats.blocked == 1
-            writer.close()
+            await asyncio.sleep(0.05)
+        writer.close()
+        await writer.wait_closed()
 
-    @pytest.mark.asyncio
-    async def test_idle_request_direction_does_not_kill_response_stream(self):
-        # Upstream "Anthropic": accepts a connection, then dribbles bytes back to
-        # the client while never expecting anything more on the request side.
-        server_ready = asyncio.Event()
-        upstream_port = 0
+    upstream = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
+    upstream_port = upstream.sockets[0].getsockname()[1]
+    proxy = serve(allowlist=["127.0.0.1"], auth_token="private-token")
 
-        async def upstream_handler(reader, writer):
-            # Read the initial request bytes the client sends once, then stream.
-            await reader.read(1)
-            for i in range(3):
-                writer.write(f"chunk{i}\n".encode())
-                await writer.drain()
-                await asyncio.sleep(0.05)
-            writer.close()
+    async with upstream:
+        reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+        # Establish the CONNECT tunnel to our fake upstream.
+        writer.write(f"CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\n{_VALID}\r\n\r\n".encode())
+        await writer.drain()
 
-        upstream = await asyncio.start_server(upstream_handler, "127.0.0.1", 0)
-        upstream_port = upstream.sockets[0].getsockname()[1]
+        status = await _drain_line(reader)
+        assert b"200" in status, status
+        # consume the blank line after the status line
+        await _drain_line(reader)
 
-        proxy = EgressProxy(
-            allowlist=["127.0.0.1"],
-            host="127.0.0.1",
-            auth_token="private-token",
-        )
+        # Client sends its one request byte, then goes SILENT (the idle
+        # request direction). The response must still stream through intact.
+        writer.write(b"x")
+        await writer.drain()
 
-        # Run the proxy server on this test's own event loop (not its thread) so we
-        # can await it directly; start_server binds an ephemeral port.
-        proxy._server = await asyncio.start_server(proxy._handle_client, "127.0.0.1", 0)
-        proxy.port = proxy._server.sockets[0].getsockname()[1]
-        server_ready.set()
+        received = b""
+        while b"chunk2" not in received:
+            data = await asyncio.wait_for(reader.read(1024), timeout=hang_guard_s())
+            if not data:
+                break
+            received += data
 
-        async with upstream, proxy._server:
-            reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
-            # Establish the CONNECT tunnel to our fake upstream.
-            credential = base64.b64encode(b"booley:private-token").decode()
-            writer.write(
-                (
-                    f"CONNECT 127.0.0.1:{upstream_port} HTTP/1.1\r\n"
-                    f"Proxy-Authorization: Basic {credential}\r\n\r\n"
-                ).encode()
-            )
-            await writer.drain()
+        assert b"chunk0" in received
+        assert b"chunk2" in received  # full stream delivered, not truncated
+        assert proxy.stats.allowed == 1
+        writer.close()
+        await writer.wait_closed()
 
-            status = await _drain_line(reader)
-            assert b"200" in status, status
-            # consume the blank line after the status line
-            await _drain_line(reader)
 
-            # Client sends its one request byte, then goes SILENT (the idle
-            # request direction). The response must still stream through intact.
-            writer.write(b"x")
-            await writer.drain()
+def test_stop_closes_active_tunnel_without_leaking_sockets():
+    """Stopping while a CONNECT tunnel is open must close transports before closing the loop."""
+    with socket.socket() as upstream:
+        upstream.bind(("127.0.0.1", 0))
+        upstream.listen()
+        target = f"127.0.0.1:{upstream.getsockname()[1]}"
+        proxy = EgressProxy(host="127.0.0.1", allowlist=["127.0.0.1"])
+        proxy.start()
+        try:
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=hang_guard_s()) as c:
+                c.sendall(f"CONNECT {target} HTTP/1.1\r\n\r\n".encode())
+                with c.makefile("rb") as response:
+                    assert response.readline().split(b" ")[1] == b"200"
+                # Stop while both client and upstream sockets are still open.
+                proxy.stop()
+                assert proxy._thread is not None
+                assert not proxy._thread.is_alive()
+                # A second stop() on an already-closed loop is a safe no-op.
+                proxy.stop()
+        finally:
+            proxy.stop()
 
-            received = b""
-            while b"chunk2" not in received:
-                data = await asyncio.wait_for(reader.read(1024), timeout=5)
-                if not data:
-                    break
-                received += data
-
-            assert b"chunk0" in received
-            assert b"chunk2" in received  # full stream delivered, not truncated
-            assert proxy.stats.allowed == 1
-            writer.close()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ResourceWarning)
+        gc.collect()

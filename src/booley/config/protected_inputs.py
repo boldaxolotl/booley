@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import fnmatch
 import tomllib
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from booley.core.booley_dir import resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import require_dict, require_list, require_str_value
 from booley.core.config_paths import resolve_toml
 
@@ -36,6 +38,26 @@ def validate_declaration(value: str) -> str:
     return value
 
 
+def declaration_matches(declaration: str, path: str) -> bool:
+    """Segment-local wildcards; ** matches zero or more complete path components."""
+    pattern = declaration + "**" if declaration.endswith("/") else declaration
+    parts, candidate = pattern.split("/"), path.split("/")
+
+    @cache
+    def match(i: int, j: int) -> bool:
+        if i == len(parts):
+            return j == len(candidate)
+        if parts[i] == "**":
+            return match(i + 1, j) or (j < len(candidate) and match(i, j + 1))
+        return (
+            j < len(candidate)
+            and fnmatch.fnmatchcase(candidate[j], parts[i])
+            and match(i + 1, j + 1)
+        )
+
+    return match(0, 0)
+
+
 def validate_input_path(value: str) -> str:
     """A relative POSIX path, also usable for a literal file captured from a glob."""
     parts = value.removesuffix("/").split("/")
@@ -58,7 +80,7 @@ def protected_input_declarations(
 ) -> tuple[str, ...]:
     """Read the selected checkout's effective config, without process-global memoization."""
     try:
-        selected = booley_dir or resolve_checkout_booley_dir(worktree)
+        selected = booley_dir or BooleyPaths.for_checkout(worktree).checkout_dir
     except FileNotFoundError:
         return ()
     path = resolve_toml(selected)

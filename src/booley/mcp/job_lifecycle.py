@@ -19,32 +19,27 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from booley.core.booley_dir import BooleyPaths
+from booley.core.timefmt import compact_utc_now, utc_now_rfc3339
 from booley.flows.progress_lifecycle import repair_progress_after_reap
-from booley.goals.paths import record_paths
 from booley.mcp.call_context import CallContext
 from booley.mcp.endpoint_process import (
-    _cancel_adopted_process_group,
-    _endpoint_subprocess_env,
-    _run_subprocess,
-    write_synthetic_endpoint_end,
+    cancel_adopted_process_group,
+    cancel_grace_seconds,
+    endpoint_subprocess_env,
+    run_subprocess,
+    stop_grace_seconds,
 )
 from booley.mcp.job_ownership import Caller, owns
-from booley.mcp.job_results import (
-    _KNOWN_JOB_ROOTS,
-    JobRepository,
-    LocatedJob,
-    job_binding,
-    read_record_or_none,
-)
+from booley.mcp.job_results import JobRepository, LocatedJob, read_record_or_none
 from booley.runtime import job_records as jobrec
 from booley.runtime import job_slots
-from booley.runtime.display_identity import DisplayIdentity, DisplayScope
+from booley.runtime.display_identity import DisplayScope
 from booley.runtime.handles import register_job
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.timefmt import compact_utc_now, utc_now_rfc3339
 
 logger = logging.getLogger(__name__)
-_DISK_POLL_TICK_SECONDS = 5.0
+DISK_POLL_TICK_SECONDS = 5.0
 
 
 class JobActivity(Protocol):
@@ -122,11 +117,11 @@ class JobLifecycle:
         self._job_roots: dict[str, Path | None] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._cancel_requested: set[str] = set()
+        # Why a withdrawn waiter was queued again (run id -> reason), for its cancellation text.
+        self._requeue_reasons: dict[str, str] = {}
         # run_id -> (exit_code, stdout, stderr, timed_out) once finished.
         self._results: dict[str, tuple[int, str, str, bool]] = {}
         self._counter = 0
-        # Whole seconds, like record stamps: a Job ended in this second counts as new.
-        self._started_at = float(int(time.time()))
         # Live records of the Jobs this server submitted (the supervising task mutates
         # them, so they are current even when persistence is off) and the run_ids whose
         # result the owner has read.
@@ -141,10 +136,7 @@ class JobLifecycle:
         return None if located is None else located.root
 
     def _write_root(self, rec: jobrec.JobRecord) -> Path | None:
-        """Use the admitted binding for every Goal write, including completion."""
-        binding = job_binding(rec)
-        if binding is not None:
-            return record_paths(binding.booley_dir, binding.record_id).jobs_dir
+        """Root for every write of *rec*, completion included."""
         return self._record_root(rec.run_id)
 
     def _read_run(self, run_id: str) -> jobrec.JobRecord | None:
@@ -159,11 +151,7 @@ class JobLifecycle:
         return jobrec.make_run_id(endpoint, stamp, self._counter)
 
     def _new_record(
-        self,
-        run_id: str,
-        name: str,
-        cmd: list[str],
-        timeout: int,
+        self, run_id: str, name: str, cmd: list[str], timeout: int
     ) -> jobrec.JobRecord:
         return jobrec.JobRecord(
             run_id=run_id,
@@ -176,20 +164,12 @@ class JobLifecycle:
 
     @staticmethod
     def _stamp_context(rec: jobrec.JobRecord, context: CallContext) -> None:
-        rec.work_dir = (
-            str(context.work_dir)
-            if context.binding
-            else (str(context.explicit_work_dir) if context.explicit_work_dir else None)
-        )
-        rec.session_key = context.session_key
-        rec.binding = None if context.binding is None else context.binding.to_json()
-        from booley.runtime.booley_dir import resolve_common_booley_dir
-
+        # A deleted server cwd leaves nothing to record and must not stop the call.
+        with contextlib.suppress(FileNotFoundError):
+            rec.work_dir = str(context.work_dir)
         try:
-            project = (
-                context.binding.booley_dir if context.binding else resolve_common_booley_dir()
-            )
-            register_job(project, rec.run_id, rec.endpoint, rec.session_key, work_dir=rec.work_dir)
+            project = BooleyPaths.from_ambient().common_dir
+            register_job(project, rec.run_id, rec.endpoint)
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("Job handle Project unavailable for %s: %s", rec.run_id, exc)
 
@@ -202,48 +182,42 @@ class JobLifecycle:
         rec.process_identity = None if identity is None else identity.to_payload()
         jobrec.write_record(rec, root=self._write_root(rec))
 
-    def _child_is_queued(self, rec: jobrec.JobRecord) -> bool:
+    def _child_slot_state(self, rec: jobrec.JobRecord) -> job_slots.TokenState | None:
+        """The child's admission state, or ``None`` when it has no readable claim."""
         if rec.pid is None:
-            return False
+            return None
         root = job_slots.slots_dir()
         if root is None:
-            return False
+            return None
         try:
-            state = job_slots.SlotStore(root).state_for_pid(rec.pid)
-        except OSError:
-            return False
+            return job_slots.SlotStore(root).state_for_pid(rec.pid)
+        except (OSError, ValueError):
+            return None
+
+    def _child_is_queued(self, rec: jobrec.JobRecord) -> bool:
+        state = self._child_slot_state(rec)
         return state is not None and state.state == job_slots.QUEUED
+
+    def _child_requeued(self, rec: jobrec.JobRecord) -> bool:
+        """Whether the child's claim says its Job was requeued after an OOM kill."""
+        state = self._child_slot_state(rec)
+        return state is not None and state.reason is not None
 
     def _stamp_run_started(self, rec: jobrec.JobRecord) -> None:
         rec.run_started_at = utc_now_rfc3339()
         jobrec.write_record(rec, root=self._write_root(rec))
 
     def _repair_progress(self, rec: jobrec.JobRecord) -> None:
-        """Terminalize the Job's checkpoint, following the Booley Directory entry."""
+        """Terminalize the Job's checkpoint after reaping."""
         located = self._repository.locate(rec.run_id)
-        repair_progress_after_reap(
-            self._repository.report_dirs(located),
-            rec.endpoint,
-            rec.run_id,
-            booley_dir=self._repository.report_booley_dir(located),
-        )
+        repair_progress_after_reap(self._repository.report_dirs(located), rec.endpoint, rec.run_id)
 
-    def _record_terminal(
-        self,
-        rec: jobrec.JobRecord,
-        exit_code: int,
-        *,
-        timed_out: bool,
-    ) -> None:
+    def _record_terminal(self, rec: jobrec.JobRecord, exit_code: int, *, timed_out: bool) -> None:
         self._repair_progress(rec)
         rec.status = jobrec.terminal_status(exit_code, timed_out)
         rec.exit_code = exit_code
         rec.ended_at = utc_now_rfc3339()
         jobrec.write_record(rec, root=self._write_root(rec))
-
-    @staticmethod
-    def _display_identity(rec: jobrec.JobRecord) -> DisplayIdentity:
-        return DisplayIdentity(rec.run_id, rec.display_scope)
 
     def _forget_synchronous(self, rec: jobrec.JobRecord) -> None:
         """Drop a finished inline run's record and its pinned root."""
@@ -259,12 +233,6 @@ class JobLifecycle:
 
     def _abort_synchronous(self, rec: jobrec.JobRecord) -> None:
         self._record_terminal(rec, 2, timed_out=False)
-        self._write_end(
-            rec.endpoint,
-            0,
-            identity=self._display_identity(rec),
-            outcome="aborted",
-        )
         self._forget_synchronous(rec)
 
     def submit(
@@ -274,48 +242,39 @@ class JobLifecycle:
         timeout: int,
         *,
         context: CallContext,
-        owner: str | None = None,
+        caller: Caller | None = None,
     ) -> str:
         """Spawn *cmd* as a detached background job and return its run_id.
 
         Always spawns: admission (queue or run) is the child's own slot-store
         claim, not this server's decision. The record lives under the call
-        context's jobs root and names *owner*, the agent that started it.
+        context's jobs root and names *caller*, the agent that started it.
         """
-        run_id = context.binding.invocation_id if context.binding else self._next_run_id(name)
+        run_id = self._next_run_id(name)
         rec = self._new_record(run_id, name, cmd, timeout)
-        rec.owner = owner
+        if caller is not None:
+            rec.owner = caller.owner
+            if caller.agent is not None:
+                rec.client, rec.thread = caller.agent.client, caller.agent.thread
         self._submitted[run_id] = rec
         self._stamp_context(rec, context)
         self._job_roots[run_id] = context.jobs_root
-        _KNOWN_JOB_ROOTS[run_id] = context.jobs_root
+        self._repository.remember_root(run_id, context.jobs_root)
         jobrec.write_record(rec, root=self._write_root(rec))
         # The submit CALL returns in seconds (mark_mcp_endpoint_end fires then), so hold
         # the lifetime busy independently or the server idle-exits mid-run.
         self._lifetime.mark_mcp_endpoint_start()
-        self._tasks[run_id] = asyncio.create_task(
-            self._run_and_record(rec, context),
-        )
+        self._tasks[run_id] = asyncio.create_task(self._run_and_record(rec, context))
         return run_id
 
     async def run_synchronous(
-        self,
-        name: str,
-        cmd: list[str],
-        timeout: int,
-        *,
-        context: CallContext,
+        self, name: str, cmd: list[str], timeout: int, *, context: CallContext
     ) -> tuple[int, str, str, bool]:
         """Run an inline endpoint while publishing bounded status state."""
-        rec = self._new_record(
-            context.binding.invocation_id if context.binding else uuid.uuid4().hex,
-            name,
-            cmd,
-            timeout,
-        )
+        rec = self._new_record(uuid.uuid4().hex, name, cmd, timeout)
         self._stamp_context(rec, context)
         self._job_roots[rec.run_id] = context.jobs_root
-        _KNOWN_JOB_ROOTS[rec.run_id] = context.jobs_root
+        self._repository.remember_root(rec.run_id, context.jobs_root)
         jobrec.write_record(rec, root=self._write_root(rec))
         try:
             result = await self._execute_record(rec, context, publish_display_identity=True)
@@ -326,12 +285,6 @@ class JobLifecycle:
             self._abort_synchronous(rec)
             raise
         exit_code, _stdout, _stderr, timed_out = result
-        if timed_out:
-            self._write_end(
-                name,
-                timeout,
-                identity=self._display_identity(rec),
-            )
         self._record_terminal(rec, exit_code, timed_out=timed_out)
         self._forget_synchronous(rec)
         return result
@@ -351,25 +304,22 @@ class JobLifecycle:
             rec.argv,
             timeout=rec.timeout_s,
             on_spawn=lambda pid: self._stamp_pid(rec, pid),
-            env=_endpoint_subprocess_env(context, pytest_scope=rec.endpoint, **overrides),
+            env=endpoint_subprocess_env(context, pytest_scope=rec.endpoint, **overrides),
             is_queued=lambda: self._child_is_queued(rec),
+            is_requeued=lambda: self._child_requeued(rec),
             on_first_active=lambda: self._stamp_run_started(rec),
             log_path=jobrec.job_log_path(rec.run_id, self._write_root(rec)),
+            stop_grace=stop_grace_seconds(rec.endpoint),
         )
 
     async def _run_and_record(self, rec: jobrec.JobRecord, context: CallContext) -> None:
         """Run the subprocess to completion and persist the terminal outcome."""
         try:
             exit_code, stdout, stderr, timed_out = await self._execute_record(rec, context)
-            if timed_out:
-                self._write_end(rec.endpoint, rec.timeout_s, identity=self._display_identity(rec))
             self._results[rec.run_id] = (exit_code, stdout, stderr, timed_out)
             self._record_terminal(rec, exit_code, timed_out=timed_out)
         except asyncio.CancelledError:
             if rec.run_id not in self._cancel_requested:
-                self._write_end(
-                    rec.endpoint, 0, identity=self._display_identity(rec), outcome="aborted"
-                )
                 raise
             self._record_user_cancellation(rec)
         finally:
@@ -380,19 +330,15 @@ class JobLifecycle:
         rec.status = jobrec.STATUS_CANCELLED
         rec.exit_code = 130
         rec.ended_at = utc_now_rfc3339()
+        reason = self._requeue_reasons.pop(rec.run_id, None)
+        queued_again = f" while queued again ({reason})" if reason else ""
         self._results[rec.run_id] = (
             130,
             "",
-            f"CANCELLED: job {rec.run_id} was stopped by request.",
+            f"CANCELLED: job {rec.run_id} was stopped by request{queued_again}.",
             False,
         )
         jobrec.write_record(rec, root=self._write_root(rec))
-        self._write_end(
-            rec.endpoint,
-            0,
-            identity=self._display_identity(rec),
-            outcome="cancelled",
-        )
 
     def _adopt_report_outcome(self, rec: jobrec.JobRecord) -> bool:
         report, report_fresh = self._report(rec)
@@ -406,16 +352,16 @@ class JobLifecycle:
         root = job_slots.slots_dir()
         if rec.pid is None or root is None:
             return False
+        state = self._child_slot_state(rec)  # read before the withdrawal removes it
         try:
-            return job_slots.SlotStore(root).cancel_waiter(rec.pid)
-        except OSError:
+            withdrawn = job_slots.SlotStore(root).cancel_waiter(rec.pid)
+        except (OSError, ValueError):
             return False
+        if withdrawn and state is not None and state.reason is not None:
+            self._requeue_reasons[rec.run_id] = state.reason
+        return withdrawn
 
-    async def _cancel_tracked_task(
-        self,
-        run_id: str,
-        task: asyncio.Task[None],
-    ) -> None:
+    async def _cancel_tracked_task(self, run_id: str, task: asyncio.Task[None]) -> None:
         if task.done():
             return
         self._cancel_requested.add(run_id)
@@ -445,7 +391,7 @@ class JobLifecycle:
                 self._record_terminal(fresh, 2, timed_out=False)
             return
         if rec.pid is not None:
-            await self._cancel_process(rec.pid)
+            await self._cancel_process(rec.pid, cancel_grace_seconds(rec.endpoint))
             # A SIGTERMed owner records its own failure; that is still the user's
             # cancellation. Only a completion that won the race is kept as is.
             fresh = self._read_run(rec.run_id)
@@ -467,15 +413,23 @@ class JobLifecycle:
         if rec is None:
             return None
 
-        if jobrec.derive_status(rec, self._is_alive) != jobrec.STATUS_RUNNING:
+        task = self._tasks.get(run_id)
+        supervised = task is not None and not task.done()
+        if not supervised and jobrec.derive_status(rec, self._is_alive) != jobrec.STATUS_RUNNING:
             return "already_finished"
 
+        if supervised:
+            # A Job cancelled before its process published a PID is still running:
+            # let the supervising task start so its cancellation is recorded.
+            await asyncio.sleep(0)
+            rec = self._read_run(run_id) or rec
         was_queued = self._cancel_waiter(rec)
-        task = self._tasks.get(run_id)
         if task is not None:
             await self._cancel_tracked_task(run_id, task)
         else:
             await self._cancel_adopted_job(rec)
+        # A cancellation that was never recorded (the task had already finished) keeps no reason.
+        self._requeue_reasons.pop(run_id, None)
         final = self._read_run(run_id)
         if final is None or final.status != jobrec.STATUS_CANCELLED:
             return "finished"
@@ -496,10 +450,7 @@ class JobLifecycle:
             await asyncio.wait({task}, timeout=timeout)
         return task.done()
 
-    def _result_parts(
-        self,
-        run_id: str,
-    ) -> tuple[int, str, str, dict[str, Any] | None, bool]:
+    def _result_parts(self, run_id: str) -> tuple[int, str, str, dict[str, Any] | None, bool]:
         """Resolve one terminal Job into authoritative rendering inputs."""
         rec = self._read_run(run_id)
         report, report_fresh = self._report(rec)
@@ -517,7 +468,12 @@ class JobLifecycle:
             )
         # Terminal-from-disk (server restarted): no captured stdout/stderr.
         exit_code = rec.exit_code if rec and rec.exit_code is not None else None
-        if exit_code is None and report_fresh and isinstance(report.get("exit_code"), int):
+        if (
+            exit_code is None
+            and report is not None
+            and report_fresh
+            and isinstance(report.get("exit_code"), int)
+        ):
             # Orphan rescue: the run itself finished and wrote this job's
             # report — only the server died before recording the outcome.
             # Trust the report's exit code over a blanket failure, so a
@@ -530,9 +486,8 @@ class JobLifecycle:
 
     _is_alive = staticmethod(is_pid_alive)
     _repository = JobRepository()
-    _run_process = staticmethod(_run_subprocess)
-    _write_end = staticmethod(write_synthetic_endpoint_end)
-    _cancel_process = staticmethod(_cancel_adopted_process_group)
+    _run_process = staticmethod(run_subprocess)
+    _cancel_process = staticmethod(cancel_adopted_process_group)
 
     def _report(self, rec: jobrec.JobRecord | None) -> tuple[dict[str, Any] | None, bool]:
         return self._repository.report(rec)
@@ -549,34 +504,40 @@ class JobLifecycle:
         *,
         context: CallContext,
         wait_seconds: float,
-        owner: str | None = None,
+        caller: Caller | None = None,
+        attach: bool = True,
     ) -> JobSubmission:
-        """Join identical live work or submit once, then wait within the inline budget."""
-        attached = self._repository.find_attachable(name, cmd, context=context)
+        """Join identical live work or submit once, then wait within the inline budget.
+
+        *attach* False always submits: the caller's argv does not pin what the work measures.
+        """
+        attached = self._repository.find_attachable(name, cmd) if attach else None
         run_id = (
             attached
             if attached is not None
-            else self.submit(name, cmd, timeout, context=context, owner=owner)
+            else self.submit(name, cmd, timeout, context=context, caller=caller)
         )
         return JobSubmission(await self.poll(run_id, wait_seconds), attached is not None)
 
-    async def poll(
-        self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float = _DISK_POLL_TICK_SECONDS
+    async def poll_status(
+        self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float | None = None
     ) -> JobPoll:
-        """Wait without cancelling live work; adopted Jobs use the same bounded budget."""
+        """Wait for one Job and return its poll state without resolving terminal output."""
         state = await _poll_status(
             run_id, wait_seconds, self.wait, self._repository, self._is_alive, disk_tick=disk_tick
         )
-        return self._complete_poll(state)
+        if state.record is None and run_id in self._submitted:
+            record = self._submitted[run_id]
+            return replace(state, phase=self._repository.phase_for_record(record), record=record)
+        return state
 
-    async def poll_from_disk(
-        self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float = _DISK_POLL_TICK_SECONDS
+    async def poll(
+        self, run_id: str, wait_seconds: float = 0.0, *, disk_tick: float | None = None
     ) -> JobPoll:
-        """Resolve a bounded long poll from durable records after a restart."""
-        state = await _poll_disk_status(
-            run_id, wait_seconds, self._repository, self._is_alive, disk_tick=disk_tick
+        """Wait without cancelling live work; adopted Jobs use the same bounded budget."""
+        return self._complete_poll(
+            await self.poll_status(run_id, wait_seconds, disk_tick=disk_tick)
         )
-        return self._complete_poll(state)
 
     def mark_read(self, run_id: str, caller: Caller) -> None:
         """Record that the owner has read *run_id*'s final result; a non-owner's read does not.
@@ -612,21 +573,8 @@ class JobLifecycle:
         return owned
 
     def _is_unread(self, rec: jobrec.JobRecord) -> bool:
-        """Finished and not yet read by its owner.
-
-        Releases never stamped ``read_at``, and Interactive Mode keeps every Job
-        record in the Project tree, so a record without an owner only counts when
-        this server could still be the one to deliver it: still unrecorded as
-        finished, or ended since the server started.
-        """
-        if rec.read_at is not None or rec.run_id in self._read:
-            return False
-        if rec.owner is not None:
-            return True
-        ended = jobrec.parse_stamp(rec.ended_at)
-        return rec.status == jobrec.STATUS_RUNNING or (
-            ended is not None and ended >= self._started_at
-        )
+        """Not yet read by its owner."""
+        return rec.read_at is None and rec.run_id not in self._read
 
     def _unread_of(
         self, owned: list[tuple[jobrec.JobRecord, bool]]
@@ -647,13 +595,14 @@ class JobLifecycle:
         return self._unread_of(self._owned_jobs(caller))
 
     async def poll_owned(
-        self, wait_seconds: float, caller: Caller, *, disk_tick: float = _DISK_POLL_TICK_SECONDS
+        self, wait_seconds: float, caller: Caller, *, disk_tick: float | None = None
     ) -> OwnedPoll:
         """Wait for the first of the caller's Jobs to finish; never blocks without a running Job.
 
         A finished Job whose result the caller has not read is returned at once,
         earliest first. Waiting never cancels a Job.
         """
+        resolved_tick = DISK_POLL_TICK_SECONDS if disk_tick is None else disk_tick
         deadline = time.monotonic() + max(0.0, wait_seconds)
         while True:
             owned = self._owned_jobs(caller)
@@ -668,7 +617,7 @@ class JobLifecycle:
             if not running or remaining <= 0:
                 return OwnedPoll(None, running)
             tasks = {self._tasks[rec.run_id] for rec in running if rec.run_id in self._tasks}
-            tick = min(disk_tick, remaining)
+            tick = min(resolved_tick, remaining)
             if tasks:
                 await asyncio.wait(tasks, timeout=tick, return_when=asyncio.FIRST_COMPLETED)
             else:
@@ -734,9 +683,9 @@ async def _poll_status(
     repository: JobRepository,
     alive: Callable[[int], bool],
     *,
-    disk_tick: float = _DISK_POLL_TICK_SECONDS,
+    disk_tick: float | None = None,
 ) -> JobPoll:
-    """Internal waiting seam retained for the adapter's historical waiter protocol."""
+    """Wait for one Job in memory or on disk without resolving terminal output."""
     finished = await wait(run_id, wait_seconds)
     if finished is None:
         return await _poll_disk_status(
@@ -751,8 +700,9 @@ async def _poll_disk_status(
     repository: JobRepository,
     alive: Callable[[int], bool],
     *,
-    disk_tick: float = _DISK_POLL_TICK_SECONDS,
+    disk_tick: float | None = None,
 ) -> JobPoll:
+    resolved_tick = DISK_POLL_TICK_SECONDS if disk_tick is None else disk_tick
     deadline = time.monotonic() + max(0.0, wait_seconds)
     while True:
         rec = repository.record(run_id)
@@ -763,7 +713,7 @@ async def _poll_disk_status(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return _poll_view(run_id, "running", False, repository)
-        await asyncio.sleep(min(disk_tick, remaining))
+        await asyncio.sleep(min(resolved_tick, remaining))
 
 
 def _poll_view(

@@ -7,25 +7,22 @@ import logging
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
-from booley.flows.endpoint_events import (
-    _emit_criteria_update,
-    _endpoint_end_event,
-    _endpoint_progress_event,
-    _write_display_event,
-)
-from booley.flows.execution_persistence import EvidenceDiscarded, NoAcceptanceRecorder
+from booley.core.atomic_files import atomic_write_json
+from booley.core.directories import make_directories
+from booley.core.timefmt import utc_now_rfc3339
 from booley.presentation.colors import strip_ansi
 from booley.runtime.endpoint_execution import (
     EXIT_SUCCESS,
+    HOST_OOM_KILL_NOTE,
+    OOM_KILL_NOTE,
+    OOM_REQUEUE_NOTE,
     EndpointOutcome,
     normalize_completion_error,
 )
-from booley.runtime.execution_records import atomic_write_json
-from booley.runtime.timefmt import utc_now_rfc3339
 
 if TYPE_CHECKING:
     from booley.flows.endpoint_state import EndpointState
@@ -40,7 +37,7 @@ def automatic_target_notice(flow: str, target: str) -> str:
 
 
 class _BufferWitness:
-    """Byte-level tee for :attr:`_StdoutWitness.buffer`.
+    """Byte-level tee for :attr:`StdoutWitness.buffer`.
 
     ``bwave._safe_print``'s legacy-Windows fallback writes encoded bytes
     straight to ``sys.stdout.buffer``, which bypasses ``write`` entirely.
@@ -48,7 +45,7 @@ class _BufferWitness:
     this?" honest on that path instead of silently answering no.
     """
 
-    def __init__(self, wrapped: Any, witness: _StdoutWitness) -> None:
+    def __init__(self, wrapped: Any, witness: StdoutWitness) -> None:
         self.wrapped = wrapped
         self._witness = witness
 
@@ -71,7 +68,7 @@ class _BufferWitness:
         return getattr(self.wrapped, name)
 
 
-class _StdoutWitness:
+class StdoutWitness:
     """A tee that remembers the tail of what a endpoint wrote to ``sys.stdout``.
 
     Several Booley Flows end ``_run()`` with ``print(report_text)`` — the verdict
@@ -164,19 +161,12 @@ class _StdoutWitness:
         coloured console copy of its plain report on a terminal, and that copy
         still counts as the report having been shown.
         """
-        return _contains_whole_line_block(
-            strip_ansi("".join(self._chunks)),
-            text,
-            leading_truncated=self._truncated,
+        return contains_whole_line_block(
+            strip_ansi("".join(self._chunks)), text, leading_truncated=self._truncated
         )
 
 
-def _contains_whole_line_block(
-    blob: str,
-    text: str,
-    *,
-    leading_truncated: bool = False,
-) -> bool:
+def contains_whole_line_block(blob: str, text: str, *, leading_truncated: bool = False) -> bool:
     """Return whether *text* appears in *blob* as complete lines.
 
     Leading indentation belongs to the needle: a block that begins with an
@@ -198,17 +188,10 @@ def _contains_whole_line_block(
 
 
 def emit_progress(endpoint: EndpointState, line: str) -> None:
-    """Write progress independently to the event transport and optional CLI sink."""
+    """Show one progress line on the optional CLI sink."""
     observer = endpoint.terminal_progress
     if observer is not None:
         observer.stage_changed(line)
-    _write_display_event(
-        _endpoint_progress_event(
-            endpoint.name,
-            line,
-            identity=endpoint._display_identity,
-        )
-    )
 
 
 def emit_completion(endpoint: EndpointState, line: str, *, repeats_at_end: bool = False) -> None:
@@ -216,24 +199,14 @@ def emit_completion(endpoint: EndpointState, line: str, *, repeats_at_end: bool 
     observer = endpoint.terminal_progress
     if observer is not None and not repeats_at_end:
         observer.stage_changed(line)
-    _write_display_event(
-        _endpoint_progress_event(
-            endpoint.name,
-            line,
-            completion=True,
-            repeats_at_end=repeats_at_end,
-            identity=endpoint._display_identity,
-        )
-    )
 
 
-def _next_invocation_dir(endpoint: EndpointState, report_dir: Path) -> Path:
+def next_invocation_dir(endpoint: EndpointState, report_dir: Path) -> Path:
     """Atomically reserve the next numbered ``{endpoint_name}/{N}`` directory."""
     endpoint_dir = report_dir / endpoint.name
-    endpoint_dir.mkdir(parents=True, exist_ok=True)
+    make_directories(endpoint_dir)
     while True:
-        # Count observed names even if pruning renames a directory during this scan.
-        # Rechecking is_dir() would discard the old name before seeing its tombstone.
+        # `.pruned-<N>` directories keep their number reserved.
         existing = (
             int(d.name.removeprefix(".pruned-"))
             for d in endpoint_dir.iterdir()
@@ -260,7 +233,7 @@ def reserve_invocation_dir(endpoint: EndpointState) -> Path | None:
     report_dir = endpoint.args.report_dir
     if report_dir is None:
         return None
-    report_dir.mkdir(parents=True, exist_ok=True)
+    make_directories(report_dir)
     if endpoint._reserved_invocation_dir is None:
         endpoint._reserved_invocation_dir = endpoint._next_invocation_dir(report_dir)
     return endpoint._reserved_invocation_dir
@@ -272,16 +245,12 @@ def write_report(endpoint: EndpointState, result: EndpointOutcome) -> Path | Non
     Also writes a flat ``{endpoint_name}.json`` copy for backward compatibility
     (developer prompt rule 11, MCP ``_try_read_report``).
     """
-    from booley.flows.endpoint_report_criteria import project
-
-    project(endpoint, result)
     report_dir = endpoint.args.report_dir
     if report_dir is None:
         return None
-    report_dir.mkdir(parents=True, exist_ok=True)
+    make_directories(report_dir)
     if not endpoint._skip_report_detail_refresh:
         endpoint.refresh_report_detail(result)
-    project(endpoint, result)
     report = _report_document(endpoint, result)
     inv_dir = endpoint._reserved_invocation_dir
     if inv_dir is None:
@@ -315,8 +284,17 @@ def _process_resources() -> dict[str, float] | None:
     }
 
 
+def start_elapsed_clock(endpoint: EndpointState) -> None:
+    """Start counting ``elapsed_s`` at the beginning of this invocation's preparation.
+
+    A report written at any later stage (Target selection, admission, a requeued
+    attempt, the finish) measures this invocation only.
+    """
+    endpoint._start_time = monotonic()
+
+
 def _report_document(endpoint: EndpointState, result: EndpointOutcome) -> dict[str, Any]:
-    elapsed_s = round(time.monotonic() - endpoint._start_time, 2)
+    elapsed_s = round(monotonic() - endpoint._start_time, 2)
     passed = result.exit_code == EXIT_SUCCESS
     identity_key = "flow" if endpoint.endpoint_kind == "flow" else "mcp_tool"
     report: dict[str, Any] = {
@@ -324,19 +302,11 @@ def _report_document(endpoint: EndpointState, result: EndpointOutcome) -> dict[s
         "slug": endpoint.args.slug or "",
         "target": endpoint._selected_target,
         "exit_code": result.exit_code,
-        "criterion_key": result.criterion_key,
-        "criterion_met": result.criterion_met,
         "detail": result.detail,
         "timestamp": utc_now_rfc3339(),
         "elapsed_s": elapsed_s,
         "passed": passed,
     }
-    if (
-        endpoint.endpoint_kind in {"flow", "specialist"}
-        and not endpoint._acceptance_recorder.acceptance_identity()
-    ):
-        del report["criterion_key"]
-        del report["criterion_met"]
     if endpoint.report_schema is not None:
         report["$schema"] = endpoint.report_schema
     mode = result.detail.get("mode")
@@ -353,7 +323,7 @@ def _report_document(endpoint: EndpointState, result: EndpointOutcome) -> dict[s
     # Job identity (ADR 0027): the MCP dispatch layer exports the run_id
     # it handed the agent, so a poll can match this report to ITS run
     # instead of trusting the last-writer-wins flat copy — concurrent
-    # runs of the same endpoint (light-class specialists, heavy+host) would
+    # runs of the same endpoint (Specialists, Flows) would
     # otherwise cross-attribute results.
     run_id = os.environ.get("BOOLEY_RUN_ID", "")
     if run_id:
@@ -378,7 +348,7 @@ def _report_usage(result: EndpointOutcome) -> dict[str, object]:
     }
 
 
-def _warn_no_report_artifact(endpoint: EndpointState) -> None:
+def warn_no_report_artifact(endpoint: EndpointState) -> None:
     """Say, once per run, that this run persisted no verdict artifact.
 
     Without ``--report-dir`` (outside a ticket, where the runtime fills it
@@ -406,7 +376,7 @@ def _warn_no_report_artifact(endpoint: EndpointState) -> None:
     )
 
 
-def _get_head_sha(endpoint: EndpointState) -> str | None:
+def get_head_sha(endpoint: EndpointState) -> str | None:
     """Return current HEAD SHA, or None on failure."""
     try:
         result = subprocess.run(
@@ -424,21 +394,18 @@ def _get_head_sha(endpoint: EndpointState) -> str | None:
     return None
 
 
-def _finalize_result(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def finalize_result(endpoint: EndpointState, result: EndpointOutcome) -> None:
     """Hook for subclasses to enrich an EndpointOutcome before reporting.
 
     Called after _run() completes. Base implementation stamps git diff
     stats for code-modifying endpoints. Specialist overrides this to also
     stamp accumulated token/cost data from sub-agent calls.
     """
-    if getattr(endpoint.args, "diagnostic", False):
-        result.detail = dict(result.detail or {})
-        result.detail["acceptance_effect"] = "diagnostic"
     if endpoint.code_modifying:
         endpoint._stamp_git_diff_stats(result)
 
 
-def _stamp_git_diff_stats(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def stamp_git_diff_stats(endpoint: EndpointState, result: EndpointOutcome) -> None:
     """Compute lines_added/lines_removed from git diff --numstat."""
     ref = endpoint._pre_run_head
     if not ref:
@@ -466,35 +433,12 @@ def _stamp_git_diff_stats(endpoint: EndpointState, result: EndpointOutcome) -> N
         pass
 
 
-def _resolve_display_config(endpoint: EndpointState) -> str | None:
-    """Resolve the config tag shown in display events."""
-    return endpoint.display_tag or (
-        (endpoint._selected_target or None) if endpoint.config_aware else None
-    )
-
-
-def _resolve_display_label(endpoint: EndpointState) -> str | None:
-    """Return an optional human label without changing endpoint semantics."""
-    return None
-
-
-def _post_run(endpoint: EndpointState, result: EndpointOutcome, duration: float) -> None:
-    """Persist mutable run state after final acceptance.
-
-    The execution coordinator calls ``record_acceptance`` first. That step
-    also runs ``_pre_save_hook`` so this timeline sees the final rather than
-    provisional outcome before saving mutable state.
-    """
-    criteria_set = list(endpoint._pending_criteria_set or ())
-    _persist_run_state(endpoint, result, duration, criteria_set)
-
-
 def _publish_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
     if endpoint.write_report(result) is None:
         endpoint._warn_no_report_artifact()
 
 
-def _publish_console_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def publish_console_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
     """Publish one CLI verdict without coupling it to durable persistence."""
     if not endpoint._console_publication_requested:
         return
@@ -510,13 +454,24 @@ def _publish_console_verdict(endpoint: EndpointState, result: EndpointOutcome) -
     if not result.report_text:
         return
     witness = endpoint._stdout_witness
-    already_shown = witness is not None and witness.saw(result.report_text)
-    if already_shown:
+    # The host line leads the result; the Flow's own verdict, printed while it ran, follows it.
+    host_line, text = "", result.report_text
+    if text.startswith(HOST_OOM_KILL_NOTE):
+        host_line, _, text = text.partition("\n")
+    if witness is not None and witness.saw(text):
+        if host_line:
+            print(host_line, file=sys.stderr, flush=True)
         return
-    original, separator, diagnosis = result.report_text.partition("\nCompletion failure (")
-    if separator and witness is not None and witness.saw(original):
-        print(f"Completion failure ({diagnosis}", file=sys.stderr, flush=True)
-        return
+    # A note appended after the report the witness already saw is all that is new.
+    for opening in ("\nCompletion failure (", f"\n{OOM_REQUEUE_NOTE}", f"\n{OOM_KILL_NOTE}"):
+        original, separator, rest = text.partition(opening)
+        if separator and witness is not None and witness.saw(original):
+            print(
+                "\n".join(filter(None, (host_line, f"{opening[1:]}{rest}"))),
+                file=sys.stderr,
+                flush=True,
+            )
+            return
     if result.exit_code != EXIT_SUCCESS:
         print(result.report_text, file=sys.stderr, flush=True)
         return
@@ -524,149 +479,65 @@ def _publish_console_verdict(endpoint: EndpointState, result: EndpointOutcome) -
         print(result.report_text, flush=True)
 
 
-def _persist_run_state(
-    endpoint: EndpointState,
-    result: EndpointOutcome,
-    duration: float,
-    criteria_set: list[str],
-) -> None:
-    if isinstance(endpoint._acceptance_recorder, NoAcceptanceRecorder):
-        return
-    if endpoint.evidence_discarded is not None:
-        return  # a discarded invocation writes nothing, not even its timeline entry
-    endpoint.state.record_mcp_tool_run(
-        endpoint.name,
-        result.exit_code,
-        endpoint_kind=endpoint.endpoint_kind,
-        duration_s=duration,
-        criteria_set=criteria_set or None,
-        cost_usd=result.cost_usd if result.cost_usd else None,
-        args=_endpoint_timeline_args(endpoint),
-    )
-    if endpoint._state is not None and endpoint._state.file_path is not None:
-        try:
-            endpoint.state.save()
-        except EvidenceDiscarded as exc:
-            # First discovered here when the run set no Criterion (B1).
-            endpoint.discard_evidence(exc)
-            report_discarded_evidence(endpoint, result)
-            return
-        _emit_criteria_update(endpoint.state, endpoint._acceptance_recorder)
+def removed_root(endpoint: EndpointState) -> str | None:
+    """Name the checkout or Booley Directory that vanished since the run started.
 
-
-def report_discarded_evidence(endpoint: EndpointState, outcome: EndpointOutcome) -> None:
-    """Prefix the run's own outcome with why its evidence was discarded (B1); idempotent."""
-    reason = endpoint.evidence_discarded
-    if reason is None or "evidence_discarded" in outcome.detail:
-        return
-    prefix = f"evidence discarded: {reason}"
-    outcome.report_text = f"{prefix}\n{outcome.report_text}" if outcome.report_text else prefix
-    outcome.summary = f"{prefix}; {outcome.summary}" if outcome.summary else prefix
-    outcome.detail = {**outcome.detail, "evidence_discarded": reason}
-
-
-def _endpoint_timeline_args(endpoint: EndpointState) -> dict[str, Any] | None:
-    if not endpoint._args:
+    The first one found stays named: a directory recreated at its path is not the run's.
+    """
+    if endpoint._run_roots is None:
         return None
-    values = {
-        attr: value
-        for attr in ("category", "config", "reason", "dry_run")
-        if (value := getattr(endpoint._args, attr, None))
-    }
-    return values or None
+    root = endpoint._removed_run_root
+    if root is None:
+        root = next((r for r in endpoint._run_roots if r is not None and not r.is_dir()), None)
+        if root is None:
+            return None
+        endpoint._removed_run_root = root
+    kind = "checkout" if root == endpoint._run_roots[0] else "Booley Directory"
+    return f"{kind} {root}"
 
 
-def _finish_main(
-    endpoint: EndpointState,
-    result: EndpointOutcome,
-    display_target: str | None,
-    display_label: str | None,
-    started: float | None,
-    *,
-    acceptance_recorded: bool,
-    dry_run: bool,
-    non_persisting_dry_run: bool,
-) -> int:
-    """Post-run bookkeeping + the endpoint_end event, shared by every exit path."""
-    duration = (time.monotonic() - started) if started is not None else 0.0
+def report_root_removed(endpoint: EndpointState) -> bool:
+    """Whether the report directory lies under a checkout or Booley Directory that vanished."""
+    report_dir = endpoint.args.report_dir
+    if report_dir is None or endpoint._run_roots is None:
+        return False
+    report_dir = Path(report_dir).absolute()
+    return any(
+        root is not None
+        and (root == endpoint._removed_run_root or not root.is_dir())
+        and report_dir.is_relative_to(root)
+        for root in endpoint._run_roots
+    )
+
+
+def finish_main(endpoint: EndpointState, result: EndpointOutcome, *, persist_report: bool) -> int:
+    """Post-run bookkeeping shared by every exit path."""
     try:
-        if not non_persisting_dry_run:
-            _finish_publication(endpoint, result, duration, acceptance_recorded)
+        if persist_report:
+            _publish_report_with_recovery(endpoint, result)
     finally:
         try:
-            try:
-                observer = endpoint.terminal_progress
-                if observer is not None:
-                    observer.close()
-                endpoint._publish_console_report(result)
-                if observer is not None:
-                    sys.stdout.flush()
-                    observer.footer()
-            except OSError as exc:
-                logger.debug("Endpoint console publication failed", exc_info=True)
-                normalize_completion_error(result, exc, "publish console diagnosis")
-                _recover_report_publication(endpoint, result)
-        finally:
-            endpoint._pending_criteria_set = None
-            try:
-                _write_display_event(
-                    _endpoint_end_event(
-                        endpoint.name,
-                        display_target,
-                        result,
-                        duration,
-                        display_label=display_label,
-                        dry_run=dry_run,
-                        identity=endpoint._display_identity,
-                        include_criterion=(
-                            endpoint.endpoint_kind not in {"flow", "specialist"}
-                            or bool(endpoint._acceptance_recorder.acceptance_identity())
-                        ),
-                    ),
-                )
-            except Exception:
-                if "completion_error" in result.detail:
-                    logger.debug("Failed to publish endpoint-end event", exc_info=True)
-                else:
-                    raise
+            observer = endpoint.terminal_progress
+            if observer is not None:
+                observer.close()
+            endpoint._publish_console_report(result)
+            if observer is not None:
+                sys.stdout.flush()
+                observer.footer()
+        except OSError as exc:
+            logger.debug("Endpoint console publication failed", exc_info=True)
+            normalize_completion_error(result, exc, "publish console diagnosis")
+            _recover_report_publication(endpoint, result)
     return result.exit_code
 
 
-def _finish_publication(
-    endpoint: EndpointState,
-    result: EndpointOutcome,
-    duration: float,
-    acceptance_recorded: bool,
-) -> None:
-    if not acceptance_recorded:
-        _publish_report_with_recovery(endpoint, result, refresh_detail=False)
-        return
-    try:
-        endpoint._post_run(result, duration)
-    except Exception as exc:
-        logger.debug("Endpoint completion persistence failed", exc_info=True)
-        normalize_completion_error(result, exc, "persist endpoint completion")
-        _recover_report_publication(endpoint, result)
-        return
-    _publish_report_with_recovery(endpoint, result)
-
-
-def _publish_report_with_recovery(
-    endpoint: EndpointState,
-    result: EndpointOutcome,
-    *,
-    refresh_detail: bool = True,
-) -> None:
-    previous = endpoint._skip_report_detail_refresh
-    endpoint._skip_report_detail_refresh = not refresh_detail
+def _publish_report_with_recovery(endpoint: EndpointState, result: EndpointOutcome) -> None:
     try:
         _publish_report(endpoint, result)
     except Exception as exc:
         logger.debug("Endpoint report publication failed", exc_info=True)
         normalize_completion_error(result, exc, "publish report.json")
         _recover_report_publication(endpoint, result)
-    finally:
-        endpoint._skip_report_detail_refresh = previous
 
 
 def _recover_report_publication(endpoint: EndpointState, result: EndpointOutcome) -> None:

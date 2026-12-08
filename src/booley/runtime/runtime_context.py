@@ -1,31 +1,21 @@
 """Sandbox detection and entry-point guards.
 
 Booley workflows execute inside the per-project Sandbox.  This module
-depends only on the stdlib, ``booley.core`` and the import-free leaf
-``sandbox_layout``, so it sits at the bottom of the import graph and every
-entry point can detect that runtime and restore its fixed egress proxy
-environment.
+depends only on the stdlib and ``booley.core``, so it sits at the bottom of the
+import graph and every entry point can detect that runtime and restore its
+fixed egress proxy environment.
 """
 
 from __future__ import annotations
 
 import os
 from enum import Enum
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, linked_worktree_main
 from booley.core.egress_modes import EGRESS_MODES
-from booley.runtime.sandbox_layout import (
-    BOOLEY_DIR_TARGET,
-    DEVCONTAINER_TARGET,
-    PROJECT_DATA_MOUNT_PATH,
-)
-
-
-def inside_session_runtime() -> bool:
-    """Return whether this process runs inside a Booley Sandbox."""
-    if os.environ.get("BOOLEY_CONTAINER") == "1":
-        return True
-    return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+from booley.core.host_shell import quote_arg
+from booley.core.sandbox_detection import inside_session_runtime, issued_mount_points
 
 
 class RuntimeLocation(Enum):
@@ -36,53 +26,93 @@ class RuntimeLocation(Enum):
     ISSUED_SANDBOX = "Booley-issued Sandbox"
 
 
-_MOUNTINFO = Path("/proc/self/mountinfo")
-#: Mount points only Session Issuance creates; a process cannot unmount them unprivileged.
-_ISSUED_MOUNT_TARGETS = (BOOLEY_DIR_TARGET, PROJECT_DATA_MOUNT_PATH, DEVCONTAINER_TARGET)
-
-
-def _issued_mount_points() -> bool:
-    """Return whether any mount point is, or lies under, an issued-Sandbox target.
-
-    An unreadable mountinfo counts as issued: the only consequence of a false
-    "issued" verdict is a refusal.
-    """
-    try:
-        lines = _MOUNTINFO.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return True
-    for line in lines:
-        fields = line.split()
-        if len(fields) < 5:
-            continue
-        # Field 5 is the mount point; spaces in it are escaped as ``\040``.
-        mount_point = PurePosixPath(fields[4].replace("\\040", " "))
-        if any(mount_point.is_relative_to(target) for target in _ISSUED_MOUNT_TARGETS):
-            return True
-    return False
-
-
 def runtime_location() -> RuntimeLocation:
     """Classify the runtime as host, hand-written Sandbox or Booley-issued Sandbox.
 
-    Not cached, so long-lived processes see the current mounts. No environment or
-    platform variable takes part in the issued verdict.
+    Not cached, so long-lived processes see the current mounts. Only the
+    host/Sandbox split reads ``BOOLEY_CONTAINER``; the issued verdict reads mounts alone.
     """
     if not inside_session_runtime():
         return RuntimeLocation.HOST
-    if _issued_mount_points():
+    if issued_mount_points(unreadable=True):
         return RuntimeLocation.ISSUED_SANDBOX
     return RuntimeLocation.HAND_WRITTEN_SANDBOX
 
 
-def booley_init_hint(*, code: bool = False) -> str:
-    """Name the `booley init` command together with where to run it.
+def in_hand_written_sandbox() -> bool:
+    """Whether this process runs in a Sandbox Booley did not create."""
+    return runtime_location() is RuntimeLocation.HAND_WRITTEN_SANDBOX
 
-    The host says only the command; a hand-written Sandbox runs it in place; a
-    Booley-issued Sandbox refuses it, so the hint sends the user to the host.
+
+def located_worktree_owner(checkout: Path, directories: tuple[str, ...]) -> Path | None:
+    """Return the Project whose Booley Directory holds *checkout* in one of *directories*.
+
+    Location alone proves it, so unreadable ``/work/...`` Git pointers do not matter.
+    """
+    for candidate in checkout.parents:
+        own = Path(os.path.normpath(candidate.absolute())) / BOOLEY_DIR_NAME
+        if (
+            any(checkout.parent == (own / name).resolve() for name in directories)
+            and BooleyPaths.for_authoritative_root(candidate).checkout_dir.is_dir()
+        ):
+            return candidate
+    return None
+
+
+def linked_worktree_owner(checkout: Path) -> Path | None:
+    """Return the main checkout that owns the linked worktree *checkout*, or ``None``.
+
+    A Sandbox-created worktree, T3 Code's included, may record container paths in its
+    Git pointers; only its location then attributes it to its owner.
+    """
+    main = linked_worktree_main(checkout)
+    if main is not None or not (checkout / ".git").is_file():
+        return main
+    return located_worktree_owner(checkout.resolve(), ("worktrees", "t3-worktrees"))
+
+
+def booley_init_command(
+    checkout: Path | None = None, *, seed: bool = False, code: bool = False
+) -> str:
+    """Return `booley init` (or `--seed`), naming the main checkout from a linked worktree.
+
+    On the host, `booley init` in a linked worktree would set it up as a Project of
+    its own, so there the command names the main checkout that owns *checkout*.
+    Everywhere else, and without *checkout*, it is the bare command.
     ``code=True`` wraps the command in backticks for prose.
     """
-    command = "`booley init`" if code else "booley init"
+    command = "booley init --seed" if seed else "booley init"
+    if checkout is not None and runtime_location() is RuntimeLocation.HOST:
+        main = linked_worktree_owner(checkout)
+        if main is not None:
+            command += f" --project {quote_arg(str(main))}"
+    return f"`{command}`" if code else command
+
+
+def booley_dir_init_checkout(directory: Path, checkout: Path) -> Path | None:
+    """Return *checkout* when *directory* is its main checkout's Booley Directory.
+
+    A linked worktree without a Booley Directory of its own reads the main one, so an init
+    remedy for that directory takes the checkout and names main. For any other directory,
+    the worktree's own included, it is ``None`` and the remedy stays bare.
+    """
+    main = linked_worktree_owner(checkout)
+    if (
+        main is None
+        or BooleyPaths.for_authoritative_root(main).checkout_dir.resolve() != directory.resolve()
+    ):
+        return None
+    return checkout
+
+
+def booley_init_hint(*, code: bool = False, checkout: Path | None = None) -> str:
+    """Name the `booley init` command together with where to run it.
+
+    The host says only the command (see :func:`booley_init_command` for *checkout*);
+    a hand-written Sandbox runs it in place; a Booley-issued Sandbox refuses it, so
+    the hint sends the user to the host.
+    """
+    command = booley_init_command(checkout, code=code)
     location = runtime_location()
     if location is RuntimeLocation.HAND_WRITTEN_SANDBOX:
         return f"{command} in this Sandbox"
@@ -153,14 +183,11 @@ def container_only_error(what: str) -> str | None:
     if inside_session_runtime():
         return None
     return (
-        f"ERROR: `{what}` runs inside the Booley Sandbox "
-        f"(the project's devcontainer), not on the host.\n\n"
-        f'  Open the project in VS Code and accept "Reopen in Container", '
-        f"then run this\n"
-        f"  command in the integrated terminal. Or enter the Sandbox "
-        f"from the host:\n"
+        f"ERROR: `{what}` runs inside the Booley Sandbox, not on the host.\n\n"
+        f"  Run `booley session up` on the host, open the pairing link it prints, and\n"
+        f"  run this command in a T3 Code thread's terminal. From a host shell, use:\n"
         f"      booley session enter -- {what}\n\n"
-        f"  See `booley session enter --help` for Sandbox entry options, "
+        f"  See `booley session --help` for Sandbox entry options, "
         f"`booley --help` for public commands,\n"
         f"  and `booley cheat --skills` for guided agent workflows."
     )
@@ -174,6 +201,7 @@ def host_only_error(what: str) -> str | None:
         f"ERROR: `{what}` is a host-side command and cannot run inside the "
         f"Booley container.\n\n"
         f"  Run it from a HOST terminal (outside the devcontainer).\n"
+        f"  A container that is itself a Booley host sets BOOLEY_CONTAINER=0.\n"
         f"  See `booley --help` for public commands and "
         f"`booley cheat --skills` for guided agent workflows."
     )

@@ -20,7 +20,6 @@ class Resources:
     memory: int | None = None
     memory_limit: int | None = None
     disk_free: int | None = None
-    cpu_capacity: float | None = None
 
 
 class ResourceSampler:
@@ -29,12 +28,10 @@ class ResourceSampler:
     def __init__(self, cgroup: Path = Path("/sys/fs/cgroup")) -> None:
         self.cgroup = cgroup
         self._previous: tuple[float, int] | None = None
-        self.capacity: float | None = None
 
     def sample(self, root: Path, *, now: float) -> Resources:
         """Read the current Sandbox cgroup; failures leave individual measurements absent."""
         cpu = memory = limit = disk = None
-        self.capacity = None
         with contextlib.suppress(OSError):
             disk = shutil.disk_usage(root).free
         try:
@@ -45,7 +42,6 @@ class ResourceSampler:
             pass
         try:
             capacity = _cpu_capacity(self.cgroup)
-            self.capacity = capacity
             usage = dict(
                 line.split() for line in (self.cgroup / "cpu.stat").read_text().splitlines()
             )
@@ -62,7 +58,7 @@ class ResourceSampler:
             self._previous = now, consumed
         except (OSError, ValueError, KeyError, ZeroDivisionError):
             pass
-        return Resources(cpu, memory, limit, disk, self.capacity)
+        return Resources(cpu, memory, limit, disk)
 
 
 def _cpu_capacity(cgroup: Path) -> float:
@@ -89,7 +85,8 @@ class ProcessResources:
 
 
 def _process_tree(identity: ProcessIdentity, proc_root: Path) -> frozenset[ProcessIdentity]:
-    pending, found = [identity.pid], {}
+    pending: list[int] = [identity.pid]
+    found: dict[int, ProcessIdentity] = {}
     for _ in range(4096):
         if not pending:
             return frozenset(found.values())
@@ -104,25 +101,22 @@ def _process_tree(identity: ProcessIdentity, proc_root: Path) -> frozenset[Proce
         if not tasks or len(tasks) > 4096:
             raise ValueError("process tree tasks unavailable or over bound")
         for task in tasks:
-            children = (task / "children").read_text().split()
-            if len(children) > 4096:
-                raise ValueError("process children over bound")
-            pending.extend(int(child) for child in children)
-            if len(pending) > 4096:
+            children = (task / "children").read_text(encoding="utf-8").split()
+            if len(children) > 4096 or len(pending) + len(children) > 4096:
                 raise ValueError("process tree over bound")
+            pending.extend(int(child) for child in children)
     raise ValueError("process tree over bound")
 
 
 def _process_sample(identity: ProcessIdentity, proc_root: Path) -> tuple[int, int]:
     directory = proc_root / str(identity.pid)
-    fields = (directory / "stat").read_text().rsplit(")", 1)[1].split()
-    ticks = int(fields[11]) + int(fields[12])
+    fields = (directory / "stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
     status = dict(
         line.split(":", 1)
-        for line in (directory / "status").read_text().splitlines()
+        for line in (directory / "status").read_text(encoding="utf-8").splitlines()
         if ":" in line
     )
-    return ticks, int(status["VmRSS"].split()[0]) * 1024
+    return int(fields[11]) + int(fields[12]), int(status["VmRSS"].split()[0]) * 1024
 
 
 class ProcessSampler:
@@ -134,11 +128,8 @@ class ProcessSampler:
             ProcessIdentity, tuple[float, frozenset[ProcessIdentity], int, int]
         ] = {}
 
-    def sample(
-        self, identity: ProcessIdentity, *, now: float, capacity: float | None = None
-    ) -> ProcessResources:
-        """Include descendants; legacy capacity argument does not change per-core units."""
-        del capacity
+    def sample(self, identity: ProcessIdentity, *, now: float) -> ProcessResources:
+        """Sample the process tree rooted at *identity*; failures leave measurements absent."""
         try:
             tree = _process_tree(identity, self.proc_root)
             samples = [_process_sample(member, self.proc_root) for member in tree]
@@ -146,20 +137,21 @@ class ProcessSampler:
             if _process_tree(identity, self.proc_root) != tree:
                 return ProcessResources()
             previous = self._previous.get(identity)
-            cpu, peak = None, memory
-            if previous:
-                peak = max(memory, previous[3])
-                if now > previous[0] and previous[1] == tree:
-                    cpu = max(
-                        0,
-                        (ticks - previous[2])
-                        / os.sysconf("SC_CLK_TCK")
-                        / (now - previous[0])
-                        * 100,
-                    )
+            cpu: float | None = None
+            peak = memory if previous is None else max(memory, previous[3])
+            if (
+                previous is not None
+                and now > previous[0]
+                and previous[1] == tree
+                and hasattr(os, "sysconf")
+            ):
+                cpu = max(
+                    0.0,
+                    (ticks - previous[2]) / os.sysconf("SC_CLK_TCK") / (now - previous[0]) * 100,
+                )
             if len(self._previous) >= 4096:
                 self._previous.clear()
             self._previous[identity] = now, tree, ticks, peak
             return ProcessResources(cpu, memory, peak)
-        except (OSError, ValueError, KeyError, IndexError):
+        except (OSError, ValueError, KeyError, IndexError, ZeroDivisionError):
             return ProcessResources()

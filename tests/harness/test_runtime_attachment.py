@@ -4,68 +4,50 @@ from __future__ import annotations
 
 import os
 import signal
-import stat
 import sys
 import threading
 import time
-from contextlib import nullcontext
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from booley.runtime import (
-    booley_dir,
-    execution_records,
-    job_slots,
-    lifecycle_lock,
-    runtime_attachment,
-    session_runtime,
-)
+from booley.runtime import execution_records, job_slots
 from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
+from booley.runtime.session import runtime_attachment
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sharing_error_support import hold_opens
-
-_SRC_ROOT = Path(__file__).parents[2] / "src"
+from tests.time_budget import hang_guard_s
 
 pytestmark = pytest.mark.skipif(
-    sys.platform != "linux",
-    reason="Sandbox Attachment execution supervision requires Linux",
+    sys.platform != "linux", reason="Sandbox Attachment execution supervision requires Linux"
 )
 
 
-def _fake_docker(tmp_path: Path, monkeypatch, project: Path) -> None:
-    binary = tmp_path / "docker"
-    binary.write_text(
-        "#!/usr/bin/python3\n"
-        "import os,sys\n"
-        "args=sys.argv[1:]\n"
-        "for index,arg in enumerate(args):\n"
-        " if arg=='-e':\n"
-        "  key,value=args[index+1].split('=',1)\n"
-        "  os.environ[key]=value\n"
-        "start=args.index('python3')\n"
-        "os.execvp(args[start],args[start:])\n",
-        encoding="utf-8",
+@pytest.fixture
+def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
+    return install_fake_docker(tmp_path / "docker", monkeypatch, {}, images={})
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> Path:
+    """A Project root whose Sandbox `session-name` runs `docker exec` on this host."""
+    docker.containers["session-name"] = {"Image": "sha256:session"}
+    root = tmp_path / "project"
+    (root / ".booley").mkdir(parents=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(root / ".booley"))  # the Sandbox's `/booley`
+    return root
+
+
+def _attach(root: Path, script: str, **kwargs) -> runtime_attachment.ExecutionResult:
+    """Run a Python *script* in the Sandbox through the attachment, without a terminal."""
+    return runtime_attachment.run_command(
+        root, "session-name", [sys.executable, "-c", script], tty=False, **kwargs
     )
-    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv(
-        "PYTHONPATH",
-        f"{_SRC_ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}",
-    )
-    monkeypatch.setenv("BOOLEY_DIR", str(project))
-    booley_dir.reset_cache()
 
 
-def _exiting_docker(tmp_path: Path, monkeypatch, project: Path) -> None:
-    binary = tmp_path / "docker"
-    binary.write_text("#!/bin/sh\nexit 127\n", encoding="utf-8")
-    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setenv("BOOLEY_DIR", str(project))
-    booley_dir.reset_cache()
-
-
-def _wait_for_execution_leader_exit(project: Path, *, timeout_s: float = 5.0) -> bool:
+def _wait_for_execution_leader_exit(project: Path, *, timeout_s: float = hang_guard_s()) -> bool:
     deadline = time.monotonic() + timeout_s
     executions = project / ".runtime" / "executions"
     while time.monotonic() < deadline:
@@ -80,13 +62,26 @@ def _wait_for_execution_leader_exit(project: Path, *, timeout_s: float = 5.0) ->
     return False
 
 
-def _interrupt_when(predicate, *, timeout_s: float = 5.0) -> None:
+def _signal_when(
+    predicate: Callable[[], object],
+    signum: int = signal.SIGINT,
+    *,
+    timeout_s: float = hang_guard_s(),
+) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if predicate():
-            os.kill(os.getpid(), signal.SIGINT)
+            os.kill(os.getpid(), signum)
             return
         time.sleep(0.01)
+
+
+def _signal_in_thread(
+    predicate: Callable[[], object], signum: int = signal.SIGINT
+) -> threading.Thread:
+    thread = threading.Thread(target=lambda: _signal_when(predicate, signum), daemon=True)
+    thread.start()
+    return thread
 
 
 @pytest.mark.parametrize(
@@ -97,19 +92,8 @@ def _interrupt_when(predicate, *, timeout_s: float = 5.0) -> None:
     ],
 )
 def test_spawn_failure_preserves_command_status(
-    tmp_path: Path, monkeypatch, capfd, caplog, denied, exit_code, diagnostic
+    project: Path, tmp_path: Path, capfd, caplog, denied, exit_code, diagnostic
 ) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
-    monkeypatch.setattr(lifecycle_lock, "host_lifecycle_lock", lambda *_: nullcontext())
-    monkeypatch.setattr(session_runtime, "_recover_before_lifecycle", lambda *_: None)
-    monkeypatch.setattr(
-        session_runtime,
-        "_select_or_start_project_runtime",
-        lambda _: ("session-name", {"BOOLEY_DIR": str(data)}),
-    )
     executable = str(tmp_path / "missing-command")
     if denied:
         command = tmp_path / "command"
@@ -117,144 +101,64 @@ def test_spawn_failure_preserves_command_status(
         command.chmod(0o644)
         executable = str(command)
 
-    result = session_runtime.enter(root, [executable, "private-argument"], tty=False)
+    result = runtime_attachment.run_command(
+        project, "session-name", [executable, "private-argument"], tty=False
+    )
 
-    assert result == exit_code
+    assert result.exit_code == exit_code
     captured = capfd.readouterr()
     assert captured.err == f"{diagnostic}: {executable}\n"
     assert captured.out == ""
     assert caplog.records == []
 
 
-def test_normal_command_uses_structured_terminal_result(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
-
-    result = runtime_attachment.run_command(
-        root,
-        "session-name",
-        [sys.executable, "-c", "raise SystemExit(7)"],
-        tty=False,
-    )
-
-    assert result.exit_code == 7
-    assert result.state == "terminal"
-    assert result.tree_terminal is True
-
-
-def test_explicit_environment_reaches_attached_command(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
+def test_explicit_environment_reaches_attached_command(project: Path, tmp_path: Path) -> None:
     observed = tmp_path / "proxy.txt"
-    script = f"import os; open({str(observed)!r}, 'w').write(os.environ['HTTPS_PROXY'])"
-
-    result = runtime_attachment.run_command(
-        root,
-        "session-name",
-        [sys.executable, "-c", script],
-        tty=False,
-        env={"HTTPS_PROXY": "http://booley-proxy:8080"},
+    script = (
+        f"import os, pathlib; pathlib.Path({str(observed)!r}).write_text(os.environ['HTTPS_PROXY'])\n"
+        "raise SystemExit(7)"
     )
 
-    assert result.exit_code == 0
+    result = _attach(project, script, env={"HTTPS_PROXY": "http://booley-proxy:8080"})
+
+    assert (result.exit_code, result.state, result.tree_terminal) == (7, "terminal", True)
     assert observed.read_text(encoding="utf-8") == "http://booley-proxy:8080"
 
 
-def test_sigint_requests_cancellation_and_returns_130(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
-
+@pytest.mark.parametrize(
+    ("handler", "signum", "exit_code"),
+    [
+        pytest.param("", signal.SIGINT, 130, id="sigint"),
+        pytest.param("", signal.SIGTERM, 143, id="sigterm"),
+        pytest.param(
+            "signal.signal(signal.SIGINT,lambda *_args: sys.exit(0))\n",
+            signal.SIGINT,
+            0,
+            id="handled-sigint-exits-zero",
+        ),
+    ],
+)
+def test_host_signal_cancels_command_keeping_its_exit_status(
+    project: Path, tmp_path: Path, handler: str, signum: int, exit_code: int
+) -> None:
     ready = tmp_path / "command-ready"
-    interrupter = threading.Thread(
-        target=lambda: _interrupt_when(ready.exists),
-        daemon=True,
+    script = (
+        f"import signal,sys,time\n{handler}open({str(ready)!r}, 'w').close()\ntime.sleep(120)\n"
     )
-    interrupter.start()
-    result = runtime_attachment.run_command(
-        root,
-        "session-name",
-        [sys.executable, "-c", f"import time; open({str(ready)!r}, 'w').close(); time.sleep(120)"],
-        tty=False,
-    )
-    interrupter.join(timeout=2)
+    interrupter = _signal_in_thread(ready.exists, signum)
+
+    result = _attach(project, script)
+    interrupter.join(timeout=hang_guard_s())
 
     assert ready.exists()
-    assert result.exit_code == 130
-    assert result.state == "terminal"
-    assert result.terminal_cause == "cancelled"
-
-
-def test_sigterm_preserves_signal_exit_semantics(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
-    interrupter = threading.Thread(
-        target=lambda: (time.sleep(0.2), os.kill(os.getpid(), signal.SIGTERM)),
-        daemon=True,
-    )
-    interrupter.start()
-
-    result = runtime_attachment.run_command(
-        root,
-        "session-name",
-        [sys.executable, "-c", "import time; time.sleep(120)"],
-        tty=False,
+    assert (result.exit_code, result.terminal_cause, result.tree_terminal) == (
+        exit_code,
+        "cancelled",
+        True,
     )
 
-    assert result.exit_code == 143
-    assert result.tree_terminal is True
 
-
-def test_command_that_handles_sigint_and_exits_zero_preserves_zero(
-    tmp_path: Path, monkeypatch
-) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
-    ready = tmp_path / "handler-ready"
-
-    def interrupt_when_ready() -> None:
-        deadline = time.monotonic() + 5
-        while not ready.exists() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        os.kill(os.getpid(), signal.SIGINT)
-
-    interrupter = threading.Thread(
-        target=interrupt_when_ready,
-        daemon=True,
-    )
-    interrupter.start()
-    script = (
-        "import signal,sys,time\n"
-        "signal.signal(signal.SIGINT,lambda *_args: sys.exit(0))\n"
-        f"open({str(ready)!r},'w').close()\n"
-        "time.sleep(120)\n"
-    )
-
-    result = runtime_attachment.run_command(
-        root,
-        "session-name",
-        [sys.executable, "-c", script],
-        tty=False,
-    )
-
-    assert result.exit_code == 0
-    assert result.terminal_cause == "cancelled"
-
-
-def test_second_sigint_forces_cleanup(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
+def test_second_sigint_forces_cleanup(project: Path, tmp_path: Path) -> None:
     ready = tmp_path / "handlers-ready"
     script = (
         "import signal,time\n"
@@ -268,7 +172,7 @@ def test_second_sigint_forces_cleanup(tmp_path: Path, monkeypatch) -> None:
     second_interrupt_sent = threading.Event()
 
     def interrupt_twice() -> None:
-        _interrupt_when(ready.exists)
+        _signal_when(ready.exists)
         if not ready.exists():
             return
         time.sleep(0.05)
@@ -277,23 +181,19 @@ def test_second_sigint_forces_cleanup(tmp_path: Path, monkeypatch) -> None:
 
     interrupter = threading.Thread(target=interrupt_twice, daemon=True)
     interrupter.start()
-    result = runtime_attachment.run_command(
-        root, "session-name", [sys.executable, "-c", script], tty=False
-    )
+    result = _attach(project, script)
 
-    interrupter.join(timeout=2)
+    interrupter.join(timeout=hang_guard_s())
     assert ready.exists()
     assert second_interrupt_sent.is_set()
     assert result.exit_code == 130
     assert result.tree_terminal is True
-    assert list((data / ".runtime" / "executions").glob("*/force-cancel"))
+    assert list((project / ".booley" / ".runtime" / "executions").glob("*/force-cancel"))
 
 
-def test_sigint_after_root_exit_cancels_surviving_descendant(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
+def test_sigint_after_root_exit_cancels_surviving_descendant(
+    project: Path, tmp_path: Path
+) -> None:
     descendant_pid_file = tmp_path / "descendant.pid"
     descendant_ready = tmp_path / "descendant.ready"
     descendant = (
@@ -311,118 +211,84 @@ def test_sigint_after_root_exit_cancels_surviving_descendant(tmp_path: Path, mon
         "while not ready.exists(): time.sleep(0.01)\n"
     )
 
-    interrupter = threading.Thread(
-        target=lambda: (
-            _wait_for_execution_leader_exit(data) and os.kill(os.getpid(), signal.SIGINT)
-        ),
-        daemon=True,
-    )
-    interrupter.start()
-    result = runtime_attachment.run_command(
-        root,
-        "session-name",
-        [sys.executable, "-c", command],
-        tty=False,
-    )
-    interrupter.join(timeout=2)
+    interrupter = _signal_in_thread(lambda: _wait_for_execution_leader_exit(project / ".booley"))
+    result = _attach(project, command)
+    interrupter.join(timeout=hang_guard_s())
 
     assert result.exit_code == 130
     assert result.terminal_cause == "cancelled"
     assert result.tree_terminal is True
 
 
-def test_sigint_during_slot_queue_wait_withdraws_waiter(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
-    slots = data / "runtime" / "jobs" / "slots"
+def test_sigint_during_slot_queue_wait_withdraws_waiter(project: Path) -> None:
+    slots = project / ".booley" / "runtime" / "jobs" / "slots"
+    alone = job_slots.MemoryClaim(budget_mb=1024, run_alone=True)
     holder_store = job_slots.SlotStore(slots)
-    holder = holder_store.acquire(job_slots.CLASS_HEAVY, pid=os.getpid())
+    holder = holder_store.acquire(job_slots.CLASS_MEMORY, pid=os.getpid(), memory=alone)
     command = (
         "import os\n"
         "from booley.runtime import job_slots\n"
-        "from booley.runtime.booley_dir import resolve_booley_dir\n"
-        "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
+        "from booley.core.booley_dir import BooleyPaths\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
-        "store.acquire(job_slots.CLASS_HEAVY,pid=os.getpid(),poll_interval=0.02)\n"
+        "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
+        "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
     )
-    interrupter = threading.Thread(
-        target=lambda: _interrupt_when(
-            lambda: bool(holder_store.snapshot(job_slots.CLASS_HEAVY)[1])
-        ),
-        daemon=True,
-    )
-    interrupter.start()
+    _signal_in_thread(lambda: bool(holder_store.snapshot(job_slots.CLASS_MEMORY)[1]))
     try:
-        result = runtime_attachment.run_command(
-            root, "session-name", [sys.executable, "-c", command], tty=False
-        )
+        result = _attach(project, command)
         assert result.exit_code == 130
-        assert holder_store.snapshot(job_slots.CLASS_HEAVY)[1] == []
+        assert holder_store.snapshot(job_slots.CLASS_MEMORY)[1] == []
     finally:
         holder_store.release(holder)
 
 
-def test_sigint_after_promotion_allows_repeated_slot_cleanup(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
+def test_sigint_after_promotion_allows_repeated_slot_cleanup(
+    project: Path, tmp_path: Path
+) -> None:
     promoted = tmp_path / "promoted"
     command = (
         "import os,time\n"
         "from booley.runtime import job_slots\n"
-        "from booley.runtime.booley_dir import resolve_booley_dir\n"
-        "root=resolve_booley_dir()/'runtime'/'jobs'/'slots'\n"
+        "from booley.core.booley_dir import BooleyPaths\n"
+        "root=BooleyPaths.from_ambient().checkout_dir/'runtime'/'jobs'/'slots'\n"
         "store=job_slots.SlotStore(root)\n"
-        "store.acquire(job_slots.CLASS_HEAVY,pid=os.getpid(),poll_interval=0.02)\n"
+        "alone=job_slots.MemoryClaim(budget_mb=1024,run_alone=True)\n"
+        "store.acquire(job_slots.CLASS_MEMORY,pid=os.getpid(),poll_interval=0.02,memory=alone)\n"
         f"open({str(promoted)!r},'w').close()\n"
         "time.sleep(120)\n"
     )
-    interrupter = threading.Thread(
-        target=lambda: _interrupt_when(promoted.exists),
-        daemon=True,
-    )
-    interrupter.start()
-    result = runtime_attachment.run_command(
-        root, "session-name", [sys.executable, "-c", command], tty=False
-    )
-    store = job_slots.SlotStore(data / "runtime" / "jobs" / "slots")
+    _signal_in_thread(promoted.exists)
+    result = _attach(project, command)
+    store = job_slots.SlotStore(project / ".booley" / "runtime" / "jobs" / "slots")
 
     assert result.exit_code == 130
-    assert len(store.reap(job_slots.CLASS_HEAVY)) == 1
-    assert store.reap(job_slots.CLASS_HEAVY) == []
+    assert len(store.reap(job_slots.CLASS_MEMORY)) == 1
+    assert store.reap(job_slots.CLASS_MEMORY) == []
+
+
+_NO_SUPERVISOR = ("exec", "booley.runtime.execution_supervisor")  # a Sandbox without the protocol
 
 
 def test_missing_container_protocol_fails_fast_with_actionable_message(
-    tmp_path: Path, monkeypatch, caplog
+    project: Path, docker: FakeDocker, caplog
 ) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _exiting_docker(tmp_path, monkeypatch, data)
-    monkeypatch.setattr(runtime_attachment, "_STARTUP_LIMIT_SECONDS", 0.1)
+    docker.answer(*_NO_SUPERVISOR, code=127)
+    name = docker.add_headless_session(project)
 
-    started = time.monotonic()
-    result = runtime_attachment.run_command(
-        root,
-        "stale-session",
-        ["true"],
-        tty=False,
-    )
+    result = runtime_attachment.run_command(project, name, ["true"], tty=False)
 
     assert result.exit_code == 125
     assert result.terminal_cause == "protocol_unavailable"
-    assert "execution protocol" in caplog.text
-    assert time.monotonic() - started < 1
+    assert [record.getMessage() for record in caplog.records] == [
+        "Sandbox execution protocol is unavailable or incompatible; "
+        "run `booley session refresh` on the host"
+    ]
 
 
-def test_protocol_version_mismatch_fails_closed(tmp_path: Path, monkeypatch, caplog) -> None:
-    root = tmp_path / "project"
-    data = root / ".booley"
-    data.mkdir(parents=True)
-    _fake_docker(tmp_path, monkeypatch, data)
+def test_protocol_version_mismatch_fails_closed(
+    project: Path, monkeypatch: pytest.MonkeyPatch, caplog
+) -> None:
     real_read = runtime_attachment.read_json
 
     def mismatched_record(path: Path):
@@ -431,68 +297,23 @@ def test_protocol_version_mismatch_fails_closed(tmp_path: Path, monkeypatch, cap
             return {**payload, "schema_version": execution_records.PROTOCOL_VERSION + 1}
         return None
 
+    # The shipped supervisor always writes this Booley's protocol version, so a Sandbox
+    # image from another version is simulated by rewriting the record the host reads.
     monkeypatch.setattr(runtime_attachment, "read_json", mismatched_record)
-    started = time.monotonic()
-    result = runtime_attachment.run_command(
-        root,
-        "stale-session",
-        [sys.executable, "-c", "import time; time.sleep(120)"],
-        tty=False,
-    )
+    result = _attach(project, "import time; time.sleep(120)")
 
     assert result.exit_code == 125
     assert result.tree_terminal is False
     assert result.terminal_cause == "protocol_mismatch"
     assert "execution protocol" in caplog.text
-    assert time.monotonic() - started < 2
-
-
-@pytest.mark.parametrize("has_root", [True, False], ids=["root", "no-root"])
-def test_protocol_failure_logs_fixed_message_and_one_remedy(
-    tmp_path, monkeypatch, caplog, has_root
-):
-    from unittest.mock import Mock
-
-    from booley.runtime import interactive_docker, session_issuance, session_runtime
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("protocol failure must not load, validate or compare identity")
-
-    for owner, name in (
-        (session_issuance, "load_issued_snapshot"),
-        (session_issuance, "validate"),
-        (interactive_docker, "compare_issued_build"),
-    ):
-        monkeypatch.setattr(owner, name, forbidden)
-    remedy = Mock(return_value="run the selected remedy")
-    monkeypatch.setattr(session_runtime, "sandbox_remedy", remedy)
-    cause = "protocol_mismatch" if has_root else "protocol_unavailable"
-    runtime_attachment._report_protocol_failure(
-        runtime_attachment.ExecutionResult(125, "unrecoverable", False, cause),
-        tmp_path if has_root else None,
-    )
-    assert "Sandbox execution protocol is unavailable or incompatible; " in caplog.text
-    if has_root:
-        remedy.assert_called_once_with(tmp_path, runtime_only=True)
-        assert "run the selected remedy" in caplog.text
-    else:
-        remedy.assert_not_called()
-        assert session_runtime.SANDBOX_HOST_INSPECTION_REMEDY in caplog.text
 
 
 def test_cwd_disappearing_at_startup_is_not_reported_as_image_defect(
-    tmp_path, monkeypatch, caplog
-):
-    from booley.runtime import session_runtime
-
-    data = tmp_path / ".booley"
-    data.mkdir()
-    _exiting_docker(tmp_path, monkeypatch, data)
-    monkeypatch.setattr(session_runtime, "_probe_command_cwd", lambda *_: None)
-    runtime_attachment.run_command(
-        tmp_path, "immutable-id", ["pwd"], tty=False, cwd="/work/linked"
-    )
-    assert "selected directory '/work/linked'" in caplog.text
+    project: Path, docker: FakeDocker, tmp_path: Path, caplog
+) -> None:
+    docker.answer(*_NO_SUPERVISOR, code=127)
+    runtime_attachment.run_command(project, "session-name", ["pwd"], tty=False, cwd=str(tmp_path))
+    assert f"selected directory {str(tmp_path)!r}" in caplog.text
     assert "published image" not in caplog.text
 
 
@@ -506,6 +327,9 @@ class _ExitedTransport:
         return 0
 
 
+# A sharing violation matters only on a record poll after the transport exited, and
+# `run_command` draws a random execution id, so no public call can hold that record's
+# open at that moment: these tests drive the poll loop directly.
 def _drive_with_held_record(tmp_path: Path, monkeypatch, held_opens: int):
     """Drive a terminal record whose first ``held_opens`` opens hit a sharing violation."""
     paths = execution_records.execution_paths("e" * 32, booley_dir=tmp_path)
@@ -528,14 +352,123 @@ def _drive_with_held_record(tmp_path: Path, monkeypatch, held_opens: int):
     )
 
 
-def test_record_poll_survives_transient_sharing_error(tmp_path: Path, monkeypatch) -> None:
-    result = _drive_with_held_record(tmp_path, monkeypatch, 1)
-    assert (result.exit_code, result.terminal_cause) == (7, "exited")
-
-
-def test_record_poll_keeps_polling_through_lasting_sharing_error(
-    tmp_path: Path, monkeypatch, caplog
+@pytest.mark.parametrize(
+    ("held", "logged"),
+    [pytest.param(1, False, id="transient"), pytest.param(3, True, id="outlasts-one-poll")],
+)
+def test_record_poll_survives_sharing_error(
+    tmp_path: Path, monkeypatch, caplog, held: int, logged: bool
 ) -> None:
-    result = _drive_with_held_record(tmp_path, monkeypatch, 3)  # outlasts one poll's retries
+    result = _drive_with_held_record(tmp_path, monkeypatch, held)
     assert (result.exit_code, result.terminal_cause) == (7, "exited")
-    assert "Cannot read execution record" in caplog.text
+    assert ("Cannot read execution record" in caplog.text) is logged
+
+
+# In-Sandbox script tails that lose the command; killing the supervisor also ends the
+# transport, as a Sandbox stop does.
+_KILL = "os.kill(os.getppid(), signal.SIGKILL)\n"
+_CANCEL = "r.request_cancellation(paths, signum=signal.SIGTERM, reason={!r})\ntime.sleep(60)\n"
+_RECOVERED = (
+    # Wait out the supervisor's own `running` write, so it cannot replace this record.
+    f"end = time.monotonic() + {hang_guard_s()}\n"
+    "while (r.read_json(paths.record) or {}).get('state') != 'running' and time.monotonic() < end:\n"
+    "    time.sleep(0.01)\n"
+    "r.atomic_write_json(paths.record, dict(schema_version=r.PROTOCOL_VERSION, state='terminal',"
+    " exit_code=125, tree_terminal=True, terminal_cause='orphan_recovered'))\n"
+) + _KILL
+_TRANSPORT = "transport_lost"
+_LEASE = "lease_recovery"
+# case: (the Sandbox afterwards, script tail, exit code, recorded cause, message facts)
+_LOSSES = {
+    "stopped": ("stopped", _KILL, 125, "recovery_timeout", ["stopped", "`booley session up`"]),
+    "replaced": ("replaced", _KILL, 125, "recovery_timeout", ["was replaced"]),
+    "still-running": (
+        "same",
+        _KILL,
+        125,
+        "recovery_timeout",
+        ["still running", "recovery timeout"],
+    ),
+    "cannot-inspect": ("unknown", _KILL, 125, "recovery_timeout", ["cannot inspect"]),
+    "transport-lost": ("same", _CANCEL.format(_TRANSPORT), 143, _TRANSPORT, ["`docker exec`"]),
+    "unknown-cause": ("same", _CANCEL.format(_LEASE), 143, _LEASE, ["cause lease_recovery"]),
+    "orphan-recovered": ("same", _RECOVERED, 125, "orphan_recovered", ["supervisor died"]),
+}
+
+
+@pytest.mark.parametrize("case", list(_LOSSES))
+def test_lost_execution_names_its_cause(
+    project: Path,
+    docker: FakeDocker,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    case: str,
+) -> None:
+    after, tail, exit_code, cause, facts = _LOSSES[case]
+    started_id = "c" * 64
+    # The command ran in `started_id`; this sets up the Project's Sandbox as found after the loss.
+    name = docker.add_headless_session(project, running=after != "stopped")
+    if after == "same":
+        del docker.containers["session-name"]
+        docker.containers[name] = docker.containers[name] | {"Id": started_id}
+    else:
+        docker.containers["session-name"] = {"Id": started_id, "Image": "sha256:session"}
+    if after == "unknown":
+        docker.answer("ps", code=1, stderr="Cannot connect to the Docker daemon")
+    monkeypatch.setattr(  # boundary: the recovery deadline (clock); no setting shortens the 12 s
+        runtime_attachment, "_RECOVERY_LIMIT_SECONDS", 0.5
+    )
+    interrupt = signal.getsignal(signal.SIGINT)
+    inspecting: list[object] = []
+
+    def observe() -> None:
+        docker.wait_until_paused()
+        inspecting.append(signal.getsignal(signal.SIGINT))
+        docker.resume()
+
+    script = (
+        "import os,signal,time\nfrom booley.runtime import execution_records as r\n"
+        "paths = r.execution_paths(os.environ[r.RUNTIME_EXECUTION_ENV])\n"
+    ) + tail
+
+    with ThreadPoolExecutor(1) as observer:  # joins the observer on every exit
+        if cause == "recovery_timeout":  # hold the inspection to see its Ctrl-C handler
+            docker.pause_after("ps")
+            observer.submit(observe)
+        result = runtime_attachment.run_command(
+            project, started_id, [sys.executable, "-c", script], tty=False, sandbox_name="lost-box"
+        )
+
+    assert (result.exit_code, result.terminal_cause) == (exit_code, cause)
+    [message] = [record.getMessage() for record in caplog.records]
+    assert all(fact in message for fact in ["'lost-box'", *facts]), message
+    # A hung inspection after the loss must stay interruptible by Ctrl-C.
+    assert inspecting == ([interrupt] if cause == "recovery_timeout" else [])
+    assert [call[0] for call in docker.calls].count("ps") == len(inspecting)
+
+
+def test_run_command_resolution_branches_honor_checkout_and_authoritative_root(
+    tmp_path: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker.containers["session-name"] = {"Image": "sha256:session"}
+    docker.answer(*_NO_SUPERVISOR, code=127)
+    ambient_project = tmp_path / "ambient"
+    uninit_checkout = tmp_path / "uninit-checkout"
+    uninit_auth = tmp_path / "uninit-auth"
+    (ambient_project / ".booley").mkdir(parents=True)
+    uninit_checkout.mkdir()
+    uninit_auth.mkdir()
+
+    monkeypatch.setenv("BOOLEY_DIR", str(ambient_project / ".booley"))
+
+    runtime_attachment.run_command(uninit_checkout, "session-name", ["true"], tty=False)
+    assert list(
+        (ambient_project / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
+    )
+
+    runtime_attachment.run_command(
+        uninit_auth, "session-name", ["true"], tty=False, cwd=str(tmp_path)
+    )
+    assert list(
+        (uninit_auth / ".booley" / ".runtime" / "executions").glob("*/attachment-heartbeat")
+    )

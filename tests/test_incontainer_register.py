@@ -3,94 +3,558 @@
 from __future__ import annotations
 
 import builtins
+import functools
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 import tomllib
-from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 import tomli
 
 from booley.harness import incontainer_register as entry
-from booley.mcp import (
-    catalog,
+from booley.harness import incontainer_t3
+from booley.mcp import catalog
+from booley.runtime import auth_token, paths
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import incontainer_setup as reg
+from tests.codex_config_support import count_parses, tomlkit_copy
+from tests.harness.agent_auth_support import pin_venue
+from tests.mcp_server_launch_fake import McpServerLaunchFake
+from tests.t3code_fake import serve_t3_code, t3_listener, write_t3_runtime
+from tests.time_budget import scaled
+
+_GATEWAY_KEYS = (
+    "BOOLEY_GATEWAY_URL",
+    "BOOLEY_GATEWAY_TOKEN",
+    "BOOLEY_GATEWAY_TOKEN_COMMAND",
+    "BOOLEY_GATEWAY_MODEL",
+    "BOOLEY_GATEWAY_EFFORT",
 )
-from booley.runtime import incontainer_setup as reg
-from tests.conftest import require_symlinks
+_START_ENV = (
+    *sorted(auth_token.CREDENTIAL_ENV_KEYS),
+    *_GATEWAY_KEYS,
+    "BOOLEY_AGENT_APP",
+    "BOOLEY_AGENT_CLIS",
+    "BOOLEY_PRIMARY_AUTH",
+    "BOOLEY_CONTAINER",
+    "BOOLEY_T3_BASE_DIR",
+    "BOOLEY_MCP_DEVELOPER_AGENT",
+    "CODEX_HOME",
+    "RTL_PROJECT_ROOT",
+)
+# Bound before the autouse stubs below replace them, for the tests of the UI start.
+_REAL_ENSURE_T3_SERVER = reg.ensure_t3_server
+_REAL_ENSURE_DASHBOARD_SERVER = getattr(reg, "ensure_dashboard_server", None)
+
+
+@pytest.fixture(autouse=True)
+def first_run(tmp_path_factory, monkeypatch):
+    """Every test is a Sandbox start: a fresh home, Project and Booley Directory, no credential.
+
+    The Project is the working directory and the Booley Directory is an isolated directory
+    whose name is non-ASCII and astral, so every Codex trust key it gets must be a TOML,
+    not a JSON, escape (#2258). The MCP server launch is the shared command fake; the
+    automatic Doctor is a detached worker, so a stand-in records whether the server
+    already served.
+    """
+    for name in _START_ENV:
+        monkeypatch.delenv(name, raising=False)
+    home, project, booley = (
+        tmp_path_factory.mktemp(name)
+        for name in ("home", "project", "booley-caf\u00e9-\U0001f600")
+    )
+    monkeypatch.chdir(project)
+    for name, value in (("PWD", project), ("HOME", home), ("BOOLEY_DIR", booley)):
+        monkeypatch.setenv(name, str(value))
+    # The server log's default is one fixed host path and no entry point sets it; each start
+    # gets its own, with the real function running.
+    log = str(home.parent / f"{home.name}-server.log")
+    start = functools.partial(reg.ensure_http_server, log_path=log)
+    monkeypatch.setattr(reg, "ensure_http_server", start)
+    doctor: list[bool] = []
+    with McpServerLaunchFake.installed(monkeypatch) as server:
+        monkeypatch.setattr(
+            entry, "launch_auto_doctor", lambda: doctor.append(server.listening) or "started"
+        )
+        keys = (str(project.resolve()), str(booley.resolve()))
+        yield SimpleNamespace(
+            home=home,
+            project=project,
+            root=keys[0],
+            booley=keys[1],
+            booley_dir=booley,
+            keys=keys,
+            server=server,
+            doctor=doctor,
+        )
+
+
+@pytest.fixture(autouse=True)
+def _t3_code_answers(monkeypatch):
+    """No test here starts the real `t3` or `booley dashboard`: both already answer.
+
+    The T3 Code fake replaces the port and descriptor probes and the `subprocess` that the
+    MCP server launch fake drives, so only the T3 Code start tests install it, through `_t3_code`.
+    """
+    monkeypatch.setattr(reg, "ensure_t3_server", lambda _root: "running")
+    monkeypatch.setattr(reg, "ensure_dashboard_server", lambda _root: "running", raising=False)
+
+
+def _t3_code(monkeypatch, **kwargs):
+    """Run the real T3 Code and Dashboard starts against the T3 Code fake; return the fake."""
+    monkeypatch.setattr(reg, "ensure_t3_server", _REAL_ENSURE_T3_SERVER)
+    monkeypatch.setattr(
+        reg, "ensure_dashboard_server", _REAL_ENSURE_DASHBOARD_SERVER, raising=False
+    )
+    return serve_t3_code(monkeypatch, **kwargs)
+
+
+def _main(capsys) -> tuple[int, str]:
+    """Run the registrar hook; return its exit code and what it printed to stderr."""
+    try:
+        entry.main()
+    except SystemExit as exited:
+        return exited.code, capsys.readouterr().err
+    return 0, capsys.readouterr().err
+
+
+def _seed_codex(home, content):
+    """Write *content* (str or bytes) as the Codex config, byte for byte."""
+    path = reg.codex_config_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content if isinstance(content, bytes) else content.encode())
+    return path
+
+
+def _files(home):
+    """Every file and link under *home* (a deployed skill is a link to a directory)."""
+    return [path for path in home.rglob("*") if path.is_symlink() or not path.is_dir()]
+
+
+@pytest.mark.parametrize("existing", [None, 'model="existing"\n', "broken=["])
+@pytest.mark.parametrize("failure", ["missing", "broken-import", "too-old", "no-version"])
+def test_codex_incompatible_editor_fails_before_any_write(
+    tmp_path, monkeypatch, existing, failure
+):
+    path = reg.codex_config_path(tmp_path)
+    if existing is not None:
+        _seed_codex(tmp_path, existing)
+    real_import = builtins.__import__
+
+    def import_editor(name, *args, **kwargs):
+        if name == "tomlkit" and failure == "broken-import":
+            raise ImportError("partial editor installation")
+        return real_import(name, *args, **kwargs)
+
+    editor = {
+        "missing": None,
+        "too-old": tomlkit_copy("0.13.2"),
+        "no-version": tomlkit_copy("dev"),
+    }.get(failure)
+    monkeypatch.setattr(builtins, "__import__", import_editor)
+    monkeypatch.setitem(sys.modules, "tomlkit", editor)
+
+    with pytest.raises(RuntimeError, match=r"installation.*tomlkit>=0\.15\.2") as error:
+        reg.register("codex", home=tmp_path)
+
+    assert "repair this file" not in str(error.value)
+    assert _files(tmp_path) == ([] if existing is None else [path])
+    assert existing is None or path.read_text(encoding="utf-8") == existing
+
+
+def test_codex_registration_accepts_a_suffixed_editor_version(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "tomlkit", tomlkit_copy("0.16.0rc1"))
+
+    assert reg.register("codex", home=tmp_path).startswith("codex:written")
+
+
+# ===========================================================================
+# The registrar hook (main)
+# ===========================================================================
+
+
+def test_hook_starts_the_server_registers_and_then_launches_doctor(first_run, monkeypatch, capsys):
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    monkeypatch.delenv("PWD")  # without its spelling, the hook trusts its working directory
+
+    code, err = _main(capsys)
+
+    assert code == 0
+    assert (
+        "booley incontainer-register: server:started t3:running" in err
+        and "health:started claude:written" in err
+    )
+    assert "worktrees:" not in err
+    # Doctor checks the server, so it launches only once the server serves.
+    assert first_run.doctor == [True]
+    projects = _claude_config(first_run.home)["projects"]
+    for key in first_run.keys:
+        assert projects[key]["hasTrustDialogAccepted"] is True
+
+
+@pytest.mark.parametrize("app", ["none", "", "gemini"])
+def test_hook_without_an_agent_cli_starts_and_writes_nothing(first_run, monkeypatch, capsys, app):
+    monkeypatch.setenv("BOOLEY_AGENT_APP", app)
+
+    code, err = _main(capsys)
+
+    assert code == 0 and "server:skipped" in err
+    assert first_run.server.launches == []
+    assert not list(first_run.home.iterdir())
 
 
 @pytest.mark.parametrize(
-    "existing", [None, "suppress_unstable_features_warning=false\n", "broken=["]
+    ("name", "registered", "fake", "expected"),
+    [
+        pytest.param(None, None, {}, ("started", 1, 0, "work", 0), id="registered"),
+        pytest.param(None, "work", {}, ("started", 1, 0, "work", 0), id="already-registered"),
+        pytest.param(
+            None,
+            None,
+            {"add_replies": [(78, "not ready"), (0, "Added")]},
+            ("started", 2, 0, None, 0),
+            id="server-not-ready",
+        ),
+        pytest.param(
+            None,
+            None,
+            {"add_replies": [(1, "boom")]},
+            ("unregistered", 1, 0, None, 1),
+            id="refused",
+        ),
+        pytest.param(
+            None,
+            None,
+            {"add_replies": [OSError("boom")]},
+            ("unregistered", 1, 0, None, 1),
+            id="run-error",
+        ),
+        pytest.param("picorv32", None, {}, ("started", 1, 0, "picorv32", 0), id="titled"),
+        pytest.param("picorv32", "work", {}, ("started", 1, 1, "picorv32", 0), id="retitled"),
+        pytest.param(
+            "picorv32", "picorv32", {}, ("started", 1, 1, "picorv32", 0), id="already-named"
+        ),
+        pytest.param(
+            "picorv32",
+            "work",
+            {"rename_reply": (1, "boom")},
+            ("started", 1, 1, "work", 1),
+            id="rename-refused",
+        ),
+        pytest.param(
+            "picorv32",
+            "work",
+            {"rename_reply": OSError("boom")},
+            ("started", 1, 1, "work", 1),
+            id="rename-run-error",
+        ),
+    ],
 )
-@pytest.mark.parametrize("failure", ["missing", "stale", "broken", "broken-import"])
-def test_codex_registration_installation_failure_precedes_all_writes(
-    tmp_path, monkeypatch, existing, failure
+def test_ensure_t3_server_registers_the_project_under_its_name(
+    tmp_path, monkeypatch, capsys, name, registered, fake, expected
 ):
-    from booley.runtime import mcp_config
+    status, adds, renames, title, lines = expected
+    project, booley = tmp_path / "work", tmp_path / ".booley"
+    project.mkdir()
+    booley.mkdir()
+    if name:
+        (booley / "booley.toml").write_bytes(f'[project]\nname = "{name}"\n'.encode())
+    monkeypatch.setenv("BOOLEY_DIR", str(booley))
+    registrations = {str(project): registered} if registered else {}
+    volume = tmp_path / "t3-volume"
+    t3 = _t3_code(monkeypatch, projects=registrations, volume=volume, **fake)
+    stale = write_t3_runtime(volume, pid=4_194_305, port=3773, environment_id="env-fake")
 
-    def loads(source):
-        if failure == "broken":
-            raise RuntimeError("broken probe")
-        raise ValueError("TOML1.0-only parser rejected capability probe")
+    assert reg.ensure_t3_server(project) == status
+    assert t3.replaced_records == [stale]  # untouched until T3 Code replaced it
+    base = ["--base-dir", reg.T3_BASE_DIR]
+    assert t3.renamed == [["t3", "project", "rename", *base, str(project), name]] * renames
+    add = ["t3", "project", "add", *base, *(["--title", name] if name else []), str(project)]
+    assert t3.added == [add] * adds
+    assert t3.projects.get(str(project)) == title
+    assert t3.checked == [["t3", "policy", "check", "/etc/t3code/policy.json"]]
+    err = capsys.readouterr().err
+    assert "boom" not in err and err.count("\n") == lines
 
-    parser = None if failure == "missing" else SimpleNamespace(loads=loads)
-    path = reg.codex_config_path(tmp_path)
-    if existing is not None:
-        path.parent.mkdir(parents=True)
-        path.write_text(existing)
-    calls = []
-    for name in (
-        "deploy_skills",
-        "deploy_host_skills",
-        "apply_stored_credential",
-        "_publish_codex_config",
-        "_apply_codex_permission_mode",
-    ):
-        monkeypatch.setattr(reg, name, lambda *args: calls.append(args))
-    mcp_config._codex_toml_parser.cache_clear()
-    real_import = builtins.__import__
 
-    def import_parser(name, *args, **kwargs):
-        if name == "tomli" and failure == "broken-import":
-            raise ImportError("partial parser installation")
-        return real_import(name, *args, **kwargs)
+@pytest.mark.skipif(sys.platform == "win32", reason="the Sandbox's base directory is a symlink")
+@pytest.mark.parametrize("restart", ["kept", "removed", "directory", "elsewhere"])
+def test_t3_code_keeps_its_state_under_the_projects_base_dir(
+    tmp_path, monkeypatch, capsys, restart
+):
+    volume, alias = tmp_path / "t3-volume", tmp_path / "t3-alias"
+    volume.mkdir()
+    (tmp_path / ".booley").mkdir()
+    (tmp_path / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "chip"\n')
+    monkeypatch.setattr(reg, "T3_BASE_DIR", str(volume))  # a host test has no volume mount
+    monkeypatch.setenv("BOOLEY_T3_BASE_DIR", str(alias))
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    t3 = _t3_code(monkeypatch, volume=volume)
+    browser = volume / "tools/chrome-headless-shell/linux64/1.2.3.4/chrome-headless-shell"
+    image_browser = (tmp_path / "sandbox-image/chrome/chrome-headless-shell").resolve()
+    assert reg.ensure_t3_server(tmp_path) == "started"
+    assert browser.resolve() == image_browser
+    assert t3.served[0][t3.served[0].index("--base-dir") + 1] == str(alias)
+    assert t3.serve_stdouts == [subprocess.DEVNULL]  # the pairing token T3 prints reaches no log
+    record = (volume / "userdata" / "server-runtime.json").read_bytes()
 
-    monkeypatch.setattr(builtins, "__import__", import_parser)
-    monkeypatch.setitem(sys.modules, "tomli", parser)
+    t3.running = False  # the container stopped
+    if restart != "kept":
+        alias.unlink()  # a recreated container has a fresh home
+    if restart == "directory":
+        alias.mkdir()
+    elif restart == "elsewhere":
+        alias.symlink_to(tmp_path)
+    status = reg.ensure_t3_server(tmp_path)
+
+    if restart in ("directory", "elsewhere"):
+        assert status == "failed" and len(t3.served) == 1
+        assert f"T3 Code not started: cannot link {alias} to" in capsys.readouterr().err
+        return
+    assert status == "started" and t3.replaced_records == [record]  # found in the volume
+    assert browser.resolve() == image_browser
+    reg.create_t3_pairing("http://127.0.0.1:1")
+    commands = [*t3.served, *t3.added, *t3.renamed, *t3.paired]
+    assert [cmd[cmd.index("--base-dir") + 1] for cmd in commands] == [str(alias)] * 6
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the preview browser is a symlink")
+@pytest.mark.parametrize(
+    ("case", "linked", "report"),
+    [
+        ("match", True, ""),
+        ("updated", True, ""),
+        ("mismatch", False, "expects headless Chrome 9.9.9.9, the Sandbox Image ships 1.2.3.4"),
+        ("downloaded", False, ""),
+        ("unrecorded", False, "T3 Code's preview browser not linked: "),
+    ],
+    ids=["match", "updated", "mismatch", "downloaded", "unrecorded"],
+)
+def test_t3_code_starts_with_the_images_preview_browser(
+    tmp_path, monkeypatch, capsys, case, linked, report
+):
+    volume = tmp_path / "t3-volume"
+    _t3_code(monkeypatch, volume=volume)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    record = tmp_path / "sandbox-image/preview-browser-version"
+    entry = volume / "tools/chrome-headless-shell/linux64/1.2.3.4"
+    if case == "mismatch":
+        record.write_bytes(b"9.9.9.9\n")
+    elif case == "unrecorded":
+        record.unlink()
+    elif case == "updated":  # an older image's link, kept on the volume
+        entry.parent.mkdir(parents=True)
+        (entry.parent / "1.0.0.0").symlink_to(tmp_path / "sandbox-image/chrome")
+    elif case == "downloaded":  # T3 Code's own earlier download
+        entry.mkdir(parents=True)
+
+    assert reg.ensure_t3_server(tmp_path) == "started"
+
+    assert entry.is_symlink() == linked
+    assert entry.exists() == (linked or case == "downloaded")
+    err = capsys.readouterr().err
+    assert report in err
+    assert ("preview" in err) == bool(report)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the Sandbox's base directory is a symlink")
+def test_a_pairing_before_any_start_links_the_projects_base_dir(tmp_path, monkeypatch):
+    """`t3` would otherwise make a directory there, and every later start would refuse it."""
+    volume, alias = tmp_path / "t3-volume", tmp_path / "t3-alias"
+    monkeypatch.setattr(reg, "T3_BASE_DIR", str(volume))  # a host test has no volume mount
+    monkeypatch.setenv("BOOLEY_T3_BASE_DIR", str(alias))
+    t3 = _t3_code(monkeypatch, check_reply=(77, "unknown driver"))
+    assert reg.ensure_t3_server(tmp_path) == "policy-rejected"
+
+    assert reg.create_t3_pairing("http://127.0.0.1:1").returncode == 0
+    assert alias.readlink() == volume and str(alias) in t3.paired[0]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="NTFS would allocate the sparse log files")
+def test_t3_code_restarts_with_its_logs_cut_to_the_cap(tmp_path, monkeypatch, capsys):
+    volume = tmp_path / "t3-volume"
+    t3 = _t3_code(monkeypatch, volume=volume)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    userdata = volume / "userdata"
+    logs = userdata / "logs"
+    data = ["statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm", "secrets/pairing"]
+    data = [userdata / name for name in data]
+    for path in data:
+        _write_dated(path, 0, path.name.encode())
+
+    assert reg.ensure_t3_server(tmp_path) == "started"  # no log directory yet
+    assert "not pruned" not in capsys.readouterr().err
+
+    t3.running = False  # the container stopped
+    snapshot = logs / "server-1-0.heapsnapshot"
+    _write_dated(snapshot, 0, b"heap")
+    oldest = logs / "provider" / "events.thread-a.log.1"
+    newest = ["server.trace.ndjson.1", "terminals/term.log", "server.trace.ndjson"]
+    newest = [logs / name for name in newest]
+    for mtime, path in enumerate([oldest, *newest], start=1):
+        _write_dated(path, mtime, size=60_000_000)
+
+    assert reg.ensure_t3_server(tmp_path) == "started"
+    assert {path for path in logs.rglob("*") if path.is_file()} == {*newest, snapshot}
+    assert sum(path.stat().st_size for path in newest) <= 200_000_000
+    assert [path.read_bytes() for path in data] == [path.name.encode() for path in data]
+    assert snapshot.read_bytes() == b"heap"
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or os.geteuid() == 0,
+    reason="needs a POSIX directory mode that stops the deletion",
+)
+def test_t3_code_starts_when_its_logs_cannot_be_pruned(tmp_path, monkeypatch, capsys):
+    volume = tmp_path / "t3-volume"
+    _t3_code(monkeypatch, volume=volume)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    logs = volume / "userdata" / "logs"
+    _write_dated(logs / "server.trace.ndjson", 1, size=250_000_000)
+    logs.chmod(0o500)
     try:
-        with pytest.raises(RuntimeError, match=r"installation.*tomli>=2\.4\.0") as error:
-            reg.register("codex", home=tmp_path)
-        assert "repair this file" not in str(error.value)
-        assert calls == []
-        assert path.read_text() == existing if existing is not None else not path.exists()
+        assert reg.ensure_t3_server(tmp_path) == "started"
     finally:
-        mcp_config._codex_toml_parser.cache_clear()
+        logs.chmod(0o700)
+    assert "T3 Code logs not pruned" in capsys.readouterr().err
 
 
-def test_main_launches_automatic_doctor_after_server(monkeypatch, capsys):
-    events: list[str] = []
+def _write_dated(path: Path, mtime: int, content: bytes = b"", *, size: int | None = None) -> None:
+    """Write *path* with a fixed modification time; *size* extends it sparsely."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as file:
+        file.write(content)
+        if size is not None:
+            file.truncate(size)
+    os.utime(path, (mtime, mtime))
+
+
+@pytest.mark.parametrize(
+    ("listener", "pid", "port_offset", "status"),
+    [
+        pytest.param("env-own", "live", 0, "running", id="own"),
+        pytest.param("env-other", "live", 0, "port-taken", id="other-base"),
+        pytest.param("not-t3", "live", 0, "port-taken", id="not-t3"),
+        pytest.param("drip", "live", 0, "port-taken", id="drip"),
+        pytest.param("banner", "live", 0, "port-taken", id="banner"),
+        pytest.param("nested", "live", 0, "port-taken", id="nested"),
+        pytest.param("oversized", "live", 0, "port-taken", id="oversized"),
+        pytest.param("env-own", None, 0, "port-taken", id="no-record"),
+        pytest.param("env-own", 4_194_305, 0, "port-taken", id="dead-pid"),
+        pytest.param("env-own", "live", 1, "port-taken", id="wrong-port"),
+    ],
+)
+def test_only_its_own_t3_code_on_the_port_counts_as_running(
+    first_run, tmp_path, monkeypatch, capsys, listener, pid, port_offset, status
+):
+    volume = tmp_path / "t3-volume"
+    monkeypatch.setattr(reg, "T3_BASE_DIR", str(volume))
+    monkeypatch.setattr(reg, "ensure_t3_server", _REAL_ENSURE_T3_SERVER)
+    with t3_listener(listener) as port:
+        monkeypatch.setattr(reg, "T3_PORT", port)  # a test cannot bind T3 Code's fixed port
+        write_t3_runtime(
+            volume,
+            pid=os.getpid() if pid == "live" else pid,
+            port=port + port_offset,
+            environment_id="env-own",
+        )
+
+        assert reg.ensure_t3_server(first_run.project) == status
+
+    assert ("held by another process" in capsys.readouterr().err) == (status == "port-taken")
+
+
+@pytest.mark.parametrize(
+    ("reply", "reported"),
+    [((77, "allowedDrivers: unknown driver"), "unknown driver"), (OSError("no t3"), "OSError")],
+    ids=["rejected", "run-error"],
+)
+def test_a_rejected_t3_code_policy_stops_t3_serve(tmp_path, monkeypatch, capsys, reply, reported):
+    t3 = _t3_code(monkeypatch, check_reply=reply)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+
+    assert reg.ensure_t3_server(tmp_path) == "policy-rejected"
+    assert t3.served == []
+    err = capsys.readouterr().err
+    assert "t3 policy check" in err and reported in err
+
+
+def test_a_t3_code_failure_never_stops_registration(tmp_path, monkeypatch, capsys):
+    _t3_code(monkeypatch).spawn_error = OSError("no t3")
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
-    monkeypatch.setattr(
-        reg,
-        "ensure_http_server",
-        lambda *, mode: events.append(f"server:{mode}") or "started",
-    )
+    monkeypatch.setattr(reg, "ensure_http_server", lambda: "running")
     monkeypatch.setattr(reg, "register", lambda _app, *, trust_paths=(): "claude:current")
     monkeypatch.setattr(entry, "sandbox_trust_paths", lambda _start: ())
-    monkeypatch.setattr(entry, "observe_upgrade", lambda: events.append("observe") or "current")
-    monkeypatch.setattr(entry, "launch_auto_doctor", lambda: events.append("health") or "started")
+    monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
+    monkeypatch.setattr(entry, "launch_auto_doctor", lambda: "started")
 
     entry.main()
 
-    assert (
-        "server:started upgrade:current health:started claude:current" in capsys.readouterr().err
-    )
-    assert events == ["server:interactive", "observe", "health"]
+    assert re.search(r"t3:failed dashboard:failed .* claude:current", capsys.readouterr().err)
+
+
+@pytest.mark.parametrize("no_ui", [False, True], ids=["ui", "no-ui"])
+def test_the_start_step_starts_the_dashboard_once_unless_no_ui(
+    first_run, tmp_path, monkeypatch, capsys, no_ui
+):
+    t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
+    first_run.server.serve()
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    if no_ui:
+        monkeypatch.setenv("BOOLEY_NO_UI", "1")
+
+    errors = [_main(capsys)[1], _main(capsys)[1]]
+
+    command = [sys.executable, "-m", "booley.harness.booley", "dashboard"]
+    assert len(t3.served) == (0 if no_ui else 1)
+    assert all((" t3:off " in err) is no_ui for err in errors)
+    assert t3.dashboards == ([] if no_ui else [command])
+    assert t3.dashboard_cwds == ([] if no_ui else [first_run.project])
+    statuses = ("off", "off") if no_ui else ("started", "running")
+    for status, err in zip(statuses, errors, strict=True):
+        assert f" dashboard:{status} " in err
+
+
+@pytest.mark.parametrize("foreign", [False, True], ids=["pairs", "port-taken"])
+def test_the_pair_verb_links_the_relay_unless_another_process_holds_the_port(
+    tmp_path, monkeypatch, capsys, foreign
+):
+    t3 = serve_t3_code(monkeypatch, foreign=foreign, volume=tmp_path / "t3-volume")
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+
+    code = incontainer_t3.main(["pair", "3780"])
+
+    out = capsys.readouterr().out
+    if foreign:
+        assert (code, out, t3.paired) == (1, "port-taken\n", [])
+        return
+    assert code == 0 and json.loads(out)["pairUrl"].startswith("http://127.0.0.1:3780/pair#token=")
+    (command,) = t3.paired
+    assert command[command.index("--ttl") + 1] == "5m"
+    assert command[command.index("--base-url") + 1] == "http://127.0.0.1:3780"
+
+
+def test_no_agent_cli_skips_t3_code(tmp_path, monkeypatch, capsys):
+    t3 = _t3_code(monkeypatch)
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    monkeypatch.delenv("BOOLEY_AGENT_APP", raising=False)
+    monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
+    monkeypatch.setattr(entry, "launch_auto_doctor", lambda: "started")
+
+    entry.main()
+
+    assert "server:skipped t3:skipped dashboard:skipped " in capsys.readouterr().err
+    assert t3.served == t3.dashboards == []
+    assert incontainer_t3.main(["state"]) == 0
+    assert capsys.readouterr().out == "off skipped\n"
 
 
 # ===========================================================================
@@ -98,211 +562,33 @@ def test_main_launches_automatic_doctor_after_server(monkeypatch, capsys):
 # ===========================================================================
 
 
-class TestClaude:
-    def test_writes_entry(self, tmp_path):
-        path = reg.claude_config_path(tmp_path)
-        assert reg.upsert_claude(path) is True
-        data = json.loads(path.read_text(encoding="utf-8"))
-        assert data["mcpServers"]["booley"] == reg.desired_claude_entry()
-        assert data["mcpServers"]["booley"] == {
-            "type": "http",
-            "url": reg.http_url(),
-            "timeout": 7200000,
-        }
+@pytest.mark.parametrize(
+    "servers",
+    [
+        None,
+        # Pre-ADR-0023 registrations spawned a per-session stdio child that a container
+        # resume never re-spawns: rewritten to the URL.
+        {"booley": {"command": "python", "args": ["-m", "booley.mcp.server"]}},
+        {"other": {"command": "x"}},
+    ],
+)
+def test_claude_entry_is_upserted_once_keeping_other_servers(tmp_path, servers):
+    path = reg.claude_config_path(tmp_path)
+    if servers is not None:
+        path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
 
-    def test_idempotent(self, tmp_path):
-        path = reg.claude_config_path(tmp_path)
-        assert reg.upsert_claude(path) is True
-        assert reg.upsert_claude(path) is False
+    assert reg.upsert_claude(path) is True
+    assert reg.upsert_claude(path) is False
 
-    def test_migrates_stale_stdio_entry(self, tmp_path):
-        # Pre-ADR-0023 registrations spawned a per-session stdio child that a
-        # container resume never re-spawns; they must be rewritten to the URL.
-        path = reg.claude_config_path(tmp_path)
-        path.write_text(
-            json.dumps(
-                {
-                    "mcpServers": {
-                        "booley": {
-                            "command": "python",
-                            "args": ["-m", "booley.mcp.server"],
-                        }
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        assert reg.upsert_claude(path) is True
-        data = json.loads(path.read_text(encoding="utf-8"))
-        assert data["mcpServers"]["booley"] == reg.desired_claude_entry()
-
-    def test_preserves_other_servers(self, tmp_path):
-        path = reg.claude_config_path(tmp_path)
-        path.write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}), encoding="utf-8")
-        reg.upsert_claude(path)
-        data = json.loads(path.read_text(encoding="utf-8"))
-        assert "other" in data["mcpServers"] and "booley" in data["mcpServers"]
-
-
-# ===========================================================================
-# Codex — ~/.codex/config.toml [mcp_servers.booley]
-# ===========================================================================
-
-
-class TestCodex:
-    def test_appends_section(self, tmp_path):
-        path = reg.codex_config_path(tmp_path)
-        assert reg.upsert_codex(path) is True
-        body = path.read_text(encoding="utf-8")
-        assert "[mcp_servers.booley]" in body
-        assert reg.http_url() in body
-        assert "tool_timeout_sec = 7200" in body
-
-        import tomllib
-
-        assert tomllib.loads(body)["features"]["mcp_2026_07_28"] is True
-
-    def test_idempotent(self, tmp_path):
-        path = reg.codex_config_path(tmp_path)
-        assert reg.upsert_codex(path) is True
-        assert reg.upsert_codex(path) is False
-
-    def test_migrates_stale_stdio_table(self, tmp_path):
-        # A stale stdio table would keep Codex spawning a doomed per-session
-        # child; it must be replaced in place, preserving everything else.
-        path = reg.codex_config_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(
-            "# my comment\n"
-            '[user]\nname = "a"\n\n'
-            "[mcp_servers.booley]\n"
-            'command = "python"\n'
-            'args = ["-m", "booley.mcp.server"]\n'
-            "tool_timeout_sec = 7200\n\n"
-            "[other]\nkey = 1\n",
-            encoding="utf-8",
-        )
-        assert reg.upsert_codex(path) is True
-        body = path.read_text(encoding="utf-8")
-        assert "# my comment" in body and "[user]" in body and "[other]" in body
-        assert "command = " not in body
-
-        import tomllib
-
-        parsed = tomllib.loads(body)
-        assert parsed["mcp_servers"]["booley"] == {
-            "url": reg.http_url(),
-            "tool_timeout_sec": 7200,
-        }
-        assert parsed["features"]["mcp_2026_07_28"] is True
-
-    def test_preserves_other_codex_features(self, tmp_path):
-        path = reg.codex_config_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text("[features]\nother_feature = true\n", encoding="utf-8")
-
-        assert reg.upsert_codex(path) is True
-
-        import tomllib
-
-        features = tomllib.loads(path.read_text(encoding="utf-8"))["features"]
-        assert features == {"other_feature": True, "mcp_2026_07_28": True}
-
-    def test_replaces_disabled_codex_feature(self, tmp_path):
-        path = reg.codex_config_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text("[features]\nmcp_2026_07_28 = false\n", encoding="utf-8")
-
-        assert reg.upsert_codex(path) is True
-
-        import tomllib
-
-        assert tomllib.loads(path.read_text(encoding="utf-8"))["features"] == {
-            "mcp_2026_07_28": True
-        }
-
-    def test_preserves_existing_content(self, tmp_path):
-        path = reg.codex_config_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text('[user]\nname = "a"\n', encoding="utf-8")
-        reg.upsert_codex(path)
-        body = path.read_text(encoding="utf-8")
-        assert "[user]" in body and "[mcp_servers.booley]" in body
-
-    def test_valid_toml(self, tmp_path):
-        import tomllib
-
-        path = reg.codex_config_path(tmp_path)
-        reg.upsert_codex(path)
-        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
-        assert parsed["mcp_servers"]["booley"]["url"] == reg.http_url()
-
-
-class TestCodexPermissionMode:
-    """Codex should trust the hardened container as its outer sandbox."""
-
-    def test_writes_no_approval_full_access_mode(self, tmp_path):
-        assert reg._apply_codex_permission_mode(tmp_path) == "written"
-
-        import tomllib
-
-        assert reg.codex_config_path(tmp_path).stat()[0] & 0o777 == (0o600, 0o666)[os.name == "nt"]
-        parsed = tomllib.loads(reg.codex_config_path(tmp_path).read_text())
-        assert parsed["approval_policy"] == "never"
-        assert parsed["sandbox_mode"] == "danger-full-access"
-        assert parsed["web_search"] == "disabled"
-        assert parsed["notice"]["hide_full_access_warning"] is True
-
-    def test_idempotent(self, tmp_path):
-        assert reg._apply_codex_permission_mode(tmp_path) == "written"
-        before = reg.codex_config_path(tmp_path).read_bytes()
-        assert reg._apply_codex_permission_mode(tmp_path) == "current"
-        assert reg.codex_config_path(tmp_path).read_bytes() == before
-
-    def test_preserves_other_config_and_notice_settings(self, tmp_path):
-        path = reg.codex_config_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(
-            'model = "gpt-existing"\n'
-            "# keep this comment\n\n"
-            "[notice]\n"
-            "hide_full_access_warning = false\n"
-            "hide_rate_limit_model_nudge = true\n\n"
-            "[other]\n"
-            "key = 1\n",
-            encoding="utf-8",
-        )
-
-        assert reg._apply_codex_permission_mode(tmp_path) == "written"
-
-        import tomllib
-
-        body = path.read_text(encoding="utf-8")
-        parsed = tomllib.loads(body)
-        assert parsed["model"] == "gpt-existing"
-        assert parsed["notice"]["hide_rate_limit_model_nudge"] is True
-        assert parsed["other"]["key"] == 1
-        assert "# keep this comment" in body
-
-    def test_reasserted_over_a_downgrade(self, tmp_path):
-        path = reg.codex_config_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(
-            'approval_policy="on-request"\n'
-            'sandbox_mode="workspace-write"\n'
-            "notice.hide_full_access_warning=false\n",
-            encoding="utf-8",
-        )
-
-        assert reg._apply_codex_permission_mode(tmp_path) == "written"
-
-        import tomllib
-
-        parsed = tomllib.loads(path.read_text(encoding="utf-8"))
-        assert parsed["approval_policy"] == "never"
-        assert parsed["sandbox_mode"] == "danger-full-access"
-        assert parsed["web_search"] == "disabled"
-        assert parsed["notice"]["hide_full_access_warning"] is True
+    written = json.loads(path.read_text(encoding="utf-8"))["mcpServers"]
+    assert written["booley"] == {
+        "type": "http",
+        "url": reg.http_url(),
+        "timeout": 7200000,
+        # The header contract Claude Code expands; deliberately not built from the constants.
+        "headers": {"X-Booley-Checkout": "${PWD}", "X-Booley-T3-Thread": "${T3CODE_THREAD_ID:-}"},
+    }
+    assert written.get("other") == (servers or {}).get("other")
 
 
 # ===========================================================================
@@ -310,103 +596,71 @@ class TestCodexPermissionMode:
 # ===========================================================================
 
 
-class TestEnsureHttpServer:
-    def test_already_running(self, monkeypatch):
-        monkeypatch.setattr(reg, "_port_is_serving", lambda port, **kw: True)
-        assert reg.ensure_http_server(mode="interactive") == "running"
+@pytest.mark.parametrize(
+    ("holder", "status"),
+    [("booley", "running"), ("http", "port-taken"), ("silent", "port-taken")],
+    ids=["booley", "http", "silent"],
+)
+def test_only_booley_on_the_port_counts_as_running(first_run, monkeypatch, capsys, holder, status):
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    if holder == "booley":
+        first_run.server.serve()
+    else:
+        first_run.server.occupy(holder)
 
-    def test_explicit_interactive_mode_controls_spawned_server_surface(
-        self, tmp_path, monkeypatch
-    ):
+    start = time.monotonic()
+    code, err = _main(capsys)
 
-        states = iter([False, True])
-        monkeypatch.setattr(reg, "_port_is_serving", lambda port, **kw: next(states))
-        monkeypatch.delenv("BOOLEY_MCP_MODE", raising=False)
-        monkeypatch.setenv("BOOLEY_NESTED_AGENT", "1")
-        monkeypatch.setenv("BOOLEY_NESTED_MCP_TOOLS", "submit_run_report")
-        monkeypatch.setenv("BOOLEY_MCP_TOOLS", "submit_run_report")
-        spawned = {}
-
-        class FakeProc:
-            def poll(self):
-                return None
-
-        def fake_popen(cmd, **kwargs):
-            spawned["env"] = kwargs["env"]
-            return FakeProc()
-
-        monkeypatch.setattr(reg.subprocess, "Popen", fake_popen)
-
+    assert time.monotonic() - start < scaled(5)
+    assert code == 0
+    assert f"server:{status}" in err
+    assert " claude:written" in err
+    assert first_run.server.launches == []
+    # One identity request; a silent listener never records it.
+    assert first_run.server.requests == ([] if holder == "silent" else ["/.well-known/booley/mcp"])
+    if status == "port-taken":
         assert (
-            reg.ensure_http_server(
-                mode="interactive",
-                log_path=str(tmp_path / "server.log"),
-            )
-            == "started"
+            f"127.0.0.1:{first_run.server.port.getsockname()[1]} is held by another process" in err
         )
 
-        child_env = spawned["env"]
-        assert child_env["BOOLEY_MCP_MODE"] == "interactive"
-        assert "BOOLEY_NESTED_AGENT" not in child_env
-        assert "BOOLEY_NESTED_MCP_TOOLS" not in child_env
-        assert "BOOLEY_MCP_TOOLS" not in child_env
 
-        with patch.dict(os.environ, child_env, clear=True):
-            assert catalog.status_visible(catalog.Exposure.from_mapping(os.environ))
+def test_started_server_is_the_developer_agents_detached_surface(first_run, tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOLEY_NESTED_AGENT", "1")
+    for name in ("BOOLEY_NESTED_MCP_TOOLS", "BOOLEY_MCP_TOOLS"):
+        monkeypatch.setenv(name, "submit_run_report")
 
-    def test_starts_and_waits_for_port(self, tmp_path, monkeypatch):
-        # Port dead on the pre-check, alive once the (fake) server was spawned.
-        states = iter([False, True])
-        monkeypatch.setattr(
-            reg,
-            "_port_is_serving",
-            lambda port, **kw: next(states),
-        )
+    assert reg.ensure_http_server(log_path=str(tmp_path / "server.log")) == "started"
 
-        spawned = {}
+    [(argv, options)] = first_run.server.launches
+    assert "/.well-known/booley/mcp" in first_run.server.requests  # ready once it answered
+    assert argv[-2:] == ["--transport", "http"]
+    # Detached: it must outlive the postStartCommand shell.
+    assert options["start_new_session"] is True
+    child_env = options["env"]
+    assert child_env["BOOLEY_MCP_DEVELOPER_AGENT"] == "1"
+    assert not {"BOOLEY_NESTED_AGENT", "BOOLEY_NESTED_MCP_TOOLS", "BOOLEY_MCP_TOOLS"} & set(
+        child_env
+    )
+    assert catalog.status_visible(catalog.Exposure.from_mapping(child_env))
 
-        class FakeProc:
-            def poll(self):
-                return None
 
-        def fake_popen(cmd, **kwargs):
-            spawned["cmd"] = cmd
-            spawned["kwargs"] = kwargs
-            return FakeProc()
+@pytest.mark.parametrize(
+    ("outcome", "reason"),
+    [
+        ("exits", "exited with 3"),
+        ("unlaunchable", "spawn failed: no exec"),
+        ("accepts", "not ready after"),
+    ],
+    ids=["exits", "unlaunchable", "accepts"],
+)
+def test_a_server_that_cannot_start_is_failed_not_raised(
+    first_run, tmp_path, capsys, outcome, reason
+):
+    first_run.server.outcome = outcome
 
-        monkeypatch.setattr(reg.subprocess, "Popen", fake_popen)
-        log = tmp_path / "server.log"
-        assert reg.ensure_http_server(mode="interactive", log_path=str(log)) == "started"
-        assert spawned["cmd"][-2:] == ["--transport", "http"]
-        # Detached: must not die with the postStartCommand shell.
-        assert spawned["kwargs"]["start_new_session"] is True
-
-    def test_reports_early_death(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(reg, "_port_is_serving", lambda port, **kw: False)
-
-        class DeadProc:
-            returncode = 3
-
-            def poll(self):
-                return 3
-
-        monkeypatch.setattr(
-            reg.subprocess,
-            "Popen",
-            lambda cmd, **kw: DeadProc(),
-        )
-        log = tmp_path / "server.log"
-        assert reg.ensure_http_server(mode="interactive", log_path=str(log)) == "failed"
-
-    def test_spawn_oserror_is_failed_not_raised(self, tmp_path, monkeypatch):
-        monkeypatch.setattr(reg, "_port_is_serving", lambda port, **kw: False)
-
-        def boom(cmd, **kw):
-            raise OSError("no exec")
-
-        monkeypatch.setattr(reg.subprocess, "Popen", boom)
-        log = tmp_path / "server.log"
-        assert reg.ensure_http_server(mode="interactive", log_path=str(log)) == "failed"
+    result = reg.ensure_http_server(log_path=str(tmp_path / "server.log"), timeout_seconds=0.5)
+    assert result == "failed"
+    assert reason in capsys.readouterr().err
 
 
 # ===========================================================================
@@ -414,820 +668,216 @@ class TestEnsureHttpServer:
 # ===========================================================================
 
 
-class TestSkills:
-    @staticmethod
-    def _fake_skills(root, names):
-        """Create a packaged-skills layout under *root* and return the dir."""
-        src = root / "data" / "skills"
-        for name in names:
-            (src / name).mkdir(parents=True)
-            (src / name / "SKILL.md").write_text("---\nname: x\n---\n", encoding="utf-8")
-        return src
-
-    @staticmethod
-    def _patch_src(monkeypatch, src):
-        from booley.runtime import paths
-
-        monkeypatch.setattr(paths, "skills_dir", lambda: src)
-
-    def test_claude_dir(self, tmp_path):
-        assert reg.skills_target_dir("claude", tmp_path) == tmp_path / ".claude" / "skills"
-
-    def test_codex_dir(self, tmp_path):
-        # Codex reads the generic cross-agent ~/.agents/skills (host Step 8 model).
-        assert reg.skills_target_dir("codex", tmp_path) == tmp_path / ".agents" / "skills"
-
-    def test_unknown_app_dir_is_none(self, tmp_path):
-        assert reg.skills_target_dir("none", tmp_path) is None
-
-    def test_links_all_skills(self, tmp_path, monkeypatch):
-        require_symlinks(tmp_path)
-        src = self._fake_skills(tmp_path, ["booley-a", "booley-b"])
-        self._patch_src(monkeypatch, src)
-
-        assert reg.deploy_skills("claude", tmp_path) == 2
-        target = reg.skills_target_dir("claude", tmp_path)
-        assert (target / "booley-a" / "SKILL.md").is_file()
-        assert (target / "booley-b" / "SKILL.md").is_file()
-
-    def test_codex_links_to_agents_dir(self, tmp_path, monkeypatch):
-        require_symlinks(tmp_path)
-        src = self._fake_skills(tmp_path, ["booley-a"])
-        self._patch_src(monkeypatch, src)
-
-        assert reg.deploy_skills("codex", tmp_path) == 1
-        assert (tmp_path / ".agents" / "skills" / "booley-a" / "SKILL.md").is_file()
-
-    def test_idempotent(self, tmp_path, monkeypatch):
-        require_symlinks(tmp_path)
-        src = self._fake_skills(tmp_path, ["booley-a"])
-        self._patch_src(monkeypatch, src)
-
-        assert reg.deploy_skills("claude", tmp_path) == 1
-        assert reg.deploy_skills("claude", tmp_path) == 0  # already linked
-
-    def test_skips_non_skill_dirs(self, tmp_path, monkeypatch):
-        require_symlinks(tmp_path)
-        src = self._fake_skills(tmp_path, ["booley-a"])
-        (src / "not-a-skill").mkdir()  # no SKILL.md
-        self._patch_src(monkeypatch, src)
-
-        assert reg.deploy_skills("claude", tmp_path) == 1
-        assert not (reg.skills_target_dir("claude", tmp_path) / "not-a-skill").exists()
-
-    def test_unknown_app_is_noop(self, tmp_path, monkeypatch):
-        src = self._fake_skills(tmp_path, ["booley-a"])
-        self._patch_src(monkeypatch, src)
-        assert reg.deploy_skills("none", tmp_path) == 0
-
-    def test_missing_source_is_noop(self, tmp_path, monkeypatch):
-        self._patch_src(monkeypatch, tmp_path / "nope")
-        assert reg.deploy_skills("claude", tmp_path) == 0
-
-    def test_prunes_dangling_links(self, tmp_path, monkeypatch):
-        # Skills dir persists across rebuilds; a removed skill leaves a dead
-        # link that must be pruned so the agent isn't offered a broken skill.
-        require_symlinks(tmp_path)
-        src = self._fake_skills(tmp_path, ["booley-a"])
-        self._patch_src(monkeypatch, src)
-        target = reg.skills_target_dir("claude", tmp_path)
-        target.mkdir(parents=True)
-        (target / "booley-gone").symlink_to(tmp_path / "removed-skill")  # dangling
-
-        reg.deploy_skills("claude", tmp_path)
-        assert not (target / "booley-gone").is_symlink()
-        assert (target / "booley-a" / "SKILL.md").is_file()
-
-    def test_link_failure_skips_only_that_skill(self, tmp_path, monkeypatch):
-        require_symlinks(tmp_path)
-        src = self._fake_skills(tmp_path, ["booley-a", "booley-b"])
-        self._patch_src(monkeypatch, src)
-        real_symlink_to = Path.symlink_to
-
-        def failing_first(self, target, target_is_directory=False):
-            if self.name == "booley-a":
-                raise OSError("read-only file system")
-            real_symlink_to(self, target, target_is_directory)
-
-        monkeypatch.setattr(Path, "symlink_to", failing_first)
-
-        assert reg.deploy_skills("claude", tmp_path) == 1
-        target = reg.skills_target_dir("claude", tmp_path)
-        assert not (target / "booley-a").exists()
-        assert (target / "booley-b" / "SKILL.md").is_file()
+@pytest.fixture
+def skill_sources(tmp_path, monkeypatch):
+    """Where packaged skills and the mounted host skills come from, for the tmp_path home."""
+    packaged = tmp_path / "packaged"
+    # The packaged skills live in the installed package; no setting points them elsewhere.
+    monkeypatch.setattr(paths, "skills_dir", lambda: packaged)
+    # The host-side spec mounts host skills here; registration must read the same place.
+    host = tmp_path / Path(dc.HOST_SKILLS_SIDECAR).relative_to(dc.AGENT_HOME)
+    return {"packaged": (reg.deploy_skills, packaged), "host": (reg.deploy_host_skills, host)}
 
 
-class TestHostSkills:
-    """deploy_host_skills — link the user's mounted host skills into the app dir."""
+def _skills(source, *names):
+    for name in names:
+        (source / name).mkdir(parents=True)
+        (source / name / "SKILL.md").write_text("---\nname: x\n---\n", encoding="utf-8")
 
-    @staticmethod
-    def _fake_sidecar(home, names):
-        """Create the mounted host-skills sidecar layout under *home*."""
-        sidecar = home / reg._HOST_SKILLS_SIDECAR
-        for name in names:
-            (sidecar / name).mkdir(parents=True)
-            (sidecar / name / "SKILL.md").write_text("---\nname: x\n---\n", encoding="utf-8")
-        return sidecar
 
-    def test_links_host_skills(self, tmp_path):
-        require_symlinks(tmp_path)
-        self._fake_sidecar(tmp_path, ["deslop", "grill-me"])
+def test_a_gated_skill_is_linked_only_while_its_project_enables_its_flag(
+    tmp_path, skill_sources, first_run, feature_flags
+):
+    gated = "booley-reviewed-commit"
+    _skills(skill_sources["packaged"][1], "booley-a", gated)
+    feature_flags.enable(first_run.booley_dir, "reviewed-commits")
+    assert reg.deploy_skills("claude", tmp_path) == 2
 
-        assert reg.deploy_host_skills("claude", tmp_path) == 2
-        target = reg.skills_target_dir("claude", tmp_path)
-        assert (target / "deslop" / "SKILL.md").is_file()
-        assert (target / "grill-me" / "SKILL.md").is_file()
+    # An earlier package location still resolves, so only the name decides ownership.
+    link = tmp_path / ".claude" / "skills" / gated
+    earlier = tmp_path / "earlier" / gated
+    _skills(earlier.parent, gated)
+    link.unlink()
+    link.symlink_to(earlier)
+    (first_run.booley_dir / "booley.toml").write_bytes(b"")
 
-    def test_codex_links_to_agents_dir(self, tmp_path):
-        require_symlinks(tmp_path)
-        self._fake_sidecar(tmp_path, ["deslop"])
+    assert reg.deploy_skills("claude", tmp_path) == 0
+    assert [path.name for path in link.parent.iterdir()] == ["booley-a"]
 
-        assert reg.deploy_host_skills("codex", tmp_path) == 1
-        assert (tmp_path / ".agents" / "skills" / "deslop" / "SKILL.md").is_file()
 
-    def test_builtin_wins_name_clash(self, tmp_path):
-        # A built-in of the same name is deployed first; deploy_host_skills must
-        # leave it alone so the in-image copy wins (exists() skip).
-        require_symlinks(tmp_path)
-        self._fake_sidecar(tmp_path, ["shared"])
-        target = reg.skills_target_dir("claude", tmp_path)
-        target.mkdir(parents=True)
-        builtin = tmp_path / "builtin" / "shared"
-        builtin.mkdir(parents=True)
-        (builtin / "SKILL.md").write_text("builtin", encoding="utf-8")
-        (target / "shared").symlink_to(builtin)  # built-in already linked
+@pytest.mark.parametrize("kind", ["packaged", "host"])
+@pytest.mark.parametrize(("app", "where"), [("claude", ".claude"), ("codex", ".agents")])
+def test_skills_are_linked_where_the_app_reads_them(tmp_path, skill_sources, kind, app, where):
+    deploy, source = skill_sources[kind]
+    _skills(source, "booley-a", "booley-b")
+    (source / "not-a-skill").mkdir()
+    target = tmp_path / where / "skills"
+    target.mkdir(parents=True)
+    # The skills dir persists across rebuilds: a removed skill's dangling link is pruned.
+    (target / "booley-gone").symlink_to(tmp_path / "removed-skill")
 
-        assert reg.deploy_host_skills("claude", tmp_path) == 0
-        assert (target / "shared").resolve() == builtin.resolve()
+    assert deploy(app, tmp_path) == 2
+    assert deploy(app, tmp_path) == 0
 
-    def test_idempotent(self, tmp_path):
-        require_symlinks(tmp_path)
-        self._fake_sidecar(tmp_path, ["deslop"])
-        assert reg.deploy_host_skills("claude", tmp_path) == 1
-        assert reg.deploy_host_skills("claude", tmp_path) == 0
+    assert sorted(child.name for child in target.iterdir()) == ["booley-a", "booley-b"]
+    assert (target / "booley-a" / "SKILL.md").is_file()
 
-    def test_skips_non_skill_dirs(self, tmp_path):
-        require_symlinks(tmp_path)
-        sidecar = self._fake_sidecar(tmp_path, ["deslop"])
-        (sidecar / "not-a-skill").mkdir()  # no SKILL.md
-        assert reg.deploy_host_skills("claude", tmp_path) == 1
-        assert not (reg.skills_target_dir("claude", tmp_path) / "not-a-skill").exists()
 
-    def test_no_sidecar_is_noop(self, tmp_path):
-        assert reg.deploy_host_skills("claude", tmp_path) == 0
+@pytest.mark.parametrize("kind", ["packaged", "host"])
+def test_no_skill_is_linked_without_a_source_or_a_known_app(tmp_path, skill_sources, kind):
+    deploy, source = skill_sources[kind]
 
-    def test_unknown_app_is_noop(self, tmp_path):
-        self._fake_sidecar(tmp_path, ["deslop"])
-        assert reg.deploy_host_skills("none", tmp_path) == 0
+    assert deploy("claude", tmp_path) == 0
+    _skills(source, "booley-a")
+    assert deploy("none", tmp_path) == 0
+    assert not (tmp_path / ".claude").exists()
 
-    def test_prunes_link_of_unmounted_host_skill(self, tmp_path):
-        # mount_host_skills turned off / skill removed -> its bind is gone, so the
-        # dangling link must be pruned (the sidecar child no longer exists).
-        require_symlinks(tmp_path)
-        self._fake_sidecar(tmp_path, ["deslop"])
-        target = reg.skills_target_dir("claude", tmp_path)
-        target.mkdir(parents=True)
-        (target / "gone").symlink_to(tmp_path / reg._HOST_SKILLS_SIDECAR / "gone")  # dangling
 
-        reg.deploy_host_skills("claude", tmp_path)
-        assert not (target / "gone").is_symlink()
-        assert (target / "deslop" / "SKILL.md").is_file()
+def test_a_packaged_skill_wins_a_name_clash_with_a_host_skill(tmp_path, skill_sources):
+    for _deploy, source in skill_sources.values():
+        _skills(source, "shared")
+
+    assert reg.deploy_skills("claude", tmp_path) == 1
+    assert reg.deploy_host_skills("claude", tmp_path) == 0
+
+    packaged = skill_sources["packaged"][1] / "shared"
+    assert (tmp_path / ".claude" / "skills" / "shared").resolve() == packaged.resolve()
+
+
+def test_a_skill_that_cannot_be_linked_skips_only_itself(tmp_path, skill_sources, monkeypatch):
+    _skills(skill_sources["packaged"][1], "booley-a", "booley-b")
+    real_symlink_to = Path.symlink_to
+
+    def failing_first(self, target, target_is_directory=False):
+        if self.name == "booley-a":
+            raise OSError("read-only file system")
+        real_symlink_to(self, target, target_is_directory)
+
+    monkeypatch.setattr(Path, "symlink_to", failing_first)
+
+    assert reg.deploy_skills("claude", tmp_path) == 1
+    assert [child.name for child in (tmp_path / ".claude" / "skills").iterdir()] == ["booley-b"]
 
 
 # ===========================================================================
 # apply_stored_credential — the `booley auth` sidecar seed
 # ===========================================================================
+#
+# The container-side delivery of the rotation-free credential: the route that reaches
+# VS Code's "Reopen in Container", where the spec's ${localEnv:...} reference resolves empty.
+
+_CREDENTIAL_VARS = {"claude": "CLAUDE_CODE_OAUTH_TOKEN", "codex": "OPENAI_API_KEY"}
 
 
-class TestApplyStoredCredential:
-    """Container-side application of the rotation-free credential.
-
-    This is the delivery path that reaches VS Code's "Reopen in Container",
-    where the spec's ${localEnv:...} reference resolves empty.
-    """
-
-    @staticmethod
-    def _clear_env(monkeypatch):
-        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-        monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-
-    @staticmethod
-    def _seed(tmp_path, app, value):
-        from booley.runtime.auth_token import TOKEN_SEED_BASENAME
-
-        (tmp_path / TOKEN_SEED_BASENAME[app]).write_text(value + "\n", encoding="utf-8")
-
-    # --- Claude: settings.json env ---
-
-    def test_claude_seed_written_to_settings_env(self, tmp_path, monkeypatch):
-        self._clear_env(monkeypatch)
-        self._seed(tmp_path, "claude", "sk-ant-oat01-stored")
-
-        assert reg.apply_stored_credential("claude", tmp_path) == "written"
-        settings = json.loads(reg.claude_settings_path(tmp_path).read_text())
-        assert settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-stored"
-        # The file now holds a secret — owner-only, like the host store.
-        if os.name != "nt":
-            assert reg.claude_settings_path(tmp_path).stat().st_mode & 0o077 == 0
-
-    def test_claude_idempotent(self, tmp_path, monkeypatch):
-        self._clear_env(monkeypatch)
-        self._seed(tmp_path, "claude", "sk-ant-oat01-stored")
-        assert reg.apply_stored_credential("claude", tmp_path) == "written"
-        assert reg.apply_stored_credential("claude", tmp_path) == "current"
-
-    def test_claude_nonempty_ambient_env_wins_over_seed(self, tmp_path, monkeypatch):
-        # The export escape hatch: an explicitly exported value overrides the
-        # store. Claude Code applies settings env ON TOP of the process env, so
-        # the exported value must be the one written.
-        self._clear_env(monkeypatch)
-        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-exported")
-        self._seed(tmp_path, "claude", "sk-ant-oat01-stored")
-
-        reg.apply_stored_credential("claude", tmp_path)
-        settings = json.loads(reg.claude_settings_path(tmp_path).read_text())
-        assert settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-exported"
-
-    def test_claude_empty_ambient_env_is_absent(self, tmp_path, monkeypatch):
-        # VS Code resolves an absent ${localEnv:...} to "" — that must fall
-        # through to the seed, matching the CLI's own truthiness handling.
-        self._clear_env(monkeypatch)
-        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "")
-        self._seed(tmp_path, "claude", "sk-ant-oat01-stored")
-
-        reg.apply_stored_credential("claude", tmp_path)
-        settings = json.loads(reg.claude_settings_path(tmp_path).read_text())
-        assert settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-stored"
-
-    def test_claude_preserves_other_settings(self, tmp_path, monkeypatch):
-        self._clear_env(monkeypatch)
-        self._seed(tmp_path, "claude", "sk-ant-oat01-stored")
-        path = reg.claude_settings_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"model": "opus", "env": {"FOO": "bar"}}))
-
-        reg.apply_stored_credential("claude", tmp_path)
-        settings = json.loads(path.read_text())
-        assert settings["model"] == "opus"
-        assert settings["env"]["FOO"] == "bar"
-        assert settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-stored"
-
-    def test_claude_no_credential_no_entry_is_noop(self, tmp_path, monkeypatch):
-        self._clear_env(monkeypatch)
-        assert reg.apply_stored_credential("claude", tmp_path) == "none"
-        assert not reg.claude_settings_path(tmp_path).exists()
-
-    def test_claude_stale_entry_cleared_when_credential_gone(self, tmp_path, monkeypatch):
-        # `booley auth --clear` + rebuild: settings.json lives on the PERSISTENT
-        # state volume, so without cleanup the dead token would override the
-        # freshly seeded subscription credentials forever.
-        self._clear_env(monkeypatch)
-        path = reg.claude_settings_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(
-            json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-dead", "FOO": "bar"}})
-        )
-
-        assert reg.apply_stored_credential("claude", tmp_path) == "cleared"
-        settings = json.loads(path.read_text())
-        assert "CLAUDE_CODE_OAUTH_TOKEN" not in settings.get("env", {})
-        assert settings["env"]["FOO"] == "bar"  # only our entry is managed
-
-    # --- Codex: auth.json ---
-
-    def test_codex_seed_written_to_auth_json(self, tmp_path, monkeypatch):
-        self._clear_env(monkeypatch)
-        self._seed(tmp_path, "codex", "sk-proj-stored")
-
-        assert reg.apply_stored_credential("codex", tmp_path) == "written"
-        auth = json.loads(reg.codex_auth_path(tmp_path).read_text())
-        assert auth == {"OPENAI_API_KEY": "sk-proj-stored"}
-        if os.name != "nt":
-            assert reg.codex_auth_path(tmp_path).stat().st_mode & 0o077 == 0
-
-    def test_codex_idempotent(self, tmp_path, monkeypatch):
-        self._clear_env(monkeypatch)
-        self._seed(tmp_path, "codex", "sk-proj-stored")
-        assert reg.apply_stored_credential("codex", tmp_path) == "written"
-        assert reg.apply_stored_credential("codex", tmp_path) == "current"
-
-    def test_codex_key_wins_over_seeded_subscription_login(self, tmp_path, monkeypatch):
-        # Runs after the postStart creds-seed cp in the same hook chain: a
-        # stored key deliberately replaces the refreshing subscription login.
-        self._clear_env(monkeypatch)
-        self._seed(tmp_path, "codex", "sk-proj-stored")
-        path = reg.codex_auth_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"tokens": {"access_token": "x"}, "last_refresh": "y"}))
-
-        reg.apply_stored_credential("codex", tmp_path)
-        assert json.loads(path.read_text()) == {"OPENAI_API_KEY": "sk-proj-stored"}
-
-    def test_codex_nonempty_ambient_env_wins_over_seed(self, tmp_path, monkeypatch):
-        self._clear_env(monkeypatch)
-        monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-exported")
-        self._seed(tmp_path, "codex", "sk-proj-stored")
-
-        reg.apply_stored_credential("codex", tmp_path)
-        auth = json.loads(reg.codex_auth_path(tmp_path).read_text())
-        assert auth == {"OPENAI_API_KEY": "sk-proj-exported"}
-
-    def test_codex_clears_only_booley_shaped_auth(self, tmp_path, monkeypatch):
-        # Removal is shape-checked: the exact single-key file Booley writes is
-        # cleaned up after `booley auth --clear`; a user's own login is not.
-        self._clear_env(monkeypatch)
-        path = reg.codex_auth_path(tmp_path)
-        path.parent.mkdir(parents=True)
-
-        path.write_text(json.dumps({"OPENAI_API_KEY": "sk-proj-dead"}))
-        assert reg.apply_stored_credential("codex", tmp_path) == "cleared"
-        assert not path.exists()
-
-        path.write_text(json.dumps({"OPENAI_API_KEY": "k", "tokens": None}))
-        assert reg.apply_stored_credential("codex", tmp_path) == "none"
-        assert path.exists()  # not Booley's shape — left alone
-
-    # --- dispatch ---
-
-    def test_unknown_app_is_noop(self, tmp_path, monkeypatch):
-        self._clear_env(monkeypatch)
-        assert reg.apply_stored_credential("none", tmp_path) == "none"
-        assert not list(tmp_path.iterdir())
-
-    def test_register_reports_credential_status(self, tmp_path, monkeypatch):
-        self._clear_env(monkeypatch)
-        self._seed(tmp_path, "claude", "sk-ant-oat01-stored")
-        assert "cred:written" in reg.register("claude", home=tmp_path)
-        assert "cred:current" in reg.register("claude", home=tmp_path)
-
-    def test_register_pins_permission_mode_after_the_credential(self, tmp_path, monkeypatch):
-        # Both writers rewrite settings.json wholesale — running them in the
-        # wrong order would drop whichever wrote first.
-        self._clear_env(monkeypatch)
-        self._seed(tmp_path, "claude", "sk-ant-oat01-stored")
-
-        assert "perm:written" in reg.register("claude", home=tmp_path)
-        settings = json.loads(reg.claude_settings_path(tmp_path).read_text())
-        assert settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-stored"
-        assert settings["permissions"]["defaultMode"] == "bypassPermissions"
-        assert "perm:current" in reg.register("claude", home=tmp_path)
+def _store_credential(home, app):
+    """Mount the `booley auth` credential sidecar for *app* in *home*."""
+    (home / auth_token.TOKEN_SEED_BASENAME[app]).write_text("SYNTHETIC_STORED\n", encoding="utf-8")
 
 
-# ===========================================================================
-# Permission mode (settings.json)
-# ===========================================================================
+def _credential_file(home, app):
+    return reg.claude_settings_path(home) if app == "claude" else reg.codex_auth_path(home)
 
 
-class TestClaudePermissionMode:
-    """The container IS the sandbox, so sessions launch in bypassPermissions.
+@pytest.mark.parametrize("exported", [None, "", "SYNTHETIC_EXPORTED"], ids=["no", "empty", "set"])
+def test_stored_credential_is_applied_unless_one_is_exported(tmp_path, monkeypatch, exported):
+    # VS Code resolves an absent ${localEnv:...} to "": that falls through to the store.
+    # A real export wins over the stored Codex API key.
+    if exported is not None:
+        monkeypatch.setenv(_CREDENTIAL_VARS["codex"], exported)
+    _store_credential(tmp_path, "codex")
 
-    Claude Code only makes that mode selectable when the session was launched
-    in it, so pinning it in settings.json is the only lever that reaches both
-    doors (VS Code "Reopen in Container" and `booley session enter`).
-    """
+    assert reg.apply_stored_credential("codex", tmp_path) == "written"
+    assert reg.apply_stored_credential("codex", tmp_path) == "current"
 
-    def test_writes_bypass_mode_and_skips_disclaimer(self, tmp_path):
-        assert reg._apply_claude_permission_mode(tmp_path) == "written"
-        settings = json.loads(reg.claude_settings_path(tmp_path).read_text())
-        assert settings["permissions"]["defaultMode"] == "bypassPermissions"
-        assert settings["permissions"]["deny"] == ["WebFetch", "WebSearch"]
-        # Without this the one-time disclaimer blocks a fresh state volume.
-        assert settings["skipDangerousModePermissionPrompt"] is True
-
-    def test_idempotent(self, tmp_path):
-        assert reg._apply_claude_permission_mode(tmp_path) == "written"
-        assert reg._apply_claude_permission_mode(tmp_path) == "current"
-
-    def test_owner_only_mode(self, tmp_path):
-        # Shares a file with the OAuth token, so it must not widen the mode.
-        reg._apply_claude_permission_mode(tmp_path)
-        if os.name != "nt":
-            assert reg.claude_settings_path(tmp_path).stat().st_mode & 0o077 == 0
-
-    def test_preserves_credential_and_permission_rules(self, tmp_path):
-        path = reg.claude_settings_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(
-            json.dumps(
-                {
-                    "model": "opus",
-                    "env": {"CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-stored"},
-                    "permissions": {"deny": ["Bash(rm -rf /)"]},
-                }
-            )
-        )
-
-        assert reg._apply_claude_permission_mode(tmp_path) == "written"
-        settings = json.loads(path.read_text())
-        assert settings["model"] == "opus"
-        assert settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "sk-ant-oat01-stored"
-        assert settings["permissions"]["deny"] == [
-            "Bash(rm -rf /)",
-            "WebFetch",
-            "WebSearch",
-        ]
-        assert settings["permissions"]["defaultMode"] == "bypassPermissions"
-
-    def test_reasserted_over_a_downgrade(self, tmp_path):
-        # The state volume persists; a mode left behind by an older Booley (or
-        # hand-edited) must be pulled back on the next container start.
-        path = reg.claude_settings_path(tmp_path)
-        path.parent.mkdir(parents=True)
-        path.write_text(json.dumps({"permissions": {"defaultMode": "acceptEdits"}}))
-
-        assert reg._apply_claude_permission_mode(tmp_path) == "written"
-        settings = json.loads(path.read_text())
-        assert settings["permissions"]["defaultMode"] == "bypassPermissions"
-
-    def test_only_claude(self, tmp_path):
-        reg.register("codex", home=tmp_path)
-        assert not reg.claude_settings_path(tmp_path).exists()
-
-
-# ===========================================================================
-# register() dispatch
-# ===========================================================================
-
-
-class TestRegister:
-    def test_claude(self, tmp_path):
-        # Return string now carries both the MCP-write state and skill count.
-        assert reg.register("claude", home=tmp_path).startswith("claude:written")
-        assert reg.register("claude", home=tmp_path).startswith("claude:current")
-
-    def test_codex(self, tmp_path):
-        first = reg.register("codex", home=tmp_path)
-        second = reg.register("codex", home=tmp_path)
-        assert first.startswith("codex:written")
-        assert "perm:written" in first
-        assert "perm:current" in second
-
-    def test_none_is_noop(self, tmp_path):
-        assert reg.register("none", home=tmp_path) == "none"
-        assert not list(tmp_path.iterdir())
-
-    def test_main_uses_env(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HOME", str(tmp_path))
-        monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
-        # Registration must not depend on the real server spawn in tests.
-        requested_modes = []
-        monkeypatch.setattr(
-            reg,
-            "ensure_http_server",
-            lambda *, mode: requested_modes.append(mode) or "running",
-        )
-        monkeypatch.setattr(entry, "launch_auto_doctor", lambda: "current")
-        monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
-        # Under pytest the cwd is Booley's own source checkout, not a Project.
-        monkeypatch.setattr(entry, "sandbox_trust_paths", lambda _start: ())
-        entry.main()
-        assert reg.claude_config_path(tmp_path).exists()
-        assert requested_modes == ["interactive"]
-
-    def test_main_skips_server_without_app(self, tmp_path, monkeypatch):
-        monkeypatch.setenv("HOME", str(tmp_path))
-        monkeypatch.setenv("BOOLEY_AGENT_APP", "none")
-
-        def fail(**kw):
-            raise AssertionError("must not start a server with no client app")
-
-        monkeypatch.setattr(reg, "ensure_http_server", fail)
-        monkeypatch.setattr(entry, "launch_auto_doctor", lambda: "current")
-        monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
-        entry.main()
-        assert not list(tmp_path.iterdir())
-
-
-@pytest.mark.parametrize("preference", [None, True, False])
-def test_codex_migrates_old_current_entry_once(tmp_path, preference):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    choice = (
-        ""
-        if preference is None
-        else f'"suppress_unstable_features_warning"={str(preference).lower()} # keep\n'
-    )
-    existing = choice + "features.mcp_2026_07_28=true\n" + reg.codex_section()
-    path.write_text(existing)
-    assert reg.upsert_codex(path) is (preference is None)
-    body = path.read_text()
-    assert tomllib.loads(body)["suppress_unstable_features_warning"] is (
-        True if preference is None else preference
-    )
-    assert body.endswith(existing)
-    assert reg.upsert_codex(path) is False
-    assert path.read_text() == body
-
-
-@pytest.mark.parametrize("existing", ['bad = "', 'suppress_unstable_features_warning="bad"'])
-def test_codex_invalid_interactive_config_never_writes(tmp_path, existing):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    path.write_text(existing)
-    for _ in range(2):
-        with pytest.raises(ValueError):
-            reg.upsert_codex(path)
-        assert path.read_text() == existing
+    path = _credential_file(tmp_path, "codex")
+    written = json.loads(path.read_text(encoding="utf-8"))
+    expected = {_CREDENTIAL_VARS["codex"]: exported or "SYNTHETIC_STORED"}
+    assert written == expected
+    # The file holds a secret: owner-only, like the host store.
+    assert path.stat().st_mode & 0o077 == 0
 
 
 @pytest.mark.parametrize(
-    "existing",
+    ("app", "existing", "expected"),
     [
-        "items = [\n[1, 2],\n[3]\n]\n# retain array\n",
-        'description = """\n[features]\nmcp_2026_07_28 = false\n"""\n',
-        "features.other=true\nfeatures.mcp_2026_07_28=false\n",
-        "notice.other=true\n",
-        "notice.hide_full_access_warning=false\n",
-        '["notice"] # retain header\nother=true\n',
-        pytest.param(
-            '[notice]\nother=true\n[other]\nkey=1\n[notice.model_migrations]\nold="new"\n',
-            id="split-notice",
+        (
+            "claude",
+            {"model": "opus", "env": {"FOO": "bar"}},
+            {
+                "model": "opus",
+                "env": {"FOO": "bar", "CLAUDE_CODE_OAUTH_TOKEN": "SYNTHETIC_EXPORTED"},
+            },
         ),
-        '["features"] # flags\n"mcp_2026_07_28"=false # deliberate override\n',
-        '["mcp_servers"."booley"] # stale\ncommand="old"\n["other"] # retain header\nx=1',
-        'model="existing"',
+        ("codex", {"tokens": {"access_token": "x"}}, {"OPENAI_API_KEY": "SYNTHETIC_STORED"}),
     ],
 )
-def test_codex_full_registration_preserves_toml_forms(tmp_path, monkeypatch, existing):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    path.write_text(existing)
-    monkeypatch.setattr(reg, "deploy_skills", lambda *args: 0)
-    monkeypatch.setattr(reg, "deploy_host_skills", lambda *args: 0)
-    monkeypatch.setattr(reg, "apply_stored_credential", lambda *args: "none")
-    assert "codex:written" in reg.register("codex", home=tmp_path)
-    body = path.read_text()
-    parsed = tomllib.loads(body)
-    assert parsed["suppress_unstable_features_warning"] is True
-    assert parsed["features"]["mcp_2026_07_28"] is True
-    assert parsed["approval_policy"] == "never"
-    assert parsed["notice"]["hide_full_access_warning"] is True
-    original = tomllib.loads(existing)
-    for key in ("items", "description", "other", "model"):
-        if key in original:
-            assert parsed[key] == original[key]
-    if "# retain" in existing:
-        assert "# retain" in body
-    assert "codex:current" in reg.register("codex", home=tmp_path)
-    assert path.read_text() == body
-
-
-@pytest.mark.parametrize("preference", [True, False])
-def test_full_codex_registration_preserves_explicit_choice(tmp_path, monkeypatch, preference):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    choice = f'"suppress_unstable_features_warning" = {str(preference).lower()} # retain choice\n'
-    path.write_text(choice + "[features] # flags\nsuppress_unstable_features_warning=false\n")
-    monkeypatch.setattr(reg, "deploy_skills", lambda *args: 0)
-    monkeypatch.setattr(reg, "deploy_host_skills", lambda *args: 0)
-    monkeypatch.setattr(reg, "apply_stored_credential", lambda *args: "none")
-    assert "codex:written" in reg.register("codex", home=tmp_path)
-    body = path.read_text()
-    assert choice in body
-    assert tomllib.loads(body)["suppress_unstable_features_warning"] is preference
-    assert "codex:current" in reg.register("codex", home=tmp_path)
-    assert path.read_text() == body
-
-
-@pytest.mark.parametrize(
-    "existing",
-    [
-        "features = {mcp_2026_07_28 = false} # preserve header\n",
-        "features = {other = true, mcp_2026_07_28 = false}\n",
-        'features = {other = {text = "a,b=}", values = [1, 2]}}\n',
-        "notice = {hide_full_access_warning = false} # preserve header\n",
-        "notice = {other = true, hide_full_access_warning = false}\n",
-        'notice = {other = {text = "a,b=}", values = [1, 2]}}\n',
-        '# preserve\u2028approval_policy="on-request"\nmodel="existing"\n',
-        '# preserve\u2029sandbox_mode="restricted"\n',
-        '# preserve\u0085web_search="enabled"\n',
-    ],
-)
-def test_full_codex_registration_preserves_inline_tables_and_unicode_comments(
-    tmp_path, monkeypatch, existing
+def test_stored_credential_lands_in_the_existing_file(
+    tmp_path, monkeypatch, app, existing, expected
 ):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    path.write_text(existing, encoding="utf-8")
-    monkeypatch.setattr(reg, "deploy_skills", lambda *args: 0)
-    monkeypatch.setattr(reg, "deploy_host_skills", lambda *args: 0)
-    monkeypatch.setattr(reg, "apply_stored_credential", lambda *args: "none")
-    assert "codex:written" in reg.register("codex", home=tmp_path)
-    body = path.read_text(encoding="utf-8")
-    parsed = tomllib.loads(body)
-    assert parsed["features"]["mcp_2026_07_28"] is True
-    assert parsed["notice"]["hide_full_access_warning"] is True
-    for table in ("features", "notice"):
-        original = tomllib.loads(existing).get(table, {})
-        if "other" in original:
-            assert parsed[table]["other"] == original["other"]
-            assert "other = " in body
-    if existing.startswith("# preserve"):
-        assert existing in body
-    if "# preserve header" in existing:
-        assert "# preserve header" in body
-    assert "codex:current" in reg.register("codex", home=tmp_path)
-    assert path.read_text(encoding="utf-8") == body
-
-
-@pytest.mark.parametrize("writer", ["mcp", "permission"])
-def test_codex_publication_failure_preserves_destination(tmp_path, monkeypatch, writer):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    existing = 'model="existing"\n'
-    path.write_text(existing, encoding="utf-8")
-    path.chmod(0o640)
-
-    def fail_replace(source, destination):
-        if destination == path:
-            raise OSError("interrupted publication")
-        raise AssertionError("unexpected destination")
-
-    monkeypatch.setattr(type(path), "replace", fail_replace)
-    with pytest.raises(OSError, match="interrupted publication"):
-        if writer == "mcp":
-            reg.upsert_codex(path)
-        else:
-            reg._apply_codex_permission_mode(tmp_path)
-    assert path.read_text(encoding="utf-8") == existing
-    if os.name != "nt":
-        assert path.stat().st_mode & 0o777 == 0o640
-    assert list(path.parent.iterdir()) == [path]
-
-
-@pytest.mark.parametrize("existing", ['broken="', 'suppress_unstable_features_warning="bad"'])
-def test_invalid_codex_diagnostic_names_destination(tmp_path, existing):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    path.write_text(existing)
-    with pytest.raises(ValueError, match=re.escape(str(path))):
-        reg.upsert_codex(path)
-    assert path.read_text() == existing
-
-
-@pytest.mark.parametrize("writer", ["mcp", "permission"])
-def test_codex_atomic_publication_preserves_symlink_and_permissions(tmp_path, writer):
-    require_symlinks(tmp_path)
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    target = tmp_path / "shared-config.toml"
-    target.write_text('model="existing"\n', encoding="utf-8")
-    target.chmod(0o640)
-    path.symlink_to(target)
-    if writer == "mcp":
-        reg.upsert_codex(path)
-        assert tomllib.loads(target.read_text())["suppress_unstable_features_warning"] is True
+    path = _credential_file(tmp_path, app)
+    path.parent.mkdir()
+    path.write_text(json.dumps(existing), encoding="utf-8")
+    if app == "claude":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED")
     else:
-        reg._apply_codex_permission_mode(tmp_path)
-        assert tomllib.loads(target.read_text())["approval_policy"] == "never"
-    assert path.is_symlink()
-    if os.name != "nt":
-        assert target.stat().st_mode & 0o777 == 0o640
-    assert tomllib.loads(target.read_text())["model"] == "existing"
+        _store_credential(tmp_path, app)
 
+    reg.apply_stored_credential(app, tmp_path)
 
-@pytest.mark.parametrize("writer", ["mcp", "permission"])
-def test_codex_migration_preserves_unrelated_crlf_bytes(tmp_path, writer):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    existing = b'# retain CRLF\r\nmodel="existing"\r\n'
-    path.write_bytes(existing)
-    if writer == "mcp":
-        reg.upsert_codex(path)
-    else:
-        reg._apply_codex_permission_mode(tmp_path)
-    assert existing in path.read_bytes()
-    tomllib.loads(path.read_bytes().decode("utf-8"))
-
-
-@pytest.mark.parametrize("existing", ["features=true\n", "notice=true\n", 'notice="x"\n'])
-def test_codex_invalid_table_shape_fails_before_registration_mutations(
-    tmp_path, monkeypatch, existing
-):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    path.write_text(existing)
-    calls = []
-    monkeypatch.setattr(reg, "deploy_skills", lambda *args: calls.append("skills"))
-    monkeypatch.setattr(reg, "deploy_host_skills", lambda *args: calls.append("host skills"))
-    monkeypatch.setattr(reg, "apply_stored_credential", lambda *args: calls.append("credential"))
-    with pytest.raises(ValueError, match=re.escape(str(path))):
-        reg.register("codex", home=tmp_path)
-    assert calls == []
-    assert path.read_text() == existing
+    assert json.loads(path.read_text(encoding="utf-8")) == expected
 
 
 @pytest.mark.parametrize(
-    "existing",
+    ("app", "existing", "status", "kept"),
     [
-        'mcp_servers = {other = {url="http://other"}}\n',
-        'mcp_servers = {booley = {command="old"}, other = {url="http://other"}}\n',
+        ("claude", None, "none", None),
+        # `booley auth --clear` and a rebuild: the dead token on the persistent volume
+        # would otherwise override the fresh subscription login forever.
+        (
+            "claude",
+            {"env": {"CLAUDE_CODE_OAUTH_TOKEN": "dead", "FOO": "bar"}},
+            "cleared",
+            {"env": {"FOO": "bar"}},
+        ),
+        ("codex", {"OPENAI_API_KEY": "dead"}, "cleared", None),
+        # Not the single-key file Booley writes: a user's own login stays.
+        (
+            "codex",
+            {"OPENAI_API_KEY": "k", "tokens": None},
+            "none",
+            {"OPENAI_API_KEY": "k", "tokens": None},
+        ),
+        ("none", None, "none", None),
     ],
 )
-def test_codex_unsupported_inline_servers_fail_with_named_repair_diagnostic(tmp_path, existing):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    path.write_text(existing)
-    with pytest.raises(ValueError, match=re.escape(str(path))) as error:
-        reg.upsert_codex(path)
-    assert "repair this file and retry" in str(error.value)
-    assert path.read_text() == existing
+def test_without_a_credential_only_booleys_entry_is_removed(tmp_path, app, existing, status, kept):
+    path = _credential_file(tmp_path, app)
+    if existing is not None:
+        path.parent.mkdir()
+        path.write_text(json.dumps(existing), encoding="utf-8")
 
+    assert reg.apply_stored_credential(app, tmp_path) == status
 
-_CODEX_INLINE_FORMS = [
-    (
-        '{\n # before\n "KEY"=false, # after\n other=true,\n}',
-        "{\n # before\n KEY=false, # after\n other=true,\n}",
-    ),
-    "{\n other=true, # trailing\n}",
-    "{\n # comment-only\n}",
-    "{\n}",
-    ('{\n other = {text="a,b=}", values=[1,2]}\n}', "{\n other=true\n}"),
-    (
-        '{\n "other".flag=true, # between\n nested={text="{a,b}", values=[1,2]},\n}',
-        '{\n "other".flag=true,\n}',
-    ),
-    '{\n "KEY"=false # no comma\n}',
-    "{\n # before, keep this\n other=true,\n}",
-    "{\n # before, keep this\n KEY=false,\n}",
-    "{\n KEY=false, # after, keep this\n}",
-    "{\n # x, KEY=false\n}",
-    "{\n other=true, # trailing, x\n}",
-]
-
-
-@pytest.mark.parametrize(
-    "form,preference,ending,mode",
-    list(product(_CODEX_INLINE_FORMS, (None, True, False), ("\n", "\r\n"), ("migration",)))
-    + [("{\n KEY=true,\n}", False, e, "current") for e in ("\n", "\r\n")]
-    + [(f, False, "\n", "notice") for f in (_CODEX_INLINE_FORMS[i] for i in (7, 8, 10))],
-)
-def test_codex_registration_syntax(tmp_path, monkeypatch, form, preference, ending, mode):
-    features, notice = (form, form) if isinstance(form, str) else form
-    features = features.replace("KEY", "mcp_2026_07_28")
-    notice = notice.replace("KEY", "hide_full_access_warning")
-    choice = (
-        ""
-        if preference is None
-        else f'"suppress_unstable_features_warning"={str(preference).lower()} # choice\n'
-    )
-    unrelated = 'other = {\n # untouched\n text="comma, brace}",\n values=[1,2],\n}\n'
-    if mode != "migration":
-        choice = "suppress_unstable_features_warning=false\n"
-        unrelated = "" if mode == "notice" else "other={\n x=true,\n}\n"
-        features = "{\n mcp_2026_07_28=true,\n}"
-    source = choice + unrelated + f"features={features}\nnotice={notice}"
-    if mode == "current":
-        source = f'{choice}features={features}\napproval_policy="never"\nsandbox_mode="danger-full-access"\nweb_search="disabled"\nnotice={notice}\n{unrelated}{reg.codex_section()}'
-    source = source.replace("\n", ending)
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir(parents=True)
-    path.write_bytes(source.encode())
-    calls = []
-    effects = ("deploy_skills", "deploy_host_skills", "apply_stored_credential")
-    for name in effects:
-        monkeypatch.setattr(reg, name, lambda *args, name=name: calls.append(name) or 0)
-    status = "current" if mode == "current" else "written"
-    assert reg.register("codex", home=tmp_path).startswith(f"codex:{status}")
-    assert calls == list(effects)
-    body = path.read_bytes().decode()
-    assert choice.replace("\n", ending) in body and unrelated.replace("\n", ending) in body
-    if mode == "current":
-        assert body == source and reg.upsert_codex(path) is False
-    parsed = tomli.loads(body)
-    assert parsed["suppress_unstable_features_warning"] == (preference is not False)
-    for table, template in (("features", features), ("notice", notice)):
-        original = template.replace("\n", ending)
-        key = "mcp_2026_07_28" if table == "features" else "hide_full_access_warning"
-        old = tomli.loads("value=" + original)["value"]
-        assert parsed[table] == {**old, key: True}
-        if key in old:
-            expected = re.sub(
-                rf'^(\s*"?{key}"?\s*=\s*)false\b', r"\1true", original, flags=re.MULTILINE
-            )
-            assert f"{table}={expected}" in body
-        else:
-            tail = ("," if old else "") + original[1:]
-            assert re.search(rf"(?m)^{table}=\{{\s*{key}\s*=\s*true" + re.escape(tail), body)
-    assert "codex:current" in reg.register("codex", home=tmp_path)
-    assert path.read_bytes().decode() == body
+    assert _files(tmp_path) == ([] if kept is None else [path])
+    assert kept is None or json.loads(path.read_text(encoding="utf-8")) == kept
 
 
 @pytest.mark.parametrize("app", ["claude", "codex"])
 def test_policy_switch_clears_only_managed_credential_entries(tmp_path, monkeypatch, app):
-    from booley.runtime import auth_token
-
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "auto")
-    for key in auth_token.CREDENTIAL_ENV_KEYS:
-        monkeypatch.delenv(key, raising=False)
-    sidecar = tmp_path / auth_token.TOKEN_SEED_BASENAME[app]
-    sidecar.write_text("SYNTHETIC")
+    if app == "claude":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC")
+    else:
+        sidecar = tmp_path / auth_token.TOKEN_SEED_BASENAME[app]
+        sidecar.write_text("SYNTHETIC", encoding="utf-8")
     assert reg.apply_stored_credential(app, tmp_path) == "written"
     policy = "api_key" if app == "claude" else "subscription"
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
     reg.apply_stored_credential(app, tmp_path)
     if app == "claude":
-        assert "CLAUDE_CODE_OAUTH_TOKEN" not in reg.claude_settings_path(tmp_path).read_text()
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in reg.claude_settings_path(tmp_path).read_text(
+            encoding="utf-8"
+        )
     else:
         assert not reg.codex_auth_path(tmp_path).exists()
 
@@ -1236,10 +886,12 @@ def test_api_policy_refuses_user_login_without_deleting_it(tmp_path, monkeypatch
     monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
     login = tmp_path / ".claude" / ".credentials.json"
     login.parent.mkdir()
-    login.write_text('{"claudeAiOauth":{"accessToken":"SYNTHETIC_USER"}}')
+    login.write_text('{"claudeAiOauth":{"accessToken":"SYNTHETIC_USER"}}', encoding="utf-8")
     before = login.read_bytes()
     settings = reg.claude_settings_path(tmp_path)
-    settings.write_text('{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"SYNTHETIC_MANAGED"},"theme":"dark"}')
+    settings.write_text(
+        '{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"SYNTHETIC_MANAGED"},"theme":"dark"}', encoding="utf-8"
+    )
     settings_before = settings.read_bytes()
     with pytest.raises(ValueError, match="conflicts") as caught:
         reg.apply_stored_credential("claude", tmp_path)
@@ -1248,173 +900,330 @@ def test_api_policy_refuses_user_login_without_deleting_it(tmp_path, monkeypatch
     assert settings.read_bytes() == settings_before
 
 
-def test_codex_permission_writer_parses_once(tmp_path, monkeypatch):
-    _assert_codex_permission_parse_count(tmp_path, monkeypatch, "permission")
+@pytest.mark.parametrize(
+    ("policy", "workspace", "expected_env"),
+    [
+        (
+            "api_key",
+            "wrkspc_SYNTHETIC",
+            {"ANTHROPIC_CUSTOM_HEADERS": "anthropic-workspace-id: wrkspc_SYNTHETIC"},
+        ),
+        ("api_key", None, None),
+        ("subscription", "wrkspc_SYNTHETIC", None),
+    ],
+    ids=["api_key", "unset", "subscription"],
+)
+def test_claude_custom_header_carries_the_workspace_id_only_under_api_key(
+    tmp_path, monkeypatch, policy, workspace, expected_env
+):
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", policy)
+    if workspace:
+        monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", workspace)
+    reg.apply_stored_credential("claude", tmp_path)
+    settings = reg.claude_settings_path(tmp_path)
+    written = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    assert written.get("env") == expected_env
 
 
-def test_codex_registration_parses_permission_document_once(tmp_path, monkeypatch):
-    _assert_codex_permission_parse_count(tmp_path, monkeypatch, "register")
+def test_malformed_workspace_id_refuses_claude_registration(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+    monkeypatch.setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc\nAuthorization: x")
+    with pytest.raises(ValueError, match="ANTHROPIC_WORKSPACE_ID"):
+        reg.apply_stored_credential("claude", tmp_path)
+    assert not reg.claude_settings_path(tmp_path).exists()
 
 
-def _assert_codex_permission_parse_count(tmp_path, monkeypatch, operation):
+# ===========================================================================
+# Permission mode (settings.json)
+# ===========================================================================
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        None,
+        # The state volume persists: a mode an older Booley or a hand edit left is pulled back.
+        {"permissions": {"defaultMode": "acceptEdits"}},
+        {"model": "opus", "permissions": {"deny": ["Bash(rm -rf /)"]}},
+    ],
+)
+def test_claude_sessions_launch_in_bypass_mode_beside_the_credential(
+    tmp_path, monkeypatch, settings
+):
+    """The container IS the sandbox; Claude Code offers bypassPermissions only to a session
+    launched in it, so settings.json is the one lever that reaches every door."""
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_EXPORTED")
+    path = reg.claude_settings_path(tmp_path)
+    if settings is not None:
+        path.parent.mkdir()
+        path.write_text(json.dumps(settings), encoding="utf-8")
+
+    assert "claude:written" in (first := reg.register("claude", home=tmp_path))
+    assert "cred:written perm:written" in first
+
+    written = json.loads(path.read_text(encoding="utf-8"))
+    # Both writers rewrite settings.json wholesale: neither may drop the other's keys.
+    assert written["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "SYNTHETIC_EXPORTED"
+    assert written["permissions"]["defaultMode"] == "bypassPermissions"
+    user_denied = (settings or {}).get("permissions", {}).get("deny", [])
+    assert written["permissions"]["deny"] == [*user_denied, "WebFetch", "WebSearch"]
+    # Without this the one-time disclaimer blocks a fresh state volume.
+    assert written["skipDangerousModePermissionPrompt"] is True
+    assert written.get("model") == (settings or {}).get("model")
+    assert path.stat().st_mode & 0o077 == 0
+    assert "claude:current" in (again := reg.register("claude", home=tmp_path))
+    assert "cred:current perm:current" in again
+
+
+# ===========================================================================
+# Codex registration — one document step for MCP and permissions
+# ===========================================================================
+
+_FORM_TEMPLATES = {
+    "dotted": "TBL.other=true\nTBL.KEY=false\n",
+    "section": '["TBL"] # keep header\nother=true\n"KEY"=false # keep choice\n',
+    "split": "[TBL]\nother=true\n# about other\n[other]\nx=1\n[TBL.sub]\ny=2\n",
+    "inline": 'TBL = {other = {text = "a,b=}", values = [1, 2]}, KEY = false} # keep header\n',
+    "inline-toml11": 'TBL = {\n # before\n other = {text="{a,b}", values=[1,2]}, # between\n}\n',
+}
+_CODEX_FORMS = {
+    "absent": (None, ()),
+    "empty": ("", ()),
+    "stale-stdio-table": (
+        '# my comment\n[user]\nname = "a"\n\n[mcp_servers.booley]\ncommand = "python"\n'
+        'args = ["-m", "booley.mcp.server"]\n\n[other]\nkey = 1\n',
+        ("[user]", "[other]"),
+    ),
+    "stale-quoted-header-no-final-newline": (
+        '["mcp_servers"."booley"]\ncommand="old"\n["other"] # retain header\nx=1',
+        (),
+    ),
+    "stale-with-env-subtable": (
+        '[mcp_servers.booley]\ncommand="old"\n[mcp_servers.booley.env]\nA="b"\n[after]\nz=1\n',
+        (),
+    ),
+    "stale-dotted-root": (
+        'mcp_servers.booley.command="old"\nmcp_servers.other.url="http://other"\n',
+        (),
+    ),
+    "stale-dotted-in-section": (
+        '[mcp_servers]\nbooley.command="old"\nother.url="http://other"\n',
+        (),
+    ),
+    "notice-subtable-only": ('[notice.model_migrations]\n"a" = "b"\n', ()),
+    "features-subtable-only": ("[features.sub]\nx = 1\n", ()),
+    "old-current-entry": ("features.mcp_2026_07_28=true\nSECTION", ("SECTION",)),
+    "preference-true": ('"suppress_unstable_features_warning" = true # keep\n', ()),
+    "preference-false": ('"suppress_unstable_features_warning" = false # keep\n', ()),
+    "preference-decoy-table": (
+        "[features] # flags\nsuppress_unstable_features_warning=false\n",
+        (),
+    ),
+    "preference-decoy-comment": ("# suppress_unstable_features_warning = false\n", ()),
+    "comment-introducing-next-table": (
+        "a = 1\n\n# about other\n[other]\nx = 1\n",
+        ("# about other\n[other]",),
+    ),
+    "unrelated-array-and-string": (
+        "items = [\n[1, 2],\n[3]\n]\n# retain array\n"
+        'description = """\n[features]\nmcp_2026_07_28 = false\n"""\n',
+        ("items = [\n[1, 2],\n[3]\n]\n",),
+    ),
+    "unicode-line-separators": (
+        '# keep\u2028approval_policy="on-request"\nmodel="a"\n# keep\u2029web_search="x"\n'
+        '# keep\u0085sandbox_mode="y"\n',
+        (),
+    ),
+    "downgraded-permissions": (
+        'approval_policy="on-request"\nsandbox_mode="workspace-write"\n'
+        "[notice]\nhide_full_access_warning=false\nhide_rate_limit_model_nudge = true\n",
+        (),
+    ),
+    "crlf": ('# retain CRLF\r\nmodel="existing"\r\n', ('# retain CRLF\r\nmodel="existing"\r\n',)),
+    "crlf-no-final-newline": ('model="existing"\r\n# tail', ('model="existing"\r\n# tail',)),
+    "no-final-newline": ('model="existing"', ()),
+}
+for _table, _key in (("features", "mcp_2026_07_28"), ("notice", "hide_full_access_warning")):
+    for _name, _template in _FORM_TEMPLATES.items():
+        _CODEX_FORMS[f"{_table}-{_name}"] = (
+            _template.replace("TBL", _table).replace("KEY", _key),
+            ("# about other\n[other]",) if _name == "split" else (),
+        )
+
+
+def _registered(original):
+    """The parsed config a registration must produce from the parsed *original*."""
+    servers = {k: v for k, v in original.get("mcp_servers", {}).items() if k != "booley"}
+    return {
+        **original,
+        "suppress_unstable_features_warning": original.get(
+            "suppress_unstable_features_warning", True
+        ),
+        "approval_policy": "never",
+        "sandbox_mode": "danger-full-access",
+        "web_search": "disabled",
+        "features": {**original.get("features", {}), "mcp_2026_07_28": True},
+        "notice": {**original.get("notice", {}), "hide_full_access_warning": True},
+        "mcp_servers": {**servers, "booley": {"url": reg.http_url(), "tool_timeout_sec": 7200}},
+    }
+
+
+@pytest.mark.parametrize(("source", "keeps"), _CODEX_FORMS.values(), ids=_CODEX_FORMS)
+def test_codex_registration_forms(tmp_path, source, keeps):
     path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir()
+    text = (source or "").replace("SECTION", reg.codex_section())
+    if source is not None:
+        _seed_codex(tmp_path, text)
+
+    assert reg.register("codex", home=tmp_path).startswith("codex:written")
+
+    body = path.read_bytes().decode()
+    assert tomli.loads(body) == _registered(tomli.loads(text))
+    for kept in (
+        *re.findall(r"#[^\n]*", text),
+        *(k.replace("SECTION", reg.codex_section()) for k in keeps),
+    ):
+        assert kept in body
+    if source is None:
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert not reg.claude_settings_path(tmp_path).exists()
+    assert "codex:current" in reg.register("codex", home=tmp_path)
+    assert path.read_bytes().decode() == body
+
+
+def test_codex_current_config_is_not_republished(tmp_path):
+    reg.register("codex", home=tmp_path)
+    path = reg.codex_config_path(tmp_path)
+    os.utime(path, ns=(10**9, 10**9))
+    before = path.read_bytes()
+
+    assert "codex:current" in reg.register("codex", home=tmp_path)
+
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == (before, 10**9)
+
+
+def test_codex_registration_parses_config_once(tmp_path, monkeypatch):
     source = 'model="existing"\nnotice.other=true\nother={time=12:34, escaped="\\e\\x41"}\n'
-    path.write_text(source)
-    reg._codex_toml_parser()
-    editor = reg._codex_editor()
-    calls = []
-
-    def counted(function, legacy=False):
-        def wrapped(*args, **kwargs):
-            start = len(calls)
-            result = function(*args, **kwargs)
-            if legacy:
-                del calls[start:]
-            else:
-                calls.append(args[0])
-            return result
-
-        return wrapped
-
-    with monkeypatch.context() as counting:
-        counting.setattr(tomli, "loads", counted(tomli.loads))
-        counting.setattr(editor, "parse", counted(editor.parse))
-        prepare = Mock(wraps=reg._prepare_codex_permissions)
-        counting.setattr(reg, "_prepare_codex_permissions", prepare)
-        for name in (
-            "upsert_codex",
-            "_prepare_codex_mcp",
-            "_apply_codex_trust",
-            "_apply_codex_gateway",
-        ):
-            counting.setattr(reg, name, counted(getattr(reg, name), legacy=True))
-        for name in ("deploy_skills", "deploy_host_skills"):
-            counting.setattr(reg, name, lambda *args: 0)
-        counting.setattr(reg, "apply_stored_credential", lambda *args: "none")
-        if operation == "register":
-            reg.register("codex", home=tmp_path)
-        else:
-            reg._apply_codex_permission_mode(tmp_path)
-    assert len(calls) == 1, f"permission document parsed {len(calls)} times"
-    prepare.assert_called_once()
-    result = tomli.loads(path.read_text())
-    assert result["notice"]["hide_full_access_warning"] is True
-    assert result["other"] == tomli.loads(source)["other"]
+    _seed_codex(tmp_path, source)
+    with count_parses(monkeypatch, source) as parses:
+        reg.register("codex", home=tmp_path)
+        assert parses() == 1
+    parsed = tomli.loads(reg.codex_config_path(tmp_path).read_text(encoding="utf-8"))
+    assert parsed["notice"] == {"other": True, "hide_full_access_warning": True}
+    assert parsed["other"] == tomli.loads(source)["other"]
 
 
-def test_codex_editor_failure_precedes_registration(tmp_path, monkeypatch):
-    _assert_codex_editor_preflight(tmp_path, monkeypatch, "missing")
+@pytest.mark.parametrize("failing_publication", [0, 1])
+def test_codex_publication_failure_preserves_destination(
+    tmp_path, monkeypatch, failing_publication
+):
+    existing = 'model="existing"\n'
+    path = _seed_codex(tmp_path, existing)
+    path.chmod(0o640)
+    replaced = []
+    real_replace = type(path).replace
+
+    def replace(source, destination):
+        assert destination == path
+        if len(replaced) == failing_publication:
+            raise OSError("interrupted publication")
+        replaced.append(destination)
+        real_replace(source, destination)
+
+    monkeypatch.setattr(type(path), "replace", replace)
+    with pytest.raises(OSError, match="interrupted publication"):
+        reg.register("codex", home=tmp_path)
+
+    parsed = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert parsed["model"] == "existing"
+    assert ("approval_policy" in parsed) is False
+    assert ("mcp_servers" in parsed) is bool(failing_publication)
+    assert path.stat().st_mode & 0o777 == 0o640
+    assert list(path.parent.iterdir()) == [path]
 
 
-@pytest.mark.parametrize("failure", ["broken-import", "broken-probe", "incompatible"])
-def test_codex_broken_editor_precedes_registration(tmp_path, monkeypatch, failure):
-    _assert_codex_editor_preflight(tmp_path, monkeypatch, failure)
-
-
-def _assert_codex_editor_preflight(tmp_path, monkeypatch, failure):
+def test_codex_atomic_publication_preserves_symlink_and_permissions(tmp_path):
     path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir()
-    path.write_text('model="existing"\n')
-    calls = []
-    publish = Mock(wraps=reg._publish_codex_config)
+    path.parent.mkdir(parents=True)
+    target = tmp_path / "shared-config.toml"
+    target.write_text('model="existing"\n', encoding="utf-8")
+    target.chmod(0o640)
+    path.symlink_to(target)
 
-    def parse(*args):
-        if failure == "broken-probe":
-            raise RuntimeError("broken editor probe")
-        raise ValueError("TOML1.0-only editor")
+    reg.register("codex", home=tmp_path)
 
-    real_import = builtins.__import__
-
-    def importing(name, *args, **kwargs):
-        if name == "tomlkit" and failure == "broken-import":
-            raise ImportError("partial editor installation")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(reg, "_publish_codex_config", publish)
-    for name in ("deploy_skills", "deploy_host_skills", "apply_stored_credential"):
-        monkeypatch.setattr(reg, name, lambda *args: calls.append(args) or 0)
-    monkeypatch.setattr(builtins, "__import__", importing)
-    monkeypatch.setitem(
-        sys.modules, "tomlkit", None if failure == "missing" else SimpleNamespace(parse=parse)
+    parsed = tomllib.loads(target.read_text(encoding="utf-8"))
+    assert (parsed["suppress_unstable_features_warning"], parsed["approval_policy"]) == (
+        True,
+        "never",
     )
-    editor = getattr(reg, "_codex_editor", None)
-    if editor:
-        editor.cache_clear()
-    try:
-        with pytest.raises(RuntimeError, match=r"installation.*tomlkit>=0\.15\.2") as error:
-            reg.register("codex", home=tmp_path)
-        assert "repair this file" not in str(error.value)
-        publish.assert_not_called()
-        assert calls == []
-        assert path.read_text() == 'model="existing"\n'
-    finally:
-        if editor:
-            editor.cache_clear()
+    assert parsed["model"] == "existing"
+    assert path.is_symlink()
+    assert target.stat().st_mode & 0o777 == 0o640
 
 
-@pytest.mark.parametrize("existing", ['broken="', "notice=true\n", "[notice]\nx=1\nx=2\n"])
-def test_codex_permission_boundary_preserves_invalid_file(tmp_path, existing):
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir()
-    path.write_text(existing)
-    with pytest.raises(ValueError, match=re.escape(str(path))):
-        reg._apply_codex_permission_mode(tmp_path)
-    assert path.read_text() == existing
+def test_codex_editor_failure_during_an_edit_is_a_named_error(tmp_path, monkeypatch):
+    from tomlkit.exceptions import TOMLKitError
+
+    path = _seed_codex(tmp_path, 'model="existing"\n')
+    # private: no valid config makes tomlkit fail mid-edit (#5397's plan lists the layouts
+    # tried), so the edit helper stands in for an editor that does.
+    monkeypatch.setattr(reg, "_set_codex_table_key", Mock(side_effect=TOMLKitError("no fit")))
+
+    with pytest.raises(ValueError, match=re.escape(str(path))) as error:
+        reg.register("codex", home=tmp_path)
+
+    assert "no fit" in str(error.value) and "repair this file and retry" in str(error.value)
+    assert _files(tmp_path) == [path] and path.read_text(encoding="utf-8") == 'model="existing"\n'
+
+
+def test_codex_unusable_mcp_migration_is_refused_before_any_write(tmp_path, monkeypatch):
+    path = _seed_codex(tmp_path, 'model="existing"\n')
+    # No valid config makes the appended section miss its settings; an incomplete
+    # section stands in for a migration that does.
+    monkeypatch.setattr(reg, "codex_section", lambda: '[mcp_servers.booley]\nurl = "http://x"\n')
+
+    with pytest.raises(ValueError, match="did not produce current settings"):
+        reg.register("codex", home=tmp_path)
+
+    assert _files(tmp_path) == [path] and path.read_text(encoding="utf-8") == 'model="existing"\n'
 
 
 def test_codex_credential_failure_does_not_publish_permissions(tmp_path, monkeypatch):
+    path = _seed_codex(tmp_path, 'approval_policy="on-request"\n')
+    login = reg.codex_auth_path(tmp_path)
+    login.write_text('{"tokens": {"access_token": "SYNTHETIC"}}', encoding="utf-8")
+    monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "api_key")
+
+    with pytest.raises(ValueError, match="Codex login conflicts with API-key policy"):
+        reg.register("codex", home=tmp_path)
+    failed = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert failed["approval_policy"] == "on-request"
+    assert failed["mcp_servers"]["booley"]["url"] == reg.http_url()
+
+    login.unlink()
+    assert "perm:written" in reg.register("codex", home=tmp_path)
+
+    healed = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert healed["approval_policy"] == "never"
+    assert healed["mcp_servers"] == failed["mcp_servers"]
+
+
+def test_codex_publish_refuses_invalid_text_by_default(tmp_path):
+    """The gateway removal path relies on this check; the other writers validate their own text."""
     path = reg.codex_config_path(tmp_path)
     path.parent.mkdir()
-    path.write_text('approval_policy="on-request"\n')
-    for name in ("deploy_skills", "deploy_host_skills"):
-        monkeypatch.setattr(reg, name, lambda *args: 0)
-
-    monkeypatch.setattr(
-        reg, "apply_stored_credential", Mock(side_effect=ValueError("credential policy conflict"))
-    )
-    with pytest.raises(ValueError, match="credential policy conflict"):
-        reg.register("codex", home=tmp_path)
-    assert tomllib.loads(path.read_text())["approval_policy"] == "on-request"
-    assert reg.upsert_codex(path) is False
+    path.write_bytes(b'model="existing"\n')
+    # private: the removal path only ever produces valid text, so no public call can hand
+    # the publisher an invalid one.
+    with pytest.raises(ValueError, match=re.escape(str(path))):
+        reg._publish_codex_config(path, "notice=true\n")
+    assert path.read_text(encoding="utf-8") == 'model="existing"\n'
 
 
 # ===========================================================================
 # First-run state — no onboarding, login or folder-trust prompt (#2258)
 # ===========================================================================
-
-_FIRST_RUN_ENV_VARS = (
-    "ANTHROPIC_API_KEY",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "OPENAI_API_KEY",
-    "BOOLEY_PRIMARY_AUTH",
-    "BOOLEY_DIR",
-    "RTL_PROJECT_ROOT",
-    "BOOLEY_CONTAINER",
-    "CODEX_HOME",
-)
-
-
-@pytest.fixture
-def first_run(tmp_path, monkeypatch):
-    """An unseeded Sandbox home plus Project Root and Booley Directory trust keys."""
-    from booley.runtime import booley_dir
-
-    for name in _FIRST_RUN_ENV_VARS:
-        monkeypatch.delenv(name, raising=False)
-    booley_dir.reset_cache()
-    home = tmp_path / "home"
-    root = tmp_path / "work"
-    booley = tmp_path / "booley-project"
-    for directory in (home, root, booley):
-        directory.mkdir()
-    yield SimpleNamespace(
-        home=home,
-        root=str(root.resolve()),
-        booley=str(booley.resolve()),
-        keys=(str(root.resolve()), str(booley.resolve())),
-    )
-    booley_dir.reset_cache()
 
 
 def _claude_config(home):
@@ -1438,127 +1247,61 @@ def _assert_claude_trusted(config, first_run):
         assert config["projects"][key]["hasTrustDialogAccepted"] is True
 
 
-def test_claude_unseeded_with_credential_skips_first_run_prompts(first_run, monkeypatch):
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
+@pytest.mark.parametrize("credential", [None, "oauth-token", "login", "api-key"])
+def test_claude_first_run_prompts_are_skipped_only_with_a_credential(
+    first_run, monkeypatch, credential
+):
+    if credential == "oauth-token":
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC")
+    elif credential == "api-key":
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "SYNTHETIC")
+    elif credential == "login":
+        login = first_run.home / ".claude" / ".credentials.json"
+        login.parent.mkdir()
+        login.write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "SYNTHETIC"}}), encoding="utf-8"
+        )
 
     reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
 
     config = _claude_config(first_run.home)
-    assert config["hasCompletedOnboarding"] is True
+    _assert_claude_trusted(config, first_run)
     assert config["hasSeenAutoDefaultNudge"] is True
-    _assert_claude_trusted(config, first_run)
-    assert _claude_settings(first_run.home)["theme"] == "dark"
-    assert config["mcpServers"]["booley"]["type"] == "http"
-
-
-def test_claude_unseeded_with_login_file_skips_first_run_prompts(first_run):
-    login = first_run.home / ".claude" / ".credentials.json"
-    login.parent.mkdir()
-    login.write_text(json.dumps({"claudeAiOauth": {"accessToken": "fake"}}), encoding="utf-8")
-
-    reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
-
-    config = _claude_config(first_run.home)
-    assert config["hasCompletedOnboarding"] is True
-    _assert_claude_trusted(config, first_run)
-    assert _claude_settings(first_run.home)["theme"] == "dark"
-
-
-def test_claude_api_key_keeps_key_approval_dialog(first_run, monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-api03-test")
-
-    reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
-
-    config = _claude_config(first_run.home)
-    assert config["hasCompletedOnboarding"] is True
-    _assert_claude_trusted(config, first_run)
+    onboarded = credential is not None
+    assert ("hasCompletedOnboarding" in config) is onboarded
+    assert _claude_settings(first_run.home).get("theme") == ("dark" if onboarded else None)
     # Claude's "use this API key?" dialog is the billing consent: never pre-answered.
     assert "customApiKeyResponses" not in config
 
 
-def test_codex_unseeded_with_api_key_skips_login_and_trust(first_run, monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-proj-test")
-
-    reg.register("codex", home=first_run.home, trust_paths=first_run.keys)
-
-    auth = json.loads(reg.codex_auth_path(first_run.home).read_text(encoding="utf-8"))
-    assert auth == {"OPENAI_API_KEY": "sk-proj-test"}
-    config = _codex_config(first_run.home)
-    for key in first_run.keys:
-        assert config["projects"][key]["trust_level"] == "trusted"
-    assert config["mcp_servers"]["booley"]["url"].startswith("http://127.0.0.1:")
-
-
-def test_claude_without_credential_keeps_login_and_writes_trust(first_run):
-    reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
-
-    config = _claude_config(first_run.home)
-    _assert_claude_trusted(config, first_run)
-    assert config["hasSeenAutoDefaultNudge"] is True
-    assert "hasCompletedOnboarding" not in config
-    assert "theme" not in _claude_settings(first_run.home)
-
-
-def test_codex_without_credential_keeps_login_and_writes_trust(first_run):
-    reg.register("codex", home=first_run.home, trust_paths=first_run.keys)
-
-    assert not reg.codex_auth_path(first_run.home).exists()
-    config = _codex_config(first_run.home)
-    for key in first_run.keys:
-        assert config["projects"][key]["trust_level"] == "trusted"
-
-
-def test_claude_seeded_config_keeps_seed_and_adds_sandbox_trust(first_run, monkeypatch):
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
-    host_entry = {"hasTrustDialogAccepted": True, "allowedTools": ["Bash(ls:*)"]}
+def test_claude_first_run_keeps_every_user_choice(first_run, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC")
     seed = {
-        "hasCompletedOnboarding": True,
+        "hasCompletedOnboarding": False,
         "hasSeenAutoDefaultNudge": False,
         "autoUpdates": False,
         "cachedGrowthBookFeatures": {"gate": 1},
-        "projects": {"/host/checkout": host_entry},
+        "projects": {
+            "/host/checkout": {"hasTrustDialogAccepted": True, "allowedTools": ["Bash(ls:*)"]},
+            first_run.root: {"hasTrustDialogAccepted": False, "allowedTools": ["Read"]},
+            first_run.booley: {"allowedTools": ["Read"]},
+        },
     }
     _write_claude_config(first_run.home, seed)
-
-    reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
-
-    config = _claude_config(first_run.home)
-    for kept in (
-        "hasCompletedOnboarding",
-        "hasSeenAutoDefaultNudge",
-        "autoUpdates",
-        "cachedGrowthBookFeatures",
-    ):
-        assert config[kept] == seed[kept]
-    assert config["projects"]["/host/checkout"] == host_entry
-    _assert_claude_trusted(config, first_run)
-
-
-def test_claude_keeps_user_onboarding_choice(first_run, monkeypatch):
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
-    _write_claude_config(first_run.home, {"hasCompletedOnboarding": False})
-
-    reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
-
-    config = _claude_config(first_run.home)
-    assert config["hasCompletedOnboarding"] is False
-    _assert_claude_trusted(config, first_run)
-
-
-def test_claude_keeps_user_theme(first_run, monkeypatch):
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
     settings = reg.claude_settings_path(first_run.home)
     settings.parent.mkdir()
     settings.write_text(json.dumps({"theme": "light"}), encoding="utf-8")
 
     reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
 
+    config = _claude_config(first_run.home)
+    seed["projects"][first_run.booley]["hasTrustDialogAccepted"] = True
+    assert {key: config[key] for key in seed} == seed
     assert _claude_settings(first_run.home)["theme"] == "light"
-    assert _claude_config(first_run.home)["hasCompletedOnboarding"] is True
 
 
 def test_claude_legacy_theme_blocks_default_theme(first_run, monkeypatch):
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC")
     _write_claude_config(first_run.home, {"theme": "light-daltonized"})
 
     reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
@@ -1569,36 +1312,8 @@ def test_claude_legacy_theme_blocks_default_theme(first_run, monkeypatch):
     assert config["hasCompletedOnboarding"] is True
 
 
-def test_claude_keeps_user_project_entry(first_run):
-    user_entry = {"hasTrustDialogAccepted": False, "allowedTools": ["Read"]}
-    _write_claude_config(first_run.home, {"projects": {first_run.root: dict(user_entry)}})
-
-    reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
-
-    projects = _claude_config(first_run.home)["projects"]
-    assert projects[first_run.root] == user_entry
-    assert projects[first_run.booley]["hasTrustDialogAccepted"] is True
-
-
-def test_codex_keeps_user_trust_level(first_run):
-    block = (
-        "# my notes\n"
-        f"[projects.{json.dumps(first_run.root)}]\n"
-        'trust_level = "untrusted"  # keep this folder out\n'
-    )
-    reg.codex_config_path(first_run.home).parent.mkdir()
-    reg.codex_config_path(first_run.home).write_text(block, encoding="utf-8")
-
-    reg.register("codex", home=first_run.home, trust_paths=first_run.keys)
-
-    assert block in reg.codex_config_path(first_run.home).read_text(encoding="utf-8")
-    projects = _codex_config(first_run.home)["projects"]
-    assert projects[first_run.root]["trust_level"] == "untrusted"
-    assert projects[first_run.booley]["trust_level"] == "trusted"
-
-
-def test_sandbox_trust_paths_cover_linked_booley_dir(first_run, tmp_path):
-    require_symlinks(tmp_path)
+def test_sandbox_trust_paths_skip_symlinked_booley_dir(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "unmounted"))
     real_root = tmp_path / "real-project"
     real_root.mkdir()
     spelled_root = tmp_path / "spelled-project"
@@ -1611,63 +1326,80 @@ def test_sandbox_trust_paths_cover_linked_booley_dir(first_run, tmp_path):
 
     assert str(real_root.resolve()) in keys
     assert str(spelled_root.absolute()) in keys
-    assert str(linked_target.resolve()) in keys
-    assert str(spelled_root / ".booley") in keys
+    assert str(linked_target.resolve()) not in keys
+    assert str(spelled_root / ".booley") not in keys
+    assert str(tmp_path / "unmounted") not in keys
+
+    # A symlinked BOOLEY_DIR is also not trusted.
+    monkeypatch.setenv("BOOLEY_DIR", str(spelled_root / ".booley"))
+    env_keys = entry.sandbox_trust_paths(spelled_root)
+    assert str(linked_target.resolve()) not in env_keys
+    assert str(spelled_root / ".booley") not in env_keys
 
 
-def test_main_registers_trust_for_hook_cwd(first_run, tmp_path, monkeypatch):
-    project = tmp_path / "hook-project"
+def test_booley_directory_symlink_to_an_ancestor_is_not_trusted(tmp_path, monkeypatch):
+    monkeypatch.delenv("BOOLEY_DIR")
+    project = tmp_path / "project"
     project.mkdir()
-    monkeypatch.chdir(project)
-    monkeypatch.setenv("PWD", str(project))
-    monkeypatch.setenv("HOME", str(first_run.home))
-    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "booley-project"))
-    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-test")
-    monkeypatch.setattr(reg, "ensure_http_server", lambda *, mode: "running")
-    monkeypatch.setattr(entry, "launch_auto_doctor", lambda: "current")
-    monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
+    (project / ".booley").symlink_to(tmp_path, target_is_directory=True)
 
-    entry.main()
+    keys = entry.sandbox_trust_paths(project)
 
-    projects = _claude_config(first_run.home)["projects"]
-    assert projects[str(project.resolve())]["hasTrustDialogAccepted"] is True
-    assert projects[first_run.booley]["hasTrustDialogAccepted"] is True
+    assert str(tmp_path.resolve()) not in keys
+    assert str(project.resolve()) in keys
 
 
-def test_claude_invalid_config_is_refused_untouched(first_run):
-    path = reg.claude_config_path(first_run.home)
-    path.write_text("{not json", encoding="utf-8")
-
-    with pytest.raises(ValueError, match="repair") as raised:
-        reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
-
-    assert str(path) in str(raised.value)
-    assert path.read_text(encoding="utf-8") == "{not json"
+_RETRY = "repair this file and retry"
 
 
-def test_claude_invalid_settings_is_refused_untouched(first_run):
-    path = reg.claude_settings_path(first_run.home)
-    path.parent.mkdir()
-    path.write_text("{ not json", encoding="utf-8")
+@pytest.mark.parametrize(
+    ("app", "where", "existing", "reason"),
+    [
+        ("claude", reg.claude_config_path, "{not json", "restart the Sandbox"),
+        ("claude", reg.claude_settings_path, "{ not json", "restart the Sandbox"),
+        ("claude", reg.claude_config_path, '{"projects": []}', "projects must be an object"),
+        ("claude", reg.claude_config_path, '{"projects": null}', "projects must be an object"),
+        ("claude", reg.claude_config_path, '{"projects": {"/x": "?"}}', "projects./x must be"),
+        ("claude", reg.claude_config_path, '{"mcpServers": null}', "mcpServers must be"),
+        ("codex", reg.codex_config_path, 'bad = "', _RETRY),
+        ("codex", reg.codex_config_path, 'suppress_unstable_features_warning="bad"', _RETRY),
+        ("codex", reg.codex_config_path, "features=true\n", _RETRY),
+        ("codex", reg.codex_config_path, "notice=true\n", _RETRY),
+        ("codex", reg.codex_config_path, 'notice="x"\n', _RETRY),
+        ("codex", reg.codex_config_path, "[notice]\nx=1\nx=2\n", _RETRY),
+        ("codex", reg.codex_config_path, "mcp_servers = 1\n", _RETRY),
+        ("codex", reg.codex_config_path, 'mcp_servers = {other = {url="http://o"}}\n', _RETRY),
+        (
+            "codex",
+            reg.codex_config_path,
+            'mcp_servers = {booley = {command="old"}}\n',
+            "inline mcp_servers table",
+        ),
+        (
+            "codex",
+            reg.codex_config_path,
+            'mcp_servers = {booley = {command="old"}, other = {url="http://other"}}\n',
+            "inline mcp_servers table",
+        ),
+        ("codex", reg.codex_config_path, 'projects = "x"\n', "projects must be a table"),
+    ],
+)
+def test_an_invalid_user_config_is_refused_before_any_write(
+    first_run, app, where, existing, reason
+):
+    path = where(first_run.home)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(existing, encoding="utf-8")
+    # A mounted host skill: deploying it before validation would link it (f1999f6bd).
+    _skills(first_run.home / Path(dc.HOST_SKILLS_SIDECAR).relative_to(dc.AGENT_HOME), "host-a")
+    before = sorted(_files(first_run.home))
 
-    with pytest.raises(ValueError, match="repair") as raised:
-        reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
+    with pytest.raises(ValueError, match="repair") as refused:
+        reg.register(app, home=first_run.home, trust_paths=("/x", *first_run.keys))
 
-    assert str(path) in str(raised.value)
-    assert path.read_text(encoding="utf-8") == "{ not json"
-
-
-def test_codex_invalid_projects_table_is_refused_untouched(first_run):
-    path = reg.codex_config_path(first_run.home)
-    path.parent.mkdir()
-    path.write_text('projects = "x"\n', encoding="utf-8")
-
-    with pytest.raises(ValueError, match="repair") as raised:
-        reg.register("codex", home=first_run.home, trust_paths=first_run.keys)
-
-    assert str(path) in str(raised.value)
-    assert path.read_text(encoding="utf-8") == 'projects = "x"\n'
+    assert str(path) in str(refused.value) and reason in str(refused.value)
+    assert sorted(_files(first_run.home)) == before
+    assert path.read_text(encoding="utf-8") == existing
 
 
 def _snapshot(home):
@@ -1700,116 +1432,82 @@ def test_repeat_registration_is_a_no_op(first_run, monkeypatch):
     assert _snapshot(first_run.home) == before
 
 
-@pytest.mark.parametrize(
-    "existing",
-    [
-        {"projects": []},
-        {"projects": None},
-        {"projects": {"/x": "not an object"}},
-        {"mcpServers": None},
-    ],
-)
-def test_claude_misshaped_config_is_refused_before_any_write(first_run, existing):
-    path = reg.claude_config_path(first_run.home)
-    original = json.dumps(existing)
-    path.write_text(original, encoding="utf-8")
-    first_run_trust = ("/x", *first_run.keys)
-
-    with pytest.raises(ValueError, match="repair"):
-        reg.register("claude", home=first_run.home, trust_paths=first_run_trust)
-
-    assert path.read_text(encoding="utf-8") == original
-    assert not reg.claude_settings_path(first_run.home).exists()
-
-
-def test_claude_existing_entry_without_trust_key_gains_it_and_keeps_others(first_run):
-    _write_claude_config(
-        first_run.home, {"projects": {first_run.root: {"allowedTools": ["Read"]}}}
-    )
-
-    reg.register("claude", home=first_run.home, trust_paths=first_run.keys)
-
-    project = _claude_config(first_run.home)["projects"][first_run.root]
-    assert project == {"allowedTools": ["Read"], "hasTrustDialogAccepted": True}
-
-
-@pytest.mark.parametrize(
-    ("existing", "root_gets_trust"),
-    [
-        ('[projects."{root}"]\nother = 1\n', True),
-        ('projects = { "/elsewhere" = { trust_level = "trusted" } }\n', False),
-        ('[projects]\n"{root}".other = 1\n', False),
-        ('projects."{root}".other = 1\n', True),
-    ],
-    ids=["table-with-other-key", "inline-table", "dotted-key-in-table", "dotted-root-key"],
-)
-def test_codex_valid_projects_layouts_never_break_registration(
-    first_run, existing, root_gets_trust
-):
-    path = reg.codex_config_path(first_run.home)
-    path.parent.mkdir()
+def _trust_layout(first_run, existing):
+    """Seed the Codex config with *existing* (``{root}`` filled in) and return its path."""
     # JSON string escaping is valid TOML basic-string escaping (Windows backslashes).
-    path.write_text(existing.replace('"{root}"', json.dumps(first_run.root)), encoding="utf-8")
-
-    reg.register("codex", home=first_run.home, trust_paths=first_run.keys)
-
-    projects = _codex_config(first_run.home)["projects"]
-    assert ("trust_level" in projects.get(first_run.root, {})) is root_gets_trust
+    return _seed_codex(first_run.home, existing.replace('"{root}"', json.dumps(first_run.root)))
 
 
-def test_codex_trust_covers_non_ascii_paths(first_run, tmp_path):
-    odd = tmp_path / "café-\U0001f600"
-    odd.mkdir()
+@pytest.mark.parametrize(
+    ("existing", "trusted"),
+    [
+        (None, "both"),
+        ('# note\n[projects."{root}"]\nother = 1\n', "both"),
+        ('model = "x"\n', "both"),
+        ('model = "x"', "both"),
+        ('projects."{root}".other = 1\n', "both"),
+        ('[projects]\n"{root}".other = 1\n', "both"),
+        # A user's own trust level, even untrusted, wins.
+        ('# notes\n[projects."{root}"]\ntrust_level = "untrusted"  # keep out\n', "booley"),
+        # An inline table cannot take a new entry: both are skipped, registration goes on.
+        ('projects = { "/elsewhere" = { trust_level = "trusted" } }\n', "none"),
+    ],
+    ids=[
+        "absent",
+        "existing-table",
+        "new-table",
+        "new-table-no-final-newline",
+        "root-dotted-entry",
+        "dotted-entry-in-table",
+        "user-trust-level",
+        "inline-table",
+    ],
+)
+def test_codex_trust_layouts(first_run, capsys, existing, trusted):
+    path = reg.codex_config_path(first_run.home)
+    if existing is not None:
+        _trust_layout(first_run, existing)
 
-    reg.register("codex", home=first_run.home, trust_paths=(str(odd.resolve()),))
+    status = reg.register("codex", home=first_run.home, trust_paths=first_run.keys)
 
-    assert (
-        _codex_config(first_run.home)["projects"][str(odd.resolve())]["trust_level"] == "trusted"
+    body = path.read_text(encoding="utf-8")
+    projects = tomllib.loads(body)["projects"]
+    expected = {"both": first_run.keys, "booley": (first_run.booley,), "none": ()}[trusted]
+    assert [k for k in first_run.keys if projects.get(k, {}).get("trust_level") == "trusted"] == [
+        *expected
+    ]
+    for kept in re.findall(r'#[^\n]*|trust_level = "untrusted"', existing or ""):
+        assert kept in body
+    if "other = 1" in (existing or ""):
+        assert projects[first_run.root]["other"] == 1
+    warnings = capsys.readouterr().err
+    skipped = trusted == "none"
+    assert all(key in warnings and "by hand" in warnings for key in first_run.keys) is skipped
+    assert f"first-run:{'current' if skipped else 'written'}" in status
+    assert "first-run:current" in reg.register(
+        "codex", home=first_run.home, trust_paths=first_run.keys
     )
+    assert path.read_text(encoding="utf-8") == body
 
 
-def test_booley_directory_symlink_to_an_ancestor_is_not_trusted(first_run, tmp_path):
-    require_symlinks(tmp_path)
-    project = tmp_path / "project"
-    project.mkdir()
-    (project / ".booley").symlink_to(tmp_path, target_is_directory=True)
+def test_codex_trust_skips_a_path_whose_edit_fails(first_run, monkeypatch, capsys):
+    from tomlkit.exceptions import TOMLKitError
 
-    keys = entry.sandbox_trust_paths(project)
+    path = _trust_layout(first_run, '[projects."{root}"]\nother = 1\n')
+    reg.register("codex", home=first_run.home)  # MCP and permissions current: no edit left
+    # private: no valid layout fails one path's edit and takes the next path's (#5397's
+    # plan lists the layouts tried).
+    monkeypatch.setattr(reg, "_set_codex_table_key", Mock(side_effect=TOMLKitError("no fit")))
 
-    assert str(tmp_path.resolve()) not in keys
-    assert str(project.resolve()) in keys
+    status = reg.register("codex", home=first_run.home, trust_paths=first_run.keys)
 
+    assert "first-run:written" in status
 
-def test_main_reports_refused_registration_but_still_runs_the_hook(
-    first_run, tmp_path, monkeypatch, capsys
-):
-    project = tmp_path / "hook-project"
-    project.mkdir()
-    monkeypatch.chdir(project)
-    monkeypatch.setenv("HOME", str(first_run.home))
-    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
-    reg.claude_config_path(first_run.home).write_text("{not json", encoding="utf-8")
-    monkeypatch.setattr(reg, "ensure_http_server", lambda *, mode: "running")
-    doctor_runs = []
-    monkeypatch.setattr(entry, "launch_auto_doctor", lambda: doctor_runs.append(1) or "current")
-    monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
-
-    with pytest.raises(SystemExit) as raised:
-        entry.main()
-
-    assert raised.value.code == 1
-    assert doctor_runs == [1]
-    assert "registration refused" in capsys.readouterr().err
-
-
-def test_codex_publish_refuses_invalid_text_by_default(tmp_path):
-    """Writers outside the permission path (trust, gateway, MCP) rely on this check."""
-    path = reg.codex_config_path(tmp_path)
-    path.parent.mkdir()
-    path.write_text('model="existing"\n')
-    with pytest.raises(ValueError, match=re.escape(str(path))):
-        reg._publish_codex_config(path, "notice=true\n")
-    assert path.read_text() == 'model="existing"\n'
+    projects = tomllib.loads(path.read_text(encoding="utf-8"))["projects"]
+    assert projects[first_run.root] == {"other": 1}
+    assert projects[first_run.booley] == {"trust_level": "trusted"}
+    warnings = capsys.readouterr().err
+    assert first_run.root in warnings and first_run.booley not in warnings
 
 
 # ===========================================================================
@@ -1817,45 +1515,21 @@ def test_codex_publish_refuses_invalid_text_by_default(tmp_path):
 # ===========================================================================
 
 _GATEWAY_URL = "https://gw.example/v1"
-_GATEWAY_KEYS = (
-    "BOOLEY_GATEWAY_URL",
-    "BOOLEY_GATEWAY_TOKEN",
-    "BOOLEY_GATEWAY_TOKEN_COMMAND",
-    "BOOLEY_GATEWAY_MODEL",
-    "BOOLEY_GATEWAY_EFFORT",
-)
+_ISSUED_RECORD = "claude=subscription,codex=gateway"
 
 
-def _gateway_start(first_run, tmp_path, monkeypatch, *, app, record, gateway_values=True):
+def _gateway_start(monkeypatch, *, app, record, gateway_values=True):
     """Prepare a container start of the registrar hook; ``record=None`` is a hand-written spec."""
-    from booley.config import agent as agent_config
-
-    project = tmp_path / "hook-project"
-    project.mkdir()
-    monkeypatch.chdir(project)
-    monkeypatch.setenv("PWD", str(project))
-    monkeypatch.setenv("HOME", str(first_run.home))
-    monkeypatch.setenv("USERPROFILE", str(first_run.home))
-    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / "booley-project"))
     monkeypatch.setenv("BOOLEY_AGENT_APP", app)
-    monkeypatch.setattr(agent_config, "_inside_container", lambda: True)
-    for key in _GATEWAY_KEYS:
-        monkeypatch.delenv(key, raising=False)
+    pin_venue(monkeypatch, inside=True)
     if gateway_values:
         monkeypatch.setenv("BOOLEY_GATEWAY_URL", _GATEWAY_URL)
         monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GATEWAY_TOKEN")
     if record is None:
-        monkeypatch.delenv("BOOLEY_AGENT_CLIS", raising=False)
         monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
     else:
         monkeypatch.setenv("BOOLEY_AGENT_CLIS", record)
         monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "subscription")
-    monkeypatch.setattr(reg, "ensure_http_server", lambda *, mode: "running")
-    monkeypatch.setattr(entry, "launch_auto_doctor", lambda: "current")
-    monkeypatch.setattr(entry, "observe_upgrade", lambda: "current")
-
-
-_ISSUED_RECORD = "claude=subscription,codex=gateway"
 
 
 def _assert_gateway_hidden(home):
@@ -1865,116 +1539,436 @@ def _assert_gateway_hidden(home):
     return env_map
 
 
-def test_claude_default_gateway_start_routes_codex_and_hides_gateway_from_claude(
-    first_run, tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize("exported", [True, False], ids=["exported", "vs-code-without-exports"])
+def test_issued_gateway_start_routes_codex_and_hides_the_gateway_from_claude(
+    first_run, monkeypatch, capsys, exported
 ):
-    _gateway_start(first_run, tmp_path, monkeypatch, app="claude", record=_ISSUED_RECORD)
+    _gateway_start(monkeypatch, app="claude", record=_ISSUED_RECORD, gateway_values=exported)
     settings_path = reg.claude_settings_path(first_run.home)
     settings_path.parent.mkdir()
     settings_path.write_text(json.dumps({"env": {"USER_KEY": "keep"}}), encoding="utf-8")
 
-    entry.main()
+    code, err = _main(capsys)
 
-    codex = _codex_config(first_run.home)
-    assert codex["model_provider"] == "booley_gateway"
-    assert codex["model_providers"]["booley_gateway"]["base_url"] == _GATEWAY_URL
+    assert code == 0
+    # Blanked even when unset: VS Code may export them on a later attach.
     assert _assert_gateway_hidden(first_run.home)["USER_KEY"] == "keep"
-    err = capsys.readouterr().err
-    assert "gateway:written" in err
     assert "claude-gateway:hidden" in err
+    assert ("gateway:written" if exported else "gateway:invalid") in err
+    if exported:
+        codex = _codex_config(first_run.home)
+        assert codex["model_provider"] == "booley_gateway"
+        assert codex["model_providers"]["booley_gateway"]["base_url"] == _GATEWAY_URL
 
 
-def test_gateway_start_hides_unset_gateway_keys_from_claude(
-    first_run, tmp_path, monkeypatch, capsys
-):
-    """VS Code without exports: the keys are blanked anyway for a later attach."""
-    _gateway_start(
-        first_run,
-        tmp_path,
-        monkeypatch,
-        app="claude",
-        record=_ISSUED_RECORD,
-        gateway_values=False,
-    )
-
-    entry.main()
-
-    _assert_gateway_hidden(first_run.home)
-    assert "gateway:invalid" in capsys.readouterr().err
-
-
-def test_gateway_hiding_is_idempotent(first_run, tmp_path, monkeypatch):
-    _gateway_start(first_run, tmp_path, monkeypatch, app="codex", record=_ISSUED_RECORD)
-
-    assert reg.hide_gateway_from_claude(first_run.home) == "hidden"
-    writes: list[Path] = []
-    monkeypatch.setattr(reg, "_write_private_json", lambda path, _data: writes.append(path))
-
-    assert reg.hide_gateway_from_claude(first_run.home) == "hidden"
-    assert writes == []  # nothing changed, so the file is not rewritten
-
-
-def test_gateway_hiding_replaces_a_misshaped_env_map(first_run, tmp_path, monkeypatch):
-    _gateway_start(first_run, tmp_path, monkeypatch, app="codex", record=_ISSUED_RECORD)
+def test_gateway_hiding_replaces_a_misshaped_env_map_once(first_run, monkeypatch):
+    _gateway_start(monkeypatch, app="codex", record=_ISSUED_RECORD)
     path = reg.claude_settings_path(first_run.home)
     path.parent.mkdir()
     path.write_text(json.dumps({"env": ["not", "a", "map"], "theme": "dark"}), encoding="utf-8")
 
-    reg.hide_gateway_from_claude(first_run.home)
-
+    assert reg.hide_gateway_from_claude(first_run.home) == "hidden"
     _assert_gateway_hidden(first_run.home)
     assert _claude_settings(first_run.home)["theme"] == "dark"
+    os.utime(path, ns=(10**9, 10**9))
+
+    assert reg.hide_gateway_from_claude(first_run.home) == "hidden"
+    assert path.stat().st_mtime_ns == 10**9  # nothing changed, so the file is not rewritten
 
 
-def test_unreadable_claude_settings_refuses_a_gateway_start(
-    first_run, tmp_path, monkeypatch, capsys
-):
-    _gateway_start(first_run, tmp_path, monkeypatch, app="codex", record=_ISSUED_RECORD)
+def test_unreadable_claude_settings_refuses_a_gateway_start(first_run, monkeypatch, capsys):
+    _gateway_start(monkeypatch, app="codex", record=_ISSUED_RECORD)
     path = reg.claude_settings_path(first_run.home)
     path.parent.mkdir()
     path.write_text("{ not json", encoding="utf-8")
 
-    with pytest.raises(SystemExit) as raised:
-        entry.main()
+    code, err = _main(capsys)
 
-    assert raised.value.code == 1
-    assert "registration refused" in capsys.readouterr().err
+    assert code == 1 and "registration refused" in err
     assert path.read_text(encoding="utf-8") == "{ not json"
 
 
-def test_refused_claude_registration_still_hides_gateway(first_run, tmp_path, monkeypatch, capsys):
-    _gateway_start(first_run, tmp_path, monkeypatch, app="claude", record=_ISSUED_RECORD)
-    _write_claude_config(first_run.home, {"mcpServers": ["not", "an", "object"]})
-
-    with pytest.raises(SystemExit) as raised:
-        entry.main()
-
-    assert raised.value.code == 1
-    assert "refused" in capsys.readouterr().err
-    _assert_gateway_hidden(first_run.home)
-
-
-def test_invalid_codex_config_refuses_a_gateway_start_but_still_hides(
-    first_run, tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize(
+    ("where", "broken"),
+    [
+        (reg.claude_config_path, '{"mcpServers": ["not", "an", "object"]}'),
+        (reg.codex_config_path, "broken = ["),
+    ],
+    ids=["claude", "codex"],
+)
+def test_a_refused_registration_still_hides_the_gateway(
+    first_run, monkeypatch, capsys, where, broken
 ):
-    _gateway_start(first_run, tmp_path, monkeypatch, app="claude", record=_ISSUED_RECORD)
-    codex_path = reg.codex_config_path(first_run.home)
-    codex_path.parent.mkdir()
-    codex_path.write_text("broken = [", encoding="utf-8")
+    _gateway_start(monkeypatch, app="claude", record=_ISSUED_RECORD)
+    path = where(first_run.home)
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(broken, encoding="utf-8")
 
-    with pytest.raises(SystemExit) as raised:
-        entry.main()
+    code, err = _main(capsys)
 
-    assert raised.value.code == 1
-    assert "registration refused" in capsys.readouterr().err
+    assert code == 1 and "registration refused" in err
     _assert_gateway_hidden(first_run.home)
 
 
-def test_handwritten_gateway_start_leaves_claude_settings_alone(first_run, tmp_path, monkeypatch):
+def test_handwritten_gateway_start_leaves_claude_settings_alone(first_run, monkeypatch):
     """Guard: a hand-written Claude-app spec (no record) keeps Claude's environment."""
-    _gateway_start(first_run, tmp_path, monkeypatch, app="claude", record=None)
+    _gateway_start(monkeypatch, app="claude", record=None)
 
     entry.main()
 
     assert "env" not in _claude_settings(first_run.home)
     assert not reg.codex_config_path(first_run.home).exists()
+
+
+# ===========================================================================
+# Every allowed Agent CLI is registered, each under its own policy (#2756)
+# ===========================================================================
+
+
+def _multi_cli_start(monkeypatch, *, app, record, primary_auth):
+    """A container start of the registrar hook with *record* and *primary_auth*.
+
+    ``record=None`` is a hand-written spec. No gateway values are exported, so a
+    ``gateway`` policy is judged only by what the registrar writes.
+    """
+    _gateway_start(monkeypatch, app=app, record=record, gateway_values=False)
+    if primary_auth is None:
+        monkeypatch.delenv("BOOLEY_PRIMARY_AUTH", raising=False)
+    else:
+        monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", primary_auth)
+
+
+def _booley_mcp_entries(home):
+    """Which CLIs carry the ``booley`` MCP entry in *home*'s user config."""
+
+    def has_entry(read, key):
+        try:
+            return "booley" in read(home).get(key, {})
+        except (OSError, ValueError):  # a missing or deliberately broken config has no entry
+            return False
+
+    return {
+        "claude": has_entry(_claude_config, "mcpServers"),
+        "codex": has_entry(_codex_config, "mcp_servers"),
+    }
+
+
+def test_issued_sandbox_registers_every_listed_cli(first_run, monkeypatch, capsys):
+    _multi_cli_start(
+        monkeypatch, app="claude", record="claude=auto,codex=auto", primary_auth="auto"
+    )
+
+    code, err = _main(capsys)
+
+    assert code == 0
+    assert _booley_mcp_entries(first_run.home) == {"claude": True, "codex": True}
+    linked = [
+        sorted(link.name for link in (first_run.home / app / "skills").iterdir())
+        for app in (".claude", ".agents")
+    ]
+    assert linked[0] and linked[0] == linked[1]
+    assert "claude:written" in err and "codex:written" in err
+
+
+@pytest.mark.parametrize("default", ["claude-default", "codex-default"])
+def test_each_listed_cli_applies_its_own_recorded_policy(first_run, monkeypatch, capsys, default):
+    if default == "claude-default":
+        # Codex's API-key policy must not be judged under the default's subscription policy.
+        _multi_cli_start(
+            monkeypatch,
+            app="claude",
+            record="claude=subscription,codex=api_key",
+            primary_auth="subscription",
+        )
+        monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_CODEX_KEY")
+    else:
+        # Claude's subscription login must be found although the default is on the gateway.
+        _multi_cli_start(
+            monkeypatch,
+            app="codex",
+            record="codex=gateway,claude=subscription",
+            primary_auth="gateway",
+        )
+        login = first_run.home / ".claude" / ".credentials.json"
+        login.parent.mkdir()
+        (login.parent / ".booley-sandbox-login").write_bytes(b'{"schema_version": 1}\n')
+        login.write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "SYNTHETIC_ACCESS"}}), encoding="utf-8"
+        )
+
+    code, err = _main(capsys)
+
+    assert code == 0 and "refused" not in err
+    if default == "claude-default":
+        auth_path = reg.codex_auth_path(first_run.home)
+        assert json.loads(auth_path.read_text(encoding="utf-8")) == {
+            "OPENAI_API_KEY": "SYNTHETIC_CODEX_KEY"
+        }
+    else:
+        assert _claude_config(first_run.home)["hasCompletedOnboarding"] is True
+
+
+@pytest.mark.parametrize("broken", ["claude", "codex"])
+def test_one_cli_refusal_leaves_the_other_registered(first_run, monkeypatch, capsys, broken):
+    _multi_cli_start(
+        monkeypatch, app="claude", record="claude=auto,codex=auto", primary_auth="auto"
+    )
+    if broken == "claude":
+        reg.claude_config_path(first_run.home).write_text("{not json", encoding="utf-8")
+    else:
+        _seed_codex(first_run.home, "broken = [")
+    other = "codex" if broken == "claude" else "claude"
+
+    code, err = _main(capsys)
+
+    # The rest of the hook still runs, to help diagnose the refusal.
+    assert code == 1 and first_run.doctor == [True]
+    assert _booley_mcp_entries(first_run.home)[other] is True
+    assert f"registration refused: {broken}:" in err
+    assert f"{broken}:refused" in err
+    assert f"{other}:written" in err
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [("claude", None, None), ("codex", None, None), ("codex", "codex=auto", "auto")],
+    ids=["handwritten-claude", "handwritten-codex", "issued-codex"],
+)
+def test_single_cli_sandbox_registers_only_that_cli(first_run, monkeypatch, capsys, spec):
+    """Guard: a Sandbox allowing one CLI registers it alone and prints no set suffix."""
+    app, record, primary_auth = spec
+    _multi_cli_start(monkeypatch, app=app, record=record, primary_auth=primary_auth)
+
+    code, err = _main(capsys)
+
+    assert code == 0
+    expected = {"claude": False, "codex": False}
+    expected[app] = True
+    assert _booley_mcp_entries(first_run.home) == expected
+    assert re.search(rf"(?<![-\w]){app}:written", err)
+    other = "codex" if app == "claude" else "claude"
+    assert not re.search(rf"(?<![-\w]){other}:", err)
+    assert "clis:" not in err
+
+
+def test_issued_auto_record_starts_in_the_visitor_mode(first_run, monkeypatch, capsys):
+    from booley.config.agent import sandbox_cli_policy
+
+    _multi_cli_start(monkeypatch, app="claude", record="claude=auto", primary_auth="auto")
+    settings = reg.claude_settings_path(first_run.home)
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    # A pinned subscription policy refuses this key; the visitor mode keeps it.
+    settings.write_text(
+        json.dumps({"env": {"ANTHROPIC_API_KEY": "SYNTHETIC_KEY"}}), encoding="utf-8"
+    )
+
+    code, err = _main(capsys)
+
+    assert code == 0 and "refused" not in err
+    assert "claude:written" in err
+    assert sandbox_cli_policy("claude") == "visitor"
+
+
+def test_subscription_refusal_on_shared_volume_names_the_file(first_run, monkeypatch, capsys):
+    _multi_cli_start(
+        monkeypatch, app="codex", record="codex=subscription", primary_auth="subscription"
+    )
+    auth_path = reg.codex_auth_path(first_run.home)
+    auth_path.parent.mkdir(parents=True, exist_ok=True)
+    (auth_path.parent / ".booley-sandbox-login").write_bytes(b'{"schema_version": 1}\n')
+    auth_path.write_text(
+        json.dumps({"OPENAI_API_KEY": "SYNTHETIC_KEY", "tokens": {"access_token": "SYNTHETIC"}}),
+        encoding="utf-8",
+    )
+
+    code, err = _main(capsys)
+
+    assert code == 1
+    assert "auth.json" in err
+    assert "recreate the Sandbox" not in err
+
+    auth_path.unlink()
+    code, err = _main(capsys)
+
+    assert code == 0 and "refused" not in err
+    assert "codex:current" in err
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"env": {"ANTHROPIC_AUTH_TOKEN": "SYNTHETIC_KEY"}}, "env.ANTHROPIC_AUTH_TOKEN"),
+        ({"env": {"ANTHROPIC_API_KEY": "SYNTHETIC_KEY"}}, "env.ANTHROPIC_API_KEY"),
+        ({"env": "SYNTHETIC"}, "env is not an object"),
+        ({"apiKeyHelper": "/bin/true"}, "remove apiKeyHelper"),
+    ],
+)
+def test_subscription_refuses_a_claude_bearer_kept_in_settings(
+    first_run, monkeypatch, capsys, payload, expected
+):
+    _multi_cli_start(
+        monkeypatch, app="claude", record="claude=subscription", primary_auth="subscription"
+    )
+    settings = reg.claude_settings_path(first_run.home)
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    settings.write_text(json.dumps(payload), encoding="utf-8")
+
+    code, err = _main(capsys)
+
+    assert code == 1
+    assert expected in err and "settings.json" in err
+    assert "recreate the Sandbox" not in err
+
+
+def _host_login_body(app: str) -> str:
+    return (
+        '{"claudeAiOauth":{"accessToken":"HOST"}}'
+        if app == "claude"
+        else '{"tokens":{"access_token":"HOST"},"OPENAI_API_KEY":null}'
+    )
+
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+def test_sandbox_login_cleans_copied_login_once_and_keeps_in_sandbox_login(
+    app: str, first_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
+    booley_toml.write_bytes(b"")
+    _multi_cli_start(
+        monkeypatch, app=app, record=f"{app}=subscription", primary_auth="subscription"
+    )
+    login = auth_token.subscription_creds_path(app, home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    host_body = _host_login_body(app)
+    in_sandbox_body = host_body.replace("HOST", "SANDBOX")
+    login.write_bytes(host_body.encode())
+    if app == "claude":
+        (home / ".booley-oauth-token-seed").write_bytes(b"STORED_SEED")
+        reg.claude_settings_path(home).write_bytes(
+            json.dumps({"env": {"CLAUDE_CODE_OAUTH_TOKEN": "STORED"}, "keep": 1}).encode()
+        )
+
+    reg.register(app, home=home)
+    assert not login.exists() and (login.parent / ".booley-sandbox-login").is_file()
+    if app == "claude":
+        assert _claude_settings(home)["keep"] == 1 and "env" not in _claude_settings(home)
+        assert "hasCompletedOnboarding" not in _claude_config(home)
+
+    login.write_bytes(in_sandbox_body.encode())
+    if app == "claude":
+        reg.claude_config_path(home).unlink()
+    reg.register(app, home=home)
+    assert login.read_text(encoding="utf-8") == in_sandbox_body
+    if app == "claude":
+        assert _claude_config(home)["hasCompletedOnboarding"] is True
+        monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "EXPORTED")
+        reg.register(app, home=home)
+        assert _claude_settings(home)["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "EXPORTED"
+        monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
+        reg.register(app, home=home)
+        assert "env" not in _claude_settings(home)
+
+
+@pytest.mark.parametrize("app", ["claude", "codex"])
+def test_sandbox_login_leaves_visitor_policy_untouched(
+    app: str, first_run, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home, booley_toml = first_run.home, first_run.booley_dir / "booley.toml"
+    booley_toml.write_bytes(b"")
+    login = auth_token.subscription_creds_path(app, home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    body = _host_login_body(app).replace("HOST", "SANDBOX")
+    login.write_bytes(body.encode())
+    _multi_cli_start(monkeypatch, app=app, record=f"{app}=auto", primary_auth="auto")
+
+    reg.apply_stored_credential(app, home=home)
+    assert login.read_text(encoding="utf-8") == body
+    assert not (login.parent / ".booley-sandbox-login").exists()
+
+
+def test_post_signin_applies_claude_first_run_settings_without_overwriting_existing(
+    first_run, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    home = first_run.home
+    (first_run.booley_dir / "booley.toml").write_bytes(b"")
+    _multi_cli_start(
+        monkeypatch, app="claude", record="claude=subscription", primary_auth="subscription"
+    )
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert not reg.claude_config_path(home).exists()
+    assert not reg.claude_settings_path(home).exists()
+
+    login = auth_token.subscription_creds_path("claude", home=home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    login.write_bytes(_host_login_body("claude").replace("HOST", "SANDBOX").encode())
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is True
+    assert _claude_settings(home)["theme"] == "dark"
+
+    _write_claude_config(home, {"hasCompletedOnboarding": False, "keep": 1})
+    reg.claude_settings_path(home).write_bytes(json.dumps({"theme": "light"}).encode())
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is False
+    assert _claude_config(home)["keep"] == 1
+    assert _claude_settings(home)["theme"] == "light"
+
+    _write_claude_config(home, {"theme": "light-daltonized"})
+    reg.claude_settings_path(home).unlink()
+    assert incontainer_t3.main(["post-signin"]) == 0
+    assert _claude_config(home)["hasCompletedOnboarding"] is True
+    assert _claude_config(home)["theme"] == "light-daltonized"
+    assert not reg.claude_settings_path(home).exists()
+
+    reg.claude_config_path(home).write_bytes(b"{not json")
+    assert incontainer_t3.main(["post-signin"]) == 1
+    assert "error:" in capsys.readouterr().err
+    assert reg.claude_config_path(home).read_bytes() == b"{not json"
+
+
+def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from booley.runtime import session
+
+    def fail_start_dir() -> Path:
+        raise AssertionError("start directory must not be resolved when UI is skipped or off")
+
+    monkeypatch.delenv(reg.NO_UI_ENV, raising=False)
+    assert session.start_incontainer_ui(fail_start_dir, ()) == "t3:skipped dashboard:skipped"
+
+    monkeypatch.setenv(reg.NO_UI_ENV, "1")
+    assert session.start_incontainer_ui(fail_start_dir, ("claude",)) == "t3:off dashboard:off"
+
+
+def test_dashboard_and_t3_startup_use_booley_paths_and_make_directories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+
+    from booley.core.directories import run_roots
+
+    other, project = tmp_path / "other", tmp_path / "target"
+    (other / ".booley").mkdir(parents=True)
+    (project / ".booley").mkdir(parents=True)
+    (other / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "other"\n')
+    (project / ".booley" / "booley.toml").write_bytes(b'[project]\nname = "target"\n')
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    t3 = _t3_code(monkeypatch, volume=tmp_path / "t3-volume")
+
+    assert reg.ensure_dashboard_server(project) == "started"
+    assert reg.ensure_t3_server(project) == "started"
+    assert (project / ".booley" / ".runtime" / "dashboard.log").is_file()
+    assert (project / ".booley" / ".runtime" / "t3-serve.log").is_file()
+    assert not (other / ".booley" / ".runtime").exists()
+    assert t3.projects[str(project)] == "target"
+
+    removed = project / ".booley"
+    monkeypatch.setenv("BOOLEY_DIR", str(removed))
+    shutil.rmtree(removed)
+    t3.dashboard_running = False
+    t3.running = False
+    with run_roots(removed), pytest.warns(UserWarning, match="does not exist"):
+        assert reg.ensure_dashboard_server(project) == "failed"
+        assert reg.ensure_t3_server(project) == "failed"
+    assert not removed.exists()

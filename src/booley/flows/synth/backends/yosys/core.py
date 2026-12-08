@@ -20,14 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
-from booley.core.boundary import (
-    BoundaryError,
-    is_str_list,
-    require_finite_number,
-    require_opt_str,
-)
+from booley.core.boundary import BoundaryError, is_str_list, require_finite_number, require_opt_str
 from booley.flows.synth.backends.yosys.discovery import (
     DEFAULT_LIB_DIR,
     DEFAULT_LIBERTY,
@@ -38,7 +31,6 @@ from booley.flows.synth.backends.yosys.parsing import (
     NAND2_AREA_UM2,
     area_to_kge,
     parse_area_from_stat,
-    parse_params,
 )
 from booley.flows.synth.mode import SYNTH_MODE_CHOICES, SynthMode
 from booley.flows.synth.timing import (
@@ -53,7 +45,7 @@ from booley.flows.target_parameters import (
     packed_string_constant,
     sv_byte_string_literal,
 )
-from booley.runtime.shared_infra import resolve_project_root
+from booley.runtime import shared_infra
 from booley.targets.parameter_integrity import enabled_define_names
 
 if TYPE_CHECKING:
@@ -77,13 +69,13 @@ __all__ = [
     "SYNTH_MODE_CHOICES",
     "StaTimingConfig",
     "area_to_kge",
+    "build_yosys_script",
     "detect_clock_port",
     "effective_params_filename",
     "enabled_define_names",
     "parse_abc_mapped_delay_ps",
     "parse_area_from_stat",
     "parse_effective_parameters",
-    "parse_params",
     "resolve_frontend",
     "resolve_liberty",
     "resolve_slang_options",
@@ -94,8 +86,7 @@ __all__ = [
 
 
 _ABC_MAPPED_DELAY_RE = re.compile(
-    r"^ABC:\s+netlist\b.*?\bdelay\s*=\s*([0-9]+(?:\.[0-9]+)?)\b.*?\blev\s*=",
-    re.MULTILINE,
+    r"^ABC:\s+netlist\b.*?\bdelay\s*=\s*([0-9]+(?:\.[0-9]+)?)\b.*?\blev\s*=", re.MULTILINE
 )
 
 
@@ -111,8 +102,8 @@ def parse_abc_mapped_delay_ps(output: str) -> float | None:
 # ============================================================================
 
 
-# The one name every consumer of the transpile agrees on. The make-driven
-# synth recipe writes it, the synth Yosys script reads it, and the provenance
+# The one name every consumer of the transpile agrees on. The sv2v stage
+# command writes it, the synth Yosys script reads it, and the provenance
 # helper greps Yosys errors for it — a second spelling would silently break the
 # last of those.
 SV2V_OUTPUT_NAME = "sv2v_converted.v"
@@ -136,11 +127,7 @@ def parse_effective_parameters(text: str) -> dict[str, str]:
     return dict(_EFFECTIVE_PARAM_RE.findall(text))
 
 
-def _parameter_guard_commands(
-    design_name: str,
-    work_dir: Path,
-    defines: list[str],
-) -> str:
+def _parameter_guard_commands(design_name: str, work_dir: Path, defines: list[str]) -> str:
     """Emit the effective-param artifact and fail on enabled-but-zero collisions."""
     artifact = _quote_yosys_path(work_dir / effective_params_filename(design_name))
     commands: list[str] = []
@@ -164,8 +151,8 @@ def sv2v_argv(
 ) -> list[str]:
     """The sv2v transpile command line: SystemVerilog in, one Verilog file out.
 
-    The single source of truth for the transpile invocation, shared by the
-    make-driven synthesis recipe (``syn_make._sv2v_recipe``).
+    The single source of truth for the transpile invocation, used by the
+    sv2v stage command (``syn_make.stage_commands``).
 
     Parameter overrides are deliberately absent: sv2v preserves parameter
     declarations, and the overrides are applied on the Yosys side
@@ -213,21 +200,14 @@ CHFORMAL_REMOVE = "chformal -remove"
 
 
 def resolve_frontend(
-    recipe: dict,
-    *,
-    override: str | None = None,
-    field: str = "Target flow_options.frontend",
+    recipe: dict, *, override: str | None = None, field: str = "Target flow_options.frontend"
 ) -> str | None:
     """The RTL frontend for the Yosys flows: *override* else the Target recipe.
 
     *recipe* is the selected Target's ``flow_options`` — user-authored, so a
-    wrong value is rejected loudly here rather than becoming an opaque argparse
-    crash inside the sandbox. ``None`` means "neither source picked one", which
-    callers translate to their own default (``sv2v``); it is deliberately
-    distinct from an explicit ``"sv2v"``, so ``asic_synthesize`` can keep
-    forwarding no ``--frontend`` flag at all in that case.
-
-    Shared by the synthesis CLI and Target-driven Flow.
+    wrong value is rejected loudly here rather than failing inside the sandbox.
+    ``None`` means "neither source picked one", which callers translate to
+    their own default (``sv2v``).
     """
     frontend = override or require_opt_str(recipe, "frontend", field=field)
     if frontend is not None and frontend not in FRONTEND_CHOICES:
@@ -238,9 +218,7 @@ def resolve_frontend(
 
 
 def resolve_slang_options(
-    recipe: dict,
-    *,
-    field: str = "Target flow_options.slang_options",
+    recipe: dict, *, field: str = "Target flow_options.slang_options"
 ) -> list[str]:
     """Extra raw ``read_slang`` tokens from a Target recipe.
 
@@ -348,12 +326,85 @@ def _rtl_frontend_commands(
     return f"{read_src}; {hls}"
 
 
-def _build_yosys_script(
-    spec: SynthSpec,
-    *,
-    sources: list[Path],
-    inc_dirs: list[Path],
-    work_dir: Path,
+def _yosys_synth_commands(spec: SynthSpec, out_dir: str) -> tuple[str, str]:
+    """Build coarse/fine synthesis and pre-mapping structural check commands.
+
+    ``synth`` runs its own ``opt``/``memory``/``fsm``/``techmap`` internally,
+    so nothing is hand-run around it — including the ``opt`` the slang path
+    used to need to stop read_slang's async-reset ``$_DFF_*`` primitives
+    reaching dfflibmap unmapped (which scored ZERO area, the undercount
+    scan_synth_logs hard-fails on).
+
+    No pre-mapping netlist is written here. Yosys's Verilog backend is not
+    read-only: an intermediate ``write_verilog`` between techmap and
+    dfflibmap perturbed the design enough to add 5.95 kGE, and nothing
+    consumed the file it produced.
+
+    The pre-mapping structural check runs on the generic netlist after
+    ``synth`` and before mapping. This pass is the main source of the
+    combinational-loop count (the larger of it and the final check wins): it
+    sees generic cells after ``synth``'s optimization, whereas the final check
+    only sees black-box library cells and cannot trace a loop through them.
+    ``check`` is read-only, so area and stat are unchanged.
+    """
+    design_name = spec.design_name
+    synth = f"synth -top {design_name}"
+    if not spec.generic_abc_before_mapping:
+        synth += " -noabc"
+    if spec.flatten:
+        synth += " -flatten"
+    premap_check_out = _quote_yosys_path(out_dir + "/premap_check_" + design_name + ".txt")
+    premap_check = f"tee -q -o {premap_check_out} check"
+    return synth, premap_check
+
+
+def _yosys_final_check_commands(lib_path: str, out_dir: str, design_name: str) -> str:
+    """Build the post-mapping structural check with tagged library black boxes.
+
+    Mapping consumes liberty data but does not load cell port directions into
+    the design, so import tagged library modules around the check. Reject the
+    reserved attribute up front and preserve a colliding existing module via
+    -nooverwrite; deleting only tagged imports keeps library black boxes out
+    of netlists and stats without reloading or perturbing the mapped design.
+    ``synth`` runs CHECK internally more than once, so its log can contain
+    repeated loop/driver warnings. Keeping this pass quiet and in its own
+    artifact gives result interpretation an exact final count without
+    duplicating it in yosys.log. The final check supplies multi-driven nets
+    and completeness after mapping; loops through mapped black-box cells are
+    invisible to it, so the pre-mapping check supplies the loop count. A
+    warning only ``synth``'s own checks report stays actionable: removed is
+    not reviewed.
+    """
+    check_out = _quote_yosys_path(out_dir + "/check_" + design_name + ".txt")
+    return (
+        "select -assert-none =A:booley_check_library=1; "
+        "read_liberty -lib -nooverwrite -setattr booley_check_library "
+        f"{lib_path}; "
+        f"tee -q -o {check_out} check; "
+        "delete =A:booley_check_library=1"
+    )
+
+
+def _yosys_output_commands(lib_path: str, out_dir: str, design_name: str) -> str:
+    """Build final netlist and statistics commands.
+
+    The sta_* netlist keeps OpenROAD on a plain structural dialect while the
+    regular netlist preserves the historical artifact name.
+    """
+    q = _quote_yosys_path
+    synth_out = q(out_dir + "/synth_" + design_name + ".v")
+    sta_out = q(out_dir + "/sta_" + design_name + ".v")
+    stat_out = q(out_dir + "/stat_" + design_name + ".txt")
+    return (
+        f"write_verilog {synth_out}; "
+        "setundef -zero; splitnets; clean; "
+        f"write_verilog -noattr -noexpr -nohex -nodec {sta_out}; "
+        f"tee -o {stat_out} stat -liberty {lib_path}"
+    )
+
+
+def build_yosys_script(
+    spec: SynthSpec, *, sources: list[Path], inc_dirs: list[Path], work_dir: Path
 ) -> str:
     """Build the Yosys synthesis command script string for *spec*.
 
@@ -382,11 +433,9 @@ def _build_yosys_script(
     design_name = spec.design_name
     liberty = spec.liberty
     defines = list(spec.defines)
-    q = _quote_yosys_path
-    lib_path = q(liberty)
+    lib_path = _quote_yosys_path(liberty)
     out_dir = str(work_dir).replace("\\", "/")
 
-    # Step 1 + 2: read RTL and prepare the selected top for synthesis.
     hls = _rtl_frontend_commands(
         sources,
         design_name,
@@ -397,28 +446,8 @@ def _build_yosys_script(
         slang_options=list(spec.slang_options),
     )
     parameter_guard = _parameter_guard_commands(design_name, work_dir, defines)
-
-    # Step 3: coarse- and fine-grain synthesis. ``synth`` runs its own
-    # ``opt``/``memory``/``fsm``/``techmap`` internally, so nothing is hand-run
-    # around it — including the ``opt`` the slang path used to need to stop
-    # read_slang's async-reset ``$_DFF_*`` primitives reaching dfflibmap
-    # unmapped (which scored ZERO area, the undercount scan_synth_logs
-    # hard-fails on).
-    #
-    # No pre-mapping netlist is written here. Yosys's Verilog backend is not
-    # read-only: an intermediate ``write_verilog`` between techmap and
-    # dfflibmap perturbed the design enough to add 5.95 kGE, and nothing
-    # consumed the file it produced.
-    synth = f"synth -top {design_name}"
-    if not spec.generic_abc_before_mapping:
-        synth += " -noabc"
-    if spec.flatten:
-        synth += " -flatten"
-
-    # Step 4: DFF library mapping
+    synth, premap_check = _yosys_synth_commands(spec, out_dir)
     dfflibmap = f"dfflibmap -liberty {lib_path}"
-
-    # Step 5: ABC technology mapping
     abc = _build_abc_command(
         lib_path,
         out_dir,
@@ -428,41 +457,10 @@ def _build_yosys_script(
         abc_script=spec.abc_script,
         abc_delay_ps=spec.abc_delay_ps,
     )
+    final_check = _yosys_final_check_commands(lib_path, out_dir, design_name)
+    wout = _yosys_output_commands(lib_path, out_dir, design_name)
 
-    # Step 6: run one structural check on the final mapped netlist. Mapping
-    # consumes liberty data but does not load cell port directions into the
-    # design, so import tagged library modules around the check. Reject the
-    # reserved attribute up front and preserve a colliding existing module via
-    # -nooverwrite; deleting only tagged imports keeps library black boxes out
-    # of netlists and stats without reloading or perturbing the mapped design.
-    # ``synth`` runs CHECK internally more than once, so its log can contain
-    # repeated loop/driver warnings. Keeping this pass quiet and in its own
-    # artifact gives result interpretation an exact final count without
-    # duplicating it in yosys.log. The completed final check supplies authoritative
-    # structural counts; earlier-only loops remain advisory.
-    check_out = q(out_dir + "/check_" + design_name + ".txt")
-    final_check = (
-        "select -assert-none =A:booley_check_library=1; "
-        "read_liberty -lib -nooverwrite -setattr booley_check_library "
-        f"{lib_path}; "
-        f"tee -q -o {check_out} check; "
-        "delete =A:booley_check_library=1"
-    )
-
-    # Step 7: Write final netlists and statistics. The sta_* netlist keeps
-    # OpenROAD on a plain structural dialect while the regular netlist preserves
-    # the historical artifact name.
-    synth_out = q(out_dir + "/synth_" + design_name + ".v")
-    sta_out = q(out_dir + "/sta_" + design_name + ".v")
-    stat_out = q(out_dir + "/stat_" + design_name + ".txt")
-    wout = (
-        f"write_verilog {synth_out}; "
-        "setundef -zero; splitnets; clean; "
-        f"write_verilog -noattr -noexpr -nohex -nodec {sta_out}; "
-        f"tee -o {stat_out} stat -liberty {lib_path}"
-    )
-
-    return f"{hls}; {parameter_guard}; {synth}; {dfflibmap}; {abc}; {final_check}; {wout}"
+    return f"{hls}; {parameter_guard}; {synth}; {premap_check}; {dfflibmap}; {abc}; {final_check}; {wout}"
 
 
 def _build_abc_command(
@@ -475,7 +473,11 @@ def _build_abc_command(
     abc_script: str | None = None,
     abc_delay_ps: int | None = None,
 ) -> str:
-    """Build the ABC technology mapping command string."""
+    """Build the ABC technology mapping command string.
+
+    A delay target reaches the mapping step of every built-in recipe. A custom
+    ``abc_script`` stays verbatim and uses the target only where it contains ``{D}``.
+    """
     q = _quote_yosys_path
     abc_log = q(out_dir + "/log_abc_" + design_name + ".txt")
     abc_base = f"tee -o {abc_log} abc -liberty {lib_path}"
@@ -484,14 +486,17 @@ def _build_abc_command(
     if abc_delay_ps is not None:
         abc_base += f" -D {abc_delay_ps}"
     pstats = ";print_stats"
+    # Yosys does not inject -D into a user ``-script``; it only substitutes the
+    # literal ``{D}`` placeholder with ``-D <ps>``. The comma is ABC's argument
+    # separator inside a ``+`` script. Without a target the bare ``map`` is kept
+    # so the generated command stays unchanged.
+    map_step = "map,{D}" if abc_delay_ps is not None else "map"
     if abc_script is not None:
         abc = f"{abc_base} -script {abc_script}"
     elif abc_recipe == "fast":
-        abc = f"{abc_base} -script +strash;balance;rewrite;rewrite,-z;refactor;map{pstats}"
+        abc = f"{abc_base} -script +strash;balance;rewrite;rewrite,-z;refactor;{map_step}{pstats}"
     elif abc_recipe == "balanced":
-        abc = f"{abc_base} -script +strash;ifraig;balance;rewrite;rewrite,-z;balance;refactor;balance;rewrite;map{pstats}"
-    elif abc_recipe and abc_recipe.startswith("+"):
-        abc = f"{abc_base} -script {abc_recipe}"
+        abc = f"{abc_base} -script +strash;ifraig;balance;rewrite;rewrite,-z;balance;refactor;balance;rewrite;{map_step}{pstats}"
     else:
         abc = abc_base
     return abc + "; opt"
@@ -499,14 +504,18 @@ def _build_abc_command(
 
 # Yosys/ABC/sv2v error markers that can appear in a log even when the EDA tool
 # exits 0 (e.g. ABC fallback recipes that silently partial-fail). Keep this list
-# conservative — a false positive fails otherwise-valid synthesis.
-_SYNTH_ERROR_MARKERS = (
-    "ERROR:",  # standard yosys error
-    "ABC: Error",  # ABC-side errors surfaced in the yosys log
-    "Error: ABC",
-    "Unsupported",  # sv2v / yosys frontend unsupported construct
-    "Syntax error",
+# conservative -- a false positive fails otherwise-valid synthesis. The marker
+# must be the diagnostic's own prefix: at column 0, or right after a
+# ``file:line[:col]:`` location (the path may contain spaces). A bare substring
+# test also hit warnings that merely mention "Unsupported" and source text that
+# a frontend echoes into the log.
+_SYNTH_ERROR_RE = re.compile(
+    r"(?:[^:\n]+?:\d+(?::\d+)?:[ \t]*)?"
+    r"(?:ERROR:|ABC: Error|Error: ABC|Unsupported|Syntax error)"
 )
+
+# slang's caret / range-underline line under an echoed source line.
+_CARET_LINE_RE = re.compile(r"[ \t~^]*\^[ \t~^]*")
 
 # Yosys `stat` emits "   Area for cell type <type> is unknown!" (a plain log(),
 # so it reaches yosys.log via the `tee -o`) for any cell with no liberty area.
@@ -578,10 +587,36 @@ def scan_synth_logs(work_dir: Path) -> str | None:
     return None
 
 
+def echoed_source_lines(lines: list[str]) -> set[int]:
+    """Return indexes of echoed source snippets: each caret line and the line above it.
+
+    Yosys 0.70+ (``read_slang``) prints a located diagnostic as
+    ``file:line: Warning: msg``, then the verbatim source line, then a ``^``
+    caret line. The source line may hold anything the RTL author wrote, such as
+    a comment or label ``ERROR: ...``, so it is never a diagnostic. Keying on
+    the caret line, not on a located header above it, survives stdout/stderr
+    interleaving that separates a snippet from its header; the source line and
+    its caret line always stay adjacent.
+    """
+    echoed: set[int] = set()
+    for index, line in enumerate(lines):
+        if index > 0 and _CARET_LINE_RE.fullmatch(line):
+            echoed.update((index - 1, index))
+    return echoed
+
+
 def scan_synth_text(text: str) -> str | None:
-    """Scan already authenticated fresh frontend text for false-pass evidence."""
-    for line in text.splitlines():
-        if any(marker in line for marker in _SYNTH_ERROR_MARKERS):
+    """Scan already authenticated fresh frontend text for false-pass evidence.
+
+    Only lines whose own prefix is an error marker count; echoed source
+    snippets (see :func:`echoed_source_lines`) are skipped.
+    """
+    lines = text.splitlines()
+    echoed = echoed_source_lines(lines)
+    for index, line in enumerate(lines):
+        if index in echoed:
+            continue
+        if _SYNTH_ERROR_RE.match(line):
             return line.strip()[:500]
         unknown = _UNKNOWN_AREA_RE.search(line)
         if unknown and unknown.group(1) not in _BENIGN_UNKNOWN_AREA_CELLS:
@@ -629,12 +664,7 @@ def _toml_bool(cfg: dict, key: str, default: bool) -> bool:
 # ``[flows.synth.timing]``. These are the genuine flow/backend knobs
 # (ADR 0029 decision 2). Anything else is a typo or stale knob that would be
 # *silently ignored*, so we warn on unknown keys.
-TIMING_CONFIG_KEYS = frozenset(
-    {
-        "utilization_pct",
-        "repair_timing",
-    }
-)
+TIMING_CONFIG_KEYS = frozenset({"utilization_pct", "repair_timing"})
 
 # ADR 0029 decision 3 (hard cutoff): the portable *design constraints* moved
 # out of ``booley.toml`` and into a ``file_type: SDC`` fileset on the FuseSoC
@@ -642,30 +672,25 @@ TIMING_CONFIG_KEYS = frozenset(
 # setup-time error naming the migration (no additive fallback — a dual source
 # of truth would resurrect the design-list drift ADR 0022 decision 3 deleted).
 _MIGRATED_CONSTRAINT_KEYS = frozenset(
-    {
-        "sdc",
-        "period_ps",
-        "input_delay_pct",
-        "output_delay_pct",
-        "clock",
-    }
+    {"sdc", "period_ps", "input_delay_pct", "output_delay_pct", "clock"}
 )
 
 
-def _load_and_validate_timing_config(project_root: Path | None = None) -> dict:
+def load_timing_config(project_root: Path | None = None) -> dict:
     """Load ``[flows.synth.timing]`` from booley.toml and validate its keys.
 
     Hard cutoff (ADR 0029 decision 3): a migrated design-constraint key still
     present in booley.toml is a setup-time error naming the migration, not a
-    silent second source of truth. Unknown keys still warn (typo guard).
+    silent second source of truth. Unknown keys are left for
+    ``_warn_unknown_timing_keys``.
 
     *project_root* pins the booley.toml lookup to an explicit worktree (the
     in-process asic_synthesize configure half, ADR 0037 §8); ``None`` keeps the
-    default project-root resolution path for direct configuration.
+    default project-root resolution path.
     """
-    from booley.runtime.shared_infra import _load_rtl_config
+    from booley.runtime.shared_infra import load_rtl_config
 
-    cfg = _load_rtl_config(project_root) or {}
+    cfg = load_rtl_config(project_root) or {}
     from booley.targets.flow_names import config_section
 
     timing = config_section(cfg.get("flows", {}), "synth").get("timing", {})
@@ -681,19 +706,24 @@ def _load_and_validate_timing_config(project_root: Path | None = None) -> dict:
         if key in _MIGRATED_CONSTRAINT_KEYS:
             sys.exit(
                 f"ERROR: [flows.synth.timing] {key!r} is no longer "
-                "read (ADR 0029). ASIC design constraints moved into a "
+                "read. ASIC design constraints moved into a "
                 "`file_type: SDC` fileset on the FuseSoC Target. Put "
                 "create_clock / set_input_delay / set_output_delay / "
                 "set_false_path into an SDC file, add it to the Target's "
                 f"fileset, and delete the {key!r} line from "
                 "[flows.synth.timing] in booley.toml."
             )
+    return timing
+
+
+def _warn_unknown_timing_keys(timing: dict) -> None:
+    """Warn about ``[flows.synth.timing]`` keys nothing reads (typo guard)."""
+    for key in timing:
         if key not in TIMING_CONFIG_KEYS:
             print(
                 f"WARNING: [flows.synth.timing] unknown key {key!r} "
                 "ignored; valid keys: " + ", ".join(sorted(TIMING_CONFIG_KEYS))
             )
-    return timing
 
 
 def _resolve_synth_mode(mode: str | SynthMode | None) -> SynthMode:
@@ -705,28 +735,20 @@ def _resolve_synth_mode(mode: str | SynthMode | None) -> SynthMode:
 
 
 def _resolve_sta_sdc_paths(sdc: list[str] | None, root: Path | None = None) -> list[Path]:
-    """Resolve ``--sta-sdc`` paths against *root* or the active checkout.
+    """Resolve STA SDC paths against *root* or the active checkout.
 
-    STA constraint SDC files (ADR 0029): one per ``--sta-sdc``, sourced from
-    the Target's ``file_type: SDC`` fileset (the Flow forwards them) or passed
-    directly to the configure surface. A relative path resolves against
-    the Project Root (``/work`` in the Sandbox), not cwd — same
-    convention as ``--inc-dir`` / ``--extra-rtl`` — so a path the caller
-    relativized against the worktree stays valid for the generated boundary
-    command. There is no TOML fallback: ``[flows.synth.timing].sdc`` is a
-    hard-removed key.
+    STA constraint SDC files (ADR 0029) come from the Target's
+    ``file_type: SDC`` fileset. A relative path resolves against the Project
+    Root (``/work`` in the Sandbox), not cwd. There is no TOML fallback:
+    ``[flows.synth.timing].sdc`` is a hard-removed key.
     """
     if not sdc:
         return []
-    base = root.resolve() if root is not None else resolve_project_root()
+    base = root.resolve() if root is not None else shared_infra.resolve_project_root()
     resolved_sdc: list[Path] = []
     for raw in sdc or []:
         sdc_path = Path(raw)
-        physical = sdc_path.resolve() if sdc_path.is_absolute() else (base / sdc_path).resolve()
-        # A stealth core's SDC behind a symlinked Booley Directory entry (a Codespace's
-        # /work/.booley) is named through the entry, as the Flow forwards it; any
-        # other link out of the checkout is still refused below.
-        resolved = lexical_booley_path(base / BOOLEY_DIR_NAME, physical)
+        resolved = sdc_path.resolve() if sdc_path.is_absolute() else (base / sdc_path).resolve()
         try:
             resolved.relative_to(base)
         except ValueError:
@@ -744,11 +766,7 @@ def _resolve_sta_sdc_paths(sdc: list[str] | None, root: Path | None = None) -> l
 
 
 def _resolve_utilization_and_repair(
-    timing: dict,
-    ppa: OpenRoadPpaSettings | None,
-    *,
-    legacy_utilization: bool,
-    legacy_repair: bool,
+    timing: dict, ppa: OpenRoadPpaSettings | None, *, legacy_utilization: bool, legacy_repair: bool
 ) -> tuple[float, bool]:
     """Pick utilization and setup repair: legacy TOML, else *ppa*, else defaults."""
     if legacy_utilization:
@@ -776,14 +794,14 @@ def synth_timing_config(
     legacy_repair_fallback: bool | None = None,
     project_root: Path | None = None,
 ) -> StaTimingConfig:
-    """Resolve simple-backend timing config from CLI overrides and booley.toml.
+    """Resolve simple-backend timing config from PPA settings and booley.toml.
 
     Physical mode is the default: Yosys mapping followed by OpenROAD placement,
     repair, parasitic estimation, and STA. Logical mode stops after Yosys and
     reports mapped area without timing.
 
     Design constraints are **not** read from ``booley.toml`` (ADR 0029). They
-    arrive only as ``--sta-sdc`` files sourced from the Target's
+    arrive only as *sdc* files sourced from the Target's
     ``file_type: SDC`` fileset. Physical synthesis requires at least one such
     file; logical synthesis does not.
 
@@ -796,13 +814,12 @@ def synth_timing_config(
     an explicit worktree (in-process configure, ADR 0037 §8); ``None`` resolves
     the active checkout lazily.
 
-    The two ``legacy_*_fallback`` controls preserve standalone callers that
-    historically sourced utilization and setup repair from
-    ``[flows.synth.timing]``. ``None`` keeps the old direct-call rule: use TOML
-    only when *ppa* is absent. The profile-aware Booley Flow passes ``False``
-    by forwarding an explicit profile.
+    The two ``legacy_*_fallback`` controls source utilization and setup repair
+    from ``[flows.synth.timing]``. ``None`` means: use TOML only when *ppa* is
+    absent. The profile-aware Booley Flow passes ``False``.
     """
-    timing = _load_and_validate_timing_config(project_root)
+    timing = load_timing_config(project_root)
+    _warn_unknown_timing_keys(timing)
     resolved_mode = _resolve_synth_mode(mode)
     resolved_sdc = _resolve_sta_sdc_paths(sdc, project_root)
     if legacy_utilization_fallback is None:

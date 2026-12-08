@@ -8,12 +8,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from booley.evidence.recipe import (
-    constraint_recipe_entry,
-    jsonable,
-    recipe_snapshot_fingerprint,
-)
+from booley.evidence.recipe import constraint_recipe_entry, jsonable, recipe_snapshot_fingerprint
 
+from ..edam import EdamFile
 from ..run_evidence import FlowSourceEvidence
 from .profiles import VivadoProfile, resolve_fpga_profile
 
@@ -27,8 +24,8 @@ class ResolvedFpgaRecipe:
     part: str
     top: str
     xdc_files: tuple[Path, ...]
-    sv_files: tuple[Path, ...]
-    v_files: tuple[Path, ...]
+    # HDL sources in Target order, each with the file_type its .core declares.
+    sources: tuple[EdamFile, ...]
     include_dirs: tuple[Path, ...]
     defines: tuple[str, ...]
     vlogparams: dict[str, Any]
@@ -37,8 +34,8 @@ class ResolvedFpgaRecipe:
     recipe_snapshot: dict[str, Any]
     recipe_fingerprint: str
     source_evidence: FlowSourceEvidence
-    # Folders Vivado resolves relative includes in; set only in isolated
-    # Projects, where they widen the cache key (see cache.input_fingerprint).
+    # Folders Vivado resolves relative includes in; they widen the cache key
+    # (see cache.input_fingerprint).
     reachable_dirs: tuple[Path, ...] = ()
 
 
@@ -50,10 +47,7 @@ def normalized_fpga_flow_options(flow_options: Mapping[str, Any]) -> dict[str, A
 
 
 def fpga_recipe_snapshot(
-    resolved: Any,
-    *,
-    target: str,
-    profile: VivadoProfile | None = None,
+    resolved: Any, *, target: str, profile: VivadoProfile | None = None
 ) -> dict[str, Any]:
     """Return normalized FPGA implementation intent and design constraints."""
     constraints = []

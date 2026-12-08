@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
-from dataclasses import replace
+import sys
+from collections import defaultdict, deque
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,17 +16,23 @@ from unittest.mock import Mock
 import pytest
 
 import booley
-from booley.audit.diagnostic_results import DiagnosticFinding, Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+from booley.core.booley_dir import BooleyPaths
 from booley.harness import auto_doctor, doctor
+from booley.harness import booley as cli
 from booley.harness import doctor_deep as deep
 from booley.harness.setup import readiness
-from booley.runtime import doctor_stamp, health
-from booley.runtime.booley_dir import (
-    reset_cache,
-    resolve_checkout_booley_dir,
-    resolve_common_booley_dir,
-)
+from booley.runtime import doctor_stamp, health, health_presentation
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import session_runtime
+from tests.architecture.import_graph import analyze_imports
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
+from tests.git_command_fake import GitCommandFake
+from tests.harness.doctor_run_support import run_doctor, runtime_setup, script_flow
+from tests.sandbox_venue_fake import place
+from tests.sharing_error_support import hold_replaces
+from tests.subprocess_budget import run_bounded_child
 
 IMAGE = "sha256:" + "a" * 64
 OTHER_IMAGE = "sha256:" + "b" * 64
@@ -40,51 +49,97 @@ def _codes(status):
     return [reason.code for reason in status.reasons]
 
 
-def _observe_in(tmp_path, monkeypatch):
-    """Observe currency the way an in-Sandbox Doctor does, with the matching image."""
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", lambda _: tmp_path)
-    monkeypatch.setattr(doctor.runtime_context, "inside_session_runtime", lambda: True)
+@pytest.fixture
+def booley_dir(tmp_path, monkeypatch):
+    """The Project's own Booley Directory, resolved as production resolves it."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    directory = tmp_path / ".booley"
+    directory.mkdir()
+    yield directory
+
+
+@dataclass
+class Attempt:
+    """What the replaced phases report in the next run."""
+
+    findings: tuple[DiagnosticFinding, ...] = ()
+    missing: tuple[str, ...] = ()
+
+
+@pytest.fixture
+def attempt(monkeypatch):
+    """A deep run in an issued Sandbox whose checks report what the test says.
+
+    A whole run on a test host is never clean (the Sandbox Image's files and EDA tools are
+    missing), so these four phases are replaced; ``test_doctor_deep_execution.py`` drives the
+    real deep phase. Everything after them is Doctor's own.
+    """
+    plan = Attempt()
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv(IMAGE_ENV, IMAGE)
-    return doctor.observe_deep_status(tmp_path)
 
+    def project_phase(root, _reporter):
+        audit = readiness.ProjectAudit(root, BooleyPaths.for_checkout(root).checkout_dir, {}, "")
+        return None, audit
 
-def _report(booley_dir, findings, summary=None):
-    """Persist one attempt through the real Doctor reporting path."""
-    summary = summary or deep.DeepAttemptSummary((), (), IMAGE)
-    result = doctor.DoctorRunResult(
-        {}, findings, int(any(f.severity == Severity.FAIL for f in findings))
+    def flow_phase(_project, _flow_runtime, reporter, _progress):
+        for finding in plan.findings:
+            if finding.severity is Severity.FAIL:
+                reporter.fail_(finding.message, check_id=finding.check_id)
+            else:
+                reporter.diagnostics(DiagnosticReport((finding,)))
+
+    # private: no public entry stages a clean run; see the fixture docstring.
+    monkeypatch.setattr(doctor, "_run_project_phase", project_phase)
+    # private: the runtime phase needs the Sandbox Image's files.
+    monkeypatch.setattr(doctor, "_run_runtime_phase", lambda *_args: None)
+    # private: the Flow phase needs the EDA tools; it also supplies the findings.
+    monkeypatch.setattr(doctor, "_run_flow_and_core_phase", flow_phase)
+    # private: the deep phase starts real Flows and the Developer probe.
+    monkeypatch.setattr(
+        doctor, "_run_deep_phase", lambda *_args: deep.DeepAttemptSummary(plan.missing, (), IMAGE)
     )
-    return doctor._report_deep_currency(
-        booley_dir,
-        SimpleNamespace(booley_dir=booley_dir, common_booley_dir=booley_dir),
-        result,
-        summary,
-        True,
-    )
+    yield plan
 
 
-def test_matching_old_success_never_expires():
-    status = deep.evaluate_deep_status(_record(), version=booley.__version__, image_id=IMAGE)
-    assert status.current
-    assert "01 JAN 2000" in status.render()
+@pytest.mark.parametrize(
+    "record,version,image,codes",
+    [
+        pytest.param(
+            _record(deep.DeepOutcome.FAILED, version="old"),
+            "new",
+            OTHER_IMAGE,
+            ["version-changed", "image-changed", "latest-attempt-failed"],
+            id="all-applicable",
+        ),
+        pytest.param(
+            None, "new", None, ["no-qualifying-run", "image-identity-unavailable"], id="no-run"
+        ),
+    ],
+)
+def test_every_applicable_reason_is_reported(record, version, image, codes):
+    assert _codes(deep.evaluate_deep_status(record, version=version, image_id=image)) == codes
 
 
-def test_all_applicable_reasons_are_reported():
+@pytest.mark.parametrize(
+    "completed_at,date",
+    [("2000-01-01T00:00:00Z", "01 JAN 2000"), ("invalid", "unknown")],
+    ids=["old-success-never-expires", "unparseable"],
+)
+def test_saved_success_stays_current_and_renders_its_date(tmp_path, completed_at, date):
+    assert deep.record_deep_attempt(tmp_path, replace(_record(), completed_at=completed_at))
     status = deep.evaluate_deep_status(
-        _record(deep.DeepOutcome.FAILED, version="old"), version="new", image_id=OTHER_IMAGE
+        deep.load_deep_record(tmp_path), version=booley.__version__, image_id=IMAGE
     )
-    assert _codes(status) == ["version-changed", "image-changed", "latest-attempt-failed"]
+    assert status.current
+    assert status.render() == f"deep Doctor current (Booley {booley.__version__}, {date})"
 
 
-def test_no_run_and_unverifiable_image_are_both_reported():
-    status = deep.evaluate_deep_status(None, version="new", image_id=None)
-    assert _codes(status) == ["no-qualifying-run", "image-identity-unavailable"]
-
-
-def test_completed_attempt_replaces_one_schema2_record(tmp_path, monkeypatch):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-    _report(booley_dir, ())
-    first = json.loads(deep.deep_stamp_path(booley_dir).read_text())
+def test_completed_attempt_replaces_one_schema2_record(tmp_path, booley_dir, attempt):
+    stamp = deep.deep_stamp_path(booley_dir)
+    assert run_doctor(tmp_path, deep=True, record_clean=True).deep_status.current
+    first = json.loads(stamp.read_text(encoding="utf-8"))
     assert set(first) == {
         "schema_version",
         "completed_at",
@@ -94,25 +149,21 @@ def test_completed_attempt_replaces_one_schema2_record(tmp_path, monkeypatch):
         "reasons",
     }
     assert first["schema_version"] == 2 and first["outcome"] == "success"
-    _report(booley_dir, (DiagnosticFinding(Severity.FAIL, "bad", check_id="sim.bad"),))
-    second = json.loads(deep.deep_stamp_path(booley_dir).read_text())
+
+    attempt.findings = (DiagnosticFinding(Severity.FAIL, "bad", check_id="sim.bad"),)
+    failed = run_doctor(tmp_path, deep=True, record_clean=True).deep_status
+    assert _codes(failed) == ["latest-attempt-failed"]
+    second = json.loads(stamp.read_text(encoding="utf-8"))
     assert (second["outcome"], second["reasons"]) == ("failed", ["sim.bad"])
     assert set(second) == set(first)
-    # One file only: no lock, no merge sidecar, no temporary left behind.
-    assert list(deep.deep_stamp_path(booley_dir).parent.iterdir()) == [
-        deep.deep_stamp_path(booley_dir)
-    ]
 
-
-def test_failed_attempt_after_success_is_due_until_next_success(tmp_path, monkeypatch):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-    failure = DiagnosticFinding(Severity.FAIL, "bad")
-    assert _report(booley_dir, ()).deep_status.current
-    failed = _report(booley_dir, (failure,)).deep_status
-    assert _codes(failed) == ["latest-attempt-failed"]
-    assert json.loads(deep.deep_stamp_path(booley_dir).read_text())["outcome"] == "failed"
-    assert _report(booley_dir, ()).deep_status.current
-    assert json.loads(deep.deep_stamp_path(booley_dir).read_text())["outcome"] == "success"
+    attempt.findings = ()
+    assert run_doctor(tmp_path, deep=True, record_clean=True).deep_status.current
+    assert json.loads(stamp.read_text(encoding="utf-8"))["outcome"] == "success"
+    # The two stamps only: no lock, no merge sidecar, no temporary left behind.
+    assert sorted(p.name for p in stamp.parent.iterdir()) == sorted(
+        (stamp.name, doctor_stamp.stamp_path(booley_dir).name)
+    )
 
 
 @pytest.mark.parametrize(
@@ -145,12 +196,10 @@ def test_failed_attempt_after_success_is_due_until_next_success(tmp_path, monkey
     ],
 )
 def test_failed_attempt_names_first_eight_blocking_checks(
-    tmp_path, monkeypatch, findings, missing, detail
+    tmp_path, booley_dir, attempt, findings, missing, detail
 ):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-    status = _report(
-        booley_dir, tuple(findings), deep.DeepAttemptSummary(missing, (), IMAGE)
-    ).deep_status
+    attempt.findings, attempt.missing = tuple(findings), missing
+    status = run_doctor(tmp_path, deep=True, record_clean=True).deep_status
     assert [(r.code, r.message) for r in status.reasons] == [
         ("latest-attempt-failed", "latest deep attempt failed" + detail)
     ]
@@ -171,7 +220,7 @@ def _schema1_document():
     }
     # Keys of the retired layout are assembled so source greps for them stay empty.
     return json.dumps(
-        {"schema_version": 1, "last_success": attempt, "latest_completed" + "_attempt": attempt}
+        {"schema_version": 1, "last_success": attempt, "latest_completed_" + "attempt": attempt}
     )
 
 
@@ -183,10 +232,7 @@ def _schema1_document():
         pytest.param('{"schema_version":2}', id="missing-fields"),
         pytest.param('{"deep":true}', id="no-schema"),
         pytest.param('{"schema_version":true}', id="bool-schema"),
-        pytest.param(
-            _schema1_document(),
-            id="schema-1",
-        ),
+        pytest.param(_schema1_document(), id="schema-1"),
         pytest.param(
             json.dumps(
                 {
@@ -202,11 +248,11 @@ def _schema1_document():
         ),
     ],
 )
-def test_invalid_or_legacy_state_is_due(tmp_path, monkeypatch, content):
+def test_invalid_or_legacy_state_is_not_a_record(tmp_path, content):
     path = deep.deep_stamp_path(tmp_path)
     path.parent.mkdir()
-    path.write_text(content)
-    assert _codes(_observe_in(tmp_path, monkeypatch)) == ["no-qualifying-run"]
+    path.write_text(content, encoding="utf-8")
+    assert deep.load_deep_record(tmp_path) is None
 
 
 def test_atomic_replace_failure_preserves_old_state_and_cleans_temporary(tmp_path, monkeypatch):
@@ -243,241 +289,190 @@ def test_project_edits_and_plain_stamps_preserve_deep_currency(tmp_path, name):
     ).current
 
 
-def _stub_orchestration(tmp_path, monkeypatch):
-    booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    project = SimpleNamespace(
-        booley_dir=booley_dir, common_booley_dir=booley_dir, project_root=tmp_path
-    )
-    monkeypatch.setattr(doctor, "_run_project_phase", lambda *_args, **_kw: (None, project))
-    monkeypatch.setattr(doctor, "_run_runtime_phase", lambda *_args: None)
-    monkeypatch.setattr(doctor, "_run_flow_and_core_phase", lambda *_args: None)
-    # Observe currency as an in-Sandbox Doctor does, with the matching image.
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", lambda _: booley_dir)
-    monkeypatch.setattr(doctor.runtime_context, "inside_session_runtime", lambda: True)
-    monkeypatch.setenv(IMAGE_ENV, IMAGE)
-    return booley_dir
-
-
-@pytest.mark.parametrize(
-    "missing,clean,outcome",
-    [
-        ((), True, deep.DeepOutcome.SUCCESS),
-        (("developer-probe",), True, deep.DeepOutcome.INCOMPLETE),
-        ((), False, deep.DeepOutcome.FAILED),
-    ],
-)
-def test_doctor_records_only_completed_qualified_success(
-    tmp_path, monkeypatch, missing, clean, outcome
-):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-
-    def run(*args):
-        if not clean:
-            args[-1].fail_("existing design verdict")
-        return deep.DeepAttemptSummary(missing, (), IMAGE)
-
-    monkeypatch.setattr(doctor, "_run_deep_phase", run)
-    result = doctor.run_doctor_result(argparse.Namespace(deep=True), tmp_path)
-    assert deep.load_deep_record(booley_dir).outcome == outcome
-    assert result.deep_status.current is (outcome == deep.DeepOutcome.SUCCESS)
-    assert result.counts["warn"] == 0
-    assert result.exit_code == (0 if clean else 1)
-
-
-def test_observation_only_deep_run_writes_neither_stamp(tmp_path, monkeypatch):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-    monkeypatch.setattr(
-        doctor, "_run_deep_phase", lambda *_args: deep.DeepAttemptSummary((), (), IMAGE)
-    )
-    result = doctor.run_doctor_result(argparse.Namespace(deep=True), tmp_path, record_clean=False)
+def test_observation_only_deep_run_writes_neither_stamp(tmp_path, booley_dir, attempt):
+    result = run_doctor(tmp_path, deep=True, record_clean=False)
     assert not result.deep_status.current
     assert not deep.deep_stamp_path(booley_dir).exists()
     assert not doctor_stamp.stamp_path(booley_dir).exists()
 
 
-def test_cancelled_run_leaves_matching_historical_success_current(tmp_path, monkeypatch):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-    deep.record_deep_attempt(booley_dir, _record())
-    before = deep.deep_stamp_path(booley_dir).read_bytes()
-    monkeypatch.setattr(doctor, "_run_deep_phase", Mock(side_effect=KeyboardInterrupt))
-    with pytest.raises(KeyboardInterrupt):
-        doctor.run_doctor_result(argparse.Namespace(deep=True), tmp_path)
-    assert deep.deep_stamp_path(booley_dir).read_bytes() == before
-    assert doctor.observe_deep_status(tmp_path).current
-
-
-@pytest.mark.parametrize("healthy", [False, True])
-def test_plain_run_preserves_deep_state_and_never_runs_deep(tmp_path, monkeypatch, healthy):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-    deep.record_deep_attempt(booley_dir, _record())
-    before = deep.deep_stamp_path(booley_dir).read_bytes()
-    monkeypatch.setattr(doctor, "_run_deep_phase", Mock(side_effect=AssertionError("deep")))
-    if not healthy:
-        monkeypatch.setattr(
-            doctor, "_run_runtime_phase", lambda *args: args[-2].fail_("plain defect")
-        )
-    result = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
-    assert result.deep_status.current
-    assert deep.deep_stamp_path(booley_dir).read_bytes() == before
-    assert result.clean is healthy
-
-
-@pytest.mark.parametrize("saved", [False, True])
-@pytest.mark.parametrize("clean", [False, True])
-def test_storage_failure_does_not_claim_new_current_evidence(tmp_path, monkeypatch, saved, clean):
-    if saved:
-        assert deep.record_deep_attempt(tmp_path, _record())
-    path = deep.deep_stamp_path(tmp_path)
-    before = path.read_bytes() if saved else None
-    previous = deep.load_deep_record(tmp_path)
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", lambda _: tmp_path)
-    monkeypatch.setattr(doctor.runtime_context, "inside_session_runtime", lambda: True)
+def _recorded_sandbox_run(tmp_path, monkeypatch):
+    """A whole in-Sandbox Doctor host holding one matching success; return its stamp."""
+    runtime_setup(tmp_path, monkeypatch, inside=True)
     monkeypatch.setenv(IMAGE_ENV, IMAGE)
-    publication = Mock(side_effect=OSError("publication failed"))
-    monkeypatch.setattr(Path, "replace", publication)
-    messages = Mock()
-    monkeypatch.setattr(doctor, "info", messages)
-    findings = () if clean else (DiagnosticFinding(Severity.FAIL, "design failure"),)
-    original = doctor.DoctorRunResult({}, findings, 0 if clean else 1)
-    result = doctor._report_deep_currency(
-        tmp_path,
-        SimpleNamespace(booley_dir=tmp_path, common_booley_dir=tmp_path),
-        original,
-        deep.DeepAttemptSummary((), (), IMAGE),
-        True,
-    )
-    assert result.deep_status.current is saved
-    publication.assert_called_once()
-    assert deep.load_deep_record(tmp_path) == previous
-    assert (path.read_bytes() if path.exists() else None) == before
-    assert result.clean is clean and result.exit_code == original.exit_code
-    assert result.diagnostics == original.diagnostics
-    assert [call.args[0] for call in messages.call_args_list] == [
-        "deep result was not saved",
-        result.deep_status.render(),
-    ]
-    document = result.deep_status.to_document()
-    assert set(document) == {"status", "reasons"}
-    assert document["status"] == ("current" if saved else "due")
-    assert all(set(reason) == {"code", "message"} for reason in document["reasons"])
-
-
-@pytest.mark.parametrize("writer", ["automatic", "manual"])
-def test_persisted_reports_include_status_without_scheduling_or_dedup_changes(
-    tmp_path, monkeypatch, writer
-):
-    from booley.runtime.booley_dir import reset_cache
-
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     booley_dir = tmp_path / ".booley"
-    booley_dir.mkdir()
-    (booley_dir / "booley.toml").write_text("[project]\nname='unit'\n")
-    result = doctor._Reporter.create().result(0)
-    result = replace(result, deep_status=_observe_in(booley_dir, monkeypatch))
-    monkeypatch.setattr(doctor, "run_doctor_result", lambda *_args, **_kw: result)
-    if writer == "automatic":
-        report = auto_doctor._execute(tmp_path, booley_dir, "session-start")
-    else:
-        report = doctor.record_manual_result(tmp_path, result)
-    assert report["deep_status"] == result.deep_status.to_document()
-    assert set(report["deep_status"]) == {"status", "reasons"}
-    # Deep status is metadata: changing it leaves the announcement identity alone.
-    changed = {**report, "deep_status": {"status": "current"}}
-    del changed["finding_hash"]
-    health.report_path(booley_dir).write_text(json.dumps(changed))
-    assert health.read_health(tmp_path).finding_hash == report["finding_hash"]
-    assert health.compute_fingerprint(booley_dir, tmp_path) == report["fingerprint"]
-    assert health.read_health(tmp_path).assessment.clean
-    reset_cache()
+    assert deep.record_deep_attempt(booley_dir, _record())
+    return deep.deep_stamp_path(booley_dir)
+
+
+def test_cancelled_run_leaves_matching_historical_success_current(tmp_path, monkeypatch):
+    stamp = _recorded_sandbox_run(tmp_path, monkeypatch)
+    before = stamp.read_bytes()
+
+    def interrupt(_argv, _env):
+        raise KeyboardInterrupt
+
+    # Only the deep phase runs a Flow for real, so Ctrl-C lands during the deep checks.
+    launches = script_flow(monkeypatch, "sim", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        run_doctor(tmp_path, deep=True, record_clean=True, skip_agent_checks=True)
+    assert launches
+    assert stamp.read_bytes() == before
+    assert deep.observe_deep_status(tmp_path).current
+
+
+def test_plain_run_preserves_deep_state_and_never_runs_deep(tmp_path, monkeypatch, capsys):
+    stamp = _recorded_sandbox_run(tmp_path, monkeypatch)
+    before = stamp.read_bytes()
+    result = run_doctor(tmp_path, record_clean=True)
+    assert result.deep_status.current
+    assert stamp.read_bytes() == before
+    assert "Deep checks" not in capsys.readouterr().out
 
 
 def test_completed_invalid_config_attempt_vetoes_previous_success(tmp_path, monkeypatch):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-    deep.record_deep_attempt(booley_dir, _record())
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", lambda _: booley_dir)
-
-    def invalid(_root, reporter, **_kwargs):
-        reporter.fail_("project configuration invalid")
-        return None, None
-
-    monkeypatch.setattr(doctor, "_run_project_phase", invalid)
-    result = doctor.run_doctor_result(argparse.Namespace(deep=True), tmp_path)
+    runtime_setup(tmp_path, monkeypatch, inside=True, valid=False)
+    monkeypatch.setenv(IMAGE_ENV, IMAGE)
+    booley_dir = tmp_path / ".booley"
+    assert deep.record_deep_attempt(booley_dir, _record())
+    result = run_doctor(tmp_path, deep=True, record_clean=True)
     assert deep.load_deep_record(booley_dir).outcome == deep.DeepOutcome.FAILED
     assert not result.deep_status.current
 
 
-@pytest.mark.parametrize(
-    "host_version,sandbox_version,current,reason",
-    [
-        ("host-new", "validated", True, None),
-        ("validated", "sandbox-new", False, "version-changed"),
-        ("validated", None, False, "version-unavailable"),
-    ],
-)
-def test_host_currency_uses_sandbox_execution_version(
-    tmp_path, monkeypatch, host_version, sandbox_version, current, reason
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("clean", [False, True])
+def test_storage_failure_does_not_claim_new_current_evidence(
+    tmp_path, monkeypatch, capsys, booley_dir, attempt, saved, clean
 ):
-    success = _record(version="validated")
-    deep.record_deep_attempt(tmp_path, success)
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", lambda _: tmp_path)
-    monkeypatch.setattr(doctor.runtime_context, "inside_session_runtime", lambda: False)
-    monkeypatch.setattr(booley, "__version__", host_version)
-    probe = subprocess.CompletedProcess([], 0, f"{IMAGE}\n{sandbox_version or ''}\n", "")
-    run = Mock(return_value=probe)
-    monkeypatch.setattr(doctor.subprocess, "run", run)
-    status = doctor.observe_deep_status(tmp_path, container="sandbox")
-    assert status.current is current
-    assert _codes(status) == ([] if reason is None else [reason])
-    assert "sandbox" in run.call_args.args[0] and run.call_args[1]["stdin"] is subprocess.DEVNULL
+    if saved:
+        assert deep.record_deep_attempt(booley_dir, _record())
+    path = deep.deep_stamp_path(booley_dir)
+    before = path.read_bytes() if saved else None
+    previous = deep.load_deep_record(booley_dir)
+    hold_replaces(monkeypatch, {path: 1000})  # only the deep stamp cannot be published
+    if not clean:
+        attempt.findings = (DiagnosticFinding(Severity.FAIL, "design failure"),)
+    result = run_doctor(tmp_path, deep=True, record_clean=True)
+    assert result.deep_status.current is saved
+    assert deep.load_deep_record(booley_dir) == previous
+    assert (path.read_bytes() if path.exists() else None) == before
+    assert result.clean is clean and result.exit_code == (0 if clean else 1)
+    assert "deep result was not saved" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("writer", ["automatic", "manual"])
+def test_persisted_reports_include_status_without_scheduling_or_dedup_changes(
+    tmp_path, booley_dir, attempt, writer
+):
+    assert deep.record_deep_attempt(booley_dir, _record(deep.DeepOutcome.INCOMPLETE))
+    if writer == "automatic":
+        report = auto_doctor.run_if_due(tmp_path, trigger="session-start")
+    else:
+        report = doctor.record_manual_result(tmp_path, run_doctor(tmp_path))
+    assert report["deep_status"] == deep.observe_deep_status(tmp_path).to_document()
+    assert report["deep_status"]["status"] == "due"
+    assert set(report["deep_status"]) == {"status", "reasons"}
+    # Deep status is metadata: changing it leaves the announcement identity alone.
+    changed = {**report, "deep_status": {"status": "current"}}
+    del changed["finding_hash"]
+    health.report_path(booley_dir).write_text(json.dumps(changed), encoding="utf-8")
+    assert health.read_health(tmp_path).finding_hash == report["finding_hash"]
+    assert health.compute_fingerprint(booley_dir, tmp_path) == report["fingerprint"]
+    assert health.read_health(tmp_path).assessment.clean
 
 
 SELECTED = SimpleNamespace(container_id="selected")
+BOTH_UNKNOWN = ["version-unavailable", "image-identity-unavailable"]
 
 
 @pytest.mark.parametrize(
-    "selected,stdout,identity",
+    "selected,container,stdout,codes",
     [
-        (SELECTED, f"{IMAGE}\n1.0\n", (IMAGE, "1.0")),
-        (SELECTED, "latest\n1.0\n", (None, "1.0")),
-        (SELECTED, "", (None, None)),
-        (None, "", (None, None)),
-        (doctor.session_runtime.SessionError("multiple running Sandboxes"), "", (None, None)),
+        pytest.param(SELECTED, None, f"{IMAGE}\nvalidated\n", [], id="current"),
+        pytest.param(
+            SELECTED, None, f"{IMAGE}\nsandbox-new\n", ["version-changed"], id="upgraded"
+        ),
+        pytest.param(SELECTED, None, f"{IMAGE}\n\n", ["version-unavailable"], id="no-version"),
+        pytest.param(
+            SELECTED,
+            None,
+            "latest\nvalidated\n",
+            ["image-identity-unavailable"],
+            id="malformed-image",
+        ),
+        pytest.param(SELECTED, None, "", BOTH_UNKNOWN, id="unreadable"),
+        pytest.param(None, None, "", BOTH_UNKNOWN, id="absent"),
+        pytest.param(
+            session_runtime.SessionError("multiple running Sandboxes"),
+            None,
+            "",
+            BOTH_UNKNOWN,
+            id="ambiguous",
+        ),
+        pytest.param(SELECTED, "sandbox", f"{IMAGE}\nvalidated\n", [], id="explicit-container"),
     ],
-    ids=["selected", "malformed", "unreadable", "absent", "ambiguous"],
 )
-def test_host_identity_reads_selected_sandbox(tmp_path, monkeypatch, selected, stdout, identity):
-    monkeypatch.setattr(doctor.runtime_context, "inside_session_runtime", lambda: False)
-    resolve = Mock(side_effect=[selected])
-    monkeypatch.setattr(doctor.session_runtime, "resolve_running_sandbox", resolve)
-    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout, ""))
-    monkeypatch.setattr(doctor.subprocess, "run", run)
-    assert doctor._observe_sandbox_identity(tmp_path, None) == identity
-    assert all("selected" in call.args[0] for call in run.call_args_list)
+def test_host_currency_reads_identity_inside_the_selected_sandbox(
+    tmp_path, monkeypatch, booley_dir, selected, container, stdout, codes
+):
+    assert deep.record_deep_attempt(booley_dir, _record(version="validated"))
+    place(monkeypatch, RuntimeLocation.HOST)
+    # The host's own version differs, so only the probed Sandbox version can match.
+    monkeypatch.setattr(booley, "__version__", "host-new")
+    resolved_roots: list[Path] = []
+
+    def resolve(workspace):
+        resolved_roots.append(workspace)
+        if isinstance(selected, Exception):
+            raise selected
+        return selected
+
+    # Booley's Session lookup stays replaced: staging each outcome would need a whole fake
+    # Session on Docker, and the Session's own tests cover the lookup.
+    monkeypatch.setattr(session_runtime, "resolve_running_sandbox", resolve)
+    route_bounded_capture_through_subprocess_run(monkeypatch, deep)
+    fake = GitCommandFake.install(monkeypatch)
+    fake.others = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+    assert _codes(deep.observe_deep_status(tmp_path, container=container)) == codes
+
+    probes = fake.calls("exec")
+    target = container or (selected.container_id if selected is SELECTED else None)
+    assert [target in command for command, _options in probes] == ([True] if target else [])
+    # The probe's stdin stays closed to the caller's input.
+    assert all(options["stdin"] is subprocess.DEVNULL for _command, options in probes)
+    if selected is SELECTED and container is None:
+        assert resolved_roots == [tmp_path]
+        resolved_roots.clear()
+        owner = tmp_path / "owner"
+        assert _codes(deep.observe_deep_status(tmp_path, sandbox_root=owner)) == codes
+        assert resolved_roots == [owner]
 
 
-def test_inside_currency_uses_live_package_version(tmp_path, monkeypatch):
-    success = _record(version="validated")
-    deep.record_deep_attempt(tmp_path, success)
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", lambda _: tmp_path)
-    monkeypatch.setattr(doctor.runtime_context, "inside_session_runtime", lambda: True)
-    monkeypatch.setattr(booley, "__version__", "upgraded")
-    monkeypatch.setenv(IMAGE_ENV, IMAGE)
-    assert _codes(doctor.observe_deep_status(tmp_path)) == ["version-changed"]
-
-
-def test_inside_identity_comes_from_issued_image_variable(tmp_path, monkeypatch):
-    deep.record_deep_attempt(tmp_path, _record())
-    monkeypatch.setattr(doctor, "resolve_common_booley_dir", lambda _: tmp_path)
-    monkeypatch.setattr(doctor.runtime_context, "inside_session_runtime", lambda: True)
-    monkeypatch.setenv(IMAGE_ENV, IMAGE)
-    assert doctor.observe_deep_status(tmp_path).current
-    monkeypatch.setenv(IMAGE_ENV, "latest")
-    malformed = doctor.observe_deep_status(tmp_path)
-    monkeypatch.delenv(IMAGE_ENV)
-    for status in (malformed, doctor.observe_deep_status(tmp_path)):
-        assert _codes(status) == ["image-identity-unavailable"]
+@pytest.mark.parametrize(
+    "version,image,codes",
+    [
+        ("validated", IMAGE, []),
+        ("upgraded", IMAGE, ["version-changed"]),
+        ("validated", "latest", ["image-identity-unavailable"]),
+        ("validated", None, ["image-identity-unavailable"]),
+    ],
+)
+def test_inside_identity_is_the_live_version_and_issued_image(
+    tmp_path, monkeypatch, booley_dir, version, image, codes
+):
+    assert deep.record_deep_attempt(booley_dir, _record(version="validated"))
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    # The installed version is the input; a test cannot reinstall Booley.
+    monkeypatch.setattr(booley, "__version__", version)
+    if image is None:
+        monkeypatch.delenv(IMAGE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(IMAGE_ENV, image)
+    status = deep.observe_deep_status(tmp_path)
+    assert _codes(status) == codes
+    if "image-identity-unavailable" in codes:
         assert "cannot verify Sandbox Image identity" in status.render()
 
 
@@ -490,22 +485,11 @@ def test_inside_identity_comes_from_issued_image_variable(tmp_path, monkeypatch)
     ],
 )
 def test_only_exact_pending_warning_is_exempt(
-    tmp_path, monkeypatch, severity, identifier, current
+    tmp_path, booley_dir, attempt, severity, identifier, current
 ):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-    result = doctor.DoctorRunResult(
-        {},
-        (DiagnosticFinding(Severity(severity), "finding", check_id=identifier),),
-        int(severity == "fail"),
-    )
-    reported = doctor._report_deep_currency(
-        tmp_path,
-        SimpleNamespace(booley_dir=booley_dir, common_booley_dir=booley_dir),
-        result,
-        deep.DeepAttemptSummary((), (), IMAGE),
-        True,
-    )
-    assert reported.deep_status.current is current
+    attempt.findings = (DiagnosticFinding(Severity(severity), "finding", check_id=identifier),)
+    result = run_doctor(tmp_path, deep=True, record_clean=True)
+    assert result.deep_status.current is current
     assert result.clean is False
     outcome = deep.load_deep_record(booley_dir).outcome
     assert outcome == (deep.DeepOutcome.SUCCESS if current else deep.DeepOutcome.FAILED)
@@ -513,72 +497,241 @@ def test_only_exact_pending_warning_is_exempt(
 
 @pytest.mark.parametrize("missing", [(), ("sim.selftest.good",)])
 @pytest.mark.parametrize("waived", [False, True])
-def test_waivers_never_supply_missing_execution(tmp_path, monkeypatch, missing, waived):
-    booley_dir = _stub_orchestration(tmp_path, monkeypatch)
-    finding = DiagnosticFinding(
-        Severity.WAIVED if waived else Severity.WARN,
-        "warning",
-        check_id="flow.fail-path-unvalidated",
+def test_waivers_never_supply_missing_execution(tmp_path, booley_dir, attempt, missing, waived):
+    attempt.missing = missing
+    attempt.findings = (
+        DiagnosticFinding(
+            Severity.WAIVED if waived else Severity.WARN,
+            "warning",
+            check_id="flow.fail-path-unvalidated",
+        ),
     )
-    result = doctor.DoctorRunResult({}, (finding,), 0)
-    reported = doctor._report_deep_currency(
-        tmp_path,
-        SimpleNamespace(booley_dir=booley_dir, common_booley_dir=booley_dir),
-        result,
-        deep.DeepAttemptSummary(missing, (), IMAGE),
-        True,
-    )
-    assert reported.deep_status.current is (waived and not missing)
+    status = run_doctor(tmp_path, deep=True, record_clean=True).deep_status
+    assert status.current is (waived and not missing)
     expected = (
         []
         if not (missing or not waived)
         else (["latest-attempt-incomplete"] if waived else ["latest-attempt-failed"])
     )
-    assert _codes(reported.deep_status) == expected
-
-
-def test_typed_timestamp_uses_unknown_display_when_unparseable(tmp_path):
-    assert deep.record_deep_attempt(tmp_path, replace(_record(), completed_at="invalid"))
-    status = deep.evaluate_deep_status(
-        deep.load_deep_record(tmp_path), version=booley.__version__, image_id=IMAGE
-    )
-    assert status.current
-    assert status.render() == f"deep Doctor current (Booley {booley.__version__}, unknown)"
-
-
-def _audit(root):
-    """The ProjectAudit Doctor builds for *root*'s own checkout."""
-    return readiness.ProjectAudit(
-        project_root=root,
-        booley_dir=resolve_checkout_booley_dir(root),
-        booley_toml={},
-        configs_toml={},
-        first_target="",
-    )
+    assert _codes(status) == expected
 
 
 @pytest.mark.parametrize("runtime", RUNTIMES)
 @pytest.mark.parametrize("layout", LAYOUTS)
-def test_clean_run_from_worktree_is_current_in_main(tmp_path, monkeypatch, layout, runtime):
-    """A clean Doctor run blesses the Sandbox for main and its worktrees alike."""
+def test_only_the_main_checkout_run_replaces_the_projects_doctor_records(
+    tmp_path, monkeypatch, capsys, attempt, layout, runtime
+):
+    """A worktree's findings never pass for the Project's (#5959)."""
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
-    monkeypatch.setattr(doctor, "_run_runtime_phase", lambda *_args: None)
-    monkeypatch.setattr(doctor, "_run_flow_and_core_phase", lambda *_args: None)
-    monkeypatch.setattr(
-        doctor, "_run_deep_phase", lambda *_args: deep.DeepAttemptSummary((), (), IMAGE)
+    common = main / ".booley"
+    records = (
+        health.report_path(common),
+        doctor_stamp.stamp_path(common),
+        deep.deep_stamp_path(common),
     )
-    monkeypatch.setattr(doctor.runtime_context, "inside_session_runtime", lambda: True)
+
+    def run(root):
+        code = doctor.run_doctor(argparse.Namespace(deep=True), root)
+        return code, capsys.readouterr().out
+
+    code, output = run(worktree)
+    assert code == 0
+    assert not any(path.exists() for path in records)
+    assert not health.report_path(worktree / ".booley").exists()
+    assert not doctor_stamp.stamp_path(worktree / ".booley").exists()
+    assert not deep.deep_stamp_path(worktree / ".booley").exists()
+    assert "deep result was not saved: only a run in the main checkout records it" in output
+
+    assert run(main)[0] == 0
+    assert all(path.exists() for path in records)
+    assert doctor_stamp.check_stamp_advisory(common, worktree) is None
+    assert deep.observe_deep_status(worktree).current
+    published = [path.read_bytes() for path in records]
+
+    attempt.findings = (
+        DiagnosticFinding(Severity.WARN, "worktree-only warning", check_id="test.worktree-only"),
+    )
+    code, output = run(worktree)
+    assert code == 0
+    assert "worktree-only warning" in output
+    assert [path.read_bytes() for path in records] == published
+    for reader in (main, worktree):
+        summary = health_presentation.current_summary(reader)
+        assert summary.startswith("Automatic Doctor is clean.")
+    assert health.consume_changed_snapshot(main, channel="session-up").assessment.clean
+
+
+def test_observe_sandbox_identity_probes_and_validates_bounds(tmp_path, monkeypatch):
+    """Public identity probe validates image digests and version tokens on both venues."""
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv(IMAGE_ENV, IMAGE)
-    for runner, reader in ((worktree, main), (main, worktree)):
-        monkeypatch.setattr(
-            doctor, "_run_project_phase", lambda *_a, root=runner, **_k: (None, _audit(root))
-        )
-        doctor.run_doctor_result(argparse.Namespace(deep=True), runner)
-        reset_cache()  # the reader is another process in real use
-        common = resolve_common_booley_dir(reader)
-        assert common == main / ".booley"
-        assert doctor_stamp.check_stamp_advisory(common, reader) is None
-        assert doctor.observe_deep_status(reader).current
-        assert not (worktree / ".booley" / "runtime" / "doctor_stamp.json").exists()
-        assert not deep.deep_stamp_path(worktree / ".booley").exists()
-        reset_cache()
+    assert deep.observe_sandbox_identity(tmp_path) == (IMAGE, booley.__version__)
+    monkeypatch.setenv(IMAGE_ENV, "latest")
+    assert deep.observe_sandbox_identity(tmp_path) == (None, booley.__version__)
+    monkeypatch.delenv(IMAGE_ENV, raising=False)
+    assert deep.observe_sandbox_identity(tmp_path) == (None, booley.__version__)
+
+    place(monkeypatch, RuntimeLocation.HOST)
+    route_bounded_capture_through_subprocess_run(monkeypatch, deep)
+    fake = GitCommandFake.install(monkeypatch)
+    cases: list[tuple[object, tuple[str | None, str | None]]] = [
+        (subprocess.CompletedProcess(["docker"], 0, f"{IMAGE}\n1.2.3\n", ""), (IMAGE, "1.2.3")),
+        (subprocess.CompletedProcess(["docker"], 0, "latest\n1.2.3\n", ""), (None, "1.2.3")),
+        (
+            subprocess.CompletedProcess(["docker"], 0, f"{IMAGE}\nbad version!\n", ""),
+            (IMAGE, None),
+        ),
+        (subprocess.CompletedProcess(["docker"], 0, f"{IMAGE}\n", ""), (None, None)),
+        (subprocess.CompletedProcess(["docker"], 1, f"{IMAGE}\n1.2.3\n", ""), (None, None)),
+        (OSError("docker missing"), (None, None)),
+        (subprocess.TimeoutExpired(["docker"], 15), (None, None)),
+    ]
+    for reply, expected in cases:
+
+        def _answer(cmd, *, _reply=reply, **_kw):
+            if isinstance(_reply, BaseException):
+                raise _reply
+            return _reply
+
+        fake.others = _answer
+        assert deep.observe_sandbox_identity(tmp_path, "cid") == expected
+
+    probes = fake.calls("exec")
+    assert len(probes) == len(cases)
+    for command, options in probes:
+        assert "cid" in command
+        assert command[-4:-1] == ["python3", "-I", "-c"]
+        assert options["stdin"] is subprocess.DEVNULL
+
+
+_DECOUPLED_SESSION_UP_PROBE = """
+import argparse, sys
+from pathlib import Path
+import pytest
+from booley.runtime.session import session_runtime
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.fake_docker_executable import install_fake_docker
+from tests.sandbox_venue_fake import place_child
+
+project_root, bin_dir, image_id = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+place_child(RuntimeLocation.HOST)
+with pytest.MonkeyPatch.context() as mp:
+    install_fake_docker(bin_dir, mp, {"exec": (0, f"{image_id}\\nvalidated")})
+    # Sandbox start needs a full issued container lifecycle; FakeDocker guards every CLI call.
+    session_runtime.ensure = lambda *_a, **_kw: session_runtime.EnsureResult("sandbox", True)
+
+    from booley.harness import booley as cli
+
+    assert "booley.harness.doctor_deep" not in sys.modules
+    assert "booley.harness.doctor" not in sys.modules
+    # Private: main() resolves host Session context through Docker first; enter the session step directly.
+    code = cli._session_up(argparse.Namespace(), project_root)
+    assert code == 0
+    assert "booley.harness.doctor_deep" in sys.modules
+    assert "booley.harness.doctor" not in sys.modules
+"""
+
+
+def test_doctor_deep_is_decoupled_from_doctor_module(tmp_path):
+    """`doctor_deep` does not depend on `doctor`, and `session up` does not import `doctor`."""
+    assert not hasattr(doctor, "observe_deep_status")
+    assert not hasattr(doctor, "_observe_sandbox_identity")
+
+    targets_by_source: dict[str, set[str]] = defaultdict(set)
+    for dependency in analyze_imports(Path(booley.__file__).resolve().parent):
+        targets_by_source[dependency.source].add(dependency.target)
+    reachable: set[str] = set()
+    queue: deque[str] = deque(["booley.harness.doctor_deep"])
+    while queue:
+        current = queue.popleft()
+        if current in reachable:
+            continue
+        reachable.add(current)
+        queue.extend(targets_by_source.get(current, ()))
+    assert "booley.harness.doctor" not in reachable
+
+    project_root = tmp_path / "project"
+    project_booley = project_root / ".booley"
+    project_booley.mkdir(parents=True)
+    assert deep.record_deep_attempt(project_booley, _record(version="validated"))
+
+    env = {k: v for k, v in os.environ.items() if k != "BOOLEY_DIR"}
+    env["HOME"] = str(tmp_path / "home")
+    env["XDG_CONFIG_HOME"] = str(tmp_path / "xdg")
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
+    result = run_bounded_child(
+        [
+            sys.executable,
+            "-c",
+            _DECOUPLED_SESSION_UP_PROBE,
+            str(project_root),
+            str(tmp_path / "bin"),
+            IMAGE,
+        ],
+        env=env,
+        cwd=project_root,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "deep Doctor current (Booley validated, 01 JAN 2000)" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "stdout,expected_line",
+    [
+        pytest.param(
+            f"{IMAGE}\nvalidated\n",
+            "deep Doctor current (Booley validated, 01 JAN 2000)",
+            id="current",
+        ),
+        pytest.param(
+            f"{OTHER_IMAGE}\nvalidated\n",
+            "deep Doctor due: Sandbox Image changed",
+            id="image-changed",
+        ),
+        pytest.param(
+            f"{IMAGE}\nsandbox-new\n",
+            "deep Doctor due: Booley validated → sandbox-new",
+            id="version-changed",
+        ),
+        pytest.param(
+            "latest\nvalidated\n",
+            "deep Doctor due: cannot verify Sandbox Image identity",
+            id="unknown-image",
+        ),
+        pytest.param(
+            f"{IMAGE}\n\n",
+            "deep Doctor due: cannot verify executing Booley version",
+            id="unknown-version",
+        ),
+        pytest.param(
+            "",
+            "deep Doctor due: cannot verify executing Booley version; "
+            "cannot verify Sandbox Image identity",
+            id="probe-unavailable",
+        ),
+    ],
+)
+def test_session_up_deep_notice_uses_extracted_probe(
+    tmp_path, monkeypatch, capsys, booley_dir, stdout, expected_line
+):
+    """`session up` renders deep currency through the extracted probe without touching `doctor`."""
+    assert deep.record_deep_attempt(booley_dir, _record(version="validated"))
+    place(monkeypatch, RuntimeLocation.HOST)
+    # The host's own version differs, so only the probed Sandbox version can match.
+    monkeypatch.setattr(booley, "__version__", "host-new")  # boundary: installed Booley version
+    monkeypatch.setattr(
+        session_runtime, "ensure", lambda *_a, **_kw: session_runtime.EnsureResult("sandbox", True)
+    )  # boundary: Docker Sandbox start
+    route_bounded_capture_through_subprocess_run(monkeypatch, deep)
+    fake = GitCommandFake.install(monkeypatch)
+    fake.others = lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+    # Private: main() resolves host Session context through Docker first, so enter the session step
+    # directly, as tests/harness/test_booley.py and tests/harness/test_doctor_deep_execution.py do.
+    assert cli._session_up(argparse.Namespace(), tmp_path) == 0
+
+    assert expected_line in capsys.readouterr().out.splitlines()
+    probes = fake.calls("exec")
+    assert len(probes) == 1
+    assert "sandbox" in probes[0][0]
+    assert probes[0][1]["stdin"] is subprocess.DEVNULL

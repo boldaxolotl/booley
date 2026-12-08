@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import dataclasses
 import errno
 import json
+import math
 import os
 import sys
 import textwrap
@@ -14,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.progress_lifecycle import progress_document
 from booley.mcp import endpoint_process, job_results
 from booley.mcp.call_context import CallContext
@@ -21,14 +25,17 @@ from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records, job_slots
 from booley.runtime.handles import HandleStore
 from booley.runtime.pid import is_pid_alive
-from booley.runtime.timefmt import utc_now_rfc3339
 from tests.conftest import symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s, scaled
 
 SOURCE_ROOT = Path(__file__).parents[2] / "src"
-pytestmark = pytest.mark.timeout(120)
-JOB_TIMEOUT = 30
-WAIT_TIMEOUT = 20
+pytestmark = pytest.mark.timeout(math.ceil(4 * hang_guard_s()))
+JOB_TIMEOUT = hang_guard_s()
+WAIT_TIMEOUT = hang_guard_s()
+# Job timeouts the tests assert fire; whole seconds because the message formats them.
+_KILL_AFTER_S = math.ceil(scaled(1))
+_MEASURE_KILL_AFTER_S = math.ceil(scaled(4))
 
 
 @pytest.fixture
@@ -42,9 +49,8 @@ def context(tmp_path, monkeypatch):
     }
     for key, value in overrides.items():
         monkeypatch.setenv(key, value)
-    monkeypatch.setattr(job_results, "project_goal_store", lambda: None)
     monkeypatch.delenv("BOOLEY_MCP_NESTED", raising=False)
-    return CallContext(tmp_path, runtime / "jobs", None, tmp_path / "logs", runtime, overrides)
+    return CallContext(tmp_path, runtime / "jobs", tmp_path / "logs", runtime, overrides)
 
 
 class Activity:
@@ -70,12 +76,9 @@ async def wait_until(predicate):
         await asyncio.sleep(0.01)
 
 
-async def stop_jobs(jobs):
-    tasks = list(jobs._tasks.values())
-    for task in tasks:
-        if not task.done():
-            task.cancel()
-    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=15)
+async def stop_jobs(jobs, *run_ids):
+    for run_id in run_ids:
+        await asyncio.wait_for(jobs.cancel(run_id), timeout=hang_guard_s())
 
 
 def gated_command(context):
@@ -85,7 +88,7 @@ def gated_command(context):
         ready = Path({str(context.work_dir / "ready")!r})
         release = Path({str(context.work_dir / "release")!r})
         ready.write_text('ready')
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + {2 * hang_guard_s()}
         while not release.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         if not release.exists():
@@ -131,8 +134,8 @@ async def test_job_creation_allocates_handles_and_broken_maps_do_not_gate_execut
 ):
     project = tmp_path / "project-data"
     project.mkdir()
-    monkeypatch.setattr("booley.runtime.booley_dir.resolve_common_booley_dir", lambda: project)
-    store = HandleStore(project, jobs=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(project))
+    store = HandleStore(project)
     if broken:
         store.root.mkdir(parents=True)
         store.path.write_text("broken")
@@ -158,36 +161,15 @@ async def test_job_creation_allocates_handles_and_broken_maps_do_not_gate_execut
         assert tuple(store.load().entries.values()) == ("J-LINT1",)
 
 
-def test_goal_job_handle_uses_bound_project_directory(context, tmp_path, monkeypatch):
-    from dataclasses import replace
-
-    project = tmp_path / "bound-project"
-    monkeypatch.setattr(
-        "booley.runtime.booley_dir.resolve_common_booley_dir",
-        lambda: pytest.fail("Goal handle must use its admitted binding"),
-    )
-    binding = SimpleNamespace(booley_dir=project, to_json=lambda: {})
-    bound = replace(context, binding=binding)
-    rec = job_records.JobRecord("goal-run", "sim", utc_now_rfc3339(), JOB_TIMEOUT)
-    JobLifecycle._stamp_context(rec, bound)
-    assert HandleStore(project, jobs=True).load().entries == {"goal-run": "J-SIM1"}
-
-
-def test_job_progress_follows_symlinked_booley_dir_entry(context, tmp_path, monkeypatch):
-    """Progress behind a Job report is read and repaired through the linked entry."""
+@pytest.mark.asyncio
+async def test_job_progress_refuses_symlinked_booley_dir_entry(context, tmp_path, monkeypatch):
+    """Progress behind a symlinked ``.booley`` entry is refused like any other symlink."""
     real = tmp_path / "real-booley-dir"
     entry = tmp_path / "project" / ".booley"
     entry.parent.mkdir()
-    real.mkdir()  # the pin needs an existing target
-    symlink_or_skip(entry, real)
+    real.mkdir()
+    symlink_or_skip(entry, real, target_is_directory=True)
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(entry / "runtime"))
-    monkeypatch.setattr(
-        job_results,
-        "project_goal_store",
-        lambda: SimpleNamespace(
-            booley_dir=entry, list_records=lambda: SimpleNamespace(records=())
-        ),
-    )
     rec = job_records.JobRecord("run-1", "sim", utc_now_rfc3339(), JOB_TIMEOUT)
     job_records.write_record(rec, root=entry / "runtime" / "jobs")
     checkpoint = real / "runtime" / "flow-reports" / "sim" / "1" / "progress.json"
@@ -206,12 +188,10 @@ def test_job_progress_follows_symlinked_booley_dir_entry(context, tmp_path, monk
         encoding="utf-8",
     )
 
-    partial = job_results.JobRepository().progress_for_run("sim", "run-1")
-    assert partial is not None
-    assert partial["partial"] is True
+    assert job_results.JobRepository().progress_for_run("sim", "run-1") is None
 
-    JobLifecycle()._record_terminal(rec, 2, timed_out=False)
-    assert json.loads(checkpoint.read_text(encoding="utf-8"))["phase"] == "aborted"
+    JobLifecycle().reconcile_orphaned()
+    assert json.loads(checkpoint.read_text(encoding="utf-8"))["phase"] == "running"
 
 
 @pytest.mark.asyncio
@@ -231,15 +211,17 @@ async def test_launch_failure_is_terminal(context):
 
 @pytest.mark.asyncio
 async def test_detached_poll_and_duplicate_attach_across_instances(context):
-    jobs = JobLifecycle()
+    activity = Activity()
+    jobs = JobLifecycle(activity)
     cmd = gated_command(context)
+    submission = await jobs.submit_and_wait(
+        "lint", cmd, JOB_TIMEOUT, context=context, wait_seconds=0
+    )
+    run_id = submission.poll.run_id
     try:
-        submission = await jobs.submit_and_wait(
-            "lint", cmd, JOB_TIMEOUT, context=context, wait_seconds=0
-        )
-        run_id = submission.poll.run_id
         await wait_until((context.work_dir / "ready").exists)
         assert (await jobs.poll(run_id, 0)).status == "running"
+        assert (activity.starts, activity.ends) == (1, 0)  # a detached Job keeps the server busy
         restarted = JobLifecycle()
         attached = await restarted.submit_and_wait(
             "lint", cmd, JOB_TIMEOUT, context=context, wait_seconds=0
@@ -252,9 +234,9 @@ async def test_detached_poll_and_duplicate_attach_across_instances(context):
         assert adopted.result.report_fresh is True
         result = await jobs.poll(run_id, WAIT_TIMEOUT)
         assert result.result.stdout.strip() == "completed"
-        assert len(jobs._tasks) == 1 and not restarted._tasks
+        assert activity.ends == 1
     finally:
-        await stop_jobs(jobs)
+        await stop_jobs(jobs, run_id)
 
 
 @pytest.mark.asyncio
@@ -263,14 +245,14 @@ async def test_timeout_persists_failure_and_balances_activity(context):
     jobs = JobLifecycle(activity)
     submission = await jobs.submit_and_wait(
         "lint",
-        command("import time; time.sleep(10)"),
-        1,
+        command(f"import time; time.sleep({10 * _KILL_AFTER_S})"),
+        _KILL_AFTER_S,
         context=context,
         wait_seconds=WAIT_TIMEOUT,
     )
     result = submission.poll.result
     assert result.exit_code == 2
-    assert "timed out after 1s" in result.stderr
+    assert f"timed out after {_KILL_AFTER_S}s" in result.stderr
     rec = job_records.read_record(submission.poll.run_id, context.jobs_root)
     assert rec.status == "failed" and not is_pid_alive(rec.pid)
     assert activity.starts == activity.ends == 1
@@ -295,7 +277,7 @@ async def test_running_cancel_is_terminal_after_process_stops_and_root_stays_pin
         assert activity.starts == activity.ends == 1
         assert not (context.work_dir / "different-runtime/jobs").exists()
     finally:
-        await stop_jobs(jobs)
+        await stop_jobs(jobs, run_id)
 
 
 def write_report(context, run_id, report):
@@ -322,23 +304,6 @@ async def test_restart_adopts_only_matching_terminal_report(context, foreign):
     )
 
 
-@pytest.mark.asyncio
-async def test_adopted_cancel_keeps_completion_that_wins_race(context, monkeypatch):
-    run_id = "adopted"
-    rec = job_records.JobRecord(run_id, "lint", utc_now_rfc3339(), 5, pid=os.getpid())
-    job_records.write_record(rec, context.jobs_root)
-    jobs = JobLifecycle()
-
-    async def finish_before_termination(_pid):
-        assert job_records.read_record(run_id, context.jobs_root).status == "running"
-        write_report(context, run_id, {"exit_code": 0, "passed": True})
-
-    monkeypatch.setattr(jobs, "_cancel_process", finish_before_termination)
-    assert await jobs.cancel(run_id) == "finished"
-    assert (await jobs.poll(run_id)).result.exit_code == 0
-    assert job_records.read_record(run_id, context.jobs_root).status == "done"
-
-
 def _finish_record(context, run_id: str) -> None:
     """Write the owner's terminal record, as a baseline Job's supervisor does."""
     done = job_records.read_record(run_id, context.jobs_root)
@@ -353,44 +318,38 @@ def _assert_owner_outcome_kept(context, run_id: str) -> None:
     assert (final.status, final.exit_code) == ("done", 0)
 
 
-def test_reconcile_keeps_a_terminal_record_written_after_listing(context, monkeypatch):
-    run_id = "baseline-like"
-    rec = job_records.JobRecord(run_id, "sim_baseline", utc_now_rfc3339(), 60, pid=os.getpid())
+def _live_owner_record(context, endpoint: str = "sim_baseline") -> str:
+    """A RUNNING record owned by another supervisor whose process (this one) is alive."""
+    rec = job_records.JobRecord("baseline-like", endpoint, utc_now_rfc3339(), 60, pid=os.getpid())
     job_records.write_record(rec, context.jobs_root)
+    return rec.run_id
+
+
+@pytest.mark.parametrize("meanwhile", ["finish", "delete"])
+def test_reconcile_respects_the_owner_writing_after_listing(context, monkeypatch, meanwhile):
+    run_id = _live_owner_record(context)
     jobs = JobLifecycle()
 
-    def owner_finishes_then_reads_dead(_pid):
-        _finish_record(context, run_id)
+    def owner_acts_then_reads_dead(_pid):
+        if meanwhile == "finish":
+            _finish_record(context, run_id)
+        else:
+            job_records.delete_record(run_id, root=context.jobs_root)
         return False
 
-    monkeypatch.setattr(jobs, "_is_alive", owner_finishes_then_reads_dead)
+    # Private seam: the owner must act exactly between the listing and the liveness
+    # read; no real process can be timed into that window.
+    monkeypatch.setattr(jobs, "_is_alive", owner_acts_then_reads_dead)
     jobs.reconcile_orphaned()
-    _assert_owner_outcome_kept(context, run_id)
-
-
-def test_reconcile_skips_a_record_deleted_after_listing(context, monkeypatch):
-    run_id = "vanishing"
-    rec = job_records.JobRecord(run_id, "sim_baseline", utc_now_rfc3339(), 60, pid=os.getpid())
-    job_records.write_record(rec, context.jobs_root)
-    jobs = JobLifecycle()
-
-    def record_removed_then_dead(_pid):
-        job_records.delete_record(run_id, root=context.jobs_root)
-        return False
-
-    monkeypatch.setattr(jobs, "_is_alive", record_removed_then_dead)
-    jobs.reconcile_orphaned()
-    assert job_records.read_record(run_id, context.jobs_root) is None
+    if meanwhile == "finish":
+        _assert_owner_outcome_kept(context, run_id)
+    else:
+        assert job_records.read_record(run_id, context.jobs_root) is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("owner_state", ["dead", "live"])
-async def test_adopted_cancel_keeps_a_terminal_record_written_by_its_owner(
-    context, monkeypatch, owner_state
-):
-    run_id = "baseline-like"
-    rec = job_records.JobRecord(run_id, "sim_baseline", utc_now_rfc3339(), 60, pid=os.getpid())
-    job_records.write_record(rec, context.jobs_root)
+async def test_adopted_cancel_keeps_a_terminal_record_written_by_its_owner(context, monkeypatch):
+    run_id = _live_owner_record(context)
     jobs = JobLifecycle()
     liveness = iter([True])  # ``cancel``'s own status check comes first
 
@@ -400,35 +359,44 @@ async def test_adopted_cancel_keeps_a_terminal_record_written_by_its_owner(
         _finish_record(context, run_id)
         return False
 
-    async def owner_finishes_during_termination(_pid):
-        _finish_record(context, run_id)
-
-    if owner_state == "dead":
-        monkeypatch.setattr(jobs, "_is_alive", is_alive)
-    else:
-        monkeypatch.setattr(jobs, "_is_alive", lambda _pid: True)
-        monkeypatch.setattr(jobs, "_cancel_process", owner_finishes_during_termination)
-
+    # Private seam: the owner must finish exactly between two liveness reads.
+    monkeypatch.setattr(jobs, "_is_alive", is_alive)
     assert await jobs.cancel(run_id) == "finished"
     _assert_owner_outcome_kept(context, run_id)
 
 
 @pytest.mark.asyncio
-async def test_adopted_cancel_still_cancels_an_owner_that_fails_on_sigterm(context, monkeypatch):
-    run_id = "baseline-like"
-    rec = job_records.JobRecord(run_id, "sim_baseline", utc_now_rfc3339(), 60, pid=os.getpid())
-    job_records.write_record(rec, context.jobs_root)
+@pytest.mark.parametrize(
+    ("owner_writes", "outcome", "status", "exit_code"),
+    [
+        ("report", "finished", "done", 0),
+        ("record-done", "finished", "done", 0),
+        # A SIGTERMed owner's failure is still the user's cancellation.
+        ("record-failed", "running", "cancelled", 130),
+    ],
+)
+async def test_adopted_cancel_when_the_owner_writes_during_termination(
+    context, monkeypatch, owner_writes, outcome, status, exit_code
+):
+    run_id = _live_owner_record(context, "lint")  # ``write_report`` writes a lint report
     jobs = JobLifecycle()
 
-    async def owner_records_failure_on_sigterm(_pid):
-        failed = job_records.read_record(run_id, context.jobs_root)
-        assert failed is not None
-        failed.status, failed.exit_code, failed.ended_at = "failed", 2, utc_now_rfc3339()
-        job_records.write_record(failed, context.jobs_root)
+    async def terminate(_pid, _grace=None):
+        assert job_records.read_record(run_id, context.jobs_root).status == "running"
+        if owner_writes == "report":
+            write_report(context, run_id, {"exit_code": 0, "passed": True})
+        elif owner_writes == "record-done":
+            _finish_record(context, run_id)
+        else:
+            failed = job_records.read_record(run_id, context.jobs_root)
+            failed.status, failed.exit_code, failed.ended_at = "failed", 2, utc_now_rfc3339()
+            job_records.write_record(failed, context.jobs_root)
 
-    monkeypatch.setattr(jobs, "_cancel_process", owner_records_failure_on_sigterm)
-    assert await jobs.cancel(run_id) == "running"
-    assert job_records.read_record(run_id, context.jobs_root).status == "cancelled"
+    # Private seam: the owner's write must land during termination.
+    monkeypatch.setattr(jobs, "_cancel_process", terminate)
+    assert await jobs.cancel(run_id) == outcome
+    assert (await jobs.poll(run_id)).result.exit_code == exit_code
+    assert job_records.read_record(run_id, context.jobs_root).status == status
 
 
 @pytest.mark.asyncio
@@ -444,16 +412,24 @@ def test_import_and_execution_work_when_sdk_and_adapter_imports_are_blocked(cont
         import asyncio, importlib.abc, sys
         from pathlib import Path
         sys.path.insert(0, {str(SOURCE_ROOT)!r})
+        adapter_modules = {{
+            'booley.mcp._subprocess_runner',
+            'booley.mcp._job_dispatch',
+            'booley.mcp._endpoint_dispatch',
+            'booley.mcp._protocol_handlers',
+            'booley.mcp._bootstrap',
+            'booley.mcp.server',
+        }}
         class BlockSdk(importlib.abc.MetaPathFinder):
             def find_spec(self, fullname, path=None, target=None):
-                if fullname == 'mcp' or fullname.startswith('mcp.') or fullname == 'booley.mcp.server':
+                if fullname == 'mcp' or fullname.startswith('mcp.') or fullname in adapter_modules:
                     raise AssertionError('forbidden dependency: ' + fullname)
         sys.meta_path.insert(0, BlockSdk())
         from booley.mcp.call_context import CallContext
         from booley.mcp.job_lifecycle import JobLifecycle
         from booley.mcp.report_encoding import ReportEncoder
         root = Path({str(context.runtime_dir)!r})
-        context = CallContext(None, root / 'jobs', None, None, root, {{}})
+        context = CallContext(None, root / 'jobs', None, root, {{}})
         async def run():
             jobs = JobLifecycle()
             run_id = jobs.submit('lint', [sys.executable, '-c', 'print("ok")'], {JOB_TIMEOUT}, context=context)
@@ -462,16 +438,24 @@ def test_import_and_execution_work_when_sdk_and_adapter_imports_are_blocked(cont
             assert 'ok' in ReportEncoder().text_result(state.result.exit_code, state.result.stdout, '')
             assert ReportEncoder().structured_report({{'passed': True}})['passed'] is True
         asyncio.run(run())
-        assert 'mcp' not in sys.modules and 'booley.mcp.server' not in sys.modules
+        assert 'mcp' not in sys.modules and not (adapter_modules & set(sys.modules))
     """)
-    result = run_bounded_child([sys.executable, "-c", script], cwd=context.work_dir, timeout=40)
+    result = run_bounded_child(
+        [sys.executable, "-c", script], cwd=context.work_dir, timeout=2 * hang_guard_s()
+    )
     assert result.returncode == 0, result.stderr
+
+
+#: A Job that runs alone: any other claim of the memory class waits behind it.
+_RUN_ALONE = job_slots.MemoryClaim(budget_mb=1024.0, run_alone=True)
 
 
 class FastSupervisor(JobLifecycle):
     @staticmethod
     async def _run_process(cmd, **kwargs):
-        return await endpoint_process._run_subprocess(
+        # Watchdog tick and cancel grace have no environment knob, and
+        # the default 5 s tick would make every queued-Job test slow.
+        return await endpoint_process.run_subprocess(
             cmd, watchdog_tick=0.01, cancel_grace=0.1, **kwargs
         )
 
@@ -480,10 +464,11 @@ def queued_command(context):
     return command(f"""
         from pathlib import Path
         import os, time
-        from booley.runtime.job_slots import SlotStore, slots_dir
+        from booley.runtime.job_slots import MemoryClaim, SlotStore, slots_dir
         store = SlotStore(slots_dir())
-        deadline = time.monotonic() + 60
-        token = store.acquire('heavy', pid=os.getpid(), timeout_s=30, poll_interval=0.01,
+        deadline = time.monotonic() + {2 * hang_guard_s()}
+        token = store.acquire("memory", pid=os.getpid(), timeout_s={hang_guard_s()}, poll_interval=0.01,
+            memory=MemoryClaim(budget_mb=1024.0, run_alone=True),
             on_submitted=lambda _: Path({str(context.work_dir / "queued")!r}).touch(),
             should_abort=lambda: time.monotonic() > deadline)
         try:
@@ -498,10 +483,12 @@ def queued_command(context):
 @pytest.mark.parametrize("withdraw", [False, True])
 async def test_real_queued_job_credit_and_withdrawal(context, withdraw):
     store = job_slots.SlotStore(job_slots.slots_dir())
-    holder = store.acquire("heavy", pid=os.getpid(), timeout_s=60)
+    holder = store.acquire(
+        "memory", pid=os.getpid(), timeout_s=2 * hang_guard_s(), memory=_RUN_ALONE
+    )
     jobs = FastSupervisor()
+    run_id = jobs.submit("lint", queued_command(context), JOB_TIMEOUT, context=context)
     try:
-        run_id = jobs.submit("lint", queued_command(context), JOB_TIMEOUT, context=context)
         await wait_until((context.work_dir / "queued").exists)
         # Real-process admission and withdrawal use startup-safe budgets.
         # Exact queue-time credit is exercised with the controlled clock below.
@@ -519,54 +506,97 @@ async def test_real_queued_job_credit_and_withdrawal(context, withdraw):
             assert (context.work_dir / "started").exists()
     finally:
         store.release(holder)
-        await stop_jobs(jobs)
+        await stop_jobs(jobs, run_id)
 
 
-def _sharing_violation() -> PermissionError:
-    """The error Windows raises when unlinking a file another handle holds open."""
-    exc = PermissionError(13, "The process cannot access the file")
-    exc.winerror = 32  # type: ignore[attr-defined]  # POSIX lacks the field
-    return exc
+def requeued_command(context):
+    """A child that claims memory again after an OOM kill: run alone, with the reason."""
+    return command(f"""
+        from pathlib import Path
+        import os, time
+        from booley.runtime import job_slots
+        store = job_slots.SlotStore(job_slots.slots_dir())
+        deadline = time.monotonic() + {2 * hang_guard_s()}
+        claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=None, run_alone=True)
+        token = store.acquire(job_slots.CLASS_MEMORY, pid=os.getpid(), timeout_s={hang_guard_s()},
+            poll_interval=0.01, memory=claim, queue_reason='requeued after out-of-memory',
+            on_submitted=lambda _: Path({str(context.work_dir / "queued")!r}).touch(),
+            should_abort=lambda: time.monotonic() > deadline)
+        store.release(token)
+    """)
+
+
+@contextlib.asynccontextmanager
+async def requeued_job(context):
+    """A Job whose child is queued again behind a live memory holder."""
+    store = job_slots.SlotStore(job_slots.slots_dir())
+    holder_claim = job_slots.MemoryClaim(budget_mb=1000.0, reservation_mb=100.0)
+    holder = store.acquire(
+        job_slots.CLASS_MEMORY, pid=os.getpid(), timeout_s=2 * hang_guard_s(), memory=holder_claim
+    )
+    jobs = FastSupervisor()
+    run_id = jobs.submit("lint", requeued_command(context), JOB_TIMEOUT, context=context)
+    try:
+        await wait_until((context.work_dir / "queued").exists)
+        yield jobs, run_id
+    finally:
+        store.release(holder)
+        await stop_jobs(jobs, run_id)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("fault", "expected"),
-    [
-        pytest.param(_sharing_violation, "queued", id="sharing-once"),
-        pytest.param(lambda: FileNotFoundError("promoted"), "running", id="not-found"),
-    ],
-)
-async def test_queued_cancel_withdrawal_unlink_faults(context, monkeypatch, fault, expected):
-    """A transient sharing error on the withdrawal unlink is retried (queued, #2089);
-    a missing entry means promotion won the race (running)."""
+async def test_cancelled_requeued_job_names_the_requeue(context):
+    async with requeued_job(context) as (jobs, run_id):
+        queued = await jobs.poll(run_id)
+        assert queued.phase.startswith(
+            "QUEUED (position 1): waits to run alone (requeued after out-of-memory)"
+        )
+        assert await jobs.cancel(run_id) == "queued"
+        result = (await jobs.poll(run_id)).result
+        assert result.exit_code == 130
+        assert "while queued again (requeued after out-of-memory)" in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_unrecorded_cancellation_keeps_no_requeue_reason(context, monkeypatch):
+    """A reason saved for a cancellation that never got recorded must not linger."""
+    async with requeued_job(context) as (jobs, run_id):
+
+        async def task_already_finished(*_args):
+            return None
+
+        # Private seams: the stale reason is in-memory state with no public read, and
+        # the race needs the task to finish between withdrawal and cancellation.
+        with monkeypatch.context() as race:
+            race.setattr(jobs, "_cancel_tracked_task", task_already_finished)
+            assert jobs._cancel_waiter(job_records.read_record(run_id, context.jobs_root))
+            assert jobs._requeue_reasons == {run_id: "requeued after out-of-memory"}
+
+            await jobs.cancel(run_id)
+
+            assert jobs._requeue_reasons == {}
+
+
+def test_child_requeued_reads_the_reason_of_its_own_claim(context):
     store = job_slots.SlotStore(job_slots.slots_dir())
-    holder = store.acquire("heavy", pid=os.getpid(), timeout_s=60)
-    jobs = FastSupervisor()
-    real_unlink = Path.unlink
-    raised: list[Path] = []
-
-    def faulty_unlink(path, *args, **kwargs):
-        is_waiter = path.parent.name == "heavy" and path.name.startswith("w-")
-        if is_waiter and not raised:
-            raised.append(path)
-            raise fault()
-        return real_unlink(path, *args, **kwargs)
-
+    claim = {"pid": os.getpid(), "timeout_s": 2 * hang_guard_s(), "memory": _RUN_ALONE}
+    rec = job_records.JobRecord("lint-1", "lint", utc_now_rfc3339(), JOB_TIMEOUT, pid=os.getpid())
+    jobs = JobLifecycle()
+    # Private seam (both ``_child_requeued`` blocks): the budget reset it drives shows
+    # only as elapsed wall time (covered with a controlled clock below).
+    first = store.acquire(job_slots.CLASS_MEMORY, **claim)
     try:
-        run_id = jobs.submit("lint", queued_command(context), JOB_TIMEOUT, context=context)
-        await wait_until((context.work_dir / "queued").exists)
-        monkeypatch.setattr(Path, "unlink", faulty_unlink)
-        outcome = await jobs.cancel(run_id)
-        monkeypatch.setattr(Path, "unlink", real_unlink)
-        assert raised, "the withdrawal never unlinked a waiter entry"
-        assert outcome == expected
-        assert (await jobs.poll(run_id)).result.exit_code == 130
-        assert not (context.work_dir / "started").exists()
+        assert jobs._child_requeued(rec) is False  # a first claim must not reset the budget
     finally:
-        monkeypatch.setattr(Path, "unlink", real_unlink)
-        store.release(holder)
-        await stop_jobs(jobs)
+        store.release(first)
+    token = store.acquire(
+        job_slots.CLASS_MEMORY, **claim, queue_reason="requeued after out-of-memory"
+    )
+    try:
+        assert jobs._child_requeued(rec) is True  # a Job without a PID owns no claim
+        assert jobs._child_requeued(dataclasses.replace(rec, pid=None)) is False
+    finally:
+        store.release(token)
 
 
 def descendant_command(context):
@@ -576,33 +606,31 @@ import os, signal, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 Path({str(descendant_ready)!r}).write_text(str(os.getpid()))
-time.sleep(10)
+time.sleep({2 * WAIT_TIMEOUT})
 """
     return command(f"""
         import subprocess, sys, time
         from pathlib import Path
         child = subprocess.Popen([sys.executable, '-c', {child_script!r}],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + {hang_guard_s()}
         while not Path({str(descendant_ready)!r}).exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         ready = Path({str(context.work_dir / "ready")!r})
         pending = ready.with_suffix('.tmp')
         pending.write_text(str(child.pid))
         pending.replace(ready)
-        time.sleep(10)
+        time.sleep({2 * WAIT_TIMEOUT})
     """)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux process-tree observation")
-def test_event_loop_shutdown_aborts_real_process_group(context, monkeypatch):
-    events = []
-    monkeypatch.setattr(endpoint_process, "_write_display_event", events.append)
+def test_event_loop_shutdown_aborts_real_process_group(context):
     activity = Activity()
     jobs = FastSupervisor(activity)
 
     async def start():
-        run_id = jobs.submit("lint", descendant_command(context), 10, context=context)
+        run_id = jobs.submit("lint", descendant_command(context), JOB_TIMEOUT, context=context)
         await wait_until((context.work_dir / "ready").exists)
         return run_id
 
@@ -612,7 +640,6 @@ def test_event_loop_shutdown_aborts_real_process_group(context, monkeypatch):
     asyncio.run(wait_until(lambda: not is_pid_alive(rec.pid) and not is_pid_alive(descendant_pid)))
     assert rec.status == "running"  # Shutdown is recoverable, never user cancellation.
     assert activity.starts == activity.ends == 1
-    assert any(event["outcome"] == "aborted" for event in events)
     jobs.reconcile_orphaned()
     assert job_records.read_record(run_id, context.jobs_root).status == "failed"
 
@@ -639,7 +666,9 @@ def test_restart_preserves_existing_submit_deadline_for_unstamped_queued_child(c
         "queued-legacy", "lint", "2000-01-01T00:00:00Z", 5, pid=os.getpid()
     )
     store = job_slots.SlotStore(job_slots.slots_dir())
-    token = store.submit("heavy", pid=os.getpid())  # Unpromoted, live waiter.
+    token = store.submit(
+        job_slots.CLASS_MEMORY, pid=os.getpid(), memory=_RUN_ALONE
+    )  # Unpromoted, live waiter.
     job_records.write_record(rec, context.jobs_root)
     try:
         JobLifecycle().reconcile_orphaned()
@@ -678,6 +707,9 @@ async def test_poll_exposes_only_current_nonterminal_checkpoint(context):
 
 
 def test_poll_view_keeps_running_state_when_progress_is_held():
+    # Private seam: only a lasting Windows sharing error makes the checkpoint read
+    # raise; on POSIX the no-follow reader opens it relative to a directory
+    # descriptor, which no public call can be made to hold.
     from booley.mcp.job_lifecycle import _poll_view
 
     def held(_run_id):
@@ -688,30 +720,6 @@ def test_poll_view_keeps_running_state_when_progress_is_held():
     )
     state = _poll_view("run-1", "running", True, repository)  # type: ignore[arg-type]
     assert state.status == "running" and state.progress is None
-
-
-def test_finished_poll_names_the_job_when_its_report_is_held(monkeypatch):
-    from booley.mcp.job_lifecycle import JobPoll
-
-    def held(_self, _run_id):
-        raise job_records.JobRecordError("Job report is unreadable: held")
-
-    monkeypatch.setattr(JobLifecycle, "terminal_result", held)
-    with pytest.raises(job_records.JobRecordError, match="Job run-9 finished") as raised:
-        JobLifecycle()._complete_poll(JobPoll("run-9", "finished", True))
-    assert isinstance(raised.value.__cause__, job_records.JobRecordError)
-
-
-@pytest.mark.asyncio
-async def test_synchronous_execution_uses_same_supervisor_and_forgets_finished_record(context):
-    jobs = JobLifecycle()
-    result = await jobs.run_synchronous(
-        "lint", command("print('inline')"), JOB_TIMEOUT, context=context
-    )
-    exit_code, stdout, stderr, timed_out = result
-    assert exit_code == 0 and stdout.splitlines() == ["inline"]
-    assert stderr == "" and timed_out is False
-    assert job_records.list_records(context.jobs_root) == []
 
 
 @pytest.mark.asyncio
@@ -730,19 +738,79 @@ async def test_queue_wait_does_not_consume_active_budget(context, monkeypatch):
         clock.elapsed += timeout
         return await awaitable
 
-    monkeypatch.setattr(endpoint_process, "time", clock)
     monkeypatch.setattr(endpoint_process, "asyncio", SimpleNamespace(wait_for=wait_for))
+    # Private seam: the watchdog takes its clock only here, and exact queue credit
+    # needs a controlled clock.
     exited = await endpoint_process._wait_with_queue_credit(
         SimpleNamespace(wait=wait),
         2,
         lambda: len(attempts) < 4,
         lambda: active.append(clock.elapsed),
         tick_seconds=5,
+        clock=clock.monotonic,
     )
     assert exited is True
     assert attempts == [5, 5, 5, 5, 2]
     assert active == [20]
     assert clock.elapsed == 22
+
+
+class _TickedProcess:
+    """A child whose ``wait()`` blocks until the watchdog has sampled *exit_after* times."""
+
+    def __init__(self, exit_after: int):
+        self.exit_after = exit_after
+        self.samples = 0  # one per watchdog loop pass, counted by ``is_queued``
+
+    def is_queued(self) -> bool:
+        self.samples += 1
+        return False
+
+    async def wait(self) -> int:
+        if self.samples >= self.exit_after:
+            return 0
+        await asyncio.sleep(3600)  # cancelled by the watchdog's per-tick timeout
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_requeued_child_gets_its_full_budget_again():
+    ticks_before_requeue = 2
+    ticks_after_requeue = 2
+    # Samples 1..4 are charged ticks; the child exits during the fifth pass.
+    exit_after = ticks_before_requeue + ticks_after_requeue + 1
+    budget = 2.5  # fits either half of the run, never both
+
+    async def run(*, requeue_signal: bool) -> bool:
+        child = _TickedProcess(exit_after)
+        clock_value = 0.0
+
+        def clock() -> float:
+            # Every sample advances one second, so each timed-out tick charges 1.0.
+            nonlocal clock_value
+            clock_value += 1.0
+            return clock_value
+
+        def is_requeued() -> bool:
+            # The claim says "requeued" for the attempt's whole life; the watchdog
+            # first sees it once the killed attempt has used up its two ticks, and
+            # the new claim is granted at once (is_queued stays False throughout).
+            return child.samples >= ticks_before_requeue
+
+        # Private seam: the watchdog takes its clock only here (controlled clock).
+        return await endpoint_process._wait_with_queue_credit(
+            child,
+            budget,
+            child.is_queued,
+            None,
+            tick_seconds=0.001,
+            is_requeued=is_requeued if requeue_signal else None,
+            clock=clock,
+        )
+
+    assert await run(requeue_signal=True) is True
+    # Contrast: without the reset the same sequence overruns the budget.
+    assert await run(requeue_signal=False) is False
 
 
 def _orphan_with_report(context):
@@ -766,7 +834,8 @@ def test_reconcile_adopts_report_after_transient_sharing_error(context, monkeypa
     assert attempts[report] == 4
 
 
-def test_reconcile_leaves_job_running_on_lasting_report_sharing_error(context, monkeypatch):
+@pytest.mark.asyncio
+async def test_reconcile_leaves_job_running_on_lasting_report_sharing_error(context, monkeypatch):
     from tests.sharing_error_support import hold_opens
 
     rec, report = _orphan_with_report(context)
@@ -774,6 +843,10 @@ def test_reconcile_leaves_job_running_on_lasting_report_sharing_error(context, m
     JobLifecycle().reconcile_orphaned()
     assert job_records.read_record(rec.run_id, context.jobs_root).status == "running"
     assert attempts[report] > 1
+    # A poll of the held report names the finished Job, so the caller can ask again.
+    with pytest.raises(job_records.JobRecordError, match="Job orphan finished") as raised:
+        await JobLifecycle().poll(rec.run_id)
+    assert isinstance(raised.value.__cause__, job_records.JobRecordError)
 
 
 # --- job.log: every supervised MCP Job tees its combined output to disk ---------------
@@ -800,7 +873,7 @@ def log_gate_command(context, first="started", second="finished"):
         import sys, time
         release = Path({str(context.work_dir / "release")!r})
         sys.stdout.buffer.write(b'{first}\\n'); sys.stdout.buffer.flush()
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + {2 * hang_guard_s()}
         while not release.exists() and time.monotonic() < deadline:
             time.sleep(0.01)
         sys.stdout.buffer.write(b'{second}\\n'); sys.stdout.buffer.flush()
@@ -832,19 +905,6 @@ async def test_submitted_job_logs_full_combined_output(context, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_job_log_is_written_while_the_job_runs(context):
-    jobs = JobLifecycle()
-    run_id = jobs.submit("lint", log_gate_command(context), JOB_TIMEOUT, context=context)
-    try:
-        await wait_until(lambda: log_bytes(context, run_id) == b"started\n")
-    finally:
-        (context.work_dir / "release").write_text("go")
-    poll = await jobs.poll(run_id, WAIT_TIMEOUT)
-    assert poll.status == "finished"
-    assert log_bytes(context, run_id) == b"started\nfinished\n"
-
-
-@pytest.mark.asyncio
 async def test_inline_job_logs_while_running_and_forgets_log_with_record(context):
     jobs = JobLifecycle()
     run = asyncio.create_task(
@@ -866,6 +926,8 @@ async def test_inline_job_logs_while_running_and_forgets_log_with_record(context
 @pytest.mark.asyncio
 async def test_unwritable_job_log_does_not_fail_the_job(context):
     jobs = JobLifecycle()
+    # Private seam: run ids carry a random suffix, and the run directory must be
+    # blocked before ``submit`` creates it.
     jobs._next_run_id = lambda endpoint: "lint-blocked"
     # A regular file where the run directory belongs: creating it fails on every OS.
     context.jobs_root.mkdir(parents=True, exist_ok=True)
@@ -927,3 +989,111 @@ async def test_job_log_write_failure_mid_run_keeps_job_and_reports_once(context,
     assert result.exit_code == 0 and result.stdout == "first\nsecond\n"
     assert result.stderr.count("job.log unavailable") == 1
     assert log_bytes(context, run_id) == b"first\n"
+
+
+@pytest.mark.asyncio
+async def test_an_adopted_measure_job_is_cancelled_with_the_measure_stop_grace(
+    context, monkeypatch
+):
+    """After a server restart, only a ``measure`` Job gets the longer stop grace (#4134)."""
+    jobs = JobLifecycle()
+    graces: list[float] = []
+
+    async def remember(_pid, grace):
+        graces.append(grace)
+
+    # Private seam: the grace passed is not observable from a process that exits on SIGTERM.
+    monkeypatch.setattr(jobs, "_cancel_process", remember)
+    for endpoint in ("measure", "sim"):
+        rec = job_records.JobRecord(
+            f"{endpoint}-adopted", endpoint, utc_now_rfc3339(), 5, pid=os.getpid()
+        )
+        job_records.write_record(rec, context.jobs_root)
+
+        assert await jobs.cancel(rec.run_id) == "running"
+
+    assert graces == [
+        endpoint_process.MEASURE_STOP_GRACE_SECONDS,
+        endpoint_process.CANCEL_GRACE_SECONDS,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(sys.platform == "win32", reason="process groups and SIGTERM are POSIX")
+async def test_a_timed_out_measure_job_is_terminated_before_it_is_killed(context):
+    """A timeout SIGTERMs first, so a child in its own process group is stopped, not orphaned."""
+    pid_file = context.work_dir / "grandchild.pid"
+    script = textwrap.dedent(f"""
+        import signal, subprocess, sys, time
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep({15 * _MEASURE_KILL_AFTER_S})"], start_new_session=True
+        )
+        open({str(pid_file)!r}, "w").write(str(child.pid))
+
+        def stop(*_):  # what ``booley measure`` does: stop the children, then exit
+            child.kill()
+            child.wait()
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, stop)
+        time.sleep({15 * _MEASURE_KILL_AFTER_S})
+    """)
+    try:
+        submission = await JobLifecycle().submit_and_wait(
+            "measure",
+            [sys.executable, "-c", script],
+            _MEASURE_KILL_AFTER_S,
+            context=context,
+            wait_seconds=WAIT_TIMEOUT,
+        )
+        grandchild = int(pid_file.read_text(encoding="utf-8"))
+
+        result = submission.poll.result
+        assert result.exit_code == 2
+        assert f"timed out after {_MEASURE_KILL_AFTER_S}s" in result.stderr
+        assert not is_pid_alive(grandchild)
+    finally:
+        if pid_file.exists():
+            with contextlib.suppress(OSError):
+                os.kill(int(pid_file.read_text(encoding="utf-8")), 9)
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_before_the_process_publishes_its_pid_stops_the_job(context):
+    activity = Activity()
+    jobs = JobLifecycle(activity)
+    run_id = jobs.submit("lint", gated_command(context), JOB_TIMEOUT, context=context)
+    try:
+        assert job_records.read_record(run_id, context.jobs_root).pid is None
+        assert await jobs.cancel(run_id) == "running"
+        rec = job_records.read_record(run_id, context.jobs_root)
+        assert rec.status == "cancelled" and rec.exit_code == 130
+        assert activity.starts == activity.ends == 1
+    finally:
+        await stop_jobs(jobs, run_id)
+
+
+def test_corrupt_admission_db_degrades_cleanly_in_job_lifecycle_and_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.mcp import job_results
+    from booley.runtime import admission_db
+
+    slots_root = tmp_path / "slots"
+    db_path = admission_db.slots_db_path(slots_root)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b"corrupt-admission-db")
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(slots_root))
+
+    rec = job_records.JobRecord(
+        run_id="r-corrupt",
+        endpoint="lint",
+        pid=os.getpid(),
+        status="running",
+        started_at=utc_now_rfc3339(),
+        timeout_s=60,
+    )
+    jobs = JobLifecycle()
+    assert jobs._child_slot_state(rec) is None
+    assert jobs._cancel_waiter(rec) is False
+    assert job_results._phase_for_record(rec) == "RUNNING"

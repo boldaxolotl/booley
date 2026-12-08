@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.util
 import os
 from collections import Counter
 from collections.abc import Callable
@@ -24,13 +23,9 @@ def sharing_error(winerror: int = 32) -> PermissionError:
 def retry_delays_target() -> str:
     """Name the retry-delay constant where the retry loops read it.
 
-    It lives in ``booley.core.sharing_retry``; trees that predate that module
-    (the base the regression tests are proven red against) keep it in
-    ``booley.runtime.filesystem_utils``.
+    private: the loops read it at call time and no public input shortens them.
     """
-    if importlib.util.find_spec("booley.core.sharing_retry") is not None:
-        return "booley.core.sharing_retry._SHARING_RETRY_DELAYS_SECONDS"
-    return "booley.runtime.filesystem_utils._SHARING_RETRY_DELAYS_SECONDS"
+    return "booley.core.sharing_retry._SHARING_RETRY_DELAYS_SECONDS"
 
 
 def no_retry_delay(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -105,7 +100,9 @@ def hold_unlinks(monkeypatch: pytest.MonkeyPatch, held: dict[Path, int]) -> Coun
     return attempts
 
 
-def hold_replaces(monkeypatch: pytest.MonkeyPatch, held: dict[Path, int]) -> Counter[Path]:
+def hold_replaces(
+    monkeypatch: pytest.MonkeyPatch, held: dict[Path, int], *, winerror: int = 32
+) -> Counter[Path]:
     """Fail ``Path.replace`` onto each target in ``held`` with a sharing violation.
 
     The first ``held[target]`` replaces onto a target fail, later ones succeed.
@@ -120,7 +117,7 @@ def hold_replaces(monkeypatch: pytest.MonkeyPatch, held: dict[Path, int]) -> Cou
         if destination in held:
             attempts[destination] += 1
             if attempts[destination] <= held[destination]:
-                raise sharing_error()
+                raise sharing_error(winerror)
         return real_replace(path, destination)
 
     monkeypatch.setattr(Path, "replace", replace_with_holds)

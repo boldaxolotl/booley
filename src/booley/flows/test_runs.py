@@ -44,12 +44,7 @@ from booley.config.tests_toml_rules import (
     validate_seed,
     validate_test_or_variant_name,
 )
-from booley.core.boundary import (
-    BoundaryError,
-    as_dict,
-    is_str_list,
-    require_str_value,
-)
+from booley.core.boundary import BoundaryError, as_dict, is_str_list, require_str_value
 
 __all__ = [
     "DEFAULT_SEED",
@@ -186,6 +181,14 @@ class TestRun:
             text += f"{SEED_SEPARATOR}{self.seed}"
         return text
 
+    @staticmethod
+    def seed_in_name(name: str) -> int | None:
+        """The seed a resolved :attr:`name` carries; ``None`` when it has none."""
+        _, separator, seed = name.rpartition(SEED_SEPARATOR)
+        if not separator:
+            return None
+        return _parse_bounded_number(seed, what="seed", selector=name)
+
 
 def _parse_bounded_number(text: str, *, what: str, selector: str) -> int:
     """Parse a canonical positive decimal: digits only, no sign, no leading zero."""
@@ -283,17 +286,13 @@ def declared_inputs_fingerprint(args: tuple[str, ...], env: Mapping[str, str]) -
 
     Argument order is significant (it is the simulator's argument order);
     environment key order is not. The encoding is the canonical JSON the
-    Simulation Campaign uses (``document_digest``), reproduced here because this
+    Simulation Record uses (``document_digest``), reproduced here because this
     module is pure domain policy and imports no Flow module; a test pins that
     both produce the same digest.
     """
     document = {"args": list(args), "env": dict(env)}
     encoded = json.dumps(
-        document,
-        ensure_ascii=False,
-        allow_nan=False,
-        sort_keys=True,
-        separators=(",", ":"),
+        document, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
     )
     return "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
@@ -414,7 +413,7 @@ def _record_args(value: object) -> tuple[str, ...]:
     items = list(cast("tuple[object, ...]", value)) if isinstance(value, tuple) else value
     if not is_str_list(items):
         raise TestRunNameError("Test Run record args must be a list of strings")
-    return tuple(cast("list[str]", items))
+    return tuple(items)
 
 
 def _record_env(value: object) -> dict[str, str]:
@@ -459,10 +458,7 @@ test_run_from_document.__test__ = False  # type: ignore[attr-defined]
 
 
 def draw_seeds(
-    count: int,
-    *,
-    exclude: Collection[int] = (),
-    rng: random.Random | None = None,
+    count: int, *, exclude: Collection[int] = (), rng: random.Random | None = None
 ) -> tuple[int, ...]:
     """Draw *count* distinct seeds in ``1..MAX_SEED``, none of them in *exclude*.
 

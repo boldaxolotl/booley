@@ -1,0 +1,114 @@
+"""Select one physical Booley Directory namespace for linked worktrees."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path, PurePosixPath
+
+from booley.core import sandbox_layout
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.runtime import platform_paths
+from booley.runtime.worktrees._errors import WorktreeError
+
+
+class BooleyDirMismatchError(WorktreeError, ValueError):
+    """The ambient or configured Booley Directory is not the checkout's own, usable one."""
+
+
+def worktree_state_dir(project_root: Path, *, booley_dir: Path | None = None) -> Path:
+    """Return the Booley Directory for linked worktrees: *booley_dir*, else the Main one.
+
+    A checkout-local spelling is used only when it names that same directory.
+    """
+    root = project_root.resolve()
+    selected = (
+        booley_dir.resolve()
+        if booley_dir is not None
+        else BooleyPaths.from_ambient(root).common_dir
+    )
+    local = BooleyPaths.for_checkout(root).checkout_dir
+    try:
+        local.relative_to(root)
+        if local.samefile(selected):
+            return local
+    except (OSError, ValueError):
+        pass
+    return selected
+
+
+def relative_worktree_paths(project_root: Path) -> bool:
+    """Whether this layout can carry relative links between host and Sandbox."""
+    root = project_root.resolve()
+    if not _git_supports_relative_paths() or (root / ".git").is_file():
+        return False
+    try:
+        # Git writes relative metadata from physical paths, so test the physical location.
+        worktree_state_dir(root).resolve().relative_to(root)
+    except ValueError:
+        return False
+    if root == Path("/work"):
+        alias = Path(sandbox_layout.BOOLEY_DIR_TARGET)
+        return (
+            alias.is_symlink()
+            and alias.readlink() == Path(sandbox_layout.PROJECT_DATA_MOUNT_PATH)
+            and alias.lstat().st_uid == 0
+            and Path("/").stat().st_uid == 0
+            and not Path("/").stat().st_mode & 0o022
+        )
+    return True
+
+
+def worktree_creation_config(project_root: Path) -> tuple[str, ...]:
+    """Override only this creation when the selected topology is not portable."""
+    return (
+        () if relative_worktree_paths(project_root) else ("-c", "worktree.useRelativePaths=false")
+    )
+
+
+def _git_supports_relative_paths() -> bool:
+    try:
+        result = platform_paths.run_captured_bounded(
+            ["git", "--version"], timeout=10, errors="strict"
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    match = re.match(r"git version (\d+)\.(\d+)", result.stdout)
+    return (
+        result.returncode == 0 and match is not None and tuple(map(int, match.groups())) >= (2, 48)
+    )
+
+
+def _is_same_directory(first: Path, second: Path) -> bool:
+    try:
+        return first.samefile(second)
+    except OSError:
+        return False
+
+
+def _require_ambient_booley_dir(own: Path, ambient: str) -> None:
+    """Refuse a ``BOOLEY_DIR`` that does not name *own*, the checkout's Booley Directory."""
+    selected = Path(ambient)
+    # An absent default ``.booley`` can only match by spelling.
+    if Path(os.path.normpath(selected.absolute())) == own or _is_same_directory(selected, own):
+        return
+    raise BooleyDirMismatchError(
+        f"BOOLEY_DIR={ambient} is not this checkout's Booley Directory {own}; "
+        "unset BOOLEY_DIR or point it at that directory"
+    )
+
+
+def worktree_booley_dir(project_root: Path) -> PurePosixPath:
+    """Return the checkout's Booley Directory relative to its root, or refuse worktree creation.
+
+    Raises:
+        BooleyDirMismatchError: ``BOOLEY_DIR`` names any other directory.
+    """
+    root = Path(os.path.normpath(project_root.absolute()))
+    relative = PurePosixPath(BOOLEY_DIR_NAME)
+    own = root / relative
+    ambient = os.environ.get("BOOLEY_DIR")
+    if ambient:
+        _require_ambient_booley_dir(own, ambient)
+    return relative

@@ -3,19 +3,27 @@
 The children run a real nested Codex home and a real read-only Specialist
 workspace so the tests prove cleanup against genuine process death, not a
 simulated one. Every child is reaped before the helper returns.
+
+The completed child fakes the Sandbox venue check.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import signal
 import subprocess
 import sys
 import textwrap
+import threading
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.time_budget import hang_guard_s
 
 # Creates a nested Codex home and a read-only Specialist workspace, prints both
 # paths, then SIGKILLs itself while the workspace is still open.
@@ -24,7 +32,7 @@ _KILLED_CHILD = textwrap.dedent(
     import os, signal, sys
     from pathlib import Path
     from booley.core.models import AgentCallParams
-    from booley.runtime import _codex_backend as cb
+    from booley.runtime.agents import _codex_backend as cb
     from booley.specialists.specialist_workspace import isolated_agent_workspace
 
     nested = cb._ensure_nested_codex_home("killed", ["lint"])
@@ -42,9 +50,11 @@ _COMPLETED_CHILD = textwrap.dedent(
     import asyncio, sys
     from pathlib import Path
     from booley.core.models import AgentCallParams
-    from booley.runtime import _codex_backend as cb
+    from booley.runtime.agents import _codex_backend as cb
+    from booley.runtime.runtime_context import RuntimeLocation
+    from tests.sandbox_venue_fake import place_child
 
-    cb._inside_container = lambda: True
+    place_child(RuntimeLocation.ISSUED_SANDBOX)
     homes = []
     real_spawn = asyncio.create_subprocess_exec
 
@@ -73,8 +83,10 @@ def child_environment(scratch: Path, home: Path) -> dict[str, str]:
     """Return a child env whose temp directory and login home live in the test."""
     import booley
 
-    source_root = str(Path(booley.__file__).resolve().parent.parent)
-    env = {**os.environ, "TMPDIR": str(scratch), "HOME": str(home), "PYTHONPATH": source_root}
+    source_root = Path(booley.__file__).resolve().parent.parent
+    # The completed child imports the venue fake from the repository's ``tests``.
+    paths = os.pathsep.join(str(root) for root in (source_root, Path(__file__).parents[1]))
+    env = {**os.environ, "TMPDIR": str(scratch), "HOME": str(home), "PYTHONPATH": paths}
     env.pop("CODEX_HOME", None)
     return env
 
@@ -132,3 +144,34 @@ def make_repo(path: Path) -> Path:
     ):
         run_bounded_child(["git", *args], cwd=path, check=True)
     return path
+
+
+def run_together(*calls: Callable[[], Any]) -> list[Any]:
+    """Run each call on its own thread, released together; return results in order."""
+    start = threading.Barrier(len(calls))
+
+    def run(call: Callable[[], Any]) -> Any:
+        start.wait(timeout=hang_guard_s())
+        return call()
+
+    with ThreadPoolExecutor(max_workers=len(calls)) as pool:
+        return list(pool.map(run, calls))
+
+
+def gate_marker_publishes(monkeypatch: Any, parties: int, deadline_s: float) -> None:
+    """Hold each owner-marker publication until *parties* publishers have arrived.
+
+    Orders the threads at the conflicting operation so a test cannot pass by the
+    scheduler running the calls one after another. A caller that never gets
+    company waits at most *deadline_s*, then proceeds.
+    """
+    barrier = threading.Barrier(parties)
+    real_replace = os.replace
+
+    def replace(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(dst).name == ".booley-owner.json":
+            with contextlib.suppress(threading.BrokenBarrierError):
+                barrier.wait(timeout=deadline_s)
+        real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", replace)

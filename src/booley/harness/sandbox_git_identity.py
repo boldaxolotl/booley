@@ -1,40 +1,48 @@
 """Inspect whether Git inside a Sandbox commits with the ``[agent.git]`` identity.
 
-Interactive Mode and Goal Mode supply the identity as command-scope Git
-settings (``GIT_CONFIG_COUNT`` and friends). A hand-written devcontainer spec,
-such as one for GitHub Codespaces, can omit them, leaving Git to fall back to a
-copied host gitconfig or no identity at all. Rather than re-deriving Git's
-precedence, these checks ask Git (``git config --show-scope``) what it would
-use from the running process's environment.
+The Sandbox supplies the identity as command-scope Git
+settings (``GIT_CONFIG_COUNT`` and friends). A hand-written Sandbox spec can omit
+them, leaving Git to fall back to a copied host gitconfig or no identity at all.
+Rather than re-deriving Git's precedence, these checks ask Git
+(``git config --show-scope``) what it would use from the running process's
+environment.
+
+The module also audits system and global credential helpers, which the Sandbox
+Image does not set and which any process in the Sandbox could use.
 
 The functions return data and print nothing; Doctor owns the presentation.
 """
 
 from __future__ import annotations
 
+import json
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from booley.audit.doctor_waivers import DoctorWarning, warning
+from booley.core.credential_mask import mask_credentials
 from booley.runtime.incontainer_git_identity import (
     DEFAULT_IDENTITY,
     GitIdentityError,
     load_git_identity,
 )
+from booley.runtime.sandbox_apply import APPLY_DOC_URL, OWN_IMAGE_STEPS, apply_steps
 
 OVERRIDE_CHECK = "sandbox.git-identity-override"
 GITCONFIG_CHECK = "sandbox.gitconfig-identity"
+CREDENTIAL_HELPER_CHECK = "sandbox.git-credential-helper"
 
 _GIT_TIMEOUT_S = 10
 _COMMAND_SCOPE = "command"
 _FILE_SCOPES = ("system", "global")
 _OVERRIDE_FIX = (
-    "in a Booley-issued Sandbox, refresh and recreate the Sandbox so it picks up the "
-    "current [agent.git]; in a hand-written devcontainer spec (for example GitHub "
-    "Codespaces), set GIT_CONFIG_COUNT=2, GIT_CONFIG_KEY_0=user.name, "
-    "GIT_CONFIG_VALUE_0=<name>, GIT_CONFIG_KEY_1=user.email, GIT_CONFIG_VALUE_1=<email> "
-    "in both containerEnv and remoteEnv, then rebuild"
+    "in a Booley-issued Sandbox, recreate the Sandbox so it picks up the current "
+    f"[agent.git] ({apply_steps(managed=True)}; "
+    f"{OWN_IMAGE_STEPS}); in a hand-written Sandbox spec, "
+    "set GIT_CONFIG_COUNT=2, GIT_CONFIG_KEY_0=user.name, GIT_CONFIG_VALUE_0=<name>, "
+    "GIT_CONFIG_KEY_1=user.email, GIT_CONFIG_VALUE_1=<email> in both containerEnv "
+    "and remoteEnv, then rebuild"
 )
 _GITCONFIG_FIX = (
     "while the override is complete this identity is only a fallback: waive "
@@ -66,7 +74,7 @@ class _ConfigEntry:
 def _git_config(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
     """Run ``git config`` in *checkout* with scope and origin columns."""
     return subprocess.run(
-        ["git", "-C", str(checkout), "config", "--show-scope", "--show-origin", *args],
+        ["git", "-C", str(checkout), "config", "-z", "--show-scope", "--show-origin", *args],
         capture_output=True,
         text=True,
         timeout=_GIT_TIMEOUT_S,
@@ -75,14 +83,14 @@ def _git_config(checkout: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _parse_entries(stdout: str, *, with_key: bool) -> list[_ConfigEntry]:
-    """Parse ``scope<TAB>origin<TAB>[key<SPACE>]value`` lines."""
+    """Parse NUL-delimited ``scope, origin, [key<NEWLINE>]value`` triples (``-z`` output)."""
+    fields = stdout.split("\0")
     entries = []
-    for line in stdout.splitlines():
-        parts = line.split("\t", 2)
-        if len(parts) != 3:
-            continue
-        scope, origin, rest = parts
-        key, value = rest.split(" ", 1) if with_key and " " in rest else ("", rest)
+    for scope, origin, rest in zip(fields[0::3], fields[1::3], fields[2::3], strict=False):
+        if not with_key:
+            key, value = "", rest
+        else:
+            key, _, value = rest.partition("\n")
         entries.append(_ConfigEntry(scope, origin, key, value))
     return entries
 
@@ -154,11 +162,13 @@ def inspect_gitconfig_identity(checkout: Path) -> IdentityCheck:
     try:
         result = _git_config(checkout, "--get-regexp", r"^user\.(name|email)$")
     except (OSError, subprocess.SubprocessError) as exc:
-        return _gitconfig_unreadable(f"Git could not be inspected: {exc}")
+        return _gitconfig_unreadable(
+            GITCONFIG_CHECK, "identity", f"Git could not be inspected: {exc}"
+        )
     if result.returncode == 1:
         return clean
     if result.returncode != 0:
-        return _gitconfig_unreadable(_first_line(result.stderr))
+        return _gitconfig_unreadable(GITCONFIG_CHECK, "identity", _first_line(result.stderr))
     found = [
         entry
         for entry in _parse_entries(result.stdout, with_key=True)
@@ -174,8 +184,77 @@ def inspect_gitconfig_identity(checkout: Path) -> IdentityCheck:
     return IdentityCheck(warning=warning(GITCONFIG_CHECK, message), fix=_GITCONFIG_FIX)
 
 
-def _gitconfig_unreadable(detail: str) -> IdentityCheck:
+def _redacted(text: str) -> str:
+    """Mask URL userinfo and inline ``password=``/``username=`` values; collapse whitespace."""
+    return " ".join(mask_credentials(text).split())
+
+
+def inspect_credential_helpers(checkout: Path) -> list[IdentityCheck]:
+    """Check that no system or global gitconfig sets a Git credential helper.
+
+    Returns one warning per helper, whose subject is the redacted ``<key>=<value>``
+    so a waiver can accept that helper; otherwise a single pass or inspection failure.
+    Only lists configuration; no helper and no ``git credential`` command runs.
+    """
+    clean = IdentityCheck(passed="system and global gitconfig set no Git credential helper")
+    try:
+        result = _git_config(checkout, "--get-regexp", r"^credential\.(.+\.)?helper$")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [
+            _gitconfig_unreadable(
+                CREDENTIAL_HELPER_CHECK, "credential helpers", f"Git could not be inspected: {exc}"
+            )
+        ]
+    if result.returncode == 1:
+        return [clean]
+    if result.returncode != 0:
+        return [
+            _gitconfig_unreadable(
+                CREDENTIAL_HELPER_CHECK, "credential helpers", _first_line(result.stderr)
+            )
+        ]
+    found: list[_ConfigEntry] = []
+    for entry in _parse_entries(result.stdout, with_key=True):
+        if entry.scope not in _FILE_SCOPES:
+            continue
+        if not entry.value:  # Git: an empty value resets the helpers listed before it
+            found = [prior for prior in found if prior.key != entry.key]
+        else:
+            found.append(entry)
+    if not found:
+        return [clean]
+    return [_credential_helper_check(entry, position) for position, entry in enumerate(found)]
+
+
+def _credential_helper_check(entry: _ConfigEntry, position: int) -> IdentityCheck:
+    """Warn about one helper; *position* keeps helpers that redact identically apart."""
+    key, value = _redacted(entry.key), _redacted(entry.value)
+    subject = f"{key}={value}"
+    message = (
+        f"system or global gitconfig sets Git credential helper {key}='{value}' "
+        f"({entry.origin}); any process in this Sandbox, including the agent, can ask it "
+        "for credentials; the Sandbox Image sets none"
+    )
     return IdentityCheck(
-        warning=warning(GITCONFIG_CHECK, f"cannot list system/global Git identity: {detail}"),
+        warning=warning(CREDENTIAL_HELPER_CHECK, message, subject=subject, dedupe=str(position)),
+        fix=_credential_helper_fix(subject),
+    )
+
+
+def _credential_helper_fix(subject: str) -> str:
+    """Removal steps, then a waiver entry whose TOML ``subject`` matches *subject*."""
+    return (
+        "remove this credential helper line from the gitconfig named above (if your "
+        f"image sets it, remove it there and follow the steps in {APPLY_DOC_URL}); "
+        "or, to accept this helper, add a [[waiver]] to doctor-waivers.toml "
+        f'(version = 1) with check = "{CREDENTIAL_HELPER_CHECK}", subject = '
+        f'{json.dumps(subject, ensure_ascii=False)}, reason = "<why>", and '
+        "permanent = true or expires = <YYYY-MM-DD>"
+    )
+
+
+def _gitconfig_unreadable(check_id: str, what: str, detail: str) -> IdentityCheck:
+    return IdentityCheck(
+        warning=warning(check_id, f"cannot list system/global Git {what}: {detail}"),
         fix="fix the Git configuration error above",
     )

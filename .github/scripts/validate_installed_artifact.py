@@ -12,8 +12,8 @@ import zipfile
 from pathlib import Path
 
 import booley
-from booley.dev_support.reference_docs import SHIPPED_DOCS
-from booley.runtime.image_build_contracts import embedded_image_build_contracts
+from booley.runtime.images.image_build_contracts import embedded_image_build_contracts
+from booley.runtime.images.packaged_docs import SHIPPED_DOCS
 
 EXPECTED_ENTRY_POINTS = {
     "booley": "booley.harness.booley:main",
@@ -22,19 +22,12 @@ EXPECTED_ENTRY_POINTS = {
 }
 EXPECTED_RESOURCES = {
     "booley/data/refs/CHANGELOG.md",
-    "booley/data/docker/Dockerfile",
     "booley/data/docker/Dockerfile.base",
     "booley/data/docker/Dockerfile.project-overlay",
     "booley/data/docker/build.sh",
     "booley/data/docker/export_project_dependencies.py",
     "booley/data/docker/stable-base-inputs.txt",
     "booley/data/edalize/verible.py",
-    "booley/data/vscode/dashboard/package.json",
-    "booley/data/vscode/dashboard/extension.js",
-    "booley/data/vscode/dashboard/vaporview_bridge.js",
-    "booley/data/vscode/dashboard/LICENSE.txt",
-    "booley/dev_support/pre-commit-ruff.sh",
-    "booley/runtime/worktree_create.sh",
     # The Sandbox links /booley-docs to these packaged copies of the shipped docs.
     *(f"booley/data/docs/{Path(source).name}" for source in SHIPPED_DOCS),
 }
@@ -92,10 +85,7 @@ def _assert_resources(files: set[str]) -> None:
         if path.startswith("booley/data/docker/pdk/")
         or path in {"booley/data/bin/bwave", "booley/data/bin/bwave.exe"}
     }
-    _require(
-        not forbidden,
-        f"installed artifact contains forbidden payloads: {sorted(forbidden)}",
-    )
+    _require(not forbidden, f"installed artifact contains forbidden payloads: {sorted(forbidden)}")
 
 
 def _entry_point_executable(name: str) -> Path:
@@ -116,11 +106,7 @@ def _assert_entry_points() -> None:
         )
         executable = _entry_point_executable(name)
         result = subprocess.run(
-            [str(executable), "--help"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
+            [str(executable), "--help"], capture_output=True, text=True, timeout=30, check=False
         )
         _require(
             result.returncode == 0,
@@ -141,8 +127,7 @@ def _assert_wheel_matches_install(wheel: Path, installed_files: set[str]) -> Non
         names = set(archive.namelist())
         metadata_paths = [name for name in names if name.endswith(".dist-info/METADATA")]
         _require(
-            len(metadata_paths) == 1,
-            f"candidate wheel has {len(metadata_paths)} METADATA files",
+            len(metadata_paths) == 1, f"candidate wheel has {len(metadata_paths)} METADATA files"
         )
         wheel_metadata = email.message_from_bytes(archive.read(metadata_paths[0]))
 

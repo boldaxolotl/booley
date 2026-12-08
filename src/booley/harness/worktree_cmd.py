@@ -1,385 +1,82 @@
-"""``booley worktree new <name>``: create a linked worktree with a Worktree Booley Directory.
+"""``booley worktree prepare [PATH]``: prepare a linked worktree made by Git or T3 Code.
 
-The command wraps the packaged ``worktree_create.sh`` with its default
-``refuse`` policy, so an existing destination (possibly an active worktree
-holding someone's work) is never deleted. The worktree lands at
-``<Booley Directory>/worktrees/<name>`` (``.booley`` unless ``[project].dir`` relocates
-it inside the checkout), on a new branch
-``booley/<name>`` at the workspace's current commit (an existing branch of that
-name is refused), unless the name uses the ``<branch>--<description>`` convention
-to check out an existing branch instead. ``booley worktree list`` reports each
-worktree's state, ``booley worktree rm`` removes one, keeping its evidence, and
-``booley worktree gc`` removes the idle ones the same way.
-A Versioned Booley Directory gets a Paired Checkout on ``booley-worktree/<name>``
-at its last commit (uncommitted files are named in a warning and left out); a
-non-versioned Booley Directory gets a Snapshot.
-Selected git submodules (and the Paired Checkout's) are then populated offline
-from the main checkout and the Project's post-setup hook runs in the new
-worktree; any failure rolls the whole creation back.
+The worktree gets a Booley Directory, Git settings, and the post-setup hook, and the
+run undoes what it created when a step fails. A Versioned Booley Directory gets a Paired
+Checkout on ``booley-worktree/<folder>`` at its last commit (uncommitted files are named in
+a warning and left out); a non-versioned Booley Directory gets a Snapshot. After the
+post-setup hook, prepare links the root AGENTS.md and CLAUDE.md to the worktree's own
+guidance file (a failure there only warns).
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
-import subprocess
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
-from booley.config.worktree import GcAge
-from booley.core.booley_dir import resolve_common_booley_dir
-from booley.flows.execution import FlowConfigError, flow_enabled
-from booley.runtime.booley_dir import BooleyDirOutsideCheckoutError, own_booley_dir
-from booley.runtime.docs_links import docs_url
-from booley.runtime.paths import worktree_create_script
-from booley.runtime.platform_paths import bash_bin
+from booley.config.flow_enablement import FlowConfigError, flow_enabled
+from booley.core.booley_dir import BOOLEY_DIR_NAME
+from booley.core.booley_layout import BooleyLayoutError
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
-from booley.runtime.project_repositories import run_git
-from booley.runtime.project_worktree_pairing import (
-    ProjectPairing,
-    ProjectPairingError,
-    pair_project_worktree,
-    project_pairing_source,
-    remove_creation_lock,
-    rollback_outer_worktree,
-    rollback_project_pairing,
-    validate_project_pairing,
-    worktree_removal_instructions,
+from booley.runtime.worktrees import (
+    WorktreeError,
+    prepare_worktree,
+    rollback_prepared_worktree,
+    skipped_line,
 )
-from booley.runtime.submodule_materialization import (
-    SubmoduleMaterializationError,
-    materialize_worktree_submodules,
-)
-from booley.runtime.worktree_paths import BooleyDirMismatchError, worktree_booley_dir
-from booley.runtime.worktree_snapshot import SKIPPED_PREFIX
-from booley.runtime.worktree_usage import WORKTREE_NAME, stamp_worktree
-
-# Bounds the script so a wedged Git call cannot hang the CLI.
-_CREATE_TIMEOUT_S = 300
 
 # Left-out Project files named in the warning before it falls back to a count.
 _LEFT_OUT_LISTED = 10
 
 
-def worktree_name(value: str) -> str:
-    """Argparse type: accept only a safe single path component."""
-    if not WORKTREE_NAME.fullmatch(value):
-        raise argparse.ArgumentTypeError(
-            f"invalid worktree name {value!r}: use letters, digits, '.', '_' or '-', "
-            "starting with a letter or digit"
-        )
-    return value
-
-
 def add_subparser(subparsers: argparse._SubParsersAction) -> None:
-    """Register ``booley worktree`` with its ``new``, ``list``, ``rm`` and ``gc`` commands."""
+    """Register ``booley worktree`` with its ``prepare`` command."""
     parser = subparsers.add_parser(
         "worktree",
-        help="Create, list, remove, or clean up linked worktrees",
-        description="Create, list, remove, or clean up linked Git worktrees for this Project.",
+        help="Prepare a linked worktree made with Git or T3 Code",
+        description="Prepare a linked Git worktree for this Project.",
     )
-    commands = parser.add_subparsers(
-        dest="worktree_command", metavar="{new,list,rm,gc}", required=True
-    )
-    new = commands.add_parser(
-        "new",
-        help="Create .booley/worktrees/<name> and print its path",
+    commands = parser.add_subparsers(dest="worktree_command", metavar="{prepare}", required=True)
+    _add_prepare_parser(commands)
+
+
+def _add_prepare_parser(commands: argparse._SubParsersAction) -> None:
+    prepare = commands.add_parser(
+        "prepare",
+        help="Give a worktree made with Git or T3 Code its own Booley Directory",
         description=(
-            "Create a linked Git worktree at .booley/worktrees/<name> with a "
-            "Paired Checkout on booley-worktree/<name> for a Versioned Booley Directory, "
-            "or a Snapshot for a non-versioned Booley Directory "
-            "(live run and session state stays behind). The outer worktree starts on a "
-            "new branch booley/<name> at the current commit; an existing "
-            "booley/<name> branch is refused. A "
-            "<branch>--<description> name checks out that existing branch instead. "
-            "The Paired Checkout comes from the Booley Directory repository's last "
-            "commit: uncommitted and untracked files there are named in a warning and "
-            "left out, and a repository with no commits is refused. "
-            "Selected git submodules are populated offline from the main checkout, "
-            "then the Project's post-setup hook runs in the new worktree; if either "
-            "fails, the creation is rolled back. "
-            "An existing destination is refused and left untouched. Prints the "
-            "worktree path."
+            "Prepare the linked worktree at PATH (default: the current directory), made "
+            "by Git or T3 Code. It gets a Paired Checkout on booley-worktree/<folder> from the Booley Directory repository's "
+            "last commit (uncommitted files are named in a warning and left out), or a "
+            "Snapshot, or nothing when Git tracks the Booley Directory. It also prunes "
+            "the Booley Directory repository's registrations whose folders are gone and "
+            "deletes the booley-worktree/* branches no checkout has when all their commits "
+            "are on its branch, applies the worktree Git settings, runs the post-setup hook, "
+            "and links the root AGENTS.md and CLAUDE.md to the worktree's own guidance file. "
+            "It does nothing outside a Booley Project and refuses the main checkout and "
+            "a Booley Directory outside the checkout. If a step fails, the run deletes what it "
+            "created; a guidance link failure only warns. A second run "
+            "keeps what exists, repairs the links, and runs the "
+            "hook again. Submodules are not filled."
         ),
     )
-    new.add_argument(
-        "name",
-        type=worktree_name,
-        metavar="NAME",
-        help="Worktree directory name (letters, digits, '.', '_', '-')",
-    )
-    commands.add_parser(
-        "list",
-        help="Show every worktree's branch, changes, Session, Goal Mode, and last use",
-        description=(
-            "List the worktrees under .booley/worktrees with their branch (or "
-            "detached), uncommitted and unmerged work, live Sessions, active Goal "
-            "Mode, and last use. Read-only."
-        ),
-    )
-    remove = commands.add_parser(
-        "rm",
-        help="Remove .booley/worktrees/<name>, keeping its evidence and branches",
-        description=(
-            "Remove the linked worktree at .booley/worktrees/<name>: its Paired "
-            "Checkout first, then the outer worktree. Common Booley State and Flow "
-            "reports in the worktree move to .booley/worktrees/.evidence/<name>-<time>/ "
-            "first, and the branches stay. Refuses, naming every reason, while the "
-            "worktree has a live Session, an active Goal Mode, uncommitted or unmerged "
-            "work, a populated submodule commit that main lacks, a Git lock, or a "
-            "damaged checkout; another worktree registered inside it is always "
-            "refused. Re-run after an interruption to finish."
-        ),
-    )
-    remove.add_argument("name", type=worktree_name, metavar="NAME", help="Worktree directory name")
-    remove.add_argument(
-        "--force",
-        action="store_true",
-        help=(
-            "remove even with a live Session, active Goal Mode, uncommitted or "
-            "unmerged work, or a Git lock; evidence is still kept"
-        ),
-    )
-    garbage = commands.add_parser(
-        "gc",
-        help="Remove worktrees not used for a while, keeping any `rm` would refuse",
-        description=(
-            "Remove every worktree whose last use is older than AGE (default 7d, or "
-            "[worktree].gc_older_than in the main checkout's .booley/booley.toml) with "
-            "the same checks as `booley worktree rm`, never forced: a worktree with a "
-            "live Session, an active Goal Mode, or unsaved work is kept, as is one "
-            "with no last-used record or that you are inside. Prints each worktree "
-            "removed or kept and why."
-        ),
-    )
-    garbage.add_argument(
-        "--older-than",
-        type=_gc_age,
-        metavar="AGE",
-        help="idle age such as 7d, 36h or 1d12h (overrides [worktree].gc_older_than)",
+    prepare.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        metavar="PATH",
+        help="a folder in the linked worktree (default: the current directory)",
     )
 
 
-def _gc_age(value: str) -> GcAge:
-    """Argparse type: an idle age in d/h/m/s components."""
-    try:
-        return GcAge.of(value)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-
-
-def worktree_path(project_root: Path, name: str) -> Path:
-    """Return where ``booley worktree new <name>`` creates the worktree."""
-    return own_booley_dir(project_root) / "worktrees" / name
-
-
-class WorktreeCreationError(Exception):
-    """The outer worktree script could not create the requested checkout."""
-
-
-# Failures reported as one ERROR line; anything else is a defect and propagates.
-_REPORTED_FAILURES = (WorktreeCreationError, ProjectPairingError, OSError)
-
-
-@dataclass(frozen=True)
-class NewBranch:
-    """The branch ``booley worktree new`` creates, and the commit it starts at."""
-
-    name: str
-    start_point: str
-
-
-def _new_branch_start(project_root: Path, name: str) -> NewBranch | None:
-    """Return the branch to create for *name*, refusing an invalid one.
-
-    ``None`` for a ``<branch>--<description>`` name, which checks out an existing
-    branch instead. The script refuses an existing branch under its lock, after
-    its destination checks, so a taken name reports the more specific cause.
-    """
-    if "--" in name:
-        return None
-    branch = f"booley/{name}"
-    if run_git(project_root, "check-ref-format", "--branch", branch).returncode != 0:
-        raise WorktreeCreationError(f"invalid branch name {branch!r}; choose another name")
-    head = run_git(project_root, "rev-parse", "--verify", "HEAD^{commit}")
-    if head.returncode != 0:
-        raise WorktreeCreationError(f"cannot read the current commit: {head.stderr.strip()}")
-    return NewBranch(branch, head.stdout.strip())
-
-
-def _create_outer(
-    name: str, project_root: Path, *, paired_project: bool, new_branch: NewBranch | None
-) -> None:
-    script = worktree_create_script()
-    if not script.is_file():
-        raise WorktreeCreationError(f"worktree script not found: {script}")
-    payload = {"name": name, "cwd": str(project_root), "on_existing": "refuse"}
-    if new_branch is not None:
-        payload["new_branch"] = new_branch.name
-        payload["start_point"] = new_branch.start_point
-    environment = {**os.environ}
-    environment["BOOLEY_WORKTREE_PAIRED_PROJECT"] = "1" if paired_project else "0"
-    environment.setdefault("BOOLEY_PYTHON", sys.executable)
-    try:
-        result = subprocess.run(
-            [bash_bin(), str(script)],
-            input=json.dumps(payload),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            env=environment,
-            timeout=_CREATE_TIMEOUT_S,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise WorktreeCreationError(
-            f"worktree creation timed out after {_CREATE_TIMEOUT_S} s"
-        ) from exc
-    except OSError as exc:
-        raise WorktreeCreationError(f"worktree creation failed to start: {exc}") from exc
-    if result.returncode != 0:
-        errors = [
-            line.removeprefix("ERROR:").lstrip()
-            for line in result.stderr.splitlines()
-            if line.startswith("ERROR:")
-        ]
-        detail = "\n".join(errors) or result.stderr.strip() or "(no output)"
-        raise WorktreeCreationError(detail)
-    # Name the Booley Directory paths the Snapshot left behind for lack of a classification.
-    for line in result.stderr.splitlines():
-        if line.startswith(SKIPPED_PREFIX):
-            print(line, file=sys.stderr)
-
-
-@dataclass(frozen=True)
-class _Created:
-    """A worktree whose registration and submodule fill succeeded; setup remains."""
-
-    worktree: Path
-    source: Path | None
-    paired: bool
-    new_branch: NewBranch | None
+class WorktreePostSetupError(Exception):
+    """The post-setup step failed."""
 
 
 def run(args: argparse.Namespace, project_root: Path) -> int:
-    """Dispatch ``new``, ``list``, ``rm`` or ``gc``; ``new`` keeps registration atomic with directory migration."""
-    if args.worktree_command == "list":
-        from booley.harness import worktree_list
-
-        return worktree_list.run(project_root)
-    if args.worktree_command == "rm":
-        from booley.harness import worktree_rm
-
-        return worktree_rm.run(args, project_root)
-    if args.worktree_command == "gc":
-        from booley.harness import worktree_gc
-
-        return worktree_gc.run(args, project_root)
-
-    created = _create(project_root, args.name)
-    if created is None:
-        return 1
-    print(created.worktree)
-    print(_ready_notice(args.name, paired=created.paired), file=sys.stderr)
-    return 0
-
-
-def create_worktree(project_root: Path, name: str) -> Path | None:
-    """Create worktree *name* exactly as ``booley worktree new`` does; return its path.
-
-    ``None`` means the creation failed after its error was printed and everything it
-    made was rolled back. Nothing is written to stdout.
-    """
-    created = _create(project_root, name)
-    return None if created is None else created.worktree
-
-
-def _create(project_root: Path, name: str) -> _Created | None:
-    """Create and set up a worktree atomically; ``None`` after a printed, rolled-back failure."""
-    from booley.core.layout_lock import layout_gate
-
-    try:
-        worktree_booley_dir(project_root)
-    except (BooleyDirOutsideCheckoutError, BooleyDirMismatchError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return None
-    with layout_gate(project_root):
-        created = _run_current(name, project_root)
-    if isinstance(created, int):
-        return None
-    # The post-setup hook can take minutes, so it runs after the gate is released.
-    return created if _finish_setup(name, project_root, created) == 0 else None
-
-
-def _run_current(name: str, project_root: Path) -> _Created | int:
-    """Create the outer and paired checkouts atomically; print removal steps on failure."""
-    worktree = worktree_path(project_root, name)
-    created = False
-    pairing: ProjectPairing | None = None
-    source = None
-    new_branch: NewBranch | None = None
-    try:
-        source = project_pairing_source(project_root)
-        validate_project_pairing(source, name)
-        new_branch = _new_branch_start(project_root, name)
-        _create_outer(name, project_root, paired_project=source is not None, new_branch=new_branch)
-        created = True
-        pairing = pair_project_worktree(project_root, worktree, name, source=source)
-        if pairing is not None and pairing.left_out and source is not None:
-            print(_left_out_warning(pairing.left_out, source), file=sys.stderr)
-        print("Filling git submodules from the main checkout...", file=sys.stderr)
-        _populate_submodules(worktree)
-    except BaseException as exc:
-        if created:
-            _rollback_creation(
-                project_root,
-                worktree,
-                name,
-                exc,
-                source if pairing is not None else None,
-                new_branch=new_branch,
-            )
-        if not isinstance(exc, _REPORTED_FAILURES):
-            raise
-        return _report_failure(project_root, worktree, name, exc, source)
-    return _Created(worktree, source, paired=pairing is not None, new_branch=new_branch)
-
-
-def _finish_setup(name: str, project_root: Path, created: _Created) -> int:
-    """Run the post-setup hook; on any failure take the gate again and roll back."""
-    try:
-        _run_post_setup(project_root, created.worktree, name)
-    except BaseException as exc:
-        _rollback_creation(
-            project_root,
-            created.worktree,
-            name,
-            exc,
-            created.source if created.paired else None,
-            new_branch=created.new_branch,
-            regate=True,
-        )
-        if not isinstance(exc, _REPORTED_FAILURES):
-            raise
-        return _report_failure(project_root, created.worktree, name, exc, created.source)
-    # The stamp is bookkeeping: a failure must not hide a worktree that exists.
-    try:
-        stamp_worktree(resolve_common_booley_dir(project_root), name)
-    except OSError as exc:
-        print(f"WARNING: could not record the last-used time of {name}: {exc}", file=sys.stderr)
-    return 0
-
-
-def _report_failure(
-    project_root: Path, worktree: Path, name: str, failure: BaseException, source: Path | None
-) -> int:
-    """Print a rolled-back creation's error, plus removal steps if a rollback left the pair."""
-    print(f"ERROR: {failure}", file=sys.stderr)
-    if source is not None and _is_named_pair(worktree, name):
-        print(worktree_removal_instructions(project_root, worktree, name), file=sys.stderr)
-    return 1
+    """Dispatch ``prepare``."""
+    return _prepare(args.path or project_root)
 
 
 def _left_out_warning(paths: tuple[str, ...], source: Path) -> str:
@@ -394,99 +91,70 @@ def _left_out_warning(paths: tuple[str, ...], source: Path) -> str:
     )
 
 
-def _run_post_setup(project_root: Path, worktree: Path, name: str) -> None:
-    """Run the Project's post-setup hook in *worktree*, logging its output."""
+def run_post_setup(booley_dir: Path, worktree: Path, name: str) -> None:
+    """Run the Project's post-setup hook in *worktree*, logging its output under *booley_dir*."""
     hook = find_post_setup_hook(worktree)
     if hook is None:
         return
-    log = own_booley_dir(project_root) / "worktrees" / ".logs" / f"{name}.log"
-    print(
-        f"Running post-setup hook {os.path.relpath(hook, worktree)} (log: {log})...",
-        file=sys.stderr,
-    )
+    log = booley_dir / "worktrees" / ".logs" / f"{name}.log"
+    shown = os.path.relpath(hook, worktree)
+    print(f"Running post-setup hook {shown} (log: {log})...", file=sys.stderr)
     try:
         sim_enabled = flow_enabled("sim", worktree)
     except FlowConfigError as exc:
-        raise WorktreeCreationError(
-            f"cannot read the new worktree's Flow settings: {exc}"
-        ) from exc
+        raise WorktreePostSetupError(f"cannot read the worktree's Flow settings: {exc}") from exc
     result = prepare_project(worktree, worktree, slug=name, sim_flow_enabled=sim_enabled, log=log)
     if not result.ok:
-        raise WorktreeCreationError(f"{result.error}; log: {log}")
+        raise WorktreePostSetupError(f"{result.error}: {shown}; log: {log}")
 
 
-def _ready_notice(name: str, *, paired: bool) -> str:
-    """One calm line for a successful creation; full removal steps print only on failure."""
-    kind = "Paired Checkout" if paired else "Snapshot"
-    return (
-        f"Created worktree {name!r} with a {kind}. "
-        f"Remove it later with: booley worktree rm {name} "
-        f"(see {docs_url('CLI-REFERENCE.md', 'worktrees')})"
-    )
+# Failures reported as one ERROR line; anything else is a defect and propagates.
+_PREPARE_FAILURES = (WorktreePostSetupError, WorktreeError, OSError, BooleyLayoutError, ValueError)
 
 
-def _populate_submodules(worktree: Path) -> None:
+def _prepare(path: Path) -> int:
+    """``booley worktree prepare``: set up the linked worktree at *path*; 0 also outside a Project."""
     try:
-        materialize_worktree_submodules(worktree)
-    except SubmoduleMaterializationError as exc:
-        raise WorktreeCreationError(f"Submodule setup failed offline: {exc}") from exc
-
-
-def _rollback_creation(
-    root: Path,
-    worktree: Path,
-    name: str,
-    failure: BaseException,
-    paired_source: Path | None = None,
-    *,
-    new_branch: NewBranch | None = None,
-    regate: bool = False,
-) -> None:
-    """Undo creation: the Paired Checkout and its branch first, then the outer worktree.
-
-    *regate* takes the layout gate for the rollback, for a caller that released
-    it (the post-setup hook runs outside the gate).
-    """
-    from booley.core.booley_layout import BooleyLayoutError
-    from booley.core.layout_lock import layout_gate
-
+        prepared = prepare_worktree(path)
+        if prepared is None:
+            print("not in a Booley Project; nothing to prepare", file=sys.stderr)
+            return 0
+    except _PREPARE_FAILURES as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    made = prepared.booley_dir
+    for skipped in made.skipped:
+        print(skipped_line(skipped), file=sys.stderr)
+    if made.left_out and prepared.source is not None:
+        print(_left_out_warning(made.left_out, prepared.source), file=sys.stderr)
     try:
-        if regate:
-            with layout_gate(root):
-                _undo_creation(root, worktree, name, paired_source, new_branch)
-        else:
-            _undo_creation(root, worktree, name, paired_source, new_branch)
-    except (OSError, ProjectPairingError, BooleyLayoutError) as cleanup:
-        failure.add_note(f"outer rollback failed: {cleanup}")
-        print(f"ERROR: outer rollback failed: {cleanup}", file=sys.stderr)
+        run_post_setup(prepared.main / BOOLEY_DIR_NAME, prepared.worktree, prepared.name)
+    except BaseException as exc:
+        try:
+            rollback_prepared_worktree(prepared)
+        except _PREPARE_FAILURES as cleanup:
+            exc.add_note(f"rollback failed: {cleanup}")
+            print(f"ERROR: rollback failed: {cleanup}", file=sys.stderr)
+        if not isinstance(exc, _PREPARE_FAILURES):
+            raise
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    _link_root_guidance(prepared.main, prepared.worktree, made.path)
+    kept = "" if made.created else " (kept)"
+    print(f"Prepared worktree {prepared.name!r}: {made.kind}{kept}", file=sys.stderr)
+    return 0
 
 
-def _undo_creation(
-    root: Path,
-    worktree: Path,
-    name: str,
-    paired_source: Path | None,
-    new_branch: NewBranch | None,
-) -> None:
-    if paired_source is not None:
-        rollback_project_pairing(paired_source, worktree, name)
-    rollback_outer_worktree(root, worktree)
-    if new_branch is not None:
-        _drop_new_branch(root, new_branch)
-    remove_creation_lock(root, name)
+def _link_root_guidance(main: Path, worktree: Path, booley_dir: Path) -> None:
+    """Create or repair the root guidance links, as init does; a failure only warns."""
+    from booley.core.worktree_lock import worktree_mutation_lock
+    from booley.harness.setup.guidance_links import CANON_NAME, ensure_guidance_links
+    from booley.runtime.init_plan import InitPreconditionError
 
-
-def _is_named_pair(worktree: Path, name: str) -> bool:
-    nested = own_booley_dir(worktree)
-    if not (nested / ".git").is_file():
-        return False
-    branch = run_git(nested, "symbolic-ref", "--short", "HEAD")
-    return branch.returncode == 0 and branch.stdout.strip() == f"booley-worktree/{name}"
-
-
-def _drop_new_branch(root: Path, new_branch: NewBranch) -> None:
-    """Delete the branch this creation made, unless it has moved or is already gone."""
-    ref = f"refs/heads/{new_branch.name}"
-    current = run_git(root, "rev-parse", "--verify", "--quiet", ref)
-    if current.returncode == 0 and current.stdout.strip() == new_branch.start_point:
-        run_git(root, "update-ref", "-d", ref, new_branch.start_point)
+    if not (booley_dir / CANON_NAME).is_file():
+        return
+    try:
+        with worktree_mutation_lock(main):  # concurrent prepares share info/exclude
+            ensure_guidance_links(worktree, booley_dir)
+    except (OSError, InitPreconditionError, BooleyLayoutError) as exc:
+        print(f"WARNING: root guidance links not created: {exc}", file=sys.stderr)

@@ -11,18 +11,18 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
 
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.subprocess_budget import run_nested_pytest
 from tests.timeout_headroom import suggested_budget
 
 _SLOW_BODY = "time.sleep(0.2)"
 # 0.001 of the 60 s CLI budget is 0.06 s, well below the 0.2 s sleep.
 _TRIP = "--timeout-headroom=0.001"
+_WARN_HALF = "--timeout-headroom-warn=0.5"
 
 
 # Autoload registers pytest-timeout as "timeout"; -p registers "pytest_timeout".
@@ -50,28 +50,40 @@ def test_guard_is_off_without_the_option(tmp_path: Path) -> None:
     assert "timeout headroom" not in result.stdout
 
 
-@pytest.mark.parametrize("workers", [0, 1])
-def test_test_within_headroom_passes_and_is_counted(tmp_path: Path, workers: int) -> None:
-    result = _run_case(tmp_path, ["--timeout-headroom=0.5", "-n", str(workers)])
+@pytest.mark.parametrize(
+    ("option", "workers"),
+    [("--timeout-headroom=0.5", 0), ("--timeout-headroom=0.5", 1), (_WARN_HALF, 1)],
+    ids=["limit-serial", "limit-xdist", "warn-only"],
+)
+def test_test_within_headroom_passes_and_is_counted(
+    tmp_path: Path, option: str, workers: int
+) -> None:
+    result = _run_case(tmp_path, [option, "-n", str(workers)])
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert _counts(result.stdout) == {"passed": 1}
-    assert "timeout headroom: limit 50.0%, 1 tests checked, highest" in result.stdout
+    assert "50.0%, 1 tests checked, highest" in result.stdout
+    assert "timeout headroom warning:" not in result.stdout
 
 
-@pytest.mark.parametrize(("workers", "github"), [(1, True), (0, False)])
+@pytest.mark.parametrize(
+    ("limit", "workers", "github"),
+    [(["--timeout-headroom=0.5"], 1, True), (["--timeout-headroom=0.5"], 0, False), ([], 1, True)],
+    ids=["warn-and-fail-xdist", "warn-and-fail-serial", "warn-only"],
+)
 def test_test_in_warning_band_passes_and_is_reported(
-    tmp_path: Path, workers: int, github: bool
+    tmp_path: Path, limit: list[str], workers: int, github: bool
 ) -> None:
     junit = tmp_path / "junit.xml"
     # The 0.2 s sleep is above the 0.06 s warning limit and below the 30 s failure limit.
-    options = ["--timeout-headroom=0.5", "--timeout-headroom-warn=0.001", "-n", str(workers)]
+    options = [*limit, "--timeout-headroom-warn=0.001", "-n", str(workers)]
     result = _run_case(tmp_path, [*options, f"--junitxml={junit}"], github=github)
 
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
     assert _counts(output) == {"passed": 1}, output
-    assert "limit 50.0%, warning above 0.1%, 1 tests checked" in output
+    assert "warning above 0.1%, 1 tests checked" in output
+    assert ("limit 50.0%, warning above 0.1%" in output) is bool(limit)
     assert "timeout headroom warning: test_case.py::test_case used" in output
     assert "warning above 0.1%). On Windows" in output
     annotation = "::warning title=Timeout headroom::test_case.py::test_case used"
@@ -79,12 +91,11 @@ def test_test_in_warning_band_passes_and_is_reported(
     assert any(line.startswith(annotation) for line in output.splitlines()) is github
     if github:
         assert "%25; warning above 0.1%25)" in output
-    warnings = [
-        node
-        for node in ET.parse(junit).iter("property")
-        if node.get("name") == "timeout_headroom_warning"
-    ]
-    assert len(warnings) == 1
+    properties = [node.attrib for node in ET.parse(junit).iter("property")]
+    assert [p["name"] for p in properties].count("timeout_headroom_warning") == 1
+    # The 0.2 s sleep uses about 0.0033 of the 60 s budget (rounded to 4 places).
+    ratio = next(p for p in properties if p["name"] == "timeout_headroom_ratio")
+    assert 0.003 <= float(ratio["value"]) < 0.5
 
 
 def test_test_over_failure_limit_is_not_also_a_warning(tmp_path: Path) -> None:
@@ -96,38 +107,44 @@ def test_test_over_failure_limit_is_not_also_a_warning(tmp_path: Path) -> None:
     assert "timeout headroom warning:" not in output
 
 
-@pytest.mark.parametrize(
-    "options",
-    [["--timeout-headroom-warn=0.5"], ["--timeout-headroom=0.5", "--timeout-headroom-warn=0.8"]],
-)
-def test_warning_limit_requires_a_higher_failure_limit(tmp_path: Path, options: list[str]) -> None:
-    result = _run_case(tmp_path, options)
+def test_warning_limit_above_failure_limit_is_a_usage_error(tmp_path: Path) -> None:
+    result = _run_case(tmp_path, ["--timeout-headroom=0.5", "--timeout-headroom-warn=0.8"])
 
     assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
-    assert "--timeout-headroom-warn requires --timeout-headroom at or above it" in result.stderr
+    assert "--timeout-headroom-warn must not exceed --timeout-headroom" in result.stderr
 
 
-def test_ratio_is_recorded_in_junit(tmp_path: Path) -> None:
-    junit = tmp_path / "junit.xml"
-    result = _run_case(tmp_path, ["--timeout-headroom=0.5", f"--junitxml={junit}"])
+def test_timeout_still_fails_a_test_under_warning_only(tmp_path: Path) -> None:
+    marker = "@pytest.mark.timeout(1)"
+    result = _run_case(tmp_path, [_WARN_HALF], marker=marker, body="time.sleep(5)")
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    properties = {
-        node.get("name"): float(node.get("value", "nan"))
-        for node in ET.parse(junit).iter("property")
-    }
-    # The 0.2 s sleep uses about 0.0033 of the 60 s budget (rounded to 4 places).
-    assert 0.003 <= properties["timeout_headroom_ratio"] < 0.5
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, output
+    assert "Timeout" in output
 
 
-def test_marker_budget_overrides_cli_budget(tmp_path: Path) -> None:
-    # 0.001 of the 60 s CLI budget would trip; 0.001 of 600 s (0.6 s) does not.
+@pytest.mark.parametrize(
+    ("call_seconds", "returncode"),
+    [
+        # 0.001 of the 60 s CLI budget would trip; 0.001 of 600 s (0.6 s) does not.
+        pytest.param(0.2, 0, id="marker-overrides-cli-budget"),
+        # 0.7 s exceeds 0.001 x 600 s; 3x 0.7 s alone would suggest 30 s.
+        pytest.param(0.7, 1, id="suggestion-never-lowers-budget"),
+    ],
+)
+def test_marker_budget_replaces_cli_budget(
+    tmp_path: Path, call_seconds: float, returncode: int
+) -> None:
     result = _run_case(
-        tmp_path, [_TRIP], marker="@pytest.mark.timeout(600)", durations={"call": 0.2}
+        tmp_path, [_TRIP], marker="@pytest.mark.timeout(600)", durations={"call": call_seconds}
     )
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert _counts(result.stdout) == {"passed": 1}
+    output = result.stdout + result.stderr
+    assert result.returncode == returncode, output
+    if returncode:
+        assert "Raise the test's @pytest.mark.timeout to at least 630 s" in output
+    else:
+        assert _counts(result.stdout) == {"passed": 1}
 
 
 def test_disabled_timeout_disables_the_guard(tmp_path: Path) -> None:
@@ -153,48 +170,52 @@ def test_func_only_budget_ignores_fixture_time(tmp_path: Path) -> None:
     assert _counts(result.stdout) == {"passed": 1}
 
 
-def test_suggestion_never_lowers_the_current_budget(tmp_path: Path) -> None:
-    # 0.7 s exceeds 0.001 x 600 s; 3x 0.7 s alone would suggest 30 s.
-    result = _run_case(
-        tmp_path, [_TRIP], marker="@pytest.mark.timeout(600)", durations={"call": 0.7}
-    )
+@pytest.mark.parametrize(
+    ("marker", "body", "arguments", "outcome"),
+    [
+        pytest.param("", _SLOW_BODY + "\n    assert False", "", "failed", id="failed-test"),
+        pytest.param(
+            "@pytest.fixture\ndef broken():\n    time.sleep(0.2)\n    raise RuntimeError\n",
+            "pass",
+            "broken",
+            "error",
+            id="setup-error",
+        ),
+    ],
+)
+def test_failure_is_not_also_reported_as_headroom(
+    tmp_path: Path, marker: str, body: str, arguments: str, outcome: str
+) -> None:
+    result = _run_case(tmp_path, [_TRIP], marker=marker, body=body, arguments=arguments)
 
     output = result.stdout + result.stderr
     assert result.returncode == 1, output
-    assert "Raise the test's @pytest.mark.timeout to at least 630 s" in output
-
-
-def test_failed_test_is_not_reported_twice(tmp_path: Path) -> None:
-    result = _run_case(tmp_path, [_TRIP], body=_SLOW_BODY + "\n    assert False")
-
-    output = result.stdout + result.stderr
-    assert result.returncode == 1, output
-    assert _counts(output) == {"failed": 1}, output
-    assert "headroom limit is" not in output
-
-
-def test_setup_error_is_not_reported_twice(tmp_path: Path) -> None:
-    fixture = "@pytest.fixture\ndef broken():\n    time.sleep(0.2)\n    raise RuntimeError\n"
-    result = _run_case(tmp_path, [_TRIP], marker=fixture, body="pass", arguments="broken")
-
-    output = result.stdout + result.stderr
-    assert result.returncode == 1, output
-    assert _counts(output) == {"error": 1}, output
+    assert _counts(output) == {outcome: 1}, output
     assert "headroom limit is" not in output
 
 
 @pytest.mark.parametrize(
-    ("marker", "body", "outcome"),
+    ("marker", "body", "arguments", "phase", "outcome"),
     [
-        ("", "pytest.skip('missing prerequisite')", "skipped"),
-        ("@pytest.mark.xfail(reason='known failure')", "assert False", "xfailed"),
-        ("", "pytest.xfail('known failure')", "xfailed"),
+        ("", "pytest.skip('missing prerequisite')", "", "call", "skipped"),
+        ("@pytest.mark.xfail(reason='known failure')", "assert False", "", "call", "xfailed"),
+        ("", "pytest.xfail('known failure')", "", "call", "xfailed"),
+        (
+            "@pytest.fixture\ndef missing():\n    pytest.skip('missing prerequisite')\n",
+            _SLOW_BODY,
+            "missing",
+            "setup",
+            "skipped",
+        ),
     ],
+    ids=["skip", "xfail-marker", "xfail-call", "setup-skip"],
 )
 def test_nonpassing_test_is_not_a_headroom_error(
-    tmp_path: Path, marker: str, body: str, outcome: str
+    tmp_path: Path, marker: str, body: str, arguments: str, phase: str, outcome: str
 ) -> None:
-    result = _run_case(tmp_path, [_TRIP], marker=marker, body=body, durations={"call": 0.2})
+    result = _run_case(
+        tmp_path, [_TRIP], marker=marker, body=body, arguments=arguments, durations={phase: 0.2}
+    )
 
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
@@ -203,32 +224,27 @@ def test_nonpassing_test_is_not_a_headroom_error(
     assert "0 tests checked" in output
 
 
-def test_setup_skip_is_not_a_headroom_error(tmp_path: Path) -> None:
-    fixture = "@pytest.fixture\ndef missing():\n    pytest.skip('missing prerequisite')\n"
-    result = _run_case(
-        tmp_path, [_TRIP], marker=fixture, arguments="missing", durations={"setup": 0.2}
-    )
-
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output
-    assert "1 skipped" in output
-    assert "headroom limit is" not in output
-    assert "0 tests checked" in output
-
-
-@pytest.mark.parametrize("value", ["0", "-0.5", "1.5", "nan", "inf", "half"])
-def test_invalid_fraction_is_a_usage_error(tmp_path: Path, value: str) -> None:
-    result = _run_case(tmp_path, [f"--timeout-headroom={value}"])
+@pytest.mark.parametrize(
+    "option",
+    [f"--timeout-headroom={value}" for value in ("0", "-0.5", "1.5", "nan", "inf", "half")]
+    + ["--timeout-headroom-warn=0"],
+)
+def test_invalid_fraction_is_a_usage_error(tmp_path: Path, option: str) -> None:
+    result = _run_case(tmp_path, [option])
 
     assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
     assert "--timeout-headroom" in result.stderr
 
 
-def test_guard_requires_pytest_timeout(tmp_path: Path) -> None:
-    result = _run_case(tmp_path, ["--timeout-headroom=0.5"], timeout_plugin=False)
+@pytest.mark.parametrize(
+    "option", ["--timeout-headroom=0.5", _WARN_HALF], ids=["limit", "warn-only"]
+)
+def test_guard_requires_pytest_timeout(tmp_path: Path, option: str) -> None:
+    result = _run_case(tmp_path, [option], timeout_plugin=False)
 
     assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
-    assert "requires the pytest-timeout plugin" in result.stderr
+    option_name = option.partition("=")[0]
+    assert f"{option_name} requires the pytest-timeout plugin" in result.stderr
 
 
 @pytest.mark.parametrize(
@@ -290,11 +306,8 @@ def _run_case(
     if not autoload:
         environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     # Stay well inside this test's own 60 s CI budget (#1202).
-    return run_bounded_child(
-        [sys.executable, "-m", "pytest", "test_case.py", "-q", *plugins, *options],
-        cwd=tmp_path,
-        env=environment,
-        timeout=SUBPROCESS_TIMEOUT_S,
+    return run_nested_pytest(
+        ["test_case.py", "-q", *plugins, *options], cwd=tmp_path, env=environment
     )
 
 

@@ -21,9 +21,6 @@ import pytest
 
 from booley.flows.synth.backends.openroad.reporting import reg2reg_timing_tcl
 from booley.flows.synth.backends.openroad.timing import OpenRoadPdk, write_openroad_script
-from booley.flows.synth.backends.pipeline import SynthSpec
-from booley.flows.synth.backends.yosys import core as syn_core
-from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.timing import StaTimingConfig
 from tests.golden.conftest import assert_matches_golden, normalize_work_dir
 
@@ -39,16 +36,11 @@ _PDK = OpenRoadPdk(
 
 
 def _timing_config(
-    *,
-    utilization_pct: float = 40.0,
-    repair_timing: bool = True,
+    *, utilization_pct: float = 40.0, repair_timing: bool = True
 ) -> StaTimingConfig:
     """A fully pinned timing config (defaults spelled out for stability)."""
     return StaTimingConfig(
-        mode="physical",
-        sdc=(),
-        utilization_pct=utilization_pct,
-        repair_timing=repair_timing,
+        mode="physical", sdc=(), utilization_pct=utilization_pct, repair_timing=repair_timing
     )
 
 
@@ -71,16 +63,10 @@ def _timing_config(
     ],
 )
 def test_openroad_script_golden(
-    tmp_path: Path,
-    golden_name: str,
-    utilization_pct: float,
-    repair_timing: bool,
+    tmp_path: Path, golden_name: str, utilization_pct: float, repair_timing: bool
 ) -> None:
     """Snapshot the complete OpenROAD placement+repair+timing TCL."""
-    config = _timing_config(
-        utilization_pct=utilization_pct,
-        repair_timing=repair_timing,
-    )
+    config = _timing_config(utilization_pct=utilization_pct, repair_timing=repair_timing)
     # The netlist/SDC/report paths live in the work dir in production; keeping
     # them under tmp_path here means one normalization pass covers them all.
     script_path = write_openroad_script(
@@ -107,127 +93,3 @@ def test_openroad_script_golden(
 def test_reg2reg_timing_tcl_golden() -> None:
     """Snapshot the reg->reg slack reporting block embedded by OpenROAD."""
     assert_matches_golden("yosys/reg2reg_timing.tcl", reg2reg_timing_tcl())
-
-
-# ---------------------------------------------------------------------------
-# _build_yosys_script — the yosys -p command string
-# ---------------------------------------------------------------------------
-
-# _build_yosys_script does no filesystem I/O, so all inputs can be fully
-# canned (stable /work-style paths — the sandbox worktree convention).
-_SV2V_OUT = Path("/work/syn_result/dut/sv2v_converted.v")
-_YS_WORK_DIR = Path("/work/syn_result/dut")
-
-
-def _spec(
-    *,
-    flatten: bool = False,
-    params: dict | None = None,
-    abc_recipe: str | None = None,
-    frontend: str = "sv2v",
-    defines: tuple[str, ...] = (),
-) -> SynthSpec:
-    """Build a SynthSpec carrying the recipe knobs the script builder reads."""
-    return SynthSpec(
-        design_name="dut",
-        sources=(),
-        inc_dirs=(),
-        defines=defines,
-        params=params or {},
-        liberty=_LIBERTY,
-        liberty_found=True,
-        flatten=flatten,
-        abc_recipe=abc_recipe,
-        frontend=frontend,
-        timing=StaTimingConfig(mode=SynthMode.LOGICAL),
-    )
-
-
-def test_yosys_script_bare_golden() -> None:
-    """Snapshot the minimal script: `synth` unflattened, no params, default ABC."""
-    script = syn_core._build_yosys_script(
-        _spec(),
-        sources=[_SV2V_OUT],
-        inc_dirs=[],
-        work_dir=_YS_WORK_DIR,
-    )
-    assert_matches_golden("yosys/yosys_script_bare.txt", script)
-
-
-def test_yosys_script_flatten_params_fast_golden() -> None:
-    """Snapshot the fully-loaded script: `synth -flatten` + chparam + fast ABC."""
-    script = syn_core._build_yosys_script(
-        _spec(flatten=True, params={"WIDTH": "8", "DEPTH": "16"}, abc_recipe="fast"),
-        sources=[_SV2V_OUT],
-        inc_dirs=[],
-        work_dir=_YS_WORK_DIR,
-    )
-    assert_matches_golden("yosys/yosys_script_flatten_params_fast.txt", script)
-
-
-# Raw SystemVerilog sources for the slang frontend (no sv2v transpile step).
-_SLANG_SOURCES = [
-    Path("/work/src/dut/pkg.sv"),
-    Path("/work/src/dut/dut.sv"),
-]
-_SLANG_INC_DIRS = [Path("/work/src/dut/include")]
-
-
-def test_yosys_script_slang_bare_golden() -> None:
-    """Snapshot the slang-frontend script: read_slang, chformal, unflattened."""
-    script = syn_core._build_yosys_script(
-        _spec(frontend="slang", defines=("SYNTHESIS",)),
-        sources=_SLANG_SOURCES,
-        inc_dirs=_SLANG_INC_DIRS,
-        work_dir=_YS_WORK_DIR,
-    )
-    assert_matches_golden("yosys/yosys_script_slang_bare.txt", script)
-
-
-def test_yosys_script_slang_flatten_params_golden() -> None:
-    """Snapshot the slang script with `synth -flatten` + -G parameter overrides."""
-    script = syn_core._build_yosys_script(
-        _spec(
-            flatten=True,
-            params={"WIDTH": "8", "DEPTH": "16"},
-            abc_recipe="fast",
-            frontend="slang",
-            defines=("SYNTHESIS", "SYNC_RESET"),
-        ),
-        sources=_SLANG_SOURCES,
-        inc_dirs=_SLANG_INC_DIRS,
-        work_dir=_YS_WORK_DIR,
-    )
-    assert_matches_golden("yosys/yosys_script_slang_flatten_params.txt", script)
-
-
-# ---------------------------------------------------------------------------
-# _build_abc_command — one golden per recipe
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    ("golden_name", "abc_recipe"),
-    [
-        # None falls through to the bare liberty mapping (the "default" recipe).
-        ("abc_default.txt", None),
-        ("abc_fast.txt", "fast"),
-        ("abc_balanced.txt", "balanced"),
-        # A literal "+..." recipe is forwarded verbatim to -script.
-        ("abc_custom_plus.txt", "+strash;dch;map"),
-    ],
-)
-def test_abc_command_golden(golden_name: str, abc_recipe: str | None) -> None:
-    """Snapshot each ABC technology-mapping recipe string."""
-    # Production always feeds ``_build_abc_command`` a POSIX string (the caller
-    # ``_build_yosys_script`` runs both paths through ``_quote_yosys_path``,
-    # which normalizes ``\`` → ``/``). Pass ``.as_posix()`` here so the direct
-    # unit call matches that contract on a Windows host — ``str(Path("/opt/..."))``
-    # would yield ``\opt\...`` and diverge from production.
-    cmd = syn_core._build_abc_command(
-        _LIBERTY.as_posix(),
-        _YS_WORK_DIR.as_posix(),
-        "dut",
-        abc_recipe,
-    )
-    assert_matches_golden(f"yosys/{golden_name}", cmd)

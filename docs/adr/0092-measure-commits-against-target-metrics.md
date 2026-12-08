@@ -12,9 +12,6 @@ Decided in [#3045](https://github.com/boldaxolotl/booley/issues/3045)
   [ADR 0074](0074-make-the-review-goal-the-whole-review-contract.md)**: a
   review is no longer part of what makes work acceptable. Its review contract
   is replaced by [ADR 0091](0091-review-commits-outside-measurement.md);
-- **amends [ADR 0068](0068-booley-dashboard.md)**: the Dashboard's Goal status
-  summary, Goal views and Goal-change proposals are replaced by one
-  session-row line about Measured Commits;
 - **amends [ADR 0072](0072-declare-test-variants-and-seeds-instead-of-run-overrides.md)**:
   its Goal rules (Goals naming Test Runs, multi-seed `@xN` Goals, evidence
   matching) go with Goal Mode. Test Variants, seeds and Test Runs stand. A
@@ -24,10 +21,8 @@ Decided in [#3045](https://github.com/boldaxolotl/booley/issues/3045)
   are declared, where that ADR says Goal status and Review Package. The
   positioning stands.
 
-It **supersedes
-[ADR 0076](0076-reuse-results-at-committed-states-through-a-project-result-cache.md)**
-now: the Result Cache was never finished, and its remaining code is removed
-with Goal Mode.
+It also replaces the Result Cache design (ADR 0076, deleted), which was never
+finished: its remaining code is removed with Goal Mode.
 
 ## Context
 
@@ -36,7 +31,7 @@ decide whether it is acceptable":
 
 - Goal Mode (ADR 0067) and its planned successor, Sign-off (#2811), ask the
   user to approve a list of criteria per task before any work starts.
-- The Result Cache (ADR 0076) guards a whole-tree key against wrong hits on a
+- The Result Cache guards a whole-tree key against wrong hits on a
   mutable working tree: dirty trees, ignored files, overlapping runs, before
   and after snapshots, sampled re-runs.
 - `booley ci` (#2593) is a third entry point to the same evaluation.
@@ -86,9 +81,11 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 - **Fail closed.** A value that could not be produced is an error, and any
   error blocks, for tracked metrics too. A **Measured Commit** is one whose
   tree's latest full run met every enforced metric with no error.
-- **Loosened rules are shown, not refused.** The report compares the rules
-  with the Base's and marks a loosened rule, or any change to the declared
-  tests, prominently. It never blocks on it.
+- **Changed rules and waivers are shown, not refused.** The report lists
+  changed Booley configuration and coverage waiver files from the Git diff
+  against the Base and marks the header amber when `metrics.toml`,
+  `tests.toml`, or coverage waivers changed. It never blocks on them; exact
+  diffs are left to `git diff` and pull request review.
 - **One parent Job.** A running `booley measure` is one Job that holds no
   admission of its own. Each declared Flow runs as a child that is admitted
   like any other Flow Job, so measurement competes fairly with interactive
@@ -108,7 +105,7 @@ Metrics belong to **Targets**, not to sessions or tasks, and Booley measures
 - **Sign-off with a per-task criteria list (#2811).** It keeps Goal Mode's
   up-front approval step under a new name, and "sign-off" already means
   tape-out sign-off (STA, DRC, LVS) in chip design.
-- **The Result Cache (ADR 0076).** Reusing results on a working tree needs
+- **The Result Cache.** Reusing results on a working tree needs
   the snapshot, overlap and sampled re-run machinery to stay correct.
   Measuring only commits, keyed by tree, gives the reuse that matters without
   it.

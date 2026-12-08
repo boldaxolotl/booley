@@ -17,6 +17,11 @@ src/*.egg-info/
 # source commit into the package so a wheel install can report it (F-5).
 src/booley/_build_commit.py
 
+# Rendered from SHIPPED_DOCS, and the changelog copied, by the same build step
+# (booley.runtime.images.packaged_docs); build output, never committed or edited.
+src/booley/data/docs/
+src/booley/data/refs/CHANGELOG.md
+
 # Rust bwave tool
 crates/bwave/target/
 crates/bwave/test_vcds/
@@ -60,8 +65,6 @@ dist/
 # This committed fixture must override user-global `.booley/` ignores.
 !/tests/fixtures/cocotb_counter/.booley/
 !/tests/fixtures/cocotb_counter/.booley/**
-!/tests/fixtures/goal_mode_smoke/.booley/
-!/tests/fixtures/goal_mode_smoke/.booley/**
 
 # Native bwave binary — built by CI into the wheel's package data (and by the
 # sandbox image build into the installed package). Never committed.

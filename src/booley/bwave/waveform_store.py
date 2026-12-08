@@ -11,20 +11,32 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import struct
 import subprocess
 import tempfile
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from time import monotonic
 from typing import IO
 
-from booley.bwave.contract import BWaveListMetadata, decode_list_metadata
-from booley.core.boundary import BoundaryError
+from booley.bwave.contract import EXIT_USAGE, BWaveListMetadata, decode_list_metadata
+from booley.bwave.view_url import parse_row, parse_ticks
+from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_layout import BooleyLayoutError
+from booley.core.boundary import (
+    BoundaryError,
+    require_dict,
+    require_int,
+    require_list,
+    require_str_value,
+)
+from booley.core.directories import make_directories
 
 _FST_HEADER_BLOCK = 0
 _FST_HEADER_LENGTH = 329
@@ -36,6 +48,8 @@ _BWAVE_BUILD_TIMEOUT_SECONDS = 900
 _BUDGET_EXHAUSTED = "conversion budget exhausted"
 _BWAVE_EXIT_TIMEOUT_SECONDS = 15
 _BWAVE_KILL_TIMEOUT_SECONDS = 5
+_WINDOW_COLUMNS = re.compile(r"[1-9][0-9]{0,8}")
+_MAX_WINDOW_COLUMNS = 999_999_999
 
 
 class StoreStructure(Enum):
@@ -115,6 +129,15 @@ class ConversionResult:
             and (not self.attempts or self.attempts[-1].return_code == 0)
         )
 
+    @property
+    def warnings(self) -> tuple[str, ...]:
+        """The ``WARNING:`` lines a successful build printed on stderr, in order."""
+        if not self.success or not self.attempts:
+            return ()
+        return tuple(
+            line for line in self.attempts[-1].stderr.splitlines() if line.startswith("WARNING:")
+        )
+
 
 @dataclass(frozen=True)
 class DiscoveryResult:
@@ -141,6 +164,72 @@ def conversion_failure_messages(result: ConversionResult, *, warning: str) -> tu
     )
 
 
+@dataclass(frozen=True)
+class BWaveTraceInfo:
+    """A trace's time unit, end tick and listed signal widths by full name."""
+
+    time_unit: str | None
+    total_ticks: int
+    widths: dict[str, int]
+
+
+def decode_trace_info(text: str) -> BWaveTraceInfo:
+    """Decode a complete ``list`` response; refuse one cut by ``--limit``."""
+    payload = require_dict(json.loads(text), field="B-Wave list response")
+    data = require_dict(payload.get("data"), field="B-Wave list response.data")
+    metadata = decode_list_metadata(text)
+    if "time_unit" not in data:
+        raise BoundaryError("B-Wave list response.data.time_unit is missing: update the engine")
+    time_unit = data["time_unit"]
+    if time_unit is not None:
+        time_unit = require_str_value(time_unit, field="B-Wave list response.data.time_unit")
+    signals = require_list(data.get("signals"), field="B-Wave list response.data.signals")
+    widths: dict[str, int] = {}
+    for entry in signals:
+        signal = require_dict(entry, field="B-Wave list response.data.signals[]")
+        name = require_str_value(
+            signal.get("name"), field="B-Wave list response.data.signals[].name"
+        )
+        full = f"{metadata.scope_prefix}.{name}" if metadata.scope_prefix else name
+        widths[full] = require_int(
+            signal.get("width"), field="B-Wave list response.data.signals[].width"
+        )
+    if metadata.signal_count > len(signals):
+        raise BoundaryError(f"the listing holds {len(signals)} of {metadata.signal_count} signals")
+    return BWaveTraceInfo(time_unit, metadata.total_ticks, widths)
+
+
+def window_options(
+    rows: Sequence[str], ticks: str, columns: str, *, max_columns: int = _MAX_WINDOW_COLUMNS
+) -> tuple[str, ...]:
+    """The engine ``window`` options for rows spelled ``NAME%RADIX`` and ticks ``START:END``.
+
+    Each value is glued to its option. Raises ``ValueError`` naming the one that is wrong.
+    """
+    parsed = [parse_row(value) for value in rows]
+    start, end = parse_ticks(ticks)
+    if not _WINDOW_COLUMNS.fullmatch(columns) or int(columns) > max_columns:
+        raise ValueError(f"columns: must be a whole number from 1 to {max_columns}")
+    signals = (f"--signals={row.name}%{row.radix}" for row in parsed)
+    return (*signals, f"--time={start}t:{end}t", f"--columns={columns}")
+
+
+def scope_options(scope: str | None = None) -> tuple[str, ...]:
+    """The engine ``list --children`` options for the top level or one nested *scope*."""
+    if scope is None:
+        return ("--children",)
+    if not scope:
+        raise ValueError("scope: must not be empty")
+    if "\0" in scope:
+        raise ValueError("scope: must not contain a NUL character")
+    return ("--children", f"--scope={scope}")
+
+
+def rejected_caller_input(return_code: int) -> bool:
+    """Whether the engine's exit code blames the request, not the environment."""
+    return return_code == EXIT_USAGE
+
+
 def native_bwave_binary() -> str | None:
     """Locate the native B-Wave binary without invoking the Python wrapper."""
     from booley.runtime.paths import native_bwave_binary as resolve_binary
@@ -155,10 +244,7 @@ def can_stream_waveform() -> bool:
 
 
 def inspect_store(
-    path: Path,
-    *,
-    expected_scope: str | None = None,
-    probe_reader: bool = True,
+    path: Path, *, expected_scope: str | None = None, probe_reader: bool = True
 ) -> StoreInspection:
     """Inspect one store without conflating structure and native readability."""
     structure = _inspect_structure(path)
@@ -215,11 +301,9 @@ def convert_vcd(
     binary = native_bwave_binary()
     if not binary:
         return ConversionResult(
-            store_path,
-            failure_kind="missing_binary",
-            detail="native B-Wave binary is unavailable",
+            store_path, failure_kind="missing_binary", detail="native B-Wave binary is unavailable"
         )
-    store_path.parent.mkdir(parents=True, exist_ok=True)
+    make_directories(store_path.parent)
     attempts: list[ConversionAttempt] = []
     events = ["post-processing VCD -> .fst"]
     for attempt_scope in _conversion_scopes(scope, allow_unscoped_fallback):
@@ -289,9 +373,7 @@ def _conversion_failure(
 
 
 def _apply_existing_store_policy(
-    store_path: Path,
-    inspection: StoreInspection,
-    policy: ExistingStorePolicy,
+    store_path: Path, inspection: StoreInspection, policy: ExistingStorePolicy
 ) -> ConversionResult | None:
     if store_path.exists() and policy is ExistingStorePolicy.REFUSE:
         return ConversionResult(
@@ -302,9 +384,7 @@ def _apply_existing_store_policy(
         )
     if inspection.structurally_usable and (policy is ExistingStorePolicy.REUSE_STRUCTURALLY_VALID):
         return ConversionResult(
-            store_path,
-            inspection=inspection,
-            events=("reused existing store",),
+            store_path, inspection=inspection, events=("reused existing store",)
         )
     return None
 
@@ -377,6 +457,7 @@ class StreamingConversion:
         self,
         process: subprocess.Popen[bytes],
         keepalive_fd: int,
+        read_fd: int,
         fifo_path: Path,
         store_path: Path,
         stderr_path: Path,
@@ -385,6 +466,9 @@ class StreamingConversion:
     ) -> None:
         self._process = process
         self._keepalive_fd: int | None = keepalive_fd
+        # FIONREAD must go to a read-only descriptor: macOS answers a read-write FIFO
+        # descriptor with its empty write side's count, so the backlog would read 0.
+        self._read_fd: int | None = read_fd
         self.fifo_path = fifo_path
         self.store_path = store_path
         self.stderr_path = stderr_path
@@ -434,10 +518,10 @@ class StreamingConversion:
         import termios
 
         with self._input_lock:
-            if self._keepalive_fd is None:
+            if self._read_fd is None:
                 return 0
             try:
-                packed = fcntl.ioctl(self._keepalive_fd, termios.FIONREAD, struct.pack("i", 0))
+                packed = fcntl.ioctl(self._read_fd, termios.FIONREAD, struct.pack("i", 0))
             except OSError:
                 return 0
         return int(struct.unpack("i", packed)[0])
@@ -461,14 +545,16 @@ class StreamingConversion:
                     os.read(fd, 1 << 16)
 
     def close_input(self) -> None:
-        """Stop any drain, close the keepalive so B-Wave sees EOF, and remove our pipe."""
+        """Stop any drain, close our pipe ends so B-Wave sees EOF, and remove our pipe."""
         with self._input_lock:
             self._drain_stop.set()
             if self._drain is not None:
                 self._drain.join()
-            if self._keepalive_fd is not None:
-                os.close(self._keepalive_fd)
-                self._keepalive_fd = None
+            for fd in (self._keepalive_fd, self._read_fd):
+                if fd is not None:
+                    os.close(fd)
+            self._keepalive_fd = None
+            self._read_fd = None
         self._remove_fifo_if_ours()
 
     def _remove_fifo_if_ours(self) -> None:
@@ -484,9 +570,11 @@ class StreamingConversion:
         """Close the input, wait up to *timeout_s* with kill escalation, remove FIFO state."""
         self.close_input()
         events: list[str] = []
+        timed_out = False
         try:
             return_code = self._process.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:
+            timed_out = True
             self.kill()
             return_code = self._process.wait(timeout=_BWAVE_KILL_TIMEOUT_SECONDS)
             events.append("WARNING: bwave killed (FIFO hung)")
@@ -503,12 +591,38 @@ class StreamingConversion:
             self.store_path,
             (attempt,),
             inspection,
-            failure_kind=(
-                "" if return_code == 0 and inspection.structurally_usable else "conversion_failed"
-            ),
+            failure_kind=_streaming_failure_kind(return_code, inspection, timed_out),
             detail=stderr,
             events=tuple(events),
         )
+
+
+def _streaming_failure_kind(return_code: int, inspection: StoreInspection, timed_out: bool) -> str:
+    """Empty for a usable store, ``timed_out`` when the wait ran out, else ``conversion_failed``."""
+    if return_code == 0 and inspection.structurally_usable:
+        return ""
+    return "timed_out" if timed_out else "conversion_failed"
+
+
+def _open_pipe_ends(
+    fifo_path: Path, stderr_path: Path
+) -> tuple[os.stat_result, int, int, IO[str]]:
+    """Open the keepalive and reader ends of *fifo_path* and the converter's stderr file."""
+    import fcntl
+
+    opened: list[int] = []
+    try:
+        fifo_status = fifo_path.lstat()
+        keepalive_fd = os.open(str(fifo_path), os.O_RDWR)
+        opened.append(keepalive_fd)
+        read_fd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
+        opened.append(read_fd)
+        fcntl.fcntl(read_fd, fcntl.F_SETFL, fcntl.fcntl(read_fd, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+        return fifo_status, keepalive_fd, read_fd, stderr_path.open("w")
+    except OSError:
+        for descriptor in opened:
+            os.close(descriptor)
+        raise
 
 
 def start_streaming_conversion(
@@ -530,9 +644,7 @@ def start_streaming_conversion(
     binary = native_bwave_binary()
     if not binary:
         return None
-    import fcntl
-
-    store_path.parent.mkdir(parents=True, exist_ok=True)
+    make_directories(store_path.parent)
     if replace_existing:
         fifo_path.parent.mkdir(parents=True, exist_ok=True)
         fifo_path.unlink(missing_ok=True)
@@ -542,32 +654,29 @@ def start_streaming_conversion(
         if replace_existing:
             raise
         return None
-    fifo_status = fifo_path.lstat()
-    keepalive_fd = os.open(str(fifo_path), os.O_RDWR)
-    read_fd = os.open(str(fifo_path), os.O_RDONLY | os.O_NONBLOCK)
-    fcntl.fcntl(read_fd, fcntl.F_SETFL, fcntl.fcntl(read_fd, fcntl.F_GETFL) & ~os.O_NONBLOCK)
+    try:
+        fifo_status, keepalive_fd, read_fd, stderr_file = _open_pipe_ends(fifo_path, stderr_path)
+    except OSError:
+        fifo_path.unlink(missing_ok=True)
+        raise
     command = [binary, "build", "-o", str(store_path)]
     if scope:
         command.extend(["--scope", scope])
-    stderr_file = stderr_path.open("w")
     try:
-        try:
-            process = subprocess.Popen(
-                command,
-                stdin=read_fd,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr_file,
-            )
-        except OSError:
-            os.close(keepalive_fd)
-            fifo_path.unlink(missing_ok=True)
-            return None
+        process = subprocess.Popen(
+            command, stdin=read_fd, stdout=subprocess.DEVNULL, stderr=stderr_file
+        )
+    except OSError:
+        os.close(keepalive_fd)
+        os.close(read_fd)
+        fifo_path.unlink(missing_ok=True)
+        return None
     finally:
         stderr_file.close()
-        os.close(read_fd)
     return StreamingConversion(
         process,
         keepalive_fd,
+        read_fd,
         fifo_path,
         store_path,
         stderr_path,
@@ -656,8 +765,7 @@ def _store_metadata(metadata: BWaveListMetadata) -> StoreMetadata:
 
 
 def _stores_in(
-    directory: Path,
-    store_name: str | None = None,
+    directory: Path, store_name: str | None = None
 ) -> tuple[list[Path], tuple[StoreInspection, ...], str]:
     if not directory.is_dir():
         return [], (), ""
@@ -734,11 +842,7 @@ def _run_build(
     with vcd_path.open("rb") as stream:
         try:
             return subprocess.run(
-                command,
-                stdin=stream,
-                capture_output=True,
-                check=False,
-                timeout=timeout_s,
+                command, stdin=stream, capture_output=True, check=False, timeout=timeout_s
             )
         except subprocess.TimeoutExpired as exc:
             stderr = _decode_output(exc.stderr)
@@ -747,7 +851,7 @@ def _run_build(
                 command,
                 124,
                 stdout=exc.stdout or b"",
-                stderr=f"{stderr}\n{timeout_note}".strip(),
+                stderr=f"{stderr}\n{timeout_note}".strip().encode(),
             )
 
 
@@ -762,10 +866,7 @@ def _bounded(value: str) -> str:
 
 
 def _conversion_detail(
-    vcd_path: Path,
-    store_path: Path,
-    scope: str | None,
-    attempts: list[ConversionAttempt],
+    vcd_path: Path, store_path: Path, scope: str | None, attempts: list[ConversionAttempt]
 ) -> str:
     lines = [
         f"vcd_path: {vcd_path}",
@@ -795,3 +896,21 @@ def _structure_detail(structure: StoreStructure) -> str:
         StoreStructure.NO_VALUE_CHANGES: "FST contains no value-change data",
         StoreStructure.VIABLE: "",
     }[structure]
+
+
+def existing_vcd_store(worktree: Path, source: Path) -> Path | None:
+    """Return the fresh, viable converted store for VCD *source* under *worktree*, if built."""
+    if source.suffix.lower() != ".vcd":
+        return None
+    try:
+        digest = hashlib.sha256(str(source.resolve()).encode("utf-8")).hexdigest()[:12]
+        stores = (
+            BooleyPaths.for_authoritative_root(worktree).checkout_runtime_dir / "bwave" / "stores"
+        )
+        dest = stores / f"{source.stem}-{digest}.fst"
+        fresh = dest.is_file() and dest.stat().st_mtime_ns >= source.stat().st_mtime_ns
+        if fresh and inspect_store(dest, probe_reader=False).structurally_usable:
+            return dest.resolve()
+    except (BooleyLayoutError, OSError, RuntimeError, ValueError):
+        return None
+    return None

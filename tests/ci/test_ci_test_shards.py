@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -11,7 +13,7 @@ import pytest
 _ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(_ROOT / ".github/scripts"))
 
-from ci_changes import build_test_matrix
+from ci_changes import DEFAULT_WINDOWS_SHARD_COUNT, build_test_matrix
 from ci_test_shards import (
     ShardError,
     TimingModel,
@@ -21,23 +23,13 @@ from ci_test_shards import (
     verify_manifests,
     write_manifest,
 )
-
-
-@pytest.mark.parametrize("model", ["linux-test-timings.json", "windows-test-timings.json"])
-def test_timing_models_list_no_goal_mode_tests(model: str) -> None:
-    """CI never runs Goal Mode unit tests (#3329), so the shard models carry no entry for them."""
-    timings = load_timings(_ROOT / ".github/ci" / model)
-
-    assert timings.tests
-    assert [name for name in timings.tests if name.startswith("tests/goals/")] == []
+from tests.os_specific import is_os_specific
+from tests.subprocess_budget import run_nested_pytest
 
 
 def test_longest_processing_time_balances_known_slow_tests() -> None:
     nodeids = ("test::slow", "test::medium", "test::fast-a", "test::fast-b")
-    timings = TimingModel(
-        default_seconds=1.0,
-        tests={"test::slow": 9.0, "test::medium": 7.0},
-    )
+    timings = TimingModel(default_seconds=1.0, tests={"test::slow": 9.0, "test::medium": 7.0})
 
     shards = assign_shards(nodeids, 2, timings)
 
@@ -89,11 +81,7 @@ def _write_group(tmp_path: Path, shards: tuple[tuple[str, ...], ...]) -> list[Pa
     for index in range(len(shards)):
         path = tmp_path / str(index) / "shard-manifest.json"
         write_manifest(
-            path,
-            group="windows",
-            shard_index=index,
-            shards=shards,
-            all_nodeids=all_nodeids,
+            path, group="windows", shard_index=index, shards=shards, all_nodeids=all_nodeids
         )
         paths.append(path)
     return paths
@@ -105,52 +93,81 @@ def test_manifest_verifier_proves_exact_union(tmp_path: Path) -> None:
     assert verify_manifests(paths, group="windows", shard_count=2) == 3
 
 
-def test_manifest_verifier_rejects_duplicate_selection(tmp_path: Path) -> None:
-    paths = _write_group(tmp_path, (("test::a",), ("test::b",)))
-    payload = json.loads(paths[1].read_text(encoding="utf-8"))
-    payload["selected"] = ["test::a"]
-    paths[1].write_text(json.dumps(payload), encoding="utf-8")
-
-    with pytest.raises(ShardError, match="more than once"):
-        verify_manifests(paths, group="windows", shard_count=2)
-
-
-def test_manifest_verifier_rejects_missing_shard(tmp_path: Path) -> None:
-    paths = _write_group(tmp_path, (("test::a",), ("test::b",)))
-
-    with pytest.raises(ShardError, match=r"indexes 0\.\.1"):
-        verify_manifests(paths[:1], group="windows", shard_count=2)
+def _edit_manifest(path: Path, **fields: object) -> None:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps(payload | fields), encoding="utf-8")
 
 
 @pytest.mark.parametrize(
-    ("field", "value", "message"),
+    ("index", "fields", "message"),
     [
-        ("selected", "test::a", "selected must be a list"),
-        ("selected", ["test::a", 3], "selected must be a list"),
-        ("expected_count", True, "expected_count must be an integer"),
-        ("expected_sha256", "not-a-digest", "must be a lowercase SHA-256"),
+        (1, {"selected": ["test::a"]}, "more than once"),
+        (None, {}, r"indexes 0\.\.1"),
+        (0, {"selected": "test::a"}, "selected must be a list"),
+        (0, {"selected": ["test::a", 3]}, "selected must be a list"),
+        (0, {"expected_count": True}, "expected_count must be an integer"),
+        (0, {"expected_sha256": "not-a-digest"}, "must be a lowercase SHA-256"),
+        (1, {"expected_count": 1}, "expected test count"),
     ],
 )
-def test_manifest_verifier_rejects_malformed_fields(
-    tmp_path: Path, field: str, value: object, message: str
+def test_manifest_verifier_rejects(
+    tmp_path: Path, index: int | None, fields: dict[str, object], message: str
 ) -> None:
     paths = _write_group(tmp_path, (("test::a",), ("test::b",)))
-    payload = json.loads(paths[0].read_text(encoding="utf-8"))
-    payload[field] = value
-    paths[0].write_text(json.dumps(payload), encoding="utf-8")
+    if index is None:
+        paths = paths[:1]  # the second shard's manifest is missing
+    else:
+        _edit_manifest(paths[index], **fields)
 
     with pytest.raises(ShardError, match=message):
         verify_manifests(paths, group="windows", shard_count=2)
 
 
-def test_manifest_verifier_rejects_incorrect_expected_count(tmp_path: Path) -> None:
-    paths = _write_group(tmp_path, (("test::a",), ("test::b",)))
-    payload = json.loads(paths[1].read_text(encoding="utf-8"))
-    payload["expected_count"] = 1
-    paths[1].write_text(json.dumps(payload), encoding="utf-8")
+def _standalone_pytest_environment() -> dict[str, str]:
+    """Drop the outer run's variables: a nested pytest would delete this xdist worker's temp."""
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+    return environment | {"PYTHONPATH": str(_ROOT / ".github/scripts")}
 
-    with pytest.raises(ShardError, match="expected test count"):
-        verify_manifests(paths, group="windows", shard_count=2)
+
+def _collect_windows_shard(entry: dict[str, object], manifest: Path) -> None:
+    """Collect one Windows shard leg over a registered and an unregistered module."""
+    result = run_nested_pytest(
+        [
+            *("--collect-only", "-q", "-p", "no:cacheprovider", "-p", "ci_pytest_shard"),
+            *("-m", str(entry["mark_expression"])),
+            *("tests/runtime/test_pid.py", "tests/harness/test_cheatsheet.py"),
+            *("--ci-shard-group", str(entry["group"])),
+            *("--ci-shard-index", str(entry["shard_index"])),
+            *("--ci-shard-count", str(entry["shard_count"])),
+            *("--ci-timing-model", ".github/ci/windows-test-timings.json"),
+            *("--ci-shard-manifest", str(manifest)),
+        ],
+        cwd=_ROOT,
+        env=_standalone_pytest_environment(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_windows_shard_group_runs_exactly_the_registered_modules(tmp_path: Path) -> None:
+    include = build_test_matrix(DEFAULT_WINDOWS_SHARD_COUNT)["include"]
+    entries = [e for e in include if e["os"] == "windows-latest" and e["mode"] == "shard"]
+    paths = [tmp_path / str(index) / "shard-manifest.json" for index in range(len(entries))]
+    for entry, path in zip(entries, paths, strict=True):
+        _collect_windows_shard(entry, path)
+    verify = functools.partial(
+        verify_manifests, paths, group="windows", shard_count=DEFAULT_WINDOWS_SHARD_COUNT
+    )
+    selected = [json.loads(path.read_text(encoding="utf-8"))["selected"] for path in paths]
+    nodeids = [nodeid for shard in selected for nodeid in shard]
+
+    assert verify() == len(nodeids)
+    assert {nodeid.split("::")[0] for nodeid in nodeids} == {"tests/runtime/test_pid.py"}
+    _edit_manifest(paths[0], selected=selected[0][1:])
+    with pytest.raises(ShardError, match="union mismatch"):
+        verify()
+    _edit_manifest(paths[0], selected=[*selected[0], selected[1][0]])
+    with pytest.raises(ShardError, match="more than once"):
+        verify()
 
 
 _LINUX_TIMING_MODEL = _ROOT / ".github/ci/linux-test-timings.json"
@@ -175,14 +192,9 @@ def _write_linux_download(
 
 
 def _linux_groups() -> list[str]:
-    """Group names the dispatched three-shard matrix emits."""
-    include = build_test_matrix(10, linux_shard_count=3)["include"]
+    """Group names the default three-shard matrix emits."""
+    include = build_test_matrix(10)["include"]
     return sorted({str(entry["group"]) for entry in include if entry["os"] == "ubuntu-latest"})
-
-
-def _edit_manifest(path: Path, **fields: object) -> None:
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    path.write_text(json.dumps(payload | fields), encoding="utf-8")
 
 
 def _verify_download(download: Path, group: str) -> int:
@@ -191,11 +203,15 @@ def _verify_download(download: Path, group: str) -> int:
     )
 
 
-def test_linux_timing_model_holds_measured_weights_above_the_default() -> None:
-    """The checked-in model stores measured medians, each above the default weight."""
-    timings = load_timings(_LINUX_TIMING_MODEL)
+@pytest.mark.parametrize("system", ["linux", "windows"])
+def test_timing_model_holds_measured_weights_of_its_selection(system: str) -> None:
+    """Each model stores medians above the default; Windows only of registered modules."""
+    timings = load_timings(_ROOT / f".github/ci/{system}-test-timings.json")
 
-    assert timings.tests, "the Linux timing model holds no measured weights"
+    assert timings.tests, f"the {system} timing model holds no measured weights"
+    if system == "windows":
+        unselected = [n for n in timings.tests if not is_os_specific(n.split("::")[0])]
+        assert not unselected, f"{len(unselected)} entries outside the registry"
     assert all(weight > timings.default_seconds for weight in timings.tests.values())
 
 
@@ -217,36 +233,25 @@ def test_linux_group_assigns_tests_absent_from_the_linux_timing_model(tmp_path: 
         assert _verify_download(tmp_path / "download", group) == len(_LINUX_NODEIDS)
 
 
+@pytest.mark.parametrize(
+    ("shard_index", "field", "message"),
+    [
+        (1, "omitted", "union mismatch"),
+        (1, "duplicated", "more than once"),
+        (2, "inconsistent", "eligible node-ID set"),
+    ],
+)
 def test_linux_group_verifier_rejects_omitted_duplicated_and_inconsistent_ids(
-    tmp_path: Path,
+    tmp_path: Path, shard_index: int, field: str, message: str
 ) -> None:
     shards = assign_shards(_LINUX_NODEIDS, 3, TimingModel(1.0, {}))
+    edits: dict[str, dict[str, object]] = {
+        "omitted": {"selected": shards[1][:-1]},
+        "duplicated": {"selected": [*shards[1], shards[2][0]]},
+        "inconsistent": {"expected_sha256": nodeid_digest(["test::other", *_LINUX_NODEIDS])},
+    }
+    paths = _write_linux_download(tmp_path, dict.fromkeys(_linux_groups(), shards))
+    _edit_manifest(paths["linux-3.11"][shard_index], **edits[field])
 
-    def broken(name: str, group: str, shard_index: int, **fields: object) -> Path:
-        download = tmp_path / name
-        paths = _write_linux_download(download, dict.fromkeys(_linux_groups(), shards))
-        _edit_manifest(paths[group][shard_index], **fields)
-        return download
-
-    scenarios = (
-        ("omitted", "linux-3.11", 1, {"selected": shards[1][:-1]}, "union mismatch"),
-        (
-            "duplicated",
-            "linux-3.11",
-            1,
-            {"selected": [*shards[1], shards[2][0]]},
-            "more than once",
-        ),
-        (
-            "inconsistent",
-            "linux-3.11",
-            2,
-            {"expected_sha256": nodeid_digest(["test::other", *_LINUX_NODEIDS])},
-            "eligible node-ID set",
-        ),
-    )
-    for name, group, shard_index, fields, message in scenarios:
-        download = broken(name, group, shard_index, **fields)
-
-        with pytest.raises(ShardError, match=message):
-            _verify_download(download, group)
+    with pytest.raises(ShardError, match=message):
+        _verify_download(tmp_path, "linux-3.11")

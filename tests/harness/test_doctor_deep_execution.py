@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,34 +14,68 @@ import pytest
 
 import booley
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
+from booley.config import agent as agent_config
+from booley.core import sandbox_layout
+from booley.core.models import AgentResult
 from booley.harness import doctor
 from booley.harness import doctor_deep as deep
-from booley.runtime import health, runtime_context
+from booley.runtime import auth_token, health
+from booley.runtime.agents import UsageLimitError, model_unavailable_error
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import issuance_invalidation, session_runtime
+from tests.agent_call_fake import install_agent
 from tests.booley_checkouts_support import LAYOUTS, linked_worktree
-from tests.flows.sim.test_verilator_build_reuse_campaign import flow_project
-from tests.harness.test_doctor import _write_project
+from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
+from tests.flows.sim.test_verilator_build_reuse_record import flow_project
+from tests.harness.doctor_host_support import (
+    answer_doctor_commands,
+    raise_child_peak_rss,
+    serve_healthy_doctor_host,
+)
+from tests.harness.doctor_run_support import (
+    git_init,
+    run_doctor,
+    runtime_setup,
+    seed_sandbox_files,
+    write_project,
+)
+from tests.harness.git_support import git_stdout
+from tests.harness.test_doctor_selftest_builtin import _write_sim_bad_report
+from tests.sandbox_venue_fake import place
+
+
+@pytest.fixture(autouse=True)
+def _doctor_probes_use_subprocess_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    """This module fakes the doctor probes through ``subprocess.run``."""
+    route_bounded_capture_through_subprocess_run(monkeypatch, doctor)
+
 
 __all__ = ["flow_project"]
 
 IMAGE = "sha256:" + "a" * 64
+_RELATIVE_WORKTREES = "worktree.useRelativePaths"
 
 
-def _alias_doctor_project(flow_project, tmp_path, monkeypatch, host):
+# The two alias tests below run a real Simulation Flow in-process for each Doctor Flow command, at
+# the `_run_flow_audit` / `_run_deep_checks` seam with `_DoctorFlowRuntime` (the 8 private
+# references, each commented): a whole Doctor run would also launch lint, synth, core resolution and
+# the agent probes, which have no in-process stand-in, and the Project alias exists only inside an
+# issued Sandbox mount, so `_DoctorFlowRuntime` is where each test chooses the venue.
+def _alias_doctor_project(flow_project, tmp_path, monkeypatch, host, sim=""):
     import shutil
     import tomllib
 
     from booley.harness.setup.readiness import ProjectAudit
     from tests.conftest import require_symlinks, symlink_or_skip
-    from tests.harness.test_doctor import _git_init
 
     require_symlinks(tmp_path)
     data = tmp_path / "external-project-data"
     shutil.copytree(flow_project / ".booley", data)
-    alias = tmp_path / "booley-project"
+    alias = tmp_path / "booley"
     symlink_or_skip(alias, data, target_is_directory=True)
     config = data / "booley.toml"
     config.write_text(
-        "[flows.sim]\nenabled=true\n[flows.lint]\nenabled=false\n"
+        f"[flows.sim]\nenabled=true\n{sim}[flows.lint]\nenabled=false\n"
         "[flows.synth]\nenabled=false\n[flows.fpga]\nenabled=false\n"
     )
     core = flow_project / "demo.core"
@@ -52,10 +88,10 @@ def _alias_doctor_project(flow_project, tmp_path, monkeypatch, host):
     bad.mkdir(parents=True)
     (bad / "tb.sv").write_text("module tb; // BAD\nendmodule\n")
     shutil.copytree(data, flow_project / ".booley", dirs_exist_ok=True)
-    _git_init(flow_project)
-    _git_init(data)
-    audit = ProjectAudit(flow_project, data, tomllib.loads(config.read_text()), {}, "sim")
-    monkeypatch.setattr(doctor.dc, "BOOLEY_DIR_TARGET", str(alias))
+    git_init(flow_project)
+    git_init(data)
+    audit = ProjectAudit(flow_project, data, tomllib.loads(config.read_text()), "sim")
+    monkeypatch.setattr(sandbox_layout, "BOOLEY_DIR_TARGET", str(alias))
     from tests.runtime.test_sandbox_layout import configure_project_alias
 
     configure_project_alias(monkeypatch, alias, data)
@@ -100,9 +136,9 @@ def _real_simulation_transport(monkeypatch, flow_project, alias, data, host):
                 scoped.setenv(name, value)
             flow = SimulateFlow()
             outcome = flow.execute_cli(values).outcome
-            from booley.runtime.booley_dir import resolve_common_booley_dir
+            from booley.core.booley_dir import BooleyPaths
 
-            launches[-1] += (resolve_common_booley_dir(),)
+            launches[-1] += (BooleyPaths.from_ambient().common_dir,)
         executions.append(outcome)
         return subprocess.CompletedProcess(argv, outcome.exit_code, outcome.report_text, "")
 
@@ -110,19 +146,53 @@ def _real_simulation_transport(monkeypatch, flow_project, alias, data, host):
     return executions, launches
 
 
+@pytest.mark.parametrize("run_cwd", ["missing", "existing-literal", "templated"])
+def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
+    flow_project, tmp_path, monkeypatch, run_cwd, capsys
+):
+    from booley.presentation import colors
+
+    configured = "runs/{attempt}" if run_cwd == "templated" else "run"
+    audit, data, alias = _alias_doctor_project(
+        flow_project, tmp_path, monkeypatch, False, sim=f'run_cwd = "{configured}"\n'
+    )
+    if run_cwd == "existing-literal":
+        (flow_project / "run").mkdir()
+    _real_simulation_transport(monkeypatch, flow_project, alias, data, False)
+    reporter = doctor._Reporter.create()
+    doctor._run_flow_audit(
+        audit,
+        doctor._DoctorFlowRuntime(flow_project, "docker"),
+        reporter.pass_,
+        reporter.note_,
+        reporter.warn_,
+        reporter.skip_,
+        reporter.fail_,
+        _diagnostics=reporter.diagnostics,
+    )
+    output = colors.strip_ansi(capsys.readouterr().out)
+    if run_cwd == "missing":
+        assert "✗  sim dry-run [sim] failed with exit 2" in output
+        assert "literal run directory must already exist" in output
+        assert "sim.run-cwd-missing" in {item.check_id for item in reporter.findings}
+    else:
+        assert "✓  sim dry-run [sim] passed" in output
+        assert "sim dry-run [sim] failed" not in output
+
+
 def _assert_real_bad_simulation_report(outcome, build_failure):
-    campaign = outcome.detail["campaigns"]["sim"]
-    assert campaign["complete"] is True
-    assert campaign["test_run_total"] == campaign["observation_total"] == 1
-    assert campaign["test_runs"][0]["grade"] == "fail"
-    observation = campaign["observations"][0]
-    assert campaign["test_runs"][0]["test"] == observation["test"] == "first"
+    simulation_record = outcome.detail["records"]["sim"]
+    assert simulation_record["complete"] is True
+    assert simulation_record["test_run_total"] == simulation_record["observation_total"] == 1
+    assert simulation_record["test_runs"][0]["grade"] == "fail"
+    observation = simulation_record["observations"][0]
+    assert simulation_record["test_runs"][0]["test"] == observation["test"] == "first"
     if build_failure:
         assert observation["execution"] == "blocked_by_build"
         assert observation["failure_class"] == "design"
         assert "%Error: BAD source" in observation["detail"]["reason"]
     else:
-        assert campaign["build_stage"] == []
+        assert simulation_record["build_stage"] == []
         assert observation["execution"] == "completed"
         assert observation["functional"] == "fail"
         assert observation["failure_class"] != "infrastructure"
@@ -131,17 +201,17 @@ def _assert_real_bad_simulation_report(outcome, build_failure):
 @pytest.mark.parametrize("host", [True, False])
 @pytest.mark.parametrize("build_failure", [True, False])
 def test_project_alias_doctor_executes_real_simulation(
-    flow_project, tmp_path, monkeypatch, host, build_failure, capsys, request
+    flow_project, tmp_path, monkeypatch, host, build_failure, capsys
 ):
-    from booley.runtime.booley_dir import reset_cache
 
-    reset_cache()
-    request.addfinalizer(reset_cache)
     audit, data, alias = _alias_doctor_project(flow_project, tmp_path, monkeypatch, host)
     if not build_failure:
-        (data / "selftest/sim/bad-overlay/src/acme_lib_demo_1/rtl/tb.sv").write_text(
-            "module tb;\n// [SIM_RESULT] FAILED\nendmodule\n"
-        )
+        # The Flow reads the checkout's own Booley Directory (a copy here, the alias in
+        # a real Sandbox), so the fixture changes both.
+        for booley_dir in (data, flow_project / ".booley"):
+            (booley_dir / "selftest/sim/bad-overlay/src/acme_lib_demo_1/rtl/tb.sv").write_text(
+                "module tb;\n// [SIM_RESULT] FAILED\nendmodule\n"
+            )
     executions, launches = _real_simulation_transport(monkeypatch, flow_project, alias, data, host)
     reporter, tracker = doctor._Reporter.create(), deep.DeepCheckTracker()
     doctor._run_deep_checks(
@@ -177,7 +247,7 @@ def test_project_alias_doctor_executes_real_simulation(
         assert reporter.result(0).clean
         assert "correctly graded a failure" in output
     reports = data / doctor.DOCTOR_TMP_DIR / "flow-reports"
-    assert len(list(reports.glob("sim/*/targets/sim/campaign/manifest.json"))) == 3
+    assert len(list(reports.glob("sim/*/targets/sim/record/manifest.json"))) == 3
     assert len(list(reports.glob("sim/*/progress.json"))) == 3
     _assert_doctor_runs_write_no_history(monkeypatch, launches)
 
@@ -202,7 +272,7 @@ def _assert_doctor_runs_write_no_history(monkeypatch, launches) -> None:
 
 
 def _project(root):
-    directory = _write_project(root, seed_interactive=False)
+    directory = write_project(root, seed_interactive=False)
     return SimpleNamespace(
         project_root=root,
         booley_dir=directory,
@@ -211,185 +281,372 @@ def _project(root):
     )
 
 
-def test_disabled_capabilities_and_fpga_exclusion_do_not_require_checks(tmp_path, monkeypatch):
-    project = _project(tmp_path)
-    monkeypatch.setattr(doctor, "_flow_enabled", lambda *_args: False)
-    tracker = deep.DeepCheckTracker()
-    reporter = doctor._Reporter.create()
-    doctor._run_deep_checks(
-        project,
-        doctor._DoctorFlowRuntime(tmp_path, None),
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        reporter.fail_,
-        _diagnostics=reporter.diagnostics,
-        completeness=tracker,
+def _host_project(root, monkeypatch, build=None):
+    """A Project (from *build*) in a real Git repository, on a host that answers as healthy."""
+    git_init(root)
+    project = (build or _project)(root)
+    seed_sandbox_files(root)
+    serve_healthy_doctor_host(monkeypatch, root)
+    return project
+
+
+def _deep_run(project, *, skip_agents=False):
+    """A whole deep Doctor run that records its attempt; return the result and the record."""
+    result = run_doctor(
+        project.project_root, deep=True, skip_agent_checks=skip_agents, record_clean=True
     )
-    assert tracker.missing == ()
-    assert reporter.result(0).clean
+    return result, deep.load_deep_record(project.booley_dir)
 
 
 def test_missing_targets_are_incomplete_even_without_health_warning(tmp_path, monkeypatch):
-    project = _project(tmp_path)
-    monkeypatch.setattr(doctor, "_doctor_targets", lambda *_args: [])
-    tracker = deep.DeepCheckTracker()
-    reporter = doctor._Reporter.create()
-    doctor._run_deep_checks(
-        project,
-        doctor._DoctorFlowRuntime(tmp_path, None),
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        reporter.fail_,
-        _diagnostics=reporter.diagnostics,
-        completeness=tracker,
-    )
-    assert "sim.doctor-targets" in tracker.missing
-    assert "sim.selftest.good" in tracker.missing
-    assert "lint.selftest.bad" in tracker.missing
+    project = _host_project(tmp_path, monkeypatch)
+    # No Target carries a `doctor:` marker, and the optional FPGA Flow is configured.
+    core = tmp_path / "unit.core"
+    core.write_bytes(re.sub(rb", booley: \{[^}]*\}", b"", core.read_bytes()))
+    config = project.booley_dir / "booley.toml"
+    config.write_text(config.read_text(encoding="utf-8") + "\n[flows.fpga]\n", encoding="utf-8")
 
+    result, record = _deep_run(project)
 
-def test_waived_missing_selftest_warning_cannot_supply_execution(tmp_path, monkeypatch):
-    project = _project(tmp_path)
-    from booley.audit.doctor_waivers import load_doctor_waivers
-
-    path = project.booley_dir / "doctor-waivers.toml"
-    path.write_text(
-        'version=1\n[[waiver]]\ncheck="flow.fail-path-unvalidated"\n'
-        'reason="Reviewed exclusion"\npermanent=true\n'
-    )
-    reporter = doctor._Reporter.create(load_doctor_waivers(project.booley_dir))
-    tracker = deep.DeepCheckTracker()
-    monkeypatch.setattr(doctor, "_flow_enabled", lambda _project, flow: flow == "sim")
-    doctor._run_selftest_checks(
-        project,
-        doctor._DoctorFlowRuntime(tmp_path, None),
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        reporter.fail_,
-        completeness=tracker,
-    )
-    assert reporter.result(0).clean
-    assert reporter.counts["waived"] == 1
-    assert tracker.missing == ("sim.selftest.bad", "sim.selftest.good")
-
-
-@pytest.mark.parametrize("skip_agents", [False, True])
-def test_clean_host_deep_probe_is_incomplete_and_omitted_agents_are_named(
-    tmp_path, monkeypatch, skip_agents
-):
-    project = _project(tmp_path)
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: False)
-    monkeypatch.setattr(
-        doctor, "_observe_sandbox_identity", lambda *_args: (IMAGE, booley.__version__)
-    )
-    monkeypatch.setattr(doctor, "_run_deep_checks", lambda *_args, **_kw: None)
-    monkeypatch.setattr(doctor, "_run_core_resolve_checks", lambda *_args, **_kw: None)
-    reporter = doctor._Reporter.create(
-        profile=doctor._DoctorProfile.from_args(argparse.Namespace(skip_agent_checks=skip_agents))
-    )
-    summary = doctor._run_deep_phase(
-        project, "docker", doctor._DoctorFlowRuntime(tmp_path, "docker"), reporter
-    )
-    assert reporter.result(0).clean
-    assert not summary.complete
-    assert "developer-probe" in summary.missing_checks
-    assert ("agent-checks" in summary.missing_checks) is skip_agents
+    assert {
+        "sim.doctor-targets",
+        "lint.doctor-targets",
+        "synth.doctor-targets",
+        "fpga.doctor-targets",
+        "sim.selftest.good",
+        "lint.selftest.bad",
+    } <= set(record.reasons)
+    skipped = [f.message for f in result.findings if "no Doctor Target selected" in f.message]
+    assert skipped == [
+        f"{flow} deep check skipped - no Doctor Target selected"
+        for flow in ("sim", "lint", "synth", "fpga")
+    ]
 
 
 @pytest.mark.parametrize(
-    "identity,reason",
+    ("identity", "skip_agents", "reasons"),
     [
-        ((IMAGE, "other"), "booley-version-mismatch"),
-        ((None, booley.__version__), "image-identity-unavailable"),
-        ((IMAGE, None), "sandbox-version-unavailable"),
+        (f"{IMAGE}\nother\n", False, {"booley-version-mismatch"}),
+        (f"\n{booley.__version__}\n", False, {"image-identity-unavailable"}),
+        (f"{IMAGE}\nnot a version!\n", False, {"sandbox-version-unavailable"}),
+        (f"{IMAGE}\n{booley.__version__}\n", False, set()),
+        (f"{IMAGE}\n{booley.__version__}\n", True, {"agent-checks"}),
+    ],
+    ids=["version-mismatch", "no-image", "bad-version", "clean", "agents-skipped"],
+)
+def test_deep_attempt_names_what_it_could_not_qualify(
+    tmp_path, monkeypatch, identity, skip_agents, reasons
+):
+    """The Sandbox identity probe and the omitted agent checks decide what a run qualifies."""
+    project = _host_project(tmp_path, monkeypatch)
+
+    def answer(argv, _env):
+        # Only the probe that enters the Sandbox container reports its identity.
+        if "booley-session-test" in argv and argv[-4:-1] == ["python3", "-I", "-c"]:
+            return subprocess.CompletedProcess(argv, 0, identity, "")
+        return None
+
+    answer_doctor_commands(monkeypatch, answer)
+    _result, record = _deep_run(project, skip_agents=skip_agents)
+
+    named = {
+        "booley-version-mismatch",
+        "image-identity-unavailable",
+        "sandbox-version-unavailable",
+        "agent-checks",
+    }
+    assert named & set(record.reasons) == reasons
+    # A host run makes no developer probe, so it can never qualify.
+    assert "developer-probe" in record.reasons
+    assert record.image_id == (IMAGE if identity.startswith(IMAGE) else None)
+
+
+# sha256(selector)[:16], the stable completeness identifier Doctor requires per Target.
+_SIM_OK_ID = "core.resolve.1527659c7ec1081d"
+_SIM_BAD_ID = "core.resolve.6febf8d38b2fe65d"
+
+
+def _core_resolution_project(root):
+    """A Project whose Doctor selects ``sim_ok`` and ``sim_bad`` but not ``sim_vendor``."""
+    project = _project(root)
+    selected = "flow: sim\n    flow_options: {tool: verilator, booley: {doctor: [sim]}}\n"
+    unselected = "flow: sim\n    flow_options: {tool: verilator}\n"
+    shape = "    filesets: [rtl, tb]\n    toplevel: tb\n"
+    (root / "unit.core").write_bytes(
+        (
+            "CAPI=2:\nname: ::unit:0\nfilesets:\n"
+            "  rtl:\n    files:\n      - rtl/dut.sv: {file_type: systemVerilogSource}\n"
+            "  tb:\n    files:\n      - tb/tb.sv: {file_type: systemVerilogSource}\n"
+            "    tags: [tb]\ntargets:\n"
+            f"  sim_ok:\n    {selected}{shape}"
+            f"  sim_bad:\n    {selected}{shape}"
+            f"  sim_vendor:\n    {unselected}{shape}"
+        ).encode()
+    )
+    return project
+
+
+@pytest.mark.parametrize("runtime", ["available", "recovery-pending"])
+def test_core_resolution_requires_and_completes_one_identifier_per_selected_target(
+    tmp_path, monkeypatch, runtime
+):
+    """Deep completeness names exactly the selected Targets and completes each verdict."""
+    project = _host_project(tmp_path, monkeypatch, _core_resolution_project)
+    if runtime == "recovery-pending":
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+        issuance_invalidation.prepare(str(tmp_path.resolve()))
+    payloads = []
+
+    def answer(argv, _env):
+        if "[[CORE_RESOLVE_JSON]]" not in argv[-2]:
+            return None
+        payload = json.loads(argv[-1])
+        payloads.append([item["selector"] for item in payload])
+        verdicts = [
+            {"selector": item["selector"], "ok": item["selector"] == "sim_ok", "err": "no"}
+            for item in payload
+        ]
+        out = "[[CORE_RESOLVE_JSON]]" + json.dumps(verdicts)
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    answer_doctor_commands(monkeypatch, answer)
+    result, record = _deep_run(project)
+
+    rows = {(f.severity.value, f.message) for f in result.findings if ".core" in f.message}
+    identifiers = {_SIM_OK_ID, _SIM_BAD_ID}
+    if runtime == "available":
+        assert payloads == [["sim_bad", "sim_ok"]], "the unselected Target is never resolved"
+        assert {
+            ("pass", ".core Target 'sim_ok' resolves"),
+            ("fail", ".core Target 'sim_bad' fails to resolve"),
+        } <= rows
+        assert identifiers.isdisjoint(record.reasons)
+    else:
+        assert payloads == [], "an unavailable runtime dispatches nothing"
+        skip = ("skip", ".core resolvability skipped - Sandbox recovery is pending on this host")
+        assert skip in rows
+        assert identifiers <= set(record.reasons)
+
+
+_MODEL_CONFIG = """
+[agent]
+clis = ["claude", "codex"]
+default = "claude"
+
+[models]
+reviewer = "gpt-6-astra"
+coverage_analyst = "claude-opus-5-5"
+"""
+_MODEL_LIST_CONFIG = _MODEL_CONFIG.replace(
+    '"gpt-6-astra"', '["claude-opus-5-5", "gpt-6-luna"]'
+).replace(
+    'coverage_analyst = "claude-opus-5-5"', 'coverage_analyst = ["claude-opus-5-5", "gpt-6-luna"]'
+)
+_INTERNAL = "claude-sonnet-5-5"
+_ACCEPTED = AgentResult(input_tokens=5, output_tokens=1, cost_usd=0.001)
+
+
+def _model_probe_run(
+    tmp_path,
+    monkeypatch,
+    request,
+    *,
+    config=_MODEL_CONFIG,
+    refused=(),
+    failing=(),
+    gateway=False,
+    scratch_gone=False,
+):
+    """A whole deep Doctor run in the Sandbox whose Specialists run on the models in *config*.
+
+    reviewer on Codex (gpt-6-astra) and coverage_analyst on Claude (claude-opus-5-5); the
+    internal model (claude-sonnet-5-5) is the memory probe's own. The provider *refuses* the
+    models in *refused* as the backends do and fails the calls on those in *failing*. With
+    *scratch_gone* the temp directory vanishes after the memory probe, before any model probe.
+    Returns the result, the model probes' models, every agent call and the deep record.
+    """
+    git_init(tmp_path)
+    runtime_setup(tmp_path, monkeypatch, inside=True)
+    booley_dir = tmp_path / ".booley"
+    toml = booley_dir / "booley.toml"
+    # The fixture's own `[agent]` table would duplicate the one in *config*.
+    base = toml.read_text(encoding="utf-8").replace('[agent]\nauth = "subscription"\n', "")
+    toml.write_text(base + config, encoding="utf-8")
+    for name in (
+        "BOOLEY_PRIMARY_AUTH",
+        "BOOLEY_PRIMARY_PROVIDER",
+        "BOOLEY_GATEWAY_MODEL",
+        "BOOLEY_GATEWAY_EFFORT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    if gateway:
+        monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
+        monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.example/v1")
+        monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GATEWAY_TOKEN")
+    agent_config.set_agent_settings(None)
+    request.addfinalizer(lambda: agent_config.set_agent_settings(None))
+
+    def answer(params):
+        if scratch_gone and params.label == "doctor-developer-probe":
+            monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "gone"))
+        if params.model in refused:
+            raise model_unavailable_error(params.model, params.agent_cli, "raw provider body")
+        if params.model in failing:
+            raise RuntimeError("boom")
+        return _ACCEPTED
+
+    calls = install_agent(monkeypatch, answer).calls
+    raise_child_peak_rss(monkeypatch)
+    result, record = _deep_run(SimpleNamespace(project_root=tmp_path, booley_dir=booley_dir))
+    probed = [call.model for call in calls if call.label == "doctor-model-probe"]
+    return result, probed, calls, record
+
+
+def _messages(result, severity, text):
+    return [f.message for f in result.findings if f.severity is severity and text in f.message]
+
+
+@pytest.mark.parametrize(
+    ("row", "probed", "failures", "incomplete"),
+    [
+        ("accepted", ["claude-opus-5-5", "gpt-6-astra"], [], ()),
+        (
+            "refused",
+            ["claude-opus-5-5", "gpt-6-astra"],
+            [
+                (
+                    "codex provider refused model 'gpt-6-astra'",
+                    "`[models] reviewer`",
+                    "Protected Input",
+                )
+            ],
+            (),
+        ),
+        (
+            "internal-refused",
+            ["gpt-6-astra"],
+            [(_INTERNAL, "[models] coverage_analyst")],
+            ("developer-probe",),
+        ),
+        ("provider-probe-failed", [], [], ("developer-probe", "model-access")),
+        (
+            "model-probe-failed",
+            None,
+            [("probe could not complete a trivial call: model probe failed: boom",)],
+            ("model-access",),
+        ),
+        ("gateway", ["claude-opus-5-5"], [], ()),
+        ("scratch-unusable", [], [], ("model-access",)),
     ],
 )
-def test_start_identity_controls_qualification(tmp_path, monkeypatch, identity, reason):
-    observe = Mock(return_value=identity)
-    monkeypatch.setattr(doctor, "_observe_sandbox_identity", observe)
-    monkeypatch.setattr(doctor, "_run_deep_checks", lambda *_args, **_kw: None)
-    monkeypatch.setattr(doctor, "_run_core_resolve_checks", lambda *_args, **_kw: None)
-    runtime = doctor._DoctorFlowRuntime(tmp_path, "docker", "sandbox")
-    summary = doctor._run_deep_phase(
-        _project(tmp_path), "docker", runtime, doctor._Reporter.create()
-    )
-    assert summary.identity_reasons == (reason,)
-    assert not summary.complete
-    observe.assert_called_once_with(tmp_path, "sandbox")
-
-
-def test_inside_local_core_resolution_completes_without_docker(tmp_path, monkeypatch):
-    project = _project(tmp_path)
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
-    monkeypatch.setattr(
-        doctor, "_project_target_matrix", lambda _: SimpleNamespace(seed_targets=("sim_fast",))
-    )
-    commands = []
-
-    def run(argv, **_kwargs):
-        commands.append(argv)
-        return subprocess.CompletedProcess(
-            argv,
-            0,
-            "[[CORE_RESOLVE_JSON]]" + json.dumps([{"selector": "sim_fast", "ok": True}]),
-            "",
+def test_deep_probes_each_specialist_model(
+    tmp_path, monkeypatch, request, row, probed, failures, incomplete
+):
+    config = _MODEL_CONFIG
+    refused, failing = (), ()
+    if row == "refused":
+        refused = ("gpt-6-astra",)
+    elif row == "internal-refused":
+        # coverage_analyst runs on the internal model, so its key is the one a refusal names.
+        config, refused = (
+            _MODEL_CONFIG.replace('"claude-opus-5-5"', f'"{_INTERNAL}"'),
+            (_INTERNAL,),
         )
+    elif row == "provider-probe-failed":
+        failing = (_INTERNAL,)
+    elif row == "model-probe-failed":
+        failing = ("claude-opus-5-5", "gpt-6-astra")
+    result, seen, calls, record = _model_probe_run(
+        tmp_path,
+        monkeypatch,
+        request,
+        config=config,
+        refused=refused,
+        failing=failing,
+        gateway=row == "gateway",
+        scratch_gone=row == "scratch-unusable",
+    )
 
-    monkeypatch.setattr(doctor.subprocess, "run", run)
-    reporter = doctor._Reporter.create()
-    tracker = deep.DeepCheckTracker()
-    doctor._run_core_resolve_checks(
-        project,
-        None,
-        reporter.pass_,
-        reporter.skip_,
-        reporter.fail_,
-        flow_runtime=doctor._DoctorFlowRuntime(tmp_path, None),
-        completeness=tracker,
-    )
-    assert tracker.missing == ()
-    assert commands[0][:2] == ["python3", "-c"]
-    assert reporter.result(0).clean
-
-
-def test_host_fusesoc_fallback_cannot_certify_a_sandbox(tmp_path, monkeypatch):
-    project = _project(tmp_path)
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: False)
-    monkeypatch.setattr(
-        doctor, "_project_target_matrix", lambda _: SimpleNamespace(seed_targets=("sim_fast",))
-    )
-    monkeypatch.setattr(doctor.shutil, "which", lambda _: "/usr/bin/fusesoc")
-    monkeypatch.setattr(
-        doctor.subprocess, "run", Mock(side_effect=AssertionError("host resolution"))
-    )
-    reporter, tracker = doctor._Reporter.create(), deep.DeepCheckTracker()
-    doctor._run_core_resolve_checks(
-        project,
-        None,
-        reporter.pass_,
-        reporter.skip_,
-        reporter.fail_,
-        flow_runtime=doctor._DoctorFlowRuntime(tmp_path, None),
-        completeness=tracker,
-    )
-    assert tracker.missing
-    assert reporter.result(0).clean
+    # The internal model is covered by the memory probe; every other model gets one call.
+    if probed is None:
+        assert len(seen) == 1, "a failed model probe spends nothing more"
+    else:
+        assert sorted(seen) == probed
+    assert len(calls) == 1 + len(seen)
+    assert {"developer-probe", "model-access"} & set(record.reasons) == set(incomplete)
+    found = [f for f in result.findings if f.severity is Severity.FAIL and "model" in f.message]
+    assert len(found) == len(failures)
+    for finding, texts in zip(found, failures, strict=True):
+        assert all(text in finding.message for text in texts)
+    if row == "internal-refused":
+        assert "check agent auth" not in found[0].fix
+    if row == "scratch-unusable":
+        # No model call was made, so the probe skips and stops instead of failing.
+        assert len(_messages(result, Severity.SKIP, "probe skipped - model probe failed")) == 1
+    if row == "accepted":
+        passed = " ".join(_messages(result, Severity.PASS, "accepted by the provider"))
+        assert "gpt-6-astra accepted by the provider ([models] reviewer)" in passed
+        assert "claude-opus-5-5 accepted by the provider ([models] coverage_analyst)" in passed
 
 
 @pytest.mark.parametrize(
-    "entries", [[], [{"selector": "other", "ok": True}], [{"selector": "selected", "ok": "yes"}]]
+    ("row", "logged_in", "refused", "probed"),
+    [
+        ("first-accepted", ("claude", "codex"), (), ["claude-opus-5-5"]),
+        (
+            "refused-falls-back",
+            ("claude", "codex"),
+            ("claude-opus-5-5",),
+            ["claude-opus-5-5", "gpt-6-luna"],
+        ),
+        ("no-login-falls-back", ("codex",), (), ["gpt-6-luna"]),
+        (
+            "none-works",
+            ("claude", "codex"),
+            ("claude-opus-5-5", "gpt-6-luna"),
+            ["claude-opus-5-5", "gpt-6-luna"],
+        ),
+    ],
 )
-def test_core_completion_requires_all_selected_verdicts(entries):
-    reporter = doctor._Reporter.create()
-    proc = subprocess.CompletedProcess([], 0, "[[CORE_RESOLVE_JSON]]" + json.dumps(entries), "")
-    assert (
-        doctor._grade_core_resolution(proc, {"selected": None}, reporter.pass_, reporter.fail_)
-        == ()
+def test_deep_probes_each_model_list_entry(
+    tmp_path, monkeypatch, request, row, logged_in, refused, probed
+):
+    """A Specialist's model list passes on its first entry, warns on a fallback, fails with none."""
+    # Only *logged_in* have a login, as the model fallback list sees it.
+    monkeypatch.setattr(auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in)
+
+    result, seen, _calls, record = _model_probe_run(
+        tmp_path, monkeypatch, request, config=_MODEL_LIST_CONFIG, refused=refused
     )
-    assert not reporter.result(1).clean
+
+    assert seen == probed  # one probe serves both lists
+    assert "model-access" not in record.reasons
+    names = ("reviewer", "coverage_analyst")
+    warnings = _messages(result, Severity.WARN, "Specialist model list for")
+    failures = _messages(result, Severity.FAIL, "No model in")
+    passes = " ".join(_messages(result, Severity.PASS, "Specialist model list for"))
+    if row == "first-accepted":
+        assert not warnings + failures
+        for name in names:
+            assert f"Specialist model list for [models] {name}: claude-opus-5-5 accepted" in passes
+    elif row == "none-works":
+        assert not warnings
+        (reviewer,) = [f for f in failures if "`[models] reviewer`" in f]
+        assert "No model in `[models] reviewer` could run" in reviewer
+        assert "'claude-opus-5-5' (refused by the provider)" in reviewer
+        assert "'gpt-6-luna' (refused by the provider)" in reviewer
+        assert len(failures) == 2
+    else:
+        why = (
+            "refused by the provider"
+            if row == "refused-falls-back"
+            else "Agent CLI claude is not logged in"
+        )
+        assert len(warnings) == 2
+        assert not failures
+        for warning in warnings:
+            assert "falls back to gpt-6-luna" in warning
+            assert f"claude-opus-5-5 ({why})" in warning
 
 
 @pytest.mark.parametrize("early", ["scheduled", "changed", "quiet"])
@@ -398,11 +655,12 @@ def test_session_up_reports_deep_once_through_all_health_branches(
 ):
     from booley.harness import booley as cli
 
-    monkeypatch.setattr(cli, "_report_upgrade_before_session", lambda _: None)
+    # The Sandbox start and the three health reads below are replaced because the session step
+    # reaches them only through Docker and the host's health log, which a test cannot provide.
     monkeypatch.setattr(
-        doctor.session_runtime,
+        session_runtime,
         "ensure",
-        lambda *_args, **_kw: doctor.session_runtime.EnsureResult("sandbox", False, True),
+        lambda *_args, **_kw: session_runtime.EnsureResult("sandbox", True),
     )
     monkeypatch.setattr(
         health, "due_reason", lambda _: "plain expired" if early == "scheduled" else None
@@ -416,326 +674,21 @@ def test_session_up_reports_deep_once_through_all_health_branches(
     observe = Mock(
         return_value=deep.evaluate_deep_status(None, version=booley.__version__, image_id=IMAGE)
     )
-    monkeypatch.setattr(doctor, "observe_deep_status", observe)
+    monkeypatch.setattr(deep, "observe_deep_status", observe)
+    # Private: `main()` would resolve the host Session context through Docker first, so the test
+    # enters the session step directly, as `tests/harness/test_booley.py` does.
     assert cli._session_up(argparse.Namespace(), tmp_path) == 0
     assert capsys.readouterr().out.count("deep Doctor due:") == 1
     observe.assert_called_once_with(tmp_path, container="sandbox")
 
 
-@pytest.mark.parametrize("storage_fails", [False, True])
-def test_probe_cost_accounting_and_completeness_are_independent(
-    tmp_path, monkeypatch, storage_fails
-):
-    from booley.harness import developer_probe
-
-    project = _project(tmp_path)
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
-    usage = developer_probe.ProbeUsage(12, 0, 3, 0.001)
-    monkeypatch.setattr(
-        developer_probe,
-        "measure_developer_rss",
-        lambda _: developer_probe.ProbeMeasurement(1024, True, usage),
-    )
-    monkeypatch.setattr(developer_probe, "probe_model_access", lambda *_args, **_kw: usage)
-    if storage_fails:
-        monkeypatch.setattr(
-            developer_probe, "record_measurement", Mock(side_effect=OSError("unwritable"))
-        )
-    reporter, tracker = doctor._Reporter.create(), deep.DeepCheckTracker()
-    doctor._track_developer_probe(project, reporter, tracker)
-    assert reporter.agent_calls[0] == doctor._AgentCallRecord("agent probe", usage)
-    assert {call.label for call in reporter.agent_calls[1:]} <= {"model probe"}
-    assert tracker.missing == (("developer-probe",) if storage_fails else ())
-
-
-_MODEL_CONFIG = """
-[agent]
-clis = ["claude", "codex"]
-default = "claude"
-
-[models]
-reviewer = "gpt-6-astra"
-coverage_analyst = "claude-sonnet-5-5"
-"""
-
-
-def _model_probe_world(tmp_path, monkeypatch, *, gateway=False, config_body=_MODEL_CONFIG):
-    """A Sandbox-side Project whose Specialists run on three models across two CLIs.
-
-    reviewer on Codex (gpt-6-astra), mutation_tester on Claude's built-in default
-    (claude-opus-5-5), and coverage_analyst on the internal model (claude-sonnet-5-5),
-    which the memory probe already exercises.
-    """
-    from booley.config import agent as agent_config
-    from booley.harness import developer_probe
-
-    project = _project(tmp_path)
-    config = project.booley_dir / "booley.toml"
-    config.write_text(config.read_text() + config_body, encoding="utf-8")
-    for name in (
-        "BOOLEY_PRIMARY_AUTH",
-        "BOOLEY_PRIMARY_PROVIDER",
-        "BOOLEY_GATEWAY_MODEL",
-        "BOOLEY_GATEWAY_EFFORT",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    if gateway:
-        monkeypatch.setattr(agent_config, "_inside_container", lambda: True)
-        monkeypatch.setenv("BOOLEY_PRIMARY_AUTH", "gateway")
-        monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.example/v1")
-        monkeypatch.setenv("BOOLEY_GATEWAY_TOKEN", "SYNTHETIC_GATEWAY_TOKEN")
-    monkeypatch.setattr(agent_config, "_agent_settings", None)
-    agent_config.load_agent_settings(project.project_root, booley_dir=project.booley_dir)
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
-    monkeypatch.setattr(developer_probe, "record_measurement", lambda *_args: tmp_path / "p.json")
-    return project
-
-
-def _refusal(model, cli):
-    """What a probe raises when *cli*'s provider refuses *model*."""
-    from booley.harness import developer_probe
-    from booley.runtime.agent_errors import model_unavailable_error
-
-    cause = model_unavailable_error(model, cli, "raw provider body")
-    error = developer_probe.ProbeError(
-        f"probe agent failed: {cause}", agent_failure=True, agent_called=True
-    )
-    error.__cause__ = cause
-    return error
-
-
-def _run_model_probes(project, monkeypatch, *, refused=(), internal=None):
-    """Drive the deep probes with stubbed provider calls; return what was observed.
-
-    *internal* is what the memory probe (the internal-model call) raises, if anything.
-    """
-    from booley.harness import developer_probe
-
-    usage = developer_probe.ProbeUsage(5, 0, 1, 0.001)
-    probed = []
-
-    def measure(_root):
-        if internal is not None:
-            raise internal
-        return developer_probe.ProbeMeasurement(1024, True, usage)
-
-    def probe(_root, model, **_kw):
-        probed.append(model)
-        if model in refused:
-            raise _refusal(model, "codex" if model.startswith("gpt-") else "claude")
-        return usage
-
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", measure)
-    monkeypatch.setattr(developer_probe, "probe_model_access", probe, raising=False)
-    reporter, tracker = doctor._Reporter.create(), deep.DeepCheckTracker()
-    doctor._track_developer_probe(project, reporter, tracker)
-    return probed, reporter, tracker
-
-
-def _messages(reporter, severity):
-    return [item.message for item in reporter.findings if item.severity is severity]
-
-
-def test_deep_probes_every_resolved_model_and_passes_when_accepted(tmp_path, monkeypatch):
-    project = _model_probe_world(tmp_path, monkeypatch)
-
-    probed, reporter, tracker = _run_model_probes(project, monkeypatch)
-
-    # The internal model is covered by the memory probe; every other model gets one call.
-    assert sorted(probed) == ["claude-opus-5-5", "gpt-6-astra"]
-    assert _messages(reporter, Severity.FAIL) == []
-    accepted = " ".join(_messages(reporter, Severity.PASS))
-    assert "gpt-6-astra accepted by the provider ([models] reviewer)" in accepted
-    assert "claude-opus-5-5 accepted by the provider ([models] mutation_tester)" in accepted
-    assert len(reporter.agent_calls) == 1 + len(probed)
-    assert tracker.missing == ()
-
-
-def test_deep_fails_naming_model_and_config_key_when_provider_refuses_it(tmp_path, monkeypatch):
-    project = _model_probe_world(tmp_path, monkeypatch)
-
-    probed, reporter, tracker = _run_model_probes(project, monkeypatch, refused={"gpt-6-astra"})
-
-    failures = _messages(reporter, Severity.FAIL)
-    assert len(failures) == 1, failures
-    failure = failures[0]
-    assert "codex provider refused model 'gpt-6-astra'" in failure
-    assert "`[models] reviewer`" in failure
-    assert "Protected Input" in failure
-    assert "claude-opus-5-5" in probed  # a refusal does not stop the other probes
-    assert tracker.missing == ()  # the probe ran; its verdict is the FAIL
-    assert not reporter.result(1).clean
-
-
-def test_deep_internal_model_refusal_is_not_reported_as_an_auth_problem(tmp_path, monkeypatch):
-    project = _model_probe_world(tmp_path, monkeypatch)
-
-    _probed, reporter, _tracker = _run_model_probes(
-        project, monkeypatch, internal=_refusal("claude-sonnet-5-5", "claude")
-    )
-
-    (failure,) = [item for item in reporter.findings if item.severity is Severity.FAIL]
-    assert "claude-sonnet-5-5" in failure.message
-    assert "[models] coverage_analyst" in failure.message
-    assert "check agent auth" not in failure.fix
-
-
-def test_deep_skips_model_probes_when_the_provider_probe_failed(tmp_path, monkeypatch):
-    from booley.harness import developer_probe
-
-    project = _model_probe_world(tmp_path, monkeypatch)
-    auth_failure = developer_probe.ProbeError(
-        "probe agent failed: expired", agent_failure=True, agent_called=True
-    )
-    auth_failure.__cause__ = RuntimeError("expired")
-
-    probed, _reporter, tracker = _run_model_probes(project, monkeypatch, internal=auth_failure)
-
-    assert probed == []
-    assert tracker.missing == ("developer-probe", "model-access")
-
-
-def test_deep_model_probe_failure_fails_and_stops_probing(tmp_path, monkeypatch):
-    """A non-refusal agent failure on a model probe FAILs and spends nothing more."""
-    from booley.harness import developer_probe
-
-    project = _model_probe_world(tmp_path, monkeypatch)
-    usage = developer_probe.ProbeUsage(5, 0, 1, 0.001)
-    probed = []
-
-    def probe(_root, model, **_kw):
-        probed.append(model)
-        raise developer_probe.ProbeError("model probe failed: boom", agent_failure=True)
-
-    monkeypatch.setattr(
-        developer_probe,
-        "measure_developer_rss",
-        lambda _root: developer_probe.ProbeMeasurement(1024, True, usage),
-    )
-    monkeypatch.setattr(developer_probe, "probe_model_access", probe)
-    reporter, tracker = doctor._Reporter.create(), deep.DeepCheckTracker()
-    doctor._track_developer_probe(project, reporter, tracker)
-
-    assert len(probed) == 1
-    assert len(_messages(reporter, Severity.FAIL)) == 1
-    assert tracker.missing == ("model-access",)
-
-
-def test_deep_gateway_routed_codex_model_is_not_probed(tmp_path, monkeypatch):
-    project = _model_probe_world(tmp_path, monkeypatch, gateway=True)
-
-    probed, _reporter, tracker = _run_model_probes(project, monkeypatch)
-
-    assert probed == ["claude-opus-5-5"]  # the gateway fixes gpt-6-astra server-side
-    assert tracker.missing == ()
-
-
-_MODEL_LIST_CONFIG = """
-[agent]
-clis = ["claude", "codex"]
-default = "claude"
-
-[models]
-reviewer = ["claude-opus-5-5", "gpt-6-luna"]
-mutation_tester = ["claude-opus-5-5", "gpt-6-luna"]
-coverage_analyst = ["claude-opus-5-5", "gpt-6-luna"]
-"""
-
-
-def _logged_in(monkeypatch, *clis):
-    """Only *clis* have a login, as the model fallback list sees it."""
-    from booley.runtime import auth_token
-
-    monkeypatch.setattr(
-        auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in clis, raising=False
-    )
-
-
-def _list_world(tmp_path, monkeypatch, *clis):
-    _logged_in(monkeypatch, *clis)
-    return _model_probe_world(tmp_path, monkeypatch, config_body=_MODEL_LIST_CONFIG)
-
-
-def test_deep_model_list_passes_when_first_entry_is_accepted(tmp_path, monkeypatch):
-    project = _list_world(tmp_path, monkeypatch, "claude", "codex")
-
-    probed, reporter, tracker = _run_model_probes(project, monkeypatch)
-
-    assert probed == ["claude-opus-5-5"]  # one probe serves all three lists
-    assert _messages(reporter, Severity.FAIL) == []
-    assert _messages(reporter, Severity.WARN) == []
-    passed = _messages(reporter, Severity.PASS)
-    for name in ("reviewer", "mutation_tester", "coverage_analyst"):
-        assert f"Specialist model list for [models] {name}: claude-opus-5-5 accepted" in " ".join(
-            passed
-        )
-    assert tracker.missing == ()
-
-
-def test_deep_model_list_warns_naming_skipped_and_refused_entries(tmp_path, monkeypatch):
-    project = _list_world(tmp_path, monkeypatch, "claude", "codex")
-
-    probed, reporter, tracker = _run_model_probes(
-        project, monkeypatch, refused={"claude-opus-5-5"}
-    )
-
-    assert probed == ["claude-opus-5-5", "gpt-6-luna"]
-    assert _messages(reporter, Severity.FAIL) == []
-    warnings = _messages(reporter, Severity.WARN)
-    assert len(warnings) == 3
-    assert any("[models] reviewer falls back to gpt-6-luna" in w for w in warnings)
-    assert "claude-opus-5-5 (refused by the provider)" in " ".join(warnings)
-    assert tracker.missing == ()
-
-
-def test_deep_model_list_warn_names_an_entry_skipped_without_a_login(tmp_path, monkeypatch):
-    project = _list_world(tmp_path, monkeypatch, "codex")
-
-    probed, reporter, _tracker = _run_model_probes(project, monkeypatch)
-
-    assert probed == ["gpt-6-luna"]  # the Claude entry is skipped with no model call
-    warnings = _messages(reporter, Severity.WARN)
-    assert warnings
-    for warning in warnings:
-        assert "falls back to gpt-6-luna" in warning
-        assert "claude-opus-5-5 (Agent CLI claude is not logged in)" in warning
-    assert _messages(reporter, Severity.FAIL) == []
-
-
-def test_deep_model_list_fails_when_no_entry_works(tmp_path, monkeypatch):
-    project = _list_world(tmp_path, monkeypatch, "claude", "codex")
-
-    probed, reporter, tracker = _run_model_probes(
-        project, monkeypatch, refused={"claude-opus-5-5", "gpt-6-luna"}
-    )
-
-    assert probed == ["claude-opus-5-5", "gpt-6-luna"]
-    failures = _messages(reporter, Severity.FAIL)
-    assert len(failures) == 3
-    reviewer = next(f for f in failures if "`[models] reviewer`" in f)
-    assert "No model in `[models] reviewer` could run" in reviewer
-    assert "'claude-opus-5-5' (refused by the provider)" in reviewer
-    assert "'gpt-6-luna' (refused by the provider)" in reviewer
-    assert tracker.missing == ()
-
-
-def _qualification_measurement(missing):
-    from booley.harness import developer_probe
-
-    if missing == "developer":
-        raise developer_probe.ProbeError("process accounting unavailable", agent_failure=False)
-    return developer_probe.ProbeMeasurement(1024, True, None)
-
-
 def _qualification_project(tmp_path, monkeypatch, policy, missing, health_failure, data_policy):
     import tomllib
 
-    from booley.harness import developer_probe
-    from booley.harness.setup import git_hooks, readiness
-    from tests.harness.test_doctor import _git_init
+    from booley.harness.setup import readiness
 
-    _git_init(tmp_path)
-    directory = _write_project(tmp_path, seed_interactive=False)
+    git_init(tmp_path)
+    directory = write_project(tmp_path, seed_interactive=False)
     # Select exactly one real Simulation Target and exclude unrelated Flow families.
     core = tmp_path / "unit.core"
     core.write_text(core.read_text().split("  lint_fast:")[0])
@@ -743,80 +696,72 @@ def _qualification_project(tmp_path, monkeypatch, policy, missing, health_failur
     config["flows"]["lint"]["enabled"] = False
     config["flows"]["synth"]["enabled"] = False
     config["flows"]["sim"]["enabled"] = True
-    audit = readiness.ProjectAudit(tmp_path, directory, config, {}, "sim_fast")
+    audit = readiness.ProjectAudit(tmp_path, directory, config, "sim_fast")
     overlay = directory / "selftest" / "sim" / "bad-overlay"
     overlay.mkdir(parents=True)
     (overlay / "bad.sv").write_text("invalid fixture for boundary transport\n")
-    assert git_hooks._set_local_config(tmp_path, policy) is None
+    # A fresh repository leaves the policy unset, which is the `None` row.
+    if policy is not None:
+        git_stdout(tmp_path, "config", "--local", _RELATIVE_WORKTREES, policy)
     if data_policy is not None:
-        _git_init(directory)
-        assert git_hooks._set_local_config(directory, data_policy) is None
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
-    monkeypatch.setattr(readiness, "_git_version_at", lambda *_args: (2, 53, 0))
+        git_init(directory)
+        git_stdout(directory, "config", "--local", _RELATIVE_WORKTREES, data_policy)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    route_bounded_capture_through_subprocess_run(monkeypatch, readiness)
+    # A qualifying (SUCCESS) outcome needs a clean run, and a whole Sandbox run on a test host
+    # always reports the Sandbox Image's missing files and EDA tools. So these phases are replaced:
+    # the outcome then reflects only the deep checks under test.
     monkeypatch.setattr(doctor, "_run_project_phase", lambda *_args, **_kw: (None, audit))
 
-    def health(_project, _runtime, _verbose, reporter, _progress):
+    def health(_project, _runtime, reporter, _progress):
         if health_failure:
             reporter.fail_("unrelated project health failed", "repair project")
 
     monkeypatch.setattr(doctor, "_run_flow_and_core_phase", health)
     for name in (
         "_check_runtime_location",
-        "_check_memory_invariant",
+        "_check_sandbox_memory",
+        "_check_sandbox_swap",
         "_run_container_checks",
         "_run_mcp_checks",
+        "_run_t3_code_checks",
         "_run_project_checks",
     ):
         monkeypatch.setattr(doctor, name, lambda *_args, **_kw: None)
     monkeypatch.setenv("BOOLEY_SANDBOX_IMAGE_ID", IMAGE)
 
-    monkeypatch.setattr(
-        developer_probe,
-        "measure_developer_rss",
-        lambda _project: _qualification_measurement(missing),
-    )
-    monkeypatch.setattr(
-        developer_probe,
-        "probe_model_access",
-        lambda *_args, **_kw: developer_probe.ProbeUsage(1, 0, 1, 0.0),
-        raising=False,
-    )
+    def answer_call(_params):
+        if missing == "developer":
+            # A hit usage cap is the agent error that skips the probe instead of failing Doctor.
+            raise UsageLimitError("usage cap reached", "claude")
+        return AgentResult(input_tokens=1, output_tokens=1)
+
+    install_agent(monkeypatch, answer_call)
+    raise_child_peak_rss(monkeypatch)
     return audit
 
 
 def _qualification_transport(monkeypatch, missing, project):
-    real_run = subprocess.run
     commands = []
-    completions = {}
-    real_completed = deep.DeepCheckTracker.completed
 
-    def completed(tracker, identifier, value):
-        completions[identifier] = value
-        real_completed(tracker, identifier, value)
-
-    monkeypatch.setattr(deep.DeepCheckTracker, "completed", completed)
-
-    def run(argv, **kwargs):
+    def answer(argv, env):
+        if argv[:2] == ["git", "--version"]:
+            return subprocess.CompletedProcess(argv, 0, "git version 2.53.0\n", "")
         if argv[0] == "git":
-            return real_run(argv, **kwargs)
+            return None  # the Project lives in a real repository
         if len(argv) > 2 and argv[1] == "-c" and "[[CORE_RESOLVE_JSON]]" in argv[2]:
             commands.append("core")
             if missing == "core":
                 return subprocess.CompletedProcess(argv, 0, "malformed core result", "")
             payload = json.loads(argv[-1])
+            verdicts = [{"selector": item["selector"], "ok": True} for item in payload]
             return subprocess.CompletedProcess(
-                argv,
-                0,
-                "[[CORE_RESOLVE_JSON]]"
-                + json.dumps([{"selector": item["selector"], "ok": True} for item in payload]),
-                "",
+                argv, 0, "[[CORE_RESOLVE_JSON]]" + json.dumps(verdicts), ""
             )
         if "booley.flows.sim" in argv:
-            kind = kwargs.get("env", {}).get(doctor.selftest_overlay.INTERNAL_KIND_ENV)
+            kind = env.get(doctor.selftest_overlay.INTERNAL_KIND_ENV)
             commands.append(kind or "smoke")
             if kind == "bad":
-                from tests.harness.test_doctor_selftest_builtin import _write_sim_bad_report
-
                 _write_sim_bad_report(argv, project=project)
             return subprocess.CompletedProcess(
                 argv,
@@ -826,8 +771,8 @@ def _qualification_transport(monkeypatch, missing, project):
             )
         raise AssertionError(f"unexpected external command: {argv}")
 
-    monkeypatch.setattr(doctor.subprocess, "run", run)
-    return commands, completions
+    answer_doctor_commands(monkeypatch, answer)
+    return commands
 
 
 @pytest.mark.parametrize(
@@ -850,10 +795,8 @@ def test_runtime_policy_full_doctor_qualification(
     audit = _qualification_project(
         tmp_path, monkeypatch, policy, missing, health_failure, data_policy
     )
-    commands, completions = _qualification_transport(monkeypatch, missing, audit)
-    result = doctor.run_doctor_result(
-        argparse.Namespace(deep=True, skip_agent_checks=False), tmp_path
-    )
+    commands = _qualification_transport(monkeypatch, missing, audit)
+    result = run_doctor(tmp_path, deep=True, record_clean=True)
     assert result.health_evidence is True
     if policy == "true":
         assert any(
@@ -885,18 +828,6 @@ def test_runtime_policy_full_doctor_qualification(
         policy == "true" and data_policy != "false" and missing != "core" and not health_failure
     )
     assert commands == ["smoke", "good", "bad", "core"]
-    assert set(completions) == {
-        *([] if missing == "developer" else ["developer-probe", "model-access"]),
-        "sim.smoke.d97e8ce47f651215",
-        "sim.selftest.good",
-        "sim.selftest.bad",
-        *([] if missing == "core" else ["core.resolve.d97e8ce47f651215"]),
-    }
-    assert ("developer-probe" in completions) is (missing != "developer")
-    assert all(value for key, value in completions.items() if key != "developer-probe")
-    assert doctor._doctor_targets(audit, "sim") == ["sim_fast"]
-    assert not doctor._flow_enabled(audit, "lint")
-    assert not doctor._flow_enabled(audit, "synth")
 
 
 def test_pending_review_qualifies_once_and_ack_preserves_deep(tmp_path, monkeypatch):
@@ -907,26 +838,27 @@ def test_pending_review_qualifies_once_and_ack_preserves_deep(tmp_path, monkeypa
     audit = _qualification_project(tmp_path, monkeypatch, "true", None, False, None)
     upgrade_review.observe(audit.booley_dir, current_version="1.0.0")
 
+    # Private: this phase is replaced as in `_qualification_project`, keeping only the upgrade
+    # review the test is about.
     def project_phase(_root, reporter, **_kwargs):
         doctor._check_upgrade_review(audit.booley_dir, reporter)
         return None, audit
 
     monkeypatch.setattr(doctor, "_run_project_phase", project_phase)
-    commands, completions = _qualification_transport(monkeypatch, None, audit)
-    plain = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
+    commands = _qualification_transport(monkeypatch, None, audit)
+    plain = run_doctor(tmp_path, record_clean=True)
     assert [f.check_id for f in plain.diagnostics.active_findings] == ["upgrade.review-pending"]
     assert not plain.clean and plain.exit_code == 0
-    result = doctor.run_doctor_result(argparse.Namespace(deep=True), tmp_path)
+    result = run_doctor(tmp_path, deep=True, record_clean=True)
     assert not result.clean and result.exit_code == 0
     assert result.deep_status.current
     assert deep.load_deep_record(audit.booley_dir).outcome is deep.DeepOutcome.SUCCESS
     before = deep.deep_stamp_path(audit.booley_dir).read_bytes()
     upgrade_review.acknowledge(audit.booley_dir, "2.0.0", packaged_changelog=_changelog(tmp_path))
-    final = doctor.run_doctor_result(argparse.Namespace(deep=False), tmp_path)
+    final = run_doctor(tmp_path, record_clean=True)
     assert final.clean and final.deep_status.current
     assert deep.deep_stamp_path(audit.booley_dir).read_bytes() == before
     assert commands == ["smoke", "good", "bad", "core"]
-    assert len(completions) == 6
 
 
 @pytest.mark.parametrize("waived,missing", [(False, None), (True, None), (True, "developer")])
@@ -939,8 +871,8 @@ def test_real_qualification_applies_warning_waiver_without_inventing_execution(
             'version=1\n[[waiver]]\ncheck="git.worktree-portability"\n'
             'reason="Reviewed policy exception"\npermanent=true\n'
         )
-    commands, _completions = _qualification_transport(monkeypatch, missing, audit)
-    result = doctor.run_doctor_result(argparse.Namespace(deep=True), tmp_path)
+    commands = _qualification_transport(monkeypatch, missing, audit)
+    result = run_doctor(tmp_path, deep=True, record_clean=True)
     record = deep.load_deep_record(audit.booley_dir)
     assert result.deep_status.current is (waived and missing is None)
     assert record.outcome is (
@@ -955,15 +887,11 @@ def test_real_qualification_applies_warning_waiver_without_inventing_execution(
     assert commands == ["smoke", "good", "bad", "core"]
 
 
-@pytest.mark.parametrize("layout", LAYOUTS)
-def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
-    tmp_path, monkeypatch, layout
-):
-    """The in-Sandbox snippet keeps per-checkout build roots even when ``BOOLEY_DIR`` names main."""
+def _run_core_resolve_snippet(worktree, monkeypatch) -> list:
     from booley.fusesoc import fusesoc_registry
+    from booley.runtime import core_resolution
     from booley.targets.catalog import TargetCatalog
 
-    _main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime="sandbox")
     build_roots = []
     monkeypatch.chdir(worktree)
     monkeypatch.setattr(
@@ -977,6 +905,29 @@ def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
     payload = json.dumps([{"selector": "sim_fast", "build_key": "key"}])
     monkeypatch.setattr("sys.argv", ["-c", payload])
 
-    exec(compile(doctor._CORE_RESOLVE_SNIPPET, "<snippet>", "exec"), {})
+    # Private: the snippet is source the Sandbox runs; no host entry executes it in-process.
+    exec(compile(core_resolution._CORE_RESOLVE_SNIPPET, "<snippet>", "exec"), {})
+    return build_roots
 
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_core_resolve_snippet_builds_in_the_checkout_from_a_worktree(
+    tmp_path, monkeypatch, layout
+):
+    """The in-Sandbox snippet keeps per-checkout build roots even when ``BOOLEY_DIR`` names main."""
+    _main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime="sandbox")
+    build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
     assert build_roots == [worktree / ".booley" / "runtime/doctor/core-resolve" / "key"]
+
+
+def test_core_resolve_snippet_uses_the_env_selected_booley_dir(tmp_path, monkeypatch):
+    external, worktree = tmp_path / "external", tmp_path / "worktree"
+    (external / ".booley").mkdir(parents=True)
+    worktree.mkdir()
+
+    monkeypatch.setenv("BOOLEY_DIR", str(external / ".booley"))
+
+    build_roots = _run_core_resolve_snippet(worktree, monkeypatch)
+    assert build_roots == [
+        (external / ".booley").resolve() / "runtime/doctor/core-resolve" / "key"
+    ]

@@ -6,9 +6,8 @@ or ``.git``. Git's built-in checkout machinery writes each blob straight to its 
 path, so no file is held in memory and none is written twice. Git LFS and other
 external filters are refused rather than approximated.
 
-Goal Mode shares the byte-projection pieces (:class:`BytePolicy`,
-:func:`shadow_repository`, :func:`pinned_attributes`, :func:`materialize_tree`,
-:func:`configured_submodule_paths`); :func:`export_commit` is the Goal-neutral entry
+The byte-projection pieces (:func:`shadow_repository`, :func:`pinned_attributes`, :func:`materialize_tree`,
+:func:`configured_submodule_paths`) back :func:`export_commit`, the entry
 point for the measurement environment.
 """
 
@@ -24,17 +23,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import is_str_list, require_dict
 from booley.core.config_paths import resolve_toml
-from booley.runtime.booley_dir import (
-    BooleyDirOutsideCheckoutError,
-    in_checkout_booley_dir,
-    own_booley_dir,
-    own_booley_dir_relative,
-)
-from booley.runtime.git_attributes_policy import GITATTRIBUTES_RULE
-from booley.runtime.history_commit import FileCommitError
-from booley.runtime.pinned_history import raw_git, tree_rows, validate_pin
+from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows, validate_pin
 from booley.runtime.project_repositories import (
     RepositoryCheckoutError,
     is_standalone_git_repository,
@@ -42,7 +34,6 @@ from booley.runtime.project_repositories import (
 )
 
 CHECKOUT_ATTRIBUTES = ("text", "eol", "filter", "working-tree-encoding", "ident", "crlf")
-CHECKOUT_ATTRIBUTES_MARKER = ",".join(CHECKOUT_ATTRIBUTES)
 
 # Blob modes that become regular files; ``120000`` is a symlink, ``160000`` a gitlink.
 _REGULAR_MODES = {b"100644", b"100755"}
@@ -52,28 +43,6 @@ _FILE_TRANSFORM_ATTRIBUTES = ("filter", "working-tree-encoding")
 
 class CommitExportError(ValueError):
     """The commit cannot be exported as a clean checkout."""
-
-
-@dataclass(frozen=True)
-class BytePolicy:
-    """Checkout settings and canonical managed-rule replay applied to exported bytes."""
-
-    autocrlf: str
-    eol: str
-    managed: bool
-
-    def record(self) -> dict[str, str]:
-        return {
-            "checkout_attributes": CHECKOUT_ATTRIBUTES_MARKER,
-            "autocrlf": self.autocrlf,
-            "eol": self.eol,
-            "managed_rule": GITATTRIBUTES_RULE if self.managed else "",
-        }
-
-
-# The measurement export depends only on the commit: committed ``.gitattributes`` and
-# Git built-ins, never repository-local ``core.autocrlf``/``core.eol``/``info/attributes``.
-HERMETIC_POLICY = BytePolicy(autocrlf="false", eol="lf", managed=False)
 
 
 @dataclass(frozen=True)
@@ -96,8 +65,12 @@ class CommitExport:
 
 
 @contextmanager
-def shadow_repository(repository: Path, managed: bool) -> Generator[tuple[Path, dict[str, str]]]:
-    """Object-only scratch repository with only the explicitly captured local policy."""
+def shadow_repository(repository: Path) -> Generator[tuple[Path, dict[str, str]]]:
+    """Object-only scratch repository with no local configuration or attributes.
+
+    The export depends only on the commit: committed ``.gitattributes`` and Git
+    built-ins, never repository-local ``core.autocrlf``/``core.eol``/``info/attributes``.
+    """
     with tempfile.TemporaryDirectory(prefix="booley-pinned-bytes-") as scratch:
         shadow, template = Path(scratch) / "repository", Path(scratch) / "template"
         template.mkdir()
@@ -122,18 +95,14 @@ def shadow_repository(repository: Path, managed: bool) -> Generator[tuple[Path, 
             "GIT_NO_LAZY_FETCH": "1",
             "GIT_ATTR_NOSYSTEM": "1",
         }
-        if managed:
-            info = shadow / ".git/info"
-            info.mkdir()
-            (info / "attributes").write_bytes(GITATTRIBUTES_RULE.encode() + b"\n")
         yield shadow, env
 
 
 def pinned_attributes(
-    repository: Path, commit: str, names: list[bytes], policy: BytePolicy
+    repository: Path, commit: str, names: list[bytes]
 ) -> dict[bytes, dict[str, str]]:
     """Checkout attributes of *names* from the commit's own committed ``.gitattributes``."""
-    with shadow_repository(repository, policy.managed) as (shadow, env):
+    with shadow_repository(repository) as (shadow, env):
         raw_git(shadow, "read-tree", commit, env=env)
         result = raw_git(
             shadow,
@@ -169,11 +138,7 @@ def transformed_path(attrs: Mapping[bytes, Mapping[str, str]]) -> bytes | None:
 
 
 def materialize_tree(
-    repository: Path,
-    commit: str,
-    destination: Path,
-    rows: Mapping[bytes, bytes],
-    policy: BytePolicy,
+    repository: Path, commit: str, destination: Path, rows: Mapping[bytes, bytes]
 ) -> None:
     """Write the commit's blobs under *destination* with Git's built-in conversion.
 
@@ -182,7 +147,7 @@ def materialize_tree(
     back, and gitlinks are left to the caller.
     """
     destination.mkdir(parents=True, exist_ok=True)
-    with shadow_repository(repository, policy.managed) as (shadow, env):
+    with shadow_repository(repository) as (shadow, env):
         raw_git(shadow, "read-tree", commit, env=env)
         regular = b"".join(
             name + b"\0"
@@ -195,9 +160,9 @@ def materialize_tree(
                 "-c",
                 "core.attributesFile=" + os.devnull,
                 "-c",
-                "core.autocrlf=" + policy.autocrlf,
+                "core.autocrlf=false",
                 "-c",
-                "core.eol=" + policy.eol,
+                "core.eol=lf",
                 "--work-tree=" + str(destination),
                 "checkout-index",
                 "--force",
@@ -243,8 +208,21 @@ def configured_submodule_paths(config: Path) -> tuple[str, ...] | None:
     return tuple(paths)
 
 
-def export_commit(repository: Path, commit: str, destination: Path) -> CommitExport:
+def export_commit(
+    repository: Path,
+    commit: str,
+    destination: Path,
+    *,
+    booley_dir_commit: str | None = None,
+    export_booley_dir_submodules: bool = False,
+) -> CommitExport:
     """Export *commit* of *repository* to a new *destination* directory, atomically.
+
+    When *booley_dir_commit* (a full commit OID reachable from a ref of the Versioned
+    Booley Directory) is named, that commit is exported instead of the Booley
+    Directory's ``HEAD``; the result's ``paired_commit`` reports the exported commit.
+    When *export_booley_dir_submodules* is true, pinned submodules inside the exported
+    Versioned Booley Directory are exported at their pinned commits too.
 
     The destination is staged beside itself and renamed into place on success, so a
     failed or killed export never leaves a directory that looks complete.
@@ -253,21 +231,42 @@ def export_commit(repository: Path, commit: str, destination: Path) -> CommitExp
         CommitExportError: the commit cannot be exported as a clean checkout.
     """
     try:
-        return _export_commit(repository, commit, destination.absolute())
+        return _export_commit(
+            repository,
+            commit,
+            destination.absolute(),
+            booley_dir_commit,
+            export_booley_dir_submodules=export_booley_dir_submodules,
+        )
     except (FileCommitError, RepositoryCheckoutError) as exc:
         raise CommitExportError(str(exc) or "Git could not read the commit") from exc
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise CommitExportError(f"export could not be written or read: {exc}") from exc
 
 
-def _export_commit(repository: Path, commit: str, destination: Path) -> CommitExport:
+def _export_commit(
+    repository: Path,
+    commit: str,
+    destination: Path,
+    booley_dir_commit: str | None,
+    *,
+    export_booley_dir_submodules: bool = False,
+) -> CommitExport:
     validate_pin(repository, commit)
-    bd_repository = _versioned_booley_dir(repository)
+    bd_repository = versioned_booley_dir(repository)
+    paired = _booley_dir_commit(bd_repository, booley_dir_commit)
     _require_new_destination(repository, bd_repository, destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(dir=destination.parent, prefix=f".{destination.name}.export-"))
     try:
-        drift, paired_commit = _populate(repository, commit, bd_repository, staging)
+        drift, paired_commit = _populate(
+            repository,
+            commit,
+            bd_repository,
+            paired,
+            staging,
+            export_booley_dir_submodules=export_booley_dir_submodules,
+        )
         staging.chmod(0o755)
         staging.rename(destination)
     except BaseException:
@@ -276,7 +275,32 @@ def _export_commit(repository: Path, commit: str, destination: Path) -> CommitEx
     return CommitExport(destination, drift, paired_commit)
 
 
-def _versioned_booley_dir(repository: Path) -> Path | None:
+def _booley_dir_commit(bd_repository: Path | None, named: str | None) -> str | None:
+    """The Booley Directory commit to export: *named* once checked, else its ``HEAD``."""
+    if bd_repository is None:
+        if named is not None:
+            raise CommitExportError(
+                f"Booley Directory commit {named} was named, but the Project has no "
+                "Versioned Booley Directory"
+            )
+        return None
+    if named is None:
+        return raw_git(bd_repository, "rev-parse", "HEAD").strip().decode("ascii")
+    try:
+        validate_pin(bd_repository, named)
+    except FileCommitError as exc:
+        raise CommitExportError(
+            f"Booley Directory commit {named} cannot be exported: {exc}"
+        ) from exc
+    if raw_git(bd_repository, "rev-list", "-n", "1", named, "--not", "--all").strip():
+        raise CommitExportError(
+            f"Booley Directory commit {named} is not reachable from any ref of the "
+            f"Versioned Booley Directory {bd_repository}"
+        )
+    return named
+
+
+def versioned_booley_dir(repository: Path) -> Path | None:
     """The checkout's own Versioned Booley Directory, from its structure only.
 
     A linked (Paired Checkout) or standalone Git repository at the checkout's own
@@ -285,7 +309,7 @@ def _versioned_booley_dir(repository: Path) -> Path | None:
     paired = paired_project_repository(repository)
     if paired is not None:
         return paired.worktree
-    own = own_booley_dir(repository)
+    own = Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME
     return own if is_standalone_git_repository(own) else None
 
 
@@ -295,7 +319,7 @@ def _require_new_destination(
     if os.path.lexists(destination):
         raise CommitExportError(f"export destination already exists: {destination}")
     target = destination.parent.resolve() / destination.name
-    live = [repository, own_booley_dir(repository)]
+    live = [repository, Path(os.path.normpath(repository.absolute())) / BOOLEY_DIR_NAME]
     if bd_repository is not None:
         live.append(bd_repository)
     for path in live:
@@ -307,29 +331,38 @@ def _require_new_destination(
 
 
 def _populate(
-    repository: Path, commit: str, bd_repository: Path | None, root: Path
+    repository: Path,
+    commit: str,
+    bd_repository: Path | None,
+    paired_commit: str | None,
+    root: Path,
+    *,
+    export_booley_dir_submodules: bool = False,
 ) -> tuple[tuple[SubmoduleDrift, ...], str | None]:
-    rows = _export_repository(repository, commit, root, HERMETIC_POLICY)
-    try:
-        place = root / own_booley_dir_relative(root)
-    except BooleyDirOutsideCheckoutError as exc:
-        raise CommitExportError(
-            f"{exc}; the export would resolve configuration from the live directory"
-        ) from exc
-    paired_commit = None
+    rows = _export_repository(repository, commit, root)
+    place = root / BOOLEY_DIR_NAME
     excluded: frozenset[str] = frozenset()
-    if bd_repository is not None:
-        _require_real_placement(root, place)
-        paired_commit = raw_git(bd_repository, "rev-parse", "HEAD").strip().decode("ascii")
-        _export_repository(bd_repository, paired_commit, place, HERMETIC_POLICY)
-        excluded = frozenset({own_booley_dir_relative(root).as_posix()})
-    selected = configured_submodule_paths(resolve_toml(in_checkout_booley_dir(root)))
     drift: list[SubmoduleDrift] = []
+    if bd_repository is not None and paired_commit is not None:
+        require_real_placement(root, place)
+        bd_rows = _export_repository(bd_repository, paired_commit, place)
+        if export_booley_dir_submodules:
+            _export_gitlinks(
+                bd_repository,
+                bd_rows,
+                place,
+                PurePosixPath(BOOLEY_DIR_NAME),
+                None,
+                frozenset(),
+                drift,
+            )
+        excluded = frozenset({BOOLEY_DIR_NAME})
+    selected = configured_submodule_paths(resolve_toml(place))
     _export_gitlinks(repository, rows, root, PurePosixPath(), selected, excluded, drift)
     return tuple(drift), paired_commit
 
 
-def _require_real_placement(root: Path, place: Path) -> None:
+def require_real_placement(root: Path, place: Path) -> None:
     """Refuse a Booley Directory placement that a committed symlink redirects elsewhere.
 
     The commit's own rows are written first, so a tracked symlink at (or above) the
@@ -348,20 +381,18 @@ def _require_real_placement(root: Path, place: Path) -> None:
         raise CommitExportError(f"Booley Directory placement {place} escapes the export")
 
 
-def _export_repository(
-    repository: Path, commit: str, destination: Path, policy: BytePolicy
-) -> dict[bytes, bytes]:
+def _export_repository(repository: Path, commit: str, destination: Path) -> dict[bytes, bytes]:
     """One repository's tree at *commit*, refusing collisions and transformations first."""
     rows = tree_rows(repository, commit)
     _refuse_case_collisions(rows)
-    attrs = pinned_attributes(repository, commit, list(rows), policy)
+    attrs = pinned_attributes(repository, commit, list(rows))
     transformed = transformed_path(attrs)
     if transformed is not None:
         raise CommitExportError(
             f"unsupported committed input transformation: {os.fsdecode(transformed)}; "
             "Git LFS and other Git filters or working-tree-encoding attributes are not supported"
         )
-    materialize_tree(repository, commit, destination, rows, policy)
+    materialize_tree(repository, commit, destination, rows)
     return rows
 
 
@@ -401,17 +432,18 @@ def _export_gitlinks(
         source = repository / relative
         shown = prefix / relative
         pinned = oid.decode("ascii")
-        if not (source / ".git").exists() or not _has_commit(source, pinned):
+        if not (source / ".git").exists() or not has_commit(source, pinned):
             raise CommitExportError(
                 f"submodule objects missing for {shown}: no initialized checkout holds the "
                 f"pinned commit {pinned}; run git submodule update --init"
             )
-        nested = _export_repository(source, pinned, root / relative, HERMETIC_POLICY)
+        nested = _export_repository(source, pinned, root / relative)
         _record_drift(source, shown, pinned, drift)
         _export_gitlinks(source, nested, root / relative, shown, None, frozenset(), drift)
 
 
-def _has_commit(repository: Path, oid: str) -> bool:
+def has_commit(repository: Path, oid: str) -> bool:
+    """Whether *oid* is a commit present in *repository*'s object database."""
     try:
         raw_git(repository, "cat-file", "-e", f"{oid}^{{commit}}")
     except FileCommitError:

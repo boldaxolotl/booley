@@ -15,9 +15,12 @@ on:
       - src/booley/data/docker/codex-requirements.toml
       - src/booley/data/docker/export_project_dependencies.py
       - src/booley/data/docker/openroad-source-manifest.json
-      - src/booley/data/docker/session_activity_hook.py
+      - src/booley/data/docker/t3code-denied-tools.txt
+      - src/booley/data/docker/t3code-policy.json
+      - src/booley/data/docker/t3code_codex_launcher.py
+      - src/booley/data/docker/t3code_tool_deny_hook.py
       - src/booley/data/docker/vivado-wrapper
-      - src/booley/runtime/docker_base_contract.py
+      - src/booley/runtime/images/docker_base_contract.py
       - src/booley/data/docker/stable-base-inputs.txt
   workflow_dispatch:
 
@@ -33,9 +36,10 @@ concurrency:
 jobs:
   # GitHub path filters cannot read content, so any pyproject.toml push starts
   # this workflow. This cheap job skips the 57-minute build when the published
-  # :main base already carries this tree's contract, for example after an edit
-  # outside [project].dependencies (#2553).
+  # :contract-<hash> or :main base already carries this tree's contract, for
+  # example after an edit outside [project].dependencies (#2553) or a revert.
   stable-base-contract:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -60,6 +64,7 @@ jobs:
         run: |
           python .github/scripts/docker_base_contract.py --repo . \
             --publish-decision ghcr.io/boldaxolotl/booley-sandbox-base:main \
+            --try-contract-tag \
             --github-output "${GITHUB_OUTPUT}"
 
   build-publish-smoke:
@@ -67,9 +72,10 @@ jobs:
     # Fail toward rebuilding: publish unless the gate ran and said the published
     # base is current. A manual run is an explicit refresh request and always
     # publishes, even when the gate job fails; !cancelled() keeps a failed gate
-    # from implicitly skipping this job.
+    # from implicitly skipping this job. Only refs/heads/main may publish.
     if: >-
-      ${{ !cancelled() && (github.event_name == 'workflow_dispatch'
+      ${{ !cancelled() && github.ref == 'refs/heads/main'
+      && (github.event_name == 'workflow_dispatch'
       || needs.stable-base-contract.result != 'success'
       || needs.stable-base-contract.outputs.publish == 'true') }}
     runs-on: ubuntu-latest
@@ -89,7 +95,7 @@ jobs:
           {
             echo "revision=$(git rev-parse HEAD)"
             echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
+            echo "recipe_fingerprint=$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.image_provenance import resolve_recipe_fingerprint; print(resolve_recipe_fingerprint((Path("src/booley/data/docker/Dockerfile.base"),)))')"
           } >> "${GITHUB_OUTPUT}"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -127,6 +133,7 @@ jobs:
         env:
           BASE_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
         run: |
+          bash .github/scripts/retry.sh docker pull "${BASE_IMAGE}"
           python .github/scripts/docker_base_contract.py --repo . \
             --resolver remote --resolve-image "${BASE_IMAGE}"
           docker run --rm "${BASE_IMAGE}" python -c \
@@ -143,7 +150,6 @@ jobs:
           BASE_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
         run: |
           mkdir -p "${RUNNER_TEMP}/base-package-inventory"
-          docker pull "${BASE_IMAGE}"
           docker run --rm --network none --entrypoint cat "${BASE_IMAGE}" /usr/local/share/booley/base-package-inventory.json \
             > "${RUNNER_TEMP}/base-package-inventory/base-package-inventory.json"
 
@@ -155,10 +161,13 @@ jobs:
           path: ${{ runner.temp }}/base-package-inventory/
           if-no-files-found: error
 
-      - name: Promote verified base to main consumption tag
+      - name: Promote verified base to main and contract consumption tags
         env:
           BASE_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          MAIN_TAG: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main
+          CONTRACT_TAG: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:contract-${{ steps.base.outputs.contract }}
         run: >-
           docker buildx imagetools create
-          --tag "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:main"
+          --tag "${MAIN_TAG}"
+          --tag "${CONTRACT_TAG}"
           "${BASE_IMAGE}"

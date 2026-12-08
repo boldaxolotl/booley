@@ -15,10 +15,7 @@ def test_rtl_scope_needs_only_hdl_files() -> None:
 
 
 def test_tb_scope_classifies_mixed_hdl_and_cocotb_files() -> None:
-    contract = resolve_review_scope(
-        ["tb/test_uart.py", "tb/uart_tb.sv"],
-        category="tb",
-    )
+    contract = resolve_review_scope(["tb/test_uart.py", "tb/uart_tb.sv"], category="tb")
 
     assert contract.cocotb_files == frozenset({"tb/test_uart.py"})
     assert contract.hdl_files == frozenset({"tb/uart_tb.sv"})
@@ -26,14 +23,12 @@ def test_tb_scope_classifies_mixed_hdl_and_cocotb_files() -> None:
     assert contract.has_hdl
 
 
-def test_tb_scope_rejects_unknown_file_kinds() -> None:
-    with pytest.raises(ReviewContractError, match="Unsupported TB source kind"):
-        resolve_review_scope(["tb/vectors.json"], category="tb")
-
-
-def test_rtl_scope_rejects_python() -> None:
-    with pytest.raises(ReviewContractError, match="Unsupported RTL source kind"):
-        resolve_review_scope(["rtl/model.py"], category="rtl")
+@pytest.mark.parametrize(
+    "path, category, kind", [("tb/vectors.json", "tb", "TB"), ("rtl/model.py", "rtl", "RTL")]
+)
+def test_scope_rejects_unsupported_file_kinds(path: str, category: str, kind: str) -> None:
+    with pytest.raises(ReviewContractError, match=f"Unsupported {kind} source kind"):
+        resolve_review_scope([path], category=category)
 
 
 def test_scope_is_required() -> None:
@@ -55,11 +50,22 @@ def test_interactive_cpp_is_exact_support_scope(suffix):
     assert contract.has_cpp
 
 
-def test_rtl_cpp_refusal_lists_interactive_supported_kinds():
+@pytest.mark.parametrize(
+    "path, category, kinds",
+    [
+        pytest.param("rtl/source.cpp", "rtl", (".svh",), id="rtl"),
+        pytest.param("tb/vectors.json", "tb", (".svh", ".py", ".hxx"), id="tb"),
+    ],
+)
+def test_scope_refusal_lists_accepted_kinds_without_a_doc_pointer(
+    path: str, category: str, kinds: tuple[str, ...]
+) -> None:
     with pytest.raises(ReviewContractError) as caught:
-        resolve_review_scope(["rtl/source.cpp"], category="rtl")
-    assert ".svh" in str(caught.value)
-    assert "CLI-REFERENCE" in str(caught.value)
+        resolve_review_scope([path], category=category)
+    message = str(caught.value)
+    assert all(kind in message for kind in kinds)
+    assert "REVIEWER.md" not in message
+    assert "not shipped" not in message
 
 
 def test_goal_arbitrary_support_is_not_cpp():

@@ -4,22 +4,28 @@ from __future__ import annotations
 
 import logging
 import os
-import re
 import subprocess
 import sys
 from collections.abc import Iterable
 from pathlib import Path
 
-from booley.commit_policy import validate_message
 from booley.core import scope_matching
-from booley.core.booley_dir import BOOLEY_DIR_NAME, own_booley_dir_repo_path
+from booley.runtime import platform_paths
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import run_remembered
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
 
-from .agent_errors import BlockingError
-
 logger = logging.getLogger(__name__)
+
+
+class BlockingError(Exception):
+    """A workflow step cannot proceed without corrective action."""
+
+    def __init__(self, reason: str, questions: list[str] | None = None) -> None:
+        self.reason = reason
+        self.questions = questions
+        super().__init__(reason)
+
 
 # Header that groups Booley-generated entries inside ``.git/info/exclude``.
 BOOLEY_EXCLUDE_HEADER = "# Booley (generated; local, uncommitted)"
@@ -28,33 +34,20 @@ BOOLEY_EXCLUDE_HEADER = "# Booley (generated; local, uncommitted)"
 def git_run(wt: Path, args: list[str], timeout: int = 30) -> subprocess.CompletedProcess:
     """Run a git command in a working tree, returning CompletedProcess.
 
-    Centralizes the common pattern: subprocess.run(["git", ...], cwd=str(wt),
-    capture_output=True, text=True, encoding="utf-8", timeout=N).
+    Centralizes the common pattern of a text-captured, timeout-bound Git call.
+    On timeout the whole Git process tree is killed (see
+    ``platform_paths.run_captured_bounded``) and ``subprocess.TimeoutExpired`` is raised.
     """
-    result = subprocess.run(
-        ["git", *args],
-        cwd=str(wt),
-        env=inherited_git_environment(),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
+
+    def run() -> subprocess.CompletedProcess[str]:
+        return platform_paths.run_captured_bounded(
+            ["git", *args], timeout=timeout, cwd=str(wt), env=inherited_git_environment()
+        )
+
+    result = run()
     if _is_index_lock_failure(result) and _remove_stale_index_lock(wt):
         logger.warning("Removed stale git index.lock for %s; retrying git %s", wt, " ".join(args))
-        result = subprocess.run(
-            ["git", *args],
-            cwd=str(wt),
-            env=inherited_git_environment(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            check=False,
-        )
+        result = run()
     return result
 
 
@@ -73,16 +66,11 @@ def _is_index_lock_failure(result: subprocess.CompletedProcess) -> bool:
 def _git_dir_for_worktree(wt: Path) -> Path | None:
     """Resolve the real git dir for a worktree without using git_run recursion."""
     try:
-        result = subprocess.run(
+        result = platform_paths.run_captured_bounded(
             ["git", "rev-parse", "--git-dir"],
+            timeout=10,
             cwd=str(wt),
             env=inherited_git_environment(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            check=False,
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         return None
@@ -100,7 +88,7 @@ def _git_dir_for_worktree(wt: Path) -> Path | None:
         return git_dir
 
 
-def _git_common_dir(wt: Path) -> Path | None:
+def find_git_common_dir(wt: Path) -> Path | None:
     """Resolve the *shared* git dir, where the honored ``info/exclude`` lives.
 
     Git treats ``info/`` as a path shared across all worktrees: it reads
@@ -118,16 +106,8 @@ def _git_common_dir(wt: Path) -> Path | None:
             environment,
             text=True,
             decoding="replace",
-            run=lambda: subprocess.run(
-                ["git", "rev-parse", "--git-common-dir"],
-                cwd=str(wt),
-                env=environment,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=10,
-                check=False,
+            run=lambda: platform_paths.run_captured_bounded(
+                ["git", "rev-parse", "--git-common-dir"], timeout=10, cwd=str(wt), env=environment
             ),
         )
     except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
@@ -147,7 +127,7 @@ def _git_common_dir(wt: Path) -> Path | None:
 
 def git_common_dir(wt: Path) -> Path:
     """Return the shared Git metadata directory for a checkout or worktree."""
-    common = _git_common_dir(Path(wt).resolve())
+    common = find_git_common_dir(Path(wt).resolve())
     if common is None:
         raise RuntimeError(f"cannot resolve Git's shared metadata directory for {wt}")
     return common
@@ -196,13 +176,10 @@ def _git_common_dir_fs(wt: Path) -> Path | None:  # noqa: PLR0911 — ordered re
 
 
 def _git_exclude_update(
-    wt: Path,
-    names: Iterable[str],
-    *,
-    header: str,
+    wt: Path, names: Iterable[str], *, header: str
 ) -> tuple[Path | None, list[str] | None]:
     """Prepare the exact shared-info exclude update, if one is needed."""
-    common = _git_common_dir(wt)
+    common = find_git_common_dir(wt)
     if common is None:
         logger.debug("no git common dir for %s; skipping exclude update", wt)
         return None, None
@@ -233,41 +210,15 @@ def _git_exclude_update(
 
 
 def git_excludes_pending(
-    wt: Path,
-    names: Iterable[str],
-    *,
-    header: str = BOOLEY_EXCLUDE_HEADER,
+    wt: Path, names: Iterable[str], *, header: str = BOOLEY_EXCLUDE_HEADER
 ) -> bool:
     """Return whether the honored Git exclude needs reconciliation, without writing."""
     _path, lines = _git_exclude_update(wt, names, header=header)
     return lines is not None
 
 
-# Characters that make a literal path spell something else in a gitignore pattern.
-_UNSAFE_EXCLUDE_NAME = re.compile(r"[\x00-\x1f\x7f*?\[\]\\]|\s$")
-
-
-def stealth_exclude_names(root: Path) -> tuple[str, ...]:
-    """Return the Booley Directory names a Stealth Project hides via ``info/exclude``.
-
-    Always the default ``.booley`` (full ``booley init`` works there), plus the
-    checkout's own relocated ``[project].dir`` when it differs. Default
-    projects therefore yield exactly ``(".booley",)``.
-    """
-    own = own_booley_dir_repo_path(root).as_posix()
-    # `[project].dir` is Project-authored text and lands verbatim in a Git ignore
-    # file: a glob, escape, newline or trailing space would hide other files or
-    # add rules. Such a name is simply not excluded.
-    if _UNSAFE_EXCLUDE_NAME.search(own):
-        own = BOOLEY_DIR_NAME
-    return tuple(dict.fromkeys((BOOLEY_DIR_NAME, own)))
-
-
 def add_git_excludes(
-    wt: Path,
-    names: Iterable[str],
-    *,
-    header: str = BOOLEY_EXCLUDE_HEADER,
+    wt: Path, names: Iterable[str], *, header: str = BOOLEY_EXCLUDE_HEADER
 ) -> bool:
     """Idempotently add ``/<name>`` entries to the repo's honored ``info/exclude``.
 
@@ -294,7 +245,7 @@ def add_git_excludes(
 
 def git_exclude_entries(wt: Path, names: Iterable[str]) -> tuple[str, ...]:
     """Return the ``/<name>`` lines of *names* present in the honored ``info/exclude``."""
-    common = _git_common_dir(wt)
+    common = find_git_common_dir(wt)
     if common is None:
         return ()
     exclude = common / "info" / "exclude"
@@ -315,7 +266,7 @@ def remove_git_excludes(wt: Path, entries: Iterable[str]) -> None:
     leave the caller's promise (the path is no longer excluded) unmet. The
     header and every other entry stay untouched.
     """
-    common = _git_common_dir(wt)
+    common = find_git_common_dir(wt)
     if common is None:
         return
     exclude = common / "info" / "exclude"
@@ -328,6 +279,10 @@ def remove_git_excludes(wt: Path, entries: Iterable[str]) -> None:
         replace_regular_file(exclude, ("\n".join(kept) + "\n").encode("utf-8"))
 
 
+class _GitProcessCheckError(Exception):
+    """The live-Git-process check could not inspect the host's processes."""
+
+
 def _remove_stale_index_lock(wt: Path) -> bool:
     """Remove a stale index.lock after confirming no live Git owns this worktree."""
     git_dir = _git_dir_for_worktree(wt)
@@ -336,7 +291,12 @@ def _remove_stale_index_lock(wt: Path) -> bool:
     lock_path = git_dir / "index.lock"
     if not lock_path.exists():
         return False
-    if _git_process_owns_worktree(wt, git_dir):
+    try:
+        owned = _git_process_owns_worktree(wt, git_dir)
+    except _GitProcessCheckError as exc:
+        logger.warning("Could not inspect Git processes (%s); keeping %s", exc, lock_path)
+        return False
+    if owned:
         logger.warning("Refusing to remove %s; a live git process appears to own it", lock_path)
         return False
     try:
@@ -394,26 +354,23 @@ def _iter_git_process_cmdlines_procfs() -> list[str]:
 
 
 def _iter_git_process_cmdlines_windows() -> list[str]:
-    """Collect git command lines on Windows via PowerShell/CIM."""
+    """Collect git command lines on Windows via PowerShell/CIM.
+
+    Raises ``_GitProcessCheckError`` when PowerShell cannot list the processes.
+    """
     script = (
         "Get-CimInstance Win32_Process "
         "-Filter \"Name = 'git.exe' OR Name = 'git'\" | "
         "ForEach-Object { $_.CommandLine }"
     )
     try:
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", script],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
-            check=False,
+        result = platform_paths.run_captured_bounded(
+            ["powershell", "-NoProfile", "-Command", script], timeout=5
         )
-    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
-        return []
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise _GitProcessCheckError(f"powershell failed: {exc}") from exc
     if result.returncode != 0:
-        return []
+        raise _GitProcessCheckError(f"powershell exited {result.returncode}")
     return [line.strip() for line in result.stdout.splitlines() if line.strip()]
 
 
@@ -493,13 +450,7 @@ def scope_matches_dirty_file(scope: list[str], filepath: str, status: str) -> bo
     return False
 
 
-def commit_scope(
-    wt: Path,
-    scope: list[str],
-    message: str,
-    *,
-    literal: bool = False,
-) -> None:
+def commit_scope(wt: Path, scope: list[str], message: str, *, literal: bool = False) -> None:
     """Stage scope files and commit. Uses explicit paths, never git add -A.
 
     Raises ValueError if scope is empty -- callers must provide explicit paths.
@@ -523,12 +474,6 @@ def commit_scope(
     scope = list(scope) if literal else expand_scope_globs(wt, list(scope))
     _stage_scope_files(wt, scope, literal=literal)
     _isolate_scope_staging(wt, scope, literal=literal)
-
-    errors = validate_message(message, project_root=wt)
-    if errors:
-        raise BlockingError(
-            f"Commit message validation failed: {'; '.join(errors)} — message={message!r}"
-        )
 
     _run_commit(wt, scope, message)
 
@@ -586,8 +531,7 @@ def _isolate_scope_staging(wt: Path, scope: list[str], *, literal: bool = False)
         if not out_of_scope:
             return
         reset_result = git_run(
-            wt,
-            ["--literal-pathspecs", "reset", "--quiet", "HEAD", "--", *out_of_scope],
+            wt, ["--literal-pathspecs", "reset", "--quiet", "HEAD", "--", *out_of_scope]
         )
         if reset_result.returncode != 0:
             raise BlockingError(

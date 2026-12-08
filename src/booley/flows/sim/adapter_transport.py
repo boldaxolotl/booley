@@ -1,4 +1,13 @@
-"""Authenticated result transport shared by Simulation adapters."""
+"""Authenticated result transport shared by Simulation adapters.
+
+The parent trusts only this typed, atomically written, attempt-token-bound
+result. ``[SIM_SUMMARY]``, ``[SIM_RESULT]``, ``[COCOTB_RESULTS]``, ``result.json``,
+and ``results.xml`` feed an adapter's normalization and the human-readable logs
+but are never the grading channel: an output line or exit code alone can be
+stale or forged by the testbench. Only a ``completed`` termination allows a
+verdict from sentinels and return codes; a guard termination wins even when the
+child exited 0.
+"""
 
 from __future__ import annotations
 
@@ -16,6 +25,7 @@ from booley.core.boundary import (
     require_int,
     require_list,
 )
+from booley.core.directories import make_directories
 from booley.flows.run_log import write_run_log
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.backends.shared import (
@@ -76,6 +86,7 @@ class AdapterTraceResult:
     top_scope: str = ""
     signal_count: int = 0
     total_ticks: int = 0
+    warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -161,6 +172,7 @@ def _payload(identity: AdapterTransportIdentity, result: AdapterResult) -> dict[
                 "top_scope": result.trace.top_scope,
                 "signal_count": result.trace.signal_count,
                 "total_ticks": result.trace.total_ticks,
+                "warnings": list(result.trace.warnings),
             }
             if result.trace is not None
             else None
@@ -171,7 +183,7 @@ def _payload(identity: AdapterTransportIdentity, result: AdapterResult) -> dict[
 def write_adapter_result(identity: AdapterTransportIdentity, result: AdapterResult) -> None:
     """Atomically publish one adapter's terminal evidence."""
     path = identity.result_path
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_directories(path.parent)
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         temporary.write_text(json.dumps(_payload(identity, result)), encoding="utf-8")
@@ -221,8 +233,7 @@ def _validated_scalars(payload: dict[str, Any]) -> tuple[bool, bool, int, int]:
 
 
 def _validate_identity(
-    payload: dict[str, Any],
-    identity: AdapterTransportIdentity,
+    payload: dict[str, Any], identity: AdapterTransportIdentity
 ) -> tuple[str, ...]:
     """Require the result to belong to the expected invocation."""
     if payload.get("adapter") != identity.adapter:
@@ -238,11 +249,8 @@ def _validate_identity(
 
 
 def _validated_result_fields(
-    payload: dict[str, Any],
-    identity: AdapterTransportIdentity,
-    passed: bool,
-    inconclusive: bool,
-) -> tuple[tuple[str, ...], RunTerminationKind, str, str, str]:
+    payload: dict[str, Any], identity: AdapterTransportIdentity, passed: bool, inconclusive: bool
+) -> tuple[tuple[str, ...], RunTerminationKind, str, AdapterFailureKind, str]:
     """Decode fields whose constraints depend on the invocation or verdict."""
     tests = _string_tuple(payload, "tests")
     if identity.selected_tests and tests != identity.selected_tests:
@@ -285,7 +293,7 @@ def _validated_termination(value: Any) -> RunTerminationKind:
 
 
 def _validated_failure_kind(value: Any) -> AdapterFailureKind:
-    if not isinstance(value, str) or value not in {
+    if not isinstance(value, str) or value not in (
         "",
         "design",
         "infrastructure",
@@ -293,7 +301,7 @@ def _validated_failure_kind(value: Any) -> AdapterFailureKind:
         "inconclusive",
         "artifact",
         "missing_input",
-    }:
+    ):
         raise AdapterTransportError("adapter result failure_kind is invalid")
     return value
 
@@ -412,6 +420,7 @@ def _validated_trace(payload: dict[str, Any]) -> AdapterTraceResult | None:
         trace = require_dict(raw, field="trace")
         signal_count = require_int(trace.get("signal_count", 0), field="trace.signal_count")
         total_ticks = require_int(trace.get("total_ticks", 0), field="trace.total_ticks")
+        warnings = _optional_string_tuple(trace, "warnings")
     except BoundaryError as exc:
         raise AdapterTransportError(str(exc)) from exc
     status = trace.get("status")
@@ -428,7 +437,7 @@ def _validated_trace(payload: dict[str, Any]) -> AdapterTraceResult | None:
         raise AdapterTransportError("adapter trace success requires a path")
     if status == "incident" and not detail:
         raise AdapterTransportError("adapter trace incident requires detail")
-    return AdapterTraceResult(status, path, detail, top_scope, signal_count, total_ticks)
+    return AdapterTraceResult(status, path, detail, top_scope, signal_count, total_ticks, warnings)
 
 
 def _optional_string_tuple(payload: dict[str, Any], field: str) -> tuple[str, ...]:
@@ -482,7 +491,6 @@ def publish_native_adapter_result(
             identity,
             _native_adapter_result(
                 identity,
-                output,
                 returncode,
                 assessment,
                 failure_kind=failure_kind,
@@ -505,9 +513,7 @@ def assess_native_verdict(
 ) -> NativeVerdictAssessment:
     """Apply shared native sentinel/SVA/termination precedence once."""
     verdict = parse_sim_verdict(
-        output,
-        pass_sentinels=pass_sentinels,
-        fail_sentinels=fail_sentinels,
+        output, pass_sentinels=pass_sentinels, fail_sentinels=fail_sentinels
     )
     sva_errors = count_sva_errors(output)
     termination = termination or RunTermination()
@@ -519,10 +525,7 @@ def assess_native_verdict(
 
 
 def native_verdict_message(
-    tool: str,
-    assessment: NativeVerdictAssessment,
-    returncode: int,
-    termination: RunTermination,
+    tool: str, assessment: NativeVerdictAssessment, returncode: int, termination: RunTermination
 ) -> str:
     """Render the shared native verdict precedence with a backend label."""
     if termination.aborted:
@@ -551,7 +554,6 @@ def first_native_failure(output: str, default: str = "") -> str:
 
 def _native_adapter_result(
     identity: AdapterTransportIdentity,
-    output: str,
     returncode: int,
     assessment: NativeVerdictAssessment,
     *,
@@ -707,10 +709,7 @@ def evaluate_native_verdict(
     vrfc = extract_vrfc_warnings(output)
     print(
         format_summary(
-            assessment.passed,
-            assessment.sva_errors,
-            vrfc,
-            inconclusive=assessment.inconclusive,
+            assessment.passed, assessment.sva_errors, vrfc, inconclusive=assessment.inconclusive
         )
     )
     print(native_verdict_message(tool, assessment, returncode, termination))

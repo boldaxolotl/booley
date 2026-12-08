@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from booley.config.feature_flags import feature_enabled
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import HelpGroup, HelpOption, SurfaceHelp
 from booley.flows.test_runs import MAX_SEED, TestRunNameError, parse_seed_request
@@ -14,6 +15,8 @@ from booley.flows.test_runs import MAX_SEED, TestRunNameError, parse_seed_reques
 from .mode import SimulationMode, parse_simulation_mode
 
 logger = logging.getLogger(__name__)
+# Feature Flag (ADR 0095, #5735); deleting the flag deletes the branch it gates.
+_VERBOSE_REMOVAL = "sim-verbose-removal"
 
 
 def parse_seed_argument(value: str) -> int | str:
@@ -26,27 +29,21 @@ def parse_seed_argument(value: str) -> int | str:
 
 class SimArguments(BuiltinArguments):
     help_groups = (
-        HelpGroup(
-            "Output",
-            (
-                HelpOption("verbose", "Default: off."),
-                HelpOption("result_verbosity", "Default: compact."),
-            ),
-        ),
+        HelpGroup("Output", (HelpOption("verbose", "Default: off."),)),
         HelpGroup(
             "Simulation options",
             (
                 HelpOption(
                     "coverage",
-                    "Default: off for new Simulation Campaigns; resume restores the manifest's coverage policy and rejects this flag.",
+                    "Default: off for new Simulation Records; resume rejects this flag, and a coverage Simulation Record never resumes.",
                 ),
                 HelpOption(
                     "no_waivers",
-                    "When omitted, approved waivers apply on new coverage-collecting Simulation Campaigns; resume restores the manifest's raw-coverage/waiver policy and rejects this flag.",
+                    "When omitted, approved waivers apply on new coverage-collecting Simulation Records; resume rejects this flag, and a coverage Simulation Record never resumes.",
                 ),
                 HelpOption(
                     "mode",
-                    "When omitted, use simulate for new Simulation Campaigns; on resume omission is required because the manifest owns the workload.",
+                    "When omitted, use simulate for new Simulation Records; on resume omission is required because the manifest owns the workload.",
                 ),
                 HelpOption("_legacy_elab_only", ""),
                 HelpOption("_legacy_standalone", ""),
@@ -62,10 +59,10 @@ class SimArguments(BuiltinArguments):
                     "tests_file",
                     "When omitted, use --test or the configured suite and skip policy. Cannot combine with --test or --resume-from.",
                 ),
-                HelpOption("resume_from", "When omitted, start a new Simulation Campaign."),
+                HelpOption("resume_from", "When omitted, start a new Simulation Record."),
                 HelpOption(
                     "trace",
-                    "Default: off for new Simulation Campaigns; resume restores the manifest's trace policy and rejects this flag.",
+                    "Default: off for new Simulation Records; resume restores the manifest's trace policy and rejects this flag.",
                 ),
                 HelpOption("no_kill", "When omitted, zombie process cleanup is enabled."),
             ),
@@ -109,7 +106,7 @@ class SimArguments(BuiltinArguments):
         )
 
     @staticmethod
-    def add_args(parser: Any) -> None:
+    def add_args(parser: Any, features: frozenset[str]) -> None:
         # tb_top left the surface (ADR 0021): a sim Target's `toplevel` IS its
         # TB top, so it comes from the resolved Target (tb_top_for_target), not
         # a per-call arg.
@@ -117,13 +114,12 @@ class SimArguments(BuiltinArguments):
             "--coverage",
             "--cov",
             action="store_true",
-            help="Collect a native Verilator Coverage Campaign for each selected Target",
+            help="Collect a native Verilator Coverage Record for each selected Target",
         )
         parser.add_argument(
             "--no-waivers",
             action="store_true",
-            help="With --coverage, report raw coverage without applying approved waivers; "
-            "with a Coverage Criterion also requires --diagnostic",
+            help="With --coverage, report raw coverage without applying approved waivers",
         )
         SimArguments._add_elaboration_args(parser)
         SimArguments._add_test_run_args(parser)
@@ -131,14 +127,15 @@ class SimArguments(BuiltinArguments):
             "--resume-from",
             type=Path,
             default=None,
-            metavar="MANIFEST",
-            help="Resume one exact Simulation Campaign manifest.json",
+            metavar="SIMULATION_JSON",
+            help="Resume one exact Simulation Record simulation.json",
         )
-        parser.add_argument(
-            "--verbose",
-            action="store_true",
-            help="Include full Simulation Campaign resume mismatch pointers and values",
-        )
+        if not feature_enabled(_VERBOSE_REMOVAL, features):
+            parser.add_argument(
+                "--verbose",
+                action="store_true",
+                help="Deprecated: has no effect; removed in the next minor release",
+            )
         SimArguments._add_run_control_args(parser)
 
     @staticmethod
@@ -161,10 +158,7 @@ class SimArguments(BuiltinArguments):
             help=argparse.SUPPRESS,
         )
         parser.add_argument(
-            "--standalone",
-            dest="_legacy_standalone",
-            action="store_true",
-            help=argparse.SUPPRESS,
+            "--standalone", dest="_legacy_standalone", action="store_true", help=argparse.SUPPRESS
         )
 
     @staticmethod
@@ -199,18 +193,8 @@ class SimArguments(BuiltinArguments):
             action="store_true",
             help="Enable waveform trace (debugging only — do not use for pass/fail checks)",
         )
-        parser.add_argument(
-            "--result-verbosity",
-            choices=["compact", "full"],
-            default="compact",
-            help="Cocotb result detail on stdout; full XML/JSON artifacts are always retained",
-        )
-        # --trace-scope left the surface (ADR 0022, 2026-06-23): the --trace
-        # overlay .core traces the full hierarchy at a fixed depth, so there is no
+        # --trace-scope left the surface (ADR 0022, 2026-06-23): a --trace
+        # build traces the full hierarchy at a fixed depth, so there is no
         # per-call scope knob. Scoping, when a specialist needs it, lives on the
         # specialist's own surface, not the built-in simulate one.
-        parser.add_argument(
-            "--no-kill",
-            action="store_true",
-            help="Skip zombie process cleanup",
-        )
+        parser.add_argument("--no-kill", action="store_true", help="Skip zombie process cleanup")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -24,7 +25,9 @@ from booley.bwave.waveform_store import (
     start_streaming_conversion,
     waveform_cache_dir,
 )
-from booley.runtime.timefmt import utc_now_rfc3339
+from booley.core.directories import make_directories
+from booley.core.timefmt import utc_now_rfc3339
+from booley.runtime.process_group import owned_tree_running
 
 TRACE_STATUS_SCHEMA_VERSION = 1
 TRACE_METADATA_PREFIX = "TRACE_METADATA: "
@@ -39,6 +42,7 @@ class TraceArtifact:
     top_scope: str
     signal_count: int
     total_ticks: int
+    warnings: tuple[str, ...] = ()
 
     def metadata_line(self) -> str:
         """Stable stdout marker consumed by the parent Simulation Flow."""
@@ -48,6 +52,7 @@ class TraceArtifact:
             "top_scope": self.top_scope,
             "signal_count": self.signal_count,
             "total_ticks": self.total_ticks,
+            "warnings": list(self.warnings),
         }
         return TRACE_METADATA_PREFIX + json.dumps(payload, separators=(",", ":"))
 
@@ -91,8 +96,12 @@ class TraceSession:
         self._monitor_threads: list[threading.Thread] = []
         # One monotonic deadline bounds every post-run conversion of the attempt.
         self._conversion_deadline: float | None = None
+        # Failed conversions (label, output lines) held until the waveform outcome is known.
+        self._held_failures: list[tuple[str, tuple[str, ...]]] = []
         # Once postprocess ran, find() must not convert the same VCD a second time.
         self._postprocessed = False
+        # The `bwave build` warnings of each store a successful conversion wrote.
+        self._conversion_warnings: dict[Path, tuple[str, ...]] = {}
         now = _utc_now()
         self._status: dict[str, object] = {
             "schema_version": TRACE_STATUS_SCHEMA_VERSION,
@@ -172,32 +181,22 @@ class TraceSession:
         }
 
     def _write_status(self) -> None:
-        self._work_dir.mkdir(parents=True, exist_ok=True)
+        make_directories(self._work_dir)
         self._status["updated_at"] = _utc_now()
         self._status["paths"] = self._manifest_paths()
         tmp = self.manifest_path.with_name(
-            f".trace_status.{os.getpid()}.{time.monotonic_ns()}.tmp",
+            f".trace_status.{os.getpid()}.{time.monotonic_ns()}.tmp"
         )
         tmp.write_text(
-            json.dumps(self._status, indent=2, sort_keys=False) + "\n",
-            encoding="utf-8",
+            json.dumps(self._status, indent=2, sort_keys=False) + "\n", encoding="utf-8"
         )
         tmp.replace(self.manifest_path)
 
     def record_attempt(
-        self,
-        kind: str,
-        status: str,
-        *,
-        detail: str = "",
-        return_code: int | None = None,
+        self, kind: str, status: str, *, detail: str = "", return_code: int | None = None
     ) -> None:
         """Append a trace attempt record to the canonical manifest."""
-        attempt: dict[str, object] = {
-            "kind": kind,
-            "status": status,
-            "timestamp": _utc_now(),
-        }
+        attempt: dict[str, object] = {"kind": kind, "status": status, "timestamp": _utc_now()}
         if detail:
             attempt["detail"] = detail
         if return_code is not None:
@@ -212,10 +211,7 @@ class TraceSession:
 
     def record_event(self, kind: str, detail: str = "") -> None:
         """Append a trace lifecycle event to the canonical manifest."""
-        event: dict[str, object] = {
-            "kind": kind,
-            "timestamp": _utc_now(),
-        }
+        event: dict[str, object] = {"kind": kind, "timestamp": _utc_now()}
         if detail:
             event["detail"] = detail
         events = self._status.setdefault("events", [])
@@ -287,7 +283,7 @@ class TraceSession:
         bwave_proc: StreamingConversion | subprocess.Popen | None = None,
     ) -> Path:
         """Persist trace failure context next to the sim artifacts."""
-        self._work_dir.mkdir(parents=True, exist_ok=True)
+        make_directories(self._work_dir)
         tmp_stderr = self.bwave_path.with_name(self.bwave_path.name + ".stderr")
         stderr_text = ""
         for stderr_path in (self.persisted_stderr_path, tmp_stderr):
@@ -380,6 +376,7 @@ class TraceSession:
             top_scope=metadata.display_scope,
             signal_count=metadata.signal_count,
             total_ticks=metadata.total_ticks,
+            warnings=self._conversion_warnings.get(candidate, ()),
         )
         self._status["current_status"] = "usable"
         self._status["trace_metadata"] = {
@@ -390,8 +387,7 @@ class TraceSession:
             "total_ticks": artifact.total_ticks,
         }
         self.record_event(
-            "validated",
-            f"{artifact.signal_count} signals under {artifact.top_scope}",
+            "validated", f"{artifact.signal_count} signals under {artifact.top_scope}"
         )
         return TraceInspection(artifact)
 
@@ -462,18 +458,27 @@ class TraceSession:
         return conversion
 
     def cleanup_fifo(self, conversion: StreamingConversion | None) -> None:
-        """Finish converter ownership and record Simulation evidence."""
+        """Finish converter ownership and record Simulation evidence.
+
+        A failed conversion's output is held for :meth:`report_failed_conversions`.
+        """
         result = conversion.finish() if conversion is not None else None
         if result:
-            for event in result.events:
-                print(f"[bwave] {event}")
+            lines = tuple(f"[bwave] {event}" for event in result.events)
             if result.detail:
-                print(f"[bwave] stderr: {result.detail}")
+                lines += (f"[bwave] stderr: {result.detail}",)
+            self._print_or_hold(result.success, "the FIFO conversion", lines)
         status = "success" if result and result.success else "no_artifact"
+        if result:
+            self.note_conversion(result)
         if status == "success":
             self.publish_bwave(self.bwave_path)
         return_code = result.attempts[-1].return_code if result and result.attempts else None
-        self.record_attempt("fifo_cleanup", status, return_code=return_code)
+        # Events (e.g. "bwave killed (FIFO hung)") hold the cause when stderr is empty.
+        detail = ""
+        if result and not result.success:
+            detail = "; ".join(filter(None, (*result.events, result.detail)))
+        self.record_attempt("fifo_cleanup", status, detail=detail, return_code=return_code)
 
     def start_monitor(
         self,
@@ -496,8 +501,8 @@ class TraceSession:
 
         With *spare_simulator* (a declared-file stream the testbench owns) a
         window only counts while the pipe holds unread bytes, a stall kills
-        just the converter, and a converter that exits while the simulator
-        lives has its input drained so the writer never blocks.
+        just the converter, and a converter that exits while any member of
+        the simulator's tree runs has its input drained so the writer never blocks.
 
         The caller must pair this with :meth:`stop_monitor` once the run is over;
         a monitor started after a stop ends at once.
@@ -541,7 +546,7 @@ class TraceSession:
         last_size = -1
         stall_start: float | None = None
         stall_count = 0
-        while sim_proc.poll() is None and bwave_proc.poll() is None:
+        while owned_tree_running(sim_proc) and bwave_proc.poll() is None:
             if self._monitor_stop.wait(poll_interval):
                 return
             size = bwave_proc.progress_size()
@@ -556,13 +561,7 @@ class TraceSession:
             stall_count += 1
             stalled_for = stall_timeout * stall_count
             self._log_stall_window(
-                bwave_proc.store_path,
-                size,
-                stalled_for,
-                stall_count,
-                kill_after_stalls,
-                sim_proc,
-                bwave_proc,
+                size, stalled_for, stall_count, kill_after_stalls, sim_proc, bwave_proc
             )
             if stall_count >= kill_after_stalls:
                 if spare_simulator:
@@ -573,18 +572,11 @@ class TraceSession:
                     return
                 break
             stall_start = None
-        if spare_simulator and sim_proc.poll() is None:
+        if spare_simulator and owned_tree_running(sim_proc):
             bwave_proc.discard_input()
 
     def _log_stall_window(
-        self,
-        bpath,
-        sz,
-        stalled_for,
-        stall_count,
-        kill_after_stalls,
-        sim_proc,
-        bwave_proc,
+        self, sz, stalled_for, stall_count, kill_after_stalls, sim_proc, bwave_proc
     ) -> None:
         """Warn about one stall window and echo any bwave stderr tail."""
         import logging
@@ -607,30 +599,20 @@ class TraceSession:
         if txt:
             log.warning("[bwave monitor] stderr: %s", txt)
 
-    def _kill_stalled_pipeline(
-        self,
-        sz,
-        stalled_for,
-        sim_proc,
-        bwave_proc,
-    ) -> None:
+    def _kill_stalled_pipeline(self, sz, stalled_for, sim_proc, bwave_proc) -> None:
         """Record the stall incident and tree-kill sim + bwave processes."""
         import logging
 
         from booley.runtime.platform_paths import kill_process_tree
 
         log = logging.getLogger(__name__)
-        if sim_proc.poll() is not None:
+        if not owned_tree_running(sim_proc):
             return
         stall_message = (
             f"bwave trace pipeline stalled (no growth for {stalled_for:.0f}s at {sz} bytes)"
         )
-        self.write_incident(
-            stall_message,
-            sim_proc=sim_proc,
-            bwave_proc=bwave_proc,
-        )
-        if sim_proc.poll() is not None:
+        self.write_incident(stall_message, sim_proc=sim_proc, bwave_proc=bwave_proc)
+        if not owned_tree_running(sim_proc):
             return
         self._stall_killed = True
         self._stall_message = stall_message
@@ -666,20 +648,20 @@ class TraceSession:
                 existing_store=ExistingStorePolicy.REPLACE,
                 deadline=self._conversion_deadline,
             )
-            self._render_conversion(result)
-            self._record_conversion("vcd_postprocess_build", result)
             success = result.success
+            lines = self._conversion_lines(result)
             if not success and self._budget_spent():
-                print(
+                lines += (
                     "[bwave] WARNING: trace conversion ran out of its budget; "
-                    "raise [flows.sim].trace_convert_timeout_ms"
+                    "raise [flows.sim].trace_convert_timeout_ms",
                 )
+            self._print_or_hold(success, f"the post-run conversion of {vcd_path.name}", lines)
+            self._record_conversion("vcd_postprocess_build", result)
             if success:
                 self.publish_bwave(self.bwave_path)
             elif result.detail:
-                (vcd_path.parent / "trace.fst.stderr").write_text(
-                    result.detail + "\n", encoding="utf-8"
-                )
+                make_directories(self._work_dir)
+                self.persisted_stderr_path.write_text(result.detail + "\n", encoding="utf-8")
         finally:
             self._settle_postprocess_artifacts(vcd_path, success=success)
         status = "success" if success else "vcd_only"
@@ -692,25 +674,33 @@ class TraceSession:
 
     def _settle_postprocess_artifacts(self, vcd_path: Path, *, success: bool) -> None:
         """Keep raw fallback artifacts inside the managed simulation directory."""
-        self._work_dir.mkdir(parents=True, exist_ok=True)
-        source_stderr = vcd_path.parent / "trace.fst.stderr"
+        make_directories(self._work_dir)
 
         if success:
             vcd_path.unlink(missing_ok=True)
-            if source_stderr != self.persisted_stderr_path:
-                source_stderr.unlink(missing_ok=True)
             return
 
         managed_vcd = self._work_dir / "trace.vcd"
         if vcd_path.exists() and vcd_path != managed_vcd:
             managed_vcd.unlink(missing_ok=True)
             shutil.move(vcd_path, managed_vcd)
-        if source_stderr.exists() and source_stderr != self.persisted_stderr_path:
-            self.persisted_stderr_path.unlink(missing_ok=True)
-            shutil.move(source_stderr, self.persisted_stderr_path)
 
-    def publish_bwave(self, trace_path: Path) -> Path | None:
-        """Copy a valid cached store beside sim artifacts for later lookup."""
+    def note_conversion(self, result: ConversionResult) -> None:
+        """Remember the warnings of the store a successful conversion wrote."""
+        if result.success:
+            self._conversion_warnings[result.destination] = result.warnings
+
+    def _published(self, trace_path: Path, dest: Path) -> Path:
+        """Carry *trace_path*'s conversion warnings to *dest*, which now holds its store."""
+        self._conversion_warnings[dest] = self._conversion_warnings.get(trace_path, ())
+        return dest
+
+    def publish_bwave(self, trace_path: Path, *, move: bool = False) -> Path | None:
+        """Copy a valid cached store beside sim artifacts for later lookup.
+
+        With *move* the store itself is renamed onto the published name, for a
+        store the run wrote beside it, so the run keeps one copy.
+        """
         if (
             trace_path.suffix != ".fst"
             or not inspect_store(trace_path, probe_reader=False).structurally_usable
@@ -719,22 +709,28 @@ class TraceSession:
         dest = self.work_bwave_path
         try:
             if trace_path.resolve() == dest.resolve():
-                return dest
+                return self._published(trace_path, dest)
         except OSError:
             pass
         try:
-            self._work_dir.mkdir(parents=True, exist_ok=True)
+            make_directories(self._work_dir)
+            if move:
+                trace_path.replace(dest)
+                with contextlib.suppress(OSError):  # the store is already published
+                    self.record_event("bwave_published", str(dest))
+                return self._published(trace_path, dest)
             if dest.exists() and dest.stat().st_mtime >= trace_path.stat().st_mtime:
                 return dest
             shutil.copy2(trace_path, dest)
             self.record_event("bwave_published", str(dest))
-            return dest
+            return self._published(trace_path, dest)
         except OSError as exc:
             self.record_event("bwave_publish_failed", str(exc))
             return None
 
     def _record_conversion(self, kind: str, result: ConversionResult) -> None:
         """Persist B-Wave conversion attempts in the Simulation manifest."""
+        self.note_conversion(result)
         if not result.attempts:
             status = "disabled" if result.failure_kind == "missing_binary" else "failed"
             self.record_attempt(kind, status, detail=result.detail)
@@ -749,8 +745,33 @@ class TraceSession:
             )
 
     @staticmethod
-    def _render_conversion(result: ConversionResult) -> None:
-        for event in result.events:
-            print(f"[bwave] {event}")
-        for message in conversion_failure_messages(result, warning="post-process failed"):
-            print(message)
+    def _conversion_lines(result: ConversionResult) -> tuple[str, ...]:
+        return (
+            *(f"[bwave] {event}" for event in result.events),
+            *conversion_failure_messages(result, warning="post-process failed"),
+        )
+
+    def _print_or_hold(self, success: bool, label: str, lines: tuple[str, ...]) -> None:
+        """Print a conversion's output now, or hold a failure until the waveform is chosen."""
+        if success:
+            self._print_lines(lines)
+        else:
+            self._held_failures.append((label, lines))
+
+    @staticmethod
+    def _print_lines(lines: tuple[str, ...]) -> None:
+        for line in lines:
+            print(line)
+
+    def report_failed_conversions(self, *, declared_trace_used: bool) -> None:
+        """Release held failures: one note if a declared trace replaced them, else verbatim."""
+        held, self._held_failures = self._held_failures, []
+        if held and declared_trace_used:
+            labels = " and ".join(label for label, _ in held)
+            print(
+                f"[trace] note: {labels} did not produce the trace; used the declared "
+                f"trace instead (bwave output: {self.persisted_stderr_path})"
+            )
+        else:
+            for _, lines in held:
+                self._print_lines(lines)

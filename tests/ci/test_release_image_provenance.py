@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
+
+import pytest
+from tests.fake_docker_executable import install_fake_docker
 
 ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
@@ -26,24 +30,28 @@ def _labels() -> dict[str, str]:
     }
 
 
-def test_validate_requires_labels_runtime_payload_and_sbom(monkeypatch) -> None:
-    monkeypatch.setattr(image_provenance, "_inspect_labels", lambda _image: _labels())
-    monkeypatch.setattr(
-        image_provenance,
-        "_runtime_wheel_source_fingerprint",
-        lambda _image: "wheel-source",
-    )
-    monkeypatch.setattr(
-        image_provenance, "_runtime_identity", lambda _image: {"uid": 1000, "gid": 1000}
-    )
-    monkeypatch.setattr(
-        image_provenance,
-        "_sbom_summary",
-        lambda _image: {"present": True, "sections": ["SPDX"]},
-    )
+def _docker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    labels: dict[str, str],
+    fingerprint: str,
+    sbom: str,
+) -> None:
+    """A Docker CLI that answers the four reads of one image."""
+    inspection = json.dumps([{"Config": {"Labels": labels}}])
+    replies = {
+        "image inspect": (0, inspection),
+        "--entrypoint sh": (0, "1000\n1001"),
+        "--entrypoint python3": (0, fingerprint),
+        "imagetools inspect": (0, sbom),
+    }
+    install_fake_docker(tmp_path / "docker", monkeypatch, replies)
 
-    evidence = image_provenance.validate(
-        image="registry/image@sha256:candidate",
+
+def _validate(image: str) -> dict[str, object]:
+    return image_provenance.validate(
+        image=image,
         candidate_sha="candidate-sha",
         image_digest="sha256:candidate",
         expected_wheel_source="wheel-source",
@@ -55,12 +63,19 @@ def test_validate_requires_labels_runtime_payload_and_sbom(monkeypatch) -> None:
         expected_revision="revision",
     )
 
+
+def test_validate_requires_labels_runtime_payload_and_sbom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _docker(
+        tmp_path, monkeypatch, labels=_labels(), fingerprint="wheel-source", sbom='{"SPDX": {}}'
+    )
+
+    evidence = _validate("registry/image@sha256:candidate")
+
     assert evidence["errors"] == []
-    assert evidence["candidate"] == {
-        "sha": "candidate-sha",
-        "image_digest": "sha256:candidate",
-    }
-    assert evidence["identity"] == {"uid": 1000, "gid": 1000}
+    assert evidence["candidate"] == {"sha": "candidate-sha", "image_digest": "sha256:candidate"}
+    assert evidence["identity"] == {"uid": 1000, "gid": 1001}
     assert {check["id"] for check in evidence["checks"]} == {
         "provenance.exact-digest",
         "provenance.labels",
@@ -69,36 +84,14 @@ def test_validate_requires_labels_runtime_payload_and_sbom(monkeypatch) -> None:
     }
 
 
-def test_validate_reports_missing_shared_contracts(monkeypatch) -> None:
+def test_validate_reports_missing_shared_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     labels = _labels()
     labels.pop("io.booley.build.origin")
-    monkeypatch.setattr(image_provenance, "_inspect_labels", lambda _image: labels)
-    monkeypatch.setattr(
-        image_provenance,
-        "_runtime_wheel_source_fingerprint",
-        lambda _image: "wrong",
-    )
-    monkeypatch.setattr(
-        image_provenance, "_runtime_identity", lambda _image: {"uid": 1000, "gid": 1000}
-    )
-    monkeypatch.setattr(
-        image_provenance,
-        "_sbom_summary",
-        lambda _image: {"present": False, "sections": []},
-    )
+    _docker(tmp_path, monkeypatch, labels=labels, fingerprint="wrong", sbom="{}")
 
-    evidence = image_provenance.validate(
-        image="registry/image:mutable",
-        candidate_sha="candidate-sha",
-        image_digest="sha256:candidate",
-        expected_wheel_source="wheel-source",
-        expected_wheel_sha256="wheel-sha",
-        expected_runtime_base_contract="runtime-contract",
-        expected_standard_substrate_contract="standard-contract",
-        expected_recipe="recipe",
-        expected_parent="registry/base@sha256:parent",
-        expected_revision="revision",
-    )
+    evidence = _validate("registry/image:mutable")
 
     assert "image reference is not bound to the expected digest" in evidence["errors"]
     assert "label io.booley.build.origin differs from the expected value" in evidence["errors"]

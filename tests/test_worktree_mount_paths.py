@@ -1,105 +1,79 @@
 """Selected worktree storage and Git metadata capability checks."""
 
-from collections.abc import Iterator
+from __future__ import annotations
+
+import re
 from pathlib import Path
 
 import pytest
 
-from booley.runtime.booley_dir import reset_cache
+from booley.runtime.worktrees import prepare_worktree
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
+from tests.git_command_fake import answer_git_version
+from tests.project_runtime_git_support import git
+
+SUPPORTED = "git version 2.48.0\n"
+_ABSOLUTE_POINTER = re.compile(r"^(/|[A-Za-z]:)")
 
 
-@pytest.fixture(autouse=True)
-def isolated_project_cache() -> Iterator[None]:
-    reset_cache()
-    try:
-        yield
-    finally:
-        reset_cache()
+def _host_git_supports_relative_paths() -> bool:
+    match = re.match(r"git version (\d+)\.(\d+)", git(Path.cwd(), "--version"))
+    return match is not None and tuple(map(int, match.groups())) >= (2, 48)
 
 
-def test_old_git_repair_omits_unsupported_mode_flags(monkeypatch):
-    from booley.runtime import worktree_paths, worktree_repair
-
-    monkeypatch.setattr(worktree_paths, "_git_supports_relative_paths", lambda: False)
-    assert worktree_repair._metadata_flag(True) == ()
-    assert worktree_repair._metadata_flag(False) == ()
-    monkeypatch.setattr(worktree_paths, "_git_supports_relative_paths", lambda: True)
-    assert worktree_repair._metadata_flag(True) == ("--relative-paths",)
-    assert worktree_repair._metadata_flag(False) == ("--no-relative-paths",)
-
-
-def test_unsupported_git_and_linked_root_use_explicit_creation_fallback(tmp_path, monkeypatch):
-    from booley.runtime import worktree_paths
-
-    root = tmp_path / "project"
-    state = root / ".booley"
-    state.mkdir(parents=True)
-    monkeypatch.setenv("BOOLEY_DIR", str(state))
-    # Another test in this worker may have cached a different Booley Directory.
-    reset_cache()
-    monkeypatch.setattr(worktree_paths, "_git_supports_relative_paths", lambda: False)
-    assert worktree_paths.worktree_creation_config(root) == (
-        "-c",
-        "worktree.useRelativePaths=false",
-    )
-    monkeypatch.setattr(worktree_paths, "_git_supports_relative_paths", lambda: True)
-    assert worktree_paths.worktree_creation_config(root) == ()
-    (root / ".git").write_text("gitdir: /linked/owner\n")
-    assert worktree_paths.worktree_creation_config(root) == (
-        "-c",
-        "worktree.useRelativePaths=false",
-    )
-
-
-def test_external_state_never_enables_relative_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.runtime import worktree_paths
-
-    root = tmp_path / "project"
-    root.mkdir()
-    external = tmp_path / "external"
-    external.mkdir()
-    monkeypatch.setenv("BOOLEY_DIR", str(external))
-    monkeypatch.setattr(worktree_paths, "_git_supports_relative_paths", lambda: True)
-    reset_cache()
-    assert not worktree_paths.relative_worktree_paths(root)
-    assert worktree_paths.worktree_creation_config(root) == (
-        "-c",
-        "worktree.useRelativePaths=false",
-    )
-
-
-def test_git_version_transport_failure_keeps_absolute_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from booley.runtime import worktree_paths
-
-    def unavailable(*_args, **_kwargs) -> None:
-        raise OSError("Git unavailable")
-
-    monkeypatch.setattr(worktree_paths.subprocess, "run", unavailable)
-    assert not worktree_paths._git_supports_relative_paths()
-
-
-@pytest.mark.parametrize("inside", [False, True], ids=["target_outside", "target_inside"])
-def test_symlinked_booley_dir_entry_uses_absolute_worktree_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside: bool
-) -> None:
-    """Git writes relative metadata from physical paths, so only an in-root target is portable."""
-    from booley.runtime import worktree_paths
-    from tests.conftest import symlink_or_skip
-
-    root = tmp_path / "project"
-    root.mkdir()
-    target = root / "control" if inside else tmp_path / "booley-state"
-    target.mkdir()
-    symlink_or_skip(root / ".booley", target)
+@pytest.fixture
+def linked_versioned_worktree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A linked worktree of a Project with a Versioned Booley Directory asking Git for relative worktree pointers."""
+    isolate_git(tmp_path, monkeypatch)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.setattr(worktree_paths, "_git_supports_relative_paths", lambda: True)
-    reset_cache()
+    root = tmp_path / "project"
+    init_repo(root)
+    (root / "rtl.v").write_bytes(b"module m; endmodule\n")
+    commit_all(root)
+    booley_dir = root / ".booley"
+    init_repo(booley_dir)
+    (booley_dir / "booley.toml").write_bytes(b"")
+    commit_all(booley_dir)
+    git(booley_dir, "config", "worktree.useRelativePaths", "true")
+    linked = tmp_path / "linked"
+    git(root, "worktree", "add", "-q", "-b", "linked", str(linked), "HEAD")
+    return linked
 
-    assert worktree_paths.relative_worktree_paths(root) is inside
-    assert worktree_paths.worktree_creation_config(root) == (
-        () if inside else ("-c", "worktree.useRelativePaths=false")
+
+@pytest.mark.parametrize(
+    ("reply", "relative"),
+    [
+        (SUPPORTED, True),
+        ("git version 2.47.9\n", False),
+        ("git version unknown\n", False),
+        (OSError("Git unavailable"), False),
+    ],
+    ids=["supported", "unsupported", "unparsable", "unavailable"],
+)
+def test_relative_metadata_needs_git_2_48(
+    linked_versioned_worktree: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reply: str | OSError,
+    relative: bool,
+) -> None:
+    commands = answer_git_version(monkeypatch, reply)
+
+    prepared = prepare_worktree(linked_versioned_worktree)
+
+    assert prepared is not None and prepared.booley_dir.created
+    add_commands = [cmd for cmd in commands if "worktree" in cmd and "add" in cmd]
+    assert len(add_commands) == 1
+    cmd = add_commands[0]
+    has_override = any(
+        cmd[index : index + 2] == ["-c", "worktree.useRelativePaths=false"]
+        for index in range(len(cmd) - 1)
     )
+    assert has_override is (not relative)
+    if _host_git_supports_relative_paths():
+        gitdir = (
+            (linked_versioned_worktree / ".booley" / ".git")
+            .read_text(encoding="utf-8")
+            .strip()
+            .removeprefix("gitdir: ")
+        )
+        assert bool(_ABSOLUTE_POINTER.match(gitdir)) is (not relative)

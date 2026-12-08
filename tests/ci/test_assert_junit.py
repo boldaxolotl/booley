@@ -11,6 +11,9 @@ import pytest
 from tests.subprocess_budget import run_bounded_child
 
 _SCRIPT = Path(__file__).parents[2] / ".github/scripts/assert_junit.py"
+_MARKERS = Path(__file__).parent / "fixtures/flake_ledger"
+# The script imports its sibling, as it does when CI runs it by path.
+sys.path.insert(0, str(_SCRIPT.parent))
 _SPEC = importlib.util.spec_from_file_location("assert_junit", _SCRIPT)
 assert _SPEC is not None and _SPEC.loader is not None
 assert_junit = importlib.util.module_from_spec(_SPEC)
@@ -18,15 +21,11 @@ sys.modules[_SPEC.name] = assert_junit
 _SPEC.loader.exec_module(assert_junit)
 
 
-def _write_junit(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-
-
 def test_reads_pytest_testsuites_document(tmp_path: Path) -> None:
     junit = tmp_path / "junit.xml"
-    _write_junit(
-        junit,
+    junit.write_text(
         '<testsuites><testsuite tests="8" failures="1" errors="2" skipped="3"/></testsuites>',
+        encoding="utf-8",
     )
 
     counts = assert_junit.read_counts(junit)
@@ -34,46 +33,64 @@ def test_reads_pytest_testsuites_document(tmp_path: Path) -> None:
     assert counts == assert_junit.Counts(tests=8, failures=1, errors=2, skipped=3)
 
 
-def test_rejects_zero_test_required_suite(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("body", "min_tests", "max_skips", "message"),
+    [
+        ('<testsuite tests="0"/>', 1, None, "at least 1 tests"),
+        ('<testsuite tests="2" skipped="1"/>', 1, 0, "at most 0 skips"),
+    ],
+)
+def test_rejects_required_suite_without_tests_or_with_skips(
+    tmp_path: Path, body: str, min_tests: int, max_skips: int | None, message: str
+) -> None:
     junit = tmp_path / "junit.xml"
-    _write_junit(junit, '<testsuite tests="0"/>')
+    junit.write_text(body, encoding="utf-8")
 
-    with pytest.raises(ValueError, match="at least 1 tests"):
-        assert_junit.validate(assert_junit.read_counts(junit), min_tests=1, max_skips=None)
-
-
-def test_rejects_required_suite_skip(tmp_path: Path) -> None:
-    junit = tmp_path / "junit.xml"
-    _write_junit(junit, '<testsuite tests="2" skipped="1"/>')
-
-    with pytest.raises(ValueError, match="at most 0 skips"):
-        assert_junit.validate(assert_junit.read_counts(junit), min_tests=1, max_skips=0)
+    with pytest.raises(ValueError, match=message):
+        assert_junit.validate(
+            assert_junit.read_counts(junit), min_tests=min_tests, max_skips=max_skips
+        )
 
 
+@pytest.mark.parametrize(
+    ("fixture", "counts", "marked"),
+    [
+        (None, "4 collected, 1 skipped, 0 failed", False),
+        ("flaky.xml", "3 collected, 0 skipped, 0 failed", True),
+        ("failed_again.xml", "1 collected, 0 skipped, 1 failed", False),
+        ("quarantined.xml", "1 collected, 0 skipped, 0 failed", True),
+    ],
+    ids=["no-flaky", "flaky", "failed-again", "quarantined"],
+)
 def test_valid_junit_file_prints_summary_and_passes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    fixture: str | None,
+    counts: str,
+    marked: bool,
 ) -> None:
     junit = tmp_path / "junit.xml"
     summary = tmp_path / "summary.md"
-    _write_junit(junit, '<testsuite tests="4" failures="0" errors="0" skipped="1"/>')
-    monkeypatch.setattr(
-        sys, "argv", ["assert_junit.py", str(junit), "--label", "demo", "--summary", str(summary)]
-    )
+    inline = b'<testsuite tests="4" failures="0" errors="0" skipped="1"/>'
+    junit.write_bytes((_MARKERS / fixture).read_bytes() if fixture else inline)
+    argv = ["assert_junit.py", str(junit), "--label", "demo", "--summary", str(summary)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--flaky-copy", str(tmp_path / "flaky")])
 
     assert assert_junit.main() == 0
 
-    expected = "- demo: 4 collected, 1 skipped, 0 failed, 0 errors\n"
+    expected = f"- demo: {counts}, 0 errors\n"
     assert capsys.readouterr().out == expected
     assert summary.read_text(encoding="utf-8") == expected
+    copy = tmp_path / "flaky/junit.xml"
+    assert copy.exists() == marked
+    assert not marked or copy.read_bytes() == junit.read_bytes()
 
 
 def test_missing_junit_file_fails_with_one_line(tmp_path: Path) -> None:
     missing = tmp_path / "junit.xml"
 
-    result = run_bounded_child(
-        [sys.executable, str(_SCRIPT), str(missing)],
-        check=False,
-    )
+    result = run_bounded_child([sys.executable, str(_SCRIPT), str(missing)], check=False)
 
     assert result.returncode == 1
     assert result.stdout == ""
@@ -88,7 +105,7 @@ def test_malformed_junit_file_failure_names_the_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     junit = tmp_path / "junit.xml"
-    _write_junit(junit, "<testsuite")
+    junit.write_text("<testsuite", encoding="utf-8")
     monkeypatch.setattr(sys, "argv", ["assert_junit.py", str(junit)])
 
     with pytest.raises(SystemExit) as excinfo:

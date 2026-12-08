@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import importlib
+import io
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack, nullcontext
-from dataclasses import replace
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -21,8 +24,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from booley.core.build_paths import work_root_for
+from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
+from booley.flows import run_log
 from booley.flows.base import SubprocessResult
-from booley.flows.sim import build_parallelism
+from booley.flows.memory_admission import JOB_THREADS_ENV
+from booley.flows.observed_process import communicate_observed
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
     AdapterTestResult,
@@ -32,15 +38,18 @@ from booley.flows.sim.adapter_transport import (
     publish_native_adapter_result,
     write_adapter_result,
 )
+from booley.flows.sim.backends.shared import RunTermination
 from booley.flows.sim.build import (
     PreparedSimulationBuild,
     SimulationBuildPreparationError,
     prepare_simulation_build,
 )
 from booley.flows.sim.build_session import (
+    SimulationBuildLeaseTimeoutError,
     SimulationBuildSession,
     SimulationBuildSlotError,
     TargetCompileSurface,
+    preview_generation_root,
     simulation_build_slot,
 )
 from booley.flows.sim.execution import (
@@ -49,22 +58,20 @@ from booley.flows.sim.execution import (
     SimulationOptions,
     SimulationTargetOutcome,
 )
-from booley.flows.sim.execution.engine import (
-    PreparedOrdinaryGroup,
-    _cycle_observation,
-    _preview_work,
-)
+from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, target_test_plan
 from booley.flows.sim.execution.freshness import ArtifactValidationError
-from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
 from booley.flows.sim.live_progress import LiveProgressSink, install_progress
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.trace_session import TraceSession
+from booley.flows.terminal_progress import TerminalProgress, current_progress
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.runtime import cpu_budget, resource_history
 from booley.runtime import paths as runtime_paths
-from booley.runtime.booley_dir import reset_cache
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
+from tests.bwave.native_binary import fake_native_binary
+from tests.canned_process_support import canned_command, measured_flow
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session, split_invoker
 from tests.flows.sim.prepared_group import run_prepared_group
@@ -72,7 +79,9 @@ from tests.flows.sim.test_verilator_build_reuse_engine import (
     _edit_keeping_mtime,
     _isolate_native_cores,
 )
+from tests.fusesoc_test_support import is_fusesoc_command
 from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s
 
 
 def _handle(root: Path, *, selector: str = "sim", eda_tool: str | None = "icarus") -> TargetHandle:
@@ -89,19 +98,21 @@ def _handle(root: Path, *, selector: str = "sim", eda_tool: str | None = "icarus
     )
 
 
-def _prepared(handle: TargetHandle, *, cocotb: bool) -> PreparedSimulationBuild:
+def _prepared(
+    handle: TargetHandle, *, cocotb: bool, eda_tool: str = "icarus"
+) -> PreparedSimulationBuild:
     build_root = handle.project_root / "build" / handle.selector
     build_root.mkdir(parents=True, exist_ok=True)
     resolved = ResolvedTarget(
         name=handle.selector,
         vlnv=handle.vlnv,
         toplevel="tb_demo",
-        eda_tool="icarus",
+        eda_tool=eda_tool,
         files=(),
         parameters={},
         build_root=build_root,
         edam_path=build_root / "demo.eda.yml",
-        flow_options={"tool": "icarus", "cocotb_module": "test_demo"} if cocotb else {},
+        flow_options={"tool": eda_tool, "cocotb_module": "test_demo"} if cocotb else {},
         cocotb_module="test_demo" if cocotb else None,
     )
     return PreparedSimulationBuild(
@@ -110,16 +121,14 @@ def _prepared(handle: TargetHandle, *, cocotb: bool) -> PreparedSimulationBuild:
         resolved=resolved,
         work_root=build_root,
         build_root=build_root,
-        eda_tool="icarus",
+        eda_tool=eda_tool,
         toplevel="tb_demo",
         make_argv=("make", "-C", str(build_root)),
     )
 
 
 def _prepared_group_with_sources(
-    handle: TargetHandle,
-    *sources: Path,
-    trace_requested: bool = False,
+    handle: TargetHandle, *sources: Path, trace_requested: bool = False
 ) -> PreparedOrdinaryGroup:
     prepared = _prepared(handle, cocotb=False)
     prepared = replace(
@@ -135,7 +144,7 @@ def _prepared_group_with_sources(
         cast(Any, SimpleNamespace(prepared=prepared, trace_requested=trace_requested)),
         MagicMock(),
         0.0,
-        TargetCompileSurface(handle.project_root, (), ()),
+        TargetCompileSurface(handle.project_root, ()),
         {},
         {},
         {},
@@ -153,12 +162,30 @@ def _inspection(*, cocotb: bool) -> SimpleNamespace:
         tool_options={},
         inputs=(),
         core_closure=lambda _handles: (),
-        compile_inputs=lambda handle: TargetCompileSurface(handle.project_root, (), ()),
+        compile_inputs=lambda handle: TargetCompileSurface(handle.project_root, ()),
         rtl_files=(),
         tb_files=(),
     )
     inspection.inspect = lambda _handle: inspection
     return inspection
+
+
+def _write_vvp(fake_bin: Path, needs: str) -> None:
+    """A ``vvp`` that passes only when its run directory holds the file *needs*."""
+    message = f"$readmemh: Unable to open {needs} for reading."
+    if os.name == "nt":
+        script = (
+            f"@echo off\nif not exist {needs} (\n  echo {message}\n  exit /b 1\n)\n"
+            "echo [SIM_RESULT] PASSED\n"
+        )
+    else:
+        script = (
+            f"#!/bin/sh\nif [ ! -f {needs} ]; then\n  echo '{message}'\n  exit 1\nfi\n"
+            "echo '[SIM_RESULT] PASSED'\n"
+        )
+    vvp = fake_bin / ("vvp.bat" if os.name == "nt" else "vvp")
+    vvp.write_text(script, encoding="utf-8")
+    vvp.chmod(0o755)
 
 
 def _runtime_input_vvp(root: Path, build_root: Path) -> Path:
@@ -167,37 +194,17 @@ def _runtime_input_vvp(root: Path, build_root: Path) -> Path:
     (build_root / "dhry.hex").write_text("00000013\n", encoding="utf-8")
     fake_bin = root / "bin"
     fake_bin.mkdir()
-    vvp = fake_bin / ("vvp.bat" if os.name == "nt" else "vvp")
-    if os.name == "nt":
-        script = (
-            "@echo off\n"
-            "if not exist dhry.hex (\n"
-            "  echo $readmemh: Unable to open dhry.hex for reading.\n"
-            "  exit /b 1\n"
-            ")\n"
-            "echo [SIM_RESULT] PASSED\n"
-        )
-    else:
-        script = (
-            "#!/bin/sh\n"
-            "if [ ! -f dhry.hex ]; then\n"
-            "  echo '$readmemh: Unable to open dhry.hex for reading.'\n"
-            "  exit 1\n"
-            "fi\n"
-            "echo '[SIM_RESULT] PASSED'\n"
-        )
-    vvp.write_text(script, encoding="utf-8")
-    vvp.chmod(0o755)
+    _write_vvp(fake_bin, "dhry.hex")
     return fake_bin
 
 
 def _write_runtime_input_project(
-    root: Path,
-    *,
-    tool_declaration: str = "    flow: sim\n    flow_options: {tool: icarus}\n",
+    root: Path, *, tool_declaration: str = "    flow: sim\n    flow_options: {tool: icarus}\n"
 ) -> Path:
     state = root / ".booley"
     state.mkdir(parents=True)
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
     (state / "booley.toml").write_text("", encoding="utf-8")
     (root / "tb.sv").write_text("module tb; endmodule\n", encoding="utf-8")
     firmware = root / "data" / "firmware.hex"
@@ -250,34 +257,17 @@ def _write_fake_icarus_tools(root: Path) -> Path:
         )
     iverilog.write_text(iverilog_script, encoding="utf-8")
     iverilog.chmod(0o755)
-    vvp = fake_bin / f"vvp{suffix}"
-    if os.name == "nt":
-        vvp_script = (
-            "@echo off\n"
-            "if not exist firmware.hex (\n"
-            "  echo $readmemh: Unable to open firmware.hex for reading.\n"
-            "  exit /b 1\n"
-            ")\n"
-            "echo [SIM_RESULT] PASSED\n"
-        )
-    else:
-        vvp_script = (
-            "#!/bin/sh\n"
-            "if [ ! -f firmware.hex ]; then\n"
-            "  echo '$readmemh: Unable to open firmware.hex for reading.'\n"
-            "  exit 1\n"
-            "fi\n"
-            "echo '[SIM_RESULT] PASSED'\n"
-        )
-    vvp.write_text(vvp_script, encoding="utf-8")
-    vvp.chmod(0o755)
+    _write_vvp(fake_bin, "firmware.hex")
     return fake_bin
 
 
 def _write_stale_compiler_fixture(root: Path) -> tuple[Path, Path]:
     """A compiler that deliberately leaves an existing image stale."""
+    from tests.booley_checkouts_support import init_repo
+
     project = root / "project"
     project.mkdir()
+    init_repo(project)
     (project / ".booley").mkdir()
     source = project / "tb.sv"
     source.write_text("module tb; // OLD\nendmodule\n", encoding="utf-8")
@@ -340,22 +330,34 @@ def _write_stale_compiler_fixture(root: Path) -> tuple[Path, Path]:
     return project, source
 
 
-def _subprocess_invoker(root: Path) -> Callable[..., SubprocessResult]:
+def _subprocess_invoker(root: Path, *, observed: bool = False) -> Callable[..., SubprocessResult]:
+    """Run commands for real; with *observed*, relay them as the Flow boundary does."""
     source_root = Path(__file__).resolve().parents[3] / "src"
     python_path = os.pathsep.join(
         part for part in (str(source_root), os.environ.get("PYTHONPATH", "")) if part
     )
 
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+    def invoke(command: list[str], *, timeout: int, cwd: Path | None = None) -> SubprocessResult:
         started = time.monotonic()
+        options: dict[str, Any] = {
+            "cwd": cwd or root,
+            "env": {**os.environ, "PYTHONPATH": python_path},
+        }
+        sink = current_progress()
+        if observed and sink is not None:
+            sink.begin_command()
+            with subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **options
+            ) as process:
+                stdout, stderr, _ = communicate_observed(process, sink, timeout=timeout)
+            return SubprocessResult(
+                returncode=process.returncode,
+                stdout=stdout,
+                stderr=stderr,
+                duration_s=time.monotonic() - started,
+            )
         result = subprocess.run(
-            command,
-            cwd=root,
-            env={**os.environ, "PYTHONPATH": python_path},
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
+            command, capture_output=True, text=True, timeout=timeout, check=False, **options
         )
         return SubprocessResult(
             returncode=result.returncode,
@@ -370,7 +372,7 @@ def _subprocess_invoker(root: Path) -> Callable[..., SubprocessResult]:
 def _compile_surface_patch(handle: TargetHandle) -> AbstractContextManager[object]:
     return patch(
         "booley.flows.sim.execution.engine.resolve_target_compile_surface",
-        return_value=TargetCompileSurface(handle.project_root, (), ()),
+        return_value=TargetCompileSurface(handle.project_root, ()),
     )
 
 
@@ -385,10 +387,11 @@ def _run_execution(
     trace_mode: TraceMode | None = None,
     canned_at: str = "launch",
 ) -> SimulationTargetOutcome:
-    """Run one group on the prepared path, as a campaign does."""
+    """Run one group on the prepared path, as a record does."""
+    from booley.flows.sim.trace_patch import TracePatch
+
     execution = SimulationExecution(
-        invoke=split_invoker(invoke, canned_at=canned_at),
-        options=options or SimulationOptions(),
+        invoke=split_invoker(invoke, canned_at=canned_at), options=options or SimulationOptions()
     )
     with ExitStack() as stack:
         stack.enter_context(canned_build_session())
@@ -399,16 +402,17 @@ def _run_execution(
             )
         )
         stack.enter_context(_compile_surface_patch(handle))
-        if trace_mode is None:
+        stack.enter_context(
+            patch(
+                "booley.flows.sim.execution.engine.prepare_simulation_build", return_value=prepared
+            )
+        )
+        if trace_mode is not None:
             stack.enter_context(
                 patch(
-                    "booley.flows.sim.execution.engine.prepare_simulation_build",
-                    return_value=prepared,
+                    "booley.flows.sim.execution.engine.trace_patch.trace_option_patch",
+                    return_value=TracePatch(None, trace_mode),
                 )
-            )
-        else:
-            stack.enter_context(
-                patch.object(execution, "_prepare_build", return_value=(prepared, trace_mode))
             )
         stack.enter_context(
             patch("booley.flows.sim.execution.engine.new_attempt_token", return_value="abc123")
@@ -436,27 +440,16 @@ def _write_transport(
     adapter: str = "icarus",
 ) -> None:
     identity = AdapterTransportIdentity(
-        adapter,
-        "abc123",
-        handle.identity,
-        names,
-        _evidence_path(handle),
+        adapter, "abc123", handle.identity, names, _evidence_path(handle)
     )
     write_adapter_result(identity, result)
 
 
 def _write_partial_timeout_transport(
-    handle,
-    prepared,
-    *,
-    modified_ns: int | None = None,
+    handle, prepared, *, modified_ns: int | None = None, partial: bool = True, trace: bool = False
 ) -> None:
     identity = AdapterTransportIdentity(
-        "cocotb",
-        "abc123",
-        handle.identity,
-        ("done", "active", "later"),
-        _evidence_path(handle),
+        "cocotb", "abc123", handle.identity, ("done", "active", "later"), _evidence_path(handle)
     )
     result = AdapterResult(
         False,
@@ -484,11 +477,18 @@ def _write_partial_timeout_transport(
                 failure_kind="timeout",
             ),
         ),
+        trace=AdapterTraceResult("incident", detail="conversion pending") if trace else None,
     )
-    partial_identity = partial_result_identity(identity)
-    write_adapter_result(partial_identity, result)
+    written = partial_result_identity(identity) if partial else identity
+    write_adapter_result(written, result)
     if modified_ns is not None:
-        os.utime(partial_identity.result_path, ns=(modified_ns, modified_ns))
+        os.utime(written.result_path, ns=(modified_ns, modified_ns))
+
+
+def _passing_result() -> AdapterResult:
+    return AdapterResult(
+        True, False, 0, ("smoke",), test_results=(AdapterTestResult("smoke", "pass"),)
+    )
 
 
 def _passing_trace_invoker(
@@ -499,6 +499,7 @@ def _passing_trace_invoker(
     fresh: bool,
     modified_ns: int | None = None,
     transport_modified_ns: int | None = None,
+    report_trace: bool = True,
 ):
     def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
         del timeout
@@ -516,15 +517,15 @@ def _passing_trace_invoker(
                 0,
                 ("smoke",),
                 test_results=(AdapterTestResult("smoke", "pass"),),
-                trace=AdapterTraceResult("ok", path=str(trace)),
+                trace=AdapterTraceResult("ok", path=str(trace)) if report_trace else None,
             ),
+            adapter="cocotb" if prepared.resolved.cocotb_module else prepared.eda_tool,
         )
         if transport_modified_ns is not None:
             result_path = _evidence_path(handle)
             os.utime(result_path, ns=(transport_modified_ns, transport_modified_ns))
         return SubprocessResult(
-            returncode=0,
-            stdout=f"BOOLEY_BUILD_STAGE token=abc123 rc=0\nTRACE_OK: {trace}\n",
+            returncode=0, stdout=f"BOOLEY_BUILD_STAGE token=abc123 rc=0\nTRACE_OK: {trace}\n"
         )
 
     return invoke
@@ -537,7 +538,6 @@ def _assert_authoritative_cocotb_outcome(outcome: SimulationTargetOutcome) -> No
         ("count", "fail"),
     ]
     assert outcome.tests[1].cycles == 17
-    assert outcome.tests[1].workload_snapshot is not None
     assert outcome.builds[0].passed is True
     assert sum(a.kind == "live_run_log" for a in outcome.artifacts) == 1
     assert outcome.tests[0].run_log_path == outcome.tests[1].run_log_path
@@ -547,7 +547,7 @@ def test_authenticated_cocotb_result_is_the_per_test_authority(tmp_path: Path) -
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=True)
 
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+    def invoke(command: list[str], *, timeout: int, **kwargs: Any) -> SubprocessResult:
         assert command[:2] == ["sh", "-c"]
         assert timeout == 5
         _write_transport(
@@ -589,7 +589,7 @@ def test_authenticated_cocotb_result_is_the_per_test_authority(tmp_path: Path) -
     _assert_authoritative_cocotb_outcome(outcome)
 
 
-def test_default_cocotb_selection_snapshots_discovered_test_names(tmp_path: Path) -> None:
+def test_default_cocotb_selection_runs_discovered_test_names(tmp_path: Path) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=True)
 
@@ -608,10 +608,7 @@ def test_default_cocotb_selection_snapshots_discovered_test_names(tmp_path: Path
             ),
             adapter="cocotb",
         )
-        return SubprocessResult(
-            returncode=0,
-            stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n",
-        )
+        return SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
 
     with patch(
         "booley.flows.sim.execution.engine.TraceArtifactPolicy.capture"
@@ -620,70 +617,40 @@ def test_default_cocotb_selection_snapshots_discovered_test_names(tmp_path: Path
 
     capture_trace_policy.assert_not_called()
     assert [test.name for test in outcome.tests] == ["discovered"]
-    snapshot = outcome.tests[0].workload_snapshot
-    assert snapshot is not None and snapshot["test"] == "discovered"
 
 
+_TIMEOUT_ROWS = [("done", "pass", False), ("active", "timeout", True), ("later", "timeout", True)]
+
+
+@pytest.mark.parametrize(
+    ("partial", "trace", "expected"),
+    [
+        pytest.param(False, False, _TIMEOUT_ROWS, id="terminal-after-deadline"),
+        pytest.param(True, True, _TIMEOUT_ROWS, id="pending-trace-partial-then-exit"),
+        pytest.param(True, False, [], id="progress-partial-then-exit"),
+    ],
+)
 def test_timeout_transport_preserves_completed_active_and_not_run_tests(
-    tmp_path: Path,
+    tmp_path: Path, partial: bool, trace: bool, expected: list[tuple[str, str, bool]]
 ) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=True)
-    token = "abc123"
 
     def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
         del timeout
-        identity = AdapterTransportIdentity(
-            "cocotb",
-            token,
-            handle.identity,
-            ("done", "active", "later"),
-            _evidence_path(handle),
-        )
-        write_adapter_result(
-            identity,
-            AdapterResult(
-                passed=False,
-                inconclusive=False,
-                sva_errors=0,
-                tests=identity.selected_tests,
-                simulator_returncode=-9,
-                termination="timeout",
-                failure_kind="timeout",
-                detail="cocotb simulation timed out",
-                test_results=(
-                    AdapterTestResult("done", "pass", elapsed_s=0.1),
-                    AdapterTestResult(
-                        "active",
-                        "timeout",
-                        detail="timed out while running",
-                        termination="timeout",
-                        failure_kind="timeout",
-                    ),
-                    AdapterTestResult(
-                        "later",
-                        "timeout",
-                        detail="did not run before timeout",
-                        termination="timeout",
-                        failure_kind="timeout",
-                    ),
-                ),
-            ),
-        )
+        _write_partial_timeout_transport(handle, prepared, partial=partial, trace=trace)
         return SubprocessResult(
-            returncode=-9,
-            stdout=f"BOOLEY_BUILD_STAGE token={token} rc=0\n",
-            timed_out=True,
+            returncode=1 if partial else -9,
+            stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n",
+            timed_out=not partial,
             duration_s=10.0,
         )
 
     outcome = _run_execution(handle, prepared, invoke, ("done", "active", "later"), cocotb=True)
 
-    assert [(test.name, test.verdict, test.timed_out) for test in outcome.tests] == [
-        ("done", "pass", False),
-        ("active", "timeout", True),
-        ("later", "timeout", True),
-    ]
+    assert [(test.name, test.verdict, test.timed_out) for test in outcome.tests] == expected
+    failure = outcome.infrastructure_failure
+    assert (failure.kind if failure else None) == (None if expected else "adapter_protocol")
 
 
 def test_timeout_without_transport_recovers_cocotb_progress(tmp_path: Path) -> None:
@@ -718,8 +685,11 @@ def _check_post_simulation_partial(
     returncode: int,
     sim_passed: bool,
     names: tuple[str, ...] = ("smoke",),
+    *,
+    termination: RunTermination | None = None,
 ) -> None:
-    """An adapter dying mid-conversion leaves the simulation verdict, never a timeout.
+    """An adapter dying mid-conversion leaves the simulation verdict, or the timeout
+    fixed before conversion; a wrapper-deadline verdict never appears.
 
     ``names=()`` is the unnamed invocation (a Target with no registered Tests).
     """
@@ -738,6 +708,7 @@ def _check_post_simulation_partial(
             0 if sim_passed else 1,
             trace_required=True,
             trace=AdapterTraceResult("incident", detail="trace conversion had not finished"),
+            termination=termination,
         )
         os.utime(partial.result_path, ns=(1, 1))
         return SubprocessResult(
@@ -748,6 +719,11 @@ def _check_post_simulation_partial(
 
     outcome = _run_execution(handle, prepared, invoke, names or None, cocotb=False)
 
+    if termination is not None:
+        rows = [(test.verdict, test.termination) for test in outcome.tests]
+        assert rows == [("timeout", "timeout")]
+        assert outcome.infrastructure_failure is None
+        return
     assert outcome.tests[0].timed_out is False
     # Unnamed invocations have no per-test rows: the adapter-level verdict (a
     # missing trace makes it inconclusive) applies, as on a run that was not killed.
@@ -762,6 +738,8 @@ def test_post_simulation_partial_survives_adapter_kill(tmp_path: Path) -> None:
             case = tmp_path / f"rc{returncode}-{sim_passed}"
             case.mkdir()
             _check_post_simulation_partial(case, False, returncode, sim_passed)
+    deadline = RunTermination("timeout", "simulation exceeded its deadline", "timeout")
+    _check_post_simulation_partial(tmp_path, False, 1, False, termination=deadline)
 
 
 def test_post_simulation_partial_survives_kill_of_unnamed_invocation(tmp_path: Path) -> None:
@@ -807,8 +785,7 @@ def test_guard_abort_reason_uses_simulator_not_adapter_returncode(
             ),
         )
         return SubprocessResult(
-            returncode=1,
-            stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\nadapter wrapper failed\n",
+            returncode=1, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\nadapter wrapper failed\n"
         )
 
     outcome = _run_execution(handle, prepared, invoke, ("smoke",), cocotb=False)
@@ -832,11 +809,7 @@ def test_run_log_write_failure_is_typed_infrastructure(tmp_path: Path) -> None:
             prepared,
             ("smoke",),
             AdapterResult(
-                True,
-                False,
-                0,
-                ("smoke",),
-                test_results=(AdapterTestResult("smoke", "pass"),),
+                True, False, 0, ("smoke",), test_results=(AdapterTestResult("smoke", "pass"),)
             ),
         )
         return SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
@@ -854,9 +827,7 @@ def test_run_log_write_failure_is_typed_infrastructure(tmp_path: Path) -> None:
     assert len(outcome.builds) == 1
 
 
-def test_adapter_exit_one_with_design_result_is_failure_not_infrastructure(
-    tmp_path: Path,
-) -> None:
+def test_adapter_exit_one_with_design_result_is_failure_not_infrastructure(tmp_path: Path) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
 
@@ -886,29 +857,53 @@ def test_adapter_exit_one_with_design_result_is_failure_not_infrastructure(
 
 
 @pytest.mark.parametrize(
-    ("process", "expected_verdict", "expected_kind"),
+    ("process", "canned_at", "expected_verdict", "expected_kind", "expected_test"),
     [
-        (
-            SubprocessResult(returncode=2, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n"),
+        pytest.param(
+            SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n"),
+            "launch",
             "error",
             "adapter_protocol",
+            None,
+            id="test_normal_completion_requires_terminal_transport",
         ),
-        (
+        pytest.param(
+            SubprocessResult(returncode=2, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n"),
+            "launch",
+            "error",
+            "adapter_protocol",
+            None,
+            id="adapter-error",
+        ),
+        pytest.param(
             SubprocessResult(
-                returncode=-9,
-                stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n",
-                timed_out=True,
+                returncode=-9, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n", timed_out=True
             ),
+            "launch",
             "fail",
             None,
+            "timeout",
+            id="test_timeout_precedes_missing_terminal_transport",
+        ),
+        pytest.param(
+            SubprocessResult(
+                returncode=1, stdout="error: syntax error\nBOOLEY_BUILD_STAGE token=abc123 rc=1\n"
+            ),
+            "build",
+            "fail",
+            None,
+            "elab_error",
+            id="test_design_rejection_does_not_require_adapter_transport",
         ),
     ],
 )
 def test_missing_transport_distinguishes_adapter_error_from_outer_timeout(
     tmp_path: Path,
     process: SubprocessResult,
+    canned_at: str,
     expected_verdict: str,
     expected_kind: str | None,
+    expected_test: str | None,
 ) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
@@ -918,6 +913,7 @@ def test_missing_transport_distinguishes_adapter_error_from_outer_timeout(
         lambda _command, timeout: process,
         ("smoke",),
         cocotb=False,
+        canned_at=canned_at,
     )
 
     assert outcome.verdict == expected_verdict
@@ -926,8 +922,73 @@ def test_missing_transport_distinguishes_adapter_error_from_outer_timeout(
         assert outcome.infrastructure_failure.kind == expected_kind
     else:
         assert outcome.infrastructure_failure is None
+    if expected_test is not None:
+        assert outcome.tests[0].verdict == expected_test
+    if expected_verdict == "fail" and expected_test == "timeout":
         assert outcome.tests[0].timed_out is True
         assert outcome.tests[0].termination == "completed"
+
+
+def test_adapter_pass_cannot_override_nonzero_process_exit(tmp_path: Path) -> None:
+    handle = _handle(tmp_path)
+    prepared = _prepared(handle, cocotb=False)
+
+    def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        _write_transport(handle, prepared, ("smoke",), _passing_result())
+        return SubprocessResult(returncode=1, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
+
+    with pytest.raises(ArtifactValidationError, match="contradicts"):
+        _run_execution(handle, prepared, invoke, ("smoke",), cocotb=False)
+
+
+@pytest.mark.parametrize("launch_rc", [1, 137])
+def test_nonzero_launch_cannot_hide_adapter_authentication_error(tmp_path, launch_rc) -> None:
+    handle = _handle(tmp_path)
+    prepared = _prepared(handle, cocotb=False)
+
+    def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        foreign = AdapterTransportIdentity(
+            "icarus", "abc123", "foreign#sim", ("smoke",), _evidence_path(handle)
+        )
+        write_adapter_result(foreign, _passing_result())
+        return SubprocessResult(
+            returncode=launch_rc, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n"
+        )
+
+    with pytest.raises(ArtifactValidationError, match="Target"):
+        _run_execution(handle, prepared, invoke, ("smoke",), cocotb=False)
+
+
+@pytest.mark.parametrize("passed", [True, False])
+def test_cleanup_failure_keeps_authenticated_design_verdict(tmp_path, passed) -> None:
+    handle = _handle(tmp_path)
+    prepared = _prepared(handle, cocotb=False)
+    result = AdapterResult(
+        passed,
+        False,
+        0,
+        ("smoke",),
+        test_results=(AdapterTestResult("smoke", "pass" if passed else "fail"),),
+    )
+    unlink = Path.unlink
+
+    def denied_partial(path, *args, **kwargs):
+        if path.name.endswith(".partial"):
+            raise OSError("partial cleanup denied")
+        return unlink(path, *args, **kwargs)
+
+    def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        _write_transport(handle, prepared, ("smoke",), result)
+        return SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
+
+    with patch.object(Path, "unlink", denied_partial):
+        outcome = _run_execution(handle, prepared, invoke, ("smoke",), cocotb=False)
+    assert outcome.tests[0].verdict == ("pass" if passed else "fail")
+    assert outcome.infrastructure_failure is None
+    assert any("artifact_persistence:" in item for item in outcome.diagnostics)
 
 
 def test_unchanged_timeout_partial_result_is_stale(tmp_path: Path) -> None:
@@ -940,9 +1001,7 @@ def test_unchanged_timeout_partial_result_is_stale(tmp_path: Path) -> None:
             handle,
             prepared,
             lambda _command, timeout: SubprocessResult(
-                returncode=-9,
-                stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n",
-                timed_out=True,
+                returncode=-9, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n", timed_out=True
             ),
             ("done", "active", "later"),
             cocotb=True,
@@ -990,139 +1049,6 @@ def test_prepared_source_entries_reject_absolute_source_outside_project(tmp_path
         group.prepared_source_entries()
 
 
-def test_prepared_source_entries_accept_exact_packaged_trace_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    packaged = tmp_path / "package" / "refs" / "booley_vcd_dump.sv"
-    packaged.parent.mkdir(parents=True)
-    packaged.write_bytes(b"module booley_vcd_dump; endmodule\n")
-    monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.trace_overlay.packaged_vcd_dump_source",
-        MagicMock(return_value=packaged.resolve()),
-    )
-    group = _prepared_group_with_sources(_handle(project), packaged, trace_requested=True)
-
-    assert group.prepared_source_entries() == (
-        {
-            "path": "booley-package/refs/booley_vcd_dump.sv",
-            "bytes": len(packaged.read_bytes()),
-            "sha256": "sha256:ff3f002ecdd71580a204971585b494799950bb71d14dda0439f37e41972c1119",
-            "kind": "generated_input",
-        },
-    )
-
-
-def test_prepared_source_entries_do_not_require_package_for_project_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    source = project / "sim" / "booley_vcd_dump.sv"
-    source.parent.mkdir()
-    source.write_bytes(b"module booley_vcd_dump; endmodule\n")
-    monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.trace_overlay.packaged_vcd_dump_source",
-        MagicMock(
-            side_effect=fusesoc_registry.FuseSocError(
-                "packaged trace dump module is not a regular file"
-            )
-        ),
-    )
-    group = _prepared_group_with_sources(_handle(project), source, trace_requested=True)
-
-    assert group.prepared_source_entries()[0]["path"] == "sim/booley_vcd_dump.sv"
-
-
-def test_prepared_source_entries_fail_closed_when_packaged_authority_is_invalid(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    missing = tmp_path / "package" / "refs" / "booley_vcd_dump.sv"
-    monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.trace_overlay.packaged_vcd_dump_source",
-        MagicMock(
-            side_effect=fusesoc_registry.FuseSocError(
-                f"packaged trace dump module is not a regular file: {missing}"
-            )
-        ),
-    )
-    group = _prepared_group_with_sources(_handle(project), missing, trace_requested=True)
-
-    with pytest.raises(
-        SimulationBuildSlotError,
-        match="packaged trace dump module is not a regular file",
-    ):
-        group.prepared_source_entries()
-
-
-def test_prepared_source_entries_reject_packaged_sibling_and_external_symlink(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    package = tmp_path / "package" / "refs"
-    package.mkdir(parents=True)
-    packaged = package / "booley_vcd_dump.sv"
-    packaged.write_bytes(b"trusted")
-    sibling = package / "other.sv"
-    sibling.write_bytes(b"untrusted")
-    external = tmp_path / "external.sv"
-    external.write_bytes(b"external")
-    alias = tmp_path / "external-alias.sv"
-    alias.symlink_to(external)
-    monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.trace_overlay.packaged_vcd_dump_source",
-        MagicMock(return_value=packaged.resolve()),
-    )
-
-    for source in (sibling, alias):
-        group = _prepared_group_with_sources(_handle(project), source, trace_requested=True)
-        with pytest.raises(SimulationBuildSlotError, match="unsafe prepared Simulation source"):
-            group.prepared_source_entries()
-
-
-def test_prepared_source_entries_treat_packaged_alias_as_same_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    packaged = tmp_path / "package" / "refs" / "booley_vcd_dump.sv"
-    packaged.parent.mkdir(parents=True)
-    packaged.write_bytes(b"trusted")
-    alias = tmp_path / "dump-alias.sv"
-    alias.symlink_to(packaged)
-    monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.trace_overlay.packaged_vcd_dump_source",
-        MagicMock(return_value=packaged.resolve()),
-    )
-
-    group = _prepared_group_with_sources(_handle(project), alias, trace_requested=True)
-    assert group.prepared_source_entries()[0]["path"] == ("booley-package/refs/booley_vcd_dump.sv")
-
-
-def test_prepared_source_entries_reject_duplicate_mapped_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    packaged = tmp_path / "package" / "refs" / "booley_vcd_dump.sv"
-    packaged.parent.mkdir(parents=True)
-    packaged.write_bytes(b"trusted")
-    alias = tmp_path / "dump-alias.sv"
-    alias.symlink_to(packaged)
-    monkeypatch.setattr(
-        "booley.flows.sim.execution.engine.trace_overlay.packaged_vcd_dump_source",
-        MagicMock(return_value=packaged.resolve()),
-    )
-    group = _prepared_group_with_sources(_handle(project), packaged, alias, trace_requested=True)
-
-    with pytest.raises(SimulationBuildSlotError, match="duplicate prepared Simulation source"):
-        group.prepared_source_entries()
-
-
 def test_declared_staged_runtime_input_is_available_at_run_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1131,10 +1057,7 @@ def test_declared_staged_runtime_input_is_available_at_run_cwd(
     prepared = replace(
         prepared,
         make_argv=("true",),
-        resolved=replace(
-            prepared.resolved,
-            files=(ResolvedFile("dhry.hex", "user"),),
-        ),
+        resolved=replace(prepared.resolved, files=(ResolvedFile("dhry.hex", "user"),)),
     )
     fake_bin = _runtime_input_vvp(tmp_path, prepared.build_root)
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
@@ -1148,57 +1071,55 @@ def test_declared_staged_runtime_input_is_available_at_run_cwd(
         # Hosted Windows runners can spend more than five seconds starting the
         # real shell and Python adapter under load. This test exercises staged
         # input visibility, not timeout classification.
-        options=SimulationOptions(timeout_ms=30_000),
+        options=SimulationOptions(timeout_ms=hang_guard_s() * 1000),
     )
 
     assert outcome.passed is True
     assert not (handle.project_root / "dhry.hex").exists()
 
 
-def _run_real_icarus(project: Path, handle: TargetHandle) -> SimulationTargetOutcome:
+@contextmanager
+def _real_fusesoc() -> Iterator[None]:
+    """Resolve targets through the real FuseSoC command, not the PATH shim."""
     real_resolve = fusesoc_registry.resolve_target_handle
     fusesoc_cmd = (
         list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
         if shutil.which("fusesoc")
         else [sys.executable, "-c", "from fusesoc.main import main; main()"]
     )
-    execution = SimulationExecution(
-        invoke=_subprocess_invoker(project),
-        # Real FuseSoC setup and Icarus startup are substantially slower on
-        # Windows runners than the lightweight adapter tests around this one.
-        options=SimulationOptions(timeout_ms=30_000),
-    )
     with patch.object(
         fusesoc_registry,
         "resolve_target_handle",
+        # A build with an option patch needs Booley's launcher, which applies it.
         side_effect=lambda *args, **kwargs: real_resolve(
             *args,
-            **{**kwargs, "fusesoc_cmd": fusesoc_cmd},
+            **(
+                {**kwargs, "fusesoc_cmd": fusesoc_cmd}
+                if not kwargs.get("option_patch")
+                else kwargs
+            ),
         ),
     ):
-        return run_prepared_group(execution, handle, ("dhry",))
+        yield
 
 
-def _run_real_icarus_twice(
-    project: Path, handle: TargetHandle
+def _run_real_icarus(
+    project: Path,
+    handle: TargetHandle,
+    runs: int = 1,
+    on_compiled: Callable[[Path], None] | None = None,
 ) -> tuple[SimulationTargetOutcome, ...]:
-    real_resolve = fusesoc_registry.resolve_target_handle
-    fusesoc_cmd = (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
+    # Real FuseSoC setup and Icarus startup are substantially slower on
+    # Windows runners than the lightweight adapter tests around this one.
     execution = SimulationExecution(
-        invoke=_subprocess_invoker(project), options=SimulationOptions(timeout_ms=30_000)
+        invoke=_subprocess_invoker(project),
+        options=SimulationOptions(timeout_ms=hang_guard_s() * 1000),
     )
-    with patch.object(
-        fusesoc_registry,
-        "resolve_target_handle",
-        side_effect=lambda *args, **kwargs: real_resolve(
-            *args, **{**kwargs, "fusesoc_cmd": fusesoc_cmd}
-        ),
-    ):
-        return tuple(run_prepared_group(execution, handle, ("dhry",)) for _ in range(2))
+    with _real_fusesoc():
+        return tuple(
+            run_prepared_group(execution, handle, ("dhry",), on_compiled=on_compiled)
+            for _ in range(runs)
+        )
 
 
 def _doctor_view_paths(state: Path) -> tuple[Path, ...]:
@@ -1252,17 +1173,20 @@ def test_copyto_runtime_input_resolves_through_real_fusesoc_flow(
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
 
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    outcome = _run_real_icarus(project, handle)
+    user_files: list[tuple[str, str]] = []
 
-    edam = next((state / ".runtime").rglob("*.eda.yml"))
-    resolved = fusesoc_registry.parse_edam(
-        edam,
-        target="sim",
-        vlnv=handle.vlnv,
-    )
-    assert [
-        (item.name, item.file_type) for item in resolved.files if item.file_type == "user"
-    ] == [("firmware.hex", "user")]
+    def read_edam(build_root: Path) -> None:
+        # The generation is deleted when its lease ends, so read it while leased.
+        resolved = fusesoc_registry.parse_edam(
+            next(build_root.rglob("*.eda.yml")), target="sim", vlnv=handle.vlnv
+        )
+        user_files.extend(
+            (item.name, item.file_type) for item in resolved.files if item.file_type == "user"
+        )
+
+    (outcome,) = _run_real_icarus(project, handle, on_compiled=read_edam)
+
+    assert user_files == [("firmware.hex", "user")]
     assert outcome.passed is True
     assert not (project / "firmware.hex").exists()
 
@@ -1276,9 +1200,7 @@ def test_copyto_runtime_input_resolves_through_real_fusesoc_flow(
     ids=("modern-flow-api", "legacy-tool-api"),
 )
 def test_real_icarus_declarations_build_authorize_and_launch_as_icarus(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    tool_declaration: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_declaration: str
 ) -> None:
     pytest.importorskip("fusesoc")
     pytest.importorskip("edalize")
@@ -1289,16 +1211,29 @@ def test_real_icarus_declarations_build_authorize_and_launch_as_icarus(
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
 
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    outcome = _run_real_icarus(project, handle)
+    seen: list[tuple[str, int, bool, bool]] = []
 
-    build_root = next((state / ".runtime").rglob("*.eda.yml")).parent
-    makefile = (build_root / "Makefile").read_text(encoding="utf-8")
-    scripts = tuple(build_root.glob("*.scr"))
+    def read_build(build_root: Path) -> None:
+        # The generation is deleted when its lease ends, so read it while leased.
+        build_root = next(build_root.rglob("*.eda.yml")).parent
+        scripts = tuple(build_root.glob("*.scr"))
+        seen.append(
+            (
+                (build_root / "Makefile").read_text(encoding="utf-8"),
+                len(scripts),
+                scripts[0].with_suffix("").is_file(),
+                (build_root / "Vtb").exists(),
+            )
+        )
+
+    (outcome,) = _run_real_icarus(project, handle, on_compiled=read_build)
+
+    ((makefile, script_count, script_is_file, has_verilator_image),) = seen
     assert "iverilog" in makefile
     assert "vvp" in makefile
-    assert len(scripts) == 1
-    assert scripts[0].with_suffix("").is_file()
-    assert not (build_root / "Vtb").exists()
+    assert script_count == 1
+    assert script_is_file
+    assert not has_verilator_image
     assert outcome.eda_tool == "icarus"
     assert outcome.passed is True
 
@@ -1307,16 +1242,12 @@ def test_preparation_rejects_declared_and_configured_simulator_disagreement(
     tmp_path: Path,
 ) -> None:
     handle = _handle(tmp_path, selector="sim_disagree", eda_tool="icarus")
-    resolved = replace(
-        _prepared(handle, cocotb=False).resolved,
-        configured_eda_tool="verilator",
-    )
+    resolved = replace(_prepared(handle, cocotb=False).resolved, configured_eda_tool="verilator")
 
     with (
         patch.object(fusesoc_registry, "resolve_target_handle", return_value=resolved),
         patch(
-            "booley.flows.sim.build.TargetCatalog.build",
-            return_value=_inspection(cocotb=False),
+            "booley.flows.sim.build.TargetCatalog.build", return_value=_inspection(cocotb=False)
         ),
         pytest.raises(SimulationBuildPreparationError) as exc,
     ):
@@ -1339,19 +1270,7 @@ def test_real_legacy_verilator_target_prepares_as_verilator(tmp_path: Path) -> N
         tool_declaration=("    default_tool: verilator\n    tools:\n      verilator: {}\n"),
     )
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    real_resolve = fusesoc_registry.resolve_target_handle
-    fusesoc_cmd = (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
-    with patch.object(
-        fusesoc_registry,
-        "resolve_target_handle",
-        side_effect=lambda *args, **kwargs: real_resolve(
-            *args, **{**kwargs, "fusesoc_cmd": fusesoc_cmd}
-        ),
-    ):
+    with _real_fusesoc():
         prepared = prepare_simulation_build(handle)
 
     assert prepared.resolved.eda_tool is None
@@ -1369,47 +1288,22 @@ def test_real_legacy_verilator_target_prepares_as_verilator(tmp_path: Path) -> N
     ids=("modern-flow-api", "legacy-tool-api"),
 )
 def test_default_verilator_make_recipe_is_resource_bounded(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    tool_declaration: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_declaration: str
 ) -> None:
     """The nested Verilator C++ compilation receives Booley's job budget."""
     importlib.import_module("fusesoc")
     importlib.import_module("edalize")
     project = tmp_path / "project"
     _write_runtime_input_project(project, tool_declaration=tool_declaration)
-    monkeypatch.setattr(build_parallelism, "_affinity_cpu_count", lambda: 8)
-    monkeypatch.setattr(build_parallelism, "_read_text", lambda _path: None)
-    monkeypatch.setattr(
-        build_parallelism,
-        "load_job_budget_config",
-        lambda _project_root=None: {"jobs": {"max_heavy": 2, "heavy_memory": "8g"}},
-    )
+    # The Job's share of the cores, fixed at its admission.
+    monkeypatch.setenv(JOB_THREADS_ENV, "4")
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    real_resolve = fusesoc_registry.resolve_target_handle
-    fusesoc_cmd = (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
 
-    with patch.object(
-        fusesoc_registry,
-        "resolve_target_handle",
-        side_effect=lambda *args, **kwargs: real_resolve(
-            *args, **{**kwargs, "fusesoc_cmd": fusesoc_cmd}
-        ),
-    ):
+    with _real_fusesoc():
         prepared = prepare_simulation_build(handle)
 
     makefile = (prepared.build_root / "Makefile").read_text(encoding="utf-8")
-    with patch.object(
-        fusesoc_registry,
-        "resolve_target_handle",
-        side_effect=lambda *args, **kwargs: real_resolve(
-            *args, **{**kwargs, "fusesoc_cmd": fusesoc_cmd}
-        ),
-    ):
+    with _real_fusesoc():
         repeated = prepare_simulation_build(handle)
     assert (repeated.build_root / "Makefile").read_text(encoding="utf-8") == makefile
     if "$(MAKE_OPTIONS)" in makefile:
@@ -1421,17 +1315,17 @@ def test_default_verilator_make_recipe_is_resource_bounded(
 
 
 def test_cgroup_probe_failure_is_a_typed_setup_error(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     project = tmp_path / "project"
     _write_runtime_input_project(
-        project,
-        tool_declaration="    flow: sim\n    flow_options: {tool: verilator}\n",
+        project, tool_declaration="    flow: sim\n    flow_options: {tool: verilator}\n"
     )
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
+    # Private seam: the cgroup quota is host state read through `cpu_budget._read_text`;
+    # no public input makes that read fail.
     monkeypatch.setattr(
-        build_parallelism,
+        cpu_budget,
         "_read_text",
         lambda _path: (_ for _ in ()).throw(PermissionError("cgroup denied")),
     )
@@ -1443,10 +1337,7 @@ def test_cgroup_probe_failure_is_a_typed_setup_error(
 @pytest.mark.parametrize("api", ("modern", "legacy"))
 @pytest.mark.parametrize("authored_jobs", (False, True), ids=("non-jobs", "jobs"))
 def test_real_verilator_setup_merges_authored_make_options_once(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    api: str,
-    authored_jobs: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, api: str, authored_jobs: bool
 ) -> None:
     pytest.importorskip("fusesoc")
     pytest.importorskip("edalize")
@@ -1467,28 +1358,11 @@ def test_real_verilator_setup_merges_authored_make_options_once(
         )
     project = tmp_path / "project"
     _write_runtime_input_project(project, tool_declaration=declaration)
-    monkeypatch.setattr(build_parallelism, "_affinity_cpu_count", lambda: 8)
-    monkeypatch.setattr(build_parallelism, "_read_text", lambda _path: None)
-    monkeypatch.setattr(
-        build_parallelism,
-        "load_job_budget_config",
-        lambda _project_root=None: {"jobs": {"max_heavy": 2, "heavy_memory": "8g"}},
-    )
+    # The Job's share of the cores, fixed at its admission.
+    monkeypatch.setenv(JOB_THREADS_ENV, "4")
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    real_resolve = fusesoc_registry.resolve_target_handle
-    fusesoc_cmd = (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
 
-    with patch.object(
-        fusesoc_registry,
-        "resolve_target_handle",
-        side_effect=lambda *args, **kwargs: real_resolve(
-            *args, **{**kwargs, "fusesoc_cmd": fusesoc_cmd}
-        ),
-    ):
+    with _real_fusesoc():
         prepared = prepare_simulation_build(handle)
 
     makefile = (prepared.build_root / "Makefile").read_text(encoding="utf-8")
@@ -1508,20 +1382,17 @@ def test_real_verilator_setup_merges_authored_make_options_once(
 
 @pytest.mark.parametrize("configured_tool", (None, "mystery-sim"))
 def test_preparation_rejects_missing_or_unknown_configured_simulator(
-    tmp_path: Path,
-    configured_tool: str | None,
+    tmp_path: Path, configured_tool: str | None
 ) -> None:
     handle = _handle(tmp_path, selector="sim_unresolved", eda_tool="icarus")
     resolved = replace(
-        _prepared(handle, cocotb=False).resolved,
-        configured_eda_tool=configured_tool,
+        _prepared(handle, cocotb=False).resolved, configured_eda_tool=configured_tool
     )
 
     with (
         patch.object(fusesoc_registry, "resolve_target_handle", return_value=resolved),
         patch(
-            "booley.flows.sim.build.TargetCatalog.build",
-            return_value=_inspection(cocotb=False),
+            "booley.flows.sim.build.TargetCatalog.build", return_value=_inspection(cocotb=False)
         ),
         pytest.raises(SimulationBuildPreparationError, match="sim_unresolved") as exc,
     ):
@@ -1560,12 +1431,11 @@ def test_projected_core_bad_overlay_reaches_design_failure(
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
     monkeypatch.setenv("BOOLEY_DIR", str(state))
-    reset_cache()
 
     handle = TargetCatalog.build(project).select("sim", for_flow="sim")
     previous_booley_dir = os.environ.get("BOOLEY_DIR")
     try:
-        for outcome in _run_real_icarus_twice(project, handle):
+        for outcome in _run_real_icarus(project, handle, runs=2):
             assert outcome.verdict == "fail"
             assert outcome.infrastructure_failure is None
             assert any(test.verdict == "fail" for test in outcome.tests), outcome.tests
@@ -1580,252 +1450,305 @@ def test_projected_core_bad_overlay_reaches_design_failure(
             monkeypatch.delenv("BOOLEY_DIR", raising=False)
         else:
             monkeypatch.setenv("BOOLEY_DIR", previous_booley_dir)
-        reset_cache()
 
 
-def test_two_targets_never_launch_stale_image_after_equal_mtime_edit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@dataclass
+class _StaleIcarus:
+    """The stale-compiler Project with every command and Icarus launch recorded."""
+
+    project: Path
+    source: Path
+    commands: list[list[str]] = field(default_factory=lambda: [])
+    launched: list[str] = field(default_factory=lambda: [])
+
+    def select(self, name: str = "sim_a") -> TargetHandle:
+        return TargetCatalog.build(self.project).select(name, for_flow="sim")
+
+    def execution(self, **options: Any) -> SimulationExecution:
+        options.setdefault("timeout_ms", hang_guard_s() * 1000)
+        base_invoke = _subprocess_invoker(self.project)
+
+        def invoke(command: list[str], *, timeout: int, **kwargs: Any) -> SubprocessResult:
+            self.commands.append(command)
+            result = base_invoke(command, timeout=timeout, **kwargs)
+            if "booley.flows.sim.backends.icarus" in command[-1]:
+                self.launched.append(result.stdout)
+            return result
+
+        return SimulationExecution(invoke=invoke, options=SimulationOptions(**options))
+
+    def builds(self) -> int:
+        return sum("BOOLEY_BUILD_STAGE" in command[-1] for command in self.commands)
+
+
+@pytest.fixture
+def stale_icarus(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _StaleIcarus:
     pytest.importorskip("fusesoc")
     pytest.importorskip("edalize")
     project, source = _write_stale_compiler_fixture(tmp_path)
+    if not (project / ".git").exists():
+        run_bounded_child(["git", "-C", str(project), "init", "-q"], check=True)
     monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    catalog = TargetCatalog.build(project)
-    handles = tuple(catalog.select(name, for_flow="sim") for name in ("sim_a", "sim_b"))
-    observed: list[str] = []
-    base_invoke = _subprocess_invoker(project)
+    return _StaleIcarus(project, source)
 
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        result = base_invoke(command, timeout=timeout)
-        if "booley.flows.sim.backends.icarus" in command[-1]:
-            observed.append(result.stdout)
-        return result
 
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
+def test_two_targets_never_launch_stale_image_after_equal_mtime_edit(
+    stale_icarus: _StaleIcarus,
+) -> None:
+    handles = tuple(stale_icarus.select(name) for name in ("sim_a", "sim_b"))
+    execution = stale_icarus.execution()
     for handle in handles:
         assert run_prepared_group(execution, handle, ("smoke",)).passed
+    observed = stale_icarus.launched
     assert len(observed) == 2 and all("OLD" in item for item in observed)
 
-    old_stat = source.stat()
-    source.write_text("module tb; // NEW\nendmodule\n", encoding="utf-8")
-    os.utime(source, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    _edit_keeping_mtime(stale_icarus.source, "module tb; // NEW\nendmodule\n")
     observed.clear()
     for handle in handles:
         assert run_prepared_group(execution, handle, ("smoke",)).passed
     assert len(observed) == 2 and all("NEW" in item and "OLD" not in item for item in observed)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Icarus reuse closure runs in the Linux Sandbox")
-def test_matching_closed_icarus_inputs_reuse_verified_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(
-        "booley.flows.sim.build_session._icarus_tool_identity", lambda: "test-tool-closure"
-    )
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    commands: list[list[str]] = []
-    base_invoke = _subprocess_invoker(project)
-
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        commands.append(command)
-        return base_invoke(command, timeout=timeout)
-
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
+def test_identical_icarus_runs_both_build_fresh(stale_icarus: _StaleIcarus) -> None:
+    # A complete fake install (``<bin>/../lib/ivl``): a reuse key that hashes the
+    # Icarus install would hit on the second run and fail here.
+    ivl = stale_icarus.project.parent / "lib" / "ivl"
+    ivl.mkdir(parents=True)
+    (ivl / "system.vpi").write_bytes(b"module")
+    handle = stale_icarus.select()
+    execution = stale_icarus.execution()
     first = run_prepared_group(execution, handle, ("first",))
     second = run_prepared_group(execution, handle, ("second",))
     assert first.passed, first.infrastructure_failure
     assert second.passed, (second.builds, second.tests, second.infrastructure_failure)
-    assert sum("BOOLEY_BUILD_STAGE" in command[-1] for command in commands) == 1
-    assert second.builds[0].ran is False
-    assert second.builds[0].cache_decision.startswith("hit;")
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Icarus reuse closure runs in the Linux Sandbox")
-def test_isolated_icarus_identical_build_reuses_and_source_edit_rebuilds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """In an ``ignore_native_cores`` Project an identical build reuses; an edited source rebuilds."""
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, source = _write_stale_compiler_fixture(tmp_path)
-    _isolate_native_cores(project, core="multi.core")
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(
-        "booley.flows.sim.build_session._icarus_tool_identity", lambda: "test-tool-closure"
-    )
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    commands: list[list[str]] = []
-    launched: list[str] = []
-    base_invoke = _subprocess_invoker(project)
-
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        commands.append(command)
-        result = base_invoke(command, timeout=timeout)
-        if "booley.flows.sim.backends.icarus" in command[-1]:
-            launched.append(result.stdout)
-        return result
-
-    def build_stages() -> int:
-        return sum("BOOLEY_BUILD_STAGE" in command[-1] for command in commands)
-
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
-    first = run_prepared_group(execution, handle, ("first",))
-    second = run_prepared_group(execution, handle, ("second",))
-    assert first.passed, first.infrastructure_failure
-    assert second.passed, (second.builds, second.tests, second.infrastructure_failure)
-    assert first.builds[0].ran is True
-    assert second.builds[0].ran is False
-    assert second.builds[0].cache_decision.startswith("hit;")
-    assert build_stages() == 1
-
-    # The fake compiler writes the source's marker into the image, so NEW in the
-    # launched output proves the stale image never ran.
-    _edit_keeping_mtime(source, "module tb; // NEW\nendmodule\n")
-    third = run_prepared_group(execution, handle, ("third",))
-    assert third.passed, (third.builds, third.tests, third.infrastructure_failure)
-    assert third.builds[0].ran is True
-    assert third.builds[0].cache_decision.startswith("changed source, recipe, or tool;")
-    assert build_stages() == 2
-    assert "NEW" in launched[-1] and "OLD" not in launched[-1]
+    assert stale_icarus.builds() == 2
+    assert second.builds[0].ran is True
+    assert second.builds[0].cache_decision.startswith("reuse unsupported;")
 
 
 def test_changed_input_with_failed_rebuild_never_launches_prior_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stale_icarus: _StaleIcarus,
 ) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, source = _write_stale_compiler_fixture(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(
-        "booley.flows.sim.build_session._icarus_tool_identity", lambda: "test-tool-closure"
-    )
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    observed: list[str] = []
-    base_invoke = _subprocess_invoker(project)
-
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        result = base_invoke(command, timeout=timeout)
-        if "booley.flows.sim.backends.icarus" in command[-1]:
-            observed.append(result.stdout)
-        return result
-
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
+    handle = stale_icarus.select()
+    execution = stale_icarus.execution()
     assert run_prepared_group(execution, handle, ("smoke",)).passed
-    old_stat = source.stat()
-    source.write_text("module tb; // BAD\nendmodule\n", encoding="utf-8")
-    os.utime(source, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
+    _edit_keeping_mtime(stale_icarus.source, "module tb; // BAD\nendmodule\n")
     outcome = run_prepared_group(execution, handle, ("smoke",))
     assert not outcome.passed
-    assert len(observed) == 1
+    assert len(stale_icarus.launched) == 1
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Icarus reuse closure runs in the Linux Sandbox")
-@pytest.mark.parametrize("tamper", ["image", "pointer"])
-def test_corrupt_cache_forces_fresh_build(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str
+def _default_runs(handle: TargetHandle, name: str) -> tuple[Any, ...]:
+    return target_test_plan(handle, "icarus", {}).default_runs_for((name,))
+
+
+def test_private_build_releases_its_lease_and_launches_many_times(
+    stale_icarus: _StaleIcarus,
 ) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(
-        "booley.flows.sim.build_session._icarus_tool_identity", lambda: "test-tool-closure"
-    )
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    commands: list[list[str]] = []
-    base_invoke = _subprocess_invoker(project)
-
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        commands.append(command)
-        return base_invoke(command, timeout=timeout)
-
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
-    assert run_prepared_group(execution, handle, ("smoke",)).passed
+    handle = stale_icarus.select()
+    execution = stale_icarus.execution()
     slot = simulation_build_slot(handle)
-    pointer = json.loads((slot / "current.json").read_text(encoding="utf-8"))
-    if tamper == "image":
-        build_root = slot / "g" / pointer["generation"] / pointer["build_root"]
-        image = next(build_root.glob("*.scr")).with_suffix("")
-        image.write_text("[SIM_RESULT] PASSED\nSTALE\n", encoding="utf-8")
-    else:
-        pointer["build_root"] = "../outside"
-        (slot / "current.json").write_text(json.dumps(pointer), encoding="utf-8")
-    assert run_prepared_group(execution, handle, ("smoke",)).passed
-    assert sum("BOOLEY_BUILD_STAGE" in command[-1] for command in commands) == 2
+
+    def edit_staged_source(prepared: PreparedSimulationBuild) -> None:
+        with (slot / "lease.lock").open("a+") as lock, pytest.raises(LockContentionError):
+            acquire_file_lock(lock)
+        staged = next(prepared.build_root.rglob("tb.sv"))
+        staged.write_text("module tb; // NEW\nendmodule\n", encoding="utf-8")
+
+    result = execution.build(
+        handle,
+        build_root=stale_icarus.project / ".booley" / "private",
+        prepare_sources=edit_staged_source,
+    )
+    with (slot / "lease.lock").open("a+") as lock:
+        acquire_file_lock(lock)  # released before any launch
+        release_file_lock(lock)
+    assert result.handle is not None, result.build
+    launches = [
+        execution.launch(result.handle, _default_runs(handle, name)) for name in ("a", "b")
+    ]
+
+    assert all(launch.outcome.passed for launch in launches)
+    assert stale_icarus.builds() == 1
+    assert len(stale_icarus.launched) == 2
+    assert all("NEW" in item and "OLD" not in item for item in stale_icarus.launched)
+    assert "OLD" in stale_icarus.source.read_text(encoding="utf-8")
+    logs = {launch.outcome.tests[0].run_log_path for launch in launches}
+    assert len(logs) == 2 and all(Path(log).is_file() for log in logs)
+    assert not preview_generation_root(handle).parent.exists()  # no shared generation
+    two_runs = (*_default_runs(handle, "a"), *_default_runs(handle, "b"))
+    with pytest.raises(ValueError, match="one Test Run"):
+        execution.launch(result.handle, two_runs)
+    assert len(stale_icarus.launched) == 2
+    _assert_launch_runs_in_place(stale_icarus.commands[-1][-1])
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Icarus reuse closure runs in the Linux Sandbox")
-@pytest.mark.parametrize("record", ["pointer", "manifest"])
-def test_corrupt_retained_record_is_missing_provenance_and_rebuilds(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: str
+def _assert_launch_runs_in_place(script: str) -> None:
+    """The adapter replaces the launch shell, so a signal death is not ``128 + n``."""
+    last = script.splitlines()[-1]
+    prefix = f"exec {shlex.quote(sys.executable)} "
+    assert last.startswith(prefix)
+    if sys.platform != "win32":
+        dies = shlex.join(("-c", "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)"))
+        completed = subprocess.run(["sh", "-c", f"export A=1\n{prefix}{dies}"], check=False)
+        assert completed.returncode == -signal.SIGSEGV
+
+
+@pytest.mark.parametrize("broken", ["preparation", "compile"])
+def test_failed_private_build_is_returned_and_never_launched(
+    stale_icarus: _StaleIcarus, broken: str
 ) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    monkeypatch.setattr(
-        "booley.flows.sim.build_session._icarus_tool_identity", lambda: "test-tool-closure"
-    )
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    commands: list[list[str]] = []
-    base_invoke = _subprocess_invoker(project)
-
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        commands.append(command)
-        return base_invoke(command, timeout=timeout)
-
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
-    assert run_prepared_group(execution, handle, ("smoke",)).passed
-    slot = simulation_build_slot(handle)
-    pointer_path = slot / "current.json"
-    if record == "pointer":
-        corrupt = pointer_path
+    handle = stale_icarus.select()
+    if broken == "preparation":
+        stale_icarus.source.unlink()
     else:
-        pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
-        corrupt = (
-            slot
-            / "g"
-            / pointer["generation"]
-            / pointer["build_root"]
-            / (".booley-build-manifest.json")
-        )
-    corrupt.write_text("{not json", encoding="utf-8")
-    second = run_prepared_group(execution, handle, ("smoke",))
-    assert second.passed
-    assert second.builds[0].ran is True
-    assert second.builds[0].cache_decision.startswith("missing provenance;")
-    assert sum("BOOLEY_BUILD_STAGE" in command[-1] for command in commands) == 2
+        _edit_keeping_mtime(stale_icarus.source, "module tb; // BAD\nendmodule\n")
+
+    result, launch = stale_icarus.execution().build_and_launch(
+        handle,
+        _default_runs(handle, "smoke"),
+        build_root=stale_icarus.project / ".booley" / "private",
+    )
+
+    assert not result.build.passed and result.handle is None and launch is None
+    assert stale_icarus.launched == []
 
 
 def test_missing_new_image_refuses_the_build_and_never_launches(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stale_icarus: _StaleIcarus, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
+    monkeypatch.setenv("BOOLEY_DIR", str(stale_icarus.project / ".booley"))
+    handle = stale_icarus.select()
     launched = False
-    base_invoke = _subprocess_invoker(project)
+    flow = measured_flow(stale_icarus.project)
+    base_invoke = _subprocess_invoker(stale_icarus.project)
 
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+    def invoke(command: list[str], *, timeout: int, **kwargs: Any) -> SubprocessResult:
         nonlocal launched
-        result = base_invoke(command, timeout=timeout)
+        result = base_invoke(command, timeout=timeout, **kwargs)
         if "BOOLEY_BUILD_STAGE" in command[-1]:
-            for script in (project / ".booley" / ".runtime").rglob("*.scr"):
+            for script in (stale_icarus.project / ".booley" / ".runtime").rglob("*.scr"):
                 script.with_suffix("").unlink(missing_ok=True)
         if "booley.flows.sim.backends.icarus" in command[-1]:
             launched = True
-        return result
+        return flow._execute_boundary(canned_command(result), timeout=timeout)
 
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
+    execution = SimulationExecution(
+        invoke=invoke, options=SimulationOptions(timeout_ms=hang_guard_s() * 1000)
+    )
     with pytest.raises(SimulationBuildSlotError, match="cannot record Simulation image"):
         run_prepared_group(execution, handle, ("smoke",))
     assert launched is False
+    assert _run_records(stale_icarus.project, "sim_build") == [("exit_nonzero", 0)]
+
+
+def _run_records(project: Path, phase: str) -> list[tuple[str, int]]:
+    """``(outcome, returncode)`` of every Resource History record of *phase*."""
+    records = resource_history.load_records(project / ".booley")
+    return [(r["outcome"], r["returncode"]) for r in records if r["key"]["phase"] == phase]
+
+
+def _native_launch(
+    handle: TargetHandle, output: str, simulator_rc: int, termination: RunTermination | None = None
+) -> Callable[..., SubprocessResult]:
+    """A native adapter launch that exits as the production adapter does."""
+
+    def launch(_command: list[str], *, timeout: float) -> SubprocessResult:
+        del timeout
+        identity = AdapterTransportIdentity(
+            "icarus", "abc123", handle.identity, ("smoke",), _evidence_path(handle)
+        )
+        run = publish_native_adapter_result(
+            identity, output, simulator_rc, termination=termination
+        )
+        return SubprocessResult(returncode=run.exit_code, stdout="")
+
+    return launch
+
+
+def _cocotb_batch_abort(handle: TargetHandle, prepared: PreparedSimulationBuild):
+    """A cocotb batch whose tests all passed but whose final disk accounting aborted it."""
+
+    def launch(_command: list[str], *, timeout: float) -> SubprocessResult:
+        del timeout
+        result = AdapterResult(
+            False,
+            False,
+            0,
+            ("smoke",),
+            termination="disk_budget",
+            failure_kind="infrastructure",
+            detail="run directory exceeded its disk budget",
+            test_results=(AdapterTestResult("smoke", "pass"),),
+        )
+        _write_transport(handle, prepared, ("smoke",), result, adapter="cocotb")
+        return SubprocessResult(returncode=1, stdout="")
+
+    return launch
+
+
+_DISK_ABORT = RunTermination(
+    "disk_budget", "run directory exceeded its disk budget", "infrastructure"
+)
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        pytest.param("pass", ("exit_zero", 0), id="pass"),
+        pytest.param("simulator-exit", ("exit_nonzero", 0), id="simulator-exit"),
+        pytest.param("sva-error", ("exit_nonzero", 0), id="sva-error"),
+        pytest.param("aborted", ("exit_nonzero", 0), id="aborted"),
+        pytest.param("missing-waveform", ("exit_nonzero", 0), id="missing-waveform"),
+        pytest.param("cocotb-batch-abort", ("exit_zero", 1), id="cocotb-batch-abort"),
+    ],
+)
+def test_sim_run_record_outcome_follows_the_test_run_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: tuple[str, int]
+) -> None:
+    """The recorded outcome is the Flow's verdict on the Test Run; the raw exit code stays (#4964)."""
+    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
+    handle = _handle(tmp_path)
+    prepared = _prepared(handle, cocotb=case == "cocotb-batch-abort")
+    passed = "[SIM_RESULT] PASSED\n"
+    launches: dict[str, Callable[..., SubprocessResult]] = {
+        "pass": _native_launch(handle, passed, 0),
+        "simulator-exit": _native_launch(handle, passed, 3),
+        "sva-error": _native_launch(handle, passed + "[5] Error: assertion failed\n", 0),
+        "aborted": _native_launch(handle, passed, 0, _DISK_ABORT),
+        "cocotb-batch-abort": _cocotb_batch_abort(handle, prepared),
+    }
+    options = SimulationOptions()
+    trace_mode = None
+    if case == "missing-waveform":
+        (tmp_path / "run").mkdir()
+        (tmp_path / ".booley").mkdir()
+        (tmp_path / ".booley" / "booley.toml").write_text(
+            '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
+        )
+        trace = tmp_path / "run" / "wave.fst"
+        trace.write_bytes(b"old")
+        launches[case] = _passing_trace_invoker(handle, prepared, trace, fresh=False)
+        options = SimulationOptions(trace=True)
+        trace_mode = TraceMode.VCD_FIFO
+    flow = measured_flow(tmp_path)
+
+    def invoke(command: list[str], *, timeout: float) -> SubprocessResult:
+        result = launches[case](command, timeout=timeout)
+        return flow._execute_boundary(canned_command(result), timeout=timeout)
+
+    outcome = _run_execution(
+        handle,
+        prepared,
+        invoke,
+        ("smoke",),
+        cocotb=case == "cocotb-batch-abort",
+        options=options,
+        trace_mode=trace_mode,
+    )
+
+    assert all(test.passed for test in outcome.tests) == (case in ("pass", "cocotb-batch-abort"))
+    assert _run_records(tmp_path, "sim_run") == [expected]
 
 
 def _write_fake_trace_tools(root: Path) -> None:
@@ -1880,16 +1803,13 @@ def _assert_queryable_trace(outcome: SimulationTargetOutcome, cache_root: Path) 
     assert inspection.artifact.total_ticks == 1
 
 
-def _write_failing_trace_converter(root: Path) -> Path:
-    converter = root / ("bwave-failed.bat" if os.name == "nt" else "bwave-failed")
-    converter.write_text(
-        "@echo off\necho fixture conversion unavailable 1>&2\nexit /b 1\n"
-        if os.name == "nt"
-        else "#!/bin/sh\necho fixture conversion unavailable >&2\nexit 1\n",
-        encoding="utf-8",
-    )
-    converter.chmod(0o755)
-    return converter
+def _assert_one_dump(build_root: Path, packaged: str) -> None:
+    """The Icarus build names Booley's own dump module once and no exported copy."""
+    (script,) = build_root.glob("*.scr")
+    names = [
+        line for line in script.read_text(encoding="utf-8").splitlines() if "booley_vcd" in line
+    ]
+    assert names == [packaged]
 
 
 def _assert_execution_trace(
@@ -1927,59 +1847,95 @@ def _assert_execution_trace(
     [False, pytest.param(True, marks=pytest.mark.native_bwave)],
     ids=["execution", "queryable"],
 )
+@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
 def test_icarus_trace_reaches_execution_on_first_and_repeat_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, queryable: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stale_icarus: _StaleIcarus,
+    queryable: bool,
+    stealth: bool,
 ) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
     native_bwave = runtime_paths.native_bwave_binary()
     if queryable and native_bwave is None:
         pytest.skip("native B-Wave binary is required to verify a queryable Trace Artifact")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    _isolate_native_cores(project, core="multi.core")
+    if stealth:
+        _isolate_native_cores(stale_icarus.project, core="multi.core")
     _write_fake_trace_tools(tmp_path)
     if not queryable:
-        monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(_write_failing_trace_converter(tmp_path)))
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    commands: list[list[str]] = []
-    base_invoke = _subprocess_invoker(project)
-
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        commands.append(command)
-        return base_invoke(command, timeout=timeout)
-
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(trace=True))
+        fake_native_binary(tmp_path / "bwave", monkeypatch).answer(
+            "build", stderr="fixture conversion unavailable\n", returncode=1
+        )
+    handle = stale_icarus.select()
+    execution = stale_icarus.execution(trace=True, timeout_ms=None)
+    dump = str((runtime_paths.refs_dir() / "booley_vcd_dump.sv").resolve())
     for _ in range(2):
-        outcome = run_prepared_group(execution, handle, ("smoke",))
+        outcome = run_prepared_group(
+            execution, handle, ("smoke",), on_compiled=lambda root: _assert_one_dump(root, dump)
+        )
         # An unconvertible VCD leaves the Test Run inconclusive, not passed.
         assert outcome.passed is queryable
         assert outcome.verdict == ("pass" if queryable else "inconclusive")
         _assert_execution_trace(outcome, tmp_path / "bwave-cache", queryable=queryable)
-        assert any("BOOLEY_BUILD_STAGE" in command[-1] for command in commands)
-        assert any("booley.flows.sim.backends.icarus" in command[-1] for command in commands)
-        commands.clear()
+        assert stale_icarus.builds() >= 1
+        assert stale_icarus.launched
+        stale_icarus.commands.clear()
+        stale_icarus.launched.clear()
+
+
+def _project_bytes(project: Path) -> dict[str, bytes]:
+    """Every file of *project* but the run state under ``.booley/.runtime``."""
+    runtime = project / ".booley" / ".runtime"
+    return {
+        path.relative_to(project).as_posix(): path.read_bytes()
+        for path in project.rglob("*")
+        if path.is_file() and runtime not in path.parents
+    }
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+@pytest.mark.parametrize("stealth", [False, True], ids=["plain", "stealth"])
+@pytest.mark.parametrize("tool", ["icarus", "verilator"])
+def test_traced_run_killed_in_setup_leaves_the_project_unchanged(
+    tmp_path: Path, tool: str, stealth: bool
+) -> None:
+    from tests.flows.sim.test_simulation_record_crash_matrix import _KILLED, _run_killed
+
+    pytest.importorskip("fusesoc")
+    project = tmp_path / "project"
+    project.mkdir()
+    _write_runtime_input_project(
+        project, tool_declaration=f"    flow: sim\n    flow_options: {{tool: {tool}}}\n"
+    )
+    if stealth:
+        _isolate_native_cores(project, core="runtime_input.core")
+    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
+    before = _project_bytes(project)
+
+    def invoke(command: list[str], **_: Any) -> SubprocessResult:
+        if "--setup" in command:
+            os._exit(_KILLED)  # no ``finally`` runs, as in a SIGKILL
+        raise AssertionError(f"unexpected command before setup: {command}")
+
+    def worker() -> None:
+        execution = SimulationExecution(invoke=invoke, options=SimulationOptions(trace=True))
+        run_prepared_group(execution, handle, ("dhry",))
+
+    _run_killed(worker, tmp_path / "trace.txt")
+    assert _project_bytes(project) == before
+
+
+def _non_setup_commands(stale_icarus: _StaleIcarus) -> list[list[str]]:
+    # Only FuseSoC setup ran: no build or launch.
+    return [command for command in stale_icarus.commands if not is_fusesoc_command(command)]
 
 
 def test_hook_editing_project_source_after_setup_cannot_launch_staged_old_copy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    stale_icarus: _StaleIcarus,
 ) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    commands: list[list[str]] = []
-    base_invoke = _subprocess_invoker(project)
-
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        commands.append(command)
-        return base_invoke(command, timeout=timeout)
-
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
-    with execution.ordinary_group(handle, ("smoke",)) as group:
+    handle = stale_icarus.select()
+    with stale_icarus.execution().ordinary_group(handle, ("smoke",)) as group:
         # What a Pre-Sim Command editing the Project source would do after setup.
-        source = project / "tb.sv"
+        source = stale_icarus.source
         source.write_text(
             source.read_text(encoding="utf-8").replace("OLD", "NEW"), encoding="utf-8"
         )
@@ -1987,20 +1943,12 @@ def test_hook_editing_project_source_after_setup_cannot_launch_staged_old_copy(
             SimulationBuildSlotError, match="changed during setup or Pre-Sim Commands"
         ):
             group.compile()
-    assert not commands
+    assert _non_setup_commands(stale_icarus) == []
 
 
-def test_hook_editing_staged_source_cannot_launch_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    invoke = _subprocess_invoker(project)
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
-    with execution.ordinary_group(handle, ("smoke",)) as group:
+def test_hook_editing_staged_source_cannot_launch_image(stale_icarus: _StaleIcarus) -> None:
+    handle = stale_icarus.select()
+    with stale_icarus.execution().ordinary_group(handle, ("smoke",)) as group:
         # What a Pre-Sim Command editing the staged copy would do.
         staged = group.build_root / "src" / "acme_lib_multi_1" / "tb.sv"
         with staged.open("a", encoding="utf-8") as stream:
@@ -2011,151 +1959,71 @@ def test_hook_editing_staged_source_cannot_launch_image(
             group.compile()
 
 
-def test_hook_editing_authored_core_cannot_launch_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    calls: list[list[str]] = []
-    base_invoke = _subprocess_invoker(project)
-
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        calls.append(command)
-        return base_invoke(command, timeout=timeout)
-
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
-    with execution.ordinary_group(handle, ("smoke",)) as group:
+def test_hook_editing_authored_core_cannot_launch_image(stale_icarus: _StaleIcarus) -> None:
+    handle = stale_icarus.select()
+    with stale_icarus.execution().ordinary_group(handle, ("smoke",)) as group:
         # What a Pre-Sim Command editing the authored core would do.
-        with (project / "multi.core").open("a", encoding="utf-8") as stream:
+        with (stale_icarus.project / "multi.core").open("a", encoding="utf-8") as stream:
             stream.write("\n# mutation\n")
         with pytest.raises(
             SimulationBuildSlotError,
             match="compile inputs changed during setup or Pre-Sim Commands",
         ):
             group.compile()
-    assert not calls
-
-
-def test_hook_editing_generated_isolated_core_cannot_launch_image(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    state = project / ".booley"
-    cores = state / "cores"
-    cores.mkdir()
-    (project / "multi.core").rename(cores / "multi.core")
-    (state / "booley.toml").write_text(
-        "[stealth]\nenabled = true\nignore_native_cores = true\n",
-        encoding="utf-8",
-    )
-    (state / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
-    calls: list[list[str]] = []
-    base_invoke = _subprocess_invoker(project)
-
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
-        calls.append(command)
-        return base_invoke(command, timeout=timeout)
-
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions(timeout_ms=5000))
-    with execution.ordinary_group(handle, ("smoke",)) as group:
-        # A real Pre-Sim Command, run as a campaign's legacy hook runs, edits the generated core.
-        evidence = run_pre_sim_commands(
-            handle,
-            test_names=("smoke",),
-            build_root=group.build_root,
-            eda_tool="icarus",
-            timeout_s=30,
-            commands=(
-                "printf '\\n# mutation\\n' >> "
-                ".booley/tmp/fusesoc-isolated-cores/booley-isolated-multi.core",
-            ),
-            expose_build_root=True,
-        )
-        assert evidence is not None and evidence.status == "passed"
-        with pytest.raises(
-            SimulationBuildSlotError, match="compile inputs changed during Pre-Sim Commands"
-        ):
-            group.compile()
-    assert not calls
+    assert _non_setup_commands(stale_icarus) == []
 
 
 class _StopBeforeBuildError(Exception):
     """Raised by the patched build session to end a group right after its variant is chosen."""
 
 
-def _assert_live_and_preview_build_variant(
-    tmp_path: Path,
-    *,
-    trace: bool,
-    expected: str,
-) -> None:
+def _assert_live_and_preview_build_variant(tmp_path: Path, *, trace: bool, expected: str) -> None:
+    from booley.flows.sim.trace_patch import TracePatch
+
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=trace)
     work_root = tmp_path / "work-root"
     execution = SimulationExecution(invoke=MagicMock(), options=SimulationOptions(trace=trace))
-    trace_overlay = SimpleNamespace(
-        vlnv="acme:lib:demo_trace:1",
-        mode=TraceMode.NATIVE_FST,
-        cleanup=MagicMock(),
-    )
-    execution._build_session = MagicMock(**{"new_generation.return_value": work_root})
+    traced = TracePatch(MagicMock(name="option_patch"), TraceMode.VCD_FIFO)
+    session_class = MagicMock()
+    session_class.return_value.__exit__.return_value = False
+    session_class.return_value.__enter__.return_value.new_generation.return_value = work_root
     with (
         patch(
-            "booley.flows.sim.execution.engine.preview_generation_root",
-            return_value=work_root,
+            "booley.flows.sim.execution.engine.preview_generation_root", return_value=work_root
         ) as preview_root,
         patch(
-            "booley.flows.sim.execution.engine.prepare_simulation_build",
-            return_value=prepared,
+            "booley.flows.sim.execution.engine.prepare_simulation_build", return_value=prepared
         ) as prepare,
         patch(
             "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
             return_value=["setup"],
         ) as setup,
         patch(
-            "booley.flows.sim.execution.engine.trace_overlay.write_trace_overlay",
-            return_value=trace_overlay,
-        ) as write_overlay,
-        patch(
-            "booley.flows.sim.execution.engine.trace_overlay.validate_cocotb_trace_mode"
-        ) as validate_trace,
-    ):
-        execution._prepare_build(handle)
-        execution._preview_group(handle, _inspection(cocotb=False), ("smoke",), False)
-
-    preview_root.assert_called_once_with(handle, expected)
-    assert prepare.call_args.kwargs["build_root"] == work_root
-    execution._build_session = None
-    with (
-        patch(
-            "booley.flows.sim.execution.engine.SimulationBuildSession",
-            side_effect=_StopBeforeBuildError,
-        ) as session,
+            "booley.flows.sim.execution.engine.trace_patch.trace_option_patch", return_value=traced
+        ) as trace_patch_for,
         patch(
             "booley.flows.sim.execution.engine.TargetCatalog.build",
             return_value=_inspection(cocotb=False),
         ),
+        patch("booley.flows.sim.execution.engine.SimulationBuildSession", session_class),
+        patch(
+            "booley.flows.sim.execution.engine.prepare_simulation_work",
+            side_effect=_StopBeforeBuildError,
+        ),
         _compile_surface_patch(handle),
-        pytest.raises(_StopBeforeBuildError),
-        execution.ordinary_group(handle, ("smoke",)),
     ):
-        pass
-    session.assert_called_once_with(handle, expected)
+        execution.preview(handle, NamedTests(("smoke",)))
+        with pytest.raises(_StopBeforeBuildError), execution.ordinary_group(handle, ("smoke",)):
+            pass
+
+    preview_root.assert_called_once_with(handle, expected)
+    session_class.assert_called_once_with(handle, expected, wait_s=3600)
     assert prepare.call_args.kwargs["variant"] == expected
+    assert prepare.call_args.kwargs["build_root"] == work_root
     setup.assert_called_once_with(handle, build_root=work_root)
-    assert write_overlay.call_count == int(trace)
-    if trace:
-        validate_trace.assert_called_once_with(handle.selector, trace_overlay.mode)
-    else:
-        validate_trace.assert_not_called()
-    assert trace_overlay.cleanup.call_count == int(trace)
+    assert trace_patch_for.call_count == int(trace)
+    assert prepare.call_args.kwargs["option_patch"] is (traced.option_patch if trace else None)
 
 
 @pytest.mark.parametrize(
@@ -2181,44 +2049,71 @@ def test_live_and_preview_use_the_same_build_variant(
     _assert_live_and_preview_build_variant(tmp_path, trace=trace, expected=expected)
 
 
-def test_legacy_selector_root_is_preserved_but_not_used(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("fusesoc")
-    pytest.importorskip("edalize")
-    project, _ = _write_stale_compiler_fixture(tmp_path)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim_a", for_flow="sim")
+def test_legacy_selector_root_is_preserved_but_not_used(stale_icarus: _StaleIcarus) -> None:
+    project = stale_icarus.project
+    handle = stale_icarus.select()
     legacy = work_root_for(project, "sim", handle.selector)
     legacy.mkdir(parents=True)
     sentinel = legacy / "old-image"
     sentinel.write_text("stale\n", encoding="utf-8")
 
-    execution = SimulationExecution(
-        invoke=_subprocess_invoker(project), options=SimulationOptions(timeout_ms=5000)
-    )
-    assert run_prepared_group(execution, handle, ("smoke",)).passed
+    assert run_prepared_group(stale_icarus.execution(), handle, ("smoke",)).passed
     assert sentinel.read_text(encoding="utf-8") == "stale\n"
-    assert tuple((simulation_build_slot(handle) / "g").iterdir())
+    assert simulation_build_slot(handle).is_dir()
+
+
+def _preview(handle: TargetHandle, selection: Any, inspection: Any = None) -> Any:
+    """Preview *selection* of *handle* through the public boundary."""
+    execution = SimulationExecution(invoke=MagicMock(), options=SimulationOptions())
+    with (
+        patch(
+            "booley.flows.sim.execution.engine.TargetCatalog.build",
+            return_value=inspection or _inspection(cocotb=False),
+        ),
+        patch(
+            "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
+            return_value=["setup"],
+        ),
+    ):
+        return execution.preview(handle, selection)
 
 
 def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
-    handle = _handle(tmp_path)
-    execution = SimulationExecution(invoke=MagicMock(), options=SimulationOptions())
-    work = _preview_work(
-        execution,
-        handle,
-        _inspection(cocotb=False),
-        (),
-        False,
-        ".booley/.runtime/edalize/sim/slot/g/<generation>/build",
-    )
+    preview = _preview(_handle(tmp_path), NamedTests(("smoke",)))
 
-    assert work.run_cwd == "<attempt>"
+    assert launched_work(preview.commands[0]).run_cwd == "<attempt>"
     assert not tuple(tmp_path.rglob(".booley-doctor-run-cwd-*"))
+
+
+@pytest.mark.parametrize(
+    ("configured", "shown"),
+    [
+        ("runs/{target}/{attempt}", "runs/<target>/<attempt>"),
+        ("/abs/work", "/abs/work"),
+        pytest.param(None, ".booley/.runtime/sim-runs/<record>/<test>/<attempt>", id="own"),
+        pytest.param(
+            "tests/work",
+            ".booley/.runtime/sim-runs/<record>/<test>/<attempt>/tests/work",
+            id="view",
+        ),
+    ],
+)
+def test_preview_shows_unfilled_run_cwd_placeholders(
+    tmp_path: Path, configured: str | None, shown: str
+) -> None:
+    (tmp_path / ".booley").mkdir()
+    toml = f'[flows.sim]\nrun_cwd = "{configured}"\n' if configured is not None else ""
+    (tmp_path / ".booley/booley.toml").write_text(toml, encoding="utf-8")
+
+    script = _preview(_handle(tmp_path), NamedTests(("smoke",))).commands[0][2]
+
+    assert launched_work(script).run_cwd == shown
+    exported = shlex.quote(str((tmp_path.resolve() / shown).resolve()))
+    assert f"BOOLEY_RUN_CWD={exported}" in script
+    assert not (tmp_path / "runs").exists()
 
 
 def test_preview_resolves_configuration_from_each_handle_root(tmp_path: Path) -> None:
@@ -2231,23 +2126,11 @@ def test_preview_resolves_configuration_from_each_handle_root(tmp_path: Path) ->
         project = root / ".booley"
         project.mkdir(parents=True)
         (project / "tests.toml").write_text(
-            f'[sim]\ntests = ["{name}"]\nselect = "{selector}"\n',
-            encoding="utf-8",
+            f'[sim]\ntests = ["{name}"]\nselect = "{selector}"\n', encoding="utf-8"
         )
 
-    execution = SimulationExecution(invoke=MagicMock(), options=SimulationOptions())
-    with (
-        patch(
-            "booley.flows.sim.execution.engine.TargetCatalog.build",
-            return_value=_inspection(cocotb=False),
-        ),
-        patch(
-            "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
-            return_value=["setup"],
-        ),
-    ):
-        current_preview = execution.preview(_handle(current), NamedTests(("now",)))
-        baseline_preview = execution.preview(_handle(baseline), NamedTests(("then",)))
+    current_preview = _preview(_handle(current), NamedTests(("now",)))
+    baseline_preview = _preview(_handle(baseline), NamedTests(("then",)))
 
     assert "test=now" in launched_work(current_preview.commands[0]).plusargs
     assert "case=0" in launched_work(baseline_preview.commands[0]).plusargs
@@ -2264,17 +2147,7 @@ def test_preview_is_a_runnable_chain(tmp_path: Path) -> None:
         (root / ".booley/tests.toml").write_text('[sim]\ntests = ["smoke"]\n', encoding="utf-8")
         inspection = _inspection(cocotb=False)
         inspection.eda_tool = adapter
-        execution = SimulationExecution(invoke=MagicMock(), options=SimulationOptions())
-        with (
-            patch(
-                "booley.flows.sim.execution.engine.TargetCatalog.build", return_value=inspection
-            ),
-            patch(
-                "booley.flows.sim.execution.engine.fusesoc_registry.setup_command_for_handle",
-                return_value=["setup"],
-            ),
-        ):
-            preview = execution.preview(_handle(root), NamedTests(("smoke",)))
+        preview = _preview(_handle(root), NamedTests(("smoke",)), inspection)
 
         shell, flag, script = preview.commands[0]
         assert (shell, flag) == ("sh", "-c")
@@ -2285,34 +2158,108 @@ def test_preview_is_a_runnable_chain(tmp_path: Path) -> None:
         assert [run.name for run in work.test_runs] == [run_name]
 
 
-@pytest.mark.parametrize("fresh, expected", [(True, "pass"), (False, "inconclusive")])
-def test_trace_evidence_must_be_fresh_for_this_attempt(
+@pytest.mark.parametrize(
+    ("config", "trace_rel", "preexisting", "invoker", "verdict", "captured", "reason"),
+    [
+        pytest.param("", "run/wave.fst", b"old", {}, "pass", True, None, id="fresh-replaces-old"),
+        pytest.param(
+            "", "run/wave.fst", b"old", {"fresh": False}, "inconclusive", False, None, id="stale"
+        ),
+        pytest.param(
+            "", "undeclared/wave.fst", None, {}, "inconclusive", None, None, id="undeclared-path"
+        ),
+        pytest.param(
+            'trace_files = ["../declared/*.fst"]\n',
+            "declared/wave.fst",
+            None,
+            {},
+            "pass",
+            None,
+            None,
+            id="declared-glob",
+        ),
+        pytest.param(
+            'trace_files = ["../declared/*.fst"]\n',
+            "declared/wave.fst",
+            None,
+            {"modified_ns": 1},
+            "pass",
+            True,
+            None,
+            id="declared-freshness-uses-pre-dispatch-identity",
+        ),
+        pytest.param(
+            "", "run/wave.fst", None, {"modified_ns": 1}, "pass", None, None, id="clock-skew"
+        ),
+        pytest.param(
+            'trace_files = ["../declared/*.fst"]\n',
+            "declared/wave.fst",
+            b"stale waveform",
+            {"fresh": False, "transport_modified_ns": 1},
+            "inconclusive",
+            False,
+            None,
+            id="unchanged-declared-is-stale",
+        ),
+        pytest.param(
+            "",
+            "run/forged.fst",
+            None,
+            {"report_trace": False},
+            "inconclusive",
+            False,
+            None,
+            id="stdout-cannot-forge-trace",
+        ),
+        pytest.param(
+            None,
+            "run/wave.fst",
+            None,
+            {"fresh": False},
+            "inconclusive",
+            None,
+            "[flows.sim].trace_files",
+            id="refused-route-names-trace-files",  # #884
+        ),
+    ],
+)
+def test_trace_evidence_is_authenticated_fresh_and_in_authority(
     tmp_path: Path,
-    fresh: bool,
-    expected: str,
+    config: str | None,
+    trace_rel: str,
+    preexisting: bytes | None,
+    invoker: dict[str, Any],
+    verdict: str,
+    captured: bool | None,
+    reason: str | None,
 ) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
-    project = tmp_path / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text('[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8")
-    run_cwd = tmp_path / "run"
-    run_cwd.mkdir()
-    trace = run_cwd / "wave.fst"
-    trace.write_bytes(b"old")
+    if config is not None:
+        (tmp_path / ".booley").mkdir()
+        (tmp_path / ".booley" / "booley.toml").write_text(
+            f'[flows.sim]\nrun_cwd = "run"\n{config}', encoding="utf-8"
+        )
+    (tmp_path / "run").mkdir()
+    trace = tmp_path / trace_rel
+    trace.parent.mkdir(exist_ok=True)
+    if preexisting is not None:
+        trace.write_bytes(preexisting)
     outcome = _run_execution(
         handle,
         prepared,
-        _passing_trace_invoker(handle, prepared, trace, fresh=fresh),
+        _passing_trace_invoker(handle, prepared, trace, **{"fresh": True, **invoker}),
         ("smoke",),
         cocotb=False,
         options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
+        trace_mode=TraceMode.VCD_FIFO,
     )
 
-    assert outcome.verdict == expected
-    traces = [artifact for artifact in outcome.artifacts if artifact.kind == "trace"]
-    assert bool(traces) is fresh
+    assert outcome.verdict == verdict
+    if captured is not None:
+        assert any(artifact.kind == "trace" for artifact in outcome.artifacts) is captured
+    if reason is not None:
+        assert reason in outcome.tests[0].reason
 
 
 _BACKEND_TRACE_HINT = (
@@ -2338,11 +2285,7 @@ def _owned_main_invoker(
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"dump")
         identity = AdapterTransportIdentity(
-            adapter,
-            "abc123",
-            handle.identity,
-            ("smoke",),
-            _evidence_path(handle),
+            adapter, "abc123", handle.identity, ("smoke",), _evidence_path(handle)
         )
         publish_native_adapter_result(
             identity,
@@ -2363,16 +2306,13 @@ def _run_owned_main(
     config: str = 'run_cwd = "run"\n',
     detail: str = _BACKEND_TRACE_HINT,
     preexisting: tuple[str, ...] = (),
-    booley_dir: str = ".booley",
+    eda_tool: str = "icarus",
+    cocotb: bool = False,
 ) -> SimulationTargetOutcome:
-    handle = _handle(tmp_path)
-    prepared = _prepared(handle, cocotb=False)
-    project = tmp_path / booley_dir
+    handle = _handle(tmp_path, eda_tool=eda_tool)
+    prepared = _prepared(handle, cocotb=cocotb, eda_tool=eda_tool)
+    project = tmp_path / ".booley"
     project.mkdir(exist_ok=True)
-    if booley_dir != ".booley":
-        (tmp_path / "booley.toml").write_text(
-            f'[project]\ndir = "{booley_dir}"\n', encoding="utf-8"
-        )
     (project / "booley.toml").write_text(f"[flows.sim]\n{config}", encoding="utf-8")
     (tmp_path / "run").mkdir()
     for name in preexisting:
@@ -2382,236 +2322,134 @@ def _run_owned_main(
         handle,
         prepared,
         _owned_main_invoker(
-            handle, prepared, tuple(tmp_path / name for name in writes), detail=detail
+            handle,
+            prepared,
+            tuple(tmp_path / name for name in writes),
+            detail=detail,
+            adapter="cocotb" if cocotb else eda_tool,
         ),
         ("smoke",),
-        cocotb=False,
+        cocotb=cocotb,
         options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
+        trace_mode=TraceMode.VCD_FIFO,
     )
 
 
-def test_owned_main_dump_without_trace_files_is_inconclusive_with_candidates(
-    tmp_path: Path,
-) -> None:
-    """#884: an undeclared owned-main dump is inconclusive and names the remedy."""
-    outcome = _run_owned_main(tmp_path, ("run/sim.vcd",))
-
-    assert outcome.verdict == "inconclusive"
-    reason = outcome.tests[0].reason
-    assert "[flows.sim].trace_files" in reason
-    assert "listed, not adopted): sim.vcd" in reason
-
-
-def test_trace_candidates_list_undeclared_fst(tmp_path: Path) -> None:
-    """#2543: an undeclared fresh store is never adopted but is named for the user."""
-    outcome = _run_owned_main(tmp_path, ("run/extra.fst",))
-
-    assert outcome.verdict == "inconclusive"
-    assert "listed, not adopted): extra.fst" in outcome.tests[0].reason
-
-
-def test_unqueryable_trace_detail_survives_verbatim(tmp_path: Path) -> None:
-    detail = "trace requested but the retained waveform is not queryable: bad header"
-    outcome = _run_owned_main(tmp_path, ("run/sim.vcd",), detail=detail)
-
-    assert outcome.tests[0].reason.startswith(detail)
-
-
-def test_trace_candidates_exclude_stale_owned_and_other_attempt_files(tmp_path: Path) -> None:
-    outcome = _run_owned_main(
-        tmp_path,
-        (
-            "run/new.vcd",
-            "run/dump.vcd",
-            ".booley/.runtime/other/attempt.vcd",
-        ),
-        config='run_cwd = "."\n',
-        preexisting=("run/old.vcd",),
-    )
-
-    reason = outcome.tests[0].reason
-    assert reason.endswith("listed, not adopted): run/dump.vcd, run/new.vcd")
-    assert "old.vcd" not in reason
-    assert "attempt.vcd" not in reason
-
-
-def test_trace_candidates_ignore_relocated_runtime(tmp_path: Path) -> None:
-    outcome = _run_owned_main(
-        tmp_path,
-        ("run/new.vcd", "state/.runtime/other/attempt.vcd"),
-        booley_dir="state",
-    )
-
-    reason = outcome.tests[0].reason
-    # run_cwd = "run" is read from the relocated state/booley.toml, so the
-    # candidate is named relative to it.
-    assert reason.endswith("listed, not adopted): new.vcd")
-    assert "attempt.vcd" not in reason
-
-
-def test_trace_candidates_exclude_icarus_owned_dump(tmp_path: Path) -> None:
-    outcome = _run_owned_main(tmp_path, ("run/dump.vcd",))
-
-    assert "listed, not adopted" not in outcome.tests[0].reason
-
-
-def test_trace_candidates_are_capped(tmp_path: Path) -> None:
-    outcome = _run_owned_main(tmp_path, tuple(f"run/w{i}.vcd" for i in range(7)))
-
-    reason = outcome.tests[0].reason
-    assert "w0.vcd, w1.vcd, w2.vcd, w3.vcd, w4.vcd, +2 more" in reason
-    assert "w5.vcd" not in reason
-
-
-def test_no_fresh_waveform_makes_no_candidate_claim(tmp_path: Path) -> None:
-    outcome = _run_owned_main(tmp_path, ())
-
-    assert outcome.verdict == "inconclusive"
-    assert "listed, not adopted" not in outcome.tests[0].reason
-
-
-def test_refused_trace_route_names_trace_files(tmp_path: Path) -> None:
-    handle = _handle(tmp_path)
-    prepared = _prepared(handle, cocotb=False)
-    (tmp_path / "run").mkdir()
-    outcome = _run_execution(
-        handle,
-        prepared,
-        _passing_trace_invoker(handle, prepared, tmp_path / "run" / "wave.fst", fresh=False),
-        ("smoke",),
-        cocotb=False,
-        options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
-    )
-
-    assert outcome.verdict == "inconclusive"
-    assert "[flows.sim].trace_files" in outcome.tests[0].reason
+_UNQUERYABLE = "trace requested but the retained waveform is not queryable: bad header"
 
 
 @pytest.mark.parametrize(
-    "trace_config, relative_path, expected",
+    ("writes", "options", "verdict", "prefix", "suffix", "present", "absent"),
     [
-        ("", "undeclared/wave.fst", "inconclusive"),
-        ('trace_files = ["../declared/*.fst"]\n', "declared/wave.fst", "pass"),
+        pytest.param(
+            ("run/sim.vcd",),
+            {},
+            "inconclusive",
+            None,
+            None,
+            ("[flows.sim].trace_files", "listed, not adopted): sim.vcd"),
+            (),
+            id="undeclared-dump-is-inconclusive-with-candidates",  # #884
+        ),
+        pytest.param(
+            ("run/extra.fst",),
+            {},
+            "inconclusive",
+            None,
+            None,
+            ("listed, not adopted): extra.fst",),
+            (),
+            id="undeclared-fst-is-named",  # #2543
+        ),
+        pytest.param(
+            ("run/sim.vcd",),
+            {"detail": _UNQUERYABLE},
+            None,
+            _UNQUERYABLE,
+            None,
+            (),
+            (),
+            id="unqueryable-detail-survives-verbatim",
+        ),
+        pytest.param(
+            ("run/new.vcd", "run/dump.vcd", ".booley/.runtime/other/attempt.vcd"),
+            {"config": 'run_cwd = "."\n', "preexisting": ("run/old.vcd",)},
+            None,
+            None,
+            "listed, not adopted): run/dump.vcd, run/new.vcd",
+            (),
+            ("old.vcd", "attempt.vcd"),
+            id="stale-owned-and-other-attempt-files-excluded",
+        ),
+        pytest.param(
+            ("run/dump.vcd",), {}, None, None, None, (), ("listed, not adopted",), id="icarus-dump"
+        ),
+        pytest.param(
+            ("run/dump.vcd",),
+            {"eda_tool": "verilator"},
+            None,
+            None,
+            None,
+            ("listed, not adopted): dump.vcd",),
+            (),
+            id="verilator-dump",
+        ),
+        pytest.param(
+            ("run/dump.vcd",),
+            {"eda_tool": "verilator", "cocotb": True},
+            None,
+            None,
+            None,
+            (),
+            ("listed, not adopted",),
+            id="cocotb-dump",
+        ),
+        pytest.param(
+            tuple(f"run/w{i}.vcd" for i in range(7)),
+            {},
+            None,
+            None,
+            None,
+            ("w0.vcd, w1.vcd, w2.vcd, w3.vcd, w4.vcd, +2 more",),
+            ("w5.vcd",),
+            id="candidates-capped",
+        ),
+        pytest.param(
+            (),
+            {},
+            "inconclusive",
+            None,
+            None,
+            (),
+            ("listed, not adopted",),
+            id="no-fresh-waveform",
+        ),
     ],
 )
-def test_trace_authority_is_limited_to_runtime_roots_and_declared_globs(
+def test_trace_candidates_of_an_owned_main_dump(
     tmp_path: Path,
-    trace_config: str,
-    relative_path: str,
-    expected: str,
+    writes: tuple[str, ...],
+    options: dict[str, Any],
+    verdict: str | None,
+    prefix: str | None,
+    suffix: str | None,
+    present: tuple[str, ...],
+    absent: tuple[str, ...],
 ) -> None:
-    handle = _handle(tmp_path)
-    prepared = _prepared(handle, cocotb=False)
-    project = tmp_path / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text(
-        f'[flows.sim]\nrun_cwd = "run"\n{trace_config}', encoding="utf-8"
-    )
-    (tmp_path / "run").mkdir()
-    trace = tmp_path / relative_path
-    trace.parent.mkdir()
-    outcome = _run_execution(
-        handle,
-        prepared,
-        _passing_trace_invoker(handle, prepared, trace, fresh=True),
-        ("smoke",),
-        cocotb=False,
-        options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
-    )
+    outcome = _run_owned_main(tmp_path, writes, **options)
 
-    assert outcome.verdict == expected
+    reason = outcome.tests[0].reason
+    if verdict is not None:
+        assert outcome.verdict == verdict
+    if prefix is not None:
+        assert reason.startswith(prefix)
+    if suffix is not None:
+        assert reason.endswith(suffix)
+    assert all(fragment in reason for fragment in present)
+    assert not any(fragment in reason for fragment in absent)
 
 
-def test_declared_trace_freshness_uses_pre_dispatch_identity(tmp_path: Path) -> None:
-    handle = _handle(tmp_path)
-    prepared = _prepared(handle, cocotb=False)
-    project = tmp_path / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text(
-        '[flows.sim]\nrun_cwd = "run"\ntrace_files = ["../declared/*.fst"]\n',
-        encoding="utf-8",
-    )
-    (tmp_path / "run").mkdir()
-    trace = tmp_path / "declared" / "wave.fst"
-    trace.parent.mkdir()
-
-    outcome = _run_execution(
-        handle,
-        prepared,
-        _passing_trace_invoker(handle, prepared, trace, fresh=True, modified_ns=1),
-        ("smoke",),
-        cocotb=False,
-        options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
-    )
-
-    assert outcome.verdict == "pass"
-    assert any(artifact.kind == "trace" for artifact in outcome.artifacts)
-
-
-def test_new_runtime_trace_accepts_filesystem_clock_skew(tmp_path: Path) -> None:
-    handle = _handle(tmp_path)
-    prepared = _prepared(handle, cocotb=False)
-    project = tmp_path / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text('[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8")
-    run_cwd = tmp_path / "run"
-    run_cwd.mkdir()
-    trace = run_cwd / "wave.fst"
-
-    outcome = _run_execution(
-        handle,
-        prepared,
-        _passing_trace_invoker(handle, prepared, trace, fresh=True, modified_ns=1),
-        ("smoke",),
-        cocotb=False,
-        options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
-    )
-
-    assert outcome.verdict == "pass"
-
-
-def test_unchanged_declared_trace_is_stale(tmp_path: Path) -> None:
-    handle = _handle(tmp_path)
-    prepared = _prepared(handle, cocotb=False)
-    project = tmp_path / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text(
-        '[flows.sim]\nrun_cwd = "run"\ntrace_files = ["../declared/*.fst"]\n',
-        encoding="utf-8",
-    )
-    (tmp_path / "run").mkdir()
-    trace = tmp_path / "declared" / "wave.fst"
-    trace.parent.mkdir()
-    trace.write_bytes(b"stale waveform")
-
-    outcome = _run_execution(
-        handle,
-        prepared,
-        _passing_trace_invoker(
-            handle,
-            prepared,
-            trace,
-            fresh=False,
-            transport_modified_ns=1,
-        ),
-        ("smoke",),
-        cocotb=False,
-        options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
-    )
-
-    assert outcome.verdict == "inconclusive"
-    assert all(artifact.kind != "trace" for artifact in outcome.artifacts)
-
-
-def test_stale_compatibility_siblings_do_not_cross_execution_boundary(
-    tmp_path: Path,
-) -> None:
+def test_stale_compatibility_siblings_do_not_cross_execution_boundary(tmp_path: Path) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
     stale = {
@@ -2623,8 +2461,8 @@ def test_stale_compatibility_siblings_do_not_cross_execution_boundary(
     for path in stale.values():
         path.write_text("stale", encoding="utf-8")
     (prepared.build_root / "result.json").write_text("stale", encoding="utf-8")
-    # The launched snapshot carries the stale copies; only a rewrite is current.
-    result = handle.project_root / "attempt" / "snapshot" / "result.json"
+    # The launched bundle carries the stale copies; only a rewrite is current.
+    result = handle.project_root / "attempt" / "bundle" / "result.json"
 
     def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
         del timeout
@@ -2634,23 +2472,53 @@ def test_stale_compatibility_siblings_do_not_cross_execution_boundary(
             prepared,
             ("smoke",),
             AdapterResult(
-                True,
-                False,
-                0,
-                ("smoke",),
-                test_results=(AdapterTestResult("smoke", "pass"),),
+                True, False, 0, ("smoke",), test_results=(AdapterTestResult("smoke", "pass"),)
             ),
         )
-        return SubprocessResult(
-            returncode=0,
-            stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n",
-        )
+        return SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
 
     outcome = _run_execution(handle, prepared, invoke, ("smoke",), cocotb=False)
 
     kinds = {item.kind for item in outcome.artifacts}
     assert "result" in kinds
     assert kinds.isdisjoint(stale)
+
+
+@pytest.mark.parametrize(
+    ("cocotb", "name", "kind", "captured"),
+    [
+        pytest.param(True, "results.xml", "results_xml", True, id="cocotb-evidence-root"),
+        pytest.param(False, "result.json", "result", False, id="native-captures-none"),
+    ],
+)
+def test_bundle_launch_keeps_each_adapters_compatibility_evidence(
+    tmp_path: Path, cocotb: bool, name: str, kind: str, captured: bool
+) -> None:
+    handle = _handle(tmp_path)
+    prepared = _prepared(handle, cocotb=cocotb)
+    # A bundle launch never writes into the bundle: Cocotb writes its
+    # compatibility files to the attempt's evidence root, so that is where they
+    # are captured; a native adapter's files there are not compatibility evidence.
+    written = handle.project_root / "attempt" / "execution-evidence" / name
+
+    def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        written.write_text("current", encoding="utf-8")
+        _write_transport(
+            handle,
+            prepared,
+            ("smoke",),
+            AdapterResult(
+                True, False, 0, ("smoke",), test_results=(AdapterTestResult("smoke", "pass"),)
+            ),
+            adapter="cocotb" if cocotb else "icarus",
+        )
+        return SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
+
+    outcome = _run_execution(handle, prepared, invoke, ("smoke",), cocotb=cocotb)
+
+    assert (kind in {item.kind for item in outcome.artifacts}) is captured
+    assert not (handle.project_root / "attempt" / "bundle" / name).exists()
 
 
 def test_unchanged_adapter_result_is_stale(tmp_path: Path) -> None:
@@ -2661,11 +2529,7 @@ def test_unchanged_adapter_result_is_stale(tmp_path: Path) -> None:
         prepared,
         ("smoke",),
         AdapterResult(
-            True,
-            False,
-            0,
-            ("smoke",),
-            test_results=(AdapterTestResult("smoke", "pass"),),
+            True, False, 0, ("smoke",), test_results=(AdapterTestResult("smoke", "pass"),)
         ),
     )
 
@@ -2674,56 +2538,11 @@ def test_unchanged_adapter_result_is_stale(tmp_path: Path) -> None:
             handle,
             prepared,
             lambda _command, timeout: SubprocessResult(
-                returncode=0,
-                stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n",
+                returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n"
             ),
             ("smoke",),
             cocotb=False,
         )
-
-
-def test_stdout_cannot_forge_trace_without_authenticated_evidence(tmp_path: Path) -> None:
-    handle = _handle(tmp_path)
-    prepared = _prepared(handle, cocotb=False)
-    project = tmp_path / ".booley"
-    project.mkdir()
-    (project / "booley.toml").write_text('[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8")
-    run_cwd = tmp_path / "run"
-    run_cwd.mkdir()
-    trace = run_cwd / "forged.fst"
-
-    def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
-        del timeout
-        trace.write_bytes(b"fresh waveform")
-        _write_transport(
-            handle,
-            prepared,
-            ("smoke",),
-            AdapterResult(
-                True,
-                False,
-                0,
-                ("smoke",),
-                test_results=(AdapterTestResult("smoke", "pass"),),
-            ),
-        )
-        return SubprocessResult(
-            returncode=0,
-            stdout=f"BOOLEY_BUILD_STAGE token=abc123 rc=0\nTRACE_OK: {trace}\n",
-        )
-
-    outcome = _run_execution(
-        handle,
-        prepared,
-        invoke,
-        ("smoke",),
-        cocotb=False,
-        options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
-    )
-
-    assert outcome.verdict == "inconclusive"
-    assert all(artifact.kind != "trace" for artifact in outcome.artifacts)
 
 
 def _traced_smoke_launch(handle: TargetHandle, trace: Path, stdout: str = "") -> SubprocessResult:
@@ -2744,8 +2563,7 @@ def _traced_smoke_launch(handle: TargetHandle, trace: Path, stdout: str = "") ->
         ),
     )
     return SubprocessResult(
-        returncode=0,
-        stdout=f"BOOLEY_BUILD_STAGE token=abc123 rc=0\n{stdout}TRACE_OK: {trace}\n",
+        returncode=0, stdout=f"BOOLEY_BUILD_STAGE token=abc123 rc=0\n{stdout}TRACE_OK: {trace}\n"
     )
 
 
@@ -2761,7 +2579,7 @@ def test_traced_attempt_deadline_adds_conversion_budget(tmp_path: Path) -> None:
     commands: list[str] = []
     timeouts: list[int] = []
 
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+    def invoke(command: list[str], *, timeout: int, **kwargs: Any) -> SubprocessResult:
         timeouts.append(timeout)
         commands.append(command[-1])
         return _traced_smoke_launch(handle, tmp_path / "first" / "wave.fst")
@@ -2773,7 +2591,7 @@ def test_traced_attempt_deadline_adds_conversion_budget(tmp_path: Path) -> None:
         ("smoke",),
         cocotb=False,
         options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
+        trace_mode=TraceMode.VCD_FIFO,
     )
 
     assert timeouts == [5 + 7 + 90]
@@ -2787,10 +2605,7 @@ def test_trace_declarations_are_frozen_at_planning(tmp_path: Path) -> None:
     prepared = _prepared(handle, cocotb=False)
     prepared = replace(
         prepared,
-        resolved=replace(
-            prepared.resolved,
-            files=(ResolvedFile("firmware.hex", "user"),),
-        ),
+        resolved=replace(prepared.resolved, files=(ResolvedFile("firmware.hex", "user"),)),
     )
     project = tmp_path / ".booley"
     project.mkdir()
@@ -2811,7 +2626,7 @@ def test_trace_declarations_are_frozen_at_planning(tmp_path: Path) -> None:
     launches: list[str] = []
     launch_timeouts: list[int] = []
 
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+    def invoke(command: list[str], *, timeout: int, **kwargs: Any) -> SubprocessResult:
         if "BOOLEY_BUILD_STAGE" in command[-1]:
             config.write_text(
                 "[flows.sim]\n"
@@ -2835,35 +2650,26 @@ def test_trace_declarations_are_frozen_at_planning(tmp_path: Path) -> None:
         ("smoke",),
         cocotb=False,
         options=SimulationOptions(trace=True),
-        trace_mode=TraceMode.NATIVE_FST,
+        trace_mode=TraceMode.VCD_FIFO,
         canned_at="raw",
     )
 
-    snapshot = outcome.tests[0].workload_snapshot
-    assert snapshot is not None
     assert outcome.verdict == "pass"
     (work,) = (launched_work(command) for command in launches)
     assert work.trace_files == ("../first/*.fst",)
     assert (work.timeout_s, work.trace_convert_timeout_s) == (1, 7)
     # simulation timeout + conversion budget + the fixed 90 s margin
     assert launch_timeouts == [1 + 7 + 90]
-    assert snapshot["controls"]["pre_run_commands"] == ["old"]
-    assert snapshot["controls"]["cycle_sentinels"] == ["[OLD]"]
-    assert snapshot["inputs"][0]["present"] is True
-    assert snapshot["inputs"][0]["bytes"] == len(f"generated{os.linesep}".encode())
     assert outcome.tests[0].cycles == 17
 
 
 @pytest.mark.parametrize(
     ("eda_tool", "artifact_names"),
-    [
-        ("icarus", ("demo.scr", "demo")),
-        ("verilator", ("Vtb_demo",)),
-    ],
+    [("icarus", ("demo.scr", "demo")), ("verilator", ("Vtb_demo",))],
 )
 @pytest.mark.parametrize("observed", [False, True])
 @pytest.mark.parametrize("log_failure", [False, True])
-def test_ordinary_group_builds_before_launching_supplied_snapshot(
+def test_ordinary_group_builds_before_launching_supplied_bundle(
     tmp_path: Path,
     eda_tool: str,
     artifact_names: tuple[str, ...],
@@ -2873,54 +2679,51 @@ def test_ordinary_group_builds_before_launching_supplied_snapshot(
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
     prepared = replace(
-        prepared,
-        eda_tool=eda_tool,
-        resolved=replace(prepared.resolved, eda_tool=eda_tool),
+        prepared, eda_tool=eda_tool, resolved=replace(prepared.resolved, eda_tool=eda_tool)
     )
     artifacts = tuple(prepared.build_root / name for name in artifact_names)
     for artifact in artifacts:
         artifact.write_bytes(b"simulator image")
-    snapshot = tmp_path / "attempt" / "snapshot"
-    snapshot.mkdir(parents=True)
+    bundle = tmp_path / "attempt" / "bundle"
+    bundle.mkdir(parents=True)
+    evidence = tmp_path / "attempt" / "execution-evidence"
     for artifact in artifacts:
-        (snapshot / artifact.name).write_bytes(artifact.read_bytes())
+        (bundle / artifact.name).write_bytes(artifact.read_bytes())
     run_cwd = tmp_path / "run"
     run_cwd.mkdir()
     commands: list[list[str]] = []
     timeouts: list[int] = []
-    snapshot_invoke = _snapshot_invoke(commands, eda_tool, handle, snapshot)
+    bundle_invoke = _bundle_invoke(commands, eda_tool, handle, evidence)
 
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+    def invoke(command: list[str], *, timeout: int, **kwargs: Any) -> SubprocessResult:
         timeouts.append(timeout)
-        return snapshot_invoke(command, timeout=timeout)
+        return bundle_invoke(command, timeout=timeout)
 
     execution = SimulationExecution(
-        invoke=invoke,
-        options=SimulationOptions(timeout_ms=5000, build_timeout_ms=7000),
+        invoke=invoke, options=SimulationOptions(timeout_ms=5000, build_timeout_ms=7000)
     )
     with (
         patch(
             "booley.flows.sim.execution.engine.TargetCatalog.build",
             return_value=_inspection(cocotb=False),
         ),
-        patch.object(execution, "_prepare_build", return_value=(prepared, TraceMode.VCD_FIFO)),
+        patch("booley.flows.sim.execution.engine.prepare_simulation_build", return_value=prepared),
         patch("booley.flows.sim.execution.engine.new_attempt_token", return_value="abc123"),
-        patch.object(SimulationBuildSession, "capture_inputs", return_value={}),
-        patch.object(SimulationBuildSession, "authorize_fresh_image", return_value=artifacts),
+        canned_build_session(artifacts=artifact_names),
     ):
         with execution.ordinary_group(handle, ("smoke",)) as group:
             build = group.compile()
             assert build.passed
             assert group.artifact_paths == artifacts
             assert len(commands) == 1
-        sink = LiveProgressSink(tmp_path / "progress.json", tmp_path, "snapshot")
+        sink = LiveProgressSink(tmp_path / "progress.json", tmp_path, "bundle")
         with (
             install_progress(sink) if observed else nullcontext(),
             patch("booley.flows.run_log.begin_run_log", side_effect=OSError("full"))
             if log_failure
             else nullcontext(),
         ):
-            outcome = group.launch_snapshot(snapshot, run_cwd)
+            outcome = group.launch_bundle(bundle, evidence, run_cwd)
 
     assert outcome.passed
     if observed and log_failure:
@@ -2930,33 +2733,25 @@ def test_ordinary_group_builds_before_launching_supplied_snapshot(
     launch = commands[1][-1]
     work = launched_work(launch)
     assert work.adapter == eda_tool
-    assert Path(work.build_dir) == snapshot
+    assert Path(work.build_dir) == bundle
     assert Path(work.run_cwd) == run_cwd
-    assert Path(work.work_dir) == snapshot.parent / "execution-evidence"
+    assert Path(work.work_dir) == evidence
     assert str(prepared.build_root) not in repr(work)
 
 
-def _snapshot_invoke(commands, eda_tool, handle, snapshot):
-    def invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+def _bundle_invoke(commands, eda_tool, handle, evidence):
+    def invoke(command: list[str], *, timeout: int, **kwargs: Any) -> SubprocessResult:
         del timeout
         commands.append(command)
         if "BOOLEY_BUILD_STAGE" in command[-1]:
             return SubprocessResult(returncode=0, stdout="BOOLEY_BUILD_STAGE token=abc123 rc=0\n")
         identity = AdapterTransportIdentity(
-            eda_tool,
-            "abc123",
-            handle.identity,
-            ("smoke",),
-            snapshot.parent / "execution-evidence" / "adapter-abc123.json",
+            eda_tool, "abc123", handle.identity, ("smoke",), evidence / "adapter-abc123.json"
         )
         write_adapter_result(
             identity,
             AdapterResult(
-                True,
-                False,
-                0,
-                ("smoke",),
-                test_results=(AdapterTestResult("smoke", "pass"),),
+                True, False, 0, ("smoke",), test_results=(AdapterTestResult("smoke", "pass"),)
             ),
         )
         return SubprocessResult(returncode=0, stdout="[SIM_RESULT] PASSED\n")
@@ -2964,9 +2759,7 @@ def _snapshot_invoke(commands, eda_tool, handle, snapshot):
     return invoke
 
 
-def test_ordinary_group_refuses_snapshot_launch_until_lease_released(
-    tmp_path: Path,
-) -> None:
+def test_ordinary_group_refuses_bundle_launch_until_lease_released(tmp_path: Path) -> None:
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
     execution = SimulationExecution(invoke=MagicMock(), options=SimulationOptions())
@@ -2975,36 +2768,30 @@ def test_ordinary_group_refuses_snapshot_launch_until_lease_released(
             "booley.flows.sim.execution.engine.TargetCatalog.build",
             return_value=_inspection(cocotb=False),
         ),
-        patch.object(execution, "_prepare_build", return_value=(prepared, TraceMode.VCD_FIFO)),
+        patch("booley.flows.sim.execution.engine.prepare_simulation_build", return_value=prepared),
         patch("booley.flows.sim.execution.engine.new_attempt_token", return_value="abc123"),
         execution.ordinary_group(handle, ("smoke",)) as group,
         pytest.raises(SimulationBuildSlotError, match="leave ordinary_group"),
     ):
-        group.launch_snapshot(tmp_path / "snapshot", tmp_path / "run")
-
-
-@pytest.mark.parametrize(
-    "output",
-    [
-        pytest.param("[SIM_CYCLES]", id="empty-payload"),
-        pytest.param("[SIM_CYCLES] smoke nope", id="non-digit-count"),
-        pytest.param("[SIM_CYCLES] nope", id="non-digit-unnamed"),
-        pytest.param("[SIM_CYCLES] smoke \u0661\u0662", id="non-ascii-digits"),
-        pytest.param("[SIM_CYCLES] smoke \u00b2", id="superscript-digit"),
-    ],
-)
-def test_cycle_count_malformed_records(output: str) -> None:
-    assert _cycle_observation(output, "smoke", ()) == ("malformed", None)
-
-
-def test_cycle_count_tries_sentinels_longest_first() -> None:
-    sentinels = ("CYCLES", "CYCLES TOTAL")
-    assert _cycle_observation("CYCLES TOTAL smoke 20", "smoke", sentinels) == ("observed", 20)
+        group.launch_bundle(tmp_path / "bundle", tmp_path / "evidence", tmp_path / "run")
 
 
 @pytest.mark.parametrize(
     ("output", "sentinels", "expected"),
     [
+        pytest.param("[SIM_CYCLES]", (), ("malformed", None), id="empty-payload"),
+        pytest.param("[SIM_CYCLES] smoke nope", (), ("malformed", None), id="non-digit-count"),
+        pytest.param("[SIM_CYCLES] nope", (), ("malformed", None), id="non-digit-unnamed"),
+        pytest.param(
+            "[SIM_CYCLES] smoke \u0661\u0662", (), ("malformed", None), id="non-ascii-digits"
+        ),
+        pytest.param("[SIM_CYCLES] smoke \u00b2", (), ("malformed", None), id="superscript-digit"),
+        pytest.param(
+            "CYCLES TOTAL smoke 20",
+            ("CYCLES", "CYCLES TOTAL"),
+            ("observed", 20),
+            id="longest-sentinel-first",
+        ),
         pytest.param(
             "log\n[SIM_CYCLES] stress 200\n[SIM_CYCLES]   smoke   42\nmore",
             (),
@@ -3033,10 +2820,7 @@ def test_cycle_count_tries_sentinels_longest_first() -> None:
             "[SIM_CYCLES] smoke 7\n[SIM_CYCLES] 3", (), ("observed", 7), id="named-beats-unnamed"
         ),
         pytest.param(
-            "[SIM_CYCLES] stress 5\n[SIM_CYCLES] 3",
-            (),
-            ("legacy", 3),
-            id="other-test-and-unnamed",
+            "[SIM_CYCLES] stress 5\n[SIM_CYCLES] 3", (), ("legacy", 3), id="other-test-and-unnamed"
         ),
         pytest.param(
             "[SIM_CYCLES] smoke 10\nCYCLES[1] smoke 9",
@@ -3050,29 +2834,61 @@ def test_cycle_count_tries_sentinels_longest_first() -> None:
             ("observed", 12),
             id="configured-multi-word-sentinel",
         ),
+        pytest.param(
+            "[SIM_CYCLES] smoke nope\n[SIM_CYCLES] 5",
+            (),
+            ("malformed", None),
+            id="bad-named-not-rescued",
+        ),
+        pytest.param(
+            "[SIM_CYCLES] stress 5\n[SIM_CYCLES] nope",
+            (),
+            ("malformed", None),
+            id="bad-unnamed-beats-other",
+        ),
+        pytest.param(
+            "[SIM_CYCLES]\n[SIM_CYCLES] stress 5",
+            (),
+            ("malformed", None),
+            id="empty-without-own-record",
+        ),
     ],
 )
-def test_cycle_count_well_formed_statuses(
-    output: str, sentinels: tuple[str, ...], expected: tuple[str, int | None]
+def test_cycle_count_records_are_classified_per_test(
+    tmp_path: Path, output: str, sentinels: tuple[str, ...], expected: tuple[str, int | None]
 ) -> None:
-    assert _cycle_observation(output, "smoke", sentinels) == expected
+    handle = _handle(tmp_path)
+    prepared = _prepared(handle, cocotb=False)
+    if sentinels:
+        (tmp_path / ".booley").mkdir()
+        (tmp_path / ".booley" / "booley.toml").write_text(
+            f"[flows.sim]\ncycle_sentinels = {json.dumps(list(sentinels))}\n", encoding="utf-8"
+        )
+
+    def invoke(_command: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        _write_transport(handle, prepared, ("smoke",), _passing_result())
+        return SubprocessResult(
+            returncode=0, stdout=f"BOOLEY_BUILD_STAGE token=abc123 rc=0\n{output}"
+        )
+
+    outcome = _run_execution(handle, prepared, invoke, ("smoke",), cocotb=False)
+
+    assert (outcome.tests[0].cycle_status, outcome.tests[0].cycles) == expected
 
 
-def test_cycle_count_multi_word_test_name() -> None:
-    output = "[SIM_CYCLES]   pipeline smoke   42"
-    assert _cycle_observation(output, "pipeline smoke", ()) == ("observed", 42)
-
-
-@pytest.mark.parametrize(
-    "output",
-    [
-        pytest.param("[SIM_CYCLES] smoke nope\n[SIM_CYCLES] 5", id="bad-named-not-rescued"),
-        pytest.param("[SIM_CYCLES] stress 5\n[SIM_CYCLES] nope", id="bad-unnamed-beats-other"),
-        pytest.param("[SIM_CYCLES]\n[SIM_CYCLES] stress 5", id="empty-without-own-record"),
-    ],
-)
-def test_cycle_count_malformed_record_outranks_other_records(output: str) -> None:
-    assert _cycle_observation(output, "smoke", ()) == ("malformed", None)
+@contextmanager
+def _real_group(project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """An ordinary group of the ``sim`` target of *project* built with the fake Icarus tools."""
+    fake_bin = _write_fake_icarus_tools(tmp_path)
+    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
+    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
+    execution = SimulationExecution(
+        invoke=_subprocess_invoker(project),
+        options=SimulationOptions(timeout_ms=hang_guard_s() * 1000),
+    )
+    with execution.ordinary_group(handle, ()) as group:
+        yield group
 
 
 @pytest.mark.parametrize("copyto", ["firmware.hex", "data/firmware.hex", None])
@@ -3097,13 +2913,7 @@ def test_real_copyto_prepared_source_entries(
             ", copyto: firmware.hex", "" if copyto is None else ", copyto: " + copyto
         )
     )
-    fake_bin = _write_fake_icarus_tools(tmp_path)
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    execution = SimulationExecution(
-        invoke=_subprocess_invoker(project), options=SimulationOptions(timeout_ms=30_000)
-    )
-    with execution.ordinary_group(handle, ()) as group:
+    with _real_group(project, tmp_path, monkeypatch) as group:
         entries = group.prepared_source_entries()
         data = next(entry for entry in entries if str(entry["path"]).endswith("firmware.hex"))
         assert data["source_path"] == "data/firmware.hex"
@@ -3133,6 +2943,8 @@ def test_real_copyto_prepared_source_entries(
 def test_copyto_source_association_requires_unique_full_destination_and_core(
     tmp_path, core, declarations, expected
 ):
+    # Private seam: the declaration map comes from FuseSoC's resolved core graph; only a
+    # stubbed map reaches the ambiguous and foreign-core cases without four real cores.
     from booley.flows.sim.execution.engine import _SourceDeclaration
 
     group = _prepared_group_with_sources(_handle(tmp_path))
@@ -3157,13 +2969,7 @@ def test_copyto_source_association_requires_unique_full_destination_and_core(
 def test_copyto_declaration_drift_refuses_publication(tmp_path, monkeypatch):
     project = tmp_path / "project"
     _write_runtime_input_project(project)
-    fake_bin = _write_fake_icarus_tools(tmp_path)
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    execution = SimulationExecution(
-        invoke=_subprocess_invoker(project), options=SimulationOptions(timeout_ms=30_000)
-    )
-    with execution.ordinary_group(handle, ()) as group:
+    with _real_group(project, tmp_path, monkeypatch) as group:
         core = project / "runtime_input.core"
         core.write_text(core.read_text().replace("copyto: firmware.hex", "copyto: changed.hex"))
         with pytest.raises(SimulationBuildSlotError, match="compile inputs changed"):
@@ -3174,6 +2980,8 @@ def test_copyto_declaration_drift_refuses_publication(tmp_path, monkeypatch):
     "source, expected", [("nested/../data.hex", "data.hex"), ("../outside.hex", None)]
 )
 def test_copyto_declared_path_lexical_confinement(tmp_path, source, expected):
+    # Private seam: FuseSoC refuses a `..` source path before staging, so no public
+    # request reaches this confinement check.
     from booley.flows.sim.execution.engine import _safe_declared_path
 
     if expected is None:
@@ -3202,13 +3010,7 @@ def test_prepared_source_entries_real_dependency_core_export_root(tmp_path, monk
     (dependency / "data.core").write_text(
         "CAPI=2:\nname: acme:lib:data:1\nfilesets:\n  data:\n    files: [inputs/firmware.hex]\n    file_type: user\ntargets:\n  default:\n    filesets: [data]\n"
     )
-    fake_bin = _write_fake_icarus_tools(tmp_path)
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    execution = SimulationExecution(
-        invoke=_subprocess_invoker(project), options=SimulationOptions(timeout_ms=30_000)
-    )
-    with execution.ordinary_group(handle, ()) as group:
+    with _real_group(project, tmp_path, monkeypatch) as group:
         data = next(
             entry
             for entry in group.prepared_source_entries()
@@ -3235,13 +3037,7 @@ def test_real_copyto_same_basename_uses_full_declared_paths(tmp_path, monkeypatc
             "      - other/firmware.hex: {file_type: user, copyto: second.hex}\ntargets:\n",
         )
     )
-    fake_bin = _write_fake_icarus_tools(tmp_path)
-    monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ['PATH']}")
-    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    execution = SimulationExecution(
-        invoke=_subprocess_invoker(project), options=SimulationOptions(timeout_ms=30_000)
-    )
-    with execution.ordinary_group(handle, ()) as group:
+    with _real_group(project, tmp_path, monkeypatch) as group:
         entries = {entry["path"]: entry for entry in group.prepared_source_entries()}
         assert entries["first.hex"]["source_path"] == "data/firmware.hex"
         assert entries["second.hex"]["source_path"] == "other/firmware.hex"
@@ -3250,26 +3046,346 @@ def test_real_copyto_same_basename_uses_full_declared_paths(tmp_path, monkeypatc
 
 @pytest.mark.parametrize("observed", [False, True])
 def test_retained_log_failure_keeps_build_slot_failure_boundary(tmp_path, observed):
-    from booley.flows.sim.build_session import SimulationBuildSlotError
-
     handle = _handle(tmp_path)
     prepared = _prepared(handle, cocotb=False)
-    execution = SimulationExecution(invoke=MagicMock(), options=SimulationOptions())
-    session = MagicMock()
-    session.try_reuse.return_value = prepared
-    execution._build_session = session
+    retained_root = tmp_path / "retained"
+    retained_root.mkdir()
+    retained = replace(prepared, build_root=retained_root, work_root=retained_root)
+    invoke = MagicMock()
+    execution = SimulationExecution(invoke=invoke, options=SimulationOptions())
     sink = LiveProgressSink(tmp_path / "progress.json", tmp_path, "reuse")
+    real_begin = run_log.begin_run_log
+
+    def begin(root: Path, *args: Any, **kwargs: Any) -> Any:
+        if root == retained_root:
+            raise OSError("full")
+        return real_begin(root, *args, **kwargs)
+
     with (
         install_progress(sink) if observed else nullcontext(),
         patch(
             "booley.flows.sim.execution.engine.TargetCatalog.build",
             return_value=_inspection(cocotb=False),
         ),
-        patch.object(execution, "_prepare_build", return_value=(prepared, TraceMode.VCD_FIFO)),
-        patch("booley.flows.run_log.begin_run_log", side_effect=OSError("full")),
+        patch("booley.flows.sim.execution.engine.prepare_simulation_build", return_value=prepared),
+        _compile_surface_patch(handle),
+        canned_build_session(reusable_key="key"),
+        patch.object(SimulationBuildSession, "try_reuse", return_value=retained),
+        patch.object(SimulationBuildSession, "discard_candidate") as discard,
+        patch("booley.flows.run_log.begin_run_log", side_effect=begin),
+        pytest.raises(SimulationBuildSlotError, match="cannot open retained generation log"),
+        execution.ordinary_group(handle, ()) as group,
     ):
-        attempt = execution._prepare_attempt(handle, ())
-        with pytest.raises(SimulationBuildSlotError, match="cannot open retained generation log"):
-            execution._select_generation_for_group(handle, attempt, {})
-    session.discard_candidate.assert_called_once_with(prepared.work_root)
-    execution._invoke.assert_not_called()
+        group.compile()
+    discard.assert_called_once_with(prepared.work_root)
+    invoke.assert_not_called()
+
+
+def test_lease_wait_reports_and_is_bounded_by_the_build_timeout(tmp_path: Path) -> None:
+    """A busy Target slot shows that the run waits, for the build timeout, not 60 s (#4843)."""
+    handle = _handle(tmp_path)
+    execution = SimulationExecution(
+        invoke=MagicMock(), options=SimulationOptions(build_timeout_ms=1000)
+    )
+    stream = io.StringIO()
+    slot = simulation_build_slot(handle, "")
+    slot.mkdir(parents=True)
+    with (
+        (slot / "lease.lock").open("a+", encoding="utf-8") as holder,
+        TerminalProgress("sim", "sim", tmp_path, stream=stream).installed() as progress,
+        _compile_surface_patch(handle),
+        patch("booley.flows.sim.execution.engine._source_declarations", return_value=()),
+    ):
+        acquire_file_lock(holder)
+        started = time.monotonic()
+        with (
+            pytest.raises(SimulationBuildLeaseTimeoutError, match="busy for 1s"),
+            execution.ordinary_group(handle, ()),
+        ):
+            pass
+        waited = time.monotonic() - started
+        stage = progress.stage
+
+    assert "waiting for the Simulation build slot" in stage
+    # A loose upper bound on a real 1 s wait; the old fixed wait was 60 s.
+    assert waited < 30
+
+
+def _assert_launch_batching(
+    verilator_handle: TargetHandle,
+    verilator_prepared: PreparedSimulationBuild,
+    cocotb_handle: TargetHandle,
+) -> None:
+    from booley.flows.sim.build import BuildOutcome
+    from booley.flows.sim.execution.composition import select_adapter_for_build
+    from booley.flows.sim.execution.engine import SimulationBuildHandle
+    from booley.flows.test_runs import build_test_run
+
+    two_runs = (build_test_run("a"), build_test_run("b"))
+    passed_build = BuildOutcome(ran=True, verdict="pass", failure_kind=None)
+    native_build = SimulationBuildHandle(
+        verilator_handle,
+        verilator_prepared,
+        TraceMode.VCD_FIFO,
+        passed_build,
+        select_adapter_for_build(verilator_prepared),
+    )
+    with pytest.raises(ValueError, match="one Test Run"):
+        SimulationExecution(invoke=MagicMock(), options=SimulationOptions()).launch(
+            native_build, two_runs
+        )
+
+    launched_cmds: list[str] = []
+    cocotb_prepared = _prepared(cocotb_handle, cocotb=True, eda_tool="verilator")
+    cocotb_build = SimulationBuildHandle(
+        cocotb_handle,
+        cocotb_prepared,
+        TraceMode.VCD_FIFO,
+        passed_build,
+        select_adapter_for_build(cocotb_prepared),
+    )
+
+    def _capture_launch(cmd: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        launched_cmds.append(cmd[-1])
+        return SubprocessResult(returncode=0, stdout="")
+
+    SimulationExecution(invoke=_capture_launch, options=SimulationOptions()).launch(
+        cocotb_build, two_runs
+    )
+    assert launched_work(launched_cmds[0]).tests == ("a", "b")
+
+
+def _assert_fallback_test_names(tmp_path: Path) -> None:
+    for label, eda_tool, is_cocotb, expected_name in (
+        ("fb-cocotb", "verilator", True, ""),
+        ("fb-icarus", "icarus", False, "sim"),
+        ("fb-verilator", "verilator", False, "sim"),
+    ):
+        case_root = tmp_path / label
+        case_root.mkdir()
+        case_handle = _handle(case_root, eda_tool=eda_tool)
+        case_prepared = _prepared(case_handle, cocotb=is_cocotb, eda_tool=eda_tool)
+
+        def _empty_results_invoke(
+            _cmd: list[str],
+            *,
+            timeout: int,
+            _h: TargetHandle = case_handle,
+            _p: PreparedSimulationBuild = case_prepared,
+            _a: str = "cocotb" if is_cocotb else eda_tool,
+        ) -> SubprocessResult:
+            del timeout
+            _write_transport(
+                _h, _p, (), AdapterResult(False, False, 1, (), test_results=()), adapter=_a
+            )
+            return SubprocessResult(returncode=1, stdout="")
+
+        outcome = _run_execution(
+            case_handle, case_prepared, _empty_results_invoke, None, cocotb=is_cocotb
+        )
+        assert outcome.tests[0].name == expected_name
+
+
+def test_execution_engine_honors_adapter_seam_capabilities(tmp_path: Path) -> None:
+    cocotb_root = tmp_path / "cocotb-trace"
+    cocotb_root.mkdir()
+    cocotb_handle = _handle(cocotb_root, eda_tool="verilator")
+    with pytest.raises(
+        fusesoc_registry.FuseSocError, match="Cocotb Target 'sim' requests native FST"
+    ):
+        _run_execution(
+            cocotb_handle,
+            _prepared(cocotb_handle, cocotb=True, eda_tool="verilator"),
+            MagicMock(),
+            ("smoke",),
+            cocotb=True,
+            options=SimulationOptions(trace=True),
+            trace_mode=TraceMode.NATIVE_FST,
+        )
+
+    verilator_root = tmp_path / "verilator-trace"
+    (verilator_root / "run").mkdir(parents=True)
+    (verilator_root / ".booley").mkdir()
+    (verilator_root / ".booley" / "booley.toml").write_text(
+        '[flows.sim]\nrun_cwd = "run"\n', encoding="utf-8"
+    )
+    verilator_handle = _handle(verilator_root, eda_tool="verilator")
+    verilator_prepared = _prepared(verilator_handle, cocotb=False, eda_tool="verilator")
+    trace_file = verilator_root / "run" / "wave.fst"
+    verilator_outcome = _run_execution(
+        verilator_handle,
+        verilator_prepared,
+        _passing_trace_invoker(verilator_handle, verilator_prepared, trace_file, fresh=True),
+        ("smoke",),
+        cocotb=False,
+        options=SimulationOptions(trace=True),
+        trace_mode=TraceMode.NATIVE_FST,
+    )
+    assert verilator_outcome.verdict == "pass"
+
+    _assert_fallback_test_names(tmp_path)
+    _assert_launch_batching(verilator_handle, verilator_prepared, cocotb_handle)
+
+
+@pytest.mark.parametrize("run_cwd", [None, "tests/work"], ids=["unset", "literal"])
+def test_private_launch_falls_back_to_shared_run_directory_when_symlinks_fail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    run_cwd: str | None,
+) -> None:
+    from booley.flows.sim.build import BuildOutcome
+    from booley.flows.sim.execution.composition import select_adapter_for_build
+    from booley.flows.sim.execution.engine import SimulationBuildHandle
+    from booley.flows.test_runs import build_test_run
+
+    (tmp_path / ".booley").mkdir()
+    toml = f'[flows.sim]\nrun_cwd = "{run_cwd}"\n' if run_cwd else ""
+    (tmp_path / ".booley/booley.toml").write_bytes(toml.encode())
+    if run_cwd:
+        (tmp_path / run_cwd).mkdir(parents=True)
+    handle = _handle(tmp_path, eda_tool="verilator")
+    prepared = _prepared(handle, cocotb=False, eda_tool="verilator")
+    passed = BuildOutcome(ran=True, verdict="pass", failure_kind=None)
+    build = SimulationBuildHandle(
+        handle, prepared, TraceMode.VCD_FIFO, passed, select_adapter_for_build(prepared)
+    )
+    launched_cmds: list[str] = []
+
+    def fail_symlink(*_args: object, **_kwargs: object) -> None:
+        raise PermissionError("symlink denied")
+
+    def capture(cmd: list[str], *, timeout: int) -> SubprocessResult:
+        del timeout
+        launched_cmds.append(cmd[-1])
+        return SubprocessResult(returncode=0, stdout="")
+
+    monkeypatch.setattr(os, "symlink", fail_symlink)
+    with caplog.at_level("WARNING", logger="booley.flows.sim.execution.engine"):
+        SimulationExecution(invoke=capture, options=SimulationOptions()).launch(
+            build, (build_test_run("smoke"),)
+        )
+
+    assert (
+        Path(launched_work(launched_cmds[0]).run_cwd).resolve()
+        == (tmp_path / (run_cwd or ".")).resolve()
+    )
+    assert any("symlink denied" in rec.message for rec in caplog.records)
+
+
+def _unified_run_invoker(project: Path, *, fail_rc: int = 0) -> Callable[..., SubprocessResult]:
+    fusesoc_invoke = _subprocess_invoker(project)
+
+    def _invoke(cmd: list[str], *, timeout: int, cwd: Path | None = None) -> SubprocessResult:
+        if is_fusesoc_command(cmd):
+            return fusesoc_invoke(cmd, timeout=timeout)
+        script = cmd[-1]
+        token_match = re.search(r"BOOLEY_BUILD_STAGE token=([0-9a-f]+)", script)
+        if token_match is not None:
+            words = shlex.split(script)
+            build_dir = Path(words[words.index("-C") + 1])
+            if not build_dir.is_absolute():
+                build_dir = (cwd or project) / build_dir
+            (build_dir / "acme_lib_runtime_input_1").write_bytes(b"sim-image")
+            return SubprocessResult(
+                returncode=0,
+                stdout=f"BOOLEY_BUILD_STAGE token={token_match.group(1)} rc=0 duration_ms=1\n",
+            )
+        work = launched_work(cmd)
+        result_path = Path(work.adapter_result_path)
+        write_adapter_result(
+            AdapterTransportIdentity(
+                adapter=work.adapter,
+                attempt_token=work.attempt_token,
+                target_identity=work.target_identity,
+                selected_tests=work.tests,
+                result_path=result_path,
+            ),
+            AdapterResult(
+                True,
+                False,
+                0,
+                work.tests,
+                test_results=(AdapterTestResult(name="smoke", verdict="pass"),),
+            ),
+        )
+        return SubprocessResult(returncode=fail_rc, stdout="contradiction" if fail_rc else "")
+
+    return _invoke
+
+
+def test_unified_execution_path_serves_record_and_private_runs(tmp_path: Path) -> None:
+    import importlib.util
+    import uuid
+
+    assert importlib.util.find_spec("booley.flows.sim.execution.record_executor") is not None, (
+        "unified record executor module booley.flows.sim.execution.record_executor is missing"
+    )
+    from booley.flows.endpoint_admission import AdmissionContext
+    from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+    from booley.flows.sim.record.coordinator import SimulationRecordPolicy, WorkExecutionRequest
+    from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
+    from booley.flows.sim.record.store import SimulationRecordStore
+    from booley.flows.test_runs import build_test_run
+
+    project = tmp_path / "project"
+    _write_runtime_input_project(project)
+    catalog = TargetCatalog.build(project)
+    handle = catalog.select("sim", for_flow="sim")
+    invoke = _unified_run_invoker(project)
+    execution = SimulationExecution(invoke=invoke, options=SimulationOptions())
+    plan = plan_ordinary_hdl_simulation_record(
+        handle=handle,
+        inspection=catalog.inspect(handle),
+        preview=execution.preview(handle, NamedTests(("smoke",))),
+        groups=(("smoke",),),
+        required_suite=("smoke",),
+        required_suite_catalog_backed=False,
+        revision="0" * 40,
+        invocation_id=1,
+        execution_id=str(uuid.uuid4()),
+        trace=False,
+    )
+    store = SimulationRecordStore(tmp_path / "record")
+    store.publish_manifest(plan.manifest)
+    manifest = store.load_manifest()
+    work_item = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])[0]
+    attempt_id = str(uuid.uuid4())
+    attempt_ordinal, attempt_dir = store.allocate_attempt_directory(
+        cast(str, work_item["work_item_id"]), attempt_id
+    )
+    request = WorkExecutionRequest(
+        store=store,
+        manifest=manifest,
+        work_item=work_item,
+        attempt_id=attempt_id,
+        attempt_ordinal=attempt_ordinal,
+        attempt_directory=attempt_dir,
+        producer_invocation_id=1,
+        policy=SimulationRecordPolicy(),
+        admission=AdmissionContext(
+            "unmanaged", None, None, "interactive", "", None, lambda: False
+        ),
+        project_root=project,
+        target_handle=handle,
+    )
+    executor = SimulationRecordExecutor(invoke=invoke)
+    executor.prepare_attempt(request)
+    assert executor.execute(request).document["grade"] == "pass"
+
+    private_build = execution.build(handle, build_root=tmp_path / "private-build")
+    assert private_build.handle is not None
+    assert (
+        execution.launch(private_build.handle, (build_test_run("smoke"),)).outcome.verdict
+        == "pass"
+    )
+
+    bad_launch = SimulationExecution(
+        invoke=_unified_run_invoker(project, fail_rc=1), options=SimulationOptions()
+    ).launch(private_build.handle, (build_test_run("smoke"),))
+    assert bad_launch.outcome.infrastructure_failure is not None
+    assert bad_launch.outcome.infrastructure_failure.kind == "adapter_protocol"
+    assert bad_launch.process is not None and bad_launch.process.returncode == 1
+    assert bad_launch.process.stdout == "contradiction"
+    assert bad_launch.adapter is not None and bad_launch.adapter.passed

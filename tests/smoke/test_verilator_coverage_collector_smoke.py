@@ -1,30 +1,20 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import textwrap
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.subprocess_budget import run_bounded_child
+from tests.time_budget import hang_guard_s
 
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.execution.contract import SimulationOptions
-from booley.flows.sim.verilator_coverage import (
-    PINNED_VERILATOR,
-    CoverageCollectionRequest,
-    CoverageSource,
-    CoverageTarget,
-    SelectedCoverageRun,
-    SimulationBuildResult,
-    SimulationCommandResult,
-    SimulationRunResult,
-    collect,
-)
 from booley.flows.sim.verilator_coverage_execution import collect_target_coverage
 from booley.targets.catalog import TargetCatalog
 
@@ -32,142 +22,20 @@ pytestmark = pytest.mark.skipif(
     shutil.which("verilator") is None or shutil.which("verilator_coverage") is None,
     reason="real smoke runs inside the pinned Booley Sandbox Image",
 )
-_TOOL_TIMEOUT_S = 120
 
 
-class _RealVerilatorExecution:
-    def __init__(self, source: Path, build_dir: Path) -> None:
-        self.source = source
-        self.build_dir = build_dir
-
-    def build(self, request) -> SimulationBuildResult:
-        version = run_bounded_child(
-            ["verilator", "--version"], timeout=SUBPROCESS_TIMEOUT_S, check=True
-        ).stdout
-        provenance = Path("/usr/local/share/verilator/BOOLEY-SOURCE.txt")
-        if (
-            f"Verilator {PINNED_VERILATOR.tag.removeprefix('v')}" not in version
-            or not provenance.is_file()
-            or PINNED_VERILATOR.commit not in provenance.read_text(encoding="utf-8")
-        ):
-            return SimulationBuildResult(success=False, output=version)
-        result = run_bounded_child(
-            [
-                "verilator",
-                "--binary",
-                "--timing",
-                "--top-module",
-                "counter_tb",
-                "--Mdir",
-                str(self.build_dir),
-                *request.instrumentation,
-                str(self.source),
-            ],
-            timeout=_TOOL_TIMEOUT_S,
-        )
-        return SimulationBuildResult(
-            success=result.returncode == 0,
-            output=result.stdout + result.stderr,
-            collector=PINNED_VERILATOR,
-        )
-
-    def run(self, request) -> SimulationRunResult:
-        request.raw_path.parent.mkdir(parents=True, exist_ok=True)
-        environment = os.environ.copy()
-        environment.update(request.environment)
-        result = run_bounded_child(
-            [str(self.build_dir / "Vcounter_tb"), *request.argv_suffix],
-            cwd=request.raw_path.parent,
-            env=environment,
-            timeout=_TOOL_TIMEOUT_S,
-        )
-        return SimulationRunResult(
-            verdict="pass" if result.returncode == 0 else "fail",
-            output=result.stdout + result.stderr,
-        )
-
-    def command(self, request) -> SimulationCommandResult:
-        request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        result = run_bounded_child(list(request.argv), cwd=request.cwd, timeout=_TOOL_TIMEOUT_S)
-        return SimulationCommandResult(
-            returncode=result.returncode,
-            stdout=result.stdout,
-            stderr=result.stderr,
-        )
-
-
-def test_real_generated_main_native_database_is_queryable_and_merge_equivalent(
-    tmp_path: Path,
-) -> None:
-    source = tmp_path / "counter.sv"
-    source.write_text(
-        """
-module counter(input logic clk, output logic [1:0] value);
-  always_ff @(posedge clk) value <= value + 1'b1;
-endmodule
-
-module counter_tb;
-  logic clk = 0;
-  logic [1:0] value;
-  counter dut(.clk(clk), .value(value));
-  always #1 clk = ~clk;
-  initial begin
-    repeat (4) @(posedge clk);
-    $display("PASS value=%0d", value);
-    $finish;
-  end
-endmodule
-""".strip()
-        + "\n",
-        encoding="utf-8",
-    )
-    request = CoverageCollectionRequest(
-        target=CoverageTarget(
-            identity="smoke:booley:counter:1#sim_counter",
-            selector="sim_counter",
-            toplevel="counter_tb",
-            harness="generated_main",
-            sources=(CoverageSource(str(source), "rtl/counter.sv", "rtl"),),
-        ),
-        selected_tests=(SelectedCoverageRun("generated_main"),),
-        artifact_root=tmp_path / "campaign",
-    )
-
-    result = collect(request, _RealVerilatorExecution(source, tmp_path / "build"))
-
-    assert result.status == "complete", [
-        (finding.code, finding.message) for finding in result.findings
-    ]
-    assert result.runs[0].simulation_verdict == "pass"
-    assert result.merge.status == "equivalent"
-    assert any(point.identity.metric == "line" for point in result.points)
-    assert [artifact.kind for artifact in result.artifacts] == [
-        "raw_native",
-        "merged_native",
-    ]
-
-
-def _invoke(command: list[str], *, timeout: int) -> SubprocessResult:
+def _invoke(command: list[str], *, timeout: int, cwd: Path | None = None) -> SubprocessResult:
     try:
         # Unbounded child: the test handles the timeout itself and falls back to a timed_out result
         completed = subprocess.run(
-            command,
-            timeout=timeout,
-            capture_output=True,
-            text=True,
-            check=False,
+            command, cwd=cwd, timeout=timeout, capture_output=True, text=True, check=False
         )
     except subprocess.TimeoutExpired as exc:
         return SubprocessResult(
-            returncode=-1,
-            stdout=exc.stdout or "",
-            stderr=exc.stderr or "",
-            timed_out=True,
+            returncode=-1, stdout=exc.stdout or "", stderr=exc.stderr or "", timed_out=True
         )
     return SubprocessResult(
-        returncode=completed.returncode,
-        stdout=completed.stdout,
-        stderr=completed.stderr,
+        returncode=completed.returncode, stdout=completed.stdout, stderr=completed.stderr
     )
 
 
@@ -255,6 +123,8 @@ targets:
     toplevel: {top}
 """
     (root / "counter.core").write_text(content, encoding="utf-8")
+    if not (root / ".git").exists():
+        run_bounded_child(["git", "-C", str(root), "init", "-q"], check=True)
 
 
 def _collect_target(root: Path, test: str):
@@ -262,48 +132,50 @@ def _collect_target(root: Path, test: str):
     return collect_target_coverage(
         handle,
         selected_tests=(test,),
-        artifact_root=root / "campaign",
+        artifact_root=root / "record",
         invoke=_invoke,
-        options=SimulationOptions(timeout_ms=30_000),
+        options=SimulationOptions(timeout_ms=hang_guard_s() * 1000),
     )
 
 
-def test_real_target_collects_through_simulation_execution_path(tmp_path: Path) -> None:
-    _write_generated_target(tmp_path)
-    result = _collect_target(tmp_path, "smoke")
+@pytest.mark.parametrize(
+    ("write_target", "test", "window", "hooks"),
+    [
+        (_write_generated_target, "smoke", "whole_run", ()),
+        (
+            partial(_write_generated_target, post_reset=True),
+            "hdl_post_reset",
+            "post_reset",
+            ("artifact:hook:001",),
+        ),
+        (_write_custom_target, "custom", "post_reset", ("artifact:hook:001",)),
+    ],
+    ids=["generated", "hdl-post-reset", "custom-main"],
+)
+def test_real_target_collects_through_simulation_execution_path(
+    tmp_path: Path,
+    write_target: Callable[[Path], None],
+    test: str,
+    window: str,
+    hooks: tuple[str, ...],
+) -> None:
+    """A real native database per harness, merged and windowed through the packaged hooks."""
+    write_target(tmp_path)
+    result = _collect_target(tmp_path, test)
     assert result.status == "complete", [
         (finding.code, finding.message) for finding in result.findings
     ]
     assert result.runs[0].simulation_verdict == "pass"
     assert result.merge.status == "equivalent"
     assert any(point.identity.metric == "line" for point in result.points)
-
-
-def test_real_hdl_post_reset_collection_uses_packaged_hook_bridge(tmp_path: Path) -> None:
-    _write_generated_target(tmp_path, post_reset=True)
-    result = _collect_target(tmp_path, "hdl_post_reset")
-    assert result.status == "complete", [
-        (finding.code, finding.message) for finding in result.findings
-    ]
-    assert result.coverage_window.mode == "post_reset"
-    assert result.coverage_window.hook_artifacts == ("artifact:hook:001",)
-
-
-def test_real_custom_main_collects_through_packaged_window_hooks(tmp_path: Path) -> None:
-    _write_custom_target(tmp_path)
-    result = _collect_target(tmp_path, "custom")
-    assert result.status == "complete", [
-        (finding.code, finding.message) for finding in result.findings
-    ]
-    assert result.runs[0].simulation_verdict == "pass"
-    assert result.coverage_window.mode == "post_reset"
-    assert result.coverage_window.hook_artifacts == ("artifact:hook:001",)
-    assert result.merge.status == "equivalent"
+    assert {"raw_native", "merged_native"} <= {artifact.kind for artifact in result.artifacts}
+    assert result.coverage_window.mode == window
+    assert result.coverage_window.hook_artifacts == hooks
 
 
 def test_real_custom_main_retains_failed_write_hook_evidence(tmp_path: Path) -> None:
     _write_custom_target(tmp_path)
-    raw_destination = tmp_path / "campaign/native/raw/001-custom@1.dat"
+    raw_destination = tmp_path / "record/native/raw/001-custom@1.dat"
     raw_destination.mkdir(parents=True)
 
     result = _collect_target(tmp_path, "custom")
@@ -316,16 +188,16 @@ def test_real_custom_main_retains_failed_write_hook_evidence(tmp_path: Path) -> 
     hook = next(
         artifact for artifact in result.artifacts if artifact.kind == "coverage_hook_evidence"
     )
-    document = json.loads((tmp_path / "campaign" / hook.path).read_text(encoding="utf-8"))
+    document = json.loads((tmp_path / "record" / hook.path).read_text(encoding="utf-8"))
     assert document["events"] == [
         {"hook": "start", "sequence": 1, "success": True},
         {"hook": "write", "sequence": 2, "success": False},
     ]
 
 
-def _coverage_campaign_path(reports: Path, detail: Mapping[str, Any]) -> Path:
+def _coverage_record_path(reports: Path, detail: Mapping[str, Any]) -> Path:
     """Locate the public Coverage reference from its typed, invocation-relative artifact."""
-    reference = detail["targets"]["sim"]["coverage_campaign"]
+    reference = detail["targets"]["sim"]["coverage_record"]
     assert reference["path_base"] == "report_invocation"
     return reports / "sim" / "1" / reference["path"]
 
@@ -334,10 +206,10 @@ def _coverage_campaign_path(reports: Path, detail: Mapping[str, Any]) -> Path:
     "harness,trace",
     [("generated", False), ("generated", True), ("post_reset", False), ("custom", False)],
 )
-def test_real_coverage_flow_publishes_canonical_campaign(
+def test_real_coverage_flow_publishes_canonical_simulation_record(
     tmp_path: Path, harness: str, trace: bool
 ) -> None:
-    from booley.flows.sim.coverage_reference import resolve_coverage_campaign_reference
+    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
     from booley.flows.sim.flow import SimulateFlow
     from booley.flows.sim.request import SimRequest
 
@@ -359,24 +231,26 @@ def test_real_coverage_flow_publishes_canonical_campaign(
     )
     if trace and harness == "generated":
         # The auto-main fixture builds no waveform writer, so the requested
-        # trace is honestly inconclusive (#884); the Coverage Campaign still
+        # trace is honestly inconclusive (#884); the Coverage Record still
         # publishes complete evidence below.
         assert result.exit_code == 1, result.outcome
         assert result.outcome.detail["targets"]["sim"]["simulation"] == "inconclusive"
     else:
         assert result.exit_code == 0, result.outcome
-    path = _coverage_campaign_path(tmp_path / "reports", result.outcome.detail)
-    resolved = resolve_coverage_campaign_reference(path)
-    campaign = resolved.loaded.campaign
-    assert campaign.target.identity == "booley:smoke:coverage:1#sim"
-    assert campaign.collection["status"] == "complete"
-    assert campaign.evaluation["status"] == "not_requested"
-    assert campaign.build["trace"] is trace
-    assert campaign.points
+    path = _coverage_record_path(tmp_path / "reports", result.outcome.detail)
+    resolved = resolve_coverage_record_reference(path)
+    coverage_record = resolved.loaded.coverage_record
+    assert coverage_record.target.identity == "booley:smoke:coverage:1#sim"
+    assert coverage_record.collection["status"] == "complete"
+    assert coverage_record.evaluation["status"] == "not_requested"
+    assert coverage_record.build["trace"] is trace
+    assert coverage_record.points
 
 
 def _prepare_cocotb_cache_project(root: Path) -> Path:
     from tests.fixtures.verilator_acceptance.flow_fixture import write_project
+
+    from booley.runtime.project_gitignore import PROJECT_GITIGNORE
 
     write_project(root, "cocotb", "pass")
     helper = root / "project_helper.py"
@@ -402,7 +276,8 @@ def _prepare_cocotb_cache_project(root: Path) -> Path:
         )
     )
     (root / ".booley/tests.toml").write_text('[sim]\ntests = ["check", "another"]\n')
-    (root / ".gitignore").write_text(".booley/.runtime/\nreports/\n", encoding="utf-8")
+    (root / ".booley/.gitignore").write_text(PROJECT_GITIGNORE, encoding="utf-8", newline="\n")
+    (root / ".gitignore").write_text("reports/\n", encoding="utf-8", newline="\n")
     run_bounded_child(["git", "init", "-q"], cwd=root, check=True)
     run_bounded_child(["git", "add", "."], cwd=root, check=True)
     run_bounded_child(
@@ -436,17 +311,15 @@ def _assert_python_cache_evidence(root: Path, helper: Path) -> None:
     assert Path(evidence["module"]).name == "test_case.py"
 
 
-def _assert_two_run_coverage_campaign(root: Path, detail: Mapping[str, Any]) -> None:
-    from booley.flows.sim.coverage_reference import resolve_coverage_campaign_reference
+def _assert_two_run_coverage_record(root: Path, detail: Mapping[str, Any]) -> None:
+    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
 
-    resolved = resolve_coverage_campaign_reference(
-        _coverage_campaign_path(root / "reports", detail)
-    )
-    campaign = resolved.loaded.campaign
-    assert len(campaign.runs) == 2
-    raw = [artifact for artifact in campaign.artifacts if artifact.kind == "raw_native"]
+    resolved = resolve_coverage_record_reference(_coverage_record_path(root / "reports", detail))
+    coverage_record = resolved.loaded.coverage_record
+    assert len(coverage_record.runs) == 2
+    raw = [artifact for artifact in coverage_record.artifacts if artifact.kind == "raw_native"]
     assert len({artifact.path for artifact in raw}) == 2
-    assert {run.test for run in campaign.runs} == {"another", "check"}
+    assert {run.test for run in coverage_record.runs} == {"another", "check"}
 
 
 @pytest.mark.parametrize("coverage", [False, True])
@@ -466,7 +339,7 @@ def test_real_cocotb_flow_uses_one_process_per_selected_test(
     assert _git_status(root) == baseline
     _assert_python_cache_evidence(root, helper)
     if coverage:
-        _assert_two_run_coverage_campaign(root, result.outcome.detail)
+        _assert_two_run_coverage_record(root, result.outcome.detail)
 
 
 def test_real_flow_preserves_all_four_build_variants(tmp_path: Path) -> None:
@@ -504,7 +377,7 @@ def test_real_flow_preserves_all_four_build_variants(tmp_path: Path) -> None:
         binaries = {
             hashlib.sha256(path.read_bytes()).hexdigest()
             for path in root.rglob("Vtop")
-            if path.is_file() and "snapshot" not in path.parts
+            if path.is_file()
         }
         assert len(binaries) == len(previous) + 1
         assert previous.issubset(binaries)
@@ -532,7 +405,10 @@ def _add_module_sources(root: Path) -> None:
 
 def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
-    from booley.flows.sim.coverage_reference import resolve_coverage_campaign_reference
+    from booley.flows.sim.coverage_reference import (
+        open_coverage_record_reference_query,
+        resolve_coverage_record_reference,
+    )
     from booley.flows.sim.coverage_source_gaps import source_gap_paths
     from booley.flows.sim.flow import SimulateFlow
     from booley.flows.sim.request import SimRequest
@@ -546,12 +422,13 @@ def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
         SimRequest(target="sim", work_dir=tmp_path, coverage=True, report_dir=tmp_path / "reports")
     )
     assert result.exit_code == 0, result.outcome.detail
-    path = _coverage_campaign_path(tmp_path / "reports", result.outcome.detail)
-    campaign = resolve_coverage_campaign_reference(path).loaded.campaign
-    paths = source_gap_paths(campaign)
+    path = _coverage_record_path(tmp_path / "reports", result.outcome.detail)
+    coverage_record = resolve_coverage_record_reference(path).loaded.coverage_record
+    paths = source_gap_paths(coverage_record)
     assert paths == ("rtl/conditional.sv", "rtl/unused.sv")
     assert "RTL sources without coverage points: 2" in result.outcome.report_text
     assert "rtl/unused.sv" in result.outcome.report_text
-    assert CoverageEvidenceSession(campaign, None).query({"view": "zero_point_sources"})[
-        "paths"
-    ] == list(paths)
+    with open_coverage_record_reference_query(path) as resolved:
+        assert CoverageEvidenceSession(resolved.query, None).query({"view": "zero_point_sources"})[
+            "paths"
+        ] == list(paths)

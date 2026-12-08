@@ -3,30 +3,37 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from booley.core.booley_dir import BooleyPaths
 from booley.core.file_lock import active_child_lease_fd
 from booley.flows.eda_failures import find_missing_executable
-from booley.flows.sim.config import resolve_pre_sim_commands, resolve_run_cwd
+from booley.flows.job_resources import (
+    JobResourceMonitor,
+    MeasuredPopen,
+    ResourceLabel,
+    record_command,
+)
+from booley.flows.sim.config import resolve_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
 from booley.flows.test_runs import TestRun
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
+from booley.runtime.endpoint_execution import OOM_STOPPED_MESSAGE, job_stopped_after_oom
 from booley.runtime.execution_records import RUNTIME_EXECUTION_ENV
-from booley.runtime.platform_paths import (
-    bash_bin,
-    kill_process_tree,
-    popen_new_group_kwargs,
-)
+from booley.runtime.platform_paths import bash_bin, kill_process_tree, popen_new_group_kwargs
+from booley.runtime.process_group import own_process_group, release_process_group
 from booley.runtime.python_artifacts import relocate_python_artifacts
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.domain import TargetHandle
 
 from .contract import PreSimEvidence, PreSimScopeStoppedError
+from .pre_sim_turn import pre_sim_turn
 
 TAIL_MAX_BYTES = 8192
+_KILL_DRAIN_TIMEOUT_S = 5  # how long a killed hook's pipes may stay open
 
 
 def bounded_pre_sim_text(value: str | bytes | None) -> str:
@@ -42,9 +49,10 @@ def run_pre_sim_commands(
     build_root: Path,
     eda_tool: str,
     timeout_s: int,
+    resource_flags: tuple[str, ...],
     simulator_environment: Mapping[str, str] | None = None,
     commands: tuple[str, ...] | None = None,
-    run_cwd: str | None = None,
+    run_cwd: Path,
     working_directory: Path | None = None,
     expose_build_root: bool = True,
     test_runs: tuple[TestRun, ...] = (),
@@ -52,7 +60,9 @@ def run_pre_sim_commands(
     """Run the hook once for a native test or once for a Cocotb batch.
 
     *test_runs* are the concrete Test Runs the firing prepares; the hook sees
-    them through the ``BOOLEY_TEST_RUN_*`` variables.
+    them through the ``BOOLEY_TEST_RUN_*`` variables. Each firing that spawns is
+    measured and appended to the Resource History as the Target's ``sim_pre_run``
+    phase under *resource_flags*, the flags that key every sim record of the Job.
     """
     root = handle.project_root
     resolved_commands = tuple(resolve_pre_sim_commands(root)) if commands is None else commands
@@ -72,13 +82,39 @@ def run_pre_sim_commands(
         expose_build_root=expose_build_root,
         test_runs=test_runs,
     )
-    return _invoke_pre_sim(
-        resolved_commands,
-        test_names,
-        working_directory or root,
-        environment,
-        timeout_s,
-    )
+    # The hook's time limit starts after the turn, so waiting does not count against it.
+    with pre_sim_turn(handle, test_names) as turn_fds:
+        return _invoke_pre_sim(
+            resolved_commands,
+            test_names,
+            working_directory or root,
+            environment,
+            timeout_s,
+            (ResourceLabel(handle.selector, "sim_pre_run"), resource_flags),
+            turn_fds,
+        )
+
+
+def run_immutable_pre_sim(
+    fire: Callable[..., PreSimEvidence | None],
+    *,
+    publish: Callable[[PreSimEvidence], object],
+    guard: Callable[[], Callable[[], None]],
+) -> PreSimEvidence | None:
+    """Fire Pre-Sim Commands once under immutable build access.
+
+    *fire* is the caller's :func:`run_pre_sim_commands` call, left to be told
+    that the build root is not exposed. *guard* snapshots the state the firing
+    must not change and returns the check, which raises when it did. *publish*
+    receives a firing that ran, before the check. The check also runs when
+    nothing fired, so it refuses protected state that is already bad.
+    """
+    check = guard()
+    evidence = fire(expose_build_root=False)
+    if evidence is not None:
+        publish(evidence)
+    check()
+    return evidence
 
 
 def _pre_sim_environment(
@@ -88,13 +124,13 @@ def _pre_sim_environment(
     build_root: Path,
     eda_tool: str,
     simulator_environment: Mapping[str, str] | None,
-    run_cwd: str | None,
+    run_cwd: Path,
     expose_build_root: bool,
     test_runs: tuple[TestRun, ...] = (),
 ) -> dict[str, str]:
     """Build the Project-scoped environment for one hook firing."""
     root = handle.project_root
-    resolved_run_cwd = (root / (run_cwd or resolve_run_cwd(root))).resolve()
+    resolved_run_cwd = (root / run_cwd).resolve()
     environment = os.environ.copy()
     environment.update(simulator_environment or {})
     environment.update(
@@ -119,12 +155,12 @@ def _pre_sim_environment(
     try:
         # The checkout's own directory, not the selected one: a linked worktree
         # inside the Sandbox must not be handed the Main Booley Directory.
-        own_booley_dir = resolve_checkout_booley_dir(root)
+        paths = BooleyPaths.for_checkout(root)
     except (OSError, RuntimeError, ValueError):
         cache_root = build_root / "python-artifacts"
     else:
-        environment["BOOLEY_DIR"] = str(own_booley_dir)
-        cache_root = own_booley_dir / ".runtime" / "python-artifacts"
+        environment["BOOLEY_DIR"] = str(paths.checkout_dir)
+        cache_root = paths.checkout_runtime_dir / "python-artifacts"
     scope = f"pre-sim:{handle.selector}:{resolved_run_cwd}:{' '.join(test_names)}"
     return relocate_python_artifacts(environment, cache_root, pytest_scope=scope)
 
@@ -169,20 +205,26 @@ def _invoke_pre_sim(
     root: Path,
     environment: Mapping[str, str],
     timeout_s: int,
+    resource: tuple[ResourceLabel, tuple[str, ...]],
+    turn_fds: tuple[int, ...] = (),
 ) -> PreSimEvidence:
     """Execute one prepared hook and normalize its result."""
+    if job_stopped_after_oom():
+        # A failure, not a stopped scope: the Simulation Record must not end cancelled.
+        return PreSimEvidence(commands, test_names, "failed", 0.0, OOM_STOPPED_MESSAGE)
     started = time.monotonic()
     try:
         lease_fd = active_child_lease_fd()
-        child_kwargs = (
-            {"pass_fds": (lease_fd,)} if os.name != "nt" and lease_fd is not None else {}
-        )
+        # The hook inherits its turn, so a killed Booley process keeps it while the hook runs.
+        inherited = turn_fds if lease_fd is None else (lease_fd, *turn_fds)
+        child_kwargs = {"pass_fds": inherited} if os.name != "nt" and inherited else {}
         command = [bash_bin(), "-c", "\n".join(("set -e", *commands))]
         result = _run_pre_sim_process(
             command,
             cwd=root,
             env=environment,
             timeout=timeout_s,
+            resource=resource,
             **child_kwargs,
         )
     except subprocess.TimeoutExpired as exc:
@@ -232,58 +274,90 @@ def _completed_pre_sim_evidence(
     )
 
 
-def _run_pre_sim_process(command, *, cwd, env, timeout, **child_kwargs):
+def _run_pre_sim_process(command, *, cwd, env, timeout, resource, **child_kwargs):
     from booley.flows.terminal_progress import current_progress
 
-    observer = current_progress()
     scope = current_supervised_execution()
-    if scope is None and observer is None:
-        return subprocess.run(
+    if scope is not None and scope.cancelled():
+        raise PreSimScopeStoppedError("execution scope stopped before Pre-Sim Commands")
+    # Each firing gets the private TMPDIR of every measured command, so temporary
+    # files on a tmpfs count toward its peak.
+    monitor = JobResourceMonitor()
+    supervised_env = {**env, **monitor.temp_env()}
+    if scope is not None and scope.execution_id is not None:
+        supervised_env[RUNTIME_EXECUTION_ENV] = str(scope.execution_id)
+    process = None
+    try:
+        process = MeasuredPopen(
             command,
             cwd=cwd,
-            env=env,
-            capture_output=True,
+            env=supervised_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=timeout,
-            check=False,
+            **popen_new_group_kwargs(),
             **child_kwargs,
         )
-    return _run_owned_pre_sim(command, cwd, env, timeout, child_kwargs, scope, observer)
+        own_process_group(process)
+        return _await_pre_sim(
+            process, command, timeout, monitor, (scope, current_progress(), resource)
+        )
+    finally:
+        if process is not None:
+            release_process_group(process)
+        monitor.finish()  # stops the sampling thread, also when the spawn failed
+        if monitor.tmp_dir is not None:
+            shutil.rmtree(monitor.tmp_dir, ignore_errors=True)
 
 
-def _run_owned_pre_sim(command, cwd, env, timeout, child_kwargs, scope, observer):
-    if scope is not None and scope.cancelled():
-        raise PreSimScopeStoppedError("execution scope stopped before Pre-Sim Commands")
-    supervised_env = dict(env)
-    if scope is not None and scope.execution_id is not None:
-        supervised_env[RUNTIME_EXECUTION_ENV] = str(scope.execution_id)
-    process = subprocess.Popen(
-        command,
-        cwd=cwd,
-        env=supervised_env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **popen_new_group_kwargs(),
-        **child_kwargs,
-    )
+def _await_pre_sim(process, command, timeout, monitor, owners):
+    """Wait for a spawned hook; a firing that finished or timed out is recorded."""
+    scope, observer, (label, flags) = owners
+    started = time.monotonic()
     if scope is not None:
         scope.processes.register(process)
     if observer is not None:
         # Only a spawned hook counts as started in the progress record.
         observer.begin_command()
+    timed_out = False
+    settled = False
+    stdout = stderr = ""
     try:
-        stdout, stderr = _communicate_pre_sim(process, command, timeout, observer)
+        try:
+            monitor.start(process.pid)
+        except BaseException:
+            # A hook that spawned must not outlive a monitor that cannot start.
+            _reap_pre_sim(process)
+            raise
+        try:
+            stdout, stderr = _communicate_pre_sim(process, command, timeout, observer)
+        except subprocess.TimeoutExpired:
+            timed_out = settled = True  # a lower bound, recorded as a timeout
+            raise
+        settled = True
     finally:
         if scope is not None:
             scope.processes.unregister(process)
         if observer is not None:
+            assert process.stdout is not None and process.stderr is not None  # spawned with PIPE
             process.stdout.close()
             process.stderr.close()
+        measurement = monitor.finish(process.reaped_peak_bytes)
+        if settled:
+            from booley.flows.base import SubprocessResult, blame_own_oom_kill
+
+            result = SubprocessResult(
+                returncode=process.returncode,
+                stdout=stdout or "",
+                stderr=stderr or "",
+                timed_out=timed_out,
+                duration_s=time.monotonic() - started,
+            )
+            # The kill is the attempt's: a work item's requeues only that item (ADR 0087).
+            blame_own_oom_kill(measurement, result, scope)
+            record_command("sim", label, flags, measurement, result)
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
@@ -298,15 +372,26 @@ def _communicate_pre_sim(process, command, timeout, observer):
     try:
         return process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        kill_process_tree(process)
-        stdout, stderr = process.communicate()
+        stdout, stderr = _reap_pre_sim(process)
         exc.output = stdout or exc.output
         exc.stderr = stderr or exc.stderr
         raise
     except BaseException:
-        kill_process_tree(process)
-        process.communicate()
+        _reap_pre_sim(process)
         raise
 
 
-__all__ = ["run_pre_sim_commands"]
+def _reap_pre_sim(process):
+    """Kill the hook's tree and collect its output, giving up on escaped holders."""
+    kill_process_tree(process)
+    try:
+        return process.communicate(timeout=_KILL_DRAIN_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        # A descendant that left the group still holds a pipe: drop its output.
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
+        return None, None
+
+
+__all__ = ["run_immutable_pre_sim", "run_pre_sim_commands"]

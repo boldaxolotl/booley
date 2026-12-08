@@ -25,8 +25,8 @@ class SimRequest(FlowRequest):
     # boundary.  Validation below immediately restores the Target XOR resume
     # invariant before any endpoint side effect.
     target: str = ""
-    # ``None`` is meaningful transport presence.  Campaign preparation chooses
-    # SIMULATE only on the new-campaign path; resume must be able to distinguish
+    # ``None`` is meaningful transport presence.  Simulation Record preparation chooses
+    # SIMULATE only on the new-record path; resume must be able to distinguish
     # an omitted mode from an explicitly supplied one.
     mode: SimulationMode | None = None
     # ``None`` preserves omission across typed and transport boundaries.  An
@@ -38,12 +38,12 @@ class SimRequest(FlowRequest):
     # Test Run (ADR 0072). ``None`` means each run's own or the Default Seed.
     seed: SeedRequest = None
     resume_from: Path | None = None
+    # Deprecated no-op, accepted until its removal (#5735).
     verbose: bool = False
     trace: bool = False
     coverage: bool = False
     # Raw coverage: apply no approved waivers (requires ``coverage``).
     no_waivers: bool = False
-    result_verbosity: str = "compact"
     no_kill: bool = False
     _legacy_standalone_without_elab: bool = False
 
@@ -54,7 +54,7 @@ class SimRequest(FlowRequest):
             raise ValueError("coverage must be boolean")
         if not isinstance(self.no_waivers, bool):
             raise ValueError("no_waivers must be boolean")
-        self._normalize_campaign_paths()
+        self._normalize_simulation_record_paths()
         self._normalize_test_selection()
         # Rule order decides which message wins when an input breaks several.
         self._validate_mode_and_resume()
@@ -62,10 +62,8 @@ class SimRequest(FlowRequest):
         if self.test is not None:
             _require_unique(self.test)
         self._validate_test_run_selection()
-        if self.result_verbosity not in ("compact", "full"):
-            raise ValueError("result_verbosity must be compact or full")
 
-    def _normalize_campaign_paths(self) -> None:
+    def _normalize_simulation_record_paths(self) -> None:
         if self.mode is not None:
             self.mode = SimulationMode(self.mode)
         if self.tests_file is not None:

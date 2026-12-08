@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
+import posixpath
 import sys
+import tarfile
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from booley.runtime import image_build_contracts as contracts
-from booley.runtime.build_stamp import BuildProfile, write_build_stamp
+from booley.runtime.images import image_build_contracts as contracts
+from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp
+from booley.runtime.images.packaged_docs import SHIPPED_DOCS, render_packaged_doc
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
+from tests.installed_wheel_support import install_package
 from tests.source_checkout_support import copy_source_checkout
 from tests.subprocess_budget import run_bounded_child
 
@@ -35,10 +40,18 @@ def _source_tree(root: Path) -> Path:
     return root
 
 
-def test_source_contracts_are_deterministic_and_independently_scoped(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "edited",
+    # Both installed Verible module names share the adapter source; its subclass change is
+    # hashed. Dockerfile-only edits do not independently imply this result.
+    ["crates/bwave/src/lib.rs", "src/booley/data/edalize/verible.py"],
+)
+def test_source_contracts_are_deterministic_and_independently_scoped(
+    tmp_path: Path, edited: str
+) -> None:
     root = _source_tree(tmp_path)
     initial = contracts.source_image_build_contracts(root)
-    (root / "crates" / "bwave" / "src" / "lib.rs").write_text("changed\n", encoding="utf-8")
+    (root / edited).write_text("changed\n", encoding="utf-8")
     changed = contracts.source_image_build_contracts(root)
 
     assert changed.runtime_base == initial.runtime_base
@@ -59,59 +72,31 @@ def test_source_contract_rejects_missing_and_symlinked_inputs(tmp_path: Path) ->
         contracts.standard_substrate_contract(root)
 
 
-@pytest.mark.parametrize(
-    "runtime,standard",
-    [
-        ("a" * 63, "b" * 64),
-        ("A" * 64, "b" * 64),
-        ("a" * 64, "computed"),
-        ("a" * 64, None),
-    ],
-)
-def test_embedded_contracts_reject_noncanonical_values(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    runtime: str,
-    standard: str | None,
-) -> None:
-    stamp = tmp_path / "_build_commit.py"
+def _contract_lines(runtime: str, standard: str | None) -> bytes:
     lines = [f"RUNTIME_BASE_CONTRACT = {runtime!r}"]
     if standard is not None:
         lines.append(f"STANDARD_SUBSTRATE_CONTRACT = {standard!r}")
-    stamp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    monkeypatch.setattr(contracts, "_embedded_stamp_path", lambda: stamp)
-
-    with pytest.raises(contracts.ImageBuildContractMetadataError):
-        contracts.embedded_image_build_contracts()
-
-
-def test_embedded_contracts_reject_dynamic_expressions(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    stamp = tmp_path / "_build_commit.py"
-    stamp.write_text(
-        "RUNTIME_BASE_CONTRACT = 'a' * 64\nSTANDARD_SUBSTRATE_CONTRACT = 'b' * 64\n",
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(contracts, "_embedded_stamp_path", lambda: stamp)
-
-    with pytest.raises(contracts.ImageBuildContractMetadataError, match="invalid"):
-        contracts.embedded_image_build_contracts()
+    return ("\n".join(lines) + "\n").encode()
 
 
 @pytest.mark.parametrize(
     ("content", "message"),
     [
+        (_contract_lines("a" * 63, "b" * 64), None),
+        (_contract_lines("A" * 64, "b" * 64), None),
+        (_contract_lines("a" * 64, "computed"), None),
+        (_contract_lines("a" * 64, None), None),
+        (b"RUNTIME_BASE_CONTRACT = 'a' * 64\nSTANDARD_SUBSTRATE_CONTRACT = 'b' * 64\n", "invalid"),
         (b"RUNTIME_BASE_CONTRACT = (\n", "invalid"),
         (b"\xff\xfe", "lacks"),
     ],
+    ids=["short", "uppercase", "not-hex", "missing", "dynamic", "unparseable", "undecodable"],
 )
-def test_embedded_contracts_reject_unparseable_or_undecodable_stamp(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes, message: str
+def test_embedded_contracts_reject_invalid_stamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes, message: str | None
 ) -> None:
-    stamp = tmp_path / "_build_commit.py"
-    stamp.write_bytes(content)
-    monkeypatch.setattr(contracts, "_embedded_stamp_path", lambda: stamp)
+    (tmp_path / "_build_commit.py").write_bytes(content)
+    install_package(monkeypatch, tmp_path)
 
     with pytest.raises(contracts.ImageBuildContractMetadataError, match=message):
         contracts.embedded_image_build_contracts()
@@ -130,13 +115,16 @@ def test_publisher_and_build_stamp_share_standard_contract_calculator() -> None:
     workflow = (SOURCE_ROOT / ".github" / "workflows" / "docker-publish.yml").read_text(
         encoding="utf-8"
     )
-    stamp = (SOURCE_ROOT / "src" / "booley" / "runtime" / "build_stamp.py").read_text(
+    stamp = (SOURCE_ROOT / "src" / "booley" / "runtime" / "images" / "build_stamp.py").read_text(
         encoding="utf-8"
     )
-    owner = (SOURCE_ROOT / "src" / "booley" / "runtime" / "image_build_contracts.py").read_text(
-        encoding="utf-8"
-    )
+    owner = (
+        SOURCE_ROOT / "src" / "booley" / "runtime" / "images" / "image_build_contracts.py"
+    ).read_text(encoding="utf-8")
     test_workflow = (SOURCE_ROOT / ".github" / "workflows" / "test.yml").read_text(
+        encoding="utf-8"
+    )
+    picorv32_workflow = (SOURCE_ROOT / ".github" / "workflows" / "picorv32-demo.yml").read_text(
         encoding="utf-8"
     )
 
@@ -147,31 +135,138 @@ def test_publisher_and_build_stamp_share_standard_contract_calculator() -> None:
     assert "--expected-standard-substrate-contract" in workflow
     assert "source_image_build_contracts(booley_root)" in stamp
     assert "standard_substrate_contract(root)" in owner
-    assert "profile=BuildProfile.DEVELOPMENT_WHEEL" in test_workflow
+    assert "profile=BuildProfile.RUNTIME_IMAGE" in test_workflow
+    assert "profile=BuildProfile.RUNTIME_IMAGE" in picorv32_workflow
+
+
+def test_unmet_build_requirement_is_named_not_fetched(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text('[build-system]\nrequires = ["setuptools>=9999"]\n')
+    built = run_bounded_child([sys.executable, "-m", "build", "--no-isolation"], cwd=tmp_path)
+    assert "setuptools>=9999" in built.stderr
+    assert "pip" not in built.stderr
+
+
+_PROBE_RELEASE = "## Unreleased\n\n## 99.0.0 - 01 JAN 2099\n\n### Upgrade notes\n\n- Probe.\n"
+
+
+@pytest.fixture(scope="module")
+def official_build(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path, Path]:
+    """Build the official sdist and the wheel built from it, as ``publish.yml`` does.
+
+    The checkout copy holds only Git-listed files, so the Git-ignored packaged docs
+    exist only if the build step renders them. Returns the checkout copy, the sdist
+    and the wheel, so tests share one full copy and one ``python -m build``.
+    """
+    base = tmp_path_factory.mktemp("official-wheel")
+    checkout = base / "checkout"
+    copy_source_checkout(SOURCE_ROOT, checkout)
+    # A probe release only a copy made at build time can hold.
+    changelog = checkout / "CHANGELOG.md"
+    text = changelog.read_text(encoding="utf-8")
+    changelog.write_bytes(text.replace("## Unreleased\n", _PROBE_RELEASE, 1).encode("utf-8"))
+    write_build_stamp(checkout, profile=BuildProfile.OFFICIAL_RELEASE)
+    dist = base / "dist"
+    built = run_bounded_child(
+        [sys.executable, "-m", "build", "--no-isolation", "--outdir", str(dist)],
+        cwd=checkout,
+        env={**os.environ, "PIP_NO_INDEX": "1"},
+    )
+    assert built.returncode == 0, built.stderr or built.stdout
+    return checkout, next(dist.glob("booley_rtl-*.tar.gz")), next(dist.glob("booley_rtl-*.whl"))
+
+
+def test_official_wheel_renders_shipped_docs_from_sources(
+    official_build: tuple[Path, Path, Path],
+) -> None:
+    checkout, _sdist, wheel = official_build
+    with zipfile.ZipFile(wheel) as archive:
+        packed = {
+            source: archive.read(f"booley/data/docs/{posixpath.basename(source)}")
+            for source in SHIPPED_DOCS
+        }
+        changelog = archive.read("booley/data/refs/CHANGELOG.md")
+
+    assert changelog == (checkout / "CHANGELOG.md").read_bytes()
+
+    for source, content in packed.items():
+        expected = render_packaged_doc(source, (checkout / source).read_bytes().decode("utf-8"))
+        assert content == expected.encode("utf-8"), source
+
+
+def test_official_sdist_contains_every_shipped_doc(
+    official_build: tuple[Path, Path, Path],
+) -> None:
+    """The release sdist carries the rendered docs the wheel is built from (#3658)."""
+    checkout, sdist, _wheel = official_build
+    with tarfile.open(sdist) as archive:
+        # Members are ``booley_rtl-<version>/<path>``; drop the leading directory.
+        packed = {
+            member.name.split("/", 1)[1]: member
+            for member in archive.getmembers()
+            if member.isfile()
+        }
+        for source in SHIPPED_DOCS:
+            member = packed.get(f"src/booley/data/docs/{posixpath.basename(source)}")
+            assert member is not None, f"sdist lacks the rendered {source}"
+            extracted = archive.extractfile(member)
+            assert extracted is not None
+            expected = render_packaged_doc(
+                source, (checkout / source).read_bytes().decode("utf-8")
+            )
+            assert extracted.read() == expected.encode("utf-8"), source
+        member = packed.get("src/booley/data/refs/CHANGELOG.md")
+        assert member is not None, "sdist lacks the packaged changelog"
+        extracted = archive.extractfile(member)
+        assert extracted is not None
+        assert extracted.read() == (checkout / "CHANGELOG.md").read_bytes()
+
+
+def test_validator_names_shipped_docs_missing_from_the_wheel(
+    official_build: tuple[Path, Path, Path],
+) -> None:
+    checkout, _sdist, wheel = official_build
+    spec = importlib.util.spec_from_file_location(
+        "validate_installed_artifact_under_test",
+        SOURCE_ROOT / ".github" / "scripts" / "validate_installed_artifact.py",
+    )
+    assert spec is not None and spec.loader is not None
+    validator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(validator)
+    with zipfile.ZipFile(wheel) as archive:
+        files = validator._package_files(set(archive.namelist()))
+        changelog = archive.read("booley/data/refs/CHANGELOG.md")
+
+    validator._assert_resources(files)
+    assert changelog == (checkout / "CHANGELOG.md").read_bytes()
+
+    lacking = files - {
+        "booley/data/docs/CONFIG.md",
+        "booley/data/docs/TESTS.md",
+        "booley/data/refs/CHANGELOG.md",
+    }
+    with pytest.raises(validator.ArtifactValidationError) as raised:
+        validator._assert_resources(lacking)
+    assert "booley/data/docs/CONFIG.md" in str(raised.value)
+    assert "booley/data/docs/TESTS.md" in str(raised.value)
+    assert "booley/data/refs/CHANGELOG.md" in str(raised.value)
+
+
+def _installed_environment(installed: Path) -> dict[str, str]:
+    """The environment of a child that imports Booley from *installed*, without coverage."""
+    environment = os.environ.copy()
+    for name in tuple(environment):
+        if name.startswith(("COV_CORE_", "COVERAGE_PROCESS_")) or name == "COVERAGE_FILE":
+            environment.pop(name)
+    environment.update({"PYTHONNOUSERSITE": "1", "PYTHONPATH": str(installed)})
+    return environment
 
 
 def test_installed_wheel_plans_and_prepares_hybrid_graph_without_checkout_access(
-    tmp_path: Path,
+    tmp_path: Path, official_build: tuple[Path, Path, Path]
 ) -> None:
-    checkout = tmp_path / "checkout"
-    copy_source_checkout(SOURCE_ROOT, checkout)
+    checkout, _sdist, wheel = official_build
     expected = contracts.source_image_build_contracts(checkout)
-    write_build_stamp(checkout, profile=BuildProfile.OFFICIAL_RELEASE)
-    wheel_dir = tmp_path / "wheel"
     build_python = sys.executable
-    built = run_bounded_child(
-        [
-            build_python,
-            "-m",
-            "build",
-            "--wheel",
-            "--outdir",
-            str(wheel_dir),
-        ],
-        cwd=checkout,
-    )
-    assert built.returncode == 0, built.stderr or built.stdout
-    wheel = next(wheel_dir.glob("booley_rtl-*.whl"))
     installed = tmp_path / "site-packages"
     with zipfile.ZipFile(wheel) as archive:
         archive.extractall(installed)
@@ -179,26 +274,13 @@ def test_installed_wheel_plans_and_prepares_hybrid_graph_without_checkout_access
     config = project / ".booley" / "booley.toml"
     config.parent.mkdir(parents=True)
     (project / "requirements.txt").write_text("cocotb==2.0.1\n", encoding="utf-8")
-    config.write_text(
-        '[sandbox]\npip_requirements = ["requirements.txt"]\n',
-        encoding="utf-8",
-    )
+    config.write_text('[sandbox]\npip_requirements = ["requirements.txt"]\n', encoding="utf-8")
     driver = tmp_path / "driver.py"
     driver.write_text(_INSTALLED_WHEEL_DRIVER, encoding="utf-8")
-    environment = os.environ.copy()
-    for name in tuple(environment):
-        if name.startswith(("COV_CORE_", "COVERAGE_PROCESS_")) or name == "COVERAGE_FILE":
-            environment.pop(name)
-    environment.update(
-        {
-            "PYTHONNOUSERSITE": "1",
-            "PYTHONPATH": str(installed),
-        }
-    )
     completed = run_bounded_child(
         [build_python, "-P", str(driver), str(project), str(SOURCE_ROOT)],
         cwd=tmp_path,
-        env=environment,
+        env=_installed_environment(installed),
         check=True,
     )
     observed = json.loads(completed.stdout)
@@ -212,6 +294,53 @@ def test_installed_wheel_plans_and_prepares_hybrid_graph_without_checkout_access
     assert observed["roles"] == ["wheel-overlay", "project-overlay"]
     assert observed["actions"] == ["pull", "build"]
     assert observed["prepared"] == 2
+
+
+def test_installed_wheel_acknowledges_upgrade_from_its_packaged_changelog(
+    tmp_path: Path, official_build: tuple[Path, Path, Path]
+) -> None:
+    """The installed wheel acknowledges an upgrade from its own changelog copy (#4356)."""
+    checkout, _sdist, wheel = official_build
+    installed = tmp_path / "site-packages"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(installed)
+    completed = run_bounded_child(
+        [
+            sys.executable,
+            "-P",
+            "-c",
+            _ACKNOWLEDGE_DRIVER,
+            str(tmp_path / "booley"),
+            str(checkout),
+            str(SOURCE_ROOT),
+        ],
+        cwd=tmp_path,
+        env=_installed_environment(installed),
+    )
+
+    assert completed.stdout.strip() == "current", completed.stderr
+
+
+_ACKNOWLEDGE_DRIVER = """\
+import sys
+from pathlib import Path
+
+forbidden = [Path(arg).resolve() for arg in sys.argv[2:]]
+def audit(event, args):
+    if event == "open" and args and isinstance(args[0], (str, bytes)):
+        path = Path(args[0]).resolve()
+        if any(path.is_relative_to(root) for root in forbidden):
+            raise RuntimeError(f"forbidden checkout read: {path}")
+sys.addaudithook(audit)
+
+from booley.harness import upgrade_review
+
+booley_dir = Path(sys.argv[1])
+(booley_dir / "runtime").mkdir(parents=True)
+upgrade_review.observe(booley_dir, current_version="0.5.1")
+upgrade_review.observe(booley_dir, current_version="99.0.0")
+print(upgrade_review.acknowledge(booley_dir, "99.0.0", current_version="99.0.0").condition.value)
+"""
 
 
 _INSTALLED_WHEEL_DRIVER = r"""\
@@ -230,10 +359,14 @@ sys.addaudithook(audit)
 
 import booley
 from booley.harness import image_lifecycle as harness_lifecycle
-from booley.runtime import image_lifecycle as lifecycle
-from booley.runtime.image_build_contracts import expected_image_build_contracts
-from booley.runtime.image_identity import ImageMetadata
+from booley.runtime.images import build_execution
+from booley.runtime.images import image_lifecycle as lifecycle
+from booley.runtime.images.image_build_contracts import expected_image_build_contracts
+from booley.runtime.images.image_identity import ImageMetadata
+from booley.runtime.images.image_provenance import LABEL_PAYLOAD_FINGERPRINT
 
+# DockerPort and TransactionBuildPort stand-ins: the logic above them under test is planning and
+# preparing the hybrid image graph from an installed wheel.
 class Docker:
     def __init__(self): self.images = {}
     def image_id(self, ref): return self.images.get(ref, (None, {}))[0]
@@ -253,10 +386,27 @@ class Docker:
     def tag(self, source, target): self.images[target] = self.images[source]
     def remove_tag(self, ref): self.images.pop(ref, None)
 
+def _node_labels(node):
+    labels = {
+        lifecycle.LABEL_SCHEMA: node.payload.schema,
+        lifecycle.LABEL_VERSION: node.payload.version,
+        lifecycle.LABEL_RECIPE_FINGERPRINT: node.build.recipe_fingerprint,
+    }
+    if node.payload.fingerprint: labels[LABEL_PAYLOAD_FINGERPRINT] = node.payload.fingerprint
+    if node.role is not None: labels[lifecycle.LABEL_ARTIFACT_ROLE] = node.role.value
+    if node.effective_inputs is not None: labels[lifecycle.LABEL_EFFECTIVE_INPUTS] = node.effective_inputs
+    if node.wheel_source_fingerprint is not None: labels[lifecycle.LABEL_WHEEL_SOURCE_FINGERPRINT] = node.wheel_source_fingerprint
+    if node.runtime_base_contract is not None: labels[lifecycle.LABEL_RUNTIME_BASE_CONTRACT] = node.runtime_base_contract
+    if node.standard_substrate_contract is not None: labels[lifecycle.LABEL_STANDARD_SUBSTRATE_CONTRACT] = node.standard_substrate_contract
+    if node.logical_selection_fingerprint is not None: labels[lifecycle.LABEL_LOGICAL_SELECTION_FINGERPRINT] = node.logical_selection_fingerprint
+    if node.build.parent_artifact: labels[lifecycle.LABEL_PARENT_ARTIFACT] = node.build.parent_artifact
+    elif node.parent is not None: labels[lifecycle.LABEL_PARENT_ARTIFACT] = ""
+    return labels
+
 class Builder:
     def __init__(self, docker): self.docker = docker
     def prepare(self, node, *, candidate_reference, parent_reference):
-        labels = dict(node.expected_labels)
+        labels = _node_labels(node)
         if node.acquisition_policy is lifecycle.ArtifactPolicy.VERIFIED_RELEASE_ONLY:
             labels.update({
                 lifecycle.LABEL_BUILD_ORIGIN: "registry",
@@ -277,7 +427,7 @@ class Builder:
         return candidate_reference
 
 docker = Docker()
-harness_lifecycle._docker_adapter = lambda: docker
+build_execution._docker_adapter = lambda: docker
 lifecycle.project_image.project_data_alias_capable = lambda _image: False
 plan = harness_lifecycle.plan(lifecycle.ProjectImageScope(Path(sys.argv[1])))
 prepared = lifecycle.prepare(plan, docker=docker, builder=Builder(docker))
@@ -291,15 +441,3 @@ print(json.dumps({
     "prepared": len(prepared.candidates),
 }))
 """
-
-
-def test_verible_node_source_change_invalidates_standard_substrate(tmp_path: Path) -> None:
-    root = _source_tree(tmp_path)
-    before = contracts.source_image_build_contracts(root)
-    # Both installed module names share this source; its subclass change is
-    # hashed. Dockerfile-only edits do not independently imply this result.
-    source = root / "src/booley/data/edalize/verible.py"
-    source.write_text("class Veriblelint(Verible): pass\n", encoding="utf-8")
-    after = contracts.source_image_build_contracts(root)
-    assert before.runtime_base == after.runtime_base
-    assert before.standard_substrate != after.standard_substrate

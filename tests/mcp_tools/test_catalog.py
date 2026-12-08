@@ -1,29 +1,30 @@
-"""Catalog ownership, exposure and strict runtime-derived guidance."""
+"""Catalog ownership and exposure."""
 
+import ast
 import asyncio
 import os
 from copy import deepcopy
-from unittest.mock import Mock
+from pathlib import Path
 
 import pytest
 
-from booley.mcp import catalog, server
+from booley.flows.sim.coverage_point_query import COVERAGE_POINT_QUERY_CONTRACT
+from booley.mcp import _bootstrap, catalog, server
 from booley.mcp.application import McpApplication
 from booley.mcp.registry import discover_mcp_tools
 
 MODES = (
     {},
-    {"BOOLEY_MCP_MODE": "interactive"},
-    {"BOOLEY_MCP_MODE": "interactive", "BOOLEY_MCP_DEBUG_TOOLS": "1"},
+    {"BOOLEY_MCP_DEVELOPER_AGENT": "1"},
     {"BOOLEY_NESTED_AGENT": "1", "BOOLEY_NESTED_MCP_TOOLS": "sim"},
     {"BOOLEY_MCP_TOOLS": "lint"},
     {"BOOLEY_MCP_TOOLS": ""},
     {"BOOLEY_NESTED_AGENT": "1", "BOOLEY_NESTED_MCP_TOOLS": "sim", "BOOLEY_MCP_TOOLS": "lint"},
-    {"BOOLEY_MCP_MODE": "interactive", "BOOLEY_MCP_TOOLS": "lint"},
+    {"BOOLEY_MCP_DEVELOPER_AGENT": "1", "BOOLEY_MCP_TOOLS": "lint"},
     {
         "BOOLEY_NESTED_AGENT": "1",
         "BOOLEY_NESTED_MCP_TOOLS": "coverage_evidence",
-        "BOOLEY_COVERAGE_CAMPAIGN": "campaign",
+        "BOOLEY_COVERAGE_RECORD": "record",
         "BOOLEY_COVERAGE_PROJECT": "/project",
     },
 )
@@ -32,11 +33,9 @@ EXPOSURE_KEYS = set().union(*MODES)
 
 @pytest.fixture(autouse=True)
 def isolated_catalog(monkeypatch):
-    getattr(catalog.work_dir_guidance, "cache_clear", lambda: None)()
     for key in EXPOSURE_KEYS:
         monkeypatch.delenv(key, raising=False)
     yield
-    getattr(catalog.work_dir_guidance, "cache_clear", lambda: None)()
 
 
 def test_single_catalog_assembly_preserves_modes(monkeypatch):
@@ -56,56 +55,13 @@ def test_single_catalog_assembly_preserves_modes(monkeypatch):
         assert custom == original
         assert definitions[-1] is custom
         assert definitions == sorted(definitions, key=lambda tool: tool["name"])
-        assert not any(tool.get("is_goal") for tool in definitions)
-        tools = server._build_mcp_application(
-            [*endpoints, custom], [], server._McpLifetime(None, None)
-        ).list_tools()
+        # server.py exposes no public builder; main() runs the stdio transport.
+        lifetime = server._McpLifetime(None, None)
+        # Same builder as above: the application the stdio transport serves.
+        tools = _bootstrap.build_mcp_application([*endpoints, custom], [], lifetime).list_tools()
         assert [(t.name, t.input_schema) for t in tools] == [
             (d["name"], d["schema"]) for d in definitions
         ]
-
-
-def test_default_inventory_matches_actual_interactive_tools_list(monkeypatch):
-    monkeypatch.setenv("BOOLEY_MCP_MODE", "interactive")
-    before = dict(os.environ)
-    definitions = catalog._default_interactive_definitions()
-    accepting, nonaccepting = catalog.partition_work_dir(definitions)
-    assert {d["name"] for d in nonaccepting} == {
-        "booley_cancel",
-        "booley_poll",
-        "booley_status",
-        "bwave",
-    }
-    assert accepting and dict(os.environ) == before
-    endpoints, errors = catalog.discover_builtin_definitions(
-        discover_mcp_tools(), catalog.Exposure()
-    )
-    tools = server._build_mcp_application(
-        endpoints, errors, server._McpLifetime(None, None)
-    ).list_tools()
-    assert {d["name"]: d["schema"] for d in definitions} == {t.name: t.input_schema for t in tools}
-
-
-def test_guidance_discovery_failure_raises(monkeypatch):
-    monkeypatch.setattr(
-        catalog,
-        "_default_interactive_definitions",
-        Mock(side_effect=RuntimeError("schema scan unavailable")),
-    )
-    with pytest.raises(RuntimeError, match="schema scan unavailable"):
-        catalog.work_dir_guidance()
-
-
-def test_strict_discovery_preserves_errors_and_schema_invariant(monkeypatch):
-    monkeypatch.setattr(catalog, "_import_and_extract", lambda *a, **kw: (None, "missing schema"))
-    with pytest.raises(
-        RuntimeError, match="Interactive builtin discovery incomplete: missing schema"
-    ):
-        catalog._default_interactive_definitions()
-    with pytest.raises(ValueError, match="new_endpoint lacks work_dir"):
-        catalog.partition_work_dir(
-            [{"name": "new_endpoint", "module": "new_endpoint", "schema": {}}]
-        )
 
 
 def test_server_uses_catalog_owner():
@@ -113,49 +69,19 @@ def test_server_uses_catalog_owner():
 
 
 @pytest.mark.parametrize(
-    ("definition", "arguments"),
+    ("tool", "arguments", "accepted"),
     [
-        (catalog._status_mcp_tool_def, {"verbose": True}),
-        (catalog._targets_mcp_tool_def, {"glob": "*", "flow": "sim"}),
-        (catalog._sleep_mcp_tool_def, {"seconds": 1, "extra": 1}),
-        (catalog._sleep_mcp_tool_def, {}),
-        (catalog._sleep_mcp_tool_def, {"seconds": -1}),
-        (catalog._sleep_mcp_tool_def, {"seconds": 86401}),
-        (catalog._sleep_mcp_tool_def, {"seconds": "5"}),
+        ("booley_status", {"verbose": True}, False),
+        ("booley_targets", {"glob": "*", "flow": "sim"}, False),
+        ("booley_status", {}, True),
+        ("booley_targets", {}, True),
+        ("booley_targets", {"for_flow": "sim", "glob": "soc*"}, True),
     ],
 )
-def test_utility_tool_schemas_reject_bad_arguments_before_dispatch(definition, arguments):
-    """Agents get a schema error, never a dispatched call, for malformed utility-tool input."""
-    calls: list[str] = []
-
-    async def dispatch(name, _arguments, _source):
-        calls.append(name)
-        return []
-
-    application = McpApplication(
-        [definition()],
-        dispatch=dispatch,
-        canonicalize=lambda name: name,
-        on_discovery_error=pytest.fail,
-    )
-    payload = asyncio.run(application.call_tool(definition()["name"], arguments))
-
-    assert payload.is_error
-    assert payload.content[0].text.startswith("Invalid tool arguments at $")
-    assert calls == []
-
-
-@pytest.mark.parametrize(
-    ("definition", "arguments"),
-    [
-        (catalog._status_mcp_tool_def, {}),
-        (catalog._targets_mcp_tool_def, {}),
-        (catalog._targets_mcp_tool_def, {"for_flow": "sim", "glob": "soc*"}),
-        (catalog._sleep_mcp_tool_def, {"seconds": 0}),
-        (catalog._sleep_mcp_tool_def, {"seconds": 2.5}),
-    ],
-)
-def test_utility_tool_schemas_dispatch_well_formed_arguments(definition, arguments):
+def test_utility_tool_schemas_validate_arguments_before_dispatch(tool, arguments, accepted):
+    """Malformed utility-tool input gets a schema error and no dispatched call."""
+    exposure = catalog.Exposure.from_mapping({"BOOLEY_MCP_DEVELOPER_AGENT": "1"})
+    definition = next(d for d in catalog.visible_definitions(exposure, []) if d["name"] == tool)
     calls: list[tuple[str, dict]] = []
 
     async def dispatch(name, received, _source):
@@ -163,11 +89,88 @@ def test_utility_tool_schemas_dispatch_well_formed_arguments(definition, argumen
         return []
 
     application = McpApplication(
-        [definition()],
+        [definition],
         dispatch=dispatch,
         canonicalize=lambda name: name,
         on_discovery_error=pytest.fail,
     )
-    asyncio.run(application.call_tool(definition()["name"], arguments))
+    payload = asyncio.run(application.call_tool(tool, arguments))
 
-    assert calls == [(definition()["name"], arguments)]
+    assert payload.is_error is not accepted
+    if accepted:
+        assert calls == [(tool, arguments)]
+    else:
+        assert payload.content[0].text.startswith("Invalid tool arguments at $")
+        assert calls == []
+
+
+def test_coverage_evidence_tool_def_uses_shared_query_contract() -> None:
+    assert catalog.__file__ is not None
+    tree = ast.parse(Path(catalog.__file__).read_text(encoding="utf-8"))
+    fn = next(
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_coverage_evidence_tool_def"
+    )
+    imp = {
+        (n.module, a.name)
+        for n in ast.walk(tree)
+        if isinstance(n, ast.ImportFrom)
+        for a in n.names
+    }
+    assert ("booley.flows.sim.coverage_point_query", "COVERAGE_POINT_QUERY_CONTRACT") in imp
+    attrs = {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
+    expected_attrs = {
+        "views",
+        "dispositions",
+        "max_source_points",
+        "max_point_limit",
+        "max_context_lines",
+    }
+    assert expected_attrs <= attrs
+    c = COVERAGE_POINT_QUERY_CONTRACT
+    lists = [
+        {e.value for e in n.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+        for n in ast.walk(fn)
+        if isinstance(n, ast.List)
+    ]
+    assert not any(items in (set(c.views), set(c.dispositions)) for items in lists)
+
+    exposure = catalog.Exposure.from_mapping(MODES[-1])
+    tool_def = next(
+        d for d in catalog.visible_definitions(exposure, []) if d["name"] == "coverage_evidence"
+    )
+    p = tool_def["schema"]["properties"]
+    assert p["view"]["enum"] == list(c.views)
+    assert p["disposition"]["enum"] == list(c.dispositions)
+    assert (p["point_refs"]["maxItems"], p["limit"]["maximum"], p["context_lines"]["maximum"]) == (
+        c.max_source_points,
+        c.max_point_limit,
+        c.max_context_lines,
+    )
+
+    async def dispatch(_n: str, _r: dict[str, object], _s: object) -> list[object]:
+        return []
+
+    app = McpApplication(
+        [tool_def], dispatch=dispatch, canonicalize=lambda n: n, on_discovery_error=pytest.fail
+    )
+    ref = ["point:1"]
+    cases: tuple[tuple[dict[str, object], bool], ...] = (
+        ({"view": "points", "disposition": "eligible", "limit": c.max_point_limit}, True),
+        (
+            {
+                "view": "source",
+                "point_refs": ref * c.max_source_points,
+                "context_lines": c.max_context_lines,
+            },
+            True,
+        ),
+        ({"view": "bogus"}, False),
+        ({"view": "points", "disposition": "bogus"}, False),
+        ({"view": "source", "point_refs": ref * (c.max_source_points + 1)}, False),
+        ({"view": "points", "limit": c.max_point_limit + 1}, False),
+        ({"view": "source", "point_refs": ref, "context_lines": c.max_context_lines + 1}, False),
+    )
+    for args, ok in cases:
+        assert asyncio.run(app.call_tool("coverage_evidence", args)).is_error is not ok, args

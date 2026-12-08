@@ -3,6 +3,10 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
+from tests.architecture import contract as contract_module
+from tests.architecture import import_graph
 from tests.architecture.contract import (
     ArchitectureContract,
     CompositionPermission,
@@ -106,42 +110,32 @@ def test_missing_waiver_metadata_and_stale_waiver_fail() -> None:
     assert evaluate_contract((), replace(contract, waivers=())) == ()
 
 
-def test_waiver_retirement_work_must_name_a_github_issue() -> None:
+@pytest.mark.parametrize(
+    ("source", "retirement_issue", "problem"),
+    [
+        ("booley.policy.legacy", "eventually", "W1 retirement issue is not a GitHub issue"),
+        ("booley.policy.*", "#123", "W1 source is not an exact module"),
+    ],
+    ids=["retirement-issue-not-github", "prefix-shaped-source"],
+)
+def test_invalid_waiver_metadata_is_reported(
+    source: str, retirement_issue: str, problem: str
+) -> None:
     contract = ArchitectureContract(
         rules=(_rule("D1", "booley.policy", "booley.presentation"),),
         waivers=(
             LegacyWaiver(
                 identifier="W1",
                 rule="D1",
-                source="booley.policy.legacy",
+                source=source,
                 target="booley.presentation.view",
-                explanation="Legacy policy discovers the presentation registry.",
-                retirement_issue="eventually",
+                explanation="An invalid waiver.",
+                retirement_issue=retirement_issue,
             ),
         ),
     )
 
-    assert "W1 retirement issue is not a GitHub issue" in format_problems(
-        evaluate_contract((), contract)
-    )
-
-
-def test_prefix_shaped_waiver_is_invalid() -> None:
-    contract = ArchitectureContract(
-        rules=(_rule("D1", "booley.policy", "booley.presentation"),),
-        waivers=(
-            LegacyWaiver(
-                identifier="W1",
-                rule="D1",
-                source="booley.policy.*",
-                target="booley.presentation.view",
-                explanation="An invalid broad waiver.",
-                retirement_issue="#123",
-            ),
-        ),
-    )
-
-    assert "W1 source is not an exact module" in format_problems(evaluate_contract((), contract))
+    assert problem in format_problems(evaluate_contract((), contract))
 
 
 def test_rule_metadata_requires_valid_selectors_and_a_design_reason() -> None:
@@ -202,17 +196,108 @@ def test_scc_subset_gate_allows_splits_and_rejects_joining_or_merging() -> None:
     assert "booley.alpha, booley.beta, booley.zeta" in joined_rendered
     assert "seed.py:1:1: booley.zeta.edge -> booley.alpha.edge" in joined_rendered
 
-    merged = (
-        *_cycle("alpha", "beta"),
-        *_cycle("delta", "epsilon"),
-        *_both_ways("beta", "delta"),
-    )
+    merged = (*_cycle("alpha", "beta"), *_cycle("delta", "epsilon"), *_both_ways("beta", "delta"))
     merged_problems = evaluate_contract(merged, contract)
     assert len(merged_problems) == 1
     assert merged_problems[0].kind == "scc"
     assert "booley.alpha, booley.beta, booley.delta, booley.epsilon" in format_problems(
         merged_problems
     )
+
+
+def test_interface_widths_count_imports_from_outside_each_unit(tmp_path: Path) -> None:
+    analysis = import_graph.analyze_source_tree(_write_unit_tree(tmp_path))
+
+    assert import_graph.interface_widths(analysis) == (
+        import_graph.InterfaceWidth("booley.alpha", 4, 1),
+        import_graph.InterfaceWidth("booley.alpha.inner", 1, 1),
+        import_graph.InterfaceWidth("booley.beta", 0, 0),
+    )
+
+
+def test_seeded_import_of_a_new_name_fails_its_unit_ceiling(tmp_path: Path) -> None:
+    root = _write_unit_tree(tmp_path)
+    ceilings = {
+        "booley.alpha": contract_module.InterfaceCeiling(4, 1),
+        "booley.alpha.inner": contract_module.InterfaceCeiling(1, 1),
+        "booley.beta": contract_module.InterfaceCeiling(0, 0),
+    }
+
+    def problems() -> str:
+        widths = import_graph.interface_widths(import_graph.analyze_source_tree(root))
+        return format_problems(contract_module.evaluate_interface_widths(widths, ceilings))
+
+    assert problems() == ""
+    with (root / "beta" / "use.py").open("a", encoding="utf-8", newline="\n") as seeded:
+        seeded.write("from booley.alpha.api import W\n")
+
+    assert problems() == (
+        "[interface-width] booley.alpha names width 5 exceeds its ceiling 4: reuse a name "
+        "booley.alpha already exposes, or put the need behind one, before raising the ceiling"
+    )
+
+
+@pytest.mark.parametrize(
+    ("ceilings", "expected"),
+    [
+        ({"booley.alpha": (24, 6)}, ""),
+        (
+            {"booley.alpha": (25, 5)},
+            "[interface-width] booley.alpha names ceiling 25 is more than 3 above its width 21: "
+            "record 21",
+        ),
+        (
+            {"booley.alpha": (21, 7)},
+            "[interface-width] booley.alpha modules ceiling 7 is more than 1 above its width 5: "
+            "record 5",
+        ),
+        (
+            {},
+            "[interface-width] booley.alpha has no interface ceiling: record names=21, modules=5",
+        ),
+        (
+            {"booley.alpha": (21, 5), "booley.gone": (0, 0)},
+            "[interface-width] interface ceiling for booley.gone names no unit of the source "
+            "tree: remove it",
+        ),
+    ],
+    ids=["within-slack", "loose-names", "loose-modules", "missing-ceiling", "stale-ceiling"],
+)
+def test_interface_ceiling_gate(ceilings: dict[str, tuple[int, int]], expected: str) -> None:
+    widths = (import_graph.InterfaceWidth("booley.alpha", 21, 5),)
+    recorded = {
+        unit: contract_module.InterfaceCeiling(*values) for unit, values in ceilings.items()
+    }
+
+    problems = contract_module.evaluate_interface_widths(widths, recorded)
+
+    assert format_problems(problems) == expected
+
+
+def _write_unit_tree(tmp_path: Path) -> Path:
+    sources = {
+        "__init__.py": "",
+        "alpha/__init__.py": "",
+        "alpha/api.py": "from booley.alpha.inner.peer import P\n",
+        "alpha/inner/__init__.py": "",
+        "alpha/inner/peer.py": (
+            "from booley.alpha.api import Z\nfrom booley.alpha.inner.deep import core\n"
+        ),
+        "alpha/inner/deep/__init__.py": "",
+        "alpha/inner/deep/core.py": "",
+        "beta/__init__.py": "",
+        "beta/use.py": (
+            "from booley.alpha.api import X, Y\n"
+            "from booley.alpha.api import X\n"
+            "import booley.alpha.api\n"
+        ),
+    }
+    root = tmp_path / "booley"
+    for relative, text in sources.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8", newline="\n")
+    return root
 
 
 def _rule(identifier: str, source: str, target: str) -> DirectionRule:
@@ -230,10 +315,7 @@ def _dependency(source: str, target: str, *, line: int = 1) -> Dependency:
 
 def _cycle(*owners: str) -> tuple[Dependency, ...]:
     return tuple(
-        _dependency(
-            f"booley.{source}.edge",
-            f"booley.{owners[(index + 1) % len(owners)]}.edge",
-        )
+        _dependency(f"booley.{source}.edge", f"booley.{owners[(index + 1) % len(owners)]}.edge")
         for index, source in enumerate(owners)
     )
 

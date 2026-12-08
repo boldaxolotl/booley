@@ -9,17 +9,20 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from booley.core.boundary import as_int
+from booley.core.timefmt import utc_now_rfc3339
 from booley.runtime.execution_records import (
     PROTOCOL_VERSION,
     RUNTIME_EXECUTION_ENV,
     ExecutionId,
-    atomic_write_json,
     child_context_matches,
     execution_paths,
+    is_older_child_context,
     read_json,
     request_cancellation,
+    update_execution_record,
 )
 from booley.runtime.pid import (
     DEAD,
@@ -32,17 +35,12 @@ from booley.runtime.pid import (
     observe_process,
 )
 from booley.runtime.process_tree import descendant_pids
-from booley.runtime.timefmt import utc_now_rfc3339
 
 _POLL_SECONDS = 0.05
 _PF_KTHREAD = 0x00200000
 _RECOVERY_STAGES = tuple(
     (signum, timeout_s)
-    for signal_name, timeout_s in (
-        ("SIGINT", 2.0),
-        ("SIGTERM", 2.0),
-        ("SIGKILL", 5.0),
-    )
+    for signal_name, timeout_s in (("SIGINT", 2.0), ("SIGTERM", 2.0), ("SIGKILL", 5.0))
     if (signum := getattr(signal, signal_name, None)) is not None
 )
 
@@ -137,14 +135,16 @@ def _publish_recovered_terminal(
     supervisor may have written its real outcome and exited in between; that
     record is left untouched and its ``tree_terminal`` is the answer.
     """
-    paths = execution_paths(execution_id, booley_dir=booley_dir)
-    current = read_json(paths.record) or {}
-    if current.get("state") == "terminal":
-        return current.get("tree_terminal") is True
-    exit_code = as_int(current.get("exit_code"), 125) or 125
-    atomic_write_json(
-        paths.record,
-        {
+    tree_terminal = True
+
+    def change(record: dict[str, Any] | None) -> dict[str, Any] | None:
+        nonlocal tree_terminal
+        current = record or {}
+        if current.get("state") == "terminal":
+            tree_terminal = current.get("tree_terminal") is True
+            return None
+        exit_code = as_int(current.get("exit_code"), 125) or 125
+        return {
             **current,
             "schema_version": PROTOCOL_VERSION,
             "state": "terminal",
@@ -152,16 +152,14 @@ def _publish_recovered_terminal(
             "tree_terminal": True,
             "terminal_cause": "orphan_recovered",
             "updated_at": utc_now_rfc3339(),
-        },
-    )
-    return True
+        }
+
+    update_execution_record(execution_paths(execution_id, booley_dir=booley_dir), change)
+    return tree_terminal
 
 
 def _recover_windows_execution(
-    execution_id: ExecutionId,
-    record: dict[str, object] | None,
-    *,
-    booley_dir: Path | None,
+    execution_id: ExecutionId, record: dict[str, object] | None, *, booley_dir: Path | None
 ) -> bool:
     leader = ProcessIdentity.from_payload(record.get("leader") if record is not None else None)
     if leader is not None and observe_process(leader).state in {RUNNING, UNKNOWN}:
@@ -184,7 +182,9 @@ def recover_execution(
     """Request cancellation and prove a failed supervisor's execution tree empty."""
     execution_id = ExecutionId(raw_execution_id)
     paths = execution_paths(execution_id, booley_dir=booley_dir)
-    if not child_context_matches(paths, execution_id):
+    if not (
+        child_context_matches(paths, execution_id) or is_older_child_context(paths, execution_id)
+    ):
         return False
     record = read_json(paths.record)
     if record is not None and record.get("state") == "terminal":
@@ -226,10 +226,7 @@ def _running_owned_processes(
 
 
 def _wait_for_owned_tree(
-    owner: ProcessIdentity,
-    known: dict[int, ProcessIdentity],
-    signum: int,
-    timeout_s: float,
+    owner: ProcessIdentity, known: dict[int, ProcessIdentity], signum: int, timeout_s: float
 ) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:

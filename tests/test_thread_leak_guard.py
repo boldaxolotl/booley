@@ -9,17 +9,18 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import sys
 import threading
 from pathlib import Path
 from textwrap import dedent
 
 import pytest
 
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.subprocess_budget import run_nested_pytest
 
 _TESTS_DIR = Path(__file__).parent
 _SOURCE_DIR = _TESTS_DIR.parent / "src"
+# The plugin imports ``tests.time_budget``, so a nested session needs the repository root too.
+_REPO_ROOT = Path(__file__).resolve().parent.parent
 
 _LEAKING_MODULE = """
     import threading
@@ -53,7 +54,9 @@ def _run_inner(
     environment = {
         name: value for name, value in os.environ.items() if not name.startswith("PYTEST_")
     }
-    environment["PYTHONPATH"] = os.pathsep.join([str(_TESTS_DIR), str(_SOURCE_DIR)])
+    environment["PYTHONPATH"] = os.pathsep.join(
+        [str(_TESTS_DIR), str(_SOURCE_DIR), str(_REPO_ROOT)]
+    )
     environment["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] = "1"
     arguments = [
         "-p", "xdist.plugin",
@@ -63,12 +66,7 @@ def _run_inner(
         *extra_args,
         "-n", str(workers),
     ]  # fmt: skip
-    return run_bounded_child(
-        [sys.executable, "-m", "pytest", "test_case.py", "-q", *arguments],
-        cwd=tmp_path,
-        env=environment,
-        timeout=SUBPROCESS_TIMEOUT_S,
-    )
+    return run_nested_pytest(["test_case.py", "-q", *arguments], cwd=tmp_path, env=environment)
 
 
 def _counts(output: str) -> dict[str, int]:
@@ -282,6 +280,7 @@ def test_shipped_allowlist_is_valid_and_points_the_stall_monitor_at_its_issue() 
 
     entries = load_allowlist(_TESTS_DIR / "thread_leak_allowlist.toml")
 
+    # private: the allowlist names the production stall-monitor thread by its own (private) target name.
     stall = [entry for entry in entries if entry.thread and "_monitor_stalls" in entry.thread]
     assert [entry.issue for entry in stall] == [3139]
 

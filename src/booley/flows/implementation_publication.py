@@ -5,20 +5,23 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
+from booley.core.atomic_files import Durability, atomic_write_text
+from booley.core.boundary import require_dict
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.runtime.platform_paths import posix_relpath
 
 from .implementation_report import (
     ENVELOPE_KEY,
+    IMPLEMENTATION_FLOWS,
     SCHEMA_VERSION,
     ImplementationReport,
+    extract_implementation_baseline,
 )
 from .progress_lifecycle import (
     ProgressLifecycle,
@@ -71,11 +74,7 @@ class ImplementationProgressRun:
     def __enter__(self) -> ImplementationProgressRun:
         self._lifecycle.__enter__()
         self._publish(
-            self.current_results,
-            self.baseline_results,
-            "starting",
-            self.baseline_ref,
-            False,
+            self.current_results, self.baseline_results, "starting", self.baseline_ref, False
         )
         return self
 
@@ -98,13 +97,7 @@ class ImplementationProgressRun:
         return outcome
 
     def _publish_terminal(self, phase: str) -> None:
-        self._publish(
-            self.current_results,
-            self.baseline_results,
-            phase,
-            self.baseline_ref,
-            True,
-        )
+        self._publish(self.current_results, self.baseline_results, phase, self.baseline_ref, True)
 
 
 def target_report_slug(target: str) -> str:
@@ -123,14 +116,9 @@ def target_report_path(flow: str, target: str, report_dir: Path) -> Path:
     return report_dir / f"{flow}_{target_report_slug(target)}.json"
 
 
-def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+def _publish_json(path: Path, payload: Mapping[str, Any]) -> None:
+    text = json.dumps(payload, indent=2)
+    atomic_write_text(path, text, mode=None, durability=Durability.NONE)
 
 
 def _published_canonical(
@@ -173,9 +161,7 @@ def _validate_numbered_log(artifacts: dict[str, Any], publisher: ImplementationP
 
 
 def _validate_numbered_logs(
-    payload: dict[str, Any],
-    publisher: ImplementationPublisher,
-    invocation_path: Path | None,
+    payload: dict[str, Any], publisher: ImplementationPublisher, invocation_path: Path | None
 ) -> None:
     if invocation_path is None:
         return
@@ -199,9 +185,7 @@ class ImplementationPublisher:
     invocation_dir: Path | None
 
     def publish_report(
-        self,
-        report: ImplementationReport,
-        legacy_payload: Mapping[str, Any],
+        self, report: ImplementationReport, legacy_payload: Mapping[str, Any]
     ) -> PublishedReport:
         """Atomically publish immutable evidence, then its stable alias."""
         if self.report_dir is None:
@@ -219,8 +203,8 @@ class ImplementationPublisher:
         payload[ENVELOPE_KEY] = canonical
         _validate_numbered_logs(payload, self, invocation)
         if invocation is not None:
-            _atomic_write_json(invocation, payload)
-        _atomic_write_json(stable, payload)
+            _publish_json(invocation, payload)
+        _publish_json(stable, payload)
         return PublishedReport(stable, invocation, payload)
 
     def publish_progress(self, progress: ImplementationProgress) -> Path | None:
@@ -261,3 +245,20 @@ class ImplementationPublisher:
         if progress.baseline_ref:
             payload["baseline_ref"] = progress.baseline_ref
         return payload
+
+
+def read_implementation_baseline(
+    invocation_dir: Path, *, flow: str, target: str, run_id: str
+) -> dict[str, Any] | None:
+    """Read and validate the published per-target baseline payload, or ``None`` if absent/invalid."""
+    if flow not in IMPLEMENTATION_FLOWS:
+        return None
+    path = invocation_dir / "targets" / f"{target_report_slug(target)}.json"
+    try:
+        document = require_dict(json.loads(path.read_text(encoding="utf-8")), field="report")
+        canonical = require_dict(document.get(ENVELOPE_KEY), field=ENVELOPE_KEY)
+        return extract_implementation_baseline(
+            canonical, expected_flow=flow, expected_target=target, expected_run_id=run_id
+        )
+    except (OSError, ValueError):
+        return None

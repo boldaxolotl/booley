@@ -8,22 +8,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from booley.flows.endpoint_events import (
-    _endpoint_start_event,
-    _write_display_event,
+from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import run_roots
+from booley.core.sandbox_layout import canonical_project_alias_path
+from booley.flows.endpoint_cli import runtime_report_root
+from booley.flows.endpoint_reporting import (
+    StdoutWitness,
+    removed_root,
+    report_root_removed,
+    start_elapsed_clock,
 )
-from booley.flows.endpoint_report_criteria import ReportCriteria, freeze, project
-from booley.flows.endpoint_reporting import _StdoutWitness, report_discarded_evidence
+from booley.flows.run_root_watchdog import RunRootWatchdog
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EndpointOutcome,
     ExecutionResult,
+    normalize_completion_error,
 )
 from booley.runtime.exception_diagnostics import (
     exception_report_text,
+    print_exception_diagnostic,
     write_exception_diagnostic,
 )
-from booley.runtime.sandbox_layout import canonical_project_alias_path
 
 if TYPE_CHECKING:
     from booley.flows.endpoint_state import EndpointState
@@ -37,20 +43,27 @@ logger = logging.getLogger(__name__)
 class PreparedExecution:
     """Adapter-owned state carried through the neutral execution sequence."""
 
-    display_target: str | None
-    display_label: str | None
-    dry_run: bool
     non_persisting_dry_run: bool
     invocation: PreparedInvocation
 
 
-def _apply_pre_state_gate(endpoint: EndpointState) -> EndpointOutcome | None:
+def apply_pre_state_gate(endpoint: EndpointState) -> EndpointOutcome | None:
     """Render an early gate rejection without reading or writing ticket state."""
     result = endpoint._pre_state_gate()
     if result is None:
         return None
     endpoint._publish_console_report(result)
     return result
+
+
+def _booley_dir_report_root(endpoint_kind: str, work_dir: Path) -> Path:
+    leaf = "flow-reports" if endpoint_kind == "flow" else "mcp-tool-reports"
+    return BooleyPaths.for_checkout(work_dir).checkout_dir / leaf
+
+
+def default_report_root(endpoint_kind: str, work_dir: Path) -> Path:
+    """Report root a run without ``--report-dir`` writes to from this environment."""
+    return runtime_report_root(endpoint_kind) or _booley_dir_report_root(endpoint_kind, work_dir)
 
 
 def _apply_default_endpoint_report_root(endpoint: EndpointState) -> EndpointOutcome | None:
@@ -60,10 +73,8 @@ def _apply_default_endpoint_report_root(endpoint: EndpointState) -> EndpointOutc
         or endpoint.args.report_dir is not None
     ):
         return None
-    from booley.runtime.booley_dir import resolve_checkout_booley_dir
-
     try:
-        project_data = resolve_checkout_booley_dir(Path(endpoint.args.work_dir))
+        root = _booley_dir_report_root(endpoint.endpoint_kind, Path(endpoint.args.work_dir))
     except (OSError, RuntimeError, ValueError) as exc:
         result = EndpointOutcome(
             exit_code=EXIT_ERROR,
@@ -71,9 +82,7 @@ def _apply_default_endpoint_report_root(endpoint: EndpointState) -> EndpointOutc
         )
         endpoint._publish_console_report(result)
         return result
-    endpoint.args.report_dir = project_data / (
-        "flow-reports" if endpoint.endpoint_kind == "flow" else "mcp-tool-reports"
-    )
+    endpoint.args.report_dir = root
     return None
 
 
@@ -98,83 +107,61 @@ def _prepare_endpoint_report_root(endpoint: EndpointState) -> EndpointOutcome | 
     return result if result is not None else _canonicalize_flow_report_root(endpoint)
 
 
-def prepare_execution(
-    endpoint: EndpointState,
-) -> PreparedExecution | EndpointOutcome:
+def _record_run_roots(endpoint: EndpointState) -> None:
+    """Remember the checkout and its existing Booley Directory, which the run must not recreate."""
+    checkout = Path(endpoint.args.work_dir).absolute()
+    booley_dir: Path | None
+    try:
+        booley_dir = BooleyPaths.for_checkout(checkout).checkout_dir
+    except (OSError, RuntimeError, ValueError):
+        booley_dir = None
+    if booley_dir is not None and not booley_dir.is_dir():
+        booley_dir = None
+    endpoint._run_roots = (checkout, booley_dir)
+    endpoint._removed_run_root = None
+
+
+def _live_roots(endpoint: EndpointState) -> list[Path]:
+    """The recorded checkout and Booley Directory, which the run must not recreate."""
+    return [root for root in endpoint._run_roots or () if root is not None]
+
+
+def prepare_execution(endpoint: EndpointState) -> PreparedExecution | EndpointOutcome:
     """Adapt CLI arguments into one prepared execution request."""
+    start_elapsed_clock(endpoint)
     endpoint.reset_report_metadata()
-    endpoint._report_criteria = ReportCriteria()
-    endpoint.reset_evidence_discard()
+    endpoint._requeue_cleanup_errors.clear()
     endpoint._stdout_witness = None
     if (early_outcome := endpoint._apply_pre_state_gate()) is not None:
-        if endpoint.endpoint_kind in {"flow", "specialist"}:
-            endpoint._report_criteria.project(early_outcome)
         return early_outcome
     if (early_outcome := _prepare_endpoint_report_root(endpoint)) is not None:
-        if endpoint.endpoint_kind in {"flow", "specialist"}:
-            endpoint._report_criteria.project(early_outcome)
         return early_outcome
-    endpoint.read_state()
+    _record_run_roots(endpoint)
     endpoint._default_target_args()
-    if (selection_error := _prepare_target_and_binding(endpoint)) is not None:
+    if (selection_error := _prepare_target(endpoint)) is not None:
         return selection_error
     invocation = endpoint.prepare_endpoint_invocation()
     if isinstance(invocation, EndpointOutcome):
         endpoint._publish_console_report(invocation)
-        endpoint._report_criteria.project(invocation)
         return invocation
-    if endpoint.endpoint_kind in {"flow", "specialist"}:
-        freeze(endpoint, invocation)
     return _prepared_execution(endpoint, invocation)
 
 
-def _prepare_target_and_binding(endpoint: EndpointState) -> EndpointOutcome | None:
-    """Resolve omission before binding while preserving explicit rejection order."""
-    implicit_target = not endpoint._selected_target and not endpoint.manifest_names_targets()
-    if implicit_target:
-        target_error = endpoint.prepare_target_endpoint()
-        if target_error is not None:
-            endpoint.write_report(target_error)
-            endpoint._publish_console_report(target_error)
-            return target_error
-    if endpoint.endpoint_kind == "flow":
-        binding_error = endpoint._criterion_binding_gate()
-        if binding_error is not None:
-            endpoint._publish_console_report(binding_error)
-            endpoint._report_criteria.project(binding_error)
-            return binding_error
-    if not implicit_target:
-        target_error = endpoint.prepare_target_endpoint()
-        if target_error is not None:
-            endpoint.write_report(target_error)
-            endpoint._publish_console_report(target_error)
-            return target_error
-    return None
+def _prepare_target(endpoint: EndpointState) -> EndpointOutcome | None:
+    """Resolve the Target selection, publishing a refusal."""
+    target_error = endpoint.prepare_target_endpoint()
+    if target_error is not None:
+        endpoint.write_report(target_error)
+        endpoint._publish_console_report(target_error)
+    return target_error
 
 
 def _prepared_execution(
     endpoint: EndpointState, invocation: PreparedInvocation
 ) -> PreparedExecution:
-    """Publish the start event after all preparation gates have succeeded."""
-    display_target = endpoint._resolve_display_config()
-    display_label = endpoint._resolve_display_label()
-    dry_run = bool(getattr(endpoint.args, "dry_run", False))
-    non_persisting_dry_run = endpoint._is_non_persisting_dry_run()
-    _write_display_event(
-        _endpoint_start_event(
-            endpoint.name,
-            display_target,
-            display_label=display_label,
-            dry_run=dry_run,
-            identity=endpoint._display_identity,
-        )
-    )
+    """Carry the prepared invocation once all preparation gates have succeeded."""
     return PreparedExecution(
-        display_target=display_target,
-        display_label=display_label,
-        dry_run=dry_run,
-        non_persisting_dry_run=non_persisting_dry_run,
-        invocation=invocation,
+        non_persisting_dry_run=endpoint._is_non_persisting_dry_run(), invocation=invocation
     )
 
 
@@ -189,9 +176,7 @@ def _transcript_diagnostic_path(endpoint: EndpointState) -> Path | None:
 
 
 def _exception_outcome(
-    endpoint: EndpointState,
-    prepared: PreparedExecution,
-    exc: Exception,
+    endpoint: EndpointState, prepared: PreparedExecution, exc: Exception
 ) -> EndpointOutcome:
     logger.debug("Endpoint %s failed with exception", endpoint.name, exc_info=True)
     persist = not prepared.non_persisting_dry_run
@@ -204,55 +189,84 @@ def _exception_outcome(
         transcript_path=transcript_path,
         persist=persist,
     )
+    if removed_root(endpoint) is not None and (diagnostic_path is not None or not persist):
+        # The final text names the removed root, so the traceback goes to the terminal.
+        print_exception_diagnostic(exc)
     return EndpointOutcome(
         exit_code=EXIT_ERROR,
         report_text=exception_report_text(endpoint.name, exc, diagnostic_path),
     )
 
 
+def _run_watched(
+    endpoint: EndpointState, prepared: PreparedExecution, admission: object | None
+) -> EndpointOutcome:
+    """Run the invocation, stopping it when a run root is removed.
+
+    ``finish_execution`` names the removed root, so the stopped run fails; it is
+    not cancelled, unlike one the user interrupted.
+    """
+    watchdog = RunRootWatchdog(lambda: removed_root(endpoint))
+    result = EndpointOutcome(exit_code=EXIT_ERROR)
+    try:
+        with watchdog:
+            try:
+                invocation = prepared.invocation
+                result = invocation.run(admission if invocation.borrows_admission else None)
+            except Exception as exc:  # noqa: BLE001 — normalize the endpoint plugin boundary
+                result = _exception_outcome(endpoint, prepared, exc)
+    except KeyboardInterrupt:
+        watchdog.close()  # the interrupt may have cut the exit's join short
+        if watchdog.removed is None:
+            raise
+    return result
+
+
 def invoke_endpoint(
-    endpoint: EndpointState,
-    prepared: PreparedExecution,
-    *,
-    admission: object | None,
-    started: float,
+    endpoint: EndpointState, prepared: PreparedExecution, *, admission: object | None
 ) -> EndpointOutcome:
     """Run the prepared invocation under the neutral coordinator."""
-    endpoint._start_time = started
-    result = EndpointOutcome(exit_code=EXIT_ERROR)
-    witness = _StdoutWitness(sys.stdout)
+    witness = StdoutWitness(sys.stdout)
     endpoint._stdout_witness = witness
     sys.stdout = witness  # type: ignore[assignment]
     try:
-        try:
-            invocation = prepared.invocation
-            result = invocation.run(admission if invocation.borrows_admission else None)
-        except Exception as exc:  # noqa: BLE001 — normalize the endpoint plugin boundary
-            result = _exception_outcome(endpoint, prepared, exc)
+        with run_roots(*_live_roots(endpoint)):
+            result = _run_watched(endpoint, prepared, admission)
     finally:
         sys.stdout = witness.wrapped
+    _attach_memory_warning(result, admission)
     endpoint._finalize_result(result)
     return result
 
 
+def _attach_memory_warning(result: EndpointOutcome, admission: object | None) -> None:
+    """Put the Job's memory warning, then its work items' distinct ones, in the result."""
+    # Local import: ``endpoint_admission`` imports this module at load.
+    from booley.flows.endpoint_admission import AdmissionContext
+
+    if result.refused or not isinstance(admission, AdmissionContext):
+        return
+    item_warnings = [] if admission.memory_sizing is None else admission.memory_sizing.warnings
+    warnings = list(dict.fromkeys(filter(None, (admission.memory_warning, *item_warnings))))
+    if not warnings:
+        return
+    text = "\n".join(warnings)
+    result.detail["memory_admission_warning"] = text
+    result.report_text = "\n".join(filter(None, (result.report_text, text)))
+
+
 def finish_execution(
-    endpoint: EndpointState,
-    prepared: PreparedExecution,
-    outcome: EndpointOutcome,
-    *,
-    started: float | None,
-    acceptance_recorded: bool,
+    endpoint: EndpointState, prepared: PreparedExecution, outcome: EndpointOutcome
 ) -> ExecutionResult:
-    """Publish completion, persisting only after acceptance succeeds."""
-    report_discarded_evidence(endpoint, outcome)
-    project(endpoint, outcome)
-    exit_code = endpoint._finish_main(
-        outcome,
-        prepared.display_target,
-        outcome.display_label or prepared.display_label,
-        started=started,
-        acceptance_recorded=acceptance_recorded,
-        dry_run=prepared.dry_run,
-        non_persisting_dry_run=prepared.non_persisting_dry_run,
-    )
+    """Publish completion: refresh the report, then the console report."""
+    for cleanup_error in endpoint._requeue_cleanup_errors:
+        normalize_completion_error(outcome, cleanup_error, "retire the killed attempt's progress")
+    endpoint._requeue_cleanup_errors.clear()
+    removed = removed_root(endpoint)
+    if removed is not None:
+        outcome.exit_code = EXIT_ERROR
+        outcome.report_text = f"{endpoint.name} failed: {removed} was removed during the run"
+    persist_report = not prepared.non_persisting_dry_run and not report_root_removed(endpoint)
+    with run_roots(*_live_roots(endpoint)):
+        exit_code = endpoint._finish_main(outcome, persist_report=persist_report)
     return ExecutionResult(exit_code=exit_code, outcome=outcome)

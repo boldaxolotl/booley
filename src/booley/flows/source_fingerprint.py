@@ -19,15 +19,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from booley.core import boundary
-from booley.core.booley_dir_links import lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
+from booley.core.booley_dir import BooleyPaths
 from booley.fusesoc.fusesoc_registry import (
     FuseSocError,
     classified_sources,
     discover_cores,
     source_dirs_from_core,
 )
-from booley.runtime.booley_dir import resolve_checkout_booley_dir
 from booley.targets.catalog import TargetCatalog
 from booley.targets.declared_inputs import project_config_program_paths
 
@@ -47,10 +45,7 @@ def as_str_list(value: Any, default: list[str]) -> list[str]:
     return boundary.as_str_list(value, default=default)
 
 
-def _core_source_files(
-    work_dir: Path,
-    target: str | None,
-) -> tuple[list[str], list[str]] | None:
+def _core_source_files(work_dir: Path, target: str | None) -> tuple[list[str], list[str]] | None:
     """Exact RTL/TB source files (project-relative POSIX) from ``.core`` files.
 
     ``None`` when no ``.core`` is authored under *work_dir* (caller falls back to
@@ -124,17 +119,14 @@ def _source_group_files(work_dir: Path, source_dirs: list[str]) -> list[str]:
 def _declared_program_files(root: Path) -> list[str]:
     """Return committed programs directly referenced by Project configuration."""
     try:
-        config_path = resolve_checkout_booley_dir(root) / "booley.toml"
+        config_path = BooleyPaths.for_checkout(root).checkout_dir / "booley.toml"
     except FileNotFoundError:
         return []
     if not config_path.is_file():
         return []
     with config_path.open("rb") as stream:
         config = tomllib.load(stream)
-    paths = project_config_program_paths(
-        config,
-        project_root=root,
-    )
+    paths = project_config_program_paths(config, project_root=root)
     return [path.relative_to(root).as_posix() for path in paths]
 
 
@@ -153,19 +145,18 @@ def _campaign_core_files(root: Path, target: str | None) -> list[Path]:
 
 def _campaign_files(root: Path, target: str | None) -> list[tuple[str, Path]]:
     """Named configuration files that define a Target campaign's recipe."""
-    entry = root / BOOLEY_DIR_NAME
     files = [
-        (lexical_booley_path(entry, path.resolve()).relative_to(root).as_posix(), path.resolve())
+        (path.resolve().relative_to(root).as_posix(), path.resolve())
         for path in _campaign_core_files(root, target)
         if path.is_file()
     ]
     try:
-        tests_toml = resolve_checkout_booley_dir(root) / "tests.toml"
+        tests_toml = BooleyPaths.for_checkout(root).checkout_dir / "tests.toml"
     except FileNotFoundError:
         return files
     if tests_toml.is_file():
         try:
-            label = lexical_booley_path(entry, tests_toml.resolve()).relative_to(root).as_posix()
+            label = tests_toml.resolve().relative_to(root).as_posix()
         except ValueError:
             label = "project-dir/tests.toml"
         files.append((label, tests_toml.resolve()))
@@ -187,11 +178,7 @@ def _hash_file_entries(entries: list[tuple[str, Path]]) -> dict[str, Any]:
     return {"digest": digest.hexdigest(), "files": sorted(unique)}
 
 
-def compute_source_fingerprint(
-    work_dir: Path,
-    *,
-    target: str | None = None,
-) -> dict[str, Any]:
+def compute_source_fingerprint(work_dir: Path, *, target: str | None = None) -> dict[str, Any]:
     """Return a conservative fingerprint of the ``.core``-declared RTL and TB sources.
 
     When *target* is provided, the fingerprint covers only that Target's

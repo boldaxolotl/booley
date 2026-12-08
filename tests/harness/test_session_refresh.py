@@ -1,919 +1,960 @@
-"""Interaction tests for recoverable Session refresh orchestration."""
+"""Roll-forward ``booley session refresh``: orchestration, failure states, and rerun convergence.
+
+The runtime half is driven against a stateful fake host (``_Host``) behind the ``sr``
+primitives, so a rerun after a failed step sees the state the failure left behind.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
+import os
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 
 import pytest
 
+from booley.core import docker_cli
+from booley.eda.provisioning import authority
+from booley.eda.provisioning.licensing import flexnet_docker
+from booley.harness import init_cmd
 from booley.harness import session_refresh as harness_refresh
-from booley.runtime import session_refresh
-from booley.runtime import session_runtime as sr
-from booley.runtime.image_lifecycle import LifecycleResult, Status
-from booley.runtime.session_issuance import STAMP_VERSION, Issuance
-from booley.runtime.session_spec import SessionSpecSnapshot
-from tests.harness import test_session_runtime as resolution_fixtures
-from tests.runtime import test_session_issuance as issuance_fixtures
-
-project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
-workspace = resolution_fixtures.workspace
-issued = issuance_fixtures.issued
-issued_preview = issuance_fixtures.issued_preview
-trusted_validator = issuance_fixtures.trusted_validator
-
-
-@pytest.fixture(autouse=True)
-def isolated_refresh_outputs(monkeypatch):
-    finalize = session_refresh.finalize_project
-    monkeypatch.setattr(sr, "refresh_container_id", lambda _root: "container-new")
-    monkeypatch.setattr(session_refresh, "finalize_project", lambda _root: None)
-    return finalize
-
-
-def _result() -> session_refresh.RefreshImage:
-    return session_refresh.RefreshImage(
-        "booley-sandbox",
-        "sha256:fresh",
-        payload_fingerprint="payload-123",
-    )
-
-
-def _parked(root: Path) -> sr.ParkedSession:
-    name = sr.session_container_name(root)
-    return sr.ParkedSession(
-        name,
-        f"{name}-pre-refresh",
-        True,
-        project_id="project-id",
-        reconnect_egress=True,
-        container_id="container-prior",
-        image_id="sha256:prior",
-        egress_network_id="network-egress",
-    )
-
-
-def _issuance(root: Path, image_id: str = "sha256:prior") -> Issuance:
-    project = root.resolve()
-    identity = hashlib.sha256(str(project).encode()).hexdigest()
-    return Issuance(
-        STAMP_VERSION,
-        str(project),
-        "a" * 64,
-        image_id,
-        image_id,
-        f"booley-issued-{identity}:session",
-        1,
-        None,
-        None,
-        None,
-        None,
-        "b" * 64,
-        "c" * 64,
-        str(project / ".booley"),
-    )
-
-
-def _snapshot(root: Path) -> SessionSpecSnapshot:
-    project = root.resolve()
-    return SessionSpecSnapshot(
-        project / ".devcontainer" / "devcontainer.json",
-        b'{"image":"sha256:prior"}\n',
-        0o644,
-        session_refresh.runtime_spec.stamp_path(project),
-        b'{"version":4}\n',
-        0o600,
-        "sha256:prior",
-    )
-
-
-def test_candidate_is_prepared_before_running_target_is_parked(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    active = True
-    result, parked = _result(), _parked(tmp_path)
-    prior = _issuance(tmp_path)
-    candidate = _issuance(tmp_path, "sha256:fresh")
-    events: list[str] = []
-
-    def park(*_args) -> sr.ParkedSession:
-        nonlocal active
-        assert "planned: replace Sandbox after verification" in capsys.readouterr().out
-        active = False
-        events.append("park")
-        return parked
-
-    def prepare_image(*_args, **_kwargs) -> session_refresh.RefreshImage:
-        assert active
-        events.append("prepare")
-        return result
-
-    def commit_image() -> session_refresh.RefreshImage:
-        assert not active
-        events.append("commit")
-        return result
-
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    images.prepare.side_effect = prepare_image
-    images.commit.side_effect = commit_image
-    images.reissue.side_effect = lambda *_args, **_kwargs: events.append("reissue")
-
-    with (
-        patch.object(sr, "vscode_session_container", return_value=None),
-        patch.object(session_refresh, "capture_session_spec", return_value=_snapshot(tmp_path)),
-        patch.object(session_refresh, "_load_recovery_issuance", return_value=prior),
-        patch.object(sr, "plan_session_refresh", return_value=parked),
-        patch.object(sr, "park_planned_session", side_effect=park),
-        patch.object(session_refresh.runtime_spec, "load_issued_snapshot", return_value=candidate),
-        patch.object(
-            sr,
-            "_up_unlocked",
-            side_effect=lambda *_args, **_kwargs: events.append("up"),
-        ),
-        patch.object(
-            sr,
-            "discard_refresh_session",
-            side_effect=lambda *_args: events.append("discard"),
-        ),
-    ):
-        assert session_refresh.refresh(tmp_path, images).image is result
-
-    assert events == ["prepare", "park", "commit", "reissue", "up", "discard"]
-
-
-def test_candidate_failure_leaves_running_session_and_spec_untouched(
-    tmp_path: Path, monkeypatch
-) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    images.prepare.side_effect = RuntimeError("candidate build failed")
-    monkeypatch.setattr(session_refresh, "_load_recovery_issuance", lambda *_: _issuance(tmp_path))
-    with (
-        patch.object(sr, "vscode_session_container", return_value=None),
-        patch.object(session_refresh, "capture_session_spec") as capture,
-        patch.object(sr, "park_planned_session") as park,
-        pytest.raises(RuntimeError, match="candidate build failed"),
-    ):
-        session_refresh.refresh(tmp_path, images)
-
-    capture.assert_called_once()
-    park.assert_not_called()
-    images.abort.assert_called_once_with()
-
-
-def test_commit_mismatch_names_every_refresh_image_field(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    prepared = _result()
-    committed = replace(
-        prepared,
-        selected_id="sha256:unexpected",
-        payload_fingerprint="payload-unexpected",
-    )
-    journal = session_refresh._RefreshJournal(
-        project_root=tmp_path.resolve(),
-        transaction_id="transaction",
-        direction=session_refresh._RecoveryDirection.RESTORE_ELIGIBLE,
-        snapshot=_snapshot(tmp_path),
-        prior_issuance=_issuance(tmp_path),
-        prior_runtime=None,
-        target_image_id=None,
-        target_payload_fingerprint=None,
-        target_wheel_sha256=None,
-        prepared_images=(),
-        replacement_issuance=None,
-    )
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    images.commit.return_value = committed
-    monkeypatch.setattr(session_refresh, "_write_journal", lambda _journal: None)
-
-    with pytest.raises(sr.SessionError, match="verified candidate") as caught:
-        session_refresh._reconcile_refresh_image(journal, prepared, images)
-
-    message = str(caught.value)
-    assert "selected_id sha256:fresh -> sha256:unexpected" in message
-    assert "payload_fingerprint payload-123 -> payload-unexpected" in message
-
-
-def test_incomplete_rollback_reports_recovery_container(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    parked = _parked(tmp_path)
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    images.prepare.return_value = _result()
-    images.commit.side_effect = RuntimeError("commit failed")
-    with (
-        patch.object(sr, "vscode_session_container", return_value=None),
-        patch.object(session_refresh, "capture_session_spec", return_value=_snapshot(tmp_path)),
-        patch.object(session_refresh, "_load_recovery_issuance", return_value=_issuance(tmp_path)),
-        patch.object(sr, "plan_session_refresh", return_value=parked),
-        patch.object(sr, "park_planned_session"),
-        patch.object(
-            session_refresh,
-            "restore_session_spec",
-            side_effect=RuntimeError("stamp busy"),
-        ),
-        patch.object(
-            sr,
-            "restore_refresh_session",
-            side_effect=sr.SessionError("network missing"),
-        ),
-        pytest.raises(sr.SessionError, match="recovery was incomplete") as raised,
-    ):
-        session_refresh.refresh(tmp_path, images)
-
-    assert parked.backup in str(raised.value)
-    assert isinstance(raised.value.__cause__, RuntimeError)
-
-
-def test_vscode_owner_is_rejected_before_image_inspection(tmp_path: Path) -> None:
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    with (
-        patch.object(sr, "vscode_session_container", return_value="vscode-owned"),
-        pytest.raises(sr.SessionError, match="VS Code owns"),
-    ):
-        session_refresh.refresh(tmp_path, images)
-
-    images.inspect.assert_not_called()
-
-
-def test_current_graph_issuance_and_running_sandbox_are_a_true_noop(
-    tmp_path: Path, monkeypatch, capsys
-) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    result = session_refresh.RefreshImage(
-        "booley-sandbox",
-        "sha256:fresh",
-        image_graph_changed=False,
-    )
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    images.prepare.return_value = result
-    images.commit.return_value = result
-    parked = replace(_parked(tmp_path), image_id="sha256:fresh")
-    with (
-        patch.object(sr, "vscode_session_container", return_value=None),
-        patch.object(session_refresh, "capture_session_spec", return_value=_snapshot(tmp_path)),
-        patch.object(
-            session_refresh,
-            "_load_recovery_issuance",
-            return_value=_issuance(tmp_path, "sha256:fresh"),
-        ),
-        patch.object(sr, "plan_session_refresh", return_value=parked),
-        patch.object(sr, "verify_refreshed_session"),
-        patch.object(sr, "park_planned_session") as park,
-        patch.object(sr, "_up_unlocked") as up,
-    ):
-        assert session_refresh.refresh(tmp_path, images).image == result
-
-    images.commit.assert_called_once_with()
-    park.assert_not_called()
-    up.assert_not_called()
-    assert "planned:" not in capsys.readouterr().out
-
-
-def test_noop_commit_mismatch_names_refresh_image_field(tmp_path: Path, monkeypatch) -> None:
-    prepared = replace(_result(), image_graph_changed=False)
-    committed = replace(prepared, wheel_sha256="unexpected-wheel")
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    images.commit.return_value = committed
-    monkeypatch.setattr(session_refresh, "_is_current_running_session", lambda *_args: True)
-    monkeypatch.setattr(sr, "verify_refreshed_session", lambda *_args, **_kwargs: None)
-
-    with pytest.raises(sr.SessionError, match="verified candidate") as caught:
-        session_refresh._try_complete_noop(
-            tmp_path,
-            prepared,
-            _issuance(tmp_path, "sha256:fresh"),
-            None,
-            images,
-        )
-
-    assert "wheel_sha256 <none> -> unexpected-wheel" in str(caught.value)
-
-
-def test_vscode_start_after_creation_discards_new_candidate(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    result = _result()
-    snapshot = _snapshot(tmp_path)
-    prior_issuance = _issuance(tmp_path)
-    candidate_issuance = _issuance(tmp_path, "sha256:fresh")
-    events: list[str] = []
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    images.prepare.return_value = result
-    images.commit.return_value = result
-    with (
-        patch.object(
-            sr,
-            "vscode_session_container",
-            side_effect=[None, None, "vscode-owned"],
-        ),
-        patch.object(session_refresh, "capture_session_spec", return_value=snapshot),
-        patch.object(session_refresh, "_load_recovery_issuance", return_value=prior_issuance),
-        patch.object(
-            session_refresh.runtime_spec, "load_issued_snapshot", return_value=candidate_issuance
-        ),
-        patch.object(sr, "plan_session_refresh", return_value=None),
-        patch.object(
-            sr,
-            "_up_unlocked",
-            side_effect=lambda *_args, **_kwargs: events.append("up"),
-        ),
-        patch.object(
-            session_refresh,
-            "restore_session_spec",
-            side_effect=lambda *_args: events.append("restore-spec"),
-        ),
-        patch.object(
-            sr,
-            "discard_refresh_candidate",
-            side_effect=lambda root, issuance: events.append(
-                f"discard:{root == tmp_path}:{issuance == candidate_issuance}"
-            ),
-        ),
-        patch.object(session_refresh, "_verify_restored_journal"),
-        pytest.raises(sr.SessionError, match="new headless Session is being rolled back"),
-    ):
-        session_refresh.refresh(tmp_path, images)
-
-    assert events == ["up", "restore-spec", "discard:True:True"]
-
-
-def test_refresh_without_immutable_image_id_rolls_back_spec(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    result = session_refresh.RefreshImage("booley-sandbox", None)  # type: ignore[arg-type]
-    snapshot = _snapshot(tmp_path)
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    images.prepare.return_value = result
-    with (
-        patch.object(sr, "vscode_session_container", return_value=None),
-        patch.object(session_refresh, "capture_session_spec", return_value=snapshot),
-        patch.object(session_refresh, "_load_recovery_issuance", return_value=_issuance(tmp_path)),
-        patch.object(sr, "plan_session_refresh", return_value=None),
-        patch.object(session_refresh, "restore_session_spec") as restore,
-        patch.object(session_refresh, "_verify_restored_journal"),
-        pytest.raises(sr.SessionError, match="immutable Sandbox Image ID"),
-    ):
-        session_refresh.refresh(tmp_path, images)
-
-    restore.assert_not_called()
-
-
-def test_harness_refresh_composes_image_operations_in_order(tmp_path: Path) -> None:
-    (tmp_path / ".booley").mkdir()
-    refreshed = LifecycleResult(
-        "booley-sandbox",
-        "sha256:fresh",
-        Status.CHANGED,
-        payload_fingerprint="payload-123",
-    )
-    events: list[tuple[object, ...]] = []
-
-    prepared = Mock()
-    prepared.plan.selected_reference = "booley-sandbox"
-    prepared.plan.nodes = (Mock(wheel_source_fingerprint="payload-123"),)
-    prepared.plan.steps = (Mock(action=object()),)
-    prepared.candidates = (
-        Mock(
-            reference="booley-sandbox",
-            candidate_reference="candidate",
-            image_id="sha256:fresh",
-            wheel_sha256=None,
-        ),
-    )
-    prepared.prior_tags = ()
-
-    def drive_runtime(project_root, images, *, verbose):
-        images.inspect(project_root, verbose=verbose)
-        result = images.prepare(project_root, verbose=verbose)
-        images.validate(result)
-        images.abort()
-        result = images.prepare(project_root, verbose=verbose)
-        result = images.commit()
-        images.reissue(project_root, result.selected_id, verbose=verbose)
-        return session_refresh.RefreshResult(result, "kept", None, "container-new")
-
-    with (
-        patch.object(
-            harness_refresh.init_cmd,
-            "inspect_refreshable_runtime_image",
-            side_effect=lambda root: events.append(("inspect", root)),
-        ),
-        patch.object(
-            harness_refresh.init_cmd,
-            "validate_runtime_image",
-            side_effect=lambda value: events.append(("validate", value)),
-        ),
-        patch.object(
-            harness_refresh.init_cmd,
-            "abort_runtime_image",
-            side_effect=lambda value: events.append(("abort", value)),
-        ),
-        patch.object(
-            harness_refresh.init_cmd,
-            "prepare_runtime_image",
-            side_effect=lambda root, *, verbose: (
-                events.append(("prepare", root, verbose)) or prepared
-            ),
-        ),
-        patch.object(
-            harness_refresh.init_cmd,
-            "commit_runtime_image",
-            side_effect=lambda value: events.append(("commit", value)) or refreshed,
-        ),
-        patch.object(
-            harness_refresh._RuntimeImages,
-            "reissue",
-            side_effect=lambda root, image_id, *, verbose: events.append(
-                ("reissue", root, image_id, verbose)
-            ),
-        ),
-        patch.object(harness_refresh.runtime_refresh, "refresh", side_effect=drive_runtime),
-        patch.object(
-            harness_refresh.init_cmd,
-            "_sandbox_git_version",
-            side_effect=lambda image_id: events.append(("git-version", image_id)) or (2, 50, 0),
-        ),
-        patch.object(
-            harness_refresh.init_cmd,
-            "reinitialize_project",
-            side_effect=lambda root, facts: events.append(("reinitialize", root, facts)) or [],
-        ),
-    ):
-        result = harness_refresh.refresh(tmp_path, verbose=True)
-
-    assert result.image == session_refresh.RefreshImage(
-        "booley-sandbox",
-        "sha256:fresh",
-        "payload-123",
-        prepared_images=(
-            session_refresh.RefreshPreparedImage(
-                "booley-sandbox",
-                "candidate",
-                "sha256:fresh",
-                None,
-            ),
-        ),
-        wheel_source_fingerprint="payload-123",
-    )
-    assert events == [
-        ("inspect", tmp_path),
-        ("prepare", tmp_path, True),
-        ("validate", prepared),
-        ("abort", prepared),
-        ("prepare", tmp_path, True),
-        ("commit", prepared),
-        ("reissue", tmp_path, "sha256:fresh", True),
-        ("git-version", "sha256:fresh"),
-        ("reinitialize", tmp_path, harness_refresh.init_cmd.ProjectFacts((2, 50, 0))),
-    ]
-
-
-def test_harness_runtime_images_requires_prepared_candidates() -> None:
-    images = harness_refresh._RuntimeImages()
-    with pytest.raises(sr.SessionError, match="were not prepared"):
-        images.commit()
-    with pytest.raises(sr.SessionError, match="were not prepared"):
-        images.validate(_result())
-
-
-def test_harness_runtime_images_rejects_commit_without_selected_id(monkeypatch) -> None:
-    images = harness_refresh._RuntimeImages()
-    prepared = Mock()
-    prepared.plan.nodes = (Mock(wheel_source_fingerprint="wheel"),)
-    prepared.plan.steps = (Mock(action=object()),)
-    prepared.candidates = (
-        Mock(reference="booley-sandbox", candidate_reference="candidate", image_id="id"),
-    )
-    prepared.prior_tags = ()
-    images._prepared = prepared
-    monkeypatch.setattr(
-        harness_refresh.init_cmd,
-        "commit_runtime_image",
-        lambda _prepared: LifecycleResult("booley-sandbox", None, Status.CHANGED),
-    )
-    with pytest.raises(sr.SessionError, match="immutable Sandbox Image ID"):
-        images.commit()
-
-
-def test_refresh_refuses_external_image_with_reseed_workflow(monkeypatch, tmp_path: Path) -> None:
-    from booley.harness import init_cmd
-    from booley.runtime.image_lifecycle import ImageRole
-
-    plan = SimpleNamespace(nodes=(SimpleNamespace(role=ImageRole.EXTERNAL),))
-    monkeypatch.setattr(init_cmd.image_lifecycle, "plan", lambda *_args: plan)
-    with pytest.raises(RuntimeError, match=r"externally managed.*booley init --seed"):
-        init_cmd.inspect_refreshable_runtime_image(tmp_path)
-
-
-def test_init_runtime_image_inspection_preserves_actionable_plan_errors(
-    monkeypatch, tmp_path: Path
-) -> None:
-    from booley.harness import init_cmd
-    from booley.runtime.image_lifecycle import ImageLifecycleError
-
-    monkeypatch.setattr(
-        init_cmd.image_lifecycle,
-        "plan",
-        lambda *_args: (_ for _ in ()).throw(ImageLifecycleError("user-managed")),
-    )
-    with pytest.raises(RuntimeError, match="user-managed"):
-        init_cmd.inspect_refreshable_runtime_image(tmp_path)
-
-
-def test_init_runtime_image_prepare_commit_validate_and_abort_wrappers(
-    monkeypatch, tmp_path: Path
-) -> None:
-    from booley.harness import init_cmd
-    from booley.runtime.image_lifecycle import PlanAction
-
-    step = SimpleNamespace(
-        reference="booley-sandbox",
-        action=PlanAction.BUILD,
-        role=SimpleNamespace(value="wheel-overlay"),
-        reason=SimpleNamespace(code="inputs-changed"),
-    )
-    plan = SimpleNamespace(
-        project_root=tmp_path,
-        nodes=(SimpleNamespace(reference=step.reference, effective_inputs="inputs"),),
-        steps=(step,),
-    )
-    prepared = object()
-    calls: list[tuple[str, object]] = []
-    monkeypatch.setattr(init_cmd.image_lifecycle, "plan", lambda *_args: plan)
-    monkeypatch.setattr(init_cmd.image_lifecycle, "prepare", lambda *args, **kwargs: prepared)
-    monkeypatch.setattr(init_cmd.image_lifecycle, "commit", lambda value, **kwargs: value)
-    monkeypatch.setattr(
-        init_cmd.image_lifecycle,
-        "validate",
-        lambda value, **kwargs: calls.append(("validate", value)),
-    )
-    monkeypatch.setattr(
-        init_cmd.image_lifecycle,
-        "abort",
-        lambda value, **kwargs: calls.append(("abort", value)),
-    )
-    monkeypatch.setattr(init_cmd, "info", lambda message: calls.append(("info", message)))
-
-    assert init_cmd.prepare_runtime_image(tmp_path) is prepared
-    assert init_cmd.commit_runtime_image(prepared) is prepared
-    init_cmd.validate_runtime_image(prepared)
-    init_cmd.abort_runtime_image(prepared)
-    assert calls[-2:] == [("validate", prepared), ("abort", prepared)]
-    assert any(
-        "inputs-changed inputs" in str(message) for kind, message in calls if kind == "info"
-    )
-
-
-@pytest.mark.parametrize("problem", ["duplicate", "unknown"])
-def test_refresh_project_sandbox_resolution_refuses_ambiguous_inventory(
-    workspace, project_sandbox_resolution, problem
-):
-    import copy
-
-    fixture = project_sandbox_resolution
-    if problem == "duplicate":
-        second = copy.deepcopy(fixture.state)
-        second["Id"], second["Name"] = "b" * 64, "/headless"
-        second["Config"]["Labels"].pop("devcontainer.local_folder")
-        fixture.documents[second["Id"]] = second
-    else:
-        fixture.state["Config"]["Labels"].pop("booley.project-id")
-    cause = "multiple running Sandboxes" if problem == "duplicate" else "identity disagrees"
-    with pytest.raises(sr.SessionError, match=cause):
-        session_refresh._reject_existing_vscode(workspace)
-    consequence = "new headless Session is being rolled back"
-    with pytest.raises(sr.SessionError, match=consequence):
-        session_refresh._reject_vscode_started(workspace, consequence)
-    assert all(call[1] in ("ps", "container") for call in fixture.calls)
-
-
-def _refresh_race_start(workspace, fixture, events):
-    import copy
-
-    editor = copy.deepcopy(fixture.state)
-    headless = copy.deepcopy(editor)
-    headless["Id"], headless["Name"] = "b" * 64, "/" + sr.session_container_name(workspace)
-    headless["Config"]["Labels"].pop("devcontainer.local_folder")
-    fixture.documents.clear()
-
-    def start(*_args, **_kwargs):
-        events.append("up")
-        fixture.documents.update({editor["Id"]: editor, headless["Id"]: headless})
-
-    return start
-
-
-def test_project_sandbox_resolution_refresh_race_rolls_back(
-    workspace, project_sandbox_resolution, monkeypatch
-) -> None:
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(workspace / "config"))
-    result = _result()
-    snapshot = _snapshot(workspace)
-    prior_issuance = _issuance(workspace)
-    candidate_issuance = _issuance(workspace, "sha256:fresh")
-    events: list[str] = []
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.prepare.return_value = result
-    images.commit.return_value = result
-    start = _refresh_race_start(workspace, project_sandbox_resolution, events)
-
-    with (
-        patch.object(session_refresh, "capture_session_spec", return_value=snapshot),
-        patch.object(session_refresh, "_load_recovery_issuance", return_value=prior_issuance),
-        patch.object(
-            session_refresh.runtime_spec, "load_issued_snapshot", return_value=candidate_issuance
-        ),
-        patch.object(sr, "plan_session_refresh", return_value=None),
-        patch.object(
-            sr,
-            "_up_unlocked",
-            side_effect=start,
-        ),
-        patch.object(
-            session_refresh,
-            "restore_session_spec",
-            side_effect=lambda *_args: events.append("restore-spec"),
-        ),
-        patch.object(
-            sr,
-            "discard_refresh_candidate",
-            side_effect=lambda root, issuance: events.append(
-                f"discard:{root == workspace}:{issuance == candidate_issuance}"
-            ),
-        ),
-        patch.object(session_refresh, "_verify_restored_journal"),
-        pytest.raises(
-            sr.SessionError,
-            match=r"multiple running Sandboxes.*new headless Session is being rolled back",
-        ),
-    ):
-        session_refresh.refresh(workspace, images)
-
-    assert events == ["up", "restore-spec", "discard:True:True"]
-
-
-@pytest.mark.parametrize("has_predecessor", [False, True])
-def test_verified_rollback_names_real_predecessor_or_absent_runtime(
-    tmp_path, monkeypatch, has_predecessor
-):
-    parked = _parked(tmp_path) if has_predecessor else None
-    journal = session_refresh._new_journal(
-        tmp_path, _snapshot(tmp_path), _issuance(tmp_path), parked
-    )
-    monkeypatch.setattr(session_refresh, "_load_journal", lambda _project: journal)
-    restored = Mock(
-        return_value=session_refresh.RecoveryResult(
-            tmp_path, session_refresh.RecoveryOutcome.RESTORED
-        )
-    )
-    monkeypatch.setattr(session_refresh, "_restore_journal", restored)
-    with pytest.raises(sr.SessionError) as caught:
-        session_refresh._recover_failed_refresh(tmp_path, sr.SessionError("wheel probe failed"))
-    restored.assert_called_once_with(journal)
-    if has_predecessor:
-        assert (
-            str(caught.value)
-            == "rolled back to container-prior; candidate failed: wheel probe failed"
-        )
-    else:
-        assert (
-            str(caught.value)
-            == "candidate failed: wheel probe failed; restored prior issuance; no prior Sandbox"
-        )
-        assert "rolled back to" not in str(caught.value)
-
-
-def test_adding_license_refuses_before_parking_even_stopped_predecessor(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = True
-    images.prepare.return_value = _result()
-    monkeypatch.setattr(sr, "vscode_session_container", lambda _root: None)
-    monkeypatch.setattr(session_refresh, "capture_session_spec", lambda _root: _snapshot(tmp_path))
-    monkeypatch.setattr(
-        session_refresh, "_load_recovery_issuance", lambda *_args: _issuance(tmp_path)
-    )
-    monkeypatch.setattr(
-        sr, "plan_session_refresh", lambda *_args: replace(_parked(tmp_path), was_running=False)
-    )
-    park = Mock()
-    monkeypatch.setattr(sr, "park_planned_session", park)
-    with pytest.raises(sr.SessionError, match="cannot add a licensed relay"):
-        session_refresh.refresh(tmp_path, images)
-    park.assert_not_called()
-    images.reissue.assert_not_called()
-
-
-def test_abort_failure_cannot_skip_parked_predecessor_recovery(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.requires_license.return_value = False
-    images.prepare.return_value = _result()
-    images.commit.side_effect = RuntimeError("commit failed")
-    images.abort.side_effect = RuntimeError("cleanup inventory failed")
-    restored = Mock()
-    monkeypatch.setattr(sr, "vscode_session_container", lambda _root: None)
-    monkeypatch.setattr(session_refresh, "capture_session_spec", lambda _root: _snapshot(tmp_path))
-    monkeypatch.setattr(
-        session_refresh, "_load_recovery_issuance", lambda *_args: _issuance(tmp_path)
-    )
-    monkeypatch.setattr(sr, "plan_session_refresh", lambda *_args: _parked(tmp_path))
-    monkeypatch.setattr(sr, "park_planned_session", lambda *_args: None)
-    monkeypatch.setattr(session_refresh, "_restore_journal", restored)
-    with pytest.raises(
-        sr.SessionError, match="rolled back to container-prior; candidate failed: commit failed"
-    ):
-        session_refresh.refresh(tmp_path, images)
-    restored.assert_called_once()
-
-
-def test_unauthenticated_predecessor_requires_reseed_even_with_valid_stamp(tmp_path, monkeypatch):
-    from booley.runtime import runtime_context
-
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: False)
-    monkeypatch.setattr(sr, "vscode_session_container", lambda _root: None)
-    monkeypatch.setattr(
-        session_refresh.runtime_spec, "load_issued_snapshot", lambda _root: _issuance(tmp_path)
-    )
-    monkeypatch.setattr(
-        session_refresh.runtime_spec,
-        "load_recovery_snapshot",
-        Mock(side_effect=session_refresh.runtime_spec.RuntimeSpecError("prior keeper is missing")),
-    )
-    with pytest.raises(sr.SessionError) as caught:
-        session_refresh._load_recovery_issuance(tmp_path, _snapshot(tmp_path))
-    assert "booley init --seed" in str(caught.value)
-    assert "booley session refresh" not in str(caught.value)
-
-
-@pytest.mark.parametrize(
-    ("spec_content", "reason"),
-    [
-        (None, "prior Sandbox spec is missing"),
-        (b"{", "prior Sandbox spec is not valid JSON"),
-        (b"\xff", "prior Sandbox spec is not valid JSON"),
-        (b"[]", "prior Sandbox spec is not an object"),
-    ],
+from booley.runtime import sandbox_spec
+from booley.runtime.images.image_lifecycle import (
+    ImageLifecycleError,
+    Intent,
+    LifecycleResult,
+    ProjectImageScope,
+    Status,
 )
-def test_recovery_issuance_refuses_an_unusable_prior_spec_snapshot(
-    tmp_path: Path, spec_content: bytes | None, reason: str
-) -> None:
-    snapshot = replace(_snapshot(tmp_path), spec_content=spec_content)
-    with pytest.raises(sr.SessionError, match=f"cannot preserve the prior Sandbox: {reason}"):
-        session_refresh._load_recovery_issuance(tmp_path, snapshot)
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import (
+    issuance_invalidation,
+    license_relay,
+    sandbox_up,
+    session_admission,
+    session_refresh,
+)
+from booley.runtime.session import session_issuance as runtime_spec
+from booley.runtime.session import session_runtime as sr
+from tests import eda_grant_support
+from tests.conftest import symlink_or_skip
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
+from tests.flexnet_relay_topology import relay_inspect
+from tests.git_support import repository
+from tests.runtime import test_session_issuance as issuance_fixtures
+from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED
+from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import issue_project, rewrite_stamp, sandbox_image
+
+issued = issuance_fixtures.issued
+docker = issuance_fixtures.docker
+installed_host = issuance_fixtures.installed_host
+issuable_project = issuance_fixtures.issuable_project
+
+OLD_IMAGE = "sha256:old"
+NEW_IMAGE = "sha256:new"
+UNCHANGED = "The running Sandbox is unchanged."
+RERUN = "Run `booley session refresh` again once the cause is fixed."
 
 
-@pytest.mark.parametrize("stealth", [False, True])
-def test_forward_finalization_uses_authorized_dashboard_source_and_exclusions(
-    tmp_path, monkeypatch, isolated_refresh_outputs, stealth
-):
-    from booley import commit_policy
-    from booley.runtime import dashboard_tasks
-    from booley.runtime import git as runtime_git
-
-    source = tmp_path / "authorized-data"
-    calls = []
-    monkeypatch.setattr(
-        session_refresh.runtime_spec, "authorized_project_data_source", lambda _root: source
-    )
-    monkeypatch.setattr(commit_policy, "stealth_enabled", lambda _root: stealth)
-    monkeypatch.setattr(
-        dashboard_tasks,
-        "reconcile",
-        lambda project, directory: calls.append(("dashboard", project, directory)),
-    )
-    monkeypatch.setattr(
-        runtime_git,
-        "add_git_excludes",
-        lambda project, patterns: calls.append(("excludes", project, patterns)),
-    )
-    isolated_refresh_outputs(tmp_path)
-    expected = (".devcontainer", ".claude", ".booley") if stealth else (".devcontainer", ".claude")
-    assert calls == [("dashboard", tmp_path, source), ("excludes", tmp_path, expected)]
-
-
-def test_new_journal_document_has_no_phase(tmp_path, monkeypatch):
-    """New journals record no phase: no recovery decision ever read it."""
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    journal = session_refresh._prepared_journal(
-        tmp_path, _snapshot(tmp_path), _issuance(tmp_path), _parked(tmp_path), _result()
+def _image(
+    selected_id: str = NEW_IMAGE, *, graph_changed: bool = True
+) -> session_refresh.RefreshImage:
+    return session_refresh.RefreshImage(
+        selected_id, "sha256:wheel-src", "wheel-sha", graph_changed
     )
 
-    session_refresh._write_journal(journal)
 
-    path = session_refresh.journal_store().path(str(tmp_path.resolve()))
-    document = json.loads(path.read_text(encoding="utf-8"))
-    assert document["version"] == 2
-    assert "phase" not in document
-    assert session_refresh._load_journal(tmp_path) == journal
-
-
-def test_ancillary_failure_after_verified_commit_keeps_forward_journal(tmp_path, monkeypatch):
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
-    journal = session_refresh._prepared_journal(
-        tmp_path, _snapshot(tmp_path), _issuance(tmp_path), _parked(tmp_path), _result()
+def _sandbox(name: str, container_id: str) -> session_admission.Sandbox:
+    return session_admission.Sandbox(
+        container_id,
+        name,
+        "/project",
+        "project-id",
+        datetime(2026, 1, 1, tzinfo=UTC),
+        datetime(2026, 1, 1, tzinfo=UTC),
+        True,
     )
-    journal = replace(
-        journal,
-        direction=session_refresh._RecoveryDirection.COMMITTED_FORWARD,
-        prepared_images=(
-            session_refresh.RefreshPreparedImage("ref", "ref-candidate", "sha256:c", None),
-        ),
-        replacement_issuance=_issuance(tmp_path, "sha256:fresh"),
-    )
-    session_refresh._write_journal(journal)
-    images = Mock(spec=session_refresh.RuntimeImageOperations)
-    images.finalize.side_effect = RuntimeError("tasks busy")
-    discard = Mock()
-    monkeypatch.setattr(sr, "discard_refresh_session", discard)
-    with pytest.raises(
-        sr.SessionError, match="replacement committed; final reconciliation is incomplete"
-    ) as caught:
-        session_refresh._finish_refresh(journal, _result(), images)
-    assert "rolled back" not in str(caught.value)
-    assert session_refresh._load_journal(tmp_path) == journal
-    discard.assert_called_once_with(journal.prior_runtime)
-    images.abort.assert_not_called()
 
 
-@pytest.mark.parametrize("failure", [False, True])
-def test_image_gc_deferral_does_not_block_completed_runtime(
-    tmp_path, monkeypatch, caplog, failure
-):
-    from booley.runtime import image_lifecycle
+_REAL_PREPARE = sandbox_up.prepare_up_request
+_REAL_TRANSACTION = sandbox_up.run_up_transaction
+_REAL_VALIDATE_ISSUED = runtime_spec.validate_issued
+_REAL_MATCHES = sr.container_matches_issuance
+_REAL_VERIFY = sr.verify_refreshed_session
 
-    def cleanup(_project):
-        if failure:
-            raise image_lifecycle.ImageLifecycleError("inventory unavailable")
-        return ("immutable image retained by another Project",)
 
-    monkeypatch.setattr(image_lifecycle, "cleanup_owned_images", cleanup)
-    session_refresh._cleanup_owned_images(tmp_path)
-    assert ("deferred" if failure else "retained by another Project") in caplog.text
+@dataclass
+class _Host:
+    """Stateful fake of the host that refresh's Session runtime and up-transaction names act on.
+
+    The canonical Sandbox lives in the shared Docker fake; ``running`` and ``canonical_exists``
+    read it, and the real removal step changes it.
+    """
+
+    project: Path
+    docker: FakeDocker
+    events: list[str] = field(default_factory=list)
+    other: session_admission.Sandbox | None = None
+    relay_exists: bool = False
+    real_runtime: bool = False
+    # Failure injections.
+    check_error: BaseException | None = None
+    start_error: Exception | None = None
+    leave_candidate_on_start_failure: bool = False
+    break_lookup_after_start: bool = False
+    lookup_broken: bool = False
+
+    @property
+    def canonical(self) -> str:
+        return sr.session_container_name(self.project)
+
+    @property
+    def canonical_exists(self) -> bool:
+        return self.canonical in self.docker.containers
+
+    @property
+    def container_image(self) -> str | None:
+        record = self.docker.containers.get(self.canonical)
+        return record["Image"] if record else None
+
+    @property
+    def running(self) -> session_admission.Sandbox | None:
+        record = self.docker.containers.get(self.canonical)
+        if record and record["Running"]:
+            return _sandbox(self.canonical, record["Id"])
+        return self.other
+
+    def place_canonical(
+        self,
+        container_id: str = "old-id",
+        image: str = OLD_IMAGE,
+        *,
+        running: bool = True,
+        tamper: Callable[[dict], None] | None = None,
+    ) -> None:
+        self.docker.add_headless_session(self.project, running=running)
+        record = self.docker.containers[self.canonical] | {"Id": container_id, "Image": image}
+        if tamper is not None:
+            tamper(record)
+        self.docker.containers[self.canonical] = record
+
+    def run_old_sandbox(self, container_id: str = "old-id", image: str = OLD_IMAGE) -> None:
+        self.place_canonical(container_id, image)
+
+    def run_other_sandbox(self, name: str) -> None:
+        self.other = _sandbox(name, "other-id")
+
+    def removal_calls(self) -> list[list[str]]:
+        return [call for call in self.docker.calls if call[0] in {"stop", "rm"}]
+
+    def mutations(self) -> list[str]:
+        """Events that changed Docker or host state."""
+        changed = [
+            event
+            for event in self.events
+            if event in {"reissue", "remove_relay", "start", "finalize"}
+        ]
+        return changed + (["remove"] if self.removal_calls() else [])
+
+    # -- fakes installed over the Session runtime and up-transaction names ----------------
+
+    def resolve_running_sandbox(self, _project: Path):
+        if self.lookup_broken:
+            raise sr.SessionError("docker ps failed")
+        return self.running
+
+    def validate_issued(self, project: Path):
+        if self.real_runtime:
+            return _REAL_VALIDATE_ISSUED(project)
+        return runtime_spec.IssuedSandboxSpec(
+            sandbox_spec.SandboxSpec(image=NEW_IMAGE),
+            SimpleNamespace(license_profile=None, relay_image_id=None),  # type: ignore[arg-type]
+        )
+
+    def container_matches_issuance(self, *args, **kwargs) -> bool:
+        return _REAL_MATCHES(*args, **kwargs) if self.real_runtime else True
+
+    def verify_refreshed_session(self, project: Path, image_id: str, **kwargs) -> None:
+        if self.real_runtime:
+            _REAL_VERIFY(project, image_id, **kwargs)
+        elif self.container_image != image_id:
+            raise sr.SessionError("the Sandbox is not running the refreshed image")
+
+    def prepare_up_request(self, project: Path):
+        if self.real_runtime:
+            return _REAL_PREPARE(project)
+        self.events.append("check")
+        if self.check_error is not None:
+            raise self.check_error
+        return SimpleNamespace(name=self.canonical, spec=sandbox_spec.SandboxSpec(image=NEW_IMAGE))
+
+    def remove_relay(self, _relay: object) -> bool:
+        self.events.append("remove_relay")
+        # The relay goes after the predecessor, and before the new Sandbox starts.
+        assert not self.canonical_exists
+        self.relay_exists = False
+        return True
+
+    def run_up_transaction(
+        self, project: Path, request, *, rebuild: bool, expected_image_id: str | None, **kwargs
+    ) -> None:
+        if self.real_runtime:
+            _REAL_TRANSACTION(
+                project, request, rebuild=rebuild, expected_image_id=expected_image_id, **kwargs
+            )
+            return
+        self.events.append("start")
+        self.lookup_broken = self.break_lookup_after_start
+        if self.relay_exists:
+            raise sr.SessionError("the old license relay is still present")
+        if self.start_error is not None:
+            if self.leave_candidate_on_start_failure:
+                self.place_canonical("candidate-id", NEW_IMAGE, running=False)
+            raise self.start_error
+        self.place_canonical("new-id", expected_image_id or NEW_IMAGE)
 
 
 @pytest.fixture
-def project_local_booley_dir(monkeypatch):
-    """Drop the harness-wide BOOLEY_DIR so ``issued`` uses its own Project data."""
-    from booley.runtime.booley_dir import reset_cache
-
+def host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> _Host:
+    """A stateful fake host over the shared Docker fake; real lifecycle lock and guards."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    fake = _Host(project, docker)
+    # The tests prove refresh orchestration (step order, messages, rerun convergence) above these
+    # names; the Session runtime, Session Issuance and up-transaction tests cover their Docker
+    # calls. The refresh steps themselves run for real over the shared Docker fake.
+    monkeypatch.setattr(sr, "resolve_running_sandbox", fake.resolve_running_sandbox)
+    monkeypatch.setattr(runtime_spec, "validate_issued", fake.validate_issued)
+    monkeypatch.setattr(sr, "container_matches_issuance", fake.container_matches_issuance)
+    monkeypatch.setattr(sr, "verify_refreshed_session", fake.verify_refreshed_session)
+    monkeypatch.setattr(sandbox_up, "prepare_up_request", fake.prepare_up_request)
+    monkeypatch.setattr(sandbox_up, "run_up_transaction", fake.run_up_transaction)
+    monkeypatch.setattr(license_relay, "remove", fake.remove_relay)
+    return fake
+
+
+def _images(
+    host: _Host, image: session_refresh.RefreshImage, *, spec_current: bool = False
+) -> Mock:
+    """Fake image operations that record their order next to the host's events."""
+    images = Mock(spec=session_refresh.RuntimeImageOperations)
+
+    def record(name: str, result=None):
+        def call(*_args, **_kwargs):
+            host.events.append(name)
+            return result
+
+        return call
+
+    images.inspect.side_effect = record("inspect")
+    images.converge.side_effect = record("converge", image)
+    images.prepare_spec.side_effect = record("prepare_spec")
+    images.spec_is_current.side_effect = record("spec_is_current", spec_current)
+    images.reissue.side_effect = record("reissue")
+    images.finalize.side_effect = record("finalize")
+    return images
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "direct",
+        pytest.param(
+            "internal-symlink",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="directory symlink requires host privilege"
+            ),
+        ),
+        pytest.param(
+            "symlink-dotdot",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="directory symlink requires host privilege"
+            ),
+        ),
+    ],
+)
+def test_refresh_refuses_external_booley_dir_before_image_work(
+    host: _Host, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    external = host.project.parent / "external-booley"
+    external.mkdir()
+    if kind == "direct":
+        value = str(external)
+    else:
+        linked = host.project / "linked-data"
+        symlink_or_skip(linked, external, target_is_directory=True)
+        (external / "sub").mkdir()
+        value = str(linked) if kind == "internal-symlink" else str(linked / "sub" / "..")
+    monkeypatch.setenv("BOOLEY_DIR", value)
+    images = _images(host, _image())
+
+    with pytest.raises(sr.SessionError) as exc_info:
+        session_refresh.refresh(host.project, images)
+
+    message = str(exc_info.value)
+    assert "BOOLEY_DIR" in message
+    assert value in message
+    assert "unset" in message and ".booley" in message
+    images.inspect.assert_not_called()
+    images.converge.assert_not_called()
+    assert host.events == []
+
+
+def test_changed_image_replaces_running_sandbox(host: _Host) -> None:
+    host.run_old_sandbox()
+    image = _image()
+    images = _images(host, image)
+
+    result = session_refresh.refresh(
+        host.project,
+        images,
+        verbose=True,
+        before_stop=lambda sandbox: host.events.append(f"warn {sandbox.container_id}"),
+    )
+
+    assert result == session_refresh.RefreshResult(image, "replaced", "old-id", "new-id")
+    assert result.message == "replaced old-id → new-id"
+    # The spec is reissued and proven startable before the old Sandbox is removed.
+    assert host.events == [
+        "inspect",
+        "converge",
+        "prepare_spec",
+        "reissue",
+        "check",
+        "warn old-id",
+        "remove_relay",
+        "start",
+        "finalize",
+    ]
+    images.converge.assert_called_once_with(host.project.resolve(), verbose=True)
+    images.prepare_spec.assert_called_once_with(host.project.resolve(), image)
+    assert host.running is not None and host.running.container_id == "new-id"
+    # The previous Sandbox is stopped, then removed, by its immutable ID.
+    assert host.removal_calls() == [["stop", "old-id"], ["rm", "-f", "old-id"]]
+
+
+def test_rerun_after_success_is_kept_without_docker_mutation(host: _Host) -> None:
+    host.run_old_sandbox()
+    first = session_refresh.refresh(host.project, _images(host, _image()))
+    assert first.outcome == "replaced"
+    host.events.clear()
+    host.docker.forget_calls()
+
+    # The rerun finds the graph unchanged and the spec current: nothing to replace.
+    stable = _image(graph_changed=False)
+    hook = Mock()
+    second = session_refresh.refresh(
+        host.project, _images(host, stable, spec_current=True), before_stop=hook
+    )
+    hook.assert_not_called()
+
+    assert second == session_refresh.RefreshResult(stable, "kept", "new-id", "new-id")
+    assert second.message == "kept: already current"
+    assert host.mutations() == ["finalize"]
+    assert host.running is not None and host.running.container_id == "new-id"
+
+    # A stale spec, or a changed graph, is not kept even when the Sandbox is running.
+    for spec_current, graph_changed in ((False, False), (True, True)):
+        host.events.clear()
+        again = session_refresh.refresh(
+            host.project,
+            _images(host, _image(graph_changed=graph_changed), spec_current=spec_current),
+        )
+        assert again.outcome == "replaced"
+
+
+def test_harness_converge_uses_host_init_engine(
+    host: _Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime.images.image_lifecycle import ImageRole
+
+    plan = SimpleNamespace(nodes=(SimpleNamespace(role=ImageRole.PROJECT_OVERLAY),))
+    monkeypatch.setattr(init_cmd.image_lifecycle, "plan", lambda *_args: plan)
+    reconciled = LifecycleResult(
+        "booley-sandbox",
+        NEW_IMAGE,
+        Status.CHANGED,
+        changed_images=("booley-sandbox",),
+        payload_fingerprint="payload-123",
+        wheel_source_fingerprint="wheel-src",
+        wheel_sha256="wheel-sha",
+    )
+    reconcile = Mock(return_value=reconciled)
+    monkeypatch.setattr(harness_refresh.image_lifecycle, "reconcile_planned", reconcile)
+
+    # Private seam: the converged image is observable publicly only once the spec is
+    # prepared from a real image graph and a Sandbox runs on it.
+    image = harness_refresh._RuntimeImages().converge(host.project, verbose=True)
+
+    reconcile.assert_called_once_with(ProjectImageScope(host.project), Intent.ENSURE, verbose=True)
+    assert image == session_refresh.RefreshImage(NEW_IMAGE, "wheel-src", "wheel-sha", True)
+
+    # A lifecycle failure, or a result without an immutable ID to pin the Sandbox to,
+    # fails the whole refresh before any spec or Docker change.
+    host.run_old_sandbox()
+    for failure, cause in (
+        (ImageLifecycleError("registry unreachable"), "registry unreachable"),
+        (None, "immutable Sandbox Image ID"),
+    ):
+        reconcile.side_effect = failure
+        reconcile.return_value = LifecycleResult("booley-sandbox", None, Status.CHANGED)
+        with pytest.raises(sr.SessionError) as caught:
+            harness_refresh.refresh(host.project)
+        message = str(caught.value)
+        assert "session refresh failed while reconciling Sandbox Images" in message
+        assert cause in message and UNCHANGED in message and RERUN in message
+        assert host.mutations() == [] and {call[0] for call in host.docker.calls} <= {"ps"}
+        assert not (host.project / ".devcontainer").exists()
+
+    # An actionable plan error (#1083) reaches the user unchanged, before any image work.
+    reconcile.reset_mock()
+    plan_error = Mock(side_effect=ImageLifecycleError("user-managed"))
+    monkeypatch.setattr(init_cmd.image_lifecycle, "plan", plan_error)
+    with pytest.raises(ImageLifecycleError, match=r"^user-managed$"):
+        harness_refresh.refresh(host.project)
+    reconcile.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("leave_candidate", "state", "rerun_message"),
+    [
+        (False, "No Sandbox is running.", "created new-id"),
+        (
+            True,
+            "An unverified Sandbox container {canonical!r} was left in place; "
+            "the next refresh verifies or replaces it.",
+            "replaced candidate-id → new-id",
+        ),
+    ],
+    ids=["nothing-left", "candidate-left"],
+)
+def test_start_failure_names_what_is_left_then_rerun_converges(
+    host: _Host, leave_candidate: bool, state: str, rerun_message: str
+) -> None:
+    host.run_old_sandbox()
+    host.start_error = sr.SessionError("docker run failed: no such network")
+    host.leave_candidate_on_start_failure = leave_candidate
+
+    with pytest.raises(sr.SessionError) as caught:
+        session_refresh.refresh(host.project, _images(host, _image()))
+
+    # The old Sandbox is not restored: it was replaced and only a candidate may remain.
+    assert str(caught.value) == (
+        "session refresh failed while starting the new Sandbox: docker run failed: no such "
+        f"network. {state.format(canonical=host.canonical)} {RERUN}"
+    )
+    assert host.running is None and host.canonical_exists is leave_candidate
+    assert host.removal_calls() == [["stop", "old-id"], ["rm", "-f", "old-id"]]
+
+    host.start_error = None
+    stable = _image(graph_changed=False)
+    rerun = session_refresh.refresh(host.project, _images(host, stable, spec_current=True))
+    assert (rerun.image, rerun.message) == (stable, rerun_message)
+
+
+@pytest.fixture
+def project_local_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop the harness-wide BOOLEY_DIR so ``issued`` uses its own Project data."""
+
+    monkeypatch.delenv("BOOLEY_DIR")
+
+
+def _reissue_with(project: Path) -> Callable:
+    """A ``reissue`` that issues the real spec and stamp, as the harness does."""
+
+    def reissue(*_args, **_kwargs) -> None:
+        runtime_spec.issue(runtime_spec.IssuanceRequest(project, None))
+
+    return reissue
+
+
+def test_start_failure_keeps_reissued_spec_for_session_up(
+    project_local_booley_dir, issued, host: _Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, spec, stamp = issued
+    assert {"customizations", "postAttachCommand"}.isdisjoint(spec)
+    host.project = project
+    runtime_spec.invalidate_project(str(project))  # the previous stamp is gone
+    images = _images(host, _image(stamp.image_id))
+    images.reissue.side_effect = _reissue_with(project)
+    host.start_error = sr.SessionError("docker run failed")
+
+    with pytest.raises(sr.SessionError, match="starting the new Sandbox"):
+        session_refresh.refresh(project, images)
+    host.real_runtime = True  # the proof below needs the real spec, request and transaction
+
+    # No journal and no park: the reissued spec is a normal Sandbox spec again.
+    assert runtime_spec.stamp_path(project).exists()
+    assert sr.validate(project)
+    assert sr.status(project) == "absent"
+    host.docker.networks[dc.EGRESS_NETWORK] = {}
+    assert sr.up(project) == sr.session_container_name(project)
+    assert sr.session_container_name(project) in host.docker.containers
+
+
+def test_interruption_after_reissue_keeps_old_sandbox_then_rerun_replaces(host: _Host) -> None:
+    host.run_old_sandbox()
+    host.check_error = KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        session_refresh.refresh(host.project, _images(host, _image()))
+
+    # Interrupted after the reissue and before any removal: the old Sandbox still runs.
+    assert "reissue" in host.events
+    assert not host.removal_calls() and "start" not in host.events
+    assert host.running is not None and host.running.container_id == "old-id"
+
+    # The rerun sees an unchanged graph and a current spec, but the old Sandbox is on the
+    # old image, so it is replaced rather than kept.
+    host.check_error = None
+    host.events.clear()
+    rerun = session_refresh.refresh(
+        host.project, _images(host, _image(graph_changed=False), spec_current=True)
+    )
+    assert rerun.outcome == "replaced"
+    assert (rerun.previous_container_id, rerun.container_id) == ("old-id", "new-id")
+
+
+def test_missing_or_withdrawn_stamp_refreshes(
+    project_local_booley_dir, issued, host: _Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _spec, stamp = issued
+    host.project = project
+    host.run_old_sandbox()
+    root = str(project.resolve())
+
+    for case, outcome in (
+        ("no stamp", "replaced"),
+        ("withdrawn by an EDA Grant change", "created"),
+    ):
+        if case == "no stamp":
+            runtime_spec.stamp_path(project).unlink()
+        else:
+            # A revocation prepared its journal and withdrew the stamp, then stopped.
+            issuance_invalidation.prepare(root)
+            issuance_invalidation.invalidate(root)
+            assert issuance_invalidation.has_pending(project)
+        assert not runtime_spec.stamp_path(project).exists(), case
+        images = _images(host, _image(stamp.image_id))
+        images.reissue.side_effect = _reissue_with(project)
+
+        # Refresh completes the pending invalidation itself and carries on to replace.
+        result = session_refresh.refresh(project, images)
+
+        # Completing the pending invalidation removes the Project's Sandbox resources,
+        # so the withdrawn case has no predecessor left to replace.
+        assert result.outcome == outcome, case
+        assert runtime_spec.stamp_path(project).exists(), case
+        assert not issuance_invalidation.has_pending(project), case
+        host.run_old_sandbox()
+
+
+@pytest.mark.parametrize("sandbox_survives", [False, True])
+def test_invalidation_cleanup_failure_reports_the_state_it_left(
+    host: _Host, monkeypatch: pytest.MonkeyPatch, sandbox_survives: bool
+) -> None:
+    """Cleanup of a pending EDA Grant change can remove Sandboxes, so the message looks."""
+    if sandbox_survives:
+        host.run_old_sandbox()
+    monkeypatch.setattr(
+        issuance_invalidation,
+        "recover_all_locked",
+        Mock(side_effect=RuntimeError("could not remove network")),
+    )
+
+    with pytest.raises(sr.SessionError) as caught:
+        session_refresh.refresh(host.project, _images(host, _image()))
+
+    message = str(caught.value)
+    assert "failed while completing pending EDA Grant invalidations" in message
+    assert "could not remove network" in message
+    if sandbox_survives:
+        assert f"Sandbox {host.canonical!r} is running." in message
+    else:
+        assert "No Sandbox is running; pending EDA Grant cleanup may have removed it." in message
+    assert RERUN in message
+    assert host.mutations() == []
+
+
+def test_devcontainers_container_refuses_refresh_before_any_change(host: _Host) -> None:
+    name = host.docker.add_headless_session(host.project, running=False)
+    record = host.docker.containers.pop(name)
+    record["Labels"]["devcontainer.local_folder"] = str(host.project)
+    host.docker.containers["vscode-box"] = record
+    stop_cmd = "& 'docker' 'stop' 'vscode-box'" if os.name == "nt" else "docker stop vscode-box"
+    rm_cmd = "& 'docker' 'rm' 'vscode-box'" if os.name == "nt" else "docker rm vscode-box"
+
+    images = _images(host, _image())
+    images.inspect.side_effect = AssertionError("refresh reached images.inspect")
+
+    with pytest.raises(sr.SandboxEntrySkippedError) as caught:
+        session_refresh.refresh(host.project, images)
+
+    message = str(caught.value)
+    assert type(caught.value).__name__ == "DevContainersContainerError"
+    assert "'vscode-box'" in message
+    assert f"`{stop_cmd}`" in message
+    assert f"`{rm_cmd}`" in message
+    assert "booley session up" in message
+    assert "VS Code" not in message
+    assert host.events == []
+    assert host.mutations() == []
+    assert "vscode-box" in host.docker.containers
+
+
+_EXPORT = "export BOOLEY_GATEWAY_KEY before refreshing"
+_NOT_CANONICAL = "is running and is not this Project's canonical headless Sandbox"
+
+
+def _drop(key: str) -> Callable[[dict], None]:
+    return lambda record: record["Labels"].pop(key)
+
+
+_TAMPERS: dict[str, Callable[[dict], None]] = {
+    "foreign-project": lambda record: record["Labels"].update({docker_cli.PROJECT_ID_LABEL: "x"}),
+    "no-role": _drop(docker_cli.ROLE_LABEL),
+    "empty-id": lambda record: record.update({"Id": ""}),
+}
+_NOT_OURS = "is not this Project's headless Sandbox"
+_NO_IDENTITY = "has no immutable container identity"
+
+
+@pytest.mark.parametrize(
+    ("running", "canonical_exists", "cause", "state", "tamper"),
+    [
+        ("canonical", True, _EXPORT, "the previous Sandbox {canonical!r} is still running.", None),
+        (None, True, _EXPORT, "container {canonical!r} was left in place.", None),
+        ("other", True, _NOT_CANONICAL, "Sandbox 'other' is running and was not touched.", None),
+        (
+            "{canonical}-pre-refresh",
+            False,
+            _NOT_CANONICAL,
+            "Sandbox '{canonical}-pre-refresh' is running and was not touched.",
+            None,
+        ),
+        (None, True, _NOT_OURS, "container {canonical!r} was left in place.", "foreign-project"),
+        (None, True, _NOT_OURS, "container {canonical!r} was left in place.", "no-role"),
+        (None, True, _NO_IDENTITY, "container {canonical!r} was left in place.", "empty-id"),
+    ],
+    ids=[
+        "previous-running",
+        "stopped-left",
+        "other-running",
+        "parked-running",
+        "foreign-project",
+        "no-role",
+        "empty-id",
+    ],
+)
+def test_failure_before_removal_reports_the_state_it_left(
+    host: _Host,
+    running: str | None,
+    canonical_exists: bool,
+    cause: str,
+    state: str,
+    tamper: str | None,
+) -> None:
+    """A refused start check, a refused removal, or another running Sandbox removes nothing."""
+    if running == "canonical":
+        host.run_old_sandbox()
+    elif running is not None:
+        # Only resolve_running_sandbox is faked, so the real canonical-Sandbox guard runs.
+        host.run_other_sandbox(running.format(canonical=host.canonical))
+    if canonical_exists and running != "canonical":
+        host.place_canonical(running=False, tamper=_TAMPERS.get(tamper or ""))
+    host.relay_exists = True
+    if tamper is None:  # the others get past the start check and meet the real removal step
+        host.check_error = sr.SessionError(_EXPORT)
+
+    with pytest.raises(sr.SessionError) as caught:
+        session_refresh.refresh(host.project, _images(host, _image()))
+
+    message = str(caught.value)
+    assert message.startswith("session refresh failed while removing the previous Sandbox: ")
+    assert cause in message
+    assert "The Sandbox spec was reissued; " + state.format(canonical=host.canonical) in message
+    assert message.endswith(RERUN)
+    assert host.mutations() == ["reissue"] and host.relay_exists
+
+
+def test_state_lookup_failure_keeps_step_and_rerun_advice(host: _Host) -> None:
+    host.run_old_sandbox()
+    host.start_error = sr.SessionError("docker run failed")
+    host.break_lookup_after_start = True
+
+    with pytest.raises(sr.SessionError) as caught:
+        session_refresh.refresh(host.project, _images(host, _image()))
+
+    failure = "starting the new Sandbox: docker run failed"
+    state = "The Sandbox state could not be read: docker ps failed."
+    assert str(caught.value) == f"session refresh failed while {failure}. {state} {RERUN}"
+    assert "finalize" not in host.events
+
+
+def test_refresh_refuses_external_image_with_owner_steps(
+    host: _Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.runtime.images.image_lifecycle import ImageRole
+
+    host.run_old_sandbox()
+    plan = SimpleNamespace(nodes=(SimpleNamespace(role=ImageRole.EXTERNAL),))
+    # Not Docker: the host image plan and issuance files; the refusal text is logic above them.
+    monkeypatch.setattr(init_cmd.image_lifecycle, "plan", lambda *_args: plan)
+    monkeypatch.setattr(session_admission, "image_is_managed", lambda _root: False)
+    place(monkeypatch, RuntimeLocation.HOST)
+    monkeypatch.setattr(runtime_spec, "load_issued_snapshot", lambda _root: object())
+
+    with pytest.raises(RuntimeError) as caught:
+        harness_refresh.refresh(host.project)
+
+    assert str(caught.value) == (
+        "the selected Sandbox Image cannot use managed refresh: it is externally managed; "
+        + EXTERNAL
+        + HEADLESS_RESEED
+    )
+    assert host.mutations() == []
+    assert {call[0] for call in host.docker.calls} <= {"ps", "container"}
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the fake's docker.cmd is not found by the bare name `docker`"
+)
+def test_harness_refresh_reinitializes_project_after_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outcome = session_refresh.RefreshResult(_image(), "replaced", "old-id", "new-id")
+    docker = install_fake_docker(tmp_path, monkeypatch, {"run": (0, "git version 2.50.0")})
+    refresh = Mock(return_value=outcome)
+    monkeypatch.setattr(session_refresh, "refresh", refresh)
+    reinitialize = Mock(return_value=[])
+    monkeypatch.setattr(init_cmd, "reinitialize_project", reinitialize)
+
+    hook = Mock()
+    assert harness_refresh.refresh(tmp_path, verbose=True, before_stop=hook) is outcome
+
+    assert refresh.call_args.kwargs == {"verbose": True, "before_stop": hook}
+    # The Git version comes from the new Sandbox Image, probed after the replacement.
+    assert docker.calls == [["run", "--rm", NEW_IMAGE, "git", "--version"]]
+    reinitialize.assert_called_once_with(tmp_path, init_cmd.ProjectFacts((2, 50, 0)))
+
+
+@pytest.mark.parametrize("problem", ["duplicate", "unknown"])
+def test_refresh_refuses_ambiguous_project_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker, problem: str
+) -> None:
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    other = docker.containers.pop(docker.add_headless_session(workspace)) | {"Id": "a" * 64}
+    if problem == "duplicate":
+        docker.add_headless_session(workspace)
+    else:
+        del other["Labels"]["booley.project-id"]
+    docker.containers["other"] = other
+    images = Mock(spec=session_refresh.RuntimeImageOperations)
+    images.converge.return_value = _image()
+    cause = "multiple running Sandboxes" if problem == "duplicate" else "identity disagrees"
+    with pytest.raises(sr.SessionError, match=cause):
+        session_refresh.refresh(workspace, images)
+    assert {call[0] for call in docker.calls} <= {"ps", "container"}
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_image_gc_deferral_does_not_block_completed_refresh(
+    host: _Host, monkeypatch, caplog, failure
+):
+    from booley.runtime import images
+
+    def cleanup(_project):
+        if failure:
+            raise images.ImageLifecycleError("inventory unavailable")
+        return ("immutable image retained by another Project",)
+
+    # Retained and deferred outcomes need owned-image records from a real image build.
+    monkeypatch.setattr(images, "cleanup_owned_images", cleanup)
+    host.run_old_sandbox()
+    result = session_refresh.refresh(host.project, _images(host, _image()))
+    assert result.outcome == "replaced"
+    assert ("deferred" if failure else "retained by another Project") in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("layout", "excluded"), [("plain", ["/.claude"]), ("stealth", ["/.claude"])]
+)
+def test_finalization_reconciles_git_excludes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, excluded: list[str]
+) -> None:
+
+    project = repository(tmp_path / "project")
+    source = project / ".booley"
+    stealth = "[stealth]\nenabled = true\n"
+    monkeypatch.delenv("BOOLEY_DIR")
+    source.mkdir()
+    if layout == "stealth":
+        (source / "booley.toml").write_text(stealth, "utf-8")
+
+    session_refresh.finalize_project(project)
+
+    exclude = (project / ".git" / "info" / "exclude").read_text("utf-8").splitlines()
+    assert [line for line in exclude if line.startswith("/")] == excluded
 
 
 def test_refresh_prepares_spec_in_host_egress_mode(project_local_booley_dir, issued) -> None:
     from booley.config.host_config import host_config_path
-    from booley.runtime import devcontainer as dc
 
-    project, _spec, _path, stamp = issued
+    project, _spec, stamp = issued
     host_config_path().parent.mkdir(parents=True, exist_ok=True)
     host_config_path().write_text('[sandbox]\negress = "unproxied"\n', encoding="utf-8")
+    # Private seam: the prepared spec reaches Docker only through a full refresh, which
+    # needs a converged image graph and a started Sandbox.
     images = harness_refresh._RuntimeImages()
 
-    images.prepare_spec(project, session_refresh.RefreshImage("booley-sandbox", stamp.image_id))
+    images.prepare_spec(project, _image(stamp.image_id))
 
-    spec = images._spec.spec
+    spec = images._preview.spec
     networks = [spec["runArgs"][i + 1] for i, a in enumerate(spec["runArgs"]) if a == "--network"]
     assert networks == [dc.UNPROXIED_NETWORK]
     assert spec["containerEnv"]["BOOLEY_EGRESS"] == "unproxied"
     assert not images.spec_is_current(project)
 
 
-def test_forward_finalization_excludes_relocated_booley_dir_in_stealth(
-    tmp_path, monkeypatch, isolated_refresh_outputs
-):
-    from booley import commit_policy
-    from booley.runtime import dashboard_tasks
-    from booley.runtime import git as runtime_git
-    from booley.runtime.booley_dir import reset_cache
+def _to_v5_stamp(v5_digest: str) -> Callable[[dict[str, object]], None]:
+    def mutate(doc: dict[str, object]) -> None:
+        doc["version"] = 5
+        doc["spec_sha256"] = v5_digest
+        doc.pop("sandbox_spec", None)
+        doc.pop("keeper_image", None)
 
-    (tmp_path / "booley.toml").write_bytes(b'[project]\ndir = "tools/booley"\n')
-    (tmp_path / "tools/booley").mkdir(parents=True)
-    reset_cache()
-    excluded: list[tuple[str, ...]] = []
-    monkeypatch.setattr(
-        session_refresh.runtime_spec, "authorized_project_data_source", lambda _root: tmp_path
+    return mutate
+
+
+def _assert_live_relay(
+    docker: FakeDocker, relay: license_relay.RelayResources, issuance: runtime_spec.Issuance
+) -> dict[str, object]:
+    assert relay.relay_container in docker.containers
+    rec = docker.containers[relay.relay_container]
+    expected = dict(item.split("=", 1) for item in runtime_spec.labels(issuance)) | {
+        "booley.role": "license-relay",
+        "booley.session-id": relay.session_id,
+    }
+    assert rec["Image"] == issuance.relay_image_id
+    assert expected.items() <= rec["Labels"].items()
+    assert set(rec["Networks"]) == {relay.outbound_network, relay.private_network}
+    assert relay.private_network in docker.networks and relay.outbound_network in docker.networks
+    return rec
+
+
+def _answer_relay_health_and_spec(
+    docker: FakeDocker, relay: license_relay.RelayResources, image_id: str
+) -> None:
+    """Answer only health/hardening fields FakeDocker does not synthesize; labels/networks stay live."""
+    doc = relay_inspect(
+        relay,
+        image_id,
+        config_overrides={"Labels": {"booley.role": "license-relay"}},
+        state_overrides={"Id": relay.relay_container, "Name": f"/{relay.relay_container}"},
     )
-    monkeypatch.setattr(commit_policy, "stealth_enabled", lambda _root: True)
-    monkeypatch.setattr(dashboard_tasks, "reconcile", lambda _project, _directory: None)
-    monkeypatch.setattr(
-        runtime_git, "add_git_excludes", lambda _project, names: excluded.append(tuple(names))
+    docker.answer("inspect", relay.relay_container, "{{.State.Status}}", stdout="running healthy")
+    docker.answer("inspect", relay.relay_container, "{{.State.Health.Status}}", stdout="healthy")
+    docker.answer(
+        "container", "inspect", relay.relay_container, "{{json .}}", stdout=json.dumps(doc)
     )
 
-    isolated_refresh_outputs(tmp_path)
 
-    assert excluded == [(".devcontainer", ".claude", ".booley", "tools/booley")]
-    reset_cache()
+def _setup_licensed_v5_project(project: Path, docker: FakeDocker):
+    authority.register_license(
+        "site",
+        server_ipv4="10.20.30.40",
+        server_hostid="license-server-01",
+        lmgrd_port=2100,
+        vendor_port=2101,
+    )
+    issuance_fixtures._enable_vivado(project, "image")
+    docker.images[flexnet_docker.RELAY_IMAGE] = issuance_fixtures._RELAY_ID
+    docker.networks[dc.EGRESS_NETWORK] = {}
+    eda_grant_support.add_grant(project, "vivado", license_profile="site")
+    spec, stamp = issue_project(project)
+    v5_digest = hashlib.sha256(dc.write_devcontainer(project, spec).read_bytes()).hexdigest()
+    assert v5_digest != stamp.spec_sha256
+    rewrite_stamp(project, _to_v5_stamp(v5_digest))
+    canonical, relay = sr.session_container_name(project), license_relay.resources(project)
+    v5_labels = dict(item.split("=", 1) for item in runtime_spec.labels(stamp)) | {
+        "booley.spec-digest": v5_digest
+    }
+    docker.add_headless_session(project, running=True)
+    docker.containers[canonical]["Labels"].update(v5_labels)
+    docker.containers[relay.relay_container] = {
+        "Id": "v5-relay-id",
+        "Running": True,
+        "Image": issuance_fixtures._RELAY_ID,
+        "Labels": v5_labels
+        | {"booley.role": "license-relay", "booley.session-id": relay.session_id},
+    }
+    return stamp, v5_digest, canonical, relay
+
+
+def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
+    project_local_booley_dir: None, issuable_project: Path, docker: FakeDocker
+) -> None:
+    """Real v5-to-v6 stamp upgrade emits documented recovery, preserves relay, and is idempotent."""
+    project = issuable_project
+    stamp, v5_digest, canonical, relay = _setup_licensed_v5_project(project, docker)
+    mutating = {"run", "stop", "rm", "start"}
+    before = len(docker.calls)
+    for call in (lambda: sr.validate(project), lambda: sr.up(project)):
+        with pytest.raises(sr.SessionError, match=r"run `booley session refresh` on the host"):
+            call()
+    assert not any(
+        c[0] in mutating or c[:2] == ["container", "run"] for c in docker.calls[before:]
+    )
+
+    _answer_relay_health_and_spec(docker, relay, stamp.relay_image_id or "")
+    replaced = session_refresh.refresh(project, issuance_fixtures._HeldImages(stamp.image_id))
+    raw_v6 = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))
+    v6 = runtime_spec.validate_issued(project).issuance
+    assert replaced.outcome == "replaced" and raw_v6["version"] == runtime_spec.STAMP_VERSION
+    assert v6.spec_sha256 != v5_digest and isinstance(raw_v6.get("sandbox_spec"), dict)
+    assert "keeper_image" not in raw_v6
+    assert f"BOOLEY_SPEC_DIGEST={v6.spec_sha256}" in docker.containers[canonical]["Env"]
+    assert docker.containers[canonical]["Labels"]["booley.spec-digest"] == v6.spec_sha256
+    _assert_live_relay(docker, relay, v6)
+    assert sr.validate(project) == v6.spec_sha256
+
+    before_second = len(docker.calls)
+    kept = session_refresh.refresh(project, issuance_fixtures._HeldImages(stamp.image_id))
+    assert kept.outcome == "kept" and kept.container_id == replaced.container_id
+    assert not any(
+        c[0] in mutating or c[:2] == ["container", "run"] for c in docker.calls[before_second:]
+    )
+    _assert_live_relay(docker, relay, v6)
+
+    (project / ".booley" / "booley.toml").write_bytes(
+        b'[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n'
+        b'[sandbox]\nimage = "own:1"\n'
+    )
+    docker.images["own:1"] = sandbox_image("sha256:own1")
+    ext_spec = issue_project(project)[0]
+    ext_v5 = dc.write_devcontainer(project, ext_spec).read_bytes()
+    rewrite_stamp(project, _to_v5_stamp(hashlib.sha256(ext_v5).hexdigest()))
+    with pytest.raises(sr.SessionError) as caught:
+        sr.up(project)
+    assert (EXTERNAL + HEADLESS_RESEED) in str(caught.value)
+    sr.down(project)
+    ext_v6 = issue_project(project)[1]
+    sr.up(project)
+    _assert_live_relay(docker, relay, ext_v6)
+    raw_ext = json.loads(runtime_spec.stamp_path(project).read_text(encoding="utf-8"))
+    assert raw_ext["version"] == runtime_spec.STAMP_VERSION
+    assert (
+        isinstance(raw_ext.get("sandbox_spec"), dict) and not sr.ensure(project, ui=False).started
+    )

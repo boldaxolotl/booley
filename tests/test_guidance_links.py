@@ -1,22 +1,33 @@
-"""Tests for guidance_links: root AGENTS.md/CLAUDE.md links to the canonical file."""
+"""Root AGENTS.md/CLAUDE.md links to the canonical guidance file.
+
+The Booley Directory is bind-mounted at ``/booley`` inside the Session Runtime,
+outside the workspace, so a link must name the repo-local path to read on the
+host too (F-13). Tests not marked POSIX-only run on Windows, where the links
+fall back to hardlinks or copies.
+"""
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from booley.core.sandbox_layout import devcontainer_path
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
 from booley.harness.setup.guidance_links import (
     CANON_NAME,
     LINK_NAMES,
     ensure_guidance_links,
+    guidance_entry_current,
     plan_guidance_links,
 )
+from booley.runtime.init_plan import Ownership
+from tests.conftest import symlink_or_skip
 
 
 def _make_project(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -30,35 +41,62 @@ def _make_project(tmp_path: Path) -> tuple[Path, Path, Path]:
     return project_root, booley_dir, canon
 
 
-_posix_symlinks = pytest.mark.skipif(
-    sys.platform == "win32",
-    reason="symlink assertions assume POSIX symlinks",
-)
-
-
-@_posix_symlinks
-def test_creates_both_root_links(tmp_path: Path):
-    project_root, booley_dir, canon = _make_project(tmp_path)
+def test_creates_both_links_readable_from_the_host_and_reruns_as_current(tmp_path: Path):
+    project_root, booley_dir, _canon = _make_project(tmp_path)
 
     links = ensure_guidance_links(project_root, booley_dir)
 
     assert {p.name for p in links} == set(LINK_NAMES)
-    for name in LINK_NAMES:
-        link = project_root / name
-        assert link.is_symlink()
-        assert link.resolve() == canon.resolve()
+    for link in links:
+        assert link.read_text(encoding="utf-8") == "# AGENTS\n"
+        if sys.platform != "win32":
+            # Relative to the repo-local canon, so it survives a relocated checkout.
+            assert link.readlink() == Path(".booley") / CANON_NAME
+    rerun = plan_guidance_links(project_root, booley_dir)
+    # A host with neither symlinks nor hardlinks gets copies, which are stale by design.
+    expected = {
+        Ownership.MANAGED_CURRENT
+        if link.is_symlink() or link.stat().st_nlink > 1
+        else Ownership.MANAGED_STALE
+        for link in links
+    }
+    assert {action.ownership for action in rerun.actions} == expected
 
 
-@_posix_symlinks
-def test_relative_symlink_target(tmp_path: Path):
-    project_root, booley_dir, _ = _make_project(tmp_path)
+@pytest.mark.parametrize("layout", ["repo-local", "sandbox-mount"])
+def test_links_name_the_checkouts_own_booley_directory(tmp_path: Path, layout: str):
+    """Name ``<own Booley Directory>/AGENTS.md``, never ``../booley/AGENTS.md`` (F-13)."""
+    project_root = tmp_path / "repo"
+    (project_root / ".git" / "info").mkdir(parents=True)
+    own = project_root / ".booley"
+    own.mkdir(parents=True)
+    (own / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
+    selected = own
+    if layout == "sandbox-mount":
+        selected = tmp_path / "booley"  # the directory as the Sandbox mounts it
+        selected.mkdir()
+        (selected / CANON_NAME).write_text("# AGENTS\n", encoding="utf-8")
 
-    ensure_guidance_links(project_root, booley_dir)
+    plan = plan_guidance_links(project_root, selected)
 
-    # Link points at the canon via a relative path (survives repo relocation).
-    target = (project_root / "AGENTS.md").readlink()
-    assert not target.is_absolute()
-    assert target == Path(".booley") / CANON_NAME
+    assert {target.link_target for target in plan.request.targets} == {own / CANON_NAME}
+
+
+@pytest.mark.parametrize("entry", ["hardlink", "copy", "absent"])
+def test_only_a_link_to_the_canon_is_current(tmp_path: Path, entry: str):
+    """A hardlink resolves to itself, so it is recognized by identity; a copy goes stale."""
+    canon = tmp_path / CANON_NAME
+    canon.write_text("x\n", encoding="utf-8")
+    link = tmp_path / "CLAUDE.md"
+    if entry == "hardlink":
+        try:
+            os.link(canon, link)
+        except OSError:
+            pytest.skip("hardlinks not supported here")
+    elif entry == "copy":
+        link.write_text("x\n", encoding="utf-8")
+
+    assert guidance_entry_current(tmp_path, link, canon.resolve()) is (entry == "hardlink")
 
 
 def test_refuses_foreign_untracked_root_file(tmp_path: Path):
@@ -95,6 +133,8 @@ def test_init_records_guidance_precondition_change_as_error(tmp_path: Path):
     foreign.write_text("changed after planning\n", encoding="utf-8")
     ctx = InitContext(project_root=project_root)
 
+    # private: `booley init` plans and applies in one call, so only the step itself
+    # can be handed a plan the filesystem changed under.
     init_cmd._step_guidance_links(ctx, plan)
 
     assert [(result.name, result.status, result.detail) for result in ctx.results] == [
@@ -133,29 +173,60 @@ def test_refuses_to_overwrite_stale_tracked_root_file(tmp_path: Path):
     assert not root_agents.is_symlink()
 
 
-def test_updates_git_info_exclude(tmp_path: Path):
-    project_root, booley_dir, _ = _make_project(tmp_path)
-
-    ensure_guidance_links(project_root, booley_dir)
-
-    exclude = (project_root / ".git" / "info" / "exclude").read_text(encoding="utf-8")
-    assert "/AGENTS.md" in exclude.splitlines()
-    assert "/CLAUDE.md" in exclude.splitlines()
-
-    # Re-running does not duplicate entries.
-    ensure_guidance_links(project_root, booley_dir)
-    lines = (project_root / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
-    assert lines.count("/AGENTS.md") == 1
-    assert lines.count("/CLAUDE.md") == 1
-
-
-def test_preserves_existing_exclude_entries(tmp_path: Path):
+def test_git_info_exclude_gains_each_link_once(tmp_path: Path):
     project_root, booley_dir, _ = _make_project(tmp_path)
     exclude_path = project_root / ".git" / "info" / "exclude"
     exclude_path.write_text("# pre-existing\n/build\n", encoding="utf-8")
 
     ensure_guidance_links(project_root, booley_dir)
+    ensure_guidance_links(project_root, booley_dir)
 
     lines = exclude_path.read_text(encoding="utf-8").splitlines()
     assert "/build" in lines
-    assert "/AGENTS.md" in lines
+    assert lines.count("/AGENTS.md") == lines.count("/CLAUDE.md") == 1
+
+
+@pytest.mark.parametrize(
+    ("target_name", "write_spec"),
+    [
+        pytest.param("temporarily-unmounted", False, id="unrelated"),
+        pytest.param("former-mount", True, id="previous-spec"),
+    ],
+)
+def test_preserves_an_unrelated_dangling_link(tmp_path: Path, target_name: str, write_spec: bool):
+    project_root, booley_dir, _canon = _make_project(tmp_path)
+    if write_spec:
+        spec = devcontainer_path(project_root)
+        spec.parent.mkdir(parents=True)
+        spec.write_text(
+            json.dumps({"remoteEnv": {"BOOLEY_DIR": f"/{target_name}"}}), encoding="utf-8"
+        )
+    link = project_root / "AGENTS.md"
+    symlink_or_skip(link, Path("..") / target_name / CANON_NAME)
+    original = link.readlink()
+
+    with pytest.raises(OSError, match="foreign untracked guidance entry"):
+        ensure_guidance_links(project_root, booley_dir)
+
+    assert link.is_symlink()
+    assert link.readlink() == original
+    assert not (project_root / "CLAUDE.md").exists()
+
+
+def test_refuses_a_foreign_stale_copy(tmp_path: Path):
+    """An untracked regular file is user-owned unless positively recognized."""
+    project_root, booley_dir, _canon = _make_project(tmp_path)
+    link = project_root / "AGENTS.md"
+    link.write_text("# STALE\n", encoding="utf-8")
+
+    with pytest.raises(OSError, match="foreign untracked guidance entry"):
+        ensure_guidance_links(project_root, booley_dir)
+    assert link.read_text(encoding="utf-8") == "# STALE\n"
+
+
+def test_missing_canon_raises(tmp_path: Path):
+    project_root = tmp_path / "repo"
+    booley_dir = project_root / ".booley"
+    booley_dir.mkdir(parents=True)
+    with pytest.raises(FileNotFoundError):
+        ensure_guidance_links(project_root, booley_dir)

@@ -42,12 +42,19 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.flows.sim.adapter_contract import PreparedSimulationWork, run_adapter_entry
+from booley.core.directories import make_directories
+from booley.flows.sim.adapter_contract import (
+    ICARUS_CAPABILITIES,
+    PreparedSimulationWork,
+    run_adapter_entry,
+)
 from booley.flows.sim.adapter_transport import (
+    AdapterTraceResult,
     AdapterTransportIdentity,
     NativeRun,
     evaluate_native_verdict,
@@ -57,19 +64,18 @@ from booley.flows.sim.adapter_transport import (
 from booley.flows.sim.backends.shared import (
     BOOLEY_DUMP_VCD_NAME,
     CurrentRunTraces,
+    RunTermination,
     find_icarus_image,
 )
 from booley.flows.sim.backends.supervision import SimulatorLaunch, run_supervised
-from booley.flows.sim.backends.trace_finalization import (
-    finalize_trace,
-    native_pending_publisher,
-)
+from booley.flows.sim.backends.trace_finalization import finalize_trace, native_pending_publisher
 from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.trace_session import TraceSession
 
 # The dump module's explicit ``$dumpfile`` name — identical to iverilog's
 # default with ``-fst`` omitted. vvp writes it into the run cwd.
 _DEFAULT_VCD_NAME = BOOLEY_DUMP_VCD_NAME
+ADAPTER_CAPABILITIES = ICARUS_CAPABILITIES
 
 
 @dataclass(frozen=True)
@@ -77,7 +83,7 @@ class _IcarusRun:
     build_dir: Path
     run_cwd: Path
     work_dir: Path
-    image: Path
+    image: str
     command: list[str]
     # Freshness filter for this run's waveform; None when tracing is off.
     current: CurrentRunTraces | None
@@ -103,10 +109,7 @@ def _find_vvp() -> str:
 
 
 def _build_vvp_cmd(
-    vvp_bin: str,
-    build_dir: Path,
-    image: str,
-    plusargs: list[str] | None,
+    vvp_bin: str, build_dir: Path, image: str, plusargs: list[str] | None
 ) -> list[str]:
     """Assemble the ``vvp`` command line (mirrors edalize's run target, minus -fst).
 
@@ -127,18 +130,20 @@ def _prepare_icarus_run(
     build_dir: Path,
     run_cwd: Path | None,
     work_dir: Path | None,
-    plusargs: list[str],
+    plusargs: list[str] | None,
     vcd: bool,
     trace_scope: str | None,
-    trace_files: list[str],
+    trace_files: list[str] | None,
+    stream_declared_traces: bool = True,
 ) -> _IcarusRun | str:
     build = Path(build_dir).resolve()
     run = Path(run_cwd).resolve() if run_cwd is not None else build
     work = Path(work_dir).resolve() if work_dir is not None else build
-    work.mkdir(parents=True, exist_ok=True)
+    make_directories(work)
     image = find_icarus_image(build)
     if image is None:
         return f"ERROR: no vvp image (*.scr) found in {build}"
+    plusargs = list(plusargs or [])
     if vcd and not any(value.lstrip("+") == "trace" for value in plusargs):
         plusargs.append("+trace")
     command = _build_vvp_cmd(_find_vvp(), build, image, plusargs)
@@ -147,9 +152,9 @@ def _prepare_icarus_run(
         CurrentRunTraces.begin(
             trace,
             raw_trace_paths=(run / _DEFAULT_VCD_NAME,),
-            patterns=tuple(trace_files),
+            patterns=tuple(trace_files or ()),
             roots=tuple(_trace_roots(run, work, build)),
-            stream_from=run,
+            stream_from=run if stream_declared_traces else None,
         )
         if trace is not None
         else None
@@ -158,10 +163,7 @@ def _prepare_icarus_run(
 
 
 def _execute_icarus_run(
-    run: _IcarusRun,
-    timeout: int,
-    max_rundir_bytes: int,
-    runtime_inputs: tuple[str, ...],
+    run: _IcarusRun, timeout: int, max_rundir_bytes: int, runtime_inputs: tuple[str, ...]
 ):
     print(f"\n{'=' * 60}")
     print(f"[iverilog simulation: {run.image}]")
@@ -205,6 +207,35 @@ def _icarus_setup_failure(
     )
 
 
+def _finalize_icarus_trace(
+    run: _IcarusRun,
+    proc: subprocess.Popen[str],
+    output: str,
+    trace_convert_timeout: int,
+    transport: AdapterTransportIdentity | None,
+    pass_sentinels: list[str] | None,
+    fail_sentinels: list[str] | None,
+    termination: RunTermination,
+) -> tuple[str, AdapterTraceResult | None]:
+    if run.current is None:
+        return output, None
+    trace_output, trace_result = finalize_trace(
+        run.current,
+        proc,
+        convert_timeout_s=trace_convert_timeout,
+        publish_pending=native_pending_publisher(
+            transport,
+            output,
+            proc.returncode,
+            pass_sentinels=pass_sentinels,
+            fail_sentinels=fail_sentinels,
+            termination=termination,
+        ),
+        raw_vcd=run.run_cwd / _DEFAULT_VCD_NAME,
+    )
+    return output + trace_output, trace_result
+
+
 def run_icarus_image(
     *,
     build_dir: Path,
@@ -221,16 +252,18 @@ def run_icarus_image(
     runtime_inputs: tuple[str, ...] = (),
     transport: AdapterTransportIdentity | None = None,
     trace_convert_timeout: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S,
+    stream_declared_traces: bool = True,
 ) -> NativeRun:
     """Run an edalize-built vvp image once and return its output and verdict."""
     run = _prepare_icarus_run(
         build_dir,
         run_cwd,
         work_dir,
-        list(plusargs or []),
+        plusargs,
         vcd,
         trace_scope,
-        list(trace_files or []),
+        trace_files,
+        stream_declared_traces,
     )
     if isinstance(run, str):
         return _icarus_setup_failure(run, transport, pass_sentinels, fail_sentinels)
@@ -245,23 +278,16 @@ def run_icarus_image(
         fail_sentinels=fail_sentinels,
         termination=termination,
     )
-    trace_result = None
-    if run.current is not None:
-        trace_output, trace_result = finalize_trace(
-            run.current,
-            proc,
-            convert_timeout_s=trace_convert_timeout,
-            publish_pending=native_pending_publisher(
-                transport,
-                output,
-                proc.returncode,
-                pass_sentinels=pass_sentinels,
-                fail_sentinels=fail_sentinels,
-                termination=termination,
-            ),
-            raw_vcd=run.run_cwd / _DEFAULT_VCD_NAME,
-        )
-        output += trace_output
+    output, trace_result = _finalize_icarus_trace(
+        run,
+        proc,
+        output,
+        trace_convert_timeout,
+        transport,
+        pass_sentinels,
+        fail_sentinels,
+        termination,
+    )
     return _publish_adapter_result(
         transport,
         output,
@@ -295,6 +321,7 @@ def _run_work(work: PreparedSimulationWork) -> int:
         runtime_inputs=work.runtime_inputs,
         transport=work_transport_identity(work),
         trace_convert_timeout=work.trace_convert_timeout_s,
+        stream_declared_traces=work.stream_declared_traces,
     )
     return run.exit_code
 

@@ -13,11 +13,35 @@ from pathlib import Path
 
 import pytest
 
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_nested_pytest
+from tests.time_budget import scaled
+
+_TESTS_DIR = Path(__file__).resolve().parent
 
 # CPython's crash probe bypasses ctypes' Windows SEH wrapper and disables core
 # dumps / Windows Error Reporting before dereferencing NULL in native code.
-_NATIVE_CRASH = "__import__('faulthandler')._read_null()"
+_READ_NULL = "__import__('faulthandler')._read_null()"
+# On Linux that probe only sets RLIMIT_CORE to 0, which a piped core_pattern
+# (Ubuntu Apport) ignores: the crash would still reach the host's crash
+# reporter. A non-dumpable process makes the kernel skip the dump before the
+# helper starts. The child still dies by SIGSEGV/SIGBUS and faulthandler still
+# writes the fatal stack. If marking fails, the crash goes ahead anyway.
+_CLEAR_LINUX_DUMPABLE = """\
+try:
+    import ctypes
+    PR_SET_DUMPABLE = 4  # not exposed by the stdlib
+    # prctl is variadic and the kernel reads arguments as unsigned long.
+    zero = ctypes.c_ulong(0)
+    ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, zero, zero, zero, zero)
+except Exception:
+    pass
+"""
+# One source line, so it embeds in the one-line test and conftest bodies below.
+_NATIVE_CRASH = (
+    f"exec({_CLEAR_LINUX_DUMPABLE!r}); {_READ_NULL}"
+    if sys.platform.startswith("linux")
+    else _READ_NULL
+)
 _NATIVE_EXIT_CODES = (
     {0xC0000005}
     if os.name == "nt"
@@ -96,7 +120,7 @@ def test_timeout_evidence_records_live_child(tmp_path: Path) -> None:
     assert "live-child-marker" in entry["args"][-1]
     assert entry["running"] is True
     assert entry["returncode"] is None
-    assert 0 <= entry["elapsed_seconds"] <= 30
+    assert 0 <= entry["elapsed_seconds"] <= scaled(30)
     assert entry["started_at"].endswith("Z")
 
 
@@ -115,12 +139,29 @@ def test_timeout_evidence_reports_exited_unreaped_child(tmp_path: Path) -> None:
     assert "reaped_elsewhere" not in entry
 
 
-def test_timeout_evidence_collection_error_keeps_stack_and_kill(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("conftest_body", "error_text"),
+    [
+        pytest.param(
+            "def _boom():\n    raise RuntimeError('collection boom')\n"
+            "timeout_evidence._child_evidence = _boom\n",
+            "RuntimeError: collection boom",
+            id="collection-error",
+        ),
+        pytest.param(
+            "timeout_evidence._child_evidence = lambda: [object()]\n",
+            "",
+            id="unserializable-children",
+        ),
+    ],
+)
+def test_timeout_evidence_child_failure_keeps_stack_and_kill(
+    tmp_path: Path, conftest_body: str, error_text: str
+) -> None:
+    # private: the nested session breaks the plugin's own child collector (the failure
+    # cannot be provoked through a real child).
     (tmp_path / "conftest.py").write_text(
-        "import timeout_evidence\n"
-        "def _boom():\n    raise RuntimeError('collection boom')\n"
-        "timeout_evidence._child_evidence = _boom\n",
-        encoding="utf-8",
+        "import timeout_evidence\n" + conftest_body, encoding="utf-8"
     )
     result, evidence = _run_pytest_case(tmp_path, 1, "")
 
@@ -128,28 +169,14 @@ def test_timeout_evidence_collection_error_keeps_stack_and_kill(tmp_path: Path) 
     assert "Not properly terminated" in result.stdout
     metadata, stack = _read_header(evidence)
     assert {"nodeid", "timeout_seconds", "worker", "pid"} <= metadata.keys()
-    assert "children_error" in metadata, metadata
-    assert "RuntimeError: collection boom" in metadata["children_error"]
-    assert "children" not in metadata
-    assert "test_case.py" in "\n".join(stack)
-
-
-def test_timeout_evidence_unserializable_children_keeps_stack_and_kill(tmp_path: Path) -> None:
-    (tmp_path / "conftest.py").write_text(
-        "import timeout_evidence\ntimeout_evidence._child_evidence = lambda: [object()]\n",
-        encoding="utf-8",
-    )
-    result, evidence = _run_pytest_case(tmp_path, 1, "")
-
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "Not properly terminated" in result.stdout
-    metadata, stack = _read_header(evidence)
-    assert "children_error" in metadata, metadata
+    assert error_text in str(metadata["children_error"]), metadata
     assert "children" not in metadata
     assert "test_case.py" in "\n".join(stack)
 
 
 def test_timeout_evidence_one_failing_child_keeps_its_pid(tmp_path: Path) -> None:
+    # private: the nested session breaks the plugin's own child-state reader (a real child
+    # cannot be made to fail it).
     (tmp_path / "conftest.py").write_text(
         "import timeout_evidence\n"
         "def _boom(popen):\n    raise RuntimeError('state boom')\n"
@@ -170,7 +197,7 @@ def test_timeout_evidence_one_failing_child_keeps_its_pid(tmp_path: Path) -> Non
 
 
 def test_integration_timeout_overrides_unit_budget_without_false_evidence(tmp_path: Path) -> None:
-    result, evidence = _run_pytest_case(tmp_path, 1, "@pytest.mark.timeout(10)")
+    result, evidence = _run_pytest_case(tmp_path, 1, "@pytest.mark.timeout(10)", "time.sleep(2)")
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "1 passed" in result.stdout
@@ -178,11 +205,11 @@ def test_integration_timeout_overrides_unit_budget_without_false_evidence(tmp_pa
 
 
 def _run_pytest_case(
-    tmp_path: Path, workers: int, marker: str, body: str = "time.sleep(2)"
+    tmp_path: Path, workers: int, marker: str, body: str = "threading.Event().wait()"
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     (tmp_path / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     (tmp_path / "test_case.py").write_text(
-        f"import time\nimport pytest\n{marker}\ndef test_slow():\n    {body}\n",
+        f"import threading\nimport time\nimport pytest\n{marker}\ndef test_slow():\n    {body}\n",
         encoding="utf-8",
     )
     evidence = tmp_path / "evidence"
@@ -212,8 +239,8 @@ def _run_nested_pytest(
     tmp_path: Path, arguments: list[str], environment: dict[str, str]
 ) -> subprocess.CompletedProcess[str]:
     """Run ``test_case.py`` under a nested pytest, bounded so a stall leaves evidence."""
-    return run_bounded_child(
-        [sys.executable, "-m", "pytest", "test_case.py", "-q", *arguments],
+    return run_nested_pytest(
+        ["test_case.py", "-q", *arguments],
         cwd=tmp_path,
         env=environment,
         timeout=SUBPROCESS_TIMEOUT_S,
@@ -226,7 +253,11 @@ def _timeout_environment(evidence: Path) -> dict[str, str]:
     }
     environment.update(
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
-        PYTHONPATH=str(Path(__file__).parent),
+        # The plugin imports ``tests.time_budget``, which imports ``booley``, so the
+        # repository root and ``src`` must be importable.
+        PYTHONPATH=os.pathsep.join(
+            [str(_TESTS_DIR), str(_TESTS_DIR.parent), str(_TESTS_DIR.parent / "src")]
+        ),
         BOOLEY_PYTEST_EVIDENCE_DIR=str(evidence),
     )
     return environment
@@ -234,9 +265,8 @@ def _timeout_environment(evidence: Path) -> dict[str, str]:
 
 def test_failed_evidence_write_still_terminates_worker(tmp_path: Path) -> None:
     body = (
-        "import os; from pathlib import Path; "
-        "(Path(os.environ['BOOLEY_PYTEST_EVIDENCE_DIR']) / "
-        "f'timeout-gw0-{os.getpid()}.log').mkdir(); time.sleep(2)"
+        "import os; from pathlib import Path; (Path(os.environ['BOOLEY_PYTEST_EVIDENCE_DIR']) / "
+        "f'timeout-gw0-{os.getpid()}.log').mkdir(); threading.Event().wait()"
     )
     result, _evidence = _run_pytest_case(tmp_path, 1, "", body)
 
@@ -244,38 +274,35 @@ def test_failed_evidence_write_still_terminates_worker(tmp_path: Path) -> None:
     assert "Not properly terminated" in result.stdout
 
 
-@pytest.mark.parametrize("workers", [0, 1])
-def test_native_crash_retains_fatal_stack(tmp_path: Path, workers: int) -> None:
-    result, evidence = _run_pytest_case(
-        tmp_path, workers, "@pytest.mark.timeout(10)", _NATIVE_CRASH
-    )
+@pytest.mark.parametrize(
+    ("workers", "in_unconfigure"),
+    [(0, False), (1, False), (0, True)],
+    ids=["inline", "worker", "unconfigure"],
+)
+def test_native_crash_retains_fatal_stack(
+    tmp_path: Path, workers: int, in_unconfigure: bool
+) -> None:
+    body = "pass" if in_unconfigure else _NATIVE_CRASH
+    if in_unconfigure:
+        (tmp_path / "conftest.py").write_text(
+            "import pytest\n@pytest.hookimpl(tryfirst=True)\n"
+            f"def pytest_unconfigure(config):\n    {_NATIVE_CRASH}\n",
+            encoding="utf-8",
+        )
+    result, evidence = _run_pytest_case(tmp_path, workers, "@pytest.mark.timeout(10)", body)
 
     assert result.returncode in ({1} if workers else _NATIVE_EXIT_CODES), (
         result.stdout + result.stderr
     )
     reports = [path for path in evidence.glob("fatal-*.log") if path.stat().st_size]
     assert len(reports) == 1
-    stack = reports[0].read_text(encoding="utf-8")
-    assert "test_case.py" in stack
+    assert ("conftest.py" if in_unconfigure else "test_case.py") in reports[0].read_text(
+        encoding="utf-8"
+    )
     assert not list(evidence.glob("timeout-*.log"))
     if workers:
         exit_report = json.loads((evidence / "worker-exit-gw0.json").read_text())
         assert exit_report["exit_code"] in _NATIVE_EXIT_CODES
-
-
-def test_native_crash_during_unconfigure_retains_fatal_stack(tmp_path: Path) -> None:
-    (tmp_path / "conftest.py").write_text(
-        "import pytest\n@pytest.hookimpl(tryfirst=True)\ndef pytest_unconfigure(config):\n    "
-        + _NATIVE_CRASH
-        + "\n",
-        encoding="utf-8",
-    )
-    result, evidence = _run_pytest_case(tmp_path, 0, "@pytest.mark.timeout(10)", "pass")
-
-    assert result.returncode in _NATIVE_EXIT_CODES, result.stdout + result.stderr
-    reports = [path for path in evidence.glob("fatal-*.log") if path.stat().st_size]
-    assert len(reports) == 1
-    assert "conftest.py" in reports[0].read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("workers", [0, 1])

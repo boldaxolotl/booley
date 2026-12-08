@@ -10,7 +10,7 @@ Keyed, in order:
 
 1. ``netlist``: ``sta_<top>.v`` raw bytes, never normalized.
 2. ``script``: ``run_openroad.tcl``.
-3. ``recipe``: the Makefile's OpenROAD recipe, attempt token fixed.
+3. ``invocation``: the OpenROAD command, without the thread option.
 4. ``tech_lef``, ``stdcell_lef``, ``wire_rc``, ``liberty`` contents. A relative
    path declines (OpenROAD resolves it in the build dir); so does a liberty
    with ``include_file`` (it reads an unkeyed file).
@@ -22,19 +22,23 @@ Keyed, in order:
    post`` is the only guard against an edit made and undone during one run.
 6. ``openroad_identity``: resolved path, ``-version``, SHA-256 of the binary and
    of each library ``ldd`` resolves; a non-ELF ``openroad`` declines.
-   ``dlopen``ed code (Tcl packages, Qt plugins) is covered by record 7.
+   ``dlopen``ed code (Tcl packages, Qt plugins) installed with dpkg is covered by
+   the inventory in record 7; code added to the image by other means is not keyed.
 7. ``image_identity``: the image's ``BOOLEY_*`` build values and dpkg inventory;
-   outside a Sandbox or with an unknown build time, reuse declines.
+   outside a Sandbox, or when the payload fingerprint or version is empty or
+   ``unknown``, reuse declines.
 8. ``booley_version``: version, revision, payload fingerprint.
 9. ``cpu_identity``: first CPU's vendor, model, flags (shared checkouts).
-10. ``environment``: names OpenROAD, Tcl, the loader, libc, Qt, Kokkos, OpenMP
-    or make read. ``PYTHON*`` is keyed although the shipped build is
+10. ``environment``: names OpenROAD, Tcl, the loader, libc, Qt, Kokkos or
+    OpenMP read. ``PYTHON*`` is keyed although the shipped build is
     ``-Python``. A set ``LD_PRELOAD``/``LD_AUDIT`` declines (unhashed code).
 
 Records 6-9 are computed once per run (:func:`sandbox_identity`); 1-5 and 10
 are re-read after OpenROAD so a change during the run stores nothing.
 
-Not keyed: thread count (spike #2467: same output at 1-16 threads, no seed);
+Not keyed: thread count (spike #2467: same output at 1-16 threads, no seed;
+the Flow inserts it into the command it runs, so neither the keyed invocation
+nor the keyed environment holds it);
 the absolute build dir (all script paths are cwd-relative); Yosys inputs (in
 the netlist); ``HOME`` (init file only, skipped by ``-no_init``); and the
 executor's ``TMPDIR``/``TMP``/``TEMP``, ``PYTHONPYCACHEPREFIX``,
@@ -53,11 +57,13 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.core.atomic_files import atomic_write_json
+from booley.core.directories import make_directories
+from booley.core.file_hash import file_sha256
 from booley.flows.synth.backends import pipeline
 from booley.flows.synth.backends.openroad import sdc_grammar
 from booley.flows.synth.backends.openroad import timing as openroad_timing
 from booley.runtime.build_metadata import current_build_metadata
-from booley.runtime.execution_records import atomic_write_json
 
 logger = logging.getLogger(__name__)
 
@@ -68,18 +74,18 @@ _MANIFEST = "slot.json"
 # fmt: off
 _ENV_EXACT = frozenset({
     "PATH", "PRJ_LIB_DIR", "LANG", "LANGUAGE", "GLIBC_TUNABLES", "REPORTS_DIR",
-    "BUILD_WORKSPACE_DIRECTORY", "ENABLE_GPU", "ENABLE_EXTRA_DPL", "MAKEFLAGS", "MAKEFILES",
-    "GNUMAKEFLAGS", "MFLAGS",
+    "BUILD_WORKSPACE_DIRECTORY", "ENABLE_GPU", "ENABLE_EXTRA_DPL",
 })
 _ENV_PREFIXES = (
     "LD_", "LC_", "TCL", "TK_", "RSZ_", "GPL_", "KOKKOS_", "OMP_", "QT_", "OPENROAD", "OR_",
     "PYTHON",
 )
 _IMAGE_ENV = (
-    "BOOLEY_IMAGE_BUILT_AT", "BOOLEY_PAYLOAD_FINGERPRINT", "BOOLEY_SOURCE_REVISION",
-    "BOOLEY_VERSION", "BOOLEY_SANDBOX_FLAVOR",
+    "BOOLEY_PAYLOAD_FINGERPRINT", "BOOLEY_SOURCE_REVISION", "BOOLEY_VERSION",
+    "BOOLEY_SANDBOX_FLAVOR",
 )
 # fmt: on
+_DPKG_STATUS = Path("/var/lib/dpkg/status")
 
 
 @dataclass(frozen=True)
@@ -164,7 +170,7 @@ def collect_openroad_inputs(
         *sdc_files,
     )
     texts = (
-        ("recipe", pipeline.openroad_recipe_text(spec)),
+        ("invocation", "\0".join(pipeline.OPENROAD_ARGV)),
         *identity,
         ("environment", environment),
     )
@@ -255,8 +261,8 @@ def _openroad_identity() -> str | None:
             return None
         version = _run([found, "-version"])
         libraries = _ldd_paths(_run(["ldd", str(binary)]))
-        lines = [str(binary), version, _sha256(binary)]
-        lines += [f"{path} {_sha256(path)}" for path in libraries]
+        lines = [str(binary), version, file_sha256(binary)]
+        lines += [f"{path} {file_sha256(path)}" for path in libraries]
     except (OSError, subprocess.SubprocessError) as exc:
         logger.info("OpenROAD reuse declined: cannot identify OpenROAD: %s", exc)
         return None
@@ -283,22 +289,19 @@ def _ldd_paths(output: str) -> list[Path]:
     return paths
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1 << 20), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _image_identity() -> str | None:
-    """Sandbox image build values plus the package inventory; ``None`` outside a Sandbox."""
-    built_at = os.environ.get("BOOLEY_IMAGE_BUILT_AT", "")
-    if os.environ.get("BOOLEY_CONTAINER") != "1" or built_at in {"", "unknown"}:
+    """Sandbox image build values plus the package inventory.
+
+    ``None`` outside a Sandbox or when its payload fingerprint or version is unknown.
+    """
+    identifying = (
+        os.environ.get(name, "") for name in ("BOOLEY_PAYLOAD_FINGERPRINT", "BOOLEY_VERSION")
+    )
+    if os.environ.get("BOOLEY_CONTAINER") != "1" or any(v in {"", "unknown"} for v in identifying):
         logger.info("OpenROAD reuse declined: no identifiable Sandbox image")
         return None
-    status = Path("/var/lib/dpkg/status")
-    packages = _sha256(status) if status.is_file() else "absent"
+    status = _DPKG_STATUS
+    packages = file_sha256(status) if status.is_file() else "absent"
     values = [f"{name}={os.environ.get(name, '')}" for name in _IMAGE_ENV]
     return "\n".join([*values, f"dpkg={packages}"])
 
@@ -346,7 +349,7 @@ class ReuseSlot:
         try:
             for name in entry.files:
                 destination = build_dir / name
-                destination.parent.mkdir(parents=True, exist_ok=True)
+                make_directories(destination.parent)
                 # copyfile, not copy2: new mtimes keep the stale-artifact guard unchanged.
                 shutil.copyfile(entry.generation / name, destination)
                 copied.append(destination)
@@ -368,7 +371,7 @@ class ReuseSlot:
         ]
         for name in names:
             destination = self.root / generation / name
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            make_directories(destination.parent)
             shutil.copyfile(build_dir / name, destination)
             with destination.open("rb") as stream:
                 os.fsync(stream.fileno())

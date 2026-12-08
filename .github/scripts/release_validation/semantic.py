@@ -14,11 +14,7 @@ from ci_changes import classify
 
 _REGRESSION_PATHS = {
     ".github/scripts/image_size_report.py": {"release_sensitive", "standard_image", "riscv_image"},
-    ".github/contracts/picorv32-demo.toml": {
-        "release_sensitive",
-        "standard_image",
-        "riscv_image",
-    },
+    ".github/contracts/picorv32-demo.toml": {"release_sensitive", "standard_image", "riscv_image"},
     "src/booley/flows/sim/flow.py": {"release_sensitive", "standard_image"},
     "src/booley/harness/doctor.py": {"release_sensitive", "standard_image"},
     ".github/contracts/image-size-limits.toml": {
@@ -37,7 +33,7 @@ _STANDARD_RELEASE_JOBS = {
 }
 _RISCV_RELEASE_JOBS = {
     "riscv-image-contract",
-    "demo-goal-surface",
+    "demo-surface",
     "picorv32-demo-flows",
     "ibex-lint-demo",
 }
@@ -83,6 +79,33 @@ def _strings(value: object) -> tuple[str, ...]:
     return ()
 
 
+def _numeric_timeout(mapping: dict[str, Any]) -> int | float | None:
+    raw = mapping.get("timeout-minutes")
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
+        return None
+    return raw
+
+
+def _job_timeout_errors(jobs: dict[str, Any]) -> list[str]:
+    """Reject any job whose timeout-minutes is not longer than every step's."""
+    errors: list[str] = []
+    for name, raw_job in jobs.items():
+        if not isinstance(raw_job, dict):
+            continue
+        job_timeout = _numeric_timeout(raw_job)
+        if job_timeout is None:
+            continue
+        step_timeouts = [
+            timeout for step in _steps(raw_job) if (timeout := _numeric_timeout(step)) is not None
+        ]
+        if step_timeouts and job_timeout <= max(step_timeouts):
+            errors.append(
+                f"{name} timeout-minutes ({job_timeout}) must exceed its longest step timeout"
+                f" ({max(step_timeouts)})"
+            )
+    return errors
+
+
 def validate_pr_topology(workflow: dict[str, Any]) -> tuple[str, ...]:
     jobs = _mapping(workflow.get("jobs"), "test workflow jobs")
     semantic = _mapping(jobs.get("release-semantic"), "release-semantic job")
@@ -94,7 +117,29 @@ def validate_pr_topology(workflow: dict[str, Any]) -> tuple[str, ...]:
         errors.append("ci-required must depend on release-semantic")
     if not any("--budget-seconds 60" in command for command in _commands(semantic)):
         errors.append("release-semantic must enforce a 60-second duration budget")
+    errors.extend(_job_timeout_errors(jobs))
     return tuple(errors)
+
+
+def _source_permission_errors(
+    source_validation: dict[str, Any], source_workflow: dict[str, Any]
+) -> list[str]:
+    granted = _mapping(source_validation.get("permissions"), "source-validation permissions")
+    source_jobs = _mapping(source_workflow.get("jobs"), "test workflow jobs")
+    permissions = [_mapping(source_workflow.get("permissions"), "test workflow permissions")]
+    # GitHub checks job-level requests even when the job's condition is false.
+    for name, job in source_jobs.items():
+        if "permissions" in job:
+            permissions.append(_mapping(job["permissions"], f"{name} permissions"))
+    return sorted(
+        {
+            f"source-validation must grant {scope}: {access} required by test.yml"
+            for requested in permissions
+            for scope, access in requested.items()
+            if _PERMISSION_LEVELS.get(str(granted.get(scope, "none")), -1)
+            < _PERMISSION_LEVELS.get(str(access), -1)
+        }
+    )
 
 
 def validate_publication_topology(
@@ -105,14 +150,7 @@ def validate_publication_topology(
     build_package = _mapping(jobs.get("build-package"), "build-package job")
     test_wheel = _mapping(jobs.get("test-wheel"), "test-wheel job")
     test_sdist = _mapping(jobs.get("test-sdist"), "test-sdist job")
-    granted = _mapping(source_validation.get("permissions"), "source-validation permissions")
-    required = _mapping(source_workflow.get("permissions"), "test workflow permissions")
-    errors: list[str] = []
-    for scope, access in required.items():
-        required_level = _PERMISSION_LEVELS.get(str(access), -1)
-        granted_level = _PERMISSION_LEVELS.get(str(granted.get(scope, "none")), -1)
-        if granted_level < required_level:
-            errors.append(f"source-validation must grant {scope}: {access} required by test.yml")
+    errors = _source_permission_errors(source_validation, source_workflow)
     build_steps = _steps(build_package)
     tag_validation = _named_step(build_package, "Verify tag matches package version")
     package_build = _named_step(build_package, "Build sdist and wheel")
@@ -129,14 +167,12 @@ def validate_publication_topology(
     if not any(
         "embedded_official_release() is True" in command
         and "embedded_image_build_contracts()" in command
-        and "not embedded_development_context_path().exists()" in command
         for command in _commands(test_wheel)
     ):
         errors.append("test-wheel must verify the official release attestation")
     if not any(
         "embedded_official_release() is True" in command
         and "embedded_image_build_contracts()" in command
-        and "not embedded_development_context_path().exists()" in command
         for command in _commands(test_sdist)
     ):
         errors.append("test-sdist must verify the official release attestation")
@@ -173,7 +209,23 @@ def _picorv32_errors(jobs: dict[str, Any]) -> list[str]:
         errors.append("picorv32-demo-flows must enable lint and simulation")
     if "-e BOOLEY_RUN_PICORV32_FLOWS" not in str(flow_step.get("run", "")):
         errors.append("picorv32-demo-flows must pass its flow flag into the container")
+    errors.extend(_measurement_errors(picorv32))
     return errors
+
+
+def _measurement_errors(picorv32: dict[str, Any]) -> list[str]:
+    """The release records its measurement check only after validating the round trip."""
+    record = _named_step(picorv32, "Record PicoRV32 evidence")
+    command = str(record.get("run", "")) if record is not None else ""
+    validator = "release_validation/measurement_evidence.py"
+    check = "--check picorv32.measured"
+    if (
+        validator not in command
+        or check not in command
+        or command.index(validator) > command.index(check)
+    ):
+        return ["picorv32-demo-flows must validate measurement evidence before recording it"]
+    return []
 
 
 def _provenance_errors(jobs: dict[str, Any]) -> list[str]:
@@ -234,10 +286,7 @@ def _candidate_sha(repo: Path) -> str:
     if configured:
         return configured
     result = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "HEAD"],
-        capture_output=True,
-        check=True,
-        text=True,
+        ["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, check=True, text=True
     )
     return result.stdout.strip()
 
@@ -249,10 +298,7 @@ def validate_repository(repo: Path, *, candidate_sha: str | None = None) -> dict
     checks = [
         _check("classifier.release-sensitive", _classifier_errors()),
         _check("workflow.pr-topology", validate_pr_topology(pr)),
-        _check(
-            "workflow.publication-topology",
-            validate_publication_topology(publication, pr),
-        ),
+        _check("workflow.publication-topology", validate_publication_topology(publication, pr)),
         _check("workflow.release-topology", validate_release_topology(release)),
     ]
     errors = [error for check in checks for error in check["errors"]]

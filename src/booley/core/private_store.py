@@ -8,17 +8,17 @@ import json
 import os
 import shlex
 import stat
-import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic
 from typing import IO, cast
 
+from booley.core import atomic_files
 from booley.core.file_lock import acquire_file_lock, release_file_lock
-from booley.core.sharing_retry import open_with_sharing_retry, replace_file
+from booley.core.sharing_retry import open_with_sharing_retry
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,19 +90,7 @@ class PrivateStore:
 
     def atomic_write_text(self, filename: str, content: str) -> None:
         """Atomically replace one mode-600 file and persist its directory entry."""
-        path = self.root / filename
-        descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=self.root)
-        temp_path = Path(temporary)
-        try:
-            self._set_descriptor_mode(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            replace_file(temp_path, path)
-            self._fsync_directory()
-        finally:
-            temp_path.unlink(missing_ok=True)
+        atomic_files.atomic_write_text(self.root / filename, content)
 
     def _private_directories(self) -> tuple[Path, ...]:
         try:
@@ -185,15 +173,6 @@ class PrivateStore:
                     self._raise(busy_message, cause=exc)
                 time.sleep(0.1)
 
-    def _fsync_directory(self) -> None:
-        if os.name == "nt":
-            return
-        descriptor = os.open(self.root, os.O_RDONLY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-
     @staticmethod
     def _read_flags() -> int:
         flags = os.O_RDONLY
@@ -238,12 +217,12 @@ class ProjectStore:
 
     Every file's name is the SHA-256 of the case-normalised Project Root it
     holds, so lookups and scans agree on one identity rule. `repair` is the
-    caller's sentence for fixing a misnamed file; it may use the `{path}` and
-    `{root}` placeholders, keeping runtime policy out of this module.
+    caller's function from the misnamed file's path and the Project Root it
+    holds to the sentence for fixing it, keeping runtime policy out of this module.
     """
 
     private: PrivateStore
-    repair: str
+    repair: Callable[[Path, str], str]
 
     def filename(self, project_root: str) -> str:
         """Name the file for a Project Root; case folds only where the OS folds paths."""
@@ -285,16 +264,39 @@ class ProjectStore:
 
     def scan(self) -> tuple[ProjectStoreEntry, ...]:
         """Validate every file without changing host state; raise on the first bad one."""
+        entries, errors = self.scan_each()
+        if errors:
+            raise errors[0][1]
+        return entries
+
+    def scan_each(
+        self,
+    ) -> tuple[tuple[ProjectStoreEntry, ...], tuple[tuple[Path, RuntimeError], ...]]:
+        """Validate every per-Project file read-only and collect each file's own error.
+
+        A problem that belongs to no Project (the directory itself, or an entry that
+        is not named like a per-Project file) still raises.
+        """
         if not self.private.validate_existing_directory():
-            return ()
-        entries = []
+            return (), ()
+        entries: list[ProjectStoreEntry] = []
+        errors: list[tuple[Path, RuntimeError]] = []
         for path in sorted(self.private.root.iterdir()):
             if path.name.startswith("."):  # temporary and lock files
                 continue
-            if path.is_symlink() or not path.is_file() or not path.name.endswith(_PROJECT_SUFFIX):
-                raise self.private.error_type(f"unexpected {self.private.subject} entry: {path}")
-            entries.append(self._identity(path, self._load(path)))
-        return tuple(entries)
+            unexpected = self.private.error_type(
+                f"unexpected {self.private.subject} entry: {path}"
+            )
+            if not path.name.endswith(_PROJECT_SUFFIX):
+                raise unexpected
+            if path.is_symlink() or not path.is_file():
+                errors.append((path, unexpected))  # a per-Project name: one Project's error
+                continue
+            try:
+                entries.append(self._identity(path, self._load(path)))
+            except self.private.error_type as exc:
+                errors.append((path, exc))
+        return tuple(entries), tuple(errors)
 
     def _load(self, path: Path) -> object:
         try:
@@ -317,7 +319,7 @@ class ProjectStore:
         return ProjectStoreEntry(path, project_root, document)
 
     def _mismatch(self, path: Path, project_root: str) -> RuntimeError:
-        repair = self.repair.format(path=path, root=project_root)
+        repair = self.repair(path, project_root)
         return self.private.error_type(
             f"{self.private.subject} identity mismatch: {path} is not named for the "
             f"Project Root it holds ({project_root}); {repair}"

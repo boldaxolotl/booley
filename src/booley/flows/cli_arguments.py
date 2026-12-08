@@ -30,7 +30,7 @@ def add_project_root_alias(
         "--project-root",
         *(("-p",) if short else ()),
         dest=dest,
-        type=str if short else None,
+        type=str,
         action=SelectionAction,
         default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
@@ -100,7 +100,7 @@ class BuiltinArguments:
     help_groups: tuple[HelpGroup, ...] = ()
 
     @staticmethod
-    def add_args(parser: argparse.ArgumentParser) -> None:
+    def add_args(parser: argparse.ArgumentParser, features: frozenset[str]) -> None:
         """Concrete adapters add their own options."""
 
     @staticmethod

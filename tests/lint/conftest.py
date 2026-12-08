@@ -7,10 +7,7 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _set_booley_dir(tmp_path, monkeypatch):
-    """Prevent resolve_booley_dir() from failing in lint tests."""
-    from booley.runtime.booley_dir import reset_cache
-
-    reset_cache()
+    """Prevent Booley Directory selection from failing in lint tests."""
     proj_dir = tmp_path / ".booley"
     proj_dir.mkdir()
     monkeypatch.chdir(tmp_path)

@@ -12,11 +12,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from booley.core.progress_shape import TERMINAL_PHASES
+from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.job_resources import label_commands
 from booley.flows.progress_lifecycle import write_progress_json
+from booley.flows.reservation_phases import report_phase_end
 from booley.flows.run_log import RunLogIdentity, current_run_token
-from booley.flows.sim.campaign_reports import simulation_booley_dir
-from booley.runtime.timefmt import utc_now_rfc3339
 
 # Each lifecycle stage, and the Job resource history phase of the commands it runs.
 _RESOURCE_PHASES = {
@@ -184,14 +184,16 @@ def attempt_scope(
     operation: str = "simulation",
 ) -> Iterator[None]:
     parent = _scope.get()
-    nested = (
-        parent is not None
+    nested_parent = (
+        parent
+        if parent is not None
         and parent.target == target
         and (not attempt_id or attempt_id == parent.attempt_id)
+        else None
     )
     scope = AttemptScope(
         target,
-        parent.key if nested else uuid.uuid4().hex,
+        nested_parent.key if nested_parent is not None else uuid.uuid4().hex,
         identity,
         tests,
         attempt_id or (parent.attempt_id if parent else ""),
@@ -248,6 +250,18 @@ def observe_stage(
     sink.observe(scope, stage, evidence_root, attempt_token, log)
 
 
+def end_phase(target: str, phase: str, *, tests: tuple[str, ...] = ()) -> None:
+    """Tell the running Job a candidate phase finished, so its Memory Reservation can shrink.
+
+    A baseline run never reports: its phases may share keys with the candidate's
+    and run first, so counting them out could under-reserve the candidate.
+    """
+    scope = _scope.get()
+    if scope is not None and scope.role == "baseline":
+        return
+    report_phase_end(target, phase, tests=tests)
+
+
 def current_progress() -> LiveProgressSink | None:
     """Return the scoped invocation observer, when installed."""
     return _sink.get()
@@ -264,9 +278,7 @@ def prepare_attempt_log(
     if scope is not None and scope.ephemeral_root is not None:
         allowed.append(scope.ephemeral_root)
     try:
-        return RunLogIdentity.create(
-            root, target, token, tuple(allowed), booley_dir=simulation_booley_dir(project)
-        )
+        return RunLogIdentity.create(root, target, token, tuple(allowed))
     except OSError as error:
         if required:
             raise

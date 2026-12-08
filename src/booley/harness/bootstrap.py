@@ -15,32 +15,28 @@ from booley.config.host_config import (
     host_config_path,
     load_host_policy,
 )
+from booley.core import docker_cli
 from booley.harness import host_sidecars, nangate_pdk
-from booley.harness.image_lifecycle import (
-    host_capacity_requests,
-)
-from booley.harness.image_lifecycle import (
-    reconcile as reconcile_images,
-)
+from booley.harness.image_lifecycle import host_required_capacity_gib
+from booley.harness.image_lifecycle import reconcile as reconcile_images
+from booley.harness.setup.docker_image import wheel_build_environment_error
 from booley.harness.setup.skills import (
     HostSkillReconciliation,
     reconcile_host_qa_skills,
     reconcile_host_skills,
 )
-from booley.runtime.docker_capacity import DockerBuildPlan, ensure_docker_build_capacity
-from booley.runtime.host_install import (
-    host_install_error,
-    inspect_host_installation,
-)
-from booley.runtime.image_lifecycle import (
+from booley.runtime.host_install import host_install_error, inspect_host_installation
+from booley.runtime.images import (
+    THIN_OVERLAY_REQUIRED_GIB,
+    DockerCapacityError,
     ImageLifecycleError,
     Intent,
     LifecycleResult,
+    ensure_docker_build_capacity,
 )
-from booley.runtime.image_lifecycle import (
-    Status as ImageStatus,
-)
+from booley.runtime.images import Status as ImageStatus
 from booley.runtime.paths import skills_dir
+from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.qa_skill_selection import (
     QA_SKILL_NAMES,
     QaSkillSelectionError,
@@ -50,7 +46,6 @@ from booley.runtime.skill_links import SkillLinkReport
 
 MIN_GIT_VERSION = (2, 37, 2)
 RELATIVE_WORKTREE_MIN_GIT_VERSION = (2, 48, 0)
-DEV_CONTAINERS_EXTENSION_ID = "ms-vscode-remote.remote-containers"
 _GIT_VERSION_LINE = re.compile(
     r"^git version (?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)"
     r"(?P<suffix>[^\s]*)(?:\s.*)?$"
@@ -76,6 +71,8 @@ class BootstrapFinding:
     state: BootstrapState
     detail: str
     remedy: str | None = None
+    doctor_fix: str | None = None
+    """Doctor's FAIL hint when it differs from rerunning `booley bootstrap`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,14 +83,6 @@ class BootstrapResult:
     findings: tuple[BootstrapFinding, ...]
     policy: SandboxHostPolicy | None = None
     base_image: LifecycleResult | None = None
-
-    @property
-    def ready(self) -> bool:
-        return all(
-            finding.state
-            in {BootstrapState.CURRENT, BootstrapState.CHANGED, BootstrapState.WARNING}
-            for finding in self.findings
-        )
 
     @property
     def exit_status(self) -> int:
@@ -112,7 +101,6 @@ def inspect_bootstrap(*, verbose: bool = False, include_images: bool = True) -> 
     findings.append(installation)
     prerequisites = _prerequisite_findings()
     findings.extend(prerequisites)
-    findings.append(_reconcile_vscode_dev_containers(Intent.CHECK))
     findings.append(
         BootstrapFinding(
             "skills",
@@ -231,6 +219,11 @@ def _inspect_bootstrap_images(
         return BootstrapResult(Intent.CHECK, tuple(findings), policy)
     base, finding = _reconcile_base_image(Intent.CHECK, verbose=verbose)
     findings.append(finding)
+    if finding.state is BootstrapState.PENDING:
+        try:
+            findings.extend(_wheel_build_findings(Intent.ENSURE))
+        except (ImageLifecycleError, OSError, ValueError) as exc:
+            findings.append(BootstrapFinding("image-capacity", BootstrapState.ERROR, str(exc)))
     sidecars = host_sidecars.inspect_sidecars(policy)
     findings.extend(_sidecar_finding(item) for item in sidecars.findings)
     return BootstrapResult(Intent.CHECK, tuple(findings), policy, base)
@@ -242,6 +235,7 @@ def reconcile_bootstrap(  # noqa: PLR0911 - fixed-order failures stop dependent 
     verbose: bool = False,
     include_images: bool = True,
     qa_opt_out: bool = False,
+    source_checkout: Path | None = None,
 ) -> BootstrapResult:
     """Inspect or converge Host Bootstrap resources in their fixed order."""
     findings: list[BootstrapFinding] = []
@@ -250,8 +244,7 @@ def reconcile_bootstrap(  # noqa: PLR0911 - fixed-order failures stop dependent 
         policy = _load_bootstrap_policy(findings)
     except HostConfigError as exc:
         return BootstrapResult(
-            intent,
-            (BootstrapFinding("host-config", BootstrapState.ERROR, str(exc)),),
+            intent, (BootstrapFinding("host-config", BootstrapState.ERROR, str(exc)),)
         )
     findings.append(
         BootstrapFinding("host-config", BootstrapState.CURRENT, "host policy is valid")
@@ -261,18 +254,17 @@ def reconcile_bootstrap(  # noqa: PLR0911 - fixed-order failures stop dependent 
         findings.append(BootstrapFinding("host-install", BootstrapState.ERROR, error))
         return BootstrapResult(intent, tuple(findings), policy)
 
-    if qa_opt_out:
-        findings.append(_reconcile_qa_skills(intent, opt_out=True))
+    if qa_opt_out and (qa_finding := _reconcile_qa_skills(intent, opt_out=True)):
+        findings.append(qa_finding)
 
     prerequisites = _prerequisite_findings()
     findings.extend(prerequisites)
     if any(finding.state is BootstrapState.ERROR for finding in prerequisites):
         return BootstrapResult(intent, tuple(findings), policy)
 
-    for reconcile in (_reconcile_vscode_dev_containers, _reconcile_skills):
-        findings.append(reconcile(intent))
-        if findings[-1].state is BootstrapState.ERROR:
-            return BootstrapResult(intent, tuple(findings), policy)
+    findings.append(_reconcile_skills(intent))
+    if findings[-1].state is BootstrapState.ERROR:
+        return BootstrapResult(intent, tuple(findings), policy)
 
     if not qa_opt_out and (qa := _reconcile_qa_skills(intent, opt_out=False)):
         findings.append(qa)
@@ -284,7 +276,9 @@ def reconcile_bootstrap(  # noqa: PLR0911 - fixed-order failures stop dependent 
     if not include_images:
         return BootstrapResult(intent, tuple(findings), policy)
 
-    return _reconcile_bootstrap_images(intent, findings, policy, verbose=verbose)
+    return _reconcile_bootstrap_images(
+        intent, findings, policy, verbose=verbose, source_checkout=source_checkout
+    )
 
 
 def _load_bootstrap_policy(findings: list[BootstrapFinding]) -> SandboxHostPolicy:
@@ -294,48 +288,49 @@ def _load_bootstrap_policy(findings: list[BootstrapFinding]) -> SandboxHostPolic
     return load_host_policy(on_deprecation=record_deprecation)
 
 
+def _wheel_build_findings(intent: Intent) -> tuple[BootstrapFinding, ...]:
+    """Report a Python that cannot build the wheel a planned local build needs."""
+    error = wheel_build_environment_error()
+    if error is None or host_required_capacity_gib(intent) is None:
+        return ()
+    return (BootstrapFinding("python-venv", BootstrapState.ERROR, error, remedy=""),)
+
+
 def _reconcile_bootstrap_images(
     intent: Intent,
     findings: list[BootstrapFinding],
     policy: SandboxHostPolicy,
     *,
     verbose: bool,
+    source_checkout: Path | None = None,
 ) -> BootstrapResult:
     """Reconcile image-bearing Host Bootstrap resources after prerequisites."""
-    plan = None
     if intent is not Intent.CHECK:
         try:
-            requests = (
-                *host_capacity_requests(intent),
-                *host_sidecars.plan_image_builds(intent, egress=policy.egress),
+            if blocked := _wheel_build_findings(intent):
+                findings.extend(blocked)
+                return BootstrapResult(intent, tuple(findings), policy)
+            host_floor = host_required_capacity_gib(intent)
+            sidecar_floor = (
+                THIN_OVERLAY_REQUIRED_GIB
+                if host_sidecars.plan_image_builds(intent, egress=policy.egress)
+                else None
             )
-            if requests:
-                plan = DockerBuildPlan(requests)
-                ensure_docker_build_capacity(
-                    ("docker", "build"),
-                    image=plan.current.output_tag,
-                    current_request=plan.current,
-                    remaining_plan=plan,
-                )
-        except (
-            ImageLifecycleError,
-            host_sidecars.SidecarError,
-            OSError,
-            ValueError,
-        ) as exc:
+            floors = [floor for floor in (host_floor, sidecar_floor) if floor is not None]
+            if floors:
+                ensure_docker_build_capacity(max(floors))
+        except (ImageLifecycleError, host_sidecars.SidecarError, OSError, ValueError) as exc:
             findings.append(BootstrapFinding("image-capacity", BootstrapState.ERROR, str(exc)))
             return BootstrapResult(intent, tuple(findings), policy)
 
     base_result, base_finding = _reconcile_base_image(
-        intent,
-        verbose=verbose,
-        capacity_plan=plan,
+        intent, verbose=verbose, source_checkout=source_checkout
     )
     findings.append(base_finding)
     if base_finding.state is BootstrapState.ERROR:
         return BootstrapResult(intent, tuple(findings), policy)
 
-    sidecars = host_sidecars.reconcile_sidecars(policy, intent, capacity_plan=plan)
+    sidecars = host_sidecars.reconcile_sidecars(policy, intent)
     findings.extend(_sidecar_finding(finding) for finding in sidecars.findings)
     return BootstrapResult(intent, tuple(findings), policy, base_result)
 
@@ -347,7 +342,7 @@ def _prerequisite_findings() -> tuple[BootstrapFinding, ...]:
         daemon_error = _docker_daemon_error()
         if daemon_error:
             docker = BootstrapFinding("docker", BootstrapState.ERROR, daemon_error)
-    return git, docker, _vscode_finding(), _host_agent_cli_finding()
+    return git, docker, _host_agent_cli_finding()
 
 
 def _host_agent_cli_finding() -> BootstrapFinding:
@@ -375,11 +370,7 @@ def _git_finding() -> BootstrapFinding:
             detail = f"Git {minimum} or newer is required but git is not on PATH"
         else:
             detail = finding.detail.replace("git", "Git", 1)
-        return BootstrapFinding(
-            "git",
-            BootstrapState.ERROR,
-            detail,
-        )
+        return BootstrapFinding("git", BootstrapState.ERROR, detail)
     return _git_version_finding(finding.detail)
 
 
@@ -416,7 +407,8 @@ def parse_git_version(line: str) -> tuple[int, int, int] | None:
     match = _GIT_VERSION_LINE.fullmatch(line.strip())
     if match is None or _GIT_PRERELEASE_SUFFIX.search(match.group("suffix")):
         return None
-    return tuple(int(match.group(name)) for name in ("major", "minor", "patch"))
+    major, minor, patch = (int(match.group(name)) for name in ("major", "minor", "patch"))
+    return major, minor, patch
 
 
 def _tool_finding(name: str, version_arg: str) -> BootstrapFinding:
@@ -424,9 +416,7 @@ def _tool_finding(name: str, version_arg: str) -> BootstrapFinding:
     if executable is None:
         return BootstrapFinding(name, BootstrapState.ERROR, f"{name} is required but not on PATH")
     try:
-        result = subprocess.run(
-            [executable, version_arg], capture_output=True, text=True, timeout=5, check=False
-        )
+        result = run_captured_bounded([executable, version_arg], timeout=5)
     except (OSError, subprocess.SubprocessError) as exc:
         return BootstrapFinding(name, BootstrapState.ERROR, f"cannot run {name}: {exc}")
     if result.returncode:
@@ -440,133 +430,16 @@ def _docker_daemon_error() -> str | None:
     executable = shutil.which("docker")
     assert executable is not None
     try:
-        result = subprocess.run(
-            [executable, "info"], capture_output=True, text=True, timeout=10, check=False
-        )
+        result = run_captured_bounded([executable, "info"], timeout=10)
     except subprocess.TimeoutExpired:
         return "Docker daemon did not respond within 10 seconds"
     except (OSError, subprocess.SubprocessError) as exc:
         return f"cannot contact Docker daemon: {exc}"
     if result.returncode == 0:
         return None
-    lines = (result.stderr or result.stdout).strip().splitlines()
+    lines = docker_cli.failure_detail(result, "").splitlines()
     detail = f": {lines[0][:200]}" if lines else ""
     return f"Docker daemon is not running or accessible{detail}"
-
-
-def _vscode_finding() -> BootstrapFinding:
-    from booley.config.editor import resolve_editor_install, resolve_editor_management_command
-
-    command = resolve_editor_management_command()
-    if command:
-        return BootstrapFinding(
-            "vscode", BootstrapState.CURRENT, f"{Path(command).name} available"
-        )
-    application = resolve_editor_install()
-    if application is not None:
-        return BootstrapFinding(
-            "vscode",
-            BootstrapState.CURRENT,
-            f"{application.name} application found; install its shell command for terminal use",
-        )
-    return BootstrapFinding(
-        "vscode",
-        BootstrapState.ERROR,
-        "VS Code or a supported compatible editor is required for Interactive Mode",
-    )
-
-
-def _vscode_extension_ids(command: str) -> tuple[frozenset[str] | None, str | None]:
-    """List local editor extensions, returning a user-facing failure when unavailable."""
-    try:
-        result = subprocess.run(
-            [command, "--list-extensions"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return None, "VS Code did not list extensions within 30 seconds"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return None, f"cannot inspect VS Code extensions: {exc}"
-    if result.returncode:
-        lines = (result.stderr or result.stdout).strip().splitlines()
-        detail = f": {lines[0][:200]}" if lines else ""
-        return None, f"VS Code extension probe failed{detail}"
-    return frozenset(line.strip().lower() for line in result.stdout.splitlines()), None
-
-
-def _install_vscode_dev_containers(command: str) -> str | None:
-    """Install the desktop Dev Containers extension and return an error, if any."""
-    try:
-        result = subprocess.run(
-            [command, "--install-extension", DEV_CONTAINERS_EXTENSION_ID, "--force"],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return "Dev Containers extension installation did not finish within 120 seconds"
-    except (OSError, subprocess.SubprocessError) as exc:
-        return f"cannot install the Dev Containers extension: {exc}"
-    if result.returncode == 0:
-        return None
-    lines = (result.stderr or result.stdout).strip().splitlines()
-    detail = f": {lines[0][:200]}" if lines else ""
-    return f"Dev Containers extension installation failed{detail}"
-
-
-def _vscode_dev_containers_finding(command: str) -> BootstrapFinding:
-    """Inspect the Dev Containers extension in one resolved desktop editor."""
-    installed, error = _vscode_extension_ids(command)
-    if error:
-        return BootstrapFinding("vscode-dev-containers", BootstrapState.ERROR, error)
-    assert installed is not None
-    if DEV_CONTAINERS_EXTENSION_ID in installed:
-        return BootstrapFinding(
-            "vscode-dev-containers",
-            BootstrapState.CURRENT,
-            f"{DEV_CONTAINERS_EXTENSION_ID} installed",
-        )
-    return BootstrapFinding(
-        "vscode-dev-containers",
-        BootstrapState.PENDING,
-        f"{DEV_CONTAINERS_EXTENSION_ID} is not installed",
-    )
-
-
-def _reconcile_vscode_dev_containers(intent: Intent) -> BootstrapFinding:
-    """Ensure the desktop editor can open Booley's Sandbox."""
-    from booley.config.editor import resolve_editor_management_command
-
-    command = resolve_editor_management_command()
-    if command is None:
-        return BootstrapFinding(
-            "vscode-dev-containers",
-            BootstrapState.ERROR,
-            "cannot find the installed editor's extension-management command",
-        )
-    finding = _vscode_dev_containers_finding(command)
-    if finding.state is not BootstrapState.PENDING or intent is Intent.CHECK:
-        return finding
-    if error := _install_vscode_dev_containers(command):
-        return BootstrapFinding("vscode-dev-containers", BootstrapState.ERROR, error)
-    verified = _vscode_dev_containers_finding(command)
-    if verified.state is BootstrapState.CURRENT:
-        return BootstrapFinding(
-            "vscode-dev-containers",
-            BootstrapState.CHANGED,
-            f"installed {DEV_CONTAINERS_EXTENSION_ID}",
-        )
-    if verified.state is BootstrapState.PENDING:
-        return BootstrapFinding(
-            "vscode-dev-containers",
-            BootstrapState.ERROR,
-            "VS Code did not report the extension after installation",
-        )
-    return verified
 
 
 def _reconcile_skills(intent: Intent) -> BootstrapFinding:
@@ -575,21 +448,14 @@ def _reconcile_skills(intent: Intent) -> BootstrapFinding:
         return BootstrapFinding(
             "skills", BootstrapState.ERROR, f"packaged skills missing: {source}"
         )
-    if error := host_install_error(source):
-        return BootstrapFinding("skills", BootstrapState.ERROR, error)
     reconciliations = reconcile_host_skills(
-        source,
-        dry_run=intent is Intent.CHECK,
-        allow_retarget=True,
+        source, dry_run=intent is Intent.CHECK, allow_retarget=True
     )
     return _skill_reconciliation_finding(intent, reconciliations, qa=False)
 
 
 def _skill_reconciliation_finding(
-    intent: Intent,
-    reconciliations: tuple[HostSkillReconciliation, ...],
-    *,
-    qa: bool,
+    intent: Intent, reconciliations: tuple[HostSkillReconciliation, ...], *, qa: bool
 ) -> BootstrapFinding:
     resource = "qa-skills" if qa else "skills"
     label = "QA skill" if qa else "skill"
@@ -600,9 +466,7 @@ def _skill_reconciliation_finding(
     )
     if errors:
         detail = "; ".join(errors)
-        return (
-            _qa_warning(detail) if qa else BootstrapFinding(resource, BootstrapState.ERROR, detail)
-        )
+        return _qa_warning(detail) if qa else _skill_error_finding(detail, reconciliations)
     changes = tuple(
         (item.target, sum(event.changed for event in item.report.events))
         for item in reconciliations
@@ -621,9 +485,28 @@ def _skill_reconciliation_finding(
     targets = ", ".join(str(item.target) for item in reconciliations)
     action = f"applied {changed} {label} link change(s) across" if changed else "checked"
     return BootstrapFinding(
-        resource,
-        state,
-        f"{action} {len(reconciliations)} skill target(s): {targets}",
+        resource, state, f"{action} {len(reconciliations)} skill target(s): {targets}"
+    )
+
+
+def _skill_error_finding(
+    detail: str, reconciliations: tuple[HostSkillReconciliation, ...]
+) -> BootstrapFinding:
+    """Make conflict texts, which name their entry and fix, Doctor's hint.
+
+    Any other failure in the same run keeps the generic hints.
+    """
+    reports = tuple(item.report for item in reconciliations)
+    failed = [event for report in reports for event in report.events if event.failed]
+    others = any(report.diagnostics or report.fatal for report in reports)
+    if others or any(event.outcome != "conflict" for event in failed):
+        return BootstrapFinding("skills", BootstrapState.ERROR, detail)
+    return BootstrapFinding(
+        "skills",
+        BootstrapState.ERROR,
+        detail,
+        remedy="",
+        doctor_fix="; ".join(event.detail for event in failed),
     )
 
 
@@ -696,17 +579,12 @@ def _nangate_license_notice() -> str:
 
 
 def _reconcile_base_image(
-    intent: Intent,
-    *,
-    verbose: bool,
-    capacity_plan: DockerBuildPlan | None = None,
+    intent: Intent, *, verbose: bool, source_checkout: Path | None = None
 ) -> tuple[LifecycleResult | None, BootstrapFinding]:
     try:
-        result = reconcile_images(
-            intent,
-            verbose=verbose,
-            capacity_plan=capacity_plan,
-        )
+        result = reconcile_images(intent, verbose=verbose, source_checkout=source_checkout)
+    except DockerCapacityError as exc:
+        return None, BootstrapFinding("image-capacity", BootstrapState.ERROR, str(exc))
     except ImageLifecycleError as exc:
         return None, BootstrapFinding("base-image", BootstrapState.ERROR, str(exc))
     state = {

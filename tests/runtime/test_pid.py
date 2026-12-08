@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
-import ctypes
+import os
 import subprocess
 import sys
-import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
+from tests.conftest import symlink_or_skip
+from tests.execution_test_support import wait_for
+from tests.path_tool_fake import PathToolFake
+from tests.time_budget import hang_guard_s
+from tests.windows_job_fake import WindowsJobFake
 
 from booley.runtime import pid as runtime_pid
 
@@ -25,42 +31,32 @@ def _write_proc_entry(
     (proc / "ns" / "pid").symlink_to(namespace)
 
 
-class _FakeCall:
-    def __init__(self, implementation):
-        self.implementation = implementation
-
-    def __call__(self, *args):
-        return self.implementation(*args)
-
-
-class _FakeKernel32:
-    def __init__(self, *, handle: int, exit_code: int = 259, exit_query_ok: bool = True):
-        self.OpenProcess = _FakeCall(lambda *_args: handle)
-
-        def get_exit_code(_handle, output) -> bool:
-            output._obj.value = exit_code
-            return exit_query_ok
-
-        self.GetExitCodeProcess = _FakeCall(get_exit_code)
-        self.CloseHandle = _FakeCall(lambda *_args: True)
-
-
-@pytest.mark.parametrize(("exit_code", "expected"), [(259, True), (0, False)])
-def test_windows_live_and_recently_exited_processes(
-    monkeypatch: pytest.MonkeyPatch, exit_code: int, expected: bool
+@pytest.mark.parametrize(
+    ("options", "alive"),
+    [
+        pytest.param({}, True, id="live"),
+        pytest.param({"exit_codes": {1234: 0}}, False, id="exited"),
+        pytest.param({"fail": "open"}, True, id="access-denied"),
+        pytest.param({"gone": [1234]}, False, id="gone"),
+    ],
+)
+def test_windows_liveness(
+    monkeypatch: pytest.MonkeyPatch, options: dict[str, object], alive: bool
 ) -> None:
-    kernel32 = _FakeKernel32(handle=12, exit_code=exit_code)
-    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: kernel32, raising=False)
+    WindowsJobFake.install(monkeypatch, **options)
 
-    assert runtime_pid._windows_pid_alive(1234) is expected
+    assert runtime_pid.is_pid_alive(1234) is alive
 
 
-def test_windows_access_denied_is_conservatively_alive(monkeypatch: pytest.MonkeyPatch) -> None:
-    kernel32 = _FakeKernel32(handle=0)
-    monkeypatch.setattr(ctypes, "WinDLL", lambda *_args, **_kwargs: kernel32, raising=False)
-    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+def test_windows_helpers_refuse_other_platforms(monkeypatch: pytest.MonkeyPatch) -> None:
+    # private (both helpers): every caller checks the platform first, so no public entry point
+    # reaches these guards.
+    monkeypatch.setattr(runtime_pid.sys, "platform", "linux")
 
-    assert runtime_pid._windows_pid_alive(1234) is True
+    with pytest.raises(OSError, match="Windows-only"):
+        runtime_pid._windows_pid_alive(1234)
+    with pytest.raises(OSError, match="Windows-only"):
+        runtime_pid._windows_process_identity(1234)
 
 
 def test_posix_permission_denied_is_conservatively_alive(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -79,27 +75,24 @@ def test_posix_zombie_is_not_alive() -> None:
     # Kept on Popen: needs the exited-but-unreaped child to observe its zombie state.
     child = subprocess.Popen([sys.executable, "-c", "pass"])
     try:
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            stat = Path(f"/proc/{child.pid}/stat").read_text(encoding="utf-8")
-            if stat.rsplit(")", 1)[1].split()[0] == "Z":
-                break
-            time.sleep(0.01)
-        else:
-            raise AssertionError("child did not become a zombie")
+        stat = Path(f"/proc/{child.pid}/stat")
+        wait_for(
+            lambda: stat.read_text(encoding="utf-8").rsplit(")", 1)[1].split()[0] == "Z",
+            failure="child did not become a zombie",
+        )
 
         assert runtime_pid.is_pid_alive(child.pid) is False
     finally:
-        child.wait(timeout=5)
+        child.wait(timeout=hang_guard_s())
 
 
 def test_observation_distinguishes_zombie_and_reused_pid(tmp_path: Path) -> None:
+    (tmp_path / "self" / "ns").mkdir(parents=True, exist_ok=True)
+    symlink_or_skip(tmp_path / "self" / "ns" / "pid", "pid:[10]")
     _write_proc_entry(tmp_path, 123, state="S", start_ticks=100, namespace="pid:[10]")
     identity = runtime_pid.capture_process_identity(123, proc_root=tmp_path)
     assert identity == runtime_pid.ProcessIdentity(
-        pid=123,
-        identity_scope="pid:[10]",
-        start_token=100,
+        pid=123, identity_scope="pid:[10]", start_token=100
     )
     assert runtime_pid.observe_process(identity, proc_root=tmp_path).state is runtime_pid.RUNNING
 
@@ -112,140 +105,159 @@ def test_observation_distinguishes_zombie_and_reused_pid(tmp_path: Path) -> None
     _write_proc_entry(tmp_path, 123, state="S", start_ticks=101, namespace="pid:[10]")
     assert runtime_pid.observe_process(identity, proc_root=tmp_path).state is runtime_pid.REUSED
 
+    (tmp_path / "123" / "stat").unlink()
+    assert runtime_pid.observe_process(identity, proc_root=tmp_path).state is runtime_pid.DEAD
 
-def test_process_identity_owns_protocol_serialization() -> None:
-    identity = runtime_pid.ProcessIdentity(
-        pid=123,
-        identity_scope="pid:[10]",
-        start_token=100,
-    )
 
-    assert identity.to_payload() == {
-        "pid": 123,
-        "identity_kind": "linux-procfs-start",
-        "identity_scope": "pid:[10]",
-        "start_token": 100,
-    }
-    assert runtime_pid.ProcessIdentity.from_payload(identity.to_payload()) == identity
-    assert (
-        runtime_pid.ProcessIdentity.from_payload(
-            {"pid": 123, "pid_namespace": "pid:[10]", "start_ticks": 100}
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param("cross-namespace-missing-pid", id="cross-namespace-missing-pid"),
+        pytest.param("cross-namespace-colliding-pid", id="cross-namespace-colliding-pid"),
+        pytest.param("non-linux-default-proc", id="non-linux-default-proc"),
+    ],
+)
+def test_procfs_cross_namespace_observer_returns_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    if case == "non-linux-default-proc":
+        try:
+            real_ns = str(Path("/proc/self/ns/pid").readlink())
+        except OSError:
+            real_ns = "pid:[10]"
+        monkeypatch.setattr(runtime_pid.sys, "platform", "darwin")
+        identity = runtime_pid.ProcessIdentity(
+            pid=_NO_SUCH_PID, identity_scope=real_ns, start_token=100
         )
-        == identity
-    )
-    assert (
-        runtime_pid.ProcessIdentity.from_payload(
-            {"pid": True, "pid_namespace": "pid:[10]", "start_ticks": 100}
-        )
-        is None
-    )
-    assert (
-        runtime_pid.ProcessIdentity.from_payload(
-            {
-                "pid": 123,
-                "identity_kind": "unknown",
-                "identity_scope": "opaque",
-                "start_token": 100,
-            }
-        )
-        is None
-    )
-    assert runtime_pid.ProcessIdentity.from_payload(
-        {"pid": 123, "pid_namespace": "windows", "start_ticks": 100}
-    ) == runtime_pid.ProcessIdentity(
-        123,
-        "windows",
-        100,
-        identity_kind="windows-creation-time",
-    )
-    assert runtime_pid.ProcessIdentity.from_payload(
-        {"pid": 123, "pid_namespace": "ps:darwin", "start_ticks": 100}
-    ) == runtime_pid.ProcessIdentity(
-        123,
-        "ps:darwin",
-        100,
-        identity_kind="posix-ps-start",
-    )
-    for kind in ("windows-creation-time", "posix-ps-start"):
-        assert (
-            runtime_pid.ProcessIdentity.from_payload(
-                {
-                    "pid": 123,
-                    "identity_kind": kind,
-                    "identity_scope": "pid:[10]",
-                    "start_token": 100,
-                }
-            )
-            is None
-        )
+        assert runtime_pid.observe_process(identity).state is runtime_pid.UNKNOWN
+        return
+
+    (tmp_path / "self" / "ns").mkdir(parents=True, exist_ok=True)
+    symlink_or_skip(tmp_path / "self" / "ns" / "pid", "pid:[20]")
+    if case == "cross-namespace-colliding-pid":
+        _write_proc_entry(tmp_path, 123, state="S", start_ticks=100, namespace="pid:[20]")
+    identity = runtime_pid.ProcessIdentity(pid=123, identity_scope="pid:[10]", start_token=100)
+    assert runtime_pid.observe_process(identity, proc_root=tmp_path).state is runtime_pid.UNKNOWN
 
 
-def test_windows_observation_rejects_terminated_matching_identity(monkeypatch) -> None:
-    identity = runtime_pid.ProcessIdentity(
-        123, "windows", 100, identity_kind="windows-creation-time"
-    )
-    monkeypatch.setattr(runtime_pid.sys, "platform", "win32")
-    monkeypatch.setattr(runtime_pid, "_windows_process_identity", lambda _pid: identity)
-    monkeypatch.setattr(runtime_pid, "_windows_pid_alive", lambda _pid: False)
-
-    assert runtime_pid.observe_process(identity).state is runtime_pid.DEAD
+def _identity_payload(**fields: object) -> dict[str, object]:
+    return {"pid": 123, "pid_namespace": "pid:[10]", "start_ticks": 100, **fields}
 
 
-def test_windows_observation_handles_unavailable_and_reused_identity(monkeypatch) -> None:
-    identity = runtime_pid.ProcessIdentity(
-        123, "windows", 100, identity_kind="windows-creation-time"
-    )
-    monkeypatch.setattr(runtime_pid.sys, "platform", "linux")
-    assert runtime_pid.observe_process(identity).state is runtime_pid.UNKNOWN
-
-    monkeypatch.setattr(runtime_pid.sys, "platform", "win32")
-    monkeypatch.setattr(runtime_pid, "_windows_process_identity", lambda _pid: None)
-    monkeypatch.setattr(runtime_pid, "_windows_pid_alive", lambda _pid: False)
-    assert runtime_pid.observe_process(identity).state is runtime_pid.DEAD
-    monkeypatch.setattr(runtime_pid, "_windows_pid_alive", lambda _pid: True)
-    assert runtime_pid.observe_process(identity).state is runtime_pid.UNKNOWN
-
-    reused = runtime_pid.ProcessIdentity(
-        123, "windows", 101, identity_kind="windows-creation-time"
-    )
-    monkeypatch.setattr(runtime_pid, "_windows_process_identity", lambda _pid: reused)
-    assert runtime_pid.observe_process(identity).state is runtime_pid.REUSED
+def _kind_payload(kind: str) -> dict[str, object]:
+    return {"pid": 123, "identity_kind": kind, "identity_scope": "pid:[10]", "start_token": 100}
 
 
-def test_portable_posix_identity_uses_stable_process_start(monkeypatch) -> None:
-    completed = type("Completed", (), {"returncode": 0, "stdout": "Mon Sep 11 12:00:00 2026\n"})()
-    monkeypatch.setattr(runtime_pid.sys, "platform", "darwin")
-    monkeypatch.setattr(runtime_pid.subprocess, "run", lambda *args, **kwargs: completed)
-    monkeypatch.setattr(runtime_pid, "is_pid_alive", lambda _pid: True)
+_PROCFS_IDENTITY = runtime_pid.ProcessIdentity(pid=123, identity_scope="pid:[10]", start_token=100)
 
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (_PROCFS_IDENTITY.to_payload(), _PROCFS_IDENTITY),
+        (_identity_payload(), _PROCFS_IDENTITY),
+        (_identity_payload(pid=True), None),
+        (_kind_payload("unknown"), None),
+        (
+            _identity_payload(pid_namespace="windows"),
+            runtime_pid.ProcessIdentity(123, "windows", 100, "windows-creation-time"),
+        ),
+        (
+            _identity_payload(pid_namespace="ps:darwin"),
+            runtime_pid.ProcessIdentity(123, "ps:darwin", 100, "posix-ps-start"),
+        ),
+        (_kind_payload("windows-creation-time"), None),
+        (_kind_payload("posix-ps-start"), None),
+    ],
+)
+def test_process_identity_owns_protocol_serialization(
+    payload: dict[str, object], expected: runtime_pid.ProcessIdentity | None
+) -> None:
+    assert _PROCFS_IDENTITY.to_payload() == _kind_payload("linux-procfs-start")
+    assert runtime_pid.ProcessIdentity.from_payload(payload) == expected
+
+
+@pytest.mark.parametrize(
+    ("change", "state"),
+    [
+        pytest.param(lambda fake: None, runtime_pid.RUNNING, id="unchanged"),
+        pytest.param(lambda fake: fake.exit_codes.update({123: 0}), runtime_pid.DEAD, id="exited"),
+        pytest.param(
+            lambda fake: fake.created.update({123: 101}), runtime_pid.REUSED, id="reused"
+        ),
+        pytest.param(lambda fake: fake.gone.add(123), runtime_pid.DEAD, id="gone"),
+        pytest.param(
+            lambda fake: setattr(fake, "fail", "open"), runtime_pid.UNKNOWN, id="unreadable"
+        ),
+        pytest.param(None, runtime_pid.UNKNOWN, id="observed-on-another-platform"),
+    ],
+)
+def test_windows_observation(
+    monkeypatch: pytest.MonkeyPatch,
+    change: Callable[[WindowsJobFake], object] | None,
+    state: runtime_pid.ProcessState,
+) -> None:
+    fake = WindowsJobFake.install(monkeypatch, created={123: 100})
     identity = runtime_pid.capture_process_identity(123)
+    assert identity == runtime_pid.ProcessIdentity(123, "windows", 100, "windows-creation-time")
+
+    if change is None:
+        monkeypatch.setattr(sys, "platform", "linux")
+    else:
+        change(fake)
+
+    assert runtime_pid.observe_process(identity).state is state
+
+
+_STARTED = "Mon Sep 11 12:00:00 2026\n"
+_NO_SUCH_PID = 4_194_305  # above Linux's largest pid_max
+_NEEDS_PS_LAUNCHER = pytest.mark.skipif(sys.platform == "win32", reason="POSIX ps and kill")
+
+
+def _fake_ps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PathToolFake:
+    """A ``ps`` on ``PATH`` for a host that has no ``/proc``."""
+    ps = PathToolFake.install(tmp_path, "ps", monkeypatch)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    return ps
+
+
+@_NEEDS_PS_LAUNCHER
+@pytest.mark.parametrize(
+    ("pid", "later", "state"),
+    [
+        pytest.param(os.getpid(), {"stdout": _STARTED}, runtime_pid.RUNNING, id="running"),
+        pytest.param(
+            os.getpid(), {"stdout": "Tue Sep 12 12:00:00 2026\n"}, runtime_pid.REUSED, id="reused"
+        ),
+        pytest.param(os.getpid(), {"returncode": 1}, runtime_pid.UNKNOWN, id="unreadable"),
+        pytest.param(_NO_SUCH_PID, {"returncode": 1}, runtime_pid.DEAD, id="dead"),
+    ],
+)
+def test_portable_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pid: int,
+    later: dict[str, Any],
+    state: runtime_pid.ProcessState,
+) -> None:
+    ps = _fake_ps(tmp_path, monkeypatch)
+    ps.answer("lstart=", stdout=_STARTED)
+    ps.answer("lstart=", **later)
+
+    identity = runtime_pid.capture_process_identity(pid)
 
     assert identity is not None
-    assert identity.identity_scope == "ps:darwin"
-    assert identity.identity_kind == "posix-ps-start"
-    assert runtime_pid.observe_process(identity).state is runtime_pid.RUNNING
+    assert (identity.identity_scope, identity.identity_kind) == ("ps:darwin", "posix-ps-start")
+    assert runtime_pid.observe_process(identity).state is state
 
 
-def test_portable_identity_capture_rejects_failed_process_queries(monkeypatch) -> None:
-    def unavailable(*_args, **_kwargs):
-        raise OSError("ps unavailable")
+@_NEEDS_PS_LAUNCHER
+@pytest.mark.parametrize("ps_found", [True, False], ids=["ps-fails", "no-ps"])
+def test_portable_identity_capture_needs_a_usable_ps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ps_found: bool
+) -> None:
+    _fake_ps(tmp_path, monkeypatch).answer("lstart=", returncode=1)
+    if not ps_found:
+        monkeypatch.setenv("PATH", str(tmp_path / "empty"))
 
-    monkeypatch.setattr(runtime_pid.subprocess, "run", unavailable)
-    assert runtime_pid._portable_process_identity(123) is None
-
-    failed = type("Completed", (), {"returncode": 1, "stdout": ""})()
-    monkeypatch.setattr(runtime_pid.subprocess, "run", lambda *args, **kwargs: failed)
-    assert runtime_pid._portable_process_identity(123) is None
-
-
-def test_portable_observation_distinguishes_unknown_dead_and_reused(monkeypatch) -> None:
-    identity = runtime_pid.ProcessIdentity(123, "ps:darwin", 100, identity_kind="posix-ps-start")
-    monkeypatch.setattr(runtime_pid, "_portable_process_identity", lambda _pid: None)
-    monkeypatch.setattr(runtime_pid, "is_pid_alive", lambda _pid: True)
-    assert runtime_pid.observe_process(identity).state is runtime_pid.UNKNOWN
-    monkeypatch.setattr(runtime_pid, "is_pid_alive", lambda _pid: False)
-    assert runtime_pid.observe_process(identity).state is runtime_pid.DEAD
-
-    reused = runtime_pid.ProcessIdentity(123, "ps:darwin", 101, identity_kind="posix-ps-start")
-    monkeypatch.setattr(runtime_pid, "_portable_process_identity", lambda _pid: reused)
-    assert runtime_pid.observe_process(identity).state is runtime_pid.REUSED
+    assert runtime_pid.capture_process_identity(123) is None

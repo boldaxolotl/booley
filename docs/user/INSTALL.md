@@ -2,8 +2,7 @@
 
 This guide installs the Booley CLI on your machine and prepares the host with
 Host Bootstrap. Do it once per machine. To connect Booley to an RTL project
-afterwards, follow [Setup](SETUP.md). If a step fails, see
-[Troubleshooting](TROUBLESHOOTING.md#installation-and-editor-integration).
+afterwards, follow [Setup](SETUP.md).
 
 ## Requirements
 
@@ -15,12 +14,22 @@ supported. You need:
 - [Git 2.37.2+](https://git-scm.com/downloads/)
 - [Docker](https://www.docker.com/), with about **4 GB** free for the image
   (**6 GB** with the RISC-V toolchain) plus room for build artifacts
-- [VS Code](https://code.visualstudio.com/) 1.109 or newer
+- A web browser on this machine for Booley UI, the web interface the Sandbox
+  serves.
 - An agent CLI on the host PATH with credentials configured for Project Setup:
   [Claude Code](https://code.claude.com/docs/en/setup) (`claude`, the default)
   or [Codex](https://developers.openai.com/codex/cli) (`codex`)
 
-On Windows, also read [Windows](WINDOWS.md) for first-run traps.
+<details markdown>
+<summary>On Windows</summary>
+
+A fresh Windows has no Python, only Microsoft Store shortcuts named `python`
+and `py`. Install Python first, for example with
+`winget install Python.Python.3.13`, then open a new terminal. You need no
+Ubuntu and no EDA tools on Windows; see
+[Windows support](FEATURES.md#windows-support).
+
+</details>
 
 ## Install Booley
 
@@ -34,9 +43,7 @@ booley bootstrap
 ```
 <!-- /booley-smoke:install -->
 
-Check that `booley --version` works. Seeing `externally-managed-environment`,
-PATH, or other install errors? See
-[Troubleshooting](TROUBLESHOOTING.md#installation-fails-with-externally-managed-environment).
+Check that `booley --version` works.
 
 ## Upgrade
 
@@ -49,13 +56,15 @@ booley bootstrap --update
 ```
 <!-- /booley-smoke:upgrade -->
 
+Then recreate each Project's Sandbox and run the upgrade review; see
+[After upgrading Booley](SANDBOX.md#after-upgrading-booley).
+
 ## Host Bootstrap
 
 Host Bootstrap (`booley bootstrap`) prepares this machine once for every Booley
-Project. It checks Git, Docker, VS Code, and your agent CLI, installs the Dev
-Containers extension, installs Booley's skills for Claude Code and Codex, and
-downloads or builds the Sandbox Image. It does not touch any Project; you
-connect one later in [Setup](SETUP.md).
+Project. It checks Git, Docker, and your agent CLI, installs Booley's skills for
+Claude Code and Codex, and downloads or builds the Sandbox Image. It does not
+touch any Project; you connect one later in [Setup](SETUP.md).
 
 Run it again with `--update` after every upgrade. Other useful options:
 
@@ -71,9 +80,17 @@ during the build (47 GiB with RISC-V). The finished image takes about 4 GB
 too full; it never deletes images, caches, or your data. Set
 `BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1` on one command to skip the check.
 
-**Build time.** A local image build can take over an hour, longer on Windows.
+**Build time.** A local image build can take over an hour.
 Booley stops a build after 7200 seconds (2 hours); set
 `BOOLEY_IMAGE_BUILD_TIMEOUT` to a larger number of seconds to allow more.
+
+<details markdown>
+<summary>On Windows</summary>
+
+A local image build can take longer on Windows. See
+[Windows support](FEATURES.md#windows-support).
+
+</details>
 
 **Host settings.** Machine-wide Sandbox settings, such as
 `egress = "unproxied"` (no egress proxy), live in
@@ -84,6 +101,7 @@ and run Host Bootstrap again. See
 
 ## Next
 
-- [Try the demo](https://booley.dev/demos/) on a configured project.
-- [Set up your own project](SETUP.md) with Project Initialization and the
-  `booley-setup` skill.
+- Set up your own project: [Setup](SETUP.md) takes you through Project
+  Initialization, the `booley-setup` skill, and your first thread in Booley UI.
+- Or start from a Project already set up for Booley, the
+  [PicoRV32 demo](https://github.com/boldaxolotl/booley-prj-picorv32#readme).

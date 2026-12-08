@@ -16,6 +16,8 @@ from typing import Any
 
 import pytest
 
+from booley.runtime import execution_identity
+
 _POSIX = pytest.mark.skipif(os.name == "nt", reason="needs POSIX symlinks, modes or FIFOs")
 _POSIX_HOST = pytest.mark.skipif(os.name == "nt", reason="POSIX host facts: resource, uname")
 _NON_ROOT = pytest.mark.skipif(
@@ -23,11 +25,6 @@ _NON_ROOT = pytest.mark.skipif(
 )
 _LIVE = object()  # a refusal row's request to run the search_path=None branch
 _ORIG, _NEW = "orig", "ORIG"  # same size: only content differs
-
-
-def _ident() -> Any:
-    """Import the module under test inside the test body (red = call-phase failure)."""
-    return importlib.import_module("booley.runtime.execution_identity")
 
 
 def _write(path: Path, text: str = _ORIG) -> Path:
@@ -67,15 +64,12 @@ def _fake_site(tmp_path: Path) -> Path:
     return root
 
 
-def _identity(ident: Any, root: Path, search: Any = None, *, live: bool = False) -> str:
+def _identity(root: Path, search: Any = None, *, live: bool = False) -> str:
     """Identity of the fixture; ``live`` runs the ``search_path=None`` branch."""
     importlib.invalidate_caches()
-    return ident.booley_build_identity(None if live else search or [str(root / "site")])
-
-
-def _site_op(op: Callable[[Path], object]) -> Callable[[Path], object]:
-    """Row helper: run ``op`` on the fixture's ``site`` directory."""
-    return lambda root: op(root / "site")
+    return execution_identity.booley_build_identity(
+        None if live else search or [str(root / "site")]
+    )
 
 
 def _rewrite(rel: str) -> Callable[[Path], object]:
@@ -155,26 +149,25 @@ _CHANGES = [
 def test_build_identity_changes_with_bundled_file(
     tmp_path: Path, setup: Callable[[Path], None] | None, change: Callable[[Path], object]
 ) -> None:
-    ident = _ident()
     root = _fake_site(tmp_path)
     if setup:
         setup(root)
-    before = _identity(ident, root)
+    before = _identity(root)
     change(root)
-    assert _identity(ident, root) != before
+    assert _identity(root) != before
 
 
 def test_build_identity_live_import_system(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    ident = _ident()
     site = str(_fake_site(tmp_path) / "site")
     stdlib = [sysconfig.get_path("stdlib"), sysconfig.get_path("platstdlib")]
-    for name in ident.BUILD_DISTRIBUTIONS:
+    for name in execution_identity.BUILD_DISTRIBUTIONS:
         monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.setattr(sys, "path", [site, *stdlib, str(Path(stdlib[1]) / "lib-dynload")])
     importlib.invalidate_caches()
-    assert ident.booley_build_identity() == ident.booley_build_identity([site])
+    build_identity = execution_identity.booley_build_identity
+    assert build_identity() == build_identity([site])
 
 
 def _other_dist_info(site: Path, name: str = "other-1.0.dist-info") -> Path:
@@ -227,7 +220,7 @@ def _egg_info_only(root: Path) -> None:
 _REFUSALS = [
     (
         "no-distribution",
-        _site_op(lambda s: shutil.rmtree(s / "booley-1.0.dist-info")),
+        lambda r: shutil.rmtree(r / "site/booley-1.0.dist-info"),
         "exactly one owning",
         (),
     ),
@@ -302,7 +295,6 @@ _REFUSALS = [
 def test_build_identity_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, break_it: Callable[[Path], Any], match: str
 ) -> None:
-    ident = _ident()
     root = _fake_site(tmp_path)
     search = break_it(root)
     live = search is _LIVE
@@ -310,8 +302,8 @@ def test_build_identity_refuses(
     if live:  # a module whose __spec__ is None makes find_spec raise ValueError
         monkeypatch.setitem(sys.modules, "booley", types.ModuleType("booley"))
     try:
-        with pytest.raises(ident.IdentityError, match=match):
-            _identity(ident, root, search, live=live)
+        with pytest.raises(execution_identity.IdentityError, match=match):
+            _identity(root, search, live=live)
     finally:  # rows that lock a path leave a tree pytest could not delete
         for rel in ("site/booley/__pycache__", "site/booley/data", "site/booley/data/x.json"):
             if (root / rel).exists():
@@ -322,18 +314,17 @@ def test_build_identity_refuses(
     "with_symlink", [False, pytest.param(True, marks=_POSIX)], ids=["plain", "with-symlink"]
 )
 def test_build_identity_is_content_only(tmp_path: Path, with_symlink: bool) -> None:
-    ident = _ident()
     root = _fake_site(tmp_path)
     if with_symlink:
         _symlink(root, "site/booley/data/link.json", "x.json")
-    before = _identity(ident, root)
+    before = _identity(root)
     copy = tmp_path / "copy"
     shutil.copytree(root, copy, symlinks=True, copy_function=shutil.copy)
     follow = {"follow_symlinks": False} if os.utime in os.supports_follow_symlinks else {}
     for directory, dir_names, file_names in os.walk(copy):
         for name in (*dir_names, *file_names, ""):
             os.utime(Path(directory, name), (1_000_000, 1_000_000), **follow)
-    assert _identity(ident, copy) == before
+    assert _identity(copy) == before
 
 
 # --- host facts ------------------------------------------------------------
@@ -395,7 +386,6 @@ def _facts(
     """Collect host facts with the process-level inputs pinned."""
     import resource
 
-    ident = _ident()
     if affinity is None:
         monkeypatch.delattr(os, "sched_getaffinity", raising=False)
     else:
@@ -407,7 +397,7 @@ def _facts(
         "getrlimit",
         lambda which: rlimit if which == getattr(resource, last) else (10, 20),
     )
-    return ident.collect_host_facts(root)
+    return execution_identity.collect_host_facts(root)
 
 
 def _replace(rel: str, old: str, new: str) -> Callable[[Path], None]:
@@ -516,29 +506,14 @@ def test_cgroup_levels_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         _write(outer / name, text + "\n")
     _write(outer / "inner/cgroup.controllers", "cpu\n")
     _write(outer / "inner/cpu.max", "max 100000\n")
-    absent = "absent"
-    assert _facts(root, monkeypatch).cgroup == (
-        (
-            ("cpu.max", "max 100000"),
-            ("memory.max", absent),
-            ("memory.high", absent),
-            ("pids.max", absent),
-            ("memory.swap.max", absent),
-        ),
-        (
-            ("cpu.max", "50000 100000"),
-            ("memory.max", "2000"),
-            ("memory.high", "1500"),
-            ("pids.max", "100"),
-            ("memory.swap.max", absent),
-        ),
-        (
-            ("cpu.max", "root"),
-            ("memory.max", "7777"),
-            ("memory.high", "root"),
-            ("pids.max", absent),
-            ("memory.swap.max", absent),
-        ),
+    names = ("cpu.max", "memory.max", "memory.high", "pids.max", "memory.swap.max")
+    levels = (
+        ("max 100000", "absent", "absent", "absent", "absent"),  # leaf
+        ("50000 100000", "2000", "1500", "100", "absent"),  # outer
+        ("root", "7777", "root", "absent", "absent"),  # the mount's top
+    )
+    assert _facts(root, monkeypatch).cgroup == tuple(
+        tuple(zip(names, values, strict=True)) for values in levels
     )
 
 
@@ -625,8 +600,7 @@ _HOST_REFUSALS = [
 
 @_POSIX_HOST
 @pytest.mark.parametrize(
-    ("edit", "kwargs", "match"),
-    [pytest.param(*row[1:], id=row[0]) for row in _HOST_REFUSALS],
+    ("edit", "kwargs", "match"), [pytest.param(*row[1:], id=row[0]) for row in _HOST_REFUSALS]
 )
 def test_host_facts_refuse(
     tmp_path: Path,
@@ -638,5 +612,5 @@ def test_host_facts_refuse(
     root = _fake_host(tmp_path)
     if edit:
         edit(root)
-    with pytest.raises(_ident().IdentityError, match=match):
+    with pytest.raises(execution_identity.IdentityError, match=match):
         _facts(root, monkeypatch, **kwargs)

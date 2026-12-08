@@ -1,4 +1,4 @@
-"""Declarative configuration and path rules for approved coverage waivers."""
+"""Declarative configuration and path rules for coverage waivers."""
 
 from __future__ import annotations
 
@@ -13,30 +13,12 @@ from booley.core.boundary import BoundaryError, as_str, require_dict, require_st
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
-APPROVAL_DOCUMENT_FIELDS = frozenset({"schema", "source", "source_sha256", "approval"})
-APPROVAL_RECORD_FIELDS = frozenset(
-    {
-        "id",
-        "target",
-        "point_id",
-        "reason",
-        "justification",
-        "approved_by",
-        "approved_at",
-        "approval_ref",
-        "proof",
-    }
-)
-REQUIRED_APPROVAL_RECORD_FIELDS = APPROVAL_RECORD_FIELDS - {"proof"}
-PROOF_FIELDS = frozenset({"kind", "reference", "sha256"})
-# ADR 0066: a human review argument is as valid a proof record as a formal one.
-PROOF_KINDS = frozenset({"formal", "review"})
 _ANCHORS = frozenset({"rtl_repository", "project_data_repository"})
 
 
 @dataclass(frozen=True)
 class CoverageWaiverConfig:
-    """Explicit repository anchor and safe relative approval directory."""
+    """Explicit repository anchor and safe relative waiver directory."""
 
     anchor: Literal["rtl_repository", "project_data_repository"]
     directory: str
@@ -86,70 +68,3 @@ def is_safe_relative_posix(value: object) -> bool:
 def is_sha256(value: object) -> bool:
     """Return whether *value* is one lowercase SHA-256 identity."""
     return isinstance(value, str) and _SHA256_RE.fullmatch(value) is not None
-
-
-def approval_record_has_required_strings(record: Mapping[str, object]) -> bool:
-    """Return whether all required approval fields are non-empty strings."""
-    return all(
-        isinstance(record.get(field), str) and bool(record[field])
-        for field in REQUIRED_APPROVAL_RECORD_FIELDS
-    )
-
-
-def _approval_documents(document: Mapping[str, object]) -> list[object] | None:
-    if document.get("schema") != "booley.coverage-waivers/v1":
-        return None
-    if set(document) != APPROVAL_DOCUMENT_FIELDS:
-        return None
-    if not is_safe_relative_posix(document.get("source")):
-        return None
-    if not is_sha256(document.get("source_sha256")):
-        return None
-    approvals = document.get("approval")
-    if not isinstance(approvals, list) or not approvals:
-        return None
-    return approvals
-
-
-def _proof_reference(proof: object) -> tuple[bool, str | None]:
-    if not isinstance(proof, Mapping) or set(proof) != PROOF_FIELDS:
-        return False, None
-    reference = proof.get("reference")
-    if proof.get("kind") not in PROOF_KINDS or not isinstance(reference, str):
-        return False, None
-    if not is_sha256(proof.get("sha256")):
-        return False, None
-    relative = reference.split("#", 1)[0]
-    valid = is_safe_relative_posix(relative) and not relative.endswith(".toml")
-    return (True, relative) if valid else (False, None)
-
-
-def _approval_proof_reference(record: object) -> tuple[bool, str | None]:
-    if not isinstance(record, Mapping):
-        return False, None
-    if set(record) - APPROVAL_RECORD_FIELDS or REQUIRED_APPROVAL_RECORD_FIELDS - set(record):
-        return False, None
-    if not approval_record_has_required_strings(record):
-        return False, None
-    reason = record.get("reason")
-    proof = record.get("proof")
-    if reason == "excluded":
-        return proof is None, None
-    if reason != "unreachable":
-        return False, None
-    return _proof_reference(proof)
-
-
-def proof_references(document: Mapping[str, object]) -> tuple[str, ...]:
-    """Extract safe proof file identities from one shaped approval document."""
-    approvals = _approval_documents(document)
-    if approvals is None:
-        return ()
-    references: set[str] = set()
-    for record in approvals:
-        valid, reference = _approval_proof_reference(record)
-        if not valid:
-            return ()
-        if reference is not None:
-            references.add(reference)
-    return tuple(sorted(references))

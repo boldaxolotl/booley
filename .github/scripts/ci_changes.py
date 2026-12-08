@@ -12,13 +12,14 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from ci_flake_stress import (
+    StressLegs,
     StressPlan,
     changed_test_modules,
     module_costs,
-    plan_stress,
+    os_specific_modules,
+    plan_stress_legs,
     stress_enabled,
 )
-from ci_goal_tests import GOAL_TESTS_PREFIX, is_shared_goal_path, shared_goal_modules
 from docker_base_contract import PROJECT_METADATA, contract_contents, stable_base_inputs
 from picorv32_ci_inputs import RISCV_IMAGE_FILES, RISCV_IMAGE_PREFIXES
 
@@ -28,7 +29,6 @@ CATEGORIES = (
     "site",
     "python_source",
     "python_tests",
-    "goal_tests",
     "image_tests",
     "release_sensitive",
     "standard_image",
@@ -43,6 +43,7 @@ CATEGORIES = (
     "release",
     "ci_tooling",
     "renovate",
+    "cargo_deny",
     "full",
 )
 CONDITIONAL_JOBS = (
@@ -54,6 +55,7 @@ CONDITIONAL_JOBS = (
     "coverage-shards",
     "coverage",
     "rust-test",
+    "cargo-deny",
     "bwave-integration",
     "build-dist",
     "package-artifacts",
@@ -106,31 +108,36 @@ ALL_JOBS = (*ALWAYS_JOBS, *CONDITIONAL_JOBS)
 # covers. ci_docs_tests.py derives its content-test selection from this.
 DOCUMENTATION_CATEGORIES = frozenset({"docs", "site", "readme"})
 WINDOWS_SHARD_COUNTS = (4, 6, 8, 10)
+# Complete suites leave native_bwave to bwave-integration. Windows legs also run only
+# the registered OS-specific modules (tests/os_specific.py).
+SUITE_MARK_EXPRESSION = "not native_bwave"
+WINDOWS_MARK_EXPRESSION = f"os_specific and {SUITE_MARK_EXPRESSION}"
 # Explicit RISC-V timing arms. "automatic" keeps path-gated selection. "cold"
 # is the forced-local arm of the controlled pairs (ADR 0070): it builds the
 # RISC-V tooling stage instead of reusing the published image, so it must build
 # the RISC-V image even when the dispatched commit does not touch its inputs.
 RISCV_MEASUREMENT_ARMS = ("automatic", "cold")
 DEFAULT_WINDOWS_SHARD_COUNT = 4
-# Ubuntu Python 3.11 legs: two duration-balanced shards, adopted from the
-# controlled comparison in .github/ci/linux-shard-experiment.md. A manual run may
-# still pick 1 (one complete-suite job) or 3. Ubuntu Python 3.14 runs the suite
-# under coverage in the fixed six-shard `coverage-shards` job instead.
+# Ubuntu Python 3.11 legs: three duration-balanced shards keep each shard inside
+# the 15-minute step limit (see .github/ci/README.md, "Shard counts and
+# benchmarks"). A manual run may still pick 1 (one complete-suite job) or 2.
+# Ubuntu Python 3.14 runs the suite under coverage in the fixed six-shard
+# `coverage-shards` job instead.
 LINUX_SHARD_COUNTS = (1, 2, 3)
-DEFAULT_LINUX_SHARD_COUNT = 2
+DEFAULT_LINUX_SHARD_COUNT = 3
 LINUX_SCHEDULERS = ("loadscope", "worksteal")
 DEFAULT_LINUX_SCHEDULER = "loadscope"
 _LINUX_PYTHONS = ("3.11",)
 _STABLE_BASE_FILES = set(stable_base_inputs(Path(__file__).parents[2]))
-_STABLE_BASE_ORCHESTRATION_FILES = {
-    "src/booley/data/docker/stable-base-inputs.txt",
-}
+_STABLE_BASE_ORCHESTRATION_FILES = {"src/booley/data/docker/stable-base-inputs.txt"}
 # The Renovate configuration and its runner. The runner runs only from the
 # default branch on a schedule, builds no image and feeds no other job, so a
 # change here needs the narrow `renovate-config` lane, not the full CI. That lane
 # runs the pin audit of every workflow file; the remaining workflow-wide audits
 # run in the nightly scheduled run on main, which selects every job.
 _RENOVATE_FILES = {".github/renovate.json", ".github/workflows/renovate.yml"}
+# The cargo-deny policy (#7055) selects only its own gate.
+_CARGO_DENY_CONFIG = ".github/ci/deny.toml"
 _PACKAGING_FILES = {
     "LICENSE",
     "MANIFEST.in",
@@ -158,20 +165,9 @@ _RELEASE_SENSITIVE_PREFIXES = (
     "src/booley/harness/",
     "src/booley/mcp/",
     "src/booley/runtime/",
-    "src/booley/goals/",
     "src/booley/review/",
-    "src/booley/criteria/unbound_ledger.py",
-    "src/booley/mcp/unbound_recorder.py",
-    "src/booley/mcp/project_flow_loader.py",
-    "src/booley/runtime/agent_execution.py",
-    "src/booley/specialists/verification_freshness.py",
-    "src/booley/flows/sim/waiver_candidates.py",
-    "tests/criteria/test_evidence_ledger",
-    "tests/criteria/ledger_support.py",
-    "tests/golden/test_golden_acceptance_ledger.py",
-    "tests/mcp_tools/test_unbound",
+    "src/booley/runtime/agents/_execution.py",
     "tests/runtime/test_agent_execution.py",
-    "tests/flows/sim/test_waiver_candidates.py",
     "tests/eda/provisioning/",
     "tests/docker/",
     "tests/flows/sim/",
@@ -181,26 +177,18 @@ _RELEASE_SENSITIVE_PREFIXES = (
     "tests/mcp_tools/",
     "tests/smoke/",
 )
-_RELEASE_SENSITIVE_FILES = {
-    ".dockerignore",
-    "MANIFEST.in",
-    "VERSION",
-    "pyproject.toml",
-}
+_RELEASE_SENSITIVE_FILES = {".dockerignore", "MANIFEST.in", "VERSION", "pyproject.toml"}
 _STANDARD_IMAGE_PREFIXES = _RELEASE_SENSITIVE_PREFIXES
 _STANDARD_IMAGE_FILES = _RELEASE_SENSITIVE_FILES
 _NATIVE_BWAVE_PREFIXES = ("src/booley/bwave/", "tests/bwave/")
 _NATIVE_BWAVE_FILES = {"tests/flows/sim/test_execution_engine.py"}
-_SIDECAR_PREFIXES = (
-    "src/booley/docker/",
-    "src/booley/eda/provisioning/licensing/",
-)
+_SIDECAR_PREFIXES = ("src/booley/docker/", "src/booley/eda/provisioning/licensing/")
 _SIDECAR_FILES = {
     "src/booley/data/docker/Dockerfile.egress-proxy",
     "src/booley/data/docker/Dockerfile.flexnet-relay",
     "src/booley/data/docker/Dockerfile.reaper",
     # The evidence script derives the sidecar bases through this reader.
-    "src/booley/runtime/dockerfile_syntax.py",
+    "src/booley/dev_support/dockerfile_syntax.py",
     "tests/docker/test_egress_proxy.py",
     "tests/docker/test_egress_proxy_image_e2e.py",
     "tests/docker/test_flexnet_relay_e2e.py",
@@ -280,7 +268,7 @@ def _documentation_categories(path: str) -> set[str]:
         return {"docs", "site", "readme"}
     if path.startswith(("website/", "docs/user/")):
         # The project site shares pinned facts with the README (install
-        # commands, demo revision, Goal notation) and publishes docs/user/.
+        # commands, demo revision) and publishes docs/user/.
         # The content tests that guard those facts run in `docs-check`
         # (ci_docs_tests.py) and the strict site build checks the rendered
         # links and anchors, so these edits need no Python test lane.
@@ -302,24 +290,17 @@ def _release_categories(path: str) -> set[str]:
             ".github/workflows/publish.yml",
             ".github/workflows/docker-publish.yml",
             "CHANGELOG.md",
-            "src/booley/data/refs/CHANGELOG.md",
         }
     ):
         return {"release"}
     return set()
 
 
-def _path_categories(
-    path: str,
-    *,
-    contract_neutral: bool = False,
-    shared_goal_modules: frozenset[str] | None = None,
-) -> set[str]:
+def _path_categories(path: str, *, contract_neutral: bool = False) -> set[str]:
     if path in _RENOVATE_FILES:
         return {"renovate"}
-    if path.startswith(GOAL_TESTS_PREFIX) and not _is_shared_goal_test(path, shared_goal_modules):
-        # CI never runs Goal Mode unit tests (#3329); Ruff in `lint` still checks them.
-        return {"goal_tests"}
+    if path == _CARGO_DENY_CONFIG:
+        return {"cargo_deny"}
     categories = _documentation_categories(path)
     if path in _PACKAGING_FILES:
         categories.add("packaging")
@@ -358,36 +339,20 @@ def _path_categories(
     return categories
 
 
-def _is_shared_goal_test(path: str, shared_goal_modules: frozenset[str] | None) -> bool:
-    """Return whether a test outside ``tests/goals/`` depends on this Goal test path.
-
-    ``None`` means the caller has no import facts, so every Goal path counts as shared
-    and keeps selecting the test lane (fail safe).
-    """
-    return shared_goal_modules is None or is_shared_goal_path(path, shared_goal_modules)
-
-
 def classify(
     paths: Iterable[str],
     *,
     force_all: bool = False,
     riscv_measurement: str = "automatic",
     contract_neutral: frozenset[str] = frozenset(),
-    shared_goal_modules: frozenset[str] | None = None,
 ) -> set[str]:
     """Classify changed paths.
 
-    ``contract_neutral`` paths never select the stable base. ``shared_goal_modules`` names
-    the ``tests.goals`` modules that tests outside ``tests/goals/`` import: only those
-    Goal test paths select the test lane (``None``: all of them do).
+    ``contract_neutral`` paths never select the stable base.
     """
     categories: set[str] = set()
     for path in paths:
-        path_categories = _path_categories(
-            path,
-            contract_neutral=path in contract_neutral,
-            shared_goal_modules=shared_goal_modules,
-        )
+        path_categories = _path_categories(path, contract_neutral=path in contract_neutral)
         if not path_categories:
             categories.add("full")
         categories.update(path_categories)
@@ -451,10 +416,10 @@ def _path_category_jobs(categories: set[str]) -> set[str]:
     jobs = set(ALWAYS_JOBS) | _documentation_jobs(categories)
     if categories & {"python_source", "python_tests"}:
         jobs.update({"lint", "test", "test-verify", "coverage-shards", "coverage"})
-    if "goal_tests" in categories:
-        jobs.add("lint")
     if "rust" in categories:
         jobs.update({"rust-test", "bwave-integration", "package-artifacts", "bwave-smoke"})
+    if categories & {"rust", "cargo_deny"}:
+        jobs.add("cargo-deny")
     if "native_bwave" in categories:
         jobs.add("bwave-integration")
     if "python_source" in categories:
@@ -480,7 +445,13 @@ def _linux_entries(linux_shard_count: int) -> list[dict[str, object]]:
     """Return the plain Ubuntu legs: one complete-suite job, or shards, per listed Python."""
     if linux_shard_count == 1:
         return [
-            {"name": f"ubuntu-{py}-full", "os": "ubuntu-latest", "python": py, "mode": "full"}
+            {
+                "name": f"ubuntu-{py}-full",
+                "os": "ubuntu-latest",
+                "python": py,
+                "mode": "full",
+                "mark_expression": SUITE_MARK_EXPRESSION,
+            }
             for py in _LINUX_PYTHONS
         ]
     return [
@@ -492,6 +463,7 @@ def _linux_entries(linux_shard_count: int) -> list[dict[str, object]]:
             "group": f"linux-{py}",
             "shard_index": index,
             "shard_count": linux_shard_count,
+            "mark_expression": SUITE_MARK_EXPRESSION,
         }
         for py in _LINUX_PYTHONS
         for index in range(linux_shard_count)
@@ -517,12 +489,14 @@ def build_test_matrix(
             "os": "windows-latest",
             "python": "3.11",
             "mode": "compatibility",
+            "mark_expression": WINDOWS_MARK_EXPRESSION,
         },
         {
             "name": "windows-3.13-compatibility",
             "os": "windows-latest",
             "python": "3.13",
             "mode": "compatibility",
+            "mark_expression": WINDOWS_MARK_EXPRESSION,
         },
     ]
     include.extend(
@@ -534,10 +508,29 @@ def build_test_matrix(
             "group": "windows",
             "shard_index": index,
             "shard_count": windows_shard_count,
+            "mark_expression": WINDOWS_MARK_EXPRESSION,
         }
         for index in range(windows_shard_count)
     )
     return {"include": include}
+
+
+def build_stress_matrix(plans: StressLegs) -> dict[str, list[dict[str, object]]]:
+    """Build one flake-stress leg per OS that has modules to repeat."""
+    legs = (("ubuntu", plans.linux), ("windows", plans.windows))
+    return {
+        "include": [
+            {
+                "name": f"{system}-3.14",
+                "os": f"{system}-latest",
+                "python": "3.14",
+                "modules": list(plan.modules),
+                "count": plan.count,
+            }
+            for system, plan in legs
+            if plan.modules
+        ]
+    }
 
 
 def _git_diff(repo: Path, base: str, head: str) -> bytes:
@@ -627,14 +620,14 @@ def _diff_base(repo: Path, base: str, head: str, event_name: str) -> str:
 def _write_outputs(
     destination: Path,
     categories: set[str],
-    stress: StressPlan,
+    stress_matrix: dict[str, list[dict[str, object]]],
     base: str,
     windows_shard_count: int,
     linux_shard_count: int,
     linux_scheduler: str,
     main_push: bool,
 ) -> None:
-    jobs = required_jobs(categories, stress=bool(stress.modules), main_push=main_push)
+    jobs = required_jobs(categories, stress=bool(stress_matrix["include"]), main_push=main_push)
     with destination.open("a", encoding="utf-8") as stream:
         for category in CATEGORIES:
             print(f"{category}={'true' if category in categories else 'false'}", file=stream)
@@ -651,8 +644,7 @@ def _write_outputs(
         )
         print(f"required_jobs={','.join(job for job in ALL_JOBS if job in jobs)}", file=stream)
         print(f"diff_base={base}", file=stream)
-        print(f"stress_modules={json.dumps(stress.modules)}", file=stream)
-        print(f"stress_count={stress.count}", file=stream)
+        print(f"stress_matrix={json.dumps(stress_matrix, separators=(',', ':'))}", file=stream)
 
 
 def _validate_dispatch_options(args: argparse.Namespace) -> None:
@@ -714,29 +706,26 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def _stress_plan(
+def _stress_plans(
     repo: Path, entries: list[tuple[str, tuple[str, ...]]], event_name: str, head_ref: str
-) -> StressPlan:
-    """Plan flake-stress for ordinary pull requests and announce capped modules."""
+) -> StressLegs:
+    """Plan flake-stress per OS for ordinary pull requests and announce capped modules."""
+    empty = StressLegs(StressPlan((), 0, ()), StressPlan((), 0, ()))
     if not stress_enabled(event_name, head_ref):
-        return StressPlan((), 0, ())
+        return empty
     modules = changed_test_modules(entries, repo)
     if not modules:
-        return StressPlan((), 0, ())
-    plan = plan_stress(modules, module_costs(modules, repo))
-    if plan.unstressed:
-        print(
-            "::notice title=flake-stress cap::not repeating "
-            f"{len(plan.unstressed)} changed test module(s): {', '.join(plan.unstressed)}"
-        )
-    return plan
-
-
-def _shared_goal_modules(repo: Path, paths: Iterable[str]) -> frozenset[str]:
-    """Return the Goal test modules outside tests import, computed only for Goal test diffs."""
-    if any(path.startswith(GOAL_TESTS_PREFIX) for path in paths):
-        return shared_goal_modules(repo)
-    return frozenset()
+        return empty
+    plans = plan_stress_legs(
+        modules, module_costs(modules, repo), os_specific_modules(tuple(modules), repo)
+    )
+    for label, plan in (("ubuntu", plans.linux), ("windows", plans.windows)):
+        if plan.unstressed:
+            print(
+                f"::notice title=flake-stress cap ({label})::not repeating "
+                f"{len(plan.unstressed)} changed test module(s): {', '.join(plan.unstressed)}"
+            )
+    return plans
 
 
 def main() -> int:
@@ -746,7 +735,7 @@ def main() -> int:
         base = _diff_base(args.repo, args.base, args.head, args.event_name)
         entries = _diff_entries(_git_diff(args.repo, base, args.head))
         paths = [path for _status, entry_paths in entries for path in entry_paths]
-        stress = _stress_plan(args.repo, entries, args.event_name, args.head_ref)
+        stress = _stress_plans(args.repo, entries, args.event_name, args.head_ref)
         main_push = is_main_push(args.event_name, args.ref)
         if args.windows_shard_benchmark or args.linux_shard_benchmark:
             categories = {"python_source"}
@@ -756,12 +745,11 @@ def main() -> int:
                 force_all=args.force_all,
                 riscv_measurement=args.riscv_measurement,
                 contract_neutral=_contract_neutral_paths(args.repo, base, args.head, entries),
-                shared_goal_modules=_shared_goal_modules(args.repo, paths),
             )
         _write_outputs(
             args.github_output,
             categories,
-            stress,
+            build_stress_matrix(stress),
             base,
             args.windows_shard_count,
             args.linux_shard_count,
@@ -774,7 +762,12 @@ def main() -> int:
     print(f"CI categories: {','.join(sorted(categories))}")
     if main_push:
         print(f"main push: running only {','.join(MAIN_PUSH_JOBS)}")
-    print(f"flake-stress: {stress.count}x {' '.join(stress.modules) or '(none)'}")
+    stress_summary = "; ".join(
+        f"{label} {plan.count}x {' '.join(plan.modules)}"
+        for label, plan in (("ubuntu", stress.linux), ("windows", stress.windows))
+        if plan.modules
+    )
+    print(f"flake-stress: {stress_summary or '(none)'}")
     return 0
 
 

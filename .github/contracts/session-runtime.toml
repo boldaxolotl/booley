@@ -1,3 +1,8 @@
+# Sandbox Image contract: what the standard and RISC-V images must keep doing.
+# Size work may change packaging, layers, debug symbols, and implementation
+# details freely; removing a required behavior needs its own reviewed change to
+# this file. `.github/scripts/image_contract.py` runs it against built images.
+
 schema = 1
 
 [common]
@@ -16,6 +21,7 @@ required_commands = [
   "npm",
   "claude",
   "codex",
+  "t3",
   "booley",
   "booley-mcp",
   "bwave",
@@ -26,43 +32,26 @@ required_commands = [
   "vvp",
   "verilator",
   "verilator_bin",
-  "verilator_bin_dbg",
   "verilator_coverage",
-  "verilator_coverage_bin_dbg",
+  "verilator_coverage_bin",
   "yosys",
   "yosys-abc",
   "openroad",
   "sv2v",
-  "verible-patch-tool",
-  "verible-verilog-diff",
   "verible-verilog-format",
-  "verible-verilog-kythe-extractor",
-  "verible-verilog-kythe-kzip-writer",
   "verible-verilog-lint",
-  "verible-verilog-ls",
-  "verible-verilog-obfuscate",
-  "verible-verilog-preprocessor",
-  "verible-verilog-project",
-  "verible-verilog-syntax",
+  "chrome-headless-shell",
 ]
 required_paths = [
   "/etc/claude-code/managed-settings.json",
   "/etc/codex/requirements.toml",
-  "/opt/or-tools/lib/libortools.so.9",
-  "/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.gz",
+  "/etc/t3code/policy.json",
+  "/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.xz",
   "/usr/local/share/doc/openroad/source-manifest.json",
   "/usr/local/include/iverilog/vpi_user.h",
   "/usr/include/zlib.h",
   "/usr/include/lz4.h",
   "/usr/local/share/verilator/BOOLEY-SOURCE.txt",
-  "/usr/local/libexec/booley/veriloghdl-1.29.0.vsix",
-  "/usr/local/libexec/booley/live-server-0.4.20.vsix",
-  "/usr/local/share/booley/licenses/veriloghdl/LICENSE.txt",
-  "/usr/local/share/booley/licenses/veriloghdl/THIRD_PARTY_NOTICES.md",
-  "/usr/local/share/booley/licenses/veriloghdl/SOURCE.txt",
-  "/usr/local/share/booley/licenses/live-server/LICENSE.txt",
-  "/usr/local/share/booley/licenses/live-server/extension.js.LICENSE.txt",
-  "/usr/local/share/booley/licenses/live-server/SOURCE.txt",
   "/usr/local/lib/ivl/blif-s.conf",
   "/usr/local/lib/ivl/blif.conf",
   "/usr/local/lib/ivl/blif.tgt",
@@ -100,36 +89,55 @@ required_paths = [
   "/usr/local/share/verilator/include/verilated.h",
   "/usr/local/share/verilator/include/vltstd/vpi_user.h",
   "/usr/local/libexec/booley/base_package_inventory.py",
-  "/usr/local/libexec/booley/session_activity_hook.py",
+  "/usr/local/libexec/booley/t3code-denied-tools.txt",
+  "/usr/local/libexec/booley/t3code_codex_launcher.py",
+  "/usr/local/libexec/booley/t3code_tool_deny_hook.py",
   "/usr/local/share/booley/base-package-inventory.json",
+  "/opt/chrome-headless-shell/VERSION",
+  "/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg",
+  "/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-gnu/libfff_c.so",
+  "/opt/t3code/node_modules/@transcribe-cpp",
+  "/opt/t3code/node_modules/@cursor",
+  "/opt/t3code/preview-browser-version",
 ]
 absent_paths = [
   "/OpenROAD",
   "/home/agent/.cargo/bin/rustc",
   "/opt/agent-clis/node_modules/@anthropic-ai/claude-code-linux-x64-musl",
-  "/opt/or-tools/bin",
-  "/opt/or-tools/include",
-  "/usr/local/cargo",
-  "/usr/local/rustup",
-  "/usr/local/lib/python3.14/dist-packages/claude_agent_sdk/_bundled/claude",
-]
-stripped_elf = [
-  "/usr/local/bin/iverilog",
-  "/usr/local/bin/sv2v",
+  "/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-resources/voice/bin/codex-voice-host",
+  "/opt/or-tools",
+  "/opt/t3code/node_modules/@ff-labs/fff-bin-linux-x64-musl",
+  "/root/.npm",
   "/usr/local/bin/verible-patch-tool",
   "/usr/local/bin/verible-verilog-diff",
-  "/usr/local/bin/verible-verilog-format",
   "/usr/local/bin/verible-verilog-kythe-extractor",
   "/usr/local/bin/verible-verilog-kythe-kzip-writer",
-  "/usr/local/bin/verible-verilog-lint",
   "/usr/local/bin/verible-verilog-ls",
   "/usr/local/bin/verible-verilog-obfuscate",
   "/usr/local/bin/verible-verilog-preprocessor",
   "/usr/local/bin/verible-verilog-project",
   "/usr/local/bin/verible-verilog-syntax",
-  "/usr/local/bin/verilator_bin",
   "/usr/local/bin/verilator_bin_dbg",
   "/usr/local/bin/verilator_coverage_bin_dbg",
+  "/usr/local/cargo",
+  "/usr/local/include/node",
+  "/usr/local/lib/python3.14/dist-packages/claude_agent_sdk/_bundled/claude",
+  "/usr/local/libexec/booley/live-server-0.4.20.vsix",
+  "/usr/local/libexec/booley/session_activity_hook.py",
+  "/usr/local/libexec/booley/veriloghdl-1.29.1.vsix",
+  "/usr/local/rustup",
+  "/usr/local/share/booley/licenses",
+  "/usr/local/share/doc/openroad/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.gz",
+  "/usr/local/share/verilator/bin/verilator_bin_dbg",
+  "/usr/local/share/verilator/bin/verilator_coverage_bin_dbg",
+]
+stripped_elf = [
+  "/usr/local/bin/iverilog",
+  "/usr/local/bin/sv2v",
+  "/usr/local/bin/verible-verilog-format",
+  "/usr/local/bin/verible-verilog-lint",
+  "/usr/local/bin/verilator_bin",
+  "/usr/local/bin/verilator_coverage_bin",
   "/usr/local/bin/vvp",
   "/usr/local/lib/ivl/blif.tgt",
   "/usr/local/lib/ivl/ivl",
@@ -151,6 +159,7 @@ stripped_elf = [
   "/usr/local/lib/ivl/vvp.tgt",
   "/usr/local/bin/yosys",
   "/usr/local/bin/yosys-abc",
+  "/opt/chrome-headless-shell/chrome-headless-shell",
 ]
 hard_link_groups = [
   [
@@ -222,6 +231,10 @@ command = '''
 iverilog -V >/dev/null 2>&1
 test "$(verilator --version | awk '{print $2}')" = "5.054"
 grep -Fx 'Verilator source revision: bbb60a403932a9f695cb6ff001ceb73de6ad9234' /usr/local/share/verilator/BOOLEY-SOURCE.txt
+test "$(verilator_coverage --version | awk '{print $2}')" = "$(verilator --version | awk '{print $2}')"
+verible_bins="$(find /usr/local/bin -maxdepth 1 -name 'verible*' -printf '%f\n' | LC_ALL=C sort)"
+test "$verible_bins" = "$(printf 'verible-verilog-format\nverible-verilog-lint')"
+verible-verilog-format --version >/dev/null
 yosys -V >/dev/null
 openroad -version >/dev/null
 sv2v --version >/dev/null
@@ -234,6 +247,8 @@ test -e "$(cocotb-config --lib-name-path vpi icarus)"
 name = "agent client offline diagnostics"
 timeout_seconds = 120
 command = '''
+node --version >/dev/null
+npm --version >/dev/null
 claude --version
 claude --help >/dev/null
 claude doctor >/dev/null
@@ -246,6 +261,106 @@ python3 -c 'import json; report = json.load(open("/tmp/codex-doctor.json")); ass
 rm -f /tmp/codex-doctor.json
 '''
 
+[[common.probe]]
+name = "T3 Code and Codex retained helpers"
+command = '''
+t3 --version >/dev/null
+t3 policy check /etc/t3code/policy.json >/dev/null
+test -x /usr/local/libexec/booley/t3code_codex_launcher.py
+/opt/agent-clis/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/codex-path/rg --version >/dev/null
+test -n "$(find /opt/t3code/node_modules/@transcribe-cpp -type f -print -quit)"
+test -n "$(find /opt/t3code/node_modules/@cursor -type f -print -quit)"
+test -n "$(find /opt/t3code/client/assets -maxdepth 1 -type f -name '*.wasm' -print -quit)"
+test -n "$(find /opt/t3code/client/assets -maxdepth 1 -type f \( -name '*.otf' -o -name '*.ttf' -o -name '*.woff2' \) -print -quit)"
+'''
+
+[[common.probe]]
+name = "OpenROAD Corresponding Source archive and unstripped binary"
+timeout_seconds = 60
+command = '''
+doc=/usr/local/share/doc/openroad
+archive="$doc/OpenROAD-c4d317e4fa2398b9880920a1411c20258a2175a9.tar.xz"
+test "$(tar -xJOf "$archive" ./src/rsz/src/Resizer.tcl | sha256sum | awk '{print $1}')" = "8f72ff3a40bf361df9eee1d4a6ecf163285ebabca3d49c0f8eb958810f65a590"
+listing="$(tar -tJf "$archive")"
+for required in ./test/regression.bzl ./test/BUILD ./LICENSE ./src/sta/LICENSE; do
+  printf '%s\n' "$listing" | grep -Fx "$required" >/dev/null
+done
+grep -Fx "Corresponding Source: $archive" "$doc/BOOLEY-SOURCE.txt" >/dev/null
+python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); assert m["revision"] == "c4d317e4fa2398b9880920a1411c20258a2175a9" and len(m["submodules"]) == 5' "$doc/source-manifest.json"
+test -f "$doc/LICENSE"
+test -f "$doc/OpenSTA-LICENSE"
+file -b /usr/bin/openroad | grep -F "not stripped" >/dev/null
+'''
+
+[[common.probe]]
+name = "runtime dynamic loader and pruned packages"
+timeout_seconds = 30
+command = '''
+for binary in \
+  /usr/bin/openroad \
+  /usr/local/bin/yosys \
+  /usr/local/bin/iverilog \
+  /usr/local/bin/vvp \
+  /usr/local/bin/verilator_bin \
+  /opt/chrome-headless-shell/chrome-headless-shell
+do
+  test -x "$binary"
+  out="$(ldd "$binary" 2>&1)"
+  if printf '%s\n' "$out" | grep -Fq 'not found'; then
+    printf '%s\n' "$out" >&2
+    exit 1
+  fi
+done
+python3 -I - /usr/local/share/booley/base-package-inventory.json <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    data = json.load(stream)
+installed = {entry["name"] for entry in data["packages"]}
+forbidden = {
+    "libgl1",
+    "libopengl0",
+    "libqt5charts5",
+    "libqt5core5t64",
+    "libqt5gui5t64",
+    "libqt5widgets5t64",
+    "qt5-image-formats-plugins",
+    "libyaml-cpp0.8",
+}
+required = {
+    "libdbus-1-3",
+    "libfontconfig1",
+    "libgbm1",
+    "libice6",
+    "libpixman-1-0",
+    "libsm6",
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcb1",
+    "libxcb-cursor0",
+    "libxcb-icccm4",
+    "libxcb-image0",
+    "libxcb-keysyms1",
+    "libxcb-randr0",
+    "libxcb-render0",
+    "libxcb-render-util0",
+    "libxcb-shape0",
+    "libxcb-shm0",
+    "libxcb-sync1",
+    "libxcb-util1",
+    "libxcb-xfixes0",
+    "libxcb-xkb1",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+}
+unexpected = sorted(installed & forbidden)
+missing = sorted(required - installed)
+assert not unexpected, f"unused runtime packages still installed: {unexpected}"
+assert not missing, f"required runtime packages missing: {missing}"
+PY
+'''
+
 [standard]
 
 [riscv]
@@ -254,15 +369,41 @@ required_commands = [
   "pdftotext",
   "srec_cat",
   "spike",
-  "spike-log-parser",
-  "termios-xspike",
-  "xspike",
+  "spike-dasm",
   "riscv-none-elf-gcc",
   "riscv-none-elf-g++",
+  "riscv-none-elf-gdb",
+  "riscv-none-elf-gdb-py3",
   "riscv32-unknown-elf-gcc",
   "riscv32-unknown-elf-g++",
   "riscv64-unknown-elf-gcc",
   "riscv64-unknown-elf-g++",
+]
+absent_paths = [
+  "/opt/riscv/bin/riscv-none-elf-gfortran",
+  "/opt/riscv/bin/riscv32-unknown-elf-gfortran",
+  "/opt/riscv/bin/riscv64-unknown-elf-gfortran",
+  "/opt/riscv/bin/riscv-none-elf-lto-dump",
+  "/opt/riscv/bin/riscv32-unknown-elf-lto-dump",
+  "/opt/riscv/bin/riscv64-unknown-elf-lto-dump",
+  "/opt/riscv/bin/spike-log-parser",
+  "/opt/riscv/bin/termios-xspike",
+  "/opt/riscv/bin/xspike",
+  "/opt/riscv/lib/libcustomext.so",
+  "/opt/riscv/lib/libdisasm.a",
+  "/opt/riscv/lib/libfesvr.a",
+  "/opt/riscv/lib/libriscv.so",
+  "/opt/riscv/lib/libsoftfloat.so",
+]
+hard_link_groups = [
+  [
+    "/opt/riscv/riscv-none-elf/lib/rv32imc/ilp32/libc_nano.a",
+    "/opt/riscv/riscv-none-elf/lib/rv32imc/ilp32/libg_nano.a",
+  ],
+  [
+    "/opt/riscv/riscv-none-elf/lib/rv64imafdc_zicsr_zaamo_zalrsc/lp64d/libc_nano.a",
+    "/opt/riscv/riscv-none-elf/lib/rv64imafdc_zicsr_zaamo_zalrsc/lp64d/libg_nano.a",
+  ],
 ]
 required_paths = [
   "/opt/riscv-docs/INDEX.md",
@@ -272,18 +413,13 @@ required_paths = [
   "/opt/riscv-docs/riscv-isa-privileged.html",
   "/opt/riscv-docs/riscv-isa-unprivileged.pdf",
   "/opt/riscv-docs/riscv-isa-privileged.pdf",
-  "/opt/riscv/lib/libcustomext.so",
-  "/opt/riscv/lib/libfesvr.a",
-  "/opt/riscv/lib/libriscv.so",
+  "/opt/riscv/bin/spike",
+  "/opt/riscv/bin/spike-dasm",
 ]
 
 stripped_elf = [
   "/opt/riscv/bin/spike",
-  "/opt/riscv/bin/spike-log-parser",
-  "/opt/riscv/bin/termios-xspike",
-  "/opt/riscv/bin/xspike",
-  "/opt/riscv/lib/libcustomext.so",
-  "/opt/riscv/lib/libriscv.so",
+  "/opt/riscv/bin/spike-dasm",
 ]
 
 [[riscv.probe]]
@@ -295,12 +431,54 @@ for duplicate do
   original="${duplicate%/libg.a}/libc.a"
   test "$original" -ef "$duplicate"
 done
+set -- $(find /opt/riscv/riscv-none-elf/lib -type f -name libg_nano.a)
+test "$#" -eq 32
+linked_nano=0
+for duplicate do
+  original="${duplicate%/libg_nano.a}/libc_nano.a"
+  test -f "$original"
+  if cmp -s "$original" "$duplicate"; then
+    test "$original" -ef "$duplicate"
+    linked_nano=$((linked_nano + 1))
+  fi
+done
+test "$linked_nano" -gt 0
 for helper in ar as ld ld.bfd nm objcopy objdump ranlib readelf strip; do
   test "/opt/riscv/bin/riscv-none-elf-$helper" -ef "/opt/riscv/riscv-none-elf/bin/$helper"
 done
 test /opt/riscv/bin/riscv-none-elf-c++ -ef /opt/riscv/bin/riscv-none-elf-g++
 test /opt/riscv/bin/riscv-none-elf-gcc -ef /opt/riscv/bin/riscv-none-elf-gcc-15.2.0
 test /opt/riscv/bin/riscv-none-elf-ld -ef /opt/riscv/bin/riscv-none-elf-ld.bfd
+'''
+
+[[riscv.probe]]
+name = "xPack unused components pruned and bin symlinks resolve"
+command = '''
+for tool in gfortran lto-dump; do
+  for prefix in riscv-none-elf riscv32-unknown-elf riscv64-unknown-elf; do
+    path="/opt/riscv/bin/${prefix}-${tool}"
+    test ! -e "$path"
+    test ! -L "$path"
+  done
+done
+found="$(find /opt/riscv \( -name f951 -o -name 'libgfortran.*' -o -name libcaf_single.a -o -name finclude -o -name ISO_Fortran_binding.h \) -print)"
+test -z "$found"
+found="$(find /opt/riscv/lib/gcc \( -path '*/plugin/include' -o -path '*/plugin/gtype.state' \) -print)"
+test -z "$found"
+found="$(find /opt/riscv/libexec/gcc -path '*/plugin/gengtype' -print)"
+test -z "$found"
+set -- /opt/riscv/lib/python3.*
+test "$#" -eq 1
+test -d "$1"
+for subdir in test idlelib tkinter ensurepip; do
+  test ! -e "$1/${subdir}"
+  test ! -L "$1/${subdir}"
+done
+for entry in /opt/riscv/bin/*; do
+  if test -L "$entry"; then
+    test -e "$entry"
+  fi
+done
 '''
 
 # ADR 0070: the tooling stage is built on bare Ubuntu, not on this candidate's
@@ -367,6 +545,22 @@ for triple in riscv32-unknown-elf riscv64-unknown-elf; do
   "$triple-g++" -march="$architecture" -mabi="$abi" -specs=nosys.specs \
     "$work/main.cc" -o "$work/cpp-$triple.elf"
 done
+for triple in riscv-none-elf riscv32-unknown-elf riscv64-unknown-elf; do
+  architecture=rv32imc
+  abi=ilp32
+  if test "$triple" = riscv64-unknown-elf; then
+    architecture=rv64gc
+    abi=lp64d
+  fi
+  "$triple-gcc" -march="$architecture" -mabi="$abi" --specs=nano.specs --specs=nosys.specs -flto \
+    "$work/main.c" -o "$work/c-nano-lto-$triple.elf"
+  "$triple-g++" -march="$architecture" -mabi="$abi" --specs=nano.specs --specs=nosys.specs -flto \
+    "$work/main.cc" -o "$work/cpp-nano-lto-$triple.elf"
+done
+riscv-none-elf-gcc -march=rv32imc -mabi=ilp32 -g --specs=nano.specs --specs=nosys.specs \
+  "$work/main.c" -o "$work/dbg.elf"
+riscv-none-elf-gdb --batch "$work/dbg.elf" -ex 'info functions main'
+riscv-none-elf-gdb-py3 --batch "$work/dbg.elf" -ex 'python import gdb; assert len(gdb.objfiles()) == 1'
 '''
 
 [[riscv.probe]]
@@ -402,4 +596,37 @@ riscv-none-elf-gcc -nostdlib -nostartfiles -march=rv32imac -mabi=ilp32 \
 SPIKE_EXTLIB_MARKER="$work/extlib-loaded" timeout 10 spike \
   --extlib="$work/extlib.so" --isa=rv32imac "$work/pass.elf"
 test "$(cat "$work/extlib-loaded")" = loaded
+'''
+
+[[riscv.probe]]
+name = "Spike payload pruned and binaries verified"
+command = '''
+for removed in \
+  /opt/riscv/bin/xspike \
+  /opt/riscv/bin/termios-xspike \
+  /opt/riscv/bin/spike-log-parser \
+  /opt/riscv/lib/libriscv.so \
+  /opt/riscv/lib/libcustomext.so \
+  /opt/riscv/lib/libdisasm.a \
+  /opt/riscv/lib/libfesvr.a \
+  /opt/riscv/lib/libsoftfloat.so; do
+  test ! -e "$removed"
+  test ! -L "$removed"
+done
+for binary in /opt/riscv/bin/spike /opt/riscv/bin/spike-dasm; do
+  test -x "$binary"
+  info="$(file -b "$binary")"
+  case "$info" in
+    *'not stripped'*) echo "unstripped: $binary ($info)" >&2; exit 1 ;;
+    *stripped*) ;;
+    *) echo "unexpected file output: $binary ($info)" >&2; exit 1 ;;
+  esac
+  ldd_out="$(ldd "$binary" 2>&1)" || { echo "$ldd_out" >&2; exit 1; }
+  case "$ldd_out" in
+    *'not found'*) echo "$ldd_out" >&2; exit 1 ;;
+  esac
+done
+spike --help >/dev/null 2>&1
+dasm_out="$(printf 'DASM(00000013)\n' | spike-dasm)"
+test "$dasm_out" = nop
 '''

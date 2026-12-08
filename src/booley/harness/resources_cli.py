@@ -7,14 +7,14 @@ import json
 import sys
 from pathlib import Path
 
+from booley.core.booley_dir import BooleyPaths
 from booley.runtime import resource_history
-from booley.runtime.booley_dir import resolve_common_booley_dir
 
 
 def add_subparser(sub: argparse._SubParsersAction) -> None:
     parser = sub.add_parser(
         "resources",
-        help="Show measured peak memory and run time per Target and Job phase",
+        help="Show measured peak memory and run time per Target and Job phase, and per Specialist",
     )
     parser.add_argument("--json", action="store_true", help="Machine-readable statistics")
 
@@ -22,7 +22,7 @@ def add_subparser(sub: argparse._SubParsersAction) -> None:
 def run(args: argparse.Namespace, project_root: Path) -> int:
     """Print the history statistics of the selected Project."""
     try:
-        records = resource_history.load_records(resolve_common_booley_dir(project_root))
+        records = resource_history.load_records(BooleyPaths.from_ambient(project_root).common_dir)
     except (OSError, ValueError) as exc:
         print(f"ERROR: cannot read the Job resource history: {exc}", file=sys.stderr)
         return 2

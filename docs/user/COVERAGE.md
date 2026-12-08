@@ -2,9 +2,8 @@
 
 Coverage tells you how much of your RTL the tests actually exercise: which
 lines, branches, expressions, toggles, and cover properties were hit, and
-which never were. Use it to judge whether a testbench is thorough, to find
-logic no test reaches, or, in Goal Mode, to require a minimum coverage before a
-change counts as done. It is part of the [Simulation Flow](FLOW-SIM.md) and
+which never were. Use it to judge whether a testbench is thorough or to find
+logic no test reaches. It is part of the [Simulation Flow](FLOW-SIM.md) and
 works only on Verilator Targets; an Icarus Target cannot collect coverage.
 Coverage does not replace pass/fail checks: a fully covered design can still
 be wrong.
@@ -23,9 +22,8 @@ test either hits or misses. Each metric counts a different kind of point:
 | `cover_property` | one SystemVerilog `cover property` | the property matches |
 
 One hit by one test is enough. Verilator also records FSM and covergroup
-data; Booley keeps it in the Campaign but gives it no percentage, so no
-threshold applies to it. The metric names in the table are the ones
-[Coverage Goals](#coverage-goals) use.
+data; Booley keeps it in the Coverage Record but gives it no percentage, so no
+threshold applies to it.
 
 ## Collecting coverage
 
@@ -38,29 +36,43 @@ threshold applies to it. The metric names in the table are the ones
    ([selecting Test Runs](FLOW-SIM.md#test-runs-test-variants-and-seeds)).
 3. Read the result (next section).
 4. To find out what is missing and why, ask the agent to run the
-   [Coverage Analyst](#analyzing-a-campaign) on the run.
+   [Coverage Analyst](#analyzing-a-coverage-record) on the run.
 
-If any selected Target uses Icarus, the whole run is refused before anything
-builds. Coverage runs only in the default `--mode simulate`. `--trace` can be
-combined with `--coverage`.
+If any selected Target does not use Verilator, the whole run is refused
+before anything builds. A coverage run first builds an instrumented simulator,
+then runs any Pre-Sim Commands and starts the simulator for its Test Runs.
+Coverage runs only in the default `--mode simulate`. `--trace` can be combined
+with `--coverage`.
 
 Generated or custom C++ mains, HDL testbenches, and cocotb all work.
 
+<details markdown>
+<summary>With a cocotb testbench</summary>
+
+A coverage run gives each Test Run of a
+[Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches) its own
+simulator process, instead of one process per batch of Test Runs that share a
+seed and Test Variant. Its
+[Pre-Sim Commands](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands)
+therefore run once per Test Run, each with one Test in `BOOLEY_TEST_NAMES`.
+
+</details>
+
 ## Reading results
 
-Each Target gets its own **Coverage Campaign**: the coverage record of one
+Each Target gets its own **Coverage Record**: the coverage evidence of one
 Target in one run. The easiest way to read it is to ask the agent, for example
 "What coverage did sim_soc reach?". The agent gets every metric's percentage,
-any threshold and whether it was met, and the Campaign's location.
+any threshold and whether it was met, and the Coverage Record's location.
 
-A run you start yourself prints a block per Target:
+A run you start yourself prints a block per Target. Example (Verilator):
 
 ```text
-sim_soc: simulation PASS · coverage collection COMPLETE · evaluation PASS (Simulation Campaign …)
-  manifest: /work/.booley/flow-reports/sim/12/targets/sim_soc/campaign/manifest.json
+sim_soc: simulation PASS · coverage collection COMPLETE · evaluation PASS (Simulation Record …)
+  manifest: /work/.booley/flow-reports/sim/12/targets/sim_soc/simulation.json
   report: /work/.booley/flow-reports/sim/12/report.json
   coverage: line 92.3% · branch 81.0% (min 80%, met) · toggle 64.2%
-  coverage campaign: /work/.booley/flow-reports/sim/12/targets/sim_soc/coverage.json
+  Coverage Record: /work/.booley/flow-reports/sim/12/targets/sim_soc/coverage.json
 ```
 
 The first line has three verdicts:
@@ -71,8 +83,8 @@ The first line has three verdicts:
   `INCOMPATIBLE` followed by a diagnostic code in brackets. Anything but
   `COMPLETE` means the numbers can't be trusted.
 - **evaluation**: whether the thresholds were met. `NOT_REQUESTED` means
-  there were none to check, which is the normal case outside a
-  [Coverage Goal](#coverage-goals). `FAIL` names the first metric that
+  there were none to check, which is the normal case. `FAIL` names the first
+  metric that
   missed, for example `evaluation FAIL (branch: observed 1/2 points;
   displayed 50%; minimum 80%)`. `BLOCKED` gives a code, such as an invalid
   [waiver](#coverage-waivers).
@@ -89,7 +101,7 @@ The other lines:
   Percentages are cut off, not rounded, to one decimal (or to the
   decimals of the minimum, if it has more), so `100.0%` always means every
   point is covered and a `met` metric never prints below its minimum.
-- **`coverage campaign`** is the Target's Coverage Campaign file, described
+- **`Coverage Record`** is the Target's `coverage.json`, described
   below. It is printed whatever the collection status, and also for the
   Targets that finished before a run failed or was cancelled.
 
@@ -117,13 +129,15 @@ of its files.
 ```
 
 `percent` is rounded to two decimals here, so `77.19` is printed as `77.1%` on
-the terminal for a metric without a finer minimum. `threshold` and `met` are filled in when a Coverage Goal sets a
-threshold for that metric. A metric the design has no points for, such as
+the terminal for a metric without a finer minimum. `threshold` and `met` are
+filled in when a
+threshold is set for that metric. A metric the design has no points for, such as
 `cover_property` in a design without `cover property` statements, is left out.
 
-**`sim/<N>/targets/<target>/coverage.json`** is the Coverage Campaign. Pass
+**`sim/<N>/targets/<target>/coverage.json`** is the Coverage Record. Pass
 its path to [`booley coverage uncovered`](#finding-uncovered-points) to list
-the uncovered points, or to the [Coverage Analyst](#analyzing-a-campaign) to
+the uncovered points, or to the [Coverage Analyst](#analyzing-a-coverage-record)
+to
 find out what is uncovered and why.
 
 ### How the numbers are counted
@@ -132,7 +146,7 @@ find out what is uncovered and why.
   [point](#what-is-measured) is covered if any test hit it. Booley keeps which test hit what.
 - A metric's percentage is covered RTL points divided by all RTL points.
   Testbench (`tb`-tagged) and generated code are reported but not counted.
-  [Approved waivers](#coverage-waivers) remove their points from the count.
+  [Coverage waivers](#coverage-waivers) remove their points from the count.
 - Points are per instance: a module instantiated four times has four sets of
   points, and each instance must be exercised.
 - Only code instantiated under the testbench top has points. Booley warns
@@ -158,8 +172,8 @@ Target decides the exit code.
 ### Finding uncovered points
 
 `booley coverage uncovered` lists every point no test hit. It works in a host
-terminal and in the Sandbox, and only reads the file you give it. Pass the
-`coverage campaign:` path the run printed:
+terminal and in the Sandbox; without `--waiver-entries`, it only reads the file
+you give it. Pass the `Coverage Record:` path the run printed:
 
 ```bash
 # In the Sandbox
@@ -169,10 +183,12 @@ booley coverage uncovered .booley/flow-reports/sim/<N>/targets/<target>/coverage
 # Only one metric, or one source file, or both
 booley coverage uncovered <coverage.json> --metric branch
 booley coverage uncovered <coverage.json> --metric toggle --source rtl/fifo.sv
+# Ready-to-paste waiver entries with source-line digests
+booley coverage uncovered <coverage.json> --waiver-entries
 ```
 
 It prints one line per uncovered point, sorted by source file, line, and
-metric, then a count:
+metric, then a count. Example (Verilator):
 
 ```text
 rtl/fifo.sv:42  toggle  wr_ptr[2]:1->0  TOP.tb.dut.u_fifo
@@ -183,123 +199,125 @@ rtl/fifo.sv:57  branch  else  TOP.tb.dut.u_fifo
 The columns are the file and line, the metric, which point, and the instance.
 Bit 2 of `wr_ptr` on line 42 never fell from 1 to 0 in instance `u_fifo`. For a
 `branch` point the third column is the outcome (`if`, `else`, a `case` item);
-for an `expression` point, the term combination; for a `line` point, the block
-number. The third column can contain spaces, so read the columns by eye rather
-than splitting on them.
+for an `expression` point, the term combination; for a `line` point, the kind
+of block Verilator reports, such as `block`, `if`, `else` or `case`. The
+third column can contain spaces, so read the columns by eye rather than
+splitting on them.
 
 - Only points that count toward the percentage are listed. Testbench and
   generated code is skipped, and so are [waived](#coverage-waivers) points, which the
-  last line counts. `--metric` and `--source` match exactly, and a filter that
+  last line counts.
+- `--metric` takes `line`, `branch`, `expression`, `toggle`, or
+  `cover_property`. `--source` matches the path exactly, and a path that
   matches nothing prints `0 uncovered points`.
 - The exit code is `0` whether or not points are uncovered: this is a reader,
   not a gate. It is `2`, with a message naming the file, when the file is
-  missing, is not a coverage record, or its point store is damaged.
+  missing, is not a coverage record, or its point store is damaged. It is also
+  `2`, with a message listing the valid metrics, for any other `--metric`
+  value, such as `Branch` or `fsm`.
 - A run whose coverage collection failed (anything but `COMPLETE` in the
   result) prints a warning first: its list may be incomplete, and is not a
   coverage result.
+- `--waiver-entries` prints each uncovered point as a `[[waiver]]` TOML entry
+  with its `point_id`, `target`, and `source_lines_sha256` computed from the
+  Project's verified RTL source, plus placeholder `reason` and `justification`
+  fields ready to paste into a waiver file. Run it from inside the Project
+  checkout so it can read the RTL sources. When a source file has changed or is
+  missing since collection, the entry comments that `source_lines_sha256` is
+  unavailable.
 - The path must be the exact `sim/<N>/targets/<target>/coverage.json`, reached
-  without passing through symlinked folders other than `.booley`. For a
-  per-file count, pipe the list:
+  without passing through symlinked folders.
+- For a per-file count, pipe the list:
   `booley coverage uncovered <coverage.json> | awk -F: 'NF > 1 {print $1}' | sort | uniq -c | sort -rn`.
 
-Ask the agent, which runs the [Coverage Analyst](#analyzing-a-campaign), to
-explain why points are uncovered.
-
-## Coverage Goals
-
-Outside Goal Mode, a coverage run just collects and stores the Campaign; there
-are no thresholds to pass. In [Goal Mode](GOAL-MODE.md), a coverage Goal sets
-minimum percentages for one Target, for example "line coverage of sim_counter
-at least 90% and branch at least 80% over the whole suite":
-
-```json
-{"family": "COVERAGE", "target": "sim_counter", "tests": "all",
- "metrics": {"line": 90, "branch": 80}}
-```
-
-- Metrics are the five in [What is measured](#what-is-measured).
-  Name at least one; each threshold is a number above 0 and at most 100.
-  Every threshold must be met. Booley compares exact values, so a displayed
-  89.996% rounded to 90.00% does not meet 90.
-- `tests` is `"all"` or a list of
-  [Test Run selectors](GOAL-MODE.md#simulation-cycle-count-and-coverage-goals), such as
-  `["reset", "stress+soak@x5"]`. It does not choose which tests run; it says
-  which tests the measurement must come from. If the run's tests differ,
-  coverage is still collected but the Goal is not evaluated, so run exactly
-  the listed tests.
-- The thresholds alone decide the Goal. A failed test does not make it unmet,
-  as long as the run still wrote its coverage data. Add a simulation Goal for
-  the same tests when they must also pass.
-- If a metric in the Goal has no RTL points at all, evaluation is blocked.
-
-To see coverage without waivers, add `--no-waivers`. When the Target has a
-coverage Goal, this also needs `--diagnostic`, and the run then records no Goal
-evidence.
+Ask the Developer Agent, which runs the
+[Coverage Analyst](#analyzing-a-coverage-record), to explain why points are
+uncovered.
 
 ## Coverage waivers
 
 Some coverage points can never be hit (dead defaults, tied-off inputs) or are
 deliberately out of scope. A waiver removes one such point from the count.
-Each waiver is an **approval file** in your [waiver directory](#waiver-directory-coveragewaivers),
-naming the person who approved it, so the agent can't raise coverage by
-waiving what it failed to test.
+Waivers live as plain per-point TOML entries in your
+[waiver directory](#waiver-directory-coveragewaivers). Merging a waiver change
+is its approval: reviewers judge every added or edited waiver directly in the
+commit diff.
 
-Every coverage run applies the approved waivers, in Interactive Mode and in
-Goal Mode: waived points are reported as `waived` and left out of the
-percentages. If an approval file is invalid, or does not match the current RTL
-(for example the source changed), that Target's evaluation is blocked and the
-run exits `2`. Fix or remove the approval, or rerun with `--no-waivers`. If one
-approval for a Target is bad, none of that Target's approvals apply.
+Every coverage run applies current waivers: waived points are reported as
+`waived` and left out of the percentages.
 
-How a waiver gets approved depends on the mode.
+- **Stale entries only warn.** Each entry binds to one point and hashes its RTL
+  source lines (`source_lines_sha256`). An entry becomes stale when its point
+  belongs to another RTL file, is not scorable, names an unknown Target, or
+  when those source lines change. For an entry that sets `target`, it also
+  becomes stale when its point is absent from that Target's Coverage Record;
+  because a `point_id` encodes line numbers, inserting or deleting lines in an
+  RTL file stales Target-scoped waivers on lines below the edit. (An entry
+  without `target` is skipped silently when a Target's Coverage Record lacks
+  that `point_id`.) A stale entry is ignored with a warning in the report;
+  other valid entries still apply.
+- **File-level errors block evaluation.** A malformed TOML file, an unsupported
+  schema (including an unconverted `booley.coverage-waivers/v1` file), an
+  unknown or missing field, a duplicate point-and-Target entry, or a symlink in
+  the waiver directory blocks evaluation and exits `2`. Fix the file, or rerun
+  with `--no-waivers`.
 
-### In Goal Mode
+How to add a waiver:
 
-1. The Coverage Analyst proposes **Waiver Candidates**: points it believes are
-   unreachable or out of scope. A candidate counts for nothing on its own.
-2. The agent asks you to approve the candidates it needs. You see the point,
-   its source, the coverage change it would make, and the justification, and
-   you approve or reject each one with a reason. Nothing is approved by
-   default.
-3. Approving writes the approval file (and, for an unreachable point, a
-   written review argument as proof) into your waiver directory and records
-   the change in the Goal's Change Log. A rejection is remembered for that
-   point until its source changes.
-4. Ask the agent to rerun coverage. Approval does not meet a Goal; only a new
-   run with the waiver applied does.
+1. Find the point's `point_id` and `source_lines_sha256`. Run
+   `booley coverage uncovered <coverage.json> --waiver-entries` to print
+   ready-to-paste `[[waiver]]` entries, or ask the Developer Agent to run the
+   [Coverage Analyst](#analyzing-a-coverage-record), which reports screened
+   Waiver Candidates with each point's `point_id` and `source_lines_sha256`.
+2. Add the `[[waiver]]` entry to the mirrored `.toml` file in your
+   [waiver directory](#waiver-directory-coveragewaivers), filling in `reason`
+   and `justification`. Either you or the Developer Agent can write the entry.
+3. Rerun coverage to confirm the point is reported as `waived`.
+4. Review the waiver diff before merging.
 
-### In Interactive Mode
+In a
+[Measurement Report](METRIC-DRIVEN-DEVELOPMENT.md#read-the-measurement-report),
+**Changed files** lists any coverage waiver file modified since the Base commit
+and turns the report header amber with `coverage waivers changed` so reviewers
+see it; it never changes the exit code or metric verdicts.
 
-There is no approval step: the Coverage Analyst still suggests points that
-look unreachable or out of scope, but nothing records them, and a waiver
-exists only once an approval file does.
+### Converting `booley.coverage-waivers/v1` files
 
-1. Ask the agent which points could be waived, for example "Which uncovered
-   branches in fifo.sv are unreachable?". The Analyst names each point by its
-   `point_id` and gives its reason and evidence.
-2. Decide which ones to waive, and ask the agent to write approval files for
-   them, or write them yourself. The [format](#waiver-directory-coveragewaivers)
-   is under Configuration.
-3. Review every file before you keep it, especially `approved_by`,
-   `justification` and, for an `unreachable` point, the proof. Nothing else
-   checks that a person approved it.
-4. Rerun coverage to see the waivers applied.
+Coverage runs refuse files with `schema = "booley.coverage-waivers/v1"` and
+name the converter command. Run:
 
-## Analyzing a Campaign
+```bash
+booley coverage convert-waivers
+```
 
-The **Coverage Analyst** is a Specialist that explains one Coverage Campaign:
-what is uncovered, the likely reasons, which tests to add, and in Goal Mode
-which points look like Waiver Candidates. Ask the agent, for example "Why is
+The converter rewrites each `booley.coverage-waivers/v1` file in the waiver
+directory as `booley.coverage-waivers/v2` per-point entries. Entries whose RTL
+file matches the recorded digest are carried with fresh `source_lines_sha256`
+digests; entries whose RTL file changed or is missing are dropped and printed
+so you can re-author them if still needed. A file with no carried entries is
+deleted after its dropped entries are printed. Non-TOML files in the waiver
+directory are left untouched and listed so you can remove them if unused.
+
+## Analyzing a Coverage Record
+
+The **Coverage Analyst** is a Specialist that explains one Coverage Record:
+what is uncovered, the likely reasons, which tests to add, and which points
+look like Waiver Candidates. Ask the agent, for example "Why is
 branch coverage on sim_soc so low?". Its model only reads the evidence: it
-never runs simulation, changes Goals, or approves waivers. Pick its model like
+never runs simulation or writes waivers. Screened Waiver Candidates include
+each point's `point_id` and `source_lines_sha256` (when verified sources are
+available) as advice for writing a waiver entry. Pick its model like
 any Specialist's, under [`[models]`](CONFIG.md#model-selection-models).
 
 To run it yourself inside the Sandbox, pass the Target's
 [`coverage.json`](#reading-results):
 
 ```bash
-booley specialist coverage_analyst --campaign <path to coverage.json>
+booley specialist coverage_analyst --record <path to coverage.json>
 ```
+
+It prints its hypotheses, recommendations and limitations, then the path of
+the report it saved.
 
 ## Disk space
 
@@ -341,7 +359,7 @@ Booley reports unknown, duplicate, or missing hooks as errors.
 
 ### Waiver directory (`[coverage.waivers]`)
 
-Waivers cannot be approved until `booley.toml` names where approval files go:
+Configure where waiver files live in `booley.toml`:
 
 ```toml
 [coverage.waivers]
@@ -352,33 +370,31 @@ directory = "coverage-waivers"
 `anchor` is `project_data_repository` (the Booley Directory) or
 `rtl_repository` (the RTL repository). `directory` is a relative path below it.
 
-Approval files mirror RTL paths: waivers for `rtl/counter.sv` go in
-`coverage-waivers/rtl/counter.sv.toml`. A hand-written file looks like this:
+The directory may be absent until you add the first waiver: coverage then runs
+with no waivers, and its report notes that the directory does not exist. Only
+`.toml` files inside the directory are read as waiver files; non-TOML files are
+ignored.
+
+Waiver files mirror RTL paths: waivers for `rtl/counter.sv` go in
+`coverage-waivers/rtl/counter.sv.toml`. A file looks like this:
 
 ```toml
-schema = "booley.coverage-waivers/v1"
-source = "rtl/counter.sv"
-source_sha256 = "sha256:<SHA-256 of rtl/counter.sv>"
+schema = "booley.coverage-waivers/v2"
 
-[[approval]]
-id = "reserved-counter-branch"
+[[waiver]]
+point_id = "<point id from --waiver-entries or the Coverage Analyst>"
 target = "acme:demo:counter:1#sim_counter"
-point_id = "<point id from the Campaign>"
 reason = "excluded"
 justification = "Reserved behavior is intentionally excluded."
-approved_by = "verification-owner@example.test"
-approved_at = "2026-09-09T09:00:00Z"
-approval_ref = "review:CR-1042"
+source_lines_sha256 = "sha256:<digest from --waiver-entries or the Coverage Analyst>"
 ```
 
-- `reason` is `excluded` (out of scope) or `unreachable`. An `unreachable`
-  waiver also needs a `proof` table with `kind` (`formal` for a formal-tool
-  result, `review` for a written argument), `reference` (the proof file's path
-  relative to the waiver directory), and `sha256` of that file. `excluded`
-  takes no proof.
-- `.toml` files in the directory are approval files; proofs need another
-  extension, such as `.md`. Every other file in the directory must be named
-  by some approval's proof.
-- A file that still contains the Analyst's candidate fields is rejected
-  (`COV_WAIVER_CANDIDATE_FORBIDDEN`). Write a normal approval for the point
-  instead, using its `point_id`.
+- `point_id` identifies the exact Coverage Point in the mirrored RTL file.
+- `target` is optional. Omit it to apply the waiver to every Target that
+  compiles that RTL file, or set a Target identity to scope it to one Target.
+- `reason` is `excluded` (out of scope) or `unreachable`.
+- `justification` is a non-empty explanation of why the point need not be
+  covered.
+- `source_lines_sha256` is the SHA-256 digest of the point's source lines. Get
+  it from `booley coverage uncovered <coverage.json> --waiver-entries` or from
+  a Coverage Analyst report.

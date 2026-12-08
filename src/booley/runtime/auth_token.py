@@ -1,42 +1,21 @@
-"""Long-lived agent credentials: where they live, and which one an app uses.
+"""Agent credentials: where they live, and which one an app uses.
 
-Both supported agent apps have the same failure mode, for the same reason: the
-credential they ship with by default is a REFRESHING one, and a container is a
-second holder of it.
+Under ``subscription``, each Agent CLI signs in inside the Sandbox and keeps its
+own login in the Sandbox's state volume; Booley never reads, mounts, or copies a
+host login file into a ``subscription`` Sandbox (ADR 0100).
 
-* **Claude** (``~/.claude/.credentials.json``) holds an OAuth access token plus a
-  refresh token, and refreshing ROTATES them. Host and container hold copies of
-  the same refresh token, so whichever refreshes first silently revokes the
-  other's — a long-running container suddenly fails every call with "Not logged
-  in". There is no safe way to automate a shared refresh: a bidirectional sync is
-  a race with no recovery.
-* **Codex** (``~/.codex/auth.json``) holds a static API key *only* when signed in
-  with one. A ChatGPT-subscription login stores refreshing OAuth tokens in the
-  same file, and Codex rewrites the file when they refresh.
-
-The rotation-free credential is therefore different per app, and this module owns
-the mapping:
-
-* Claude: a one-year token from ``claude setup-token`` (``CLAUDE_CODE_OAUTH_TOKEN``).
-  It never refreshes, so nothing can rotate out from under a long run.
-* Codex: an API key (``OPENAI_API_KEY``). Codex has no ``setup-token`` equivalent,
-  so the API key is its only credential that cannot be revoked by a refresh
-  elsewhere. It bills per token rather than against a subscription — that is a
-  real trade-off, not a free win, and callers should say so.
-
-Storage is OUTSIDE every repository and every bind mount
-(``~/.config/booley/``, mode 0600) rather than baked into the generated
-``.devcontainer/devcontainer.json``. A long-lived credential inside the Project Root is one ``git add -f`` away from being published, and the
-``.git/info/exclude`` that hides the spec does not travel with a clone. Booley
-reads the file and injects the value itself; the on-disk spec keeps the
-``${localEnv:...}`` indirection and stays secret-free.
+Under ``api_key``, credentials come from the shell environment or, for Codex,
+from Booley's private host credential store (``~/.config/booley/openai-api-key``,
+mode 0600). Storage lives outside every repository and every bind mount rather
+than baked into the Sandbox spec, which keeps the ``${localEnv:...}``
+indirection and stays secret-free.
 
 Resolution order everywhere: **environment variable first, stored file second.**
 An explicitly exported value always wins, so a shell can override the stored one
 without deleting it.
 
 The invariant every caller must preserve: an empty or unset credential must never
-shadow the mounted subscription credentials. Hence :func:`resolve_token` returns
+shadow an in-Sandbox subscription login. Hence :func:`resolve_token` returns
 ``None`` — never an empty string — when there is nothing usable.
 """
 
@@ -50,6 +29,7 @@ from pathlib import Path
 
 from booley.config.gateway import (
     GATEWAY_AUTH,
+    VISITOR_AUTH,
     GatewayConfigError,
     gateway_settings_from_env,
 )
@@ -62,14 +42,11 @@ APP_CODEX = "codex"
 
 @dataclass(frozen=True)
 class AppCredential:
-    """The rotation-free credential for one agent app."""
+    """Credential metadata for one agent app."""
 
     app: str
     env_var: str
-    filename: str
-    # The command that mints the credential, or None when the app has no
-    # equivalent of `claude setup-token` and the value must be supplied by hand.
-    mint_cmd: tuple[str, ...] | None
+    filename: str | None
     label: str
     # Prefix of a well-formed value; used only to warn on an obvious paste error,
     # never to hard-reject (a future prefix change must not lock anyone out).
@@ -80,19 +57,14 @@ CREDENTIALS: dict[str, AppCredential] = {
     APP_CLAUDE: AppCredential(
         app=APP_CLAUDE,
         env_var="CLAUDE_CODE_OAUTH_TOKEN",
-        filename="claude-oauth-token",
-        mint_cmd=("claude", "setup-token"),
-        label="one-year OAuth token",
+        filename=None,
+        label="OAuth token",
         prefix="sk-ant-",
     ),
     APP_CODEX: AppCredential(
         app=APP_CODEX,
         env_var="OPENAI_API_KEY",
         filename="openai-api-key",
-        # Codex has no `setup-token`: `codex login` writes a REFRESHING credential
-        # into ~/.codex/auth.json, which is exactly what we are trying to avoid
-        # depending on for a long run. The API key must be pasted in.
-        mint_cmd=None,
         label="API key",
         prefix="sk-",
     ),
@@ -103,34 +75,25 @@ CREDENTIALS: dict[str, AppCredential] = {
 ENV_VAR = CREDENTIALS[APP_CLAUDE].env_var
 
 # The env var that carries a plain API key for each app. For Codex this is the
-# same variable as its rotation-free credential (an API key IS Codex's
-# rotation-free credential); for Claude it is a distinct auth source that
-# outranks everything else.
+# same variable as its stored credential; for Claude it is a distinct auth
+# source that outranks everything else.
 API_KEY_ENV = {APP_CLAUDE: "ANTHROPIC_API_KEY", APP_CODEX: "OPENAI_API_KEY"}
 
-# Each app's refreshing login file, relative to the user's home.
+# Each app's subscription login file, relative to the user's home.
 _SUBSCRIPTION_CREDS = {
     APP_CLAUDE: Path(".claude") / ".credentials.json",
     APP_CODEX: Path(".codex") / "auth.json",
 }
 
-# Container-side sidecar basename (in the agent's home) where the stored
-# rotation-free credential is bind-mounted read-only. VS Code resolves the
-# spec's ``${localEnv:...}`` against its OWN process env — not the shell the
-# user ran ``booley auth`` in — so a stored credential can only reach a
-# "Reopen in Container" session through the container itself: the spec mounts
-# the stored file here and ``incontainer_register`` applies it on every start
-# (Claude: settings.json ``env``; Codex: ``auth.json``). Kept outside the
-# app's state dir (``~/.claude``/``~/.codex``) to dodge state-volume nesting,
-# same as the subscription-creds seed sidecars.
-TOKEN_SEED_BASENAME = {
-    APP_CLAUDE: ".booley-oauth-token-seed",
-    APP_CODEX: ".booley-api-key-seed",
-}
+# Container-side sidecar basename (in the agent's home) where Codex's stored
+# API key is bind-mounted read-only so ``incontainer_register`` applies it to
+# ``auth.json`` on every start. Kept outside ``~/.codex`` to dodge state-volume
+# nesting.
+TOKEN_SEED_BASENAME = {APP_CODEX: ".booley-api-key-seed"}
 
 
 def credential_for_app(app: str) -> AppCredential | None:
-    """The rotation-free credential definition for *app*, if it has one."""
+    """The credential definition for *app*, if it has one."""
     return CREDENTIALS.get(app)
 
 
@@ -142,22 +105,18 @@ def credential_for_env_var(name: str) -> AppCredential | None:
     return None
 
 
-def token_path(app: str = APP_CLAUDE) -> Path:
+def token_path(app: str = APP_CODEX) -> Path:
     """Absolute path of *app*'s stored credential."""
     cred = CREDENTIALS[app]
+    if cred.filename is None:
+        raise ValueError(f"{app} does not use a stored credential; sign in inside the Sandbox")
     return config_dir() / cred.filename
 
 
-def read_stored_token(app: str = APP_CLAUDE, *, home: Path | None = None) -> str | None:
-    """*app*'s stored credential, or ``None`` when absent/unreadable/empty.
-
-    Container-side, ``booley auth`` storage lives on the HOST — the generated
-    spec bind-mounts it read-only at a home sidecar (see
-    :data:`TOKEN_SEED_BASENAME`). Falling back to that sidecar makes
-    :func:`resolve_token` / :func:`effective_credential` see the same
-    credential in both launch contexts; on the host the sidecar path simply does not
-    exist.
-    """
+def read_stored_token(app: str = APP_CODEX, *, home: Path | None = None) -> str | None:
+    """*app*'s stored credential, or ``None`` when unsupported/absent/unreadable/empty."""
+    if app not in TOKEN_SEED_BASENAME:
+        return None
     paths = (
         (token_path(app), Path.home() / TOKEN_SEED_BASENAME[app])
         if home is None
@@ -193,9 +152,7 @@ def subscription_creds_path(app: str = APP_CLAUDE, *, home: Path | None = None) 
     return (home or Path.home()) / _SUBSCRIPTION_CREDS[app]
 
 
-# Modes for :class:`EffectiveCredential`. ``api_key`` and ``oauth_token`` are
-# rotation-free; ``subscription`` is the refreshing login file that a host-side
-# refresh can rotate out from under a running container.
+# Modes for :class:`EffectiveCredential`.
 MODE_API_KEY = "api_key"
 MODE_OAUTH_TOKEN = "oauth_token"
 MODE_SUBSCRIPTION = "subscription"
@@ -208,7 +165,6 @@ class EffectiveCredential:
     app: str
     mode: str  # MODE_API_KEY | MODE_OAUTH_TOKEN | MODE_SUBSCRIPTION
     source: str  # where the winning value lives, human-readable
-    rotation_free: bool
     # Credentials that are also present but LOSE to `source`, human-readable.
     # Callers should surface these: a silently outranked subscription login is
     # exactly how "detected subscription auth" ends up billing an API key.
@@ -223,26 +179,20 @@ def _env_or_stored_source(app: str, cred: AppCredential, env_token: str) -> str:
 
 
 def _api_key_policy_credential(
-    app: str,
-    cred: AppCredential,
-    env_token: str,
-    stored: str | None,
-    api_key_is_distinct: bool,
+    app: str, cred: AppCredential, env_token: str, stored: str | None, api_key_is_distinct: bool
 ) -> EffectiveCredential | None:
     """Resolve under ``[agent] auth = "api_key"``, where only the API key may bill.
 
-    For Codex the API key doubles as the rotation-free credential, so the env
-    var and the stored file still satisfy the policy. For Claude the key is
-    distinct, and its caller's distinct-key branch was the only way to satisfy
-    the policy — so reaching here means the key is absent, and ``None`` is the
-    misconfiguration signal rather than a fallback.
+    For Codex the API key can come from the env var or the stored file. For
+    Claude the key is distinct, and its caller's distinct-key branch was the
+    only way to satisfy the policy — so reaching here means the key is absent,
+    and ``None`` is the misconfiguration signal rather than a fallback.
     """
     if not api_key_is_distinct and (env_token or stored):
         return EffectiveCredential(
             app=app,
             mode=MODE_API_KEY,
             source=_env_or_stored_source(app, cred, env_token),
-            rotation_free=True,
             overridden=(),
         )
     return None
@@ -260,13 +210,16 @@ def _gateway_credential(app: str) -> EffectiveCredential | None:
         app=app,
         mode=GATEWAY_AUTH,
         source=f"the gateway at {settings.url} ({settings.token_source})",
-        rotation_free=True,
         overridden=(),
     )
 
 
 def effective_credential(
-    app: str = APP_CLAUDE, policy: str = "auto", *, home: Path | None = None
+    app: str = APP_CLAUDE,
+    policy: str = "subscription",
+    *,
+    home: Path | None = None,
+    include_login_file: bool = True,
 ) -> EffectiveCredential | None:
     """Resolve which credential *app*'s agents would actually use under *policy*.
 
@@ -275,11 +228,25 @@ def effective_credential(
     """
     if policy == GATEWAY_AUTH:
         return _gateway_credential(app)
-    return _native_credential(app, policy, home=home)
+    return _native_credential(app, policy, home=home, include_login_file=include_login_file)
+
+
+def is_registrar_codex_key_file(path: Path) -> bool:
+    """Whether *path* is exactly the single-key ``auth.json`` the registrar writes.
+
+    Such a file is a copy of a stored or exported API key, not a Codex login,
+    so it must not count as the visitor's credential on a later start.
+    """
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    var = CREDENTIALS[APP_CODEX].env_var
+    return isinstance(existing, dict) and set(existing) == {var}
 
 
 def login_credential(
-    app: str, policy: str = "auto", *, home: Path | None = None
+    app: str, policy: str = "subscription", *, home: Path | None = None
 ) -> EffectiveCredential | None:
     """The credential *app* is logged in with under *policy*, or ``None``; no network call.
 
@@ -288,49 +255,35 @@ def login_credential(
     ``auth.json`` copy of an API key, which is not a visitor's login.
     """
     credential = effective_credential(app, policy, home=home)
-    if credential is not None and app == APP_CODEX and credential.mode == MODE_SUBSCRIPTION:
-        # Function-local: incontainer_setup imports this module.
-        from booley.runtime.incontainer_setup import is_registrar_codex_key_file
-
-        if is_registrar_codex_key_file(Path(credential.source)):
-            return None
+    if (
+        credential is not None
+        and app == APP_CODEX
+        and credential.mode == MODE_SUBSCRIPTION
+        and is_registrar_codex_key_file(Path(credential.source))
+    ):
+        return None
     return credential
 
 
-def cli_logged_in(app: str, policy: str = "auto", *, home: Path | None = None) -> bool:
+def cli_logged_in(app: str, policy: str = "subscription", *, home: Path | None = None) -> bool:
     """Whether *app* has a login its agents could use under *policy*."""
     return login_credential(app, policy, home=home) is not None
 
 
 def _native_credential(
-    app: str, policy: str, *, home: Path | None = None
+    app: str, policy: str, *, home: Path | None = None, include_login_file: bool = True
 ) -> EffectiveCredential | None:
     """Resolve which credential *app*'s agents would actually use, CLI-style.
 
-    *policy* is the project's ``[agent] auth`` knob. ``auto`` models the bare
-    CLI precedence below. ``subscription`` resolves as if the API-key env var
-    were scrubbed (which is what Booley does to agent envs under that policy);
-    for Codex the API key IS the rotation-free credential, so only the login
-    file remains. ``api_key`` resolves the API key alone — ``None`` then means
+    *policy* is the project's ``[agent] auth`` knob. The Sandbox's ``visitor``
+    models bare CLI precedence. ``subscription`` resolves as if the API-key env
+    var were scrubbed (which is what Booley does to agent envs under that
+    policy). ``api_key`` resolves the API key alone — ``None`` then means
     "declared api_key but no key present", which callers should treat as a
     misconfiguration rather than a fallback.
 
-    The Claude CLI's precedence, verified against the 2.1.207 binary, is:
-    ``ANTHROPIC_API_KEY`` first ("Unset ANTHROPIC_API_KEY to use your
-    claude.ai account instead"), then ``CLAUDE_CODE_OAUTH_TOKEN`` ("is set in
-    your environment and will override this login token at runtime"), then
-    the refreshing login at ``~/.claude/.credentials.json``. Codex is
-    modelled symmetrically; its API key doubles as the rotation-free
-    credential, and the in-container registrar writes the stored key into
-    ``auth.json`` anyway, so the two sources converge there.
-
-    A stored rotation-free credential counts as an env-level source because
-    every Booley-driven path injects it as one (env-file into containers,
-    ``settings.json``/``auth.json`` via the registrar for VS Code sessions,
-    ``options.env`` in ``_build_sdk_options`` for SDK ticket runs — SDK runs
-    skip user settings, so the registrar's route does not reach them).
-
-    Returns ``None`` when *app* has no usable credential at all.
+    Pass ``include_login_file=False`` during host-side Sandbox planning so
+    ``subscription`` never reads host login files.
     """
     cred = CREDENTIALS.get(app)
     if cred is None:
@@ -338,9 +291,13 @@ def _native_credential(
 
     env_token = (os.environ.get(cred.env_var) or "").strip()
     stored = None if env_token else read_stored_token(app, home=home)
-    subs_path = subscription_creds_path(app, home=home)
-    has_subscription = subscription_available(app, policy, subs_path)
-    subscription_desc = f"the subscription login at {subs_path}"
+    if include_login_file or policy != "subscription":
+        subs_path = subscription_creds_path(app, home=home)
+        has_subscription = subscription_available(app, policy, subs_path)
+    else:
+        subs_path = None
+        has_subscription = False
+    subscription_desc = f"the subscription login at {subs_path}" if subs_path is not None else ""
 
     api_key_var = API_KEY_ENV[app]
     api_key_is_distinct = api_key_var != cred.env_var  # claude: yes; codex: the token IS the key
@@ -358,7 +315,6 @@ def _native_credential(
             app=app,
             mode=MODE_API_KEY,
             source=f"{api_key_var} (exported)",
-            rotation_free=True,
             overridden=tuple(overridden),
         )
 
@@ -369,17 +325,11 @@ def _native_credential(
         source = _env_or_stored_source(app, cred, env_token)
         mode = MODE_API_KEY if app == APP_CODEX else MODE_OAUTH_TOKEN
         overridden = (subscription_desc,) if has_subscription else ()
-        return EffectiveCredential(
-            app=app, mode=mode, source=source, rotation_free=True, overridden=overridden
-        )
+        return EffectiveCredential(app=app, mode=mode, source=source, overridden=overridden)
 
-    if has_subscription:
+    if has_subscription and subs_path is not None:
         return EffectiveCredential(
-            app=app,
-            mode=MODE_SUBSCRIPTION,
-            source=str(subs_path),
-            rotation_free=False,
-            overridden=(),
+            app=app, mode=MODE_SUBSCRIPTION, source=str(subs_path), overridden=()
         )
     return None
 
@@ -400,11 +350,11 @@ def _validate_token_file(path: Path, info: os.stat_result) -> None:
         raise CredentialStoreError(f"credential must be owned by current user: {path}")
 
 
-def preflight_store_token(app: str = APP_CLAUDE) -> None:
+def preflight_store_token(app: str = APP_CODEX) -> None:
     """Inspect existing credential paths without creating or changing them."""
+    path = token_path(app)
     store = _token_store()
     store.validate_existing_directory()
-    path = token_path(app)
     if path.is_symlink():
         raise CredentialStoreError(f"credential must not be a symlink: {path}")
     try:
@@ -414,7 +364,7 @@ def preflight_store_token(app: str = APP_CLAUDE) -> None:
     _validate_token_file(path, info)
 
 
-def store_token(token: str, app: str = APP_CLAUDE) -> Path:
+def store_token(token: str, app: str = APP_CODEX) -> Path:
     """Persist *token* for *app* with mode 0600. Returns the path.
 
     Whitespace is rejected outright rather than stripped mid-string: the value is
@@ -437,7 +387,7 @@ def store_token(token: str, app: str = APP_CLAUDE) -> Path:
     return path
 
 
-def clear_stored_token(app: str = APP_CLAUDE) -> bool:
+def clear_stored_token(app: str = APP_CODEX) -> bool:
     """Delete *app*'s stored credential. True if one was there."""
     try:
         token_path(app).unlink()
@@ -446,7 +396,7 @@ def clear_stored_token(app: str = APP_CLAUDE) -> bool:
     return True
 
 
-def stored_token_mode(app: str = APP_CLAUDE) -> int | None:
+def stored_token_mode(app: str = APP_CODEX) -> int | None:
     """Permission bits of *app*'s stored credential, or ``None`` when absent."""
     try:
         return stat.S_IMODE(token_path(app).stat().st_mode)
@@ -454,7 +404,7 @@ def stored_token_mode(app: str = APP_CLAUDE) -> int | None:
         return None
 
 
-def stored_token_is_private(app: str = APP_CLAUDE) -> bool:
+def stored_token_is_private(app: str = APP_CODEX) -> bool:
     """Whether *app*'s stored credential is readable only by its owner."""
     if os.name == "nt":
         # Windows reports synthetic POSIX mode bits (commonly 0666) that do
@@ -469,15 +419,26 @@ def stored_token_is_private(app: str = APP_CLAUDE) -> bool:
 # It is tracked so policies that disallow it scrub it from agent environments,
 # but it is scrub-only: Booley never forwards it into a Sandbox spec.
 SCRUB_ONLY_ENV_KEYS = frozenset({"ANTHROPIC_AUTH_TOKEN"})
+# An Anthropic API key not scoped to a workspace needs this id on every request.
+WORKSPACE_ID_ENV = "ANTHROPIC_WORKSPACE_ID"
 CREDENTIAL_ENV_KEYS = frozenset(
-    {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"} | SCRUB_ONLY_ENV_KEYS
+    {"ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", WORKSPACE_ID_ENV}
+    | SCRUB_ONLY_ENV_KEYS
 )
 CREDENTIAL_SCHEMA = "1"
 
 
+def defers_to_cli(policy: str) -> bool:
+    """Whether *policy* leaves the credential choice to the CLI's own precedence.
+
+    Only the ``visitor`` mode does; ``auto`` is retired and defers to nothing.
+    """
+    return policy == VISITOR_AUTH
+
+
 def subscription_available(app: str, policy: str, path: Path) -> bool:
     """Inspect explicit-policy login material without exposing its contents."""
-    if policy == "auto":
+    if defers_to_cli(policy):
         return path.is_file()
     if not path.exists():
         return False
@@ -507,17 +468,18 @@ def subscription_available(app: str, policy: str, path: Path) -> bool:
 
 def allowed_credential_keys(app: str, policy: str) -> frozenset[str]:
     """Deterministic transport permissions, independent of shell exports."""
-    if policy not in {"auto", "subscription", "api_key", GATEWAY_AUTH}:
+    if policy not in {VISITOR_AUTH, "subscription", "api_key", GATEWAY_AUTH}:
         raise ValueError("invalid credential policy; refresh the Sandbox")
     if app not in CREDENTIALS or policy == GATEWAY_AUTH:
         return frozenset()
     if policy == "api_key":
-        return frozenset({API_KEY_ENV[app]})
+        workspace = {WORKSPACE_ID_ENV} if app == APP_CLAUDE else set()
+        return frozenset({API_KEY_ENV[app]} | workspace)
     if policy == "subscription":
         return frozenset({ENV_VAR}) if app == APP_CLAUDE else frozenset()
     allowed = {API_KEY_ENV[app], CREDENTIALS[app].env_var}
     if app == APP_CLAUDE:
-        # ``auto`` leaves the CLI's own precedence untouched, bearer included.
+        # ``visitor`` leaves the CLI's own precedence untouched, bearer included.
         allowed |= SCRUB_ONLY_ENV_KEYS
     return frozenset(allowed)
 
@@ -531,13 +493,17 @@ class CredentialPlan:
     selected: EffectiveCredential | None
     allowed_env: frozenset[str]
     values: tuple[tuple[str, str], ...] = field(repr=False)
-    subscription_seed: Path | None = None
     token_seed: Path | None = None
-    config_seed: Path | None = None
 
     @property
     def forbidden_env(self) -> frozenset[str]:
         return CREDENTIAL_ENV_KEYS - self.allowed_env
+
+    @property
+    def custom_headers(self) -> str | None:
+        """Claude Code's ``ANTHROPIC_CUSTOM_HEADERS`` value, one ``Name: Value`` line."""
+        workspace = dict(self.values).get(WORKSPACE_ID_ENV)
+        return f"anthropic-workspace-id: {workspace}" if workspace else None
 
     def child_environment(self, inherited: dict[str, str]) -> dict[str, str]:
         """Render a child env without mutating the launching process."""
@@ -554,7 +520,7 @@ class CredentialPlan:
                     f"auth '{GATEWAY_AUTH}' routes Codex only; set [agent] default = 'codex'"
                 )
             gateway_settings_from_env()  # raises GatewayConfigError naming the variable
-        if self.policy != "auto" and self.selected is None:
+        if not defers_to_cli(self.policy) and self.selected is None:
             raise ValueError(
                 f"{self.app}: no usable credential under auth = '{self.policy}'; provide that credential and refresh the Sandbox"
             )
@@ -562,7 +528,7 @@ class CredentialPlan:
 
 def inspect_config_seed(path: Path, policy: str) -> None:
     """Refuse ambiguous auth-bearing Claude config; never edit host config."""
-    if policy == "auto" or not path.exists():
+    if defers_to_cli(policy) or not path.exists():
         return
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -578,15 +544,47 @@ def inspect_config_seed(path: Path, policy: str) -> None:
         )
 
 
+def uses_stored_credential(app: str, policy: str) -> bool:
+    """Whether *policy* lets *app*'s agents use its stored host credential."""
+    return app in TOKEN_SEED_BASENAME and CREDENTIALS[app].env_var in allowed_credential_keys(
+        app, policy
+    )
+
+
+def _require_workspace_id(value: str) -> None:
+    """Refuse a value that could add a second header or break the first.
+
+    The raw value is checked: ``${localEnv:...}`` hands the Sandbox that, not a stripped copy.
+    """
+    if any(character.isspace() or character == ":" for character in value):
+        raise ValueError(
+            f"{WORKSPACE_ID_ENV} must be one workspace id with no whitespace, newline or colon"
+        )
+
+
+def _plan_token_seed(app: str, policy: str, home: Path | None) -> Path | None:
+    """Stored-credential sidecar seed path for *app* under *policy*, if applicable."""
+    if not uses_stored_credential(app, policy):
+        return None
+    token = token_path(app) if home is None else home / TOKEN_SEED_BASENAME[app]
+    return token if token.is_file() and read_stored_token(app, home=home) else None
+
+
 def credential_plan(
-    app: str = APP_CLAUDE, policy: str = "auto", *, home: Path | None = None
+    app: str = APP_CLAUDE,
+    policy: str = "subscription",
+    *,
+    home: Path | None = None,
+    include_login_file: bool = True,
 ) -> CredentialPlan:
     """Resolve once, keeping secrets out of repr and serialized metadata."""
     allowed = allowed_credential_keys(app, policy)
     if app not in CREDENTIALS:
         return CredentialPlan(app, policy, None, allowed, ())
-    values = {}
+    values: dict[str, str] = {}
     for key in sorted(allowed - SCRUB_ONLY_ENV_KEYS):
+        if key == WORKSPACE_ID_ENV:
+            _require_workspace_id(os.environ.get(key, ""))
         value = (os.environ.get(key) or "").strip()
         if not value and key == CREDENTIALS[app].env_var:
             value = read_stored_token(app, home=home) or ""
@@ -594,37 +592,18 @@ def credential_plan(
             if any(character.isspace() for character in value):
                 raise ValueError("credential contains whitespace; cannot forward it safely")
             values[key] = value
-    login = subscription_creds_path(app, home=home)
-    subscription = (
-        login
-        if policy not in {"api_key", GATEWAY_AUTH} and subscription_available(app, policy, login)
-        else None
-    )
-    token = token_path(app) if home is None else home / TOKEN_SEED_BASENAME[app]
-    token_seed = (
-        token
-        if CREDENTIALS[app].env_var in allowed
-        and token.is_file()
-        and read_stored_token(app, home=home)
-        else None
-    )
-    config = (home or Path.home()) / ".claude.json" if app == APP_CLAUDE else None
-    if config is not None:
-        inspect_config_seed(config, policy)
-        config = config if config.is_file() else None
+    token_seed = _plan_token_seed(app, policy, home)
     return CredentialPlan(
         app,
         policy,
-        effective_credential(app, policy, home=home),
+        effective_credential(app, policy, home=home, include_login_file=include_login_file),
         allowed,
         tuple(sorted(values.items())),
-        subscription,
         token_seed,
-        config,
     )
 
 
-def link_codex_auth(source: Path, destination: Path, policy: str = "auto") -> None:
+def link_codex_auth(source: Path, destination: Path, policy: str = "subscription") -> None:
     """Make a Booley-owned private auth entry a link to the real login.
 
     A link, not a copy: Codex rotates ``auth.json`` in place, so a copy would
@@ -632,7 +611,7 @@ def link_codex_auth(source: Path, destination: Path, policy: str = "auto") -> No
     the policy excludes the login, or it is missing, no entry remains.
     """
     allowed_credential_keys(APP_CODEX, policy)
-    allowed = policy == "auto" or (
+    allowed = defers_to_cli(policy) or (
         policy == "subscription" and subscription_available(APP_CODEX, policy, source)
     )
     if not (source.is_file() and allowed):
@@ -651,18 +630,19 @@ def link_codex_auth(source: Path, destination: Path, policy: str = "auto") -> No
         pending.unlink(missing_ok=True)
 
 
-def credential_warnings(plan: CredentialPlan) -> tuple[str, ...]:
-    """Nonsecret source-selection caveats for status presentation."""
-    if plan.app != APP_CLAUDE or plan.config_seed is None:
-        return ()
-    try:
-        data = json.loads(plan.config_seed.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError):
-        return (
-            "Claude config could not be inspected; interactive credential approval is unknown",
-        )
-    if isinstance(data, dict) and data.get("customApiKeyResponses"):
-        return (
-            "Claude config records interactive API-key approval/rejection state; source selection does not attest interactive approval",
-        )
-    return ()
+def missing_credential_fix(cli: str, policy: str) -> str:
+    """The sign-in that *policy* accepts for *cli* (see ``allowed_credential_keys``)."""
+    if policy == "subscription":
+        from booley.runtime.t3code_policy import signin_action_name
+
+        action = signin_action_name(cli)
+        if action is not None:
+            return f"run '{action}' in T3 Code"
+    if cli == APP_CLAUDE:
+        if policy == "api_key":
+            return f"export {API_KEY_ENV[cli]}"
+        return "run claude and use /login"
+    host_login = f"booley auth --cli {cli}"
+    if policy == "api_key":
+        return f"export {API_KEY_ENV[cli]}, or on the host: {host_login}"
+    return f"codex login --device-auth, or on the host: {host_login}"

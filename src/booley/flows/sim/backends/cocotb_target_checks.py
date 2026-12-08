@@ -73,11 +73,7 @@ def inspect_cocotb_targets(request: CocotbTargetRequest) -> DiagnosticReport:
     return findings.report()
 
 
-def _inspect_target(
-    target: TargetHandle,
-    sections: Mapping[str, Any],
-    findings: Findings,
-) -> None:
+def _inspect_target(target: TargetHandle, sections: Mapping[str, Any], findings: Findings) -> None:
     """Record one cocotb Target's findings."""
     name = target.name
     module = target.cocotb_module or ""
@@ -89,8 +85,7 @@ def _inspect_target(
         findings.fail(
             f"cocotb Target '{name}' declares a tests.toml `select` plusarg template",
             "remove `select` — cocotb test selection is the "
-            "COCOTB_TEST_FILTER env var built from the `tests` list "
-            "(ADR 0034)",
+            "COCOTB_TEST_FILTER env var built from the `tests` list",
         )
     found = _module_file(target, module)
     if found is None:
@@ -106,7 +101,7 @@ def _inspect_target(
     if not tagged:
         findings.warn(
             f"cocotb Target '{name}': the fileset carrying {module}.py is not tagged tags:[tb]",
-            "tag it so Source Isolation partitions RTL vs TB (ADR 0022 dec 13 / ADR 0034 dec 4)",
+            "tag it so Source Isolation partitions RTL vs TB",
             check_id="cocotb.tb-tag-missing",
             subject=name,
         )
@@ -222,11 +217,7 @@ def _source_names(tree: ast.Module) -> tuple[set[str], set[str], bool]:
 
 
 def _check_test_names(
-    source: Path,
-    module: str,
-    target: str,
-    declared: list[str],
-    findings: Findings,
+    source: Path, module: str, target: str, declared: list[str], findings: Findings
 ) -> None:
     """Report only the name claims static source can support."""
     try:

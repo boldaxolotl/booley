@@ -34,7 +34,7 @@ Use one of these outcomes when the full contract is not met:
 
 - **Locally clean — user action required**: the Sandbox is clean, but a host,
   credential, license, service, GUI, or other external action remains.
-- **Booley defect — feedback captured**: source inspection confirms Booley or
+- **Booley defect — feedback drafted**: source inspection confirms Booley or
   its documentation is wrong. State whether a workaround restored health.
 - **Project/design issue**: Doctor exposed an RTL, testbench, or intentional
   project-design problem outside build-system repair.
@@ -66,9 +66,28 @@ Never describe one of those partial outcomes as healed.
    `git status --short`, and `booley upgrade status --json`. Doctor is
    context-aware, so do not assume a host result proves the Sandbox or
    vice versa.
-2. Run plain `booley doctor` and retain its complete output. Manual Doctor is
-   the repair entry point for limited housekeeping such as guidance links; include those changes in the evidence and rerun before
-   diagnosing remaining rows.
+2. Run plain `booley doctor` and retain its complete output. Doctor changes no
+   Project file. Repair `guidance.links-unhealthy` with the command its `→` hint
+   names (`booley init`, or `booley worktree prepare` in a linked worktree;
+   as an external action when the hint says "on the host").
+   Include each repair in the evidence and rerun before diagnosing remaining
+   rows.
+   Then check the Project's guidance for the measuring pointer: when the
+   canonical `<booley_dir>/AGENTS.md` exists and does not contain
+   `booley cheat --metrics`, add this bullet (the `booley-setup` template's
+   Metric-Driven Development bullet, verbatim) at the end of its
+   "Booley-Specific Instructions" section, or at the end of the file when that
+   section is absent:
+
+   ```markdown
+   - Metric-Driven Development: before measuring a commit with `booley measure`, read `booley cheat --metrics`; it gives the measuring rules and each Target's metrics.
+   ```
+
+   For a hybrid footprint, apply the same edit to the tracked root copy so the
+   two stay identical. Never add the bullet when the text is present, never
+   create `AGENTS.md` for it, and list the edit among the changed files in the
+   report. This is not a Doctor finding and not a reason to add `metrics.toml`
+   tables.
 3. Build the active set from every `FAIL` and unwaived `WARN`. Record, where
    present, the severity, message, `→` fix hint, check ID, and subject.
 4. Group only findings that demonstrably share one root cause. Repair parsing
@@ -119,8 +138,8 @@ Use evidence in this order:
    folder (https://booley.dev/docs/troubleshooting/ shows the latest release,
    so use it only when versions match). Search it using exact error
    fragments and concrete nouns from the finding. Read the whole matching section, including its commands and Sandbox-location
-   qualifications. The guide documents common residue and pitfalls Doctor cannot
-   fully infer; do not force an unrelated recipe onto a finding just because a
+   qualifications. The guide holds only the few problems Booley cannot report
+   by itself; do not force an unrelated recipe onto a finding just because a
    keyword matched.
 3. **Named evidence.** Inspect the report directory, `run.log`, stdout, stderr,
    config, `.core` Target, or generated file Doctor identifies.
@@ -160,19 +179,6 @@ user hand-off. Do not let one host-only action hide other useful progress.
 
 ## 5. Handle exceptional findings
 
-### Ticket leftovers need a user decision
-
-Treat every `tickets.leftover-*` finding as a user decision. Ask the user before
-moving, archiving, or deleting the reported files or directories, including
-unchanged shipped guidance. The `→` fix hint describes the available repair;
-it does not authorize deletion. Inspect and explain what would be preserved,
-where it would go, and what would be deleted so the user can approve a concrete
-choice. Gitignored Ticket content can still contain work the user needs.
-
-Continue independent repairs while waiting. Leave the finding active until
-the user approves and the chosen action is verified; report **Repair blocked**
-if this decision is the only remaining work.
-
 ### External or host-only action
 
 Do not execute an action outside the current Sandbox. Give the user a
@@ -207,19 +213,21 @@ Capture the evidence before applying a workaround, then invoke
 the reproduction, observed behavior, expected behavior, Doctor transcript or
 log, affected component, and whether source inspection confirmed the defect.
 
-Follow `booley-feedback`'s redaction and inspection rules. Logging and export
-are local and must not block healing; Booley never transmits the report. If a
-safe workaround exists,
-apply it after capture and continue the Doctor loop without calling the
-workaround a Booley success.
+Use `/booley-feedback` to draft a sanitized GitHub issue for the user to review
+and submit manually. Booley never transmits feedback, and drafting must not
+block healing. If a safe workaround exists, apply it after capture and continue
+the Doctor loop without calling the workaround a Booley success.
 
 ## 6. Deep verification and acknowledgment
 
 When plain Doctor has no active findings other than the expected
 `upgrade.review-pending` warning and the delivered files are settled, run
-`booley doctor --deep`. A complete, qualifying run with no active findings other
-than the expected `upgrade.review-pending` warning is the final deep evidence;
-do not repeat it
+`booley doctor --deep` in the checkout that holds those files. Only a run in the
+main checkout (`/work` in the Sandbox) is recorded. If the delivered files are
+in a linked worktree, still verify them there, and report that recorded deep
+verification is due from the main checkout once they are merged. A complete,
+qualifying run with no active findings other than the expected
+`upgrade.review-pending` warning is the final deep evidence; do not repeat it
 when no deep-relevant input changed. Deep
 checks can take minutes or tens of minutes. Run a long invocation in a managed
 background session or detached with output redirected to a file, then poll it;
@@ -275,8 +283,8 @@ State the outcome first. Include:
 - each repair and the finding it removed;
 - every remaining waiver with check ID, subject, reason, and expiry/permanence;
 - every external action still required, using the copyable guide; and
-- any feedback finding captured, workaround status, and whether anything was
-  submitted; and
+- any `/booley-feedback` issue draft prepared for user review and manual
+  submission, plus workaround status; and
 - the initial and final upgrade status, reviewed changelog range, history gap,
   migration checklist dispositions, and acknowledgment result.
 

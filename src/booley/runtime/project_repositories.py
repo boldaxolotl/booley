@@ -2,17 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.runtime.booley_dir import (
-    BOOLEY_DIR_NAME,
-    BooleyDirOutsideCheckoutError,
-    own_booley_dir,
-    own_booley_dir_relative,
-    resolve_checkout_booley_dir,
-)
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
+from booley.runtime import platform_paths
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.git_facts import run_remembered
 
@@ -97,7 +93,7 @@ def project_topology(
     standalone = None
     if discover_standalone:
         try:
-            booley_dir = resolve_checkout_booley_dir(checkout_root).resolve()
+            booley_dir = BooleyPaths.for_checkout(checkout_root).checkout_dir.resolve()
         except FileNotFoundError:
             pass
         else:
@@ -117,22 +113,10 @@ def paired_project_repository(checkout_root: Path) -> RepositoryCheckout | None:
 
 
 def _paired_checkout_location(checkout_root: Path) -> tuple[Path, str] | None:
-    """Locate the checkout's linked Booley Directory and its prefix in the composite.
-
-    The checkout's own (possibly relocated) directory comes first. A Paired
-    Checkout at the fixed ``.booley`` name still counts, because earlier Booley
-    versions created every worktree pairing there whatever ``[project].dir`` said.
-    """
-    candidates = [(checkout_root / BOOLEY_DIR_NAME, BOOLEY_DIR_NAME)]
-    try:
-        own = (own_booley_dir(checkout_root), own_booley_dir_relative(checkout_root).as_posix())
-    except BooleyDirOutsideCheckoutError:
-        pass  # A Booley Directory outside the checkout is never paired inside it.
-    else:
-        candidates.insert(0, own)
-    for nested, prefix in candidates:
-        if (nested / ".git").is_file():
-            return nested, prefix
+    """Locate the checkout's linked Booley Directory and its prefix in the composite."""
+    nested = Path(os.path.normpath(checkout_root.absolute())) / BOOLEY_DIR_NAME
+    if (nested / ".git").is_file():
+        return nested, BOOLEY_DIR_NAME
     return None
 
 
@@ -249,18 +233,31 @@ def parse_porcelain_z(stdout: str) -> tuple[ProjectRepositoryChange, ...]:
 
 def run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=cwd,
-            env=inherited_git_environment(),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=30,
-            check=False,
+        return platform_paths.run_captured_bounded(
+            ["git", *args], timeout=30, cwd=cwd, env=inherited_git_environment(), errors="strict"
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return subprocess.CompletedProcess(["git", *args], 1, "", str(exc))
+
+
+def git_ls_files(source: Path, flags: list[str], paths: list[str]) -> list[str] | None:
+    """Return what ``git ls-files`` with *flags* lists of *paths*, run in *source*.
+
+    Git answers from the repository holding *source*: a Versioned Booley
+    Directory's own, or the RTL repository that tracks or ignores it. A nested
+    repository is listed as its directory. ``None`` means Git cannot answer.
+    """
+    argv = ["git", "--literal-pathspecs", "ls-files", "-z", *flags, "--", *paths]
+    try:
+        result = platform_paths.run_captured_bounded(
+            argv, timeout=30, cwd=source, env=inherited_git_environment(), text=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    # A nested repository is listed as ``dir/``.
+    return [os.fsdecode(name).rstrip("/") for name in result.stdout.split(b"\0") if name]
 
 
 def run_identity_query(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:

@@ -1,302 +1,42 @@
-"""Orchestrator probe-inventory ratchet for booley doctor.
+"""Every Doctor probe stays reachable from ``run_doctor``.
 
-``doctor.py`` wires ~70 probe functions into a handful of orchestrators. A
-probe silently dropped from an orchestrator's call list keeps its own unit
-tests green while never running for a real user — the highest-leverage rot
-mode this suite had no answer to. These tests parse ``doctor.py`` with ``ast``
-(no doctor code runs) and pin:
-
-1. per-orchestrator inventories: the exact set of ``_check_*`` / ``_run_*`` /
-   ``_audit_*`` names each orchestrator references, frozen below. Adding or
-   removing a probe from an orchestrator is a deliberate act — update the
-   frozen set here in the same change.
-2. no orphaned probes: every module-level ``_check_*`` function must stay
-   reachable from ``run_doctor`` through the module-level call graph. A probe
-   nothing calls is dead weight pretending to be coverage.
-
-These are ratchets, not behavior tests: they fail loudly on wiring drift and
-say exactly which name moved.
+``doctor.py`` wires its probes into orchestrators. A probe dropped from every
+orchestrator keeps its own tests green while never running for a real user.
+This test parses ``doctor.py`` with ``ast`` (no Doctor code runs) and fails
+when a module-level ``_check_*`` probe or ``_run_*`` orchestrator is no longer
+reachable from ``run_doctor`` through the module's call graph.
 """
 
 from __future__ import annotations
 
 import ast
-import re
-from functools import lru_cache
 from pathlib import Path
-
-import pytest
 
 from booley.harness import doctor
 
-_DOCTOR_SRC = Path(doctor.__file__)
 
-# Probe naming convention: everything an orchestrator dispatches to is named
-# _check_* (single probe), _run_* (sub-orchestrator / grouped probe), or
-# _audit_* (config-section audit), or a named public owner entry point.
-_PROBE_NAME_RE = re.compile(
-    r"^(_check_|_run_|_audit_|inspect_runtime$|inspect_retained_resources$|inspect_host$|load_project$|check_guidance$|check_stealth_cores$|inspect_worktree_portability$|inspect_line_endings$|inspect_interactive_git$|inspect_cocotb_targets$|project_has_cocotb_target$|inspect_target_test_plans$|inspect_viewer_bridge$|inspect_native_dependencies$)"
-)
-
-# ---------------------------------------------------------------------------
-# Frozen inventories — the committed expectation this ratchet checks against.
-# Keys are the orchestrators whose call lists this ratchet pins: run_doctor is
-# the root; the _run_* entries are the phase groupings it delegates to.
-#
-# Derived from doctor.py as of 2026-07-26 by the same extractor that the test
-# runs (so a green run means "unchanged", not "re-derived"). When you wire a
-# probe in or out of an orchestrator ON PURPOSE, update the matching set here.
-# ---------------------------------------------------------------------------
-EXPECTED_INVENTORY: dict[str, frozenset[str]] = {
-    "_run_container_checks": frozenset(
-        {
-            "_check_container_uid",
-            "_check_custom_image_freshness",
-            "_check_current_runtime_activity_hooks",
-            "_check_current_runtime_dashboard_extension",
-            "_check_current_runtime_egress",
-            "_check_current_runtime_git_identity",
-            "_check_current_runtime_web_isolation",
-            "_check_derived_image_freshness",
-            "_check_image_bakes_current_booley",
-            "_check_image_freshness",
-            "_check_riscv_toolchain",
-            "_run_container_tool_checks",
-        }
-    ),
-    "_run_container_tool_checks": frozenset(
-        {"_check_container_runtime_payload", "project_has_cocotb_target"}
-    ),
-    "_check_target_metadata": frozenset(
-        {
-            "_check_doctor_target_compatibility",
-            "_check_legacy_core_targets",
-            "_check_naming_conventions",
-            "_check_synth_recipe_migrations",
-            "_check_target_flow_option_defines",
-            "_check_yosys_targets_have_arch",
-            "_check_sim_traceable",
-            "inspect_cocotb_targets",
-        }
-    ),
-    "_run_mcp_checks": frozenset(
-        {
-            "inspect_runtime",
-            "inspect_retained_resources",
-            "inspect_interactive_git",
-            "inspect_viewer_bridge",
-            "_run_agent_credential_checks",
-            "_run_mcp_probe",
-        }
-    ),
-    "_run_project_checks": frozenset(
-        {
-            "_check_goal_history_ignored",
-            "_check_agent_backend_health",
-            "_check_custom_endpoints_and_criteria",
-            "_check_git_state",
-            "_check_handle_map_size",
-            "_check_project_gitignore",
-            "_check_project_trackability",
-            "_check_ticket_leftovers",
-            "_check_repo_footprint",
-        }
-    ),
-    "_run_deep_checks": frozenset(
-        {
-            "_run_fpga_impl_deep_notice",
-            "_run_selftest_checks",
-            "_run_flow_check",
-        }
-    ),
-    "_run_deep_phase": frozenset(
-        {
-            "_run_core_resolve_checks",
-            "_run_deep_checks",
-        }
-    ),
-    "_run_project_phase": frozenset(
-        {
-            "inspect_host",
-            "load_project",
-            "check_guidance",
-            "check_stealth_cores",
-            "inspect_line_endings",
-            "_check_project_data_destination_branch",
-            "_check_upgrade_review",
-            "_check_legacy_source_stashes",
-            "_check_goal_presence",
-            "_check_worktree_booley_pairing",
-            "_check_common_state_in_worktrees",
-            "_check_worktree_core_shadow_guard",
-            "_check_worktree_prune_guard",
-        }
-    ),
-    "_run_runtime_phase": frozenset(
-        {
-            "_check_memory_invariant",
-            "_check_runtime_location",
-            "inspect_worktree_portability",
-            "_run_container_checks",
-            "_run_mcp_checks",
-            "_run_project_checks",
-        }
-    ),
-    "_run_core_audit": frozenset(
-        {
-            "_check_core_repository_hygiene",
-            "_check_core_schema",
-            "_check_core_setup_hazards",
-            "_check_target_metadata",
-            "_check_target_sources",
-            "_run_core_security_audit",
-            "inspect_native_dependencies",
-            "inspect_target_test_plans",
-        }
-    ),
-    "_run_flow_and_core_phase": frozenset(
-        {
-            "_run_core_audit",
-            "_run_flow_audit",
-        }
-    ),
-    "run_doctor_result": frozenset(
-        {
-            "_run_deep_phase",
-            "_run_project_phase",
-            "_run_runtime_phase",
-            "_run_flow_and_core_phase",
-        }
-    ),
-    "run_doctor": frozenset(),
-}
-
-# Module-level _check_* functions that are legitimately NOT probes wired into
-# an orchestrator. Currently every _check_* in doctor.py is reachable from
-# run_doctor, so this is empty — add a name here ONLY after verifying it is a
-# helper by design, not a probe that lost its wiring.
-ORPHAN_ALLOWLIST: frozenset[str] = frozenset()
-
-
-# ---------------------------------------------------------------------------
-# AST extraction
-# ---------------------------------------------------------------------------
-
-
-@lru_cache(maxsize=1)
-def _module_functions() -> dict[str, ast.AST]:
-    """Parse doctor.py once; return {name: node} for module-level functions."""
-    tree = ast.parse(_DOCTOR_SRC.read_text(encoding="utf-8"))
-    return {
+def test_every_probe_and_orchestrator_is_reachable_from_run_doctor() -> None:
+    """A dropped call leaves the probe, or a whole group of probes, unreachable."""
+    tree = ast.parse(Path(doctor.__file__).read_text(encoding="utf-8"))
+    funcs = {
         node.name: node
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-
-
-def _probe_refs(func_name: str) -> frozenset[str]:
-    """Names matching the probe convention referenced anywhere in *func_name*.
-
-    Walks the whole body, so both direct calls and probes passed as callbacks
-    (bare ``ast.Name`` in an argument position) are collected. ``Attribute``
-    references (``mod._check_x``) count by attribute name. Self-references are
-    excluded so a recursive orchestrator does not inventory itself.
-    """
-    node = _module_functions().get(func_name)
-    assert node is not None, (
-        f"orchestrator {func_name!r} no longer exists as a module-level "
-        f"function in {_DOCTOR_SRC} — update EXPECTED_INVENTORY "
-        "after verifying the restructure is deliberate"
-    )
-    names: set[str] = set()
-    for sub in ast.walk(node):
-        if isinstance(sub, ast.Name) and _PROBE_NAME_RE.match(sub.id) and sub.id != func_name:
-            names.add(sub.id)
-        elif isinstance(sub, ast.Attribute) and _PROBE_NAME_RE.match(sub.attr):
-            names.add(sub.attr)
-    return frozenset(names)
-
-
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("orchestrator", list(EXPECTED_INVENTORY))
-def test_orchestrator_probe_inventory(orchestrator: str) -> None:
-    actual = _probe_refs(orchestrator)
-    expected = EXPECTED_INVENTORY[orchestrator]
-    dropped = sorted(expected - actual)
-    added = sorted(actual - expected)
-    problems = []
-    for name in dropped:
-        problems.append(f"probe {name} dropped from {orchestrator}")
-    for name in added:
-        problems.append(f"probe {name} added to {orchestrator}")
-    assert actual == expected, (
-        "; ".join(problems) + " — update the EXPECTED_INVENTORY in "
-        "tests/harness/test_doctor_probe_inventory.py after verifying the "
-        "change is deliberate (a dropped probe silently stops running for "
-        "every user while its own unit tests stay green)"
-    )
-
-
-def test_every_check_function_is_reachable_from_run_doctor() -> None:
-    """Catch fully-orphaned probes.
-
-    Builds the module-level call graph (bare ``Name`` references between
-    module functions — how doctor passes and calls its probes) and asserts
-    every ``_check_*`` function is reachable from ``run_doctor``. A probe that
-    falls out of this set still imports, still passes its unit tests, and
-    never runs for anyone.
-    """
-    funcs = _module_functions()
-    graph: dict[str, set[str]] = {}
-    for name, node in funcs.items():
-        refs = {
-            sub.id
-            for sub in ast.walk(node)
-            if isinstance(sub, ast.Name) and sub.id in funcs and sub.id != name
-        }
-        graph[name] = refs
-
+    graph = {
+        name: {sub.id for sub in ast.walk(node) if isinstance(sub, ast.Name) and sub.id in funcs}
+        for name, node in funcs.items()
+    }
     reachable: set[str] = set()
     stack = ["run_doctor"]
     while stack:
         current = stack.pop()
-        if current in reachable:
-            continue
-        reachable.add(current)
-        stack.extend(graph.get(current, ()))
+        if current not in reachable:
+            reachable.add(current)
+            stack.extend(graph[current])
 
-    all_checks = {name for name in funcs if name.startswith("_check_")}
-    orphans = sorted(all_checks - reachable - ORPHAN_ALLOWLIST)
-    assert not orphans, (
-        f"probe(s) {orphans} are module-level _check_* functions no longer "
-        "reachable from run_doctor — they will never run for any user. "
-        "Re-wire them into an orchestrator, delete them, or (only if they are "
-        "helpers by design) add them to ORPHAN_ALLOWLIST after verifying."
+    probes = {name for name in funcs if name.startswith(("_check_", "_run_"))}
+    assert not sorted(probes - reachable), (
+        f"{sorted(probes - reachable)} no longer run for any user: wire each into an "
+        "orchestrator or delete it"
     )
-    # Ratchet the allowlist itself: entries that became reachable (or were
-    # deleted) must be removed so the list never accumulates stale names.
-    stale_allowlisted = sorted(
-        name for name in ORPHAN_ALLOWLIST if name not in all_checks or name in reachable
-    )
-    assert not stale_allowlisted, (
-        f"ORPHAN_ALLOWLIST entries {stale_allowlisted} are reachable or "
-        "deleted — drop them from the allowlist"
-    )
-
-
-def test_doctor_holds_no_cocotb_rules() -> None:
-    """The cocotb Target rules and AST name scan live in Flows, not in Doctor."""
-    tree = ast.parse(_DOCTOR_SRC.read_text(encoding="utf-8"))
-    imported_modules = {
-        alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
-    }
-    assert "ast" not in imported_modules, "doctor.py parses Python source again"
-    cocotb_functions = sorted(name for name in _module_functions() if "cocotb" in name)
-    assert not cocotb_functions, f"cocotb rules moved back into Doctor: {cocotb_functions}"

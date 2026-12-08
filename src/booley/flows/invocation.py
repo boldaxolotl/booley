@@ -13,21 +13,17 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
-from booley.core.boundary import BoundaryError, require_int
+from booley.config import flow_knobs
+from booley.core.boundary import BoundaryError, require_positive_int
 from booley.targets.flow_names import canonical, config_section
 
 _BUILTIN_TIMEOUT_DEFAULTS_MS: Final[Mapping[str, int]] = MappingProxyType(
-    {
-        "sim": 600_000,
-        "lint": 120_000,
-        "synth": 1_800_000,
-        "fpga": 7_200_000,
-    }
+    {"sim": 600_000, "lint": 120_000, "synth": 1_800_000, "fpga": 7_200_000, "mutation": 1_800_000}
 )
 
 
 def default_timeout_ms(flow_name: str) -> int:
-    """Return the canonical per-work-unit timeout for a shipped Flow."""
+    """Return the canonical default timeout for a shipped Flow."""
     name = canonical(flow_name)
     try:
         return _BUILTIN_TIMEOUT_DEFAULTS_MS[name]
@@ -35,11 +31,7 @@ def default_timeout_ms(flow_name: str) -> int:
         raise BoundaryError(f"{flow_name!r} is not a built-in Flow") from exc
 
 
-def resolve_timeout_ms(
-    flow_name: str,
-    work_dir: Path | None,
-    requested: Any,
-) -> int:
+def resolve_timeout_ms(flow_name: str, work_dir: Path | None, requested: Any) -> int:
     """Resolve a built-in Flow timeout using call > config > default precedence.
 
     CLI values have already crossed the argparse boundary, but callers at the
@@ -49,27 +41,18 @@ def resolve_timeout_ms(
     """
     field = "timeout_ms"
     if requested is not None:
-        timeout_ms = require_int(requested, field=field)
-    else:
-        from booley.runtime.shared_infra import _load_rtl_config
+        return require_positive_int(requested, field=field)
+    from booley.runtime.shared_infra import load_rtl_config
 
-        config = _load_rtl_config(work_dir or Path.cwd()) or {}
-        flows = config.get("flows", {})
-        section = config_section(flows, canonical(flow_name)) if isinstance(flows, dict) else {}
-        if field not in section:
-            timeout_ms = default_timeout_ms(flow_name)
-        else:
-            timeout_ms = require_int(
-                section[field],
-                field=f"[flows.{canonical(flow_name)}].{field}",
-            )
-    if timeout_ms <= 0:
-        source = field if requested is not None else f"[flows.{canonical(flow_name)}].{field}"
-        raise BoundaryError(f"{source} must be a positive integer, got {timeout_ms!r}")
-    return timeout_ms
+    config = load_rtl_config(work_dir or Path.cwd()) or {}
+    flows = config.get("flows", {})
+    name = canonical(flow_name)
+    section = config_section(flows, name) if isinstance(flows, dict) else {}
+    configured = flow_knobs.timeout_ms(name, section, field)
+    return default_timeout_ms(flow_name) if configured is None else configured
 
 
-def requested_timeout_ms(arguments: dict[str, Any]) -> Any:
+def requested_timeout_ms(arguments: Mapping[str, Any]) -> Any:
     """Return the canonical MCP timeout, rejecting the CLI-only legacy alias."""
     if "timeout" in arguments:
         raise BoundaryError("timeout has been removed; use timeout_ms")
@@ -85,7 +68,6 @@ class BudgetPlan:
     setup_grace_per_unit_s: int
     finalize_grace_s: int
     execution_floor_s: int = 0
-    outer_floor_s: int = 0
 
     @property
     def execution_s(self) -> int:
@@ -101,5 +83,4 @@ class BudgetPlan:
     @property
     def outer_timeout_s(self) -> int:
         """Return the aggregate subprocess watchdog in whole seconds."""
-        planned = self.execution_s + self.setup_grace_s + self.finalize_grace_s
-        return max(self.outer_floor_s, planned)
+        return self.execution_s + self.setup_grace_s + self.finalize_grace_s

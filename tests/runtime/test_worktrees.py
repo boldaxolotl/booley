@@ -63,7 +63,6 @@ def test_real_listing_reports_primary_linked_detached_locked_and_prunable(primar
 
     entries = list_worktrees(primary)
 
-    assert entries == parse_worktree_porcelain(_git(primary, "worktree", "list", "--porcelain"))
     assert entries[0].path.resolve() == primary.resolve()
     assert entries[0].branch == "refs/heads/main"
     found = _by_path(entries)
@@ -110,75 +109,65 @@ def test_real_listing_prints_quote_and_backslash_in_path_raw(primary: Path):
     assert linked.resolve() in [path.resolve() for path in paths]
 
 
-def test_list_worktrees_propagates_timeout_and_oserror(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("git_on_path", "error"),
+    [(True, subprocess.CalledProcessError), (False, FileNotFoundError)],
+    ids=["not-a-repository", "no-git"],
+)
+def test_list_worktrees_propagates_git_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_on_path: bool, error: type[Exception]
 ):
-    def timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
-
-    monkeypatch.setattr(subprocess, "run", timeout)
-    with pytest.raises(subprocess.TimeoutExpired):
-        list_worktrees(tmp_path)
-
-    def missing(*args, **kwargs):
-        raise OSError("git not found")
-
-    monkeypatch.setattr(subprocess, "run", missing)
-    with pytest.raises(OSError, match="git not found"):
-        list_worktrees(tmp_path)
-
-
-def test_list_worktrees_propagates_git_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
-    with pytest.raises(subprocess.CalledProcessError):
+    if not git_on_path:
+        monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(error):
         list_worktrees(tmp_path)
 
 
-def test_empty_listing_has_no_records():
-    assert parse_worktree_porcelain("") == ()
-    assert parse_worktree_porcelain("\n\n") == ()
-
-
-def test_missing_final_blank_line_and_crlf_are_accepted():
-    text = f"worktree /a\r\nHEAD {SHA}\r\nbranch refs/heads/main\r\n\r\nworktree /b\r\nbare"
-
-    assert parse_worktree_porcelain(text) == (
-        WorktreeEntry(Path("/a"), head=SHA, branch="refs/heads/main"),
-        WorktreeEntry(Path("/b"), bare=True),
-    )
-
-
-def test_line_text_is_kept_verbatim_even_when_it_looks_quoted():
-    """The parser never unquotes: quoted-looking text is synthetic, not Git output."""
-    text = (
-        "worktree /x/trailing  \n\n"
-        "worktree /x/ré po\n\n"
-        'worktree "/x/quo\\"ted\\n"\nlocked "reason\\nwith newline"\n'
-    )
-
-    paths = [entry.path for entry in parse_worktree_porcelain(text)]
-
-    assert paths == [Path("/x/trailing  "), Path("/x/ré po"), Path('"/x/quo\\"ted\\n"')]
-    assert parse_worktree_porcelain(text)[2].locked == '"reason\\nwith newline"'
-
-
-def test_record_boundaries_and_stray_lines():
-    text = (
-        "branch refs/heads/orphan\n"  # attribute before any record: ignored
-        "worktree /a\nbranch refs/heads/one\nfuture-attribute x\n"
-        "worktree /b\n"  # a new record without a separating blank line
-        "branch refs/heads/two\nbranch refs/heads/three\n\n"  # repeated: last wins
-        "branch refs/heads/after-blank\n"  # attribute outside a record: ignored
-        "prunable\n"
-    )
-
-    assert parse_worktree_porcelain(text) == (
-        WorktreeEntry(Path("/a"), branch="refs/heads/one"),
-        WorktreeEntry(Path("/b"), branch="refs/heads/three"),
-    )
-
-
-def test_bare_keywords_need_exact_lines():
-    text = "worktree /a\nHEAD\nbranch\ndetached now\nbare repo\nprunable\n"
-
-    assert parse_worktree_porcelain(text) == (WorktreeEntry(Path("/a"), prunable=""),)
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param("", (), id="empty"),
+        pytest.param("\n\n", (), id="blank-lines"),
+        pytest.param(
+            f"worktree /a\r\nHEAD {SHA}\r\nbranch refs/heads/main\r\n\r\nworktree /b\r\nbare",
+            (
+                WorktreeEntry(Path("/a"), head=SHA, branch="refs/heads/main"),
+                WorktreeEntry(Path("/b"), bare=True),
+            ),
+            id="crlf-without-final-blank-line",
+        ),
+        # The parser never unquotes: quoted-looking text is synthetic, not Git output.
+        pytest.param(
+            "worktree /x/trailing  \n\n"
+            "worktree /x/ré po\n\n"
+            'worktree "/x/quo\\"ted\\n"\nlocked "reason\\nwith newline"\n',
+            (
+                WorktreeEntry(Path("/x/trailing  ")),
+                WorktreeEntry(Path("/x/ré po")),
+                WorktreeEntry(Path('"/x/quo\\"ted\\n"'), locked='"reason\\nwith newline"'),
+            ),
+            id="verbatim-text",
+        ),
+        pytest.param(
+            "branch refs/heads/orphan\n"  # attribute before any record: ignored
+            "worktree /a\nbranch refs/heads/one\nfuture-attribute x\n"
+            "worktree /b\n"  # a new record without a separating blank line
+            "branch refs/heads/two\nbranch refs/heads/three\n\n"  # repeated: last wins
+            "branch refs/heads/after-blank\n"  # attribute outside a record: ignored
+            "prunable\n",
+            (
+                WorktreeEntry(Path("/a"), branch="refs/heads/one"),
+                WorktreeEntry(Path("/b"), branch="refs/heads/three"),
+            ),
+            id="record-boundaries-and-stray-lines",
+        ),
+        pytest.param(
+            "worktree /a\nHEAD\nbranch\ndetached now\nbare repo\nprunable\n",
+            (WorktreeEntry(Path("/a"), prunable=""),),
+            id="bare-keywords-need-exact-lines",
+        ),
+    ],
+)
+def test_porcelain_parsing(text: str, expected: tuple[WorktreeEntry, ...]):
+    assert parse_worktree_porcelain(text) == expected

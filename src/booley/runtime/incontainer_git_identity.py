@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.core.boundary import BoundaryError, as_str, require_dict
+from booley.core.sandbox_layout import BOOLEY_DIR_TARGET
 
 _DEFAULT_NAME = "Dev"
 _DEFAULT_EMAIL = "dev@localhost"
@@ -73,8 +74,7 @@ def load_git_identity(booley_dir: Path) -> GitIdentity:
     agent = _table(data.get("agent", {}), "[agent]")
     git = _table(agent.get("git", {}), "[agent.git]")
     return GitIdentity(
-        _identity_field(git, "name", _DEFAULT_NAME),
-        _identity_field(git, "email", _DEFAULT_EMAIL),
+        _identity_field(git, "name", _DEFAULT_NAME), _identity_field(git, "email", _DEFAULT_EMAIL)
     )
 
 
@@ -113,7 +113,7 @@ def _require_git(checkout: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _worktree_config_path(checkout: Path) -> Path:
+def worktree_config_path(checkout: Path) -> Path:
     raw_path = _require_git(checkout, "rev-parse", "--git-path", "config.worktree")
     path = Path(raw_path)
     return path if path.is_absolute() else checkout / path
@@ -168,7 +168,7 @@ def apply_git_identity(checkout: Path, identity: GitIdentity) -> None:
         _identity_field({"name": identity.name}, "name", _DEFAULT_NAME),
         _identity_field({"email": identity.email}, "email", _DEFAULT_EMAIL),
     )
-    target = _worktree_config_path(checkout)
+    target = worktree_config_path(checkout)
     staged = _stage_worktree_config(checkout, target, normalized)
     try:
         enabled = _worktree_config_enabled(checkout)
@@ -186,7 +186,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ticket", action="store_true", required=True)
     parser.parse_args()
-    booley_dir = Path(os.environ.get("BOOLEY_DIR", "/booley-project"))
+    booley_dir = Path(os.environ.get("BOOLEY_DIR", BOOLEY_DIR_TARGET))
     identity = load_git_identity(booley_dir)
     checkout = Path(os.environ.get("BOOLEY_GIT_CHECKOUT", Path.cwd()))
     apply_git_identity(checkout, identity)

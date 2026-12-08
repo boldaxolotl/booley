@@ -5,26 +5,26 @@ from __future__ import annotations
 import shutil
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 from booley.audit import host_environment
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
-from booley.core.private_store import ProjectStore
+from booley.core.host_shell import quote_arg
+from booley.core.private_store import ProjectStore, ProjectStoreEntry
 from booley.harness import bootstrap
-from booley.runtime import (
-    issuance_invalidation,
-    runtime_context,
-    session_admission,
-    session_issuance,
-    session_refresh,
-)
+from booley.projects import inventory
+from booley.runtime import runtime_context, session
 from booley.runtime.host_install import (
+    SHADOWED_INSTALL_FIX,
     HostInstallationError,
     current_host_installation,
     host_identity_differences,
     load_host_installation,
+    shadowing_installs,
 )
-from booley.runtime.image_lifecycle import Intent
+from booley.runtime.images import Intent
 from booley.runtime.paths import skills_dir
+from booley.runtime.platform_paths import run_captured_bounded, same_host_path
 
 MIN_PY = (3, 11)
 
@@ -37,9 +37,12 @@ class HostDiagnosticResult:
     docker_exe: str | None
 
 
-def inspect_host() -> HostDiagnosticResult:
+def inspect_host(project_root: Path, *, sandbox_root: Path) -> HostDiagnosticResult:
     """Probe health without installing or repairing host capabilities.
 
+    *project_root* is the Project Doctor runs for: a Sandbox or Session stamp of that
+    Project gates, while the same state of another Project is only a NOTE.
+    *sandbox_root* is the root of the Sandbox that serves the checkout.
     Inside a Sandbox, host preparation and clock probes are skipped.
     Environment probes retain their bounded process/network timeouts.
     """
@@ -52,7 +55,7 @@ def inspect_host() -> HostDiagnosticResult:
     if runtime_context.inside_session_runtime():
         report.skip("Host Bootstrap check skipped inside the Sandbox")
         runtime = host_environment.probe_container_runtime(
-            "docker", inside_session_runtime=True, which=shutil.which
+            "docker", inside_session_runtime=True, which=shutil.which, run=run_captured_bounded
         )
         _add_environment(runtime.finding, report)
         docker_exe = runtime.executable
@@ -66,47 +69,110 @@ def inspect_host() -> HostDiagnosticResult:
         )
         docker_exe = shutil.which("docker") if docker_ready else None
         if result.policy is not None:
-            _inspect_sandbox_egress(result.policy.egress, docker_ready, report)
+            _inspect_sandbox_egress(result.policy.egress, docker_ready, project_root, report)
+        _inspect_devcontainers_containers(docker_ready, sandbox_root, report)
         _add_environment(host_environment.probe_host_clock(), report)
-        _inspect_session_stores(report)
+        _inspect_session_stores(project_root, report)
     return HostDiagnosticResult(report.report(), docker_exe)
 
 
-def _inspect_session_stores(report: Findings) -> None:
-    """Scan each per-Project Session store read-only for files that fail closed at use."""
-    stores: tuple[ProjectStore, ...] = (
-        session_issuance.stamp_store(),
-        session_admission.claim_store(),
-        session_refresh.journal_store(),
-        issuance_invalidation.journal_store(),
+def _store_repair(project_root: Path) -> str:
+    """Return how to repair a bad Session store file.
+
+    A file named for one Project may hold another's Project Root, so from a linked
+    worktree the repair points at the command the message names rather than naming one.
+    """
+    reissue = "`booley init --seed`"
+    if runtime_context.linked_worktree_owner(project_root) is not None:
+        reissue = "the `booley init --seed --project` command it names"
+    return (
+        "apply the repair in the message, in order (a misnamed file: run any Docker "
+        f"commands it names, then remove the file and reissue with {reissue}); "
+        "when the message names no repair, remove the file it names; then rerun "
+        "`booley doctor`; Doctor names one file per store, so rerun until it passes"
     )
-    count = 0
+
+
+def _inspect_session_stores(project_root: Path, report: Findings) -> None:
+    """Scan each per-Project Session store read-only for files that fail closed at use."""
+    repair = _store_repair(project_root)
+    stamp_store = session.stamp_store()
     healthy = True
-    for store in stores:
-        try:
-            count += len(store.scan())
-        except store.private.error_type as exc:
-            # The message carries its own repair (reissue, chmod, or the stray path).
-            report.fail(
-                f"Session store check: {exc}",
-                "apply the repair in the message (a misnamed file: remove it and reissue with "
-                "`booley init --seed`) or remove the file it names, then rerun `booley doctor`; "
-                "Doctor names one file per store, so rerun until it passes",
-            )
-            healthy = False
+    count = 0
+    stamps: tuple[ProjectStoreEntry, ...] = ()  # stays empty when the stamp scan fails
+    try:
+        stamps, bad_stamps = stamp_store.scan_each()
+        count += len(stamps)
+        healthy = _report_bad_stamps(stamp_store, bad_stamps, project_root, report, repair)
+    except stamp_store.private.error_type as exc:
+        report.fail(f"Session store check: {exc}", repair)
+        healthy = False
+    # The journal store is scanned host-wide at use, so a bad file of any Project
+    # fails this Project's commands too.
+    journals = session.journal_store()
+    try:
+        count += len(journals.scan())
+    except journals.private.error_type as exc:
+        report.fail(f"Session store check: {exc}", repair)
+        healthy = False
     if healthy:
         report.pass_(f"Session stores: {count} per-Project file(s) match their Project Roots")
+    if stamps:  # a failing sibling store must not hide stamps that scanned cleanly
+        _inspect_forgotten_stamps(stamps, report)
 
 
-def _inspect_sandbox_egress(host_egress: str, docker_ready: bool, report: Findings) -> None:
+def _report_bad_stamps(
+    store: ProjectStore,
+    bad_stamps: tuple[tuple[Path, RuntimeError], ...],
+    project_root: Path,
+    report: Findings,
+    repair: str,
+) -> bool:
+    """FAIL for a bad stamp file named for this Project; NOTE for any other Project's."""
+    own = {path.name for path in store.paths(str(project_root.resolve()))}
+    for path, exc in bad_stamps:
+        if path.name in own:
+            report.fail(f"Session store check: {exc}", repair)
+        else:
+            report.note(
+                f"another Project's Sandbox issuance stamp is unusable: {exc}; "
+                "only that Project's Sandbox starts are refused",
+                repair,
+            )
+    return not bad_stamps
+
+
+def _inspect_forgotten_stamps(stamps: tuple[ProjectStoreEntry, ...], report: Findings) -> None:
+    """NOTE once about stamps of deleted Projects that the Project Inventory no longer holds."""
+    try:
+        orphans = session.orphan_stamp_roots(stamps, inventory.known_roots())
+    except inventory.ProjectInventoryError as exc:
+        report.skip(f"forgotten-Project stamp check skipped: {exc}")
+        return
+    if orphans:
+        command = " ".join(quote_arg(root) for root in orphans)
+        report.note(
+            f"{len(orphans)} Sandbox issuance stamp(s) belong to deleted Projects "
+            "not in the Project Inventory",
+            "if these folders are deleted (not on an unmounted drive), remove the stamps with "
+            f"`booley projects prune-stamps {command}`, which keeps those Projects' images "
+            "and state volumes; `booley projects forget --purge <root>` also removes those",
+        )
+        for root in orphans:
+            report.detail(f"    {root}", verbose_only=False)
+
+
+def _inspect_sandbox_egress(
+    host_egress: str, docker_ready: bool, project_root: Path, report: Findings
+) -> None:
     """Report the host egress mode and each running Sandbox issued for the other mode."""
     report.pass_(f"host Sandbox egress mode: {host_egress}")
     if not docker_ready:
         report.skip("running Sandbox egress check skipped - Docker is not ready")
         return
     try:
-        sandboxes = session_admission.running_sandboxes()
-    except session_admission.AdmissionError as exc:
+        sandboxes = session.running_sandboxes()
+    except session.AdmissionError as exc:
         report.fail(
             f"cannot check running Sandboxes against host egress mode: {exc}",
             "resolve the reported Sandbox problem (Sandbox starts are refused for the same "
@@ -115,17 +181,40 @@ def _inspect_sandbox_egress(host_egress: str, docker_ready: bool, report: Findin
         return
     mismatched = [item for item in sandboxes if item.egress != host_egress]
     for item in mismatched:
-        report.warn(
+        message = (
             f"Sandbox {item.name} (Project {item.project_root}) runs with egress "
-            f"'{item.egress}' but host [sandbox] egress = '{host_egress}'",
-            session_admission.recreate_remedy(item),
-            check_id="host.sandbox-egress-mismatch",
-            subject=item.project_root,
+            f"'{item.egress}' but host [sandbox] egress = '{host_egress}'"
         )
+        fix = session.recreate_remedy(item)
+        if same_host_path(item.project_root, str(project_root)):
+            report.warn(
+                message, fix, check_id="host.sandbox-egress-mismatch", subject=item.project_root
+            )
+        else:  # another Project's Sandbox cannot make this Project's commands fail
+            report.note(message, fix)
     if not mismatched:
         report.pass_(
             f"{len(sandboxes)} running Booley Sandbox(es) match host egress mode {host_egress}"
         )
+
+
+def _inspect_devcontainers_containers(
+    docker_ready: bool, sandbox_root: Path, report: Findings
+) -> None:
+    """Fail once when a container Dev Containers created exists for *sandbox_root*."""
+    if not docker_ready:
+        report.skip("Dev Containers container check skipped - Docker is not ready")
+        return
+    try:
+        names = session.devcontainers_containers(sandbox_root)
+    except session.AdmissionError as exc:
+        report.fail(str(exc), "restore Docker, then rerun booley doctor")
+        return
+    if names:
+        message, fix = session.devcontainers_finding(names)
+        report.fail(message, fix)
+        return
+    report.pass_("no container that Dev Containers created for this Project")
 
 
 def _inspect_host_installation(report: Findings) -> None:
@@ -136,11 +225,15 @@ def _inspect_host_installation(report: Findings) -> None:
         report.fail(str(exc), "booley bootstrap")
         return
     if actual != identity:
-        report.fail(
+        message = (
             "current Booley process does not match the canonical host installation "
-            f"({host_identity_differences(identity, actual)})",
-            "booley bootstrap --update",
+            f"({host_identity_differences(identity, actual)})"
         )
+        listing = shadowing_installs(identity, actual)
+        if listing:
+            report.fail(f"{message}; {listing}", SHADOWED_INSTALL_FIX)
+        else:
+            report.fail(message, "booley bootstrap --update")
         return
     report.pass_(
         "canonical Booley host installation "
@@ -178,7 +271,7 @@ def _add_bootstrap(result: bootstrap.BootstrapResult, report: Findings) -> None:
     for finding in result.findings:
         message = f"Host Bootstrap {finding.resource}: {finding.detail}"
         if finding.state is bootstrap.BootstrapState.ERROR:
-            report.fail(message, "booley bootstrap")
+            report.fail(message, finding.doctor_fix or "booley bootstrap")
         elif finding.state is bootstrap.BootstrapState.PENDING:
             report.warn(
                 f"{message} — run booley bootstrap",
@@ -186,10 +279,6 @@ def _add_bootstrap(result: bootstrap.BootstrapResult, report: Findings) -> None:
                 subject=finding.resource,
             )
         elif finding.state is bootstrap.BootstrapState.WARNING:
-            report.warn(
-                message,
-                check_id="host.bootstrap-warning",
-                subject=finding.resource,
-            )
+            report.warn(message, check_id="host.bootstrap-warning", subject=finding.resource)
         else:
             report.pass_(message)

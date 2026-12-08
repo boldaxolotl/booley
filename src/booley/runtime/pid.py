@@ -10,9 +10,7 @@ from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 
-from booley.core.process_identity import (
-    ProcessIdentity as ProcessIdentity,  # noqa: PLC0414 — preserve the public import after moving the neutral value
-)
+from booley.core.process_identity import ProcessIdentity as ProcessIdentity  # noqa: PLC0414 — preserve the public import after moving the neutral value
 
 
 class ProcessState(StrEnum):
@@ -129,9 +127,27 @@ def _observe_portable_process(identity: ProcessIdentity) -> ProcessObservation:
     return ProcessObservation(state)
 
 
+def _read_self_namespace(proc_root: Path) -> str | None:
+    try:
+        return str((proc_root / "self" / "ns" / "pid").readlink())
+    except OSError:
+        return None
+
+
+def _can_observe_procfs_namespace(identity: ProcessIdentity, proc_root: Path) -> bool:
+    if not sys.platform.startswith("linux") and proc_root == Path("/proc"):
+        return False
+    observer_namespace = _read_self_namespace(proc_root)
+    if observer_namespace is None:
+        return proc_root != Path("/proc")
+    return observer_namespace == identity.identity_scope
+
+
 def _observe_procfs_process(
     identity: ProcessIdentity, *, proc_root: Path = Path("/proc")
 ) -> ProcessObservation:
+    if not _can_observe_procfs_namespace(identity, proc_root):
+        return ProcessObservation(UNKNOWN)
     try:
         stat = (proc_root / str(identity.pid) / "stat").read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -159,12 +175,30 @@ def observe_process(
     return _observe_procfs_process(identity, proc_root=proc_root)
 
 
-def _windows_pid_alive(pid: int) -> bool:
-    """Return whether a Windows PID is live, treating uncertainty as live."""
+def open_windows_process(pid: int, access: int) -> int | None:
+    """Open a Windows handle to *pid* with *access* rights; ``None`` when refused.
+
+    The caller closes the handle. After ``None``, ``ctypes.get_last_error`` says why.
+    """
+    if sys.platform != "win32":
+        raise OSError("open_windows_process is Windows-only")
     import ctypes
     from ctypes import wintypes
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    return kernel32.OpenProcess(access, False, pid) or None
+
+
+def _windows_pid_alive(pid: int) -> bool:
+    """Return whether a Windows PID is live, treating uncertainty as live."""
+    if sys.platform != "win32":
+        raise OSError("_windows_pid_alive is Windows-only")
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     process_query_limited_information = 0x1000
     error_invalid_parameter = 87
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
@@ -191,10 +225,12 @@ def _windows_pid_alive(pid: int) -> bool:
 
 def _windows_process_identity(pid: int) -> ProcessIdentity | None:
     """Capture a Windows PID's creation time as its durable identity."""
+    if sys.platform != "win32":
+        raise OSError("_windows_process_identity is Windows-only")
     import ctypes
     from ctypes import wintypes
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     process_query_limited_information = 0x1000
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE

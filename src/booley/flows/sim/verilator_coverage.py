@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal, Protocol
 
 from booley.core.boundary import as_positive_int
+from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.test_runs import TestRun
 
 from .backends.shared import RunTerminationKind, SimulationFailureKind
-from .coverage_campaign import (
+from .coverage_json import FrozenJson, content_digest, freeze_coverage_mapping
+from .coverage_record import (
     NO_DECLARED_INPUTS_FINGERPRINT,
     CoverageArtifact,
     CoverageCapability,
@@ -26,10 +30,12 @@ from .coverage_campaign import (
     SimulationVerdict,
     encode_coverage_point_id,
 )
-from .coverage_json import FrozenJson, content_digest
+from .custom_metrics import CustomMetricObservation, serialize_custom_metrics
 from .execution.artifacts import artifact_path_component
 from .execution.contract import PreSimEvidence, pre_sim_failure_message
 from .execution.freshness import (
+    ArtifactFailure,
+    ArtifactFreshnessError,
     ArtifactStamp,
     ArtifactValidationError,
     snapshot_artifact,
@@ -55,7 +61,7 @@ VERILATOR_COVERAGE_INSTRUMENTATION = (
 
 
 _NATIVE_HEADER = "# SystemC::Coverage-3"
-_NATIVE_RECORD_RE = re.compile(r"^C '(?P<identity>.*)' (?P<hits>[0-9]+)$")
+_NATIVE_ENTRY_RE = re.compile(r"^C '(?P<identity>.*)' (?P<hits>[0-9]+)$")
 _RECORD_METRICS = {
     "line": "line",
     "branch": "branch",
@@ -68,7 +74,7 @@ _RECORD_METRICS = {
 _SCORED_METRICS = frozenset({"line", "branch", "expression", "toggle", "cover_property"})
 
 
-class _NativeRecordError(ValueError):
+class _NativeEntryError(ValueError):
     """A compatible native file contains an unqueryable record."""
 
 
@@ -88,11 +94,7 @@ class _MergeError(RuntimeError):
     """The native merge could not establish equivalent complete evidence."""
 
     def __init__(
-        self,
-        code: str,
-        message: str,
-        *,
-        artifact: CoverageArtifact | None = None,
+        self, code: str, message: str, *, artifact: CoverageArtifact | None = None
     ) -> None:
         self.code = code
         self.artifact = artifact
@@ -101,11 +103,12 @@ class _MergeError(RuntimeError):
 
 @dataclass(frozen=True)
 class CoverageSource:
-    """One explicit native-to-Campaign source mapping from the resolved Target."""
+    """One explicit native-to-Coverage Record source mapping from the resolved Target."""
 
     native_path: str
     path: str
     kind: CoverageSourceKind
+    export_qualified: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,12 +121,6 @@ class CoverageTarget:
     harness: CoverageHarness
     sources: tuple[CoverageSource, ...]
     custom_main_hooks: tuple[str, ...] = ()
-    foreign_paths: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
-    """Private-mirror export name -> Project-relative path, for isolated Projects.
-
-    Names a non-source file (a header) that a native record points at by the
-    path the build read it under, so reports never show the mirror.
-    """
 
 
 @dataclass(frozen=True)
@@ -231,6 +228,8 @@ class SimulationRunResult:
     failure_kind: SimulationFailureKind = ""
     simulator_returncode: int | None = None
     diagnostics: tuple[CoverageFinding, ...] = ()
+    cycles: int | None = None
+    custom_metrics: Mapping[str, CustomMetricObservation] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -260,12 +259,33 @@ class SimulationExecutionPort(Protocol):
 
     def command(self, request: SimulationCommandRequest) -> SimulationCommandResult: ...
 
+
+class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
+    """A Simulation execution seam that also binds one authenticated build image."""
+
+    def retaining_build_lease(self) -> AbstractContextManager[None]:
+        """Keep a build's slot lease until the context ends, so its image can be copied."""
+        ...
+
+    def set_pre_sim_evidence_sink(self, sink: Callable[[PreSimEvidence], None]) -> None:
+        """Publish the evidence of every Pre-Sim Commands firing through *sink*."""
+        ...
+
     def authenticated_image(self) -> tuple[Path, tuple[Path, ...]]:
         """Return the exact authorized simulator image used by subsequent runs."""
         ...
 
-    def bind_authenticated_attempt(self, snapshot_root: Path, run_cwd: Path) -> None:
-        """Bind subsequent runs to one authenticated snapshot and run directory."""
+    def bind_authenticated_attempt(
+        self,
+        bundle_root: Path,
+        evidence_root: Path,
+        run_cwd: Path,
+        verify_bundle: Callable[[], None],
+    ) -> None:
+        """Bind subsequent runs to one authenticated bundle and run directory.
+
+        Runs write only under *evidence_root* and call *verify_bundle* before each launch.
+        """
         ...
 
 
@@ -322,7 +342,7 @@ class CoverageCollectionResult:
 
 
 @dataclass(frozen=True)
-class _NativeRecord:
+class _NativeEntry:
     identity: str
     attributes: Mapping[str, str]
     hits: int
@@ -332,7 +352,7 @@ class _NativeRecord:
 class _CollectedRun:
     run: CoverageRun
     artifact: CoverageArtifact | None
-    records: tuple[_NativeRecord, ...]
+    records: tuple[_NativeEntry, ...]
     findings: tuple[CoverageFinding, ...] = ()
     hook_artifact: CoverageArtifact | None = None
     infrastructure_error: bool = False
@@ -360,7 +380,7 @@ def _run_stem(index: int, selected: SelectedCoverageRun) -> str:
 
 
 def _run_id(index: int, selected: SelectedCoverageRun) -> str:
-    """The Campaign-unique id of one run: its ordinal and Test Run name."""
+    """The id of one run, unique within its Coverage Record: its ordinal and Test Run name."""
     return f"run:{index:03d}:{artifact_path_component(selected.run_name)}"
 
 
@@ -372,7 +392,7 @@ def _coverage_run(
     raw_artifact: str | None,
     attributes: Mapping[str, FrozenJson],
 ) -> CoverageRun:
-    """Build the Campaign record of the *index*-th run, named by its Test Run."""
+    """Build the CoverageRun of the *index*-th run, named by its Test Run."""
     return CoverageRun(
         id=_run_id(index, selected),
         test=selected.name,
@@ -394,7 +414,7 @@ def _parse_attributes(identity: str) -> Mapping[str, str]:
             continue
         key, separator, value = pair.partition("\x02")
         if not separator or not key or key in attributes:
-            raise _NativeRecordError("malformed or duplicate native coverage attribute")
+            raise _NativeEntryError("malformed or duplicate native coverage attribute")
         attributes[key] = value
     return MappingProxyType(dict(sorted(attributes.items())))
 
@@ -403,34 +423,30 @@ def _validate_record_attributes(attributes: Mapping[str, str]) -> None:
     for name in ("l", "n"):
         value = attributes.get(name)
         if value is not None and not value.isdigit():
-            raise _NativeRecordError(
+            raise _NativeEntryError(
                 f"native coverage attribute {name!r} must be a nonnegative integer"
             )
 
 
-def _parse_native(path: Path) -> tuple[_NativeRecord, ...]:
+def _parse_native(path: Path) -> tuple[_NativeEntry, ...]:
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as exc:
-        raise _NativeRecordError("native coverage database is not readable UTF-8") from exc
+        raise _NativeEntryError("native coverage database is not readable UTF-8") from exc
     if not lines or lines[0] != _NATIVE_HEADER:
         raise _NativeFormatError("incompatible Verilator native coverage header")
-    records: list[_NativeRecord] = []
+    records: list[_NativeEntry] = []
     for line in lines[1:]:
         if not line:
             continue
-        match = _NATIVE_RECORD_RE.fullmatch(line)
+        match = _NATIVE_ENTRY_RE.fullmatch(line)
         if match is None:
-            raise _NativeRecordError("malformed Verilator native coverage record")
+            raise _NativeEntryError("malformed Verilator native counter entry")
         identity = match["identity"]
         attributes = _parse_attributes(identity)
         _validate_record_attributes(attributes)
         records.append(
-            _NativeRecord(
-                identity=identity,
-                attributes=attributes,
-                hits=int(match["hits"]),
-            )
+            _NativeEntry(identity=identity, attributes=attributes, hits=int(match["hits"]))
         )
     return tuple(records)
 
@@ -471,7 +487,18 @@ def _collect_one_run(
         collected = _collected_infrastructure_failure(
             request, context, replace(result, output=f"{result.output}\n{exc}".strip())
         )
-    return replace(collected, findings=(*collected.findings, *result.diagnostics))
+    collected = replace(collected, findings=(*collected.findings, *result.diagnostics))
+    if result.cycles is None and not result.custom_metrics:
+        return collected
+    extra: dict[str, FrozenJson] = {}
+    if result.cycles is not None:
+        extra["cycle_count"] = result.cycles
+    if result.custom_metrics:
+        extra["custom_metrics"] = freeze_coverage_mapping(
+            serialize_custom_metrics(result.custom_metrics)
+        )
+    attributes = MappingProxyType({**collected.run.attributes, **extra})
+    return replace(collected, run=replace(collected.run, attributes=attributes))
 
 
 def _collect_run_result(
@@ -489,19 +516,14 @@ def _collect_run_result(
 
 
 def _collect_run_evidence(
-    request: CoverageCollectionRequest,
-    context: _RunContext,
-    result: SimulationRunResult,
+    request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
 ) -> _CollectedRun:
     hook_artifact, hook_error = _load_hook_evidence(request, context)
     raw_result = _read_raw_artifact(request, context, result.verdict)
     if isinstance(raw_result, _CollectedRun):
-        if hook_error is not None and hook_error.code == "COV_WRITE_HOOK_FAILED":
+        if hook_error is not None and _hook_error_precedes(hook_error, raw_result):
             raw_artifact = raw_result.artifact
-            if raw_artifact is not None and raw_artifact.state in {
-                "incompatible",
-                "unqueryable",
-            }:
+            if raw_artifact is not None and raw_artifact.state in {"incompatible", "unqueryable"}:
                 raw_artifact = replace(raw_artifact, state="write_failed")
             return _hook_failure_run(
                 request,
@@ -516,21 +538,10 @@ def _collect_run_evidence(
     raw_artifact, records = raw_result
     if hook_error is not None:
         return _hook_failure_run(
-            request,
-            context,
-            result.verdict,
-            raw_artifact,
-            records,
-            hook_artifact,
-            hook_error,
+            request, context, result.verdict, raw_artifact, records, hook_artifact, hook_error
         )
     return _finish_run(
-        context,
-        result.verdict,
-        raw_artifact,
-        records,
-        hook_artifact,
-        pre_sim=result.pre_sim,
+        context, result.verdict, raw_artifact, records, hook_artifact, pre_sim=result.pre_sim
     )
 
 
@@ -539,7 +550,7 @@ def _hook_failure_run(
     context: _RunContext,
     verdict: SimulationVerdict,
     raw_artifact: CoverageArtifact | None,
-    records: tuple[_NativeRecord, ...],
+    records: tuple[_NativeEntry, ...],
     hook_artifact: CoverageArtifact | None,
     error: _HookEvidenceError,
 ) -> _CollectedRun:
@@ -557,9 +568,7 @@ def _hook_failure_run(
 
 
 def _collected_infrastructure_failure(
-    request: CoverageCollectionRequest,
-    context: _RunContext,
-    result: SimulationRunResult,
+    request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
 ) -> _CollectedRun:
     failed = _run_failure(
         request,
@@ -582,17 +591,11 @@ def _collected_infrastructure_failure(
             }
         ),
     )
-    return replace(
-        failed,
-        infrastructure_error=True,
-        infrastructure_detail=result.output,
-    )
+    return replace(failed, infrastructure_error=True, infrastructure_detail=result.output)
 
 
 def _collected_simulation_abort(
-    request: CoverageCollectionRequest,
-    context: _RunContext,
-    result: SimulationRunResult,
+    request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
 ) -> _CollectedRun:
     """Retain a design-caused abort without treating it as collector evidence."""
     return _run_failure(
@@ -639,9 +642,7 @@ def _pre_sim_attributes(evidence: PreSimEvidence | None) -> Mapping[str, FrozenJ
 
 
 def _pre_sim_failure(
-    request: CoverageCollectionRequest,
-    context: _RunContext,
-    result: SimulationRunResult,
+    request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
 ) -> _CollectedRun:
     evidence = result.pre_sim
     assert evidence is not None
@@ -656,16 +657,12 @@ def _pre_sim_failure(
         attributes=_pre_sim_attributes(evidence),
     )
     return replace(
-        failed,
-        infrastructure_error=result.infrastructure_error,
-        infrastructure_detail=message,
+        failed, infrastructure_error=result.infrastructure_error, infrastructure_detail=message
     )
 
 
 def _prepare_run(
-    request: CoverageCollectionRequest,
-    index: int,
-    selected: SelectedCoverageRun,
+    request: CoverageCollectionRequest, index: int, selected: SelectedCoverageRun
 ) -> _RunContext:
     run_id = _run_id(index, selected)
     stem = _run_stem(index, selected)
@@ -706,26 +703,15 @@ def _run_request(request: CoverageCollectionRequest, context: _RunContext) -> Si
 
 
 def _read_raw_artifact(
-    request: CoverageCollectionRequest,
-    context: _RunContext,
-    verdict: SimulationVerdict,
-) -> tuple[CoverageArtifact, tuple[_NativeRecord, ...]] | _CollectedRun:
+    request: CoverageCollectionRequest, context: _RunContext, verdict: SimulationVerdict
+) -> tuple[CoverageArtifact, tuple[_NativeEntry, ...]] | _CollectedRun:
     try:
         validate_fresh_artifact(
-            context.raw_path,
-            roots=(request.artifact_root,),
-            before=context.raw_before,
+            context.raw_path, roots=(request.artifact_root,), before=context.raw_before
         )
-    except ArtifactValidationError:
-        missing = not context.raw_path.is_file()
-        return _run_failure(
-            request,
-            context,
-            verdict,
-            code="COV_RAW_FILE_MISSING" if missing else "COV_RAW_FILE_STALE",
-            message=_raw_freshness_message(context.test.run_name, missing),
-            state=None if missing else "stale",
-        )
+    except ArtifactFreshnessError as exc:
+        code, message, state = _raw_failure(context.test.run_name, exc.cause)
+        return _run_failure(request, context, verdict, code=code, message=message, state=state)
     try:
         records = _parse_native(context.raw_path)
     except _NativeFormatError:
@@ -737,7 +723,7 @@ def _read_raw_artifact(
             message=f"Test {context.test.run_name!r} produced an incompatible native database.",
             state="incompatible",
         )
-    except _NativeRecordError:
+    except _NativeEntryError:
         return _run_failure(
             request,
             context,
@@ -756,17 +742,34 @@ def _read_raw_artifact(
     return artifact, records
 
 
-def _raw_freshness_message(test: str, missing: bool) -> str:
-    if missing:
-        return f"Test {test!r} produced no native coverage database."
-    return f"Test {test!r} did not freshly write its native database."
+def _raw_failure(test: str, cause: ArtifactFailure) -> tuple[str, str, str | None]:
+    """Map a validator cause to the finding code, message, and retained artifact state."""
+    match cause:
+        case ArtifactFailure.MISSING:
+            return (
+                "COV_RAW_FILE_MISSING",
+                f"Test {test!r} produced no native coverage database.",
+                None,
+            )
+        case ArtifactFailure.STALE:
+            return (
+                "COV_RAW_FILE_STALE",
+                f"Test {test!r} did not freshly write its native database.",
+                "stale",
+            )
+        case ArtifactFailure.OUTSIDE_ROOTS:
+            detail = "escapes the coverage artifact root"
+        case ArtifactFailure.NOT_REGULAR_FILE:
+            detail = "is not a regular file"
+    # Unsafe files are never read or hashed, so no artifact is retained.
+    return "COV_RAW_FILE_UNSAFE", f"Test {test!r} native coverage database {detail}.", None
 
 
 def _finish_run(
     context: _RunContext,
     verdict: SimulationVerdict,
     raw_artifact: CoverageArtifact,
-    records: tuple[_NativeRecord, ...],
+    records: tuple[_NativeEntry, ...],
     hook_artifact: CoverageArtifact | None,
     *,
     pre_sim: PreSimEvidence | None = None,
@@ -795,7 +798,7 @@ def _run_failure(
     message: str,
     state: str | None = None,
     artifact: CoverageArtifact | None = None,
-    records: tuple[_NativeRecord, ...] = (),
+    records: tuple[_NativeEntry, ...] = (),
     hook_artifact: CoverageArtifact | None = None,
     pointer: str = "raw_artifact",
     attributes: Mapping[str, FrozenJson] | None = None,
@@ -822,21 +825,32 @@ def _run_failure(
     return _CollectedRun(run, artifact, records, (finding,), hook_artifact)
 
 
+def _hook_error_precedes(hook_error: _HookEvidenceError, raw_failure: _CollectedRun) -> bool:
+    """Whether the hook error, not the raw-database failure, is the run's diagnostic.
+
+    A missing or stale database is explained by a hook that did not run correctly; an unsafe,
+    incompatible, or unreadable one exists and is wrong for a reason no hook call explains.
+    """
+    if hook_error.code == "COV_WRITE_HOOK_FAILED":
+        return True
+    return raw_failure.findings[0].code in {"COV_RAW_FILE_MISSING", "COV_RAW_FILE_STALE"}
+
+
 def _load_hook_evidence(
-    request: CoverageCollectionRequest,
-    context: _RunContext,
+    request: CoverageCollectionRequest, context: _RunContext
 ) -> tuple[CoverageArtifact | None, _HookEvidenceError | None]:
     if context.hook_path is None:
         return None, None
     try:
         validate_fresh_artifact(
-            context.hook_path,
-            roots=(request.artifact_root,),
-            before=context.hook_before,
+            context.hook_path, roots=(request.artifact_root,), before=context.hook_before
         )
     except ArtifactValidationError:
+        # No hook wrote evidence, so the first required hook is the one that did not run.
+        stem = "WRITE" if request.reset_included else "WINDOW"
+        hook = "write" if request.reset_included else "start"
         return None, _HookEvidenceError(
-            "COV_WINDOW_HOOK_MISSING", "Coverage start hook produced no fresh evidence."
+            f"COV_{stem}_HOOK_MISSING", f"Coverage {hook} hook produced no fresh evidence."
         )
     artifact = _artifact(
         context.hook_path,
@@ -862,19 +876,16 @@ def _read_hook_document(path: Path, run_id: str) -> dict[str, object]:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError, UnicodeError) as exc:
         raise _HookEvidenceError(
-            "COV_WINDOW_HOOK_INVALID",
-            "Coverage hook evidence was not valid JSON.",
+            "COV_WINDOW_HOOK_INVALID", "Coverage hook evidence was not valid JSON."
         ) from exc
     if not isinstance(document, dict) or document.get("$schema") != "booley.coverage-hook/v1":
         raise _HookEvidenceError(
-            "COV_WINDOW_HOOK_INVALID",
-            "Coverage hook evidence has an invalid schema.",
+            "COV_WINDOW_HOOK_INVALID", "Coverage hook evidence has an invalid schema."
         )
     events = document.get("events")
     if document.get("run_id") != run_id or not isinstance(events, list):
         raise _HookEvidenceError(
-            "COV_WINDOW_HOOK_INVALID",
-            "Coverage hook evidence does not identify its run.",
+            "COV_WINDOW_HOOK_INVALID", "Coverage hook evidence does not identify its run."
         )
     return document
 
@@ -891,10 +902,7 @@ def _validate_hook_events(events: object, require_start: bool, require_write: bo
         and starts[0].get("success") is True
         and writes[0].get("success") is True
     ):
-        _require_hook_order(
-            _valid_hook_sequence(starts[0]),
-            _valid_hook_sequence(writes[0]),
-        )
+        _require_hook_order(_valid_hook_sequence(starts[0]), _valid_hook_sequence(writes[0]))
     start_sequence = _require_hook(starts, "WINDOW") if require_start else None
     write_sequence = _require_hook(writes, "WRITE") if require_write else None
     _require_hook_order(start_sequence, write_sequence)
@@ -928,8 +936,7 @@ def _require_hook(events: list[dict[str, object]], code_stem: str) -> int:
         )
     if not events:
         raise _HookEvidenceError(
-            f"COV_{code_stem}_HOOK_MISSING",
-            f"Coverage {code_stem.lower()} hook did not run.",
+            f"COV_{code_stem}_HOOK_MISSING", f"Coverage {code_stem.lower()} hook did not run."
         )
     if events[0].get("success") is not True:
         raise _HookEvidenceError(
@@ -939,8 +946,7 @@ def _require_hook(events: list[dict[str, object]], code_stem: str) -> int:
     sequence = as_positive_int(events[0].get("sequence"), 0)
     if not sequence:
         raise _HookEvidenceError(
-            "COV_WINDOW_HOOK_INVALID",
-            "Coverage hook evidence has an invalid event sequence.",
+            "COV_WINDOW_HOOK_INVALID", "Coverage hook evidence has an invalid event sequence."
         )
     return sequence
 
@@ -959,9 +965,11 @@ def _subject(metric: str, attributes: Mapping[str, str]) -> Mapping[str, str]:
 
 
 def _point_for_record(
-    record: _NativeRecord,
+    record: _NativeEntry,
     source: CoverageSource,
     hits_by_run: Mapping[str, int],
+    *,
+    native_key: str,
 ) -> CoveragePoint:
     record_type = record.attributes.get("t", "")
     metric = _RECORD_METRICS[record_type]
@@ -973,7 +981,7 @@ def _point_for_record(
         "end": {"line": line, "column": column},
     }
     subject = dict(_subject(metric, record.attributes))
-    collector = {"record_type": record_type, "native_key": record.identity}
+    collector = {"record_type": record_type, "native_key": native_key}
     identity_document: dict[str, object] = {
         "metric": metric,
         "location": location,
@@ -1003,55 +1011,103 @@ def _point_for_record(
     )
 
 
+def _canonical_native_key(identity: str, source: CoverageSource) -> str:
+    """Replace the file attribute with the Project path for export-qualified headers."""
+    if not source.export_qualified:
+        return identity
+    return "\x01".join(
+        f"f\x02{source.path}" if part.startswith("f\x02") else part
+        for part in identity.split("\x01")
+    )
+
+
 def _normalize_points(
     request: CoverageCollectionRequest, collected: tuple[_CollectedRun, ...]
 ) -> tuple[CoveragePoint, ...]:
-    sources = {source.native_path: source for source in request.target.sources}
+    matcher = _SourceMatcher(request.target.sources)
     incidence: dict[str, dict[str, int]] = {}
-    records: dict[str, _NativeRecord] = {}
+    entries: dict[str, tuple[_NativeEntry, CoverageSource]] = {}
     for item in collected:
         for record in item.records:
-            records[record.identity] = record
+            if record.attributes.get("t") not in _RECORD_METRICS:
+                continue
+            source = matcher.match(record.attributes.get("f", ""))
+            key = _canonical_native_key(record.identity, source)
+            entries[key] = (record, source)
             if record.hits > 0:
-                incidence.setdefault(record.identity, {})[item.run.id] = record.hits
-    points = []
-    for identity, record in records.items():
-        if record.attributes.get("t") not in _RECORD_METRICS:
-            continue
-        native_path = record.attributes.get("f", "")
-        source = _match_source(sources, native_path, request.target.foreign_paths)
-        points.append(_point_for_record(record, source, incidence.get(identity, {})))
+                run_hits = incidence.setdefault(key, {})
+                run_hits[item.run.id] = run_hits.get(item.run.id, 0) + record.hits
+    points = [
+        _point_for_record(record, source, incidence.get(key, {}), native_key=key)
+        for key, (record, source) in entries.items()
+    ]
     return tuple(sorted(points, key=lambda point: (point.identity.metric, point.id)))
 
 
-def _match_source(
-    sources: Mapping[str, CoverageSource],
-    native_path: str,
-    foreign_paths: Mapping[str, str],
-) -> CoverageSource:
-    """Match Verilator's staged/absolute filename to one resolved Target input."""
-    if native_path in sources:
-        return sources[native_path]
-    normalized = native_path.replace("\\", "/")
-    # An export name is unique per input, so it settles a name the suffix rule
-    # below would call ambiguous (`tb.sv` beside `rtl/tb.sv`), or match a root
-    # source by file name alone.
-    named = {
-        path
-        for export, path in foreign_paths.items()
-        if normalized == export or normalized.endswith(f"/{export}")
-    }
-    if len(named) == 1:
-        (path,) = named
-        return sources.get(path) or CoverageSource(native_path, path, "foreign")
-    matches = []
-    for declared, source in sources.items():
-        suffix = declared.replace("\\", "/").lstrip("/")
-        if normalized.endswith(f"/{suffix}"):
-            matches.append(source)
-    if len(matches) == 1:
-        return matches[0]
-    return CoverageSource(native_path=native_path, path=native_path, kind="foreign")
+def _normalize_native_path(path: str) -> str:
+    """Normalize a Verilator or declared source path to a comparable POSIX spelling."""
+    return posixpath.normpath(path.replace("\\", "/")) if path else ""
+
+
+def _unique_source(candidates: list[CoverageSource]) -> CoverageSource | None:
+    keys = {(s.path, s.kind, s.export_qualified) for s in candidates}
+    return candidates[0] if len(keys) == 1 else None
+
+
+def _resolve_tier(
+    normalized: str,
+    exact: Mapping[str, list[CoverageSource]],
+    suffixes: tuple[tuple[str, CoverageSource], ...],
+) -> tuple[bool, CoverageSource | None]:
+    if normalized in exact:
+        return True, _unique_source(exact[normalized])
+    matches = [source for suffix, source in suffixes if normalized.endswith(suffix)]
+    if not matches:
+        return False, None
+    return True, _unique_source(matches)
+
+
+def _index_sources(
+    sources: tuple[CoverageSource, ...], *, export_qualified: bool
+) -> tuple[dict[str, list[CoverageSource]], tuple[tuple[str, CoverageSource], ...]]:
+    exact: dict[str, list[CoverageSource]] = {}
+    suffixes: list[tuple[str, CoverageSource]] = []
+    for source in sources:
+        if source.export_qualified is not export_qualified:
+            continue
+        normalized = _normalize_native_path(source.native_path)
+        if not normalized:
+            continue
+        exact.setdefault(normalized, []).append(source)
+        suffixes.append((f"/{normalized.lstrip('/')}", source))
+    return exact, tuple(suffixes)
+
+
+class _SourceMatcher:
+    """Two-tier, ambiguity-safe matcher from Verilator filenames to resolved Target inputs."""
+
+    def __init__(self, sources: tuple[CoverageSource, ...]) -> None:
+        self._export_exact, self._export_suffixes = _index_sources(sources, export_qualified=True)
+        self._bare_exact, self._bare_suffixes = _index_sources(sources, export_qualified=False)
+        self._cache: dict[str, CoverageSource] = {}
+
+    def match(self, native_path: str) -> CoverageSource:
+        cached = self._cache.get(native_path)
+        if cached is not None:
+            return cached
+        normalized = _normalize_native_path(native_path)
+        matched: CoverageSource | None = None
+        if normalized:
+            handled, matched = _resolve_tier(normalized, self._export_exact, self._export_suffixes)
+            if not handled:
+                _, matched = _resolve_tier(normalized, self._bare_exact, self._bare_suffixes)
+        result = (
+            matched
+            if matched is not None
+            else CoverageSource(native_path=native_path, path=native_path, kind="foreign")
+        )
+        self._cache[native_path] = result
+        return result
 
 
 def _capabilities_and_findings(
@@ -1086,7 +1142,7 @@ def _merge(
     request: CoverageCollectionRequest,
     execution: SimulationExecutionPort,
     collected: tuple[_CollectedRun, ...],
-) -> tuple[CoverageArtifact, tuple[_NativeRecord, ...]]:
+) -> tuple[CoverageArtifact, tuple[_NativeEntry, ...]]:
     merged_path = request.artifact_root / "native" / "merged" / "coverage.dat"
     before = snapshot_artifact(merged_path)
     raw_paths = tuple(
@@ -1110,7 +1166,7 @@ def _merge(
     _validate_merged_freshness(request, merged_path, before)
     try:
         records = _parse_native(merged_path)
-    except (_NativeFormatError, _NativeRecordError):
+    except (_NativeFormatError, _NativeEntryError):
         raise _MergeError(
             "COV_NATIVE_MERGE_NOT_QUERYABLE",
             "Verilator native merge output was not queryable.",
@@ -1120,30 +1176,35 @@ def _merge(
 
 
 def _validate_merged_freshness(
-    request: CoverageCollectionRequest,
-    path: Path,
-    before: ArtifactStamp | None,
+    request: CoverageCollectionRequest, path: Path, before: ArtifactStamp | None
 ) -> None:
     try:
         validate_fresh_artifact(path, roots=(request.artifact_root,), before=before)
-    except ArtifactValidationError:
-        if not path.is_file():
-            raise _MergeError(
-                "COV_NATIVE_MERGE_MISSING",
-                "Verilator native merge produced no output database.",
-            ) from None
+    except ArtifactFreshnessError as exc:
+        match exc.cause:
+            case ArtifactFailure.MISSING:
+                raise _MergeError(
+                    "COV_NATIVE_MERGE_MISSING",
+                    "Verilator native merge produced no output database.",
+                ) from None
+            case ArtifactFailure.STALE:
+                raise _MergeError(
+                    "COV_NATIVE_MERGE_STALE",
+                    "Verilator native merge output was not freshly written.",
+                    artifact=_merged_artifact(request, path, state="stale"),
+                ) from None
+            case ArtifactFailure.OUTSIDE_ROOTS:
+                detail = "escapes the coverage artifact root"
+            case ArtifactFailure.NOT_REGULAR_FILE:
+                detail = "is not a regular file"
+        # Unsafe output is never read or hashed, so no merged artifact is retained.
         raise _MergeError(
-            "COV_NATIVE_MERGE_STALE",
-            "Verilator native merge output was not freshly written.",
-            artifact=_merged_artifact(request, path, state="stale"),
+            "COV_NATIVE_MERGE_UNSAFE", f"Verilator native merge output {detail}."
         ) from None
 
 
 def _merged_artifact(
-    request: CoverageCollectionRequest,
-    path: Path,
-    *,
-    state: str = "fresh_queryable",
+    request: CoverageCollectionRequest, path: Path, *, state: str = "fresh_queryable"
 ) -> CoverageArtifact:
     return _artifact(
         path,
@@ -1155,7 +1216,7 @@ def _merged_artifact(
     )
 
 
-def _record_totals(records: tuple[_NativeRecord, ...]) -> dict[str, int]:
+def _record_totals(records: tuple[_NativeEntry, ...]) -> dict[str, int]:
     totals: dict[str, int] = {}
     for record in records:
         totals[record.identity] = totals.get(record.identity, 0) + record.hits
@@ -1183,43 +1244,63 @@ def _window_evidence(
     )
 
 
+_HOOKS_IN_CORE = "flow_options.booley.coverage.custom_main_hooks in the Target's .core"
+
+
 def coverage_request_finding(request: CoverageCollectionRequest) -> CoverageFinding | None:
     """Validate Target-owned hook declarations without executing or allocating paths."""
     target = request.target
-    if target.harness != "custom_main":
-        if target.custom_main_hooks:
-            return CoverageFinding(
-                "error",
-                "COV_CUSTOM_MAIN_HOOK_FORBIDDEN",
-                "/target/custom_main_hooks",
-                "custom_main_hooks is allowed only for a custom-main Target.",
-            )
-        return None
     hooks = target.custom_main_hooks
-    if len(set(hooks)) != len(hooks):
+    unknown = sorted(set(hooks) - {"start_hook", "write_hook"})
+    if target.harness != "custom_main":
+        if not hooks:
+            return None
+        code = "COV_CUSTOM_MAIN_HOOK_FORBIDDEN"
+        message = (
+            f"{_HOOKS_IN_CORE} is allowed only for a custom-main Target "
+            "(one with its own C or C++ main); remove it."
+        )
+    elif len(set(hooks)) != len(hooks):
         code = "COV_CUSTOM_MAIN_HOOK_DUPLICATE"
-        message = "Custom-main hook declarations must not contain duplicates."
-    elif set(hooks) - {"start_hook", "write_hook"}:
+        message = (
+            f"{_HOOKS_IN_CORE} lists a hook more than once; "
+            "list start_hook and write_hook at most once each."
+        )
+    elif unknown:
         code = "COV_CUSTOM_MAIN_HOOK_UNKNOWN"
-        message = "Custom-main hook declarations contain an unknown hook."
+        message = (
+            f"{_HOOKS_IN_CORE} lists unknown hook(s) {unknown!r}; "
+            "the hooks are start_hook and write_hook."
+        )
     elif "write_hook" not in hooks:
         code = "COV_CUSTOM_MAIN_WRITE_HOOK_REQUIRED"
-        message = "A custom main must declare write_hook."
+        message = (
+            f"a custom main must declare write_hook in {_HOOKS_IN_CORE} "
+            "and call booley_coverage_write() once on every normal exit path."
+        )
     elif not request.reset_included and "start_hook" not in hooks:
         code = "COV_CUSTOM_MAIN_START_HOOK_REQUIRED"
-        message = "A post-reset custom main must declare start_hook."
+        message = (
+            "with reset_included: false, a custom main must also declare start_hook in "
+            f"{_HOOKS_IN_CORE} and call booley_coverage_start() once after reset, "
+            "before booley_coverage_write()."
+        )
     elif request.reset_included and "start_hook" in hooks:
         code = "COV_CUSTOM_MAIN_START_HOOK_UNNECESSARY"
-        message = "start_hook is invalid when reset activity is included."
+        message = (
+            f"start_hook in {_HOOKS_IN_CORE} is invalid while "
+            "reset activity is included (reset_included is true or unset); remove start_hook, "
+            "or set reset_included: false and call booley_coverage_start() after reset."
+        )
     else:
         return None
-    return CoverageFinding("error", code, "/target/custom_main_hooks", message)
+    return CoverageFinding(
+        "error", code, "/target/custom_main_hooks", f"{target.selector}: {message}"
+    )
 
 
 def _preflight_error_result(
-    request: CoverageCollectionRequest,
-    build: CoverageBuildEvidence,
-    finding: CoverageFinding,
+    request: CoverageCollectionRequest, build: CoverageBuildEvidence, finding: CoverageFinding
 ) -> CoverageCollectionResult:
     return CoverageCollectionResult(
         status="collector_error",
@@ -1237,9 +1318,7 @@ def _preflight_error_result(
 
 
 def _build_error_result(
-    request: CoverageCollectionRequest,
-    build: CoverageBuildEvidence,
-    output: str,
+    request: CoverageCollectionRequest, build: CoverageBuildEvidence, output: str
 ) -> CoverageCollectionResult:
     runs = tuple(
         _coverage_run(index, selected, "elab_error", "collector_error", None, MappingProxyType({}))
@@ -1291,7 +1370,7 @@ def _unknown_findings(collected: tuple[_CollectedRun, ...]) -> tuple[CoverageFin
             "warning",
             "COV_NATIVE_RECORD_UNKNOWN",
             f"/normalization/unrecognized_records/{index}",
-            "Unknown native record retained losslessly without V1 scoring.",
+            "Unknown native counter entry retained losslessly without V1 scoring.",
         )
         for index, _record in enumerate(_unknown_records(collected))
     )
@@ -1301,13 +1380,11 @@ def _native_source_presence(
     request: CoverageCollectionRequest, collected: tuple[_CollectedRun, ...]
 ) -> tuple[str, ...]:
     """Source paths named by any native record, before metric filtering."""
-    sources = {source.native_path: source for source in request.target.sources}
+    matcher = _SourceMatcher(request.target.sources)
     return tuple(
         sorted(
             {
-                _match_source(
-                    sources, record.attributes.get("f", ""), request.target.foreign_paths
-                ).path
+                matcher.match(record.attributes.get("f", "")).path
                 for item in collected
                 for record in item.records
             }
@@ -1344,10 +1421,10 @@ def _result(
     )
 
 
-def _build_collection(
-    request: CoverageCollectionRequest,
-    execution: SimulationExecutionPort,
+def build_collection(
+    request: CoverageCollectionRequest, execution: SimulationExecutionPort
 ) -> tuple[CoverageBuildEvidence, CoverageCollectionResult | None]:
+    """Build the instrumented simulator; the failed collection when no run may start."""
     variant = SimulationBuildVariant(trace=request.trace, coverage=True)
     build = CoverageBuildEvidence(variant, VERILATOR_COVERAGE_INSTRUMENTATION)
     request_finding = coverage_request_finding(request)
@@ -1421,7 +1498,7 @@ def _merge_collection(
 
 
 def _merge_is_equivalent(
-    collected: tuple[_CollectedRun, ...], merged: tuple[_NativeRecord, ...]
+    collected: tuple[_CollectedRun, ...], merged: tuple[_NativeEntry, ...]
 ) -> bool:
     raw = tuple(record for item in collected for record in item.records)
     return _record_totals(raw) == _record_totals(merged)
@@ -1455,11 +1532,10 @@ def _merge_mismatch_result(
 
 
 def collect(
-    request: CoverageCollectionRequest,
-    execution: SimulationExecutionPort,
+    request: CoverageCollectionRequest, execution: SimulationExecutionPort
 ) -> CoverageCollectionResult:
     """Collect and normalize one Verilator-native database per selected test."""
-    build, failure = _build_collection(request, execution)
+    build, failure = build_collection(request, execution)
     if failure is not None:
         return failure
     completed: list[_CollectedRun] = []
@@ -1499,43 +1575,60 @@ def _finish_collection(request, execution, build, collected) -> CoverageCollecti
             merge=NativeMergeEvidence("not_run"),
             compatibility=compatibility,
         )
-    return _merge_collection(request, execution, build, collected)
+    with judged_commands_failing_on_error() as commands:
+        result = _merge_collection(request, execution, build, collected)
+        commands.judge(result.merge.status == "equivalent")
+    return result
+
+
+@dataclass(frozen=True)
+class CollectedTestRun:
+    """What one Test Run's process left for its Coverage Record."""
+
+    run: CoverageRun
+    artifact: CoverageArtifact | None
+    findings: tuple[CoverageFinding, ...]
+    infrastructure_error: bool
+
+
+def collect_test_run(
+    request: CoverageCollectionRequest, execution: SimulationExecutionPort, index: int
+) -> CollectedTestRun:
+    """Run the *index*-th selected Test Run (1-based) as :func:`collect` runs it."""
+    collected = _collect_one_run(request, execution, index, request.selected_tests[index - 1])
+    return CollectedTestRun(
+        collected.run, collected.artifact, collected.findings, collected.infrastructure_error
+    )
+
+
+def not_run_test_run(request: CoverageCollectionRequest, index: int) -> CoverageRun:
+    """The *index*-th run as an earlier infrastructure abort leaves it: never started."""
+    return _coverage_run(
+        index,
+        request.selected_tests[index - 1],
+        "inconclusive",
+        "collector_error",
+        None,
+        MappingProxyType(
+            {
+                "execution": "not_run",
+                "failure_kind": "infrastructure",
+                "error_tail": "not run after an earlier infrastructure abort",
+            }
+        ),
+    )
 
 
 def _infrastructure_failure(
     request, build, completed, message, *, code="COV_INFRASTRUCTURE_ERROR"
 ) -> CoverageCollectionResult:
     collected = list(completed)
-    for index, selected in enumerate(request.selected_tests[len(completed) :], len(completed) + 1):
-        collected.append(
-            _CollectedRun(
-                _coverage_run(
-                    index,
-                    selected,
-                    "inconclusive",
-                    "collector_error",
-                    None,
-                    MappingProxyType(
-                        {
-                            "execution": "not_run",
-                            "failure_kind": "infrastructure",
-                            "error_tail": "not run after an earlier infrastructure abort",
-                        }
-                    ),
-                ),
-                None,
-                (),
-            )
-        )
+    for index in range(len(completed) + 1, len(request.selected_tests) + 1):
+        collected.append(_CollectedRun(not_run_test_run(request, index), None, ()))
     observations = tuple(collected)
     capabilities, capability_findings = _capabilities_and_findings(observations)
     findings = tuple(f for item in observations for f in item.findings)
-    finding = CoverageFinding(
-        "error",
-        code,
-        "/collection",
-        message,
-    )
+    finding = CoverageFinding("error", code, "/collection", message)
     result = _result(
         request,
         build,

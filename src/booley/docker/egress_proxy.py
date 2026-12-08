@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hmac
 import logging
 import socket
@@ -42,6 +43,13 @@ def _enable_keepalive(writer: asyncio.StreamWriter) -> None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     except OSError as e:  # pragma: no cover - platform dependent
         logger.debug("Failed to enable SO_KEEPALIVE: %s", e)
+
+
+async def _close_writer(writer: asyncio.StreamWriter) -> None:
+    """Close *writer* and wait for its underlying transport and socket to close."""
+    writer.close()
+    with contextlib.suppress(ConnectionError, OSError):
+        await writer.wait_closed()
 
 
 DEFAULT_ALLOWLIST = [
@@ -99,6 +107,7 @@ class EgressProxy:
         self.stats = ProxyStats()
         self._server: asyncio.AbstractServer | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._stop_event: asyncio.Event | None = None
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
 
@@ -142,11 +151,7 @@ class EgressProxy:
                 return True
         return False
 
-    async def _handle_client(
-        self,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-    ):
+    async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """Handle a single proxy connection."""
         peer = writer.get_extra_info("peername", ("?", 0))
         try:
@@ -178,19 +183,11 @@ class EgressProxy:
 
         except TimeoutError:
             self.stats.errors += 1
-            try:
-                writer.close()
-            except Exception as e:  # noqa: BLE001 — best-effort writer teardown; close failure only logged
-                logger.debug("Failed to close writer after timeout from %s: %s", peer, e)
         except Exception as e:  # noqa: BLE001 — top-level proxy guard; logs and closes, must not crash serve loop
             self.stats.errors += 1
             logger.debug("Proxy error from %s: %s", peer, e)
-            try:
-                writer.close()
-            except (
-                Exception  # noqa: BLE001 — best-effort writer teardown; close failure only logged
-            ) as close_err:
-                logger.debug("Failed to close writer after error from %s: %s", peer, close_err)
+        finally:
+            await _close_writer(writer)
 
     @staticmethod
     def _parse_connect_target(target: str) -> tuple[str, int]:
@@ -223,9 +220,7 @@ class EgressProxy:
         writer.close()
 
     async def _open_target(
-        self,
-        hostname: str,
-        port: int,
+        self, hostname: str, port: int
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter] | None:
         """Open connection to target, returning None on failure."""
         try:
@@ -238,11 +233,7 @@ class EgressProxy:
         return result
 
     async def _handle_connect(
-        self,
-        target: str,
-        reader: asyncio.StreamReader,
-        writer: asyncio.StreamWriter,
-        peer: tuple,
+        self, target: str, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, peer: tuple
     ):
         """Handle CONNECT method (HTTPS tunneling)."""
         hostname, port = self._parse_connect_target(target)
@@ -370,24 +361,20 @@ class EgressProxy:
             except (ConnectionError, OSError) as e:
                 logger.debug("Tunnel forward error: %s", e)
             finally:
-                try:
-                    dst.close()
-                except Exception as e:  # noqa: BLE001 — best-effort tunnel teardown; close failure only logged
-                    logger.debug("Failed to close tunnel destination: %s", e)
+                await _close_writer(dst)
 
-        await asyncio.gather(
-            forward(r1, w2),
-            forward(r2, w1),
-            return_exceptions=True,
-        )
+        try:
+            await asyncio.gather(forward(r1, w2), forward(r2, w1), return_exceptions=True)
+        finally:
+            await _close_writer(w1)
+            await _close_writer(w2)
 
     async def _run_server(self):
         """Start the proxy server."""
         self._server = await asyncio.start_server(
-            self._handle_client,
-            self._host,
-            self._requested_port,
+            self._handle_client, self._host, self._requested_port
         )
+        self._stop_event = asyncio.Event()
         addr = self._server.sockets[0].getsockname()
         self.port = addr[1]
         logger.debug(
@@ -398,8 +385,19 @@ class EgressProxy:
         )
         self._ready.set()
 
-        async with self._server:
-            await self._server.serve_forever()
+        await self._stop_event.wait()
+        self._server.close()
+
+    @staticmethod
+    def _shutdown_loop(loop: asyncio.AbstractEventLoop) -> None:
+        """Cancel remaining tasks and drain transports before closing *loop*."""
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        loop.close()
 
     def _thread_target(self):
         """Thread entry point."""
@@ -407,10 +405,8 @@ class EgressProxy:
         asyncio.set_event_loop(self._loop)
         try:
             self._loop.run_until_complete(self._run_server())
-        except asyncio.CancelledError:
-            pass
         finally:
-            self._loop.close()
+            self._shutdown_loop(self._loop)
 
     def start(self) -> None:
         """Start the proxy in a background thread."""
@@ -422,8 +418,8 @@ class EgressProxy:
 
     def stop(self) -> None:
         """Stop the proxy."""
-        if self._loop and self._server:
-            self._loop.call_soon_threadsafe(self._server.close)
+        if self._loop and self._stop_event and not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._stop_event.set)
         if self._thread:
             self._thread.join(timeout=5)
         logger.debug(

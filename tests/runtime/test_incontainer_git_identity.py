@@ -1,4 +1,4 @@
-"""Interactive Mode Git identity setup."""
+"""Sandbox Git identity setup."""
 
 from __future__ import annotations
 
@@ -8,44 +8,69 @@ import sys
 from pathlib import Path
 
 import pytest
+from tests.git_command_fake import GitCommandFake
 from tests.subprocess_budget import run_bounded_child
 
 from booley.runtime import incontainer_git_identity as identity_setup
+from booley.runtime import incontainer_git_identity_cleanup as cleanup
 from booley.runtime.incontainer_git_identity import (
     GitIdentity,
     GitIdentityError,
     apply_git_identity,
     load_git_identity,
 )
+from booley.runtime.incontainer_git_identity_cleanup import cleanup_git_identity
+
+_DEV = GitIdentity("Dev", "dev@localhost")
+_EXPECTED = GitIdentity("Expected Developer", "developer-identity.invalid")
+_SOURCE_ROOT = str(Path(identity_setup.__file__).resolve().parents[2])
 
 
 def _git(path: Path, *args: str, env: dict[str, str] | None = None) -> str:
-    result = run_bounded_child(["git", "-C", str(path), *args], timeout=10, env=env, check=True)
+    result = run_bounded_child(["git", "-C", str(path), *args], env=env, check=True)
     return result.stdout.strip()
 
 
-def test_explicit_ticket_identity_overrides_copied_global_config(tmp_path: Path) -> None:
-    workspace = tmp_path / "workspace"
+def _commit_identities(path: Path, env: dict[str, str]) -> str:
+    """Commit (empty if nothing is staged); return ``author|committer`` of the new commit."""
+    commit = ("commit", "--allow-empty", "-qm", "identity")
+    _git(path, "-c", "commit.gpgSign=false", *commit, env=env)
+    return _git(path, "show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD", env=env)
+
+
+@pytest.fixture
+def workspace(tmp_path: Path) -> Path:
+    """A new repository below ``tmp_path``."""
+    path = tmp_path / "workspace"
+    path.mkdir()
+    _git(path, "init", "-q")
+    return path
+
+
+@pytest.fixture
+def applied(workspace: Path) -> tuple[Path, Path, bytes]:
+    """A repository with the default pair applied: root, worktree config and its bytes."""
+    apply_git_identity(workspace, _DEV)
+    target = workspace / ".git/config.worktree"
+    return workspace, target, target.read_bytes()
+
+
+def test_explicit_ticket_identity_overrides_copied_global_config(
+    tmp_path: Path, workspace: Path
+) -> None:
     booley_dir = tmp_path / "project-data"
-    workspace.mkdir()
     booley_dir.mkdir()
     global_config = tmp_path / "global.gitconfig"
     for key, value in (("user.name", "Host Alias"), ("user.email", "host-identity.invalid")):
-        configured = run_bounded_child(
-            ["git", "config", "--file", str(global_config), key, value], timeout=10
-        )
+        configured = run_bounded_child(["git", "config", "--file", str(global_config), key, value])
         assert configured.returncode == 0, configured.stderr
     (booley_dir / "booley.toml").write_text(
         '[agent.git]\nname = "Expected Developer"\nemail = "developer-identity.invalid"\n',
         encoding="utf-8",
     )
-    _git(workspace, "init", "-q")
-    env = os.environ.copy()
-    env["BOOLEY_DIR"] = str(booley_dir)
-    env["GIT_CONFIG_GLOBAL"] = str(global_config)
-    source_root = str(Path(identity_setup.__file__).resolve().parents[2])
+    env = os.environ | {"BOOLEY_DIR": str(booley_dir), "GIT_CONFIG_GLOBAL": str(global_config)}
     env["PYTHONPATH"] = os.pathsep.join(
-        part for part in (source_root, env.get("PYTHONPATH")) if part
+        part for part in (_SOURCE_ROOT, env.get("PYTHONPATH")) if part
     )
     for key in (
         "GIT_AUTHOR_NAME",
@@ -61,78 +86,60 @@ def test_explicit_ticket_identity_overrides_copied_global_config(tmp_path: Path)
         [sys.executable, "-m", "booley.runtime.incontainer_git_identity", "--ticket"],
         cwd=workspace,
         env=env,
-        timeout=10,
     )
     assert applied.returncode == 0, applied.stderr
     (workspace / "change.txt").write_text("change\n", encoding="utf-8")
     _git(workspace, "add", "change.txt", env=env)
-    _git(workspace, "-c", "commit.gpgSign=false", "commit", "-q", "-m", "change", env=env)
-
-    assert _git(workspace, "show", "-s", "--format=%an <%ae>", "HEAD", env=env) == (
-        "Expected Developer <developer-identity.invalid>"
-    )
-    assert _git(workspace, "show", "-s", "--format=%cn <%ce>", "HEAD", env=env) == (
-        "Expected Developer <developer-identity.invalid>"
-    )
-
-
-def test_identity_rejects_non_string_config_before_git_runs(tmp_path: Path) -> None:
-    (tmp_path / "booley.toml").write_text(
-        '[agent.git]\nname = 42\nemail = "developer-identity.invalid"\n',
-        encoding="utf-8",
-    )
-
-    with pytest.raises(GitIdentityError, match=r"\[agent\.git\] name must be a string"):
-        load_git_identity(tmp_path)
+    expected = "Expected Developer <developer-identity.invalid>"
+    assert _commit_identities(workspace, env) == f"{expected}|{expected}"
 
 
 @pytest.mark.parametrize(
-    ("contents", "expected"),
+    ("name", "contents", "expected"),
     [
-        (None, GitIdentity("Dev", "dev@localhost")),
-        ("[agent]\nprovider = 'codex'\n", GitIdentity("Dev", "dev@localhost")),
+        ("booley.toml", None, _DEV),
+        ("booley.toml", "[agent]\nprovider = 'codex'\n", _DEV),
         (
+            "booley.toml",
             "[agent.git]\nname = 'Expected Developer'\n",
             GitIdentity("Expected Developer", "dev@localhost"),
         ),
         (
+            "booley.toml",
             "[agent.git]\nname = '  '\nemail = 'developer-identity.invalid'\n",
             GitIdentity("Dev", "developer-identity.invalid"),
+        ),
+        (  # a retired pipeline.toml is not read
+            "pipeline.toml",
+            "[agent.git]\nname = 'Legacy Alias'\nemail = 'legacy-identity.invalid'\n",
+            _DEV,
         ),
     ],
 )
 def test_identity_defaults_are_resolved_per_field(
-    tmp_path: Path, contents: str | None, expected: GitIdentity
+    tmp_path: Path, name: str, contents: str | None, expected: GitIdentity
 ) -> None:
     if contents is not None:
-        (tmp_path / "booley.toml").write_text(contents, encoding="utf-8")
+        (tmp_path / name).write_text(contents, encoding="utf-8")
 
     assert load_git_identity(tmp_path) == expected
-
-
-def test_identity_ignores_pipeline_toml(tmp_path: Path) -> None:
-    (tmp_path / "pipeline.toml").write_text(
-        "[agent.git]\nname = 'Legacy Alias'\nemail = 'legacy-identity.invalid'\n",
-        encoding="utf-8",
-    )
-
-    assert load_git_identity(tmp_path) == GitIdentity("Dev", "dev@localhost")
 
 
 @pytest.mark.parametrize(
     ("contents", "match"),
     [
         ("not valid toml {{{", "cannot read Git identity"),
+        (
+            '[agent.git]\nname = 42\nemail = "developer-identity.invalid"\n',
+            r"\[agent\.git\] name must be a string",
+        ),
         ("agent = 'codex'\n", r"\[agent\] must be a table"),
         ("[agent]\ngit = 'identity'\n", r"\[agent\.git\] must be a table"),
         (
             '[[agent.git]]\nname = "Expected Developer"\nemail = "developer.invalid"\n',
             r"\[agent\.git\] must be a table",
         ),
-        (
-            '[agent.git]\nname = """Expected\nDeveloper"""\n',
-            "forbidden control character",
-        ),
+        ('[agent.git]\nname = """Expected\nDeveloper"""\n', "forbidden control character"),
     ],
 )
 def test_identity_rejects_invalid_configuration(tmp_path: Path, contents: str, match: str) -> None:
@@ -142,11 +149,7 @@ def test_identity_rejects_invalid_configuration(tmp_path: Path, contents: str, m
         load_git_identity(tmp_path)
 
 
-def test_identity_rerun_updates_existing_worktree_values(tmp_path: Path) -> None:
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    _git(workspace, "init", "-q")
-
+def test_identity_rerun_updates_existing_worktree_values(workspace: Path) -> None:
     apply_git_identity(workspace, GitIdentity("First Developer", "first-identity.invalid"))
     apply_git_identity(workspace, GitIdentity("Second Developer", "second-identity.invalid"))
 
@@ -155,45 +158,29 @@ def test_identity_rerun_updates_existing_worktree_values(tmp_path: Path) -> None
 
 
 def test_failed_pair_write_restores_prior_worktree_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    _git(workspace, "init", "-q")
     _git(workspace, "config", "extensions.worktreeConfig", "true")
     _git(workspace, "config", "--worktree", "user.name", "Prior Developer")
     _git(workspace, "config", "--worktree", "user.email", "prior-identity.invalid")
-    real_run = subprocess.run
-
-    def fail_new_email(*args, **kwargs):
-        command = args[0]
-        if command[-2:] == ["user.email", "developer-identity.invalid"]:
-            raise subprocess.CalledProcessError(1, command, stderr="forced email failure")
-        return real_run(*args, **kwargs)
-
-    monkeypatch.setattr(identity_setup.subprocess, "run", fail_new_email)
+    GitCommandFake.install(monkeypatch).crash(
+        "user.email",
+        "developer-identity.invalid",
+        error=subprocess.CalledProcessError(1, "git", stderr="forced email failure"),
+    )
 
     with pytest.raises(GitIdentityError, match="forced email failure"):
-        apply_git_identity(
-            workspace,
-            GitIdentity("Expected Developer", "developer-identity.invalid"),
-        )
+        apply_git_identity(workspace, _EXPECTED)
 
     assert _git(workspace, "config", "--worktree", "user.name") == "Prior Developer"
     assert _git(workspace, "config", "--worktree", "user.email") == "prior-identity.invalid"
 
 
-def test_failed_publication_does_not_enable_worktree_config(tmp_path: Path) -> None:
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    _git(workspace, "init", "-q")
+def test_failed_publication_does_not_enable_worktree_config(workspace: Path) -> None:
     (workspace / ".git" / "config.worktree").mkdir()
 
     with pytest.raises(GitIdentityError):
-        apply_git_identity(
-            workspace,
-            GitIdentity("Expected Developer", "developer-identity.invalid"),
-        )
+        apply_git_identity(workspace, _EXPECTED)
 
     result = run_bounded_child(
         [
@@ -203,8 +190,7 @@ def test_failed_publication_does_not_enable_worktree_config(tmp_path: Path) -> N
             str(workspace / ".git" / "config"),
             "--get",
             "extensions.worktreeConfig",
-        ],
-        timeout=10,
+        ]
     )
     assert result.returncode == 1
 
@@ -213,8 +199,6 @@ def test_failed_publication_does_not_enable_worktree_config(tmp_path: Path) -> N
     "pair", [("Dev", "dev@localhost"), ("Custom Agent", "custom@example.invalid")]
 )
 def test_cleanup_recognized_pair_preserves_other_config(tmp_path, pair):
-    from booley.runtime.incontainer_git_identity_cleanup import cleanup_git_identity
-
     _git(tmp_path, "init", "-q")
     _git(tmp_path, "config", "user.name", "Human")
     _git(tmp_path, "config", "user.email", "human@example.invalid")
@@ -245,8 +229,6 @@ def test_cleanup_recognized_pair_preserves_other_config(tmp_path, pair):
     ],
 )
 def test_cleanup_preserves_unrecognized_or_incomplete_pairs(tmp_path, contents):
-    from booley.runtime.incontainer_git_identity_cleanup import cleanup_git_identity
-
     _git(tmp_path, "init", "-q")
     target = tmp_path / ".git/config.worktree"
     target.write_text(contents)
@@ -255,23 +237,19 @@ def test_cleanup_preserves_unrecognized_or_incomplete_pairs(tmp_path, contents):
 
 
 @pytest.mark.parametrize("problem", ["lock", "symlink", "malformed"])
-def test_cleanup_refuses_unsafe_config_without_mutation(tmp_path, problem):
-    from booley.runtime.incontainer_git_identity_cleanup import cleanup_git_identity
-
-    _git(tmp_path, "init", "-q")
-    apply_git_identity(tmp_path, GitIdentity("Dev", "dev@localhost"))
-    target = tmp_path / ".git/config.worktree"
+def test_cleanup_refuses_unsafe_config_without_mutation(applied, problem):
+    root, target, _before = applied
     if problem == "lock":
         target.with_name("config.worktree.lock").write_text("someone else's lock")
     elif problem == "symlink":
-        source = tmp_path / "source"
+        source = root / "source"
         target.replace(source)
         target.symlink_to(source)
     else:
         target.write_text("invalid {{{")
     before = target.read_bytes()
     with pytest.raises(GitIdentityError):
-        cleanup_git_identity(tmp_path, GitIdentity("Dev", "dev@localhost"))
+        cleanup_git_identity(root, _DEV)
     assert target.read_bytes() == before
     if problem == "lock":
         assert target.with_name("config.worktree.lock").read_text() == "someone else's lock"
@@ -280,8 +258,6 @@ def test_cleanup_refuses_unsafe_config_without_mutation(tmp_path, problem):
 
 
 def test_cleanup_linked_human_project_and_missing_file(tmp_path):
-    from booley.runtime.incontainer_git_identity_cleanup import cleanup_git_identity
-
     _git(tmp_path, "init", "-q")
     _git(
         tmp_path,
@@ -296,9 +272,9 @@ def test_cleanup_linked_human_project_and_missing_file(tmp_path):
     )
     checkout = tmp_path / "linked"
     _git(tmp_path, "worktree", "add", "-qb", "linked", str(checkout))
-    cleanup_git_identity(checkout, GitIdentity("Dev", "dev@localhost"))
-    apply_git_identity(checkout, GitIdentity("Dev", "dev@localhost"))
-    cleanup_git_identity(checkout, GitIdentity("Dev", "dev@localhost"))
+    cleanup_git_identity(checkout, _DEV)
+    apply_git_identity(checkout, _DEV)
+    cleanup_git_identity(checkout, _DEV)
     target = Path(_git(checkout, "rev-parse", "--git-path", "config.worktree"))
     assert "name" not in target.read_text()
     assert _git(tmp_path, "config", "extensions.worktreeConfig") == "true"
@@ -315,43 +291,17 @@ def test_identity_rejects_devcontainer_interpolation(tmp_path, value):
         identity_setup.git_identity_environment(GitIdentity(value, "dev@localhost"))
 
 
-def test_failed_cleanup_stage_preserves_original_and_removes_owned_lock(tmp_path, monkeypatch):
-    from booley.runtime import incontainer_git_identity_cleanup as cleanup
-
-    _git(tmp_path, "init", "-q")
-    apply_git_identity(tmp_path, GitIdentity("Dev", "dev@localhost"))
-    target = tmp_path / ".git/config.worktree"
+def test_cleanup_does_not_trust_inherited_git_config(workspace, monkeypatch):
+    apply_git_identity(workspace, GitIdentity("Human", "human@example.invalid"))
+    target = workspace / ".git/config.worktree"
     before = target.read_bytes()
-
-    def fail(*_args):
-        raise GitIdentityError("forced stage failure")
-
-    monkeypatch.setattr(cleanup, "_remove_pair", fail)
-    with pytest.raises(GitIdentityError, match="forced stage"):
-        cleanup.cleanup_git_identity(tmp_path, GitIdentity("Dev", "dev@localhost"))
-    assert target.read_bytes() == before
-    assert not target.with_name("config.worktree.lock").exists()
-
-
-def test_cleanup_does_not_trust_inherited_git_config(tmp_path, monkeypatch):
-    from booley.runtime.incontainer_git_identity_cleanup import cleanup_git_identity
-
-    _git(tmp_path, "init", "-q")
-    apply_git_identity(tmp_path, GitIdentity("Human", "human@example.invalid"))
-    target = tmp_path / ".git/config.worktree"
-    before = target.read_bytes()
-    for key, value in identity_setup.git_identity_environment(
-        GitIdentity("Dev", "dev@localhost")
-    ).items():
+    for key, value in identity_setup.git_identity_environment(_DEV).items():
         monkeypatch.setenv(key, value)
-    cleanup_git_identity(tmp_path, GitIdentity("Dev", "dev@localhost"))
+    cleanup_git_identity(workspace, _DEV)
     assert target.read_bytes() == before
 
 
-def test_stale_image_missing_cleanup_module_cannot_apply_identity(tmp_path):
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    _git(workspace, "init", "-q")
+def test_stale_image_missing_cleanup_module_cannot_apply_identity(tmp_path, workspace):
     _git(workspace, "config", "user.name", "Human")
     old_source = tmp_path / "old-source"
     package = old_source / "booley/runtime"
@@ -371,7 +321,6 @@ def test_stale_image_missing_cleanup_module_cannot_apply_identity(tmp_path):
         [sys.executable, "-m", "booley.runtime.incontainer_git_identity_cleanup"],
         cwd=workspace,
         env=environment,
-        timeout=10,
     )
     assert result.returncode != 0
     assert "No module named" in result.stderr
@@ -379,12 +328,8 @@ def test_stale_image_missing_cleanup_module_cannot_apply_identity(tmp_path):
     assert _git(workspace, "config", "user.name") == "Human"
 
 
-def test_cleanup_preserves_next_writers_lock_after_publication(tmp_path, monkeypatch):
-    from booley.runtime.incontainer_git_identity_cleanup import cleanup_git_identity
-
-    _git(tmp_path, "init", "-q")
-    apply_git_identity(tmp_path, GitIdentity("Dev", "dev@localhost"))
-    target = tmp_path / ".git/config.worktree"
+def test_cleanup_preserves_next_writers_lock_after_publication(applied, monkeypatch):
+    root, target, _before = applied
     lock = target.with_name("config.worktree.lock")
     original_replace = Path.replace
 
@@ -395,22 +340,19 @@ def test_cleanup_preserves_next_writers_lock_after_publication(tmp_path, monkeyp
         return result
 
     monkeypatch.setattr(Path, "replace", publish_and_acquire_next_lock)
-    cleanup_git_identity(tmp_path, GitIdentity("Dev", "dev@localhost"))
+    cleanup_git_identity(root, _DEV)
     assert lock.read_text() == "next Git writer's lock"
 
 
 @pytest.mark.parametrize("preexisting", [False, True])
-def test_cleanup_staging_lock_ownership_on_timeout(tmp_path, monkeypatch, preexisting):
-    from booley.runtime import incontainer_git_identity_cleanup as cleanup
-
-    _git(tmp_path, "init", "-q")
-    apply_git_identity(tmp_path, GitIdentity("Dev", "dev@localhost"))
-    target = tmp_path / ".git/config.worktree"
+def test_cleanup_staging_lock_ownership_on_timeout(applied, monkeypatch, preexisting):
+    root, target, before = applied
     lock = target.with_name("config.worktree.lock")
     nested = target.with_name("config.worktree.lock.lock")
-    before = target.read_bytes()
     if preexisting:
         nested.write_text("another writer")
+    # private (_config, here and below): a Git timeout midway through staging, after Git created
+    # its nested lock, cannot be produced by a real Git run.
     original_config = cleanup._config
 
     def timed_out_git(checkout, staged, *args):
@@ -421,7 +363,7 @@ def test_cleanup_staging_lock_ownership_on_timeout(tmp_path, monkeypatch, preexi
 
     monkeypatch.setattr(cleanup, "_config", timed_out_git)
     with pytest.raises(GitIdentityError, match="existing lock" if preexisting else "timeout"):
-        cleanup.cleanup_git_identity(tmp_path, GitIdentity("Dev", "dev@localhost"))
+        cleanup_git_identity(root, _DEV)
     assert target.read_bytes() == before
     assert not lock.exists()
     if preexisting:
@@ -430,31 +372,22 @@ def test_cleanup_staging_lock_ownership_on_timeout(tmp_path, monkeypatch, preexi
         assert not nested.exists()
 
 
-def test_sandbox_identity_preserves_host_and_waiver_guard(tmp_path, monkeypatch):
+def test_sandbox_identity_preserves_host_and_waiver_guard(workspace):
     from tests.devcontainer_spec_support import build_spec
 
-    from booley.runtime.devcontainer import git_identity_command
+    from booley.runtime.session.devcontainer import git_identity_command
 
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
     project = workspace / ".booley"
     project.mkdir()
     (project / "booley.toml").write_text('[agent.git]\nname="Dev"\nemail="dev@localhost"\n')
-    _git(workspace, "init", "-q")
     _git(workspace, "config", "user.name", "Human")
     _git(workspace, "config", "user.email", "human@example.invalid")
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(
-        BOOLEY_DIR=str(project),
-        PYTHONPATH=str(Path(identity_setup.__file__).resolve().parents[2]),
-    )
+    env.update(BOOLEY_DIR=str(project), PYTHONPATH=_SOURCE_ROOT)
     spec = build_spec(app="codex", image="test", booley_dir_source=str(project))
     sandbox = {**env, **spec["containerEnv"]}
     applied = run_bounded_child(
-        [sys.executable, *git_identity_command().split()[1:]],
-        cwd=workspace,
-        env=sandbox,
-        timeout=10,
+        [sys.executable, *git_identity_command().split()[1:]], cwd=workspace, env=sandbox
     )
     assert applied.returncode == 0, applied.stderr
     assert _git(workspace, "config", "user.name", env=env) == "Human"
@@ -462,17 +395,4 @@ def test_sandbox_identity_preserves_host_and_waiver_guard(tmp_path, monkeypatch)
         (env, "Human <human@example.invalid>"),
         (sandbox, "Dev <dev@localhost>"),
     ):
-        _git(
-            workspace,
-            "-c",
-            "commit.gpgSign=false",
-            "commit",
-            "--allow-empty",
-            "-qm",
-            "identity",
-            env=commit_env,
-        )
-        assert (
-            _git(workspace, "show", "-s", "--format=%an <%ae>|%cn <%ce>", "HEAD", env=commit_env)
-            == f"{expected}|{expected}"
-        )
+        assert _commit_identities(workspace, commit_env) == f"{expected}|{expected}"

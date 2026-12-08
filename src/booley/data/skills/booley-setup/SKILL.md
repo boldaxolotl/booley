@@ -37,7 +37,7 @@ without interruption.
 | 3 | **AGENTS.md** — Project-level guidance for Developer Agents. | container; file edits only | yes | `steps/3-agents-md.md` |
 | 4 | **Doctor** — final audit; resolve every failure and warning, then the deep gate. | container terminal (+ one host run) | yes | `steps/4-doctor.md` |
 | 5 | **Parity** — diff Booley vs the repo's native flow, where EDA tools match. | container | no (only if plan row 18 ≠ `none`) | `steps/5-parity.md` |
-| 6 | **Findings** — report, triage, optional redacted export. | container | yes | `steps/6-findings.md` |
+| 6 | **Findings** — triage notes, write `SETUP-REPORT.md`, optional `/booley-feedback` draft. | container | yes | `steps/6-findings.md` |
 | 7 | **Cleanup** — preview and remove the run's scratch root. | container | yes | `steps/7-cleanup.md` |
 
 Step 4 is the gate: setup is not complete until plain `booley doctor` and
@@ -98,15 +98,16 @@ where setup stands:
 
 ## Host or container?
 
-Steps 0–1 run on the **host** — the plan is written before the devcontainer
-exists. Greenfield mode's grill and `booley init --scaffold` are host steps
-too. Steps 2–4 run **inside the Sandbox**: the per-folder
-devcontainer entered via **Reopen in Container** in VS Code, or
-`booley session up` headlessly. There, each step edits files in the
+Steps 0–1 run on the **host** — the plan is written before anything runs in
+the Sandbox. Greenfield mode's grill and `booley init --scaffold` are host
+steps too. Steps 2–4 run **inside the Sandbox**, normally in a T3 Code thread
+on the main checkout (item 3 of the
+[execution phase](#execution-phase-after-an-approved-plan) gets there). There,
+each step edits files in the
 worktree and runs the `booley` CLI in a container terminal; the sandbox
 toolchain ships in the container, so EDA-tool probes and smoke checks run directly
 (`verilator --version`, or `booley flow <name> --quiet …` — runs any Booley Flow, passing
-the rest of the line to it verbatim). `booley goal`, `booley dashboard`, and
+the rest of the line to it verbatim). `booley dashboard` and
 `booley doctor` are container commands here. Use `--quiet` for captured Flow
 reproduction output: direct shell calls otherwise add live stderr progress and
 an observation transcript. Human live-output options are documented in
@@ -119,7 +120,8 @@ The docs site (https://booley.dev/docs/, one page per doc name) shows the latest
 release, so use it only when its version equals the installed one.
 
 The CLIs fail fast on the wrong side, each naming the fix: `booley init`
-refuses inside a Booley-issued Sandbox (a hand-written Sandbox runs Project Initialization only); the workflow CLI (`booley goal`, `booley dashboard`, `bwave`) refuses
+refuses inside a Booley-issued Sandbox (a hand-written Sandbox runs Project
+Initialization only); the workflow CLI (`booley dashboard`, `bwave`) refuses
 on the host. To check explicitly: `/.dockerenv` exists only in the container.
 `SETUP-PLAN.md` carries the full context across the boundary — a fresh
 in-container session just re-invokes this skill and phase detection resumes
@@ -141,37 +143,32 @@ execution.
    waits for a notification that never comes.
 3. Run the plan's §2 execution-time checks as the step reaches the artifacts
    they verify.
-4. **Log findings as they happen** — see below. This is part of running a step,
-   not something Step 6 reconstructs afterwards.
+4. **Record observations as they happen** — see below. This is part of running a
+   step, not something Step 6 reconstructs afterwards.
 
-## Logging findings
+## Recording observations
 
-Every step appends to one log as it goes:
-
-```console
-booley feedback add --title "…" --severity blocker|workaround|note \
-  --exposed-by "the exact check that surfaced it" --step 4-doctor \
-  --repro "booley doctor" --observed "…" --expected "…"
-booley feedback win --title "a check that passed first try"   # keeps the sample honest
-```
+Once `booley cleanup prepare` creates the run root at the end of Step 0 Part D,
+every step records friction, workarounds, and first-try wins in the run's
+scratch notes under `.booley/tmp/setup/<run-id>/notes.md` (with the step name,
+command, observed output, and expected result). Hold Step 0 observations until
+`prepare` runs; never create `.booley/tmp/setup/<run-id>/` manually.
 
 Two rules, and the second is the one that gets skipped:
 
-- **Log at the moment of friction, not at the end.** A report written from memory
-  after the gate is a plausible-sounding invention. Anything worth reporting was
-  visible the instant it happened, with the command still in scrollback — that is
-  when the `--repro` and `--observed` are free. Ten minutes later they are
-  guesses.
-- **Every sub-agent logs its own findings, into the same log.** A delegated Step 2
-  or 4 is where most friction lives, and a sub-agent's context dies when it
-  returns — so its brief must say: *run `booley feedback add` for anything that
-  surprised you, before you report back.* The log is a file precisely so that a
-  finding survives the sub-agent that found it. Do not ask sub-agents to summarize
-  findings in their return message and then re-log them yourself; that loses the
-  detail and duplicates the entries.
+- **Record at the moment of friction, not at the end.** A report written from
+  memory after the gate is a plausible-sounding invention. Anything worth
+  reporting was visible the instant it happened, with the command still in
+  scrollback — that is when the repro and observed output are free. Ten minutes
+  later they are guesses.
+- **Every sub-agent appends its own observations to the same scratch notes.** A
+  delegated Step 2 or 4 is where most friction lives, and a sub-agent's context
+  dies when it returns — so its brief must say: *append anything that surprised
+  you to the run's scratch notes before you report back.* The file preserves
+  detail across sub-agents without duplicating entries.
 
-Bucketing (whose problem is it) and the decision about sending anything to
-Booley's maintainers both belong to Step 6. While a step is running, just log
+Bucketing (whose problem is it) and any decision to draft a GitHub issue for
+Booley's maintainers both belong to Step 6. While a step is running, just record
 what happened.
 
 ## Waiting on long runs
@@ -244,48 +241,44 @@ plain-English reason it matters.
 1. **Step 1 — environment · host.** Only if the plan's row 7 calls for it:
    write `.booley/docker/Dockerfile` and/or set `[sandbox].image` in
    the placeholder `booley.toml`, then re-run `booley init` (idempotent) so it
-   builds/pulls the planned image and re-seeds the devcontainer config. Skip
+   builds/pulls the planned image and re-seeds the issued Sandbox
+   specification. Skip
    entirely when the plan keeps the base image.
-2. **Stealth footprint · host.** Only if row 16 keeps `.booley/` hidden
-   (including hybrid) with row 20 `enabled = true`. A fresh `booley init` records no Stealth choice
-   (missing key = off), so it neither hid `.booley/` nor gave it a repo. Write
-   the plan's `[stealth]` block into `.booley/booley.toml` now (Step 2 keeps
-   it). Undo init's non-Stealth line-ending edit: delete the root
-   `.gitattributes` if `git status` shows it untracked and it holds only
-   `* text=auto eol=lf`, otherwise remove just that added first line. Then
-   re-run `booley init`: it adds `/.booley` to `.git/info/exclude`, creates
-   the inner repo, keeps the line-ending rule repository-local, and activates
-   the commit-msg and pre-push hooks.
-3. **Commercial EDA authority · host.** Only if row 14 selects
+2. **Commercial EDA authority · host.** Only if row 14 selects
    host-provisioned EDA: perform Step 2's
    [host-authority bootstrap](steps/2-project-config.md#host-authority-bootstrap)
    before creating the licensed/mounted Sandbox. This writes the planned
    `[eda.<kind>]` request, registers the installation, adds the exact Project
    Grant, reseeds the issued specification, and runs host Doctor. Skip when
    every selected EDA tool is image-provisioned.
-4. **Enter the Sandbox** (Reopen in Container, or
-   `booley session up --rebuild`).
-5. **Steps 2 → 4 in order**, per the plan: finish config, AGENTS.md, then the doctor
-   gate.
-6. After the Step 4 gate is green, set `status: complete` and write the final
+3. **Enter the Sandbox** (skip this when already inside it). Tell the user to
+   run `booley session up --rebuild` on the host, open the pairing link it
+   prints in a browser, start a T3 Code thread on the main checkout, and invoke
+   this skill again there. Unattended, with nobody to do that: run
+   `booley session up --rebuild` yourself and run each later in-Sandbox command
+   with `booley session enter -- <command>`.
+4. **Steps 2 → 4 in order**, per the plan: finish config, AGENTS.md, then the
+   doctor gate.
+5. After the Step 4 gate is green, set `status: complete` and write the final
    report: what was built, the §3 deviation log, and (unattended) the
    `review`-flagged decisions the user should audit. Flow claims follow the
    Delivered Flow results contract below and appear after Step 6 renders the report.
-7. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
+6. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
    (≠ `none`): run `steps/5-parity.md` after the gate to diff Booley against the
    repo's native flow where the EDA tools match. It produces
    `.booley/PARITY-REPORT.md` and a note in the final report; it never
    blocks completion and does not change `status`. Parity is the richest source
    of real Booley findings in the whole run — a number that differs from the
-   native flow's is about as unambiguous as evidence gets — so log every
-   discrepancy with `booley feedback add`, not just the ones you can explain.
-8. **Step 6 — findings.** Always: `steps/6-findings.md` triages the log, writes
-   `.booley/SETUP-REPORT.md`, and creates a redacted export only when the
-   user explicitly requests one. Post-gate and non-blocking.
-9. **Step 7 — cleanup.** Always: `steps/7-cleanup.md` previews and applies the
+   native flow's is about as unambiguous as evidence gets — so record every
+   discrepancy in the run's scratch notes, not just the ones you can explain.
+7. **Step 6 — findings.** Always: `steps/6-findings.md` triages the run's
+   scratch notes, writes `.booley/SETUP-REPORT.md`, and invokes
+   `/booley-feedback` only when the user explicitly asks to draft a GitHub
+   issue. Post-gate and non-blocking.
+8. **Step 7 — cleanup.** Always: `steps/7-cleanup.md` previews and applies the
    approved retention mode after the report exists. It removes only the
-   current run's marked scratch root, materializes structured Feedback
-   attachments before deletion, and does nothing for a plan without a run ID.
+   current run's marked scratch root and does nothing for a plan without a
+   run ID.
 
 ## Delivered Flow results
 
@@ -316,15 +309,17 @@ a delivered field from the request or config. A missing report limits the claim
 without blocking post-gate reporting.
 
 Before scratch cleanup, snapshot the cited reports and required linked artifacts
-in a run-owned evidence subtree under the resolved Booley Directory, recording
-original path, source digest and cited field paths. Cite the retained copies in the
-report and summary, keeping original paths as provenance. Keep the snapshots
-outside the run's scratch root so Step 7 does not remove them.
+into `setup-evidence/<run-id>/` in the resolved Booley Directory (`.booley/` by
+default), where `<run-id>` is the run ID in the plan's §3 Execution ledger,
+recording original path, source digest and cited field paths. The
+Booley Directory's ignore rules exclude `setup-evidence/`, so Git ignores the
+copies. Cite the retained copies in the report and summary, keeping original
+paths as provenance. That directory lies outside the run's scratch root, so
+Step 7 does not remove it.
 
-After each setup-owned Feedback render, Step 6 adds or replaces one Delivered Flow
-results section at its returned path; the final summary quotes the same evidence
-rows. Later independent Feedback renders keep their existing behavior and are not
-promised to retain this section.
+Step 6 writes one Delivered Flow results section inside `.booley/SETUP-REPORT.md`
+(or the root `SETUP-REPORT.md` when an enclosing port workflow selects it); the
+final summary quotes the same evidence rows.
 
 ## Setup guardrails
 
@@ -332,27 +327,26 @@ Two rules that outrank any step's local convenience. A step may look like it
 wants you to break these; it doesn't.
 
 - **Stay out of the repo (minimal footprint).** All of Booley's operational
-  state lives under `.booley/` — config, hooks, Goalsets, the project
+  state lives under `.booley/` — config, hooks, the project
   `docker/` image, logs, and `SETUP-PLAN.md`. Do **not** add or commit
   Booley-generated files into the target repo's tracked tree: no
   `README.booley.md` / integration notes, no logs, no generated artifacts
   explaining the onboarding. **This includes Step 6's own output** — the
-  findings log and the one `SETUP-REPORT.md` live in `.booley/`; a
-  report about the setup is still a Booley-generated file. A redacted
-  `BOOLEY-FEEDBACK.md` exists only after an explicit `booley feedback export`.
-  The only Booley-touched files that legitimately
-  join the tracked tree are genuine **design/verification inputs the project
-  owns**. For an **open** footprint, that includes a `.core`
+  setup report `SETUP-REPORT.md` lives in `.booley/`; a report about the setup
+  is still a Booley-generated file. The only Booley-touched files that
+  legitimately join the tracked tree are genuine **design/verification inputs
+  the project owns**. For an **open** footprint, that includes a `.core`
   design-description: reuse/modernize the appropriate native core when one
   exists, and create a tracked core only when none exists. For a **hidden**
   stealth footprint, never edit native tracked cores; its core belongs under
   `.booley/cores/` and uses repository-root-relative filesets. Booley
-  projects ignored root-level copies; do not create source symlinks. (The
+  uses the core in place; do not create source symlinks. (The
   `booley_vcd_dump.sv` trace
-  module is **not** one of them: the trace overlay supplies it from Booley's
-  `refs/` at run time.) Notes for the next Developer Agent or the user go in
-  `.booley/`, not the repo. Whether `.booley/` **itself** is
-  tracked is the plan's row-16 call: **hidden** (default) keeps it out via the
+  module is **not** one of them: Booley adds it from its
+  `refs/` when it builds a traced Icarus Target.) Notes for the next Developer
+  Agent or the user go in `.booley/handoffs/`, not the repo. Whether
+  `.booley/` **itself** is tracked is the plan's row-16 call: **hidden**
+  (default) keeps it out via the
   parent repo's `.git/info/exclude` — never `.gitignore`, which is tracked and
   would advertise Booley — and versions it in its own inner git repo; **open**
   commits it to the RTL repo. (Row 16 selects the footprint; row 20 records
@@ -360,12 +354,11 @@ wants you to break these; it doesn't.
   that row (mechanics in `steps/4-doctor.md`). Either way, nothing else
   Booley-generated joins the tracked tree.
   **One sanctioned exception:** the maintainer dogfood workflow
-  (`booley-port-ip`) may explicitly instruct Step 6 to render the report to the
-  *root* of its throwaway public-IP clone (`booley feedback report
-  --user-report-path SETUP-REPORT.md`) and commit it — the port *is* the
-  deliverable there. When the enclosing workflow gives that instruction, write
-  the root report **instead of** an inner copy. A normal setup leaves the report
-  in `.booley/` and never passes that flag. If you *find* a **tracked**
+  (`booley-port-ip`) may explicitly instruct Step 6 to write the report to the
+  *root* of its throwaway public-IP clone (`SETUP-REPORT.md`) and commit it —
+  the port *is* the deliverable there. When the enclosing workflow gives that
+  instruction, write the root report **instead of** an inner copy. A normal
+  setup leaves the report in `.booley/`. If you *find* a **tracked**
   `SETUP-REPORT.md`, it is the fingerprint of a port — an earlier one, or **the
   one running right now** (on a dogfood repo it is usually created hours ago, with
   sections still waiting on the step you are about to run). Either way: record
@@ -382,7 +375,7 @@ wants you to break these; it doesn't.
   into the repo. A frozen `firmware.hex` hides the real dependency and rots on
   the first source change. Step 0's worked example and Step 2's data-files
   guidance give the mechanics (project `Dockerfile` + `post-setup` hook for
-  once-per-worktree steps; `[flows.sim].pre_run_commands` for per-test
+  per-checkout steps; `[flows.sim].pre_run_commands` for per-test
   builds).
 
 ## Configuration reference

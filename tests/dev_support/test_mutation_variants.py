@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.dev_support.mutation_variants import MutationVariantError, MutationVariantPlan
+from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
 
 
 @dataclass
@@ -49,35 +49,26 @@ def test_baseline_snapshot_is_never_rewritten(tmp_path: Path):
     assert plan.source_fingerprint().startswith("sha256:")
 
 
-def test_rejects_text_that_is_not_exactly_on_the_declared_line(tmp_path: Path):
-    _source(tmp_path)
+@pytest.mark.parametrize(
+    ("source_text", "proposal", "message"),
+    [
+        # Text not exactly on the declared line.
+        (None, Proposal(line=3), r"not found.*dut.sv:3"),
+        # The same text twice on one line.
+        ("module dut;\nassign y = (a + b) + (a + b);\nendmodule\n", Proposal(), "ambiguous"),
+        # A file outside the declared scope.
+        (None, Proposal(file="rtl/other.sv"), "escapes scope"),
+    ],
+    ids=["wrong-line", "ambiguous", "scope-escape"],
+)
+def test_resolve_rejects_without_touching_the_file(tmp_path, source_text, proposal, message):
+    path = _source(tmp_path) if source_text is None else _source(tmp_path, source_text)
+    pristine = path.read_bytes()
 
-    with pytest.raises(MutationVariantError, match=r"not found.*dut.sv:3"):
-        MutationVariantPlan.resolve(
-            [Proposal(line=3)],
-            tmp_path,
-            ["rtl/dut.sv"],
-        )
+    with pytest.raises(MutationVariantError, match=message):
+        MutationVariantPlan.resolve([proposal], tmp_path, ["rtl/dut.sv"])
 
-
-def test_rejects_ambiguous_text_on_one_line(tmp_path: Path):
-    _source(tmp_path, "module dut;\nassign y = (a + b) + (a + b);\nendmodule\n")
-
-    with pytest.raises(MutationVariantError, match="ambiguous"):
-        MutationVariantPlan.resolve([Proposal()], tmp_path, ["rtl/dut.sv"])
-
-
-def test_rejects_scope_escape_without_touching_the_file(tmp_path: Path):
-    path = _source(tmp_path)
-
-    with pytest.raises(MutationVariantError, match="escapes scope"):
-        MutationVariantPlan.resolve(
-            [Proposal(file="rtl/other.sv")],
-            tmp_path,
-            ["rtl/dut.sv"],
-        )
-
-    assert "a + b" in path.read_text(encoding="utf-8")
+    assert path.read_bytes() == pristine
 
 
 def test_writes_one_auditable_source_file_per_mutant(tmp_path: Path):
@@ -140,3 +131,28 @@ def test_inspection_export_cannot_follow_symlink_to_live_source(tmp_path):
     with pytest.raises(MutationVariantError):
         plan.write_variants(destination)
     assert "a + b" in source.read_text()
+
+
+def test_with_proposals_anchors_against_the_snapshot_already_read(tmp_path: Path):
+    path = _source(tmp_path, "module dut;\nassign y = a + b;\nassign z = c & d;\nendmodule\n")
+    plan = MutationVariantPlan.resolve([Proposal()], tmp_path, ["rtl/dut.sv"])
+    path.write_text("changed after the first read\n", encoding="utf-8")
+
+    later = plan.with_proposals([Proposal(index=2, line=3, original_code="c & d")])
+
+    # The new plan resolves against the first read, not the file as it is now.
+    assert [(m.index, m.line) for m in later.mutations] == [(2, 3)]
+    assert later.source_fingerprint() == plan.source_fingerprint()
+    assert [m.index for m in plan.mutations] == [1]  # the first plan is unchanged
+
+
+def test_with_proposals_validates_like_resolve(tmp_path: Path):
+    _source(tmp_path)
+    plan = MutationVariantPlan.resolve([Proposal()], tmp_path, ["rtl/dut.sv"])
+
+    with pytest.raises(MutationVariantError, match="escapes scope"):
+        plan.with_proposals([Proposal(file="rtl/other.sv")])
+    with pytest.raises(MutationVariantError, match="unique and positive"):
+        plan.with_proposals([Proposal(), Proposal()])
+    with pytest.raises(MutationVariantError, match="not found"):
+        plan.with_proposals([Proposal(original_code="a * b")])

@@ -25,12 +25,16 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, NamedTuple, TextIO
+from typing import TYPE_CHECKING, BinaryIO, NamedTuple, TextIO
 
+from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import make_directories
+from booley.core.timefmt import format_age, format_duration, utc_now_rfc3339
 from booley.presentation.colors import accent, amber, dim
 from booley.presentation.job_log_stream import JobLogStream
-from booley.runtime.booley_dir import runtime_dir
-from booley.runtime.timefmt import format_age, format_duration, utc_now_rfc3339
+
+if TYPE_CHECKING:
+    from booley.flows.source_paths import ProjectSourcePaths
 
 _CURRENT: contextvars.ContextVar[TerminalProgress | None] = contextvars.ContextVar(
     "flow_terminal_progress", default=None
@@ -57,7 +61,7 @@ _LANE_TAIL_INDENT = "    "
 
 @dataclass(eq=False)
 class _Lane:
-    """One concurrently running unit of work (a Simulation Campaign lane).
+    """One concurrently running unit of work (a Simulation Record lane).
 
     Lanes keep their own stage, recent output and unflushed summary lines so
     parallel units never relabel, evict or clear each other's progress.
@@ -301,6 +305,8 @@ class TerminalProgress:
     def _initialize_observation(self) -> None:
         self.paths: dict[Path, _RegisteredLog] = {}
         self._target_stages: dict[str, str] = {}
+        # Build-tree names a relayed line shows as Project paths, merged across Targets.
+        self._source_names: ProjectSourcePaths | None = None
         self.files: list[_FileSource] = []
         self.pipe_lines: dict[str, _Lines] = {}
         # Captures already retain full output in memory. Buffer observations too,
@@ -410,7 +416,7 @@ class TerminalProgress:
         writer thread (which has no lane context) never credits a lane.
 
         Serial-only: ``endpoint_reporting.emit_progress``/``emit_completion``
-        reach this method, but no Simulation Campaign lane calls them.
+        reach this method, but no Simulation Record lane calls them.
         """
         lane = _LANE.get()
         if lane is not None:
@@ -466,7 +472,7 @@ class TerminalProgress:
         self, path: Path, *, target: str | None = None, temporary: bool = False
     ) -> None:
         """Register a run log. Serial-only: only elaboration-only and standalone
-        paths reach it, never a Simulation Campaign lane."""
+        paths reach it, never a Simulation Record lane."""
         if self.abandoned:
             return
         with self.lock:
@@ -484,8 +490,8 @@ class TerminalProgress:
         if self.log is not None or self.log_failed:
             return
         try:
-            root = runtime_dir(self.work_dir) / "flow-console"
-            root.mkdir(parents=True, exist_ok=True)
+            root = BooleyPaths.from_ambient(self.work_dir).checkout_runtime_dir / "flow-console"
+            make_directories(root)
             self.directory = Path(tempfile.mkdtemp(prefix="invocation-", dir=root))
             (self.directory / "active").touch()
             self.log_path = self.directory / "tool-output.log"
@@ -539,13 +545,25 @@ class TerminalProgress:
         self, paths: list[Path], *, target: str | None = None, temporary: bool = False
     ) -> None:
         """Replace the watched stage files. Serial-only: it swaps the whole set,
-        and only synth/FPGA stages call it, never a Simulation Campaign lane."""
+        and only synth/FPGA stages call it, never a Simulation Record lane."""
         if self.abandoned:
             return
         with self.lock:
             self.files = [_FileSource(path) for path in paths]
             for path in paths:
                 self.log_path_known(path, target=target, temporary=temporary)
+
+    def map_source_names(self, paths: ProjectSourcePaths) -> None:
+        """Show each build-tree name in *paths* as its Project path on relayed lines.
+
+        The mapping is one per invocation: a name is the same Project path for
+        every Target. The transcript keeps the tool's original bytes.
+        """
+        if self.abandoned:
+            return
+        with self.lock:
+            current = self._source_names
+            self._source_names = paths if current is None else current.merged(paths)
 
     def observe(self, source: str, chunk: bytes) -> None:
         """Never block a pipe reader on terminal or disk I/O.
@@ -591,7 +609,7 @@ class TerminalProgress:
         lane: _Lane | None = None,
         snapshot: _Snapshot | None = None,
     ) -> None:
-        clean = sanitize(line)
+        clean = self._project_text(sanitize(line))
         marker = _STAGE.fullmatch(clean)
         if marker:
             if lane is None:
@@ -608,12 +626,8 @@ class TerminalProgress:
         if lane is not None and snapshot is not None:
             self._lane_line(lane, snapshot, source, clean)
             return
-        # Synth make prints failure-tail copies of the authoritative stage logs.
-        if (
-            self.flow in {"synth", "fpga"}
-            and self.files
-            and source.split(":", 1)[0] in {"stdout", "stderr"}
-        ):
+        # FPGA make prints failure-tail copies of the authoritative stage logs.
+        if self.flow == "fpga" and self.files and source.split(":", 1)[0] in {"stdout", "stderr"}:
             return
         if self.flow == "fpga" and source.endswith("runme.log"):
             normalized_source = source.replace("\\", "/")
@@ -630,6 +644,10 @@ class TerminalProgress:
         self.new_lines.append(clean)
         if self.tool_output:
             self._record(f"{source}: {clean}")
+
+    def _project_text(self, text: str) -> str:
+        names = self._source_names
+        return text if names is None else names.project_text(text)
 
     def _lane_marker(self, lane: _Lane, source: str, name: str) -> None:
         """Apply an in-band stage marker to its lane and the rest of its source."""
@@ -802,8 +820,7 @@ class TerminalProgress:
         output_cells = max((_cells(output) for output in outputs if output), default=0)
         fixed = len(_LANE_INDENT) + 3 + stage_cells + (3 + output_cells if output_cells else 0)
         name_cells = min(
-            max((_cells(name) for name in names), default=0),
-            max(_MIN_NAME_CELLS, budget - fixed),
+            max((_cells(name) for name in names), default=0), max(_MIN_NAME_CELLS, budget - fixed)
         )
         rows: list[str] = []
         for lane, full_name, stage, output in zip(lanes, names, stages, outputs, strict=True):
@@ -1023,3 +1040,10 @@ def observe_logs(paths: list[Path], *, target: str | None = None, temporary: boo
     observer = current_progress()
     if observer is not None:
         observer.watch(paths, target=target, temporary=temporary)
+
+
+def observe_source_names(paths: ProjectSourcePaths) -> None:
+    """Register a Target's Project paths for the lines the observer relays."""
+    observer = current_progress()
+    if observer is not None:
+        observer.map_source_names(paths)

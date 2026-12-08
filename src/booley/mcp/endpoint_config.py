@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from booley.audit.project_schema import audit_specialist_table
+from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import BoundaryError, as_dict, require_dict
-from booley.runtime.booley_dir import resolve_booley_dir, resolve_checkout_booley_dir
 
 
 class EndpointConfigError(ValueError):
@@ -72,14 +72,14 @@ def read_endpoint_config(
 def get_endpoint_config(project_root: Path | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load ``[specialists]`` and ``[flows]`` from booley.toml."""
     try:
-        booley_dir = (
-            resolve_checkout_booley_dir(project_root)
+        paths = (
+            BooleyPaths.for_checkout(project_root)
             if project_root is not None
-            else resolve_booley_dir()
+            else BooleyPaths.from_ambient()
         )
     except FileNotFoundError:
         return {}, {}
-    return read_endpoint_config(booley_dir / "booley.toml")
+    return read_endpoint_config(paths.checkout_dir / "booley.toml")
 
 
 def endpoint_is_enabled(

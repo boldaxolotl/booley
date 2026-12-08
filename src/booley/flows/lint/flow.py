@@ -2,7 +2,8 @@
 
 Runs the resolved lint Target's EDA tool (Verilator ``--lint-only`` or
 Verible ``verible-verilog-lint``, ADR 0033) per build config, parses
-warnings, and deduplicates warnings across configs.
+warnings, names each finding by its Project path, and deduplicates warnings
+across configs.
 
 Exit codes: 0 = clean, 1 = the design failed (warnings remain, or the
 linter rejected the RTL), 2 = the linter could not run at all (missing
@@ -22,7 +23,10 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
+from booley.core.atomic_files import atomic_write_json
 from booley.core.build_paths import work_root_for
+from booley.core.directories import make_directories
+from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.flows import eda_parsers
 from booley.flows.cli_help import CliHelp
 from booley.flows.eda_failures import (
@@ -30,9 +34,21 @@ from booley.flows.eda_failures import (
     new_attempt_token,
     render_failure_marker,
 )
-from booley.flows.job_resources import resolved_source_bytes, resource_phase
+from booley.flows.invocation import BudgetPlan
+from booley.flows.job_resources import judged_commands, resolved_source_bytes, resource_phase
 from booley.flows.lint.cli import LintArguments
 from booley.flows.lint.request import LintRequest
+from booley.flows.metric_declarations import (
+    Better,
+    CostTier,
+    FlowMetricValues,
+    MetricDeclaration,
+    MetricKind,
+    MetricsUnavailableError,
+    counted_items,
+    metric_values,
+    metrics_document,
+)
 from booley.flows.plan import (
     CommandPlan,
     FlowPlan,
@@ -42,8 +58,10 @@ from booley.flows.plan import (
     normalize_plan_path,
     stable_unit_id,
 )
-from booley.flows.run_log import write_run_log
+from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
+from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import ProgressText
+from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import fusesoc_registry
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -51,11 +69,14 @@ from booley.runtime.endpoint_execution import (
     EXIT_SUCCESS,
     EndpointOutcome,
 )
-from booley.runtime.execution_records import atomic_write_json
 from booley.runtime.platform_paths import posix_relpath
-from booley.runtime.timefmt import format_duration, utc_now_rfc3339
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import LINT_EDA_TOOL_FAMILIES, MissingTargetToplevelError, TargetHandle
+from booley.targets.domain import (
+    LINT_EDA_TOOL_FAMILIES,
+    MissingTargetToplevelError,
+    TargetHandle,
+    TargetInspection,
+)
 from booley.targets.flow_names import config_section
 
 from .. import artifacts
@@ -77,6 +98,65 @@ _first_error_line = eda_parsers.first_error_line
 _WARNING_EPILOGUE_RE = re.compile(r"%Error: Exiting due to \d+ warning\(s\)")
 _VERIBLE_FINDING_RE = eda_parsers.VERIBLE_FINDING_RE
 _verible_first_error_line = eda_parsers.verible_first_error_line
+
+
+# Verilator's exit epilogue, ``%Error: Exiting due to N error(s)`` or ``... warning(s)``:
+# a summary of the findings above it, not a finding.
+_EXIT_EPILOGUE_RE = re.compile(r"Exiting due to \d+ (?:error|warning)\(s\)")
+
+LINT_METRIC_DECLARATIONS = (
+    MetricDeclaration(
+        "warnings", "warnings", Better.LOWER, CostTier.LOW, MetricKind.PLAIN, minimum=0
+    ),
+    MetricDeclaration("errors", "errors", Better.LOWER, CostTier.LOW, MetricKind.PLAIN, minimum=0),
+)
+
+
+def _finding_lines(findings: Iterable[tuple[str, str, int, str]]) -> list[str]:
+    """Display lines of ``(rule, file, line, message)`` findings, sorted by file, line, rule, message.
+
+    A line reads ``file:line RULE: message``; an absent location or rule is left out.
+    """
+    lines: list[str] = []
+    for rule, file, line, message in sorted(findings, key=lambda f: (f[1], f[2], f[0], f[3])):
+        where = f"{file}:{line}" if file else ""
+        head = " ".join(part for part in (where, rule) if part)
+        lines.append(f"{head}: {message}" if head else message)
+    return lines
+
+
+def lint_error_findings(
+    output: str, family: str, project_paths: ProjectSourcePaths | None = None
+) -> list[str]:
+    """The unique error findings in one Target's linter *output*, one display line each.
+
+    Verilator: every ``%Error`` line but the exit epilogue, keyed by rule, location and
+    message (rule-less, location-less lines are common, so the message tells two apart;
+    a multi-line message counts once because its continuation lines do not start with
+    ``%Error``). Verible: every parse-error line, keyed by file and line, keeping the first
+    message. Sorted by file, line, rule and message. A file the linter printed as a FuseSoC
+    build-tree copy is named by its Project path when *project_paths* maps it.
+    """
+    paths = project_paths or ProjectSourcePaths()
+    if family == "verible":
+        by_location: dict[tuple[str, int], str] = {}
+        for error in eda_parsers.VERIBLE_ERROR_RE.findall(output):
+            file, line, _, message = error.split(":", 3)
+            by_location.setdefault((paths.project_path(file), int(line)), message.strip())
+        return _finding_lines(
+            ("", file, line, message) for (file, line), message in by_location.items()
+        )
+    findings = {
+        (
+            match["rule"] or "",
+            paths.project_path(match["file"] or ""),
+            int(match["line"] or 0),
+            match["message"],
+        )
+        for match in eda_parsers.VERILATOR_ERROR_FINDING_RE.finditer(output)
+        if not _EXIT_EPILOGUE_RE.match(match.group("message"))
+    }
+    return _finding_lines(findings)
 
 
 def _lint_eda_tool_family(eda_tool: str | None) -> str:
@@ -145,11 +225,39 @@ class LintConfigResult:
     real and pass vacuously. Hard-fails the Target (same spirit as the ADR
     0026 doctor hard-fail: an integrity hole must not stay a silent WARN).
     Defaults True to avoid false alarms when unknown."""
+    error_findings: list[str] = field(default_factory=list[str])
+    """Unique error findings in the linter output, one display line each (none when none
+    could be read)."""
     log_path: str = ""
     """Project-relative path of this Target's persisted ``run.log``. The parsed
     report carries rule/file:line/message and Target provenance per warning,
     but the linter's raw output — banner, include resolution, the lines around
     a diagnostic — only exists there. Empty when the log could not be written."""
+
+    def flow_metrics(self) -> FlowMetricValues:
+        """Typed metrics of this Target: its unique warning and error counts.
+
+        ``counted_items`` lists the first findings behind each non-zero count.
+        The counts cover the whole Target, whatever ``--scope`` filtered from the
+        printed report. Raises :class:`MetricsUnavailableError` when the linter could
+        not run, or rejected the design without an error finding that could be read.
+        """
+        if self.error_is_eda_tool_failure or (self.error and not self.error_findings):
+            raise MetricsUnavailableError(self.error)
+        warnings = deduplicate_warnings(self.warnings)
+        values = metric_values(
+            LINT_METRIC_DECLARATIONS,
+            {"warnings": len(warnings), "errors": len(self.error_findings)},
+        )
+        listed = {
+            "errors": counted_items(self.error_findings),
+            "warnings": counted_items(
+                _finding_lines((w.rule, w.file, w.line, w.message) for w in warnings)
+            ),
+        }
+        return replace(
+            values, counted_items={name: lines for name, lines in listed.items() if lines}
+        )
 
 
 @dataclass
@@ -160,6 +268,7 @@ class _PreparedLintTarget:
     resolved: fusesoc_registry.ResolvedTarget
     result: LintConfigResult
     attempt_token: str = ""
+    project_paths: ProjectSourcePaths = field(default_factory=ProjectSourcePaths)
 
 
 @dataclass(frozen=True)
@@ -169,6 +278,7 @@ class _PreparedLintCommand:
     command: list[str]
     resolved: fusesoc_registry.ResolvedTarget
     attempt_token: str
+    project_paths: ProjectSourcePaths = field(default_factory=ProjectSourcePaths)
 
 
 def parse_warnings(output: str, target: str) -> list[LintWarning]:
@@ -188,12 +298,41 @@ def parse_warnings(output: str, target: str) -> list[LintWarning]:
     return warnings
 
 
+def _parse_findings(
+    output: str, family: str, target: str, project_paths: ProjectSourcePaths
+) -> list[LintWarning]:
+    """Parse one Target's findings and name each file by its Project path."""
+    parse = parse_verible_warnings if family == "verible" else parse_warnings
+    return [
+        replace(warning, file=project_paths.project_path(warning.file))
+        for warning in parse(output, target)
+    ]
+
+
+_VERIBLE_LOCATION_RE = re.compile(r"^(?P<file>[^\s:][^:\n]*):\d+:\d+")
+
+
+def _project_error_line(line: str, family: str, project_paths: ProjectSourcePaths) -> str:
+    """``line`` with the file its location names replaced by the Project path.
+
+    A line without a file location comes back unchanged.
+    """
+    if family == "verible":
+        match = _VERIBLE_LOCATION_RE.match(line)
+    else:
+        match = eda_parsers.VERILATOR_ERROR_FINDING_RE.match(line)
+    if match is None or not match.group("file"):
+        return line
+    start, end = match.span("file")
+    return line[:start] + project_paths.project_path(match.group("file")) + line[end:]
+
+
 def parse_verible_warnings(output: str, target: str) -> list[LintWarning]:
     """Parse Verible lint findings from combined stdout+stderr (ADR 0033).
 
     ``file:line:col: message [rule]`` lines map into the same
     :class:`LintWarning` shape as Verilator's (``rule`` = the Verible rule
-    name), so dedup keys, scope filtering, criteria, and the report are
+    name), so dedup keys, scope filtering, and the report are
     shared unchanged. Findings arrive with rc 0 (``--parse_fatal
     --lint_fatal=false``); parse errors are the caller's rc!=0 branch.
     """
@@ -212,9 +351,14 @@ def parse_verible_warnings(output: str, target: str) -> list[LintWarning]:
     return warnings
 
 
+def _linter_tag(result: LintConfigResult) -> str:
+    """``" [<linter>]"`` for a Target whose linter is known, else ``""``."""
+    return f" [{result.eda_tool}]" if result.eda_tool else ""
+
+
 def _target_errors_text(errored: list[LintConfigResult]) -> str:
-    """Join each errored Target's message as ``target: error`` for a RESULT line."""
-    return "; ".join(f"{cr.target}: {cr.error}" for cr in errored)
+    """Join each errored Target's message as ``target [linter]: error`` for a RESULT line."""
+    return "; ".join(f"{cr.target}{_linter_tag(cr)}: {cr.error}" for cr in errored)
 
 
 def _errored_verdict(errored: list[LintConfigResult]) -> tuple[int, str]:
@@ -235,18 +379,15 @@ def _errored_verdict(errored: list[LintConfigResult]) -> tuple[int, str]:
 
 
 def _classify_lint_failure(
-    result: LintConfigResult,
-    family: str,
-    combined: str,
-    attempt_token: str | None = None,
+    result: LintConfigResult, family: str, combined: str, attempt_token: str | None = None
 ) -> None:
     """Record *why* a non-zero lint run failed, and whose fault it was.
 
     A non-zero make/linter return code is never a clean lint (Verilator: an
     undeclared signal -> ``%Error`` -> rc=2; Verible: a parse failure under
     ``--parse_fatal``). Without recording it the verdict keys only off the
-    parsed warning count, so RTL that fails to elaborate/parse would satisfy
-    ``lint_clean`` — a false green on the gate (QA-7).
+    parsed warning count, so RTL that fails to elaborate/parse would pass
+    — a false green (QA-7).
 
     Whether that grades ERROR or FAIL depends on who failed. A linter that ran
     and rejected the design is the linter working, so it is a design FAIL —
@@ -289,8 +430,7 @@ def _classify_lint_failure(
 
 
 def deduplicate_warnings(
-    warnings: list[LintWarning],
-    eda_tool_by_target: Mapping[str, str] | None = None,
+    warnings: list[LintWarning], eda_tool_by_target: Mapping[str, str] | None = None
 ) -> list[LintWarning]:
     """Deduplicate warnings while retaining each contributing Target."""
     seen: dict[tuple[str, str, int], LintWarning] = {}
@@ -340,17 +480,39 @@ def filter_by_scope(warnings: list[LintWarning], scope: str) -> list[LintWarning
     return [w for w in warnings if any(sp in w.file for sp in scope_paths)]
 
 
-def _scoped_warning_count(warnings: list[LintWarning], scope: str) -> int:
-    """Count deduplicated warnings after applying the invocation scope."""
-    unique = deduplicate_warnings(warnings)
-    return len(filter_by_scope(unique, scope)) if scope else len(unique)
+def _vacuous_toplevel_error(toplevel: str, hdl_sources: int) -> str:
+    """Name a lint toplevel that no fileset file declares."""
+    return (
+        f"lint toplevel '{toplevel}' is not declared by any "
+        f"fileset file ({hdl_sources} HDL sources) — lint "
+        "would be vacuous. Fix the Target's `toplevel` or add the "
+        "declaring file to its filesets."
+    )
 
 
-def _toplevel_declared(
-    hdl_files: list[Any],
-    build_root: Path,
-    toplevel: str,
-) -> bool:
+def _require_declared_toplevel(inspection: TargetInspection, project_root: Path) -> None:
+    """Raise when the sources FuseSoC setup lists never declare the toplevel.
+
+    Skipped when the Target has no toplevel or setup may generate or retype sources
+    (``setup_inputs`` is None); the post-setup check then judges the resolved sources.
+    """
+    if not inspection.toplevel or inspection.setup_inputs is None:
+        return
+    hdl_files = [
+        resolved
+        for resolved in (
+            fusesoc_registry.ResolvedFile(
+                name=item.path, file_type=item.file_type, is_include=item.is_include
+            )
+            for item in inspection.setup_inputs
+        )
+        if resolved.is_hdl and not resolved.is_include
+    ]
+    if not _toplevel_declared(hdl_files, project_root, inspection.toplevel):
+        raise ValueError(_vacuous_toplevel_error(inspection.toplevel, len(hdl_files)))
+
+
+def _toplevel_declared(hdl_files: list[Any], build_root: Path, toplevel: str) -> bool:
     """True when *toplevel* is declared by one of the linted HDL sources.
 
     A Target may lint a fileset that excludes its own toplevel (e.g. a style
@@ -383,9 +545,9 @@ def _lint_warnings_as_errors(work_dir: Path) -> bool:
     exits 0. Best-effort read; any config failure keeps the strict default.
     """
     try:
-        from booley.runtime.shared_infra import _load_rtl_config
+        from booley.runtime.shared_infra import load_rtl_config
 
-        cfg = _load_rtl_config(work_dir)
+        cfg = load_rtl_config(work_dir)
     except Exception:  # noqa: BLE001 — best-effort config read; strict default
         return True
     if not cfg:
@@ -399,13 +561,19 @@ def _lint_warnings_as_errors(work_dir: Path) -> bool:
 _MAX_ECHOED_WARNINGS = 5
 
 
-def _echo_warnings(unique: list[LintWarning], report_path: Path | None = None) -> None:
-    """Print the first few warnings with file:line so they are actionable."""
+def _echoed_finding(w: LintWarning) -> str:
+    """One finding in the form its retained Target's linter prints it."""
+    if dict(w.eda_tools)[w.target] == "verible":
+        return f"{w.file}:{w.line}:{w.col}: {w.message} [{w.rule}]"
+    return f"%Warning-{w.rule}: {w.file}:{w.line}:{w.col} {w.message}"
+
+
+def _echo_warnings(unique: list[LintWarning], report_path: Path) -> None:
+    """Print the first few warnings with file:line, each in its linter's form."""
     for w in unique[:_MAX_ECHOED_WARNINGS]:
-        print(f"[lint]   %Warning-{w.rule}: {w.file}:{w.line}:{w.col} {w.message}")
+        print(f"[lint]   {_echoed_finding(w)}")
     if len(unique) > _MAX_ECHOED_WARNINGS:
-        suffix = f" (see {report_path})" if report_path is not None else ""
-        print(f"[lint]   ... and {len(unique) - _MAX_ECHOED_WARNINGS} more{suffix}")
+        print(f"[lint]   ... and {len(unique) - _MAX_ECHOED_WARNINGS} more (see {report_path})")
 
 
 def _target_summary_line(result: LintConfigResult) -> str:
@@ -413,7 +581,7 @@ def _target_summary_line(result: LintConfigResult) -> str:
     wcount = len(result.warnings)
     label = "warning" if wcount == 1 else "warnings"
     if result.error:
-        return f"[lint] {result.target:<12} ERROR: {result.error}"
+        return f"[lint] {result.target:<12}{_linter_tag(result)} ERROR: {result.error}"
     files = f", {result.files_linted} files" if result.files_linted >= 0 else ""
     prefix = (
         f"[lint] {result.target:<12} [{result.eda_tool}] {wcount} {label} (target total){files}, "
@@ -425,9 +593,7 @@ def _target_summary_line(result: LintConfigResult) -> str:
 
 
 def _lint_findings(
-    targets: list[str],
-    warnings: list[LintWarning],
-    results: list[LintConfigResult],
+    targets: list[str], warnings: list[LintWarning], results: list[LintConfigResult]
 ) -> dict[str, Any]:
     """Bound the preview while counting all scoped, distinct warning provenance."""
     findings = [
@@ -472,6 +638,11 @@ def _lint_findings(
     return detail
 
 
+def _lint_metrics_detail(results: list[LintConfigResult]) -> dict[str, dict[str, object]]:
+    """Each Target's typed values for the report, or the reason it has none."""
+    return {result.target: metrics_document(result.flow_metrics) for result in results}
+
+
 def _lint_result_parts(
     targets: list[str],
     unique: list[LintWarning],
@@ -492,16 +663,18 @@ def _lint_result_parts(
         **_lint_findings(targets, unique, target_results or []),
         "elapsed_s": round(elapsed, 2),
     }
+    if target_results:
+        detail["metrics"] = _lint_metrics_detail(target_results)
     eda_tools = sorted({cr.eda_tool for cr in (target_results or []) if cr.eda_tool})
+    # Only a direct call reaches the false branch: every Target a run passes
+    # here was prepared, and preparation records its EDA tool or fails it.
     if eda_tools:
         display.append(f"linter: {', '.join(eda_tools)}")
         detail["eda_tools"] = {cr.target: cr.eda_tool or None for cr in (target_results or [])}
     return display, detail
 
 
-def _build_warning_details(
-    unique_warnings: list[LintWarning],
-) -> list[dict[str, Any]]:
+def _build_warning_details(unique_warnings: list[LintWarning]) -> list[dict[str, Any]]:
     """Build warning detail dicts for reports."""
     details: list[dict[str, Any]] = []
     for w in unique_warnings:
@@ -539,49 +712,47 @@ class LintFlow(BuiltinFlow[LintRequest]):
         example="booley flow lint --target lint_soc",
     )
     code_modifying: bool = False
-    satisfies: ClassVar[list[str]] = ["lint_clean"]
-    conventional_families: ClassVar[frozenset[str]] = frozenset({"lint_clean"})
+
+    @classmethod
+    def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:
+        """One active timeout budget for every selected lint Target, plus finalize grace."""
+        return BudgetPlan(
+            timeout_ms=cls._call_timeout_ms(arguments, work_dir),
+            work_units=cls._requested_target_count(arguments),
+            setup_grace_per_unit_s=0,
+            finalize_grace_s=30,
+        ).outer_timeout_s
 
     # The built-in path is make-driven end-to-end in the Sandbox.
 
     # --- Command building ---
 
-    def _build_command(self) -> list[str]:
-        """Not used вЂ” LintFlow overrides _run() for multi-config logic."""
-        return []
+    def _memory_admitted(self) -> bool:
+        """A lint Job runs the linter in the Sandbox, so memory admission covers it (ADR 0087)."""
+        return True
 
-    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:
-        """Not used вЂ” LintFlow overrides _run()."""
-        return EndpointOutcome()
+    def _no_target_text(self) -> str:
+        """An empty ``--target`` selects nothing rather than linting every core (ADR 0030)."""
+        return (
+            "lint: no Target selected. Pass --target <name> (or "
+            "--target a,b for several); a bare name must be unambiguous, "
+            "else qualify it as vlnv#name. There is no lint-all sweep."
+        )
 
-    def _get_targets(self) -> tuple[TargetHandle, ...]:
-        """Validated Target selection for this run (ADR 0030).
-
-        Drives off canonical Target selection: each ``--target`` token is
-        validated (a bare name must be unambiguous, a ``vlnv#name`` qualifier
-        disambiguates; unknown/ambiguous names raise). There is **no**
-        enumerate-all sweep (ADR 0030): to lint several Targets, name them
-        (``--target a,b``). An empty ``--target`` returns no selection rather
-        than linting every core.
-        """
-        return self._selected_target_handles()
-
-    def _prepare_lint_command(
-        self,
-        target: TargetHandle,
-    ) -> _PreparedLintCommand:
+    def _prepare_lint_command(self, target: TargetHandle) -> _PreparedLintCommand:
         """Resolve a lint Target and retain its authenticated command evidence.
 
         The :class:`ResolvedTarget` rides along so the caller can report what
         the resolution already knows — the actual EDA tool, the linted file
         list, and the declared toplevel — instead of discarding it.
 
-        ADR 0022 (decision 4): FuseSoC owns design-description. ``resolve_target``
+        ADR 0022 (decision 4): FuseSoC owns design-description. ``resolve_target_handle``
         runs ``fusesoc run --setup``, which itself runs Edalize ``configure()``
         and leaves a ready-to-``make`` build dir — superseding the Booley-built
         EDAM of 0019. Booley contributes nothing to the design here: sources,
-        ``--lint-only``/``-Wall`` (the lint flow + the Target's
-        ``flow_options.verilator_options``), the top module, and every define
+        ``--lint-only`` (from Edalize's lint flow), any warning switch such
+        as ``-Wall`` (only from the Target's ``flow_options.verilator_options``;
+        this Flow adds none), the top module, and every define
         (now a declared ``vlogdefine``, decision 8 — ``-d/--define`` is gone)
         all come from the ``.core`` lint Target. Verilator's ``%Warning-``
         output is still parsed downstream by Booley (interpretation stays
@@ -597,12 +768,10 @@ class LintFlow(BuiltinFlow[LintRequest]):
 
         announce_unit("configure", target=target.selector)
         build_root = work_root_for(self.args.work_dir, "lint", target.selector)
-        # Isolated Projects clear every folder under the lint work root here; keep
-        # per-run folders out of it (only top-level files such as run.log survive).
         resolved = fusesoc_registry.resolve_target_handle(
             target,
             build_root=build_root,
-            library_plan=fusesoc_registry.build_library_plan(target.project_root, build_root),
+            runner=setup_runner(self.name, target.selector, "lint_prepare"),
         )
         declared_family = _lint_eda_tool_family(target.eda_tool)
         configured_family = _lint_eda_tool_family(resolved.configured_eda_tool)
@@ -621,7 +790,9 @@ class LintFlow(BuiltinFlow[LintRequest]):
             f"command -v {shlex.quote(executable)} >/dev/null 2>&1 || "
             f"{{ echo {shlex.quote(marker)}; exit 127; }}; exec {shlex.join(command)}"
         )
-        return _PreparedLintCommand(["sh", "-c", script], resolved, token)
+        return _PreparedLintCommand(
+            ["sh", "-c", script], resolved, token, ProjectSourcePaths.for_target(target, resolved)
+        )
 
     def _run_linter(
         self, selector: str, cmd: list[str], source_bytes: int | None
@@ -637,7 +808,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         :meth:`_prepare_lint_command` (which runs ``fusesoc run --setup`` to
         resolve the build dir), dry-run **does not resolve**. It shows the
         ``fusesoc run --setup`` command resolution *would* execute (via
-        :func:`fusesoc_registry.setup_command`, a cheap ``.core`` YAML read — no
+        :func:`fusesoc_registry.setup_command_for_handle`, a cheap ``.core`` YAML read — no
         subprocess, works on the host with no ``fusesoc`` on PATH) chained to the
         deterministic lint ``make``. The previewed ``make -C`` names the outer
         build root; resolution nests the Makefile one level deeper, so the
@@ -647,10 +818,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         """
         build_root = work_root_for(self.args.work_dir, "lint", target.selector)
         try:
-            setup_cmd = fusesoc_registry.setup_command_for_handle(
-                target,
-                build_root=build_root,
-            )
+            setup_cmd = fusesoc_registry.setup_command_for_handle(target, build_root=build_root)
         except fusesoc_registry.TargetResolutionError as exc:
             return [f"ERROR: lint dry-run: {exc}"]
         rel = edam_layer.relpath_for_make(build_root, self.args.work_dir)
@@ -669,11 +837,6 @@ class LintFlow(BuiltinFlow[LintRequest]):
         )
         return ["sh", "-c", script]
 
-    def _dry_run(self, targets: tuple[TargetHandle, ...]) -> EndpointOutcome:
-        """Render the normalized plan resolved by preflight."""
-        del targets
-        return self._dry_run_result(self._flow_plan)
-
     def _plan_lint(self, targets: tuple[TargetHandle, ...]) -> FlowPlan:
         """Resolve every selected lint recipe before any linter can execute."""
         units: list[WorkUnitPlan] = []
@@ -684,15 +847,14 @@ class LintFlow(BuiltinFlow[LintRequest]):
             except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"{target.selector}: {exc}")
         return FlowPlan(
-            flow="lint",
-            mode="lint",
-            work_units=tuple(units),
-            aggregate_errors=tuple(errors),
+            flow="lint", mode="lint", work_units=tuple(units), aggregate_errors=tuple(errors)
         )
 
     def _lint_work_unit(self, target: TargetHandle) -> WorkUnitPlan:
         """Normalize one selected lint Target into the shared plan model."""
         inspection = self._lint_plan_inspection(target)
+        if inspection is not None:
+            _require_declared_toplevel(inspection, target.project_root)
         command = self._lint_plan_command(target)
         inputs = inspection.inputs if inspection is not None else ()
         sources, constraints = normalize_plan_inputs(inputs, self.args.work_dir)
@@ -716,9 +878,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
             },
             commands=(
                 CommandPlan(
-                    normalize_plan_argv(command, self.args.work_dir),
-                    cwd=".",
-                    template=True,
+                    normalize_plan_argv(command, self.args.work_dir), cwd=".", template=True
                 ),
             ),
             expected_artifacts=(normalize_plan_path(build_root / "run.log", self.args.work_dir),),
@@ -726,9 +886,8 @@ class LintFlow(BuiltinFlow[LintRequest]):
 
     def _lint_plan_inspection(self, target: TargetHandle) -> Any | None:
         """Inspect a Target, tolerating only the supported legacy no-top shape."""
-        catalog = getattr(self, "_target_catalog", None)
         try:
-            return (catalog or TargetCatalog.build(target.project_root)).inspect(target)
+            return TargetCatalog.build(target.project_root).inspect(target)
         except fusesoc_registry.FuseSocError as exc:
             if not isinstance(exc, MissingTargetToplevelError) and not target.doctor_private:
                 raise
@@ -741,17 +900,10 @@ class LintFlow(BuiltinFlow[LintRequest]):
             raise ValueError(command[0])
         return command
 
-    def _persist_lint_output(self, selector: str, combined: str) -> str:
+    def _persist_lint_output(self, selector: str, combined: str, log_dir: Path) -> str:
         """Refresh the live tail and publish captured numbered evidence."""
-        try:
-            build_root = work_root_for(self.args.work_dir, "lint", selector)
-            build_root.mkdir(parents=True, exist_ok=True)
-            write_run_log(build_root, combined)
-        except OSError:
-            logger.debug("could not persist lint run.log for %s", selector, exc_info=True)
-        invocation_dir = getattr(self, "_lint_invocation_dir", None)
-        if invocation_dir is None:
-            return ""
+        persist_run_log(log_dir / RUN_LOG_NAME, combined, root=self.args.work_dir)
+        invocation_dir = self._lint_invocation_dir
         try:
             return artifacts.publish_bytes(
                 invocation_dir,
@@ -764,9 +916,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
             return ""
 
     def _run_lint_target(
-        self,
-        target: TargetHandle,
-        prepared: _PreparedLintTarget | None = None,
+        self, target: TargetHandle, prepared: _PreparedLintTarget
     ) -> LintConfigResult:
         """Run lint for a single Target via the Edalize lint flow, parse warnings.
 
@@ -775,29 +925,23 @@ class LintFlow(BuiltinFlow[LintRequest]):
         the Sandbox. Warning parsing is keyed off the resolved Target's
         eda_tool (ADR 0033): Verilator
         ``%Warning`` lines or Verible ``file:line:col: msg [rule]`` findings —
-        everything else (run.log, criteria, report, QA-7 error handling) is
+        everything else (run.log, report, QA-7 error handling) is
         one shared path.
         """
         selector = target.selector
         # Claim this Target's run.log before preparation, so a concurrent tail
         # can never mistake a previous invocation's findings for current work.
-        self._open_run_log(
-            selector,
-            work_root_for(self.args.work_dir, "lint", selector),
-        )
-        if prepared is None:
-            prepared_units, errors = self._prepare_lint_targets((target,))
-            if errors:
-                return errors[0]
-            prepared = prepared_units[target.identity]
+        log_dir = work_root_for(self.args.work_dir, "lint", selector)
+        self._open_run_log(selector, log_dir)
         result = prepared.result
         self.record_eda_tool(selector, prepared.resolved.configured_eda_tool)
         cmd = prepared.command
         family = _lint_eda_tool_family(prepared.resolved.configured_eda_tool)
         start = time.monotonic()
-        from booley.flows.terminal_progress import announce_unit
+        from booley.flows.terminal_progress import announce_unit, observe_source_names
 
         announce_unit("checking", target=selector)
+        observe_source_names(prepared.project_paths)
         proc = self._run_linter(selector, cmd, resolved_source_bytes(prepared.resolved))
         result.duration_s = time.monotonic() - start
         result.returncode = proc.returncode
@@ -808,18 +952,18 @@ class LintFlow(BuiltinFlow[LintRequest]):
         # carries counts, but the actionable ``%Warning-...: file:line`` text
         # otherwise exists only on the transient stdout — an agent chasing a
         # lint regression had nothing on disk to act on.
-        result.log_path = self._persist_lint_output(selector, combined)
+        result.log_path = self._persist_lint_output(selector, combined, log_dir)
         evidence_log = self.args.work_dir / result.log_path if result.log_path else None
-        if proc.timed_out:
-            result.error = f"Timed out after {self._get_timeout()}s"
-            result.error_is_eda_tool_failure = True
+        if stopped := self._linter_stop_reason(proc):
+            result.error, result.error_is_eda_tool_failure = stopped, True
             return result
-        if family == "verible":
-            result.warnings = parse_verible_warnings(combined, selector)
-        else:
-            result.warnings = parse_warnings(combined, selector)
+        paths = prepared.project_paths
+        result.warnings = _parse_findings(combined, family, selector, paths)
+        result.error_findings = lint_error_findings(combined, family, paths)
         if not result.error:
             _classify_lint_failure(result, family, combined, prepared.attempt_token or None)
+            if result.error and not result.error_is_eda_tool_failure:
+                result.error = _project_error_line(result.error, family, paths)
             if result.error and evidence_log is not None:
                 # The classified error cites only the FIRST error line; the
                 # rest of the linter's output was already persisted above, so
@@ -828,9 +972,16 @@ class LintFlow(BuiltinFlow[LintRequest]):
                 result.error += f" (full log: {pointer})"
         return result
 
+    def _linter_stop_reason(self, proc: SubprocessResult) -> str:
+        """Why the linter stopped before its output could be judged, or ``""`` when it ran."""
+        if proc.timed_out:
+            return f"Timed out after {self._get_timeout()}s"
+        if proc.oom_blamed:
+            return "the linter was killed for running out of memory"
+        return ""
+
     def _prepare_lint_targets(
-        self,
-        targets: tuple[TargetHandle, ...],
+        self, targets: tuple[TargetHandle, ...]
     ) -> tuple[dict[str, _PreparedLintTarget], list[LintConfigResult]]:
         """Resolve and coverage-check the complete aggregate before execution."""
         prepared: dict[str, _PreparedLintTarget] = {}
@@ -838,29 +989,15 @@ class LintFlow(BuiltinFlow[LintRequest]):
         for target in targets:
             result = LintConfigResult(target=target.selector)
             try:
-                prepared_command: (
-                    _PreparedLintCommand | tuple[list[str], fusesoc_registry.ResolvedTarget]
-                )
                 prepared_command = self._prepare_lint_command(target)
             except Exception as exc:  # isolate and normalize a Target setup failure
                 result.error = f"lint setup failed: {exc}"
                 result.error_is_eda_tool_failure = True
-                logger.debug(
-                    "lint EDAM/configure failed for %s",
-                    target.selector,
-                    exc_info=True,
-                )
+                logger.debug("lint EDAM/configure failed for %s", target.selector, exc_info=True)
                 errors.append(result)
                 continue
-            if isinstance(prepared_command, _PreparedLintCommand):
-                command = prepared_command.command
-                resolved = prepared_command.resolved
-                attempt_token = prepared_command.attempt_token
-            else:
-                # Compatibility for focused tests that replace the preparation
-                # boundary with the historical two-tuple.
-                command, resolved = prepared_command
-                attempt_token = ""
+            command = prepared_command.command
+            resolved = prepared_command.resolved
             try:
                 family = _lint_eda_tool_family(resolved.configured_eda_tool)
             except ValueError as exc:
@@ -872,15 +1009,16 @@ class LintFlow(BuiltinFlow[LintRequest]):
                 errors.append(result)
                 continue
             prepared[target.identity] = _PreparedLintTarget(
-                command, resolved, result, attempt_token
+                command,
+                resolved,
+                result,
+                prepared_command.attempt_token,
+                prepared_command.project_paths,
             )
         return prepared, errors
 
     def _record_coverage_facts(
-        self,
-        result: LintConfigResult,
-        resolved: fusesoc_registry.ResolvedTarget,
-        family: str,
+        self, result: LintConfigResult, resolved: fusesoc_registry.ResolvedTarget, family: str
     ) -> bool:
         """Record what the resolution already knows; False = vacuous hard-fail.
 
@@ -902,17 +1040,10 @@ class LintFlow(BuiltinFlow[LintRequest]):
         result.toplevel = resolved.toplevel
         if resolved.toplevel:
             result.toplevel_linted = _toplevel_declared(
-                hdl_files,
-                resolved.build_root,
-                resolved.toplevel,
+                hdl_files, resolved.build_root, resolved.toplevel
             )
         if not result.toplevel_linted:
-            result.error = (
-                f"lint toplevel '{resolved.toplevel}' is not declared by any "
-                f"fileset file ({result.files_linted} HDL sources) — lint "
-                "would be vacuous. Fix the Target's `toplevel` or add the "
-                "declaring file to its filesets."
-            )
+            result.error = _vacuous_toplevel_error(resolved.toplevel, result.files_linted)
             result.error_is_eda_tool_failure = True
             return False
         return True
@@ -926,12 +1057,11 @@ class LintFlow(BuiltinFlow[LintRequest]):
         elapsed_s: float,
         errored: list[LintConfigResult] | None = None,
         target_results: list[LintConfigResult] | None = None,
-    ) -> Path | None:
+    ) -> Path:
         """Publish the numbered report, then refresh its flat latest alias."""
         report_dir = self.args.report_dir
-        if report_dir is None:
-            return None
-        report_dir.mkdir(parents=True, exist_ok=True)
+        assert report_dir is not None, "every Flow entry resolves a report directory"
+        make_directories(report_dir)
 
         warning_details = _build_warning_details(unique_warnings)
         errors = [{"target": cr.target, "message": cr.error} for cr in (errored or [])]
@@ -976,10 +1106,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         }
         payload = json.dumps(report, indent=2).encode()
         artifacts.publish_bytes(
-            invocation_dir,
-            ("lint_report.json",),
-            payload,
-            work_dir=self.args.work_dir,
+            invocation_dir, ("lint_report.json",), payload, work_dir=self.args.work_dir
         )
         stable_report = report_dir / "lint_report.json"
         atomic_write_json(stable_report, report)
@@ -989,16 +1116,15 @@ class LintFlow(BuiltinFlow[LintRequest]):
     # --- Main execution ---
 
     def _run_all_targets(
-        self,
-        targets: tuple[TargetHandle, ...],
-        prepared: dict[str, _PreparedLintTarget] | None = None,
+        self, targets: tuple[TargetHandle, ...], prepared: dict[str, _PreparedLintTarget]
     ) -> tuple[list[LintConfigResult], list[LintWarning]]:
         """Run lint per Target sequentially, print per-Target summary."""
         all_warnings: list[LintWarning] = []
         target_results: list[LintConfigResult] = []
         for target in targets:
-            unit = prepared[target.identity] if prepared is not None else None
-            cr = self._run_lint_target(target, unit)
+            with judged_commands() as commands:
+                cr = self._run_lint_target(target, prepared[target.identity])
+                commands.judge(not cr.error)
             target_results.append(cr)
             line = _target_summary_line(cr)
             print(line)
@@ -1012,9 +1138,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
 
     @staticmethod
     def _build_summary(
-        unique: list[LintWarning],
-        report_path: Path | None = None,
-        warnings_as_errors: bool = True,
+        unique: list[LintWarning], report_path: Path | None = None, warnings_as_errors: bool = True
     ) -> tuple[int, str]:
         """Compute (exit_code, summary_string) from results.
 
@@ -1026,56 +1150,32 @@ class LintFlow(BuiltinFlow[LintRequest]):
         ``warnings_as_errors`` (``[flows.lint].warnings_as_errors``, default
         True) decides whether surviving warnings fail the run: False keeps the
         WARN verdict text but exits 0, so a CI gate can pass on warnings-only
-        while ``lint_clean`` criteria still record the truth.
+        while the report still lists them.
         """
         if unique:
             summary = f"RESULT: WARN ({len(unique)} warnings)"
             if not warnings_as_errors:
                 summary += " — non-blocking ([flows.lint].warnings_as_errors=false)"
-            if report_path is not None:
-                summary += (
-                    f"\nSee {report_path} for the full warning list (rule/file:line/message)."
-                )
+            assert report_path is not None, "a run with warnings has written its report"
+            summary += f"\nSee {report_path} for the full warning list (rule/file:line/message)."
             return (EXIT_FAILURE if warnings_as_errors else EXIT_SUCCESS), summary
         return EXIT_SUCCESS, "RESULT: PASS"
 
-    def _validate_interactive_args(self) -> EndpointOutcome | None:
-        """Interactive-Mode argument validation.
-
-        In Interactive Mode there is no project_config import path priming
-        the discovery list, so silently falling back to the hardcoded
-        ``["lite", "full", "combo"]`` defaults runs lint against configs that
-        don't exist.  Refuse explicitly instead.
-        """
-        if self._state is not None and self._state._file_path is not None:
-            return None  # Persisted execution state supplies Criterion-based target discovery
-        if not getattr(self.args, "target", "").strip():
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    "lint: --target is required outside Goal-bound MCP calls. "
-                    "Pass --target <name>; available Targets are the .core "
-                    "lint Targets in .booley/."
-                ),
-            )
-        return None
-
     @staticmethod
     def _linted_paths(
-        prepared: Mapping[str, _PreparedLintTarget],
-        warnings: Iterable[LintWarning],
+        prepared: Mapping[str, _PreparedLintTarget], warnings: Iterable[LintWarning]
     ) -> list[str]:
         """Sorted unique file paths a ``--scope`` entry can be checked against.
 
-        Two sources, both in the form ``filter_by_scope`` compares: the EDAM
-        ``name`` of every HDL file the Targets lint (includes and TB-tagged
+        Two sources, both in the form ``filter_by_scope`` compares: the Project
+        path of every HDL file the Targets lint (includes and TB-tagged
         files too), and every file path the linters reported. Warning paths
         keep any scope that matches a warning today accepted even when the
         linter prints a path absent from the EDAM list. Non-HDL EDAM entries
         are never linted, so they are excluded.
         """
         paths = {
-            entry.name
+            unit.project_paths.project_path(entry.name)
             for unit in prepared.values()
             for entry in unit.resolved.files
             if entry.is_hdl
@@ -1094,25 +1194,6 @@ class LintFlow(BuiltinFlow[LintRequest]):
                 block[f"log_{config_result.target}"] = relative_log
         return block
 
-    def _record_design_failures(self, errored: list[LintConfigResult]) -> None:
-        """Record ``lint_clean_<target> = False`` for Targets whose linter rejected the RTL.
-
-        Skips EDA-tool failures (no verdict). Independent of ``--scope``: an
-        error is reported regardless of scope.
-        """
-        for cr in errored:
-            if cr.error_is_eda_tool_failure:
-                continue
-            self.set_criterion(
-                f"lint_clean_{cr.target}",
-                False,
-                detail={
-                    "warnings": _scoped_warning_count(cr.warnings, self.args.scope),
-                    "error": cr.error,
-                },
-                source_target=cr.target,
-            )
-
     def _unmatched_scope_outcome(
         self,
         selectors: list[str],
@@ -1124,10 +1205,9 @@ class LintFlow(BuiltinFlow[LintRequest]):
 
         A scope that matches nothing would otherwise report zero in-scope
         warnings and pass. Like the other no-verdict paths (linter failure,
-        preparation failure) this never records a passing ``lint_clean_*``
-        criterion and writes no ``lint_report.json``, which would claim
-        ``passed: true``. Targets whose linter rejected the design still record
-        their scope-independent ``False``.
+        preparation failure) this writes no ``lint_report.json``, which would claim
+        ``passed: true``. Targets whose linter rejected the design are still
+        named in the summary.
         Returns ``None`` when every entry matches.
         """
         linted_paths = self._linted_paths(prepared, all_warnings)
@@ -1150,9 +1230,6 @@ class LintFlow(BuiltinFlow[LintRequest]):
         errored = [cr for cr in target_results if cr.error]
         if errored:
             summary += "; " + _target_errors_text(errored)
-        # A scope typo hides no design failure: a Target whose linter rejected
-        # the RTL still records its scope-independent False criterion.
-        self._record_design_failures(errored)
         print(f"\n{summary}")
         detail: dict[str, Any] = {
             "targets": selectors,
@@ -1162,43 +1239,25 @@ class LintFlow(BuiltinFlow[LintRequest]):
         artifacts.merge_artifacts(detail, self._log_artifacts(target_results))
         return EndpointOutcome(exit_code=EXIT_ERROR, report_text=summary, detail=detail)
 
-    def _run(self) -> EndpointOutcome:  # noqa: PLR0911, PLR0912, PLR0915 — linear aggregate orchestration
+    def _run(self) -> EndpointOutcome:  # noqa: PLR0915 — linear aggregate orchestration
         """Run lint across configured build Targets."""
-        err = self._validate_interactive_args()
-        if err is not None:
-            return err
-        targets = self._get_targets()
+        targets = self._refuse_before_planning()
+        if isinstance(targets, EndpointOutcome):
+            return targets
         self.set_report_targets([target.selector for target in targets])
-        if not targets:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    "lint: no Target selected. Pass --target <name> (or "
-                    "--target a,b for several); a bare name must be unambiguous, "
-                    "else qualify it as vlnv#name. There is no lint-all sweep."
-                ),
-            )
-        # Resolve enablement before running any target.
-        if not self._flow_enabled():
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text="lint is disabled ([flows.lint].enabled = false).",
-            )
         plan = self._plan_lint(targets)
         self._flow_plan = plan
-        if self.args.dry_run:
-            return self._dry_run(targets)
-        if plan.aggregate_errors:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text="lint planning failed: " + "; ".join(plan.aggregate_errors),
-                detail={"plan": plan.as_dict()},
-            )
-        self._lint_invocation_dir = self.reserve_invocation_dir()
+        outcome = self._finish_planning(
+            plan.aggregate_errors, lambda: self._dry_run_result(plan), {"plan": plan.as_dict()}
+        )
+        if outcome is not None:
+            return outcome
+        invocation_dir = self.reserve_invocation_dir()
+        assert invocation_dir is not None, "every Flow entry resolves a report directory"
+        self._lint_invocation_dir = invocation_dir
         for target in targets:
             self._open_run_log(
-                target.selector,
-                work_root_for(self.args.work_dir, "lint", target.selector),
+                target.selector, work_root_for(self.args.work_dir, "lint", target.selector)
             )
         prepared, preparation_errors = self._prepare_lint_targets(targets)
         if preparation_errors:
@@ -1211,10 +1270,12 @@ class LintFlow(BuiltinFlow[LintRequest]):
             )
             for result in preparation_errors:
                 print(_target_summary_line(result))
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text="lint planning failed: " + "; ".join(messages),
-                detail={"plan": self._flow_plan.as_dict()},
+            return self._planning_failure(
+                messages,
+                {
+                    "plan": self._flow_plan.as_dict(),
+                    "metrics": _lint_metrics_detail(preparation_errors),
+                },
             )
 
         overall_start = time.monotonic()
@@ -1236,33 +1297,13 @@ class LintFlow(BuiltinFlow[LintRequest]):
         if self.args.scope:
             unique = filter_by_scope(unique, self.args.scope)
         print(f"[lint] {len(unique)} unique in-scope warning{'s' if len(unique) != 1 else ''}")
-        invocation_report = (
-            self._lint_invocation_dir / "lint_report.json"
-            if self._lint_invocation_dir is not None
-            else None
-        )
-        _echo_warnings(unique, invocation_report)
+        _echo_warnings(unique, invocation_dir / "lint_report.json")
 
-        # Set per-Target criteria
         errored = [cr for cr in target_results if cr.error]
-        for cr in target_results:
-            if cr.error_is_eda_tool_failure:
-                continue
-            key = f"lint_clean_{cr.target}"
-            warning_count = _scoped_warning_count(cr.warnings, self.args.scope)
-            is_clean = warning_count == 0 and not cr.error
-            detail: dict[str, Any] = {"warnings": warning_count}
-            if cr.error:
-                detail["error"] = cr.error
-            self.set_criterion(key, is_clean, detail=detail, source_target=cr.target)
 
         elapsed = time.monotonic() - overall_start
         report_path = self._write_lint_report(
-            selectors,
-            unique,
-            elapsed,
-            errored,
-            target_results=target_results,
+            selectors, unique, elapsed, errored, target_results=target_results
         )
 
         display, detail = _lint_result_parts(selectors, unique, elapsed, target_results)
@@ -1285,10 +1326,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         print(f"\n{summary}")
 
         return EndpointOutcome(
-            exit_code=exit_code,
-            report_text=summary,
-            detail=detail,
-            display_lines=display,
+            exit_code=exit_code, report_text=summary, detail=detail, display_lines=display
         )
 
 

@@ -9,13 +9,9 @@ from pathlib import Path
 import pytest
 
 from booley.fusesoc import fusesoc_registry
+from booley.targets import domain
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import (
-    _HANDLE_FACTORY_KEY,
-    TargetHandle,
-    TargetInspection,
-    UnknownTargetError,
-)
+from booley.targets.domain import TargetHandle, TargetInspection, UnknownTargetError
 
 
 def make_target_handle(
@@ -47,7 +43,9 @@ def make_target_handle(
         doctor_flows=doctor_flows,
         cocotb_module=cocotb_module,
         declared_toplevel=declared_toplevel,
-        _factory_key=_HANDLE_FACTORY_KEY,
+        # private: only TargetCatalog creates handles, and its callers here test
+        # Flow layers on Project roots no catalog declares.
+        _factory_key=domain._HANDLE_FACTORY_KEY,  # pyright: ignore[reportPrivateUsage]
     )
 
 
@@ -71,10 +69,7 @@ class _LenientCatalog:
             return self._fallback_handle(self.project_root, token)
 
     def select_many(
-        self,
-        target_arg: str | None,
-        *,
-        for_flow: str | None = None,
+        self, target_arg: str | None, *, for_flow: str | None = None
     ) -> tuple[TargetHandle, ...]:
         return tuple(
             self.select(token.strip(), for_flow=for_flow)
@@ -98,8 +93,8 @@ class _LenientCatalog:
             )
 
     def core_closure(self, handles):
-        # Intentional test-adapter seam: production consumers cannot reach this
-        # registry walker; the fake mirrors TargetCatalog behavior.
+        # private: fallback handles carry no catalog snapshot, so
+        # TargetCatalog.core_closure refuses them; the walker is the one it uses.
         return fusesoc_registry._selectable_core_closure_for_refs(  # pyright: ignore[reportPrivateUsage]
             self.project_root, handles
         )
@@ -111,35 +106,16 @@ def install_lenient_target_catalog(
     real_catalog_build: Callable[[Path | str], TargetCatalog],
     fallback_handle: Callable[[Path, str], TargetHandle],
 ) -> None:
-    """Install the shared legacy-selection adapter for layer-focused Flow tests."""
+    """Install the shared legacy-selection adapter for layer-focused Flow tests.
+
+    The adapter fakes Target selection only; tests that
+    resolve stub ``resolve_target_handle`` themselves.
+    """
     monkeypatch.setattr(
         TargetCatalog,
         "build",
         classmethod(lambda _cls, root: _LenientCatalog(root, real_catalog_build, fallback_handle)),
     )
-
-    def resolve_handle(handle: TargetHandle, **kwargs):
-        # Flows pass the build's library plan (None unless the Project isolates
-        # native cores); the legacy resolver below has no such parameter.
-        kwargs.pop("library_plan", None)
-        return fusesoc_registry._resolve_target(
-            handle.selector,
-            project_root=handle.project_root,
-            vlnv=handle.vlnv,
-            **kwargs,
-        )
-
-    monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", resolve_handle)
-
-    def setup_handle(handle: TargetHandle, **kwargs):
-        return fusesoc_registry._setup_command(
-            handle.selector,
-            project_root=handle.project_root,
-            vlnv=handle.vlnv,
-            **kwargs,
-        )
-
-    monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", setup_handle)
 
 
 def write_two_core_sim_project(root: Path, tests_toml: str, *, target: str = "sim") -> None:

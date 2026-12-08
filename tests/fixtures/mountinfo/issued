@@ -1,0 +1,2 @@
+1 0 0:1 / /booley rw - ext4 /dev/x rw
+2 0 0:1 / /work/.booley rw - ext4 /dev/x rw

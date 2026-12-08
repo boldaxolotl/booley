@@ -3,22 +3,37 @@
 from __future__ import annotations
 
 import asyncio
-from types import SimpleNamespace
+import json
+import logging
+import socket
+from pathlib import Path
 
 import pytest
 
 try:
-    from booley.mcp import server as mcp_server
-    from booley.mcp.server import _dispatch_async_job, _dispatch_poll, _JobManager
+    from mcp.server import Server
 except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
 
-from booley.mcp.application import McpRequestContext
-from booley.mcp.call_context import resolve_call_context
+from starlette.testclient import TestClient
+
+from booley.core.timefmt import utc_now_rfc3339
+from booley.mcp import job_lifecycle, job_ownership
+from booley.mcp import server as mcp_server
+from booley.mcp.agent_thread import AgentThread
+from booley.mcp.application import (
+    McpApplication,
+    McpDispatchResult,
+    McpRequestContext,
+    McpToolPayload,
+)
+from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
-from booley.runtime.timefmt import utc_now_rfc3339
-from tests.mcp_tools.test_mcp_dispatch import _FakeLifetime, _run_id_from
+from tests import mcp_runner_fake
+from tests.mcp_tools.test_mcp_dispatch import _run_id_from
+from tests.time_budget import hang_guard_s
+from tests.uvicorn_support import capture_serving
 
 SERVER = "mcp-stdio:developer:pid:test:1:1"
 
@@ -28,32 +43,29 @@ SERVER = "mcp-stdio:developer:pid:test:1:1"
 # child "recycled" because an unrelated host process holds the PID (#3295).
 _FAKE_CHILD_PID = 4_194_305
 
+# Poll window for tests that only need the poll to return once a gate opens.
+_POLL_WAIT_S = hang_guard_s()
+
 
 @pytest.fixture(autouse=True)
 def _env(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
     monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "jobs" / "slots"))
-    monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 0.0)
-    monkeypatch.setattr(mcp_server.job_lifecycle, "_DISK_POLL_TICK_SECONDS", 0.05)
-    monkeypatch.setattr(mcp_server, "is_pid_alive", lambda _pid: True)
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", "0")  # detach at once
+    # No environment knob, and an adopted-Job poll would wait 5 s per tick.
+    monkeypatch.setattr(job_lifecycle, "DISK_POLL_TICK_SECONDS", 0.05)
 
 
-def _caller(thread: str = "t1", *, session_key: str | None = None):
+def _caller(thread: str = "t1"):
     """The caller of one agent tab: server identity plus its thread key."""
-    from booley.mcp.job_ownership import Caller
-
-    return Caller(f"{SERVER}|codex:{thread}", session_key or f"codex:{thread}")
+    return job_ownership.Caller(f"{SERVER}|codex:{thread}")
 
 
 def _all_text(result) -> str:
-    value = result.value if isinstance(result, mcp_server.McpDispatchResult) else result
+    value = result.value if isinstance(result, McpDispatchResult) else result
     blocks = value[0] if isinstance(value, tuple) else value
     return "\n".join(block.text for block in blocks)
-
-
-def _is_error(result) -> bool:
-    return isinstance(result, mcp_server.McpDispatchResult) and result.is_error
 
 
 def _write(run_id: str, *, owner: str | None, status: str = jobrec.STATUS_DONE, **fields) -> str:
@@ -78,52 +90,84 @@ def _read(run_id: str) -> jobrec.JobRecord:
     return rec
 
 
+def _app(monkeypatch, tmp_path) -> McpApplication:
+    """The real application; Job records land in its ``session_jobs_dir()``."""
+    from booley.mcp import _job_dispatch
+
+    monkeypatch.setattr(_job_dispatch, "is_pid_alive", lambda _pid: True)  # the fake PID
+    return mcp_runner_fake.application(monkeypatch, tmp_path)
+
+
+def _context(thread: str | None = "t1", client: str = "codex") -> McpRequestContext:
+    return McpRequestContext(agent=AgentThread(client, thread))
+
+
+def _owner(context: McpRequestContext) -> str:
+    """The owner the application stamps for *context* (it derives the same identity)."""
+    return job_ownership.caller_for(job_ownership.server_identity(), context).owner
+
+
+def _text(payload: McpToolPayload) -> str:
+    return "\n".join(block.text for block in payload.content)
+
+
 def _gated(
     monkeypatch, gates: dict[str, asyncio.Event], spawned: asyncio.Event | None = None
 ) -> None:
-    """Fake Job child: finishes once the gate named by its first argv word is set.
+    """Fake Job child: finishes once the gate named by its ``--target`` is set.
 
     ``spawned``, when given, is set right after the child reports its PID, so a
     test can wait for the PID to be persisted instead of relying on loop order.
     """
 
-    async def run(cmd, *, timeout, on_spawn=None, **_kwargs):
-        if on_spawn:
-            on_spawn(_FAKE_CHILD_PID)
+    async def run(cmd, *, on_spawn, **_kwargs):
+        on_spawn(_FAKE_CHILD_PID)
         if spawned is not None:
             spawned.set()
-        await gates[cmd[0]].wait()
-        return (0, f"OUT-{cmd[0]}", "", False)
+        target = cmd[cmd.index("--target") + 1]
+        await gates[target].wait()
+        return (0, f"OUT-{target}", "", False)
 
-    monkeypatch.setattr(mcp_server, "_run_subprocess", run)
-
-
-async def _submit(jobs, tag: str, caller) -> str:
-    out = await _dispatch_async_job(
-        "sim", [tag], 60, jobs, context=resolve_call_context({}), caller=caller
-    )
-    return _run_id_from(_all_text(out))
+    mcp_runner_fake.install(monkeypatch, run)
 
 
-async def _poll(jobs, caller, wait: float = 30, **arguments):
+async def _submit(app: McpApplication, tag: str, context: McpRequestContext) -> str:
+    out = await app.call_tool("sim", {"target": tag}, request_context=context)
+    return _run_id_from(_text(out))
+
+
+async def _booley_poll(
+    app: McpApplication, context: McpRequestContext, wait: float = _POLL_WAIT_S, **arguments
+) -> McpToolPayload:
     return await asyncio.wait_for(
-        _dispatch_poll({"wait_seconds": wait, **arguments}, jobs, caller), timeout=5
+        app.call_tool("booley_poll", {"wait_seconds": wait, **arguments}, request_context=context),
+        timeout=2 * hang_guard_s(),
     )
 
 
-def test_first_finished_owned_job_returned_with_other_listed(monkeypatch):
+async def _poll(jobs, caller, wait: float = _POLL_WAIT_S, **arguments):
+    """Poll *jobs*, an importer's own ``JobManager``: no public call renders that."""
+    from booley.mcp import _job_dispatch
+
+    return await asyncio.wait_for(
+        _job_dispatch.dispatch_poll({"wait_seconds": wait, **arguments}, jobs, caller),
+        timeout=2 * hang_guard_s(),
+    )
+
+
+def test_first_finished_owned_job_returned_with_other_listed(monkeypatch, tmp_path):
     gates = {"a": asyncio.Event(), "b": asyncio.Event()}
     _gated(monkeypatch, gates)
+    app, me = _app(monkeypatch, tmp_path), _context()
 
     async def scenario():
-        jobs, me = _JobManager(_FakeLifetime()), _caller()
-        run_a, run_b = await _submit(jobs, "a", me), await _submit(jobs, "b", me)
-        waiting = asyncio.create_task(_poll(jobs, me))
+        run_a, run_b = await _submit(app, "a", me), await _submit(app, "b", me)
+        waiting = asyncio.create_task(_booley_poll(app, me))
         await asyncio.sleep(0.1)
         gates["b"].set()
-        first = _all_text(await waiting)
+        first = _text(await waiting)
         gates["a"].set()
-        second = _all_text(await _poll(jobs, me))
+        second = _text(await _booley_poll(app, me))
         return run_a, run_b, first, second
 
     run_a, run_b, first, second = asyncio.run(scenario())
@@ -136,75 +180,55 @@ def test_first_finished_owned_job_returned_with_other_listed(monkeypatch):
     assert "OUT-a" in second
 
 
-def test_several_unread_returns_earliest_without_listing_rest():
-    me = _caller()
-    _write("late", owner=me.owner, ended_at="2026-01-01T00:05:00Z")
-    _write("early", owner=me.owner, ended_at="2026-01-01T00:01:00Z")
-
-    text = _all_text(asyncio.run(_poll(_JobManager(_FakeLifetime()), me)))
-
-    assert "Result of job early" in text
-    # The unread notice that ends every tool response lists the rest (#2539).
-    assert "Also finished, not yet read" not in text
-    assert "late" not in text
-
-
-def test_owned_poll_times_out_with_running_list(monkeypatch):
+def test_owned_poll_times_out_with_running_list(monkeypatch, tmp_path):
     gates = {"a": asyncio.Event()}
     _gated(monkeypatch, gates)
+    app, me = _app(monkeypatch, tmp_path), _context()
 
     async def scenario():
-        jobs, me = _JobManager(_FakeLifetime()), _caller()
-        run_a = await _submit(jobs, "a", me)
-        text = _all_text(await _poll(jobs, me, wait=0.2))
+        run_a = await _submit(app, "a", me)
+        payload = await _booley_poll(app, me, wait=1)  # the schema takes whole seconds
         gates["a"].set()
-        return run_a, text
+        return run_a, payload
 
-    run_a, text = asyncio.run(scenario())
+    run_a, payload = asyncio.run(scenario())
+    text = _text(payload)
+    assert payload.structured_content is None
     assert "RUNNING" in text
     assert run_a in text
     assert "no run_id" in text
+    assert f"work_dir={Path.cwd()}" in text
+    assert "Target a" in text
+    assert f"report_root={tmp_path / 'runtime' / 'flow-reports'}" in text
 
 
-def test_unread_finished_job_returns_immediately():
-    me = _caller()
-    _write("done-1", owner=me.owner, ended_at="2026-01-01T00:01:00Z")
-    jobs = _JobManager(_FakeLifetime())
+def test_unread_finished_job_returns_immediately(monkeypatch, tmp_path):
+    app, me = _app(monkeypatch, tmp_path), _context()
+    _write("done-1", owner=_owner(me), ended_at="2026-01-01T00:01:00Z")
 
-    first = _all_text(asyncio.run(_poll(jobs, me, wait=270)))
+    first = _text(asyncio.run(_booley_poll(app, me, wait=270)))
     stamped = _read("done-1").read_at
-    again = _all_text(asyncio.run(_poll(jobs, me, wait=270)))
+    again = asyncio.run(_booley_poll(app, me, wait=270))
 
     assert "Result of job done-1" in first
     assert stamped is not None
-    assert "NOTHING TO WAIT FOR" in again
+    assert "NOTHING TO WAIT FOR" in _text(again)
+    assert not again.is_error
     assert _read("done-1").read_at == stamped
 
 
-def test_nothing_to_wait_for_returns_immediately():
-    out = asyncio.run(_poll(_JobManager(_FakeLifetime()), _caller(), wait=270))
-
-    assert "NOTHING TO WAIT FOR" in _all_text(out)
-    assert not _is_error(out)
-
-
-def test_inline_completion_counts_as_read(monkeypatch):
-    async def run(cmd, *, timeout, on_spawn=None, **_kwargs):
-        if on_spawn:
-            on_spawn(_FAKE_CHILD_PID)
+def test_inline_completion_counts_as_read(monkeypatch, tmp_path):
+    async def run(cmd, *, on_spawn, **_kwargs):
+        on_spawn(_FAKE_CHILD_PID)
         return (0, "FAST", "", False)
 
-    monkeypatch.setattr(mcp_server, "_run_subprocess", run)
-    monkeypatch.setattr(mcp_server, "_job_inline_wait_seconds", lambda: 5.0)
+    mcp_runner_fake.install(monkeypatch, run)
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    app, me = _app(monkeypatch, tmp_path), _context()
 
     async def scenario():
-        jobs, me = _JobManager(_FakeLifetime()), _caller()
-        inline = _all_text(
-            await _dispatch_async_job(
-                "sim", ["x"], 60, jobs, context=resolve_call_context({}), caller=me
-            )
-        )
-        return inline, _all_text(await _poll(jobs, me, wait=0))
+        inline = _text(await app.call_tool("sim", {"target": "x"}, request_context=me))
+        return inline, _text(await _booley_poll(app, me, wait=0))
 
     inline, text = asyncio.run(scenario())
     assert "FAST" in inline
@@ -213,34 +237,12 @@ def test_inline_completion_counts_as_read(monkeypatch):
     assert rec.read_at is not None
 
 
-def test_foreign_and_nested_jobs_never_returned_or_listed():
-    me = _caller("t1", session_key="worktree:k")
-    other_tab = f"{SERVER}|codex:t2"
-    nested = "mcp-stdio:nested:pid:test:2:2"
-    _write("other-run", owner=other_tab, status=jobrec.STATUS_RUNNING)
-    _write("other-done", owner=other_tab, ended_at="2026-01-01T00:01:00Z")
-    _write("nested-run", owner=nested, status=jobrec.STATUS_RUNNING)
-    _write("baseline", owner=None, endpoint="sim_baseline", session_key="worktree:k")
-
-    out = _all_text(asyncio.run(_poll(_JobManager(_FakeLifetime()), me)))
-
-    assert "NOTHING TO WAIT FOR" in out
-    for run_id in ("other-run", "other-done", "nested-run", "baseline"):
-        assert run_id not in out
-
-
 def test_job_owner_separates_tabs_and_scopes(monkeypatch):
-    from booley.mcp import job_ownership
-    from booley.mcp.session_registry import Attribution
-
-    def attribution(key: str, kind: str) -> Attribution:
-        return Attribution(key=key, kind=kind, work_dir="/w", worktree_key="wk")
-
-    tab_1 = job_ownership.job_owner(SERVER, attribution("codex:t1", "thread"))
-    tab_2 = job_ownership.job_owner(SERVER, attribution("codex:t2", "thread"))
-    claude = job_ownership.job_owner(SERVER, attribution("pid:ns:7:9", "process"))
+    tab_1 = job_ownership.job_owner(SERVER, AgentThread("codex", "t1"))
+    tab_2 = job_ownership.job_owner(SERVER, AgentThread("codex", "t2"))
+    claude = job_ownership.job_owner(SERVER, AgentThread("claude", "t1"))
     assert len({tab_1, tab_2, claude, SERVER}) == 4
-    assert job_ownership.job_owner(SERVER, attribution("wk", "worktree")) == SERVER
+    assert job_ownership.job_owner(SERVER, AgentThread("claude", None)) == SERVER
     assert job_ownership.job_owner(SERVER, None) == SERVER
 
     developer = job_ownership.server_identity()
@@ -250,14 +252,13 @@ def test_job_owner_separates_tabs_and_scopes(monkeypatch):
     assert ":self:" in job_ownership.server_identity()
 
 
-def test_non_owner_read_keeps_owner_unread():
-    me, other = _caller("t1"), _caller("t2")
-    _write("mine", owner=me.owner, ended_at="2026-01-01T00:01:00Z")
-    jobs = _JobManager(_FakeLifetime())
+def test_non_owner_read_keeps_owner_unread(monkeypatch, tmp_path):
+    app, me, other = _app(monkeypatch, tmp_path), _context(), _context("t2")
+    _write("mine", owner=_owner(me), ended_at="2026-01-01T00:01:00Z")
 
-    seen = _all_text(asyncio.run(_poll(jobs, other, run_id="mine")))
+    seen = _text(asyncio.run(_booley_poll(app, other, run_id="mine")))
     unread = _read("mine").read_at
-    owned = _all_text(asyncio.run(_poll(jobs, me)))
+    owned = _text(asyncio.run(_booley_poll(app, me)))
 
     assert "EXIT_CODE: 0" in seen
     assert unread is None
@@ -265,32 +266,27 @@ def test_non_owner_read_keeps_owner_unread():
     assert _read("mine").read_at is not None
 
 
-def test_adopted_job_keeps_owner_across_restart(monkeypatch):
-    from booley.mcp import job_ownership
-
+def test_adopted_job_keeps_owner_across_restart(monkeypatch, tmp_path):
     gates = {"a": asyncio.Event()}
     spawned = asyncio.Event()
     _gated(monkeypatch, gates, spawned)
-    attribution = SimpleNamespace(key="codex:t1", kind="thread", worktree_key="")
-    context = McpRequestContext(attribution=attribution)
-
-    def caller_after_restart():
-        return job_ownership.caller_for(job_ownership.server_identity(), context)
+    me = _context()
+    first_server = _app(monkeypatch, tmp_path)
 
     # Orderings this test controls explicitly (no event-loop or timing luck):
-    #  1. the first manager's child has spawned and its PID is on disk before
-    #     the "restart" (Python 3.11 and 3.12+ schedule the job task differently);
-    #  2. the fake child is alive for the first poll and dead for the second.
+    #  1. the first server's child has spawned and its PID is on disk before the
+    #     "restart" (Python 3.11 and 3.12+ schedule the job task differently);
+    #  2. the fake child is alive for the first poll and dead at reconciliation,
+    #     which reads the real process table.
     async def scenario():
-        run_id = await _submit(_JobManager(_FakeLifetime()), "a", caller_after_restart())
-        await asyncio.wait_for(spawned.wait(), timeout=5)
+        run_id = await _submit(first_server, "a", me)
+        await asyncio.wait_for(spawned.wait(), timeout=hang_guard_s())
         before_restart = _read(run_id)
-        restarted = _JobManager(_FakeLifetime())
-        listed = _all_text(await _poll(restarted, caller_after_restart(), wait=0))
+        restarted = _app(monkeypatch, tmp_path)
+        listed = _text(await _booley_poll(restarted, me, wait=0))
         unread_before_reconcile = _read(run_id).read_at is None
-        monkeypatch.setattr(mcp_server, "is_pid_alive", lambda _pid: False)
-        restarted.reconcile_orphaned()
-        finished = _all_text(await _poll(restarted, caller_after_restart(), wait=0))
+        JobLifecycle().reconcile_orphaned()
+        finished = _text(await _booley_poll(restarted, me, wait=0))
         return run_id, before_restart, listed, unread_before_reconcile, finished, _read(run_id)
 
     run_id, before_restart, listed, unread_before_reconcile, finished, stored = asyncio.run(
@@ -303,13 +299,48 @@ def test_adopted_job_keeps_owner_across_restart(monkeypatch):
     assert run_id in listed
     assert unread_before_reconcile
     assert f"Result of job {run_id}" in finished
-    assert stored.owner == caller_after_restart().owner
+    assert stored.owner == _owner(me)
     assert stored.read_at is not None
 
 
-def test_http_server_passes_stable_owner(monkeypatch):
-    from booley.mcp import job_ownership
+@pytest.mark.parametrize("client", ["claude", "codex"])
+def test_argument_free_poll_finds_the_threads_jobs(monkeypatch, tmp_path, client):
+    gates = {"a": asyncio.Event()}
+    gates["a"].set()
+    _gated(monkeypatch, gates)
+    app = _app(monkeypatch, tmp_path)
 
+    async def scenario():
+        run_id = await _submit(app, "a", _context("th-1", client))
+        other_thread = _text(await _booley_poll(app, _context("th-2", client)))
+        return run_id, other_thread, _text(await _booley_poll(app, _context("th-1", client)))
+
+    run_id, other_thread, same_thread = asyncio.run(scenario())
+    assert "NOTHING TO WAIT FOR" in other_thread and run_id not in other_thread
+    assert f"Result of job {run_id}" in same_thread
+    assert (_read(run_id).client, _read(run_id).thread) == (client, "th-1")
+
+
+def _stub_http_server(monkeypatch, build=None, *, real_app=False):
+    """Stub everything but the bind and announcement of ``_run_http``; return the served list.
+
+    ``real_app`` keeps the app the listener really serves instead of a placeholder.
+    """
+    from booley.mcp import _protocol_handlers
+
+    # Private seams: ``_run_http`` is the HTTP entry ``main()`` calls only after the
+    # container, proxy and scratch guards, so no public call reaches it alone.
+    monkeypatch.setattr(_protocol_handlers, "interactive_session_id", lambda: "box")
+    monkeypatch.setattr(mcp_server, "_maybe_configure_job_logs_dir", lambda: None)
+    monkeypatch.setattr(mcp_server, "_load_agent_settings_from_toml", lambda: None)
+    monkeypatch.setattr(mcp_server, "_build_server", build or (lambda *_a, **_k: (object(), [])))
+    monkeypatch.setattr(mcp_server.handle_pruning, "prune_at_start", lambda: None)
+    if not real_app:
+        monkeypatch.setattr(mcp_server, "_streamable_http_app", lambda _server: object())
+    return capture_serving(monkeypatch)
+
+
+def test_http_server_passes_stable_owner(monkeypatch, caplog):
     assert job_ownership.http_server_identity("box", 8765) == job_ownership.http_server_identity(
         "box", 8765
     )
@@ -321,61 +352,63 @@ def test_http_server_passes_stable_owner(monkeypatch):
 
     def build(lifetime, *, server_identity=None):
         seen["identity"] = server_identity
-        return object(), []
+        return Server("owner-test"), []
 
-    import uvicorn
+    served = _stub_http_server(monkeypatch, build, real_app=True)
 
-    monkeypatch.setattr(mcp_server, "_interactive_session_id", lambda: "box")
-    monkeypatch.setattr(mcp_server, "_maybe_configure_interactive_logs_dir", lambda: None)
-    monkeypatch.setattr(mcp_server, "_load_agent_settings_from_toml", lambda: None)
-    monkeypatch.setattr(mcp_server, "_build_server", build)
-    monkeypatch.setattr(mcp_server.handle_pruning, "prune_at_start", lambda: None)
-    monkeypatch.setattr(mcp_server, "_streamable_http_app", lambda _server: object())
-    monkeypatch.setattr(mcp_server, "SessionMaintenanceApp", lambda app, _sessions: app)
-    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+    with caplog.at_level(logging.INFO, logger="booley.mcp.server"):
+        mcp_server._run_http(0)  # private: see _stub_http_server
 
-    mcp_server._run_http(8765)
-
-    assert seen["identity"] == job_ownership.http_server_identity("box", 8765)
-
-
-def test_legacy_record_falls_back_to_session_key():
-    _write("old-running", owner=None, status=jobrec.STATUS_RUNNING, session_key="worktree:k")
-    jobs = _JobManager(_FakeLifetime())
-
-    mine = _all_text(asyncio.run(_poll(jobs, _caller(session_key="worktree:k"), wait=0)))
-    theirs = _all_text(asyncio.run(_poll(jobs, _caller(session_key="worktree:z"), wait=0)))
-    by_id = _all_text(asyncio.run(_poll(jobs, _caller(), run_id="old-running", wait=0)))
-
-    assert "old-running" in mine
-    assert "NOTHING TO WAIT FOR" in theirs
-    assert "old-running" in by_id
-
-    _write(
-        "old-running",
-        owner=None,
-        exit_code=0,
-        session_key="worktree:k",
-        ended_at=utc_now_rfc3339(),
-    )
-    done = _all_text(asyncio.run(_poll(jobs, _caller(session_key="worktree:k"), wait=0)))
-    assert "Result of job old-running" in done
+    assert seen["identity"] == job_ownership.http_server_identity("box", 0)
+    ((app, (host, port)),) = served
+    assert host == "127.0.0.1"
+    assert port != 0
+    # The one loopback listener also answers Booley's identity route.
+    identity = TestClient(app, base_url=f"http://127.0.0.1:{port}").get("/.well-known/booley/mcp")
+    assert identity.json()["server"] == "booley-mcp"
+    assert f"Interactive MCP server (HTTP) on 127.0.0.1:{port}" in caplog.messages
 
 
-def test_legacy_finished_before_start_not_returned():
-    _write("ancient", owner=None, session_key="worktree:k", ended_at="2020-01-01T00:00:00Z")
+def test_http_server_on_a_held_port_exits_2_without_announcing(monkeypatch, caplog, capsys):
+    served = _stub_http_server(monkeypatch)
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        holder.listen()
+        port = holder.getsockname()[1]
 
-    out = _all_text(
-        asyncio.run(_poll(_JobManager(_FakeLifetime()), _caller(session_key="worktree:k")))
-    )
+        with (
+            caplog.at_level(logging.INFO, logger="booley.mcp.server"),
+            pytest.raises(SystemExit) as stop,
+        ):
+            mcp_server._run_http(port)  # private: see _stub_http_server
 
-    assert "NOTHING TO WAIT FOR" in out
-    assert "ancient" not in out
+    assert stop.value.code == 2
+    err = capsys.readouterr().err
+    assert f"127.0.0.1:{port}" in err
+    assert "--port" in err
+    assert "Interactive MCP server" not in caplog.text
+    assert served == []
 
 
-def test_run_id_poll_of_unowned_job_unchanged():
-    _write("legacy-1", owner=None, ended_at="2026-01-01T00:01:00Z")
+def _write_pre_owner(**fields) -> None:
+    """A record as written before owners existed, still carrying the retired caller key."""
+    _write("old-job", owner=None, **fields)
+    path = session_jobs_dir() / "old-job.json"
+    record = json.loads(path.read_bytes())
+    path.write_bytes(json.dumps({**record, "session_key": "worktree:k"}).encode())
 
-    out = _all_text(asyncio.run(_poll(_JobManager(_FakeLifetime()), _caller(), run_id="legacy-1")))
 
-    assert "EXIT_CODE: 0" in out
+def test_record_without_owner_is_reached_only_by_run_id(monkeypatch, tmp_path):
+    app, me = _app(monkeypatch, tmp_path), _context(None)
+    _write_pre_owner(status=jobrec.STATUS_RUNNING)
+
+    running = _text(asyncio.run(_booley_poll(app, me, wait=0)))
+    by_id = _text(asyncio.run(_booley_poll(app, me, run_id="old-job", wait=0)))
+    _write_pre_owner(ended_at=utc_now_rfc3339())
+    done = _text(asyncio.run(_booley_poll(app, me, wait=0)))
+    done_by_id = _text(asyncio.run(_booley_poll(app, me, run_id="old-job", wait=0)))
+
+    assert "NOTHING TO WAIT FOR" in running
+    assert "old-job" in by_id
+    assert "NOTHING TO WAIT FOR" in done
+    assert "EXIT_CODE: 0" in done_by_id

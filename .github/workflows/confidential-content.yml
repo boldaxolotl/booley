@@ -9,11 +9,22 @@ on:
 
 permissions:
   contents: read
-  # Read queued PRs when scanning a Mergify candidate and open PRs sharing an
-  # outside PR's head commit; comment and label an outside PR through the
+  # Read queued PRs when scanning a Mergify candidate and open PRs sharing the
+  # PR's head commit; comment and label an outside PR through the
   # issues endpoints.
   pull-requests: write
   statuses: write
+
+# PR runs that publish on one head commit run one at a time, so a run's
+# head-commit check is never overtaken by a run still in flight. Other runs
+# never share a group.
+concurrency:
+  group: confidential-content-${{ github.event.pull_request.head.sha || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  # Network retries for package downloads (#4420): pip backs off about 4 minutes.
+  PIP_RETRIES: "10"
 
 jobs:
   confidential-content:
@@ -42,7 +53,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/confidential-content/head"
+          bash .github/scripts/retry.sh git fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/confidential-content/head"
           test "$(git rev-parse refs/confidential-content/head)" = "${HEAD_SHA}"
 
       - name: Scan pull-request commits
@@ -55,12 +66,15 @@ jobs:
           # Mergify authors the in-place merge commits used to update queued
           # branches and signs speculative candidates with a separate committer.
           # The booley-renovate GitHub App (#2559) authors dependency-update
-          # commits. Trust these exact integration emails while scanning all
-          # candidate content and every other commit identity normally.
+          # commits, and the booley-release GitHub App authors the automated
+          # weekly release commits (#3831). Trust these exact integration emails
+          # while scanning all candidate content and every other commit identity
+          # normally.
           BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS: |
             37929162+mergify[[]bot[]]@users.noreply.github.com
             commit-signer@mergify.com
             353471265+booley-renovate[[]bot[]]@users.noreply.github.com
+            363449203+booley-release[[]bot[]]@users.noreply.github.com
           BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -106,13 +120,14 @@ jobs:
         env:
           # Mergify is the sole actor allowed to update main outside a human PR
           # merge. Trust its exact author and signer emails, and the
-          # booley-renovate App author whose commits reach main through those
-          # merges, while retaining content and identity checks for every
-          # other commit in the immutable history.
+          # booley-renovate and booley-release App authors whose commits reach
+          # main through those merges, while retaining content and identity
+          # checks for every other commit in the immutable history.
           BOOLEY_LEAK_GUARD_ALLOWED_AUTHORS: |
             37929162+mergify[[]bot[]]@users.noreply.github.com
             commit-signer@mergify.com
             353471265+booley-renovate[[]bot[]]@users.noreply.github.com
+            363449203+booley-release[[]bot[]]@users.noreply.github.com
           BOOLEY_LEAK_GUARD_KEY_B64: ${{ secrets.BOOLEY_LEAK_GUARD_KEY_B64 }}
           # Pull requests merged from another owner's branch (Mergify merge
           # method) are attributed to that owner and reported as advisory.
@@ -134,9 +149,13 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = pull_request_target ]; then
             target_sha="${PR_HEAD_SHA}"
             outcome="${PR_OUTCOME}"
-          else
+          elif [ "${GITHUB_REF}" = refs/heads/main ]; then
             target_sha="${GITHUB_SHA}"
             outcome="${PUSH_OUTCOME}"
+          else
+            # A dispatch elsewhere audits history only, and its tip can be a PR head.
+            echo 'Not main: no status published.'
+            exit 0
           fi
           if [ "${outcome}" = success ]; then
             state=success
@@ -145,12 +164,36 @@ jobs:
             state=failure
             description='Confidential-content scan failed'
           fi
+          check=0
+          if [ "${GITHUB_EVENT_NAME}" = pull_request_target ]; then
+            python .github/scripts/confidential_content_guard.py --repo . head-status \
+              --event "${GITHUB_EVENT_PATH}" || check=$?
+            # A failed scan is checked too: a stale failure must not overwrite
+            # the newer event's result. Its own failure state stays as it is.
+            case "${check}" in
+              0) ;;
+              4) exit 0 ;;
+              3)
+                if [ "${state}" = success ]; then
+                  state=failure
+                  description='Head commit is shared with another open pull request'
+                fi
+                ;;
+              *)
+                if [ "${state}" = success ]; then
+                  state=failure
+                  description='Open pull-request lookup failed'
+                fi
+                ;;
+            esac
+          fi
           gh api --method POST \
             "repos/${GITHUB_REPOSITORY}/statuses/${target_sha}" \
             -f state="${state}" \
             -f context=confidential-content \
             -f description="${description}" \
             -f target_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          test "${check}" = 0
 
       - name: Enforce scan result
         if: >-

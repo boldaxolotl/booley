@@ -16,9 +16,6 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
-from booley.core.booley_dir_links import is_booley_dir_entry, lexical_booley_path
-from booley.core.booley_layout import BOOLEY_DIR_NAME
-
 INTERNAL_KIND_ENV = "BOOLEY_INTERNAL_SELFTEST_KIND"
 BAD_KIND = "bad"
 _BAD_OVERLAY_DIR = "bad-overlay"
@@ -50,16 +47,12 @@ def _validated_generation_parent(project_root: Path, generation_parent: Path) ->
         raise SelftestOverlayError(
             f"Doctor generation parent is outside the Project: {generation_parent}"
         )
-    # Only the Booley Directory entry itself (a Codespace's /work/.booley) may be a link.
-    entry = root / BOOLEY_DIR_NAME
     current = root
     for part in relative.parts:
         current /= part
-        if current.is_symlink() and not is_booley_dir_entry(current, entry):
+        if current.is_symlink():
             raise SelftestOverlayError(f"Doctor generation parent is a symlink: {current}")
-    if parent.is_symlink() and not is_booley_dir_entry(parent, entry):
-        raise SelftestOverlayError(f"Doctor generation parent is a symlink: {parent}")
-    if not lexical_booley_path(entry, parent.resolve()).is_relative_to(root):
+    if not parent.resolve().is_relative_to(root):
         raise SelftestOverlayError(
             f"Doctor generation parent is outside the Project: {generation_parent}"
         )
@@ -191,10 +184,7 @@ def managed_runtime_view(
 
 
 def _mirror_excluded_ancestor(
-    source: Path,
-    destination: Path,
-    shadow_root: Path,
-    excluded_dir: Path,
+    source: Path, destination: Path, shadow_root: Path, excluded_dir: Path
 ) -> bool:
     """Materialize an ancestor of *excluded_dir* without mirroring it."""
     resolved_source = source.resolve()
@@ -249,19 +239,12 @@ def _mirror_runtime_dir(
         deeper = {parts for parts in remainders if parts}
         if deeper and not (shadow_dir / name).exists():
             _mirror_runtime_dir(
-                source_dir / name,
-                shadow_dir / name,
-                deeper,
-                shadow_root,
-                excluded_dir,
+                source_dir / name, shadow_dir / name, deeper, shadow_root, excluded_dir
             )
 
 
 def stage_bad_run_overlay(
-    booley_dir: Path,
-    flow_name: str,
-    run_cwd: Path,
-    shadow_root: Path,
+    booley_dir: Path, flow_name: str, run_cwd: Path, shadow_root: Path
 ) -> int:
     """Create an isolated runtime view and apply the bad fixture within it.
 

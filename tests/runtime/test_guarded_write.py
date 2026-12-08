@@ -1,7 +1,6 @@
-"""Tests for the shared clobber-guarded writer at its runtime import path.
+"""Tests for the shared clobber-guarded writer: each ownership outcome and file mode.
 
-The full ownership contract is pinned by ``tests/harness/setup/test_common.py``
-through the init re-export; these tests cover each outcome at the new path.
+``tests/harness/setup/test_common.py`` covers the newline and dry-run knobs init uses.
 """
 
 from __future__ import annotations
@@ -12,17 +11,10 @@ from pathlib import Path
 import pytest
 from tests.conftest import symlink_or_skip
 
-from booley.harness.setup import common
-from booley.runtime import atomic_files
+from booley.core import atomic_files
 from booley.runtime.guarded_write import WriteOutcome, guarded_write
 
 MARKER = "# managed by test"
-
-
-def test_init_common_reexports_the_shared_writer() -> None:
-    # The init path is a compatibility re-export, not a second implementation.
-    assert common.guarded_write is guarded_write
-    assert common.WriteOutcome is WriteOutcome
 
 
 def test_create_only_file_becomes_user_owned(tmp_path: Path) -> None:
@@ -44,19 +36,14 @@ def test_managed_file_is_refreshed_then_unchanged(tmp_path: Path) -> None:
     assert target.read_text(encoding="utf-8") == content
 
 
-def test_foreign_file_is_refused_or_backed_up(tmp_path: Path) -> None:
+def test_foreign_file_is_refused(tmp_path: Path) -> None:
     refused = tmp_path / "unit.service"
     refused.write_text("hand-rolled unit\n", encoding="utf-8")
-    backed_up = tmp_path / "commit-msg"
-    backed_up.write_text("custom hook\n", encoding="utf-8")
-    content = f"{MARKER}\nours\n"
 
-    assert guarded_write(refused, content, owner_marker=MARKER) is WriteOutcome.REFUSED
+    outcome = guarded_write(refused, f"{MARKER}\nours\n", owner_marker=MARKER)
+
+    assert outcome is WriteOutcome.REFUSED
     assert refused.read_text(encoding="utf-8") == "hand-rolled unit\n"
-    outcome = guarded_write(backed_up, content, owner_marker=MARKER, backup_suffix=".pre-booley")
-    assert outcome is WriteOutcome.BACKED_UP
-    assert (tmp_path / "commit-msg.pre-booley").read_text(encoding="utf-8") == "custom hook\n"
-    assert backed_up.read_text(encoding="utf-8") == content
 
 
 def test_dry_run_reports_without_writing(tmp_path: Path) -> None:
@@ -184,43 +171,31 @@ def test_failed_replace_keeps_previous_bytes_without_temp(
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 class TestExecutableMode:
     @pytest.mark.parametrize(
-        ("mode", "expected"),
-        [(0o700, 0o700), (0o600, 0o700), (0o644, 0o755), (0o755, 0o755)],
-        ids=["0o700", "0o600", "0o644", "0o755"],
+        ("mode", "executable", "old", "expected"),
+        [
+            pytest.param(0o700, True, "old", 0o700, id="rewrite-0o700"),
+            pytest.param(0o600, True, "old", 0o700, id="rewrite-0o600"),
+            pytest.param(0o644, True, "old", 0o755, id="rewrite-0o644"),
+            pytest.param(0o755, True, "old", 0o755, id="rewrite-0o755"),
+            pytest.param(0o600, False, "old", 0o600, id="rewrite-plain-0o600"),
+            pytest.param(0o600, True, "new", 0o700, id="healed-0o600"),
+            pytest.param(0o644, True, "new", 0o755, id="healed-0o644"),
+        ],
     )
-    def test_rewrite_never_widens_mode(self, tmp_path: Path, mode: int, expected: int):
-        target = tmp_path / "pre-push"
-        target.write_text(f"{MARKER}\nold\n", encoding="utf-8")
-        target.chmod(mode)
-
-        guarded_write(target, f"{MARKER}\nnew\n", owner_marker=MARKER, executable=True)
-
-        assert target.stat().st_mode & 0o7777 == expected
-
-    @pytest.mark.parametrize(
-        ("mode", "expected"), [(0o600, 0o700), (0o644, 0o755)], ids=["0o600", "0o644"]
-    )
-    def test_unchanged_file_is_healed_without_widening(
-        self, tmp_path: Path, mode: int, expected: int
+    def test_rewrite_never_widens_mode(
+        self, tmp_path: Path, mode: int, executable: bool, old: str, expected: int
     ):
         target = tmp_path / "pre-push"
-        content = f"{MARKER}\nsame\n"
-        target.write_text(content, encoding="utf-8")
+        target.write_text(f"{MARKER}\n{old}\n", encoding="utf-8")
         target.chmod(mode)
 
-        outcome = guarded_write(target, content, owner_marker=MARKER, executable=True)
+        outcome = guarded_write(
+            target, f"{MARKER}\nnew\n", owner_marker=MARKER, executable=executable
+        )
 
-        assert outcome is WriteOutcome.UNCHANGED
+        # A file that already holds the content is healed, not rewritten.
+        assert outcome is (WriteOutcome.UNCHANGED if old == "new" else WriteOutcome.WRITTEN)
         assert target.stat().st_mode & 0o7777 == expected
-
-    def test_plain_rewrite_keeps_owner_only_mode(self, tmp_path: Path):
-        target = tmp_path / "unit.service"
-        target.write_text(f"{MARKER}\nold\n", encoding="utf-8")
-        target.chmod(0o600)
-
-        guarded_write(target, f"{MARKER}\nnew\n", owner_marker=MARKER)
-
-        assert target.stat().st_mode & 0o7777 == 0o600
 
     def test_dry_run_accepts_owner_only_executable_mode(self, tmp_path: Path):
         target = tmp_path / "pre-push"

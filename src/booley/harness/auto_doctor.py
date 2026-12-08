@@ -2,6 +2,8 @@
 
 Sandbox startup launches a detached worker. Shared health owns report storage and
 freshness; this adapter owns run serialization, Doctor invocation and progress.
+
+Doctor never repairs; a report grants no authority to execute anything.
 """
 
 from __future__ import annotations
@@ -17,9 +19,9 @@ from pathlib import Path
 from typing import Any
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+from booley.core.booley_dir import BooleyPaths
+from booley.core.timefmt import format_duration
 from booley.runtime import health
-from booley.runtime.booley_dir import resolve_common_booley_dir
-from booley.runtime.timefmt import format_duration
 
 _RUN_LOCK_NAME = "auto.lock"
 _MAX_PASSES = 2
@@ -42,11 +44,7 @@ def _crash_report(exc: Exception, transcript: Path) -> DiagnosticReport:
 
 
 def _execute(
-    project_root: Path,
-    booley_dir: Path,
-    trigger: str,
-    *,
-    progress: Progress | None = None,
+    project_root: Path, booley_dir: Path, trigger: str, *, progress: Progress | None = None
 ) -> dict[str, Any]:
     """Execute read-only Doctor and persist its structured result."""
     from booley.harness.doctor import run_doctor_result
@@ -60,7 +58,6 @@ def _execute(
             result = run_doctor_result(
                 argparse.Namespace(verbose=False, deep=False),
                 project_root,
-                read_only=True,
                 record_clean=False,
                 progress=progress,
             )
@@ -86,14 +83,11 @@ def _execute(
 
 
 def run_if_due(
-    project_root: Path,
-    *,
-    trigger: str,
-    progress: Progress | None = None,
+    project_root: Path, *, trigger: str, progress: Progress | None = None
 ) -> dict[str, Any] | None:
     """Run one automatic Doctor attempt when stale; never raises."""
     try:
-        booley_dir = resolve_common_booley_dir(project_root)
+        booley_dir = BooleyPaths.from_ambient(project_root).common_dir
         lock_path = health.state_dir(booley_dir) / _RUN_LOCK_NAME
         with health.try_state_lock(lock_path) as acquired:
             if not acquired:
@@ -107,12 +101,7 @@ def run_if_due(
                     break
                 emit_progress = progress or _ignore_progress
                 emit_progress(f"starting ({reason})")
-                report = _execute(
-                    project_root,
-                    booley_dir,
-                    trigger,
-                    progress=emit_progress,
-                )
+                report = _execute(project_root, booley_dir, trigger, progress=emit_progress)
         return report
     except Exception:  # noqa: BLE001 — lifecycle advisory must never block a session startup
         return None

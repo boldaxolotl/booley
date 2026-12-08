@@ -3,6 +3,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).parents[2]
@@ -51,15 +52,27 @@ def test_pr_topology_requires_one_minute_semantic_budget() -> None:
     assert errors == ("release-semantic must enforce a 60-second duration budget",)
 
 
-def test_publication_topology_grants_reusable_workflow_permissions() -> None:
+def test_pr_topology_rejects_job_timeout_not_exceeding_step_timeout() -> None:
+    workflow = _test_workflow()
+    workflow["jobs"]["release-semantic"]["timeout-minutes"] = 3
+
+    errors = semantic.validate_pr_topology(workflow)
+
+    assert errors == (
+        "release-semantic timeout-minutes (3) must exceed its longest step timeout (3)",
+    )
+
+
+@pytest.mark.parametrize("scope", ["actions", "pull-requests"])
+def test_publication_topology_grants_reusable_workflow_permissions(scope: str) -> None:
     publication = yaml.safe_load(
         (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
     )
-    publication["jobs"]["source-validation"]["permissions"].pop("actions")
+    publication["jobs"]["source-validation"]["permissions"].pop(scope, None)
 
     errors = semantic.validate_publication_topology(publication, _test_workflow())
 
-    assert errors == ("source-validation must grant actions: read required by test.yml",)
+    assert errors == (f"source-validation must grant {scope}: read required by test.yml",)
 
 
 def test_publication_topology_requires_official_release_attestation() -> None:
@@ -113,9 +126,11 @@ def test_publication_topology_requires_clean_wheel_staging() -> None:
 
 
 def test_publication_topology_verifies_attestation_in_both_artifact_paths() -> None:
-    publication = yaml.safe_load(
-        (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
-    )
+    publish_text = (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
+    assert "embedded_development_context_path" not in publish_text
+    publication = yaml.safe_load(publish_text)
+    assert semantic.validate_publication_topology(publication, _test_workflow()) == ()
+
     direct = publication["jobs"]["test-wheel"]["steps"]
     direct[:] = [step for step in direct if step.get("name") != "Verify release attestation"]
     rebuilt = next(
@@ -124,27 +139,8 @@ def test_publication_topology_verifies_attestation_in_both_artifact_paths() -> N
         if step.get("name") == "Build and install from the exact source distribution"
     )
     rebuilt["run"] = rebuilt["run"].replace(
-        "assert embedded_official_release() is True",
-        "assert True",
+        "assert embedded_official_release() is True", "assert True"
     )
-
-    errors = semantic.validate_publication_topology(publication, _test_workflow())
-
-    assert "test-wheel must verify the official release attestation" in errors
-    assert "test-sdist must verify the official release attestation" in errors
-
-
-def test_publication_topology_verifies_development_context_is_absent() -> None:
-    publication = yaml.safe_load(
-        (ROOT / ".github/workflows/publish.yml").read_text(encoding="utf-8")
-    )
-    for job_name in ("test-wheel", "test-sdist"):
-        for step in publication["jobs"][job_name]["steps"]:
-            if "embedded_development_context_path().exists()" in str(step.get("run", "")):
-                step["run"] = step["run"].replace(
-                    "embedded_development_context_path().exists()",
-                    "False",
-                )
 
     errors = semantic.validate_publication_topology(publication, _test_workflow())
 
@@ -183,34 +179,6 @@ def test_runtime_image_workflow_does_not_attest_a_pypi_release_wheel() -> None:
     assert all("dist" not in str(step["with"]["path"]) for step in uploads)
 
 
-def test_release_topology_splits_validation_by_image_dependency() -> None:
-    workflow = yaml.safe_load(
-        (ROOT / ".github/workflows/docker-publish.yml").read_text(encoding="utf-8")
-    )
-
-    assert semantic.validate_release_topology(workflow) == ()
-
-    jobs = workflow["jobs"]
-    validation_jobs = {
-        "standard-image-contract",
-        "openroad-runtime",
-        "host-doctor-runtime",
-        "simulation-selftest-overlay",
-        "helper-image-metadata",
-        "riscv-image-contract",
-        "demo-goal-surface",
-        "picorv32-demo-flows",
-        "ibex-lint-demo",
-    }
-    assert validation_jobs <= set(jobs)
-    assert "demo-smoke" not in jobs
-    assert set(jobs["promote"]["needs"]) == {
-        "build-and-push",
-        "build-and-push-riscv",
-        *validation_jobs,
-    }
-
-
 def test_release_topology_rejects_riscv_output_reference_in_standard_job() -> None:
     workflow = yaml.safe_load(
         (ROOT / ".github/workflows/docker-publish.yml").read_text(encoding="utf-8")
@@ -244,6 +212,30 @@ def test_release_topology_requires_real_picorv32_flows_and_evidence() -> None:
 
     assert "picorv32-demo-flows must enable lint and simulation" in errors
     assert "picorv32-demo-flows must reject missing evidence" in errors
+
+
+def test_release_topology_requires_measurement_validation_before_record() -> None:
+    def errors_after(edit) -> tuple[str, ...]:
+        workflow = yaml.safe_load(
+            (ROOT / ".github/workflows/docker-publish.yml").read_text(encoding="utf-8")
+        )
+        job = workflow["jobs"]["picorv32-demo-flows"]
+        record = next(
+            step for step in job["steps"] if step.get("name") == "Record PicoRV32 evidence"
+        )
+        record["run"] = edit(record["run"])
+        return semantic.validate_release_topology(workflow)
+
+    message = "picorv32-demo-flows must validate measurement evidence before recording it"
+    assert message not in errors_after(lambda run: run)
+    assert message in errors_after(
+        lambda run: run.replace(
+            "release_validation/measurement_evidence.py", "release_validation/x.py"
+        )
+    )
+    assert message in errors_after(lambda run: run.replace("--check picorv32.measured", ""))
+    check = "--check picorv32.measured"
+    assert message in errors_after(lambda run: check + " " + run.replace(check, ""))
 
 
 def test_release_topology_requires_shared_provenance_validation() -> None:

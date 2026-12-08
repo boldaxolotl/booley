@@ -1,4 +1,4 @@
-"""Desired-state reconciliation for global Interactive Mode Docker resources."""
+"""Desired-state reconciliation for global Sandbox Docker resources."""
 
 from __future__ import annotations
 
@@ -7,12 +7,14 @@ import json
 import os
 import shlex
 import subprocess
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
 from booley.config.host_config import SandboxHostPolicy
+from booley.core import docker_cli
 from booley.core.boundary import (
     BoundaryError,
     as_str,
@@ -20,19 +22,13 @@ from booley.core.boundary import (
     require_dict,
     require_list,
     require_str,
+    require_str_value,
 )
 from booley.core.differences import format_differences
 from booley.core.egress_modes import EGRESS_MODES
-from booley.runtime import interactive_docker as legacy
-from booley.runtime.devcontainer import PROXY_PORT
-from booley.runtime.docker_capacity import (
-    BuildEstimateClass,
-    DockerBuildPlan,
-    DockerBuildRequest,
-    DockerCacheEvidence,
-    ensure_docker_build_capacity,
-)
-from booley.runtime.image_lifecycle import Intent
+from booley.runtime import host_docker as legacy
+from booley.runtime.host_docker import PROXY_PORT
+from booley.runtime.images import THIN_OVERLAY_REQUIRED_GIB, Intent, ensure_docker_build_capacity
 from booley.runtime.platform_paths import host_path_from_docker_mount
 
 IMAGE_SCHEMA = "1"
@@ -42,9 +38,7 @@ LABEL_SIDECAR_KIND = "io.booley.sidecar.kind"
 LABEL_SOURCE_FINGERPRINT = "io.booley.sidecar.source-fingerprint"
 LABEL_BOOLEY_VERSION = "io.booley.sidecar.booley-version"
 LABEL_POLICY_FINGERPRINT = "io.booley.sidecar.policy-fingerprint"
-ROLE_LABEL = "booley.role"
 SESSION_ROLE = "interactive"
-_DEVCONTAINER_FOLDER_LABEL = "devcontainer.local_folder"
 _WORKSPACE_MOUNT_TARGET = "/work"
 # Host ``[sandbox] egress`` modes; under unproxied no Sandbox uses the egress proxy.
 _PROXY, _UNPROXIED = EGRESS_MODES
@@ -126,6 +120,7 @@ class _ContainerState:
 class _ActiveSession:
     name: str
     project_root: str
+    remedy: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +130,7 @@ class _ContainerSpec:
     image: str
     role: str
     run_args: tuple[str, ...]
+    fingerprint: str
     required_network: str | None = None
 
 
@@ -156,39 +152,39 @@ class _DockerPort(Protocol):
 class _DockerCli:
     def run(self, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
         try:
-            return legacy._run_docker(args, timeout=timeout)
+            return legacy.run_docker(args, timeout=timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             raise SidecarError(f"Docker command failed: {exc}") from exc
 
 
-def policy_fingerprint(policy: SandboxHostPolicy) -> str:
-    """Return the canonical identity stamped on both singleton containers."""
-    document = {
+def policy_fingerprint(policy: SandboxHostPolicy, docker_socket: str = legacy.DOCKER_SOCK) -> str:
+    """Return the canonical identity stamped on a singleton container.
+
+    ``docker_socket`` is the host socket the reaper mounts. Only a source other than the
+    default ``/var/run/docker.sock`` changes the identity, so an installed reaper on a
+    default-socket host stays current.
+    """
+    document: dict[str, object] = {
         "egress_allowlist": list(policy.egress_allowlist),
         "idle_timeout_seconds": policy.idle_timeout_seconds,
         "max_sessions": policy.max_sessions,
         "schema": POLICY_SCHEMA,
     }
+    if docker_socket != legacy.DOCKER_SOCK:
+        document["docker_socket"] = docker_socket
     encoded = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
 
 def reconcile_sidecars(
-    policy: SandboxHostPolicy,
-    intent: Intent,
-    *,
-    booley_root: Path | None = None,
-    capacity_plan: DockerBuildPlan | None = None,
+    policy: SandboxHostPolicy, intent: Intent, *, booley_root: Path | None = None
 ) -> SidecarResult:
     """Inspect or converge all global Docker objects in dependency order."""
     docker = _docker_adapter()
-    try:
-        specs = _required_image_specs(booley_root, policy.egress)
-    except SidecarError as exc:
-        return SidecarResult((SidecarFinding("sidecar-images", SidecarState.ERROR, str(exc)),))
+    specs = _required_image_specs(booley_root, policy.egress)
     if policy.egress == _UNPROXIED:
-        return _reconcile_unproxied(policy, intent, specs, docker, capacity_plan)
-    findings = list(_reconcile_images(specs, intent, docker, capacity_plan))
+        return _reconcile_unproxied(policy, intent, specs, docker)
+    findings = list(_reconcile_images(specs, intent, docker))
     if findings and findings[-1].state is SidecarState.ERROR:
         return SidecarResult(tuple(findings))
     network = _reconcile_network(intent, docker)
@@ -200,9 +196,7 @@ def reconcile_sidecars(
 
 
 def inspect_sidecars(
-    policy: SandboxHostPolicy | None,
-    *,
-    booley_root: Path | None = None,
+    policy: SandboxHostPolicy | None, *, booley_root: Path | None = None
 ) -> SidecarResult:
     """Inspect every independent sidecar resource for Bootstrap CLI only."""
     docker = _docker_adapter()
@@ -221,11 +215,8 @@ def inspect_sidecars(
             for resource in ("proxy", "reaper")
         )
     else:
-        fingerprint = policy_fingerprint(policy)
-        findings.extend(
-            _inspect_bootstrap_container(spec, fingerprint, docker)
-            for spec in _container_specs(policy, fingerprint)
-        )
+        findings.append(_inspect_bootstrap_container(_proxy_spec(policy), docker))
+        findings.append(_reaper_finding(policy, Intent.CHECK, docker, inspect=True))
     return SidecarResult(tuple(findings))
 
 
@@ -241,11 +232,7 @@ def _inspect_images(
 
 
 def _reconcile_unproxied(
-    policy: SandboxHostPolicy,
-    intent: Intent,
-    specs: tuple[_ImageSpec, ...],
-    docker: _DockerPort,
-    capacity_plan: DockerBuildPlan | None,
+    policy: SandboxHostPolicy, intent: Intent, specs: tuple[_ImageSpec, ...], docker: _DockerPort
 ) -> SidecarResult:
     """Converge the reaper and retire the proxy-mode egress resources.
 
@@ -254,29 +241,23 @@ def _reconcile_unproxied(
     before any retirement mutation.
     """
     findings = [_proxy_image_not_required()]
-    findings.extend(_reconcile_images(specs, intent, docker, capacity_plan))
+    findings.extend(_reconcile_images(specs, intent, docker))
     if findings[-1].state is SidecarState.ERROR:
         return SidecarResult(tuple(findings))
     findings.extend(_retire_egress(intent, docker, inspect=False))
-    fingerprint = policy_fingerprint(policy)
-    reaper_spec = _container_specs(policy, fingerprint)[1]
-    findings.append(_reconcile_container(reaper_spec, fingerprint, intent, docker))
+    findings.append(_reaper_finding(policy, intent, docker, inspect=False))
     return SidecarResult(tuple(findings))
 
 
 def _inspect_unproxied(
-    policy: SandboxHostPolicy,
-    booley_root: Path | None,
-    docker: _DockerPort,
+    policy: SandboxHostPolicy, booley_root: Path | None, docker: _DockerPort
 ) -> SidecarResult:
     """Inspect every unproxied-mode sidecar row for check-only Bootstrap."""
     findings = _inspect_images(booley_root, _UNPROXIED, docker)
     if findings[0].resource != "sidecar-images":
         findings.insert(0, _proxy_image_not_required())
     findings.extend(_retire_egress(Intent.CHECK, docker, inspect=True))
-    fingerprint = policy_fingerprint(policy)
-    reaper_spec = _container_specs(policy, fingerprint)[1]
-    findings.append(_inspect_bootstrap_container(reaper_spec, fingerprint, docker))
+    findings.append(_reaper_finding(policy, Intent.CHECK, docker, inspect=True))
     return SidecarResult(tuple(findings))
 
 
@@ -314,8 +295,7 @@ def _retire_egress(
                 f"is present but unused under {_UNPROXIED_REASON}; "
                 "`booley bootstrap` removes it once no Sandbox runs",
             )
-        # Mutating Bootstrap runs Sandbox recovery before sidecar reconciliation.
-        _require_no_egress_blockers(network, docker, recovery_ran=intent is not Intent.CHECK)
+        _require_no_egress_blockers(network, docker)
         if intent is Intent.CHECK:
             return _egress_rows(
                 present,
@@ -343,17 +323,12 @@ def _egress_rows(
     )
 
 
-def _require_no_egress_blockers(
-    network: _NetworkState, docker: _DockerPort, *, recovery_ran: bool
-) -> None:
+def _require_no_egress_blockers(network: _NetworkState, docker: _DockerPort) -> None:
     """Refuse retirement while a Sandbox or foreign container could still need the network."""
     active = _active_sessions(docker)
     parked = _parked_refresh_predecessors(docker)
     if active or parked:
-        summaries = (
-            _active_session_summary(active),
-            _parked_predecessor_summary(parked, recovery_ran=recovery_ran),
-        )
+        summaries = (_active_session_summary(active), _parked_predecessor_summary(parked))
         described = ", ".join(summary for summary in summaries if summary)
         raise SidecarError(
             f"cannot remove unused {legacy.PROXY_CONTAINER} and {legacy.EGRESS_NETWORK} "
@@ -395,39 +370,157 @@ def _remove_unused(args: list[str], name: str, docker: _DockerPort) -> None:
         raise SidecarError(f"failed to remove unused {name}: {_failure_detail(result)}")
 
 
-def _container_specs(
-    policy: SandboxHostPolicy,
-    fingerprint: str,
-) -> tuple[_ContainerSpec, ...]:
-    return (
-        _ContainerSpec(
-            "proxy",
-            legacy.PROXY_CONTAINER,
-            legacy.PROXY_IMAGE,
-            "egress-proxy",
-            tuple(_proxy_run_args(policy, fingerprint)),
-            legacy.EGRESS_NETWORK,
-        ),
-        _ContainerSpec(
-            "reaper",
-            legacy.REAPER_CONTAINER,
-            legacy.REAPER_IMAGE,
-            "reaper",
-            tuple(_reaper_run_args(policy, fingerprint)),
-        ),
+def _proxy_spec(policy: SandboxHostPolicy) -> _ContainerSpec:
+    fingerprint = policy_fingerprint(policy)
+    return _ContainerSpec(
+        "proxy",
+        legacy.PROXY_CONTAINER,
+        legacy.PROXY_IMAGE,
+        "egress-proxy",
+        tuple(_proxy_run_args(policy, fingerprint)),
+        fingerprint,
+        legacy.EGRESS_NETWORK,
     )
 
 
-def _inspect_bootstrap_container(
-    spec: _ContainerSpec,
-    fingerprint: str,
-    docker: _DockerPort,
+def _reaper_spec(policy: SandboxHostPolicy, docker: _DockerPort) -> _ContainerSpec:
+    source = _reaper_socket_source(docker)
+    fingerprint = policy_fingerprint(policy, docker_socket=source)
+    return _ContainerSpec(
+        "reaper",
+        legacy.REAPER_CONTAINER,
+        legacy.REAPER_IMAGE,
+        "reaper",
+        tuple(_reaper_run_args(policy, fingerprint, source)),
+        fingerprint,
+    )
+
+
+def _runner(docker: _DockerPort) -> docker_cli.Runner:
+    return lambda args, timeout: docker.run(args, timeout=timeout)
+
+
+def _inspect(kind: str, name: str, docker: _DockerPort) -> dict[str, Any] | None:
+    """Return one object's inspection document, or ``None`` when Docker has no such object."""
+    try:
+        return docker_cli.inspect(_runner(docker), kind, name, timeout=15)
+    except docker_cli.InspectError as exc:
+        result = exc.result
+        if result is None:
+            raise SidecarError(f"Docker returned invalid {kind} {name} JSON") from exc
+        if _is_missing(result):
+            return None
+        raise SidecarError(f"cannot inspect {kind} {name}: {_failure_detail(result)}") from exc
+
+
+def _docker_text(docker: _DockerPort, args: list[str], description: str) -> str:
+    """Run one read-only Docker query and return its stripped output."""
+    result = docker.run(args, timeout=15)
+    if result.returncode:
+        raise SidecarError(f"cannot read {description}: {_failure_detail(result)}")
+    return result.stdout.strip()
+
+
+def _docker_endpoint(docker: _DockerPort) -> str:
+    """Return the endpoint of the active Docker context."""
+    try:
+        return docker_cli.inspect_value(
+            _runner(docker),
+            "context",
+            None,
+            timeout=15,
+            template="{{json .Endpoints.docker.Host}}",
+            require=require_str_value,
+        )
+    except docker_cli.InspectError as exc:
+        detail = str(exc) if exc.result is None else _failure_detail(exc.result)
+        raise SidecarError(f"cannot read the active Docker endpoint: {detail}") from exc
+
+
+def _reaper_socket_source(docker: _DockerPort) -> str:
+    """Return the host path the reaper mounts as the Docker socket of Booley's daemon."""
+    endpoint = _docker_endpoint(docker)
+    version = _docker_text(
+        docker,
+        ["version", "--format", "{{.Client.Os}}\t{{.Server.Platform.Name}}"],
+        "the Docker engine",
+    )
+    client_os, _, engine = version.partition("\t")
+    scheme, _, path = endpoint.partition("://")
+    if engine.startswith("Docker Desktop"):
+        return legacy.DOCKER_SOCK
+    if scheme == "unix" and path and client_os == "linux":
+        return path
+    if scheme in {"unix", "npipe"} and client_os != "linux":
+        # Every local engine on macOS and Windows runs in a VM that exposes the default socket.
+        return legacy.DOCKER_SOCK
+    raise SidecarError(
+        f"cannot mount the Docker socket of {endpoint} into {legacy.REAPER_CONTAINER}: "
+        "the reaper needs a local unix:// socket of the daemon Booley uses; select a local "
+        "Docker endpoint with DOCKER_HOST, DOCKER_CONTEXT or `docker context use`, "
+        "then retry `booley bootstrap`"
+    )
+
+
+def _verify_reaper_daemon(docker: _DockerPort) -> None:
+    """Fail unless the reaper reaches the same Docker daemon as Booley's CLI."""
+    expected = _docker_text(docker, ["info", "--format", "{{.ID}}"], "the Docker daemon ID")
+    try:
+        result = docker.run(
+            [
+                "exec",
+                legacy.REAPER_CONTAINER,
+                "docker",
+                "--host",
+                f"unix://{legacy.DOCKER_SOCK}",
+                "info",
+                "--format",
+                "{{.ID}}",
+            ],
+            timeout=15,
+        )
+    except SidecarError as exc:
+        result = subprocess.CompletedProcess([], 1, "", str(exc))
+    seen = result.stdout.strip()
+    if not result.returncode and seen == expected:
+        return
+    reached = (
+        f"another Docker daemon ({seen})"
+        if not result.returncode
+        else f"no Docker daemon ({_failure_detail(result)})"
+    )
+    raise SidecarError(
+        f"{legacy.REAPER_CONTAINER} reaches {reached}, not the daemon Booley uses "
+        f"({expected}); make the active Docker endpoint a local unix:// socket of the "
+        "daemon Booley uses, then retry `booley bootstrap`"
+    )
+
+
+def _reaper_finding(
+    policy: SandboxHostPolicy, intent: Intent, docker: _DockerPort, *, inspect: bool
 ) -> SidecarFinding:
+    """Inspect or converge the reaper, then prove it reaches Booley's Docker daemon."""
+    try:
+        spec = _reaper_spec(policy, docker)
+        if inspect:
+            return _inspect_bootstrap_container(spec, docker)
+        finding = _reconcile_container(spec, intent, docker)
+        if intent is not Intent.CHECK and finding.state in {
+            SidecarState.CURRENT,
+            SidecarState.CHANGED,
+        }:
+            _verify_reaper_daemon(docker)
+        return finding
+    except SidecarError as exc:
+        return SidecarFinding("reaper", SidecarState.ERROR, str(exc))
+
+
+def _inspect_bootstrap_container(spec: _ContainerSpec, docker: _DockerPort) -> SidecarFinding:
     try:
         state = _inspect_container(spec.name, docker)
         _verify_container_ownership(spec.name, spec.role, state)
         image = _inspect_image(spec.image, docker)
-        current = image is not None and _container_matches(state, image[0], fingerprint)
+        current = image is not None and _container_matches(state, image[0], spec.fingerprint)
         if state.exists and not current:
             _require_idle_sessions(spec.name, docker)
         if image is None:
@@ -440,9 +533,7 @@ def _inspect_bootstrap_container(
         if current and state.running and network_ready:
             return SidecarFinding(spec.resource, SidecarState.CURRENT, f"{spec.name} is current")
         return SidecarFinding(
-            spec.resource,
-            SidecarState.PENDING,
-            _container_pending_detail(spec, state, image[0], fingerprint),
+            spec.resource, SidecarState.PENDING, _container_pending_detail(spec, state, image[0])
         )
     except SidecarError as exc:
         return SidecarFinding(spec.resource, SidecarState.ERROR, str(exc))
@@ -484,40 +575,22 @@ def _inspect_bootstrap_network(docker: _DockerPort) -> SidecarFinding:
 
 
 def _reconcile_containers(
-    policy: SandboxHostPolicy,
-    intent: Intent,
-    docker: _DockerPort,
+    policy: SandboxHostPolicy, intent: Intent, docker: _DockerPort
 ) -> tuple[SidecarFinding, ...]:
     """Reconcile the proxy/reaper container suffix after images and network."""
-    fingerprint = policy_fingerprint(policy)
-    proxy_spec, reaper_spec = _container_specs(policy, fingerprint)
-    proxy = _reconcile_container(
-        proxy_spec,
-        fingerprint,
-        intent,
-        docker,
-    )
+    proxy = _reconcile_container(_proxy_spec(policy), intent, docker)
     if proxy.state is SidecarState.ERROR:
         return (proxy,)
-    reaper = _reconcile_container(
-        reaper_spec,
-        fingerprint,
-        intent,
-        docker,
-    )
-    return proxy, reaper
+    return proxy, _reaper_finding(policy, intent, docker, inspect=False)
 
 
 def _reconcile_images(
-    specs: tuple[_ImageSpec, ...],
-    intent: Intent,
-    docker: _DockerPort,
-    capacity_plan: DockerBuildPlan | None,
+    specs: tuple[_ImageSpec, ...], intent: Intent, docker: _DockerPort
 ) -> tuple[SidecarFinding, ...]:
     """Reconcile the ordered sidecar image prefix, stopping on its first error."""
     findings = []
     for spec in specs:
-        finding = _reconcile_image(spec, intent, docker, capacity_plan=capacity_plan)
+        finding = _reconcile_image(spec, intent, docker)
         findings.append(finding)
         if finding.state is SidecarState.ERROR:
             break
@@ -530,10 +603,10 @@ def plan_image_builds(
     egress: str = _PROXY,
     booley_root: Path | None = None,
     docker: _DockerPort | None = None,
-) -> tuple[DockerBuildRequest, ...]:
-    """Inspect the sidecar images ``egress`` requires and return their builds without mutation."""
+) -> tuple[str, ...]:
+    """Inspect the sidecar images ``egress`` requires and return references needing builds."""
     resolved_docker = docker or _docker_adapter()
-    requests = []
+    builds: list[str] = []
     for spec in _required_image_specs(booley_root, egress):
         current = _inspect_image(spec.reference, resolved_docker)
         _verify_image_ownership(spec, current)
@@ -542,15 +615,8 @@ def plan_image_builds(
             current[1].get(key) == value for key, value in labels.items()
         )
         if not is_current or intent is Intent.REFRESH:
-            requests.append(
-                DockerBuildRequest(
-                    spec.reference,
-                    spec.reference,
-                    BuildEstimateClass.THIN_OVERLAY,
-                    DockerCacheEvidence(spec.reference, tuple(labels.items())),
-                )
-            )
-    return tuple(requests)
+            builds.append(spec.reference)
+    return tuple(builds)
 
 
 def _required_image_specs(booley_root: Path | None, egress: str) -> tuple[_ImageSpec, ...]:
@@ -605,13 +671,7 @@ def _image_labels(spec: _ImageSpec) -> dict[str, str]:
     }
 
 
-def _reconcile_image(
-    spec: _ImageSpec,
-    intent: Intent,
-    docker: _DockerPort,
-    *,
-    capacity_plan: DockerBuildPlan | None = None,
-) -> SidecarFinding:
+def _reconcile_image(spec: _ImageSpec, intent: Intent, docker: _DockerPort) -> SidecarFinding:
     try:
         current = _inspect_image(spec.reference, docker)
         _verify_image_ownership(spec, current)
@@ -633,10 +693,7 @@ def _reconcile_image(
             detail = f"{spec.reference} refresh requested"
         if intent is Intent.CHECK:
             return SidecarFinding(spec.resource, SidecarState.PENDING, detail)
-        tail = capacity_plan
-        if tail is not None:
-            tail = tail.tail_from_output(spec.reference)
-        _build_image(spec, expected, docker, capacity_plan=tail)
+        _build_image(spec, expected, docker)
         verified = _inspect_image(spec.reference, docker)
         if verified is None:
             raise SidecarError(f"{spec.reference} build completed but the image is missing")
@@ -651,10 +708,7 @@ def _reconcile_image(
         return SidecarFinding(spec.resource, SidecarState.ERROR, str(exc))
 
 
-def _verify_image_ownership(
-    spec: _ImageSpec,
-    current: tuple[str, dict[str, str]] | None,
-) -> None:
+def _verify_image_ownership(spec: _ImageSpec, current: tuple[str, dict[str, str]] | None) -> None:
     """Reject a fixed-name image unless all Booley provenance fields are present."""
     if current is None:
         return
@@ -668,32 +722,13 @@ def _verify_image_ownership(
         )
 
 
-def _build_image(
-    spec: _ImageSpec,
-    labels: dict[str, str],
-    docker: _DockerPort,
-    *,
-    capacity_plan: DockerBuildPlan | None = None,
-) -> None:
+def _build_image(spec: _ImageSpec, labels: dict[str, str], docker: _DockerPort) -> None:
     args = ["build", "-t", spec.reference, "-f", str(spec.dockerfile)]
     for key, value in labels.items():
         args += ["--label", f"{key}={value}"]
     args.append(str(spec.context))
-    request = (
-        capacity_plan.current
-        if capacity_plan is not None
-        else DockerBuildRequest(
-            spec.reference,
-            spec.reference,
-            BuildEstimateClass.THIN_OVERLAY,
-            DockerCacheEvidence(spec.reference, tuple(labels.items())),
-        )
-    )
     ensure_docker_build_capacity(
-        ("docker", "build"),
-        image=spec.reference,
-        current_request=request,
-        remaining_plan=capacity_plan or DockerBuildPlan((request,)),
+        THIN_OVERLAY_REQUIRED_GIB, command=("docker", "build"), image=spec.reference
     )
     result = docker.run(args, timeout=600)
     if result.returncode:
@@ -701,12 +736,9 @@ def _build_image(
 
 
 def _inspect_image(reference: str, docker: _DockerPort) -> tuple[str, dict[str, str]] | None:
-    result = docker.run(["image", "inspect", reference, "--format", "{{json .}}"], timeout=15)
-    if result.returncode:
-        if _is_missing(result):
-            return None
-        raise SidecarError(f"cannot inspect image {reference}: {_failure_detail(result)}")
-    document = _json_object(result.stdout, f"image {reference}")
+    document = _inspect("image", reference, docker)
+    if document is None:
+        return None
     try:
         image_id = require_str(document, "Id")
         config = require_dict(document.get("Config"), field=f"image {reference}.Config")
@@ -787,24 +819,16 @@ def _replace_stale_network(state: _NetworkState, docker: _DockerPort) -> None:
 
 
 def _inspect_network(docker: _DockerPort) -> _NetworkState:
-    result = docker.run(
-        ["network", "inspect", legacy.EGRESS_NETWORK, "--format", "{{json .}}"], timeout=15
-    )
-    if result.returncode:
-        if _is_missing(result):
-            return _NetworkState(False)
-        raise SidecarError(
-            f"cannot inspect network {legacy.EGRESS_NETWORK}: {_failure_detail(result)}"
-        )
-    document = _json_object(result.stdout, f"network {legacy.EGRESS_NETWORK}")
+    document = _inspect("network", legacy.EGRESS_NETWORK, docker)
+    if document is None:
+        return _NetworkState(False)
     try:
         internal = _required_bool(document, "Internal")
         options = require_dict(
             document.get("Options"), field=f"network {legacy.EGRESS_NETWORK}.Options"
         )
         containers = require_dict(
-            document.get("Containers"),
-            field=f"network {legacy.EGRESS_NETWORK}.Containers",
+            document.get("Containers"), field=f"network {legacy.EGRESS_NETWORK}.Containers"
         )
         attached_names = _network_container_names(containers)
     except BoundaryError as exc:
@@ -821,18 +845,13 @@ def _inspect_network(docker: _DockerPort) -> _NetworkState:
 def _network_container_names(containers: dict[Any, Any]) -> tuple[str, ...]:
     names = []
     for container_id, raw in containers.items():
-        if as_str(container_id) is None:
-            raise BoundaryError("network container IDs must be strings")
         entry = require_dict(raw, field=f"network container {container_id}")
         names.append(require_str(entry, "Name"))
     return tuple(sorted(names))
 
 
 def _reconcile_container(
-    spec: _ContainerSpec,
-    fingerprint: str,
-    intent: Intent,
-    docker: _DockerPort,
+    spec: _ContainerSpec, intent: Intent, docker: _DockerPort
 ) -> SidecarFinding:
     try:
         state = _inspect_container(spec.name, docker)
@@ -840,7 +859,7 @@ def _reconcile_container(
         if image_state is None:
             raise SidecarError(f"cannot reconcile {spec.name}: image {spec.image} is missing")
         _verify_container_ownership(spec.name, spec.role, state)
-        current = _container_matches(state, image_state[0], fingerprint)
+        current = _container_matches(state, image_state[0], spec.fingerprint)
         network_missing = (
             spec.required_network is not None and spec.required_network not in state.networks
         )
@@ -850,7 +869,7 @@ def _reconcile_container(
             return SidecarFinding(
                 spec.resource,
                 SidecarState.PENDING,
-                _container_pending_detail(spec, state, image_state[0], fingerprint),
+                _container_pending_detail(spec, state, image_state[0]),
             )
         _apply_container(spec.name, state, current, list(spec.run_args), docker)
         _ensure_container_network(spec.name, spec.required_network, docker)
@@ -862,12 +881,12 @@ def _reconcile_container(
 def _verify_container_ownership(name: str, role: str, state: _ContainerState) -> None:
     if not state.exists:
         return
-    actual_role = (state.labels or {}).get(ROLE_LABEL)
+    actual_role = (state.labels or {}).get(docker_cli.ROLE_LABEL)
     if actual_role == role:
         return
     shown = actual_role if actual_role is not None else "missing"
     raise SidecarError(
-        f"foreign name collision: container {name} has {ROLE_LABEL}={shown!r}, "
+        f"foreign name collision: container {name} has {docker_cli.ROLE_LABEL}={shown!r}, "
         f"expected {role!r}; it was not modified"
     )
 
@@ -881,15 +900,12 @@ def _container_matches(state: _ContainerState, image_id: str, fingerprint: str) 
 
 
 def _container_pending_detail(
-    spec: _ContainerSpec,
-    state: _ContainerState,
-    image_identity: str,
-    fingerprint: str,
+    spec: _ContainerSpec, state: _ContainerState, image_identity: str
 ) -> str:
     expected = {
         "exists": True,
         "image_identity": image_identity,
-        "source_fingerprint": fingerprint,
+        "source_fingerprint": spec.fingerprint,
         "running": True,
         "required_network_present": True,
     }
@@ -905,11 +921,7 @@ def _container_pending_detail(
 
 
 def _apply_container(
-    name: str,
-    state: _ContainerState,
-    current: bool,
-    run_args: list[str],
-    docker: _DockerPort,
+    name: str, state: _ContainerState, current: bool, run_args: list[str], docker: _DockerPort
 ) -> None:
     if not state.exists:
         _run_container(name, run_args, docker)
@@ -950,12 +962,9 @@ def _ensure_container_network(
 
 
 def _inspect_container(name: str, docker: _DockerPort) -> _ContainerState:
-    result = docker.run(["container", "inspect", name, "--format", "{{json .}}"], timeout=15)
-    if result.returncode:
-        if _is_missing(result):
-            return _ContainerState(False)
-        raise SidecarError(f"cannot inspect container {name}: {_failure_detail(result)}")
-    document = _json_object(result.stdout, f"container {name}")
+    document = _inspect("container", name, docker)
+    if document is None:
+        return _ContainerState(False)
     try:
         config = require_dict(document.get("Config"), field=f"container {name}.Config")
         state = require_dict(document.get("State"), field=f"container {name}.State")
@@ -967,26 +976,18 @@ def _inspect_container(name: str, docker: _DockerPort) -> _ContainerState:
         attached = require_dict(
             networks.get("Networks"), field=f"container {name}.NetworkSettings.Networks"
         )
-        attached_names = _string_keys(attached, f"container {name} networks")
         labels = _string_labels(config.get("Labels"), f"container {name}")
         project_root = _project_root_from_inspection(document, labels, name)
     except BoundaryError as exc:
         raise SidecarError(f"Docker returned incomplete inspection for container {name}") from exc
-    return _ContainerState(
-        True,
-        image_id,
-        running,
-        labels,
-        frozenset(attached_names),
-        project_root,
-    )
+    return _ContainerState(True, image_id, running, labels, frozenset(attached), project_root)
 
 
 def _project_root_from_inspection(
     document: dict[str, Any], labels: dict[str, str], name: str
 ) -> str | None:
-    """Return the host Project mounted by an Interactive Mode container."""
-    if folder := labels.get(_DEVCONTAINER_FOLDER_LABEL):
+    """Return the host Project mounted by a Sandbox container."""
+    if folder := labels.get(docker_cli.DEVCONTAINER_FOLDER_LABEL):
         return folder
     mounts = require_list(document.get("Mounts"), field=f"container {name}.Mounts")
     for index, raw in enumerate(mounts):
@@ -1000,33 +1001,35 @@ def _project_root_from_inspection(
     return None
 
 
+def _active_session_remedy(name: str, project_root: str, labels: Mapping[str, str]) -> str:
+    """Return the host command that stops and removes one blocking Sandbox container."""
+    if docker_cli.DEVCONTAINER_FOLDER_LABEL in labels:
+        # `booley session down` intentionally ignores leftover containers carrying this label.
+        stop = _shell_command(["docker", "stop", name])
+        rm = _shell_command(["docker", "rm", name])
+        return f"run `{stop}` and `{rm}`"
+    command = _shell_command(["booley", "session", "down", "--project", project_root])
+    return f"run `{command}`"
+
+
 def _active_session_summary(sessions: tuple[_ActiveSession, ...]) -> str:
     """Describe active Sessions with a copyable Project-scoped shutdown command."""
-    descriptions = []
-    for session in sessions:
-        command = _shell_command(["booley", "session", "down", "--project", session.project_root])
-        descriptions.append(f"{session.name} (Project {session.project_root}; run `{command}`)")
-    return ", ".join(descriptions)
-
-
-def _parked_predecessor_summary(parked: tuple[_ActiveSession, ...], *, recovery_ran: bool) -> str:
-    """Describe parked refresh predecessors, leading with non-destructive recovery.
-
-    Once this Bootstrap's recovery ran, a remaining predecessor is one it could
-    not restore, so the remedy leads with the rename instead of a rerun.
-    """
-    lead = (
-        "Bootstrap's recovery left it in place; "
-        if recovery_ran
-        else "run `booley bootstrap` to recover it; if it remains, "
+    return ", ".join(
+        f"{session.name} (Project {session.project_root}; {session.remedy})"
+        for session in sessions
     )
+
+
+def _parked_predecessor_summary(parked: tuple[_ActiveSession, ...]) -> str:
+    """Describe parked rebuild predecessors, leading with the non-destructive rename."""
     descriptions = []
     for sandbox in parked:
         original = sandbox.name.removesuffix(legacy.REFRESH_BACKUP_SUFFIX)
         rename = _shell_command(["docker", "rename", sandbox.name, original])
         descriptions.append(
-            f"{sandbox.name} (Project {sandbox.project_root}; parked by an interrupted refresh "
-            f"or rebuild: {lead}rename it back with `{rename}` or remove it after inspection)"
+            f"{sandbox.name} (Project {sandbox.project_root}; parked by an interrupted "
+            "`booley session up --rebuild` or an older refresh: rename it back with "
+            f"`{rename}` when that name is free, or remove it after inspection)"
         )
     return ", ".join(descriptions)
 
@@ -1041,7 +1044,7 @@ def _active_sessions(docker: _DockerPort) -> tuple[_ActiveSession, ...]:
         [
             "ps",
             "--filter",
-            f"label={ROLE_LABEL}={SESSION_ROLE}",
+            f"label={docker_cli.ROLE_LABEL}={SESSION_ROLE}",
             "--format",
             "{{.ID}}\t{{.Names}}",
         ],
@@ -1061,23 +1064,24 @@ def _active_sessions(docker: _DockerPort) -> tuple[_ActiveSession, ...]:
         if (
             not state.exists
             or not state.running
-            or (state.labels or {}).get(ROLE_LABEL) != SESSION_ROLE
+            or (state.labels or {}).get(docker_cli.ROLE_LABEL) != SESSION_ROLE
         ):
             raise SidecarError(f"cannot prove active Session ownership for {name}")
         if state.project_root is None:
             raise SidecarError(f"cannot identify owning Project for active Session {name}")
-        sessions.append(_ActiveSession(name, state.project_root))
+        remedy = _active_session_remedy(name, state.project_root, state.labels or {})
+        sessions.append(_ActiveSession(name, state.project_root, remedy))
     return tuple(sorted(sessions, key=lambda session: session.name))
 
 
 def _parked_refresh_predecessors(docker: _DockerPort) -> tuple[_ActiveSession, ...]:
-    """Return stopped Sandboxes parked by refresh or rebuild; restore needs their network."""
+    """Return stopped Sandboxes parked by `session up --rebuild`; restore needs their network."""
     result = docker.run(
         [
             "ps",
             "-a",
             "--filter",
-            f"label={ROLE_LABEL}={SESSION_ROLE}",
+            f"label={docker_cli.ROLE_LABEL}={SESSION_ROLE}",
             "--format",
             "{{.ID}}\t{{.Names}}\t{{.State}}",
         ],
@@ -1097,7 +1101,7 @@ def _parked_refresh_predecessors(docker: _DockerPort) -> tuple[_ActiveSession, .
         if not name.endswith(legacy.REFRESH_BACKUP_SUFFIX) or status in _ACTIVE_STATES:
             continue
         state = _inspect_container(container_id, docker)
-        if not state.exists or (state.labels or {}).get(ROLE_LABEL) != SESSION_ROLE:
+        if not state.exists or (state.labels or {}).get(docker_cli.ROLE_LABEL) != SESSION_ROLE:
             raise SidecarError(f"cannot prove parked Sandbox ownership for {name}")
         if state.project_root is None:
             raise SidecarError(f"cannot identify owning Project for parked Sandbox {name}")
@@ -1114,11 +1118,11 @@ def _proxy_run_args(policy: SandboxHostPolicy, fingerprint: str) -> list[str]:
     return args
 
 
-def _reaper_run_args(policy: SandboxHostPolicy, fingerprint: str) -> list[str]:
+def _reaper_run_args(policy: SandboxHostPolicy, fingerprint: str, source: str) -> list[str]:
     args = _base_run_args(legacy.REAPER_CONTAINER, "reaper", fingerprint)
     args += [
         "-v",
-        f"{legacy.DOCKER_SOCK}:{legacy.DOCKER_SOCK}",
+        f"{source}:{legacy.DOCKER_SOCK}",
         "-e",
         f"BOOLEY_IDLE_TIMEOUT_SECONDS={policy.idle_timeout_seconds}",
         legacy.REAPER_IMAGE,
@@ -1135,7 +1139,7 @@ def _base_run_args(name: str, role: str, fingerprint: str) -> list[str]:
         "--restart",
         "unless-stopped",
         "--label",
-        f"{ROLE_LABEL}={role}",
+        f"{docker_cli.ROLE_LABEL}={role}",
         "--label",
         f"{LABEL_POLICY_FINGERPRINT}={fingerprint}",
     ]
@@ -1147,27 +1151,11 @@ def _run_container(name: str, args: list[str], docker: _DockerPort) -> None:
         raise SidecarError(f"failed to start {name}: {_failure_detail(result)}")
 
 
-def _json_object(raw: str, description: str) -> dict[str, Any]:
-    try:
-        value = json.loads(raw)
-        return require_dict(value, field=description)
-    except (json.JSONDecodeError, BoundaryError) as exc:
-        raise SidecarError(f"Docker returned invalid {description} JSON") from exc
-
-
 def _string_labels(value: object, description: str) -> dict[str, str]:
     if value is None:
         return {}
     try:
-        labels = require_dict(value, field=f"labels for {description}")
-        result = {}
-        for key, item in labels.items():
-            string_key = as_str(key)
-            string_item = as_str(item)
-            if string_key is None or string_item is None:
-                raise BoundaryError("label names and values must be strings")
-            result[string_key] = string_item
-        return result
+        return docker_cli.labels(value, allow_empty=True)
     except BoundaryError as exc:
         raise SidecarError(f"Docker returned invalid labels for {description}") from exc
 
@@ -1179,21 +1167,14 @@ def _required_bool(value: dict[Any, Any], key: str) -> bool:
     return require_bool(value, key)
 
 
-def _string_keys(value: dict[Any, Any], description: str) -> tuple[str, ...]:
-    keys = tuple(as_str(key) for key in value)
-    if any(key is None for key in keys):
-        raise BoundaryError(f"{description} must use string keys")
-    return tuple(key for key in keys if key is not None)
-
-
 def _is_missing(result: subprocess.CompletedProcess[str]) -> bool:
-    detail = (result.stderr or result.stdout).lower()
+    detail = docker_cli.failure_detail(result).lower()
     return "no such" in detail or "not found" in detail
 
 
 def _failure_detail(result: subprocess.CompletedProcess[str]) -> str:
-    detail = (result.stderr or result.stdout).strip()
-    return detail or f"Docker exited {result.returncode} without diagnostic output"
+    fallback = f"Docker exited {result.returncode} without diagnostic output"
+    return docker_cli.failure_detail(result, fallback)
 
 
 def _docker_adapter() -> _DockerPort:

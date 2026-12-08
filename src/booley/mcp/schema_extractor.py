@@ -38,16 +38,34 @@ SPECIALIST_CLI_ONLY_DESTS = frozenset(
 # a non-JSON-serializable Path baked to whatever directory the server started
 # in — and the CLI help text lacks the worktree guidance agents need. Omitting
 # the property runs the endpoint on the server cwd for a caller outside a linked
-# worktree and is refused for one inside (server ``_unroutable_endpoint_error``).
+# worktree and is refused for one inside (`_endpoint_dispatch.unroutable_endpoint_error`).
 _WORK_DIR_PROPERTY: dict[str, Any] = {
     "type": "string",
     "description": (
         "Run the endpoint against this checkout instead of the session "
         "workspace. Must be the root of a linked git worktree of the "
-        "workspace repo — create one under .booley/worktrees/ "
-        "with `booley worktree new <name>`. Omit to use the current workspace."
+        "workspace repo, such as a T3 Code thread's worktree. "
+        "Omit to use the current workspace."
     ),
 }
+
+DEFAULT_JOB_INLINE_WAIT_SECONDS = 240.0
+WAIT_SECONDS_MAX = 270
+JOB_WAIT_SECONDS_PROPERTY: dict[str, Any] = {
+    "type": "number",
+    "minimum": 0,
+    "maximum": WAIT_SECONDS_MAX,
+    "description": (
+        "Inline wait: block up to this many seconds for the Job to finish "
+        f"before returning a run_id handoff (0-{WAIT_SECONDS_MAX}; longer would "
+        "die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. "
+        "Omit to use the server default inline wait "
+        f"(BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, {DEFAULT_JOB_INLINE_WAIT_SECONDS:g}s)."
+    ),
+}
+
+# object: a schema property's values are arbitrary JSON; the checker needs a common value type.
+_Prop = dict[str, object]
 
 
 def _argparse_type_to_schema(action: argparse.Action) -> dict[str, Any]:
@@ -154,7 +172,7 @@ def extract_schema(parser: argparse.ArgumentParser) -> dict[str, Any]:
             continue
 
         dest = action.dest
-        # Exact-Campaign analysis makes instruction part of its public contract.
+        # Exact Coverage Record analysis makes instruction part of its public contract.
         public_instruction = parser.prog == "coverage_analyst" and dest == "instruction"
         if (dest in _FILTERED_DESTS and not public_instruction) or (
             is_specialist and dest in SPECIALIST_CLI_ONLY_DESTS
@@ -169,7 +187,7 @@ def extract_schema(parser: argparse.ArgumentParser) -> dict[str, Any]:
 
         # CLI repetition is normalized back to the public comma-separated
         # scalar before any endpoint consumes it.
-        prop = {"type": "string"} if dest == "target" else _argparse_type_to_schema(action)
+        prop: _Prop = {"type": "string"} if dest == "target" else _argparse_type_to_schema(action)
         if action.type is parse_positive_int_arg:
             prop["minimum"] = 1
 

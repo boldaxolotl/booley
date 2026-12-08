@@ -5,48 +5,33 @@ the design-description, ``build_fpga_edam`` + Edalize ``configure()`` materializ
 the Vivado project + Tcl in the Sandbox, and the resolved ``make``
 command runs there via ``BooleyFlow._execute_boundary``. Interpretation
 stays in Booley: report collection, metric parsing
-(:func:`fpga_edam.parse_fpga_reports`), Criteria, and baseline comparison.
+(:func:`fpga_edam.parse_fpga_reports`), and baseline comparison.
 
 There is one builder (the built-in Flow) and no execution-location knob. The
 FPGA Flow owns its fixed Vivado backend; the resolved Target's EDA-selection
 field controls FuseSoC resolution inputs, not the implementation backend.
 
 ``--baseline <ref>`` re-implements the design at a past commit in a throwaway
-``git worktree`` (see :mod:`booley.flows.baseline_worktree`) rather than checking the ref
-out in place, so it never disturbs the caller's tree and works in Interactive
-and Goal Mode (ADR 0012).
+commit export (see :mod:`booley.flows.baseline_worktree`) rather than checking the ref
+out in place, so it never disturbs the caller's tree (ADR 0012).
 """
 
 from __future__ import annotations
 
-import copy
 import logging
-import os
 import re
-import sys
-import tempfile
-from collections.abc import Sequence
+import shutil
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
-from booley.core.boundary import (
-    as_float,
-    as_int,
-    as_str,
-    require_bool,
-)
+from fusesoc.vlnv import Vlnv
+
+from booley.core.boundary import as_float, as_int, as_str, require_bool
 from booley.core.build_paths import work_root_for
-from booley.evidence.fields import (
-    BASELINE_RECIPE_FINGERPRINT_DETAIL,
-    BASELINE_RECIPE_SNAPSHOT_DETAIL,
-    BASELINE_REF_DETAIL,
-    BASELINE_TARGET_DETAIL,
-    CANDIDATE_TARGET_DETAIL,
-    RECIPE_FINGERPRINT_DETAIL,
-    RECIPE_SNAPSHOT_DETAIL,
-)
+from booley.core.timefmt import format_duration, utc_now_rfc3339
 from booley.evidence.timing import per_clock_from_json, worst_clock
 from booley.flows.cli_help import CliHelp
 from booley.flows.eda_failures import (
@@ -55,9 +40,16 @@ from booley.flows.eda_failures import (
     first_tool_diagnostic,
     strip_failure_markers,
 )
+from booley.flows.edam import EdamFile
+from booley.flows.flow_config import expected_count
 from booley.flows.fpga.cli import FpgaArguments
 from booley.flows.fpga.request import FpgaRequest
-from booley.flows.job_resources import resolved_source_bytes, resource_phase
+from booley.flows.job_resources import (
+    judged_commands,
+    resolved_source_bytes,
+    resource_phase,
+    unjudged_commands,
+)
 from booley.flows.plan import (
     CommandPlan,
     FlowPlan,
@@ -66,87 +58,54 @@ from booley.flows.plan import (
     normalize_plan_path,
     stable_unit_id,
 )
-from booley.flows.result_table import (
-    MISSING,
-    TARGET_WIDTH,
-    compose_result,
-    note_line,
-    status_cell,
-)
-from booley.flows.target_parameters import vlogparam_specs
-from booley.flows.terminal_progress import ProgressText
+from booley.flows.reservation_phases import report_phase_end
+from booley.flows.result_table import MISSING, TARGET_WIDTH, note_line, status_cell
+from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
+from booley.flows.source_paths import ProjectSourcePaths
+from booley.flows.target_parameters import vlogdefine_args, vlogparam_specs
+from booley.flows.terminal_progress import ProgressText, observe_source_names
+from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import fusesoc_registry
-from booley.fusesoc.core_projection import native_cores_ignored
 from booley.presentation import colors
 from booley.presentation.terminal_table import render_table
-from booley.runtime import job_slots
-from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.runtime.platform_paths import posix_relpath
-from booley.runtime.timefmt import format_duration, utc_now_rfc3339
-from booley.targets.domain import TargetHandle
-from booley.targets.flow_names import config_section
 from booley.targets.parameter_integrity import validate_top_parameter_intent
 
 from .. import artifacts, run_evidence
 from .. import edam as edam_layer
-from ..base import BuiltinFlow, SubprocessResult
-from ..baseline_worktree import (
-    BaselineWorktreeError,
-    baseline_worktree,
-    git_full_sha,
-    git_short_sha,
-    resolve_ticket_baseline,
-)
+from ..base import SubprocessResult
+from ..baseline_worktree import BaselineWorktreeError, baseline_worktree, git_full_sha
 from ..implementation_comparison import (
     ImplementationComparisonError,
     TargetPairPlan,
     baseline_execution_context,
-    candidate_execution_refs,
     resolve_target_execution_ref,
-    selected_target_handle,
-    target_pair_plans_for_handles,
-    target_plan_for_handle,
 )
-from ..implementation_publication import (
-    ImplementationProgress,
-    ImplementationProgressRun,
-    ImplementationPublisher,
-    target_report_path,
-    target_report_slug,
-)
+from ..implementation_flow import ImplementationFlow
+from ..implementation_publication import target_report_slug
 from ..implementation_report import (
     ImplementationAggregate,
+    ImplementationContext,
     ImplementationReport,
-    build_implementation_aggregate,
-    implementation_context,
 )
 from ..invocation import resolve_timeout_ms
-from ..progress_lifecycle import ProgressPublicationError
-from ..run_evidence import (
-    BASELINE_RUN_EVIDENCE_DETAIL,
-    RUN_EVIDENCE_DETAIL,
-)
 from .backends.vivado import cache as fpga_cache
 from .backends.vivado import edam as fpga_edam
 from .backends.vivado.edam import validate_vivado_parameter_types
 from .backends.vivado.metrics import (
     FpgaMetrics,
-    _delta_pct,
-    _first_valid_display,
-    _metrics_detail,
-    _split_resolved_sources,
-    _unique_strings,
-    _vlogdefine_args,
+    delta_pct,
+    first_valid_display,
+    metrics_detail,
+    resolved_sources,
+    unique_strings,
 )
 from .implementation_report import (
     build_fpga_implementation_report,
+    fpga_metrics_from_baseline_payload,
 )
 from .profiles import VIVADO_PROFILES, VivadoProfile, resolve_fpga_profile
-from .recipe import (
-    ResolvedFpgaRecipe,
-    fpga_recipe_snapshot,
-    fpga_recipe_snapshot_fingerprint,
-)
+from .recipe import ResolvedFpgaRecipe, fpga_recipe_snapshot, fpga_recipe_snapshot_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -166,44 +125,12 @@ class _PreparedFpgaCommand:
     run_evidence: dict[str, Any] = field(default_factory=dict)
     ppa_profile: VivadoProfile = VIVADO_PROFILES["balanced"]
     console_logs: tuple[Path, ...] = ()
+    project_paths: ProjectSourcePaths = field(default_factory=ProjectSourcePaths)
 
-    def __iter__(self):
-        """Keep the historical ``run_cmd, work_root = ...`` test/API shape."""
-        yield self.run_cmd
-        yield self.work_root
-
-
-_FPGA_METRIC_MAP: dict[str, str] = {
-    "lut_count": "lut_count",
-    "ff_count": "ff_count",
-    "bram_count": "bram_count",
-    "dsp_count": "dsp_count",
-    # Aggregate-timing + per-clock sub-metrics. Fmax/critical-path are addressed
-    # per clock as "<clock>.<metric>_min|_max" (the threshold engine resolves the
-    # dotted prefix into detail["per_clock"][clock]); wns_ns/whs_ns are also the
-    # honest aggregate worst-case, addressable flat. One spelling table serves
-    # both flat and per-clock lookups.
-    "wns_ns": "wns_ns",
-    "whs_ns": "whs_ns",
-    "critical_path_ps": "critical_path_ps",
-    "fmax_mhz": "fmax_mhz",
-    "period_ns": "period_ns",
-}
-
-
-def _load_rtl_config(work_dir: Path) -> dict[str, Any]:
-    try:
-        from booley.runtime.shared_infra import _load_rtl_config as load_config
-
-        return load_config(work_dir) or {}
-    except Exception:  # noqa: BLE001 — best-effort config read; any failure degrades to empty config
-        return {}
-
-
-def _load_flow_config(work_dir: Path) -> dict[str, Any]:
-    cfg = _load_rtl_config(work_dir)
-    flows = cfg.get("flows", {}) if cfg else {}
-    return config_section(flows, "fpga") if isinstance(flows, dict) else {}
+    @property
+    def kill_logs(self) -> tuple[Path, ...]:
+        """The run scripts' own logs: ISEWrap writes a killed step's bash report there only."""
+        return tuple(path for path in self.console_logs if path.name == "runme.log")
 
 
 def _resolve_fpga_timeout_ms(work_dir: Path | None, requested: Any = None) -> int:
@@ -221,7 +148,7 @@ def _int_metric(data: dict[str, Any], key: str) -> int | None:
     return as_int(data.get(key), None)
 
 
-class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
+class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
     """Run FPGA implementation for one or more Targets with optional baseline comparison.
 
     The description deliberately does not name Vivado: which EDA Flow backs a
@@ -232,6 +159,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
 
     request_type = FpgaRequest
     argument_adapter = FpgaArguments
+    _baseline_reuse_tools: ClassVar[frozenset[str]] = frozenset({"vivado"})
 
     name: str = "fpga"
     description: str = (
@@ -251,181 +179,66 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
     # lives in display_lines, which a bare CLI run drops). Surface the RESULT:
     # summary on stdout so PASS is never indistinguishable from a no-op.
     announce_success_report: bool = True
-    satisfies: ClassVar[list[str]] = ["fpga_impl_ok"]
     conventional_families: ClassVar[frozenset[str]] = frozenset({"fpga_impl_ok"})
 
-    # FPGA implementation is always admitted as a heavy Sandbox job.
-    def _resolve_job_class(self) -> str:
-        """FPGA implementation is a heavy Sandbox workload."""
-        return job_slots.CLASS_HEAVY
+    def _licensed_tools(self) -> tuple[str, ...]:
+        """One Job runs its Vivado work units in series: one Vivado seat.
 
-    def _build_command(self) -> list[str]:
-        return []
+        A disabled Flow runs no Vivado; it reaches its own refusal in ``_run``
+        instead of being refused for a missing Seat Cap.
+        """
+        return ("vivado",) if self._flow_enabled() else ()
 
-    def _interpret_result(self, result: SubprocessResult) -> EndpointOutcome:
-        return EndpointOutcome()
-
-    def _run(self) -> EndpointOutcome:  # noqa: PLR0911 — linear aggregate orchestration
-        # The initially selected worktree, captured before any baseline run
-        # swaps ``self.args.work_dir`` to a throwaway worktree.  It distinguishes
-        # primary-run artifacts from temporary baseline artifacts.
-        self._project_root = Path(self.args.work_dir)
-        self._baseline_full_sha: str | None = None
-        handles = self._selected_target_handles()
-        self._target_handles = {handle.selector: handle for handle in handles}
-        targets = [handle.selector for handle in handles]
-        if not targets:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    "fpga: no Target selected. Pass --target <name> "
-                    "(bare name if unambiguous, else vlnv#name)."
-                ),
-            )
-
-        comparison_error = self._prepare_target_pairs(handles)
-        if comparison_error is not None:
-            return comparison_error
-        if not self._flow_enabled():
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text="fpga is disabled ([flows.fpga].enabled = false).",
-            )
-        plan = self._plan_fpga_implementation(targets)
-        self._flow_plan = plan
-        if self.args.dry_run:
-            return self._dry_run_result(plan)
-        if plan.aggregate_errors:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=(
-                    "fpga: infrastructure error during planning: "
-                    + "; ".join(plan.aggregate_errors)
-                ),
-                detail={"plan": plan.as_dict()},
-            )
+    def _begin_run(self, targets: list[str], /) -> None:
+        """Record Vivado as each Target's EDA tool before the run."""
         for target in targets:
             self.record_eda_tool(target, "vivado")
-        self._execution_role = "candidate"
-        self._implementation_reports: dict[str, ImplementationReport] = {}
-        self.reserve_invocation_dir()
-        progress = ImplementationProgressRun(
-            self.name,
-            lambda current, baseline, phase, baseline_ref, complete: self._write_progress_report(
-                targets,
-                current,
-                baseline,
-                phase=phase,
-                baseline_ref=baseline_ref,
-                complete=complete,
-            ),
-        )
-        try:
-            with progress:
-                baseline_outcome, short_sha = self._run_baseline_configs(
-                    self._target_pairs, progress.baseline_results
-                )
-                if isinstance(baseline_outcome, EndpointOutcome):
-                    return baseline_outcome
-                progress.baseline_ref = short_sha
-                current_results = self._run_current_targets(
-                    targets,
-                    progress.baseline_results,
-                    short_sha,
-                    progress.current_results,
-                )
-                result = self._aggregate_results(
-                    targets, current_results, progress.baseline_results, short_sha
-                )
-                return progress.complete(result)
-        except ProgressPublicationError as exc:
-            return progress.publication_failure(exc)
 
-    def _run_current_targets(
+    def _result_text(
         self,
         targets: list[str],
-        baseline_results: dict[str, FpgaMetrics],
-        short_sha: str | None,
-        current_results: dict[str, FpgaMetrics] | None = None,
-    ) -> dict[str, FpgaMetrics]:
-        current_results = current_results if current_results is not None else {}
-        for tgt in targets:
-            metrics = self._run_single_target(tgt)
-            self._persist_target_outcome(
-                tgt,
-                metrics,
-                baseline_results.get(tgt),
-                short_sha,
-            )
-            current_results[tgt] = metrics
-            self._write_progress_report(
-                targets,
-                current_results,
-                baseline_results,
-                phase="current",
-                baseline_ref=short_sha,
-            )
-            if len(targets) > 1:
-                self.emit_completion(
-                    self._format_config_line(tgt, metrics, baseline_results.get(tgt), human=True)
-                )
-        return current_results
+        current: dict[str, FpgaMetrics],
+        baseline: dict[str, FpgaMetrics],
+        reports: dict[str, ImplementationReport],
+        aggregate: ImplementationAggregate,
+        /,
+    ) -> tuple[list[str], list[str], str]:
+        """Build the FPGA table, notes and ``RESULT:`` headline."""
+        notes, failures = self._baseline_error_notes(baseline, reports)
+        self._append_target_notes(notes, failures, targets, current)
+        if failures or aggregate.exit_code != 0:
+            verdict = {0: "PASS", 1: "FAIL", 2: "ERROR"}[aggregate.exit_code]
+            suffix = f" ({'; '.join(failures)})" if failures else ""
+            headline = f"RESULT: {verdict}{suffix}"
+        else:
+            headline = "RESULT: PASS"
+        table = self._summary_table_lines(targets, current, baseline, reports)
+        return table, notes, headline
 
-    def _prepare_target_pairs(self, handles: tuple[TargetHandle, ...]) -> EndpointOutcome | None:
-        baseline_error = self._apply_ticket_baseline(handles)
-        comparison_error: str | None = None
-        try:
-            self._target_pairs = target_pair_plans_for_handles(
-                self.state.criteria,
-                "fpga_impl_ok_",
-                handles,
-                basis=self.flow_acceptance if self.flow_acceptance.basis_bound else None,
-                flow="fpga",
-            )
-            self._target_execution_refs = candidate_execution_refs(handles, self._target_pairs)
-        except ImplementationComparisonError as exc:
-            comparison_error = f"fpga: {exc}"
-        if baseline_error is not None or comparison_error is not None:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=baseline_error or comparison_error or "fpga comparison error",
-            )
-        return None
+    def _result_detail(
+        self,
+        targets: list[str],
+        current: dict[str, FpgaMetrics],
+        baseline: dict[str, FpgaMetrics],  # noqa: ARG002 — overrides ImplementationFlow._result_detail
+        short_sha: str | None,  # noqa: ARG002 — overrides ImplementationFlow._result_detail
+        reports: dict[str, ImplementationReport],  # noqa: ARG002 — overrides ImplementationFlow._result_detail
+        aggregate: ImplementationAggregate,
+        /,
+    ) -> dict[str, Any]:
+        return self._aggregate_detail(targets, current, aggregate)
 
-    def _apply_ticket_baseline(self, targets: tuple[TargetHandle, ...]) -> str | None:
-        """Default relative Criteria to their immutable baseline SHA."""
-        baseline, full_sha, error = resolve_ticket_baseline(
-            self.state.criteria,
-            "fpga_impl_ok_",
-            targets,
-            self.args.baseline,
-            Path(self.args.work_dir),
-            "fpga",
-        )
-        self.args.baseline = baseline
-        self._baseline_full_sha = full_sha
-        return error
+    def _display_lines(self, targets: list[str], current: dict[str, FpgaMetrics], /) -> list[str]:
+        return first_valid_display(targets, current)
 
     def _fpga_work_unit(
-        self,
-        target: str,
-        recipe: ResolvedFpgaRecipe,
-        *,
-        role: WorkUnitRole,
-        revision: str | None,
+        self, target: str, recipe: ResolvedFpgaRecipe, *, role: WorkUnitRole, revision: str | None
     ) -> WorkUnitPlan:
         """Project one resolved FPGA recipe into the shared plan contract."""
         root = Path(self.args.work_dir)
         work_root = work_root_for(root, "fpga", target)
         handle = self._target_handle(target)
         return WorkUnitPlan(
-            unit_id=stable_unit_id(
-                "fpga",
-                target,
-                (target,),
-                role=role,
-                revision=revision,
-            ),
+            unit_id=stable_unit_id("fpga", target, (target,), role=role, revision=revision),
             role=role,
             revision=revision,
             selector=target,
@@ -435,7 +248,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             timeout_ms=self._timeout_ms(),
             sources=tuple(
                 self._fpga_plan_input_path(path, recipe, root)
-                for path in (*recipe.sv_files, *recipe.v_files)
+                for path, _file_type in recipe.sources
             ),
             constraints=tuple(
                 self._fpga_plan_input_path(path, recipe, root) for path in recipe.xdc_files
@@ -444,79 +257,67 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             recipe=recipe.recipe_snapshot,
             commands=(
                 CommandPlan(
-                    ("make", "-C", normalize_plan_path(work_root, root)),
-                    cwd=".",
-                    template=True,
+                    ("make", "-C", normalize_plan_path(work_root, root)), cwd=".", template=True
                 ),
             ),
             expected_artifacts=(normalize_plan_path(work_root / "run.log", root),),
         )
 
     @staticmethod
-    def _fpga_plan_input_path(
-        path: Path,
-        recipe: ResolvedFpgaRecipe,
-        root: Path,
-    ) -> str:
+    def _fpga_plan_input_path(path: Path, recipe: ResolvedFpgaRecipe, root: Path) -> str:
         """Render staged inputs by their stable Target-owned relative names."""
         try:
             return path.resolve().relative_to(recipe.resolved.build_root.resolve()).as_posix()
         except ValueError:
             return normalize_plan_path(path, root)
 
-    def _plan_fpga_implementation(self, targets: list[str]) -> FlowPlan:
+    def _plan_implementation(self, targets: list[str]) -> FlowPlan:
         """Resolve candidate and baseline recipes before either revision runs."""
         candidate_units: list[WorkUnitPlan] = []
         baseline_units: list[WorkUnitPlan] = []
         errors: list[str] = []
         candidate_revision = git_full_sha("HEAD", Path(self.args.work_dir))
-        candidate_recipes: dict[str, ResolvedFpgaRecipe] = {}
         for target in targets:
             try:
-                if self.args.dry_run:
-                    with tempfile.TemporaryDirectory(
-                        prefix=".booley-fpga-plan-",
-                        dir=self.args.work_dir,
-                    ) as scratch:
-                        recipe = self._resolve_fpga_recipe(
-                            target,
-                            build_root=Path(scratch) / target,
+                with self._candidate_plan_workspace(target) as build_root:
+                    recipe = self._resolve_fpga_recipe(target, build_root=build_root)
+                    candidate_units.append(
+                        self._fpga_work_unit(
+                            target, recipe, role="candidate", revision=candidate_revision
                         )
-                else:
-                    recipe = self._resolve_fpga_recipe(target)
-                    candidate_recipes[target] = recipe
-                candidate_units.append(
-                    self._fpga_work_unit(
-                        target,
-                        recipe,
-                        role="candidate",
-                        revision=candidate_revision,
                     )
-                )
             except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
                 errors.append(f"candidate {target}: {exc}")
-        self._planned_candidate_fpga_recipes = candidate_recipes
 
         baseline_ref = self.args.baseline
+        disclosures = [
+            "FuseSoC setup may run in invocation-owned disposable scratch; "
+            "EDA commands are not executed."
+        ]
         if baseline_ref:
-            baseline_units, baseline_errors = self._plan_fpga_baselines(baseline_ref)
+            baseline_units, baseline_errors, reuse_disclosures = self._plan_baseline_or_reuse(
+                baseline_ref, self._plan_fpga_baselines
+            )
             errors.extend(baseline_errors)
+            disclosures.extend(reuse_disclosures)
         return FlowPlan(
             flow="fpga",
             mode="implementation",
             work_units=(*baseline_units, *candidate_units),
             aggregate_errors=tuple(errors),
-            planning_disclosures=(
-                "FuseSoC setup may run in invocation-owned disposable scratch; "
-                "EDA commands are not executed.",
-            ),
+            planning_disclosures=tuple(disclosures),
         )
 
-    def _plan_fpga_baselines(
-        self,
-        baseline_ref: str,
-    ) -> tuple[list[WorkUnitPlan], list[str]]:
-        """Resolve each unique baseline Target in a disposable checkout."""
+    def _reconstruct_baseline_metrics(self, payload: Mapping[str, Any], /) -> FpgaMetrics | None:
+        return fpga_metrics_from_baseline_payload(payload)
+
+    def _baseline_payload_matches(
+        self, payload: Mapping[str, Any], _plan: TargetPairPlan, /
+    ) -> bool:
+        return isinstance(payload.get("recipe", {}).get("snapshot"), Mapping)
+
+    def _plan_fpga_baselines(self, baseline_ref: str) -> tuple[list[WorkUnitPlan], list[str]]:
+        """Resolve each unique baseline Target in a disposable commit export."""
         units: list[WorkUnitPlan] = []
         errors: list[str] = []
         project_root = Path(self.args.work_dir)
@@ -525,29 +326,19 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         candidate_refs = self._target_execution_refs
         try:
             with baseline_worktree(
-                project_root,
-                baseline_ref,
-                paired_project=self._paired_project_baseline,
+                project_root, baseline_ref, paired_project=self._paired_project_baseline
             ) as worktree:
                 self.args.work_dir = worktree
                 self._target_handles, self._target_execution_refs = baseline_execution_context(
-                    self._target_pairs,
-                    worktree,
+                    self._target_pairs, worktree
                 )
-                seen: set[str] = set()
                 for pair in self._target_pairs:
                     target = pair.baseline.selector
-                    if target in seen:
-                        continue
-                    seen.add(target)
                     try:
                         recipe = self._resolve_fpga_recipe(target)
                         units.append(
                             self._fpga_work_unit(
-                                target,
-                                recipe,
-                                role="baseline",
-                                revision=revision,
+                                target, recipe, role="baseline", revision=revision
                             )
                         )
                     except (fusesoc_registry.FuseSocError, OSError, ValueError) as exc:
@@ -561,10 +352,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         return units, errors
 
     def _resolve_fpga_recipe(
-        self,
-        target: str,
-        *,
-        build_root: Path | None = None,
+        self, target: str, *, build_root: Path | None = None
     ) -> ResolvedFpgaRecipe:
         """Resolve and validate every Target input shared with a real dispatch."""
         work_dir = Path(self.args.work_dir)
@@ -578,106 +366,85 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             raise ValueError(
                 f"fpga: top module not found for target {target!r} (set the Target toplevel)"
             )
-        sv_files, v_files, include_dirs = _split_resolved_sources(resolved)
+        sources, include_dirs = resolved_sources(resolved)
         out_of_context = require_bool(
             resolved.flow_options,
             "out_of_context",
             field=f"Target {target!r} flow_options.out_of_context",
         )
         ppa_profile = resolve_fpga_profile(
-            resolved.flow_options,
-            override=getattr(self.args, "ppa_profile", None),
-            target=target,
+            resolved.flow_options, override=getattr(self.args, "ppa_profile", None), target=target
         )
         snapshot = fpga_recipe_snapshot(resolved, target=target, profile=ppa_profile)
+        source_revision = (
+            getattr(self, "_baseline_full_sha", None)
+            if getattr(self, "_execution_role", "candidate") == "baseline"
+            else None
+        )
         return ResolvedFpgaRecipe(
             target=target,
             resolved=resolved,
             part=part,
             top=top,
             xdc_files=xdc_files,
-            sv_files=tuple(sv_files),
-            v_files=tuple(v_files),
+            sources=tuple(sources),
             include_dirs=tuple(include_dirs),
-            defines=tuple(_unique_strings(_vlogdefine_args(resolved.parameters))),
+            defines=tuple(unique_strings(vlogdefine_args(resolved.parameters))),
             vlogparams=vlogparam_specs(resolved.parameters),
             out_of_context=out_of_context,
             ppa_profile=ppa_profile,
             recipe_snapshot=snapshot,
             recipe_fingerprint=fpga_recipe_snapshot_fingerprint(snapshot),
-            source_evidence=run_evidence.capture_flow_source_evidence(work_dir, target),
-            reachable_dirs=self._reachable_dirs(target, resolved, sv_files, v_files, include_dirs),
+            source_evidence=run_evidence.capture_flow_source_evidence(
+                work_dir, target, source_revision=source_revision
+            ),
+            reachable_dirs=self._reachable_dirs(resolved, sources, include_dirs),
         )
 
+    @staticmethod
     def _reachable_dirs(
-        self,
-        target: str,
-        resolved: Any,
-        sv_files: Sequence[Path],
-        v_files: Sequence[Path],
-        include_dirs: Sequence[Path],
+        resolved: Any, sources: Sequence[EdamFile], include_dirs: Sequence[Path]
     ) -> tuple[Path, ...]:
-        """Folders whose files must join the cache key; empty outside isolated Projects.
+        """Folders whose files must join the cache key.
 
         The whole build root is included: it holds only FuseSoC output of listed
         files, so a test-only header a source reaches through ``../`` counts too.
         """
-        if not native_cores_ignored(self._target_handle(target).project_root):
-            return ()
         folders = {
             Path(resolved.build_root),
             *include_dirs,
-            *(path.parent for path in (*sv_files, *v_files)),
+            *(source.path.parent for source in sources),
         }
         return tuple(sorted(folders))
 
     def _resolve_fpga_target(self, target: str, *, build_root: Path | None) -> Any:
         """Resolve one Target at the selected candidate or baseline revision."""
         work_dir = Path(self.args.work_dir)
-        selected_root = build_root or work_root_for(
-            work_dir,
-            self.name,
-            target,
-            variant="fusesoc",
-        )
+        selected_root = build_root or work_root_for(work_dir, self.name, target, variant="fusesoc")
         handle = self._target_handle(target)
+        if build_root is None:
+            core_export_root = selected_root / Vlnv(handle.vlnv).sanitized_name
+            if core_export_root.exists():
+                shutil.rmtree(core_export_root)
+        runner = setup_runner(self.name, target, "fpga_prepare")
         ref = getattr(self, "_target_execution_refs", {}).get(target)
-        if ref is not None:
-            return resolve_target_execution_ref(handle, ref, build_root=selected_root)
-        return fusesoc_registry.resolve_target_handle(
-            handle,
-            build_root=selected_root,
-            library_plan=fusesoc_registry.build_library_plan(handle.project_root, selected_root),
-        )
+        # The Target's judgment covers only Vivado: the setup keeps its own outcome.
+        with unjudged_commands():
+            if ref is not None:
+                return resolve_target_execution_ref(
+                    handle, ref, build_root=selected_root, runner=runner
+                )
+            return fusesoc_registry.resolve_target_handle(
+                handle, build_root=selected_root, runner=runner
+            )
 
-    def _target_handle(self, target: str) -> TargetHandle:
-        """Return the selected handle, reselecting only in a baseline checkout."""
-        return selected_target_handle(
-            getattr(self, "_target_handles", {}),
-            self.args.work_dir,
-            target,
-            flow="fpga",
-        )
-
-    def _target_plan(self, target: str) -> TargetPairPlan:
-        """Look up the total pair plan by canonical candidate identity."""
-        return target_plan_for_handle(
-            getattr(self, "_target_pairs", ()),
-            self._target_handle(target),
-            flow="fpga",
-            basis_bound=self.flow_acceptance.basis_bound,
-        )
-
-    def _prepare_fpga_command(
-        self,
-        target: str,
-    ) -> _PreparedFpgaCommand:
+    def _prepare_fpga_command(self, target: str) -> _PreparedFpgaCommand:
         """Materialize the validated Vivado recipe and return its executable command."""
         from booley.flows.terminal_progress import announce_unit
 
         announce_unit(f"{getattr(self, '_execution_role', 'candidate')}: configure", target=target)
         work_dir = Path(self.args.work_dir)
-        recipe = self._fpga_recipe_for_execution(target)
+        recipe = self._resolve_fpga_recipe(target)
         work_root = work_root_for(work_dir, "fpga", target)
         edam = self._materialize_fpga_project(recipe, work_root)
         fingerprint = fpga_cache.input_fingerprint(
@@ -709,20 +476,13 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             recipe_fingerprint=recipe.recipe_fingerprint,
             run_evidence=dispatch_evidence.as_dict(),
             ppa_profile=recipe.ppa_profile,
+            project_paths=ProjectSourcePaths.for_target(
+                self._target_handle(target), recipe.resolved
+            ).spelled_from(recipe.resolved.build_root, work_root),
         )
 
-    def _fpga_recipe_for_execution(self, target: str) -> ResolvedFpgaRecipe:
-        """Reuse a planned candidate recipe or resolve the active execution revision."""
-        if getattr(self, "_execution_role", "candidate") == "candidate":
-            planned = getattr(self, "_planned_candidate_fpga_recipes", {}).get(target)
-            if planned is not None:
-                return planned
-        return self._resolve_fpga_recipe(target)
-
     def _materialize_fpga_project(
-        self,
-        recipe: ResolvedFpgaRecipe,
-        work_root: Path,
+        self, recipe: ResolvedFpgaRecipe, work_root: Path
     ) -> dict[str, Any]:
         """Generate Vivado Tcl, then apply profile and out-of-context patches in order."""
         edam = fpga_edam.build_fpga_edam(
@@ -733,11 +493,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         )
         project_name = str(edam["name"])
         edam_layer.configure("vivado", edam, work_root)
-        fpga_edam.validate_vivado_parameter_contract(
-            work_root,
-            project_name,
-            recipe.vlogparams,
-        )
+        fpga_edam.validate_vivado_parameter_contract(work_root, project_name, recipe.vlogparams)
         # Vivado resets synthesis step properties when a strategy is assigned.
         # Apply the profile first so the OOC patch below remains authoritative.
         fpga_edam.apply_ppa_profile(work_root, project_name, recipe.ppa_profile)
@@ -759,11 +515,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             )
         return part
 
-    def _resolve_xdc_files(
-        self,
-        resolved: Any,
-        target: str,
-    ) -> list[Path]:
+    def _resolve_xdc_files(self, resolved: Any, target: str) -> list[Path]:
         """Resolve the per-target XDC constraint files (ADR 0031).
 
         An XDC carries pin placement *and* ``create_clock``/false-paths — a
@@ -781,13 +533,14 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             f"fpga: Target {target!r} has no FPGA constraints. Add a "
             "`file_type: xdc` fileset (create_clock / set_property PACKAGE_PIN / "
             "false-paths) to the Target — an XDC is a design constraint, so it "
-            "lives with the design, not on [flows.fpga] (ADR 0031)."
+            "lives with the design, not on [flows.fpga]."
         )
 
     def _announce_vivado_run(self, prepared, target: str) -> None:
         from booley.flows.terminal_progress import announce_unit, observe_logs
 
         role = getattr(self, "_execution_role", "candidate")
+        observe_source_names(prepared.project_paths)
         self._open_run_log(target, prepared.work_root)
         announce_unit(f"{role}: Vivado running", target=target)
         observe_logs(
@@ -797,13 +550,32 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         )
 
     def _run_vivado(
-        self, target: str, run_cmd: list[str], source_bytes: int | None
+        self,
+        target: str,
+        run_cmd: list[str],
+        source_bytes: int | None,
+        kill_logs: tuple[Path, ...] = (),
     ) -> SubprocessResult:
         """Run the FPGA implementation command under its resource-history label."""
-        with resource_phase(target, "fpga_impl", source_bytes=source_bytes):
+        with resource_phase(target, "fpga_impl", source_bytes=source_bytes, kill_logs=kill_logs):
             return self._execute_boundary(run_cmd, timeout=self._get_timeout())
 
-    def _run_single_target(self, target: str) -> FpgaMetrics:
+    def _execute_target(self, target: str, /) -> tuple[FpgaMetrics, str]:
+        """Implement one Target under command judgement."""
+        with judged_commands() as commands:
+            metrics, output = self._implement_target(target)
+            commands.judge(metrics.returncode == 0)
+        return metrics, output
+
+    def _infra_error_metrics(self, message: str, /) -> FpgaMetrics:
+        return FpgaMetrics(returncode=2, infra_error=message)
+
+    def _finish_target_phases(self, target: str, /) -> None:
+        """Report ``fpga_impl`` ended unless this is a baseline run."""
+        if getattr(self, "_execution_role", "candidate") != "baseline":
+            report_phase_end(target, "fpga_impl")
+
+    def _implement_target(self, target: str) -> tuple[FpgaMetrics, str]:
         """Configure, run, and interpret Vivado inside the Sandbox."""
         try:
             prepared = self._prepare_fpga_command(target)
@@ -811,19 +583,17 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             work_root = prepared.work_root
         except Exception as exc:  # isolate arbitrary adapter/configure failures
             logger.debug("fpga_impl EDAM/configure failed for %s", target, exc_info=True)
-            return FpgaMetrics(returncode=2, infra_error=f"fpga setup failed: {exc}")
+            msg = f"fpga setup failed: {exc}"
+            return FpgaMetrics(returncode=2, infra_error=msg), msg
 
         fingerprint = getattr(prepared, "fingerprint", "")
         require_bitstream = getattr(prepared, "require_bitstream", False)
         if fingerprint and not getattr(self.args, "no_cache", False):
             cached = self._load_cached_metrics(
-                target,
-                work_root,
-                fingerprint,
-                require_bitstream=require_bitstream,
+                target, work_root, fingerprint, require_bitstream=require_bitstream
             )
             if cached is not None:
-                return self._attach_recipe_evidence(cached, prepared)
+                return self._attach_recipe_evidence(cached, prepared), ""
 
         # A cache miss must execute the recipe even if Make's timestamps claim
         # it is current. Otherwise a no-op leaves only old reports, and there is
@@ -831,24 +601,20 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         if fingerprint and "-B" not in run_cmd and "--always-make" not in run_cmd:
             run_cmd = [*run_cmd, "-B"]
 
-        # F-26: _persist_fpga_log only lands at the END of a long P&R run, so
+        # F-26: the full log only lands at the END of a long P&R run, so
         # claim the log now — a tail during the wait must not read the
         # previous run's utilization/timing tail as this run's progress.
         # The command is not path-remapped: ``make -C <rel>`` resolves from the
         # shared Sandbox workspace.
         self._announce_vivado_run(prepared, target)
-        result = self._run_vivado(target, run_cmd, prepared.source_bytes)
+        result = self._run_vivado(target, run_cmd, prepared.source_bytes, prepared.kill_logs)
         # The edalize project-mode vivado flow (launch_runs/wait_on_run) writes
         # its utilization/timing/DRC reports to *files*, not stdout — unlike the
         # legacy non-project tcl that printed report_* to the console. So the
         # log alone has no metrics; concatenate the Vivado-generated route
         # report files (read off the shared workspace — interpretation stays in
         # Booley, ADR 0019) before the post-processor parses them.
-        log_text = result.stdout
-        # make's real error lands on stderr, not stdout, so a failed `make`
-        # leaves stdout with only the "Entering/Leaving directory" chatter.
-        # Keep stderr for the failure tail.
-        stderr_text = result.stderr
+        log_text, stderr_text = result.stdout, result.stderr
         # Age-gate the on-disk reports against the dispatch instant: only reports
         # written by THIS run count. Otherwise a run that did nothing (e.g. an
         # empty/detached workspace bind-mount) lets the previous run's stale
@@ -871,7 +637,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             work_root, min_mtime=result.dispatched_unix
         )
         metric_dict["exit_code"] = 0 if route_completed else result.returncode
-        metrics = self._metrics_from_parsed_reports(metric_dict, result.duration_s)
+        metrics = self._metrics_with_allowances(metric_dict, result.duration_s)
         metrics.route_completed = route_completed
         metrics.cache_fingerprint = fingerprint
         self._apply_route_report_error(metrics, report_error)
@@ -883,19 +649,12 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             metrics.infra_error = completion_error
         if result.timed_out:
             metrics.timed_out = True
-        self._apply_vivado_failure(metrics, result, report_text, log_text, stderr_text)
+        self._report_vivado_failure(metrics, result, report_text, prepared.project_paths)
         # Where this run's artifacts live, for the reader to list.
         metrics.dirs = self._artifact_dirs(work_root)
-        # Persist the combined run log (route reports + make log/stderr) on pass
-        # AND fail, but only for the PRIMARY run: a baseline run lives in a
-        # throwaway worktree (self.args.work_dir swapped to it in
-        # _run_baseline_configs) that is deleted on context exit, so a log path
-        # under it would dangle — leave log_path="" there.
+        combined = f"{log_text}\n{stderr_text}" + (f"\n{report_text}" if report_text else "")
         if Path(self.args.work_dir) == getattr(self, "_project_root", None):
-            combined = (
-                log_text + "\n" + stderr_text + (("\n" + report_text) if report_text else "")
-            )
-            self._persist_fpga_log(target, combined)
+            persist_run_log(work_root / RUN_LOG_NAME, combined, root=self.args.work_dir)
             metrics.log_path = self._publish_numbered_fpga_log(target, combined)
         if metrics.passed and fingerprint:
             fpga_cache.store(
@@ -905,13 +664,10 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
                 min_mtime=result.dispatched_unix,
                 producer_evidence=getattr(prepared, "run_evidence", {}),
             )
-        return self._attach_recipe_evidence(metrics, prepared)
+        return self._attach_recipe_evidence(metrics, prepared), combined
 
     @staticmethod
-    def _attach_recipe_evidence(
-        metrics: FpgaMetrics,
-        prepared: Any,
-    ) -> FpgaMetrics:
+    def _attach_recipe_evidence(metrics: FpgaMetrics, prepared: Any) -> FpgaMetrics:
         """Attach the recipe materialized for this run to its metrics."""
         metrics.recipe_snapshot = getattr(prepared, "recipe_snapshot", {})
         metrics.recipe_fingerprint = getattr(prepared, "recipe_fingerprint", "")
@@ -936,6 +692,25 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
                 report_error or "Vivado required reports lack usable utilization/timing evidence"
             )
 
+    def _report_vivado_failure(
+        self,
+        metrics: FpgaMetrics,
+        result: SubprocessResult,
+        evidence: str,
+        project_paths: ProjectSourcePaths,
+    ) -> None:
+        """Classify a failed Vivado run, then name Project paths in the text it reports."""
+        # Map before classifying: the diagnostic line is capped, which would cut a
+        # long build-tree path before it could be replaced.
+        project = replace(
+            result,
+            stdout=project_paths.project_text(result.stdout),
+            stderr=project_paths.project_text(result.stderr),
+        )
+        self._apply_vivado_failure(
+            metrics, project, project_paths.project_text(evidence), project.stdout, project.stderr
+        )
+
     def _apply_vivado_failure(
         self,
         metrics: FpgaMetrics,
@@ -947,7 +722,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         """Apply design-vs-infrastructure ownership to a failed Vivado run."""
         abnormal = (
             result.timed_out
-            or result.oom_kill_delta > 0
+            or result.oom_blamed
             or result.returncode < 0
             or result.returncode >= 128
         )
@@ -999,19 +774,10 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         return False, ""
 
     def _load_cached_metrics(
-        self,
-        target: str,
-        work_root: Path,
-        fingerprint: str,
-        *,
-        require_bitstream: bool,
+        self, target: str, work_root: Path, fingerprint: str, *, require_bitstream: bool
     ) -> FpgaMetrics | None:
         """Re-parse a byte-validated hit so current verdict logic still applies."""
-        hit = fpga_cache.load(
-            work_root,
-            fingerprint,
-            require_bitstream=require_bitstream,
-        )
+        hit = fpga_cache.load(work_root, fingerprint, require_bitstream=require_bitstream)
         if hit is None:
             return None
         route_completed, report_error = self._route_evidence(work_root)
@@ -1019,7 +785,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             return None
         parsed = fpga_edam.parse_fpga_reports(hit.report_text)
         parsed["exit_code"] = 0
-        metrics = self._metrics_from_parsed_reports(parsed, 0.0)
+        metrics = self._metrics_with_allowances(parsed, 0.0)
         if not metrics.passed:
             return None
         metrics.route_completed = True
@@ -1031,29 +797,6 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
 
         announce_unit("verified build reuse", target=target)
         return metrics
-
-    def _persist_fpga_log(self, target: str, text: str) -> str:
-        """Write *target*'s full combined run log to its Edalize work dir.
-
-        Lands as ``run.log`` in the per-target Edalize work root the FuseSoC
-        resolution already uses. Reuses the Flow-neutral :func:`write_run_log`
-        for its tail-cap + atomic-write semantics (mirrors asic's
-        ``_persist_synth_log``). Returns the project-relative path, or ``""``
-        when the write failed — a log-write problem must never fail an
-        otherwise-finished run.
-        """
-        from booley.flows.run_log import write_run_log
-
-        log_dir = work_root_for(self.args.work_dir, self.name, target)
-        try:
-            log_dir.mkdir(parents=True, exist_ok=True)
-            log_path = write_run_log(log_dir, text)
-        except OSError:
-            logger.debug(
-                "fpga_impl %s: failed to persist run.log in %s", target, log_dir, exc_info=True
-            )
-            return ""
-        return posix_relpath(log_path, self.args.work_dir)
 
     def _publish_numbered_fpga_log(self, target: str, text: str) -> str:
         """Publish captured output as best-effort invocation evidence."""
@@ -1110,11 +853,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         live in (:meth:`_artifact_dirs`) and lets the reader list them, which
         cannot go stale as Vivado's report set changes between versions.
         """
-        patterns = (
-            "*_utilization_placed.rpt",
-            "*_timing_summary_routed.rpt",
-            "*_drc_routed.rpt",
-        )
+        patterns = ("*_utilization_placed.rpt", "*_timing_summary_routed.rpt", "*_drc_routed.rpt")
         parts: list[str] = []
         for impl_dir in sorted(work_root.glob("*.runs/impl_1")):
             for pattern in patterns:
@@ -1140,10 +879,6 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
                     logger.debug("fpga_impl: could not read %s", runlog, exc_info=True)
         return "\n".join(parts)
 
-    def _collect_route_reports(self, work_root: Path, *, min_mtime: float | None = None) -> str:
-        """Compatibility alias for callers collecting all Vivado evidence."""
-        return self._collect_vivado_evidence(work_root, min_mtime=min_mtime)
-
     @staticmethod
     def _classify_vivado_failure(result: SubprocessResult, evidence: str) -> EdaFailure | None:
         """Separate narrowly evidenced HDL rejection from execution failure."""
@@ -1153,11 +888,10 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             stderr=result.stderr,
             timed_out=result.timed_out,
             oom_kill_delta=result.oom_kill_delta,
+            oom_killed=result.oom_killed,
         )
         infrastructure = classify_eda_failure(
-            combined,
-            expected_stage="vivado",
-            expected_executable="vivado",
+            combined, expected_stage="vivado", expected_executable="vivado"
         )
         if infrastructure is not None:
             return infrastructure
@@ -1194,6 +928,19 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
             dirs.setdefault(role, run_dir)
         return artifacts.artifacts_block(self.args.work_dir, dirs=dirs).get("dirs", {})  # type: ignore[return-value]
 
+    def _metrics_with_allowances(self, raw: dict[str, Any], elapsed_s: float) -> FpgaMetrics:
+        """Parse *raw* reports and attach the declared ``[flows.fpga]`` allowances.
+
+        Used before the cache-store decision and on every cache reload, so a
+        cached route is reused only while it passes under the current allowance.
+        """
+        metrics = self._metrics_from_parsed_reports(raw, elapsed_s)
+        metrics.expected_latches = expected_count("fpga", self.args.work_dir, "expected_latches")
+        metrics.expected_comb_loops = expected_count(
+            "fpga", self.args.work_dir, "expected_comb_loops"
+        )
+        return metrics
+
     @staticmethod
     def _metrics_from_parsed_reports(raw: dict[str, Any], elapsed_s: float) -> FpgaMetrics:
         if not isinstance(raw, dict):
@@ -1221,217 +968,6 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         if exit_code not in (None, 0):
             metrics.returncode = exit_code
         return metrics
-
-    def _run_baseline_configs(
-        self,
-        pairs: tuple[TargetPairPlan, ...],
-        results: dict[str, FpgaMetrics] | None = None,
-    ) -> tuple[dict[str, FpgaMetrics] | EndpointOutcome, str | None]:
-        """Implement *configs* at ``--baseline`` in a throwaway worktree.
-
-        Returns ``(results_dict, short_sha)``, or ``(EndpointOutcome, None)`` when the
-        worktree could not be created. The baseline ref is materialized in an
-        ephemeral ``git worktree`` under the project (inside the Session
-        Runtime workspace) rather than checked out in
-        place, so the caller's tree is untouched and this works in Interactive
-        Mode too (ADR 0012). ``self.args.work_dir`` is pointed at the worktree
-        for the duration; ``self._project_root`` (set in :meth:`_run`) preserves
-        the initially selected checkout. Route reports and any failure tail are parsed
-        into the returned in-memory metrics before the worktree dies.
-        """
-        baseline_ref = self.args.baseline
-        if not baseline_ref:
-            return results or {}, None
-
-        project_root = Path(self.args.work_dir)
-        short_sha = git_short_sha(baseline_ref, project_root)
-        full_sha = git_full_sha(str(baseline_ref), project_root)
-        if full_sha is not None:
-            self._baseline_full_sha = full_sha
-        try:
-            with baseline_worktree(
-                project_root,
-                baseline_ref,
-                paired_project=self._paired_project_baseline,
-            ) as wt:
-                self.args.work_dir = wt
-                current_handles = self._target_handles
-                current_refs = getattr(self, "_target_execution_refs", {})
-                current_role = getattr(self, "_execution_role", "candidate")
-                self._target_handles, self._target_execution_refs = baseline_execution_context(
-                    pairs, wt
-                )
-                self._execution_role = "baseline"
-                try:
-                    baseline_results = self._execute_baseline_pairs(pairs, short_sha, results)
-                finally:
-                    self._target_handles = current_handles
-                    self._target_execution_refs = current_refs
-                    self._execution_role = current_role
-                    self.args.work_dir = project_root
-        except (BaselineWorktreeError, ImplementationComparisonError) as exc:
-            return EndpointOutcome(
-                exit_code=EXIT_ERROR,
-                report_text=f"fpga: {exc}",
-            ), None
-
-        return baseline_results, short_sha
-
-    def _execute_baseline_pairs(
-        self,
-        pairs: tuple[TargetPairPlan, ...],
-        short_sha: str,
-        results: dict[str, FpgaMetrics] | None = None,
-    ) -> dict[str, FpgaMetrics]:
-        results = results if results is not None else {}
-        executed: dict[str, FpgaMetrics] = {}
-        targets = [plan.candidate.selector for plan in pairs]
-        for plan in pairs:
-            baseline = plan.baseline.selector
-            candidate = plan.candidate.selector
-            if baseline not in executed:
-                executed[baseline] = self._run_single_target(baseline)
-            results[candidate] = copy.deepcopy(executed[baseline])
-            self._write_progress_report(
-                targets, {}, results, phase="baseline", baseline_ref=short_sha
-            )
-        return results
-
-    def _implementation_report(
-        self,
-        target: str,
-        current: FpgaMetrics,
-        baseline: FpgaMetrics | None,
-        baseline_ref: str | None,
-    ) -> ImplementationReport:
-        """Adapt native FPGA evidence to the shared canonical schema."""
-        context = implementation_context(
-            self._target_plan(target),
-            target=target,
-            eda_tool=self._eda_tool,
-            baseline_ran=baseline is not None,
-            requested_baseline_ref=self.args.baseline,
-            resolved_baseline_ref=getattr(self, "_baseline_full_sha", None) or baseline_ref,
-        )
-        return build_fpga_implementation_report(context, current, baseline)
-
-    def _publisher(self) -> ImplementationPublisher:
-        return ImplementationPublisher(
-            work_dir=Path(self.args.work_dir),
-            report_dir=self.args.report_dir,
-            invocation_dir=self.reserve_invocation_dir(),
-        )
-
-    def _write_progress_report(
-        self,
-        targets: list[str],
-        current_results: dict[str, FpgaMetrics],
-        baseline_results: dict[str, FpgaMetrics],
-        *,
-        phase: str,
-        baseline_ref: str | None = None,
-        complete: bool = False,
-    ) -> None:
-        progress = ImplementationProgress(
-            flow=self.name,
-            run_id=os.environ.get("BOOLEY_RUN_ID", ""),
-            targets=tuple(targets),
-            completed_targets=tuple(current_results),
-            baseline_completed_targets=tuple(baseline_results),
-            phase=phase,
-            complete=complete,
-            baseline_ref=baseline_ref,
-            reports=getattr(self, "_implementation_reports", {}),
-        )
-        self._publisher().publish_progress(progress)
-
-    def _persist_target_outcome(
-        self,
-        target: str,
-        current: FpgaMetrics,
-        baseline: FpgaMetrics | None,
-        baseline_ref: str | None,
-    ) -> None:
-        implementation = self._implementation_report(target, current, baseline, baseline_ref)
-        implementation = self._write_target_report(
-            target, current, baseline, baseline_ref, implementation=implementation
-        )
-        self._implementation_reports[target] = implementation
-        if implementation.grade == "error":
-            return
-        self._set_config_criterion(
-            target,
-            current,
-            baseline,
-            baseline_ref,
-            implementation=implementation,
-        )
-        if self.state._file_path is not None:
-            self.state.save()
-
-    @staticmethod
-    def _baseline_error_lines(
-        baseline_results: dict[str, FpgaMetrics],
-        reports: dict[str, ImplementationReport],
-    ) -> tuple[list[str], list[str]]:
-        lines: list[str] = []
-        failures: list[str] = []
-        for target, metrics in baseline_results.items():
-            if metrics.infra_error:
-                lines.append(note_line(f"baseline {target}", "ERROR", metrics.infra_error))
-                failures.append(f"baseline {target}: infrastructure error")
-        for target, report in reports.items():
-            comparison = report.canonical.get("comparison")
-            errors = comparison.get("basis_errors", []) if isinstance(comparison, dict) else []
-            for message in errors:
-                if str(message).startswith("baseline infrastructure error:"):
-                    continue
-                lines.append(note_line(f"comparison {target}", "ERROR", str(message)))
-                failures.append(f"comparison {target}: invalid evidence")
-        return lines, failures
-
-    def _aggregate_results(
-        self,
-        configs: list[str],
-        current_results: dict[str, FpgaMetrics],
-        baseline_results: dict[str, FpgaMetrics],
-        short_sha: str | None,
-    ) -> EndpointOutcome:
-        implementation_reports = {
-            target: getattr(self, "_implementation_reports", {}).get(target)
-            or self._implementation_report(
-                target,
-                current_results[target],
-                baseline_results.get(target),
-                short_sha,
-            )
-            for target in configs
-        }
-        implementation_aggregate = build_implementation_aggregate(
-            implementation_reports,
-            baseline_ref=getattr(self, "_baseline_full_sha", None) or short_sha,
-        )
-        notes, failures = self._baseline_error_lines(baseline_results, implementation_reports)
-        self._append_target_notes(notes, failures, configs, current_results)
-        verdict = {0: "PASS", 1: "FAIL", 2: "ERROR"}[implementation_aggregate.exit_code]
-        suffix = f" ({'; '.join(failures)})" if failures else ""
-        result = compose_result(
-            short_sha if self.args.baseline else None,
-            self._summary_table_lines(
-                configs, current_results, baseline_results, implementation_reports
-            ),
-            notes,
-            f"RESULT: {verdict}{suffix}",
-        )
-        if sys.stdout.isatty():
-            # Elsewhere the console publisher prints the plain record.
-            print(result.console, flush=True)
-        return EndpointOutcome(
-            exit_code=implementation_aggregate.exit_code,
-            report_text=result.record,
-            display_lines=_first_valid_display(configs, current_results),
-            detail=self._aggregate_detail(configs, current_results, implementation_aggregate),
-        )
 
     def _append_target_notes(
         self,
@@ -1510,7 +1046,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         if base is None:
             return []
         deltas = [
-            _delta_pct(getattr(cur, field), getattr(base, field))
+            delta_pct(getattr(cur, field), getattr(base, field))
             for field in ("lut_count", "ff_count", "bram_count", "dsp_count")
         ]
         if all(pct is None for pct in deltas):
@@ -1576,7 +1112,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
                 ("BRAMs", cur.bram_count, base.bram_count),
                 ("DSPs", cur.dsp_count, base.dsp_count),
             ):
-                pct = _delta_pct(cur_val, base_val)
+                pct = delta_pct(cur_val, base_val)
                 if pct is not None:
                     sign = "+" if pct >= 0 else ""
                     deltas.append(f"{label} {sign}{pct:.1f}%")
@@ -1596,14 +1132,7 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
 
     @staticmethod
     def _format_critical_line(cfg: str, cur: FpgaMetrics) -> str:
-        parts = []
-        if cur.latches:
-            parts.append(f"{cur.latches} latches")
-        if cur.comb_loops:
-            parts.append(f"{cur.comb_loops} comb loops")
-        if cur.multi_driven:
-            parts.append(f"{cur.multi_driven} multi-driven")
-        return note_line(cfg, "CRITICAL", ", ".join(parts))
+        return note_line(cfg, "CRITICAL", cur.critical_summary())
 
     @staticmethod
     def _format_failure_output(cfg: str, cur: FpgaMetrics) -> str:
@@ -1622,58 +1151,47 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         if not cur.timing_met:
             return f"{cfg}: timing not met"
         if cur.has_critical:
-            return f"{cfg}: critical conditions"
+            return f"{cfg}: critical conditions: {cur.critical_summary()}"
         return f"{cfg}: failed"
 
-    def _write_target_report(
-        self,
-        cfg: str,
-        cur: FpgaMetrics,
-        base: FpgaMetrics | None,
-        baseline_ref: str | None,
-        *,
-        implementation: ImplementationReport,
+    def _build_implementation_report(
+        self, context: ImplementationContext, current: FpgaMetrics, baseline: FpgaMetrics | None
     ) -> ImplementationReport:
-        report_dir = self.args.report_dir
-        if report_dir is None:
-            return implementation
-        report_dir.mkdir(parents=True, exist_ok=True)
-        report_path = target_report_path(self.name, cfg, report_dir)
-        report = self._target_report_payload(cfg, cur, base, baseline_ref, report_path)
-        report["passed"] = implementation.passed
-        published = self._publisher().publish_report(implementation, report)
-        return ImplementationReport(published.payload["implementation"])
+        """Adapt native FPGA evidence to the shared canonical schema."""
+        return build_fpga_implementation_report(context, current, baseline)
 
     def _target_report_payload(
         self,
-        cfg: str,
-        cur: FpgaMetrics,
-        base: FpgaMetrics | None,
+        target: str,
+        current: FpgaMetrics,
+        baseline: FpgaMetrics | None,
         baseline_ref: str | None,
         report_path: Path,
     ) -> dict[str, Any]:
-        plan = self._target_plan(cfg)
+        plan = self._target_plan(target)
         report = {
             "flow": self.name,
-            "target": cfg,
+            "target": target,
             "eda_tool": "vivado",
             "timestamp": utc_now_rfc3339(),
-            "passed": cur.passed,
-            "returncode": cur.returncode,
-            "timed_out": cur.timed_out,
-            "infra_error": cur.infra_error,
-            "cached": cur.cached,
-            "cache_fingerprint": cur.cache_fingerprint or None,
-            "metrics": _metrics_detail(cur),
-            "recipe_fingerprint": cur.recipe_fingerprint or None,
-            "recipe_snapshot": cur.recipe_snapshot or None,
-            "run_evidence": cur.run_evidence or None,
-            "cache_consumer_run_id": cur.cache_consumer_run_id or None,
+            "passed": current.passed,
+            "returncode": current.returncode,
+            "timed_out": current.timed_out,
+            "infra_error": current.infra_error,
+            "cached": current.cached,
+            "cache_fingerprint": current.cache_fingerprint or None,
+            "metrics": metrics_detail(current),
+            "recipe_fingerprint": current.recipe_fingerprint or None,
+            "recipe_snapshot": current.recipe_snapshot or None,
+            "run_evidence": current.run_evidence or None,
+            "cache_consumer_run_id": current.cache_consumer_run_id or None,
             "baseline_ref": baseline_ref,
-            "baseline_metrics": _metrics_detail(base, baseline=True) if base else None,
-            "baseline_recipe_fingerprint": base.recipe_fingerprint if base else None,
-            "baseline_recipe_snapshot": base.recipe_snapshot if base else None,
-            "baseline_run_evidence": base.run_evidence if base else None,
+            "baseline_reused": self._baseline_reused if baseline else None,
+            "baseline_measurement_run_id": self._baseline_measurement_run_id if baseline else None,
+            "baseline_metrics": metrics_detail(baseline, baseline=True) if baseline else None,
+            "baseline_recipe_fingerprint": baseline.recipe_fingerprint if baseline else None,
+            "baseline_recipe_snapshot": baseline.recipe_snapshot if baseline else None,
+            "baseline_run_evidence": baseline.run_evidence if baseline else None,
             "baseline_target": plan.baseline.selector,
             "candidate_target": plan.candidate.selector,
             "baseline_target_identity": plan.baseline.identity,
@@ -1684,56 +1202,10 @@ class FpgaImplFlow(BuiltinFlow[FpgaRequest]):
         # consumer holding only the report can find the log and the rest.
         report["artifacts"] = {
             "report": posix_relpath(report_path, self.args.work_dir),
-            **({"log": cur.log_path} if cur.log_path else {}),
-            **({"live_dirs": dict(cur.dirs)} if cur.dirs else {}),
+            **({"log": current.log_path} if current.log_path else {}),
+            **({"live_dirs": dict(current.dirs)} if current.dirs else {}),
         }
         return report
-
-    def _set_config_criterion(
-        self,
-        cfg: str,
-        cur: FpgaMetrics,
-        base: FpgaMetrics | None,
-        baseline_ref: str | None,
-        *,
-        implementation: ImplementationReport | None = None,
-    ) -> None:
-        plan = self._target_plan(cfg)
-        detail = {
-            **(_metrics_detail(cur) or {}),
-            "has_primary_metrics": cur.has_primary_metrics,
-            "timing_met": cur.timing_met,
-            "has_critical": cur.has_critical,
-            "returncode": cur.returncode,
-            "timed_out": cur.timed_out,
-            "passed": cur.passed,
-            RECIPE_FINGERPRINT_DETAIL: cur.recipe_fingerprint or None,
-            RECIPE_SNAPSHOT_DETAIL: cur.recipe_snapshot or None,
-            RUN_EVIDENCE_DETAIL: cur.run_evidence or None,
-            BASELINE_TARGET_DETAIL: plan.baseline.selector,
-            CANDIDATE_TARGET_DETAIL: plan.candidate.selector,
-            "_baseline_target_identity": plan.baseline.identity,
-            "_candidate_target_identity": plan.candidate.identity,
-            "_cache_consumer_run_id": cur.cache_consumer_run_id or None,
-            "_metric_map": dict(_FPGA_METRIC_MAP),
-            "_min_allowed": ["fmax_mhz", "wns_ns", "whs_ns"],
-        }
-        if base:
-            detail["baseline_metrics"] = _metrics_detail(base, baseline=True)
-            detail[BASELINE_RECIPE_FINGERPRINT_DETAIL] = base.recipe_fingerprint or None
-            detail[BASELINE_RECIPE_SNAPSHOT_DETAIL] = base.recipe_snapshot or None
-            detail[BASELINE_RUN_EVIDENCE_DETAIL] = base.run_evidence or None
-        if baseline_ref:
-            detail[BASELINE_REF_DETAIL] = getattr(self, "_baseline_full_sha", None) or baseline_ref
-        implementation = implementation or self._implementation_report(
-            cfg, cur, base, baseline_ref
-        )
-        self.set_criterion(
-            f"fpga_impl_ok_{cfg}",
-            implementation.passed,
-            detail=implementation.envelope(detail),
-            source_target=cfg,
-        )
 
 
 if __name__ == "__main__":

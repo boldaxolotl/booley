@@ -10,15 +10,15 @@ from pathlib import Path
 
 import pytest
 from tests.diagnostic_helpers import _isolate_runtime_files
-from tests.harness import test_session_runtime as resolution_fixtures
+from tests.docker_cli_guard import route_bounded_captures_through_subprocess_run
+from tests.sandbox_venue_fake import place
 
 from booley.audit.diagnostic_results import Severity
 from booley.config.eda import EdaConfig
 from booley.eda.provisioning.policies import vivado
-from booley.runtime import inspection, runtime_context
-
-project_sandbox_resolution = resolution_fixtures.project_sandbox_resolution
-workspace = resolution_fixtures.workspace
+from booley.runtime import sandbox_apply
+from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.session import inspection
 
 
 def _runtime_files(monkeypatch, state):
@@ -77,7 +77,7 @@ def mounted_runtime(tmp_path, monkeypatch):
         "returncode": 0,
     }
     calls = []
-    monkeypatch.setattr(runtime_context, "inside_session_runtime", lambda: True)
+    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.delenv("XILINXD_LICENSE_FILE", raising=False)
     _isolate_runtime_files(monkeypatch)
     _runtime_files(monkeypatch, state)
@@ -92,6 +92,7 @@ def mounted_runtime(tmp_path, monkeypatch):
         return subprocess.CompletedProcess(argv, state["returncode"], state["version"], "")
 
     monkeypatch.setattr(subprocess, "run", run)
+    route_bounded_captures_through_subprocess_run(monkeypatch)
     request = inspection.RuntimeInspectionRequest(
         tmp_path, "image", None, eda={"vivado": EdaConfig("vivado", "host")}, fpga_enabled=True
     )
@@ -132,6 +133,28 @@ def test_mounted_runtime_rejects_invalid_evidence(mounted_runtime, field, value,
         assert calls[0][1]["timeout"] == 90
 
 
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("wrapper", PermissionError("denied")),
+        ("wrapper", b"changed wrapper"),
+        ("compatible", False),
+        ("mountinfo", ""),
+    ],
+)
+def test_mounted_runtime_failures_in_a_hand_written_sandbox_name_no_host_step(
+    mounted_runtime, hand_written_sandbox, field, value
+):
+    request, state, _ = mounted_runtime
+    state[field] = value
+    (failure,) = [
+        f
+        for f in inspection.inspect_runtime(request).issuance.findings
+        if f.severity is Severity.FAIL
+    ]
+    assert failure.fix == sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
+
+
 def test_mounted_runtime_rejects_external_license_pointer_before_execution(
     mounted_runtime, monkeypatch
 ):
@@ -145,20 +168,24 @@ def test_mounted_runtime_rejects_external_license_pointer_before_execution(
     assert not calls
 
 
-@pytest.mark.parametrize("failure", ["exposed-authority", "exposed-eda-config"])
+@pytest.mark.parametrize("failure", ["exposed-authority", "exposed-eda-config", "hand-written"])
 def test_runtime_rejects_broken_isolation_before_vivado_probe(
-    mounted_runtime, monkeypatch, failure
+    mounted_runtime, monkeypatch, failure, request
 ):
-    request, _, calls = mounted_runtime
+    if failure == "hand-written":
+        request.getfixturevalue("hand_written_sandbox")
+    inspected, _, calls = mounted_runtime
     exposed = Path(
         "/var/run/docker.sock"
-        if failure == "exposed-authority"
+        if failure != "exposed-eda-config"
         else "/home/agent/.config/booley/eda"
     )
     original = Path.exists
     monkeypatch.setattr(Path, "exists", lambda p: True if p == exposed else original(p))
-    failures = _fail_findings(inspection.inspect_runtime(request).issuance)
+    failures = _fail_findings(inspection.inspect_runtime(inspected).issuance)
     assert len(failures) == 1 and "forbidden host-authority surface" in failures[0].message
+    if failure == "hand-written":
+        assert failures[0].fix == sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
     assert not calls
 
 
@@ -183,6 +210,7 @@ def test_agent_inaccessible_authority_paths_do_not_break_runtime_inspection(
     monkeypatch.setattr(Path, "lstat", lstat)
     report = inspection.inspect_runtime(request).issuance
     assert all(f.severity is Severity.PASS for f in report.findings)
+    assert any(f"mounted Vivado {vivado.SUPPORTED_VERSION}" in f.message for f in report.findings)
     assert len(calls) == 1
 
 
@@ -315,85 +343,21 @@ def test_ssh_mount_point_is_host_authority(mounted_runtime, monkeypatch, tmp_pat
     assert not calls
 
 
-def test_retained_resources_separate_current_project_from_other_project_keepers(
-    tmp_path, monkeypatch
-):
-    from booley.runtime import interactive_docker, session_issuance
-
-    mine = session_issuance.keeper_image(tmp_path)
-    other = session_issuance.keeper_image(tmp_path / "old-project")
-    monkeypatch.setattr(interactive_docker, "state_volumes", lambda: [])
-    monkeypatch.setattr(interactive_docker, "issued_image_tags", lambda: [mine, other])
-    report = inspection.inspect_retained_resources(tmp_path, "docker")
-    assert any(
-        f.severity is Severity.PASS and "retained for this Project" in f.message
-        for f in report.findings
-    )
-    notes = [f for f in report.findings if f.severity is Severity.NOTE]
-    assert len(notes) == 1 and "1 issued image keeper(s)" in notes[0].message
-    assert len(report.details) == 1 and report.details[0].message.strip() == other
-    assert report.details[0].after_finding == len(report.findings)
-
-
-def test_keeper_listing_failure_is_a_doctor_finding(tmp_path, monkeypatch):
-    """A Docker failure while listing keepers is a FAIL, never "no retained keepers"."""
-    from booley.runtime import interactive_docker
-
-    monkeypatch.setattr(
-        interactive_docker,
-        "_run_docker",
-        lambda args, **_kwargs: subprocess.CompletedProcess(
-            args, 1, "", "Cannot connect to the Docker daemon"
-        ),
-    )
-
-    report = inspection.inspect_retained_resources(tmp_path, "docker")
-
-    failures = _fail_findings(report)
-    assert len(failures) == 1
-    assert "could not list issued Sandbox Image keepers" in failures[0].message
-    assert "Cannot connect to the Docker daemon" in failures[0].message
-    assert "booley doctor" in failures[0].fix
-    assert not any("no retained Sandbox Image keepers" in f.message for f in report.findings)
-
-
-def test_host_inspection_reports_unknown_project_inventory(
-    workspace, project_sandbox_resolution, monkeypatch
-):
-    fixture = project_sandbox_resolution
-    fixture.state["Config"]["Labels"].pop("booley.project-id")
-    monkeypatch.setattr(
-        inspection,
-        "_list_issued_containers",
-        lambda *_: subprocess.CompletedProcess([], 0, "", ""),
-    )
-    report = inspection.Findings()
-    inspection._inspect_live_runtime(
-        inspection.RuntimeInspectionRequest(workspace, fixture.spec["image"], "docker"),
-        fixture.spec,
-        fixture.issuance,
-        report,
-    )
-    assert any("identity disagrees" in item.message for item in report.report().findings)
-
-
 def _fail_findings(report):
     """Return every FAIL finding (identity and host-authority) from one runtime inspection."""
     return [f for f in report.findings if f.severity is Severity.FAIL]
 
 
 def _hide_image_alias(monkeypatch):
-    """Make the image's ``/booley-project`` alias dangle, as in a Codespace."""
+    """Make the image's ``/booley`` alias dangle, as in a Codespace."""
     original = Path.is_dir
-    monkeypatch.setattr(
-        Path, "is_dir", lambda p: False if p == Path("/booley-project") else original(p)
-    )
+    monkeypatch.setattr(Path, "is_dir", lambda p: False if p == Path("/booley") else original(p))
 
 
 def _booley_dir_spelling(project_root: Path, spelling: str) -> str:
     """Build one ``BOOLEY_DIR`` value for the named layout under ``project_root``."""
     if spelling == "fixed-alias":
-        return "/booley-project"
+        return "/booley"
     entry = project_root / ".booley"
     if spelling == "project-directory":
         entry.mkdir()
@@ -436,7 +400,7 @@ def test_runtime_accepts_booley_dir_under_symlinked_project_root(
     assert any("Booley Directory identity verified" in f.message for f in report.findings)
 
 
-@pytest.mark.parametrize("spelling", ["fixed-alias", "project-directory", "project-symlink"])
+@pytest.mark.parametrize("spelling", ["fixed-alias", "project-directory"])
 def test_runtime_accepts_supported_booley_dir_spellings(
     mounted_runtime, monkeypatch, tmp_path, spelling
 ):
@@ -463,6 +427,7 @@ def test_runtime_accepts_supported_booley_dir_spellings(
         "fixed-alias",
         "outside-project-root",
         "other-directory-dot-booley",
+        "project-symlink",
         "project-dangling-symlink",
         "project-relative",
     ],

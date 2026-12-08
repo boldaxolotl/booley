@@ -5,13 +5,13 @@ from pathlib import Path
 import pytest
 
 from booley.core.models import AgentCallParams
-from booley.runtime.agent_execution import configure_agent_call, resolve_agent_artifacts
+from booley.runtime.agents import configure_agent_call, resolve_agent_artifacts
 from booley.runtime.session_paths import session_jobs_dir
 
 
 @pytest.mark.parametrize("explicit_runtime", [False, True])
 def test_session_paths_follow_environment_precedence(tmp_path, monkeypatch, explicit_runtime):
-    logs = tmp_path / ".interactive_logs/session"
+    logs = tmp_path / "job_logs/session"
     monkeypatch.setenv("BOOLEY_LOGS_DIR", str(logs))
     monkeypatch.delenv("BOOLEY_RUNTIME_DIR", raising=False)
     runtime = logs / ".runtime"
@@ -62,8 +62,5 @@ def test_prompt_suffix_compatibility(tmp_path: Path, name: str):
 def isolated_owner(tmp_path, monkeypatch):
     import os
 
-    from booley.runtime.booley_dir import reset_cache
-
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
-    reset_cache()

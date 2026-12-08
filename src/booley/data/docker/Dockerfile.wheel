@@ -1,12 +1,12 @@
 # Generic checkout-specific wheel overlay.  BuildKit maps the symbolic parent
 # to a verified standard, RISC-V, or Project substrate.
 # The native B-Wave binary is compiled on a bookworm builder on purpose: its
-# glibc (2.36) is older than the final image's Ubuntu 24.04 (2.39), so the
+# glibc (2.36) is older than the final image's Ubuntu 26.04 (2.43), so the
 # binary's symbol requirements resolve there.  Identical to the legacy
 # Dockerfile stage so BuildKit shares the cache between the two recipes.
-FROM rust:1.99.0-slim-bookworm@sha256:452176c0cefca88c0b3184ce85a4eb03e3d4fa05d2afb5366abcba853221019e AS bwave-builder
+FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS bwave-builder
 COPY crates/bwave/ /build/bwave/
-RUN CARGO_TARGET_DIR=/build/target cargo build --release --locked \
+RUN CARGO_NET_RETRY=20 CARGO_TARGET_DIR=/build/target cargo build --release --locked \
         --manifest-path /build/bwave/Cargo.toml
 
 FROM booley-substrate
@@ -28,18 +28,6 @@ RUN --mount=type=bind,source=dist,target=/tmp/booley-dist,readonly \
     && rm -f /tmp/booley-installed-files.txt \
     && test "$(python3 -m pip list --format=json | python3 -c 'import json,sys; print(sum(p["name"].lower().replace("_", "-") == "booley-rtl" for p in json.load(sys.stdin)))')" -eq 1
 
-# Dev Containers installs this image-local VSIX before activating extensions.
-# The sources ship in the wheel; building it needs no npm or Marketplace access.
-RUN python3 -I -m booley.runtime.dashboard_extension
-
-# VaporView compatibility edits (#2701). Patch the substrate's pinned VSIX
-# before any container installs it, so the first window never runs VaporView's
-# desktop theme lookup (upstream Lramseyer/vaporview#207). Patching after
-# install would race the extension's activation. The command fails the build
-# for any VSIX but the verified one, is a no-op on an already-patched VSIX, and
-# updates VaporView's GPL-3.0 notices (in the VSIX and beside its license).
-RUN python3 -I -m booley.runtime.vaporview_vsix
-
 # Install the native binary and create its package-data hard link in this ONE
 # RUN.  An exported layer diff cannot record a hard link whose other name lives
 # in a lower layer, so splitting them (issue #828) stores the bytes twice or
@@ -55,18 +43,15 @@ ENV BOOLEY_BWAVE_BIN=/usr/local/libexec/booley/bwave
 ARG BOOLEY_VERSION=unknown
 ARG BOOLEY_SOURCE_REVISION=unknown
 ARG BOOLEY_SOURCE_UPDATED_AT=unknown
-ARG BOOLEY_IMAGE_BUILT_AT=unknown
 ARG BOOLEY_PAYLOAD_FINGERPRINT=unknown
 ARG BOOLEY_WHEEL_SHA256=unknown
 ENV BOOLEY_VERSION=${BOOLEY_VERSION} \
     BOOLEY_SOURCE_REVISION=${BOOLEY_SOURCE_REVISION} \
     BOOLEY_SOURCE_UPDATED_AT=${BOOLEY_SOURCE_UPDATED_AT} \
-    BOOLEY_IMAGE_BUILT_AT=${BOOLEY_IMAGE_BUILT_AT} \
     BOOLEY_PAYLOAD_FINGERPRINT=${BOOLEY_PAYLOAD_FINGERPRINT} \
     BOOLEY_WHEEL_SHA256=${BOOLEY_WHEEL_SHA256}
 LABEL org.opencontainers.image.version=${BOOLEY_VERSION} \
       org.opencontainers.image.revision=${BOOLEY_SOURCE_REVISION} \
-      org.opencontainers.image.created=${BOOLEY_IMAGE_BUILT_AT} \
       org.opencontainers.image.source=https://github.com/boldaxolotl/booley
 
 RUN test -x "$(command -v claude)" \
@@ -74,12 +59,12 @@ RUN test -x "$(command -v claude)" \
     && /usr/local/libexec/booley/bwave --version
 
 USER root
-RUN if test -e /booley-project || test -L /booley-project; then \
-        test -L /booley-project && test "$(readlink /booley-project)" = /work/.booley; \
-    else ln -s /work/.booley /booley-project; fi \
-    && chown -h root:root /booley-project \
+RUN if test -e /booley || test -L /booley; then \
+        test -L /booley && test "$(readlink /booley)" = /work/.booley; \
+    else ln -s /work/.booley /booley; fi \
+    && chown -h root:root /booley \
     && test "$(stat -c %u /)" = 0 \
-    && test "$(readlink /booley-project)" = /work/.booley \
+    && test "$(readlink /booley)" = /work/.booley \
     && DOCS_DIR="$(python3 -I -c 'from booley.runtime.paths import user_docs_dir; print(user_docs_dir())')" \
     && ln -sfn "$DOCS_DIR" /booley-docs \
     && chown -h root:root /booley-docs \

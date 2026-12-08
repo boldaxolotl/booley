@@ -8,11 +8,12 @@ import stat
 import subprocess
 from pathlib import Path
 
+from booley.core.sandbox_layout import BOOLEY_DIR_TARGET
 from booley.runtime.incontainer_git_identity import (
     GitIdentity,
     GitIdentityError,
-    _worktree_config_path,
     load_git_identity,
+    worktree_config_path,
 )
 
 
@@ -63,7 +64,7 @@ def _remove_pair(checkout: Path, staged: Path) -> None:
 
 def cleanup_git_identity(checkout: Path, identity: GitIdentity) -> None:
     """Atomically remove one complete recognized pair, preserving other Git settings."""
-    target = _worktree_config_path(checkout)
+    target = worktree_config_path(checkout)
     lock = target.with_name(target.name + ".lock")
     if not target.exists() and not target.is_symlink():
         return
@@ -97,7 +98,7 @@ def cleanup_git_identity(checkout: Path, identity: GitIdentity) -> None:
 
 def main() -> None:
     """Clean the designated Interactive Project Root, never a Ticket apply path."""
-    booley_dir = Path(os.environ.get("BOOLEY_DIR", "/booley-project"))
+    booley_dir = Path(os.environ.get("BOOLEY_DIR", BOOLEY_DIR_TARGET))
     checkout = Path(os.environ.get("BOOLEY_GIT_CHECKOUT", Path.cwd()))
     cleanup_git_identity(checkout, load_git_identity(booley_dir))
 

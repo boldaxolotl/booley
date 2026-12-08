@@ -7,8 +7,15 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
+from tests.fake_docker_executable import (
+    FakeDocker,
+    install_fake_docker,
+    registry_image,
+    registry_replies,
+)
 
 _ROOT = Path(__file__).parents[2]
 sys.path.insert(0, str(_ROOT / ".github/scripts"))
@@ -28,8 +35,8 @@ from riscv_tooling import (
     verify_promotion,
 )
 
-from booley.runtime.docker_base_contract import RemoteImage
-from booley.runtime.image_provenance import resolve_recipe_fingerprint
+from booley.runtime.images.docker_base_contract import RemoteImage
+from booley.runtime.images.image_provenance import resolve_recipe_fingerprint
 
 _DIGEST = "sha256:" + "a" * 64
 _TOOLING = f"""FROM docker.io/library/ubuntu:26.04@{_DIGEST} AS riscv-tooling
@@ -210,58 +217,59 @@ def test_cli_reports_unkeyable_stage(tmp_path: Path, capsys: pytest.CaptureFixtu
 
 
 _REFERENCE = "ghcr.io/acme/base:riscv-tooling-" + "0" * 64
-_VERIFIED = RemoteImage("ghcr.io/acme/base@sha256:" + "d" * 64, "sha256:" + "e" * 64)
+_DEFAULT_REPOSITORY = "ghcr.io/boldaxolotl/booley-sandbox-base"
+_SERVED = "sha256:" + "a" * 64, "sha256:" + "b" * 64
+_VERIFIED = RemoteImage("ghcr.io/acme/base@" + _SERVED[0], _SERVED[1])
+_PUBLISHED = RemoteImage(f"{_DEFAULT_REPOSITORY}@{_SERVED[0]}", _SERVED[1])
 
 
-def _resolver(outcome: object):
-    """Fake the registry resolver: return ``outcome`` or raise it.
-
-    ``outcome`` may also map references to per-reference outcomes.
-    """
-    calls: list[tuple[str, dict[str, str]]] = []
-
-    def resolve(reference: str, labels: dict[str, str]) -> RemoteImage:
-        calls.append((reference, dict(labels)))
-        result = outcome.get(reference) if isinstance(outcome, dict) else outcome
-        if isinstance(result, BaseException):
-            raise result
-        assert isinstance(result, RemoteImage)
-        return result
-
-    return resolve, calls
+def _missing(reference: str) -> str:
+    return f"ERROR: {reference}: not found"
 
 
-def _registry_failure(stderr: str) -> subprocess.CalledProcessError:
-    return subprocess.CalledProcessError(1, ["docker", "buildx"], output="", stderr=stderr)
+def _registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcomes: dict[str, dict[str, Any] | str]
+) -> FakeDocker:
+    """A registry of *outcomes*: per reference, its image's arguments or the lookup's stderr."""
+    replies: dict[str, tuple[int, str]] = {}
+    for reference, outcome in outcomes.items():
+        if isinstance(outcome, str):
+            replies[f"imagetools inspect {reference}"] = (1, outcome)
+        else:
+            replies |= registry_replies(registry_image(reference, **outcome))
+    return install_fake_docker(tmp_path / "bin", monkeypatch, replies)
 
 
-def _missing(reference: str) -> subprocess.CalledProcessError:
-    return _registry_failure(f"ERROR: {reference}: not found\n")
+def _labelled(key: str, **labels: str) -> dict[str, Any]:
+    return {"labels": riscv_tooling.expected_labels(key) | labels}
 
 
-def test_published_image_requires_role_and_key_labels(monkeypatch: pytest.MonkeyPatch) -> None:
-    resolve, calls = _resolver(_VERIFIED)
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
+@pytest.mark.parametrize(
+    ("wrong", "message"),
+    [
+        ({}, None),
+        ({"riscv-tooling.key": "x"}, "key label"),
+        ({"artifact.role": "x"}, "role label"),
+    ],
+    ids=["match", "wrong-key", "wrong-role"],
+)
+def test_published_image_verifies_role_and_key_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrong: dict[str, str], message: str | None
+) -> None:
+    changed = {f"io.booley.{name}": value for name, value in wrong.items()}
+    _registry(tmp_path, monkeypatch, {_REFERENCE: _labelled("k", **changed)})
 
-    assert published_image(_REFERENCE, "k") == _VERIFIED
-    assert calls == [
-        (
-            _REFERENCE,
-            {"io.booley.artifact.role": "riscv-tooling", "io.booley.riscv-tooling.key": "k"},
-        )
-    ]
-
-
-def test_only_the_exact_missing_tag_report_is_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    resolve, _calls = _resolver(_missing(_REFERENCE))
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
-
-    assert published_image(_REFERENCE, "k") is None
+    if message is None:
+        assert published_image(_REFERENCE, "k") == _VERIFIED
+    else:
+        with pytest.raises(ValueError, match=message):
+            published_image(_REFERENCE, "k")
 
 
 @pytest.mark.parametrize(
     "stderr",
     [
+        _missing(_REFERENCE),
         "ERROR: 503 Service Unavailable",
         "ERROR: failed to authorize: token endpoint not found",
         "ERROR: failed to solve: docker-container driver not found",
@@ -269,39 +277,48 @@ def test_only_the_exact_missing_tag_report_is_absent(monkeypatch: pytest.MonkeyP
         "ERROR: MANIFEST_UNKNOWN: manifest unknown",
         f"WARNING: retrying\nERROR: {_REFERENCE}: not found",
     ],
-    ids=["unavailable", "auth", "driver", "other-reference", "unqualified", "extra-lines"],
+    ids=[
+        "missing",
+        "unavailable",
+        "auth",
+        "driver",
+        "other-reference",
+        "unqualified",
+        "extra-lines",
+    ],
 )
-def test_other_registry_failures_are_not_absence(
-    monkeypatch: pytest.MonkeyPatch, stderr: str
+def test_only_the_exact_missing_tag_report_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stderr: str
 ) -> None:
     """A misread failure would let the publisher overwrite a tag it could not see."""
-    resolve, _calls = _resolver(_registry_failure(stderr))
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
+    _registry(tmp_path, monkeypatch, {_REFERENCE: stderr})
 
-    with pytest.raises(ToolingRegistryError, match="cannot inspect"):
-        published_image(_REFERENCE, "k")
+    if stderr == _missing(_REFERENCE):
+        assert published_image(_REFERENCE, "k") is None
+    else:
+        with pytest.raises(ToolingRegistryError, match="cannot inspect"):
+            published_image(_REFERENCE, "k")
 
 
-def test_wrong_labels_are_an_integrity_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    resolve, _calls = _resolver(ValueError("io.booley.riscv-tooling.key label mismatch"))
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
-
-    with pytest.raises(ValueError, match="key label mismatch"):
-        published_image(_REFERENCE, "k")
+def _outcome(outcome: str, reference: str, key: str) -> dict[str, Any] | str:
+    """The registry's answer for one named *outcome*; any other text is a lookup's stderr."""
+    answers = {"present": _labelled(key), "missing": _missing(reference)}
+    answers["mislabelled"] = _labelled(key, **{"io.booley.artifact.role": "other"})
+    return answers.get(outcome, outcome)
 
 
 @pytest.mark.parametrize(
     ("outcome", "expected", "status"),
     [
         (
-            _VERIFIED,
-            f"state=present\ndigest_reference={_VERIFIED.digest_reference}\n"
-            f"platform_manifest={_VERIFIED.platform_manifest}\n",
+            "present",
+            f"state=present\ndigest_reference={_PUBLISHED.digest_reference}\n"
+            f"platform_manifest={_PUBLISHED.platform_manifest}\n",
             0,
         ),
         ("missing", "state=absent\n", 0),
-        (ValueError("io.booley.artifact.role label mismatch"), None, 1),
-        (_registry_failure("connection reset"), None, 1),
+        ("mislabelled", None, 1),
+        ("connection reset", None, 1),
     ],
     ids=["present", "absent", "mismatch", "unreachable"],
 )
@@ -309,21 +326,19 @@ def test_cli_reports_publication_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    outcome: object,
+    outcome: str,
     expected: str | None,
     status: int,
 ) -> None:
     path = _dockerfile(tmp_path, _TOOLING + _FINAL)
     key = tooling_key(path)
-    default = f"ghcr.io/boldaxolotl/booley-sandbox-base:riscv-tooling-{key}"
-    resolve, calls = _resolver(_missing(default) if outcome == "missing" else outcome)
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
+    default = f"{_DEFAULT_REPOSITORY}:riscv-tooling-{key}"
+    _registry(tmp_path, monkeypatch, {default: _outcome(outcome, default, key)})
     output = tmp_path / "github-output"
 
     result = main(["published", "--dockerfile", str(path), "--github-output", str(output)])
 
     assert result == status
-    assert calls[0][0] == default
     if expected is None:
         assert not output.exists()
         assert "riscv_tooling:" in capsys.readouterr().err
@@ -334,52 +349,45 @@ def test_cli_reports_publication_state(
 def test_cli_inspects_an_explicit_candidate_reference(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    resolve, calls = _resolver(_VERIFIED)
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
     path = _dockerfile(tmp_path, _TOOLING + _FINAL)
+    _registry(tmp_path, monkeypatch, {_REFERENCE: _labelled(tooling_key(path))})
 
     assert main(["published", "--dockerfile", str(path), "--reference", _REFERENCE]) == 0
-    assert calls[0] == (_REFERENCE, riscv_tooling.expected_labels(tooling_key(path)))
 
 
 _KEY = "0" * 64
 _CANDIDATE = "ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "c" * 64
 _FINAL_TAG = f"ghcr.io/boldaxolotl/booley-sandbox-base:riscv-tooling-{_KEY}"
+_CANDIDATE_IMAGE = _labelled(_KEY) | {"index": "c" * 64}
 
 
 def test_promotion_accepts_a_reindexed_tag_serving_the_verified_manifest(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The annotation changes the index digest but not the image manifest."""
-    promoted = RemoteImage(
-        "ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "a" * 64,
-        _VERIFIED.platform_manifest,
-    )
-    resolve, calls = _resolver({_FINAL_TAG: promoted, _CANDIDATE: _VERIFIED})
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
+    _registry(tmp_path, monkeypatch, {_FINAL_TAG: _labelled(_KEY), _CANDIDATE: _CANDIDATE_IMAGE})
 
-    assert verify_promotion(_CANDIDATE, _KEY) == promoted
-    assert [reference for reference, _labels in calls] == [_FINAL_TAG, _CANDIDATE]
+    assert verify_promotion(_CANDIDATE, _KEY) == _PUBLISHED
 
 
 @pytest.mark.parametrize(
     ("final", "error", "message"),
     [
-        (
-            RemoteImage(_VERIFIED.digest_reference, "sha256:" + "9" * 64),
-            ValueError,
-            "but the verified candidate is",
-        ),
+        (_labelled(_KEY) | {"image": "9" * 64}, ValueError, "but the verified candidate is"),
         (_missing(_FINAL_TAG), ToolingRegistryError, "missing after promotion"),
-        (ValueError("label mismatch"), ValueError, "label mismatch"),
+        # Another image: equal manifest digests would serve one config.
+        (_labelled("other") | {"image": "9" * 64}, ValueError, "label mismatch"),
     ],
     ids=["different-image", "missing", "wrong-labels"],
 )
 def test_promotion_rejects_a_tag_not_serving_the_verified_image(
-    monkeypatch: pytest.MonkeyPatch, final: object, error: type[Exception], message: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    final: dict[str, Any] | str,
+    error: type[Exception],
+    message: str,
 ) -> None:
-    resolve, _calls = _resolver({_FINAL_TAG: final, _CANDIDATE: _VERIFIED})
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
+    _registry(tmp_path, monkeypatch, {_FINAL_TAG: final, _CANDIDATE: _CANDIDATE_IMAGE})
 
     with pytest.raises(error, match=message):
         verify_promotion(_CANDIDATE, _KEY)
@@ -389,9 +397,10 @@ def test_cli_promoted_reports_the_final_image(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     path = _dockerfile(tmp_path, _TOOLING + _FINAL)
-    final = f"ghcr.io/boldaxolotl/booley-sandbox-base:riscv-tooling-{tooling_key(path)}"
-    resolve, _calls = _resolver({final: _VERIFIED, _CANDIDATE: _VERIFIED})
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
+    key = tooling_key(path)
+    final = f"{_DEFAULT_REPOSITORY}:riscv-tooling-{key}"
+    served = {final: _labelled(key), _CANDIDATE: _labelled(key) | {"index": "c" * 64}}
+    _registry(tmp_path, monkeypatch, served)
 
     assert main(["promoted", "--dockerfile", str(path), "--candidate", _CANDIDATE]) == 0
     assert capsys.readouterr().out.startswith(f"reference={final}\nstate=present\n")
@@ -434,8 +443,7 @@ def test_rendered_checks_keep_errexit_inside_each_probe(
     toml_command = command.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
     contract = tmp_path / "contract.toml"
     contract.write_text(
-        f'[riscv]\n[[riscv.probe]]\nname = "probe"\ncommand = "{toml_command}"\n',
-        encoding="utf-8",
+        f'[riscv]\n[[riscv.probe]]\nname = "probe"\ncommand = "{toml_command}"\n', encoding="utf-8"
     )
 
     result = subprocess.run(
@@ -450,74 +458,63 @@ def test_shipped_contract_renders_tooling_checks() -> None:
 
     assert "tooling check failed: RISC-V tooling shared libraries resolve" in script
     assert "find /opt/riscv -type f" in script
-    assert "test -e /opt/riscv/lib/libriscv.so" in script
+    assert "test -e /opt/riscv/bin/spike" in script
+    assert "test -e /opt/riscv/bin/spike-dasm" in script
+    assert "tooling check failed: Spike payload pruned and binaries verified" in script
+    assert "test -e /opt/riscv/lib/libriscv.so" not in script
 
 
 def _resolve_cli(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: object, *extra: str
-) -> tuple[int, str, Path, list[tuple[str, dict[str, str]]]]:
-    """Run ``resolve`` against a fake registry; return status, outputs, record, calls."""
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, *extra: str
+) -> tuple[int, str, Path, FakeDocker]:
+    """Run ``resolve`` against a fake registry; return status, outputs, record, docker."""
     path = _dockerfile(tmp_path, _TOOLING + _FINAL)
-    final = f"ghcr.io/boldaxolotl/booley-sandbox-base:riscv-tooling-{tooling_key(path)}"
-    resolve, calls = _resolver(_missing(final) if outcome == "missing" else outcome)
-    monkeypatch.setattr(riscv_tooling, "resolve_labeled_image_remote", resolve)
+    key = tooling_key(path)
+    final = f"{_DEFAULT_REPOSITORY}:riscv-tooling-{key}"
+    docker = _registry(tmp_path, monkeypatch, {final: _outcome(outcome, final, key)})
     output = tmp_path / "github-output"
     record = tmp_path / "evidence" / "tooling-source.json"
-    status = main(
-        [
-            "resolve",
-            "--dockerfile",
-            str(path),
-            "--record",
-            str(record),
-            "--github-output",
-            str(output),
-            *extra,
-        ]
-    )
+    arguments = ["resolve", "--dockerfile", str(path), "--record", str(record)]
+    status = main([*arguments, "--github-output", str(output), *extra])
     outputs = output.read_text(encoding="utf-8") if output.exists() else ""
-    return status, outputs, record, calls
+    return status, outputs, record, docker
 
 
 def test_resolve_uses_the_label_verified_digest_on_a_hit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    status, outputs, record, calls = _resolve_cli(tmp_path, monkeypatch, _VERIFIED)
+    status, outputs, record, _docker = _resolve_cli(tmp_path, monkeypatch, "present")
     key = tooling_key(tmp_path / "Dockerfile.riscv")
 
     assert status == 0
-    assert calls == [(riscv_tooling.final_image(key), riscv_tooling.expected_labels(key))]
     assert "source=registry\nreason=published\n" in outputs
     # Only the immutable digest reaches BuildKit, never the mutable tag.
-    assert f"context=docker-image://{_VERIFIED.digest_reference}\n" in outputs
+    assert f"context=docker-image://{_PUBLISHED.digest_reference}\n" in outputs
     assert json.loads(record.read_text(encoding="utf-8")) == {
         "schema_version": 1,
         "key": key,
         "reference": riscv_tooling.final_image(key),
         "source": "registry",
         "reason": "published",
-        "digest_reference": _VERIFIED.digest_reference,
-        "platform_manifest": _VERIFIED.platform_manifest,
+        "digest_reference": _PUBLISHED.digest_reference,
+        "platform_manifest": _PUBLISHED.platform_manifest,
     }
 
 
 @pytest.mark.parametrize(
     ("outcome", "reason"),
-    [
-        ("missing", "absent"),
-        (_registry_failure("ERROR: 503 Service Unavailable"), "registry-error"),
-    ],
+    [("missing", "absent"), ("ERROR: 503 Service Unavailable", "registry-error")],
     ids=["absent", "unreachable"],
 )
 def test_resolve_builds_locally_when_the_registry_cannot_supply_the_key(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    outcome: object,
+    outcome: str,
     reason: str,
 ) -> None:
     """Availability over speed: a registry problem never fails the pull request."""
-    status, outputs, record, _calls = _resolve_cli(tmp_path, monkeypatch, outcome)
+    status, outputs, record, _docker = _resolve_cli(tmp_path, monkeypatch, outcome)
 
     assert status == 0
     assert f"source=local\nreason={reason}\n" in outputs
@@ -534,9 +531,7 @@ def test_resolve_fails_on_a_tag_with_the_wrong_labels(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A retagged image is an integrity failure, not a cache miss."""
-    status, outputs, record, _calls = _resolve_cli(
-        tmp_path, monkeypatch, ValueError("io.booley.riscv-tooling.key label mismatch")
-    )
+    status, outputs, record, _docker = _resolve_cli(tmp_path, monkeypatch, "mislabelled")
 
     assert status == 1
     assert outputs == ""
@@ -548,12 +543,12 @@ def test_resolve_fails_on_a_tag_with_the_wrong_labels(
 def test_resolve_force_local_skips_the_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    status, outputs, record, calls = _resolve_cli(
-        tmp_path, monkeypatch, _VERIFIED, "--force-local", reason
+    status, outputs, record, docker = _resolve_cli(
+        tmp_path, monkeypatch, "present", "--force-local", reason
     )
 
     assert status == 0
-    assert calls == []
+    assert docker.calls == []
     assert f"source=local\nreason={reason}\n" in outputs
     assert json.loads(record.read_text(encoding="utf-8"))["key"] == tooling_key(
         tmp_path / "Dockerfile.riscv"
@@ -568,7 +563,7 @@ def test_resolve_rejects_unknown_force_local_reasons(tmp_path: Path) -> None:
 def test_fallback_records_the_rejected_registry_image(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _status, _outputs, record, _calls = _resolve_cli(tmp_path, monkeypatch, _VERIFIED)
+    _status, _outputs, record, _docker = _resolve_cli(tmp_path, monkeypatch, "present")
 
     assert main(["fallback", "--record", str(record), "--detail", "ldd: not found"]) == 0
 
@@ -576,7 +571,7 @@ def test_fallback_records_the_rejected_registry_image(
     assert stored["source"] == "local-compat-fallback"
     assert stored["reason"] == "compat-check-failed"
     assert stored["detail"] == "ldd: not found"
-    assert stored["rejected_digest_reference"] == _VERIFIED.digest_reference
+    assert stored["rejected_digest_reference"] == _PUBLISHED.digest_reference
     assert "digest_reference" not in stored
     assert "platform_manifest" not in stored
 

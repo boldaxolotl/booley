@@ -1,31 +1,42 @@
 """Readiness preserves useful findings when Project files cannot be inspected or repaired."""
 
-import subprocess
 from pathlib import Path
 
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.fusesoc import core_projection
 from booley.harness.setup import readiness
-from tests.harness.test_doctor import _write_project
+from tests.harness.doctor_run_support import write_project
 
 
-@pytest.mark.parametrize("filename", ["booley.toml", "configs.toml"])
-def test_project_load_reports_malformed_toml_and_retains_resolved_directory(tmp_path, filename):
-    booley_dir = _write_project(tmp_path)
-    (booley_dir / filename).write_text("[broken")
+@pytest.mark.parametrize(
+    ("filename", "text", "message"),
+    [
+        ("booley.toml", "[broken", "booley.toml does not parse"),
+        ("booley.toml", None, "unsupported EDA"),
+    ],
+    ids=["malformed-booley-toml", "unsupported-eda"],
+)
+def test_project_load_fails_on_bad_configuration_and_keeps_the_directory(
+    tmp_path, filename, text, message
+):
+    booley_dir = write_project(tmp_path)
+    config = booley_dir / filename
+    config.write_text(text or config.read_text() + "\n[eda.unknown]\n")
+    (booley_dir / "configs.toml").write_text("[broken", encoding="utf-8")
     result = readiness.load_project(tmp_path)
     assert result.project is None
     assert result.booley_dir == booley_dir
     assert any(
-        f.severity is Severity.FAIL and f"{filename} does not parse" in f.message
-        for f in result.report.findings
+        f.severity is Severity.FAIL and message in f.message for f in result.report.findings
     )
+    assert [f.check_id for f in result.report.findings if "configs.toml" in f.message] == [
+        "config.configs-toml-ignored"
+    ]
 
 
 def test_project_load_reports_unreadable_configuration(tmp_path, monkeypatch):
-    booley_dir = _write_project(tmp_path)
+    booley_dir = write_project(tmp_path)
     original = Path.open
 
     def open_file(path, *args, **kwargs):
@@ -42,63 +53,16 @@ def test_project_load_reports_unreadable_configuration(tmp_path, monkeypatch):
     )
 
 
-def test_project_load_rejects_invalid_eda_before_constructing_continuation(tmp_path):
-    booley_dir = _write_project(tmp_path)
-    with (booley_dir / "booley.toml").open("a") as stream:
-        stream.write("\n[eda.unknown]\n")
-    result = readiness.load_project(tmp_path)
-    assert result.project is None
-    assert any(
-        f.severity is Severity.FAIL and "unsupported EDA" in f.message
-        for f in result.report.findings
-    )
-
-
-def test_project_load_keeps_legacy_target_fallback_when_no_core_is_available(tmp_path):
-    _write_project(tmp_path)
+def test_project_load_has_no_first_target_when_no_core_is_available(tmp_path):
+    write_project(tmp_path)
     (tmp_path / "unit.core").unlink()
     result = readiness.load_project(tmp_path)
     assert result.project is not None
-    assert result.project.first_target == "fast"
-
-
-def test_guidance_reconciliation_is_idempotent_and_inspect_reports_current(tmp_path):
-    booley_dir = _write_project(tmp_path)
-    (booley_dir / "AGENTS.md").write_text("# Guidance\n")
-    project = readiness.load_project(tmp_path).project
-    assert project is not None
-    first = readiness.check_guidance(project, mode=readiness.ReadinessMode.RECONCILE)
-    paths = [tmp_path / name for name in ("AGENTS.md", "CLAUDE.md")]
-    before = [(p.lstat().st_ino, p.lstat().st_mtime_ns, p.read_bytes()) for p in paths]
-    second = readiness.check_guidance(project, mode=readiness.ReadinessMode.RECONCILE)
-    assert first == second
-    assert before == [(p.lstat().st_ino, p.lstat().st_mtime_ns, p.read_bytes()) for p in paths]
-    inspected = readiness.check_guidance(project, mode=readiness.ReadinessMode.INSPECT)
-    assert all(f.severity is Severity.PASS for f in inspected.findings)
-    assert "root links current" in inspected.findings[0].message
-
-
-def test_guidance_repair_preserves_conflicting_tracked_file(tmp_path):
-    booley_dir = _write_project(tmp_path)
-    (booley_dir / "AGENTS.md").write_text("canonical guidance\n")
-    root_file = tmp_path / "AGENTS.md"
-    root_file.write_text("tracked author guidance\n")
-    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "add", "-f", "AGENTS.md"], check=True, capture_output=True
-    )
-    project = readiness.load_project(tmp_path).project
-    assert project is not None
-    report = readiness.check_guidance(project, mode=readiness.ReadinessMode.RECONCILE)
-    assert any(
-        f.check_id == "guidance.links-unhealthy" and "could not create" in f.message
-        for f in report.findings
-    )
-    assert root_file.read_text() == "tracked author guidance\n"
+    assert result.project.first_target == ""
 
 
 def test_guidance_read_error_retains_scope_warning_identity(tmp_path, monkeypatch):
-    booley_dir = _write_project(tmp_path)
+    booley_dir = write_project(tmp_path)
     canon = booley_dir / "AGENTS.md"
     canon.write_text("booley_status\n")
     project = readiness.load_project(tmp_path).project
@@ -111,39 +75,10 @@ def test_guidance_read_error_retains_scope_warning_identity(tmp_path, monkeypatc
         return original(path, *args, **kwargs)
 
     monkeypatch.setattr(Path, "read_text", read_text)
-    report = readiness.check_guidance(project, mode=readiness.ReadinessMode.INSPECT)
+    report = readiness.check_guidance(project)
     scope = next(f for f in report.findings if f.check_id == "guidance.session-runtime-scope")
     assert scope.severity is Severity.WARN and scope.subject == str(canon)
     assert "could not read" in scope.message
-
-
-def test_stealth_inspection_reports_stale_projection_then_reconcile_repairs_it(tmp_path):
-    booley_dir = _write_project(tmp_path)
-    with (booley_dir / "booley.toml").open("a") as stream:
-        stream.write("\n[stealth]\nenabled = true\n")
-    cores = booley_dir / "cores"
-    cores.mkdir()
-    (cores / "hidden.core").write_text("CAPI=2:\nname: ::hidden:0\n")
-    subprocess.run(["git", "init", str(tmp_path)], check=True, capture_output=True)
-    project = readiness.load_project(tmp_path).project
-    assert project is not None
-    first = readiness.check_stealth_cores(project, mode=readiness.ReadinessMode.INSPECT)
-    failures = [f.message for f in first.findings if f.severity is Severity.FAIL]
-    assert any("projections are not current" in message for message in failures)
-    assert any("not excluded from host git status" in message for message in failures)
-    projected = tmp_path / ".booley-projected-hidden.core"
-    assert not projected.exists()
-    repaired = readiness.check_stealth_cores(project, mode=readiness.ReadinessMode.RECONCILE)
-    remaining = [f.message for f in repaired.findings if f.severity is Severity.FAIL]
-    assert len(remaining) == 1 and "not excluded from host git status" in remaining[0]
-    # Init owns the Git exclusion; Doctor repairs projections and reports this gap.
-    (tmp_path / ".git/info/exclude").write_text(f"/{core_projection.PROJECTED_CORE_GLOB}\n")
-    before = projected.read_bytes(), projected.stat().st_mtime_ns
-    inspected = readiness.check_stealth_cores(project, mode=readiness.ReadinessMode.INSPECT)
-    assert all(f.severity is Severity.PASS for f in inspected.findings)
-    repeated = readiness.check_stealth_cores(project, mode=readiness.ReadinessMode.RECONCILE)
-    assert repeated == inspected
-    assert (projected.read_bytes(), projected.stat().st_mtime_ns) == before
 
 
 @pytest.mark.parametrize(
@@ -154,7 +89,7 @@ def test_stealth_inspection_reports_stale_projection_then_reconcile_repairs_it(t
     ],
 )
 def test_legacy_notifications_do_not_block_project_readiness(tmp_path, settings):
-    booley_dir = _write_project(tmp_path)
+    booley_dir = write_project(tmp_path)
     config = booley_dir / "booley.toml"
     baseline = readiness.load_project(tmp_path)
     config.write_text(config.read_text() + "\n" + settings)

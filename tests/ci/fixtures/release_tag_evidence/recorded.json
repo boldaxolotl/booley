@@ -1,0 +1,27 @@
+{
+  "https://api.github.com/repos/boldaxolotl/booley": {"body": {"full_name": "boldaxolotl/booley", "permissions": {"push": true}}},
+  "https://api.github.com/repos/boldaxolotl/booley/pulls/77": {"body": {"number": 77, "merged": true, "merge_commit_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "commits": 2, "user": {"login": "booley-release[bot]", "type": "Bot"}, "head": {"ref": "release/1.2.10", "sha": "dddddddddddddddddddddddddddddddddddddddd", "repo": {"full_name": "boldaxolotl/Booley"}}}},
+  "https://api.github.com/repos/boldaxolotl/booley/pulls/77/reviews?per_page=100&page=1": {"body": [
+    {"id": 1, "user": {"login": "boldaxolotl"}, "author_association": "OWNER", "state": "APPROVED", "commit_id": "cccccccccccccccccccccccccccccccccccccccc"},
+    {"id": 2, "user": {"login": "reviewer"}, "author_association": "NONE", "state": "COMMENTED", "commit_id": "dddddddddddddddddddddddddddddddddddddddd"}
+  ]},
+  "https://api.github.com/repos/boldaxolotl/booley/pulls/77/commits?per_page=100&page=1": {"body": [
+    {"sha": "cccccccccccccccccccccccccccccccccccccccc", "author": {"login": "booley-release[bot]"}, "commit": {"message": "chore: release 1.2.10"}},
+    {"sha": "dddddddddddddddddddddddddddddddddddddddd", "author": {"login": "mergify[bot]"}, "commit": {"message": "Merge branch 'main' into release/1.2.10"}}
+  ]},
+  "https://api.github.com/repos/boldaxolotl/booley/commits/cccccccccccccccccccccccccccccccccccccccc/statuses?per_page=100&page=1": {"body": [
+    {"id": 3, "context": "confidential-content", "state": "failure", "creator": {"login": "github-actions[bot]"}},
+    {"id": 2, "context": "booley-release/candidate", "state": "success", "creator": {"login": "booley-release[bot]"}},
+    {"id": 1, "context": "booley-release/candidate", "state": "failure", "creator": {"login": "booley-release[bot]"}}
+  ]},
+  "https://api.github.com/repos/boldaxolotl/booley/compare/cccccccccccccccccccccccccccccccccccccccc...main?per_page=1": {"body": {"status": "ahead", "ahead_by": 2}},
+  "https://api.github.com/repos/boldaxolotl/booley/git/matching-refs/tags/v1.2.10": {"body": []},
+  "https://api.github.com/repos/boldaxolotl/booley/releases?per_page=100&page=1": {"body": [
+    {"tag_name": "v1.2.9", "draft": false}
+  ]},
+  "https://pypi.org/simple/booley-rtl/": {"body": {"versions": ["1.2.9"]}},
+  "https://ghcr.io/token?scope=repository:boldaxolotl/booley-sandbox:pull&service=ghcr.io": {"body": {"token": "registry-token"}},
+  "https://ghcr.io/v2/boldaxolotl/booley-sandbox/manifests/1.2.10": {"status": 404, "body": {"errors": [{"code": "MANIFEST_UNKNOWN", "message": "manifest unknown"}]}},
+  "https://ghcr.io/token?scope=repository:boldaxolotl/booley-sandbox-riscv:pull&service=ghcr.io": {"body": {"token": "registry-token"}},
+  "https://ghcr.io/v2/boldaxolotl/booley-sandbox-riscv/manifests/1.2.10": {"status": 404, "body": {"errors": [{"code": "MANIFEST_UNKNOWN", "message": "manifest unknown"}]}}
+}

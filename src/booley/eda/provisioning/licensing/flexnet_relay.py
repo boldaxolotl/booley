@@ -114,8 +114,8 @@ class FlexNetRelay:
 
     def __init__(self, config: RelayConfig) -> None:
         self.config = config
-        self._route_servers: list[asyncio.AbstractServer] = []
-        self._health_server: asyncio.AbstractServer | None = None
+        self._route_servers: list[asyncio.Server] = []
+        self._health_server: asyncio.Server | None = None
         self._active_connections = 0
         self._connection_serial = 0
 
@@ -145,11 +145,7 @@ class FlexNetRelay:
                 self._route_servers.append(server)
                 logging.info("relay listening listener_port=%d", self.bound_ports[-1])
             self._health_server = await asyncio.start_server(
-                self._handle_health,
-                HEALTH_HOST,
-                self.config.health_port,
-                limit=1024,
-                backlog=4,
+                self._handle_health, HEALTH_HOST, self.config.health_port, limit=1024, backlog=4
             )
             logging.info("relay ready routes=%d", len(self._route_servers))
         except BaseException:
@@ -259,9 +255,7 @@ class FlexNetRelay:
 
 
 async def _pump(
-    reader: asyncio.StreamReader,
-    writer: asyncio.StreamWriter,
-    activity: asyncio.Queue[None],
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, activity: asyncio.Queue[None]
 ) -> int:
     transferred = 0
     while True:
@@ -305,7 +299,8 @@ async def _relay_bidirectional(
                 raise RelayIdleTimeoutError
             if activity_waiter not in done:
                 activity_waiter.cancel()
-            for task in done - {activity_waiter}:
+            finished = [pending for pending in tasks if pending in done]
+            for task in finished:
                 counts[tasks.pop(task)] = task.result()
         return counts[0], counts[1]
     finally:
@@ -384,6 +379,9 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(FlexNetRelay(config).serve_forever())
     except KeyboardInterrupt:
         return 0
+    except OSError as exc:
+        logging.error("relay could not listen: %s; check the FlexNet lmgrd and vendor ports", exc)
+        return 2
     return 0
 
 

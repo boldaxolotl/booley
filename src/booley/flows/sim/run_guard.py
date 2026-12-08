@@ -44,6 +44,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.flows.sim.backends.shared import RunTermination
+from booley.runtime.process_group import owned_tree_running
 
 logger = logging.getLogger(__name__)
 
@@ -284,9 +285,7 @@ def _normalized_input_path(path: str, run_dir: Path) -> str | None:
 
 
 def classify_readmemh_termination(
-    missing: MissingMemoryInput,
-    run_dir: Path,
-    runtime_inputs: tuple[str, ...] | list[str],
+    missing: MissingMemoryInput, run_dir: Path, runtime_inputs: tuple[str, ...] | list[str]
 ) -> RunTermination:
     """Classify a fatal initializer against Target-declared destinations."""
     normalized = _normalized_input_path(missing.filename, run_dir)
@@ -307,17 +306,11 @@ def classify_readmemh_termination(
             "declare the file in the Target fileset (file_type: user/copyto)"
         )
         failure_kind = "missing_input"
-    return RunTermination(
-        "fatal_init",
-        detail,
-        failure_kind,
-        missing_input_path=missing.filename,
-    )
+    return RunTermination("fatal_init", detail, failure_kind, missing_input_path=missing.filename)
 
 
 _UNSTAGED_INPUT_RE = re.compile(
-    r"^ERROR: (declared runtime input '.+' was not staged before \$readmem[hb].*)$",
-    re.MULTILINE,
+    r"^ERROR: (declared runtime input '.+' was not staged before \$readmem[hb].*)$", re.MULTILINE
 )
 
 
@@ -532,11 +525,11 @@ class DiskBudgetGuard:
         # the moment stop() is called, so a finished run tears the thread down
         # promptly instead of sleeping out the last interval.
         while not self._stop.wait(self.interval):
-            if self.proc.poll() is not None:
-                return  # run already exited — nothing to guard
+            if not owned_tree_running(self.proc):
+                return  # the whole tree exited — nothing to guard
             used = dir_size_bytes(self.rundir)
             with self._state_lock:
-                if self._stop.is_set() or self._finalized or self.proc.poll() is not None:
+                if self._stop.is_set() or self._finalized or not owned_tree_running(self.proc):
                     return
                 self._measure(used)
                 if not self.tripped:
@@ -638,10 +631,13 @@ def format_sim_time_stall(grace_s: float) -> str:
         f"{SIM_TIME_STALL_MARKER} past 0.00 ns in {grace_s:.0f}s of wall clock. "
         "cocotb is loaded and logging, but no timed callback ever fired — the "
         "usual cause is a cocotb/simulator run-loop version mismatch (a pinned "
-        "cocotb 1.5.x VPI under Verilator 5.x, say). Check the cocotb <-> "
-        "simulator pairing (`cocotb-config --version` vs the simulator's), then "
-        "re-pin one of them. Tune or disable this watchdog with "
-        "[flows.sim].sim_time_grace_s (0 = off)."
+        "cocotb 1.5.x VPI under Verilator 5.x, say). Compare "
+        "`cocotb-config --version` with the simulator's version. Fix it by "
+        "porting the testbench to the image's cocotb 2.x (`cocotb.fork` becomes "
+        "`cocotb.start_soon`, plus a few import moves), or by building a Project "
+        "image with a matching Verilator. If the testbench spends minutes in "
+        "Python setup before the first clock edge, raise "
+        "[flows.sim].sim_time_grace_s; 0 turns this watchdog off."
     )
 
 
@@ -668,12 +664,7 @@ class SimTimeStallGuard:
     """
 
     def __init__(
-        self,
-        proc: Any,
-        grace_s: float,
-        *,
-        interval: float = 5.0,
-        clock: Any = time.monotonic,
+        self, proc: Any, grace_s: float, *, interval: float = 5.0, clock: Any = time.monotonic
     ) -> None:
         self.proc = proc
         self.grace_s = float(grace_s)
@@ -716,10 +707,10 @@ class SimTimeStallGuard:
         from booley.runtime.platform_paths import kill_process_tree
 
         while not self._stop.wait(self.interval):
-            if self.proc.poll() is not None:
-                return  # run already exited — nothing to guard
+            if not owned_tree_running(self.proc):
+                return  # the whole tree exited — nothing to guard
             if self.stalled():
-                if self.proc.poll() is not None:
+                if not owned_tree_running(self.proc):
                     return
                 self.tripped = True
                 kill_process_tree(self.proc)

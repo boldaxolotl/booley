@@ -11,45 +11,27 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from booley.criteria.state import DevelopmentState
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import standalone as standalone_mod
 from booley.flows.sim.flow import SimulateFlow
+
+# Private seam: the scanner is the lexical rule; the sweep only reports its result.
 from booley.flows.sim.standalone import _scan_hdl_declarations
-from booley.runtime.booley_dir import reset_cache
 from booley.targets.domain import immutable_mapping
 
 
 @pytest.fixture(autouse=True)
-def _reset_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
+def _no_inherited_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    yield
-    reset_cache()
 
 
-def _make_flow(
-    tmp_path: Path,
-    *,
-    config: str = "",
-    criterion_met: bool = False,
-    standalone: bool = True,
-) -> SimulateFlow:
+def _make_flow(tmp_path: Path, *, config: str = "", standalone: bool = True) -> SimulateFlow:
     booley_dir = tmp_path / ".booley"
     booley_dir.mkdir(exist_ok=True)
     if config:
         (booley_dir / "booley.toml").write_text(config, encoding="utf-8")
-    state_file = tmp_path / "state.json"
-    state = DevelopmentState.load(state_file)
-    state.init_criteria({"elaborate_standalone": True})
-    state.criteria["elaborate_standalone"].met = criterion_met
-    state.save()
     env = os.environ.copy()
-    env.update(
-        BOOLEY_DIR=str(booley_dir),
-        BOOLEY_SLUG="standalone-test",
-        BOOLEY_STATE_FILE=str(state_file),
-    )
+    env.update(BOOLEY_DIR=str(booley_dir), BOOLEY_SLUG="standalone-test")
     flow = SimulateFlow()
     with patch.dict(os.environ, env):
         args = [
@@ -63,7 +45,6 @@ def _make_flow(
             "elab-only-standalone" if standalone else "elab-only",
         ]
         flow.parse_args(args)
-    flow.read_state()
     return flow
 
 
@@ -90,6 +71,7 @@ def _stub_sources(
     covers *rtl*. The simulator is never a ``MagicMock``: the probe selection
     reads it as a string.
     """
+    # Private seam: the sweep reads sources from the Target catalog, which needs a real FuseSoC resolve.
     per_target = targets if targets is not None else {"sim_dut": (rtl, eda_tool)}
     monkeypatch.setattr(
         SimulateFlow, "_target_handle", lambda _self, name: SimpleNamespace(identity=name)
@@ -117,9 +99,7 @@ def _stub_sources(
 def _stub_which(monkeypatch: pytest.MonkeyPatch, present: bool) -> None:
     """Make ``shutil.which("verilator")`` report Verilator present or absent."""
     monkeypatch.setattr(
-        standalone_mod.shutil,
-        "which",
-        lambda name: f"/usr/bin/{name}" if present else None,
+        standalone_mod.shutil, "which", lambda name: f"/usr/bin/{name}" if present else None
     )
 
 
@@ -129,6 +109,7 @@ def _stub_probes(
     results: dict[str | tuple[str, str], SubprocessResult] | None = None,
 ) -> list[list[str]]:
     """Capture probe argv; results key by ``(module, compiler)`` or bare module."""
+    # Private seam: the probe compile needs a real toolchain; no public input replaces it.
     captured: list[list[str]] = []
     by_key = results or {}
 
@@ -170,38 +151,31 @@ class TestDeclarationScan:
         assert has_shared is False
 
 
+def _run_sweep(flow: SimulateFlow, targets: list[str], *, primary_ok: bool = True):
+    """Run the sweep over *targets* and return its outcome.
+
+    Private seam: the public mode first builds every Target with a real simulator; the sweep is
+    the unit under test.
+    """
+    with flow.publication_resources:
+        return flow._run_standalone_check(targets, primary_ok=primary_ok)
+
+
 class TestStandaloneSweep:
-    def test_declared_criterion_does_not_implicitly_enable_sweep(self, tmp_path: Path) -> None:
-        flow = _make_flow(tmp_path, standalone=False)
-
-        assert flow.state.has_criterion("elaborate_standalone")
-        assert flow._standalone_requested() is False
-
-    def test_success_probes_each_declaring_file_and_records_pass(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+    def test_success_probes_each_declaring_file_and_passes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _write_sources(
             tmp_path,
-            {
-                "rtl/alu.sv": "module alu; endmodule\n",
-                "rtl/top.sv": "module top; endmodule\n",
-            },
+            {"rtl/alu.sv": "module alu; endmodule\n", "rtl/top.sv": "module top; endmodule\n"},
         )
         _stub_sources(monkeypatch, ["rtl/alu.sv", "rtl/top.sv"])
         flow = _make_flow(tmp_path)
-        flow._record_eda_tool("sim_dut", "icarus")
         commands = _stub_probes(monkeypatch, flow)
 
-        with flow.publication_resources:
-            outcome = flow._run_standalone_check(["sim_dut"])
+        outcome = _run_sweep(flow, ["sim_dut"])
 
         assert outcome.passed
-        assert flow.state.criteria["elaborate_standalone"].met is True
-        assert flow.state.criteria["elaborate_standalone"].detail["mode"] == (
-            "elab_only_standalone"
-        )
         assert outcome.detail["mode"] == "elab_only_standalone"
         assert outcome.detail["modules_checked"] == 2
         assert outcome.detail["frontend"] == "iverilog"
@@ -221,73 +195,52 @@ class TestStandaloneSweep:
         assert [arg for arg in by_module["top"] if arg.endswith(".sv")] == ["rtl/top.sv"]
         assert all(not arg.startswith("-P") for arg in by_module["alu"])
 
-    def test_complete_sweep_shares_one_deadline(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        from booley.flows.sim import standalone as standalone_module
-
-        flow = _make_flow(tmp_path)
-        monkeypatch.setattr(flow, "_effective_timeout_ms", lambda: 2_500)
+    def _timed_sweep(self, tmp_path, monkeypatch, modules, timeout_ms, clock):
+        """Run the sweep under *clock* (sweep start, deadline start, one tick per probe); return the
+        outcome and every probe's timeout."""
+        files = {f"rtl/{name}.sv": f"module {name}; endmodule\n" for name in modules}
+        _write_sources(tmp_path, files)
+        _stub_sources(monkeypatch, list(files))
+        flow = _make_flow(tmp_path, config=f"[flows.sim]\ntimeout_ms = {timeout_ms}\n")
+        ticks = list(clock)
         monkeypatch.setattr(
-            flow,
-            "_effective_build_timeout_ms",
-            MagicMock(side_effect=AssertionError("standalone sweep must use run timeout")),
+            standalone_mod, "monotonic", lambda: ticks.pop(0) if len(ticks) > 1 else ticks[0]
         )
-        monotonic_values = iter((0.0, 0.0, 1.2))
-        monkeypatch.setattr(standalone_module, "monotonic", lambda: next(monotonic_values))
-        observed_timeouts: list[int] = []
+        timeouts: list[int] = []
 
         def execute(_command: list[str], *, timeout: int) -> SubprocessResult:
-            observed_timeouts.append(timeout)
+            timeouts.append(timeout)
             return SubprocessResult(returncode=0)
 
+        # Private seam: the probe compile needs a real toolchain; no public input replaces it.
         monkeypatch.setattr(flow, "_execute", execute)
+        return _run_sweep(flow, ["sim_dut"]), timeouts
 
-        failures, unparsed, _logs, error = flow._run_standalone_probes(
-            (
-                standalone_mod._StandaloneProbe("one", "one.sv", "iverilog", (), False, ()),
-                standalone_mod._StandaloneProbe("two", "two.sv", "iverilog", (), False, ()),
-            ),
-            primary_ok=True,
+    def test_complete_sweep_shares_one_deadline(self, tmp_path, monkeypatch) -> None:
+        outcome, timeouts = self._timed_sweep(
+            tmp_path, monkeypatch, ["one", "two"], 2_500, (0.0, 0.0, 0.0, 1.2)
         )
 
-        assert not failures and not unparsed and not error
-        assert observed_timeouts == [3, 2]
+        assert outcome.passed
+        assert timeouts == [3, 2]
 
     def test_complete_sweep_stops_when_shared_deadline_expires(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path, monkeypatch
     ) -> None:
-        flow = _make_flow(tmp_path)
-        monkeypatch.setattr(flow, "_effective_timeout_ms", lambda: 1_000)
-        monotonic_values = iter((0.0, 1.0))
-        monkeypatch.setattr(
-            standalone_mod,
-            "monotonic",
-            lambda: next(monotonic_values),
-        )
-        probe = MagicMock(side_effect=AssertionError("expired sweep must not start a probe"))
-        monkeypatch.setattr(flow, "_run_standalone_probe", probe)
-
-        failures, unparsed, logs, error = flow._run_standalone_probes(
-            (standalone_mod._StandaloneProbe("late", "late.sv", "iverilog", (), False, ()),),
-            primary_ok=True,
+        outcome, timeouts = self._timed_sweep(
+            tmp_path, monkeypatch, ["late"], 1_000, (0.0, 0.0, 1.0)
         )
 
-        assert not failures and not unparsed and not logs
-        assert error == "iverilog standalone sweep timed out after 1s"
-        probe.assert_not_called()
+        assert not outcome.passed
+        assert timeouts == []
+        assert "iverilog standalone sweep timed out after 1s" in "\n".join(outcome.lines)
 
     def test_prepare_reuses_frozen_standalone_recipe(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Private seam: the frozen recipe is read back only by a resumed run, which needs a prior record.
         flow = _make_flow(tmp_path)
-        recipe = standalone_mod._StandalonePlanRecipe(
+        recipe = standalone_mod.StandalonePlanRecipe(
             probes=(
                 standalone_mod._StandaloneProbe(
                     "top", "rtl/top.sv", "iverilog", (), False, ("rtl/pkg.sv",)
@@ -306,46 +259,37 @@ class TestStandaloneSweep:
         assert recipe.frontend_label == "iverilog"
 
     def test_plan_reports_source_scope_resolution_failure(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Private seam: no public path fails the RTL scope resolution of a Target the endpoint already resolved.
         flow = _make_flow(tmp_path)
         monkeypatch.setattr(
-            flow,
-            "_standalone_rtl_scope",
-            MagicMock(side_effect=OSError("catalog unavailable")),
+            flow, "_standalone_rtl_scope", MagicMock(side_effect=OSError("catalog unavailable"))
         )
 
         with pytest.raises(ValueError, match="could not resolve RTL source scope"):
             flow._plan_standalone_check(["sim_dut"])
 
     def test_design_failure_names_module_and_records_fail(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _write_sources(tmp_path, {"rtl/top.sv": "module top; endmodule\n"})
         _stub_sources(monkeypatch, ["rtl/top.sv"])
-        flow = _make_flow(tmp_path, criterion_met=True)
-        flow._record_eda_tool("sim_dut", "icarus")
+        flow = _make_flow(tmp_path)
         _stub_probes(
             monkeypatch,
             flow,
             {
                 "top": SubprocessResult(
-                    returncode=2,
-                    stderr="rtl/top.sv:2: error: Unknown module type: missing_sub\n",
+                    returncode=2, stderr="rtl/top.sv:2: error: Unknown module type: missing_sub\n"
                 )
             },
         )
 
-        with flow.publication_resources:
-            outcome = flow._run_standalone_check(["sim_dut"])
+        outcome = _run_sweep(flow, ["sim_dut"])
 
         assert not outcome.passed
         assert not outcome.eda_tool_failed
-        assert flow.state.criteria["elaborate_standalone"].met is False
         assert outcome.detail["failures"][0]["module"] == "top"
         assert "top (rtl/top.sv) via iverilog" in "\n".join(outcome.lines)
         assert outcome.detail["failures"][0]["frontend"] == "iverilog"
@@ -354,9 +298,7 @@ class TestStandaloneSweep:
         assert "$ iverilog" in log.read_text(encoding="utf-8")
 
     def test_shared_files_precede_declaring_file_and_tb_is_excluded(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _write_sources(
             tmp_path,
@@ -368,16 +310,12 @@ class TestStandaloneSweep:
             },
         )
         _stub_sources(
-            monkeypatch,
-            ["rtl/alu_pkg.sv", "rtl/bus_if.sv", "rtl/alu.sv"],
-            tb=["tb/tb_alu.sv"],
+            monkeypatch, ["rtl/alu_pkg.sv", "rtl/bus_if.sv", "rtl/alu.sv"], tb=["tb/tb_alu.sv"]
         )
         flow = _make_flow(tmp_path)
-        flow._record_eda_tool("sim_dut", "icarus")
         commands = _stub_probes(monkeypatch, flow)
 
-        with flow.publication_resources:
-            outcome = flow._run_standalone_check(["sim_dut"])
+        outcome = _run_sweep(flow, ["sim_dut"])
 
         assert outcome.passed
         assert len(commands) == 1
@@ -397,7 +335,7 @@ class TestStandaloneSweep:
             ),
         ],
     )
-    def test_infrastructure_error_preserves_prior_criterion(
+    def test_infrastructure_error_is_no_verdict(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
@@ -408,46 +346,36 @@ class TestStandaloneSweep:
         if sources:
             _write_sources(tmp_path, {sources[0]: "module alu; endmodule\n"})
         _stub_sources(monkeypatch, sources)
-        flow = _make_flow(tmp_path, criterion_met=True)
-        flow._record_eda_tool("sim_dut", "icarus")
+        flow = _make_flow(tmp_path)
         _stub_probes(monkeypatch, flow, {"alu": probe} if probe else None)
 
-        with flow.publication_resources:
-            outcome = flow._run_standalone_check(["sim_dut"])
+        outcome = _run_sweep(flow, ["sim_dut"])
 
         assert outcome.eda_tool_failed
         assert message in "\n".join(outcome.lines)
-        assert flow.state.criteria["elaborate_standalone"].met is True
 
-    def test_parse_gap_is_no_verdict_and_preserves_prior_criterion(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+    def test_parse_gap_is_no_verdict(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
         _stub_sources(monkeypatch, ["rtl/alu.sv"], eda_tool="xcelium")
         _stub_which(monkeypatch, True)
-        flow = _make_flow(tmp_path, criterion_met=True)
-        flow._record_eda_tool("sim_dut", "xcelium")
+        flow = _make_flow(tmp_path)
         _stub_probes(
             monkeypatch,
             flow,
             {"alu": SubprocessResult(returncode=1, stderr="rtl/alu.sv:1: syntax error\n")},
         )
 
-        with flow.publication_resources:
-            outcome = flow._run_standalone_check(["sim_dut"])
+        outcome = _run_sweep(flow, ["sim_dut"])
 
         assert outcome.eda_tool_failed
         assert outcome.detail["unparsed"][0]["module"] == "alu"
         assert outcome.detail["unparsed"][0]["fallback"] is True
         assert "not a design defect" in "\n".join(outcome.lines)
-        assert flow.state.criteria["elaborate_standalone"].met is True
 
     def test_real_failure_and_parse_gap_are_both_retained(
-        self,
-        tmp_path: Path,
-        monkeypatch: pytest.MonkeyPatch,
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         _write_sources(
             tmp_path,
@@ -458,16 +386,12 @@ class TestStandaloneSweep:
         )
         _stub_sources(monkeypatch, ["rtl/gapped.sv", "rtl/broken.sv"], eda_tool="xcelium")
         _stub_which(monkeypatch, True)
-        flow = _make_flow(tmp_path, criterion_met=True)
-        flow._record_eda_tool("sim_dut", "xcelium")
+        flow = _make_flow(tmp_path)
         _stub_probes(
             monkeypatch,
             flow,
             {
-                "gapped": SubprocessResult(
-                    returncode=1,
-                    stderr="rtl/gapped.sv:1: syntax error\n",
-                ),
+                "gapped": SubprocessResult(returncode=1, stderr="rtl/gapped.sv:1: syntax error\n"),
                 "broken": SubprocessResult(
                     returncode=1,
                     stderr="rtl/broken.sv:1: error: Unknown module type: missing_sub\n",
@@ -475,59 +399,11 @@ class TestStandaloneSweep:
             },
         )
 
-        with flow.publication_resources:
-            outcome = flow._run_standalone_check(["sim_dut"])
+        outcome = _run_sweep(flow, ["sim_dut"])
 
         assert [item["module"] for item in outcome.detail["failures"]] == ["broken"]
         assert [item["module"] for item in outcome.detail["unparsed"]] == ["gapped"]
-        assert flow.state.criteria["elaborate_standalone"].met is False
         assert "ungraded" in "\n".join(outcome.lines)
-
-
-class TestStandaloneFrontend:
-    def test_probe_command_shapes(self, tmp_path: Path) -> None:
-        flow = _make_flow(tmp_path)
-
-        verilator = flow._standalone_compile_command(
-            "alu",
-            "rtl/alu.sv",
-            ["rtl/pkg.sv"],
-            "verilator",
-            (),
-        )
-        iverilog = flow._standalone_compile_command(
-            "alu",
-            "rtl/alu.sv",
-            ["rtl/pkg.sv"],
-            "iverilog",
-            ("-g2005",),
-        )
-
-        assert verilator == [
-            "verilator",
-            "--lint-only",
-            "-Wno-fatal",
-            "--top-module",
-            "alu",
-            "rtl/pkg.sv",
-            "rtl/alu.sv",
-        ]
-        assert iverilog == [
-            "iverilog",
-            "-g2005",
-            "-o",
-            os.devnull,
-            "-s",
-            "alu",
-            "rtl/pkg.sv",
-            "rtl/alu.sv",
-        ]
-
-
-def _run_sweep(flow: SimulateFlow, targets: list[str], *, primary_ok: bool = True):
-    """Run the sweep over *targets* and return its outcome."""
-    with flow.publication_resources:
-        return flow._run_standalone_check(targets, primary_ok=primary_ok)
 
 
 _SYNTAX = SubprocessResult(returncode=1, stderr="rtl/alu.sv:1: syntax error\n")
@@ -573,9 +449,7 @@ class TestProbeFrontendSelection:
             ver_rtl.insert(0, "rtl/pkg_v.sv")
         _write_sources(tmp_path, files)
         _stub_sources(
-            monkeypatch,
-            [],
-            targets={"ice": (ice_rtl, "icarus"), "ver": (ver_rtl, "verilator")},
+            monkeypatch, [], targets={"ice": (ice_rtl, "icarus"), "ver": (ver_rtl, "verilator")}
         )
         _stub_which(monkeypatch, True)
         return _make_flow(tmp_path)
@@ -583,6 +457,7 @@ class TestProbeFrontendSelection:
     def test_module_shared_by_icarus_and_verilator_targets_is_probed_by_both(
         self, tmp_path, monkeypatch
     ) -> None:
+        # Private seam: the Flow's tool identity is set by the sweep itself; no public result exposes it.
         flow = self._two_simulator_project(tmp_path, monkeypatch)
         commands = _stub_probes(monkeypatch, flow)
 
@@ -607,7 +482,6 @@ class TestProbeFrontendSelection:
 
         assert not outcome.passed
         assert not outcome.eda_tool_failed
-        assert flow.state.criteria["elaborate_standalone"].met is False
         assert [f["frontend"] for f in outcome.detail["failures"]] == [failing]
         assert f"via {failing}" in "\n".join(outcome.lines)
 
@@ -676,7 +550,7 @@ class TestProbeFrontendSelection:
         _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
         _stub_sources(monkeypatch, ["rtl/alu.sv"], eda_tool="xcelium")
         _stub_which(monkeypatch, verilator_on_path)
-        flow = _make_flow(tmp_path, criterion_met=True)
+        flow = _make_flow(tmp_path)
         commands = _stub_probes(monkeypatch, flow, {"alu": _SYNTAX})
 
         outcome = _run_sweep(flow, ["sim_dut"], primary_ok=primary_ok)
@@ -687,7 +561,6 @@ class TestProbeFrontendSelection:
         if primary_ok:
             assert outcome.eda_tool_failed
             assert outcome.detail["unparsed"][0]["fallback"] is True
-            assert flow.state.criteria["elaborate_standalone"].met is True
         else:
             # The Target build itself failed: a syntax error is a finding.
             assert not outcome.eda_tool_failed
@@ -713,6 +586,7 @@ class TestProbeFrontendSelection:
         assert outcome.detail["failures"][0]["fallback"] is False
 
     def test_dry_run_plan_shows_per_module_frontend(self, tmp_path, monkeypatch) -> None:
+        # Private seam: the per-module unit is planned inside the dry run; no public result lists it.
         flow = self._two_simulator_project(tmp_path, monkeypatch, shared_packages=True)
 
         unit, error = flow._planned_standalone_unit(["ice", "ver"])
@@ -772,6 +646,7 @@ def _stub_dialect_compilers(
     Verilog-2005 generation (Icarus: no ``-g2012``; Verilator: an explicit
     ``--default-language 1364-2005``).
     """
+    # Private seam: the probe compile needs a real toolchain; no public input replaces it.
     captured: list[list[str]] = []
 
     def execute(command: list[str], *, timeout: int) -> SubprocessResult:
@@ -831,10 +706,12 @@ class TestDialectFlagExtraction:
         ],
     )
     def test_only_dialect_flags_are_kept(self, frontend, options, expected) -> None:
+        # Private seam: the dialect rule is the unit; the sweep only reports its flags.
         assert standalone_mod._dialect_flags(frontend, options) == expected
 
     def test_modern_options_precede_legacy_options(self) -> None:
         # Real inspections hold tuples, not lists: build one the production way.
+        # Private seam: the dialect rule is the unit; the sweep only reports its flags.
         inspection = SimpleNamespace(
             eda_tool="icarus",
             flow_options=immutable_mapping({"iverilog_options": ["-g2005"]}),
@@ -846,6 +723,7 @@ class TestDialectFlagExtraction:
         )
 
     def test_undrivable_simulator_has_no_dialect(self) -> None:
+        # Private seam: the dialect rule is the unit; the sweep only reports its flags.
         inspection = SimpleNamespace(eda_tool="xcelium", flow_options={}, tool_options={})
 
         assert standalone_mod._target_dialect(inspection) is None
@@ -900,8 +778,7 @@ class TestProbeDialectFlags:
         "verilator_options",
         [
             pytest.param(
-                ["--default-language 1364-2005", "+1364-2005ext+v", "--timing"],
-                id="one_entry",
+                ["--default-language 1364-2005", "+1364-2005ext+v", "--timing"], id="one_entry"
             ),
             pytest.param(
                 ["--default-language", "1364-2005", "+1364-2005ext+v", "--timing"],
@@ -1004,14 +881,12 @@ class TestProbeDialectFlags:
         ]
 
     def test_dialect_flags_named_in_plan_and_report(self, tmp_path, monkeypatch) -> None:
+        # Private seam: the per-module unit is planned inside the dry run; no public result lists it.
         options = {"flow_options": {"iverilog_options": ["-g2012"]}}
         flow = _dialect_project(
             tmp_path,
             monkeypatch,
-            {
-                "sv": (["rtl/kw.v"], "icarus", options),
-                "ver": (["rtl/kw.v"], "verilator"),
-            },
+            {"sv": (["rtl/kw.v"], "icarus", options), "ver": (["rtl/kw.v"], "verilator")},
         )
 
         unit, error = flow._planned_standalone_unit(["sv", "ver"])
@@ -1037,19 +912,16 @@ class TestProbeDialectFlags:
         assert "# standalone probe: kw (rtl/kw.v) via verilator (default dialect)\n" in log
 
 
-@pytest.mark.parametrize(
-    ("kind", "expected_exit"),
-    [("pass", 0), ("design", 1), ("tool", 2)],
-)
+@pytest.mark.parametrize(("kind", "expected_exit"), [("pass", 0), ("design", 1), ("tool", 2)])
 def test_optional_standalone_exit_codes_for_single_simulator_project(
     tmp_path, monkeypatch, kind, expected_exit
 ) -> None:
-    """Icarus-only project with Verilator on PATH: verdict, exit code, key unchanged."""
+    """Icarus-only project with Verilator on PATH: verdict and exit code unchanged."""
+    # Private seam: the optional sweep is called by the elaboration path only after a real build.
     _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
     _stub_sources(monkeypatch, ["rtl/alu.sv"])
     _stub_which(monkeypatch, True)
-    # Start met so the tool-error case proves prior state is kept, not reset.
-    flow = _make_flow(tmp_path, criterion_met=True)
+    flow = _make_flow(tmp_path)
     results = {
         "pass": SubprocessResult(returncode=0),
         "design": _SYNTAX,
@@ -1062,10 +934,6 @@ def test_optional_standalone_exit_codes_for_single_simulator_project(
 
     assert exit_code == expected_exit
     assert outcome is not None
-    if kind == "tool":
-        assert flow.state.criteria["elaborate_standalone"].met is True
-    else:
-        assert flow.state.criteria["elaborate_standalone"].met is (kind == "pass")
 
 
 @pytest.mark.parametrize("met", [True, False])
@@ -1076,21 +944,14 @@ def test_memory_only_module_sweep_final_headline(tmp_path, monkeypatch, met):
     _write_sources(tmp_path, {"rtl/alu.sv": "module alu; endmodule\n"})
     _stub_sources(monkeypatch, ["rtl/alu.sv"])
     flow = _make_flow(tmp_path)
-    flow.args.state_file = None
     flow.args.target = ""
-    flow.read_state()
-    flow._record_eda_tool("sim_dut", "icarus")
     process = SubprocessResult(
-        returncode=0 if met else 1,
-        stderr="" if met else "error: Unknown module type: missing_sub",
+        returncode=0 if met else 1, stderr="" if met else "error: Unknown module type: missing_sub"
     )
     _stub_probes(monkeypatch, flow, {"alu": process})
-    with flow.publication_resources:
-        outcome = flow._run_standalone_check(["sim_dut"])
+    outcome = _run_sweep(flow, ["sim_dut"])
     result = EndpointOutcome(exit_code=0 if outcome.passed else 1, detail=outcome.detail)
     final_report_omits_headline(flow, result)
-    assert flow.state.criteria["elaborate_standalone"].met is met
-    assert flow.state._file_path is None
 
 
 def test_standalone_frontend_identity_is_scalar(tmp_path, monkeypatch):
@@ -1102,8 +963,7 @@ def test_standalone_frontend_identity_is_scalar(tmp_path, monkeypatch):
     _stub_sources(monkeypatch, ["rtl/top.sv"])
     flow = _make_flow(tmp_path)
     _stub_probes(monkeypatch, flow)
-    with flow.publication_resources:
-        outcome = flow._run_standalone_check(["sim_dut"])
+    outcome = _run_sweep(flow, ["sim_dut"])
     assert outcome.passed
     path = flow.write_report(EndpointOutcome())
     report = json.loads(path.read_bytes())

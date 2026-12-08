@@ -29,8 +29,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from booley.bwave.waveform_store import StreamingConversion
+from booley.core.directories import make_directories
 from booley.flows.run_log import write_run_log
-from booley.flows.sim.adapter_contract import PreparedSimulationWork, run_adapter_entry
+from booley.flows.sim.adapter_contract import (
+    VERILATOR_CAPABILITIES,
+    PreparedSimulationWork,
+    run_adapter_entry,
+)
 from booley.flows.sim.adapter_transport import (
     AdapterTraceResult,
     AdapterTransportIdentity,
@@ -39,21 +44,16 @@ from booley.flows.sim.adapter_transport import (
     publish_native_adapter_result,
     work_transport_identity,
 )
-from booley.flows.sim.backends.shared import (
-    CurrentRunTraces,
-    RunTermination,
-)
+from booley.flows.sim.backends.shared import CurrentRunTraces, RunTermination
 from booley.flows.sim.backends.supervision import SimulatorLaunch, run_supervised
-from booley.flows.sim.backends.trace_finalization import (
-    finalize_trace,
-    native_pending_publisher,
-)
+from booley.flows.sim.backends.trace_finalization import finalize_trace, native_pending_publisher
 from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.result import format_infra_error
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.sim.trace_session import TraceSession
 
 _publish_adapter_result = publish_native_adapter_result
+ADAPTER_CAPABILITIES = VERILATOR_CAPABILITIES
 
 
 def _find_binary(bin_dir: Path, top_module: str) -> Path | None:
@@ -131,9 +131,7 @@ def _render_trace_args(trace_args: list[str] | None, trace_file: Path | None) ->
 
 
 def _build_run_cmd(
-    exe: Path,
-    lib_dir: Path,
-    plusargs: list[str] | None,
+    exe: Path, lib_dir: Path, plusargs: list[str] | None
 ) -> tuple[list[str], dict[str, str]]:
     """Assemble the binary invocation and environment (mirrors the legacy cmd).
 
@@ -155,9 +153,7 @@ def _build_run_cmd(
 
 
 def _setup_bwave(
-    trace: TraceSession,
-    cmd: list[str],
-    trace_args: list[str] | None = None,
+    trace: TraceSession, cmd: list[str], trace_args: list[str] | None = None
 ) -> StreamingConversion | None:
     """Start the FIFO streamer and append the project's trace arguments."""
     conversion = trace.start_fifo()
@@ -166,10 +162,7 @@ def _setup_bwave(
 
 
 def _setup_trace(
-    trace: TraceSession,
-    cmd: list[str],
-    trace_args: list[str] | None,
-    trace_mode: TraceMode,
+    trace: TraceSession, cmd: list[str], trace_args: list[str] | None, trace_mode: TraceMode
 ) -> StreamingConversion | None:
     """Configure the selected trace adapter and append its run arguments."""
     if trace_mode is TraceMode.NATIVE_FST:
@@ -204,6 +197,7 @@ class _RunPaths:
     bin_dir: Path
     run_cwd: Path
     work_dir: Path
+    stream_declared_traces: bool = True
 
 
 @dataclass(frozen=True)
@@ -218,9 +212,7 @@ class _TraceRuntime:
 
 
 def _resolve_run_paths(
-    bin_dir: Path,
-    run_cwd: Path | None,
-    work_dir: Path | None,
+    bin_dir: Path, run_cwd: Path | None, work_dir: Path | None, stream_declared_traces: bool = True
 ) -> _RunPaths:
     """Resolve runner paths before the simulator changes its cwd."""
     resolved_bin = Path(bin_dir).resolve()
@@ -228,6 +220,7 @@ def _resolve_run_paths(
         bin_dir=resolved_bin,
         run_cwd=Path(run_cwd).resolve() if run_cwd is not None else resolved_bin,
         work_dir=Path(work_dir).resolve() if work_dir is not None else resolved_bin,
+        stream_declared_traces=stream_declared_traces,
     )
 
 
@@ -248,7 +241,7 @@ def _prepare_trace_runtime(
             session,
             patterns=tuple(trace_files or ()),
             roots=(paths.run_cwd, paths.work_dir, paths.bin_dir),
-            stream_from=paths.run_cwd,
+            stream_from=paths.run_cwd if paths.stream_declared_traces else None,
         )
         if session is not None
         else None
@@ -275,8 +268,9 @@ def _execute_supervised(
     runtime_inputs: tuple[str, ...],
 ) -> tuple[deque[str], subprocess.Popen, RunTermination]:
     """Execute one supervised simulator process and clean up its trace FIFO."""
+    finished = False
     try:
-        return run_supervised(
+        result = run_supervised(
             SimulatorLaunch(
                 label="Verilator",
                 command=cmd,
@@ -291,11 +285,16 @@ def _execute_supervised(
                 streams=trace.current.streams if trace.current is not None else None,
             )
         )
+        finished = True
+        return result
     finally:
         if trace.current is not None:
             trace.current.close_streams()
         if trace.session is not None and trace.mode is TraceMode.VCD_FIFO:
             trace.session.cleanup_fifo(trace.conversion)
+            if not finished:
+                # finalize_trace never runs, so nothing else releases the held output.
+                trace.session.report_failed_conversions(declared_trace_used=False)
 
 
 def _finalize_verilated_run(
@@ -378,10 +377,11 @@ def run_verilated_binary(
     runtime_inputs: tuple[str, ...] = (),
     transport: AdapterTransportIdentity | None = None,
     trace_convert_timeout: int = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S,
+    stream_declared_traces: bool = True,
 ) -> NativeRun:
     """Run one edalize-built ``V<top>`` under the resolved trace recipe."""
-    paths = _resolve_run_paths(bin_dir, run_cwd, work_dir)
-    paths.work_dir.mkdir(parents=True, exist_ok=True)
+    paths = _resolve_run_paths(bin_dir, run_cwd, work_dir, stream_declared_traces)
+    make_directories(paths.work_dir)
     exe = _find_binary(paths.bin_dir, top_module)
     if exe is None:
         return _missing_binary_result(paths, top_module, transport, pass_sentinels, fail_sentinels)
@@ -431,14 +431,7 @@ def _execute_verilated_and_publish(
         cmd, paths, env, timeout, trace, max_rundir_bytes, runtime_inputs
     )
     output, trace_result = _finalize_verilated_run(
-        lines,
-        proc,
-        paths,
-        trace,
-        pass_sentinels,
-        fail_sentinels,
-        termination,
-        transport,
+        lines, proc, paths, trace, pass_sentinels, fail_sentinels, termination, transport
     )
     return _publish_adapter_result(
         transport,
@@ -476,6 +469,7 @@ def _run_work(work: PreparedSimulationWork) -> int:
         runtime_inputs=work.runtime_inputs,
         transport=work_transport_identity(work),
         trace_convert_timeout=work.trace_convert_timeout_s,
+        stream_declared_traces=work.stream_declared_traces,
     )
     return run.exit_code
 

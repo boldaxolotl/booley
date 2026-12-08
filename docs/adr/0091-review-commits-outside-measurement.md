@@ -2,11 +2,12 @@
 
 Status: accepted (2026-11-10; renumbered from 0087 on 2026-11-11, because
 [ADR 0087](0087-admit-jobs-against-a-measured-memory-budget.md) already had the
-number; amended 2026-11-11: reviews are declared in `reviews.toml`, see
-Amendments)
+number; amended 2026-11-11: reviews are declared in `reviews.toml`; amended
+2026-11-14: firmware has no special handling, see Amendments)
 
 Supersedes ADR 0074's Goal-owned review contract once Goal Mode is removed
-(0.5.0). ADR 0074's `--verify` and `--waive` mechanics stay. Decided in the
+(0.5.0). ADR 0074's verification and waiver rules carry over to
+`booley review --verify`. Decided in the
 triage of [#3064](https://github.com/boldaxolotl/booley/issues/3064), which
 builds on Metric-Driven Development
 ([#3045](https://github.com/boldaxolotl/booley/issues/3045),
@@ -34,7 +35,7 @@ Reviews are declared per Target, in a file of their own beside
   critical finding) and `exclude` globs. `[[<target>.review.paths]]` entries
   add focuses for matching files. `[defaults.review]` fills in Targets that
   have their own review table and never creates one. A focus that does not
-  fit the role, a glob that matches firmware or nothing, and a `spec` focus
+  fit the role, a glob that matches nothing, and a `spec` focus
   without a `spec` are load errors.
 - **`booley review [<sha>]`.** It reviews a commit in the same clean exported
   checkout and against the same Base as `booley measure`. Only Targets
@@ -48,17 +49,20 @@ Reviews are declared per Target, in a file of their own beside
   `booley review --verify`, which re-checks only those findings and adds none.
   What remains open is reported for the human.
 - **Reviewed Commit.** The commit on which verify leaves nothing open at or
-  above `resolve`. It is a record of what happened on that sha, not a
+  above `resolve`. A discovery run that leaves nothing open also makes its
+  commit Reviewed. It is a record of what happened on that sha, not a
   reproducible property, and never gates CI. It is independent of Measured
   Commit; the user may ask for either or both.
 - **Review Run.** One stored `booley review` run, kept under
   `<booley_dir>/reviews/<sha>/`. A verify run links to the discovery run it
   checked. Its report lists waivers first and every fix made for a finding.
-- **Firmware** is read-only context for every Reviewer until a firmware
-  Reviewer exists. No Reviewer reports findings in it.
+- **Readable context.** Every project file outside a Reviewer's opposite
+  category, except HDL files no fileset declares, is readable context, firmware
+  included. Findings in files outside the review never count.
 - **Hand-run reviews stay** for mid-work checks. `booley specialist reviewer`
   takes the spec as `--spec <path>` or `--spec-text "<text>"` and exits nonzero
-  only with `--fail-on`. It never makes a commit Reviewed.
+  only with `--fail-on`. It keeps no review history, so it has no `--verify`.
+  It never makes a commit Reviewed.
 
 ## Considered Options
 
@@ -92,3 +96,12 @@ Decided while finishing the design of
   it is listed there and never blocks. Classifying a change to the review
   rules (tightened or loosened) belongs to the Review Report, not to
   `booley measure`.
+
+## Amendments (2026-11-14)
+
+Decided in [#4052](https://github.com/boldaxolotl/booley/issues/4052).
+
+- **Firmware has no special handling.** The **Firmware** bullet is replaced by
+  **Readable context**: category membership comes only from the `.core`
+  filesets, and every file outside a Reviewer's opposite category, except HDL
+  files no fileset declares, is readable context.

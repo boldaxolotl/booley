@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
 import textwrap
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
 from booley.fusesoc import fusesoc_registry
 from booley.harness import booley as tlr
 from booley.presentation import colors
+from booley.runtime.runtime_context import RuntimeLocation
+from tests.fusesoc_test_support import INHERITED_CORE_TEXT
+from tests.sandbox_venue_fake import place
 
 _CORE = textwrap.dedent(
     """\
@@ -56,12 +62,6 @@ def project(tmp_path: Path) -> Path:
     return tmp_path
 
 
-@pytest.fixture(autouse=True)
-def _colors_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Pin plain output so FORCE_COLOR on a developer machine cannot break substrings."""
-    monkeypatch.setattr(colors, "COLORS_ENABLED", False)
-
-
 _EXTRA_CORE = textwrap.dedent(
     """\
     CAPI=2:
@@ -77,6 +77,30 @@ _EXTRA_CORE = textwrap.dedent(
     """
 )
 
+_SYNTH_CORE = textwrap.dedent(
+    """\
+    CAPI=2:
+    name: acme:ip:modes:1.0
+
+    targets:
+      synth_physical:
+        flow: generic
+        flow_options: {tool: yosys, arch: xilinx, synth_mode: physical, frontend: slang}
+      synth_logical:
+        flow: generic
+        flow_options: {tool: yosys, arch: xilinx, synth_mode: logical, frontend: slang}
+      synth_bad:
+        flow: generic
+        flow_options: {tool: yosys, arch: xilinx, synth_mode: fast}
+      sim_sv2v:
+        flow: sim
+        flow_options: {tool: icarus, frontends: [sv2v]}
+    """
+)
+
+_SUPPORTED = r"verilator, verible, or veriblelint.*explicit"
+_LISTING = "booley targets --for lint"
+_NO_DEFAULT = "default_tool does not supply it"
 _FOOTER = (
     "✓ = selected by flow_options.booley.doctor · "
     "`booley targets <name>` resolves parameters/files/SDC/XDC"
@@ -89,20 +113,20 @@ def _cells(line: str) -> list[str]:
 
 
 def _run(project: Path, *argv: str) -> int:
-    parser = tlr._build_parser()
-    args = parser.parse_args(["targets", *argv])
-    return tlr._cmd_targets(args, project)
+    """``booley -C <project> targets <argv>`` through ``main()``; output goes to stdout.
+
+    ``BOOLEY_EGRESS=unproxied`` stops the CLI writing the Sandbox proxy into ``os.environ``;
+    ``patch.dict`` restores the environment afterwards.
+    """
+    argv = ["booley", "-C", str(project), "targets", *argv]
+    with (
+        mock.patch.object(sys, "argv", argv),
+        mock.patch.dict(os.environ, BOOLEY_EGRESS="unproxied"),
+    ):
+        return tlr.main()
 
 
 class TestTargetsListing:
-    def test_lists_grouped_with_doctor_selection(self, project: Path, capsys):
-        assert _run(project) == 0
-        out = capsys.readouterr().out
-        assert "acme:ip:alpha:1.0  (alpha.core)" in out
-        assert "sim" in out and "synth" in out
-        assert "✓ sim" in out
-        assert re.search(r"\bDr\b", out) is None
-
     def test_listing_has_header_groups_flow_doctor_and_footer(self, project: Path, capsys):
         (project / "x.core").write_text(_EXTRA_CORE, encoding="utf-8")
         assert _run(project) == 0
@@ -138,7 +162,8 @@ class TestTargetsListing:
         for var in ("FORCE_COLOR", "NO_COLOR"):
             monkeypatch.delenv(var, raising=False)
         monkeypatch.setenv("TERM", "xterm")
-        # the real pipe decision: captured stdout is not a TTY
+        # The real pipe decision: captured stdout is not a TTY. Colors decide once at import;
+        # only this private function re-reads the terminal without reloading the module.
         monkeypatch.setattr(colors, "COLORS_ENABLED", colors._color_supported())
         (project / "x.core").write_text(_EXTRA_CORE, encoding="utf-8")
         assert _run(project) == 0
@@ -162,7 +187,8 @@ class TestTargetsListing:
         assert found == len(wanted)
 
     def test_no_cores_message(self, tmp_path: Path, capsys):
-        assert _run(tmp_path) == 0
+        (tmp_path / "empty" / ".booley").mkdir(parents=True)
+        assert _run(tmp_path / "empty") == 0
         assert "no .core Targets authored yet" in capsys.readouterr().out
 
     def test_json_listing_parses(self, project: Path, capsys):
@@ -170,6 +196,62 @@ class TestTargetsListing:
         payload = json.loads(capsys.readouterr().out)
         names = [t["name"] for c in payload["cores"] for t in c["targets"]]
         assert sorted(names) == ["sim", "synth"]
+        rows = {t["name"]: t for c in payload["cores"] for t in c["targets"]}
+        assert rows["synth"]["synth_mode"] == "physical"  # defaulted: no synth_mode in the core
+        assert rows["synth"]["frontend"] == "sv2v"
+        assert rows["synth"]["eda_tools"] == ["sv2v", "yosys", "openroad"]
+        assert rows["sim"]["synth_mode"] is None
+        assert rows["sim"]["frontend"] is None
+        assert rows["sim"]["eda_tools"] is None
+
+    def test_json_listing_reads_inherited_flow_options(self, project: Path, capsys):
+        (project / "inherit.core").write_text(INHERITED_CORE_TEXT, encoding="utf-8")  # #5077
+        assert _run(project, "--json") == 0
+        payload = json.loads(capsys.readouterr().out)
+        rows = {t["name"]: t for c in payload["cores"] for t in c["targets"]}
+        assert rows["synth_child"]["synth_mode"] == "logical"
+        assert rows["synth_child"]["frontend"] == "slang"
+        assert rows["synth_child"]["doctor_flows"] == ["synth"]
+        assert rows["sim_child"]["cocotb_module"] == "test_top"
+
+    def test_listing_names_each_synth_targets_eda_tools(self, project: Path, capsys):
+        (project / "modes.core").write_text(_SYNTH_CORE, encoding="utf-8")
+        assert _run(project) == 0
+        out = capsys.readouterr().out
+        cells = {
+            _cells(line)[0]: _cells(line)[2] for line in out.splitlines() if line.startswith("  ")
+        }
+        assert cells["synth_physical"] == "yosys+openroad"
+        assert cells["synth_logical"] == "yosys"
+        assert cells["synth_bad"] == "yosys"
+        assert cells["synth"] == "sv2v+yosys+openroad"
+        assert cells["sim_sv2v"] == "sv2v+icarus"
+        assert cells["sim"] == "verilator"
+        assert (
+            "WARNING: Target 'synth_bad' flow_options.synth_mode must be one of "
+            "physical, logical; got 'fast'"
+        ) in out
+
+        assert _run(project, "--json") == 0
+        payload = json.loads(capsys.readouterr().out)
+        rows = {t["name"]: t for c in payload["cores"] for t in c["targets"]}
+        assert [rows["synth_logical"][k] for k in ("synth_mode", "frontend", "eda_tools")] == [
+            "logical",
+            "slang",
+            ["yosys"],
+        ]
+        assert [rows["synth_physical"][k] for k in ("synth_mode", "frontend", "eda_tools")] == [
+            "physical",
+            "slang",
+            ["yosys", "openroad"],
+        ]
+        assert [rows["synth_bad"][k] for k in ("synth_mode", "frontend", "eda_tools")] == [
+            None,
+            None,
+            None,
+        ]
+        assert rows["sim_sv2v"]["synth_mode"] is None
+        assert rows["sim_sv2v"]["eda_tools"] == ["sv2v", "icarus"]
 
     # --for is a declared option string, not an argparse prefix abbreviation;
     # --for-flow remains an accepted long-form alias.
@@ -180,12 +262,11 @@ class TestTargetsListing:
         names = [t["name"] for c in payload["cores"] for t in c["targets"]]
         assert names == ["synth"]
 
-    def test_for_is_declared_not_abbreviated(self):
-        parser = tlr._build_parser()
-        subparsers = next(a for a in parser._actions if a.dest == "command")
-        targets_parser = subparsers.choices["targets"]
-        for_action = next(a for a in targets_parser._actions if a.dest == "for_flow")
-        assert for_action.option_strings == ["--for", "--for-flow"]
+    def test_for_is_declared_not_abbreviated(self, project: Path, capsys):
+        with pytest.raises(SystemExit):
+            _run(project, "--help")
+        # argparse before 3.13 repeats the metavar after each spelling.
+        assert re.search(r"--for( FLOW)?, --for-flow FLOW", capsys.readouterr().out)
 
     def test_for_rejects_specialist(self, project: Path, capsys):
         assert _run(project, "--for", "reviewer") == 2
@@ -205,47 +286,60 @@ class TestTargetsListing:
 
 
 class TestTargetsDetail:
-    def test_unknown_target_is_exit_2(self, project: Path, capsys):
-        assert _run(project, "ghost") == 2
-        err = capsys.readouterr().err
-        assert "Unknown target" in err
-        assert "lint_selftest_bad" not in err
+    def test_host_detail_shows_effective_synth_mode(self, project: Path, capsys):
+        (project / "modes.core").write_text(_SYNTH_CORE, encoding="utf-8")
+        assert _run(project, "synth") == 0
+        out = capsys.readouterr().out
+        assert "EDA tool      sv2v+yosys+openroad" in out
+        assert "synth mode    physical" in out
+        assert "frontend      sv2v" in out
 
-    def test_doctor_selftest_target_is_not_public(self, project: Path, capsys):
-        assert _run(project, "lint_selftest_bad") == 2
+        assert _run(project, "synth", "--json") == 0
+        assert json.loads(capsys.readouterr().out)["synth_mode"] == "physical"
+        assert _run(project, "synth_logical", "--json") == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["synth_mode"] == "logical"
+        assert payload["frontend"] == "slang"
+
+    @pytest.mark.parametrize("name", ["ghost", "lint_selftest_bad"])
+    def test_unknown_and_doctor_selftest_targets_are_exit_2(self, project: Path, capsys, name):
+        assert _run(project, name) == 2
         err = capsys.readouterr().err
-        assert "Unknown target" in err
-        assert "selectable Targets: sim, synth" in err
+        assert f"Unknown target '{name}'; selectable Targets: sim, synth\n" in err
 
     def test_detail_refuses_for_filter(self, project: Path, capsys):
         assert _run(project, "sim", "--for", "sim") == 2
         assert "--for" in capsys.readouterr().err
 
-    def test_detail_renders_cheap_half_when_fusesoc_missing(
-        self, project: Path, capsys, monkeypatch
-    ):
+    @pytest.fixture
+    def fusesoc_fails(self, monkeypatch):
         def failing_resolve(*args, **kwargs):
-            raise fusesoc_registry.TargetResolutionError("could not invoke fusesoc")
+            raise fusesoc_registry.TargetResolutionError("no fusesoc")
 
-        monkeypatch.setattr(tlr.runtime_context, "inside_session_runtime", lambda: True)
+        place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+        # `booley targets <name>` takes no injected runner, so FuseSoC fails here.
         monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", failing_resolve)
+
+    def test_detail_renders_cheap_half_when_fusesoc_missing(
+        self, project: Path, capsys, fusesoc_fails
+    ):
         assert _run(project, "sim") == 0
         out = capsys.readouterr().out
         assert "Target sim" in out
         assert "Doctor        ✓ sim" in out
-        assert "Resolved view unavailable: could not invoke fusesoc" in out
+        assert "Resolved view unavailable: no fusesoc" in out
         assert "booley session enter" not in out
 
+        assert _run(project, "sim", "--json") == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["name"] == "sim"
+        assert payload["resolved_error"] == "no fusesoc"
+        assert "resolution_command" not in payload
+
     def test_detail_uses_listing_palette_and_flow_meaning(
-        self, project: Path, capsys, monkeypatch
+        self, project: Path, capsys, monkeypatch, fusesoc_fails
     ):
-        def failing_resolve(*args, **kwargs):
-            raise fusesoc_registry.TargetResolutionError("no fusesoc")
-
         monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-        monkeypatch.setattr(tlr.runtime_context, "inside_session_runtime", lambda: True)
-        monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", failing_resolve)
-
         assert _run(project, "synth") == 0
         synth = capsys.readouterr().out
         assert synth.startswith(colors.bold_accent("Target synth"))
@@ -270,7 +364,7 @@ class TestTargetsDetail:
             edam_path=project / "build/demo.eda.yml",
         )
         monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-        monkeypatch.setattr(tlr.runtime_context, "inside_session_runtime", lambda: True)
+        place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
         monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", lambda *_a, **_k: resolved)
 
         assert _run(project, "sim") == 0
@@ -278,26 +372,14 @@ class TestTargetsDetail:
         assert colors.accent("Resolved via `fusesoc run --setup`:") in out
         assert colors.strip_ansi(out).count("WIDTH (int) = 8, RAW = 3") == 1
 
-    def test_detail_json(self, project: Path, capsys, monkeypatch):
-        def failing_resolve(*args, **kwargs):
-            raise fusesoc_registry.TargetResolutionError("no fusesoc")
-
-        monkeypatch.setattr(tlr.runtime_context, "inside_session_runtime", lambda: True)
-        monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", failing_resolve)
-        assert _run(project, "sim", "--json") == 0
-        payload = json.loads(capsys.readouterr().out)
-        assert payload["name"] == "sim"
-        assert payload["resolved_error"] == "no fusesoc"
-        assert "resolution_command" not in payload
-
     def test_host_detail_json_points_to_runtime_without_resolving(
         self, project: Path, capsys, monkeypatch
     ):
         def unexpected_resolve(*args, **kwargs):
             raise AssertionError("host detail must not invoke fusesoc")
 
-        monkeypatch.setattr(tlr.runtime_context, "inside_session_runtime", lambda: False)
-        monkeypatch.setattr(fusesoc_registry, "_resolve_target", unexpected_resolve)
+        place(monkeypatch, RuntimeLocation.HOST)
+        monkeypatch.setattr(fusesoc_registry, "resolve_target_handle", unexpected_resolve)
 
         assert _run(project, "sim", "--json") == 0
         payload = json.loads(capsys.readouterr().out)
@@ -308,16 +390,13 @@ class TestTargetsDetail:
         )
 
     def test_host_detail_text_points_to_runtime(self, project: Path, capsys, monkeypatch):
-        monkeypatch.setattr(tlr.runtime_context, "inside_session_runtime", lambda: False)
+        place(monkeypatch, RuntimeLocation.HOST)
 
         assert _run(project, "sim") == 0
         out = capsys.readouterr().out
         assert "Resolved view unavailable" in out
         assert "booley session enter -- booley targets sim" in out
-
-    def test_help_advertises_targets(self):
-        parser = tlr._build_parser()
-        assert "targets" in parser.format_help()
+        assert "booley session up" in out and "T3 Code thread's terminal" in out
 
 
 @pytest.mark.parametrize("json_output", [False, True])
@@ -346,24 +425,29 @@ def test_lint_listing_excludes_unsupported_authored_eda_tools(
         assert "lint" not in targets[name]["drivable_by"]
 
 
-@pytest.mark.parametrize("eda_tool", ["slang", "veriblelint"])
-def test_lint_explicit_selection_explains_supported_eda_tools(project, eda_tool):
+@pytest.mark.parametrize(
+    "name,declaration,expected,absent",
+    [
+        ("lint_bad", "flow: lint\n    flow_options: {tool: slang}", _SUPPORTED, None),
+        ("lint_bad", "default_tool: veriblelint", _SUPPORTED, None),
+        ("fpga_top", "flow: lint\n    flow_options: {tool: verilator}", _LISTING, "Declare"),
+        ("fpga_missing", "flow: lint\n    default_tool: verible", _LISTING, "Declare"),
+        ("sim_control", "flow: sim\n    flow_options: {tool: verilator}", _LISTING, "Declare"),
+        ("lint_missing", "flow: lint", "Explicit lint requires flow_options.tool.", _NO_DEFAULT),
+    ],
+)
+def test_lint_selection_guidance(project, name, declaration, expected, absent):
     from booley.targets.catalog import TargetCatalog
     from booley.targets.domain import IncompatibleTargetError
 
-    declaration = (
-        "flow: lint\n    flow_options: {tool: slang}"
-        if eda_tool == "slang"
-        else "default_tool: veriblelint"
-    )
-    (project / "bad.core").write_text(
-        "CAPI=2:\nname: acme:ip:bad:1.0\ntargets:\n  lint_bad:\n    " + declaration + "\n",
+    (project / "other.core").write_text(
+        f"CAPI=2:\nname: acme:ip:other:1.0\ntargets:\n  {name}:\n    {declaration}\n",
         encoding="utf-8",
     )
-    with pytest.raises(
-        IncompatibleTargetError, match=r"verilator, verible, or veriblelint.*explicit"
-    ):
-        TargetCatalog.build(project).select("lint_bad", for_flow="lint")
+    with pytest.raises(IncompatibleTargetError) as exc:
+        TargetCatalog.build(project).select(name, for_flow="lint")
+    assert re.search(expected, str(exc.value))
+    assert absent is None or absent not in str(exc.value)
 
 
 @pytest.mark.parametrize("eda_tool", ["verilator", "verible", "veriblelint"])
@@ -388,44 +472,4 @@ def test_mixed_lint_public_listing_and_selection(project, capsys, eda_tool):
     with pytest.raises(IncompatibleTargetError) as exc:
         TargetCatalog.build(project).select("lint_mixed", for_flow="lint")
     assert "booley targets --for lint" in str(exc.value)
-    assert "default_tool does not supply it" in str(exc.value)
-
-
-@pytest.mark.parametrize(
-    "name,flow,eda_tool",
-    [
-        ("fpga_top", "lint", "verilator"),
-        ("fpga_missing", "lint", "verible"),
-        ("sim_control", "sim", "verilator"),
-    ],
-)
-def test_lint_guidance_does_not_redeclare_other_intent(project, name, flow, eda_tool):
-    from booley.targets.catalog import TargetCatalog
-    from booley.targets.domain import IncompatibleTargetError
-
-    selection = (
-        f"default_tool: {eda_tool}"
-        if name == "fpga_missing"
-        else f"flow_options: {{tool: {eda_tool}}}"
-    )
-    (project / "other.core").write_text(
-        "CAPI=2:\nname: acme:ip:other:1.0\ntargets:\n"
-        + f"  {name}:\n    flow: {flow}\n    {selection}\n"
-    )
-    with pytest.raises(IncompatibleTargetError) as exc:
-        TargetCatalog.build(project).select(name, for_flow="lint")
-    assert "booley targets --for lint" in str(exc.value)
-    assert "Declare" not in str(exc.value)
-
-
-def test_lint_missing_selection_guidance_does_not_invent_default(project):
-    from booley.targets.catalog import TargetCatalog
-    from booley.targets.domain import IncompatibleTargetError
-
-    (project / "missing.core").write_text(
-        "CAPI=2:\nname: acme:ip:missing:1.0\ntargets:\n  lint_missing:\n    flow: lint\n"
-    )
-    with pytest.raises(IncompatibleTargetError) as exc:
-        TargetCatalog.build(project).select("lint_missing", for_flow="lint")
-    assert "Explicit lint requires flow_options.tool." in str(exc.value)
-    assert "default_tool does not supply it" not in str(exc.value)
+    assert _NO_DEFAULT in str(exc.value)

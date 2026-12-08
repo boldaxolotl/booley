@@ -7,6 +7,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # Network retries for package downloads (#4420): pip backs off about 4 minutes.
+  PIP_RETRIES: "10"
+  # cargo waits up to 10 s per retry: about 3 minutes.
+  CARGO_NET_RETRY: "20"
+
 jobs:
   # A tag is not publication evidence by itself. Re-run the same required
   # source workflow against the exact tagged commit before any registry write.
@@ -15,7 +21,10 @@ jobs:
     permissions:
       actions: read
       contents: read
+      issues: read
       packages: read
+      # GitHub validates permissions even for jobs skipped on tags.
+      pull-requests: read
 
   build-package:
     runs-on: ubuntu-latest
@@ -44,7 +53,7 @@ jobs:
       - name: Build sdist and wheel
         run: |
           pip install -r .github/ci/requirements-build.txt
-          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.OFFICIAL_RELEASE)'
+          PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.OFFICIAL_RELEASE)'
           trap 'rm -f src/booley/_build_commit.py' EXIT
           rm -rf build/
           python -m build
@@ -66,7 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: x86_64-unknown-linux-gnu
 
@@ -122,12 +131,11 @@ jobs:
 
       - name: Verify release attestation
         run: >-
-          python -P -c 'from booley.runtime.build_stamp import
-          embedded_development_context_path, embedded_official_release;
-          from booley.runtime.image_build_contracts import embedded_image_build_contracts;
+          python -P -c 'from booley.runtime.images.build_stamp import
+          embedded_official_release;
+          from booley.runtime.images.image_build_contracts import embedded_image_build_contracts;
           assert embedded_official_release() is True;
-          embedded_image_build_contracts();
-          assert not embedded_development_context_path().exists()'
+          embedded_image_build_contracts()'
 
       - name: Verify native bwave is not bundled
         run: |
@@ -161,7 +169,7 @@ jobs:
           python -m venv "${RUNNER_TEMP}/sdist-venv"
           "${RUNNER_TEMP}/sdist-venv/bin/pip" install "${RUNNER_TEMP}"/sdist-wheel/*.whl
           "${RUNNER_TEMP}/sdist-venv/bin/booley" --help
-          "${RUNNER_TEMP}/sdist-venv/bin/python" -P -c 'from booley.runtime.build_stamp import embedded_development_context_path, embedded_official_release; from booley.runtime.image_build_contracts import embedded_image_build_contracts; assert embedded_official_release() is True; embedded_image_build_contracts(); assert not embedded_development_context_path().exists()'
+          "${RUNNER_TEMP}/sdist-venv/bin/python" -P -c 'from booley.runtime.images.build_stamp import embedded_official_release; from booley.runtime.images.image_build_contracts import embedded_image_build_contracts; assert embedded_official_release() is True; embedded_image_build_contracts()'
 
   publish:
     needs: [source-validation, test-wheel, test-sdist]
@@ -212,7 +220,7 @@ jobs:
           python .github/scripts/release_changelog.py extract
           --target "$(cat VERSION)" --output "${RUNNER_TEMP}/release-notes.md"
 
-      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           body_path: ${{ runner.temp }}/release-notes.md
           files: |

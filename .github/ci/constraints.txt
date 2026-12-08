@@ -38,7 +38,7 @@ colorama==0.4.6
     #   booley-rtl (pyproject.toml)
     #   build
     #   pytest
-coverage==7.17.0
+coverage==7.17.5
     # via
     #   booley-rtl (pyproject.toml)
     #   pytest-cov
@@ -46,7 +46,7 @@ cryptography==50.0.2
     # via
     #   booley-rtl (pyproject.toml)
     #   pyjwt
-diff-cover==10.6.0
+diff-cover==11.0.1
     # via booley-rtl (pyproject.toml)
 edalize==0.6.8
     # via
@@ -98,14 +98,10 @@ jsonschema-specifications==2025.9.1
     # via jsonschema
 libcst==1.9.0
     # via booley-rtl (pyproject.toml)
-linkify-it-py==2.2.0
-    # via markdown-it-py
 markdown-it-py==4.2.0
     # via
     #   booley-rtl (pyproject.toml)
     #   mdit-py-plugins
-    #   rich
-    #   textual
 markupsafe==3.0.4
     # via jinja2
 mcp==2.3.0
@@ -115,9 +111,7 @@ mcp==2.3.0
 mcp-types==2.3.0
     # via mcp
 mdit-py-plugins==0.6.1
-    # via
-    #   booley-rtl (pyproject.toml)
-    #   textual
+    # via booley-rtl (pyproject.toml)
 mdurl==0.1.2
     # via markdown-it-py
 nanobind-backend==1.0.0
@@ -128,12 +122,10 @@ okonomiyaki==3.0.0
     # via simplesat
 opentelemetry-api==1.45.2
     # via mcp
-packaging==26.3
+packaging==26.4
     # via
     #   build
     #   pytest
-platformdirs==4.14.5
-    # via textual
 pluggy==1.7.0
     # via
     #   diff-cover
@@ -156,8 +148,6 @@ pygments==2.21.0
     # via
     #   diff-cover
     #   pytest
-    #   rich
-    #   textual
 pyjwt==2.15.1
     # via mcp
 pyparsing==3.3.3
@@ -196,7 +186,7 @@ pywin32==312 ; sys_platform == 'win32'
     # via
     #   booley-rtl (pyproject.toml)
     #   mcp
-pyyaml==6.0.3
+pyyaml==6.0.4
     # via
     #   booley-rtl (pyproject.toml)
     #   fusesoc
@@ -207,17 +197,13 @@ referencing==0.37.0
     # via
     #   jsonschema
     #   jsonschema-specifications
-rich==15.0.0
-    # via
-    #   booley-rtl (pyproject.toml)
-    #   textual
 rpds-py==2026.9.1
     # via
     #   jsonschema
     #   referencing
 ruff==0.17.4
     # via booley-rtl (pyproject.toml)
-setproctitle==1.3.8
+setuptools==84.2.1
     # via booley-rtl (pyproject.toml)
 simplesat==0.9.2
     # via fusesoc
@@ -233,11 +219,9 @@ starlette==1.10.0
     # via
     #   mcp
     #   sse-starlette
-textual==8.2.8
-    # via booley-rtl (pyproject.toml)
 tomli==2.5.0
     # via booley-rtl (pyproject.toml)
-tomlkit==0.15.2
+tomlkit==0.15.3
     # via booley-rtl (pyproject.toml)
 truststore==0.10.5 ; sys_platform != 'emscripten'
     # via
@@ -257,7 +241,6 @@ typing-extensions==4.16.0
     #   pytest-asyncio
     #   referencing
     #   starlette
-    #   textual
     #   typing-inspection
 typing-inspection==0.4.5
     # via
