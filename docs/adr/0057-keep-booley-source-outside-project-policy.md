@@ -5,11 +5,11 @@ status: accepted
 # Keep Booley Source Outside Project Policy
 
 A Booley source checkout is never a Project: Project Initialization refuses it,
-Project discovery fails closed there, and Project setup, including its Git
-repository settings and Project hooks, does not apply to its commits or tracked
-paths. Current source checkouts carry an explicit tracked role marker, while the
-distribution name plus distinctive source layout recognizes older branches,
-forks, and linked worktrees without depending on a Git remote.
+Project discovery fails closed there, and no Project policy applies to its
+commits or tracked paths. Current source checkouts carry an explicit tracked
+role marker, while the distribution name plus distinctive source layout
+recognizes older branches, forks, and linked worktrees without depending on a
+Git remote.
 
 An explicit `BOOLEY_DIR` that resolves outside the Source Checkout may
 select a separate Project while running Booley from source. This does not make

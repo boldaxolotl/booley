@@ -7,8 +7,8 @@ import that no rule covers is unclassified: neither endorsed nor forbidden, and 
 never earns it a permission. When this file and any prose disagree, this file is right.
 
 The analyzer (`import_graph.py`) counts every import in `src/booley`, including deferred imports
-inside functions and `if TYPE_CHECKING:` blocks. It cannot see run-time imports (`importlib`,
-generated hook bundles), so those need their own test.
+inside functions and `if TYPE_CHECKING:` blocks. It cannot see run-time imports (`importlib`),
+so those need their own test.
 
 Where shared code lives. Most rules exist because code both sides need was moved below them. When
 a rule blocks an import, put the shared piece in the owner named here, not behind a permission.

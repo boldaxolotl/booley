@@ -1380,10 +1380,10 @@ def test_deep_timeout_honors_configured_timeout_ms(
 
 # Functions that return the WHOLE parsed booley.toml (not one section), so a
 # `.get("x")` chained straight onto a call to one of them names a top-level
-# table. Only three exist; a fourth would have to be added here, but the
+# table. Only two exist; a third would have to be added here, but the
 # "no call sites found" guard below catches a wholesale rename. These names are read from
 # production source on purpose (the repository-text scan of #4359), not called.
-_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "_load_booley_config", "load_rtl_config"})
+_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "load_rtl_config"})
 
 
 def _tables_read_by_production_code() -> dict[str, str]:

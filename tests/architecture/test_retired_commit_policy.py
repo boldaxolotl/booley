@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import importlib.util
 from pathlib import Path
 
 import pytest
@@ -27,7 +26,10 @@ _RETIRED = frozenset(
     "module", ["booley.commit_policy", "booley.harness.setup.project_git_hook_bundle"]
 )
 def test_retired_hook_modules_are_gone(module: str) -> None:
-    assert importlib.util.find_spec(module) is None
+    # Not find_spec: an ignored __pycache__/ left by a pull still resolves as a package.
+    path = _ROOT / "src" / Path(*module.split("."))
+
+    assert [*path.parent.glob(f"{path.name}.py"), *path.glob("**/*.py")] == []
 
 
 def _imported_names(path: Path) -> list[str]:
