@@ -4,14 +4,13 @@ Status: accepted (2026-12-09)
 
 Decided in [#5251](https://github.com/boldaxolotl/booley/issues/5251).
 
-The synth and FPGA Flows accept an intentional latch or combinational loop
-through Project-wide counts. A count says how many, not which: a reviewed loop
-can vanish and a new one take its place unflagged, one count serves every
-Target, and none records a reason. Synth Waivers replace the counts with the
-model of [ADR
+A Project-wide count of accepted latches or combinational loops says how many,
+not which: a reviewed loop can vanish and a new one take its place unflagged,
+one count serves every Target, and none records a reason. Synth Waivers replace
+such counts with the model of [ADR
 0097](0097-record-coverage-waivers-as-per-point-entries-approved-by-merging.md):
-one entry per finding, bound to its own source lines, approved by merging.
-They reuse its conventions and code, not a shared engine.
+one entry per finding, approved by merging. They reuse its conventions and its
+file-reading and digest code, not a shared engine.
 
 ## Decision
 
@@ -22,8 +21,9 @@ They reuse its conventions and code, not a shared engine.
   covers every instance of it. Instance paths are never part of a waiver.
 - **Identity.** A finding matches on its module plus its signal name or
   names. A loop that names no signal matches on its module plus a digest of
-  the source lines its cells point to. Every entry stores a digest of its
-  source lines to detect staleness; line numbers never take part in matching.
+  the source lines its cells point to. Every entry but an FPGA loop's stores a
+  digest of its source lines to detect staleness; line numbers never take part
+  in matching.
 - **Verdict.** A matched finding counts as passing and is listed as waived
   with its reason. An unmatched finding keeps the verdict it would have
   without waivers. A stale waiver, whose source changed or whose finding is
@@ -35,14 +35,14 @@ They reuse its conventions and code, not a shared engine.
 - **FPGA.** A latch uses the same identity, read from Vivado's latch
   inference message. A loop is identified by its Target plus the net name in
   Vivado's LUTLP-1 report, with no module and no digest: the report names
-  nothing more. Vivado stops on a multi-driven net itself, so the FPGA Flow
-  has none to waive.
-- **Files.** A top-level `[synth_waivers]` table, with an anchor and a
-  directory like `[coverage.waivers]`, serves both Flows. There is one waiver
+  nothing more. Vivado stops on a multi-driven net itself, so in the FPGA Flow
+  it is a failure no waiver accepts.
+- **Files.** A top-level `[synth_waivers]` table, with `anchor` and
+  `directory` like `[coverage.waivers]`, serves both Flows. There is one waiver
   file per RTL file, mirroring its path. FPGA loops, which have no RTL source,
   go in one file per Target under a reserved subfolder.
-- **Entries.** An entry holds its kind (latch, combinational loop or
-  multi-driven net), module, signal name or names, an optional Target, a
+- **Entries.** An entry holds its kind (`latch`, `comb_loop` or
+  `multi_driven`), module, signal name or names, an optional Target, a
   reason, a justification and the source-line digest. An FPGA loop entry
   holds the net name instead of a module, signals and digest.
 - **Approval is merging.** A waiver takes effect when the change that adds it
@@ -69,10 +69,9 @@ They reuse its conventions and code, not a shared engine.
   already holds the change until a minor release, which may break, and the
   refusal says what to do.
 - **Netlist queries for Vivado loop identity.** Rejected in favor of the
-  LUTLP-1 net name, at the cost below.
+  LUTLP-1 net name, so restructuring the loop's logic makes the waiver stale.
 
 ## Consequences
 
-- Any restructuring of an FPGA loop's logic makes its waiver stale. Each
-  stale entry is reported by name and costs only itself.
+- Each stale entry is reported by name and costs only itself.
 - A waiver is as strong as the review of the change that merges it.
