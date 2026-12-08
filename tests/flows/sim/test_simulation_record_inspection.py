@@ -169,11 +169,27 @@ def test_pre_sim_reader_trusts_the_fields_booley_wrote(pre_sim_record):
     document["status"] = "invented"
     firing.path.chmod(0o600)
     firing.path.write_bytes(canonical_json_bytes(document))
-    (firing.path.parents[3] / "result.json").unlink()
 
     (collected,) = collect_pre_sim_firings(invocation / "targets/sim/simulation.json")
 
     assert collected.document["status"] == "invented"
+
+
+def _damage_result_binding(report: Path, defect: str) -> None:
+    """Break how the checkpoint at *report* binds its one work item's attempt."""
+    document = json.loads(report.read_bytes())
+    item = document["checkpoint"]["work_items"][0]
+    if defect == "result-binding":
+        del item["result"]["attempt_id"]
+    elif defect == "uncounted-binding":
+        item["result"]["attempt_ordinal"] = 2
+    else:
+        active = dict.fromkeys(
+            ("producer_invocation_id", "child_execution_id", "run_directory", "started_at")
+        )
+        active.update(attempt_ordinal=1, attempt_id="other-owner")
+        item.update(state="running", result=None, active_attempt=active)
+    report.write_bytes(canonical_json_bytes(document))
 
 
 @pytest.mark.parametrize(
@@ -185,6 +201,9 @@ def test_pre_sim_reader_trusts_the_fields_booley_wrote(pre_sim_record):
         ("firing-identity", "identity disagrees"),
         ("result-binding", "malformed"),
         ("missing-directory", "counts an attempt with no directory"),
+        ("uncounted-binding", "directory owner disagrees"),
+        ("active-binding", "directory owner disagrees"),
+        ("record-link", "contains a link"),
     ],
 )
 def test_pre_sim_reader_rejects_bad_binding(tmp_path, pre_sim_record, defect, message):
@@ -205,10 +224,13 @@ def test_pre_sim_reader_rejects_bad_binding(tmp_path, pre_sim_record, defect, me
         _forge_firing_identity(firing)
     elif defect == "missing-directory":
         shutil.rmtree(directory)
+    elif defect == "record-link":
+        shutil.rmtree(directory / "pre-sim")
+        record = report.parent / "record"
+        record.rename(tmp_path / "moved-record")
+        symlink_or_skip(record, tmp_path / "moved-record", target_is_directory=True)
     else:
-        document = json.loads(report.read_bytes())
-        del document["checkpoint"]["work_items"][0]["result"]["attempt_id"]
-        report.write_bytes(canonical_json_bytes(document))
+        _damage_result_binding(report, defect)
     with pytest.raises(SimulationRecordIntegrityError, match=message):
         collect_pre_sim_firings(report)
 

@@ -18,6 +18,7 @@ from booley.flows.sim.record_layout import (
     refuse_older_manifest_path,
     refuse_older_target_directory,
 )
+from booley.flows.sim.record_reports import report_link_ancestor
 
 from .checkpoint import (
     CheckpointRecovery,
@@ -72,29 +73,36 @@ def _work_item_firings(
     directories beyond ``attempt_count`` are not read.
     """
     work_item = target_root / RECORD_DIRECTORY / "work-items"
-    directories = attempt_directories(
-        work_item / work_item_directory_name(item.work_item_id) / "attempts"
-    )
+    attempts = work_item / work_item_directory_name(item.work_item_id) / "attempts"
+    # An attempt without sidecars opens no file, so the listing itself must refuse links.
+    if report_link_ancestor(attempts) is not None:
+        raise SimulationRecordIntegrityError(f"record path contains a link: {attempts}")
+    directories = attempt_directories(attempts)
     if len(directories) < item.attempt_count:
         raise SimulationRecordIntegrityError(
             "simulation.json checkpoint counts an attempt with no directory"
         )
-    bound: dict[object, object] = {}
+    counted = {
+        ordinal: (directory, directory.name.removeprefix(f"{ordinal:04d}-"))
+        for ordinal, directory in enumerate(directories[: item.attempt_count], start=1)
+    }
+    bindings: list[Mapping[str, object]] = []
     if item.active_attempt is not None:
-        bound[item.active_attempt["attempt_ordinal"]] = item.active_attempt["attempt_id"]
+        bindings.append(item.active_attempt)
     terminal_ordinal: object = None
     if item.state == "complete":
         result = cast(Mapping[str, object], item.result)
         terminal_ordinal = result["attempt_ordinal"]
-        bound[terminal_ordinal] = result["attempt_id"]
-    firings: list[PreSimFiring] = []
-    for ordinal, directory in enumerate(directories[: item.attempt_count], start=1):
-        attempt_id = directory.name.removeprefix(f"{ordinal:04d}-")
-        if bound.get(ordinal, attempt_id) != attempt_id:
+        bindings.append(result)
+    for binding in bindings:
+        bound = counted.get(cast(int, binding["attempt_ordinal"]))
+        if bound is None or bound[1] != binding["attempt_id"]:
             raise SimulationRecordIntegrityError(
                 "Pre-Sim Commands attempt directory owner disagrees with its "
                 "simulation.json checkpoint"
             )
+    firings: list[PreSimFiring] = []
+    for ordinal, (directory, attempt_id) in counted.items():
         identity = (
             recovery.simulation_record_id,
             recovery.manifest_sha256,
