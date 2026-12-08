@@ -276,11 +276,7 @@ def issued(workspace: Path, monkeypatch: pytest.MonkeyPatch, fake_docker: FakeDo
     _write_spec(workspace, spec)
     fake_docker.networks[dc.EGRESS_NETWORK] = {}
     fake_docker.images[spec["image"]] = spec["image"]
-    validate_issued = Mock(
-        side_effect=lambda project: runtime_spec.IssuedSandboxSpec(
-            _ISSUED_SPECS[project.resolve()], _test_issuance(project)
-        )
-    )
+    validate_issued = Mock(side_effect=_validate_written_spec)
     # The host-issued authority store and its licence record, not Docker.
     monkeypatch.setattr(runtime_spec, "validate_issued", validate_issued)
     monkeypatch.setattr(
@@ -349,57 +345,36 @@ _ISSUED_SPECS: dict[Path, sandbox_spec.SandboxSpec] = {}
 
 
 def _dict_to_sandbox_spec(spec: dict, workspace: Path) -> sandbox_spec.SandboxSpec:
-    """Build a typed ``SandboxSpec`` from a test dict spec for ``validate_issued`` fixtures."""
-    binds, vols = [], []
-    for raw in (spec.get("workspaceMount"), *(spec.get("mounts") or ())):
-        if isinstance(raw, str):
-            f = dict(
-                p.split("=", 1)
-                for p in session_argv.substitute(raw, workspace).split(",")
-                if "=" in p
-            )
-            if f.get("type") == "bind" and f.get("source") and f.get("target"):
-                binds.append(
-                    sandbox_spec.BindMount(f["source"], f["target"], readonly="readonly" in raw)
-                )
-            elif f.get("type") == "volume" and f.get("source") and f.get("target"):
-                vols.append(sandbox_spec.VolumeMount(f["source"], f["target"]))
+    """Type a test dict spec for ``validate_issued`` fixtures, parsing it as issuance does."""
+    mounts = [session_argv.substitute(raw, workspace) for raw in spec.get("mounts") or ()]
+    env, forwarded, binds, volumes = runtime_spec._spec_env_and_mounts(
+        workspace, spec | {"mounts": mounts}
+    )
     args = spec.get("runArgs") or []
     nets = _flag_values(args, "--network") or [dc.EGRESS_NETWORK]
-    raw_env = {**(spec.get("remoteEnv") or {}), **(spec.get("containerEnv") or {})}
-    env = {
-        k: session_argv.substitute(str(v), workspace)
-        for k, v in raw_env.items()
-        if not session_argv.LOCAL_ENV_RE.search(str(v))
-    }
-    app = env.get("BOOLEY_AGENT_APP", dc.APP_NONE)
-    pol = {
-        k.strip(): v.strip()
-        for e in env.get(dc.AGENT_CLIS_ENV, "").split(",")
-        if "=" in e
-        for k, v in (e.split("=", 1),)
-    }
+    memory, memory_swap = runtime_spec._extract_memory_limits(args)
     return sandbox_spec.SandboxSpec(
         image=str(spec["image"]),
-        workspace_folder=str(spec.get("workspaceFolder") or "/work"),
-        remote_user=str(spec.get("remoteUser") or "agent"),
-        agent_app=app,
-        cli_policies=pol or ({app: "subscription"} if app != dc.APP_NONE else {}),
+        agent_app=env.get("BOOLEY_AGENT_APP", dc.APP_NONE),
+        cli_policies=dc.spec_cli_policies(spec),
         network=nets[0],
         extra_networks=tuple(nets[1:]),
         egress="unproxied" if dc.UNPROXIED_NETWORK in nets else "proxy",
-        memory=(_flag_values(args, "--memory") or [""])[0],
-        memory_swap=(_flag_values(args, "--memory-swap") or [""])[0],
-        bind_mounts=tuple(binds),
-        volume_mounts=tuple(vols),
-        env=env,
-        forwarded_env_keys=tuple(
-            k for k, v in raw_env.items() if session_argv.LOCAL_ENV_RE.search(str(v))
-        ),
+        memory=memory,
+        memory_swap=memory_swap,
+        bind_mounts=binds,
+        volume_mounts=volumes,
+        env={key: session_argv.substitute(value, workspace) for key, value in env.items()},
+        forwarded_env_keys=forwarded,
         labels=dict(x.split("=", 1) for x in _flag_values(args, "--label") if "=" in x),
         post_create_command=str(spec.get("postCreateCommand") or ""),
         post_start_command=str(spec.get("postStartCommand") or ""),
     )
+
+
+def _validate_written_spec(project: Path) -> runtime_spec.IssuedSandboxSpec:
+    spec = _ISSUED_SPECS[project.resolve()]
+    return runtime_spec.IssuedSandboxSpec(spec, _test_issuance(project))
 
 
 def _write_spec(workspace: Path, spec: dict) -> None:
@@ -646,13 +621,7 @@ def _issue_spec(root: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     image = project_image.project_image_name(root)
     _write_spec(root, _spec(image=image))
     # The host-issued authority store and its licence record lie outside these entry points.
-    monkeypatch.setattr(
-        runtime_spec,
-        "validate_issued",
-        lambda project: runtime_spec.IssuedSandboxSpec(
-            _ISSUED_SPECS[project.resolve()], _test_issuance(project)
-        ),
-    )
+    monkeypatch.setattr(runtime_spec, "validate_issued", _validate_written_spec)
     monkeypatch.setattr(
         runtime_spec, "authorized_project_data_source", lambda path: path / ".booley"
     )
@@ -4508,6 +4477,9 @@ def test_runtime_and_refresh_execute_from_private_store_sandbox_spec(
         )  # type: ignore[call-overload]
 
 
+_MISMATCH = "does not match the current host issuance"
+
+
 def _refuse(match: str, *calls: Callable[[], object]) -> None:
     for call in calls:
         with pytest.raises(sr.SessionError, match=match):
@@ -4516,7 +4488,7 @@ def _refuse(match: str, *calls: Callable[[], object]) -> None:
 
 def _assert_resume_refused(project: Path, image_id: str, docker: FakeDocker, name: str) -> None:
     _refuse(
-        "does not match the current host issuance",
+        _MISMATCH,
         lambda: sr.up(project),
         lambda: sr.enter(project, ["true"], tty=False),
         lambda: sr.validate(project),
@@ -4553,7 +4525,7 @@ def _check_env_or_gateway_case(
         lambda: sr.enter(project, ["true"], tty=False),
     )
     _refuse("BOOLEY_GATEWAY_URL is not set", *entries)
-    _refuse("does not match the current host issuance", lambda: sr.validate(project))
+    _refuse(_MISMATCH, lambda: sr.validate(project))
     _refuse(
         "BOOLEY_GATEWAY_URL",
         lambda: session_refresh.refresh(project, _keep_guard_images(image_id, allow_reissue=True)),
@@ -4577,12 +4549,9 @@ def _check_wrong_container_id_case(
     changed = copy.deepcopy(doc)
     changed["Id"] = "wrong-id"
     for match, call in (
-        ("does not match the current host issuance", lambda: sr.ensure(project, ui=False)),
-        (
-            "does not match the current host issuance",
-            lambda: sr.enter(project, ["true"], tty=False),
-        ),
-        ("does not match the current host issuance", lambda: sr.validate(project)),
+        (_MISMATCH, lambda: sr.ensure(project, ui=False)),
+        (_MISMATCH, lambda: sr.enter(project, ["true"], tty=False)),
+        (_MISMATCH, lambda: sr.validate(project)),
         (
             "reissue-attempted",
             lambda: session_refresh.refresh(project, _keep_guard_images(image_id)),
