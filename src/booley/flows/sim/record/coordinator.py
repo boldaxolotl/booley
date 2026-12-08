@@ -305,9 +305,10 @@ class SimulationRecordOutcome:
     target_root: Path | None = None
 
 
-def _coverage_attempt_directory(
+def coverage_attempt_directory(
     store: SimulationRecordStore, work_item_id: str, result: Mapping[str, object]
 ) -> Path:
+    """The attempt directory a committed coverage result names."""
     ordinal = result.get("attempt_ordinal")
     attempt_id = result.get("attempt_id")
     if type(ordinal) is not int or not isinstance(attempt_id, str):
@@ -487,12 +488,12 @@ class SimulationRecord:
         reference: CoverageRecordReference | None = None
         try:
             if coverage:
-                work_item_id, result = _committed_coverage_result(final)
+                work_item_id, result = _committed_coverage_result(final, manifest)
                 failure = SimulationRecordPublicationFailure(
-                    store.root.parent, target["selector"], result_observations(result)
+                    store.root.parent, target["selector"], _committed_observations(final)
                 )
                 nested = (
-                    _coverage_attempt_directory(store, work_item_id, result)
+                    coverage_attempt_directory(store, work_item_id, result)
                     / f"{COVERAGE_RECORD_DIRECTORY}/coverage.json"
                 )
                 failure = replace(failure, nested_coverage_record=nested)
@@ -676,24 +677,27 @@ class SimulationRecord:
         self._raise_if_cancelled(request)
         self._expect_builds(request.admission, store, manifest, pending)
         flow_claim = self._flow_claim
-        capacity = SimulationRecordCapacity(
-            request.admission,
-            manifest,
-            main_dir,
-            None
-            if flow_claim is None
-            else lambda item: flow_claim.item_claim(store.root, manifest, item),
-        )
         watch = ProjectWriteWatch.begin(
             manifest,
             pending,
             project_root,
             (project_data, main_dir, store.root, request.invocation_directory),
         )
-        self._scheduler(capacity, store, manifest, project_root, invocation, request, watch).run(
-            pending
-        )
-        self._raise_if_cancelled(request)
+        for phase in _scheduling_phases(pending):
+            # The scheduler borrows the Flow's outer permit once per capacity.
+            capacity = SimulationRecordCapacity(
+                request.admission,
+                manifest,
+                main_dir,
+                None
+                if flow_claim is None
+                else lambda item: flow_claim.item_claim(store.root, manifest, item),
+            )
+            scheduler = self._scheduler(
+                capacity, store, manifest, project_root, invocation, request, watch
+            )
+            scheduler.run(phase)
+            self._raise_if_cancelled(request)
         return () if watch is None else watch.warnings()
 
     def _scheduler(
@@ -972,17 +976,47 @@ def _verify_result_identity(
         raise SimulationRecordIntegrityError("result does not bind the final published attempt")
 
 
-def _committed_coverage_result(recovery: CheckpointRecovery) -> tuple[str, Mapping[str, object]]:
+def _scheduling_phases(
+    pending: Sequence[Mapping[str, object]],
+) -> tuple[list[Mapping[str, object]], ...]:
+    """The merge runs once every Test Run has its result, even after an out-of-memory requeue."""
+    merges = [item for item in pending if item["kind"] == "coverage_merge"]
+    others = [item for item in pending if item["kind"] != "coverage_merge"]
+    return tuple(phase for phase in (others, merges) if phase)
+
+
+def _committed_coverage_result(
+    recovery: CheckpointRecovery, manifest: SimulationRecordManifest
+) -> tuple[str, Mapping[str, object]]:
+    """The committed result that holds the Target's nested Coverage Record."""
+    items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
+    publishing = {
+        item["work_item_id"]
+        for item in items
+        if item["kind"] in {"coverage_aggregate", "coverage_merge"}
+    }
     completed = [
-        item for item in recovery.items if item.state == "complete" and item.result is not None
+        item
+        for item in recovery.items
+        if item.work_item_id in publishing and item.state == "complete" and item.result is not None
     ]
     if len(completed) != 1:
         raise SimulationRecordIntegrityError(
-            "coverage aggregate must have one committed Simulation result"
+            "coverage record must have one committed Coverage Record result"
         )
     result = completed[0].result
     assert result is not None
     return completed[0].work_item_id, result
+
+
+def _committed_observations(recovery: CheckpointRecovery) -> tuple[Mapping[str, object], ...]:
+    """Every committed observation in manifest order (a coverage merge commits none)."""
+    return tuple(
+        observation
+        for item in recovery.items
+        if item.state == "complete" and item.result is not None
+        for observation in result_observations(item.result)
+    )
 
 
 def _scheduled_run_directory(
