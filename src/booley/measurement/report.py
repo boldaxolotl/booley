@@ -27,7 +27,7 @@ from typing import Any
 
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.timefmt import format_duration
-from booley.measurement.run_document import is_measured
+from booley.measurement.run_document import is_measured, stored_custom_metrics
 from booley.presentation.colors import bold
 from booley.presentation.report_blocks import (
     Block,
@@ -64,15 +64,23 @@ class _Names:
     def __init__(self, document: Mapping[str, Any]) -> None:
         self.target: dict[_Address, str] = {}
         self.entry: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+        self.unit: dict[tuple[str, str, str], str] = {}  # custom metrics, by metric name
         for rules in document["rules"]:
             address = (rules["identity"], rules["flow"])
             self.target[address] = rules["target"]
             for entry in (*rules["bounds"], *rules["tracked"]):
                 self.entry[(*address, entry["key"])] = entry
+            for custom in stored_custom_metrics(rules):
+                self.unit[(*address, custom.name)] = custom.unit
 
     def label(self, identity: str, flow: str) -> str:
         """The Target key as written, then the Flow."""
         return f"{self.target[(identity, flow)]} {flow}"
+
+    def metric(self, identity: str, flow: str, name: str) -> str:
+        """*name*, with the declared unit of a custom metric that has one."""
+        unit = self.unit.get((identity, flow, name))
+        return f"{name} ({unit})" if unit else name
 
     def bound(self, identity: str, flow: str, key: str) -> str:
         entry = self.entry[(identity, flow, key)]
@@ -259,7 +267,7 @@ def _metrics(document: Mapping[str, Any], names: _Names) -> Section:
                 names.target[key[:2]],
                 table["flow"],
                 entry["test_run"] or entry["prefix"] or "",
-                entry["metric"],
+                names.metric(*key[:2], entry["metric"]),
                 _num(result["value"]),
                 names.bound(*key),
                 shown,

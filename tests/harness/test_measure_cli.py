@@ -75,6 +75,13 @@ def _listing(project: Path) -> list[str]:
             id="table-free",
         ),
         pytest.param(None, ["no metrics.toml", "declares nothing"], id="no-file"),
+        pytest.param(
+            '[sim_metrics.queue_depth]\nbetter = "lower"\nunit = "entries"\n'
+            '[sim_metrics.ipc]\nbetter = "higher"\n'
+            '[sim_core.sim]\n"smoke.queue_depth_max" = 4\ntrack = ["smoke.ipc"]\n',
+            ["metrics.toml is valid: 1 table", "[sim_core.sim] 1 bounds, 1 tracked"],
+            id="custom-metrics",
+        ),
     ],
 )
 def test_validate_a_loadable_file_exits_zero_and_writes_nothing(
@@ -203,6 +210,15 @@ BOUND_IS_ABSOLUTE = "; a bound is an absolute number, not a percentage"
                 "got 'zero'\n",
             ],
             id="percentage",
+        ),
+        pytest.param(
+            '[sim_metrics.Bad]\nbetter = "up"\n[sim_metrics.ipc]\nbetter = "sideways"\n',
+            [
+                "[sim_metrics.Bad]",
+                "[sim_metrics.ipc] better: must be 'lower' or 'higher'",
+                "metrics.toml has 3 load errors",
+            ],
+            id="sim-metrics",
         ),
     ],
 )

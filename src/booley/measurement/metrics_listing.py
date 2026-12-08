@@ -21,10 +21,15 @@ from pathlib import Path
 from booley.config.feature_flags import readable_features
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.metric_declarations import Better, MetricDeclaration, MetricKind
+from booley.flows.sim.custom_metrics import (
+    CustomSimMetric,
+    CustomSimMetricsError,
+    load_custom_sim_metrics,
+)
 from booley.flows.target_test_plan import TargetTestPlan
 from booley.flows.target_test_plan_loading import load_checkout_target_test_plan
 from booley.measurement.flow_metrics import flow_settings, table_metric_declarations
-from booley.measurement.metrics_file import TABLE_FLOWS, table_header, toml_key
+from booley.measurement.metrics_file import SIM_METRICS, TABLE_FLOWS, table_header, toml_key
 from booley.measurement.run_store import MeasurementStore
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, StaleTargetCatalogError, TargetHandle
@@ -47,6 +52,7 @@ def render_metrics_listing(project_root: Path) -> str:
     catalog = TargetCatalog.build(project_root)
     store = MeasurementStore(BooleyPaths.for_checkout(project_root).common_dir)
     features = readable_features(project_root)
+    custom, left_out = _custom_metrics(project_root)
     blocks: list[str] = []
     for handle in catalog.list():
         flows = _runnable_flows(handle)
@@ -58,9 +64,22 @@ def render_metrics_listing(project_root: Path) -> str:
             continue
         tests = _test_keys(project_root, handle) if "sim" in flows else ()
         blocks.extend(
-            _flow_block(store, handle, selector, flow, tests, features) for flow in flows
+            _flow_block(store, handle, selector, flow, tests, features, custom) for flow in flows
         )
-    return "\n\n".join(blocks) if blocks else NO_TARGET_FLOW
+    listing = "\n\n".join(blocks) if blocks else NO_TARGET_FLOW
+    return f"{left_out}\n\n{listing}" if left_out else listing
+
+
+def _custom_metrics(project_root: Path) -> tuple[tuple[CustomSimMetric, ...], str]:
+    """The declared custom metrics, or a comment saying why the listing has none.
+
+    The listing is what a user writes ``metrics.toml`` from, so a broken file does not stop it.
+    """
+    try:
+        return load_custom_sim_metrics(project_root), ""
+    except CustomSimMetricsError as error:
+        reason = " ".join(str(error).split())
+        return (), f"# Custom metrics are left out: {reason}"
 
 
 def _runnable_flows(handle: TargetHandle) -> tuple[str, ...]:
@@ -83,10 +102,11 @@ def _runnable_flows(handle: TargetHandle) -> tuple[str, ...]:
 def _table_selector(catalog: TargetCatalog, handle: TargetHandle) -> str:
     """The Target key a ``metrics.toml`` header uses for *handle*, or a ``# `` comment saying why none does.
 
-    ``defaults`` is the Flow-wide table, so a Target of that name is written by
-    identity. The loader must select the same Target back from the key.
+    ``defaults`` is the Flow-wide table and ``sim_metrics`` declares custom metrics, so
+    a Target of either name is written by identity. The loader must select the same Target back from the key.
     """
-    key = handle.identity if handle.selector == "defaults" else handle.selector
+    reserved = ("defaults", SIM_METRICS)
+    key = handle.identity if handle.selector in reserved else handle.selector
     try:
         reached = catalog.select(key).identity
     except StaleTargetCatalogError:
@@ -139,10 +159,11 @@ def _flow_block(
     flow: str,
     tests: tuple[_TestKey, ...] | str,
     features: frozenset[str],
+    custom: tuple[CustomSimMetric, ...],
 ) -> str:
     """The header and metric lines of one ``[<target>.<flow>]`` table."""
     lines = [table_header(selector, flow)]
-    declarations = table_metric_declarations(flow, features)
+    declarations = table_metric_declarations(flow, features, custom)
     # Only a Flow with per-clock metrics needs the store; reading it parses every stored run.
     clocks = (
         store.clock_names(handle.identity, flow)
@@ -186,8 +207,10 @@ def _per_clock_lines(
 
 
 def _unit_kind(declaration: MetricDeclaration) -> str:
-    """``<unit>, <kind>``: what a key's comment says about its metric."""
-    return f"{declaration.unit}, {declaration.kind.value.replace('_', '-')}"
+    """``<unit>, <kind>``, or ``<kind>`` for a unitless metric: a key's comment."""
+    kind = declaration.kind.value.replace("_", "-")
+    unit = " ".join(declaration.unit.split())  # one line: it goes in a TOML comment
+    return f"{unit}, {kind}" if unit else kind
 
 
 def _key_line(prefix: str | None, declaration: MetricDeclaration, note: str = "") -> str:

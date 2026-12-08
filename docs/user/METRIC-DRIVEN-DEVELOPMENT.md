@@ -90,7 +90,8 @@ lines (`[defaults.sim]` and `[defaults.coverage]`, each with
 
 `metrics.toml` sits in the Booley Directory, `.booley/` at the top of your
 repository. It holds one table per Target and Flow, `[<target>.<flow>]`, for
-these Flows: `lint`, `sim`, `coverage`, `synth`, `fpga` and `mutation`.
+these Flows: `lint`, `sim`, `coverage`, `synth`, `fpga` and `mutation`. It can
+also declare your own simulation metrics, `[sim_metrics.<name>]`.
 
 Inside a table:
 
@@ -98,11 +99,17 @@ Inside a table:
   least that number. Bounds are absolute; there is no relative bound.
 - A bound lies within its metric's valid range, edges included. The coverage
   metrics and `mutation_score` are percentages from 0 to 100. Every other
-  metric is at least 0, except `wns_ns` and `whs_ns`: slack can be negative.
+  built-in metric is at least 0, except `wns_ns` and `whs_ns`: slack can be
+  negative. A bound on a custom metric takes any finite number.
 - A metric reported per clock or per Test takes a prefix, `<clock>.<metric>`
   or `<test>.<metric>`. Booley splits a key on its last dot, and the whole key
   must be quoted: `"clk_i.fmax_mhz_min" = 400`. Unquoted, TOML reads the dot
   as a nested table, which `metrics.toml` rejects as a load error.
+- A [custom metric](FLOW-SIM.md#custom-metrics) is per
+  Test: a `sim` table bounds or tracks it, `"smoke.ipc_min" = 1.2` or
+  `track = ["smoke.ipc"]`. `[defaults.sim]` and `coverage` tables can't name
+  one. Its `better` decides when a Measurement Report warns that it is worse
+  than the base.
 - A `mutation` table also sets how many Mutants and which sample; see
   [Measuring the mutation score](FLOW-MUTATION.md#measuring-the-mutation-score).
 - `track = ["cell_count"]` reports a metric in every measurement without a
