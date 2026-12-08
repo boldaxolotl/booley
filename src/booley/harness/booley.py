@@ -2372,7 +2372,7 @@ def _dispatch_main() -> int:
     args = _parse_cli()
     command: str = args.command  # CLI normalization always supplies one
 
-    # An issued spec runs this as its host hook. Refused before any Project selection or
+    # A devcontainer.json from an earlier release runs this as its host hook. Refused before any Project selection or
     # gate, so nothing on the host changes and the message is the same in any folder.
     if command == "session" and args.session_command == "prepare":
         print(_PREPARE_REFUSAL, file=sys.stderr)

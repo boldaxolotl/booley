@@ -39,12 +39,7 @@ from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import install_fake_docker
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
-from tests.session_issuance_support import (
-    SANDBOX_IMAGE_ID,
-    install_trusted_validator,
-    issue_project,
-    sandbox_image,
-)
+from tests.session_issuance_support import SANDBOX_IMAGE_ID, issue_project, sandbox_image
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -675,8 +670,7 @@ def _issue_sandbox(root: Path, monkeypatch) -> None:
         images = {dc.SANDBOX_IMAGE: image, project_image_name(root): image}
         layout = {"--entrypoint=python3": (0, "directory\n")}  # the image's Booley Directory
         docker = install_fake_docker(host / "docker-bin", issuing, layout, images=images)
-        validator = install_trusted_validator(host, issuing)
-        path = (str(validator.parent), str(docker.path.parent), os.environ["PATH"])
+        path = (str(docker.path.parent), os.environ["PATH"])
         issuing.setenv("PATH", os.pathsep.join(path))
         issuing.setenv("HOME", str(host / "home"))
         issuing.setenv("USERPROFILE", str(host / "home"))

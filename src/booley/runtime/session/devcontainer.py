@@ -1,14 +1,11 @@
-"""Generate the untracked ``.devcontainer/devcontainer.json`` for the Sandbox.
+"""Build the Sandbox spec in ``devcontainer.json`` form.
 
-The Sandbox is entered with ``booley session up``; the spec's host hook refuses
-external devcontainer launchers. The runtime is described by a single,
-Booley-generated ``.devcontainer/devcontainer.json`` that lives in the repo but
-is never tracked by git (hidden via ``.git/info/exclude``, not ``.gitignore``).
+Sandbox Issuance seals the built spec into the host's private store (ADR 0105);
+the Sandbox is entered with ``booley session up``.
 
 This module is the pure spec builder plus a thin writer. It owns no Docker or
-git side effects beyond writing the JSON file; network/proxy/reaper creation
-(WS1/WS2) and the exclude entry (via :func:`harness.git_utils.add_git_excludes`)
-live in the ``booley init`` flow.
+git side effects; network/proxy/reaper creation (WS1/WS2) lives in the
+``booley init`` flow.
 """
 
 from __future__ import annotations
@@ -338,7 +335,6 @@ def _build_mounts(
     booley_dir_source: str,
     host_skills: Sequence[tuple[str, str]],
     trusted_eda_mounts: Sequence[tuple[str, str]],
-    protected_devcontainer_source: str,
     mask_paths: Sequence[str] = (),
     mask_source: str = "",
 ) -> list[str]:
@@ -352,20 +348,9 @@ def _build_mounts(
         mounts.append(_bind_mount(source, f"{HOST_SKILLS_SIDECAR}/{name}", readonly=True))
     for source, target in trusted_eda_mounts:
         mounts.append(_bind_mount(source, target, readonly=True))
-    # Masks follow content mounts, but the immutable definition bind remains
-    # last so no project-controlled over-mount can change the next creation.
-    # binds above it, and mount order is what makes that stick (see
-    # _mask_mounts — docker applies workspaceMount first, then this list in
-    # order, so the masks must trail every mount they are meant to shadow).
+    # Docker applies workspaceMount first, then this list in order, so the masks
+    # trail every mount they are meant to shadow (see _mask_mounts).
     mounts.extend(_mask_mounts(mask_paths, mask_source))
-    if protected_devcontainer_source:
-        mounts.append(
-            _bind_mount(
-                protected_devcontainer_source,
-                f"{sandbox_layout.WORK_DIR}/.devcontainer",
-                readonly=True,
-            )
-        )
     return mounts
 
 
@@ -526,18 +511,9 @@ def _assemble_devcontainer_spec(
         "runArgs": run_args,
         "mounts": mounts,
         "remoteEnv": remote_env,
-        "initializeCommand": [
-            "booley",
-            "session",
-            "prepare",
-            "--project",
-            "${localWorkspaceFolder}",
-        ],
         # Survive client disconnects (ADR 0028 Decision 11): Jobs may still be
         # running when the last terminal or browser disconnects — the idle
-        # reaper is the sole lifecycle owner for idle shutdown. The
-        # initializeCommand above refuses, so external devcontainer launchers
-        # start no new Sandbox from this spec.
+        # reaper is the sole lifecycle owner for idle shutdown.
         "shutdownAction": "none",
         # The issued image ID is immutable; an external launcher must not
         # synthesize an update-UID derivative that the host did not inspect or
@@ -571,7 +547,6 @@ def build_devcontainer_spec(
     memory_swap: str = "",
     host_skills: Sequence[tuple[str, str]] = (),
     trusted_eda_mounts: Sequence[tuple[str, str]] = (),
-    protected_devcontainer_source: str = "",
     fixed_container_env: dict[str, str] | None = None,
     mask_paths: Sequence[str] = (),
     mask_source: str = "",
@@ -630,14 +605,10 @@ def build_devcontainer_spec(
             ``"unproxied"`` joins :data:`UNPROXIED_NETWORK`, sets no proxy
             environment, and declares ``BOOLEY_EGRESS=unproxied`` in
             ``containerEnv`` so bare ``docker exec`` calls see it too.
-        legacy_clis: the CLIs whose current spec still mounts the
+        legacy_clis: the CLIs whose issued state still mounts the
             pre-shared ``-subscription`` state volume (see
             :func:`legacy_subscription_clis`); a CLI listed here and still on
             ``subscription`` keeps that volume.
-
-    The spec uses only Booley's fixed ``initializeCommand``.  That host hook
-    refuses, which stops external devcontainer launchers before Docker creates
-    anything.  No Project-controlled command or argument participates in it.
     """
     _validate_spec_inputs(app, mask_paths, mask_source)
     seeds = _planned_seeds(app, cli_seeds)
@@ -656,7 +627,6 @@ def build_devcontainer_spec(
         booley_dir_source,
         host_skills,
         trusted_eda_mounts,
-        protected_devcontainer_source,
         mask_paths,
         mask_source,
     )
@@ -679,10 +649,8 @@ def render_devcontainer_json(spec: dict) -> str:
 def write_devcontainer(folder: Path, spec: dict) -> Path:
     """Write *spec* to ``<folder>/.devcontainer/devcontainer.json``; return the path.
 
-    Overwrites Booley's own generated spec (it is regenerated, treated read-only
-    within a session). Refusing a *tracked* ``.devcontainer/`` is the caller's
-    job (``booley init`` / ``booley doctor``), not this writer's. The write is
-    atomic and raises ``SymlinkTargetError`` for a symlinked spec file.
+    Sandbox Issuance does not call it. The write is atomic and raises
+    ``SymlinkTargetError`` for a symlinked spec file.
     """
     path = devcontainer_path(folder)
     replace_regular_file(path, render_devcontainer_json(spec).encode("utf-8"))

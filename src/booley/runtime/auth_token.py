@@ -7,8 +7,8 @@ host login file into a ``subscription`` Sandbox (ADR 0100).
 Under ``api_key``, credentials come from the shell environment or, for Codex,
 from Booley's private host credential store (``~/.config/booley/openai-api-key``,
 mode 0600). Storage lives outside every repository and every bind mount rather
-than baked into the generated ``.devcontainer/devcontainer.json``; the on-disk
-spec keeps the ``${localEnv:...}`` indirection and stays secret-free.
+than baked into the Sandbox spec, which keeps the ``${localEnv:...}``
+indirection and stays secret-free.
 
 Resolution order everywhere: **environment variable first, stored file second.**
 An explicitly exported value always wins, so a shell can override the stored one

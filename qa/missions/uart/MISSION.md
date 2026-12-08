@@ -97,11 +97,12 @@ Try:
 - Repeat `init` and Bootstrap: source, config, generated state, images and skills must not
   drift. A repeated scaffold must keep authored files and Target names. Inspect the core,
   counter, skills, image and Stealth state, then set `[stealth] enabled = false`.
-- Init flags: `--check-only` on stale disposable state reports work and changes nothing;
-  `--force` restores owned generated state and keeps a user sentinel file; `--seed` writes only
-  the folder's devcontainer; `--skip-credentials` touches no credentials; the
-  `--provider`/`--auth` choice matches the issued auth and client policy. `init` inside a
-  Booley-issued Sandbox gets an actionable refusal.
+- Init flags: `--check-only` on stale disposable state reports work and changes
+  nothing; `--force` restores owned generated state and keeps a user sentinel
+  file; `--seed` issues only this folder's Sandbox spec and writes nothing under
+  `.devcontainer`; `--skip-credentials` touches no credentials; the
+  `--provider`/`--auth` choice matches the issued auth and client policy. `init`
+  inside a Booley-issued Sandbox gets an actionable refusal.
 - Break a run-owned managed resource and force-repair it: caches and sentinel survive, then
   check-only reports ready. Windows CRLF fixture: automatic LF reconciliation, the
   `--fix-line-endings` compatibility flag, dirty/hardlinked/protected files refused with bytes
@@ -239,9 +240,9 @@ Try:
 - `session refresh` after a permitted change gives a new immutable identity; an injected
   replacement failure names the failing step and what is still running, and
   rerunning `session refresh` converges.
-- Running the issued Sandbox spec's `initializeCommand` (`booley session
-  prepare --project <root>`) on the host exits 2 with a refusal naming
-  `booley session up`; no container, network or relay is created.
+- Running `booley session prepare --project <root>` on the host exits 2 with a
+  refusal naming `booley session up`; no container, network or relay is
+  created.
 - Dev Containers container refusal and removal
   ([fixtures/legacy-client/README.md](fixtures/legacy-client/README.md)): when
   a container labeled as created by Dev Containers exists for the Project,
