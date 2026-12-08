@@ -91,6 +91,12 @@ def test_verdict_fails_only_on_high_or_critical_with_a_fix(
         pytest.param(
             _report(("SEVERE", "fixed")), 2, "standard: unusable report", id="unknown-severity"
         ),
+        pytest.param(
+            {"ArtifactName": _IMAGE, "Results": [{"Packages": True}]},
+            2,
+            "standard: unusable report",
+            id="packages-not-a-list",
+        ),
     ],
 )
 def test_unusable_report_fails_and_names_the_image(

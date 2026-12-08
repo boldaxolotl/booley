@@ -380,8 +380,8 @@ has drifted from the runtime base: republish it by editing the stage.
 
 The `Security scans` workflow (`security-scans.yml`) runs weekly and on
 `workflow_dispatch`. It holds the checks whose result changes with no repository
-change, one job per scan; a job that runs a scanner holds no write token, and
-only the upload job has `security-events: write`.
+change, each scan in its own jobs. A job that runs a scanner holds no write
+token, and only the upload job has `security-events: write`.
 
 The Sandbox Image scan resolves the `latest` tag of each published
 [Sandbox Image](../../docs/GLOSSARY.md#using-booley) flavor to a digest and
@@ -390,10 +390,11 @@ places:
 
 - The run's job summary counts findings by severity for each flavor. It names no
   vulnerability, because run pages are public.
-- Security → Code scanning lists the findings: filter by tool `Trivy` and
-  category `sandbox-image-standard` or `sandbox-image-riscv`. The SARIF (the
-  result file that feeds code scanning) passes between jobs as an artifact kept
-  for one day.
+- Security → Code scanning lists the findings to people with write access:
+  filter by tool `Trivy`. The API for an alert's instances gives each one's
+  `category`, `sandbox-image-standard` or `sandbox-image-riscv`. The SARIF (the
+  result file that feeds code scanning) passes between jobs as a public artifact
+  kept for one day.
 
 Of the findings, only a High or Critical one with a fix fails its flavor.
 Unfixed findings are uploaded but do not fail it. An image that cannot be
@@ -401,7 +402,8 @@ resolved or scanned also fails the run, and the error names it.
 
 To accept a finding, add it to `.github/ci/trivyignore` with a reason and an
 expiry date, in the format that file's header shows. Until that date the scan
-leaves it out of the counts, the verdict, and the upload. The file is public, so
+leaves that ID out of the counts, the verdict, and the upload, for every package
+of both images, so the reason must hold for all of them. The file is public, so
 give public facts only. Report an exploitable finding privately, as
 [SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
 

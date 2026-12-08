@@ -4,5 +4,6 @@
 #   # <why the package or code path does not affect Booley users>
 #   <ID> exp:YYYY-MM-DD
 #
+# An entry hides that ID in every package of both images.
 # This file is public: give public facts only. Rules: .github/ci/README.md,
 # "Security scans".

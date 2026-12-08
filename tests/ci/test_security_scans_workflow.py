@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 _GITHUB = Path(__file__).parents[2] / ".github"
@@ -41,6 +46,48 @@ def test_every_promoted_sandbox_image_is_scanned() -> None:
 
     assert promoted
     assert {entry.partition("=")[2] for entry in listed.split()} == promoted
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
+@pytest.mark.parametrize(("packages", "usable"), [([], False), ([{"Name": "synthetic"}], True)])
+def test_scan_step_writes_sarif_only_for_a_usable_report(
+    packages: list[dict[str, str]], usable: bool, tmp_path: Path
+) -> None:
+    [script] = [
+        step["run"]
+        for step in _steps(_scans()["jobs"]["sandbox-image-scan"])
+        if step.get("name") == "Scan the image"
+    ]
+    report = {"ArtifactName": "synthetic", "Results": [{"Packages": packages}]}
+    (tmp_path / "stub.json").write_text(json.dumps(report), encoding="utf-8")
+    # Stands in for Trivy: writes the synthetic report, or an inert SARIF, to --output.
+    stub = tmp_path / "trivy"
+    stub.write_bytes(
+        b'#!/bin/sh\nwhile [ "$1" != --output ]; do shift; done\n'
+        b'cp "${RUNNER_TEMP}/stub.json" "$2"\n'
+    )
+    stub.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+        "RUNNER_TEMP": str(tmp_path),
+        "IMAGE": "registry.invalid/sandbox@sha256:synthetic",
+        "FLAVOR": "standard",
+    }
+
+    done = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=_GITHUB.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    assert (done.returncode == 0) is usable, done.stderr
+    assert (tmp_path / "sarif/trivy.sarif").exists() is usable
+    assert (f"Unusable report for {env['IMAGE']}" in done.stdout) is not usable
 
 
 def test_only_the_sarif_upload_job_can_write_security_events() -> None:

@@ -1,6 +1,6 @@
 name: Security scans
 
-# Scans whose result changes with no repository change (#3655), one job per scan.
+# Scans whose result changes with no repository change (#3655), each in its own jobs.
 # A job that runs a scanner holds no write token; only an upload job does.
 # See .github/ci/README.md, "Security scans".
 
@@ -94,12 +94,19 @@ jobs:
         shell: bash
         env:
           IMAGE: ${{ matrix.image }}@${{ matrix.digest }}
+          FLAVOR: ${{ matrix.flavor }}
         run: |
           if ! "${RUNNER_TEMP}/trivy" image --image-src remote --platform linux/amd64 \
             --scanners vuln --list-all-pkgs --skip-db-update --skip-java-db-update \
             --ignorefile .github/ci/trivyignore --disable-telemetry --skip-version-check \
             --quiet --timeout 30m --format json --output "${RUNNER_TEMP}/report.json" "${IMAGE}"; then
             echo "::error title=Sandbox Image scan::Trivy could not scan ${IMAGE}"
+            exit 1
+          fi
+          # Before any SARIF exists: an empty one would close this category's alerts.
+          if ! python3 .github/scripts/image_scan_report.py --check --flavor "${FLAVOR}" \
+            "${RUNNER_TEMP}/report.json"; then
+            echo "::error title=Sandbox Image scan::Unusable report for ${IMAGE}"
             exit 1
           fi
           mkdir -p "${RUNNER_TEMP}/sarif"

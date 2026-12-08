@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Summarize one Sandbox Image's Trivy JSON report and decide its verdict (#7052).
 
-    python3 .github/scripts/image_scan_report.py --flavor NAME REPORT_JSON
+    python3 .github/scripts/image_scan_report.py --flavor NAME [--check] REPORT_JSON
 
 stdout is the job summary: counts by severity, with no vulnerability ID or
-package name, because a public repository's job summaries are public.
+package name, because a public repository's job summaries are public. ``--check``
+only tests that the report is usable, with no summary and no verdict.
 
 Exit 0: no High or Critical finding has a fix. Exit 1: one has, or the report
 lists no package, so nothing was scanned. Exit 2: unreadable or malformed report.
@@ -56,7 +57,13 @@ def _load(path: Path) -> Scan:
     ]
     return Scan(
         require_str_value(report.get("ArtifactName"), field="ArtifactName"),
-        any(result.get("Packages") for result in results),
+        bool(
+            [
+                require_dict(package, field="package")
+                for result in results
+                for package in require_list(result.get("Packages", []), field="Packages")
+            ]
+        ),
         [
             _finding(value)
             for result in results
@@ -85,6 +92,7 @@ def _summary(flavor: str, scan: Scan, blocking: int) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--flavor", required=True)
+    parser.add_argument("--check", action="store_true")
     parser.add_argument("report", type=Path)
     args = parser.parse_args(argv)
     try:
@@ -96,6 +104,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not scan.has_packages:
         print(f"{_ERROR}{scan.image} scanned no packages", file=sys.stderr)
         return 1
+    if args.check:
+        return 0
     blocking = sum(fix for severity, fix in scan.findings if severity in _BLOCKING)
     print(_summary(args.flavor, scan, blocking))
     if blocking:
