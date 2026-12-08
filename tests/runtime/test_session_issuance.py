@@ -84,9 +84,17 @@ def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
 
 
 @pytest.fixture
-def docker_on_path(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
-    """Leave only the Docker fake on PATH."""
-    monkeypatch.setenv("PATH", str(docker.path.parent))
+def installed_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
+    """A host with the Docker fake and an installed ``booley`` that issuance must not name."""
+    home = tmp_path / "installed-home"
+    launcher = home / ".local" / "bin" / ("booley.exe" if os.name == "nt" else "booley")
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    for path in (home, launcher.parent.parent, launcher.parent, launcher):
+        path.chmod(0o755)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(launcher.parent), str(docker.path.parent)]))
 
 
 def _new_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -98,7 +106,7 @@ def _new_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def issuable_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker_on_path: None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, installed_host: None
 ) -> Path:
     """A Project whose plain spec issues against the Docker fake and an empty host config."""
     return _new_project(tmp_path, monkeypatch)
