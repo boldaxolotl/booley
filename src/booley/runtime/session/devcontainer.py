@@ -71,10 +71,9 @@ t3_state_volume_mount = sandbox_spec.t3_state_volume_mount
 t3_state_volume_name = sandbox_spec.t3_state_volume_name
 
 # Default mount source for ``.booley``: the co-located common case.
-# ``session_argv.substitute`` does not support nested variable defaults
-# (``${localEnv:VAR:${localWorkspaceFolder}/...}``), so for non-co-located
-# projects ``booley init`` bakes the resolved absolute host path instead of
-# relying on env-var indirection here.
+# Sandbox Issuance passes the resolved absolute host path instead:
+# ``session_argv.docker_run_argv_from_spec`` hands mount sources to
+# ``docker run`` verbatim and resolves no devcontainer variables.
 DEFAULT_BOOLEY_DIR_SOURCE = "${localWorkspaceFolder}/.booley"
 
 # Sidecar for the stored Codex API key written by ``booley auth --cli codex``.
@@ -242,9 +241,9 @@ def _mask_mounts(mask_paths: Sequence[str], mask_source: str) -> list[str]:
     masking only one view leaves the same bytes readable through the other.
 
     Callers must place these AFTER the Booley Directory mount in the ``mounts``
-    list: :func:`session_argv.docker_run_argv` emits workspaceMount first, then
-    ``mounts`` in order, so a later mask over-mounts its parent instead of being
-    buried by it.
+    list: :func:`session_argv.docker_run_argv_from_spec` emits the bind mounts in
+    order, the workspace mount first and then the ``mounts`` binds, so a later
+    mask over-mounts its parent instead of being buried by it.
     """
     mounts: list[str] = []
     for rel in mask_paths:
