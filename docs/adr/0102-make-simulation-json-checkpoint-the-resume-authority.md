@@ -6,58 +6,65 @@ status: accepted
 
 ## Context
 
-Each Target's `simulation.json` already carries the final projection for Booley
-Dashboard and external readers. Maintaining a separate append-only
-`record/manifest.json` authority for resume and Coverage Record ownership
-duplicated state across directories and forced readers to authenticate against
-per-work-item `record/` store files.
+Each Target's `simulation.json` carries the final projection for Booley
+Dashboard and external readers. A separate `record/manifest.json` authority
+duplicated state and made readers authenticate against per-work-item store
+files.
 
 ## Decision
 
-The versioned checkpoint embedded in `simulation.json` is the sole authority
-for `--resume-from`, public `coverage.json` validation, and Measurement
-coverage reading.
+The versioned checkpoint in `simulation.json` is the sole authority for
+`--resume-from`, public `coverage.json` validation, and Measurement coverage
+reading.
 
-- `SimulateFlow` remains the CLI and immediate-presentation adapter and
+- `SimulationRecord` owns the frozen plan, Simulator Bundle, scheduling,
+  checkpoint, aggregation and resume. `SimulateFlow` is the CLI adapter and
   publishes each Target's final `simulation.json` projection.
-- `SimulationRecord` owns the frozen workload plan, Simulator Bundle,
-  scheduling, checkpoint persistence, aggregation, and explicit resume.
-- Every Target publishes an initial incomplete `simulation.json` containing the
-  versioned checkpoint before execution starts, updates it atomically on
-  active-attempt ownership and terminal work-item results, and marks it
-  complete only when the final projection and any sibling `coverage.json`
+- Each Target publishes an incomplete checkpoint before execution, updates it
+  atomically on attempt ownership and terminal work-item results, and marks
+  it complete only when the final projection and any `coverage.json`
   reference are published.
-- `--resume-from` accepts one exact `targets/<Target>/simulation.json` path,
-  acquires the origin invocation lock, finalizes interrupted lanes before
-  cleanup or retry, verifies frozen workload identity by re-planning the
-  recorded command, and skips work items with committed terminal results.
-  Older `record/manifest.json` paths are refused with a migration message.
-- Public `coverage.json` validation and Measurement coverage readers
-  authenticate against the completed sibling `simulation.json` checkpoint
-  rather than `record/manifest.json`.
-- Checkpoint and execution publications use atomic temp-and-rename replacement
-  without `fsync` so process death never exposes torn files; attempt ownership
-  markers use direct writes without `fsync`.
+- `--resume-from` takes one `targets/<Target>/simulation.json`, takes the
+  origin lock, finalizes interrupted lanes before cleanup or retry, re-plans
+  the recorded command to verify the frozen workload, and skips committed
+  work items. Older `record/manifest.json` paths are refused with a
+  migration message.
+- Publications use atomic replacement without `fsync`, so process death
+  never exposes torn files; attempt ownership markers use direct writes
+  without `fsync`.
 - Simulator Bundle verification runs in place on recovery or reuse, before
-  launch, and after process-tree exit, skipping redundant per-attempt SHA-256
-  re-hashing of unchanged read-only artifacts within one process while always
-  hashing writable bundle manifest and build-evidence JSON files.
+  launch and after exit, re-hashing unchanged read-only artifacts at most
+  once per process but always hashing writable manifest and build-evidence
+  files.
+- A coverage run plans one work item per Test Run, all on one instrumented
+  Simulator Bundle per Target, then one merge-and-publish item once every
+  Test Run has a terminal result. Each Test Run result keeps its raw coverage
+  data's digest or why it has none; failures are kept.
+- The merge replays the kept Test Runs, in frozen plan order, through the
+  same collection and Coverage Record publication as one whole-Target run.
+  `coverage.json` is the commit marker: a partial merge is never published,
+  and an interrupted merge is redone from kept data.
+- Coverage resume reuses the original build, verified in place, and refuses
+  (exit 2, with a fresh command) when verification fails. Data from two
+  builds is never merged.
+- Per-Test-Run coverage stays behind the `coverage-resume` Feature Flag until
+  a minor release; without it a coverage run is one work item per Target.
 
 ## Rejected alternatives
 
-- **Keeping `record/manifest.json` as the resume authority:** forces every
-  resume and coverage reader to traverse per-work-item `record/` store files
-  alongside `simulation.json`.
-- **Inferring the latest resumable run:** an implicit choice can combine
-  evidence with the wrong Target or workload.
-- **Per-checkpoint `fsync` durability:** adds I/O overhead without protecting
-  against a Developer Agent inside the Sandbox.
+- **`record/manifest.json` as the authority:** every reader would traverse
+  per-work-item store files.
+- **Inferring the latest resumable run:** it can pick the wrong Target or
+  workload.
+- **Per-checkpoint `fsync`:** costs I/O without protecting against a
+  Developer Agent inside the Sandbox.
+- **Rebuilding on coverage resume:** the merge could mix two builds' data.
 
 ## Consequences
 
-- Resume refuses workload, revision, checkout-location, or simulator changes
-  and refuses coverage or Cycle Count baseline records.
-- Ordinary HDL tests resume independently; Cocotb batches and coverage runs
-  checkpoint at their real execution granularity.
-- Booley Dashboard and Measurement readers consume one authoritative
-  `simulation.json` per Target without reading `record/manifest.json`.
+- Resume refuses workload, revision, checkout or simulator changes and Cycle
+  Count baseline records. It refuses coverage records until coverage resume
+  ships behind its Feature Flag.
+- Ordinary HDL tests, and coverage Test Runs under the flag, checkpoint one
+  per work item; Cocotb batches checkpoint per batch.
+- Dashboard and Measurement readers consume one `simulation.json` per Target.

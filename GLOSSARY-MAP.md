@@ -19,8 +19,7 @@ the work at hand.
 - **Shared Booley → B-Wave**: a traced Simulation Flow produces a shared
   Trace Artifact, which B-Wave queries or opens in a Waveform Viewer.
 - **Simulation Coverage → Shared Booley**: a Coverage Record measures one
-  shared Target through one Simulation Flow invocation; a Simulation Record may
-  contain a Coverage Record.
+  shared Target in one Simulation Record, which may contain it.
 - **Public QA → all product contexts**: QA missions hunt for bugs across the
   other contexts. Its capability map (`qa/AREAS.md`) is suite mapping, distinct
   from the RTL measurements owned by Simulation Coverage.
