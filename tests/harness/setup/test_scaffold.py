@@ -685,7 +685,6 @@ def _issue_sandbox(root: Path, monkeypatch) -> None:
         issuing.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-fixture")
         fake_docker_host(issuing)
         issue_project(root)
-    reset_cache()
 
 
 def _doctor_findings(root: Path, monkeypatch) -> list:
