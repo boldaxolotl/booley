@@ -1442,12 +1442,18 @@ def test_disabled_fpga_does_not_request_host_vivado(issuable_project: Path) -> N
 
 @pytest.mark.parametrize("egress", ["proxy", "unproxied"])
 def test_licensed_seal_gives_vscode_and_headless_the_same_networks_and_labels(
-    licensed_project: Path, docker: FakeDocker, egress: str
+    licensed_project: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, egress: str
 ) -> None:
-    project = licensed_project
+    licensed_toml = (licensed_project / ".booley" / "booley.toml").read_text(encoding="utf-8")
+    project, _home = _multi_cli_host(
+        (licensed_project,),
+        monkeypatch,
+        licensed_toml + '[agent]\nclis = ["claude"]\nauth = "api_key"\n',
+        env={"ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC", "OPENAI_API_KEY": "SYNTHETIC_OPENAI"},
+    )
     if egress == "unproxied":
         _set_host_egress("unproxied")
-    ask = runtime_spec.IssuanceRequest(project, None, agent_app=dc.APP_NONE)
+    ask = runtime_spec.IssuanceRequest(project, None, agent_app="claude")
     spec = runtime_spec.preview_issuance(ask).spec
     shared = dc.UNPROXIED_NETWORK if egress == "unproxied" else dc.EGRESS_NETWORK
     private = flexnet_docker.resources_for_session(str(project.resolve())).private_network
@@ -1455,12 +1461,16 @@ def test_licensed_seal_gives_vscode_and_headless_the_same_networks_and_labels(
     def flag_values(argv: list[str], flag: str) -> set[str]:
         return {argv[index + 1] for index, item in enumerate(argv) if item == flag}
 
-    headless = session_argv.docker_run_argv(spec, project, "session")
     assert flag_values(spec["runArgs"], "--network") == {shared, private}
-    assert flag_values(headless, "--network") == {shared, private}
 
     stamp = runtime_spec.issue(ask).issuance
+    typed = runtime_spec.validate_issued(project).spec
+    headless = session_argv.docker_run_argv_from_spec(typed, "session")
 
+    assert flag_values(headless, "--network") == {shared, private}
+    assert set(headless) & auth_token.CREDENTIAL_ENV_KEYS == {"ANTHROPIC_API_KEY"}
+    assert headless.environment["ANTHROPIC_API_KEY"] == "SYNTHETIC_ANTHROPIC"
+    assert "SYNTHETIC" not in " ".join(headless)
     assert set(runtime_spec.labels(stamp)) <= flag_values(spec["runArgs"], "--label")
     docker.images[flexnet_docker.RELAY_IMAGE] = "sha256:" + "b" * 64
     with pytest.raises(runtime_spec.RuntimeSpecError, match="relay image has drifted"):

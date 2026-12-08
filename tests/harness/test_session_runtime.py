@@ -36,6 +36,7 @@ from booley.core.host_shell import quote_arg
 from booley.core.project_identity import project_label_id
 from booley.runtime import health, sandbox_spec
 from booley.runtime.images import image_identity, project_image
+from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import (
     _session_ops,
@@ -343,9 +344,15 @@ class TestIssuedRuntimeDriftFix:
 _ISSUED_SPECS: dict[Path, sandbox_spec.SandboxSpec] = {}
 
 
+def _resolve_workspace_variables(value: str, workspace: Path) -> str:
+    """Resolve the workspace variables a test dict spec carries, as issuance bakes them."""
+    value = value.replace("${localWorkspaceFolderBasename}", workspace.name)
+    return value.replace("${localWorkspaceFolder}", docker_mount_path(workspace))
+
+
 def _dict_to_sandbox_spec(spec: dict, workspace: Path) -> sandbox_spec.SandboxSpec:
     """Type a test dict spec for ``validate_issued`` fixtures, parsing it as issuance does."""
-    mounts = [session_argv.substitute(raw, workspace) for raw in spec.get("mounts") or ()]
+    mounts = [_resolve_workspace_variables(raw, workspace) for raw in spec.get("mounts") or ()]
     env, forwarded, binds, volumes = runtime_spec._spec_env_and_mounts(
         workspace, spec | {"mounts": mounts}
     )
@@ -363,7 +370,7 @@ def _dict_to_sandbox_spec(spec: dict, workspace: Path) -> sandbox_spec.SandboxSp
         memory_swap=memory_swap,
         bind_mounts=binds,
         volume_mounts=volumes,
-        env={key: session_argv.substitute(value, workspace) for key, value in env.items()},
+        env={key: _resolve_workspace_variables(value, workspace) for key, value in env.items()},
         forwarded_env_keys=forwarded,
         labels=dict(x.split("=", 1) for x in _flag_values(args, "--label") if "=" in x),
         post_create_command=str(spec.get("postCreateCommand") or ""),
@@ -1069,7 +1076,9 @@ def _docker_mounts(spec: dict, workspace: Path, booley_dir_target: str) -> list[
     mounts: list[dict] = []
     for raw in [spec["workspaceMount"], *spec["mounts"]]:
         fields = dict(
-            f.split("=", 1) for f in session_argv.substitute(raw, workspace).split(",") if "=" in f
+            f.split("=", 1)
+            for f in _resolve_workspace_variables(raw, workspace).split(",")
+            if "=" in f
         )
         target = fields["target"]
         mount = {
@@ -1089,7 +1098,8 @@ def _docker_mounts(spec: dict, workspace: Path, booley_dir_target: str) -> list[
 def _issued_container(spec: dict, workspace: Path, *, vscode: bool = False) -> dict:
     """Inspect state of a container started exactly as *spec* issues it."""
     container = {
-        key: session_argv.substitute(str(v), workspace) for key, v in spec["containerEnv"].items()
+        key: _resolve_workspace_variables(str(v), workspace)
+        for key, v in spec["containerEnv"].items()
     }
     sections = (container,) if vscode else (spec["remoteEnv"], container)
     environment = {key: value for section in sections for key, value in section.items()}
@@ -3111,10 +3121,11 @@ def test_container_swap_limit_unsupported_host_reports_unlimited(
 
 def test_docker_run_carries_literal_identity_and_cleanup_hooks(tmp_path):
     spec = build_spec(dc.APP_NONE)
-    argv = session_argv.docker_run_argv(spec, tmp_path, "test")
-    for key, value in spec["containerEnv"].items():
-        if key.startswith("GIT_CONFIG_"):
-            assert argv.count(f"{key}={value}") == 2
+    argv = session_argv.docker_run_argv_from_spec(_dict_to_sandbox_spec(spec, tmp_path), "test")
+    identity = {k: v for k, v in spec["containerEnv"].items() if k.startswith("GIT_CONFIG_")}
+    assert identity
+    for key, value in identity.items():
+        assert argv.count(f"{key}={value}") == 1
     assert "incontainer_git_identity_cleanup" in spec["postCreateCommand"]
     assert "incontainer_git_identity_cleanup" in spec["postStartCommand"]
 
@@ -3170,7 +3181,8 @@ def test_spawn_passes_credential_in_child_env_without_secret_argv(
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "SYNTHETIC_SECRET")
     spec = _spec(credentials={"CLAUDE_CODE_OAUTH_TOKEN": "PLAN_VALUE_UNUSED"})
     fake_docker.images[spec["image"]] = spec["image"]
-    command = session_argv.docker_run_argv(spec, workspace, "test")
+    typed = _dict_to_sandbox_spec(spec, workspace)
+    command = session_argv.docker_run_argv_from_spec(typed, "test")
     # Only `run_argv` handing `DockerRunArgv.environment` to the child can now carry the secret.
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "changed-after-build")
 
@@ -3931,15 +3943,6 @@ def test_spec_read_retries_sharing_errors(workspace, monkeypatch, fake_docker, h
         assert attempts[stamp] > 1
 
 
-def _two_cli_spec(*, app: str = "claude", record: str, **remote_env: str) -> dict:
-    """A Claude-default spec recording *record* as its Agent CLI set."""
-    spec = _spec()
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = app
-    spec["remoteEnv"]["BOOLEY_AGENT_CLIS"] = record
-    spec["remoteEnv"].update(remote_env)
-    return spec
-
-
 _GATEWAY_REFS = {
     "BOOLEY_GATEWAY_URL": "${localEnv:BOOLEY_GATEWAY_URL}",
     "BOOLEY_GATEWAY_TOKEN": "${localEnv:BOOLEY_GATEWAY_TOKEN}",
@@ -3949,13 +3952,6 @@ _GATEWAY_ENV = {
     "BOOLEY_GATEWAY_URL": "https://gateway.example.test/v1",
     "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_GATEWAY_TOKEN",
 }
-_OPENAI_REF = {"OPENAI_API_KEY": "${localEnv:OPENAI_API_KEY}"}
-_API_KEY_REFS = {**_OPENAI_REF, "ANTHROPIC_API_KEY": "${localEnv:ANTHROPIC_API_KEY}"}
-
-
-def _gateway_spec(**remote_env: str) -> dict:
-    """A Claude-default issued-shape spec with Codex on the gateway (one token ref)."""
-    return _two_cli_spec(record=_GATEWAY_RECORD, **{**_GATEWAY_REFS, **remote_env})
 
 
 def _export_gateway(monkeypatch: pytest.MonkeyPatch, **overrides: str | None) -> None:
@@ -3970,169 +3966,6 @@ def _export_gateway(monkeypatch: pytest.MonkeyPatch, **overrides: str | None) ->
             monkeypatch.delenv(key, raising=False)
         else:
             monkeypatch.setenv(key, value)
-
-
-def _api_policy_spec() -> dict:
-    """A Claude-only spec that requires an API key and refers to the host's."""
-    return _two_cli_spec(
-        record="claude=api_key",
-        BOOLEY_PRIMARY_AUTH="api_key",
-        ANTHROPIC_API_KEY=_API_KEY_REFS["ANTHROPIC_API_KEY"],
-    )
-
-
-def _spec_without_transport(app: str) -> dict:
-    """A spec of *app* that requires an API key but forwards no credential."""
-    spec = _spec()
-    spec["remoteEnv"]["BOOLEY_AGENT_APP"] = app
-    spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] = "api_key"
-    for credential in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"):
-        spec["remoteEnv"].pop(credential, None)
-    return spec
-
-
-def _both_api_key_spec() -> dict:
-    return _two_cli_spec(
-        record="claude=api_key,codex=api_key", BOOLEY_PRIMARY_AUTH="api_key", **_API_KEY_REFS
-    )
-
-
-def _export_only(monkeypatch: pytest.MonkeyPatch, env: dict[str, str | None]) -> None:
-    """Clear every credential and gateway variable of the host, then export *env*."""
-    from booley.config.gateway import GATEWAY_FORWARDED_ENV
-    from booley.runtime import auth_token
-
-    for key in (
-        *auth_token.CREDENTIAL_ENV_KEYS,
-        *GATEWAY_FORWARDED_ENV,
-        "BOOLEY_GATEWAY_TOKEN_COMMAND",
-    ):
-        monkeypatch.delenv(key, raising=False)
-    for key, value in env.items():
-        if value is not None:
-            monkeypatch.setenv(key, value)
-
-
-@pytest.mark.parametrize(
-    ("build", "env", "message"),
-    [
-        pytest.param(_api_policy_spec, {}, r"requires.*credential", id="api-key-missing"),
-        pytest.param(
-            lambda: _spec_without_transport("claude"),
-            {"ANTHROPIC_API_KEY": "SYNTHETIC_LATE_KEY"},
-            "refresh",
-            id="late-claude-export",
-        ),
-        pytest.param(
-            lambda: _spec_without_transport("codex"),
-            {"OPENAI_API_KEY": "SYNTHETIC_LATE_KEY"},
-            "refresh",
-            id="late-codex-export",
-        ),
-        pytest.param(
-            lambda: _two_cli_spec(record="claude=subscription", **_OPENAI_REF),
-            {"OPENAI_API_KEY": "SYNTHETIC_OPENAI"},
-            "credential environment",
-            id="unlisted-cli",
-        ),
-        pytest.param(_both_api_key_spec, {}, r"requires.*credential", id="default-key-missing"),
-        pytest.param(
-            lambda: _two_cli_spec(record="claude=subscription,bogus=subscription"),
-            {},
-            "Agent CLI record",
-            id="malformed-record",
-        ),
-        pytest.param(
-            lambda: _two_cli_spec(record="claude=auto"),
-            {},
-            r"retired auth 'auto'.*refresh the Sandbox",
-            id="retired-auto",
-        ),
-        pytest.param(
-            _gateway_spec,
-            {**_GATEWAY_ENV, "BOOLEY_GATEWAY_URL": None},
-            "BOOLEY_GATEWAY_URL",
-            id="gateway-url-unset",
-        ),
-        # Another token source exported than the one the spec issued.
-        pytest.param(
-            _gateway_spec,
-            {
-                **_GATEWAY_ENV,
-                "BOOLEY_GATEWAY_TOKEN": None,
-                "BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token",
-            },
-            "BOOLEY_GATEWAY_TOKEN is not set",
-            id="other-token-source",
-        ),
-        pytest.param(
-            _gateway_spec,
-            {**_GATEWAY_ENV, "BOOLEY_GATEWAY_TOKEN_COMMAND": "print-token"},
-            "exactly one",
-            id="both-token-sources",
-        ),
-        pytest.param(
-            _gateway_spec,
-            {**_GATEWAY_ENV, "BOOLEY_GATEWAY_URL": "http://gateway.example.test"},
-            "BOOLEY_GATEWAY_URL",
-            id="invalid-gateway-url",
-        ),
-        pytest.param(
-            lambda: _gateway_spec(BOOLEY_GATEWAY_TOKEN="SYNTHETIC_LITERAL"),
-            _GATEWAY_ENV,
-            "credential environment",
-            id="literal-gateway-value",
-        ),
-    ],
-)
-def test_docker_run_argv_refuses_unusable_credentials(workspace, monkeypatch, build, env, message):
-    _export_only(monkeypatch, env)
-    with pytest.raises(sr.SessionError, match=message):
-        session_argv.docker_run_argv(build(), workspace, "test")
-
-
-@pytest.mark.parametrize(
-    ("build", "env"),
-    [
-        pytest.param(
-            lambda: _two_cli_spec(record="claude=subscription,codex=api_key", **_OPENAI_REF),
-            {"OPENAI_API_KEY": "SYNTHETIC_OPENAI"},
-            id="listed-cli",
-        ),
-        # A missing key for the non-default Codex must not block the whole Sandbox.
-        pytest.param(
-            _both_api_key_spec,
-            {"ANTHROPIC_API_KEY": "SYNTHETIC_ANTHROPIC"},
-            id="non-default-key-missing",
-        ),
-        pytest.param(_gateway_spec, _GATEWAY_ENV, id="gateway"),
-    ],
-)
-def test_docker_run_argv_forwards_credentials_by_name(workspace, monkeypatch, build, env):
-    _export_only(monkeypatch, env)
-
-    command = session_argv.docker_run_argv(build(), workspace, "test")
-
-    flags = _flag_values(command, "-e")
-    for key, value in env.items():
-        assert command.environment[key] == value
-        assert key in flags
-        assert value not in " ".join(command)
-    assert not any("localEnv" in flag for flag in flags)
-
-
-def test_docker_run_argv_keeps_literal_gateway_values_without_gateway_record(
-    workspace, monkeypatch
-):
-    """A hand-written spec (no record) keeps its literal environment and no refusal."""
-    for key in ("BOOLEY_GATEWAY_URL", "BOOLEY_GATEWAY_TOKEN"):
-        monkeypatch.delenv(key, raising=False)
-    spec = _spec()
-    spec["remoteEnv"].update(
-        BOOLEY_GATEWAY_URL="https://gateway.example.test/v1", BOOLEY_GATEWAY_TOKEN="LITERAL"
-    )
-    command = session_argv.docker_run_argv(spec, workspace, "test")
-    assert "BOOLEY_GATEWAY_TOKEN=LITERAL" in _flag_values(command, "-e")
 
 
 def test_enter_running_headless_gateway_sandbox_without_exports_names_variable(
