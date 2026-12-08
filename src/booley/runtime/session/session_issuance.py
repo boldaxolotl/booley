@@ -75,6 +75,7 @@ from booley.runtime.mcp_config import DEVELOPER_AGENT_ENV
 from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.session import devcontainer as dc
+from booley.runtime.session import legacy_spec_file
 from booley.runtime.session.devcontainer import BOOLEY_DIR_TARGET, INTERACTIVE_ROLE_LABEL
 from booley.runtime.session.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy_with_status
@@ -824,6 +825,7 @@ def issue(
     """
     project = request.project_root.resolve(strict=True)
     reject_external_booley_dir(project)
+    v5_spec_digest = _prior_v5_spec_digest(project)
     try:
         with eda_requirements.lease_requirements(
             project, vivado_enabled=flow_enabled("fpga", project)
@@ -844,6 +846,8 @@ def issue(
             issuance = _persist_prepared(project, prepared, requirements=requirements)
     except (BooleyLayoutError, FlowConfigError, eda_requirements.SessionRequirementsError) as exc:
         raise RuntimeSpecError(str(exc)) from exc
+    if v5_spec_digest is not None:
+        legacy_spec_file.remove_v5_spec_file(project, v5_spec_digest)
     return IssuedSandbox(issuance, _mounts(sources))
 
 
@@ -2168,6 +2172,15 @@ def _v5_spec_file_digest(record: Mapping[str, object]) -> str | None:
     ):
         return None
     return digest
+
+
+def _prior_v5_spec_digest(project: Path) -> str | None:
+    """The spec-file digest of the Project's version-5 record, before issuance replaces it."""
+    try:
+        record = stamp_store().read(str(project))
+    except RuntimeSpecError:
+        return None
+    return None if record is None else _v5_spec_file_digest(record)
 
 
 def _v5_spec_mounts(record: Mapping[str, object], project: Path) -> list[str]:
