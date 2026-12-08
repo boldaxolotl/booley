@@ -405,7 +405,10 @@ def _add_module_sources(root: Path) -> None:
 
 def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
-    from booley.flows.sim.coverage_reference import resolve_coverage_record_reference
+    from booley.flows.sim.coverage_reference import (
+        open_coverage_record_reference_query,
+        resolve_coverage_record_reference,
+    )
     from booley.flows.sim.coverage_source_gaps import source_gap_paths
     from booley.flows.sim.flow import SimulateFlow
     from booley.flows.sim.request import SimRequest
@@ -425,6 +428,7 @@ def test_real_lexical_scan_reports_unused_module_sources(tmp_path):
     assert paths == ("rtl/conditional.sv", "rtl/unused.sv")
     assert "RTL sources without coverage points: 2" in result.outcome.report_text
     assert "rtl/unused.sv" in result.outcome.report_text
-    assert CoverageEvidenceSession(coverage_record, None).query({"view": "zero_point_sources"})[
-        "paths"
-    ] == list(paths)
+    with open_coverage_record_reference_query(path) as resolved:
+        assert CoverageEvidenceSession(resolved.query, None).query({"view": "zero_point_sources"})[
+            "paths"
+        ] == list(paths)
