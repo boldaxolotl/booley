@@ -620,7 +620,6 @@ def prepare_synth_unit(flow, tmp_path, monkeypatch):
         build_dir=build, spec=SimpleNamespace(timing=SimpleNamespace(mode="logical"))
     )
     recipe = SimpleNamespace(
-        command=["spec"],
         resolved=SimpleNamespace(files=(), build_root=tmp_path),
         project_paths=ProjectSourcePaths(BUILD_NAMES),
     )

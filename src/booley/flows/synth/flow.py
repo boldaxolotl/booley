@@ -22,7 +22,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, ClassVar
 
 from booley.core.boundary import (
@@ -75,7 +75,6 @@ from booley.flows.plan import (
     FlowPlan,
     WorkUnitPlan,
     WorkUnitRole,
-    normalize_plan_argv,
     normalize_plan_path,
     stable_unit_id,
 )
@@ -105,6 +104,7 @@ from booley.flows.synth.cli import SynthArguments
 from booley.flows.synth.mode import SynthMode, runs_openroad
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import (
+    DEFAULT_TIMING_REPORT_PATHS,
     UnconstrainedTiming,
     parse_perclock,
     parse_unconstrained_timing,
@@ -139,16 +139,15 @@ from ..implementation_report import (
 from ..invocation import resolve_timeout_ms
 from ..run_evidence import build_flow_run_evidence
 from ..target_parameters import vlogdefine_args as _vlogdefine_args
-from ..target_parameters import vlogparam_specs
 from .implementation_report import (
     build_synth_implementation_report,
     synth_metrics_from_baseline_payload,
 )
 from .recipe import (
     resolve_synth_mode,
-    synthesis_recipe_args,
     synthesis_recipe_snapshot,
     synthesis_recipe_snapshot_fingerprint,
+    synthesis_spec,
 )
 
 logger = logging.getLogger(__name__)
@@ -158,7 +157,6 @@ logger = logging.getLogger(__name__)
 class _PlannedSynthRecipe:
     """Resolved synthesis recipe for one planning or execution pass."""
 
-    command: tuple[str, ...]
     resolved: Any
     project_paths: ProjectSourcePaths
 
@@ -240,10 +238,10 @@ def _fail_on_timing_violation(work_dir: Path) -> bool:
 def _timing_report_paths(work_dir: Path) -> int | None:
     """``[flows.synth].timing_report_paths`` — worst setup paths per timing report.
 
-    ``None`` when unset, so the backend default applies and the configure argv
-    stays unchanged. The count is a report-size policy, not a recipe input: it
-    must not enter the recipe fingerprint, which is why it lives here and not in
-    a Target's ``advanced_settings_openroad``.
+    ``None`` when unset, so the backend default applies. The count is a
+    report-size policy, not a recipe input: it must not enter the recipe
+    fingerprint, which is why it lives here and not in a Target's
+    ``advanced_settings_openroad``.
 
     Raises ``BoundaryError`` on anything but an integer of at least 1.
     """
@@ -1178,11 +1176,6 @@ def _build_report_dict(
 # ---------------------------------------------------------------------------
 
 
-def _work_relpath(path: Path, work_dir: Path) -> str:
-    """The POSIX path of *path* relative to the physical *work_dir*."""
-    return posix_relpath(path.resolve(), work_dir.resolve())
-
-
 def _tool_source_paths(planned: _PlannedSynthRecipe, build_dir: Path) -> ProjectSourcePaths:
     """The Project path of each Target source, by every name synthesis output gives it."""
     export_root = Path(planned.resolved.build_root)
@@ -1288,40 +1281,22 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     # Minimum outer MCP kill budget (seconds).
     default_timeout: ClassVar[int] = 7200
 
-    # The built-in flow is make-driven: run_yosys_syn renders the build tree,
+    # The built-in flow is make-driven: the configure half renders the build tree,
     # then results are interpreted from files under that same directory.
 
-    # -- Command builder for a single config ----------------------------------
+    # -- Planning one config --------------------------------------------------
 
-    def _append_rtl_source_args(
-        self, cmd: list[str], resolved: fusesoc_registry.ResolvedTarget, work_dir: Path
-    ) -> str:
-        """Append ``-t``/``--extra-rtl``/``--inc-dir`` flags; return the top module."""
-        # Top comes from the resolved Target (decision 12).
-        top = resolved.toplevel
-        if top:
-            cmd.extend(["-t", top])
-        for f in resolved.rtl_hdl_source_files:
-            cmd.extend(["--extra-rtl", _work_relpath(f.absolute(resolved.build_root), work_dir)])
-        for inc in resolved.rtl_include_dirs:
-            cmd.extend(["--inc-dir", _work_relpath(inc, work_dir)])
-        return top
-
-    def _append_sta_constraint_args(
+    def _check_sta_constraints(
         self,
-        cmd: list[str],
         resolved: fusesoc_registry.ResolvedTarget,
         target: str,
         work_dir: Path,
         synth_mode: SynthMode,
     ) -> None:
-        """Append Target-owned ``--sta-sdc`` flags for physical synthesis."""
+        """Refuse a physical Target whose SDC fileset cannot constrain the run."""
         if not synth_mode.runs_openroad:
             return
-        # STA constraints from the Target's file_type:SDC fileset (ADR 0029):
-        # forward one --sta-sdc per file, in EDAM fileset order. Same boundary
-        # treatment as --extra-rtl — each is a path relative to the worktree,
-        # resolved against /work inside the sandbox.
+        # STA constraints come from the Target's file_type:SDC fileset (ADR 0029).
         for sdc_file in resolved.sdc_files:
             path = sdc_file.absolute(resolved.build_root).resolve()
             try:
@@ -1339,7 +1314,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 raise BoundaryError(
                     f"synth: Target {target!r} SDC file is not readable: {path}: {exc}"
                 ) from exc
-            cmd.extend(["--sta-sdc", _work_relpath(path, work_dir)])
         if not resolved.sdc_files:
             raise BoundaryError(
                 f"synth: physical Target {target!r} has no timing constraints. "
@@ -1347,29 +1321,16 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 "Logical synthesis may run without SDC."
             )
 
-    def _append_typed_param_args(
-        self, cmd: list[str], resolved: fusesoc_registry.ResolvedTarget, target: str, top: str
+    def _warn_if_simulation_target(
+        self, resolved: fusesoc_registry.ResolvedTarget, target: str
     ) -> None:
-        """Append ``-d``/``-p`` typed-param flags and warn on likely sim Targets."""
-        # FuseSoC owns build-time defines. ``vlogdefine`` parameters on this
-        # Target are the sole source, shared with FPGA.
-        defines = _vlogdefine_args(resolved.parameters)
-        for define in defines:
-            cmd.extend(["-d", define])
-        for name, parameter in vlogparam_specs(resolved.parameters).items():
-            cmd.extend(["-p", f"{name}={parameter.value}"])
-            if parameter.is_string:
-                cmd.extend(["--param-datatype", f"{name}={parameter.datatype}"])
-        # Warn early when the target looks aimed at simulation (testbench top or
-        # SIMULATION define) — otherwise it fails deep inside Yosys.
-        for warning in _synth_target_warnings(top, defines):
-            logger.warning("Synth %s: %s", target, warning)
+        """Warn early when the Target looks aimed at simulation.
 
-    def _append_synth_recipe_args(
-        self, cmd: list[str], resolved: fusesoc_registry.ResolvedTarget, target: str
-    ) -> None:
-        """Append the shared normalized synthesis recipe for this invocation."""
-        cmd.extend(synthesis_recipe_args(resolved.flow_options, self.args, target=target))
+        A testbench top or a SIMULATION define otherwise fails deep inside Yosys.
+        """
+        defines = _vlogdefine_args(resolved.parameters)
+        for warning in _synth_target_warnings(resolved.toplevel, defines):
+            logger.warning("Synth %s: %s", target, warning)
 
     def _resolve_synth_target(
         self, target: str, *, build_root: Path | None = None
@@ -1413,67 +1374,56 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _resolve_synth_recipe(
         self, target: str, *, build_root: Path | None = None
     ) -> _PlannedSynthRecipe:
-        """Resolve *target* and build its validated run_yosys_syn spec argv.
+        """Resolve *target* and run its planning checks.
 
-        FuseSoC owns design description; this command-gen exception forwards
-        its staged sources into Booley's make-driven Yosys/OpenROAD module.
         Baselines point ``work_dir`` at a separate commit export, so resolution and
-        artifacts remain isolated. The argv also remains runnable for dry-run.
+        artifacts remain isolated.
         """
         resolved = self._resolve_synth_target(target, build_root=build_root)
         self._record_recipe_evidence(target, resolved)
         work_dir = Path(self.args.work_dir)
-        cmd = ["python3", "-m", "booley.flows.synth.backends.configure", "configure"]
-        top = self._append_rtl_source_args(cmd, resolved, work_dir)
         synth_mode = resolve_synth_mode(resolved.flow_options, target=target)
-        self._append_sta_constraint_args(cmd, resolved, target, work_dir, synth_mode)
-        self._append_typed_param_args(cmd, resolved, target, top)
-        self._append_synth_recipe_args(cmd, resolved, target)
-        if self._report_path_count is not None:
-            cmd.extend(["--timing-report-paths", str(self._report_path_count)])
-        cmd.extend(["-w", target])
+        self._check_sta_constraints(resolved, target, work_dir, synth_mode)
+        self._warn_if_simulation_target(resolved, target)
         try:
             load_timing_config(work_dir)
         except SystemExit as exc:
             raise BoundaryError(str(exc.code)) from None
         paths = ProjectSourcePaths.for_target(self._target_handle(target), resolved)
-        return _PlannedSynthRecipe(tuple(cmd), resolved, paths)
-
-    def _build_synth_cmd(self, target: str) -> list[str]:
-        """Return the mutable compatibility argv for one resolved recipe."""
-        return list(self._resolve_synth_recipe(target).command)
+        return _PlannedSynthRecipe(resolved, paths)
 
     def _synth_build_dir(self, target: str) -> Path:
         """The make-driven synth build dir for *target* (under its work root).
 
         A ``synth/`` leaf inside the per-target Edalize work root keeps the
         rendered scripts/Makefile/logs clear of the FuseSoC-staged tree that
-        shares the root. Wiped together with the root by ``_build_synth_cmd``'s
-        pre-resolution cleanup.
+        shares the root. Wiped together with the root by
+        ``_resolve_synth_target``'s pre-resolution cleanup.
         """
         return self._target_work_root(target) / "synth"
 
-    def _configure_synth(self, target: str, cmd: list[str]) -> Any:
-        """Render *target*'s make-driven build dir from the spec argv (ADR 0037 §8).
+    def _configure_synth(self, target: str, planned: _PlannedSynthRecipe) -> Any:
+        """Render *target*'s make-driven build dir (ADR 0037 §8).
 
-        The configure half: *cmd* (the run_yosys_syn spec argv built by
-        ``_build_synth_cmd``) is parsed back by run_yosys_syn's own parser —
-        guaranteeing the two stay shape-compatible — resolved against this
-        run's work_dir, and rendered into scripts + a Makefile. Returns the
+        The configure half: builds the spec of the resolved Target and renders it
+        into scripts + a Makefile. Returns the
         :class:`booley.flows.synth.backends.pipeline.SynthPlan` the interpret half consumes.
 
         The liberty existence check is hard because configuration and execution
         share the Sandbox filesystem.
 
-        Raises ``SystemExit`` (run_yosys_syn's validation guards) or ``OSError``
-        (render failure); ``_execute_target`` maps both to infra errors.
+        Raises ``SystemExit`` (the spec's validation guards), ``BoundaryError`` or
+        ``OSError`` (render failure); ``_synthesize_target`` maps them to infra errors.
         """
-        from booley.flows.synth.backends import configure as run_yosys_syn
         from booley.flows.synth.backends import pipeline as syn_make
 
-        args = run_yosys_syn.parse_configure_argv(cmd)
-        spec = run_yosys_syn.resolve_spec(
-            args, project_root=Path(self.args.work_dir), require_liberty=True
+        report_paths = self._report_path_count
+        spec = synthesis_spec(
+            planned.resolved,
+            self.args,
+            target=target,
+            project_root=Path(self.args.work_dir),
+            report_paths=(DEFAULT_TIMING_REPORT_PATHS if report_paths is None else report_paths),
         )
         return syn_make.configure_synthesis(spec, self._synth_build_dir(target))
 
@@ -1573,7 +1523,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         # whole _run.
         try:
             planned = self._resolve_synth_recipe(target)
-            cmd = list(planned.command)
         except fusesoc_registry.FuseSocError as exc:
             logger.warning("Synth %s: FuseSoC resolution failed: %s", target, exc)
             return _infra_metrics(str(exc)), str(exc)
@@ -1589,18 +1538,13 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         role = getattr(self, "_execution_role", "candidate")
         announce_unit(f"{role}: configure", target=target)
         timeout_s = self._timeout_ms() / 1000.0
-        # DEBUG, not INFO: the joined argv sprays one ``--extra-rtl <file>``
-        # pair per source file into captured stderr, eating the MCP layer's
-        # 12KB stdout/stderr budget on every run. The full spec remains
-        # reachable via --log-level debug (and --dry-run prints it).
-        logger.debug("Synth %s: %s (timeout=%.0fs)", target, " ".join(cmd), timeout_s)
 
-        # ADR 0037 §8 configure half: parse the spec argv back in-process and
-        # render the sv2v/yosys/STA scripts + Makefile into the build dir. The
-        # run_yosys_syn resolution guards report via sys.exit("ERROR: ...");
-        # in-process that is a SystemExit to map onto the infra-error path.
+        # ADR 0037 §8 configure half: render the sv2v/yosys/STA scripts +
+        # Makefile into the build dir. The spec's resolution guards report via
+        # sys.exit("ERROR: ..."); in-process that is a SystemExit to map onto
+        # the infra-error path.
         try:
-            plan = self._configure_synth(target, cmd)
+            plan = self._configure_synth(target, planned)
         except SystemExit as exc:
             msg = str(exc.code) if exc.code is not None else "synthesis configure failed"
             logger.warning("Synth %s: configure failed: %s", target, msg)
@@ -2320,40 +2264,12 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             constraints=constraints,
             parameters=resolved.parameters,
             recipe=plan_recipe,
-            commands=(
-                CommandPlan(
-                    self._normalized_synth_plan_command(planned, root), cwd=".", template=True
-                ),
-                *(CommandPlan(command, cwd=".", template=True) for command in make_commands),
+            commands=tuple(
+                CommandPlan(command, cwd=".", template=True) for command in make_commands
             ),
             expected_artifacts=(
                 normalize_plan_path(self._target_work_root(target) / "run.log", root),
             ),
-        )
-
-    @staticmethod
-    def _normalized_synth_plan_command(
-        planned: _PlannedSynthRecipe, root: Path
-    ) -> tuple[str, ...]:
-        """Replace disposable staged paths with their Target-owned names."""
-        replacements = {
-            _work_relpath(item.absolute(planned.resolved.build_root), root): Path(
-                item.name
-            ).as_posix()
-            for item in planned.resolved.files
-        }
-        replacements.update(
-            {
-                _work_relpath(item.absolute(planned.resolved.build_root).parent, root): (
-                    PurePosixPath(Path(item.name).as_posix()).parent.as_posix()
-                )
-                for item in planned.resolved.files
-                if item.is_include
-            }
-        )
-        return tuple(
-            replacements.get(argument, argument)
-            for argument in normalize_plan_argv(planned.command, root)
         )
 
     def _plan_candidate_unit(self, target: str, revision: str | None) -> WorkUnitPlan:

@@ -29,13 +29,12 @@ from booley.flows import artifacts, run_evidence
 from booley.flows.base import SubprocessResult
 from booley.flows.edam import try_work_root_lease, work_root_lease
 from booley.flows.progress_lifecycle import abort_open_progress
-from booley.flows.synth.backends import configure
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys.parsing import parse_stat
 from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics, synth_target_report_slug
-from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.recipe import (
     default_recipe_args,
+    resolve_synth_mode,
     synthesis_recipe_changes,
     synthesis_recipe_snapshot,
     synthesis_recipe_snapshot_fingerprint,
@@ -240,7 +239,7 @@ def _fake_synth_resolved(
         ),
         # A file_type:SDC fileset is the post-ADR-0029 norm for a synth Target
         # and (ADR 0031) the thing whose absence is now a hard error — so the
-        # default fake carries one, exercising the --sta-sdc forwarding path.
+        # default fake carries one, exercising the timing SDC path.
         fusesoc_registry.ResolvedFile(name="src/syn_demo_0/constraints/dut.sdc", file_type="SDC"),
         fusesoc_registry.ResolvedFile(
             name="src/syn_demo_0/tb/tb_dut.sv", file_type="systemVerilogSource", tags=("tb",)
@@ -389,29 +388,41 @@ def _stub_plan(
     return syn_make.SynthPlan(build_dir=build_dir, spec=spec)
 
 
+_REAL_CONFIGURE_SYNTH = AsicSynthesizeFlow._configure_synth
+
+
+def _canned_configure(flow: AsicSynthesizeFlow, target: str, planned: Any) -> syn_make.SynthPlan:
+    mode = resolve_synth_mode(planned.resolved.flow_options, target=target)
+    return _stub_plan(Path(flow.args.work_dir), target, mode=mode)
+
+
+@dataclasses.dataclass
+class _Configure:
+    """The configure half a test runs, and the plan it returned per Target."""
+
+    configure: Callable[[AsicSynthesizeFlow, str, Any], syn_make.SynthPlan] = _canned_configure
+    plans: dict[str, syn_make.SynthPlan] = dataclasses.field(default_factory=dict)
+
+
 @pytest.fixture(autouse=True)
 def _stub_configure_synth():
     """Default the configure half (ADR 0037 §8) to a canned plan.
 
     The execution-path tests mock the boundary executor and feed it synthetic
-    output; real script rendering would fail because the fake resolved sources
-    never exist on disk. The spec argv still runs for real: the fixture records
-    each Target's configure argv in the dict it yields and stubs only the render
-    step. Tests that exercise rendering itself call ``run_yosys_syn.resolve_spec``
-    / ``syn_make`` directly (see tests/flows/synth/backends/yosys/test_pipeline.py
-    and the golden Makefile snapshots).
+    output; real script rendering would fail on a host without a Liberty file.
+    Tests of what the configure half builds swap the real one back in
+    (``SynthCli.configure_for_real``).
     """
-    configured: dict[str, list[str]] = {}
+    stub = _Configure()
 
-    def fake_configure(self, target, cmd):
-        configured[target] = list(cmd)
-        mode = cmd[cmd.index("--synth-mode") + 1]
-        return _stub_plan(Path(self.args.work_dir), target, mode=mode)
+    def fake_configure(self, target, planned):
+        stub.plans[target] = stub.configure(self, target, planned)
+        return stub.plans[target]
 
     # `_configure_synth` renders the build dir the EDA tools read, and no test
     # host has them; no public name reaches that step alone.
     with patch.object(AsicSynthesizeFlow, "_configure_synth", fake_configure):
-        yield configured
+        yield stub
 
 
 # ===========================================================================
@@ -433,18 +444,26 @@ class SynthCli:
     """Drive the ASIC Synthesis Flow through ``execute_cli`` against a temporary Project.
 
     The faked tool output carries no OpenROAD result, so a physical Target's run
-    ends in a failed verdict; tests of the configure argv read ``configured``
+    ends in a failed verdict; tests of the configure half read ``configure.plans``
     instead of the exit code.
     """
 
     project: Path
     resolution: _Resolution
-    configured: dict[str, list[str]]
+    configure: _Configure
     tool_output: SubprocessResult | Callable[[list[str]], SubprocessResult] = dataclasses.field(
         default_factory=lambda: _PASS_OUTPUT
     )
     commands: list[list[str]] = dataclasses.field(default_factory=list)
     flow: AsicSynthesizeFlow | None = None
+
+    def configure_for_real(self, monkeypatch: pytest.MonkeyPatch, pdk: Path) -> None:
+        """Run the real configure half against a Liberty file written under *pdk*."""
+        liberty = pdk / "cell" / "lib" / "NangateOpenCellLibrary_typical_ccs.lib"
+        liberty.parent.mkdir(parents=True)
+        liberty.write_bytes(b"library(cells) {}\n")
+        monkeypatch.setenv("PRJ_LIB_DIR", str(pdk))
+        self.configure.configure = _REAL_CONFIGURE_SYNTH
 
     def config(self, body: str) -> None:
         """Write ``[flows.synth]`` plus *body* into the Project's ``booley.toml``."""
@@ -506,7 +525,7 @@ def synth_cli(
     monkeypatch: pytest.MonkeyPatch,
     pin_memory_budget: Callable[[int], None],
     _stub_fusesoc_resolution: _Resolution,
-    _stub_configure_synth: dict[str, list[str]],
+    _stub_configure_synth: _Configure,
 ) -> SynthCli:
     # The in-process CLI runs only inside the Sandbox.
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
@@ -689,15 +708,12 @@ def test_synth_plan_identity_matches_in_booley_worktree(
     assert main_dry["semantic_plan_fingerprint"] == wt_dry["semantic_plan_fingerprint"]
     assert main_real.semantic_plan_fingerprint == wt_real.semantic_plan_fingerprint
     unit = main_dry["work_units"][0]
-    configure = unit["commands"][0]["argv"]
     prefix = "src/syn_demo_0/"
     assert unit["sources"] == [
         prefix + name
         for name in ("rtl/include/defs.svh", "rtl/pkg.sv", "rtl/dut.sv", "tb/tb_dut.sv")
     ]
     assert unit["constraints"] == [f"{prefix}constraints/dut.sdc"]
-    assert _operands(configure, "--extra-rtl") == [f"{prefix}rtl/pkg.sv", f"{prefix}rtl/dut.sv"]
-    assert _operands(configure, "--inc-dir") == [f"{prefix}rtl/include"]
 
 
 _ABC_SCRIPT = '[flows.synth.advanced_settings_yosys]\nabc_script = "+strash;map"\n'
@@ -709,13 +725,8 @@ def _recipe_argv_cases() -> list[Any]:
         pytest.param(
             "",
             [],
-            [
-                ("--ppa-profile", "balanced"),
-                ("--frontend", "sv2v"),
-                ("--flatten",),
-                ("-w", "lite"),
-            ],
-            ["--no-flatten", "--timing-report-paths"],
+            [("--ppa-profile", "balanced"), ("--frontend", "sv2v"), ("--flatten",)],
+            ["--no-flatten"],
             id="defaults",
         ),
         pytest.param(
@@ -789,24 +800,17 @@ def _recipe_argv_cases() -> list[Any]:
     ]
 
 
-def test_configure_argv_carries_the_recipe(synth_cli: SynthCli) -> None:
+def test_recipe_carries_the_target_and_call_options(synth_cli: SynthCli) -> None:
     for case in _recipe_argv_cases():
         config, args, present, absent = case.values
         synth_cli.config(config)
 
-        unit = synth_cli.plan(*args)["work_units"][0]
-        argv = unit["commands"][0]["argv"]
+        argv = synth_cli.plan(*args)["work_units"][0]["recipe"]["recipe_args"]
 
         for tokens in present:
             assert _has_tokens(argv, *tokens), (case.id, tokens, argv)
         for token in absent:
             assert token not in argv, (case.id, token, argv)
-        parsed = configure.parse_configure_argv(argv)
-        _profile, yosys, openroad = configure.resolve_ppa_settings(parsed)
-        expected = {"yosys": dataclasses.asdict(yosys)}
-        if SynthMode(parsed.synth_mode).runs_openroad:
-            expected["openroad"] = dataclasses.asdict(openroad)
-        assert unit["recipe"]["effective_ppa_settings"] == expected, case.id
 
 
 @pytest.mark.parametrize(
@@ -896,25 +900,18 @@ def test_invalid_recipe_fails_planning(synth_cli: SynthCli, config: str, message
     assert list((synth_cli.project / _SYNTH_ROOT).parent.glob(".plan-*")) == []
 
 
-def test_report_size_reaches_the_backend_but_not_the_recipe(synth_cli: SynthCli) -> None:
+def test_report_size_reaches_the_backend_but_not_the_recipe(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    synth_cli.configure_for_real(monkeypatch, tmp_path / "pdk")
     default_recipe = synth_cli.plan()["work_units"][0]["recipe"]
     synth_cli.config("timing_report_paths = 3\n")
     synth_cli.resolution.resolve = _resolving(_fake_synth_resolved)
 
     assert synth_cli.plan()["work_units"][0]["recipe"] == default_recipe
-    assert synth_cli.run().exit_code == EXIT_SUCCESS
-    argv = synth_cli.configured["lite"]
-    assert _operands(argv, "--timing-report-paths") == ["3"]
-    spec = configure.resolve_spec(
-        configure.parse_configure_argv(argv), project_root=synth_cli.project, require_liberty=False
-    )
-    assert spec.timing.report_paths == 3
-    # The standalone configure CLI resolves timing without a Project root (it
-    # reads the working directory's config); no public name reaches that step
-    # without also discovering the root.
-    args = configure.parse_configure_argv(argv)
-    _profile, _yosys, openroad = configure.resolve_ppa_settings(args)
-    assert configure._resolve_syn_timing(args, openroad).report_paths == 3
+    # The rendered build dir has no tool output here, so the verdict is not the claim.
+    synth_cli.run()
+    assert synth_cli.configure.plans["lite"].spec.timing.report_paths == 3
 
 
 def _physical_target_without_usable_sdc(case: str, project: Path):
@@ -970,7 +967,7 @@ def test_unusable_sdc_fails_physical_planning(
 
 
 def test_paths_resolve_from_a_worktree_behind_a_linked_ancestor(
-    synth_cli: SynthCli, tmp_path: Path
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Codespace worktree sits under the symlinked ``.booley`` entry.
 
@@ -991,80 +988,22 @@ def test_paths_resolve_from_a_worktree_behind_a_linked_ancestor(
     # The work root is wiped before each resolution, so the files are staged per call.
     synth_cli.resolution.resolve = lambda *_a, **_k: _staged(resolved)
 
-    synth_cli.run_request()
+    synth_cli.configure_for_real(monkeypatch, tmp_path / "pdk")
 
-    # Every path is inside the checkout and names the file the Target means,
-    # as seen from the physical working directory the tools run in.
-    argv = synth_cli.configured["lite"]
-    expected = {item.absolute(resolved.build_root) for item in resolved.files}
-    for flag in ("--extra-rtl", "--inc-dir", "--sta-sdc"):
-        values = _operands(argv, flag)
-        assert values, flag
-        for value in values:
-            assert not value.startswith("../"), (flag, value)
-            target = (work_dir.resolve() / value).resolve()
-            assert target in expected or any(p.parent == target for p in expected), value
+    outcome = synth_cli.run_request()
 
-
-def test_configure_argv_names_target_files_inside_the_checkout(
-    synth_cli: SynthCli, tmp_path: Path
-) -> None:
-    """Sources, include dirs and SDC files are checkout-relative; headers and tb files are not sources."""
-
-    def make(root: Path) -> fusesoc_registry.ResolvedTarget:
-        base = _fake_synth_resolved(root)
-        return _with_synth_mode(
-            dataclasses.replace(
-                base,
-                files=(
-                    *base.files,
-                    fusesoc_registry.ResolvedFile(
-                        name="src/syn_demo_0/sdc/core.sdc", file_type="SDC"
-                    ),
-                    fusesoc_registry.ResolvedFile(
-                        name="src/syn_demo_0/tb/tb.sdc", file_type="SDC", tags=("tb",)
-                    ),
-                ),
-            ),
-            "physical",
-        )
-
-    synth_cli.resolution.resolve = _resolving(make)
-
-    synth_cli.run()
-
-    argv = synth_cli.configured["lite"]
-    assert "-c" not in argv
-    assert _operands(argv, "-t") == ["dut"]
-    assert _operands(argv, "--extra-rtl") == [
-        f"{_STAGED_SRC}/rtl/pkg.sv",
-        f"{_STAGED_SRC}/rtl/dut.sv",
-    ]
-    assert _operands(argv, "--inc-dir") == [f"{_STAGED_SRC}/rtl/include"]
-    assert _operands(argv, "--sta-sdc") == [
-        f"{_STAGED_SRC}/constraints/dut.sdc",
-        f"{_STAGED_SRC}/sdc/core.sdc",
-    ]
-
-
-def test_typed_parameters_reach_the_configure_argv(synth_cli: SynthCli, tmp_path: Path) -> None:
-    parameters = {
-        "BARE": {"paramtype": "vlogdefine", "default": True},
-        "VALUED": {"paramtype": "vlogdefine", "default": 16},
-        "OFF": {"paramtype": "vlogdefine", "default": False},
-        "UNSET": {"paramtype": "vlogdefine"},
-        "WIDTH": {"paramtype": "vlogparam", "default": 8},
-        "ENABLED": {"datatype": "bool", "paramtype": "vlogparam", "default": True},
-        "DISABLED": {"datatype": "bool", "paramtype": "vlogparam", "default": False},
-        "ARG": {"paramtype": "plusarg", "default": "y"},
-    }
-    resolved = dataclasses.replace(_fake_synth_resolved(tmp_path), parameters=parameters)
-    synth_cli.resolution.resolve = lambda *_a, **_k: resolved
-
-    argv = synth_cli.plan()["work_units"][0]["commands"][0]["argv"]
-
-    assert _operands(argv, "-d") == ["BARE", "VALUED=16"]
-    assert _operands(argv, "-p") == ["WIDTH=8", "ENABLED=1", "DISABLED=0"]
+    # Every path names the staged file the Target means, physically inside the checkout.
+    spec = synth_cli.configure.plans["lite"].spec
+    staged = {item.name: item.absolute(resolved.build_root) for item in resolved.files}
+    assert spec.sources == (
+        staged["src/syn_demo_0/rtl/pkg.sv"],
+        staged["src/syn_demo_0/rtl/dut.sv"],
+    )
+    assert spec.inc_dirs == (staged["src/syn_demo_0/rtl/include/defs.svh"].parent,)
+    assert tuple(spec.timing.sdc) == (staged["src/syn_demo_0/constraints/dut.sdc"],)
+    assert all(path.is_relative_to(physical.resolve()) for path in spec.sources)
+    assert "not found" not in outcome.report_text
+    assert "escapes" not in outcome.report_text
 
 
 @pytest.mark.parametrize(
@@ -1316,15 +1255,6 @@ def test_sandbox_make_gives_yosys_a_short_tmpdir_removed_after_the_run(
     assert not directory.exists()
 
 
-def test_compatibility_argv_matches_the_planned_configure_argv(synth_cli: SynthCli) -> None:
-    synth_cli.run()
-    assert synth_cli.flow is not None
-
-    # `_build_synth_cmd` is the compatibility argv tests/golden and
-    # tests/flows/test_string_parameter_eda.py still call; no public path reaches it.
-    assert synth_cli.flow._build_synth_cmd("lite") == synth_cli.configured["lite"]
-
-
 def test_synth_label_carries_target_source_bytes(synth_cli: SynthCli) -> None:
     from booley.flows import job_resources
 
@@ -1347,12 +1277,14 @@ def test_synth_label_carries_target_source_bytes(synth_cli: SynthCli) -> None:
     ]
 
 
-def test_real_fusesoc_synth_setup(synth_cli: SynthCli, tmp_path: Path) -> None:
+def test_real_fusesoc_synth_setup(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """End-to-end: a real `fusesoc run --setup` leaves a resolved synth EDAM.
 
     Proves the RTL sources/top/typed-params resolve, the build dir is
     relocatable, and asic_synthesize feeds the resolved filelist + include
-    dir + defines to the run_yosys_syn configure surface.
+    dir + defines to the synthesis spec.
     """
     pytest.importorskip("fusesoc")
     pytest.importorskip("edalize")
@@ -1361,29 +1293,21 @@ def test_real_fusesoc_synth_setup(synth_cli: SynthCli, tmp_path: Path) -> None:
     synth_cli.project = work_dir
     synth_cli.resolution.resolve = _real_resolve_handle
 
+    synth_cli.configure_for_real(monkeypatch, tmp_path / "pdk")
+
     synth_cli.run(target="syn")
 
-    cmd = synth_cli.configured["syn"]
-    # Configuration over the resolved sources (no legacy config selector).
-    assert cmd[:4] == ["python3", "-m", "booley.flows.synth.backends.configure", "configure"]
-    assert "-c" not in cmd
-    assert _operands(cmd, "-t") == ["dut"]
-    # Resolved RTL sources are forwarded as relative (sandbox-safe) paths.
-    extra = _operands(cmd, "--extra-rtl")
-    assert any(e.endswith("rtl/dut.sv") for e in extra)
-    assert any(e.endswith("rtl/pkg.sv") for e in extra)
-    assert not any("defs.svh" in e for e in extra)
-    assert not any(Path(e).is_absolute() for e in extra)
-    # The include header surfaces as an include dir, not a source.
-    assert any(d.endswith("rtl/include") for d in _operands(cmd, "--inc-dir"))
-    # The file_type:SDC fileset is forwarded as --sta-sdc (ADR 0029), sandbox-
-    # safe relative path (ADR 0031: a no-SDC target would have hard-errored).
-    sta = _operands(cmd, "--sta-sdc")
-    assert any(s.endswith("constraints/dut.sdc") for s in sta)
-    assert not any(Path(s).is_absolute() for s in sta)
-    # Typed params reached the CLI.
-    assert _operands(cmd, "-d") == ["SYNTHESIS"]
-    assert _operands(cmd, "-p") == ["WIDTH=8"]
+    spec = synth_cli.configure.plans["syn"].spec
+    assert spec.design_name == "dut"
+    # Resolved RTL sources; the include header surfaces as an include dir, not a source.
+    sources = [path.as_posix() for path in spec.sources]
+    assert [path.rsplit("/", 2)[-2:] for path in sources] == [["rtl", "pkg.sv"], ["rtl", "dut.sv"]]
+    assert any(path.as_posix().endswith("rtl/include") for path in spec.inc_dirs)
+    # The file_type:SDC fileset is the timing SDC (ADR 0029; ADR 0031: a no-SDC
+    # Target would have hard-errored).
+    assert [Path(path).name.endswith("dut.sdc") for path in spec.timing.sdc] == [True]
+    assert spec.defines == ("SYNTHESIS",)
+    assert spec.params == {"WIDTH": "8"}
     # Resolved build dir lives under the worktree and is relocatable.
     edam = next((work_dir / ".booley" / ".runtime").rglob("*.eda.yml"))
     assert str(work_dir) not in edam.read_text(encoding="utf-8")
@@ -1441,9 +1365,10 @@ def test_4996_synthesis_output_names_project_paths(
     synth_cli.resolution.resolve = _real_resolve_handle
     warning = f"WARNING: {_RTL_COPY}/dut.sv:1:1: ignored attribute"
 
-    def configure(flow: AsicSynthesizeFlow, target: str, cmd: list[str]) -> syn_make.SynthPlan:
+    def configure(flow: AsicSynthesizeFlow, target: str, planned: Any) -> syn_make.SynthPlan:
         plan = _stub_plan(work_dir, target)
-        sources = tuple((work_dir / name).resolve() for name in _operands(cmd, "--extra-rtl"))
+        resolved = planned.resolved
+        sources = tuple(f.absolute(resolved.build_root) for f in resolved.rtl_hdl_source_files)
         return dataclasses.replace(plan, spec=dataclasses.replace(plan.spec, sources=sources))
 
     def make(_cmd: list[str]) -> SubprocessResult:
@@ -1458,10 +1383,9 @@ def test_4996_synthesis_output_names_project_paths(
         return SubprocessResult(returncode=2, stdout=f"BOOLEY_STAGE: {log}\n")
 
     synth_cli.tool_output = make
-    # As the autouse fixture: no test host can render the build dir. This plan also
-    # carries the sources the configure argv names, which the source list prints.
-    with patch.object(AsicSynthesizeFlow, "_configure_synth", configure):
-        outcome = synth_cli.run(target="syn")
+    # This canned plan also carries the Target's sources, which the source list prints.
+    synth_cli.configure.configure = configure
+    outcome = synth_cli.run(target="syn")
 
     report = synth_cli.report("syn")
     (group,) = report["warning_summary"]["representatives"]
@@ -3304,7 +3228,7 @@ class TestBaselineFlow:
 
 
 # ===========================================================================
-# Typed-parameter mapping (vlogdefine/vlogparam -> run_yosys_syn CLI)
+# Typed-parameter mapping (vlogdefine/vlogparam)
 # ===========================================================================
 
 
@@ -3321,19 +3245,6 @@ class TestBaselineFlow:
 # ===========================================================================
 # Truncation-resilient output (demoted logger noise)
 # ===========================================================================
-
-
-def test_command_echo_demoted_to_debug(synth_cli: SynthCli, caplog: pytest.LogCaptureFixture):
-    """The full argv (one --extra-rtl per source) must not hit INFO: it sprayed into
-    captured stderr and ate the MCP output budget."""
-    with caplog.at_level(logging.DEBUG, logger="booley.flows.synth.flow"):
-        synth_cli.run()
-
-    info_and_up = [r.getMessage() for r in caplog.records if r.levelno >= logging.INFO]
-    assert not any("--extra-rtl" in m for m in info_and_up)
-    # The full command stays reachable at DEBUG.
-    debug_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
-    assert any("--extra-rtl" in m for m in debug_msgs)
 
 
 def test_failure_logger_is_single_line_with_log_pointer(
@@ -4210,7 +4121,7 @@ def _run_generated_latch_case(
     monkeypatch.setenv("PRJ_LIB_DIR", str(tmp_path / "pdk"))
     fake_bin = _fake_latch_eda_bin(tmp_path)
 
-    def configure(target, _cmd):
+    def configure(_flow, target, _planned):
         stub = _stub_plan(tmp_path, target, mode=mode)
         spec = dataclasses.replace(
             stub.spec,
@@ -4235,8 +4146,8 @@ def _run_generated_latch_case(
     synth_cli.config(f'synth_mode = "{mode}"\n')
     synth_cli.tool_output = run_make
     # The real configure half needs sources and a Liberty file the stub Target does not stage.
-    with patch.object(AsicSynthesizeFlow, "_configure_synth", side_effect=configure):
-        outcome = synth_cli.run()
+    synth_cli.configure.configure = configure
+    outcome = synth_cli.run()
     return outcome, synth_cli.report()
 
 
@@ -4457,7 +4368,7 @@ def test_synth_baseline_materializes_project_topologies(
         return resolve(handle, **kwargs)
 
     synth_cli.resolution.resolve = resolve_on_historical_checkout
-    cli = SynthCli(root, synth_cli.resolution, synth_cli.configured)
+    cli = SynthCli(root, synth_cli.resolution, synth_cli.configure)
 
     outcome = cli.run("--baseline", "HEAD", target="synth_core")
 

@@ -38,7 +38,7 @@ from booley.config.retired import refuse_retired_config
 from booley.core import booley_layout
 from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.synth.backends.yosys import core as yosys_core
-from booley.flows.synth.ppa_config import append_ppa_args
+from booley.flows.synth.ppa_config import resolve_ppa_recipe
 from booley.flows.synth.recipe import resolve_synth_mode
 from booley.flows.synth.timing import SynthMode
 from booley.fusesoc.fusesoc_registry import core_schema_errors
@@ -221,8 +221,8 @@ def _synth_timing_engine(_env: Env) -> str:
 
 def _synth_expert_table(table: str) -> Callable[[Env], str]:
     return lambda _env: _raised(
-        lambda: append_ppa_args(
-            [], {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
+        lambda: resolve_ppa_recipe(
+            {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
         )
     )
 

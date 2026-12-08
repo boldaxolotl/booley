@@ -104,7 +104,7 @@ def _synth(
 @pytest.mark.parametrize(
     ("golden_name", "recipe"),
     [
-        # Physical: the Target SDC is forwarded with --sta-sdc; no bare --sdc (ca5adaf).
+        # Physical: Yosys and OpenROAD stages. Logical: one make.
         ("argv_bare.txt", ""),
         ("argv_flatten_logical.txt", ", flatten: true, synth_mode: logical"),
     ],
@@ -112,7 +112,7 @@ def _synth(
 def test_synth_planned_commands_golden(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, golden_name: str, recipe: str
 ) -> None:
-    """Snapshot every command the dry-run plans: the configure argv and its make stages."""
+    """Snapshot every command the dry-run plans: the make stages."""
     outcome = _synth(tmp_path, monkeypatch, recipe, "--dry-run")
     assert outcome.exit_code == 0, outcome.report_text
     commands = outcome.detail["work_units"][0]["commands"]
