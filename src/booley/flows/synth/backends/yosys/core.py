@@ -181,7 +181,10 @@ def _quote_yosys_path(path) -> str:
 FRONTEND_CHOICES = ("sv2v", "slang")
 
 _SLANG_KEEP_HIERARCHY = "--keep-hierarchy"
-_SLANG_HIERARCHY_OPTIONS = frozenset({_SLANG_KEEP_HIERARCHY, "--best-effort-hierarchy"})
+# read_slang accepts a long option with one dash too.
+_SLANG_HIERARCHY_OPTIONS = frozenset(
+    {_SLANG_KEEP_HIERARCHY, "-keep-hierarchy", "--best-effort-hierarchy", "-best-effort-hierarchy"}
+)
 
 # What an unset Target ``flow_options.frontend`` resolves to. Named rather
 # than repeated as a literal default across the synthesis entry points.

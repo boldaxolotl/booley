@@ -142,17 +142,21 @@ notes and don't cause `WARN`.
 ### Finding where the area is
 
 A flattened netlist is one module, so it cannot say which part of the design
-holds the area. To see that, keep the hierarchy for one run:
+holds the area. To see that, ask the agent to synthesize `synth_core` without
+flattening, or run it yourself inside the Sandbox:
 
 ```bash
 booley flow synth --target synth_core --no-flatten
 ```
 
-Then read the `design hierarchy` table near the end of the Yosys statistics in
-`run.log`. It lists each module under its parent, with a cell area that
-includes its submodules. These are Yosys's mapped areas, before OpenROAD
-changes the netlist. Expect a total somewhat higher than the flattened run's,
-because optimization no longer crosses module boundaries.
+Then read the `design hierarchy` section near the end of the Yosys statistics
+in `run.log`; areas are in µm². The `submodules` lines at its end give the area
+of each module directly under the top, including everything inside it. `sv2v`
+gives a repeated module one line, with its instance count and combined area.
+The tree above shows which module sits under which, but each of its rows below
+the top counts only that module's own cells. These are Yosys's mapped areas,
+before OpenROAD changes the netlist. Expect a total somewhat higher than the
+flattened run's, because optimization stops at module boundaries.
 
 ## Synthesis Target
 
@@ -377,9 +381,8 @@ Stay on `sv2v` unless it fails. Use `slang` when the design puts
 parameterized interfaces on module ports, or reads an interface's parameters
 hierarchically (`localparam KEEP_W = s_axis_tx.KEEP_W`); sv2v cannot convert
 either. Both frontends feed the same mapping and timing steps, so the choice
-does not change how area and timing are measured. Under `slang`, keeping the
-hierarchy uses a mode of the frontend that Yosys marks experimental; if Yosys
-then fails, the error says so and suggests rerunning with `--flatten`.
+does not change how area and timing are measured. Keeping the hierarchy
+(`--no-flatten`) is experimental under `slang`.
 
 Neither frontend handles everything, so when one rejects the design, try the
 other. Known failures and workarounds:

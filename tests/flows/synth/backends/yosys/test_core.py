@@ -1065,7 +1065,7 @@ class TestFormalCellRemoval:
     ("slang_options", "expected"),
     [
         pytest.param(("--single-unit",), ["--keep-hierarchy", "--single-unit"], id="added"),
-        pytest.param(("--keep-hierarchy",), ["--keep-hierarchy"], id="user-keep"),
+        pytest.param(("-keep-hierarchy",), ["-keep-hierarchy"], id="user-single-dash"),
         pytest.param(("--keep-hierarchy=true",), ["--keep-hierarchy=true"], id="user-value"),
         pytest.param(("--best-effort-hierarchy",), ["--best-effort-hierarchy"], id="best-effort"),
     ],

@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -875,6 +876,19 @@ def test_slang_failure_while_keeping_hierarchy_suggests_flatten(tmp_path, flatte
     assert metrics.termination != "completed"
     assert "preserved module boundary" in metrics.failure_output
     assert ("rerun with --flatten" in metrics.failure_output) is not flatten
+
+
+@pytest.mark.parametrize(
+    ("termination", "stage"), [("completed", "yosys"), ("infrastructure_error", "openroad")]
+)
+def test_keep_hierarchy_hint_needs_a_failed_yosys_stage(tmp_path, termination, stage):
+    from booley.flows.synth.flow import SynthMetrics, _add_keep_hierarchy_hint
+
+    spec = dataclasses.replace(_spec(tmp_path, frontend="slang"), flatten=False)
+    metrics = SynthMetrics(termination=termination)
+    # Private seam: an OpenROAD-stage or completed run needs a whole fake backend otherwise.
+    _add_keep_hierarchy_hint(metrics, SimpleNamespace(stage=stage), spec)
+    assert metrics.failure_output == ""
 
 
 @pytest.mark.parametrize("stage", ["sv2v", "yosys", "openroad"])
