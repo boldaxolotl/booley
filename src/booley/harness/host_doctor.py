@@ -433,9 +433,7 @@ def inspect_host_sandbox_issuance(request: HostSandboxIssuanceRequest) -> Diagno
         expected_spec=expected_sandbox_spec(request.sandbox.project_root),
         checkout=request.project.project_root,
     )
-    git_request = session.InteractiveGitRequest(
-        request.project.project_root, request.project.booley_dir
-    )
+    git_request = session.InteractiveGitRequest(request.project.booley_dir)
     return _merge_reports(
         session.inspect_runtime(runtime_request).report,
         session.inspect_interactive_git(git_request),

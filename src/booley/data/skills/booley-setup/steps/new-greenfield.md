@@ -75,22 +75,14 @@ only):
   `--sim-eda-tool`, `--tb-style`, `--lint-eda-tool`,
   `--no-style-lint` (only when declined), `--asic`/`--no-asic`,
   `--synth-mode logical|physical` (only with ASIC), `--fpga-part <part>` (only
-  when FPGA is on), plus `--stealth` when the user
-  confirmed Yes/hidden in the grill (it writes `enabled = true` and puts the
-  scaffold cores under `.booley/cores/`); omit `--stealth` for No/open and
-  unattended setup, so `booley.toml` has no `[stealth]` table. Omit
-  `--synth-mode` when ASIC is
+  when FPGA is on). Omit `--synth-mode` when ASIC is
   disabled: an explicit mode with `--no-asic` is rejected. Do not pass
   `--provider` or `--auth`: plain `booley init` already recorded `[agent]`, and
-  the scaffold keeps it without asking again. Without `--stealth`, the scaffold
+  the scaffold keeps it without asking again. The scaffold
   removes a stray `/.booley` git exclusion when no `.booley/.git` exists; if
   `.booley/.git` is present (even without commits), the scaffold refuses without
   changing anything — show the user its diagnostic (inspect and remove
-  `.booley/.git` manually, or rerun with `--stealth`) and change nothing
-  yourself. With `--stealth`, the
-  scaffold's init then hides `.booley/` and creates its repository. After a
-  `--stealth` scaffold, commit `.booley/` in its own repository before the
-  Doctor gate, or `project.core-file-untracked` blocks it.
+  `.booley/.git` manually) and change nothing yourself.
 
   When the scaffold succeeds, record `scaffold: applied` and the exact command in
   `SETUP-PLAN.md` §3. Then tell the user to run `booley session up` on the
