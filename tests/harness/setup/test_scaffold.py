@@ -875,8 +875,11 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
     from booley.flows.synth.backends import pipeline
     from booley.flows.synth.flow import AsicSynthesizeFlow
     from booley.flows.synth.recipe import synthesis_spec
+    from tests.path_tool_fake import PathToolFake
 
     ctx = _ctx(tmp_path, monkeypatch)
+    for tool in ("sv2v", "yosys"):  # the Flow looks each tool up before it starts it
+        PathToolFake.install(tmp_path / "bin", tool, monkeypatch)
     assert step_scaffold(ctx, _args(synth_mode="logical"))
     liberty = tmp_path / "pdk" / "cell" / "lib" / "NangateOpenCellLibrary_typical_ccs.lib"
     liberty.parent.mkdir(parents=True)
@@ -897,10 +900,11 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
     # `_synth_build_dir` and `_run` are the Flow's own build directory and run
     # entry, which the public CLI reaches only through that Sandbox.
     monkeypatch.setattr(AsicSynthesizeFlow, "_configure_synth", configure_actual)
-    monkeypatch.setattr(
-        AsicSynthesizeFlow,
-        "_execute_boundary",
-        lambda *a, **k: SubprocessResult(
+
+    def boundary(_flow, command, *, child, **_kwargs):
+        for name, _ in pipeline.required_outputs("my_ip", command[0]):
+            (child.directory / name).write_bytes(b"Found and reported 0 problems.\n")
+        return SubprocessResult(
             returncode=0,
             stdout=(
                 "Chip area for top module 'my_ip': 1000.0\nNumber of cells: 10\n"
@@ -908,8 +912,9 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
                 "STA_PERCLOCK: name=clk period_ns=10.0 wns_ns=0.5 whs_ns=0.1 setup_same_clock=1\n"
             ),
             stderr="",
-        ),
-    )
+        )
+
+    monkeypatch.setattr(AsicSynthesizeFlow, "_execute_boundary", boundary)
     flow = AsicSynthesizeFlow()
     flow.parse_args(
         [
