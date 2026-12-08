@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.booley_cli_support import record_dispatch, run_booley
 from tests.sandbox_venue_fake import place
@@ -29,7 +28,6 @@ def sandbox_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for var in _PROXY_VARS:
         monkeypatch.setenv(var, "")
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    reset_cache()
 
 
 def _proxies() -> list[str | None]:

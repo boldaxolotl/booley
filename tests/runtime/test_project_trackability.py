@@ -11,7 +11,6 @@ from tests.conftest import reset_git_command_config
 from tests.git_support import git
 from tests.sandbox_venue_fake import place
 
-from booley.core.booley_dir import reset_cache
 from booley.core.host_shell import quote_arg
 from booley.runtime import project_trackability as pt
 from booley.runtime.runtime_context import RuntimeLocation
@@ -34,9 +33,7 @@ def project(tmp_path, monkeypatch):
     selected = root / ".booley"
     selected.mkdir()
     (selected / "booley.toml").write_text("[project]\nname = 'demo'\n")
-    reset_cache()
     yield root, selected
-    reset_cache()
 
 
 @pytest.mark.parametrize("source_kind", ["root", "nested", "info", "explicit", "xdg", "home"])
@@ -328,7 +325,6 @@ def test_doctor_trackability_fixes_name_the_main_checkout_from_a_linked_worktree
     (selected / "booley.toml").write_text("# init skeleton\n", encoding="utf-8")
     exclude = main / ".git/info/exclude"
     exclude.write_text("/.booley\nbooley.toml\n", encoding="utf-8")
-    reset_cache()
 
     fixes = {f.check_id: f.fix for f in _doctor_findings(worktree, selected)}
 
@@ -352,7 +348,6 @@ def test_doctor_inspects_symlinked_booley_dir_in_target_owner(project, tmp_path,
         (target / ".gitignore").write_text("cores/\n")
     (target / "cores").mkdir(parents=True)
     (target / "cores/old.core").write_text("input")
-    reset_cache()
 
     findings = _doctor_findings(root, selected)
     ids = [finding.check_id for finding in findings]

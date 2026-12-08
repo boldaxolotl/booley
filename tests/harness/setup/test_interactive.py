@@ -8,7 +8,6 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness import session_refresh
 from booley.harness.setup import interactive
 from booley.runtime.git import add_git_excludes
@@ -35,7 +34,6 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (root / ".booley").mkdir()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.setenv("PATH", str(tmp_path / "no-tools"))
-    reset_cache()
     return root
 
 

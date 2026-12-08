@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import math
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from booley.core.boundary import (
@@ -19,9 +21,11 @@ from booley.flows.implementation_profiles import (
     PPA_PROFILE_CHOICES,
     validate_ppa_profile,
 )
-from booley.flows.synth.backends.yosys.ppa import validate_abc_recipe, validate_abc_script
+from booley.flows.synth.backends.openroad import ppa as openroad_ppa
+from booley.flows.synth.backends.yosys import ppa as yosys_ppa
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.request import SynthRequest
+from booley.flows.synth.timing import OpenRoadPpaSettings
 
 from .recipe_migrations import retired_option_message
 
@@ -115,15 +119,76 @@ def resolve_ppa_profile(
     )
 
 
-def append_ppa_args(
-    cmd: list[str],
+@dataclass(frozen=True)
+class PpaOverride:
+    """One expert override: the value the backend runs and its recipe text."""
+
+    name: str
+    value: str | int | float | bool
+    args: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PpaRecipe:
+    """A PPA profile plus its overrides, in order; a later override wins."""
+
+    profile: str
+    overrides: tuple[PpaOverride, ...]
+
+    def args(self) -> list[str]:
+        """Return the recipe tokens the recipe evidence records."""
+        tokens = [token for override in self.overrides for token in override.args]
+        return ["--ppa-profile", self.profile, *tokens]
+
+    def settings(self) -> tuple[yosys_ppa.YosysPpaSettings, OpenRoadPpaSettings]:
+        """Return the Yosys and OpenROAD settings the backend runs.
+
+        Raises :class:`BoundaryError` for a value the backend rejects.
+        """
+        values: dict[str, Any] = {override.name: override.value for override in self.overrides}
+        yosys = yosys_ppa.with_yosys_overrides(
+            yosys_ppa.yosys_profile(self.profile),
+            **{name: value for name, value in values.items() if name in _YOSYS_KEYS},
+        )
+        openroad = openroad_ppa.with_openroad_overrides(
+            openroad_ppa.openroad_profile(self.profile),
+            **{name: value for name, value in values.items() if name in _OPENROAD_KEYS},
+        )
+        _validate_settings(yosys, openroad)
+        return yosys, openroad
+
+
+def _validate_settings(yosys: yosys_ppa.YosysPpaSettings, openroad: OpenRoadPpaSettings) -> None:
+    """Range-check resolved PPA values before rendering backend commands."""
+    if yosys.abc_delay_ps is not None and yosys.abc_delay_ps <= 0:
+        raise BoundaryError("abc_delay_ps must be greater than zero")
+    numeric = {
+        "utilization_pct": openroad.utilization_pct,
+        "placement_density": openroad.placement_density,
+        "setup_margin_ns": openroad.setup_margin_ns,
+        "repair_tns_percent": openroad.repair_tns_percent,
+    }
+    for name, value in numeric.items():
+        if value is not None and not math.isfinite(value):
+            raise BoundaryError(f"{name} must be a finite number")
+    if not 0 < openroad.utilization_pct < 100:
+        raise BoundaryError("utilization_pct must be between 0 and 100")
+    if not 0 < openroad.placement_density <= 1:
+        raise BoundaryError("placement_density must be in the range (0, 1]")
+    if openroad.setup_margin_ns < 0:
+        raise BoundaryError("setup_margin_ns must be non-negative")
+    if openroad.repair_tns_percent is not None and not 0 <= openroad.repair_tns_percent <= 100:
+        raise BoundaryError("repair_tns_percent must be between 0 and 100")
+
+
+def resolve_ppa_recipe(
     recipe: Mapping[str, Any],
     args: SynthRequest | argparse.Namespace,
     *,
     synth_mode: SynthMode,
     field_prefix: str = "Target flow_options",
-) -> None:
-    """Append resolved profile and config/call overrides to backend argv.
+) -> PpaRecipe:
+    """Resolve the profile and the config and call overrides of one recipe.
 
     A per-call profile selects a clean built-in profile, deliberately skipping
     project backend overrides. Per-call expert flags still apply afterward.
@@ -141,15 +206,16 @@ def append_ppa_args(
         )
 
     profile = resolve_ppa_profile(recipe, args, field_prefix=field_prefix)
-    cmd.extend(["--ppa-profile", profile])
+    overrides: list[PpaOverride] = []
     if getattr(args, "ppa_profile", None) is None:
-        _append_yosys_config(
-            cmd, yosys_cfg, args, section=f"{field_prefix}.advanced_settings_yosys"
+        overrides += _yosys_config(
+            yosys_cfg, args, section=f"{field_prefix}.advanced_settings_yosys"
         )
-        _append_openroad_config(
-            cmd, openroad_cfg, section=f"{field_prefix}.advanced_settings_openroad"
+        overrides += _openroad_config(
+            openroad_cfg, section=f"{field_prefix}.advanced_settings_openroad"
         )
-    _append_cli_overrides(cmd, args)
+    overrides += _cli_overrides(args)
+    return PpaRecipe(profile, tuple(overrides))
 
 
 def _reject_retired_subtables(recipe: Mapping[str, Any], field_prefix: str) -> None:
@@ -168,49 +234,48 @@ def _subtable(
     return require_dict(cfg[key], field=f"{field_prefix}.{key}")
 
 
-def _append_yosys_config(
-    cmd: list[str],
-    cfg: Mapping[str, Any],
-    args: SynthRequest | argparse.Namespace,
-    *,
-    section: str = "Target flow_options.advanced_settings_yosys",
-) -> None:
-    """Validate and append Yosys expert overrides."""
+def _yosys_config(
+    cfg: Mapping[str, Any], args: SynthRequest | argparse.Namespace, *, section: str
+) -> list[PpaOverride]:
+    """Validate the Target's Yosys expert overrides."""
     recipe = require_opt_str(cfg, "abc_recipe", field=f"{section}.abc_recipe")
     script = require_opt_str(cfg, "abc_script", field=f"{section}.abc_script")
     if recipe is not None and script is not None:
         raise BoundaryError(f"{section} cannot set both abc_recipe and abc_script")
     # Either per-call mapping control replaces the configured mapping control
-    # as one semantic setting. Emitting both recipe and script would make the
-    # downstream resolver reject the invocation instead of honoring CLI-last
-    # precedence.
+    # as one semantic setting. Keeping both recipe and script would make the
+    # backend reject the invocation instead of honoring CLI-last precedence.
     if (
         getattr(args, "abc_recipe", None) is not None
         or getattr(args, "abc_script", None) is not None
     ):
         recipe = None
         script = None
+    overrides: list[PpaOverride] = []
     if recipe is not None:
-        cmd.extend(["--abc-recipe", validate_abc_recipe(recipe)])
+        overrides.append(_value_override("abc_recipe", yosys_ppa.validate_abc_recipe(recipe)))
     if script is not None:
-        cmd.extend(["--abc-script", validate_abc_script(script)])
-    _append_bool_config(cmd, cfg, "generic_abc_before_mapping", field="generic_abc_before_mapping")
-    _append_positive_int_config(cmd, cfg, "abc_delay_ps", field="abc_delay_ps")
+        overrides.append(_value_override("abc_script", yosys_ppa.validate_abc_script(script)))
+    overrides += _bool_config(
+        cfg, "generic_abc_before_mapping", field="generic_abc_before_mapping"
+    )
+    overrides += _positive_int_config(cfg, "abc_delay_ps", field="abc_delay_ps")
+    return overrides
 
 
-def _append_openroad_config(cmd: list[str], cfg: Mapping[str, Any], *, section: str) -> None:
-    """Validate and append OpenROAD expert overrides."""
-    _append_number_config(
-        cmd, cfg, "utilization_pct", positive=True, field=f"{section}.utilization_pct"
-    )
-    _append_number_config(
-        cmd, cfg, "placement_density", positive=True, field=f"{section}.placement_density"
-    )
-    _append_bool_config(cmd, cfg, "repair_setup", field=f"{section}.repair_setup")
-    _append_bool_config(cmd, cfg, "repair_hold", field=f"{section}.repair_hold")
-    _append_bool_config(cmd, cfg, "gate_cloning", field=f"{section}.gate_cloning")
-    _append_number_config(cmd, cfg, "setup_margin_ns", field=f"{section}.setup_margin_ns")
-    _append_number_config(cmd, cfg, "repair_tns_percent", field=f"{section}.repair_tns_percent")
+def _openroad_config(cfg: Mapping[str, Any], *, section: str) -> list[PpaOverride]:
+    """Validate the Target's OpenROAD expert overrides."""
+    return [
+        *_number_config(cfg, "utilization_pct", positive=True, field=f"{section}.utilization_pct"),
+        *_number_config(
+            cfg, "placement_density", positive=True, field=f"{section}.placement_density"
+        ),
+        *_bool_config(cfg, "repair_setup", field=f"{section}.repair_setup"),
+        *_bool_config(cfg, "repair_hold", field=f"{section}.repair_hold"),
+        *_bool_config(cfg, "gate_cloning", field=f"{section}.gate_cloning"),
+        *_number_config(cfg, "setup_margin_ns", field=f"{section}.setup_margin_ns"),
+        *_number_config(cfg, "repair_tns_percent", field=f"{section}.repair_tns_percent"),
+    ]
 
 
 def _reject_unknown_keys(cfg: Mapping[str, Any], allowed: set[str], section: str) -> None:
@@ -223,57 +288,62 @@ def _reject_unknown_keys(cfg: Mapping[str, Any], allowed: set[str], section: str
         )
 
 
-def _append_bool_config(cmd: list[str], cfg: Mapping[str, Any], key: str, *, field: str) -> None:
-    """Append a strict boolean backend config as a positive/negative flag."""
-    if key not in cfg:
-        return
-    value = require_bool(cfg, key, field=field)
-    option = key.replace("_", "-")
-    cmd.append(f"--{option}" if value else f"--no-{option}")
+def _value_override(name: str, value: str | int | float, text: str | None = None) -> PpaOverride:
+    """An override recorded as ``--name text`` (by default, the value itself)."""
+    option = f"--{name.replace('_', '-')}"
+    return PpaOverride(name, value, (option, str(value) if text is None else text))
 
 
-def _append_number_config(
-    cmd: list[str], cfg: Mapping[str, Any], key: str, *, field: str, positive: bool = False
-) -> None:
-    """Append one strict finite backend numeric config."""
+def _bool_override(name: str, value: bool) -> PpaOverride:
+    """An override recorded as a positive or negative flag."""
+    option = name.replace("_", "-")
+    return PpaOverride(name, value, (f"--{option}" if value else f"--no-{option}",))
+
+
+def _bool_config(cfg: Mapping[str, Any], key: str, *, field: str) -> list[PpaOverride]:
+    """Read a strict boolean backend config."""
     if key not in cfg:
-        return
+        return []
+    return [_bool_override(key, require_bool(cfg, key, field=field))]
+
+
+def _number_config(
+    cfg: Mapping[str, Any], key: str, *, field: str, positive: bool = False
+) -> list[PpaOverride]:
+    """Read one strict finite backend numeric config."""
+    if key not in cfg:
+        return []
     value = require_finite_number(cfg[key], field=field)
     if positive and value <= 0:
         raise BoundaryError(f"{field} must be greater than zero")
-    cmd.extend([f"--{key.replace('_', '-')}", f"{value:g}"])
+    # The recipe evidence records the ``:g`` text, so that rounded number is what runs.
+    text = f"{value:g}"
+    return [_value_override(key, float(text), text)]
 
 
-def _append_positive_int_config(
-    cmd: list[str], cfg: Mapping[str, Any], key: str, *, field: str
-) -> None:
-    """Append one strictly positive integer backend config."""
+def _positive_int_config(cfg: Mapping[str, Any], key: str, *, field: str) -> list[PpaOverride]:
+    """Read one strictly positive integer backend config."""
     if key not in cfg:
-        return
+        return []
     value = cfg[key]
     if as_positive_int(value, 0) == 0:
         raise BoundaryError(f"{field} must be a positive integer, got {value!r}")
-    cmd.extend([f"--{key.replace('_', '-')}", str(value)])
+    return [_value_override(key, int(value), str(value))]
 
 
-def _append_cli_overrides(cmd: list[str], args: SynthRequest | argparse.Namespace) -> None:
-    """Append explicit per-call expert overrides after the selected profile."""
+def _cli_overrides(args: SynthRequest | argparse.Namespace) -> list[PpaOverride]:
+    """Collect explicit per-call expert overrides, which follow the config ones."""
+    overrides: list[PpaOverride] = []
     for name in ("abc_recipe", "abc_script", "abc_delay_ps"):
-        _append_cli_value(cmd, args, name)
+        value = getattr(args, name, None)
+        if value is not None:
+            overrides.append(_value_override(name, value))
     for name in ("generic_abc_before_mapping", "repair_setup", "repair_hold", "gate_cloning"):
-        _append_cli_bool(cmd, args, name)
+        value = getattr(args, name, None)
+        if value is not None:
+            overrides.append(_bool_override(name, bool(value)))
     for name in ("utilization_pct", "placement_density", "setup_margin_ns", "repair_tns_percent"):
-        _append_cli_value(cmd, args, name)
-
-
-def _append_cli_value(cmd: list[str], args: SynthRequest | argparse.Namespace, name: str) -> None:
-    value = getattr(args, name, None)
-    if value is not None:
-        cmd.extend([f"--{name.replace('_', '-')}", str(value)])
-
-
-def _append_cli_bool(cmd: list[str], args: SynthRequest | argparse.Namespace, name: str) -> None:
-    value = getattr(args, name, None)
-    if value is not None:
-        option = name.replace("_", "-")
-        cmd.append(f"--{option}" if value else f"--no-{option}")
+        value = getattr(args, name, None)
+        if value is not None:
+            overrides.append(_value_override(name, float(value), str(value)))
+    return overrides

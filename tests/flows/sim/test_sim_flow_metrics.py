@@ -512,7 +512,7 @@ def test_coverage_metrics_authenticate_against_completed_sibling_simulation_json
 
 
 def test_custom_sim_metrics_emitted_for_passing_runs_only(tmp_path: Path) -> None:
-    from booley.flows.metric_declarations import Better
+    from booley.flows.metric_declarations import Better, metrics_document, metrics_from_document
     from booley.flows.sim.custom_metrics import CustomSimMetric, custom_metric_declarations
     from booley.flows.sim.metrics import sim_table_metrics, simulation_flow_metrics
 
@@ -521,6 +521,9 @@ def test_custom_sim_metrics_emitted_for_passing_runs_only(tmp_path: Path) -> Non
             CustomSimMetric("loop_cycles", Better.LOWER, unit="cycles"),
             CustomSimMetric("ipc", Better.HIGHER),
             CustomSimMetric("bad_m", Better.LOWER),
+            CustomSimMetric("dup_m", Better.LOWER),
+            CustomSimMetric("gone_m", Better.LOWER),
+            CustomSimMetric("other_m", Better.LOWER),
         )
     )
     outcome = _simulation_outcome(
@@ -533,6 +536,9 @@ def test_custom_sim_metrics_emitted_for_passing_runs_only(tmp_path: Path) -> Non
                     "loop_cycles": {"status": "observed", "value": 4},
                     "ipc": {"status": "unnamed", "value": 1.5},
                     "bad_m": {"status": "malformed", "value": None},
+                    "dup_m": {"status": "duplicate", "value": None},
+                    "gone_m": {"status": "missing", "value": None},
+                    "other_m": {"status": "wrong_test", "value": None},
                 },
             ),
             _row(
@@ -550,8 +556,18 @@ def test_custom_sim_metrics_emitted_for_passing_runs_only(tmp_path: Path) -> Non
         required=("ok", "silent", "broken"),
     )
     expected = {"cycle_count": {"ok": 10}, "loop_cycles": {"ok": 4}, "ipc": {"ok": 1.5}}
-    assert simulation_flow_metrics(outcome, custom_declarations=decls).per_test == expected
-    assert sim_table_metrics(outcome, custom_declarations=decls).per_test == expected
+    reasons = {
+        "bad_m": {"ok": "its record has no number"},
+        "dup_m": {"ok": "its log has more than one record of it"},
+        "gone_m": {"ok": "its log has no record of it"},
+        "other_m": {"ok": "its log records it only for another test"},
+    }
+    for measure in (simulation_flow_metrics, sim_table_metrics):
+        values = measure(outcome, custom_declarations=decls)
+        assert values.per_test == expected
+        assert values.per_test_reasons == reasons
+        document = metrics_document(lambda values=values: values)
+        assert metrics_from_document(json.loads(json.dumps(document))) == values
 
 
 def test_coverage_run_persists_and_emits_custom_sim_metrics(
@@ -571,6 +587,9 @@ def test_coverage_run_persists_and_emits_custom_sim_metrics(
                 custom_metrics={
                     "loop_cycles": CustomMetricObservation("observed", val),
                     "ipc": CustomMetricObservation("unnamed", val / 10.0),
+                    "queue": CustomMetricObservation("duplicate")
+                    if request.test.name == "wrap"
+                    else CustomMetricObservation("observed", 3),
                 },
             )
 
@@ -580,7 +599,8 @@ def test_coverage_run_persists_and_emits_custom_sim_metrics(
     data.mkdir()
     (data / "tests.toml").write_text('[sim_0]\ntests = ["reset", "wrap"]\n', encoding="utf-8")
     (data / "metrics.toml").write_text(
-        '[sim_metrics.loop_cycles]\nbetter = "lower"\n[sim_metrics.ipc]\nbetter = "higher"\n',
+        '[sim_metrics.loop_cycles]\nbetter = "lower"\n[sim_metrics.ipc]\nbetter = "higher"\n'
+        '[sim_metrics.queue]\nbetter = "lower"\n',
         encoding="utf-8",
         newline="\n",
     )
@@ -599,10 +619,12 @@ def test_coverage_run_persists_and_emits_custom_sim_metrics(
         "reset@1": {
             "loop_cycles": {"status": "observed", "value": 10},
             "ipc": {"status": "unnamed", "value": 1.0},
+            "queue": {"status": "observed", "value": 3},
         },
         "wrap@1": {
             "loop_cycles": {"status": "observed", "value": 20},
             "ipc": {"status": "unnamed", "value": 2.0},
+            "queue": {"status": "duplicate", "value": None},
         },
     }
     assert simulation_flow_metrics(outcome).per_test == {}
@@ -610,4 +632,6 @@ def test_coverage_run_persists_and_emits_custom_sim_metrics(
     assert sim.per_test == {
         "loop_cycles": {"reset@1": 10, "wrap@1": 20},
         "ipc": {"reset@1": 1.0, "wrap@1": 2.0},
+        "queue": {"reset@1": 3},
     }
+    assert sim.per_test_reasons == {"queue": {"wrap@1": "its log has more than one record of it"}}

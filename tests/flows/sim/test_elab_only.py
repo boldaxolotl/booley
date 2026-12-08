@@ -15,7 +15,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import booley.flows.sim.build as build_module
-from booley.core.booley_dir import reset_cache
 from booley.core.file_lock import acquire_file_lock
 from booley.flows import job_resources
 from booley.flows.base import SubprocessResult
@@ -72,7 +71,6 @@ def _write_project(
         path.write_text(text, encoding="utf-8", newline="\n")
     if (tmp_path / ".booley").is_dir():
         monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
-        reset_cache()
 
 
 def elab_cli(

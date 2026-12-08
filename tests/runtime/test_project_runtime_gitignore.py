@@ -13,8 +13,6 @@ from tests.project_runtime_git_support import (
 )
 from tests.subprocess_budget import run_bounded_child
 
-from booley.core import booley_dir
-
 # The public `initialize_project` also writes skeletons, hooks and Sandbox files,
 # which would hide whether only the tracked evidence changed.
 from booley.harness.init_cmd import InitContext, _backfill_project_gitignore
@@ -74,9 +72,7 @@ def versioned_project(tmp_path, monkeypatch, request):
     (data / "booley.toml").write_text('[project]\nname = "fixture"\n')
     repo = data if request.param == "standalone" else root
     initialize_repository(repo, data, monkeypatch)
-    booley_dir.reset_cache()
     yield root, data, repo
-    booley_dir.reset_cache()
 
 
 @pytest.mark.parametrize("path", RUNTIME_PATHS)
@@ -148,12 +144,13 @@ def _publish_bookkeeping(root, data, repo):
 
 def _publish_logs_and_cache(root, data, repo):
     """Build/trace logs, mutation proposals, diagnostics, MCP transcripts."""
-    from booley.core.booley_dir import runtime_dir
+    from booley.core.booley_dir import BooleyPaths
     from booley.flows.mutation import workspace as mutation_workspace
     from booley.flows.run_log import write_run_log
     from booley.flows.sim.trace_session import TraceSession
 
-    runtime = runtime_dir(root)
+    runtime = BooleyPaths.from_ambient(root).checkout_runtime_dir
+    runtime.mkdir(parents=True, exist_ok=True)
     outputs = []
     for directory in (runtime / "build", data / "logs", data / "job_logs"):
         directory.mkdir(parents=True, exist_ok=True)

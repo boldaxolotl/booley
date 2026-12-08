@@ -16,11 +16,13 @@ from booley.harness import doctor
 from booley.harness.setup import readiness
 from booley.runtime import images, session
 from booley.runtime.runtime_context import RuntimeLocation
+from booley.runtime.sandbox_spec import SandboxSpec
 from tests.architecture.import_graph import analyze_imports
 from tests.docker_cli_guard import docker_cli_answers
 from tests.harness.doctor_environment_support import answer_image_check, patch_doctor_environment
 from tests.harness.doctor_run_support import finding_messages, runtime_setup, write_project
 from tests.sandbox_venue_fake import place
+from tests.session_issuance_support import SANDBOX_IMAGE_ID, store_issued_spec
 
 _EXTRACTED_DOCTOR_NAMES = (
     "_check_sandbox_recovery",
@@ -126,6 +128,9 @@ def test_host_doctor_image_freshness_uses_readonly_lifecycle_check(
         assert warns[0].check_id == "sandbox.image-stale"
         assert warns[0].subject == image
         assert warns[0].dedupe == image
+    if case == "baked-booley-mismatch":
+        # The issued record's image, not the one devcontainer.json names.
+        assert f"issued Sandbox Image '{SANDBOX_IMAGE_ID}'" in warns[0].message
 
 
 def _assert_recovery_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -209,6 +214,7 @@ def test_host_doctor_prerequisites_recovery_runtime_and_issuance(
     assert portability.health.clean
     assert any(f.severity is Severity.PASS for f in portability.findings)
 
+    store_issued_spec(tmp_path, SandboxSpec(image=project_image_name(tmp_path)))
     req = host_doctor.HostSandboxIssuanceRequest(
         project=project,
         sandbox=project,

@@ -20,7 +20,6 @@ from unittest.mock import Mock
 import pytest
 
 from booley.core import docker_cli
-from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing import flexnet_docker
 from booley.harness import init_cmd
@@ -466,10 +465,8 @@ def test_start_failure_names_what_is_left_then_rerun_converges(
 @pytest.fixture
 def project_local_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
     """Drop the harness-wide BOOLEY_DIR so ``issued`` uses its own Project data."""
-    from booley.core.booley_dir import reset_cache
 
     monkeypatch.delenv("BOOLEY_DIR")
-    reset_cache()
 
 
 def _reissue_with(project: Path) -> Callable:
@@ -798,7 +795,6 @@ def test_image_gc_deferral_does_not_block_completed_refresh(
 def test_finalization_reconciles_git_excludes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, excluded: list[str]
 ) -> None:
-    from booley.core.booley_dir import reset_cache
 
     project = repository(tmp_path / "project")
     source = project / ".booley"
@@ -807,7 +803,6 @@ def test_finalization_reconciles_git_excludes(
     source.mkdir()
     if layout == "stealth":
         (source / "booley.toml").write_text(stealth, "utf-8")
-    reset_cache()
 
     session_refresh.finalize_project(project)
 
@@ -910,13 +905,9 @@ def _setup_licensed_v5_project(project: Path, docker: FakeDocker):
 
 
 def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
-    project_local_booley_dir: None,
-    issuable_project: Path,
-    docker: FakeDocker,
-    request: pytest.FixtureRequest,
+    project_local_booley_dir: None, issuable_project: Path, docker: FakeDocker
 ) -> None:
     """Real v5-to-v6 stamp upgrade emits documented recovery, preserves relay, and is idempotent."""
-    request.addfinalizer(reset_cache)
     project = issuable_project
     stamp, v5_digest, canonical, relay = _setup_licensed_v5_project(project, docker)
     mutating = {"run", "stop", "rm", "start"}
@@ -952,7 +943,6 @@ def test_v5_to_v6_upgrade_recovery_preserves_relay_and_is_idempotent(
         b'[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "image"\n'
         b'[sandbox]\nimage = "own:1"\n'
     )
-    reset_cache()
     docker.images["own:1"] = sandbox_image("sha256:own1")
     _, ext_spec_path, ext_v6 = issue_project(project)
     rewrite_stamp(project, _to_v5_stamp(hashlib.sha256(ext_spec_path.read_bytes()).hexdigest()))

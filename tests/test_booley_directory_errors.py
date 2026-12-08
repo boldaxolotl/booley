@@ -9,7 +9,6 @@ import sys
 import pytest
 
 from booley.audit.diagnostic_results import Findings
-from booley.core.booley_dir import checkout_booley_dir_relative_to, reset_cache
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.authority import AuthorityError, grant_project_identity
@@ -30,13 +29,6 @@ from tests.project_runtime_git_support import git
 from tests.test_guidance_links import _make_project
 
 
-def test_checkout_cannot_be_its_own_booley_directory(tmp_path, monkeypatch):
-    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path))
-    reset_cache()
-    with pytest.raises(ValueError, match="Booley Directory cannot be the checkout root"):
-        checkout_booley_dir_relative_to(tmp_path)
-
-
 def test_authority_refuses_unavailable_project_root(tmp_path):
     missing = tmp_path / "missing"
     with pytest.raises(AuthorityError, match="Project Root is unavailable") as failure:
@@ -55,7 +47,6 @@ def test_missing_paired_baseline_preserves_source_and_cleans_scratch(tmp_path, m
     directory = tmp_path / ".booley"
     directory.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(directory))
-    reset_cache()
     head = baseline.git_full_sha("HEAD", tmp_path)
     before = git(tmp_path, "worktree", "list", "--porcelain")
     with (
@@ -72,7 +63,6 @@ def test_missing_paired_baseline_preserves_source_and_cleans_scratch(tmp_path, m
 def test_absent_pairing_policy_refuses_existing_paired_inputs(tmp_path, monkeypatch):
     outer, paired, _base = _paired_checkout_without_upstream(tmp_path)
     monkeypatch.setenv("BOOLEY_DIR", str(paired))
-    reset_cache()
     head = baseline.git_full_sha("HEAD", paired)
     with (
         pytest.raises(baseline.BaselineWorktreeError, match="unexpected Paired Checkout"),
@@ -176,7 +166,6 @@ def linked_versioned_worktree(tmp_path, monkeypatch):
     """A linked worktree and its committed Versioned Booley Directory."""
     isolate_git(tmp_path, monkeypatch)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     root = tmp_path / "project"
     init_repo(root)
     (root / "rtl.v").write_bytes(b"module m; endmodule\n")

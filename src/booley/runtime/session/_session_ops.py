@@ -8,23 +8,17 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import subprocess
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from booley.core import docker_cli
 from booley.core.boundary import require_str_value
 from booley.core.differences import format_differences
 from booley.runtime import host_docker as idk
 from booley.runtime import runtime_context, sandbox_apply, sandbox_spec
-from booley.runtime.platform_paths import (
-    docker_mount_path,
-    host_path_from_docker_mount,
-    run_captured_bounded,
-)
-from booley.runtime.session import devcontainer as dc
+from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.session import session_admission, session_argv
 from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session_errors import SessionError
@@ -84,7 +78,7 @@ def _running_sandbox_containers() -> list[str]:
             "docker",
             "ps",
             "--filter",
-            f"label={dc.INTERACTIVE_ROLE_LABEL}",
+            f"label={sandbox_spec.INTERACTIVE_ROLE_LABEL}",
             "--format",
             "{{.Names}}",
         ]
@@ -114,7 +108,7 @@ def sessions_on_stale_image(workspace: Path, image: str) -> list[str]:
         return []
     if not image_id:
         return []
-    canonical = dc.session_container_name(workspace)
+    canonical = sandbox_spec.session_container_name(workspace)
     stale: list[str] = []
     for name in _running_sandbox_containers():
         if name != canonical:
@@ -187,160 +181,31 @@ def _docker_swap_limit_supported() -> bool:
     return docker_stdout(["docker", "info", "--format", "{{.SwapLimit}}"]) != "false"
 
 
-@overload
 def container_matches_issuance(
     name: str,
     issuance: Issuance,
     *,
     spec: sandbox_spec.SandboxSpec,
-    workspace: None = None,
     expected_id: str | None = None,
-) -> bool: ...
-
-
-@overload
-def container_matches_issuance(
-    name: str,
-    issuance: Issuance,
-    *,
-    spec: dict[str, Any],
-    workspace: Path,
-    expected_id: str | None = None,
-) -> bool: ...
-
-
-def container_matches_issuance(
-    name: str,
-    issuance: Issuance,
-    *,
-    spec: sandbox_spec.SandboxSpec | dict[str, Any],
-    workspace: Path | None = None,
-    expected_id: str | None = None,
+    require_gateway: bool = True,
 ) -> bool:
-    """True when an existing container exactly matches its trusted issuance.
-
-    Session runtime, Sandbox startup, and session refresh pass a typed
-    :class:`SandboxSpec`; legacy Doctor inspection still passes a dict spec
-    with *workspace* until its separate cutover.
-    """
+    """True when an existing container exactly matches its trusted issuance."""
     labels = probe_container(name, docker_cli.inspect_labels, allow_empty=True)
     if labels is None or not runtime_spec.labels_cover(issuance, labels):
         return False
     state = probe_container(name, docker_cli.inspect)
     if state is None:
         return False
-    if isinstance(spec, sandbox_spec.SandboxSpec):
-        image_id = getattr(issuance, "image_id", None)
-        if not isinstance(image_id, str) or not image_id:
-            return False
-        return session_argv.container_matches_sandbox_spec(
-            state,
-            spec,
-            image_id=image_id,
-            expected_id=expected_id,
-            swap_limit_supported=_docker_swap_limit_supported,
-        )
-    if workspace is None:
-        raise TypeError("workspace is required for legacy dict specs")
-    return _container_matches_dict_spec(state, issuance, spec, workspace, expected_id)
-
-
-def _container_matches_dict_spec(  # noqa: PLR0911 - fail-closed inspect ladder
-    state: dict[str, Any],
-    issuance: Issuance,
-    spec: dict[str, Any],
-    workspace: Path,
-    expected_id: str | None,
-) -> bool:
-    if expected_id is not None and (
-        state.get("Id") != expected_id or _inspected_running(state) is not True
-    ):
-        return False
-    config = state.get("Config", {})
-    host = state.get("HostConfig", {})
-    networks = state.get("NetworkSettings", {}).get("Networks", {})
-    if (
-        not isinstance(config, dict)
-        or not isinstance(host, dict)
-        or not isinstance(networks, dict)
-    ):
-        return False
     image_id = getattr(issuance, "image_id", None)
-    if (
-        state.get("Image") != image_id
-        or config.get("Image") != spec.get("image")
-        or config.get("User") != spec.get("remoteUser")
-    ):
+    if not isinstance(image_id, str) or not image_id:
         return False
-    if config.get("WorkingDir") != spec.get("workspaceFolder"):
-        return False
-    if not _session_hardening_matches(config, host):
-        return False
-    if not _memory_limits_match(spec, host):
-        return False
-    expected_networks = flag_values(spec.get("runArgs", []), "--network")
-    if set(networks) != set(expected_networks):
-        return False
-    if not _environment_matches(spec, config, workspace):
-        return False
-    return _mounts_match_spec(state.get("Mounts"), spec, workspace)
-
-
-def _environment_matches(spec: dict[str, Any], config: dict[str, Any], workspace: Path) -> bool:
-    """True when the container's environment holds every variable the spec sets."""
-    remote_env = {
-        key: value
-        for key, value in (spec.get("remoteEnv") or {}).items()
-        if not (
-            session_argv.LOCAL_ENV_RE.search(str(value))
-            and not session_argv.substitute(str(value), workspace)
-        )
-    }
-    env_sections = (spec.get("containerEnv") or {}, remote_env)
-    expected_env = {
-        f"{key}={session_argv.substitute(str(value), workspace)}"
-        for section in env_sections
-        for key, value in section.items()
-    }
-    actual_env = config.get("Env")
-    return isinstance(actual_env, list) and expected_env.issubset(set(actual_env))
-
-
-def _session_hardening_matches(config: dict[str, Any], host: dict[str, Any]) -> bool:
-    security = host.get("SecurityOpt")
-    return (
-        host.get("CapAdd") in (None, [])
-        and host.get("CapDrop") == ["ALL"]
-        and host.get("Privileged") is False
-        and host.get("PidMode") in (None, "")
-        and host.get("IpcMode") in (None, "", "private")
-        and host.get("UsernsMode") in (None, "", "private")
-        and host.get("Devices") in (None, [])
-        and host.get("DeviceRequests") in (None, [])
-        and host.get("PortBindings") in (None, {})
-        and host.get("PublishAllPorts") is False
-        and config.get("ExposedPorts") in (None, {})
-        and isinstance(security, list)
-        and len(security) == 1
-        and security[0] in {"no-new-privileges", "no-new-privileges:true"}
-        and host.get("PidsLimit") == 4096
-    )
-
-
-def _memory_limits_match(spec: Mapping[str, object], host: Mapping[str, object]) -> bool:
-    """The container's memory limit, and its swap limit when the spec sets one, are the issued."""
-    run_args = spec.get("runArgs", [])
-    memory = flag_values(run_args, "--memory")
-    expected_memory = 0 if not memory else _memory_bytes(memory[0])
-    if expected_memory is None or host.get("Memory") != expected_memory:
-        return False
-    memory_swap = flag_values(run_args, "--memory-swap")
-    if not memory_swap or host.get("MemorySwap") == _memory_bytes(memory_swap[0]):
-        return True
-    # A Docker host without swap-limit support drops the issued limit to -1.
-    return (
-        host.get("MemorySwap") == -1
-        and docker_stdout(["docker", "info", "--format", "{{.SwapLimit}}"]) == "false"
+    return session_argv.container_matches_sandbox_spec(
+        state,
+        spec,
+        image_id=image_id,
+        expected_id=expected_id,
+        swap_limit_supported=_docker_swap_limit_supported,
+        require_gateway=require_gateway,
     )
 
 
@@ -348,70 +213,6 @@ def flag_values(raw: object, flag: str) -> list[str]:
     if not isinstance(raw, list):
         return []
     return [raw[index + 1] for index, value in enumerate(raw[:-1]) if value == flag]
-
-
-def _memory_bytes(value: str) -> int | None:
-    match = re.fullmatch(r"([1-9][0-9]*)([kKmMgG]?)", value)
-    if match is None:
-        return None
-    multipliers = {"": 1, "k": 1024, "m": 1024**2, "g": 1024**3}
-    return int(match.group(1)) * multipliers[match.group(2).lower()]
-
-
-def _canonical_bind_source(raw: object) -> str | None:
-    """Return a bind source in Docker's canonical mount format, if usable."""
-    if not isinstance(raw, str):
-        return None
-    host_path = host_path_from_docker_mount(raw)
-    try:
-        return None if host_path is None else docker_mount_path(host_path.resolve(strict=False))
-    except (OSError, RuntimeError):
-        return None
-
-
-def _mounts_match_spec(raw: object, spec: dict[str, Any], workspace: Path) -> bool:
-    """Compare Docker's resolved mount state with every issued spec mount."""
-    if not isinstance(raw, list) or any(not isinstance(item, dict) for item in raw):
-        return False
-    expected_raw = [spec.get("workspaceMount"), *(spec.get("mounts") or [])]
-    expected: dict[str, tuple[str, str, bool]] = {}
-    for value in expected_raw:
-        if not isinstance(value, str):
-            return False
-        fields = dict(
-            field.split("=", 1)
-            for field in session_argv.substitute(value, workspace).split(",")
-            if "=" in field
-        )
-        target = fields.get("target")
-        source = fields.get("source")
-        kind = fields.get("type")
-        if not target or not source or not kind:
-            return False
-        expected[target] = (source, kind, "readonly" not in value)
-    observed = {str(item.get("Destination", "")): item for item in raw}
-    extras = [item for target, item in observed.items() if target not in expected]
-    missing = set(expected) - set(observed)
-    if missing or extras:
-        return False
-    for target, item in observed.items():
-        if target not in expected:
-            continue
-        source, kind, writable = expected[target]
-        observed_source = item.get("Name") if kind == "volume" else item.get("Source")
-        if kind == "bind":
-            observed_source = _canonical_bind_source(observed_source)
-            expected_source = _canonical_bind_source(source)
-            source_matches = (
-                observed_source is not None
-                and expected_source is not None
-                and observed_source == expected_source
-            )
-        else:
-            source_matches = observed_source == source
-        if not source_matches or item.get("Type") != kind or item.get("RW") is not writable:
-            return False
-    return True
 
 
 def run_hook(name: str, hook: str, label: str, env: Mapping[str, str] | None = None) -> None:
@@ -453,7 +254,7 @@ def verify_refreshed_session(
     expected_wheel_sha256: str | None = None,
 ) -> None:
     """Verify image and installed-wheel identity after recreation."""
-    name = dc.session_container_name(workspace)
+    name = sandbox_spec.session_container_name(workspace)
     actual_image_id = _container_image_id(name)
     if actual_image_id != expected_image_id:
         raise SessionError(

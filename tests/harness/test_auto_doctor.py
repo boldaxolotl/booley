@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
-from booley.core.booley_dir import reset_cache, resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.harness import auto_doctor, doctor
 from booley.runtime import doctor_stamp, health, health_presentation
 from booley.runtime.session import inspection
@@ -30,9 +30,6 @@ def _route_bounded_capture_through_subprocess_run(monkeypatch: pytest.MonkeyPatc
 @pytest.fixture(autouse=True)
 def _isolated_project_resolution(monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
-    yield
-    reset_cache()
 
 
 def _project(root: Path) -> Path:
@@ -123,9 +120,12 @@ def test_fingerprint_ignores_project_mount_basename(tmp_path: Path):
     (directory / "cores" / "design.core").write_text("Booley core")
     sandbox = tmp_path / "work"
     _mounted_view(host, sandbox)
-    host_fingerprint = health.compute_fingerprint(resolve_booley_dir(host), host)
-    reset_cache()
-    sandbox_fingerprint = health.compute_fingerprint(resolve_booley_dir(sandbox), sandbox)
+    host_fingerprint = health.compute_fingerprint(
+        BooleyPaths.from_ambient(host).checkout_dir, host
+    )
+    sandbox_fingerprint = health.compute_fingerprint(
+        BooleyPaths.from_ambient(sandbox).checkout_dir, sandbox
+    )
 
     assert host_fingerprint == sandbox_fingerprint, (
         "identical mounted inputs must share a fingerprint"

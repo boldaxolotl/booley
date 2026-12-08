@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.eda.provisioning import configuration as eda_config
 from booley.harness import init_cmd
 from booley.harness.setup.common import InitContext
@@ -23,14 +22,10 @@ def test_init_rejects_host_provisioning_on_windows(
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.setattr(eda_config.sys, "platform", "win32")
-    reset_cache()
-    try:
-        context = InitContext(project_root=project)
-        # private: `booley init` reaches this step only after Docker-backed host
-        # preparation, so no public entry point runs it on a host without Docker.
-        init_cmd._step_sandbox(context, nangate_pdk_root=tmp_path / "pdk")
-    finally:
-        reset_cache()
+    context = InitContext(project_root=project)
+    # private: `booley init` reaches this step only after Docker-backed host
+    # preparation, so no public entry point runs it on a host without Docker.
+    init_cmd._step_sandbox(context, nangate_pdk_root=tmp_path / "pdk")
 
     assert context.results[-1].name == "interactive"
     assert context.results[-1].status == "err"

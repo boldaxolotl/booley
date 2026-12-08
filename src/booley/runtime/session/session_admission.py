@@ -31,10 +31,9 @@ from booley.core.egress_modes import declared_egress
 from booley.core.host_shell import quote_arg
 from booley.core.project_identity import matches_project_label
 from booley.core.timefmt import format_age, parse_timestamp
-from booley.runtime import host_docker
+from booley.runtime import host_docker, sandbox_spec
 from booley.runtime.platform_paths import host_path_from_docker_mount, same_host_path
 from booley.runtime.sandbox_apply import apply_steps, shell_command
-from booley.runtime.session import devcontainer as dc
 
 _PROJECT_LISTING_FORMAT = (
     f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}'
@@ -109,7 +108,7 @@ def devcontainers_containers(
         "ps",
         "-a",
         "--filter",
-        f"label={dc.INTERACTIVE_ROLE_LABEL}",
+        f"label={sandbox_spec.INTERACTIVE_ROLE_LABEL}",
         "--filter",
         f"label={docker_cli.DEVCONTAINER_FOLDER_LABEL}",
         "--format",
@@ -164,7 +163,7 @@ def running_project_sandboxes(
     possibly relevant object is inspected, so uncertainty never means absence.
     """
     root = _canonical_root(project_root)
-    local_name = dc.session_container_name(project_root)
+    local_name = sandbox_spec.session_container_name(project_root)
     command = ["ps", "--no-trunc", "--format", _PROJECT_LISTING_FORMAT]
     try:
         result = run(command, DOCKER_TIMEOUT_S)
@@ -307,7 +306,7 @@ def _inventory(run: docker_cli.Runner) -> tuple[Sandbox, ...]:
     command = [
         "ps",
         "--filter",
-        f"label={dc.INTERACTIVE_ROLE_LABEL}",
+        f"label={sandbox_spec.INTERACTIVE_ROLE_LABEL}",
         "--format",
         f'{{{{.ID}}}}\t{{{{.Names}}}}\t{{{{.Label "{docker_cli.DEVCONTAINER_FOLDER_LABEL}"}}}}',
     ]

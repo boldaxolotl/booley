@@ -17,7 +17,7 @@ import pytest
 
 import booley
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
-from booley.core.booley_dir import reset_cache, resolve_checkout_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.harness import auto_doctor, doctor
 from booley.harness import booley as cli
 from booley.harness import doctor_deep as deep
@@ -53,11 +53,9 @@ def _codes(status):
 def booley_dir(tmp_path, monkeypatch):
     """The Project's own Booley Directory, resolved as production resolves it."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     directory = tmp_path / ".booley"
     directory.mkdir()
     yield directory
-    reset_cache()
 
 
 @dataclass
@@ -78,12 +76,11 @@ def attempt(monkeypatch):
     """
     plan = Attempt()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     monkeypatch.setenv(IMAGE_ENV, IMAGE)
 
     def project_phase(root, _reporter):
-        audit = readiness.ProjectAudit(root, resolve_checkout_booley_dir(root), {}, "")
+        audit = readiness.ProjectAudit(root, BooleyPaths.for_checkout(root).checkout_dir, {}, "")
         return None, audit
 
     def flow_phase(_project, _flow_runtime, reporter, _progress):
@@ -104,7 +101,6 @@ def attempt(monkeypatch):
         doctor, "_run_deep_phase", lambda *_args: deep.DeepAttemptSummary(plan.missing, (), IMAGE)
     )
     yield plan
-    reset_cache()
 
 
 @pytest.mark.parametrize(
@@ -535,9 +531,7 @@ def test_only_the_main_checkout_run_replaces_the_projects_doctor_records(
     )
 
     def run(root):
-        reset_cache()  # every Doctor run is another process in real use
         code = doctor.run_doctor(argparse.Namespace(deep=True), root)
-        reset_cache()
         return code, capsys.readouterr().out
 
     code, output = run(worktree)
@@ -562,10 +556,8 @@ def test_only_the_main_checkout_run_replaces_the_projects_doctor_records(
     assert "worktree-only warning" in output
     assert [path.read_bytes() for path in records] == published
     for reader in (main, worktree):
-        reset_cache()
         summary = health_presentation.current_summary(reader)
         assert summary.startswith("Automatic Doctor is clean.")
-    reset_cache()
     assert health.consume_changed_snapshot(main, channel="session-up").assessment.clean
 
 

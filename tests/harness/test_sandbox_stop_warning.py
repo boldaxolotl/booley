@@ -11,7 +11,6 @@ from typing import Any
 
 import pytest
 
-from booley.core import booley_dir as booley_dir_module
 from booley.harness import sandbox_stop_warning
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.runtime import job_records
@@ -73,7 +72,6 @@ class _SessionDown:
         monkeypatch.setattr(sandbox_stop_warning, "wall_clock", lambda: NOW)
         monkeypatch.chdir(self.root)
         monkeypatch.setenv("BOOLEY_DIR", str(self.booley_dir))
-        booley_dir_module.reset_cache()
         isolate_session_cli(monkeypatch, tmp_path)
         # The probe's `docker exec` runs here, as in a Sandbox that mounts this Booley Directory.
         self.docker = install_fake_docker(tmp_path / "docker", monkeypatch, {}, images={})

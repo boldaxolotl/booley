@@ -159,9 +159,6 @@ class TestResourceEvidence:
     def test_local_execution_without_project_data_uses_temp_cache(
         self, session_runtime: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from booley.core.booley_dir import reset_cache
-
-        reset_cache()
 
         result, _seen = _run_command(
             session_runtime, [sys.executable, "-c", "print('ok')"], monkeypatch, booley_dir=False

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import resolve_booley_dir
+from booley.core.booley_dir import BooleyPaths
 from booley.flows.builtin_cli import build_cli_parser, build_parser, parse_request
 from booley.flows.cli_arguments import add_timeout_args
 from booley.flows.cli_selection import (
@@ -182,8 +182,7 @@ def test_project_conflicts_and_exclusions(projects, argv, diagnostic, monkeypatc
 def test_discovery_precedence_and_literal_aliases(projects, monkeypatch):
     a, b = projects
     monkeypatch.setenv("RTL_PROJECT_ROOT", str(a))
-    resolve_booley_dir(start=a)  # warms the cache that a selection must drop
-    assert resolve_booley_dir(start=resolve_selection(b / "rtl")) == b / ".booley"
+    assert BooleyPaths.from_ambient(resolve_selection(b / "rtl")).checkout_dir == b / ".booley"
     assert resolve_selection(b / "rtl", legacy=True) == b / "rtl"
     assert discover_project_root(b / "rtl") == a
 

@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.harness.setup import readiness
 from tests.conftest import symlink_or_skip
 from tests.git_command_fake import GitCommandFake
@@ -21,9 +20,7 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     root = tmp_path / "project"
     run_bounded_child(["git", "init", "-q", str(root)], check=True)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     yield root
-    reset_cache()
 
 
 def _findings(root: Path) -> list[tuple[str | None, str | None]]:

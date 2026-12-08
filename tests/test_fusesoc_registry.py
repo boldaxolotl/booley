@@ -1211,7 +1211,6 @@ class TestResolveTargetHandleMocked:
 
     def test_fusesoc_setup_sees_the_checkouts_booley_dir(self, tmp_path, monkeypatch):
         """Generators run by ``fusesoc run --setup`` read the checkout's inputs, not Main's."""
-        from booley.core import booley_dir
 
         project = tmp_path / "proj"
         _write_core(project / "ip")
@@ -1219,19 +1218,15 @@ class TestResolveTargetHandleMocked:
         main = tmp_path / "main-booley"
         main.mkdir()
         monkeypatch.setenv("BOOLEY_DIR", str(main))
-        booley_dir.reset_cache()
         build_root = tmp_path / "build"
 
         calls: list[dict[str, object]] = []
 
-        try:
-            resolve_target_handle(
-                _handle(project),
-                build_root=build_root,
-                runner=fusesoc_setup_runner(edam=_edam_at(build_root), calls=calls),
-            )
-        finally:
-            booley_dir.reset_cache()
+        resolve_target_handle(
+            _handle(project),
+            build_root=build_root,
+            runner=fusesoc_setup_runner(edam=_edam_at(build_root), calls=calls),
+        )
 
         assert calls[0]["env"]["BOOLEY_DIR"] == str((project / ".booley").resolve())
 

@@ -8,7 +8,6 @@ from typing import Any, ClassVar
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.flows.endpoint_cli import add_common_args
 from booley.harness import booley as cli
 from booley.mcp.base import McpTool
@@ -233,7 +232,6 @@ def test_help_looking_data_is_parsed_once_in_sandbox(
 def test_missing_project_error_precedes_host_venue_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    reset_cache()
     monkeypatch.chdir(tmp_path)
     for name in ("BOOLEY_DIR", "RTL_PROJECT_ROOT", "BOOLEY_CONTAINER"):
         monkeypatch.delenv(name, raising=False)

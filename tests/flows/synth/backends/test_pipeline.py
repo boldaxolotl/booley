@@ -4,8 +4,7 @@ Covers the two in-sandbox halves in :mod:`booley.flows.synth.backends.pipeline`:
 
 * configure — script + Makefile rendering (relative script-internal paths,
   EDA-binaries-only recipes, BOOLEY_STAGE markers, physical timing stage,
-  the read-time clock probe SDC), plus ``run_yosys_syn.resolve_spec``'s
-  root-anchored resolution;
+  the read-time clock probe SDC);
 * interpret — file-based report reconstruction with freshness gating, the
   re-derived physical STA markers, the false-pass log scan, and the SETUP-26
   provenance hint.
@@ -27,7 +26,6 @@ import pytest
 
 from booley.core.boundary import BoundaryError
 from booley.flows.source_paths import ProjectSourcePaths
-from booley.flows.synth.backends import configure as run_yosys_syn
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys import core as syn_core
 from booley.flows.synth.timing import StaTimingConfig
@@ -732,88 +730,6 @@ class TestBoundaryOutput:
 
         assert "Offending module 'dut' is declared in: rtl/dut.sv" in outcome.text
         assert str(spec.sources[0]) not in outcome.text
-
-
-# ===========================================================================
-# resolve_spec — root-anchored resolution of the parsed spec argv
-# ===========================================================================
-
-
-class TestResolveSpec:
-    def _args(self, tmp_path: Path, extra: list[str] | None = None):
-        sdc = tmp_path / "constraints" / "dut.sdc"
-        sdc.parent.mkdir(parents=True, exist_ok=True)
-        sdc.write_text("create_clock -period 4 [get_ports clk]\n", encoding="utf-8")
-        argv = [
-            "configure",
-            "-t",
-            "dut",
-            "--extra-rtl",
-            "rtl/dut.sv",
-            "--sta-sdc",
-            "constraints/dut.sdc",
-            "--synth-mode",
-            "physical",
-            *(extra or []),
-        ]
-        return run_yosys_syn.parse_configure_argv(argv)
-
-    def test_relative_paths_anchor_to_project_root(self, tmp_path: Path):
-        (tmp_path / "rtl").mkdir()
-        (tmp_path / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
-        lib = tmp_path / "fake.lib"
-        lib.write_text("library(fake) {}\n", encoding="utf-8")
-        spec = run_yosys_syn.resolve_spec(
-            self._args(tmp_path, ["--liberty", str(lib)]), project_root=tmp_path
-        )
-        assert spec.sources == ((tmp_path / "rtl" / "dut.sv").resolve(),)
-        assert spec.design_name == "dut"
-        assert spec.liberty_found is True
-        assert spec.timing.mode == "physical"
-        assert spec.ppa_profile == "balanced"
-        assert spec.abc_recipe == "balanced"
-        assert spec.generic_abc_before_mapping is False
-        assert spec.timing.utilization_pct == 50.0
-        assert spec.timing.placement_density == 0.80
-
-    def test_compact_profile_resolves_both_backend_recipes(self, tmp_path: Path):
-        (tmp_path / "rtl").mkdir()
-        (tmp_path / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
-        lib = tmp_path / "fake.lib"
-        lib.write_text("library(fake) {}\n", encoding="utf-8")
-        spec = run_yosys_syn.resolve_spec(
-            self._args(tmp_path, ["--liberty", str(lib), "--ppa-profile", "compact"]),
-            project_root=tmp_path,
-        )
-        assert spec.ppa_profile == "compact"
-        assert spec.abc_recipe is None
-        assert spec.timing.utilization_pct == 40.0
-        assert spec.timing.placement_density == 0.65
-
-    def test_missing_source_exits_with_error(self, tmp_path: Path):
-        with pytest.raises(SystemExit, match="Extra RTL file not found"):
-            run_yosys_syn.resolve_spec(self._args(tmp_path), project_root=tmp_path)
-
-    def test_lenient_liberty_for_runtime_diagnostic(self, tmp_path: Path, monkeypatch):
-        """require_liberty=False: a missing liberty resolves to a path + warning
-        material instead of a hard exit so the boundary run can diagnose it."""
-        monkeypatch.delenv("PRJ_LIB_DIR", raising=False)
-        (tmp_path / "rtl").mkdir()
-        (tmp_path / "rtl" / "dut.sv").write_text("module dut; endmodule\n", encoding="utf-8")
-        spec = run_yosys_syn.resolve_spec(
-            self._args(tmp_path, ["--liberty", str(tmp_path / "absent.lib")]),
-            project_root=tmp_path,
-            require_liberty=False,
-        )
-        assert spec.liberty == tmp_path / "absent.lib"
-        assert spec.liberty_found is False
-
-    def test_parse_configure_argv_strips_module_prefix(self):
-        args = run_yosys_syn.parse_configure_argv(
-            ["python3", "-m", "booley.flows.synth.backends.configure", "configure", "-t", "top"]
-        )
-        assert args.action == "configure"
-        assert args.top == "top"
 
 
 @pytest.mark.parametrize(

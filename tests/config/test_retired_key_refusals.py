@@ -35,11 +35,10 @@ from booley.config.host_config import (
 )
 from booley.config.jobs import RETIRED_JOBS_KEYS
 from booley.config.retired import refuse_retired_config
-from booley.core import booley_dir as booley_dir_module
 from booley.core import booley_layout
 from booley.flows.sim.config import parse_run_cwd_template
 from booley.flows.synth.backends.yosys import core as yosys_core
-from booley.flows.synth.ppa_config import append_ppa_args
+from booley.flows.synth.ppa_config import resolve_ppa_recipe
 from booley.flows.synth.recipe import resolve_synth_mode
 from booley.flows.synth.timing import SynthMode
 from booley.fusesoc.fusesoc_registry import core_schema_errors
@@ -151,7 +150,6 @@ def _refuse_config(toml: str) -> Callable[[Env], str]:
     def trigger(env: Env) -> str:
         _booley_dir(env, toml)
         env.mp.setenv("BOOLEY_DIR", str(env.tmp / ".booley"))
-        booley_dir_module.reset_cache()
         return _raised(lambda: refuse_retired_config(env.tmp))
 
     return trigger
@@ -228,8 +226,8 @@ def _synth_timing_engine(_env: Env) -> str:
 
 def _synth_expert_table(table: str) -> Callable[[Env], str]:
     return lambda _env: _raised(
-        lambda: append_ppa_args(
-            [], {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
+        lambda: resolve_ppa_recipe(
+            {table: {}}, argparse.Namespace(ppa_profile=None), synth_mode=SynthMode.PHYSICAL
         )
     )
 
@@ -734,7 +732,6 @@ class _Texts:
                 try:
                     self.seen[case.id] = case.trigger(Env(self._factory.mktemp(case.id), mp))
                 finally:
-                    booley_dir_module.reset_cache()
                     agent_config.set_agent_settings(None)  # settings a trigger installed
         return self.seen[case.id]
 

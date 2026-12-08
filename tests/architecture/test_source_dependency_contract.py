@@ -163,6 +163,20 @@ def _assert_callers_issue_through_requests() -> None:
     assert printed == [], "Sandbox Issuance prints"
 
 
+def test_only_session_issuance_imports_the_legacy_devcontainer_module(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """Remove with the module (#6785), whose only remaining job is writing devcontainer.json."""
+    legacy = "booley.runtime.session.devcontainer"
+    importers = {
+        dependency.source
+        for dependency in production_source.dependencies
+        if dependency.target == legacy
+    }
+
+    assert importers - {legacy} == {"booley.runtime.session.session_issuance"}
+
+
 def test_production_source_interface_widths_match_their_ceilings(
     production_source: SourceTreeAnalysis,
 ) -> None:
@@ -850,7 +864,7 @@ def test_retired_runtime_module_scanner_catches_seeded_imports(tmp_path: Path) -
         ),
         pytest.param(
             "booley_dir",
-            (("booley.core.booley_dir", ("contains", "runtime_dir", "checkout_runtime_dir")),),
+            (("booley.core.booley_dir", ("contains", "BooleyPaths")),),
             id="booley_dir",
         ),
         pytest.param(

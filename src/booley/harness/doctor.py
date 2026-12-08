@@ -2563,9 +2563,7 @@ def _inspect_sandbox_runtime_inside(
     )
     reporter.diagnostics(session.inspect_runtime(request).report)
     reporter.diagnostics(
-        session.inspect_interactive_git(
-            session.InteractiveGitRequest(project.project_root, project.booley_dir)
-        )
+        session.inspect_interactive_git(session.InteractiveGitRequest(project.booley_dir))
     )
 
 

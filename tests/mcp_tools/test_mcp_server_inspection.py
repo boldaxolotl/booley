@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any
 
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
-from booley.core.booley_dir import reset_cache
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 
 _ALL_TOOLS = ["bwave", "lint", "mutation", "reviewer", "sim", "synth"]
@@ -230,7 +229,6 @@ def test_probe_command_mounts_project_and_booley_dir(monkeypatch, tmp_path):
     root = tmp_path / "rtl"
     root.mkdir()
     (root / ".git").mkdir()
-    reset_cache()
     probe = _Probe(monkeypatch, tmp_path, _completed(json.dumps(_payload())))
     host_booley_dir = root / ".booley"
 

@@ -7,7 +7,6 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.core.booley_dir import reset_cache, resolve_booley_dir
 from booley.core.host_shell import quote_arg
 from booley.harness.setup import readiness
 from booley.harness.setup.guidance_links import ensure_guidance_links
@@ -37,9 +36,7 @@ def test_doctor_prefers_linked_checkout_project_snapshot(tmp_path, monkeypatch):
         checkout_toml.read_text(encoding="utf-8").replace('name = "unit"', 'name = "ticket"'),
         encoding="utf-8",
     )
-    reset_cache()
     monkeypatch.setenv("BOOLEY_DIR", str(canonical_dir))
-    assert resolve_booley_dir() == canonical_dir.resolve()  # pre-warm session-global cache
 
     audit = readiness.load_project(checkout_root).project
 
@@ -345,7 +342,6 @@ def test_linked_worktree_remedies_do_not_name_booley_init(tmp_path: Path, monkey
     worktree = snapshot(main)
     booley_dir = worktree / ".booley"
     (booley_dir / "AGENTS.md").write_text("# Guidance\n", encoding="utf-8")
-    reset_cache()
     audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
     [finding] = [
         f
@@ -364,7 +360,6 @@ def test_linked_worktree_remedies_name_the_checkout_that_owns_them(tmp_path: Pat
     worktree = snapshot(main)
     init = f"booley init --project {quote_arg(str(main.resolve()))}"
     booley_dir = worktree / ".booley"
-    reset_cache()
     audit = readiness.ProjectAudit(worktree, booley_dir, {"stealth": {"enabled": True}}, "")
 
     # The repository config belongs to the main checkout.
@@ -401,7 +396,6 @@ def test_booley_toml_remedies_name_main_only_when_the_worktree_reads_mains_direc
         config.unlink()
     else:
         config.write_text(toml, encoding="utf-8")
-    reset_cache()
 
     [finding] = [
         f

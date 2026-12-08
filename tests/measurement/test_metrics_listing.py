@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import shutil
+import tomllib
 from pathlib import Path
 
 import pytest
 
-from booley.core.booley_dir import reset_cache
 from booley.flows.metric_declarations import Better
 from booley.measurement.flow_metrics import metric_declarations
 from booley.measurement.metrics_file import load_metrics_rules
@@ -17,7 +17,6 @@ from booley.measurement.run_store import MeasurementStore
 from booley.runtime.project_gitignore import PROJECT_GITIGNORE
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, StaleTargetCatalogError, TargetHandle
-from tests.booley_checkouts_support import warm_legacy_booley_cache
 from tests.measurement.metrics_project_support import fill_listing, write_listing_project
 from tests.measurement.test_run_store import make_run
 from tests.runtime.test_commit_export import commit_all, git, new_repository, write
@@ -30,9 +29,8 @@ CLOCK_FALLBACK = (
 
 @pytest.fixture(autouse=True)
 def no_ambient_booley_dir(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Drop the env override and the process cache another test warmed."""
+    """Drop the env override."""
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
 
 
 def listing_of(project: Path) -> str:
@@ -100,11 +98,49 @@ def test_simulation_targets_list_a_mutation_table_with_its_settings(tmp_path: Pa
     assert "[synth_core.mutation]" not in listing
 
 
+@pytest.mark.parametrize(
+    ("declaration", "line"),
+    [
+        (
+            'better = "up"',
+            "# Custom metrics are left out: [sim_metrics.ipc] better: must be 'lower' or 'higher'",
+        ),
+        ('better = "higher', "# Custom metrics are left out: metrics.toml: invalid TOML"),
+        (
+            'better = "higher"\nunit = "instr\\ncycle"',
+            '"smoke.ipc_min" =  # instr cycle, per-test',
+        ),
+    ],
+    ids=["bad-declaration", "bad-toml", "multiline-unit"],
+)
+def test_a_declaration_never_breaks_the_listing(
+    tmp_path: Path, declaration: str, line: str
+) -> None:
+    project = write_listing_project(tmp_path)
+    text = f"[sim_metrics.ipc]\n{declaration}\n"
+    (project / ".booley" / "metrics.toml").write_bytes(text.encode())
+
+    listing = listing_of(project)
+
+    assert line in listing
+    assert "[synth_core.synth]" in listing
+    tomllib.loads(fill_listing(listing))
+
+
 def test_per_test_keys_are_quoted_selectors_of_one_test_run(tmp_path: Path) -> None:
     project = write_listing_project(tmp_path)
+    declarations = (
+        '[sim_metrics.queue_depth]\nbetter = "lower"\nunit = "entries"\n'
+        '[sim_metrics.ipc]\nbetter = "higher"\n'
+    )
+    (project / ".booley" / "metrics.toml").write_bytes(declarations.encode())
     listing = listing_of(project)
 
     sim_core = block(listing, "[sim_core.sim]")
+    assert '"smoke.queue_depth_max" =  # entries, per-test' in sim_core
+    assert '"smoke.ipc_min" =  # per-test' in sim_core
+    coverage = block(listing, "[sim_core.coverage]")
+    assert "queue_depth" not in coverage and "ipc" not in coverage
     assert '"stress+soak.cycle_count_max" =  #' in sim_core
     assert "stress+short" not in listing  # the default Variant is the bare Test name
     assert "@" not in listing  # never a seed
@@ -117,10 +153,14 @@ def test_per_test_keys_are_quoted_selectors_of_one_test_run(tmp_path: Path) -> N
     assert '["a:x#shared".sim]' in listing
     assert '["b:x#shared".sim]' in listing
 
-    (project / ".booley" / "metrics.toml").write_bytes(fill_listing(listing).encode())
+    filled = fill_listing(listing) + declarations
+    (project / ".booley" / "metrics.toml").write_bytes(filled.encode())
 
     rules = load_metrics_rules(project)  # every printed key resolves to one Test Run
     tables = {(table.target, table.flow): table for table in rules.tables}
+    custom_runs = {b.key: b.test_run for b in tables["sim_core", "sim"].bounds}
+    assert custom_runs["smoke.ipc_min"] == "smoke@1"
+    assert custom_runs["stress+soak.queue_depth_max"] == "stress+soak@1"
     runs = {
         bound.key: bound.test_run
         for bound in tables["sim_core", "sim"].bounds
@@ -240,19 +280,16 @@ def test_linked_worktree_lists_clock_names_of_the_main_checkouts_store(
     store_synth_run(repo)
     (repo / ".booley" / "metrics.toml").write_bytes(b"[sim_core.sim]\ntests_failed_max = 0\n")
     (linked / ".booley" / "metrics.toml").write_bytes(b"[sim_core.sim]\ntests_failed_max = 2\n")
-    reset_cache()  # in real use the linked worktree is another process
 
     synth = block(listing_of(linked), "[synth_core.synth]")
     assert CLOCK_FALLBACK not in synth
     assert '"clk_i.fmax_mhz_min" =  # MHz, per-clock' in synth
     assert load_metrics_rules(linked).tables[0].bounds[0].value == 2
 
-    other = write_listing_project(tmp_path / "other")
-    (other / ".booley" / "metrics.toml").write_bytes(b"[sim_core.sim]\ntests_failed_max = 9\n")
     no_local = tmp_path / "no-local"
     git(repo, "worktree", "add", "-q", "-b", "no-local", str(no_local), head)
     shutil.rmtree(no_local / ".booley")
-    warm_legacy_booley_cache(other, monkeypatch, repo / ".booley")
+    monkeypatch.setenv("BOOLEY_DIR", str(repo / ".booley"))
     assert load_metrics_rules(no_local).tables[0].bounds[0].value == 0
     assert '"clk_i.fmax_mhz_min" =  # MHz, per-clock' in block(
         listing_of(no_local), "[synth_core.synth]"

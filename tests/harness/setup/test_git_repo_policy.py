@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from booley.core.booley_dir import init_booley_dir_scope, reset_cache
+from booley.core.booley_dir import init_booley_dir_scope
 from booley.harness import init_cmd
 from booley.harness.setup import git_repo_policy, line_endings
 from booley.harness.setup import project_git_hook_reconcile as reconcile
@@ -97,7 +97,6 @@ def _initialize(
     # Initialization input sets it.
     monkeypatch.setattr(git_repo_policy, "_host_git_version", lambda: host)
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     ctx = InitContext(
         project_root=root, check_only=check_only, interactive=False, show_step_banners=False
     )
@@ -109,11 +108,8 @@ def _initialize(
         guidance_plan=guidance_plan,
         line_ending_baseline=line_ending_baseline,
     )
-    try:
-        with init_booley_dir_scope(root):
-            init_cmd.initialize_project(ctx, request)
-    finally:
-        reset_cache()
+    with init_booley_dir_scope(root):
+        init_cmd.initialize_project(ctx, request)
     return {result.name: result for result in ctx.results}
 
 
@@ -310,12 +306,9 @@ def _tree_snapshot(root: Path) -> dict[Path, tuple[bytes | None, int]]:
 
 class TestProjectGitHookMigration:
     @pytest.fixture(autouse=True)
-    def booley_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    def booley_directory(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
         (tmp_path / ".booley").mkdir()
-        reset_cache()
-        yield
-        reset_cache()
 
     @staticmethod
     def _seed(root: Path, files: dict[str, bytes]) -> Path:
@@ -478,10 +471,8 @@ class TestProjectGitHookRetirement:
         _run_git(root, "commit", "-qm", "init")
         (root / ".booley").mkdir()
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
-        reset_cache()
         install_old_hooks(root)
         yield root
-        reset_cache()
 
     @staticmethod
     def _retire(root: Path) -> StepResult:
@@ -601,7 +592,6 @@ class TestProjectGitHookRetirement:
         (booley_dir / "booley.toml").write_bytes(b"[stealth]\nenabled = true\n")
         hooks = install_old_hooks(repo)
         before = _tree_snapshot(hooks)
-        reset_cache()
 
         results = init_cmd.reinitialize_project(repo, init_cmd.ProjectFacts(None))
 
@@ -610,7 +600,6 @@ class TestProjectGitHookRetirement:
         assert "[stealth]" in result.detail
         assert _tree_snapshot(hooks) == before
         assert (booley_dir / ".managed" / BUNDLE_NAME).is_file()
-        reset_cache()
 
 
 LF = b"module a;\nendmodule\n"
@@ -1500,7 +1489,6 @@ def _tracked_bundle_fixture(tmp_path, monkeypatch, topology, staged):
         _tracking_git(repo, "config", "user.name", "Fixture")
         _tracking_git(repo, "config", "user.email", "fixture@example.invalid")
     (data / ".gitignore").write_text(PROJECT_GITIGNORE)
-    reset_cache()
     install_old_hooks(root)
     bundle = data / ".managed/project-git-hooks.pyz"
     _tracking_git(owner, "add", "-f", str(bundle))
@@ -1533,7 +1521,6 @@ def test_tracked_bundle_reports_untrack_command(
     assert _tracking_git(owner, "diff", "--cached", "--binary") == diff
     assert bundle.read_bytes() == before
     assert (root / ".git" / "hooks" / "pre-push").exists() == check_only
-    reset_cache()
 
 
 @pytest.mark.parametrize("location", ["fresh", "external", "untracked"])
@@ -1548,7 +1535,6 @@ def test_tracked_bundle_advisory_absent_without_index_entry(
         (data / ".managed").mkdir(parents=True)
         (data / ".managed" / BUNDLE_NAME).write_bytes(b"bundle")
     monkeypatch.setenv("BOOLEY_DIR", str(data))
-    reset_cache()
     ctx = InitContext(project_root=root, check_only=True)
     reconcile.step_project_git_hooks(ctx)
     output = capsys.readouterr().out
@@ -1556,7 +1542,6 @@ def test_tracked_bundle_advisory_absent_without_index_entry(
     assert "tracked by Git" not in output
     assert ctx.results[-1].status == ("current" if location == "fresh" else "warn")
     assert (data / ".managed").exists() == (location != "fresh")
-    reset_cache()
 
 
 @pytest.mark.parametrize("failure", ["timeout", "empty-owner", "index-error", "owner-error"])
@@ -1568,7 +1553,6 @@ def test_tracked_bundle_unexpected_probe_diagnostic_keeps_the_bundle(
     root.mkdir()
     _git_init(root)
     (root / ".booley").mkdir()
-    reset_cache()
     install_old_hooks(root)
     original = reconcile.subprocess.run
 
@@ -1592,7 +1576,6 @@ def test_tracked_bundle_unexpected_probe_diagnostic_keeps_the_bundle(
     assert ctx.results[-1].status == "warn"
     assert (root / ".booley/.managed/project-git-hooks.pyz").is_file()
     assert not (root / ".git" / "hooks" / "pre-push").exists()
-    reset_cache()
 
 
 @pytest.mark.parametrize("selectors", ["ceiling", "all"])
@@ -1633,7 +1616,6 @@ def test_tracked_bundle_advisory_ignores_ambient_git_selectors(
     assert (foreign / ".git" / "hooks" / "commit-msg").is_file()
     assert (foreign / ".git" / "hooks" / "pre-push").is_file()
     assert _tracking_git(owner, "ls-files", "--error-unmatch", str(bundle))
-    reset_cache()
 
 
 def test_tracked_bundle_broken_gitfile_reports_diagnostic(tmp_path, monkeypatch, capsys):
@@ -1647,4 +1629,3 @@ def test_tracked_bundle_broken_gitfile_reports_diagnostic(tmp_path, monkeypatch,
     assert [r.status for r in ctx.results] == ["warn"]
     assert _tracking_git(owner, "ls-files", "--stage", "-z") == index
     assert bundle.is_file()
-    reset_cache()

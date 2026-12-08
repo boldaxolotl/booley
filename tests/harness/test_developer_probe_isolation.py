@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from booley.config import agent as agent_config
-from booley.core.booley_dir import reset_cache
 from booley.core.models import AgentResult
 from booley.harness import developer_probe
 from booley.runtime import agents as backend_config
@@ -39,10 +38,8 @@ def sandbox(tmp_path, monkeypatch):
     # Private: a process-wide cache of nested Codex homes; an earlier test's home must not leak in.
     monkeypatch.setattr(_codex_backend, "_NESTED_HOMES", {})
     agent_config.set_agent_settings(None)
-    reset_cache()
     yield tmp_path / "project"
     agent_config.set_agent_settings(None)
-    reset_cache()
     backend_config.set_backend_config(None)
 
 

@@ -12,7 +12,6 @@ import pytest
 from mcp.types import TextContent
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
-from booley.core.booley_dir import reset_cache
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.harness import auto_doctor, doctor
 from booley.harness import booley as cli
@@ -25,12 +24,10 @@ NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 @pytest.fixture
 def project(tmp_path, monkeypatch):
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     directory = tmp_path / ".booley"
     directory.mkdir()
     (directory / "booley.toml").write_text('[project]\nname="health-test"\n')
     yield tmp_path, directory
-    reset_cache()
 
 
 def _result(severity: Severity) -> doctor.DoctorRunResult:
@@ -344,37 +341,28 @@ def test_upgrade_review_fingerprint_survives_transient_sharing_error(project, mo
 @pytest.mark.parametrize("layout", LAYOUTS)
 def test_published_result_is_current_in_every_checkout(tmp_path, monkeypatch, layout, runtime):
     """One automatic Doctor result serves main and its worktrees, whoever published it."""
-    from booley.core.booley_dir import resolve_booley_dir
 
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
     unrelated = tmp_path / "unrelated" / ".booley"
     unrelated.mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
-    resolve_booley_dir()
     if runtime == "sandbox":
         monkeypatch.setenv("BOOLEY_DIR", str(main / ".booley"))
     else:
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
     clean = _result(Severity.PASS)
-    try:
-        for index, (publisher, reader) in enumerate(((worktree, main), (main, worktree))):
-            health.publish_result(
-                publisher,
-                trigger="test",
-                duration_s=0,
-                diagnostics=clean.diagnostics,
-                transcript="",
-            )
-            assert health.due_reason(reader) is None
-            assert health.load_report(reader) is not None
-            assert health.read_health(reader) is not None
-            assert health.consume_changed_snapshot(reader, channel=f"ch-{index}") is not None
-            assert health.report_path(main / ".booley").is_file()
-            assert (health.state_dir(main / ".booley") / "announcements.json").is_file()
-            assert not health.state_dir(worktree / ".booley").exists()
-            assert not health.state_dir(unrelated).exists()
-        health.invalidate(worktree, reason="test")
-        assert (health.state_dir(main / ".booley") / "invalidated.json").is_file()
+    for index, (publisher, reader) in enumerate(((worktree, main), (main, worktree))):
+        health.publish_result(
+            publisher, trigger="test", duration_s=0, diagnostics=clean.diagnostics, transcript=""
+        )
+        assert health.due_reason(reader) is None
+        assert health.load_report(reader) is not None
+        assert health.read_health(reader) is not None
+        assert health.consume_changed_snapshot(reader, channel=f"ch-{index}") is not None
+        assert health.report_path(main / ".booley").is_file()
+        assert (health.state_dir(main / ".booley") / "announcements.json").is_file()
+        assert not health.state_dir(worktree / ".booley").exists()
         assert not health.state_dir(unrelated).exists()
-    finally:
-        reset_cache()
+    health.invalidate(worktree, reason="test")
+    assert (health.state_dir(main / ".booley") / "invalidated.json").is_file()
+    assert not health.state_dir(unrelated).exists()

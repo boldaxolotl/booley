@@ -102,12 +102,12 @@ def classify_layout(root: Path) -> Layout:
 
 
 def require_current_layout(root: Path) -> None:
-    """Refuse unsupported local layouts before ancestor, config, or cache fallbacks."""
+    """Refuse unsupported local layouts before ancestor or config fallbacks."""
     classify_layout(root)
 
 
 def validate_selection(path: Path) -> None:
-    """Validate explicit and cached selections without adopting an unsupported layout."""
+    """Validate an explicit selection without adopting an unsupported layout."""
     reject_project_dir_key(path / "booley.toml")
     if path.name == BOOLEY_DIR_NAME:
         require_current_layout(path.parent)

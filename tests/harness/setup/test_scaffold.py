@@ -8,6 +8,7 @@ actual writes in a tmp repo.
 from __future__ import annotations
 
 import argparse
+import os
 import tomllib
 from pathlib import Path
 
@@ -16,7 +17,7 @@ import yaml
 
 from booley.audit import target_matrix
 from booley.config.sandbox import project_image_name
-from booley.core.booley_dir import init_booley_dir_scope, reset_cache
+from booley.core.booley_dir import init_booley_dir_scope
 from booley.fusesoc import fusesoc_registry, selftest_overlay
 from booley.fusesoc.fusesoc_registry import core_schema_errors, read_core
 from booley.harness import doctor, init_cmd
@@ -34,9 +35,16 @@ from booley.runtime.session import devcontainer as dc
 from booley.targets.catalog import TargetCatalog
 from booley.targets.target_surface import collect_surface
 from tests.conftest import symlink_or_skip
-from tests.devcontainer_spec_support import build_spec
 from tests.docker_cli_guard import route_docker_helper_through_subprocess_run
+from tests.docker_host_support import fake_docker_host
+from tests.fake_docker_executable import install_fake_docker
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
+from tests.session_issuance_support import (
+    SANDBOX_IMAGE_ID,
+    install_trusted_validator,
+    issue_project,
+    sandbox_image,
+)
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -84,7 +92,6 @@ def _args(**overrides) -> argparse.Namespace:
 
 def _ctx(project_root: Path, monkeypatch, **kw) -> InitContext:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    reset_cache()
     return InitContext(project_root=project_root, interactive=False, **kw)
 
 
@@ -597,7 +604,6 @@ def test_step_writes_everything_in_fresh_repo(tmp_path: Path, monkeypatch, capsy
     assert ctx.results[-1].status == "ok"
     written = {p.relative_to(tmp_path).as_posix() for p in tmp_path.rglob("*") if p.is_file()}
     assert written == set(scaffold_files(_choices()))
-    reset_cache()
     # The closing hint names the real Target, not a bare axis.
     assert "target 'sim_my_ip'" in capsys.readouterr().out
 
@@ -654,7 +660,29 @@ def _initialize(root: Path, ctx: InitContext) -> None:
     )
     with init_booley_dir_scope(root):
         assert init_cmd.initialize_project(ctx, request)
-    reset_cache()
+
+
+def _issue_sandbox(root: Path, monkeypatch) -> None:
+    """Issue the Sandbox spec as host `booley init` does, against a fake Docker host.
+
+    The issued record outlives this call, so the host config directory stays set for Doctor;
+    it and the fakes live outside the Project, which the Sandbox mounts writable.
+    """
+    host = root.parent / f"{root.name}-issuance-host"
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host / "config"))
+    with monkeypatch.context() as issuing:
+        image = sandbox_image(SANDBOX_IMAGE_ID)
+        images = {dc.SANDBOX_IMAGE: image, project_image_name(root): image}
+        layout = {"--entrypoint=python3": (0, "directory\n")}  # the image's Booley Directory
+        docker = install_fake_docker(host / "docker-bin", issuing, layout, images=images)
+        validator = install_trusted_validator(host, issuing)
+        path = (str(validator.parent), str(docker.path.parent), os.environ["PATH"])
+        issuing.setenv("PATH", os.pathsep.join(path))
+        issuing.setenv("HOME", str(host / "home"))
+        issuing.setenv("USERPROFILE", str(host / "home"))
+        issuing.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-fixture")
+        fake_docker_host(issuing)
+        issue_project(root)
 
 
 def _doctor_findings(root: Path, monkeypatch) -> list:
@@ -664,7 +692,6 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
     """
     (root / ".booley" / "AGENTS.md").write_bytes(b"Run Booley Flows inside the Sandbox.\n")
     ensure_guidance_links(root, root / ".booley")  # the setup skill's guidance step
-    dc.write_devcontainer(root, build_spec(dc.APP_CLAUDE, image=project_image_name(root)))
     with (root / ".git/info/exclude").open("a", encoding="utf-8") as exclude:
         exclude.write("/.devcontainer\n/home/\n")  # the fake host's home is <root>/home
     config = root / ".booley" / "booley.toml"
@@ -673,6 +700,7 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
     config.write_bytes(
         config.read_bytes() + b'\n[agent]\ndefault = "claude"\nauth = "subscription"\n'
     )
+    _issue_sandbox(root, monkeypatch)
     serve_healthy_doctor_host(monkeypatch, root)
     result = doctor.run_doctor_result(argparse.Namespace(deep=False), root, record_clean=False)
     assert not [
@@ -680,6 +708,8 @@ def _doctor_findings(root: Path, monkeypatch) -> list:
         for f in result.findings
         if f.severity in {"warn", "fail"}
     ]
+    # Not merely quiet: Doctor read the issued record and compared it.
+    assert any("issued Sandbox spec matches" in f.message for f in result.findings)
     return list(result.findings)
 
 
@@ -840,24 +870,28 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
 
     from booley.flows.base import SubprocessResult
     from booley.flows.endpoint_reporting import write_report
-    from booley.flows.synth.backends import configure, pipeline
+    from booley.flows.synth.backends import pipeline
     from booley.flows.synth.flow import AsicSynthesizeFlow
+    from booley.flows.synth.recipe import synthesis_spec
 
     ctx = _ctx(tmp_path, monkeypatch)
     assert step_scaffold(ctx, _args(synth_mode="logical"))
-    commands = []
+    liberty = tmp_path / "pdk" / "cell" / "lib" / "NangateOpenCellLibrary_typical_ccs.lib"
+    liberty.parent.mkdir(parents=True)
+    liberty.write_bytes(b"library(cells) {}\n")
+    monkeypatch.setenv("PRJ_LIB_DIR", str(tmp_path / "pdk"))
 
-    def configure_actual(self, target, cmd):
-        commands.append(cmd)
-        parsed = configure.parse_configure_argv(cmd)
-        spec = configure.resolve_spec(parsed, project_root=tmp_path, require_liberty=False)
+    def configure_actual(self, target, planned):
+        spec = synthesis_spec(
+            planned.resolved, self.args, target=target, project_root=tmp_path, report_paths=1
+        )
         build = self._synth_build_dir(target)
         build.mkdir(parents=True, exist_ok=True)
         return pipeline.SynthPlan(build_dir=build, spec=spec)
 
     # Private: the Synthesis Flow runs Yosys inside the Sandbox. `_configure_synth`
-    # and `_execute_boundary` are its two Sandbox command calls; the real
-    # `configure` parser still reads the argv the scaffolded Target produces.
+    # and `_execute_boundary` are its two Sandbox command calls; the real spec is
+    # still built from the scaffolded Target.
     # `_synth_build_dir` and `_run` are the Flow's own build directory and run
     # entry, which the public CLI reaches only through that Sandbox.
     monkeypatch.setattr(AsicSynthesizeFlow, "_configure_synth", configure_actual)
@@ -896,4 +930,3 @@ def test_scaffold_logical_request_reaches_synthesis_report(tmp_path, monkeypatch
     assert report["target"] == "synth_my_ip"
     assert report["eda_tool"] == "yosys"
     assert report["detail"]["synth_my_ip"]["area_source"] == "yosys_mapped"
-    assert commands[0][commands[0].index("--synth-mode") + 1] == "logical"

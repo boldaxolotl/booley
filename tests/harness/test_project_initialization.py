@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.core.booley_dir import init_booley_dir_scope, reset_cache
+from booley.core.booley_dir import init_booley_dir_scope
 from booley.harness import init_cmd
 from booley.harness.setup import readiness
 from booley.harness.setup.common import InitContext, StepResult
@@ -45,7 +45,6 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
         monkeypatch.setenv(name, str(tmp_path / "absent" / name))
     for name in (*auth_token.CREDENTIAL_ENV_KEYS, "CODEX_HOME"):
         monkeypatch.delenv(name, raising=False)
-    reset_cache()
     yield root
 
 
