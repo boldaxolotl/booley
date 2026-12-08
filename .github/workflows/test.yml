@@ -801,7 +801,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy, rustfmt
 
@@ -849,6 +849,34 @@ jobs:
           -A clippy::writeln-empty-string
           -A clippy::wrong-self-convention
 
+  # Bans, licenses and sources of both B-Wave lockfiles (#7055). They depend
+  # only on the repository's files, so they gate ci-required; advisories change
+  # with no repository change and run in security-scans.yml.
+  cargo-deny:
+    name: cargo-deny / ${{ matrix.lockfile }}
+    needs: changes
+    if: fromJSON(needs.changes.outputs.jobs)['cargo-deny']
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lockfile: [crates/bwave/Cargo.lock, crates/bwave/fuzz/Cargo.lock]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: ./.github/actions/install-cargo-deny
+      - name: Check bans, licenses and sources
+        env:
+          LOCKFILE: ${{ matrix.lockfile }}
+        run: >-
+          cargo-deny --locked --manifest-path "${LOCKFILE%.lock}.toml"
+          --config .github/ci/deny.toml check --show-stats bans licenses sources
+
   bwave-integration:
     needs: changes
     if: fromJSON(needs.changes.outputs.jobs)['bwave-integration']
@@ -872,7 +900,7 @@ jobs:
         timeout-minutes: 3
         run: python -m pip cache purge
 
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -2210,6 +2238,7 @@ jobs:
       - coverage-shards
       - coverage
       - rust-test
+      - cargo-deny
       - bwave-integration
       - build-dist
       - package-artifacts
