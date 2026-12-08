@@ -1638,8 +1638,12 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         plan holds every later one: a Target admitted as logical but run as
         physical keeps its reservation through OpenROAD.
         """
+        # A tool reports a killed helper (ABC under Yosys) only in its own log.
+        logs = tuple(plan.build_dir / f"{tool}.log" for tool in ("sv2v", "yosys", "openroad"))
         with (
-            resource_phase(target, "synth", split=SYNTH_PHASES, source_bytes=source_bytes),
+            resource_phase(
+                target, "synth", split=SYNTH_PHASES, source_bytes=source_bytes, kill_logs=logs
+            ),
             yosys_tmpdir() as yosys_tmp,
         ):
             progress = _StageProgress(commands, self._get_timeout(), yosys_tmp)

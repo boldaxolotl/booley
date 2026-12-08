@@ -83,6 +83,12 @@ def test_child_io_runs_in_its_directory_with_one_log(tmp_path: Path) -> None:
     lines = (build / "stage.log").read_text(encoding="utf-8").splitlines()
     assert lines == [str(build.resolve()), "to-stderr", "from-env"]
 
+    hang = "import time; print('started', flush=True); time.sleep(60)"
+    timed_out = flow._execute([sys.executable, "-c", hang], child=child, timeout=5)
+
+    assert (timed_out.returncode, timed_out.timed_out) == (-1, True)
+    assert (build / "stage.log").read_text(encoding="utf-8").splitlines() == ["started"]
+
 
 class CommandFlow(EchoFlow):
     """EchoFlow that runs its ``command`` attribute and keeps what each run produced."""

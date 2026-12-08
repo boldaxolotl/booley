@@ -320,6 +320,25 @@ def test_synth_history_threads_equal_the_openroad_thread_count(tmp_path, monkeyp
     assert {record["threads"] for record in records} == {3}
 
 
+@linux_only
+def test_synth_kill_line_in_a_stage_log_is_an_own_kill(tmp_path, monkeypatch):
+    synth = AsicSynthesizeFlow()
+    with patch.dict(os.environ, _flow_env()):
+        synth.parse_args(["--target", "core", "--work-dir", str(tmp_path)])
+    synth.begin_invocation()
+    synth._execution_role = "baseline"  # no reuse slot
+    plan = _synth_tool_fakes(tmp_path, monkeypatch, tmp_path / "tools.argv")
+    # Yosys outlives a helper the OOM killer took, and says so only in its log.
+    (tmp_path / "bin" / "yosys").write_bytes(b"#!/bin/sh\n/bin/sleep 0.05\necho Killed\nexit 1\n")
+    _oom_counter(monkeypatch, iter([0, 0, 0, 1]), iter([0, 0, 0, 0]))
+
+    with job_resources.judged_commands() as commands:
+        # Private seam: the synth stages run only after Yosys configuration.
+        run = synth._run_synth_stages("core", plan, None, commands)
+
+    assert run.result.oom_killed
+
+
 def test_unmeasurable_values_are_absent_not_zero(run, tmp_path, monkeypatch):
     monkeypatch.setattr(job_resources, "process_tree", lambda pid, **_: None)
     # Private seam: host readings; the test fixes what the kernel would report.
@@ -974,7 +993,10 @@ def test_flows_label_their_commands_and_requests_map_to_their_keys(
         plan = SimpleNamespace(build_dir=tmp_path, spec=spec)
         args = ("core", plan, 4096, job_resources.JudgedCommands())
     label = _label_seen(flow, method, *args)
-    assert label == job_resources.ResourceLabel("core", phase, split=split, source_bytes=4096)
+    logs = tuple(tmp_path / f"{tool}.log" for tool in ("sv2v", "yosys", "openroad"))
+    assert label == job_resources.ResourceLabel(
+        "core", phase, split=split, source_bytes=4096, kill_logs=logs if split else ()
+    )
     assert job_resources.current_label() is None
 
     # Synthesis also records a split tool row; a request plans the whole command or the tools.

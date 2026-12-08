@@ -1316,11 +1316,16 @@ def test_synth_label_carries_target_source_bytes(synth_cli: SynthCli) -> None:
 
     assert synth_cli.run().exit_code == EXIT_SUCCESS
 
-    assert labels == [
-        job_resources.ResourceLabel(
-            "lite", "synth", split=job_resources.SYNTH_PHASES, source_bytes=50
-        )
-    ]
+    (label,) = labels
+    assert label is not None
+    assert [log.name for log in label.kill_logs] == ["sv2v.log", "yosys.log", "openroad.log"]
+    assert label == job_resources.ResourceLabel(
+        "lite",
+        "synth",
+        split=job_resources.SYNTH_PHASES,
+        source_bytes=50,
+        kill_logs=label.kill_logs,
+    )
 
 
 def test_real_fusesoc_synth_setup(
