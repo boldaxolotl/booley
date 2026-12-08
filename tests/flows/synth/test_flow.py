@@ -4279,10 +4279,11 @@ def test_2808_missing_sv2v_reason_names_the_remediation(
     synth_cli: SynthCli, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ):
     """Issue #2808: a missing sv2v reports its remediation."""
-    only_git = synth_cli.project / "only-git"
-    only_git.mkdir()
-    symlink_or_skip(only_git / "git", shutil.which("git") or "git")
-    monkeypatch.setenv("PATH", str(only_git))  # no sv2v, whatever the host installs
+    which = shutil.which
+    # No sv2v, whatever the host installs; PATH stays, so the Flow still finds git.
+    monkeypatch.setattr(
+        shutil, "which", lambda cmd, *a, **k: None if cmd == "sv2v" else which(cmd, *a, **k)
+    )
     with caplog.at_level(logging.ERROR, logger="booley.flows.synth.flow"):
         result, report = _synthesize(synth_cli)
     assert synth_cli.commands == []
