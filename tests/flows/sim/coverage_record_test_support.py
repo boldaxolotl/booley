@@ -5,13 +5,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from booley.flows.sim.coverage_record import CoverageRecord, DurableTargetIdentity
-from booley.flows.sim.coverage_record_store import decode_coverage_record
+from booley.flows.sim.coverage_policy import rescore_stored_evaluation
+from booley.flows.sim.coverage_record import CoverageRecord, DurableTargetIdentity, decode_manifest
 
 
 def decode_document(document: dict, target: DurableTargetIdentity) -> CoverageRecord:
-    """Decode a single-document test Coverage Record through the store's one decode."""
-    return decode_coverage_record(document, list(document["points"]), target)
+    """Decode a single-document test Coverage Record and rescore any pass/fail evaluation."""
+    return rescore_stored_evaluation(decode_manifest(document, list(document["points"]), target))
 
 
 def rewrite_manifest_as_v4(manifest: dict) -> None:

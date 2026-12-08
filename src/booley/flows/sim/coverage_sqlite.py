@@ -50,9 +50,8 @@ from .coverage_point_query_contract import (
     validate_query_int_range,
     validate_query_point_ids,
 )
-from .coverage_policy import StoredEvaluationError, criterion_from_evaluation, score_thresholds
+from .coverage_policy import rescore_stored_evaluation
 from .coverage_record import (
-    EVALUATION_MISMATCH,
     CoverageFinding,
     CoveragePoint,
     CoveragePointIdentity,
@@ -881,18 +880,7 @@ def _derive_rollups_and_rescore(
             if (b := stats.get(m)) is not None
             for t, e, c, w in (b,)
         )
-    record = replace(record, rollups=rollups)
-    if record.evaluation["status"] not in {"pass", "fail"}:
-        return record
-    try:
-        criterion = criterion_from_evaluation(record)
-    except StoredEvaluationError as exc:
-        raise CoverageRecordValidationError((EVALUATION_MISMATCH,)) from exc
-    score = score_thresholds(rollups, criterion.thresholds)
-    if score.empty:
-        raise CoverageRecordValidationError((EVALUATION_MISMATCH,))
-    evaluation = {**record.evaluation, "status": score.status, "metrics": list(score.metrics)}
-    return replace(record, evaluation=freeze_coverage_mapping(evaluation))
+    return rescore_stored_evaluation(replace(record, rollups=rollups))
 
 
 def _hydrate_one_point(r: tuple[object, ...], hits: dict[str, int]) -> IndexedCoveragePoint:
@@ -1139,9 +1127,7 @@ def _points_where_clause(
 def _build_record_metadata(
     raw: bytes, doc: Mapping[str, object], ref: CoverageSqliteReference, record: CoverageRecord
 ) -> CoverageRecordMetadata:
-    ps_ref = CoveragePointStoreReference(
-        ref.path, ref.sha256, ref.bytes, ref.bytes, ref.point_count
-    )
+    ps_ref = CoveragePointStoreReference(ref.path, ref.sha256, ref.bytes, ref.point_count)
     summary = CoverageRecordSummary(
         source_schema=COVERAGE_RECORD_SCHEMA,
         document=freeze_coverage_mapping(

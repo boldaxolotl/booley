@@ -22,7 +22,7 @@ from booley.flows.sim.coverage_json import (
 from booley.flows.sim.coverage_point_query import (
     COVERAGE_POINT_QUERY_CONTRACT,
     CoveragePointQuery,
-    coverage_point_query_from_record,
+    CoverageRecordMetadata,
 )
 from booley.flows.sim.coverage_record import (
     DOCUMENT_SCHEMA,
@@ -78,10 +78,35 @@ class _EligibilityMetadata(Protocol):
     def total_points(self) -> int: ...
 
 
-def _query_analysis_envelope(
-    query: CoveragePointQuery,
+def _metadata_from_record(
+    coverage_record: CoverageRecord, summary: CoverageRecordSummary | None
+) -> CoverageRecordMetadata:
+    return CoverageRecordMetadata(
+        coverage_record.coverage_record_id,
+        coverage_record.invocation,
+        coverage_record.target,
+        coverage_record.collector,
+        coverage_record.build,
+        coverage_record.coverage_window,
+        coverage_record.fingerprints,
+        coverage_record.source_closure,
+        coverage_record.declared_tests,
+        coverage_record.selected_tests,
+        coverage_record.runs,
+        coverage_record.artifacts,
+        coverage_record.normalization,
+        coverage_record.rollups,
+        coverage_record.collection,
+        coverage_record.findings,
+        coverage_record.evaluation,
+        len(coverage_record.points),
+        summary,
+    )
+
+
+def _query_analysis_envelope_from_metadata(
+    metadata: CoverageRecordMetadata,
 ) -> tuple[_AnalysisEnvelope, dict[str, object]]:
-    metadata = query.metadata
     summary = metadata.summary
     if (
         summary is None
@@ -119,6 +144,15 @@ def _query_analysis_envelope(
     )
 
 
+def _lookup_record_points(
+    points: Sequence[CoveragePoint], point_ids: Sequence[str]
+) -> dict[str, CoveragePoint]:
+    if not point_ids:
+        return {}
+    wanted = set(point_ids)
+    return {point.id: point for point in points if point.id in wanted}
+
+
 def _record_analysis_envelope(
     coverage_record: CoverageRecord, summary: CoverageRecordSummary | None
 ) -> tuple[_AnalysisEnvelope, dict[str, object]]:
@@ -153,8 +187,16 @@ class CoverageAnalyzer:
         self, query: CoveragePointQuery, sources: CoverageSourceClosure | None, instruction: str
     ) -> CoverageAnalysisReport:
         """Analyze one persisted Coverage Record through a caller-owned open query."""
-        envelope, target = _query_analysis_envelope(query)
-        return self._analyze_query(query, sources, instruction, envelope=envelope, target=target)
+        metadata = query.metadata
+        envelope, target = _query_analysis_envelope_from_metadata(metadata)
+        return self._analyze(
+            metadata,
+            lambda ids: _fetch_points_by_id(query, ids),
+            sources,
+            instruction,
+            envelope=envelope,
+            target=target,
+        )
 
     def analyze_coverage_record(
         self,
@@ -164,24 +206,30 @@ class CoverageAnalyzer:
         *,
         summary: CoverageRecordSummary | None = None,
     ) -> CoverageAnalysisReport:
-        with coverage_point_query_from_record(coverage_record, summary=summary) as query:
-            if summary is not None and summary.source_schema == COVERAGE_RECORD_SCHEMA:
-                return self.analyze_coverage_query(query, sources, instruction)
+        metadata = _metadata_from_record(coverage_record, summary)
+        if summary is not None and summary.source_schema == COVERAGE_RECORD_SCHEMA:
+            envelope, target = _query_analysis_envelope_from_metadata(metadata)
+        else:
             envelope, target = _record_analysis_envelope(coverage_record, summary)
-            return self._analyze_query(
-                query, sources, instruction, envelope=envelope, target=target
-            )
+        return self._analyze(
+            metadata,
+            lambda ids: _lookup_record_points(coverage_record.points, ids),
+            sources,
+            instruction,
+            envelope=envelope,
+            target=target,
+        )
 
-    def _analyze_query(
+    def _analyze(
         self,
-        query: CoveragePointQuery,
+        metadata: CoverageRecordMetadata,
+        fetch_points: Callable[[Sequence[str]], dict[str, CoveragePoint]],
         sources: CoverageSourceClosure | None,
         instruction: str,
         *,
         envelope: _AnalysisEnvelope,
         target: dict[str, object],
     ) -> CoverageAnalysisReport:
-        metadata = query.metadata
         eligibility, limitations = _eligibility(metadata)
         sources = verified_source_snapshot(metadata, sources)
         if sources is None:
@@ -189,13 +237,13 @@ class CoverageAnalyzer:
                 "Sources unavailable, unsafe, or stale; analysis uses normalized report evidence only."
             )
         model_result = self._model(_analysis_prompt(envelope, sources, instruction))
-        points = _fetch_points_by_id(query, _candidate_point_ids(model_result))
+        points = fetch_points(_candidate_point_ids(model_result))
         response, analysis_scope = _model_response(
             model_result, metadata.total_points, set(points), _CANDIDATE_FIELDS
         )
         response = _validate_response(response, points)
         response["waiver_candidates"] = _screen_candidates(
-            response["waiver_candidates"], query, points, sources
+            response["waiver_candidates"], metadata, points, sources
         )
         report = {
             "$schema": envelope.schema,
@@ -593,11 +641,10 @@ def _validate_response(value: object, points: Mapping[str, CoveragePoint]) -> di
 
 def _screen_candidates(
     value: object,
-    query: CoveragePointQuery,
+    metadata: CoverageRecordMetadata,
     points: Mapping[str, CoveragePoint],
     sources: CoverageSourceClosure | None,
 ) -> list[dict[str, object]]:
-    metadata = query.metadata
     rtl = {
         record["path"]: record["sha256"]
         for record in cast(tuple[Mapping[str, str], ...], metadata.source_closure["rtl"])

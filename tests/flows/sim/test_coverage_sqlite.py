@@ -595,85 +595,77 @@ def _parity_case(tmp_path: Path, name: str) -> tuple[CoverageRecord, CoverageSou
         "not_requested",
     ],
 )
-def test_sqlite_and_gzip_format_parity_across_all_views_and_evidence_session(
+def test_sqlite_query_and_evidence_session_across_record_states(
     tmp_path: Path, fixture_name: str
 ) -> None:
-    from booley.flows.sim import coverage_record_store as store
     from booley.flows.sim import coverage_sqlite as sq
 
     record, sources = _parity_case(tmp_path, fixture_name)
-    gz_p = store._publish_legacy_gzip_record(tmp_path / f"gz_{fixture_name}", record)
     sq_p = sq.publish_coverage_sqlite_record(tmp_path / f"sq_{fixture_name}", record)
     if fixture_name == "scored_pass_and_tampered_derived":
         _rewrite(
             sq_p.coverage_record,
             lambda d: d.update(rollups=[], evaluation={**d["evaluation"], "status": "fail"}),
         )
-        doc = json.loads(gz_p.coverage_record.read_text(encoding="utf-8"))
-        doc["rollups"], doc["evaluation"]["status"] = [], "fail"
-        gz_p.coverage_record.write_bytes((json.dumps(doc, sort_keys=True) + "\n").encode())
 
-    lgz = store._load_legacy_gzip_record(gz_p.coverage_record)
-    with (
-        cpq.coverage_point_query_from_record(lgz.coverage_record, summary=lgz.summary) as gz_q,
-        sq.open_coverage_sqlite_query(sq_p.coverage_record) as sq_q,
-    ):
-        assert sq_q.metadata.rollups == gz_q.metadata.rollups
-        assert sq_q.metadata.evaluation == gz_q.metadata.evaluation
-        assert sq_q.metadata.findings == gz_q.metadata.findings
-        assert sq_q.metadata.total_points == gz_q.metadata.total_points
-        for mg, gp in ((100, 50), (1, 1), (0, 0)):
-            assert sq_q.overview(max_source_groups=mg, gap_preview=gp) == gz_q.overview(
-                max_source_groups=mg, gap_preview=gp
-            )
-        for off, lim in ((0, 1), (1, 5), (0, 0), (10, 5), (2**63, 5)):
-            assert sq_q.zero_point_sources(offset=off, limit=lim) == gz_q.zero_point_sources(
-                offset=off, limit=lim
-            )
-        ids = [i.point.id for i in gz_q.points(limit=100).items]
-        for kw in (
-            {"order": "id", "limit": 100},
-            {"order": "listing", "limit": 100},
-            {"metric": "line", "covered": True, "disposition": "eligible"},
-            {"covered": False, "disposition": "waived"},
-            {"source": "rtl/counter.sv", "offset": 1, "limit": 2},
-            {"limit": 0},
-            {"offset": 2**63, "limit": 10},
-            {"point_ids": ()},
-            {"point_ids": (ids[-1], "cp1:missing", ids[-1], ids[0]), "order": "listing"},
-        ):
-            assert sq_q.points(**kw) == gz_q.points(**kw)  # type: ignore[arg-type]
-        sample = [ids[0], ids[-1], ids[0]]
-        assert sq_q.source(sample, None) == gz_q.source(sample, None)
-        assert sq_q.source(sample, sources, context_lines=0) == gz_q.source(
-            sample, sources, context_lines=0
-        )
-        assert sq_q.source([ids[0]], sources, context_lines=20) == gz_q.source(
-            [ids[0]], sources, context_lines=20
-        )
-        gs, ss = CoverageEvidenceSession(gz_q, sources), CoverageEvidenceSession(sq_q, sources)
-        for req in (
-            {"view": "overview"},
-            {"view": "points", "limit": 2},
-            {"view": "source", "point_refs": ["point:1"], "context_lines": 2},
-            {"view": "zero_point_sources", "limit": 10},
-        ):
-            assert ss.query(req) == gs.query(req)
-        assert ss.analysis_scope() == gs.analysis_scope()
-        if fixture_name == "rich_waived_and_stale":
-            for method, args, kwargs in _INVALID_QUERY_CASES:
-                with pytest.raises(cpq.CoveragePointQueryError):
-                    getattr(sq_q, method)(*args, **kwargs)
+    with sq.open_coverage_sqlite_query(sq_p.coverage_record) as sq_q:
+        assert sq_q.metadata.total_points == len(record.points)
+        assert sq_q.metadata.findings == record.findings
+        if fixture_name == "scored_pass_and_tampered_derived":
+            assert sq_q.metadata.rollups == record.rollups
+            assert sq_q.metadata.evaluation["status"] == "pass"
+        elif fixture_name == "incomplete_collection":
+            assert sq_q.metadata.rollups == ()
+        else:
+            assert sq_q.metadata.rollups == record.rollups
+            assert sq_q.metadata.evaluation == record.evaluation
+        _assert_sqlite_views_and_session(sq_q, record, sources, fixture_name)
     sq_q.close()
     assert sq_q.metadata.coverage_record_id == record.coverage_record_id
     with pytest.raises(cpq.CoveragePointQueryError, match="closed"):
         sq_q.points()
     if fixture_name == "not_requested":
-        _check_unsorted_subject_listing_parity(tmp_path)
+        _check_unsorted_subject_listing(tmp_path)
 
 
-def _check_unsorted_subject_listing_parity(tmp_path: Path) -> None:
-    from booley.flows.sim import coverage_record_store as store
+def _assert_sqlite_views_and_session(
+    sq_q: cpq.CoveragePointQuery, record: Any, sources: CoverageSourceClosure, fixture_name: str
+) -> None:
+    ov = sq_q.overview(max_source_groups=100, gap_preview=50)
+    assert sum(ov.point_counts.values()) == len(record.points)
+    assert sq_q.overview(max_source_groups=0, gap_preview=0).uncovered_eligible_by_source == ()
+    assert sq_q.zero_point_sources(offset=2**63, limit=5).paths == ()
+    page_id = sq_q.points(order="id", limit=100)
+    ids = [i.point.id for i in page_id.items]
+    assert ids == sorted(p.id for p in record.points)
+    assert sq_q.points(order="listing", limit=100).matched_points == len(record.points)
+    assert sq_q.points(limit=0).items == ()
+    assert sq_q.points(offset=2**63, limit=10).items == ()
+    assert sq_q.points(point_ids=()).items == ()
+    picked = sq_q.points(point_ids=(ids[-1], "cp1:missing", ids[-1], ids[0]), order="listing")
+    assert {i.point.id for i in picked.items} == {ids[0], ids[-1]}
+    sample = [ids[0], ids[-1], ids[0]]
+    assert sq_q.source(sample, None).source_access == "report_only"
+    src_view = sq_q.source(sample, sources, context_lines=0)
+    assert src_view.source_access == "verified" and len(src_view.excerpts) == 3
+    session = CoverageEvidenceSession(sq_q, sources)
+    assert sum(session.query({"view": "overview"})["point_counts"].values()) == len(record.points)
+    assert len(session.query({"view": "points", "limit": 2})["points"]) <= 2
+    assert (
+        session.query({"view": "source", "point_refs": ["point:1"], "context_lines": 2})[
+            "source_access"
+        ]
+        == "verified"
+    )
+    assert isinstance(session.query({"view": "zero_point_sources", "limit": 10})["paths"], list)
+    assert session.analysis_scope()["total_points"] == len(record.points)
+    if fixture_name == "rich_waived_and_stale":
+        for method, args, kwargs in _INVALID_QUERY_CASES:
+            with pytest.raises(cpq.CoveragePointQueryError):
+                getattr(sq_q, method)(*args, **kwargs)
+
+
+def _check_unsorted_subject_listing(tmp_path: Path) -> None:
     from booley.flows.sim import coverage_sqlite as sq
 
     p1 = _pt("rtl/counter.sv", 2, subj={"z": [1, 2], "a": [3, 4]})
@@ -681,14 +673,10 @@ def _check_unsorted_subject_listing_parity(tmp_path: Path) -> None:
     raw_p1 = replace(p1, identity=replace(p1.identity, subject={"z": [1, 2], "a": [3, 4]}))
     raw_p2 = replace(p2, identity=replace(p2.identity, subject={"z": [0], "a": [9]}))
     unsorted = _rec((raw_p1, raw_p2), rtl=("rtl/counter.sv",))
-    gz_u = store._publish_legacy_gzip_record(tmp_path / "gz_unsorted", unsorted)
     sq_u = sq.publish_coverage_sqlite_record(tmp_path / "sq_unsorted", unsorted)
-    lu = store._load_legacy_gzip_record(gz_u.coverage_record)
-    with (
-        cpq.coverage_point_query_from_record(lu.coverage_record, summary=lu.summary) as gu,
-        sq.open_coverage_sqlite_query(sq_u.coverage_record) as su,
-    ):
-        assert su.points(order="listing", limit=10) == gu.points(order="listing", limit=10)
+    with sq.open_coverage_sqlite_query(sq_u.coverage_record) as su:
+        items = su.points(order="listing", limit=10).items
+        assert [i.point.id for i in items] == [p1.id, p2.id]
 
 
 def test_sqlite_large_record_query_latency_benchmark(tmp_path: Path) -> None:
@@ -797,15 +785,58 @@ def _assert_legacy_gzip_refused(message: str, record_dir: Path) -> None:
 
 
 def _write_legacy_gzip_record(record_dir: Path, schema: str) -> Path:
-    from booley.flows.sim import coverage_record_store as store
+    import gzip
+
     from booley.flows.sim.coverage_json import MANIFEST_JSON
+    from booley.flows.sim.coverage_record import (
+        derive_coverage_source_rollups,
+        encode_coverage_point,
+        encode_coverage_record,
+    )
+    from booley.flows.sim.coverage_record_types import COVERAGE_RECORD_SCHEMA
 
     record = decode_document(_valid_document(), _TARGET)
-    point_bytes, point_ref = store._point_store_bytes(record)
-    manifest = store._manifest(record, point_ref)
-    point_store = manifest["point_store"]
-    assert isinstance(point_store, dict)
-    point_store["$schema"] = schema
+    header = {
+        "$schema": schema,
+        "coverage_record_id": record.coverage_record_id,
+        "target_identity": record.target.identity,
+    }
+    raw_lines = b"".join(
+        (json.dumps(item, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        for item in (header, *(encode_coverage_point(point) for point in record.points))
+    )
+    point_bytes = gzip.compress(raw_lines, mtime=0)
+    manifest = encode_coverage_record(record)
+    manifest["$schema"] = COVERAGE_RECORD_SCHEMA
+    del manifest["points"]
+    manifest["point_store"] = {
+        "$schema": schema,
+        "path": "coverage-points.jsonl.gz",
+        "encoding": "jsonl+gzip",
+        "sha256": content_digest(point_bytes),
+        "bytes": len(point_bytes),
+        "uncompressed_bytes": len(raw_lines),
+        "point_count": len(record.points),
+    }
+    manifest["scoring"] = {"status": "valid", "reason": None}
+    manifest["source_rollups"] = [
+        {
+            "source": item.source,
+            "rollups": [
+                {
+                    "metric": r.metric,
+                    "semantics": r.semantics,
+                    "total_points": r.total_points,
+                    "eligible_points": r.eligible_points,
+                    "covered_points": r.covered_points,
+                    "waived_points": r.waived_points,
+                    "percent": r.percent,
+                }
+                for r in item.rollups
+            ],
+        }
+        for item in derive_coverage_source_rollups(record.points)
+    ]
     record_dir.mkdir(parents=True, exist_ok=True)
     (record_dir / "coverage-points.jsonl.gz").write_bytes(point_bytes)
     cjson = record_dir / "coverage.json"

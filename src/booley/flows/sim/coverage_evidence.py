@@ -28,18 +28,16 @@ from .coverage_point_query import (
     CoveragePointQueryError,
     CoverageRecordMetadata,
     IndexedCoveragePoint,
-    coverage_point_query_from_record,
 )
 from .coverage_record import (
     CoverageFinding,
     CoveragePoint,
-    CoverageRecord,
     CoverageRollup,
     decode_coverage_point_id,
     encode_coverage_point,
 )
 
-#: The largest Coverage Record one Analyst evidence session indexes.
+#: The largest Coverage Record one Analyst evidence session serves.
 MAX_POINTS = 1_000_000
 MAX_RESPONSE_BYTES = COVERAGE_POINT_QUERY_CONTRACT.max_response_bytes
 DEFAULT_TOTAL_BUDGET_BYTES = COVERAGE_POINT_QUERY_CONTRACT.default_total_budget_bytes
@@ -202,18 +200,14 @@ class CoverageEvidenceSession:
 
     def __init__(
         self,
-        coverage_record: CoveragePointQuery | CoverageRecord,
+        coverage_record: CoveragePointQuery,
         sources: CoverageSourceClosure | None,
         *,
         total_budget_bytes: int = DEFAULT_TOTAL_BUDGET_BYTES,
     ) -> None:
         if total_budget_bytes <= 0:
             raise CoverageEvidenceError("Evidence budget must be positive")
-        query = (
-            coverage_point_query_from_record(coverage_record)
-            if isinstance(coverage_record, CoverageRecord)
-            else coverage_record
-        )
+        query = coverage_record
         total_points = query.metadata.total_points
         if total_points > MAX_POINTS:
             raise CoverageEvidenceError("Coverage Point count exceeds session limit")

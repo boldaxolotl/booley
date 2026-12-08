@@ -149,28 +149,6 @@ class CoveragePointQuery(Protocol):
     def __exit__(self, exc_type: _ExcType, exc: _Exc, tb: _Tb) -> None: ...
 
 
-def coverage_point_covered(point: CoveragePoint) -> bool:
-    """A point is covered when any Test Run hit it."""
-    return sum(point.hits_by_run.values()) > 0
-
-
-def coverage_point_matches(
-    point: CoveragePoint,
-    *,
-    metric: str | None = None,
-    source: str | None = None,
-    covered: bool | None = None,
-    disposition: str | None = None,
-) -> bool:
-    """Exact match on every filter that is not ``None``."""
-    return (
-        (metric is None or point.identity.metric == metric)
-        and (source is None or point.identity.source == source)
-        and (covered is None or coverage_point_covered(point) is covered)
-        and (disposition is None or point.disposition["kind"] == disposition)
-    )
-
-
 def coverage_point_detail(point: CoveragePoint) -> str:
     """The point's subject value as text, such as ``if``, ``wr_ptr[2]:1->0`` or ``0``.
 

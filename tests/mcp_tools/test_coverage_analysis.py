@@ -568,32 +568,42 @@ def _attach_verified_sources(document: dict, point_count: int):
 
 def _persisted_record_and_query(tmp_path, point_count: int = 1, *, with_sources: bool = False):
     import copy
+    from contextlib import contextmanager
 
-    from booley.flows.sim.coverage_point_query import coverage_point_query_from_record
     from booley.flows.sim.coverage_record import encode_coverage_point_id
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 
-    document = _valid_document()
-    sources = _attach_verified_sources(document, point_count) if with_sources else None
-    template = document["points"][0]
-    points = []
-    for index in range(point_count):
-        point = copy.deepcopy(template)
-        line = index + 1
-        point["identity"]["location"]["start"]["line"] = line
-        point["identity"]["location"]["end"]["line"] = line
-        point["identity"]["subject"]["basic_block"] = index
-        point["identity"]["collector"]["native_key"] = f"{line}:basic-block-{index}"
-        point["id"] = encode_coverage_point_id(point["identity"])
-        points.append(point)
-    document["points"] = points
-    document["rollups"][0].update(
-        total_points=point_count, eligible_points=point_count, covered_points=point_count
-    )
-    record = decode_document(document, DurableTargetIdentity(document["target"]["identity"]))
-    paths = publish_coverage_record(tmp_path / f"rec_{point_count}", record)
-    loaded = load_coverage_record(paths.coverage_record)
-    query = coverage_point_query_from_record(loaded.coverage_record, summary=loaded.summary)
-    return loaded.coverage_record, query, [p.id for p in loaded.coverage_record.points], sources
+    @contextmanager
+    def _open():
+        document = _valid_document()
+        sources = _attach_verified_sources(document, point_count) if with_sources else None
+        template = document["points"][0]
+        points = []
+        for index in range(point_count):
+            point = copy.deepcopy(template)
+            line = index + 1
+            point["identity"]["location"]["start"]["line"] = line
+            point["identity"]["location"]["end"]["line"] = line
+            point["identity"]["subject"]["basic_block"] = index
+            point["identity"]["collector"]["native_key"] = f"{line}:basic-block-{index}"
+            point["id"] = encode_coverage_point_id(point["identity"])
+            points.append(point)
+        document["points"] = points
+        document["rollups"][0].update(
+            total_points=point_count, eligible_points=point_count, covered_points=point_count
+        )
+        record = decode_document(document, DurableTargetIdentity(document["target"]["identity"]))
+        paths = publish_coverage_record(tmp_path / f"rec_{point_count}", record)
+        loaded = load_coverage_record(paths.coverage_record)
+        with open_coverage_sqlite_query(paths.coverage_record) as query:
+            yield (
+                loaded.coverage_record,
+                query,
+                [p.id for p in loaded.coverage_record.points],
+                sources,
+            )
+
+    return _open()
 
 
 def test_analyze_coverage_query_requires_persisted_summary_and_uses_metadata_for_v4(tmp_path):
@@ -601,44 +611,44 @@ def test_analyze_coverage_query_requires_persisted_summary_and_uses_metadata_for
 
     from booley.specialists.coverage_analysis import CoverageModelResult
 
-    record, query, _ids, _sources = _persisted_record_and_query(tmp_path, point_count=2)
-    summary = query.metadata.summary
-    assert summary is not None
-    calls = []
-    bad_spies = [
-        _SpyPointQuery(query, summary=None),
-        _SpyPointQuery(
-            query, summary=replace(summary, source_schema="booley.coverage-record/legacy")
-        ),
-        _SpyPointQuery(query, summary=replace(summary, point_store=None)),
-        _SpyPointQuery(query, total_points=0),
-    ]
-    for bad_spy in bad_spies:
-        with pytest.raises(CoverageAnalysisError):
-            CoverageAnalyzer(calls.append).analyze_coverage_query(bad_spy, None, "")
-    assert calls == []
+    with _persisted_record_and_query(tmp_path, point_count=2) as (record, query, _ids, _sources):
+        summary = query.metadata.summary
+        assert summary is not None
+        calls = []
+        bad_spies = [
+            _SpyPointQuery(query, summary=None),
+            _SpyPointQuery(
+                query, summary=replace(summary, source_schema="booley.coverage-record/legacy")
+            ),
+            _SpyPointQuery(query, summary=replace(summary, point_store=None)),
+            _SpyPointQuery(query, total_points=0),
+        ]
+        for bad_spy in bad_spies:
+            with pytest.raises(CoverageAnalysisError):
+                CoverageAnalyzer(calls.append).analyze_coverage_query(bad_spy, None, "")
+        assert calls == []
 
-    spy = _SpyPointQuery(query)
-    empty = CoverageModelResult(
-        {"hypotheses": [], "recommendations": [], "waiver_candidates": []}, {}, {}
-    )
-    report = (
-        CoverageAnalyzer(lambda _prompt: empty).analyze_coverage_query(spy, None, "").to_dict()
-    )
-    assert report["$schema"] == "booley.coverage-analysis/v4"
-    assert report["analysis_scope"]["total_points"] == spy.metadata.total_points == 2
-    assert not hasattr(spy.metadata, "points")
-    assert spy.other_calls == []
-    assert spy.point_calls == []
-
-    v3 = (
-        CoverageAnalyzer(
-            lambda _prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
+        spy = _SpyPointQuery(query)
+        empty = CoverageModelResult(
+            {"hypotheses": [], "recommendations": [], "waiver_candidates": []}, {}, {}
         )
-        .analyze_coverage_record(record, None, "")
-        .to_dict()
-    )
-    assert v3["$schema"] == "booley.coverage-analysis/v3"
+        report = (
+            CoverageAnalyzer(lambda _prompt: empty).analyze_coverage_query(spy, None, "").to_dict()
+        )
+        assert report["$schema"] == "booley.coverage-analysis/v4"
+        assert report["analysis_scope"]["total_points"] == spy.metadata.total_points == 2
+        assert not hasattr(spy.metadata, "points")
+        assert spy.other_calls == []
+        assert spy.point_calls == []
+
+        v3 = (
+            CoverageAnalyzer(
+                lambda _prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
+            )
+            .analyze_coverage_record(record, None, "")
+            .to_dict()
+        )
+        assert v3["$schema"] == "booley.coverage-analysis/v3"
 
 
 def test_analyze_coverage_query_fetches_referenced_and_candidate_ids_in_bounded_batches(tmp_path):
@@ -646,40 +656,47 @@ def test_analyze_coverage_query_fetches_referenced_and_candidate_ids_in_bounded_
     from booley.specialists.coverage_analysis import CoverageModelResult
 
     total = COVERAGE_POINT_QUERY_CONTRACT.max_point_limit + 5
-    _record, query, ids, _sources = _persisted_record_and_query(tmp_path, point_count=total)
-    spy = _SpyPointQuery(query)
-    referenced = ids[:103]
-    model_result = CoverageModelResult(
-        {
-            "hypotheses": [{"point_refs": ["point:1", ids[0], *ids[2:60]], "explanation": "h1"}],
-            "recommendations": [{"point_refs": ["point:2", *ids[55:102]], "action": "r1"}],
-            "waiver_candidates": [
-                {"point_ref": "point:3", "reason": "excluded", "evidence": "e1"},
-                {"point_id": ids[102], "reason": "excluded", "evidence": "e2"},
-            ],
-        },
-        {"points_retrieved": 103, "point_ids": referenced, "queries": []},
-        {"point:1": ids[0], "point:2": ids[1], "point:3": ids[2]},
-    )
+    with _persisted_record_and_query(tmp_path, point_count=total) as (
+        _record,
+        query,
+        ids,
+        _sources,
+    ):
+        spy = _SpyPointQuery(query)
+        referenced = ids[:103]
+        model_result = CoverageModelResult(
+            {
+                "hypotheses": [
+                    {"point_refs": ["point:1", ids[0], *ids[2:60]], "explanation": "h1"}
+                ],
+                "recommendations": [{"point_refs": ["point:2", *ids[55:102]], "action": "r1"}],
+                "waiver_candidates": [
+                    {"point_ref": "point:3", "reason": "excluded", "evidence": "e1"},
+                    {"point_id": ids[102], "reason": "excluded", "evidence": "e2"},
+                ],
+            },
+            {"points_retrieved": 103, "point_ids": referenced, "queries": []},
+            {"point:1": ids[0], "point:2": ids[1], "point:3": ids[2]},
+        )
 
-    report = (
-        CoverageAnalyzer(lambda _prompt: model_result)
-        .analyze_coverage_query(spy, None, "")
-        .to_dict()
-    )
+        report = (
+            CoverageAnalyzer(lambda _prompt: model_result)
+            .analyze_coverage_query(spy, None, "")
+            .to_dict()
+        )
 
-    assert report["$schema"] == "booley.coverage-analysis/v4"
-    assert [len(call[0]) for call in spy.point_calls if call[0] is not None] == [100, 3]
-    assert all(
-        offset == 0 and batch is not None and limit == len(batch)
-        for batch, offset, limit in spy.point_calls
-    )
-    fetched = [pid for batch, _offset, _limit in spy.point_calls if batch for pid in batch]
-    assert len(fetched) == 103 and len(set(fetched)) == 103
-    assert set(fetched) == set(referenced)
-    assert all(not pid.startswith("point:") for pid in fetched)
-    assert ids[103] not in fetched and ids[104] not in fetched
-    assert spy.other_calls == []
+        assert report["$schema"] == "booley.coverage-analysis/v4"
+        assert [len(call[0]) for call in spy.point_calls if call[0] is not None] == [100, 3]
+        assert all(
+            offset == 0 and batch is not None and limit == len(batch)
+            for batch, offset, limit in spy.point_calls
+        )
+        fetched = [pid for batch, _offset, _limit in spy.point_calls if batch for pid in batch]
+        assert len(fetched) == 103 and len(set(fetched)) == 103
+        assert set(fetched) == set(referenced)
+        assert all(not pid.startswith("point:") for pid in fetched)
+        assert ids[103] not in fetched and ids[104] not in fetched
+        assert spy.other_calls == []
 
 
 @pytest.mark.parametrize(
@@ -706,69 +723,78 @@ def test_analyze_coverage_query_fetches_referenced_and_candidate_ids_in_bounded_
 def test_analyze_coverage_query_leaves_malformed_shapes_to_validators(tmp_path, bad_result):
     from booley.specialists.coverage_analysis import CoverageModelResult
 
-    _record, query, _ids, _sources = _persisted_record_and_query(tmp_path, point_count=1)
-    spy = _SpyPointQuery(query)
-    if bad_result == "scoped_bad_recommendations":
-        bad_result = CoverageModelResult(
-            {"hypotheses": [], "recommendations": "write tests", "waiver_candidates": []}, {}, {}
-        )
+    with _persisted_record_and_query(tmp_path, point_count=1) as (_record, query, _ids, _sources):
+        spy = _SpyPointQuery(query)
+        if bad_result == "scoped_bad_recommendations":
+            bad_result = CoverageModelResult(
+                {"hypotheses": [], "recommendations": "write tests", "waiver_candidates": []},
+                {},
+                {},
+            )
 
-    with pytest.raises(CoverageAnalysisError):
-        CoverageAnalyzer(lambda _prompt: bad_result).analyze_coverage_query(spy, None, "")
-    assert spy.point_calls == []
+        with pytest.raises(CoverageAnalysisError):
+            CoverageAnalyzer(lambda _prompt: bad_result).analyze_coverage_query(spy, None, "")
+        assert spy.point_calls == []
 
 
 def test_analyze_coverage_query_preserves_adr0063_audit_and_source_modes(tmp_path):
     from booley.specialists.coverage_analysis import CoverageModelResult
 
-    _record, query, ids, verified_sources = _persisted_record_and_query(
-        tmp_path, point_count=2, with_sources=True
-    )
-    scoped = CoverageModelResult(
-        {
-            "hypotheses": [{"point_refs": ["point:1"], "explanation": "gap"}],
-            "recommendations": [],
-            "waiver_candidates": [
-                {"point_ref": "point:1", "reason": "excluded", "evidence": "unused"}
-            ],
-        },
-        {"points_retrieved": 1, "point_ids": [ids[0]], "queries": []},
-        {"point:1": ids[0]},
-    )
+    with _persisted_record_and_query(tmp_path, point_count=2, with_sources=True) as (
+        _record,
+        query,
+        ids,
+        verified_sources,
+    ):
+        scoped = CoverageModelResult(
+            {
+                "hypotheses": [{"point_refs": ["point:1"], "explanation": "gap"}],
+                "recommendations": [],
+                "waiver_candidates": [
+                    {"point_ref": "point:1", "reason": "excluded", "evidence": "unused"}
+                ],
+            },
+            {"points_retrieved": 1, "point_ids": [ids[0]], "queries": []},
+            {"point:1": ids[0]},
+        )
 
-    verified = (
-        CoverageAnalyzer(lambda _prompt: scoped)
-        .analyze_coverage_query(query, verified_sources, "")
-        .to_dict()
-    )
-    assert verified["source_access"] == "verified"
-    assert verified["hypotheses"][0]["point_ids"] == [ids[0]]
-    assert verified["waiver_candidates"][0]["screening"] == "ready_for_human_review"
-    assert str(verified["waiver_candidates"][0]["source_lines_sha256"]).startswith("sha256:")
+        verified = (
+            CoverageAnalyzer(lambda _prompt: scoped)
+            .analyze_coverage_query(query, verified_sources, "")
+            .to_dict()
+        )
+        assert verified["source_access"] == "verified"
+        assert verified["hypotheses"][0]["point_ids"] == [ids[0]]
+        assert verified["waiver_candidates"][0]["screening"] == "ready_for_human_review"
+        assert str(verified["waiver_candidates"][0]["source_lines_sha256"]).startswith("sha256:")
 
-    report_only = (
-        CoverageAnalyzer(lambda _prompt: scoped).analyze_coverage_query(query, None, "").to_dict()
-    )
-    assert report_only["source_access"] == "report_only"
-    assert report_only["waiver_candidates"][0]["screening"] == "investigate"
-    assert report_only["waiver_candidates"][0]["source_lines_sha256"] is None
+        report_only = (
+            CoverageAnalyzer(lambda _prompt: scoped)
+            .analyze_coverage_query(query, None, "")
+            .to_dict()
+        )
+        assert report_only["source_access"] == "report_only"
+        assert report_only["waiver_candidates"][0]["screening"] == "investigate"
+        assert report_only["waiver_candidates"][0]["source_lines_sha256"] is None
 
-    undelivered = CoverageModelResult(
-        {
-            "hypotheses": [{"point_ids": [ids[1]], "explanation": "undelivered"}],
-            "recommendations": [],
-            "waiver_candidates": [],
-        },
-        {"points_retrieved": 1, "point_ids": [ids[0]], "queries": []},
-        {"point:1": ids[0]},
-    )
-    with pytest.raises(CoverageAnalysisError, match="cp1_not_delivered"):
-        CoverageAnalyzer(lambda _prompt: undelivered).analyze_coverage_query(query, None, "")
+        undelivered = CoverageModelResult(
+            {
+                "hypotheses": [{"point_ids": [ids[1]], "explanation": "undelivered"}],
+                "recommendations": [],
+                "waiver_candidates": [],
+            },
+            {"points_retrieved": 1, "point_ids": [ids[0]], "queries": []},
+            {"point:1": ids[0]},
+        )
+        with pytest.raises(CoverageAnalysisError, match="cp1_not_delivered"):
+            CoverageAnalyzer(lambda _prompt: undelivered).analyze_coverage_query(query, None, "")
 
-    tampered = CoverageModelResult(
-        {"hypotheses": [], "recommendations": [], "waiver_candidates": []},
-        {"points_retrieved": 1, "point_ids": [ids[0]], "queries": []},
-        {"point:1": ids[1]},
-    )
-    with pytest.raises(CoverageAnalysisError, match="Malformed Coverage Point reference audit"):
-        CoverageAnalyzer(lambda _prompt: tampered).analyze_coverage_query(query, None, "")
+        tampered = CoverageModelResult(
+            {"hypotheses": [], "recommendations": [], "waiver_candidates": []},
+            {"points_retrieved": 1, "point_ids": [ids[0]], "queries": []},
+            {"point:1": ids[1]},
+        )
+        with pytest.raises(
+            CoverageAnalysisError, match="Malformed Coverage Point reference audit"
+        ):
+            CoverageAnalyzer(lambda _prompt: tampered).analyze_coverage_query(query, None, "")
