@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.time_budget import hang_guard_s
 
 _GITHUB = Path(__file__).parents[2] / ".github"
 
@@ -107,15 +108,131 @@ def test_only_the_sarif_upload_job_can_write_security_events() -> None:
     assert writers
 
 
-def test_trivy_is_a_checksum_verified_download_not_an_action() -> None:
+@pytest.mark.parametrize(
+    "repository", ["aquasecurity/trivy", "EmbarkStudios/cargo-deny"], ids=["trivy", "cargo-deny"]
+)
+def test_scanner_is_a_checksum_verified_download_not_an_action(repository: str) -> None:
+    paths = [*_GITHUB.glob("workflows/*.yml"), *_GITHUB.glob("actions/*/action.yml")]
+    jobs = [
+        job
+        for path in paths
+        for document in [_load(path)]
+        for job in [*document.get("jobs", {}).values(), document.get("runs", {})]
+    ]
     downloads = [
         step["run"]
-        for job in _scans()["jobs"].values()
+        for job in jobs
         for step in _steps(job)
-        if "aquasecurity/trivy/releases/download" in step.get("run", "")
+        if f"{repository}/releases/download" in step.get("run", "")
     ]
-    assert downloads
+    assert downloads, f"no download of {repository}"
     assert all("sha256sum --check --strict" in run for run in downloads)
 
-    for path in [*_GITHUB.glob("workflows/*.yml"), *_GITHUB.glob("actions/*/action.yml")]:
-        assert not re.search(r"uses:\s*aquasecurity/", path.read_text(encoding="utf-8")), path
+    owner = repository.partition("/")[0]
+    for path in paths:
+        assert not re.search(rf"uses:\s*{owner}/", path.read_text(encoding="utf-8")), path
+
+
+_HIDDEN = ("RUSTSEC-0000-", "synthetic", "withdrawn", "Hypothetical title")
+
+
+def _diagnostic(severity: str, code: str, crate: str, advisory: str | None) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "severity": severity,
+        "code": code,
+        "message": "Hypothetical title",
+        "graphs": [{"Krate": {"name": crate, "version": "1.0.0"}}],
+    }
+    if advisory:
+        fields["advisory"] = {"id": advisory, "title": "Hypothetical title"}
+    return {"type": "diagnostic", "fields": fields}
+
+
+_IGNORED = _diagnostic("note", "advisory-ignored", "synthetic", "RUSTSEC-0000-0002")
+_SUMMARY = {"type": "summary", "fields": {"advisories": {}}}
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="workflow steps run under Linux bash")
+@pytest.mark.parametrize(
+    ("records", "tool_status", "status", "expected"),
+    [
+        pytest.param(
+            [
+                _diagnostic("error", "vulnerability", "synthetic", "RUSTSEC-0000-0001"),
+                _diagnostic("error", "yanked", "withdrawn", None),
+                _IGNORED,
+                _SUMMARY,
+            ],
+            1,
+            1,
+            ["2 findings", "| vulnerability | 1 |", "| yanked | 1 |"],
+            id="findings",
+        ),
+        pytest.param([_IGNORED, _SUMMARY], 0, 0, ["No findings."], id="clean"),
+        pytest.param(
+            [{"type": "log", "fields": {"level": "ERROR", "message": "no synthetic"}}],
+            1,
+            1,
+            ["did not finish"],
+            id="unfinished",
+        ),
+        # cargo-deny only warns, and succeeds, when it cannot check for yanked crates.
+        pytest.param(
+            [_diagnostic("warning", "index-failure", "synthetic", None), _SUMMARY],
+            0,
+            1,
+            ["did not finish"],
+            id="index-failure",
+        ),
+        pytest.param([{"type": "synthetic"}], 0, 1, [], id="malformed"),
+    ],
+)
+def test_advisories_step_fails_and_lists_only_non_ignored_findings(
+    records: list[dict[str, Any]],
+    tool_status: int,
+    status: int,
+    expected: list[str],
+    tmp_path: Path,
+) -> None:
+    """The public summary and log carry counts by kind, never what was found."""
+    jobs = _scans()["jobs"]
+    assert "rust-advisories" in jobs, "no rust-advisories job"
+    [script] = [
+        step["run"]
+        for step in _steps(jobs["rust-advisories"])
+        if step.get("name") == "Check advisories and yanked crates"
+    ]
+    (tmp_path / "records.jsonl").write_bytes(
+        "".join(f"{json.dumps(record)}\n" for record in records).encode()
+    )
+    # Stands in for cargo-deny, which writes its JSON records to stderr.
+    stub = tmp_path / "cargo-deny"
+    stub.write_bytes(
+        f'#!/bin/sh\ncat "${{RUNNER_TEMP}}/records.jsonl" >&2\nexit {tool_status}\n'.encode()
+    )
+    stub.chmod(0o755)
+    summary = tmp_path / "summary.md"
+    env = {
+        **os.environ,
+        "PATH": os.pathsep.join(
+            [str(tmp_path), str(Path(sys.executable).parent), os.environ["PATH"]]
+        ),
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_STEP_SUMMARY": str(summary),
+        "LOCKFILE": "crates/bwave/Cargo.lock",
+    }
+
+    done = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        cwd=_GITHUB.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=hang_guard_s(),
+        check=False,
+    )
+
+    published = summary.read_text(encoding="utf-8")
+    assert done.returncode == status, done.stderr
+    assert all(line in published for line in expected), published
+    assert not [word for word in _HIDDEN if word in published + done.stdout + done.stderr]
