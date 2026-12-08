@@ -102,7 +102,6 @@ deleted when the run ends.
 | Verdict | Meaning | Exit |
 |---|---|---:|
 | `PASS` | Routing completed, LUT and FF counts were found, setup and hold slack are both ≥ 0 on every clock, and there are no latches or combinational loops beyond `expected_latches` and `expected_comb_loops`, and no multi-driven nets. | `0` |
-| `WARN` | In [Stealth Mode](STEALTH.md) (`.booley/cores/`), the build passed, but `--baseline` compared identical RTL and Target recipe (a no-op self-comparison). | `0` |
 | `FAIL` | Vivado rejected the RTL (a syntax or port error), setup or hold slack is negative (`timing not met`), or the design has latches or combinational loops beyond those allowances, or multi-driven nets (`critical conditions`). | `1` |
 | `ERROR` | No verdict: Vivado missing, crashed, or timed out; routing did not complete or reported no resource or timing numbers; a Target error such as a missing part or XDC; or a baseline that could not be compared. | `2` |
 

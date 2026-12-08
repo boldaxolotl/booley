@@ -334,7 +334,7 @@ def _refuse_dangling_links(links: list[Path], wt_dir: Path, ref: str) -> None:
     missing = [str(link.relative_to(wt_dir)) for link in links if not link.exists()]
     if missing:
         raise BaselineWorktreeError(
-            f"baseline ref {ref!r} has no source for stealth-core resolution "
+            f"baseline ref {ref!r} has no source for Booley Directory "
             f"link(s) {', '.join(missing)}: the target exists in the working tree "
             "but not in the checkout, so the baseline cannot be built from that "
             "ref. Commit the target paths, build them in the post-setup hook, or "
