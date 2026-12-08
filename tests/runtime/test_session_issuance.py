@@ -65,7 +65,7 @@ from booley.runtime.session import (
 )
 from booley.runtime.session import session_issuance as runtime_spec
 
-# Issuance fixtures replace PATH with the Docker fake's directory.
+# Issuance fixtures replace PATH with a synthetic launcher directory.
 _HOST_PATH = os.environ.get("PATH", os.defpath)
 _HOST_GIT = shutil.which("git", path=_HOST_PATH)
 _NEEDS_ZONE_DATABASE = pytest.mark.skipif(
@@ -84,9 +84,17 @@ def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
 
 
 @pytest.fixture
-def installed_host(monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
-    """A host whose PATH holds only the Docker fake."""
-    monkeypatch.setenv("PATH", str(docker.path.parent))
+def installed_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
+    """A host with the Docker fake and an installed ``booley`` that issuance must not name."""
+    prefix = tmp_path / "host-install"
+    launcher = prefix / "bin" / ("booley.exe" if os.name == "nt" else "booley")
+    launcher.parent.mkdir(parents=True)
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    for path in (prefix, launcher.parent, launcher):
+        path.chmod(0o755)
+    # The running installation's prefix, which no test may write.
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setenv("PATH", os.pathsep.join([str(launcher.parent), str(docker.path.parent)]))
 
 
 def _new_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
