@@ -38,6 +38,7 @@ from pathlib import Path
 from booley.audit.doctor_waivers import WAIVER_FILENAME
 from booley.audit.health import HEALTHY_MAX_AGE_DAYS
 from booley.core.booley_dir import resolve_main_checkout_root
+from booley.core.boundary import as_str
 from booley.core.differences import format_differences
 from booley.core.file_hash import file_sha256_or_none
 from booley.core.sharing_retry import is_transient_read_error, read_file_bytes, replace_file
@@ -99,8 +100,7 @@ def _sandbox_spec_sha256(project_root: Path) -> str | None:
         document = store.read(str(resolve_main_checkout_root(project_root).resolve(strict=True)))
     except (OSError, RuntimeError):
         return None
-    digest = (document or {}).get("spec_sha256")
-    return digest if isinstance(digest, str) else None
+    return as_str((document or {}).get("spec_sha256"))
 
 
 def record_clean_run(booley_dir: Path, project_root: Path, *, deep: bool) -> Path | None:

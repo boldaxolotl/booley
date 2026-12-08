@@ -80,11 +80,6 @@ PREVIOUS_EDITOR_KEYS: dict[str, Any] = {
     "postAttachCommand": _PREVIOUS_HOOK,
     "customizations": _PREVIOUS_CUSTOMIZATIONS,
 }
-# The same keys as release 0.5.1 issued them: its hook also patched VaporView.
-RELEASE_051_EDITOR_KEYS: dict[str, Any] = {
-    "postAttachCommand": f"{_PREVIOUS_HOOK} && python -m booley.runtime.incontainer_vaporview",
-    "customizations": _PREVIOUS_CUSTOMIZATIONS,
-}
 
 
 def rewrite_stamp(project: Path, mutate: Callable[[dict[str, Any]], None]) -> None:

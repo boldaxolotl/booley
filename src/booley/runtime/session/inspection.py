@@ -488,6 +488,7 @@ def _inspect_active_sandbox(
             issued.issuance,
             spec=issued.spec,
             expected_id=selected.container_id,
+            require_gateway=False,
         ):
             report.fail("active Sandbox differs from current host issuance", "rebuild its Sandbox")
     except session_runtime.SessionError as exc:
@@ -515,7 +516,9 @@ def _inspect_live_runtime(
     drifted = [
         name
         for name in containers
-        if not session_runtime.container_matches_issuance(name, issuance, spec=issued.spec)
+        if not session_runtime.container_matches_issuance(
+            name, issuance, spec=issued.spec, require_gateway=False
+        )
     ]
     if result.returncode != 0:
         report.fail("could not list issued Sandbox resources", "start Docker")

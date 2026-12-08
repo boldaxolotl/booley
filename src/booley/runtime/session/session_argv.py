@@ -573,11 +573,18 @@ def _forwarded_value_matches(
 
 
 def _spec_environment_matches(
-    config: Mapping[str, Any], spec: sandbox_spec.SandboxSpec, *, environ: Mapping[str, str] | None
+    config: Mapping[str, Any],
+    spec: sandbox_spec.SandboxSpec,
+    *,
+    environ: Mapping[str, str] | None,
+    require_gateway: bool,
 ) -> bool:
     try:
         gateway_keys = frozenset(_validate_spec_forwarded_keys(spec))
-        require_forwarded_gateway_for_spec(spec, environ=environ)
+        if require_gateway:
+            require_forwarded_gateway_for_spec(spec, environ=environ)
+        else:
+            gateway_keys = frozenset()  # compare only the ones this process exports
     except SessionError:
         return False
     required_key = _primary_api_key_required(spec)
@@ -604,8 +611,13 @@ def container_matches_sandbox_spec(
     expected_id: str | None = None,
     environ: Mapping[str, str] | None = None,
     swap_limit_supported: Callable[[], bool] | None = None,
+    require_gateway: bool = True,
 ) -> bool:
-    """True when inspected container *state* matches *spec* on every security and runtime axis."""
+    """True when inspected container *state* matches *spec* on every security and runtime axis.
+
+    A read-only diagnosis clears *require_gateway*: its shell need not export the gateway
+    variables, so an unexported one is not compared.
+    """
     if not isinstance(state, Mapping):
         return False
     config, host, net_settings = (
@@ -624,5 +636,7 @@ def container_matches_sandbox_spec(
         and _spec_memory_limits_match(host, spec, swap_limit_supported=swap_limit_supported)
         and set(networks) == set(spec.networks)
         and _spec_mounts_match(state.get("Mounts"), spec)
-        and _spec_environment_matches(config, spec, environ=environ)
+        and _spec_environment_matches(
+            config, spec, environ=environ, require_gateway=require_gateway
+        )
     )

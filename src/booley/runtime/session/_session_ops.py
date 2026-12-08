@@ -187,6 +187,7 @@ def container_matches_issuance(
     *,
     spec: sandbox_spec.SandboxSpec,
     expected_id: str | None = None,
+    require_gateway: bool = True,
 ) -> bool:
     """True when an existing container exactly matches its trusted issuance."""
     labels = probe_container(name, docker_cli.inspect_labels, allow_empty=True)
@@ -204,6 +205,7 @@ def container_matches_issuance(
         image_id=image_id,
         expected_id=expected_id,
         swap_limit_supported=_docker_swap_limit_supported,
+        require_gateway=require_gateway,
     )
 
 

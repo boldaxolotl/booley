@@ -19,6 +19,7 @@ from tests.session_issuance_support import store_issued_spec
 from tests.sharing_error_support import hold_opens
 from tests.subprocess_budget import run_bounded_child
 
+from booley.config import gateway
 from booley.config.eda import EdaConfig
 from booley.core.host_shell import quote_arg
 from booley.eda.provisioning.licensing.flexnet_docker import (
@@ -142,6 +143,40 @@ def test_host_doctor_rejects_full_live_runtime_state_drift(live_sandbox, drift, 
     mutate(live_sandbox.state)
     failures = _messages(_live_issuance(live_sandbox), "fail")
     assert "live Sandbox state differs from current host issuance" in failures, drift
+
+
+@pytest.mark.parametrize(
+    ("exported_url", "drifted"),
+    [(None, False), ("https://gw.example.test", False), ("https://other.example.test", True)],
+    ids=["unexported", "matching", "different"],
+)
+def test_host_doctor_compares_only_exported_gateway_variables(
+    live_sandbox, monkeypatch, exported_url, drifted
+) -> None:
+    keys = (gateway.GATEWAY_URL_ENV, gateway.GATEWAY_TOKEN_ENV)
+    spec = replace(
+        live_sandbox.spec,
+        agent_app="codex",
+        cli_policies={"codex": gateway.GATEWAY_AUTH},
+        forwarded_env_keys=keys,
+    )
+    issued = runtime_spec.IssuedSandboxSpec(spec, live_sandbox.issuance)
+    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root: issued)
+    for key in gateway.GATEWAY_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    if exported_url:
+        monkeypatch.setenv(gateway.GATEWAY_URL_ENV, exported_url)
+        monkeypatch.setenv(gateway.GATEWAY_TOKEN_ENV, "SYNTHETIC")
+    config = live_sandbox.state["Config"]
+    config["Env"] = [
+        *(config.get("Env") or []),
+        f"{gateway.GATEWAY_URL_ENV}=https://gw.example.test",
+        f"{gateway.GATEWAY_TOKEN_ENV}=SYNTHETIC",
+    ]
+
+    failures = _messages(_live_issuance(live_sandbox), "fail")
+
+    assert ("live Sandbox state differs from current host issuance" in failures) is drifted
 
 
 def test_host_doctor_ignores_a_devcontainers_container_in_drift(live_sandbox) -> None:
@@ -610,6 +645,6 @@ def test_inspection_ignores_ambiguous_host_claude_config_under_subscription(
     request = inspection.RuntimeInspectionRequest(
         project, "booley-sandbox", None, booley_dir=project / ".booley"
     )
-    monkeypatch.setattr(idk, "image_id", lambda image: image)
+    monkeypatch.setattr(idk, "image_id", lambda image: image)  # boundary: Docker image lookup
     failures = _messages(inspection.inspect_runtime(request).configuration, "fail")
     assert not any("credential policy or seed could not be inspected" in msg for msg in failures)

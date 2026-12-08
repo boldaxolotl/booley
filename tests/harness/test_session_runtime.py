@@ -3271,7 +3271,6 @@ def project_sandbox_resolution(workspace, monkeypatch, fake_docker):
         place=place_state,
         fake=fake_docker,
         spec=typed_spec,
-        dict_spec=dict_spec,
         issuance=issuance,
         validate=validate,
     )

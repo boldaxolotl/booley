@@ -186,45 +186,6 @@ def spec_volume_targets(spec: dict) -> frozenset[str]:
     )
 
 
-def sandbox_visible_expectation(spec: dict) -> dict:
-    """Rebuild *spec* from its own record, for a Doctor that cannot see host inputs.
-
-    Inside the Sandbox the host project config, credentials, skills and caches are
-    invisible, so the spec ``booley init`` would write cannot be rebuilt in full. The
-    parts this function fixes do not depend on them: the agent app and the Agent CLI set
-    are read from *spec* itself, and no credential or seed sources are supplied. Compare
-    only :func:`sandbox_visible` projections of the result.
-    Raises ``ValueError`` when the spec's Agent CLI record is malformed.
-    """
-    policies = spec_cli_policies(spec)
-    plans = [
-        auth_token.CredentialPlan(cli, policy, None, frozenset(), ())
-        for cli, policy in policies.items()
-    ]
-    app = spec_agent_app(spec) or APP_NONE
-    if not plans:
-        plans = [auth_token.CredentialPlan(app, DEFAULT_AUTH, None, frozenset(), ())]
-    return build_devcontainer_spec(
-        app,
-        cli_seeds=[CliSeeds(plan) for plan in plans],
-        booley_dir_source="",
-        mcp_start_command=mcp_post_start_command(),
-    )
-
-
-def sandbox_visible(spec: dict) -> dict:
-    """The host-independent content of *spec*: editor keys and state volumes.
-
-    Only a previous release issued the editor keys (``customizations``, ``postAttachCommand``).
-    State-volume names carry the host Project ID, so only their container targets count.
-    """
-    return {
-        "customizations": spec.get("customizations"),
-        "postAttachCommand": spec.get("postAttachCommand"),
-        "stateVolumeTargets": sorted(spec_volume_targets(spec)),
-    }
-
-
 def _flatten_spec(value: object, path: str = "", *, mask: bool = False) -> list[str]:
     """Render *value* as ``"<key.path>: <json>"`` lines; dict keys sorted, list order kept.
 
