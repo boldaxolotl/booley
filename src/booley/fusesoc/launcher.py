@@ -30,7 +30,9 @@ from pathlib import Path
 from typing import Any
 
 
-def _install_simplesat_compat() -> None:
+# Coverage measures the booley package by module name, and a script runs as __main__;
+# tests/test_simplesat_compat.py runs this path in a child process.
+def _install_simplesat_compat() -> None:  # pragma: no cover - subprocess entry-point
     """Load the sibling ``simplesat_compat`` by path: run as a script, booley may be absent."""
     path = Path(__file__).with_name("simplesat_compat.py")
     spec = importlib.util.spec_from_file_location("_booley_simplesat_compat", path)
@@ -42,7 +44,7 @@ def _install_simplesat_compat() -> None:
 
 
 # Imported as booley.fusesoc.launcher, the package has already installed it (#7146).
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover - subprocess entry-point
     _install_simplesat_compat()
 
 # Below the install: fusesoc.coremanager imports simplesat (#7146).

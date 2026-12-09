@@ -49,8 +49,8 @@ class _ParserFinder(importlib.abc.MetaPathFinder):
         if fullname != _PARSER_MODULE:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
-        if spec is None or not isinstance(spec.loader, importlib.machinery.SourceFileLoader):
-            return None
+        # FuseSoC depends on simplesat, a pure-Python wheel: its parser is a source file.
+        assert spec is not None and isinstance(spec.loader, importlib.machinery.SourceFileLoader)
         spec.loader = _ParserLoader(fullname, spec.loader.path)
         return spec
 
