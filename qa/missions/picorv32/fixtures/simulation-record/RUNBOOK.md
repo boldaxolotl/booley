@@ -12,17 +12,14 @@ they do not replace running these steps against the build under test.
 ## Setup
 
 Use this fixture only inside a run-owned copy of the PicoRV32 Project, and do
-not edit the pinned upstream source. The Project uses Stealth with
-`ignore_native_cores = true`, so `.booley/cores/` is the only core root and
-fileset paths resolve from the repository root
-([STEALTH.md](../../../../../docs/user/STEALTH.md)).
+not edit the pinned upstream source.
 
-1. Copy `campaign.core` and `campaign_tb.sv` into `.booley/cores/qa_campaign/`.
-2. In the copied core, change the `campaign_tb.sv` entry to
-   `.booley/cores/qa_campaign/campaign_tb.sv`.
-3. Merge the `sim_campaign` table from `tests.toml` into the Project's active
+1. Copy `campaign.core` and `campaign_tb.sv`, unchanged, into a run-owned
+   `qa_campaign/` folder at the Project Root. Fileset paths resolve from the
+   `.core` file.
+2. Merge the `sim_campaign` table from `tests.toml` into the Project's active
    test catalog. Its suite is `quick`, `slow`, `tail`, in that order.
-4. Add the copied files and the catalog entry to `resources.md` before running
+3. Add the copied files and the catalog entry to `resources.md` before running
    anything.
 
 `slow` spins simulation time so the interruption case has a real wall-clock

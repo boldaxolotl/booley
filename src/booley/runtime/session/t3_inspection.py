@@ -10,6 +10,7 @@ from pathlib import Path
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.core.boundary import require_dict, require_str
 from booley.core.resources import package_data_dir
+from booley.core.sandbox_detection import sandbox_doctor
 from booley.core.sandbox_layout import DASHBOARD_PORT
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.session import incontainer_setup, session_runtime
@@ -48,7 +49,7 @@ def inspect_install(command: list[str], remedy: Callable[[], str]) -> Diagnostic
     if failure:
         findings.fail(
             f"T3 Code {version} installed check failed: t3 --version {failure}",
-            f"rerun `booley doctor`; if it fails again, recreate the Sandbox: {remedy()}",
+            f"rerun {sandbox_doctor()}; if it fails again, recreate the Sandbox: {remedy()}",
         )
     elif reported == f"t3 v{version}":
         findings.pass_(f"T3 Code {version} installed (the version the manifest pins)")
@@ -142,7 +143,7 @@ def _skip_unproven(findings: Findings, what: str) -> None:
     if not runtime_context.in_hand_written_sandbox():
         what += (
             "; from inside, Doctor cannot tell a --no-ui start from a stopped server "
-            "- run booley doctor on the host"
+            "- run `booley host doctor` on the host"
         )
     findings.skip(what)
 
@@ -172,7 +173,7 @@ def _judge_dashboard(findings: Findings, state: session_runtime.UiState) -> None
     else:
         findings.fail(
             "Doctor cannot tell whether the Dashboard answers in the Sandbox",
-            f"{remedy}, then rerun `booley doctor`",
+            f"{remedy}, then rerun `booley host doctor`",
         )
 
 
@@ -192,7 +193,7 @@ def _judge_server(findings: Findings, t3: str) -> None:
     else:
         findings.fail(
             "Doctor cannot tell whether T3 Code answers in the Sandbox",
-            "run `booley session up`, then rerun `booley doctor`",
+            "run `booley session up`, then rerun `booley host doctor`",
         )
 
 
@@ -200,7 +201,7 @@ def _judge_relay(findings: Findings, state: session_runtime.UiState) -> None:
     relay = state.relay
     if state.relay_error is not None:
         findings.fail(
-            state.relay_error, "rerun `booley doctor` after the repair the message names"
+            state.relay_error, "rerun `booley host doctor` after the repair the message names"
         )
     elif relay is not None and relay.running:
         findings.pass_(f"T3 Code relay runs on 127.0.0.1:{relay.port}")

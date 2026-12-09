@@ -15,9 +15,9 @@ import pytest
 import booley
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.config import agent as agent_config
-from booley.core import sandbox_layout
+from booley.core import doctor_selftest, sandbox_layout
 from booley.core.models import AgentResult
-from booley.harness import doctor
+from booley.harness import doctor, doctor_shared
 from booley.harness import doctor_deep as deep
 from booley.runtime import auth_token, health
 from booley.runtime.agents import UsageLimitError, model_unavailable_error
@@ -159,7 +159,7 @@ def test_plain_doctor_sim_dry_run_checks_literal_run_cwd(
     if run_cwd == "existing-literal":
         (flow_project / "run").mkdir()
     _real_simulation_transport(monkeypatch, flow_project, alias, data, False)
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._run_flow_audit(
         audit,
         doctor._DoctorFlowRuntime(flow_project, "docker"),
@@ -213,7 +213,7 @@ def test_project_alias_doctor_executes_real_simulation(
                 "module tb;\n// [SIM_RESULT] FAILED\nendmodule\n"
             )
     executions, launches = _real_simulation_transport(monkeypatch, flow_project, alias, data, host)
-    reporter, tracker = doctor._Reporter.create(), deep.DeepCheckTracker()
+    reporter, tracker = doctor_shared.Reporter.create(), deep.DeepCheckTracker()
     doctor._run_deep_checks(
         audit,
         doctor._DoctorFlowRuntime(flow_project, "docker"),
@@ -759,7 +759,7 @@ def _qualification_transport(monkeypatch, missing, project):
                 argv, 0, "[[CORE_RESOLVE_JSON]]" + json.dumps(verdicts), ""
             )
         if "booley.flows.sim" in argv:
-            kind = env.get(doctor.selftest_overlay.INTERNAL_KIND_ENV)
+            kind = env.get(doctor_selftest.INTERNAL_KIND_ENV)
             commands.append(kind or "smoke")
             if kind == "bad":
                 _write_sim_bad_report(argv, project=project)

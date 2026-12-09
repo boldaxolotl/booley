@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import json
-import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -202,8 +201,8 @@ def test_host_doctor_fails_once_for_a_devcontainers_container(tmp_path, monkeypa
         devcontainers=devcontainers,
         setup_project=setup_project,
     )
-    stop_cmd = "& 'docker' 'stop' 'editor'" if os.name == "nt" else "docker stop editor"
-    rm_cmd = "& 'docker' 'rm' 'editor'" if os.name == "nt" else "docker rm editor"
+    stop_cmd = "docker stop editor"
+    rm_cmd = "docker rm editor"
     expected_fix = f"on the host run `{stop_cmd}` and `{rm_cmd}`, then run `booley session up`"
     if case == "other-folder":
         assert not [f for f in result.findings if "editor" in f.message]
@@ -407,7 +406,6 @@ _OBSERVATIONS = [
     ("config", lambda f: f.message in {"booley.toml parses", "booley.toml missing"}),
     ("upgrade", lambda f: f.message.startswith("Booley release review current")),
     ("guidance", lambda f: f.check_id == "guidance.links-unhealthy"),
-    ("project-data-branch", lambda f: f.message.startswith("Booley Directory branch alignment")),
     ("prune", lambda f: "gc.worktreePruneExpire" in f.message),
     ("line-endings", lambda f: "working tree is container-safe" in f.message),
     ("shadow", lambda f: f.check_id == "fusesoc.worktree-core-shadow"),

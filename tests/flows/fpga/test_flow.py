@@ -40,6 +40,7 @@ from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.target_parameters import ParameterValue
 from booley.fusesoc import fusesoc_registry
 from booley.fusesoc.fusesoc_registry import ResolvedFile, ResolvedTarget
+from booley.fusesoc.launcher import launcher_command
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime import resource_history
 from booley.targets.catalog import TargetCatalog
@@ -945,7 +946,6 @@ def test_unlocatable_top_module_does_not_block_the_run(
 def _real_fusesoc_fpga_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run the Flow on a project whose Target a real `fusesoc run --setup` resolves."""
     pytest.importorskip("fusesoc")
-    import shutil
 
     monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
     monkeypatch.setattr(fusesoc_registry, "setup_command_for_handle", _REAL_SETUP_HANDLE)
@@ -964,10 +964,7 @@ def _real_fusesoc_fpga_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for name, text in sources.items():
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_bytes(text.encode())
-    if shutil.which("fusesoc"):
-        fusesoc_cmd = list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-    else:
-        fusesoc_cmd = [sys.executable, "-c", "from fusesoc.main import main; main()"]
+    fusesoc_cmd = launcher_command()
 
     def resolve(handle, **kwargs):
         return _REAL_RESOLVE_HANDLE(handle, **kwargs, fusesoc_cmd=fusesoc_cmd)
@@ -1574,16 +1571,15 @@ def test_vivado_run_logs_are_the_commands_kill_logs(tmp_path, state_file):
     assert seen == [logs[1:]]
 
 
-@pytest.mark.parametrize("topology", ["standalone", "linked"])
 def test_fpga_baseline_materializes_project_topologies(
-    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, monkeypatch, topology
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, monkeypatch
 ) -> None:
     from tests.flows.test_baseline_worktree import (
         _assert_topology_baseline,
         _project_topology_checkout,
     )
 
-    root, revision = _project_topology_checkout(tmp_path, monkeypatch, topology)
+    root, revision = _project_topology_checkout(tmp_path, monkeypatch)
     baselines: list[Path] = []
     edit = resolution.edit
 
@@ -1845,8 +1841,7 @@ def test_fpga_output_matches_golden(
     from tests.golden.conftest import assert_matches_golden
 
     @contextmanager
-    def fake_worktree(project_root, ref, *, paired_project):
-        del paired_project
+    def fake_worktree(project_root, ref):
         wt = Path(project_root) / ".booley" / f".baseline-wt-fake-{ref}"
         wt.mkdir(parents=True, exist_ok=True)
         yield wt
@@ -1946,11 +1941,7 @@ def _init_fpga_git_project(tmp_path: Path) -> list[str]:
         ("commit", "-qm", "project"),
     ):
         _git(tmp_path, *git_args)
-    return (
-        list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-        if shutil.which("fusesoc")
-        else [sys.executable, "-c", "from fusesoc.main import main; main()"]
-    )
+    return launcher_command()
 
 
 def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
@@ -1998,7 +1989,7 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
     )
 
 
-@pytest.mark.parametrize("topology", ["plain", "stealth-versioned", "non-versioned"])
+@pytest.mark.parametrize("topology", ["plain", "non-versioned"])
 def test_fpga_baseline_commit_export_topologies_and_delta(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, topology: str
 ) -> None:

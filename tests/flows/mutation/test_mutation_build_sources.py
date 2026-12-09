@@ -17,6 +17,7 @@ from booley.flows.mutation.build_sources import (
 from booley.flows.mutation.flow import MutationFlow, MutationSpec
 from booley.flows.mutation.variants import MutationVariantError, MutationVariantPlan
 from booley.flows.sim.build import prepare_simulation_build
+from booley.fusesoc.launcher import launcher_command
 from booley.targets.catalog import TargetCatalog
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git, snapshot
 from tests.conftest import symlink_or_skip
@@ -50,7 +51,7 @@ def _fixture(tmp_path, header=False, copyto=None, eda_tool=None, name=None, defe
     core.write_text("CAPI=2:\n" + yaml.safe_dump(data))
     root = tmp_path / "build"
     (root / "alias").mkdir(parents=True)
-    command = ["fusesoc", "--cores-root", str(tmp_path), "run", "--setup"]
+    command = [*launcher_command(), "--cores-root", str(tmp_path), "run", "--setup"]
     if defect == "live":
         command.append("--no-export")
     _run([*command, "--work-root", str(root), "--target", "sim", name], tmp_path)

@@ -16,10 +16,7 @@ from booley.flows.sim.trace_session import TraceSession
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
-pytestmark = [
-    pytest.mark.native_bwave,
-    pytest.mark.skipif(os.name != "posix", reason="FIFO requires POSIX"),
-]
+pytestmark = pytest.mark.native_bwave
 
 MINIMAL_VCD = textwrap.dedent("""\
     $timescale 1ns $end

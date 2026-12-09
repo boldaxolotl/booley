@@ -749,7 +749,7 @@ _SKILLS_REL = {"claude": Path(".claude") / "skills", "codex": Path(".agents") / 
 
 # Sidecar where the devcontainer spec binds the user's HOST agent skills
 # ([sandbox] mount_host_skills), one read-only child dir per skill. Kept in sync
-# with devcontainer.HOST_SKILLS_SIDECAR; duplicated here so this in-container
+# with sandbox_spec.HOST_SKILLS_SIDECAR; duplicated here so this in-container
 # module has no import dependency on the host-side harness package.
 _HOST_SKILLS_SIDECAR = Path(".booley-host-skills")
 
@@ -1054,7 +1054,7 @@ def _prepare_codex_registration(path: Path) -> tuple[str, str, str]:
 #
 # For Codex under ``api_key`` or ``visitor``, the devcontainer spec bind-mounts
 # the API key stored by `booley auth --cli codex` read-only at a home sidecar
-# (see devcontainer.APP_TOKEN_SEED_TARGET). Applying it container-side on
+# (see sandbox_spec.APP_TOKEN_SEED_TARGET). Applying it container-side on
 # every container start lets an updated key propagate on the next start without
 # baking the secret into the spec.
 #

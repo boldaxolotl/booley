@@ -16,10 +16,16 @@ concurrency:
 env:
   # Network retries for package downloads (#4420): pip backs off about 4 minutes.
   PIP_RETRIES: "10"
+  # Shards per leg; keep equal to the length of the `test` matrix's shard list.
+  SHARD_COUNT: "4"
 
 jobs:
+  # Each leg runs as four duration-balanced shards; one job per leg outgrew its
+  # timeout (#7147). Ubuntu legs run the complete suite; Windows legs run the
+  # registered OS-specific modules, as the Tests workflow's Windows legs do. `verify`
+  # proves each leg's shards together ran every collected test exactly once.
   test:
-    name: full / ${{ matrix.os }} / Python ${{ matrix.python }}
+    name: full / ${{ matrix.os }} / Python ${{ matrix.python }} / shard ${{ matrix.shard }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -29,8 +35,16 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.13", "3.14"]
+        shard: [0, 1, 2, 3]
+        # The Tests workflow runs these Windows modules on Python 3.14 for every pull
+        # request, so a weekly Windows 3.14 leg would only repeat it.
+        exclude:
+          - os: windows-latest
+            python: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -50,36 +64,48 @@ jobs:
       - name: Install package with test dependencies
         run: pip install -e ".[test]" -c .github/ci/constraints.txt
 
-      - name: Run complete compatibility suite
+      - name: Run complete compatibility suite shard
+        timeout-minutes: 20
         env:
+          PYTHONPATH: .github/scripts
           RUNNER_TEMP: ${{ runner.temp }}
           PYTHONFAULTHANDLER: "1"
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
         run: >-
           pytest tests/ -q --tb=short -n 4
           --dist=${{ matrix.os == 'windows-latest' && 'worksteal' || 'loadscope' }}
-          --basetemp "${{ runner.temp }}/pytest" -m "not native_bwave"
+          --basetemp "${{ runner.temp }}/pytest" -m "${{ runner.os == 'Windows' && 'os_specific and ' || '' }}not native_bwave"
           --timeout=${{ runner.os == 'Windows' && 120 || 60 }} ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }} --durations=30
           --junitxml="${{ runner.temp }}/junit.xml"
+          -p ci_pytest_shard --ci-shard-group "${{ matrix.os }}-py${{ matrix.python }}"
+          --ci-shard-index ${{ matrix.shard }} --ci-shard-count ${{ env.SHARD_COUNT }}
+          --ci-timing-model ${{ runner.os == 'Linux' && '.github/ci/linux-test-timings.json' || '.github/ci/windows-test-timings.json' }}
+          --ci-shard-manifest "${{ runner.temp }}/shard/shard-manifest.json"
+          --ci-timing-output "${{ runner.temp }}/shard/test-timings.json"
 
-      - name: Prove the full suite executed
+      - name: Summarize shard execution
         if: always()
         shell: bash
-        # The 10000 floor is a collection-collapse sanity check, not the suite size:
-        # about 22.3k tests were collected on 2026-10-23 (Linux, Python 3.13,
-        # `pytest --collect-only -q tests/ -m "not native_bwave"`; other legs differ
-        # slightly). Adding or removing tests needs no edit unless the suite nears it.
         run: >-
           python .github/scripts/assert_junit.py "${{ runner.temp }}/junit.xml"
-          --label "${{ matrix.os }} / Python ${{ matrix.python }}"
-          --min-tests 10000 --summary "${GITHUB_STEP_SUMMARY}"
+          --label "${{ matrix.os }} / Python ${{ matrix.python }} / shard ${{ matrix.shard }}"
+          --min-tests 1 --summary "${GITHUB_STEP_SUMMARY}"
 
       - name: Upload full-matrix timing data
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: full-junit-${{ matrix.os }}-py${{ matrix.python }}
+          name: full-junit-${{ matrix.os }}-py${{ matrix.python }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/junit.xml
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload shard selection and timing evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: full-shard-${{ matrix.os }}-py${{ matrix.python }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/shard/
           if-no-files-found: error
           retention-days: 30
 
@@ -87,10 +113,76 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: full-crashes-${{ matrix.os }}-py${{ matrix.python }}
+          name: full-crashes-${{ matrix.os }}-py${{ matrix.python }}-shard-${{ matrix.shard }}
           path: ${{ runner.temp }}/pytest-timeouts/
           if-no-files-found: ignore
           retention-days: 30
+
+  verify:
+    name: full / ${{ matrix.os }} / Python ${{ matrix.python }} / verify
+    needs: test
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.13", "3.14"]
+        # The Tests workflow runs these Windows modules on Python 3.14 for every pull
+        # request, so a weekly Windows 3.14 leg would only repeat it.
+        exclude:
+          - os: windows-latest
+            python: "3.14"
+        # Collection-collapse floors per leg; see "Prove the full suite executed".
+        include:
+          - os: ubuntu-latest
+            min_tests: 10000
+          - os: windows-latest
+            min_tests: 3000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: full-shard-${{ matrix.os }}-py${{ matrix.python }}-*
+          path: ${{ runner.temp }}/shards
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: full-junit-${{ matrix.os }}-py${{ matrix.python }}-shard-*
+          path: ${{ runner.temp }}/junit
+
+      - name: Prove every collected test was selected exactly once
+        run: >-
+          python .github/scripts/ci_test_shards.py
+          --root "${RUNNER_TEMP}/shards"
+          --group "${{ matrix.os }}-py${{ matrix.python }}"
+          --shard-count "${SHARD_COUNT}"
+
+      - name: Prove the full suite executed
+        if: ${{ !cancelled() }}
+        # The `min_tests` floors are collection-collapse sanity checks, not suite sizes:
+        # on 2026-12-09 Linux collected about 21.3k tests
+        # (`pytest --collect-only -q tests/ -m "not native_bwave"`, floor 10000) and
+        # Windows about 4.6k (`-m "os_specific and not native_bwave"`, floor 3000).
+        # Adding or removing tests needs no edit unless a leg nears its floor.
+        # pytest writes a report only when it finishes, so a shard killed by its
+        # timeout leaves the leg short of reports.
+        env:
+          LABEL: ${{ matrix.os }} / Python ${{ matrix.python }}
+          MIN_TESTS: ${{ matrix.min_tests }}
+        run: |
+          shopt -s nullglob
+          reports=("${RUNNER_TEMP}"/junit/*/junit.xml)
+          if [ "${#reports[@]}" -ne "${SHARD_COUNT}" ]; then
+            echo "expected ${SHARD_COUNT} shard reports for ${LABEL}, found ${#reports[@]}" >&2
+            exit 1
+          fi
+          python .github/scripts/assert_junit.py "${reports[@]}" --label "${LABEL}" \
+            --min-tests "${MIN_TESTS}" --summary "${GITHUB_STEP_SUMMARY}"
 
   metrics:
     name: full-matrix-metrics
@@ -100,5 +192,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: ./.github/actions/collect-ci-metrics
+      - uses: ./.github/actions/collect-ci-metrics # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet

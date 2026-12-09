@@ -22,12 +22,6 @@ from booley.runtime.project_repositories import (
     run_git,
 )
 from booley.runtime.worktrees._errors import WorktreeError
-from booley.runtime.worktrees._pairing import (
-    pair_project_worktree,
-    project_pairing_source,
-    prune_missing_checkouts,
-    rollback_project_pairing,
-)
 from booley.runtime.worktrees._paths import worktree_booley_dir
 from booley.runtime.worktrees._setup import (
     configure_worktree_git,
@@ -50,7 +44,7 @@ class PrepareTarget:
 
     @property
     def name(self) -> str:
-        """The worktree's folder name, which names its Paired Checkout branch."""
+        """The worktree's folder name."""
         return self.worktree.name
 
 
@@ -58,10 +52,9 @@ class PrepareTarget:
 class WorktreeBooleyDir:
     """The worktree's own Booley Directory and what this run did to get it."""
 
-    kind: Literal["tracked", "paired", "snapshot"]
+    kind: Literal["tracked", "snapshot"]
     path: Path
     created: bool
-    left_out: tuple[str, ...] = ()
     skipped: tuple[str, ...] = ()
 
 
@@ -120,26 +113,16 @@ def _is_booley_directory(folder: Path) -> bool:
     )
 
 
-def check_booley_dir(target: PrepareTarget, source: Path | None) -> Path:
+def check_booley_dir(target: PrepareTarget) -> Path:
     """Refuse a Booley Directory that prepare must not touch; return where the worktree's own goes.
 
     Raises:
-        WorktreePrepareError: the directory links out of the worktree, or an
-            existing one is not a Paired Checkout of a Versioned Project.
+        WorktreePrepareError: the directory links out of the worktree.
     """
     nested = target.worktree / BOOLEY_DIR_NAME
     if nested.is_symlink() or not nested.resolve().is_relative_to(target.worktree.resolve()):
         raise WorktreePrepareError(
             f"{nested} is a link out of the worktree; it would share another checkout's configuration"
-        )
-    if (
-        source is not None
-        and nested.exists()
-        and not (nested / ".git").is_file()
-        and not _tracked(target, nested)
-    ):
-        raise WorktreePrepareError(
-            f"{nested} exists but is not a Paired Checkout; move it away and run prepare again"
         )
     return nested
 
@@ -149,27 +132,19 @@ def _tracked(target: PrepareTarget, nested: Path) -> bool:
     return bool(run_git(target.worktree, "ls-files", "-z", "--", relative).stdout)
 
 
-def give_booley_dir(target: PrepareTarget, source: Path | None) -> WorktreeBooleyDir:
+def give_booley_dir(target: PrepareTarget) -> WorktreeBooleyDir:
     """Give *target.worktree* its Booley Directory unless it already has one.
 
-    *source* is the main Versioned Booley Directory (``None`` when it is not
-    versioned). Git-tracked contents stay as they are; a Versioned directory
-    becomes a Paired Checkout; any other becomes a Snapshot, published
-    atomically so an existing directory is always complete.
+    Git-tracked contents stay as they are; otherwise the worktree gets a Snapshot,
+    published atomically so an existing directory is always complete.
 
     Raises:
         WorktreePrepareError: :func:`check_booley_dir` refuses the directory.
     """
-    nested = check_booley_dir(target, source)
+    nested = check_booley_dir(target)
     if _tracked(target, nested):
         return WorktreeBooleyDir("tracked", nested, created=False)
-    if source is None:
-        return _give_snapshot(target, nested)
-    if (nested / ".git").is_file():
-        return WorktreeBooleyDir("paired", nested, created=False)
-    pairing = pair_project_worktree(target.main, target.worktree, target.name, source=source)
-    assert pairing is not None, "a Versioned Booley Directory pairs"
-    return WorktreeBooleyDir("paired", nested, created=True, left_out=pairing.left_out)
+    return _give_snapshot(target, nested)
 
 
 def _give_snapshot(target: PrepareTarget, nested: Path) -> WorktreeBooleyDir:
@@ -185,24 +160,19 @@ def _give_snapshot(target: PrepareTarget, nested: Path) -> WorktreeBooleyDir:
     return WorktreeBooleyDir("snapshot", nested, created=True, skipped=tuple(skipped))
 
 
-def remove_booley_dir(target: PrepareTarget, made: WorktreeBooleyDir, source: Path | None) -> None:
+def remove_booley_dir(made: WorktreeBooleyDir) -> None:
     """Remove the Booley Directory this run created; keep one it found."""
-    if not made.created:
-        return
-    if source is not None:
-        rollback_project_pairing(source, target.worktree, target.name)
-    else:
+    if made.created:
         safe_rmtree(made.path)
 
 
 @dataclass(frozen=True)
 class PreparedWorktree:
-    """A prepared linked worktree, its Booley Directory, and its pairing source."""
+    """A prepared linked worktree and its Booley Directory."""
 
     main: Path
     worktree: Path
     booley_dir: WorktreeBooleyDir
-    source: Path | None
 
     @property
     def name(self) -> str:
@@ -210,17 +180,14 @@ class PreparedWorktree:
         return self.worktree.name
 
 
-def _prepare_locked(target: PrepareTarget) -> tuple[WorktreeBooleyDir, Path | None]:
+def _prepare_locked(target: PrepareTarget) -> WorktreeBooleyDir:
     """Run the prepare steps that need the worktree mutation lock."""
     main_dir = target.main / BOOLEY_DIR_NAME
-    source = project_pairing_source(target.main)
-    check_booley_dir(target, source)  # refuse before anything is written
-    if source is not None:
-        prune_missing_checkouts(source)
-    mark_fusesoc_ignore(main_dir, paired=source is not None)
+    check_booley_dir(target)  # refuse before anything is written
+    mark_fusesoc_ignore(main_dir)
     configure_worktree_git(target.main, target.worktree, booley_dir=main_dir)
     copy_root_fusesoc_ignore(target.main, target.worktree)
-    return give_booley_dir(target, source), source
+    return give_booley_dir(target)
 
 
 def prepare_worktree(path: Path) -> PreparedWorktree | None:
@@ -234,14 +201,11 @@ def prepare_worktree(path: Path) -> PreparedWorktree | None:
     require_supported_layout(target.main)
     worktree_booley_dir(target.main)
     with worktree_mutation_lock(target.main):
-        made, source = _prepare_locked(target)
-    return PreparedWorktree(
-        main=target.main, worktree=target.worktree, booley_dir=made, source=source
-    )
+        made = _prepare_locked(target)
+    return PreparedWorktree(main=target.main, worktree=target.worktree, booley_dir=made)
 
 
 def rollback_prepared_worktree(prepared: PreparedWorktree) -> None:
     """Undo :func:`prepare_worktree` under the worktree mutation lock."""
-    target = PrepareTarget(prepared.main, prepared.worktree)
     with worktree_mutation_lock(prepared.main):
-        remove_booley_dir(target, prepared.booley_dir, prepared.source)
+        remove_booley_dir(prepared.booley_dir)

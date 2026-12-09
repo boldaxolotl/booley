@@ -3,17 +3,11 @@
 from __future__ import annotations
 
 import math
-import sys
 from pathlib import Path
 
 import pytest
 from tests.ci import test_riscv_tooling_workflow
 from tests.time_budget import scaled
-
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="workflow steps run under bash on the Linux runner"
-)
-
 
 _STALL_S = scaled(2)
 

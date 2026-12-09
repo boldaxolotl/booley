@@ -6,8 +6,8 @@ verifies, or the npm version
 bundled with Node. For every upgraded pin this script downloads exactly the
 artifact the build downloads for the new version and rewrites those paired
 values in ``Dockerfile.base``, ``Dockerfile.riscv``, the ``Tests`` and
-``Security scans`` workflows, the install-cargo-deny action, the picorv32 demo contract and the agent CLI
-manifest (the T3 Code sha256). Version-only copies are left to Renovate's depName
+``Security scans`` workflows, the install-cargo-deny and install-zizmor actions, the picorv32 demo
+contract and the agent CLI manifest (the T3 Code sha256). Version-only copies are left to Renovate's depName
 rules; OpenROAD values are manual by decision.
 
     python3 .github/scripts/pin_checksums.py [DATA_FILE] [--root CHECKOUT]
@@ -157,6 +157,11 @@ _CARGO_DENY_URL = (
     r"(https://github\.com/EmbarkStudios/cargo-deny/releases/download/([0-9][^/\s]*)"
     r"/cargo-deny-\2-x86_64-unknown-linux-musl\.tar\.gz)"
 )
+_ZIZMOR = ".github/actions/install-zizmor/action.yml"
+_ZIZMOR_URL = (
+    r"(https://github\.com/zizmorcore/zizmor/releases/download/v([0-9][^/\s]*)"
+    r"/zizmor-x86_64-unknown-linux-gnu\.tar\.gz)"
+)
 _TRIVY_URL = (
     r"(https://github\.com/aquasecurity/trivy/releases/download/v([0-9][^/\s]*)"
     r"/trivy_\2_Linux-64bit\.tar\.gz)"
@@ -244,6 +249,17 @@ PINS: dict[str, Pin] = {
             Download(
                 LineValue(_CARGO_DENY, _CARGO_DENY_URL, 1),
                 (LineValue(_CARGO_DENY, r"^ +CARGO_DENY_SHA256: (\S+)$"),),
+            ),
+        ),
+        _GITHUB,
+    ),
+    "zizmorcore/zizmor": Pin(
+        "release",
+        LineValue(_ZIZMOR, _ZIZMOR_URL, 2),
+        (
+            Download(
+                LineValue(_ZIZMOR, _ZIZMOR_URL, 1),
+                (LineValue(_ZIZMOR, r"^ +ZIZMOR_SHA256: (\S+)$"),),
             ),
         ),
         _GITHUB,

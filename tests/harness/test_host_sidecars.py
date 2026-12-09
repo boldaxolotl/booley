@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import shlex
 import shutil
@@ -775,9 +774,6 @@ def test_a_failed_reaper_probe_is_reported_with_the_remedy(docker: FakeDocker) -
     assert "retry `booley bootstrap`" in row.detail
 
 
-@pytest.mark.skipif(
-    os.name == "nt", reason="the fake docker there is docker.cmd, which the probe cannot run"
-)
 def test_image_reconciliation_reports_capacity_refusal_without_building(
     docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1025,7 +1021,6 @@ def test_unproxied_bootstrap_keeps_proxy_while_sandboxes_exist(
     assert _PROXY in docker.containers
 
 
-@pytest.mark.skipif(os.name == "nt", reason="the hint uses cmd quoting, which shlex cannot parse")
 def test_bootstrap_replaces_proxy_after_deleted_project_session_down(
     monkeypatch: pytest.MonkeyPatch, docker: FakeDocker, tmp_path: Path
 ) -> None:

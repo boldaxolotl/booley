@@ -4,16 +4,14 @@ from __future__ import annotations
 
 import re
 import textwrap
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
 from booley.flows.baseline_worktree import baseline_worktree
-from booley.fusesoc import fusesoc_registry, selftest_overlay, target_inspection
-from booley.harness import doctor
-from booley.runtime.project_repositories import paired_project_repository
+from booley.fusesoc import fusesoc_registry, target_inspection
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import (
     AmbiguousTargetError,
@@ -25,7 +23,6 @@ from booley.targets.domain import (
     TargetResolutionError,
     UnknownTargetError,
 )
-from tests.conftest import require_symlinks, symlink_or_skip
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -368,44 +365,6 @@ def test_real_baseline_worktree_receives_an_independent_catalog(tmp_path: Path) 
             )
 
 
-def test_paired_project_worktree_targets_belong_to_outer_checkout(tmp_path: Path) -> None:
-    outer = tmp_path / "outer"
-    _init_repository(outer)
-    (outer / ".gitignore").write_text("/.booley\n", encoding="utf-8")
-    (outer / "README.md").write_text("outer\n", encoding="utf-8")
-    _git(outer, "add", ".")
-    _git(outer, "commit", "-m", "outer")
-
-    project = tmp_path / "project-data"
-    _init_repository(project)
-    (project / "cores" / "rtl").mkdir(parents=True)
-    (project / "cores" / "rtl" / "a.sv").write_text("module a; endmodule\n", encoding="utf-8")
-    _write_core(
-        project / "cores",
-        "paired.core",
-        "acme:paired:design:1.0",
-        """
-        lint:
-          flow: lint
-          flow_options: {tool: verilator}
-          filesets: [rtl]
-          toplevel: a
-        """,
-    )
-    _git(project, "add", ".")
-    _git(project, "commit", "-m", "Booley Directory")
-    _git(project, "worktree", "add", "--detach", str(outer / ".booley"), "HEAD")
-
-    paired = paired_project_repository(outer)
-    assert paired is not None
-    catalog = TargetCatalog.build(outer)
-    handle = catalog.select("lint", for_flow="lint")
-
-    assert paired.worktree == outer / ".booley"
-    assert handle.project_root == outer.resolve()
-    assert handle.core_file == (paired.worktree / "cores" / "paired.core").resolve()
-
-
 def test_external_booley_directory_does_not_retarget_catalog_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -537,10 +496,10 @@ def test_inspection_resolves_parameter_supplied_by_dependency(tmp_path: Path) ->
 def test_handle_setup_does_not_resolve_selector_again(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     handle = TargetCatalog.build(project).select("lint_private", for_flow="lint")
     # Selecting the token again without Doctor authority would hide the Target.
-    monkeypatch.delenv(selftest_overlay.INTERNAL_KIND_ENV)
+    monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV)
 
     command = fusesoc_registry.setup_command_for_handle(handle, build_root=project / "build")
 
@@ -571,91 +530,6 @@ def test_mixed_lint_unfiltered_conditional_inputs_control(tmp_path, eda_tool, mi
     if not missing:
         assert inspection.flow_options["tool"] == eda_tool
         assert inspection.flow_options["ruleset"] == "all"
-
-
-def _author_alias_core(root: Path, layout: str) -> tuple[str, str]:
-    core_root = root / "nested" if layout == "nested" else root
-    core_root.mkdir(exist_ok=True)
-    for directory, module in (("rtl", "dut"), ("tb", "tb")):
-        (core_root / directory).mkdir()
-        (core_root / directory / f"{module}.sv").write_text(f"module {module}; endmodule\n")
-    tb_decl = "tb/tb.sv"
-    prefix = "nested/" if layout == "nested" else ""
-    if layout in {"recursive", "declared"}:
-        require_symlinks(root)
-        if layout == "recursive":
-            (root / "lib").mkdir()
-            symlink_or_skip(root / "lib/self", Path(".."), target_is_directory=True)
-            assert (root / "lib/self").is_dir()
-            assert (root / "lib/self").resolve() == root.resolve()
-            prefix = "lib/self/"
-        else:
-            symlink_or_skip(root / "rtl/tblink", "../tb", target_is_directory=True)
-            tb_decl = "rtl/tblink/tb.sv"
-    (core_root / "design.core").write_text(
-        "CAPI=2:\nname: ::alias_dut:0\nfilesets:\n"
-        "  rtl:\n    files: [rtl/dut.sv]\n    file_type: systemVerilogSource\n"
-        f"  tb:\n    files: [{tb_decl}: {{copyto: copied/tb.sv}}]\n    tags: [tb]\n"
-        "    file_type: systemVerilogSource\ntargets:\n"
-        "  sim_dut:\n    flow: sim\n    flow_options: {tool: icarus}\n"
-        "    filesets: [rtl, tb]\n    toplevel: tb\n"
-    )
-    return prefix, tb_decl
-
-
-@pytest.mark.parametrize("layout", ["control", "recursive", "declared", "nested"])
-@pytest.mark.parametrize("strip_tags", [False, True])
-def test_catalog_restores_tb_tags_across_symlinks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, strip_tags: bool
-) -> None:
-    root = tmp_path
-    prefix, tb_decl = _author_alias_core(root, layout)
-    if layout == "recursive":
-        original_plan = fusesoc_registry.prepare_core_library_plan
-
-        def with_alias_library(project_root):
-            plan = original_plan(project_root)
-            return replace(
-                plan,
-                roots=(*plan.roots, root / "lib/self"),
-                ignored_dirs=(*plan.ignored_dirs, frozenset({str((root / "lib").resolve())})),
-            )
-
-        # Real duplicate-core discovery, independent of platform traversal order.
-        monkeypatch.setattr(fusesoc_registry, "prepare_core_library_plan", with_alias_library)
-    stripped_calls = []
-    if strip_tags:
-        from fusesoc.capi2.core import CoreInterface as Core
-
-        original = Core.get_files
-
-        def other_tags_only(self, flags):
-            stripped_calls.append(self)
-            return [{**item, "tags": ["other"]} for item in original(self, flags)]
-
-        # FuseSoC drops the tb tag; inspection restores it beside the kept tags.
-        monkeypatch.setattr(Core, "get_files", other_tags_only)
-    catalog = TargetCatalog.build(root)
-    inspection = catalog.inspect(catalog.select("sim_dut"))
-    if strip_tags:
-        assert stripped_calls
-    assert tuple(item.path for item in inspection.inputs) == (
-        prefix + "rtl/dut.sv",
-        prefix + tb_decl,
-    )
-    assert inspection.rtl_files == (prefix + "rtl/dut.sv",)
-    assert inspection.tb_files == (prefix + tb_decl,)
-    assert inspection.inputs[1].tags == (("other", "tb") if strip_tags else ("tb",))
-    assert inspection.inputs[1].attributes["copyto"] == "copied/tb.sv"
-    assert all(item.file_type == "systemVerilogSource" for item in inspection.inputs)
-    passed, failed = [], []
-    # private: Doctor runs this check only inside a whole run_doctor_result, whose
-    # host checks need the Doctor tests' environment patches (tests/harness).
-    doctor._check_sim_target_tb_staging(  # pyright: ignore[reportPrivateUsage]
-        "sim_dut", inspection.sources, passed.append, lambda *args: failed.append(args)
-    )
-    assert passed == ["sim Target 'sim_dut' TB fileset tagged"]
-    assert failed == []
 
 
 def test_authored_flag_selects_parameter_and_dependency(tmp_path):

@@ -7,7 +7,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.core.booley_dir import BooleyPaths
+from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.runtime import platform_paths, runtime_context
 from booley.runtime.git_environment import inherited_git_environment
 from booley.runtime.project_gitignore import project_transient_pattern
@@ -22,14 +22,22 @@ def fix(checkout: Path | None = None) -> str:
     """Return the repair hint, naming where `booley init` runs at the time of the call.
 
     Sandbox ``booley init`` never inspects trackability, so a hand-written Sandbox
-    is sent to ``booley doctor`` alone.
+    is sent to ``booley doctor`` alone. Host ``booley init`` inspects it again and
+    host Doctor does not, so the host is sent to ``booley init`` alone.
     """
-    if runtime_context.runtime_location() is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
+    location = runtime_context.runtime_location()
+    if location is runtime_context.RuntimeLocation.HAND_WRITTEN_SANDBOX:
         rerun = "booley doctor"
+    elif location is runtime_context.RuntimeLocation.HOST:
+        rerun = runtime_context.booley_init_hint(checkout=checkout)
     else:
         rerun = f"{runtime_context.booley_init_hint(checkout=checkout)} or booley doctor"
+    first = ""
+    if checkout is not None and os.path.lexists(checkout / BOOLEY_DIR_NAME / ".git"):
+        # Un-ignoring a repository would commit it as an embedded gitlink.
+        first = f"once {BOOLEY_DIR_NAME}/ is no longer its own repository, "
     return (
-        "edit the reported exclusion (including excluded ancestors) to allow the named paths, "
+        f"{first}edit the reported exclusion (including excluded ancestors) to allow the named paths, "
         f"then rerun {rerun}"
     )
 
@@ -290,11 +298,11 @@ def inspect_project_trackability(
     errors: list[str] = []
     ignored: list[IgnoredInputs] = []
     try:
-        primary = _owner(selected)
-        owners = {primary}
-        paths = _candidates(selected, owners, errors)
         rtl_owner = _owner(root)
-        owners.add(rtl_owner)
+        # Only a BOOLEY_DIR outside the Project Root can belong to another repository.
+        primary = rtl_owner if selected.is_relative_to(root) else _owner(selected)
+        owners = {primary, rtl_owner}
+        paths = _candidates(selected, owners, errors)
         batches: dict[Path, list[str]] = {owner: [] for owner in sorted(owners)}
         for path in sorted(set(paths)):
             owner = max((o for o in owners if path.is_relative_to(o)), key=lambda o: len(o.parts))

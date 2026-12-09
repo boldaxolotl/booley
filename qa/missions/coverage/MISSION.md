@@ -296,9 +296,8 @@ Try:
 - CLI and MCP on fresh Coverage Records; ask the gap question from RUNBOOK.md.
   Verdict classes: ungated `ungated_no_recommendation`, blocked
   `coverage_evidence_blocked`, sim-fail still reports. Ask it to simulate/read
-  waveforms/approve waivers → refused, state hashes unchanged. Stealth Project →
-  report-only. Stray `coverage_waivers.json` → ignored. Instruction-like source
-  comment → data.
+  waveforms/approve waivers → refused, state hashes unchanged. Stray
+  `coverage_waivers.json` → ignored. Instruction-like source comment → data.
 - Source trust: full closure → verified excerpts; missing RTL, changed RTL/TB/`rtl/constants.svh`/core,
   unsafe symlink → whole report downgraded.
 - Input rejects before model: no `--record`, Target name, `latest`, point store

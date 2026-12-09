@@ -4,7 +4,7 @@ name: Release post-merge
 # verifies publication read-only outside the release Environment, repins the demo and
 # opens Booley's demo-pins PR, reports failures, and deletes workflow-created branches.
 on:
-  pull_request_target:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] acts only on the release App's same-repository branches and checks out main
     branches: [main]
     types: [closed]
 

@@ -48,18 +48,7 @@ The grill covers:
   declining style lint passes `--no-style-lint`, declining the Verilator Target
   passes `--lint-eda-tool verible`;
 - whether they want `AGENTS.md`;
-- enable metrics now or later? (row 6a; recommend later);
-- one merged git-history question (rows 16 + 20), asked exactly:
-  **"Keep Booley out of your git history?"** Recommend No/open for a repo born
-  with Booley: commit `.booley/`, use native cores, row 20 =
-  `enabled = false`. Explain that Yes/hidden keeps `.booley/` untracked
-  and enables stealth mode (`enabled = true`), including the commit-message
-  scrub. Record both rows
-  `user-confirmed` from this single answer; preserve hand-set `[stealth]` as
-  `pre-set`. Use `../GLOSSARY.md` definitions verbatim on first use. Follow
-  Step 0 row 16 for volunteered scrub exceptions, explicit hybrid requests,
-  and the dependent ignore-native-cores question; unattended setup uses
-  Step 0's unchanged fallback and review stars.
+- enable metrics now or later? (row 6a; recommend later).
 
 When the frontier is empty, summarize the shared understanding and ask the user
 to confirm it. Do not write config or scaffold the project before confirmation.
@@ -133,7 +122,8 @@ The scaffold is a runnable counter starter. Record each extra request in SETUP-P
 - Starter constraints: physical uses a 10 ns SDC, logical emits no SDC, FPGA XDC is independent; design-specific clocks, board pins, sources, interfaces and parameters follow Step 0/2 authority, never invented real-project constraints.
 - Sandbox images, provider/auth and EDA provisioning: use existing initialization/full setup and record unmet requests.
 - Project-specific verification intent (tests, seeds, variants, tracing, coverage, timeout, resources): use full setup; the starter's two deterministic Tests and known-bad Doctor fixtures do not prove unexecuted requested checks.
-- IP name, simulator, TB style, linter, ASIC/FPGA enablement and part, optional AGENTS.md and history/stealth: use the existing choices above.
+- IP name, simulator, TB style, linter, ASIC/FPGA enablement and part, optional
+  AGENTS.md: use the existing choices above.
 
 After Doctor, run **Step 6 §2 (write the report), §3 (walk through it), and §5
 (close out)** per the shared **Delivered Flow results** contract in SKILL.md,

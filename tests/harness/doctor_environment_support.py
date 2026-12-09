@@ -18,6 +18,7 @@ import pytest
 
 from booley import __version__
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+from booley.config.agent import SANDBOX_IMAGE
 from booley.core.resources import package_data_dir
 from booley.harness import doctor, host_diagnostics
 from booley.harness import image_lifecycle as harness_lifecycle
@@ -25,7 +26,6 @@ from booley.runtime import runtime_context, sandbox_spec
 from booley.runtime.images import image_identity, image_inspection
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import incontainer_setup, session_issuance, session_runtime
 from tests.diagnostic_helpers import _issued_runtime_state
 from tests.docker_cli_guard import (
@@ -99,11 +99,11 @@ def patch_doctor_environment(
     # Orchestration tests substitute the public issuance interface. Runtime
     # owner tests separately exercise real authority and live-state policy.
     issuance, _spec, _labels, _state = _issued_runtime_state(root)
-    issuance = replace(issuance, image=dc.SANDBOX_IMAGE)
+    issuance = replace(issuance, image=SANDBOX_IMAGE)
     issued = session_issuance.IssuedSandboxSpec(
         sandbox_spec.SandboxSpec(image=issuance.image), issuance
     )
-    monkeypatch.setattr(session_issuance, "validate_issued", lambda _root: issued)
+    monkeypatch.setattr(session_issuance, "validate_issued", lambda _root, **_kw: issued)
     monkeypatch.setattr(session_issuance, "requested_license", lambda _root: None)
     monkeypatch.setattr(
         session_runtime, "up_without_recovery", lambda _root: "booley-session-test"
@@ -198,7 +198,7 @@ def answer_image_check(
     *,
     raises: Exception | None = None,
     diagnostics: tuple[str, ...] = (),
-    selected_id: str = dc.SANDBOX_IMAGE,
+    selected_id: str = SANDBOX_IMAGE,
 ) -> list[lifecycle.Intent]:
     """Stand in for the lifecycle CHECK `booley init --check-only` runs."""
     intents: list[lifecycle.Intent] = []
@@ -209,7 +209,7 @@ def answer_image_check(
             raise raises
         assert status is not None
         found = tuple(lifecycle.Diagnostic("stale", m) for m in diagnostics)
-        return lifecycle.LifecycleResult(dc.SANDBOX_IMAGE, selected_id, status, diagnostics=found)
+        return lifecycle.LifecycleResult(SANDBOX_IMAGE, selected_id, status, diagnostics=found)
 
     monkeypatch.setattr(harness_lifecycle, "reconcile_planned", reconcile)
     return intents

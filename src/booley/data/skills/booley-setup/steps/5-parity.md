@@ -65,8 +65,8 @@ The first cut covers **simulation only**, at the cheapest useful strength:
    repo's tracked tree. Golden dumps are IP-derived and can be large; the
    minimal-footprint guardrail and the "never commit a design's VCDs into
    Booley" rule both apply. The Booley Directory's ignore rules exclude
-   `setup-evidence/`, so Git ignores the golden in open and stealth mode
-   alike, and Step 7 keeps it because it lies outside the run's scratch root.
+   `setup-evidence/`, so Git ignores the golden, and Step 7 keeps it because it
+   lies outside the run's scratch root.
 3. **Diff.** Run Booley `sim` for the Target and compare its stdout capture
    against the golden. **Same simulator + same design ⇒ expect an exact match**
    on the verdict and on deterministic telemetry — there is no tolerance band at

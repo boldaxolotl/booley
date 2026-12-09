@@ -11,13 +11,12 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 
 from booley.config.jobs import SeatCapError, required_seats
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_float
-from booley.flows.endpoint_reporting import removed_root
-from booley.flows.endpoint_session import PreparedExecution
+from booley.flows.endpoint_reporting import RunRootEndpoint, removed_root
 from booley.flows.memory_admission import (
     MemoryAdmissionPlan,
     MemorySizing,
@@ -25,6 +24,7 @@ from booley.flows.memory_admission import (
     fixed_job_threads,
     job_threads_at_start,
 )
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.reservation_phases import PhasePlan, ReservationShrinker, shrinking
 from booley.runtime import job_slots
 from booley.runtime.cpu_budget import available_cpu_count
@@ -40,8 +40,25 @@ from booley.runtime.shared_infra import load_job_budget_config
 from booley.runtime.supervised_execution import no_cancellation_cause
 
 if TYPE_CHECKING:
-    from booley.flows.endpoint_state import EndpointState
     from booley.flows.job_estimates import JobRequest
+
+
+class AdmissionEndpoint(RunRootEndpoint, Protocol):
+    """Endpoint state and hooks consumed by job admission."""
+
+    name: str
+    _args: Any
+    _pre_run_head: str | None
+
+    @property
+    def _selected_target(self) -> str: ...
+
+    def _memory_admitted(self) -> bool: ...
+    def _licensed_tools(self) -> tuple[str, ...]: ...
+    def _memory_admission_plan(
+        self, project: Path | None, requests: Sequence[JobRequest] | None
+    ) -> MemoryAdmissionPlan: ...
+    def _get_head_sha(self) -> str | None: ...
 
 
 logger = logging.getLogger(__name__)
@@ -121,7 +138,7 @@ class AdmissionGate:
 
     def __init__(
         self,
-        endpoint: EndpointState,
+        endpoint: AdmissionEndpoint,
         prepared: PreparedExecution | None = None,
         *,
         requeued: bool = False,
@@ -231,7 +248,7 @@ def _admission_cancellation_cause(
 
 @contextmanager
 def admission(
-    endpoint: EndpointState, prepared: PreparedExecution, *, requeued: bool = False
+    endpoint: AdmissionEndpoint, prepared: PreparedExecution, *, requeued: bool = False
 ) -> Iterator[AdmissionContext | None]:
     """Gate, then hold one Flow-neutral admission through final reporting.
 
@@ -249,7 +266,7 @@ def admission(
 
 
 def _enter_admission(
-    endpoint: EndpointState,
+    endpoint: AdmissionEndpoint,
     held: ExitStack,
     prepared: PreparedExecution | None = None,
     *,
@@ -270,7 +287,8 @@ def _enter_admission(
 
 
 def _admission_rejection(
-    endpoint: EndpointState, exc: job_slots.ClaimLostError | AdmissionIdentityError | SeatCapError
+    endpoint: AdmissionEndpoint,
+    exc: job_slots.ClaimLostError | AdmissionIdentityError | SeatCapError,
 ) -> EndpointOutcome:
     """Map one admission failure to the outcome every endpoint reports."""
     if isinstance(exc, job_slots.ClaimLostError):
@@ -290,7 +308,7 @@ def _admission_rejection(
     return EndpointOutcome(exit_code=EXIT_ERROR, report_text=text)
 
 
-def _admission_root(endpoint: EndpointState) -> tuple[Path | None, Path] | None:
+def _admission_root(endpoint: AdmissionEndpoint) -> tuple[Path | None, Path] | None:
     """The Main Booley Directory and slot store root, or ``None`` when nothing is claimed.
 
     Nothing is claimed when the parent process already holds this run's slot
@@ -336,7 +354,7 @@ def _holder_deadline_seconds() -> float | None:
         return None
 
 
-def _narrate_line(endpoint: EndpointState, line: str) -> None:
+def _narrate_line(endpoint: AdmissionEndpoint, line: str) -> None:
     """Narrate one queued-claim *line* on stderr and the log.
 
     Direct Flow diagnostics run in-process without logging configured and
@@ -348,7 +366,7 @@ def _narrate_line(endpoint: EndpointState, line: str) -> None:
 
 
 def _memory_narrator(
-    endpoint: EndpointState, store: job_slots.SlotStore, pid: int
+    endpoint: AdmissionEndpoint, store: job_slots.SlotStore, pid: int
 ) -> Callable[[int | None], None]:
     """Narrate a queued memory claim: what holds it, its position and the largest holders."""
 
@@ -361,7 +379,7 @@ def _memory_narrator(
 
 
 def _acquire_memory_reservation(
-    endpoint: EndpointState, prepared: PreparedExecution | None, *, requeued: bool = False
+    endpoint: AdmissionEndpoint, prepared: PreparedExecution | None, *, requeued: bool = False
 ) -> _Claim:
     """Claim this memory-admitted Job's Memory Reservation, waiting in queue order if needed.
 
@@ -417,7 +435,7 @@ def _acquire_memory_reservation(
 
 
 def _job_label(
-    endpoint: EndpointState, requests: Sequence[JobRequest] | None
+    endpoint: AdmissionEndpoint, requests: Sequence[JobRequest] | None
 ) -> job_slots.JobLabel:
     """Name the Job in queue reports by the Targets it requests.
 
@@ -429,7 +447,9 @@ def _job_label(
     return job_slots.JobLabel(os.environ.get("BOOLEY_RUN_ID", ""), endpoint.name, targets)
 
 
-def _refuse_waiting_behind_own_claim(endpoint: EndpointState, store: job_slots.SlotStore) -> None:
+def _refuse_waiting_behind_own_claim(
+    endpoint: AdmissionEndpoint, store: job_slots.SlotStore
+) -> None:
     """Refuse a requeued claim while this process still holds an entry in any class.
 
     A deferred release (a Simulation Record whose shutdown overruns) can keep the killed

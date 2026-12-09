@@ -10,7 +10,8 @@ on:
       - ".dockerignore"
       - ".github/actions/free-runner-disk/**"
       - ".github/actions/prepare-picorv32-demo/**"
-      - ".github/ci/requirements-build.txt"
+      - ".github/actions/packaging-tools/**"
+      - ".github/ci/requirements-build.lock"
       - ".github/ci/constraints.txt"
       - ".github/contracts/picorv32-demo.toml"
       - ".github/contracts/session-runtime.toml"
@@ -95,6 +96,8 @@ jobs:
     steps:
       - name: Check out Booley
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -137,11 +140,13 @@ jobs:
 
       - name: Check out Booley
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 # zizmor: ignore[cache-poisoning] read-only validation job; no release artifact is built from its cache
         id: setup-python
         with:
           python-version: "3.13"
@@ -149,7 +154,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
-            .github/ci/requirements-build.txt
+            .github/ci/requirements-build.lock
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -159,7 +164,7 @@ jobs:
 
       - name: Prepare exact reviewed demo contract
         id: demo
-        uses: ./.github/actions/prepare-picorv32-demo
+        uses: ./.github/actions/prepare-picorv32-demo # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           contract: ${{ env.CONTRACT }}
 
@@ -174,12 +179,18 @@ jobs:
       # The candidate carries this commit's wheel, as the Tests workflow's
       # build-dist job builds it. The stamp file is removed again so it never
       # leaks into the /booley-source checkout the demo mounts.
+      - name: Install hash-verified packaging tools
+        id: packaging
+        uses: ./.github/actions/packaging-tools # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
       - name: Build candidate wheel
+        env:
+          PACKAGING_PYTHON: ${{ steps.packaging.outputs.python }}
+          PACKAGING_WHEELS: ${{ steps.packaging.outputs.wheels }}
         run: |
-          pip install -r .github/ci/requirements-build.txt
           PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import BuildProfile, write_build_stamp; write_build_stamp(Path.cwd(), profile=BuildProfile.RUNTIME_IMAGE)'
           trap 'rm -rf build src/*.egg-info; rm -f src/booley/_build_commit.py' EXIT
-          python -m build --wheel
+          PIP_NO_INDEX=1 PIP_FIND_LINKS="${PACKAGING_WHEELS}" "${PACKAGING_PYTHON}" -m build --wheel
 
       # ADR 0070: the published RISC-V tooling stage, or a local build.
       - name: Resolve RISC-V tooling source

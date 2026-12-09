@@ -218,8 +218,8 @@ def _resolve_explicit_booley_dir(root: Path) -> Path | None:
 def owning_checkout(selected: Path) -> Path | None:
     """Return the RTL checkout owning *selected*: its first strict ancestor with ``.git``.
 
-    A Paired Checkout or Versioned Booley Directory has a ``.git`` of its own;
-    skipping it reaches the outer RTL checkout.
+    A ``.booley`` left as its own repository has a ``.git``; looking only at
+    strict ancestors reaches the outer RTL checkout.
     """
     for parent in selected.absolute().parents:
         if (parent / ".git").exists():

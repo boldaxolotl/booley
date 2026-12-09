@@ -14,10 +14,8 @@ from booley.measurement import run_store
 from booley.measurement.base import BaseError
 from booley.measurement.report import markdown_report
 from booley.measurement.run_document import Verdict
-from booley.measurement.run_key import resolve_measurement_key
 from booley.measurement.run_store import FlowReport, MeasurementStore, StoredRun
 from booley.measurement.run_view import TreeMismatchError, run_view
-from tests.measurement.metrics_project_support import push_origin, versioned_case
 from tests.measurement.test_base_run import Entry, Table, build_run
 from tests.measurement.test_run_store import (
     IDENTITY,
@@ -99,53 +97,29 @@ def test_view_holds_the_stored_run_unchanged_and_round_trips(
     assert (commit["booley_commit"], commit["booley_tree"]) == (None, None)
 
 
-def stealth_view(
-    root: Path, stored_under: dict[str, int], *, on_main: bool = False
-) -> tuple[dict[str, Any], str, str]:
-    """The view of a Stealth head against an RTL Base whose runs sit under other rules.
+def test_runs_under_another_rules_tree_are_base_runs_whose_rules_differ(tmp_path: Path) -> None:
+    repo, base, head = feature_repo(tmp_path)
+    store = MeasurementStore(repo / ".booley")
+    at_base = key_of(repo, base)
+    # Older releases also keyed a run by the tree of a separate ``.booley`` repository.
+    for name, rules_tree, minute in (("under-a", "a" * 40, 1), ("under-b", "b" * 40, 2)):
+        older = replace(at_base, key=replace(at_base.key, booley_tree=rules_tree))
+        store.write(make_run(older, name, minute=minute, flow="synth"), [])
+    stored = store.write(make_run(key_of(repo, head), "head", minute=9, flow="synth"), [])
 
-    *stored_under* maps ``main`` or ``feature`` (the Booley Directory commit a base run
-    was measured under) to the minute it finished. Origin lags the local ``main``.
-    Returns the view, the Booley Directory ``main`` commit and the markdown report.
-    """
-    root.mkdir(parents=True, exist_ok=True)
-    checkout, booley = versioned_case(root, "standalone")
-    main = git(booley, "rev-parse", "main")
-    commits = {"main": main, "feature": git(booley, "rev-parse", "HEAD")}
-    push_origin(booley, f"{main}~1")
-    first = git(checkout, "rev-parse", "HEAD")
-    write(checkout / "rtl.v", "module b; endmodule\n")
-    head = commit_all(checkout, "rtl work")
-    if on_main:
-        git(booley, "checkout", "-q", "-f", "main")
-    store = MeasurementStore(booley)
-    for name, minute in stored_under.items():
-        keyed = resolve_measurement_key(checkout, first, booley_commit=commits[name])
-        store.write(make_run(keyed, f"under-{name}", minute=minute, flow="synth"), [])
-    stored = store.write(make_run(key_of(checkout, head), "head", minute=9, flow="synth"), [])
-    view = view_of(checkout, store, stored, head, base=first)["view"]
-    return view, main, markdown_report(view_of(checkout, store, stored, head, base=first))
+    full = view_of(repo, store, stored, head)
 
+    base_run = full["view"]["base_run"]
+    assert (base_run["base_run_id"], base_run["rules_differ"]) == ("under-b", True)
+    assert "base run `under-b` (its rules differ)" in markdown_report(full)
 
-def test_stealth_rules_base_follows_unpushed_main_and_picks_its_base_run(tmp_path: Path) -> None:
-    view, main, _ = stealth_view(tmp_path / "a", {"main": 1, "feature": 2})
-    assert view["rules_base"]["commit"] == main
-    assert view["rules_base"]["choice"] == "merge-base with local main"
-    assert view["protected_edits"]["booley_directory"] == ["booley.toml", "metrics.toml"]
-    assert view["amber"] == ["metrics.toml changed"]
-    assert view["base_run"]["base_run_id"] == "under-main"
-    assert view["base_run"]["rules_differ"] is False
+    store.write(make_run(at_base, "own-rules", minute=0, flow="synth"), [])
+    view = view_of(repo, store, stored, head)["view"]
 
-    view, _, report = stealth_view(tmp_path / "b", {"feature": 2})
-    assert view["base_run"]["base_run_id"] == "under-feature"
-    assert view["base_run"]["rules_differ"] is True
-    assert "base run `under-feature` (its rules differ)" in report
-
-    # The measured Booley Directory commit is local main: its own rules Base.
-    view, _, _ = stealth_view(tmp_path / "c", {"main": 1, "feature": 2}, on_main=True)
-    assert view["rules_base"]["commit"] is None
-    assert view["base_run"]["base_run_id"] == "under-main"
-    assert view["base_run"]["rules_differ"] is False
+    base_run = view["base_run"]
+    assert (base_run["base_run_id"], base_run["rules_differ"]) == ("own-rules", False)
+    assert view["rules_base"] is None
+    assert view["protected_edits"]["booley_directory"] == []
 
 
 def test_commit_with_another_tree_is_refused(tmp_path: Path) -> None:

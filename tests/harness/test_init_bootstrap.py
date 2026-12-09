@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import argparse
 import inspect
-import os
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -114,7 +113,6 @@ def test_host_setup_waits_for_lifecycle_lock(
     assert "host Docker lifecycle is busy" in caplog.text
 
 
-@pytest.mark.skipif(os.name != "posix", reason="POSIX mode validation")
 @pytest.mark.parametrize("check_only", [True, False])
 def test_init_reports_unsafe_private_store_before_project_work(
     tmp_path: Path,

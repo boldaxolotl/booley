@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol
 
 from booley.core.atomic_files import atomic_write_json
 from booley.core.directories import make_directories
@@ -25,10 +25,70 @@ from booley.runtime.endpoint_execution import (
 )
 
 if TYPE_CHECKING:
-    from booley.flows.endpoint_state import EndpointState
+    from booley.flows.terminal_progress import TerminalProgress
+
+
+class RunRootEndpoint(Protocol):
+    """Endpoint state needed to check whether a run root vanished."""
+
+    _run_roots: tuple[Path, Path | None] | None
+    _removed_run_root: Path | None
+
+
+class ReportRootEndpoint(RunRootEndpoint, Protocol):
+    """Endpoint state needed to check whether the report directory vanished."""
+
+    @property
+    def args(self) -> Any: ...
+
+
+class ElapsedClockEndpoint(Protocol):
+    """Endpoint state needed to track elapsed wall time."""
+
+    _start_time: float
+
+
+class ReportingEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, Protocol):
+    """Endpoint state and hooks consumed by artifact and console reporting."""
+
+    endpoint_kind: ClassVar[str]
+    report_schema: ClassVar[str | None]
+
+    @property
+    def _selected_target(self) -> str: ...
+
+    name: str
+    code_modifying: bool
+    announce_success_report: bool
+    terminal_progress: TerminalProgress | None
+    _pre_run_head: str | None
+    _raw_argv: list[str] | None
+    _reserved_invocation_dir: Path | None
+    _skip_report_detail_refresh: bool
+    _automatic_target_notice: str
+    _automatic_target_notice_published: bool
+    _console_publication_requested: bool
+    _stdout_witness: StdoutWitness | None
+    _eda_tool: str | None
+    _eda_tools: dict[str, str | None]
+
+    def refresh_report_detail(self, result: EndpointOutcome) -> None: ...
+    def _next_invocation_dir(self, report_dir: Path) -> Path: ...
+    def write_report(self, result: EndpointOutcome) -> Path | None: ...
+    def _warn_no_report_artifact(self) -> None: ...
+    def _stamp_git_diff_stats(self, result: EndpointOutcome) -> None: ...
+    def _publish_console_report(self, result: EndpointOutcome) -> None: ...
 
 
 logger = logging.getLogger(__name__)
+
+
+def runtime_report_root(endpoint_kind: str) -> Path | None:
+    """Report root under ``BOOLEY_RUNTIME_DIR``, or None when the variable is unset."""
+    runtime_env = os.environ.get("BOOLEY_RUNTIME_DIR", "")
+    if not runtime_env:
+        return None
+    return Path(runtime_env) / ("flow-reports" if endpoint_kind == "flow" else "mcp-tool-reports")
 
 
 def automatic_target_notice(flow: str, target: str) -> str:
@@ -187,21 +247,23 @@ def contains_whole_line_block(blob: str, text: str, *, leading_truncated: bool =
     return False
 
 
-def emit_progress(endpoint: EndpointState, line: str) -> None:
+def emit_progress(endpoint: ReportingEndpoint, line: str) -> None:
     """Show one progress line on the optional CLI sink."""
     observer = endpoint.terminal_progress
     if observer is not None:
         observer.stage_changed(line)
 
 
-def emit_completion(endpoint: EndpointState, line: str, *, repeats_at_end: bool = False) -> None:
+def emit_completion(
+    endpoint: ReportingEndpoint, line: str, *, repeats_at_end: bool = False
+) -> None:
     """Render one completed unit immediately inside the open endpoint box."""
     observer = endpoint.terminal_progress
     if observer is not None and not repeats_at_end:
         observer.stage_changed(line)
 
 
-def next_invocation_dir(endpoint: EndpointState, report_dir: Path) -> Path:
+def next_invocation_dir(endpoint: ReportingEndpoint, report_dir: Path) -> Path:
     """Atomically reserve the next numbered ``{endpoint_name}/{N}`` directory."""
     endpoint_dir = report_dir / endpoint.name
     make_directories(endpoint_dir)
@@ -223,7 +285,7 @@ def next_invocation_dir(endpoint: EndpointState, report_dir: Path) -> Path:
         return inv_dir
 
 
-def reserve_invocation_dir(endpoint: EndpointState) -> Path | None:
+def reserve_invocation_dir(endpoint: ReportingEndpoint) -> Path | None:
     """Reserve the numbered report directory before ``write_report()``.
 
     A endpoint may stage artifacts (per-run logs, intermediate outputs) before
@@ -239,7 +301,7 @@ def reserve_invocation_dir(endpoint: EndpointState) -> Path | None:
     return endpoint._reserved_invocation_dir
 
 
-def write_report(endpoint: EndpointState, result: EndpointOutcome) -> Path | None:
+def write_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> Path | None:
     """Write structured JSON report to report_dir/{endpoint_name}/{N}/report.json.
 
     Also writes a flat ``{endpoint_name}.json`` copy for backward compatibility
@@ -284,7 +346,7 @@ def _process_resources() -> dict[str, float] | None:
     }
 
 
-def start_elapsed_clock(endpoint: EndpointState) -> None:
+def start_elapsed_clock(endpoint: ElapsedClockEndpoint) -> None:
     """Start counting ``elapsed_s`` at the beginning of this invocation's preparation.
 
     A report written at any later stage (Target selection, admission, a requeued
@@ -293,7 +355,7 @@ def start_elapsed_clock(endpoint: EndpointState) -> None:
     endpoint._start_time = monotonic()
 
 
-def _report_document(endpoint: EndpointState, result: EndpointOutcome) -> dict[str, Any]:
+def _report_document(endpoint: ReportingEndpoint, result: EndpointOutcome) -> dict[str, Any]:
     elapsed_s = round(monotonic() - endpoint._start_time, 2)
     passed = result.exit_code == EXIT_SUCCESS
     identity_key = "flow" if endpoint.endpoint_kind == "flow" else "mcp_tool"
@@ -348,7 +410,7 @@ def _report_usage(result: EndpointOutcome) -> dict[str, object]:
     }
 
 
-def warn_no_report_artifact(endpoint: EndpointState) -> None:
+def warn_no_report_artifact(endpoint: ReportingEndpoint) -> None:
     """Say, once per run, that this run persisted no verdict artifact.
 
     Without ``--report-dir`` (outside a ticket, where the runtime fills it
@@ -376,7 +438,7 @@ def warn_no_report_artifact(endpoint: EndpointState) -> None:
     )
 
 
-def get_head_sha(endpoint: EndpointState) -> str | None:
+def get_head_sha(endpoint: ReportingEndpoint) -> str | None:
     """Return current HEAD SHA, or None on failure."""
     try:
         result = subprocess.run(
@@ -394,7 +456,7 @@ def get_head_sha(endpoint: EndpointState) -> str | None:
     return None
 
 
-def finalize_result(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def finalize_result(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     """Hook for subclasses to enrich an EndpointOutcome before reporting.
 
     Called after _run() completes. Base implementation stamps git diff
@@ -405,7 +467,7 @@ def finalize_result(endpoint: EndpointState, result: EndpointOutcome) -> None:
         endpoint._stamp_git_diff_stats(result)
 
 
-def stamp_git_diff_stats(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def stamp_git_diff_stats(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     """Compute lines_added/lines_removed from git diff --numstat."""
     ref = endpoint._pre_run_head
     if not ref:
@@ -433,12 +495,12 @@ def stamp_git_diff_stats(endpoint: EndpointState, result: EndpointOutcome) -> No
         pass
 
 
-def _publish_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def _publish_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     if endpoint.write_report(result) is None:
         endpoint._warn_no_report_artifact()
 
 
-def publish_console_report(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def publish_console_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     """Publish one CLI verdict without coupling it to durable persistence."""
     if not endpoint._console_publication_requested:
         return
@@ -449,7 +511,7 @@ def publish_console_report(endpoint: EndpointState, result: EndpointOutcome) -> 
         endpoint._automatic_target_notice_published = True
 
 
-def _publish_console_verdict(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def _publish_console_verdict(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     """Publish the original verdict body before any invocation notice."""
     if not result.report_text:
         return
@@ -479,7 +541,7 @@ def _publish_console_verdict(endpoint: EndpointState, result: EndpointOutcome) -
         print(result.report_text, flush=True)
 
 
-def removed_root(endpoint: EndpointState) -> str | None:
+def removed_root(endpoint: RunRootEndpoint) -> str | None:
     """Name the checkout or Booley Directory that vanished since the run started.
 
     The first one found stays named: a directory recreated at its path is not the run's.
@@ -496,7 +558,7 @@ def removed_root(endpoint: EndpointState) -> str | None:
     return f"{kind} {root}"
 
 
-def report_root_removed(endpoint: EndpointState) -> bool:
+def report_root_removed(endpoint: ReportRootEndpoint) -> bool:
     """Whether the report directory lies under a checkout or Booley Directory that vanished."""
     report_dir = endpoint.args.report_dir
     if report_dir is None or endpoint._run_roots is None:
@@ -510,7 +572,9 @@ def report_root_removed(endpoint: EndpointState) -> bool:
     )
 
 
-def finish_main(endpoint: EndpointState, result: EndpointOutcome, *, persist_report: bool) -> int:
+def finish_main(
+    endpoint: ReportingEndpoint, result: EndpointOutcome, *, persist_report: bool
+) -> int:
     """Post-run bookkeeping shared by every exit path."""
     try:
         if persist_report:
@@ -531,7 +595,7 @@ def finish_main(endpoint: EndpointState, result: EndpointOutcome, *, persist_rep
     return result.exit_code
 
 
-def _publish_report_with_recovery(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def _publish_report_with_recovery(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     try:
         _publish_report(endpoint, result)
     except Exception as exc:
@@ -540,7 +604,7 @@ def _publish_report_with_recovery(endpoint: EndpointState, result: EndpointOutco
         _recover_report_publication(endpoint, result)
 
 
-def _recover_report_publication(endpoint: EndpointState, result: EndpointOutcome) -> None:
+def _recover_report_publication(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
     previous = endpoint._skip_report_detail_refresh
     endpoint._skip_report_detail_refresh = True
     try:

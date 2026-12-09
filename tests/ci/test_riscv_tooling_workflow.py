@@ -24,9 +24,6 @@ from tests.time_budget import hang_guard_s
 _ROOT = Path(__file__).parents[2]
 _CONTEXT = "docker-image://ghcr.io/boldaxolotl/booley-sandbox-base@sha256:" + "d" * 64
 
-pytestmark = pytest.mark.skipif(
-    sys.platform == "win32", reason="workflow steps run under bash on the Linux runner"
-)
 
 _STANDARD_ID = f"sha256:{'1' * 64}"
 _RISCV_ID = f"sha256:{'2' * 64}"

@@ -746,6 +746,7 @@ class LaneStepMachine(JobSlotStepMachine):
     def teardown(self) -> None:
         if not self._torn_down:
             self._torn_down = True
+            self._end_checks()  # a failed check skipped it; teardown reads afresh
             super().teardown()
 
     # ----------------------------------------------------------- recovery
@@ -1097,7 +1098,9 @@ class LaneStepMachine(JobSlotStepMachine):
     def _read_once(self, key: str, read: Callable[[], Any]) -> Any:
         if self._step_reads is None:
             return read()
-        return self._step_reads.setdefault(key, read())
+        if key not in self._step_reads:
+            self._step_reads[key] = read()
+        return self._step_reads[key]
 
     def read_entries(self) -> dict[str, dict[str, Any] | None]:
         return self._read_once("entries", super().read_entries)

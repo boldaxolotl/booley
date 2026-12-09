@@ -5,7 +5,7 @@ import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.audit.doctor_waivers import DoctorWaiverError, load_doctor_waivers, warning
-from booley.harness import doctor
+from booley.harness import doctor, doctor_shared
 from booley.presentation import colors
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import forward_to_git, git_init, write_project
@@ -106,7 +106,7 @@ def test_invalid_file_fails_loud(tmp_path, body, fragment):
 def test_reporter_dedupes_by_check_subject_and_key(capsys):
     # Private: no fixture Doctor run emits two same-key warnings without replacing Booley's own
     # image checks, and the reporter is the unit that owns the deduplication.
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     first = DiagnosticFinding(
         Severity.WARN, "first wording", "repair", "project.example", "target", "same"
     )

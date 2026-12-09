@@ -62,7 +62,7 @@ _EXTERNAL_AND_FENCED = (
             "[Setup](SETUP.md#first) [roadmap](../internals/ROADMAP.md) "
             "[doctor](https://booley.dev/docs/doctor/#checks) "
             "[Windows support](FEATURES.md#windows-support) "
-            '[`[models]`](STEALTH.md "Stealth") done',
+            '[`[models]`](SPECIALISTS.md "Specialists") done',
             f"Setup {MARKER} roadmap {MARKER} doctor {MARKER} "
             f"Windows support {MARKER} `[models]` {MARKER} done",
             id="unshipped-docs-become-marked-plain-text",

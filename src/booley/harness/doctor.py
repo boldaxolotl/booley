@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tomllib
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult, urlsplit
@@ -34,15 +34,8 @@ from booley.audit import (
     resource_policy,
     target_matrix,
 )
-from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
-from booley.audit.doctor_waivers import (
-    WAIVER_FILENAME,
-    DoctorWaiverError,
-    DoctorWaivers,
-    DoctorWarning,
-    load_doctor_waivers,
-    warning,
-)
+from booley.audit.diagnostic_results import DiagnosticReport, Findings, Severity
+from booley.audit.doctor_waivers import warning
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
 from booley.config.feature_flags import feature_enabled, readable_features
@@ -70,6 +63,7 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import SourceCheckoutProjectError
+from booley.core.doctor_selftest import BAD_KIND, INTERNAL_KIND_ENV
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -82,6 +76,7 @@ from booley.flows import runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
 from booley.flows.invocation import default_timeout_ms
+from booley.flows.sim import selftest_overlay
 from booley.flows.sim.backends import cocotb_target_checks
 from booley.flows.sim.config import (
     LITERAL_RUN_CWD_REMEDY,
@@ -95,9 +90,10 @@ from booley.flows.sim.config import (
 )
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.harness import (
     doctor_deep,
+    doctor_shared,
     egress_probes,
     host_doctor,
     sandbox_git_identity,
@@ -106,20 +102,17 @@ from booley.harness import (
 )
 from booley.harness import doctor_sim_dump as sim_dump
 from booley.harness import terminal_status as ts
+from booley.harness.doctor_shared import AgentCallRecord, DoctorProfile, DoctorRunResult, Reporter
 from booley.harness.setup import readiness
 from booley.harness.setup.common import info
-from booley.harness.setup.docker_image import DOCKER_IMAGE
 from booley.harness.setup.readiness import ProjectAudit
 from booley.mcp import server_inspection
-from booley.presentation.colors import bold, bold_green, bold_red, dim, yellow
-from booley.presentation.terminal_table import render_table, width_budget
 from booley.runtime import (
     auth_token,
     core_repository_hygiene,
     core_resolution,
     doctor_stamp,
     health,
-    project_repositories,
     runtime_context,
     session,
 )
@@ -150,8 +143,6 @@ from booley.targets.selection import TargetSectionConflictError
 if TYPE_CHECKING:
     from booley.config.agent import AgentSettings, DeclaredAgent
     from booley.config.agent_app import AgentAppChoice
-    from booley.harness import developer_probe
-    from booley.runtime.worktrees import PairedCheckoutLeftovers
     from booley.targets.domain import TargetInput
 
 _DRY_RUN_TIMEOUT_S = 60
@@ -187,7 +178,6 @@ _PROJECT_CONTEXT_ENV = frozenset(
         "BOOLEY_CONTROL_PROJECT_ROOT",
         "BOOLEY_EXECUTION_ID",
         "BOOLEY_LOGS_DIR",
-        "BOOLEY_PAIRED_PROJECT_REPOSITORY",
         "BOOLEY_RUNTIME_DIR",
         "BOOLEY_SLUG",
         "BOOLEY_TICKET_FILE",
@@ -263,7 +253,7 @@ def _sandbox_venue(checkout: Path) -> _SandboxVenue:
     if work_dir is None or booley_dir is None:
         reason = (
             f"linked worktree {checkout} is outside the issued Sandbox mounts; "
-            f"run `booley doctor` from the Project Root {main}"
+            f"run {runtime_context.sandbox_doctor()} on the main checkout {main}"
         )
         return _SandboxVenue(main, None, None, reason)
     return _SandboxVenue(main, work_dir, booley_dir, None)
@@ -355,54 +345,6 @@ def _warning_sink(
     return emit
 
 
-@dataclass(frozen=True)
-class _DoctorProfile:
-    """Policy for one Doctor invocation."""
-
-    agent_checks: bool = True
-    deep: bool = False
-
-    @classmethod
-    def from_args(cls, args: argparse.Namespace) -> _DoctorProfile:
-        """Resolve CLI policy once at Doctor's boundary."""
-        return cls(
-            agent_checks=not getattr(args, "skip_agent_checks", False),
-            deep=bool(getattr(args, "deep", False)),
-        )
-
-    @property
-    def records_health_evidence(self) -> bool:
-        """Whether this complete profile may bless normal runtime health."""
-        return self.agent_checks
-
-
-@dataclass(frozen=True)
-class DoctorRunResult:
-    """Machine-readable outcome of one Doctor invocation."""
-
-    counts: dict[str, int]
-    findings: tuple[DiagnosticFinding, ...]
-    exit_code: int
-    health_evidence: bool = True
-    deep_status: doctor_deep.DeepStatus | None = None
-
-    @property
-    def diagnostics(self) -> DiagnosticReport:
-        """Shared typed findings after waiver and deduplication policy."""
-        return DiagnosticReport(self.findings)
-
-    @property
-    def clean(self) -> bool:
-        """True only when no active FAIL or WARN finding remains."""
-        return self.diagnostics.health.clean
-
-
-def _section(title: str) -> None:
-    """Start a Doctor section: a blank line, then its header."""
-    print()
-    print(ts.section_header(title))
-
-
 def _announce_long_check(label: str, expectation: str) -> None:
     """Print a start line before a long deep check and flush.
 
@@ -411,371 +353,6 @@ def _announce_long_check(label: str, expectation: str) -> None:
     hide the line until the check had already finished.
     """
     print(ts.status_line(ts.LineStatus.RUNNING, f"{label} ({expectation})"), flush=True)
-
-
-@dataclass(frozen=True)
-class _AgentCallRecord:
-    """One Booley-owned agent call made by Doctor; ``usage`` None means unknown."""
-
-    label: str
-    usage: developer_probe.ProbeUsage | None
-    # What made the call fail (the provider's own error when known); None = it succeeded.
-    error: BaseException | None = None
-
-
-def _agent_usage_summary(calls: list[_AgentCallRecord]) -> str:
-    """One-line token/cost summary of Doctor's agent-backed checks."""
-    if not calls:
-        return "Agent-backed checks: no agent call ran (0 tokens, $0.00)."
-    known = [call.usage for call in calls if call.usage is not None]
-    unknown = len(calls) - len(known)
-    input_tokens = sum(usage.input_tokens for usage in known)
-    cached_tokens = sum(usage.cached_tokens for usage in known)
-    output_tokens = sum(usage.output_tokens for usage in known)
-    cost_usd = sum(usage.cost_usd for usage in known)
-    noun = "agent call" if len(calls) == 1 else "agent calls"
-    cost = (
-        f"cost ${cost_usd:.4f}"
-        if cost_usd > 0 or not (input_tokens or output_tokens)
-        else "cost not reported by the agent backend"
-    )
-    text = (
-        f"Agent-backed checks: {len(calls)} {noun}, {input_tokens:,} input tokens "
-        f"({cached_tokens:,} cached), {output_tokens:,} output tokens, {cost}"
-    )
-    if unknown:
-        text += f"; usage unknown for {unknown} failed call{'s' if unknown != 1 else ''}"
-    return text + "."
-
-
-@dataclass
-class _Reporter:
-    """Severity tiers, strongest to weakest.
-
-    FAIL is the only tier that reddens the summary and sets a non-zero exit
-    code. WARN means "working now, but here is a real failure mode you can
-    act on". NOTE is the tier below that: a true observation about a healthy
-    setup with nothing to fix (design scale, for instance). The split exists
-    because a WARN nobody can act on trains people to ignore the WARNs that
-    name a genuine trap -- keep this tier for facts, not for muting a check
-    that still has a remedy.
-    """
-
-    counts: dict[str, int]
-    waivers: DoctorWaivers
-    profile: _DoctorProfile
-    verbose: bool = False
-    concise: bool = False
-    _reported_warning_keys: set[tuple[str, str | None, str]] | None = None
-    findings: list[DiagnosticFinding] | None = None
-    agent_calls: list[_AgentCallRecord] | None = None
-    display_overrides: dict[str, str] = field(default_factory=dict)
-
-    @classmethod
-    def create(
-        cls,
-        waivers: DoctorWaivers | None = None,
-        *,
-        profile: _DoctorProfile | None = None,
-        verbose: bool = False,
-        concise: bool = False,
-    ) -> _Reporter:
-        waiver_set = waivers or DoctorWaivers.empty(Path(WAIVER_FILENAME))
-        return cls(
-            counts={"pass": 0, "fail": 0, "warn": 0, "waived": 0, "note": 0, "skip": 0},
-            waivers=waiver_set,
-            profile=profile or _DoctorProfile(),
-            verbose=verbose,
-            concise=concise,
-            _reported_warning_keys=set(),
-            findings=[],
-            agent_calls=[],
-        )
-
-    def record_agent_call(self, record: _AgentCallRecord) -> None:
-        """Remember an agent call so the deep summary can report its spend."""
-        assert self.agent_calls is not None
-        self.agent_calls.append(record)
-
-    def diagnostics(self, report: DiagnosticReport) -> None:
-        """Render an owner's observations without reimplementing its decisions."""
-        for index, finding in enumerate(report.findings, 1):
-            if finding.severity is Severity.PASS:
-                if finding.check_id is not None:
-                    self.pass_(warning(finding.check_id, finding.message))
-                else:
-                    self.pass_(finding.message)
-            elif finding.severity is Severity.NOTE:
-                self.note_(finding.message, finding.fix)
-            elif finding.severity is Severity.SKIP:
-                self.skip_(finding.message)
-            elif finding.severity is Severity.FAIL:
-                self.fail_(finding.message, finding.fix)
-            elif finding.severity is Severity.WAIVED:
-                self.waived_(finding)
-            else:
-                assert finding.check_id is not None
-                self.warn_(
-                    warning(
-                        finding.check_id,
-                        finding.message,
-                        subject=finding.subject,
-                        dedupe=finding.dedupe,
-                    ),
-                    finding.fix,
-                )
-            for detail in report.details:
-                if detail.after_finding == index and (self.verbose or not detail.verbose_only):
-                    info(detail.message)
-
-    def pass_(self, msg: str) -> None:
-        assert self.findings is not None
-        self.findings.append(
-            DiagnosticFinding(
-                Severity.PASS,
-                str(msg),
-                check_id=msg.check_id if isinstance(msg, DoctorWarning) else None,
-            )
-        )
-        if not self.concise:
-            print(
-                ts.status_line(ts.LineStatus.PASS, self.display_overrides.get(str(msg), str(msg)))
-            )
-        self.counts["pass"] += 1
-
-    def note_(self, msg: str, fix: str = "") -> None:
-        assert self.findings is not None
-        self.findings.append(DiagnosticFinding(Severity.NOTE, str(msg), fix))
-        print(ts.status_line(ts.LineStatus.NOTE, str(msg)))
-        if fix:
-            print(ts.hint_line(fix))
-        self.counts["note"] += 1
-
-    def warn_(self, msg: str, fix: str = "") -> None:
-        if not isinstance(msg, DoctorWarning):
-            raise TypeError("Doctor warnings must carry a stable check ID via warning()")
-        key = (msg.check_id, msg.subject, msg.dedupe or str(msg))
-        assert self._reported_warning_keys is not None
-        if key in self._reported_warning_keys:
-            return
-        self._reported_warning_keys.add(key)
-        suffix = _warning_identity(msg)
-        waiver = self.waivers.match(msg)
-        if waiver is not None:
-            self.waived_(
-                DiagnosticFinding(
-                    Severity.WAIVED, str(msg), waiver.reason, msg.check_id, msg.subject
-                )
-            )
-            return
-        assert self.findings is not None
-        self.findings.append(
-            DiagnosticFinding(Severity.WARN, str(msg), fix, msg.check_id, msg.subject)
-        )
-        print(
-            ts.status_line(
-                ts.LineStatus.WARN, self.display_overrides.get(str(msg), str(msg)), check_id=suffix
-            )
-        )
-        if fix:
-            print(ts.hint_line(fix))
-        self.counts["warn"] += 1
-
-    def waived_(self, finding: DiagnosticFinding) -> None:
-        """Render an already-waived observation without making it active again."""
-        assert self.findings is not None
-        self.findings.append(finding)
-        print(
-            ts.status_line(
-                ts.LineStatus.WAIVED,
-                self.display_overrides.get(finding.message, finding.message),
-                check_id=_warning_identity(finding),
-            )
-        )
-        print(ts.hint_line(f"reason: {finding.fix}"))
-        self.counts["waived"] += 1
-
-    def skip_(self, msg: str) -> None:
-        assert self.findings is not None
-        self.findings.append(DiagnosticFinding(Severity.SKIP, str(msg)))
-        print(ts.status_line(ts.LineStatus.SKIP, str(msg)))
-        self.counts["skip"] += 1
-
-    def agent_check_enabled(self, description: str) -> bool:
-        """Report a profile-disabled agent check and return whether to run it."""
-        if self.profile.agent_checks:
-            return True
-        self.skip_(f"{description} skipped by --skip-agent-checks")
-        return False
-
-    def fail_(
-        self, msg: str, fix: str = "", *, check_id: str | None = None, subject: str | None = None
-    ) -> None:
-        assert self.findings is not None
-        self.findings.append(DiagnosticFinding(Severity.FAIL, str(msg), fix, check_id, subject))
-        identity = _warning_identity(self.findings[-1]) if check_id else ""
-        shown = self.display_overrides.get(str(msg), str(msg))
-        print(ts.status_line(ts.LineStatus.FAIL, shown, check_id=identity))
-        if fix:
-            print(ts.hint_line(fix))
-        self.counts["fail"] += 1
-
-    def finish(self) -> int:
-        unused = self.waivers.unused() if self.verbose else ()
-        if self.waivers.expired or unused:
-            # Own header, so these notes do not land under the last check section.
-            _section("Waivers")
-        for item in self.waivers.expired:
-            subject = f" subject={item.subject!r}" if item.subject is not None else ""
-            self.note_(
-                f"expired Doctor waiver ignored: {item.check}{subject} (expired {item.expires})"
-            )
-        for item in unused:
-            subject = f" subject={item.subject!r}" if item.subject is not None else ""
-            self.note_(f"Doctor waiver did not match an active warning: {item.check}{subject}")
-        self._print_summary()
-        if self.profile.deep:
-            assert self.agent_calls is not None
-            print(f"  {_agent_usage_summary(self.agent_calls)}")
-        self._print_verdict()
-        assert self.findings is not None
-        return DiagnosticReport(tuple(self.findings)).health.exit_code
-
-    def _print_summary(self) -> None:
-        """Print the closing problem table (FAIL then WARN) and the counts table."""
-        assert self.findings is not None
-        _section("Summary")
-        # FAIL rows first; the sort is stable, so each tier keeps report order.
-        active = sorted(
-            DiagnosticReport(tuple(self.findings)).active_findings,
-            key=lambda finding: finding.severity is not Severity.FAIL,
-        )
-        budget = width_budget()
-        if active:
-            rows = [
-                [
-                    f"{ts.glyph(_LINE_STATUS[finding.severity])} {finding.severity}",
-                    " ".join(self.display_overrides.get(finding.message, finding.message).split()),
-                    dim(_warning_identity(finding)) if finding.check_id else "",
-                ]
-                for finding in active
-            ]
-            table = render_table(
-                ("Status", "Check", "ID"), rows, max_widths={1: 72, 2: 48}, width=budget
-            )
-            print("\n".join(table))
-        else:
-            print(ts.status_line(ts.LineStatus.PASS, bold_green("no failures or warnings")))
-        print()
-        count_rows = [
-            [f"{ts.glyph(_LINE_STATUS[kind])} {label}", str(self.counts[kind])]
-            for kind, label in _COUNT_LABELS
-        ]
-        print("\n".join(render_table(("Status", "Count"), count_rows, width=budget)))
-
-    def _print_verdict(self) -> None:
-        """End the run with one bold line naming the outcome.
-
-        It is the last line on screen, so the result does not blend into the
-        check rows above it.
-        """
-        fails, warns = self.counts["fail"], self.counts["warn"]
-        print()
-        if fails:
-            noun = "failure" if fails == 1 else "failures"
-            print(bold_red(f"  ✗ {fails} {noun}. Fix every failure before using Booley."))
-        elif warns:
-            noun = "warning" if warns == 1 else "warnings"
-            print(
-                bold(
-                    yellow(
-                        f"  ! {warns} {noun}. Resolve or explicitly waive every warning"
-                        " before calling setup clean."
-                    )
-                )
-            )
-        else:
-            print(bold_green("  ✓ All clear. Booley is ready to use."))
-
-    def result(self, exit_code: int) -> DoctorRunResult:
-        """Freeze the accumulated findings after :meth:`finish`."""
-        assert self.findings is not None
-        return DoctorRunResult(
-            dict(self.counts),
-            tuple(self.findings),
-            exit_code,
-            health_evidence=self.profile.records_health_evidence,
-        )
-
-
-#: Severity -> the glyph status that marks it.
-_LINE_STATUS = {
-    Severity.PASS: ts.LineStatus.PASS,
-    Severity.WARN: ts.LineStatus.WARN,
-    Severity.FAIL: ts.LineStatus.FAIL,
-    Severity.SKIP: ts.LineStatus.SKIP,
-    Severity.NOTE: ts.LineStatus.NOTE,
-    Severity.WAIVED: ts.LineStatus.WAIVED,
-}
-
-#: Counts-table rows in display order: (counter key, label).
-_COUNT_LABELS = (
-    (Severity.PASS, "passed"),
-    (Severity.WARN, "warnings"),
-    (Severity.WAIVED, "waived"),
-    (Severity.NOTE, "notes"),
-    (Severity.SKIP, "skipped"),
-    (Severity.FAIL, "failed"),
-)
-
-
-def _warning_identity(finding: DoctorWarning | DiagnosticFinding) -> str:
-    subject = f":{finding.subject}" if finding.subject is not None else ""
-    return f"{finding.check_id}{subject}"
-
-
-def _load_waivers(project_root: Path) -> tuple[DoctorWaivers, str | None]:
-    """Resolve and load project waivers without hiding config failures."""
-
-    try:
-        booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
-    except FileNotFoundError:
-        booley_dir = project_root / BOOLEY_DIR_NAME
-    try:
-        return load_doctor_waivers(booley_dir), None
-    except DoctorWaiverError as exc:
-        return DoctorWaivers.empty(booley_dir / WAIVER_FILENAME), str(exc)
-
-
-def _create_reporter(
-    project_root: Path, *, profile: _DoctorProfile, verbose: bool, concise: bool
-) -> _Reporter:
-    waivers, waiver_error = _load_waivers(project_root)
-    reporter = _Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
-    if waiver_error:
-        reporter.fail_(
-            f"Doctor waiver file invalid: {waiver_error}", f"fix or remove {waivers.path}"
-        )
-    return reporter
-
-
-def _booley_dir_link_failure(
-    project_root: Path, profile: _DoctorProfile, *, verbose: bool, concise: bool
-) -> DoctorRunResult | None:
-    """Report a symlinked Booley Directory entry as the only finding.
-
-    Every later check would follow the link, so Doctor stops after this FAIL.
-    """
-    from booley.core.booley_layout import SymlinkedBooleyDirError
-
-    entry = project_root / BOOLEY_DIR_NAME
-    if not entry.is_symlink():
-        return None
-    exc = SymlinkedBooleyDirError(entry)
-    waivers = DoctorWaivers.empty(entry / WAIVER_FILENAME)
-    reporter = _Reporter.create(waivers, profile=profile, verbose=verbose, concise=concise)
-    reporter.fail_(exc.detail, exc.remedy, check_id="project.booley-dir-link")
-    return reporter.result(reporter.finish())
 
 
 def record_manual_result(
@@ -807,22 +384,9 @@ def record_manual_result(
 
 def run_doctor(args: argparse.Namespace, project_root: Path) -> int:
     """Run setup health checks."""
-    from booley.core.booley_dir import require_supported_layout
-    from booley.core.booley_layout import (
-        BOOLEY_DIR_NAME,
-        BooleyLayoutError,
-        SymlinkedBooleyDirError,
-    )
-
-    try:
-        require_supported_layout(project_root)
-    except SymlinkedBooleyDirError as exc:
-        if not (project_root / BOOLEY_DIR_NAME).is_symlink():
-            print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
-            return 2
-    except BooleyLayoutError as exc:
-        print(ts.status_line(ts.LineStatus.FAIL, str(exc)))
-        return 2
+    refused = doctor_shared.layout_refusal(project_root)
+    if refused is not None:
+        return refused
     started_at = health.run_start_stamp()
     # Common Booley State describes the main checkout: a worktree's findings
     # would pass for the Project's (#5959).
@@ -847,20 +411,22 @@ def run_doctor_result(
     Doctor repairs nothing: manual and automatic runs report the same findings
     and leave the Project's files as they are.
     """
-    _section("Booley Doctor")
+    doctor_shared.section("Booley Doctor")
     info(f"version: {booley.__version__}")
 
     verbose = getattr(args, "verbose", False)
     concise = getattr(args, "concise", False)
     deep = getattr(args, "deep", False)
-    profile = _DoctorProfile.from_args(args)
-    link_failure = _booley_dir_link_failure(
+    profile = DoctorProfile.from_args(args)
+    link_failure = doctor_shared.booley_dir_link_failure(
         project_root, profile, verbose=verbose, concise=concise
     )
     if link_failure is not None:
         return link_failure
-    reporter = _create_reporter(project_root, profile=profile, verbose=verbose, concise=concise)
-    _note_linked_worktree(project_root, reporter)
+    reporter = doctor_shared.create_reporter(
+        project_root, profile=profile, verbose=verbose, concise=concise
+    )
+    doctor_shared.note_linked_worktree(project_root, reporter)
     report_progress = progress or (lambda _message: None)
     report_progress("host/project checks")
     docker_exe, project = _run_project_phase(project_root, reporter)
@@ -884,32 +450,6 @@ def run_doctor_result(
     return _report_deep_currency(
         project_root, sandbox_root, project, result, summary, record_clean
     )
-
-
-def _note_linked_worktree(project_root: Path, reporter: _Reporter) -> None:
-    """Say where the Sandbox checks look and where a `booley init` remedy runs."""
-    main = runtime_context.linked_worktree_owner(project_root)
-    if main is not None:
-        reporter.note_(
-            f"this is a linked worktree of {main}: the Sandbox checks inspect that "
-            "checkout's Sandbox, and a remedy that names booley init runs there"
-        )
-
-
-def _sandbox_project(project: ProjectAudit | None, reporter: _Reporter) -> ProjectAudit | None:
-    """The Project whose Sandbox this run inspects: the main checkout's (ADR 0082)."""
-    if project is None:
-        return None
-    main = runtime_context.linked_worktree_owner(project.project_root)
-    if main is None:
-        return project
-    sandbox = readiness.load_project(main).project
-    if sandbox is None:
-        reporter.fail_(
-            f"Sandbox checks skipped - the main checkout {main} has no valid project config",
-            f"run `booley doctor` in {main}",
-        )
-    return sandbox
 
 
 def _report_deep_currency(
@@ -964,10 +504,10 @@ def _report_deep_currency(
 
 
 def _run_project_phase(
-    project_root: Path, reporter: _Reporter
+    project_root: Path, reporter: Reporter
 ) -> tuple[str | None, ProjectAudit | None]:
     """Run host, config, and Git checks."""
-    _section("Host checks")
+    doctor_shared.section("Host checks")
     host = host_doctor.inspect_host_prerequisites(project_root)
     reporter.diagnostics(host.report)
     docker_exe = host.docker_exe
@@ -984,9 +524,6 @@ def _run_project_phase(
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
         reporter.diagnostics(readiness.check_guidance(project))
-        _check_project_data_destination_branch(project.project_root, reporter)
-    _check_worktree_booley_pairing(project_root, reporter)
-    _check_paired_checkout_leftovers(project_root, reporter)
     _check_common_state_in_worktrees(project_root, reporter)
     _check_worktree_prune_guard(project_root, reporter.pass_, reporter.skip_, reporter.fail_)
     reporter.diagnostics(
@@ -1002,151 +539,11 @@ def _run_project_phase(
     return docker_exe, project
 
 
-def _check_project_data_destination_branch(project_root: Path, reporter: _Reporter) -> None:
-    """Report whether implicit paired routing has a local Booley Directory destination."""
-    project_repo = project_repositories.resolve_inner_project_repo(project_root)
-    if project_repo is None:
-        try:
-            candidate = BooleyPaths.for_checkout(project_root).checkout_dir.resolve()
-        except (FileNotFoundError, OSError):
-            candidate = None
-        if candidate is not None and (candidate / ".git").is_dir():
-            probe = project_repositories.run_git(candidate, "rev-parse", "--show-toplevel")
-            _warn_project_data_branch_unreadable(
-                candidate, "standalone repository discovery", probe, reporter
-            )
-            return
-        reporter.skip_("Booley Directory branch alignment skipped - no standalone repository")
-        return
-    outer_branch = _outer_branch_for_project_data(project_root, project_repo, reporter)
-    if outer_branch is None:
-        return
-    expected_ref = f"refs/heads/{outer_branch}"
-    project_head = project_repositories.run_git(project_repo, "symbolic-ref", "--quiet", "HEAD")
-    if project_head.returncode == 0 and project_head.stdout.strip() == expected_ref:
-        reporter.pass_(
-            f"Booley Directory destination branch matches outer branch {outer_branch!r}"
-        )
-        return
-    expected = project_repositories.run_git(
-        project_repo, "rev-parse", "--verify", "--quiet", f"{expected_ref}^{{commit}}"
-    )
-    if expected.returncode == 0:
-        reporter.pass_(f"Booley Directory destination branch {outer_branch!r} exists")
-        return
-    if expected.returncode != 1 or (expected.stderr or expected.stdout).strip():
-        _warn_project_data_branch_unreadable(
-            project_repo, f"local branch probe for {expected_ref}", expected, reporter
-        )
-    elif project_head.returncode != 0 and (project_head.stderr or project_head.stdout).strip():
-        _warn_project_data_branch_unreadable(project_repo, "symbolic HEAD", project_head, reporter)
-    else:
-        _warn_missing_project_data_branch(project_repo, outer_branch, project_head, reporter)
-
-
-def _check_worktree_booley_pairing(project_root: Path, reporter: _Reporter) -> None:
-    """Warn when a linked worktree holds a plain copy of a Versioned Booley Directory.
-
-    ``booley worktree prepare`` gives such a worktree a Paired Checkout. A copy
-    made by hand looks healthy, but it records no paired revision, and measurements of
-    its commits read the copy's live files instead of versioned ones.
-    """
-    from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.worktrees import primary_checkout
-
-    local = Path(os.path.normpath(project_root.absolute())) / BOOLEY_DIR_NAME
-    is_copy = local.is_dir() and not (local / ".git").exists()
-    if not (project_root / ".git").is_file() or not is_copy:
-        return
-    try:
-        primary = primary_checkout(project_root)
-    except (BooleyLayoutError, OSError, subprocess.TimeoutExpired):
-        return  # Git layout problems are reported by the Git state checks.
-    versioned = primary / BOOLEY_DIR_NAME
-    if primary == project_root.resolve() or not project_repositories.is_standalone_git_repository(
-        versioned
-    ):
-        return  # A Snapshot of a non-versioned Booley Directory is the expected layout.
-    _warning_sink(reporter.warn_, "project-data.worktree-unpaired", subject="project-data")(
-        f"{local} is a plain copy, not a Paired Checkout of the Versioned Booley Directory "
-        f"{versioned}; measurements will not use its committed revisions",
-        f"save any work in {local}, move it out of the worktree, then run "
-        f"`booley worktree prepare` in {project_root}",
-    )
-
-
-def _check_paired_checkout_leftovers(project_root: Path, reporter: _Reporter) -> None:
-    """Warn about what deleted Paired Checkouts leave in the Booley Directory's repository.
-
-    These are registrations whose folders are gone and ``booley-worktree/*`` branches
-    with no registered worktree. ``booley worktree prepare`` prunes the former and
-    deletes a branch once all its commits are on the Booley Directory's branch, so a
-    branch still listed may hold work to merge or discard.
-    """
-    from booley.core.booley_dir import resolve_main_checkout_root
-    from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.worktrees import WorktreeError, inspect_paired_leftovers
-
-    try:
-        leftovers = inspect_paired_leftovers(
-            resolve_main_checkout_root(project_root),
-            check_relative_policy=not runtime_context.inside_session_runtime(),
-        )
-    except (WorktreeError, BooleyLayoutError, OSError):
-        return  # Git layout problems are reported by the Git state checks.
-    if leftovers is None:
-        return
-    _warn_deleted_paired_checkouts(leftovers, reporter)
-    repository = f"git -C {quote_arg(str(leftovers.source))}"
-    for branch in leftovers.kept_branches:
-        _warning_sink(reporter.warn_, "project-data.worktree-branch-kept", subject=branch)(
-            f"{branch} in {leftovers.source} has no worktree",
-            f"merge it with `{repository} merge {quote_arg(branch)}` or delete it with "
-            f"`{repository} branch -D {quote_arg(branch)}`",
-        )
-
-
-def _warn_deleted_paired_checkouts(
-    leftovers: PairedCheckoutLeftovers, reporter: _Reporter
-) -> None:
-    """Warn about each ``booley-worktree/*`` registration whose folder is gone.
-
-    On the host, absolute links to Sandbox paths make live checkouts look deleted,
-    so the check runs there only when ``leftovers.source`` asks Git for relative links
-    and no missing checkout is linked by an absolute path (``leftovers.absolute_missing``).
-    """
-    if not runtime_context.inside_session_runtime() and (
-        leftovers.absolute_missing or not leftovers.uses_relative_paths
-    ):
-        reporter.skip_(
-            "deleted Paired Checkouts not checked on the host - the Booley Directory's "
-            "repository may link live Sandbox checkouts by absolute paths; "
-            "run Doctor in the Sandbox"
-        )
-        return
-    prune = f"`git -C {quote_arg(str(leftovers.source))} worktree prune`"
-    fix = f"drop the registration with {prune}"
-    cut_short = [str(entry.path) for entry in leftovers.prunable if entry.path.exists()]
-    if cut_short:
-        fix = (
-            f"first remove each of {', '.join(cut_short)} or restore its .git file, because "
-            f"{prune} would drop that registration and its index too; then {fix}"
-        )
-    for entry in leftovers.prunable:
-        branch = (entry.branch or "").removeprefix("refs/heads/")
-        if branch.startswith("booley-worktree/") and not entry.path.exists():
-            _warning_sink(reporter.warn_, "project-data.worktree-prunable", subject=branch)(
-                f"{entry.path} is gone but still registered in {leftovers.source}, "
-                f"so {branch} counts as checked out",
-                fix,
-            )
-
-
 _COMMON_STATE_CHECK_ID = "project-data.common-state-in-worktree"
 _COMMON_STATE_PATHS_SHOWN = 5
 
 
-def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) -> None:
+def _check_common_state_in_worktrees(project_root: Path, reporter: Reporter) -> None:
     """Warn when a linked worktree's Booley Directory holds untracked Common Booley State.
 
     Common Booley State lives once per Project, in the Main Booley Directory;
@@ -1200,7 +597,7 @@ def _check_common_state_in_worktrees(project_root: Path, reporter: _Reporter) ->
 
 
 def _warn_common_state_in_worktree(
-    booley_dir: Path, untracked: list[str], reporter: _Reporter
+    booley_dir: Path, untracked: list[str], reporter: Reporter
 ) -> None:
     shown = ", ".join(untracked[:_COMMON_STATE_PATHS_SHOWN])
     hidden = len(untracked) - _COMMON_STATE_PATHS_SHOWN
@@ -1215,60 +612,7 @@ def _warn_common_state_in_worktree(
     )
 
 
-def _warn_missing_project_data_branch(
-    project_repo: Path,
-    outer_branch: str,
-    project_head: subprocess.CompletedProcess[str],
-    reporter: _Reporter,
-) -> None:
-    message = (
-        f"Booley Directory's repository {project_repo} has no local branch {outer_branch!r}; "
-        "implicit Paired Checkout routing will fail"
-    )
-    command = f"git -C {quote_arg(str(project_repo))} switch -c {quote_arg(outer_branch)}"
-    fix = (
-        f"commit or otherwise clean changes to the Booley Directory, then run `{command}` and rerun "
-        "Doctor; if branch names intentionally differ, set project_destination_ref explicitly"
-    )
-    if project_head.stdout.strip() == "refs/heads/master" and outer_branch == "main":
-        fix += "; to replace legacy master instead, a Human may choose `git branch -m main`"
-    _warning_sink(
-        reporter.warn_, "project-data.destination-branch-missing", subject="project-data"
-    )(message, fix)
-
-
-def _warn_project_data_branch_unreadable(
-    project_repo: Path, probe: str, result: subprocess.CompletedProcess[str], reporter: _Reporter
-) -> None:
-    """Report a failed Git probe without misclassifying it as branch absence."""
-    detail = (result.stderr or result.stdout).strip() or f"Git exited {result.returncode}"
-    _warning_sink(
-        reporter.warn_, "project-data.destination-branch-unreadable", subject="project-data"
-    )(
-        f"could not inspect {probe} for Booley Directory's repository {project_repo}: {detail}",
-        f"inspect Git health at {project_repo} before relying on implicit paired routing",
-    )
-
-
-def _outer_branch_for_project_data(
-    project_root: Path, project_repo: Path, reporter: _Reporter
-) -> str | None:
-    """Return the attached outer branch while distinguishing Git failure from detach."""
-    branch = project_repositories.inspect_symbolic_branch(project_root)
-    if branch.branch is not None:
-        return branch.branch
-    if branch.detail:
-        _warn_project_data_branch_unreadable(
-            project_repo, "outer symbolic HEAD", branch.result, reporter
-        )
-    else:
-        reporter.skip_(
-            "Booley Directory branch alignment skipped - outer checkout has detached HEAD"
-        )
-    return None
-
-
-def _check_upgrade_review(booley_dir: Path | None, reporter: _Reporter) -> None:
+def _check_upgrade_review(booley_dir: Path | None, reporter: Reporter) -> None:
     """Observe the running version and render its durable review status."""
     if booley_dir is None:
         return
@@ -1287,14 +631,14 @@ def _run_runtime_phase(
     project: ProjectAudit | None,
     docker_exe: str | None,
     verbose: bool,
-    reporter: _Reporter,
+    reporter: Reporter,
     progress: Check,
 ) -> None:
     """Run runtime-location, container, MCP, and Project checks."""
     progress("Sandbox/auth checks")
     checkout = None if project is None else project.project_root
-    sandbox = _sandbox_project(project, reporter)
-    sandbox_image = _sandbox_image(sandbox)
+    sandbox = doctor_shared.sandbox_project(project, reporter)
+    sandbox_image = doctor_shared.sandbox_image(sandbox)
     if project is not None:
         if runtime_context.inside_session_runtime():
             request = readiness.WorktreePortabilityRequest(
@@ -1326,12 +670,12 @@ def _run_t3_code_checks(
     project: ProjectAudit | None,
     docker_exe: str | None,
     image: str,
-    reporter: _Reporter,
+    reporter: Reporter,
     *,
     checkout: Path | None,
 ) -> None:
     """Check the pinned T3 Code install, its preview browser, its server and the host relay."""
-    _section("T3 Code checks")
+    doctor_shared.section("T3 Code checks")
     remedy = functools.partial(host_doctor.image_stale_remedy, project, checkout)
     records = ["cat", T3_BROWSER_VERSION_RECORD, CHROME_VERSION_RECORD]
     if runtime_context.inside_session_runtime():
@@ -1356,12 +700,12 @@ def _run_t3_code_checks(
 def _run_flow_and_core_phase(
     project: ProjectAudit | None,
     flow_runtime: _DoctorFlowRuntime | None,
-    reporter: _Reporter,
+    reporter: Reporter,
     progress: Check,
 ) -> None:
     """Run Flow dry-runs and the authored FuseSoC core audit."""
     progress("Flow dry-runs")
-    _section("Booley Flow setup checks")
+    doctor_shared.section("Booley Flow setup checks")
     if project is None:
         reporter.skip_("Flow dry-runs skipped - project config invalid")
     else:
@@ -1377,7 +721,7 @@ def _run_flow_and_core_phase(
             _diagnostics=reporter.diagnostics,
         )
     progress("FuseSoC .core audit")
-    _section("FuseSoC .core checks")
+    doctor_shared.section("FuseSoC .core checks")
     if project is None:
         reporter.skip_(".core audit skipped - project config invalid")
     else:
@@ -1393,9 +737,9 @@ def _run_flow_and_core_phase(
 
 
 def _run_deep_phase(
-    project: ProjectAudit | None, flow_runtime: _DoctorFlowRuntime | None, reporter: _Reporter
+    project: ProjectAudit | None, flow_runtime: _DoctorFlowRuntime | None, reporter: Reporter
 ) -> doctor_deep.DeepAttemptSummary:
-    _section("Deep checks")
+    doctor_shared.section("Deep checks")
     if project is None:
         reporter.skip_("deep checks skipped - project config invalid")
         return doctor_deep.DeepAttemptSummary(("project-config",))
@@ -1425,7 +769,7 @@ def _run_deep_phase(
 def _run_core_resolution(
     project: ProjectAudit,
     flow_runtime: _DoctorFlowRuntime,
-    reporter: _Reporter,
+    reporter: Reporter,
     tracker: doctor_deep.DeepCheckTracker,
 ) -> None:
     """Deep: resolve each Doctor-selected Target in the Sandbox; track completion.
@@ -1453,7 +797,7 @@ def _run_core_resolution(
 
 
 def _track_developer_probe(
-    project: ProjectAudit, reporter: _Reporter, tracker: doctor_deep.DeepCheckTracker
+    project: ProjectAudit, reporter: Reporter, tracker: doctor_deep.DeepCheckTracker
 ) -> None:
     """Measure the agent before EDA children can contaminate its RSS observation.
 
@@ -1480,15 +824,6 @@ def _deep_identity_reasons(image_id: str | None, sandbox_version: str | None) ->
     elif sandbox_version != booley.__version__:
         reasons.append("booley-version-mismatch")
     return tuple(reasons)
-
-
-def _sandbox_image(project: ProjectAudit | None) -> str:
-    """Return configured sandbox image, falling back to the base image."""
-    if project is None:
-        return DOCKER_IMAGE
-    from booley.config.sandbox import project_sandbox_image
-
-    return project_sandbox_image(project.project_root)
 
 
 def _check_worktree_prune_guard(
@@ -1811,7 +1146,7 @@ def _check_sandbox_swap(
 
 
 def _check_runtime_location(
-    docker_exe: str | None, sandbox_image: str, reporter: _Reporter
+    docker_exe: str | None, sandbox_image: str, reporter: Reporter
 ) -> None:
     """ADR 0028: runtime detection must be authoritative on both sides."""
     if not runtime_context.inside_session_runtime():
@@ -1902,7 +1237,7 @@ def _run_developer_probe(
     _fail: Fail,
     *,
     completeness: doctor_deep.DeepCheckTracker | None = None,
-) -> _AgentCallRecord | None:
+) -> AgentCallRecord | None:
     """ADR 0028 Decision 12: measure the provider CLI's peak RSS.
 
     ``--deep``-only and in-container-only: the number that matters is the
@@ -1933,7 +1268,7 @@ def _run_developer_probe(
         measurement = developer_probe.measure_developer_rss(project.project_root)
     except Exception as exc:  # noqa: BLE001 — fail-soft by contract (Decision 12); SKIP, never crash
         record = (
-            _AgentCallRecord("agent probe", getattr(exc, "usage", None), exc.__cause__ or exc)
+            AgentCallRecord("agent probe", getattr(exc, "usage", None), exc.__cause__ or exc)
             if getattr(exc, "agent_called", False)
             else None
         )
@@ -1952,7 +1287,7 @@ def _run_developer_probe(
             return record
         _skip(f"Specialist provider memory probe skipped - {exc}")
         return record
-    record = _AgentCallRecord("agent probe", measurement.usage)
+    record = AgentCallRecord("agent probe", measurement.usage)
     bound = "" if measurement.exact else " (upper bound)"
     _pass(
         "provider CLI peak RSS measured: "
@@ -1974,9 +1309,9 @@ _DEVELOPER_PROBE_FIX = (
 
 def _run_model_access_probes(
     project: ProjectAudit,
-    reporter: _Reporter,
+    reporter: Reporter,
     tracker: doctor_deep.DeepCheckTracker,
-    internal_record: _AgentCallRecord | None,
+    internal_record: AgentCallRecord | None,
 ) -> None:
     """Probe every model the ``[models]`` table resolves, so a refusal fails Doctor, not a later Specialist run.
 
@@ -2032,7 +1367,7 @@ class _ModelProbe:
     fix: str = ""
 
 
-def _run_model_probe(project: ProjectAudit, reporter: _Reporter, model: str) -> _ModelProbe:
+def _run_model_probe(project: ProjectAudit, reporter: Reporter, model: str) -> _ModelProbe:
     """Probe *model* once and grade the verdict; spend is recorded on *reporter*."""
     from booley.harness import developer_probe
 
@@ -2044,7 +1379,7 @@ def _run_model_probe(project: ProjectAudit, reporter: _Reporter, model: str) -> 
         cause = exc.__cause__ or exc
         if getattr(exc, "agent_called", False):
             reporter.record_agent_call(
-                _AgentCallRecord("model probe", getattr(exc, "usage", None), cause)
+                AgentCallRecord("model probe", getattr(exc, "usage", None), cause)
             )
         if isinstance(cause, ModelUnavailableError):
             return _ModelProbe("refused", str(cause), _MODEL_REFUSAL_FIX)
@@ -2055,13 +1390,13 @@ def _run_model_probe(project: ProjectAudit, reporter: _Reporter, model: str) -> 
                 "check the provider's error in the harness log",
             )
         return _ModelProbe("skipped", f"Specialist model {model} probe skipped - {exc}")
-    reporter.record_agent_call(_AgentCallRecord("model probe", usage))
+    reporter.record_agent_call(AgentCallRecord("model probe", usage))
     return _ModelProbe("accepted")
 
 
 def _probe_one_model(
     project: ProjectAudit,
-    reporter: _Reporter,
+    reporter: Reporter,
     model: str,
     keys: tuple[str, ...],
     verdicts: dict[str, _ModelProbe],
@@ -2083,11 +1418,11 @@ def _probe_one_model(
 
 def _probe_model_list(
     project: ProjectAudit,
-    reporter: _Reporter,
+    reporter: Reporter,
     settings: AgentSettings,
     name: str,
     entries: tuple[str, ...],
-    internal_record: _AgentCallRecord | None,
+    internal_record: AgentCallRecord | None,
     verdicts: dict[str, _ModelProbe],
 ) -> bool:
     """Walk the hidden ``[models] <name>`` fallback list as a launch would (#2836).
@@ -2238,7 +1573,7 @@ def _no_docker_skip_reason() -> str:
     )
     if runtime_context.in_hand_written_sandbox():
         return inside
-    return f"{inside}. Run `booley doctor` on the host to audit the sandbox images"
+    return f"{inside}. Run `booley host doctor` on the host to check the Sandbox Image"
 
 
 def _check_current_runtime_web_isolation(_pass: Check, _fail: Fail) -> None:
@@ -2415,7 +1750,7 @@ def _run_container_checks(
     docker_exe: str | None,
     image: str,
     verbose: bool,
-    reporter: _Reporter,
+    reporter: Reporter,
     *,
     checkout: ProjectAudit | None,
 ) -> None:
@@ -2423,7 +1758,7 @@ def _run_container_checks(
 
     *project* owns the Sandbox; *checkout*'s Git state and Targets are what runs in it.
     """
-    _section("Container checks")
+    doctor_shared.section("Container checks")
     if runtime_context.inside_session_runtime():
         _check_current_runtime_web_isolation(reporter.pass_, reporter.fail_)
         _check_current_runtime_git_identity(
@@ -2538,15 +1873,15 @@ def _inspect_sandbox_runtime_inside(
     sandbox: ProjectAudit,
     docker_exe: str | None,
     image: str,
-    reporter: _Reporter,
+    reporter: Reporter,
 ) -> None:
     """Inspect Sandbox runtime and interactive Git from inside the Sandbox."""
     request = session.RuntimeInspectionRequest(
         sandbox.project_root,
         image,
         docker_exe,
-        declared_provider=_declared_provider(sandbox),
-        declared_clis=_declared_clis(sandbox),
+        declared_provider=doctor_shared.declared_provider(sandbox),
+        declared_clis=doctor_shared.declared_clis(sandbox),
         eda=sandbox.eda,
         fpga_enabled=_flow_enabled(sandbox, "fpga"),
         booley_dir=sandbox.booley_dir,
@@ -2564,11 +1899,11 @@ def _run_mcp_checks(
     sandbox: ProjectAudit | None,
     docker_exe: str | None,
     image: str,
-    reporter: _Reporter,
+    reporter: Reporter,
 ) -> None:
     """Validate the Sandbox: devcontainer spec, excludes, Docker objects,
     auth token, and in-container MCP server discovery (ADR 0018)."""
-    _section("Sandbox setup checks")
+    doctor_shared.section("Sandbox setup checks")
     inside = runtime_context.inside_session_runtime()
     if inside:
         _check_sandbox_mcp_server(reporter)
@@ -2584,8 +1919,8 @@ def _run_mcp_checks(
             sandbox=sandbox,
             docker_exe=docker_exe,
             image=image,
-            declared_provider=_declared_provider(sandbox),
-            declared_clis=_declared_clis(sandbox),
+            declared_provider=doctor_shared.declared_provider(sandbox),
+            declared_clis=doctor_shared.declared_clis(sandbox),
             fpga_enabled=_flow_enabled(sandbox, "fpga"),
         )
         reporter.diagnostics(host_doctor.inspect_host_sandbox_issuance(issuance_request))
@@ -2607,7 +1942,7 @@ def _run_mcp_checks(
     )
 
 
-def _check_sandbox_mcp_server(reporter: _Reporter) -> None:
+def _check_sandbox_mcp_server(reporter: Reporter) -> None:
     """Check the running HTTP MCP server from inside the Sandbox, where Docker is absent."""
     from booley.config import agent, agent_app
 
@@ -2640,12 +1975,12 @@ def _is_sandbox_subscription(project: ProjectAudit | None, cli: str, auth_policy
     """Whether *cli* runs under ``subscription`` rather than host/gateway."""
     return (
         auth_policy == "subscription"
-        and _recorded_auth(_declared_agent(project), cli) != GATEWAY_AUTH
+        and _recorded_auth(doctor_shared.declared_agent(project), cli) != GATEWAY_AUTH
     )
 
 
 def _run_agent_credential_checks(
-    project: ProjectAudit, reporter: _Reporter, *, checkout: Path | None = None
+    project: ProjectAudit, reporter: Reporter, *, checkout: Path | None = None
 ) -> None:
     """Run credential checks when the invocation profile includes agents."""
     if not reporter.agent_check_enabled("agent credential checks"):
@@ -2697,7 +2032,7 @@ def _recorded_auth_fix(
 def _check_auth_recorded(
     project: ProjectAudit,
     clis: tuple[str, ...],
-    reporter: _Reporter,
+    reporter: Reporter,
     *,
     checkout: Path | None = None,
 ) -> None:
@@ -2711,7 +2046,7 @@ def _check_auth_recorded(
     from booley.config.agent import RETIRED_AUTH, visitor_mode_honoured
     from booley.harness import init_cmd
 
-    declared = _declared_agent(project)
+    declared = doctor_shared.declared_agent(project)
     for cli in clis:
         recorded = _recorded_auth(declared, cli)
         if recorded not in (None, RETIRED_AUTH, auth_token.VISITOR_AUTH):
@@ -2733,7 +2068,7 @@ def _check_auth_recorded(
 
 
 def _check_gateway_cli(
-    cli: str, reporter: _Reporter, *, auto_choice: AgentAppChoice | None, required: bool
+    cli: str, reporter: Reporter, *, auto_choice: AgentAppChoice | None, required: bool
 ) -> None:
     if _gateway_hidden_here():
         reporter.note_(_HIDDEN_GATEWAY_NOTE)
@@ -2744,7 +2079,7 @@ def _check_gateway_cli(
 def _check_cli_credentials(
     project: ProjectAudit | None,
     cli: str,
-    reporter: _Reporter,
+    reporter: Reporter,
     *,
     is_default: bool,
     required: bool,
@@ -2787,7 +2122,7 @@ def _check_cli_credentials(
     _check_stored_credential_permissions(cli, auth_policy, reporter)
 
 
-def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: _Reporter) -> None:
+def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: Reporter) -> None:
     if (
         not auth_token.uses_stored_credential(cli, auth_policy)
         or auth_token.stored_token_mode(cli) is None
@@ -2802,7 +2137,7 @@ def _check_stored_credential_permissions(cli: str, auth_policy: str, reporter: _
     )
 
 
-def _report_agent_app_choice(reporter: _Reporter) -> tuple[bool, AgentAppChoice | None]:
+def _report_agent_app_choice(reporter: Reporter) -> tuple[bool, AgentAppChoice | None]:
     """PASS the app ``BOOLEY_AGENT_APP=auto`` chose; FAIL when it cannot be honored.
 
     Prints nothing for explicit values. Returns whether the remaining agent
@@ -2827,7 +2162,7 @@ def _report_agent_app_choice(reporter: _Reporter) -> tuple[bool, AgentAppChoice 
     return True, choice
 
 
-def _check_gateway_model_pin(auth_policy: str, provider: str, reporter: _Reporter) -> None:
+def _check_gateway_model_pin(auth_policy: str, provider: str, reporter: Reporter) -> None:
     """FAIL an invalid gateway model/effort pin; NOTE pin variables set where they are ignored.
 
     The pin applies only under the gateway policy with the Codex provider, as in
@@ -2852,7 +2187,7 @@ def _check_gateway_model_pin(auth_policy: str, provider: str, reporter: _Reporte
         )
 
 
-def _check_gateway_auth(provider: str, reporter: _Reporter, *, chosen_by_auto: bool) -> None:
+def _check_gateway_auth(provider: str, reporter: Reporter, *, chosen_by_auto: bool) -> None:
     """Grade the env-selected gateway policy: it routes Codex only and needs URL + token.
 
     *chosen_by_auto* means ``BOOLEY_AGENT_APP=auto`` picked the gateway because it
@@ -2894,45 +2229,6 @@ def _check_gateway_auth(provider: str, reporter: _Reporter, *, chosen_by_auto: b
                 )
             return
     reporter.pass_(f"Codex auth: the gateway at {settings.url} ({settings.token_source})")
-
-
-def _declared_agent(project: ProjectAudit | None) -> DeclaredAgent | None:
-    """The project's ``[agent]`` shape, or ``None`` when absent or invalid.
-
-    Fail-soft (Decision 12): an invalid table degrades to ``None`` here;
-    :func:`_validate_agent_table` already FAILed on it upstream.
-    """
-    from booley.config.agent import BackendConfigError, parse_agent_section
-
-    agent_section = project.booley_toml.get("agent") if project is not None else None
-    if not isinstance(agent_section, dict):
-        return None
-    try:
-        # A retired ``auth = "auto"`` is read, not refused, so Doctor can name its fix.
-        return parse_agent_section(agent_section, keep_retired_auth=True)
-    except BackendConfigError:
-        return None
-
-
-def _declared_provider(project: ProjectAudit | None) -> str | None:
-    """The project's *explicitly declared* default Agent CLI, else ``None``.
-
-    Deliberately NOT env-aware: this exists to drift-check the on-disk devcontainer
-    spec, so it must mirror exactly what re-seeding would decide --
-    ``session_issuance._select_agent_app`` consults booley.toml and nothing else.
-    An undeclared default means the seeder falls back to host detection, which no
-    on-disk value can be compared against, so the caller skips the check.
-    """
-    declared = _declared_agent(project)
-    return declared.default if declared else None
-
-
-def _declared_clis(project: ProjectAudit | None) -> tuple[str, ...] | None:
-    """The Agent CLIs ``[agent]`` explicitly allows (declared ``clis``, else the default)."""
-    declared = _declared_agent(project)
-    if declared is None:
-        return None
-    return declared.clis or ((declared.default,) if declared.default else None)
 
 
 def _recorded_auth(declared: DeclaredAgent | None, cli: str) -> str | None:
@@ -2997,7 +2293,7 @@ def _agent_audit(project: ProjectAudit | None, auto_choice: AgentAppChoice | Non
 
     resolved = _resolved_agent(project)
     if resolved is None:
-        found = resolve_default_cli(_declared_agent(project))
+        found = resolve_default_cli(doctor_shared.declared_agent(project))
         default_cli, others, policies = (found[0] if found else _DEFAULT_PROVIDER), (), {}
     else:
         default_cli, clis, policies = resolved
@@ -3098,10 +2394,10 @@ def _check_agent_auth_token(
 
 
 def _run_project_checks(
-    project: ProjectAudit | None, reporter: _Reporter, *, sandbox: ProjectAudit | None = None
+    project: ProjectAudit | None, reporter: Reporter, *, sandbox: ProjectAudit | None = None
 ) -> None:
     """Run shared Project configuration, repository, and backend checks."""
-    _section("Project checks")
+    doctor_shared.section("Project checks")
     if project is None:
         reporter.skip_("Project checks skipped - project config invalid")
         return
@@ -3138,7 +2434,7 @@ def _printable(text: str) -> str:
     return text.encode("utf-8", "backslashreplace").decode("utf-8")
 
 
-def _check_unclassified_paths(booley_dir: Path, reporter: _Reporter) -> None:
+def _check_unclassified_paths(booley_dir: Path, reporter: Reporter) -> None:
     """Warn about each path of *booley_dir* that no classification row covers."""
     try:
         unclassified = unclassified_paths(booley_dir)
@@ -3241,7 +2537,7 @@ def _check_project_trackability(root: Path, booley_dir: Path, _warn: Warn) -> No
         )
     for error in inspection.errors:
         _warning_sink(_warn, "project.trackability-inspection", subject="inspection-incomplete")(
-            error, "repair repository access and rerun booley doctor"
+            error, f"repair repository access and rerun {runtime_context.sandbox_doctor()}"
         )
 
 
@@ -3458,7 +2754,7 @@ def _check_agent_backend_health(
             f"worker backend configured locally: {cfg.active_backend.name}; "
             "provider authorization was not exercised and the CLI was not started "
             "by plain Doctor "
-            "(run `booley doctor --deep` for a live check)"
+            f"(run {runtime_context.sandbox_doctor(' --deep')} for a live check)"
         )
 
 
@@ -4615,8 +3911,8 @@ def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _Self
             good=_SelftestCase(target, test, display),
             bad=_SelftestCase(target, test, f"{display} + bad overlay"),
         )
-    previous_kind = os.environ.get(selftest_overlay.INTERNAL_KIND_ENV)
-    os.environ[selftest_overlay.INTERNAL_KIND_ENV] = selftest_overlay.BAD_KIND
+    previous_kind = os.environ.get(INTERNAL_KIND_ENV)
+    os.environ[INTERNAL_KIND_ENV] = BAD_KIND
     try:
         bad_handle = TargetCatalog.build(project.project_root).select(_LINT_SELFTEST_BAD_TARGET)
     except FuseSocError:
@@ -4624,9 +3920,9 @@ def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _Self
         return None
     finally:
         if previous_kind is None:
-            os.environ.pop(selftest_overlay.INTERNAL_KIND_ENV, None)
+            os.environ.pop(INTERNAL_KIND_ENV, None)
         else:
-            os.environ[selftest_overlay.INTERNAL_KIND_ENV] = previous_kind
+            os.environ[INTERNAL_KIND_ENV] = previous_kind
     if not bad_handle.doctor_private:
         _warn_unvalidated_selftest(flow_name, _warn)
         return None
@@ -4730,7 +4026,7 @@ def _prepare_selftest_invocation(
         )
         return None
     env = _doctor_subprocess_env(project)
-    env[selftest_overlay.INTERNAL_KIND_ENV] = kind
+    env[INTERNAL_KIND_ENV] = kind
     timeout_s = _deep_timeout_s(project, flow_name)
     return cmd, env, timeout_s
 
@@ -5478,7 +4774,7 @@ def _flow_command(
     command_env[INVOCATION_ORIGIN_ENV] = "transport"
     command_env[DOCTOR_RUN_ENV] = "1"
     if doctor_selftest_kind is not None:
-        command_env[selftest_overlay.INTERNAL_KIND_ENV] = doctor_selftest_kind
+        command_env[INTERNAL_KIND_ENV] = doctor_selftest_kind
     return flow_runtime.command(inner, env=command_env)
 
 

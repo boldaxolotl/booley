@@ -16,6 +16,7 @@ from booley.flows.sim.compiler_cache import (
     execution_environment,
     resolve_policy,
 )
+from booley.fusesoc.launcher import launcher_command
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from tests.subprocess_budget import run_bounded_child
@@ -180,7 +181,6 @@ def test_build_exports_do_not_leak_to_run(project, tmp_path, monkeypatch):
 
 def _prepare_real_verilator_target(root: Path, options: dict, *, legacy: bool = False):
     """Prepare a one-file Verilator Target through real FuseSoC/Edalize resolution."""
-    import sys
     from unittest.mock import patch
 
     import yaml
@@ -207,9 +207,7 @@ def _prepare_real_verilator_target(root: Path, options: dict, *, legacy: bool = 
         fusesoc_registry,
         "resolve_target_handle",
         side_effect=lambda *args, **kwargs: real_resolve(
-            *args,
-            **kwargs,
-            fusesoc_cmd=[sys.executable, "-c", "from fusesoc.main import main; main()"],
+            *args, **kwargs, fusesoc_cmd=launcher_command()
         ),
     ):
         return prepare_simulation_build(handle)
