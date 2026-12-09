@@ -25,6 +25,7 @@ import yaml
 from booley.core.boundary import as_dict
 from booley.core.build_paths import work_root_for
 from booley.core.directories import make_directories
+from booley.core.doctor_selftest import bad_selftest_requested
 from booley.core.file_hash import file_sha256
 from booley.core.file_lock import (
     LockTimeoutError,
@@ -36,7 +37,7 @@ from booley.core.file_lock import (
 from booley.flows import edam as edam_layer
 from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.terminal_progress import announce_unit
-from booley.fusesoc import fusesoc_registry, selftest_overlay
+from booley.fusesoc import fusesoc_registry
 from booley.runtime.supervised_execution import current_supervised_execution
 from booley.targets.catalog import TargetCatalog, TargetCompileSurface
 from booley.targets.domain import TargetHandle
@@ -290,7 +291,7 @@ def _verilator_reuse_key(
     if (
         prepared.resolved.cocotb_module
         or prepared.core_closure is None
-        or selftest_overlay.bad_selftest_requested(environment)
+        or bad_selftest_requested(environment)
         or any(environment.get(name) for name in _REUSE_DECLINING_ENVIRONMENT)
     ):
         return None

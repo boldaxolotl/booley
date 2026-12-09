@@ -24,13 +24,13 @@ from booley.audit import design_size, eda_environment, project_schema
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.config.agent import AgentSettings
 from booley.config.sandbox import project_image_name
-from booley.core import sandbox_layout
+from booley.core import doctor_selftest, sandbox_layout
 from booley.core.booley_dir import BooleyPaths
 from booley.core.host_shell import quote_arg
 from booley.core.models import AgentCallParams, AgentResult
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc import selftest_overlay, target_inspection
+from booley.fusesoc import target_inspection
 from booley.harness import (
     developer_probe,
     doctor,
@@ -753,7 +753,7 @@ def _assert_commands_run_in(commands, flows, venue: str) -> None:
     mapped = _MOUNTED[venue]
     data = "/booley" if venue == "main" else f"{mapped}/.booley"
     resolve = [c for c in commands if "CORE_RESOLVE_JSON" in " ".join(c)]
-    bad_kind = f"{selftest_overlay.INTERNAL_KIND_ENV}=bad"
+    bad_kind = f"{doctor_selftest.INTERNAL_KIND_ENV}=bad"
     assert resolve and any(bad_kind in c for c in flows)
     assert any("--dry-run" not in c for c in flows)
     probes = [c for c in commands if any(part.startswith("command -v ") for part in c)]
@@ -3379,7 +3379,7 @@ def _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, *, inside=False, 
     printed: list[str] = []
 
     def answer(argv, env):
-        kind = env.get(selftest_overlay.INTERNAL_KIND_ENV)
+        kind = env.get(doctor_selftest.INTERNAL_KIND_ENV)
         if kind is None:
             return None
         printed.append(colors.strip_ansi(capsys.readouterr().out))
@@ -3393,7 +3393,7 @@ def _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, *, inside=False, 
 
     launches = script_flow(monkeypatch, "sim", answer)
     result = run_doctor(tmp_path, deep=True)
-    selftest = [(argv, env) for argv, env in launches if selftest_overlay.INTERNAL_KIND_ENV in env]
+    selftest = [(argv, env) for argv, env in launches if doctor_selftest.INTERNAL_KIND_ENV in env]
     return result, [(argv, env, text) for (argv, env), text in zip(selftest, printed, strict=True)]
 
 
@@ -3455,7 +3455,7 @@ def test_deep_selftest_grades_each_fail_path(
     # The kind reaches the Flow inside the Sandbox as a `docker exec -e` pair.
     for (argv, _env, _text), kind in zip(launches, ("good", "bad"), strict=True):
         assert argv[:3] == [_CONTAINER_CLI, "exec", "-e"]
-        assert f"{selftest_overlay.INTERNAL_KIND_ENV}={kind}" in argv
+        assert f"{doctor_selftest.INTERNAL_KIND_ENV}={kind}" in argv
 
 
 def test_deep_selftest_runs_in_place_inside_the_sandbox(tmp_path, monkeypatch, capsys):

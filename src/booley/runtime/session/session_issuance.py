@@ -36,7 +36,6 @@ from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
-    as_str,
     as_str_list,
     require_dict,
     require_int,
@@ -66,7 +65,6 @@ from booley.runtime import auth_token, host_docker, sandbox_spec
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
 from booley.runtime.images import DockerImageError, probe_docker_host_memory
 from booley.runtime.incontainer_git_identity import (
-    GitIdentity,
     GitIdentityError,
     git_identity_environment,
     load_git_identity,
@@ -76,29 +74,11 @@ from booley.runtime.paths import skills_dir
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
 from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import legacy_spec_file
-from booley.runtime.session.devcontainer import BOOLEY_DIR_TARGET, INTERACTIVE_ROLE_LABEL
+from booley.runtime.session.devcontainer import BOOLEY_DIR_TARGET
 from booley.runtime.session.private_store import session_store_repair
 from booley.runtime.t3code_policy import narrowed_policy_with_status
 
 STAMP_VERSION = 6
-_ALLOWED_TOP_LEVEL_KEYS = frozenset(
-    {
-        "name",
-        "image",
-        "workspaceMount",
-        "workspaceFolder",
-        "remoteUser",
-        "runArgs",
-        "mounts",
-        "remoteEnv",
-        "containerEnv",
-        "shutdownAction",
-        "updateRemoteUserUID",
-        "postCreateCommand",
-        "postStartCommand",
-    }
-)
-_ESCAPE_KEYS = frozenset({"dockerComposeFile", "service", "runServices", "workspaceFolder"})
 _FIXED_REGISTRAR = "python -m booley.harness.incontainer_register"
 _FIXED_GIT_IDENTITY = "python -m booley.runtime.incontainer_git_identity_cleanup"
 _ACCEPTED_FIXED_START_TAILS = frozenset(
@@ -108,27 +88,8 @@ _SPEC_DIGEST_LABEL = "booley.spec-digest"
 _EDA_POLICY_LABEL = "booley.eda-policy"
 _EDA_INSTALLATION_LABEL = "booley.eda-installation"
 _LICENSE_PROFILE_LABEL = "booley.license-profile"
-# Outside ``_ISSUANCE_LABEL_PREFIXES`` so ``_spec_digest`` hashes it into ``spec_sha256``.
+# Not a derived issuance label, so ``sandbox_spec.spec_digest`` covers it.
 _T3_POLICY_DIGEST_LABEL = "io.booley.t3-policy-sha256"
-_FIXED_RUN_ARGS = (
-    "--init",
-    "--network",
-    host_docker.EGRESS_NETWORK,
-    "--label",
-    INTERACTIVE_ROLE_LABEL,
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges",
-    "--pids-limit",
-    "4096",
-)
-# Host ``[sandbox] egress = "unproxied"``: the routed network takes the slot.
-_UNPROXIED_RUN_ARGS = tuple(
-    host_docker.UNPROXIED_NETWORK if item == host_docker.EGRESS_NETWORK else item
-    for item in _FIXED_RUN_ARGS
-)
-_AGENT_APPS = frozenset({"claude", "codex", "none"})
 # Proxy environment: required and fixed under host egress "proxy", absent unproxied.
 _PROXY_REMOTE_ENV = {
     "HTTP_PROXY": "http://booley-proxy:8080",
@@ -137,24 +98,6 @@ _PROXY_REMOTE_ENV = {
     "https_proxy": "http://booley-proxy:8080",
     "NO_PROXY": "localhost,127.0.0.1",
 }
-_REQUIRED_REMOTE_ENV = frozenset(
-    {DEVELOPER_AGENT_ENV, "BOOLEY_DIR", COMPILER_CACHE_ROOT_ENV, "BOOLEY_AGENT_APP"}
-)
-_ALLOWED_REMOTE_ENV = (
-    _REQUIRED_REMOTE_ENV
-    | set(_PROXY_REMOTE_ENV)
-    | set(git_identity_environment(GitIdentity("Dev", "dev@localhost")))
-    | {
-        "ANTHROPIC_API_KEY",
-        "BOOLEY_PRIMARY_AUTH",
-        "BOOLEY_AGENT_CLIS",
-        "BOOLEY_CREDENTIAL_SCHEMA",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "OPENAI_API_KEY",
-        auth_token.WORKSPACE_ID_ENV,
-        LOCAL_TIMEZONE_ENV,
-    }
-)
 _FIXED_REMOTE_ENV = {
     DEVELOPER_AGENT_ENV: "1",
     "BOOLEY_DIR": BOOLEY_DIR_TARGET,
@@ -246,13 +189,6 @@ class _SessionSpecInputs:
     egress: str = "proxy"
 
 
-class _Unset:
-    pass
-
-
-_UNSET = _Unset()
-
-
 @dataclass(frozen=True, slots=True)
 class IssuedSandboxSpec:
     """Validated host-issued Sandbox specification and its issuance metadata."""
@@ -269,23 +205,9 @@ class _PreparedSessionSpec:
     digest: str
     inputs: _SessionSpecInputs
     prospective_issuance: Issuance
+    sandbox_spec: sandbox_spec.SandboxSpec
     t3_policy: bytes | None = None
     t3_policy_sha256: str | None = None
-    t3_policy_file_sha256: str | None = None
-
-
-def _run_arg_label(run_args: object, key: str) -> str | None:
-    if not isinstance(run_args, list):
-        return None
-    prefix = f"{key}="
-    matches = [
-        run_args[i + 1].removeprefix(prefix)
-        for i in range(len(run_args) - 1)
-        if run_args[i] == "--label"
-        and isinstance(run_args[i + 1], str)
-        and run_args[i + 1].startswith(prefix)
-    ]
-    return matches[0] if len(matches) == 1 else None
 
 
 def _issued_record_from_document(raw: object) -> IssuedSandboxSpec:
@@ -497,50 +419,20 @@ def pin_image(spec: dict[str, Any], *, expected_image_id: str | None = None) -> 
     return image_id
 
 
-@contextlib.contextmanager
-def _issuance_requirements(
-    project_root: Path, spec: dict[str, Any], prior: Issuance | None = None
-) -> Iterator[eda_requirements.SessionEdaRequirements]:
-    """Resolve EDA authority only when the runtime has an active consumer.
-
-    A Project without an active Vivado Flow requests neither a host install nor
-    a licence.  Its runtime remains fully host-issued, but validating that
-    issuance must not create or open the separate writable EDA authority store.
-    """
-    try:
-        container_env = require_dict(spec.get("containerEnv", {}), field="containerEnv")
-    except BoundaryError as exc:
-        raise RuntimeSpecError(f"devcontainer.json {exc}") from exc
-    license_marker = "XILINXD_LICENSE_FILE" in container_env
-    prior_eda = license_marker or (
-        prior is not None and (prior.installation is not None or prior.license_profile is not None)
-    )
-    try:
-        vivado_enabled = flow_enabled("fpga", project_root)
-    except BooleyLayoutError as exc:
-        raise RuntimeSpecError(str(exc)) from exc
-    with eda_requirements.lease_requirements(
-        project_root, vivado_enabled=vivado_enabled, prior_eda=prior_eda
-    ) as leased:
-        yield leased
-
-
 def _seal_with_requirements(
     project: Path,
     spec: dict[str, Any],
     project_data_path: Path,
     requirements: eda_requirements.SessionEdaRequirements,
     egress: str,
-    t3_policy_sha256: str | None = None,
-    t3_policy_file_sha256: str | _Unset | None = _UNSET,
-) -> str:
-    _validate_egress_mode(spec, egress)
+    t3_policy: bytes | None,
+    t3_policy_sha256: str | None,
+) -> sandbox_spec.SandboxSpec:
+    """Add the seal's pins to *spec*, check its typed form, and return that form unsealed."""
     _pin_git_identity(spec, project_data_path)
     run_args = spec.get("runArgs")
     if not isinstance(run_args, list) or any(not isinstance(item, str) for item in run_args):
         raise RuntimeSpecError("devcontainer.json runArgs must be a string list")
-    if any(_is_issuance_label(item) for item in run_args):
-        raise RuntimeSpecError("generated Sandbox spec is already sealed")
     if requirements.private_network is not None:
         run_args += ["--network", requirements.private_network]
     if t3_policy_sha256 is not None:
@@ -552,27 +444,26 @@ def _seal_with_requirements(
         private_network=requirements.private_network,
         t3_policy_sha256=t3_policy_sha256,
     )
-    digest = sandbox_spec.spec_digest(unsealed)
     provisional = _issuance(
         project,
         spec,
-        digest,
+        sandbox_spec.spec_digest(unsealed),
         requirements,
         relay_image_id=None,
         project_data_source=str(project_data_path),
     )
     for label in labels(provisional):
         run_args += ["--label", label]
-    _validate_generated_spec(
+    _validate_sealed_spec(
         project,
-        spec,
-        requirements,
+        _seal_sandbox_spec(unsealed, provisional),
         provisional,
+        requirements,
         egress,
-        t3_policy_sha256=t3_policy_sha256,
-        t3_policy_file_sha256=t3_policy_file_sha256,
+        (t3_policy, t3_policy_sha256 is not None),
+        published=False,
     )
-    return digest
+    return unsealed
 
 
 def requested_license(
@@ -612,15 +503,10 @@ def _prepare_spec(
     )
     if t3_policy_file_sha256 is not None:
         _mount_t3_policy(spec, t3_policy_file_sha256)
-    digest = _seal_with_requirements(
-        project,
-        spec,
-        project_data_path,
-        requirements,
-        inputs.egress,
-        t3_policy_sha256,
-        t3_policy_file_sha256,
+    unsealed = _seal_with_requirements(
+        project, spec, project_data_path, requirements, inputs.egress, t3_policy, t3_policy_sha256
     )
+    digest = sandbox_spec.spec_digest(unsealed)
     # The Booley Directory layout is derived from the sealed spec (and the pinned
     # image's alias capability), so it belongs to the prospective issuance, not
     # to the host inputs: `issue` compares the whole seal with an expected
@@ -634,7 +520,7 @@ def _prepare_spec(
         project_data_source=str(project_data_path),
     )
     return _PreparedSessionSpec(
-        spec, digest, inputs, prospective, t3_policy, t3_policy_sha256, t3_policy_file_sha256
+        spec, digest, inputs, prospective, unsealed, t3_policy, t3_policy_sha256
     )
 
 
@@ -803,13 +689,38 @@ def _issued_match(
 ) -> tuple[Issuance | None, str]:
     """The issued stamp when it matches *prepared*, else why not, without the EDA lease."""
     try:
-        stamp = authenticate(project, prepared.spec)
-        with _authority_errors(prepared.spec):
-            _validate_image_identity(prepared.spec, stamp)
+        record = load_issued_record(project)
+        stamp = record.issuance
+        if stamp.spec_sha256 != prepared.digest:
+            differences = format_differences(
+                {"spec_sha256": stamp.spec_sha256}, {"spec_sha256": prepared.digest}
+            )
+            raise RuntimeSpecError(
+                f"Sandbox spec differs from its host-issued record: {differences}"
+            )
+        with _authority_errors(prepared.sandbox_spec):
+            _validate_image_identity_value(prepared.sandbox_spec.image, stamp)
             relayed = eda_requirements.with_relay_identity(
                 requirements, runner=host_docker.relay_docker
             )
-            _validate_issued(project, prepared.spec, stamp, relayed, prepared.inputs.egress)
+            _validate_grant_identity(stamp, relayed)
+            current = replace(prepared.prospective_issuance, relay_image_id=relayed.relay_image_id)
+            expected = IssuedSandboxSpec(
+                _seal_sandbox_spec(prepared.sandbox_spec, current), current
+            )
+            if record != expected:
+                raise RuntimeSpecError(
+                    "host-issued record differs from what issuance would write now"
+                )
+            _validate_sealed_spec(
+                project,
+                record.spec,
+                stamp,
+                relayed,
+                prepared.inputs.egress,
+                (prepared.t3_policy, prepared.t3_policy_sha256 is not None),
+                published=True,
+            )
     except RuntimeSpecError as exc:
         return None, str(exc)
     return stamp, ""
@@ -861,11 +772,7 @@ def _persist_prepared(
     project = project_root.resolve(strict=True)
     project_data = authorized_project_data_source(project)
     snapshots = _issued_record_snapshot(project)
-    t3_policy = (
-        prepared.t3_policy
-        if prepared.t3_policy is not None
-        else _narrowed_t3_policy(prepared.spec)[0]
-    )
+    t3_policy = prepared.t3_policy
     _create_mask_source(prepared.spec)
     published_policy: Path | None = None
     published_created = False
@@ -877,8 +784,8 @@ def _persist_prepared(
             prepared.spec,
             requirements,
             str(project_data),
+            t3_policy=t3_policy,
             t3_policy_sha256=prepared.t3_policy_sha256,
-            t3_policy_file_sha256=prepared.t3_policy_file_sha256,
         )
     except Exception:
         for issued_file, snapshot in snapshots.items():
@@ -988,11 +895,10 @@ def _issue_document_with_requirements(
     requirements: eda_requirements.SessionEdaRequirements,
     project_data_source: str,
     *,
-    t3_policy_sha256: str | _Unset | None = _UNSET,
-    t3_policy_file_sha256: str | _Unset | None = _UNSET,
+    t3_policy: bytes | None,
+    t3_policy_sha256: str | None,
 ) -> Issuance:
     egress = _host_egress_mode()
-    _validate_egress_mode(spec, egress)
     unsealed = _sandbox_spec_from_spec(
         project,
         spec,
@@ -1008,16 +914,17 @@ def _issue_document_with_requirements(
         relay_image_id=requirements.relay_image_id,
         project_data_source=project_data_source,
     )
-    _validate_generated_spec(
+    sealed = _seal_sandbox_spec(unsealed, issuance)
+    _require_host_egress(sealed, egress)
+    _validate_sealed_spec(
         project,
-        spec,
-        requirements,
+        sealed,
         issuance,
+        requirements,
         egress,
-        t3_policy_sha256=t3_policy_sha256,
-        t3_policy_file_sha256=t3_policy_file_sha256,
+        (t3_policy, t3_policy_sha256 is not None),
+        published=True,
     )
-    _validate_bind_sources(spec["mounts"])
     image = _require_string(spec, "image")
     if image != _resolve_image_id(image):
         raise RuntimeSpecError(
@@ -1025,7 +932,7 @@ def _issue_document_with_requirements(
         )
     if requirements.installation is not None:
         _validate_image_contract(image)
-    _write_issued_record(project, issuance, _seal_sandbox_spec(unsealed, issuance))
+    _write_issued_record(project, issuance, sealed)
     return issuance
 
 
@@ -1046,10 +953,6 @@ def _validate_image_identity_value(image: object, stamp: Issuance) -> None:
             "Sandbox Image tag/digest has drifted since issuance: "
             + format_differences(expected, actual)
         )
-
-
-def _validate_image_identity(spec: dict[str, Any], stamp: Issuance) -> None:
-    _validate_image_identity_value(spec.get("image"), stamp)
 
 
 def _validate_grant_identity(
@@ -1075,23 +978,8 @@ def _validate_grant_identity(
         raise RuntimeSpecError("Booley Vivado wrapper has changed since spec issuance")
 
 
-def validate(project_root: Path, spec: dict[str, Any]) -> Issuance:
-    """Validate every authority-bearing field against the current host issuance."""
-    project = project_root.resolve(strict=True)
-    egress = _host_egress_mode()
-    stamp = authenticate(project, spec)
-    _reject_external_issued_source(project, stamp.project_data_source)
-    with _authority_errors(spec), _issuance_requirements(project, spec, stamp) as leased:
-        _validate_image_identity(spec, stamp)
-        requirements = eda_requirements.with_relay_identity(
-            leased, runner=host_docker.relay_docker
-        )
-        _validate_issued(project, spec, stamp, requirements, egress)
-        return stamp
-
-
 @contextlib.contextmanager
-def _authority_errors(spec: dict[str, Any]) -> Iterator[None]:
+def _authority_errors(spec: sandbox_spec.SandboxSpec) -> Iterator[None]:
     """Report host authority and configuration failures as ``RuntimeSpecError``."""
     try:
         yield
@@ -1101,19 +989,6 @@ def _authority_errors(spec: dict[str, Any]) -> Iterator[None]:
         eda_requirements.SessionRequirementsError,
     ) as exc:
         raise _project_config_error(exc) or _runtime_authority_error(spec, exc) from exc
-
-
-def _validate_issued(
-    project: Path,
-    spec: dict[str, Any],
-    stamp: Issuance,
-    requirements: eda_requirements.SessionEdaRequirements,
-    egress: str,
-) -> None:
-    expected_t3_policy = _validate_generated_spec(project, spec, requirements, stamp, egress)
-    _validate_bind_sources(spec["mounts"])
-    _validate_t3_policy_file(spec, expected=expected_t3_policy)
-    _validate_grant_identity(stamp, requirements)
 
 
 def _validate_t3_policy_artifact(path: Path, expected: bytes) -> None:
@@ -1242,28 +1117,6 @@ def prune_orphan_t3_policies() -> tuple[Path, ...]:
     return tuple(removed)
 
 
-def _validate_t3_policy_file(spec: dict[str, Any], *, expected: bytes | None = None) -> None:
-    """Require the mounted T3 Code policy to hold exactly what issuance writes."""
-    if expected is None:
-        expected, _ = _narrowed_t3_policy(spec)
-    if expected is None:
-        return
-    _validate_t3_policy_artifact(t3_policy_file(hashlib.sha256(expected).hexdigest()), expected)
-
-
-def authenticate(project_root: Path, spec: dict[str, Any]) -> Issuance:
-    """Require *spec* to carry the digest of the Project's host-issued record."""
-    stamp = _load_stamp(project_root.resolve(strict=True))
-    recorded = {"spec_sha256": stamp.spec_sha256}
-    actual = {"spec_sha256": _run_arg_label(spec.get("runArgs"), _SPEC_DIGEST_LABEL)}
-    if recorded != actual:
-        raise RuntimeSpecError(
-            "Sandbox spec differs from its host-issued record: "
-            + format_differences(recorded, actual)
-        )
-    return stamp
-
-
 def labels(issuance: Issuance) -> tuple[str, ...]:
     """Return exact resource labels for lifecycle, revoke, Doctor, and reaping."""
     values = {
@@ -1285,53 +1138,6 @@ def missing_labels(issuance: Issuance, container_labels: Mapping[str, object]) -
 def labels_cover(issuance: Issuance, container_labels: Mapping[str, object]) -> bool:
     """Whether a container's labels include every issuance label with its exact value."""
     return not missing_labels(issuance, container_labels)
-
-
-_ISSUANCE_LABEL_PREFIXES = tuple(
-    f"{key}="
-    for key in (
-        docker_cli.PROJECT_ID_LABEL,
-        _SPEC_DIGEST_LABEL,
-        _EDA_POLICY_LABEL,
-        _EDA_INSTALLATION_LABEL,
-        _LICENSE_PROFILE_LABEL,
-    )
-)
-
-
-def _is_issuance_label(value: str) -> bool:
-    return value.startswith(_ISSUANCE_LABEL_PREFIXES)
-
-
-def without_issuance_labels(spec: dict[str, Any]) -> dict[str, Any]:
-    """Copy *spec* without the ``--label`` pairs that describe its own issuance."""
-    normalized = json.loads(json.dumps(spec))
-    raw = normalized.get("runArgs")
-    if not isinstance(raw, list):
-        raise RuntimeSpecError("devcontainer.json runArgs must be a list")
-    cleaned: list[object] = []
-    index = 0
-    while index < len(raw):
-        if (
-            raw[index] == "--label"
-            and index + 1 < len(raw)
-            and isinstance(raw[index + 1], str)
-            and _is_issuance_label(raw[index + 1])
-        ):
-            index += 2
-            continue
-        cleaned.append(raw[index])
-        index += 1
-    normalized["runArgs"] = cleaned
-    return normalized
-
-
-def _spec_digest(spec: dict[str, Any]) -> str:
-    """Digest the sealed spec excluding only its self-describing label pairs."""
-    encoded = json.dumps(
-        without_issuance_labels(spec), sort_keys=True, separators=(",", ":")
-    ).encode()
-    return hashlib.sha256(encoded).hexdigest()
 
 
 def _issuance(
@@ -1378,35 +1184,6 @@ def _require_t3_policy_mount(mounts: list[str], policy_sha256: str) -> None:
     _require_exact_readonly_mount(mounts, expected_t3_policy_mount(policy_sha256))
 
 
-def _validate_spec_identity(spec: dict[str, Any]) -> str:
-    expected_location = {"workspaceFolder": "/work", "remoteUser": "agent"}
-    actual_location = {
-        "workspaceFolder": spec.get("workspaceFolder"),
-        "remoteUser": spec.get("remoteUser"),
-    }
-    if actual_location != expected_location:
-        raise RuntimeSpecError(
-            "devcontainer.json workspace/user policy has drifted: "
-            + format_differences(expected_location, actual_location)
-        )
-    remote = spec.get("remoteEnv")
-    app = remote.get("BOOLEY_AGENT_APP") if isinstance(remote, dict) else None
-    if app not in _AGENT_APPS:
-        raise RuntimeSpecError(
-            "devcontainer.json Sandbox identity has drifted: "
-            + format_differences({"app": sorted(_AGENT_APPS)}, {"app": app})
-        )
-    from booley.runtime.session import devcontainer as dc
-
-    expected_name = dc.spec_name(list(_spec_cli_record(spec)), app)
-    if spec.get("name") != expected_name:
-        raise RuntimeSpecError(
-            "devcontainer.json Sandbox identity has drifted: "
-            + format_differences({"name": expected_name}, {"name": spec.get("name")})
-        )
-    return app
-
-
 def _spec_cli_record(spec: dict[str, Any]) -> dict[str, str]:
     """The spec's allowed Agent CLIs and policies; a malformed record is a refusal."""
     from booley.runtime.session import devcontainer as dc
@@ -1417,52 +1194,6 @@ def _spec_cli_record(spec: dict[str, Any]) -> dict[str, str]:
         raise RuntimeSpecError(
             f"Sandbox Agent CLI record is malformed ({exc}); refresh the Sandbox"
         ) from exc
-
-
-def _validate_generated_spec(
-    project: Path,
-    spec: dict[str, Any],
-    requirements: eda_requirements.SessionEdaRequirements,
-    issuance: Issuance,
-    egress: str,
-    *,
-    t3_policy_sha256: str | _Unset | None = _UNSET,
-    t3_policy_file_sha256: str | _Unset | None = _UNSET,
-) -> bytes | None:
-    unknown = set(spec) - _ALLOWED_TOP_LEVEL_KEYS
-    if unknown or any(key in spec for key in _ESCAPE_KEYS - {"workspaceFolder"}):
-        raise RuntimeSpecError(
-            "devcontainer.json contains an unsupported escape surface: "
-            + ", ".join(sorted(unknown))
-        )
-    _validate_egress_mode(spec, egress)
-    app = _validate_spec_identity(spec)
-    expected_workspace = "source=${localWorkspaceFolder},target=/work,type=bind"
-    if spec.get("workspaceMount") != expected_workspace:
-        raise RuntimeSpecError("devcontainer.json Project workspace mount has drifted")
-    if spec.get("shutdownAction") != "none":
-        raise RuntimeSpecError("devcontainer.json shutdown policy has drifted")
-    if spec.get("updateRemoteUserUID") is not False:
-        raise RuntimeSpecError("devcontainer.json immutable user policy has drifted")
-    _validate_lifecycle(spec)
-    t3_policy, derived_label_sha = _validate_issued_mounts(
-        project, spec, requirements, issuance, app, t3_policy_file_sha256=t3_policy_file_sha256
-    )
-    assert issuance.project_data_source is not None
-    project_data = Path(issuance.project_data_source)
-    _validate_git_identity_environment(spec, project_data)
-    _validate_environment(spec, requirements.license_environment, egress, project)
-    expected_t3_policy_sha256 = (
-        derived_label_sha if isinstance(t3_policy_sha256, _Unset) else t3_policy_sha256
-    )
-    _validate_run_args(
-        spec.get("runArgs"),
-        expected_labels=labels(issuance),
-        private_network=requirements.private_network,
-        egress=egress,
-        t3_policy_sha256=expected_t3_policy_sha256,
-    )
-    return t3_policy
 
 
 def _writable_bind_sources(mounts: list[str]) -> list[Path]:
@@ -1481,136 +1212,6 @@ def _writable_bind_sources(mounts: list[str]) -> list[Path]:
     return sources
 
 
-def _validate_issued_mounts(
-    project: Path,
-    spec: dict[str, Any],
-    requirements: eda_requirements.SessionEdaRequirements,
-    issuance: Issuance,
-    app: str,
-    *,
-    t3_policy_file_sha256: str | _Unset | None = _UNSET,
-) -> tuple[bytes | None, str | None]:
-    """Check every mount against the host issuance and its EDA authorization."""
-    mounts = spec.get("mounts")
-    if not isinstance(mounts, list) or any(not isinstance(item, str) for item in mounts):
-        raise RuntimeSpecError("devcontainer.json mounts must be a list of strings")
-    project_data = _require_project_data_source(issuance.project_data_source)
-    project_data_workspace_target = _require_project_data_mount(
-        mounts, issuance.project_data_source, project, layout=issuance.project_data_layout
-    )
-    if issuance.project_data_layout == "canonical-alias" and not _project_data_alias_capable(
-        issuance.image_id
-    ):
-        raise RuntimeSpecError(
-            "issued image no longer proves the canonical Booley Directory alias"
-        )
-    record = _spec_cli_record(spec)
-    _validate_credential_policy(spec, project, project_data, app, record)
-    _validate_state_volume(mounts, record, project)
-    t3_policy: bytes | None = None
-    t3_label_sha: str | None = None
-    if isinstance(t3_policy_file_sha256, _Unset):
-        t3_policy, t3_label_sha = _issued_t3_policy(spec)
-        policy_file_sha = hashlib.sha256(t3_policy).hexdigest() if t3_policy is not None else None
-    else:
-        policy_file_sha = t3_policy_file_sha256
-    if record:
-        assert policy_file_sha is not None
-        _require_t3_policy_mount(mounts, policy_file_sha)
-    vivado_mounts = [item for item in mounts if _mount_target(item) == CONTAINER_TARGET]
-    if requirements.installation_mount is not None:
-        _require_exact_readonly_mount(mounts, requirements.installation_mount)
-    elif vivado_mounts:
-        raise RuntimeSpecError("devcontainer.json exposes Vivado without host authorization")
-    _validate_overlaps(mounts)
-    _validate_mount_surfaces(mounts, project_data_workspace_target)
-    _validate_physical_disjointness((project, *_writable_bind_sources(mounts)))
-    return t3_policy, t3_label_sha
-
-
-def _validate_egress_mode(spec: dict[str, Any], egress: str) -> None:
-    """Refuse a spec issued for the other host egress mode before any shape check."""
-    container = spec.get("containerEnv")
-    actual = declared_egress(
-        container.get("BOOLEY_EGRESS") if isinstance(container, dict) else None
-    )
-    if actual != egress:
-        raise EgressDriftError(
-            f"Sandbox spec egress mode '{actual}' differs from host [sandbox] egress = '{egress}'"
-        )
-
-
-def _validate_run_args(
-    raw: object,
-    *,
-    expected_labels: tuple[str, ...],
-    private_network: str | None,
-    egress: str,
-    t3_policy_sha256: str | None = None,
-) -> None:
-    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
-        raise RuntimeSpecError("devcontainer.json runArgs must be a string list")
-    forbidden = {"--privileged", "--pid=host", "--network=host", "--ipc=host", "--userns=host"}
-    if any(item in forbidden for item in raw):
-        raise RuntimeSpecError("devcontainer.json requests forbidden host authority")
-    fixed = _FIXED_RUN_ARGS if egress == "proxy" else _UNPROXIED_RUN_ARGS
-    cursor = len(fixed)
-    if tuple(raw[:cursor]) != fixed:
-        raise RuntimeSpecError(
-            "devcontainer.json run arguments differ from fixed runtime hardening: "
-            + format_differences(
-                {"fixed_hardening": fixed}, {"fixed_hardening": tuple(raw[:cursor])}
-            )
-        )
-    cursor = _validate_memory_args(raw, cursor)
-    if private_network is not None:
-        if raw[cursor : cursor + 2] != ["--network", private_network]:
-            raise RuntimeSpecError("licensed Sandbox private network has drifted")
-        cursor += 2
-    if t3_policy_sha256 is not None:
-        if raw[cursor : cursor + 2] != [
-            "--label",
-            f"{_T3_POLICY_DIGEST_LABEL}={t3_policy_sha256}",
-        ]:
-            raise RuntimeSpecError("devcontainer.json T3 Code policy digest label has drifted")
-        cursor += 2
-    expected_tail = [value for label in expected_labels for value in ("--label", label)]
-    if raw[cursor:] != expected_tail:
-        raise RuntimeSpecError(
-            "devcontainer.json issuance labels differ from host authority: "
-            + _issuance_label_differences(expected_labels, raw[cursor:])
-        )
-
-
-def _validate_memory_args(raw: list[str], cursor: int) -> int:
-    """Check the optional ``--memory <v>`` and ``--memory-swap <v>``; return the next cursor."""
-    if raw[cursor : cursor + 1] != ["--memory"]:
-        return cursor
-    pattern = r"[1-9][0-9]*(?:[kKmMgG])?"
-    if cursor + 1 >= len(raw) or re.fullmatch(pattern, raw[cursor + 1]) is None:
-        raise RuntimeSpecError("devcontainer.json memory limit is invalid")
-    memory_bytes = parse_memory_limit(raw[cursor + 1]) or 0
-    cursor += 2
-    if raw[cursor : cursor + 1] == ["--memory-swap"]:
-        swap_limit = raw[cursor + 1] if cursor + 1 < len(raw) else ""
-        if re.fullmatch(pattern, swap_limit) is None or (
-            (parse_memory_limit(swap_limit) or 0) < memory_bytes
-        ):
-            raise RuntimeSpecError("devcontainer.json swap limit is invalid")
-        cursor += 2
-    return cursor
-
-
-def _issuance_label_differences(expected_labels: tuple[str, ...], tail: list[str]) -> str:
-    expected = dict(label.split("=", 1) for label in expected_labels)
-    actual = {
-        item.split("=", 1)[0]: item.split("=", 1)[1]
-        for flag, item in zip(tail[::2], tail[1::2], strict=False)
-        if flag == "--label" and "=" in item and item.split("=", 1)[0] in expected
-    }
-    return format_differences(expected, actual)
-
-
 def _project_identity_environment(project_data: Path) -> dict[str, str]:
     try:
         return git_identity_environment(load_git_identity(project_data))
@@ -1626,137 +1227,7 @@ def _pin_git_identity(spec: dict[str, Any], project_data: Path) -> None:
         spec[section] = {**require_dict(spec.get(section), field=section), **environment}
 
 
-def _validate_git_identity_environment(spec: dict[str, Any], project_data: Path) -> None:
-    expected = _project_identity_environment(project_data)
-    container, remote = _environment_sections(spec)
-    for section in (container, remote):
-        if any(section.get(key) != value for key, value in expected.items()):
-            raise RuntimeSpecError("[agent.git] Sandbox identity has drifted")
-
-
-def _environment_sections(spec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    container = spec.get("containerEnv", {})
-    remote = spec.get("remoteEnv", {})
-    if "BOOLEY_HOST_MCP_URL" in remote or "BOOLEY_HOST_MCP_URL" in container:
-        raise RuntimeSpecError("Host MCP environment is forbidden")
-    return container, remote
-
-
-def _validate_remote_environment(
-    remote: dict[str, Any], egress: str, record: dict[str, str]
-) -> None:
-    proxy_env = _PROXY_REMOTE_ENV if egress == "proxy" else {}
-    required = _REQUIRED_REMOTE_ENV | set(proxy_env)
-    allowed_remote = _ALLOWED_REMOTE_ENV - (set(_PROXY_REMOTE_ENV) - set(proxy_env))
-    if record.get("codex") == GATEWAY_AUTH:
-        allowed_remote |= set(GATEWAY_FORWARDED_ENV)
-    fixed_remote = {**proxy_env, **_FIXED_REMOTE_ENV}
-    if not required.issubset(remote):
-        expected_presence = dict.fromkeys(sorted(required), "present")
-        actual_presence = {key: "present" for key in sorted(required) if key in remote}
-        raise RuntimeSpecError(
-            "devcontainer.json is missing fixed Sandbox environment: "
-            + format_differences(expected_presence, actual_presence)
-        )
-    if any(
-        not isinstance(key, str) or not isinstance(value, str) for key, value in remote.items()
-    ):
-        raise RuntimeSpecError("devcontainer.json environment must contain strings only")
-    _validate_gateway_environment(remote, record)
-    if set(remote) - allowed_remote:
-        raise RuntimeSpecError(
-            "devcontainer.json contains unsupported Sandbox environment: "
-            + format_differences(
-                {"unsupported_environment_keys": []},
-                {"unsupported_environment_keys": sorted(set(remote) - allowed_remote)},
-            )
-        )
-    if any(remote.get(key) != value for key, value in fixed_remote.items()):
-        raise RuntimeSpecError(
-            "devcontainer.json fixed Sandbox environment has drifted: "
-            + format_differences(fixed_remote, {key: remote.get(key) for key in fixed_remote})
-        )
-    from booley.runtime import auth_token
-
-    try:
-        # The record is the single source of truth: `_validate_credential_policy` requires
-        # it to list the CLI app, so an app absent from it earns no credential key.
-        allowed = frozenset().union(
-            *(auth_token.allowed_credential_keys(cli, p) for cli, p in record.items())
-        )
-    except ValueError as exc:
-        raise RuntimeSpecError("invalid Sandbox credential policy; refresh the Sandbox") from exc
-    for key in auth_token.CREDENTIAL_ENV_KEYS:
-        if key in remote and (key not in allowed or remote[key] != f"${{localEnv:{key}}}"):
-            raise RuntimeSpecError("devcontainer.json credential environment has drifted")
-
-
-def _validate_gateway_environment(remote: dict[str, Any], record: dict[str, str]) -> None:
-    """Gateway settings are forwarded as host references, and only for Codex on the gateway."""
-    gateway_keys = {key for key in remote if key.startswith("BOOLEY_GATEWAY_")}
-    if record.get("codex") != GATEWAY_AUTH:
-        if gateway_keys:
-            raise RuntimeSpecError(
-                "devcontainer.json forwards gateway environment but Codex is not on the "
-                "gateway policy; refresh the Sandbox"
-            )
-        return
-    token_keys = gateway_keys & {GATEWAY_TOKEN_ENV, GATEWAY_TOKEN_COMMAND_ENV}
-    if (
-        GATEWAY_URL_ENV not in gateway_keys
-        or len(token_keys) != 1
-        or gateway_keys - set(GATEWAY_FORWARDED_ENV)
-        or any(remote[key] != f"${{localEnv:{key}}}" for key in gateway_keys)
-    ):
-        raise RuntimeSpecError(
-            "devcontainer.json gateway environment has drifted: expected the gateway URL and "
-            "exactly one token source, each a host reference; refresh the Sandbox"
-        )
-
-
-def _format_cli_record(record: Mapping[str, str]) -> str:
-    return ", ".join(f"{cli}={policy}" for cli, policy in record.items()) or "none"
-
-
-def _validate_credential_policy(
-    spec: dict[str, Any], project: Path, project_data: Path, app: str, record: dict[str, str]
-) -> None:
-    """Check the spec's CLI set, per-CLI policies and credential seeds against ``[agent]``."""
-    from booley.config.agent import BackendConfigError, project_credential_policies
-    from booley.runtime import auth_token
-
-    try:
-        found = project_credential_policies(project, booley_dir=project_data, selected=app)
-    except BackendConfigError as exc:
-        parsed = exc.__cause__
-        line = toml_error_line(parsed) if isinstance(parsed, tomllib.TOMLDecodeError) else None
-        raise ProjectConfigError(
-            f"booley.toml [agent] is invalid: {exc}", resolve_toml(project_data), line
-        ) from exc
-    # The set is recorded in [agent] clis order, which also fixes the name and volume order.
-    expected = dict(found.policies) if app in found.clis else {}
-    if app in auth_token.CREDENTIALS and app not in found.clis:
-        raise RuntimeSpecError(
-            f"Sandbox Agent CLI {app} is not in the Project's Agent CLIs "
-            f"({_format_cli_record(found.policies)}; without [agent] clis only [agent] "
-            "default is allowed)"
-        )
-    if list(record.items()) != list(expected.items()):
-        raise RuntimeSpecError(
-            f"Sandbox Agent CLIs {_format_cli_record(record)} differ from [agent] clis "
-            f"{_format_cli_record(expected)}"
-        )
-    remote = spec.get("remoteEnv", {})
-    primary = record[app] if app in record else found.policies[found.default]
-    if (
-        remote.get("BOOLEY_PRIMARY_AUTH") != primary
-        or remote.get("BOOLEY_CREDENTIAL_SCHEMA") != auth_token.CREDENTIAL_SCHEMA
-    ):
-        raise RuntimeSpecError("Sandbox credential policy/schema has drifted")
-    _validate_seed_targets(spec, record)
-
-
-def _validate_seed_targets(spec: dict[str, Any], record: dict[str, str]) -> None:
+def _validate_seed_targets(mounts: list[str], record: dict[str, str]) -> None:
     """Refuse any bind mount under ``AGENT_HOME`` except host skills and Codex's API-key seed."""
     from booley.runtime import auth_token
     from booley.runtime.session import devcontainer as dc
@@ -1767,7 +1238,7 @@ def _validate_seed_targets(spec: dict[str, Any], record: dict[str, str]) -> None
     codex_token_target = dc.APP_TOKEN_SEED_TARGET[auth_token.APP_CODEX]
     skills_prefix = f"{dc.HOST_SKILLS_SIDECAR}/"
     home_prefix = f"{dc.AGENT_HOME}/"
-    for raw in spec.get("mounts", []):
+    for raw in mounts:
         fields = _mount_fields(raw)
         if fields.get("type") != "bind":
             continue
@@ -1781,65 +1252,6 @@ def _validate_seed_targets(spec: dict[str, Any], record: dict[str, str]) -> None
         raise RuntimeSpecError(
             "Sandbox credential seed violates Project auth policy; refresh the Sandbox"
         )
-
-
-def _validate_t3_base_dir(container: dict[str, Any], project: Path) -> None:
-    """T3 Code's base directory spelling is the one of this Project."""
-    from booley.runtime.session import devcontainer as dc
-
-    if container.get(T3_BASE_DIR_ENV) != t3_project_base_dir(dc.canonical_project_id(project)):
-        raise RuntimeSpecError("T3 Code base directory environment differs from the Project's")
-
-
-def _validate_environment(
-    spec: dict[str, Any], license_environment: str | None, egress: str, project: Path
-) -> None:
-    container, remote = _environment_sections(spec)
-    # Checked before the exact key set so a Sandbox issued before the shared
-    # compiler cache gets the actionable refresh hint, not a generic key diff.
-    issued_roots = (container.get(COMPILER_CACHE_ROOT_ENV), remote.get(COMPILER_CACHE_ROOT_ENV))
-    if issued_roots != (ISSUED_COMPILER_CACHE_ROOT, ISSUED_COMPILER_CACHE_ROOT):
-        raise RuntimeSpecError("Compiler-cache root differs from fixed Sandbox policy")
-    if container.get(SANDBOX_IMAGE_ID_ENV) != spec.get("image"):
-        raise RuntimeSpecError("Sandbox Image identity environment differs from the pinned image")
-    allowed_container = {
-        COMPILER_CACHE_ROOT_ENV,
-        SANDBOX_IMAGE_ID_ENV,
-        *git_identity_environment(GitIdentity("Dev", "dev@localhost")),
-    }
-    if license_environment is not None:
-        allowed_container.add("XILINXD_LICENSE_FILE")
-    if egress == "unproxied":
-        # Its value was already checked by _validate_egress_mode.
-        allowed_container.add("BOOLEY_EGRESS")
-    cli_record = _spec_cli_record(spec)
-    if cli_record:  # T3 Code's state volume is issued; checked before the key set, as above
-        _validate_t3_base_dir(container, project)
-        allowed_container.add(T3_BASE_DIR_ENV)
-    if "TZ" in container:
-        zone = as_str(container["TZ"])
-        if zone is None or not is_iana_zone(zone):
-            raise RuntimeSpecError("devcontainer.json TZ is not an IANA zone name")
-        allowed_container.add("TZ")
-    if set(container) != allowed_container:
-        raise RuntimeSpecError(
-            "devcontainer.json contains unsupported container environment: "
-            + format_differences(
-                {"container_environment_keys": sorted(allowed_container)},
-                {"container_environment_keys": sorted(container)},
-            )
-        )
-    _validate_remote_environment(remote, egress, cli_record)
-    expected = license_environment
-    actual = container.get("XILINXD_LICENSE_FILE")
-    if actual != expected:
-        raise RuntimeSpecError("XILINXD_LICENSE_FILE differs from the host License Profile")
-
-
-def _validate_lifecycle(spec: dict[str, Any]) -> None:
-    for key in ("postCreateCommand", "postStartCommand"):
-        if spec.get(key) not in _ACCEPTED_FIXED_START_TAILS:
-            raise RuntimeSpecError(f"devcontainer.json {key} differs from fixed Booley policy")
 
 
 def _validate_overlaps(mounts: list[str]) -> None:
@@ -2530,18 +1942,11 @@ def _create_mask_source(spec: dict[str, Any]) -> None:
         raise RuntimeSpecError(f"cannot create the empty mask source {empty}: {exc}") from exc
 
 
-def _runtime_authority_error(spec: dict[str, Any], exc: Exception) -> RuntimeSpecError:
+def _runtime_authority_error(spec: sandbox_spec.SandboxSpec, exc: Exception) -> RuntimeSpecError:
     """Add sealed bind context when Vivado authority fails before mount validation."""
     cause = exc.__cause__ if exc.__cause__ is not None else exc
-    mounts = spec.get("mounts")
-    if isinstance(cause, authority.InstallationValidationError) and isinstance(mounts, list):
-        sources = [
-            fields.get("source", "")
-            for raw in mounts
-            if isinstance(raw, str)
-            and (fields := _mount_fields(raw)).get("type") == "bind"
-            and fields.get("target") == CONTAINER_TARGET
-        ]
+    if isinstance(cause, authority.InstallationValidationError):
+        sources = [mount.source for mount in spec.bind_mounts if mount.target == CONTAINER_TARGET]
         if len(sources) == 1 and sources[0]:
             return RuntimeSpecError(
                 f"generated bind source for {CONTAINER_TARGET} could not be validated: "
@@ -2737,20 +2142,15 @@ def _sandbox_spec_from_spec(
     *,
     egress: str,
     private_network: str | None,
-    t3_policy_sha256: str | _Unset | None = _UNSET,
+    t3_policy_sha256: str | None,
 ) -> sandbox_spec.SandboxSpec:
     memory, memory_swap = _extract_memory_limits(spec.get("runArgs"))
     spec_labels = {
         docker_cli.ROLE_LABEL: "interactive",
         docker_cli.PROJECT_ID_LABEL: project_label_id(str(project)),
     }
-    label_sha = (
-        _run_arg_label(spec.get("runArgs"), _T3_POLICY_DIGEST_LABEL)
-        if isinstance(t3_policy_sha256, _Unset)
-        else t3_policy_sha256
-    )
-    if label_sha is not None:
-        spec_labels[_T3_POLICY_DIGEST_LABEL] = label_sha
+    if t3_policy_sha256 is not None:
+        spec_labels[_T3_POLICY_DIGEST_LABEL] = t3_policy_sha256
     try:
         literal_env, forwarded, binds, volumes = _spec_env_and_mounts(project, spec)
         return sandbox_spec.SandboxSpec(
@@ -2797,6 +2197,11 @@ def _seal_sandbox_spec(
 def _typed_issuance_requirements(
     project_root: Path, spec: sandbox_spec.SandboxSpec, prior: Issuance, *, read_only: bool
 ) -> Iterator[eda_requirements.SessionEdaRequirements]:
+    """Resolve EDA authority only when the runtime has an active consumer.
+
+    Validating the issuance of a Project that requests neither a host install nor
+    a licence must not create or open the writable EDA authority store.
+    """
     prior_eda = (
         "XILINXD_LICENSE_FILE" in spec.env
         or prior.installation is not None
@@ -2885,6 +2290,9 @@ def _validate_typed_mounts(
     spec: sandbox_spec.SandboxSpec,
     requirements: eda_requirements.SessionEdaRequirements,
     stamp: Issuance,
+    t3_policy: tuple[bytes | None, bool] | None,
+    *,
+    published: bool,
 ) -> tuple[str, str | None]:
     raw_mounts = _typed_mounts_to_raw(project, spec)
     shadow = _require_project_data_mount(
@@ -2899,24 +2307,26 @@ def _validate_typed_mounts(
             "issued image no longer proves the canonical Booley Directory alias"
         )
     _validate_state_volume(raw_mounts, dict(spec.cli_policies), project)
-    _validate_seed_targets({"mounts": raw_mounts}, dict(spec.cli_policies))
+    _validate_seed_targets(raw_mounts, dict(spec.cli_policies))
     if requirements.installation_mount is not None:
         _require_exact_readonly_mount(raw_mounts, requirements.installation_mount)
     elif any(_mount_target(m) == CONTAINER_TARGET for m in raw_mounts):
         raise RuntimeSpecError("issued SandboxSpec exposes Vivado without host authorization")
-    t3_policy, changed = _narrowed_t3_policy_for_record(spec.image, spec.cli_policies)
+    policy, changed = t3_policy or _narrowed_t3_policy_for_record(spec.image, spec.cli_policies)
     t3_label_sha: str | None = None
-    if t3_policy is not None:
-        digest = hashlib.sha256(t3_policy).hexdigest()
+    if policy is not None:
+        digest = hashlib.sha256(policy).hexdigest()
         _require_t3_policy_mount(raw_mounts, digest)
-        _validate_t3_policy_artifact(t3_policy_file(digest), t3_policy)
+        if published:
+            _validate_t3_policy_artifact(t3_policy_file(digest), policy)
         t3_label_sha = digest if changed else None
     elif any(_mount_target(m) == T3_POLICY_TARGET for m in raw_mounts):
         raise RuntimeSpecError("unexpected T3 Code policy mount without allowed Agent CLIs")
     _validate_overlaps(raw_mounts)
     _validate_mount_surfaces(raw_mounts, shadow)
     _validate_physical_disjointness((project, *_writable_bind_sources(raw_mounts)))
-    _validate_bind_sources(raw_mounts)
+    if published:
+        _validate_bind_sources(raw_mounts)
     return primary, t3_label_sha
 
 
@@ -3007,6 +2417,42 @@ def _validate_typed_env_and_labels(
     _validate_typed_forwarded_and_labels(spec, stamp, t3_label_sha)
 
 
+def _validate_sealed_spec(
+    project: Path,
+    spec: sandbox_spec.SandboxSpec,
+    stamp: Issuance,
+    requirements: eda_requirements.SessionEdaRequirements,
+    egress: str,
+    t3_policy: tuple[bytes | None, bool] | None,
+    *,
+    published: bool,
+) -> None:
+    """Admission's typed checks of one sealed spec.
+
+    *t3_policy* is the narrowed T3 Code policy and whether it differs from the
+    image's, or ``None`` to read it from the spec's image. *published* adds the
+    checks of the host files issuance creates (the published policy file and the
+    bind sources), which preparation lacks.
+    """
+    _validate_typed_core(spec, requirements, egress)
+    primary, t3_label_sha = _validate_typed_mounts(
+        project, spec, requirements, stamp, t3_policy, published=published
+    )
+    _validate_typed_env_and_labels(
+        project, spec, requirements, stamp, egress, primary, t3_label_sha
+    )
+
+
+def _require_host_egress(spec: sandbox_spec.SandboxSpec, egress: str) -> None:
+    """Refuse a spec issued for the other host egress mode."""
+    declared = declared_egress(spec.env.get("BOOLEY_EGRESS"))
+    if spec.egress != egress or declared != egress:
+        actual = declared if declared != egress else spec.egress
+        raise EgressDriftError(
+            f"Sandbox spec egress mode '{actual}' differs from host [sandbox] egress = '{egress}'"
+        )
+
+
 def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSandboxSpec:
     """Validate the persisted v6 SandboxSpec in ProjectStore against live host authority.
 
@@ -3024,28 +2470,16 @@ def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSan
     ):
         raise RuntimeSpecError("host-issued SandboxSpec digest does not match issuance metadata")
     _reject_external_issued_source(project, stamp.project_data_source)
-    if spec.egress != egress or declared_egress(spec.env.get("BOOLEY_EGRESS")) != egress:
-        raise EgressDriftError(
-            f"Sandbox spec egress mode '{spec.egress}' differs from host [sandbox] egress = '{egress}'"
-        )
-    assert stamp.project_data_source is not None
-    raw_binds = [
-        f"source={b.source},target={b.target},type=bind{',readonly' if b.readonly else ''}"
-        for b in spec.bind_mounts
-    ]
+    _require_host_egress(spec, egress)
     with (
-        _authority_errors({"mounts": raw_binds}),
+        _authority_errors(spec),
         _typed_issuance_requirements(project, spec, stamp, read_only=read_only) as leased,
     ):
         _validate_image_identity_value(spec.image, stamp)
         requirements = eda_requirements.with_relay_identity(
             leased, runner=host_docker.relay_docker
         )
-        _validate_typed_core(spec, requirements, egress)
-        primary, t3_label_sha = _validate_typed_mounts(project, spec, requirements, stamp)
-        _validate_typed_env_and_labels(
-            project, spec, requirements, stamp, egress, primary, t3_label_sha
-        )
+        _validate_sealed_spec(project, spec, stamp, requirements, egress, None, published=True)
         _validate_grant_identity(stamp, requirements)
     return record
 

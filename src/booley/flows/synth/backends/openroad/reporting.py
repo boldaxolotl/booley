@@ -4,14 +4,26 @@ from __future__ import annotations
 
 import contextlib
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
+from booley.core.boundary import as_float
 from booley.evidence.timing import derive_critical_path_and_fmax
-from booley.flows.synth.timing import DEFAULT_TIMING_REPORT_PATHS, parse_perclock
+from booley.flows.synth.timing import (
+    DEFAULT_TIMING_REPORT_PATHS,
+    PerClockRow,
+    UnconstrainedTiming,
+    parse_perclock,
+    parse_unconstrained_timing,
+)
 
 _STA_SLACK_RE = re.compile(r"STA_WORST_SLACK_NS:\s*([-+]?\d+(?:\.\d+)?)")
 _REG2REG_SLACK_RE = re.compile(r"STA_REG2REG_SLACK_NS:\s*([-+]?\d+(?:\.\d+)?)")
+_INSTANCE_COUNT_RE = re.compile(r"OPENROAD_INSTANCE_COUNT:\s*(\d+)")
+_AREA_RE = re.compile(
+    r"Design\s+area\s+([\d.]+)\s*um?\^2\s+[\d.]+\s*%\s*utilization", re.IGNORECASE
+)
 
 
 def slack_cap_tcl(slacks_var: str) -> str:
@@ -76,8 +88,8 @@ def path_clocks_tcl(marker: str, path_expr: str) -> str:
     """Tcl that prints *marker* with the clocks of the timing path *path_expr*.
 
     The line reads ``<marker>: same_clock=<1|0> capture_period_ns=<ns|NA>``.
-    Python derives the critical path and Fmax from it only for a same-clock
-    path (:func:`print_overall_fmax`). Under ``catch``: a failing query yields
+    Python derives Fmax from it only for a same-clock path
+    (:func:`parse_openroad_results`). Under ``catch``: a failing query yields
     no marker, hence no Fmax, instead of aborting the ``-exit`` run. Like the
     slack queries, it must run before ``report_checks``, which frees the path
     objects.
@@ -170,23 +182,6 @@ def constraint_check_tcl(report_dir: Path) -> str:
     )
 
 
-def parse_reg2reg_slack(source: str | Path) -> float | None:
-    """Parse the worst reg->reg setup slack (ns) from STA stdout, or None."""
-    if isinstance(source, Path):
-        if not source.exists():
-            return None
-        text = source.read_text(encoding="utf-8", errors="replace")
-    else:
-        text = source
-    match = _REG2REG_SLACK_RE.search(text)
-    if not match:
-        return None
-    try:
-        return float(match.group(1))
-    except ValueError:
-        return None
-
-
 class PathClocks(NamedTuple):
     """The clocks of one timing path, from a :func:`path_clocks_tcl` marker."""
 
@@ -204,56 +199,6 @@ def parse_path_clocks(text: str, marker: str) -> PathClocks | None:
         return None
     period = None if match.group(2) == "NA" else float(match.group(2))
     return PathClocks(match.group(1) == "1", period)
-
-
-def _same_clock_timing(
-    slack_ns: float, clocks: PathClocks | None
-) -> tuple[float | None, float | None]:
-    """Critical path (ps) and Fmax (MHz) of a path, or ``(None, None)``.
-
-    Only a path launched and captured by one clock is timed against that
-    clock's period; with another clock, an unclocked end, or no clocks marker
-    the path has no critical path or Fmax, only its slack.
-    """
-    if clocks is None or not clocks.same_clock:
-        return None, None
-    return derive_critical_path_and_fmax(clocks.capture_period_ns, slack_ns)
-
-
-def print_reg2reg_fmax(stdout: str) -> bool:
-    """Emit derived reg->reg critical-path (ps) + Fmax (MHz) markers.
-
-    The Tcl prints the worst reg->reg path's slack and its clocks
-    (``STA_REG2REG_CLOCKS``); the derivation lives here in Python, exactly
-    like the overall critical path. The markers are printed only for a
-    same-clock path, and Fmax only when the critical path is positive.
-    No-op when the slack marker is absent (combinational design / degraded STA).
-
-    Returns True iff the reg->reg slack marker was present — callers gate the
-    "no timing at all" degrade on this so a false-pathed overall worst path
-    never buries the internal Fmax.
-    """
-    slack_ns = parse_reg2reg_slack(stdout)
-    if slack_ns is None:
-        return False
-    critical_path_ps, fmax_mhz = _same_clock_timing(
-        slack_ns, parse_path_clocks(stdout, "STA_REG2REG_CLOCKS")
-    )
-    if critical_path_ps is not None:
-        print(f"STA_REG2REG_CRITICAL_PATH_PS: {critical_path_ps:.3f}")
-    if fmax_mhz is not None:
-        print(f"STA_REG2REG_FMAX_MHZ: {fmax_mhz:.3f}")
-    return True
-
-
-def print_overall_fmax(slack_ns: float, clocks: PathClocks | None) -> None:
-    """Emit the overall worst-path slack + derived critical-path/Fmax markers."""
-    print(f"STA_WORST_SLACK_NS: {slack_ns:.6f}")
-    critical_path_ps, fmax_mhz = _same_clock_timing(slack_ns, clocks)
-    if critical_path_ps is not None:
-        print(f"STA_CRITICAL_PATH_PS: {critical_path_ps:.3f}")
-    if fmax_mhz is not None:
-        print(f"STA_FMAX_MHZ: {fmax_mhz:.3f}")
 
 
 def perclock_timing_tcl() -> str:
@@ -314,95 +259,99 @@ def perclock_timing_tcl() -> str:
     )
 
 
-def emit_perclock_markers(stdout: str) -> bool:
-    """Re-print canonical ``STA_PERCLOCK`` markers parsed from *stdout*.
-
-    The raw markers land in the STA EDA tool's own stdout (captured to its log), not
-    on the synthesis process stdout the ASIC Flow reads — so, exactly like the
-    overall and reg->reg markers, they are re-emitted here via ``print`` to reach
-    the metric parser. Returns True iff at least one clock was surfaced.
-    """
-    rows = parse_perclock(stdout)
-    for name, row in rows.items():
-        wns = "NA" if row.wns_ns is None else f"{row.wns_ns:.6f}"
-        whs = "NA" if row.whs_ns is None else f"{row.whs_ns:.6f}"
-        period = 0.0 if row.period_ns is None else row.period_ns
-        print(
-            f"STA_PERCLOCK: name={name} period_ns={period:.6f} wns_ns={wns} whs_ns={whs} "
-            f"setup_same_clock={int(row.setup_same_clock)}"
-        )
-    return bool(rows)
-
-
-def emit_timing_markers(stdout: str, report_dir: Path) -> bool:
-    """Emit the STA stdout markers from a completed timing run; report if any.
-
-    The overall worst path and the internal reg->reg group are **independent**
-    timing data.  A user SDC that false-paths the I/O worst path (or an
-    otherwise I/O-bound design) leaves the overall ``find_timing_paths`` query
-    empty — no ``STA_WORST_SLACK_NS`` — yet the reg->reg group is still valid
-    and its Fmax is the number the RTL author actually needs.  Historically the
-    engines bailed (``return False``, degrade to nothing) the instant the
-    overall slack was absent, dropping the reg->reg markers with it and
-    collapsing the QoR line to area-only even though the data sat in run.log.
-
-    This helper emits whatever is present: overall markers when the overall
-    slack parses, reg->reg markers whenever the reg->reg slack marker is
-    present (each path's critical path and Fmax come from its own clocks, and
-    only when it launches and captures on one clock), and the
-    ``STA_REPORT``/``STA_CSV_REPORT`` pointers when *either* surfaced.  ``STA_REG2REG_REPORT`` points at the reg->reg path detail and is
-    emitted only when that report was actually written — the Tcl skips it on a
-    register-free design, and a dangling pointer reads worse than none.
-    Returns True iff any timing datum was surfaced (so the caller only
-    degrades/falls back when there is genuinely nothing).  (SETUP-29)
-    """
-    slack_ns = parse_sta_worst_slack(stdout)
-    if slack_ns is None:
-        # The CSV carries no clocks, so this slack yields no critical path or Fmax.
-        slack_ns = parse_overall_csv_worst_slack(report_dir / "overall.csv.rpt")
-    if slack_ns is not None:
-        print_overall_fmax(slack_ns, parse_path_clocks(stdout, "STA_WORST_CLOCKS"))
-    reg2reg_emitted = print_reg2reg_fmax(stdout)
-    # Per-clock markers are independent of the overall/reg->reg queries: a
-    # design whose overall worst path is false-pathed still reports genuine
-    # per-clock Fmax, and vice versa. Re-emit whatever the engine surfaced.
-    perclock_emitted = emit_perclock_markers(stdout)
-    if slack_ns is None and not reg2reg_emitted and not perclock_emitted:
-        return False
-    print(f"STA_REPORT: {report_dir / 'overall.rpt'}")
-    print(f"STA_CSV_REPORT: {report_dir / 'overall.csv.rpt'}")
-    reg2reg_rpt = report_dir / "reg2reg.rpt"
-    if reg2reg_rpt.exists():
-        print(f"STA_REG2REG_REPORT: {reg2reg_rpt}")
-    return True
-
-
-def parse_sta_worst_slack(text: str) -> float | None:
-    """Parse worst setup slack in ns from Booley's ``STA_WORST_SLACK_NS`` marker.
-
-    Only the marker counts. OpenROAD's own log lines (for example GPL-0028's
-    ``Bin count (X, Y): 4 , 4``) can look like numeric CSV rows, so scanning
-    the log for them would invent a slack for a design with no timing paths.
-    """
-    marker = _STA_SLACK_RE.search(text)
-    if marker is None:
-        return None
-    return float(marker.group(1))
-
-
-def parse_overall_csv_worst_slack(path: Path) -> float | None:
+def parse_overall_csv_worst_slack(text: str) -> float | None:
     """Return the minimum slack in Booley's own ``overall.csv.rpt``, if any.
 
     The file is written by Booley's STA Tcl as ``startpoint,endpoint,slack``
     rows, so the third field of every row with at least three fields is a
-    slack. A missing or empty file (STA found no paths) yields ``None``.
+    slack. An empty file (STA found no paths) yields ``None``.
     """
-    if not path.exists():
-        return None
     values: list[float] = []
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in text.splitlines():
         parts = [part.strip() for part in line.split(",")]
         if len(parts) >= 3:
             with contextlib.suppress(ValueError):
                 values.append(float(parts[2]))
     return min(values) if values else None
+
+
+def parse_openroad_area(text: str) -> float | None:
+    """Parse the placed area in µm² from ``report_design_area`` output.
+
+    Accepts both the legacy ``u^2`` unit and 26Q3's ``um^2`` spelling. Returns
+    None when the line is absent or unparseable.
+    """
+    match = _AREA_RE.search(text)
+    return as_float(match.group(1)) if match else None
+
+
+@dataclass(frozen=True)
+class OpenRoadResults:
+    """What a fresh OpenROAD log and its overall CSV report measured."""
+
+    area_um2: float | None
+    instance_count: int | None
+    worst_slack_ns: float | None
+    reg2reg_slack_ns: float | None
+    reg2reg_fmax_mhz: float | None
+    per_clock: dict[str, PerClockRow]
+    unconstrained: UnconstrainedTiming | None
+
+    @property
+    def timing_reported(self) -> bool:
+        """Whether any timing query reported a slack or a clock."""
+        return (
+            self.worst_slack_ns is not None
+            or self.reg2reg_slack_ns is not None
+            or bool(self.per_clock)
+        )
+
+
+def _overall_worst_slack(log: str, overall_csv: str | None) -> float | None:
+    """The minimum ``STA_WORST_SLACK_NS`` of *log*, else of the CSV report.
+
+    Only the marker counts in the log. OpenROAD's own lines (for example
+    GPL-0028's ``Bin count (X, Y): 4 , 4``) can look like numeric CSV rows, so
+    scanning the log for them would invent a slack for a design with no paths.
+    """
+    markers = [float(slack) for slack in _STA_SLACK_RE.findall(log)]
+    if markers:
+        return min(markers)
+    slack = as_float(parse_overall_csv_worst_slack(overall_csv or ""))
+    return None if slack is None else round(slack, 6)
+
+
+def _reg2reg_fmax(log: str, slack_ns: float) -> float | None:
+    """Fmax (MHz) of the reg->reg path with *slack_ns*, or None.
+
+    Only a path launched and captured by one clock is timed against that
+    clock's period; with another clock, an unclocked end, or no clocks marker
+    the path has only its slack.
+    """
+    clocks = parse_path_clocks(log, "STA_REG2REG_CLOCKS")
+    if clocks is None or not clocks.same_clock:
+        return None
+    _, fmax_mhz = derive_critical_path_and_fmax(clocks.capture_period_ns, slack_ns)
+    return None if fmax_mhz is None else round(fmax_mhz, 3)
+
+
+def parse_openroad_results(log: str, overall_csv: str | None) -> OpenRoadResults:
+    """Read area, instance count and timing from an OpenROAD *log*.
+
+    The overall, reg->reg and per-clock queries are independent: an SDC that
+    false-paths the overall worst path still leaves the internal Fmax, and the
+    reverse. (SETUP-29)
+    """
+    area_um2 = parse_openroad_area(log)
+    instance_counts = _INSTANCE_COUNT_RE.findall(log)
+    reg2reg = [float(slack) for slack in _REG2REG_SLACK_RE.findall(log)]
+    return OpenRoadResults(
+        area_um2=None if area_um2 is None else round(area_um2, 3),
+        instance_count=int(instance_counts[-1]) if instance_counts else None,
+        worst_slack_ns=_overall_worst_slack(log, overall_csv),
+        reg2reg_slack_ns=min(reg2reg) if reg2reg else None,
+        # The Fmax is the first (worst) path's, which the clocks marker describes.
+        reg2reg_fmax_mhz=_reg2reg_fmax(log, reg2reg[0]) if reg2reg else None,
+        per_clock=parse_perclock(log),
+        unconstrained=parse_unconstrained_timing(log),
+    )

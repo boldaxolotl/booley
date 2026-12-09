@@ -14,9 +14,10 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from booley.core import doctor_selftest
 from booley.core.host_shell import quote_arg
 from booley.flows.synth.recipe import synth_target_tools
-from booley.fusesoc import fusesoc_registry, selftest_overlay, stealth_cores
+from booley.fusesoc import fusesoc_registry, stealth_cores
 from booley.fusesoc.fusesoc_registry import (
     DEFAULT_FUSESOC_CMD,
     CoreCollisionError,
@@ -467,7 +468,7 @@ class TestEnumerate:
         with pytest.raises(UnknownTargetError, match="Unknown target"):
             TargetCatalog.build(tmp_path).select("lint_selftest_bad")
 
-        monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+        monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
         handle = TargetCatalog.build(tmp_path).select("lint_selftest_bad")
         assert handle.selector == "lint_selftest_bad"
 
