@@ -42,6 +42,7 @@ from booley.flows.synth.recipe import (
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import StaTimingConfig
 from booley.fusesoc import fusesoc_registry
+from booley.fusesoc.launcher import launcher_command
 from booley.fusesoc.stealth_cores import stealth_cores_enabled
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
@@ -308,12 +309,8 @@ _REAL_SETUP_HANDLE = fusesoc_registry.setup_command_for_handle
 
 
 def _fusesoc_cmd() -> list[str]:
-    """Return the FuseSoC argv: the console script, else ``python -c`` without one."""
-    import sys
-
-    if shutil.which("fusesoc"):
-        return list(fusesoc_registry.DEFAULT_FUSESOC_CMD)
-    return [sys.executable, "-c", "from fusesoc.main import main; main()"]
+    """Return the FuseSoC argv, through Booley's launcher."""
+    return launcher_command()
 
 
 def _real_resolve_handle(handle, **kwargs):

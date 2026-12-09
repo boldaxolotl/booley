@@ -64,7 +64,8 @@ class Project(NamedTuple):
         cmd = launcher.launcher_command(
             stealth_core_root=self.cores, project_root=self.root, **extra
         )
-        base = cmd if launched else [sys.executable, "-P", "-m", "fusesoc.main"]
+        # Without the roots the launcher is plain FuseSoC, loading simplesat on 3.15 (#7146).
+        base = cmd if launched else launcher.launcher_command()
         config = ["--config", str(self.tmp / "fusesoc.conf"), "--cores-root", str(self.cores)]
         command = [*base, *config, "run", "--build-root", "build", *args, "::toy:0"]
         return run_bounded_child(command, cwd=self.tmp)
