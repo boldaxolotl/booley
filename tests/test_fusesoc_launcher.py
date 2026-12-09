@@ -264,6 +264,20 @@ def test_ignored_dirs_option_is_scoped_per_library_root() -> None:
     assert seen == [["cfg"], ["cfg", str(root / "build")]]
 
 
+def test_library_inside_a_pruned_symlink_target_outside_every_root_is_skipped() -> None:
+    launcher = import_module("booley.fusesoc.launcher")
+    root = Path(os.path.realpath(Path.cwd()))
+    target = root.parent / "cache"  # what a ``build`` link in the root points at
+    manager = launcher.IgnoringCoreManager(
+        Config(), ignored_dirs={str(root): frozenset({str(target)})}
+    )
+    seen: list[list[str]] = []
+    manager._load_cores = lambda library, ignored: seen.append(list(ignored))  # pyright: ignore[reportAttributeAccessIssue]
+    manager.add_library(Library("stale", str(target / "stale")), ["cfg"])
+    manager.add_library(Library("other", str(root.parent / "other")), ["cfg"])
+    assert seen == [["cfg"]]
+
+
 @pytest.mark.parametrize(
     "argument",
     [

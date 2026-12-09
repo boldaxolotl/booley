@@ -299,17 +299,22 @@ class IgnoringCoreManager(CoreManager):
         root = max(
             (r for r in self._ignored_by_root if _is_within(location, r)), key=len, default=None
         )
-        if root is None:
-            super().add_library(library, ignored_dirs)
-            return
-        pruned = self._ignored_by_root[root]
+        # Outside every mapped root, only a symlink target a root's walk prunes still applies.
+        pruned = (
+            self._ignored_by_root[root]
+            if root is not None
+            else frozenset().union(*self._ignored_by_root.values())
+        )
         if location not in self._ignored_by_root and any(_is_within(location, p) for p in pruned):
             return  # a library rooted in a pruned directory would load the copy first
-        super().add_library(library, [*ignored_dirs, *pruned])
+        super().add_library(
+            library, [*ignored_dirs, *pruned] if root is not None else ignored_dirs
+        )
 
 
 def _is_within(path: str, root: str) -> bool:
     """Whether the real *path* is *root* or below it."""
+    path, root = os.path.normcase(path), os.path.normcase(root)
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
