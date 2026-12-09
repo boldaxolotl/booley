@@ -203,7 +203,7 @@ class IssuedSandboxSpec:
 
 @dataclass(frozen=True, slots=True)
 class _PreparedSessionSpec:
-    """Side-effect-free, pinned and sealed prospective Sandbox specification."""
+    """Side-effect-free, pinned, unsealed prospective Sandbox specification."""
 
     digest: str
     inputs: _SessionSpecInputs
