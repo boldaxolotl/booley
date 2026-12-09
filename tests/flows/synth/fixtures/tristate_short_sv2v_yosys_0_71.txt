@@ -123,7 +123,7 @@ Found and reported 4 problems.
 
         +----------Local Count, excluding submodules.
         |        +-Local Area, excluding submodules.
-        |        | 
+        |        |
        18        - wires
        18        - wire bits
        15        - public wires
@@ -137,4 +137,3 @@ Found and reported 4 problems.
 
    Chip area for module '\dut': 11.704000
      of which used for sequential elements: 9.044000 (77.27%)
-

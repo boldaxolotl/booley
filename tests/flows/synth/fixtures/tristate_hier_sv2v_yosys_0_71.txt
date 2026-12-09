@@ -64,7 +64,7 @@ Found and reported 0 problems.
 
         +----------Local Count, excluding submodules.
         |        +-Local Area, excluding submodules.
-        |        | 
+        |        |
        10        - wires
        13        - wire bits
         8        - public wires
@@ -83,7 +83,7 @@ Found and reported 0 problems.
 
         +----------Local Count, excluding submodules.
         |        +-Local Area, excluding submodules.
-        |        | 
+        |        |
         9        - wires
        12        - wire bits
         5        - public wires
@@ -102,13 +102,13 @@ Found and reported 0 problems.
 
         +----------Count including submodules.
         |        +-Area including submodules.
-        |        | 
+        |        |
         8    18.62 dut
         6    9.576 tbus
 
         +----------Count including submodules.
         |        +-Area including submodules.
-        |        | 
+        |        |
        19        - wires
        25        - wire bits
        13        - public wires
@@ -128,4 +128,3 @@ Found and reported 0 problems.
 
    Chip area for top module '\dut': 18.620000
      of which used for sequential elements: 9.044000 (48.57%)
-
