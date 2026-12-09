@@ -16,7 +16,6 @@ from booley.harness.dashboard.reviewed_commit import read_review_status
 from booley.harness.dashboard.web_snapshot import worktree_jobs
 from booley.harness.standalone_job import standalone_jobs_dir
 from booley.measurement.run_document import SCHEMA
-from booley.measurement.run_key import resolve_measurement_key
 from booley.review.review_run import (
     DISCOVERY_KIND,
     ERROR,
@@ -77,12 +76,13 @@ def _write_measurement(
     markdown: str | None = None,
     status: str = "completed",
     finished_at: str = "2026-10-08T10:00:05.000000Z",
+    booley_tree: str | None = None,
 ) -> Path:
-    key = resolve_measurement_key(checkout, commit).key
+    tree = git(checkout, "rev-parse", f"{commit}^{{tree}}")
     doc = {
         "schema": SCHEMA,
         "run_id": run_id,
-        "key": {"project_tree": key.project_tree, "booley_tree": key.booley_tree},
+        "key": {"project_tree": tree, "booley_tree": booley_tree},
         "status": status,
         "started_at": "2026-10-08T10:00:00.000000Z",
         "finished_at": finished_at,
@@ -103,7 +103,7 @@ def _write_measurement(
             }
         ],
     }
-    path = booley_dir / "measurements" / key.project_tree / f"{run_id}.json"
+    path = booley_dir / "measurements" / tree / f"{run_id}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(json.dumps(doc).encode())
     md = path.with_suffix(".md")
@@ -127,6 +127,7 @@ def _write_review(
         "commit": commit,
         "outcome": outcome,
         "reviews": [],
+        "booley_commit": "c" * 40,  # an earlier record's separate Booley Directory commit
     }
     json_path = store_review_run(booley_dir, doc, markdown or "")
     md_path = json_path.with_suffix(".md")
@@ -207,6 +208,22 @@ def _setup_measurement_case(
             world.booley, world.wt, anc, "r0", [("met", 100)], markdown="# A\n"
         )
         text, state = f"last Measured {sa} · latest {sh}: not measured", "unmeasured"
+    elif case == "booley_directory_repository":
+        # What an older release stored where ``.booley`` was also its own repository.
+        nested = world.wt / ".booley"
+        git(nested, "init", "-q")
+        git(nested, "add", "booley.toml")
+        git(nested, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "r")
+        _write_measurement(
+            world.booley,
+            world.wt,
+            head,
+            "r1",
+            [("met", 100)],
+            markdown="# P\n",
+            booley_tree=git(nested, "rev-parse", "HEAD^{tree}"),
+        )
+        text, state = f"latest {sh}: not measured", "unmeasured"
     elif case == "measuring_standalone":
         _measure_job(
             world,
@@ -239,6 +256,7 @@ def _setup_measurement_case(
         "error_with_ancestor",
         "unmet_no_ancestor",
         "unmeasured_with_ancestor",
+        "booley_directory_repository",
         "measuring_standalone",
         "measuring_mcp",
         "measuring_no_counts",
@@ -444,8 +462,8 @@ def test_snapshot_omits_status_on_missing_invalid_or_corrupt_inputs(world, monke
         (world.wt / ".booley" / "metrics.toml").write_bytes(b"[broken\n")
         assert "measurement" not in _snapshot(client, world.wt)["header"]
         head = _commit_metrics(world.wt)
-        key = resolve_measurement_key(world.wt, head).key
-        corrupt = world.booley / "measurements" / key.project_tree / "bad.json"
+        tree = git(world.wt, "rev-parse", f"{head}^{{tree}}")
+        corrupt = world.booley / "measurements" / tree / "bad.json"
         corrupt.parent.mkdir(parents=True, exist_ok=True)
         corrupt.write_bytes(b"{corrupt")
         assert "measurement" not in _snapshot(client, world.wt)["header"]

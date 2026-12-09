@@ -15,9 +15,10 @@ checkout (``test_run`` set), else they read "no base value".
 a drop appears both in :attr:`BaseRunView.worsened` and in
 :attr:`BaseRunView.tests_dropped`; the renderer (#3505) may merge the two.
 
-A base run is the latest stored run of the Base's project tree measured under the rules
-Base's tree, else the latest whatever its rules tree (``rules_differ``), and whatever its
-status, so an unmet, errored or stopped base run still gives Δ and warnings.
+A base run is the latest stored run of the Base's project tree measured under that tree's
+own rules, else the latest one an older release stored under a separate rules tree
+(``rules_differ``), whatever its status, so an unmet, errored or stopped base run still
+gives Δ and warnings.
 """
 
 from __future__ import annotations
@@ -294,11 +295,7 @@ def _no_base_run(
 
 
 def base_run_view(
-    repository: Path,
-    store: MeasurementStore,
-    head: Mapping[str, Any],
-    base: Base,
-    rules_tree: str | None,
+    repository: Path, store: MeasurementStore, head: Mapping[str, Any], base: Base
 ) -> BaseRunView:
     """The Δ and base-run warnings of the *head* run document against the Base's run.
 
@@ -306,8 +303,7 @@ def base_run_view(
     of: every Δ reads "no base run" and ``command`` would create it (never started here).
     An unreadable stored document: ``problem`` carries the store's message, every Δ reads
     "no base run" and there is no command, because a new run would not heal the lookup.
-    *rules_tree* is the Booley Directory tree a base run should have been measured under
-    (``None``: no preference); a base run under another tree sets ``rules_differ``.
+    A base run stored under a separate rules tree sets ``rules_differ``.
     """
     if base.commit is None:
         return BaseRunView(
@@ -322,7 +318,7 @@ def base_run_view(
         )
     tree = raw_git(repository, "rev-parse", "--verify", f"{base.commit}^{{tree}}")
     try:
-        run = store.base_run(tree.decode("ascii").strip(), rules_tree)
+        run = store.base_run(tree.decode("ascii").strip())
     except MeasurementStoreError as error:
         return _no_base_run(head, base.commit, None, str(error))
     if run is None:
@@ -332,5 +328,5 @@ def base_run_view(
         compared,
         base=base.commit,
         base_run_id=run.run_id,
-        rules_differ=rules_tree is not None and run.key.booley_tree != rules_tree,
+        rules_differ=run.key.booley_tree is not None,
     )
