@@ -2285,9 +2285,10 @@ def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSan
         or spec.labels.get(sandbox_spec.SPEC_DIGEST_LABEL) != stamp.spec_sha256
     ):
         raise RuntimeSpecError("host-issued SandboxSpec digest does not match issuance metadata")
-    # The digest ignores these labels, yet the container is labelled from them.
-    sealing = dict(item.split("=", 1) for item in labels(stamp))
-    if any(spec.labels.get(key) != sealing[key] for key in sandbox_spec.DERIVED_ISSUANCE_LABELS):
+    # The container is labelled from the spec, and every issuance label must reach it; the
+    # digest ignores the derived ones.
+    sealing = (item.split("=", 1) for item in labels(stamp))
+    if any(spec.labels.get(key) != value for key, value in sealing):
         raise RuntimeSpecError("issued SandboxSpec sealing labels differ from its issuance")
     _reject_external_issued_source(project, stamp.project_data_source)
     _require_host_egress(spec, egress)

@@ -3075,6 +3075,8 @@ def _mutate_mounts_or_labels(doc: dict[str, Any], case: str) -> None:
         raw_spec["labels"]["booley.license-profile"] = "other"
     elif case == "missing-derived-label":
         del raw_spec["labels"]["booley.license-profile"]
+    elif case == "foreign-project-label":
+        raw_spec["labels"][docker_cli.PROJECT_ID_LABEL] = "other"
     elif case == "booley-dir-view-missing":
         binds[:] = [bind for bind in binds if bind["target"] != "/work/.booley"]
 
@@ -3088,6 +3090,7 @@ def _mutate_mounts_or_labels(doc: dict[str, Any], case: str) -> None:
         ("unauthorized-vivado", "Vivado without host authorization"),
         ("drifted-labels", "sealing labels differ"),
         ("missing-derived-label", "sealing labels differ"),
+        ("foreign-project-label", "sealing labels differ"),
         ("booley-dir-view-missing", "workspace view must be pinned"),
     ],
 )
