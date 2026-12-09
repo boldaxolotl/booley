@@ -1,6 +1,6 @@
 # Doctor
 
-`booley doctor` checks that Booley's setup works in your Project: the
+Doctor checks that Booley's setup works in your Project: the
 configuration, Targets and `.core` files, the Sandbox and its image, the
 EDA tools, and the agent's access to its model provider. Run it after setup,
 after updating Booley, and whenever a Flow or the agent stops working.
@@ -10,23 +10,19 @@ reports a failing test is healthy machinery; the Flows judge the design.
 
 ## Run Doctor
 
-Doctor checks what it can see from where it runs, so it gives a different view
-from each side:
+Doctor has one command for each side of the Sandbox:
 
-- **Host terminal:** the Booley install, Docker, the Sandbox Image, Booley UI,
-  the relay that connects your browser to it, the
-  [Dashboard](USAGE.md#the-dashboard) that the Sandbox serves with Booley UI,
-  and the Project configuration. Doctor starts the Sandbox for its Flow
-  dry-runs. It never completes pending Sandbox recovery: it warns and skips
-  the checks that need the Sandbox until `booley session up` completes it.
-- **[Container terminal](USAGE.md#read-this-first)** (a Booley UI thread's
-  terminal, or `booley session enter` on the host): the same configuration plus
-  the tools, the MCP server (Booley's own server must answer on its port;
-  another process holding the port fails the check), Booley UI, the Dashboard,
-  and agent setup inside the Sandbox.
+- **`booley host doctor`** in a host terminal; see
+  [Check the host only](#check-the-host-only).
+- **`booley doctor`** in a [container terminal](USAGE.md#read-this-first) (a
+  Booley UI thread's terminal, or `booley session enter -- booley doctor` on
+  the host): the configuration, the tools, the MCP server, Booley UI, the
+  [Dashboard](USAGE.md#the-dashboard), and agent setup inside
+  the Sandbox.
 
-Run plain `booley doctor` for everyday checks. It checks configuration and
-prepares each Flow without running a simulation, lint, or synthesis.
+Run plain `booley doctor` in the Sandbox for everyday checks. It checks
+configuration and prepares each Flow without running a simulation, lint, or
+synthesis.
 
 Run `booley doctor --deep` in the Sandbox, on the main checkout, when Doctor
 says deep validation is due (see [Deep checks](#deep-checks)). It runs real

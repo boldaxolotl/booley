@@ -16,7 +16,9 @@ from booley.core.timefmt import rfc3339_from_datetime
 from booley.harness import auto_doctor, doctor, doctor_shared
 from booley.harness import booley as cli
 from booley.runtime import health, health_presentation
+from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
+from tests.sandbox_venue_fake import place
 
 NOW = datetime(2026, 10, 12, 12, tzinfo=UTC)
 
@@ -274,6 +276,7 @@ def test_interpreted_lint_design_findings_remain_healthy(project):
 
 
 def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
+    place(monkeypatch, RuntimeLocation.HOST)
     root, directory = project
     result = _result(Severity.FAIL)
     _write(root, directory, result, age=timedelta(days=2))
@@ -289,7 +292,7 @@ def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
     assert "1 FAIL" in message
     # Stale findings are never presented as current health.
     assert message.startswith(f"Automatic Doctor result is out of date ({expired}); ")
-    assert "run `booley doctor`" in message
+    assert "booley session enter -- booley doctor" in message
 
     # Doctor's session start schedules a recheck rather than announcing stale findings.
     # private: `booley session up`, the public route, starts a Sandbox.

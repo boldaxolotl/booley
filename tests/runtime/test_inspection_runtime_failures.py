@@ -186,6 +186,9 @@ def test_runtime_rejects_broken_isolation_before_vivado_probe(
     assert len(failures) == 1 and "forbidden host-authority surface" in failures[0].message
     if failure == "hand-written":
         assert failures[0].fix == sandbox_apply.HAND_WRITTEN_SANDBOX_STEPS
+    else:
+        assert "`booley host doctor`" in failures[0].fix
+        assert failures[0].fix.endswith("then rerun `booley doctor` here")
     assert not calls
 
 
