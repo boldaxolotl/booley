@@ -509,7 +509,7 @@ def _assert_symlink_refusal(message: str, entry: Path, target: Path) -> None:
         str(entry),
         str(target.resolve()),
         "booley init",
-        "Versioned Booley Directory",
+        "Project repository",
         "recreate",
     ):
         assert expected in message

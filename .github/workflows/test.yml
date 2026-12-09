@@ -118,6 +118,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Classify changed paths
@@ -162,6 +163,8 @@ jobs:
         run: echo "started_at_epoch=$(date +%s)" >> "${GITHUB_OUTPUT}"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -197,10 +200,12 @@ jobs:
 
       - name: Enforce budget
         if: always()
+        env:
+          STARTED_AT_EPOCH: ${{ steps.duration-clock.outputs.started_at_epoch }}
         run: >-
           PYTHONPATH=src python .github/scripts/ci_duration_budget.py
           --label release-semantic
-          --started-at-epoch "${{ steps.duration-clock.outputs.started_at_epoch }}"
+          --started-at-epoch "${STARTED_AT_EPOCH}"
           --budget-seconds 60
           --summary "${GITHUB_STEP_SUMMARY}"
 
@@ -212,6 +217,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check documentation diff
@@ -260,7 +266,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: docs-check
 
@@ -274,6 +280,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -300,6 +308,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 2
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -325,6 +334,13 @@ jobs:
 
       - name: Validate GitHub Actions workflows
         run: '"${RUNNER_TEMP}/actionlint" -color'
+
+      - uses: ./.github/actions/install-zizmor # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - name: Audit workflows and composite actions
+        run: >-
+          "${RUNNER_TEMP}/zizmor/zizmor" --offline --no-config --strict-collection
+          --no-progress --format github .github/workflows .github/actions
 
       - name: Reject suppressed test assertions
         run: python .github/scripts/check_suppressed_assertions.py
@@ -394,6 +410,8 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         timeout-minutes: 5
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -422,11 +440,12 @@ jobs:
           PYTHONPATH: .github/scripts
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
+          LINUX_SCHEDULER: ${{ needs.changes.outputs.linux_scheduler }}
         run: >-
           python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
           --basetemp "${{ runner.temp }}/pytest"
-          pytest tests/ -q --tb=short -n 4 --dist=${{ needs.changes.outputs.linux_scheduler }}
-          -m "${{ env.TEST_MARK_EXPRESSION }}"
+          pytest tests/ -q --tb=short -n 4 --dist="${LINUX_SCHEDULER}"
+          -m "${TEST_MARK_EXPRESSION}"
           --timeout=60 ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }}
           --durations=30
           -p ci_pytest_shard
@@ -438,7 +457,7 @@ jobs:
         env:
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
-        run: >-
+        run: >- # zizmor: ignore[template-injection] expands only values this workflow sets (env, matrix, needs outputs), no event data
           python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
           --basetemp "${{ runner.temp }}/pytest"
           pytest tests/architecture/test_compare_report.py tests/config/test_eda.py
@@ -455,7 +474,7 @@ jobs:
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
           BOOLEY_PYTEST_TIMING_FILE: ${{ runner.temp }}/pytest-timeouts/test-timings.jsonl
-        run: >-
+        run: >- # zizmor: ignore[template-injection] expands only values this workflow sets (env, matrix, needs outputs), no event data
           python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
           --basetemp "${{ runner.temp }}/pytest"
           pytest tests/ -q --tb=short -n 4 --dist=${{ runner.os == 'Linux' && needs.changes.outputs.linux_scheduler || 'worksteal' }}
@@ -470,7 +489,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: ${{ matrix.name }}
           publish-shard: ${{ matrix.mode == 'shard' }}
@@ -499,6 +518,8 @@ jobs:
       matrix: ${{ fromJSON(needs.changes.outputs.stress_matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -547,7 +568,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: flake-stress-${{ matrix.name }}
 
@@ -603,6 +624,8 @@ jobs:
             shard_count: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
         timeout-minutes: 5
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -650,7 +673,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: ${{ matrix.name }}
           publish-shard: "true"
@@ -673,6 +696,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -716,6 +741,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -800,6 +827,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -869,7 +898,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: ./.github/actions/install-cargo-deny
+      - uses: ./.github/actions/install-cargo-deny # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
       - name: Check bans, licenses and sources
         env:
           LOCKFILE: ${{ matrix.lockfile }}
@@ -884,6 +913,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -957,6 +988,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -995,6 +1028,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The validations below install the wheel and its dependencies into
       # fresh environments, so the pip cache follows the project's own pins.
@@ -1063,6 +1098,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1085,6 +1122,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -1162,7 +1201,7 @@ jobs:
 
       - name: Publish pytest evidence
         if: always()
-        uses: ./.github/actions/publish-pytest-evidence
+        uses: ./.github/actions/publish-pytest-evidence # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           label: renovate-config
 
@@ -1173,6 +1212,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -1240,6 +1281,8 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Issue #2681: the validations run concurrently and, with the image
       # builds, share the runner's `/` (RUNNER_TEMP and the Docker root), which
@@ -1248,9 +1291,9 @@ jobs:
       # purpose, so the cleanup time does not count against the test-phase
       # duration budget.
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 # zizmor: ignore[cache-poisoning] read-only validation job; no release artifact is built from its cache
         id: setup-python
         with:
           python-version: "3.13"
@@ -1504,13 +1547,14 @@ jobs:
           - name: Run OpenROAD physical runtime probe
             env:
               VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/openroad
+              NANGATE_ROOT: ${{ steps.nangate.outputs.root }}
             run: >-
               .github/scripts/run_with_container_cleanup.sh
               booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-openroad
               docker run --rm --init --network none --user agent
               --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-openroad
               --mount type=bind,src="${{ github.workspace }}",dst=/booley-source,readonly
-              --mount type=bind,src="${{ steps.nangate.outputs.root }}",dst=/opt/pdk,readonly
+              --mount type=bind,src="${NANGATE_ROOT}",dst=/opt/pdk,readonly
               --mount type=bind,src="${VALIDATION_TMP}",dst=/evidence
               booley-test bash /booley-source/.github/scripts/verify_openroad_runtime.sh
               /opt/pdk /evidence
@@ -1903,16 +1947,18 @@ jobs:
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # The standard and RISC-V images together still need the space the
       # shared action frees (#2681).
       - name: Free unused runner disk
-        uses: ./.github/actions/free-runner-disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
       # Python 3.14: the RISC-V substrate exports its new layers as zstd, and
       # the image contract's `docker save` hard-link audit reads zstd layer
       # tars only on Python >= 3.14.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0 # zizmor: ignore[cache-poisoning] read-only validation job; no release artifact is built from its cache
         id: setup-python
         with:
           python-version: "3.14"
@@ -2060,7 +2106,7 @@ jobs:
 
       - name: Prepare exact reviewed PicoRV32 candidate contract
         id: riscv-demo
-        uses: ./.github/actions/prepare-picorv32-demo
+        uses: ./.github/actions/prepare-picorv32-demo # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
 
       - name: Prepare exact reviewed Ibex candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2259,6 +2305,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Check test lines per changed source line
@@ -2317,6 +2364,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve required CI status
         env:
@@ -2334,6 +2383,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - if: always()
-        uses: ./.github/actions/collect-ci-metrics
+        uses: ./.github/actions/collect-ci-metrics # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet

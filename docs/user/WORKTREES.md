@@ -62,7 +62,7 @@ worktree. To remove one made with Git, run `git worktree remove <worktree>`
 from the main checkout or another worktree.
 
 Nothing copies anything out first. Deleting a worktree deletes the Flow reports
-and build trees kept in it, and uncommitted edits in its Paired Checkout. Its
+and build trees kept in it, and uncommitted edits in its Booley Directory. Its
 commits stay on its branch, but commits made on a detached HEAD belong to no
 branch: create a branch for them first. Copy out a report you still need before
 you delete the worktree.

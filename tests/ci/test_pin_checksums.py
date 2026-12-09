@@ -42,6 +42,7 @@ _WORKFLOW = ".github/workflows/test.yml"
 _DEMO = ".github/contracts/picorv32-demo.toml"
 _SECURITY = ".github/workflows/security-scans.yml"
 _CARGO_DENY = ".github/actions/install-cargo-deny/action.yml"
+_ZIZMOR = ".github/actions/install-zizmor/action.yml"
 _GITHUB = frozenset({"github.com", "api.github.com"})
 _NODE = frozenset({"nodejs.org"})
 _CHROME = frozenset({"storage.googleapis.com"})
@@ -105,6 +106,7 @@ _CASES: dict[str, tuple[str, str, frozenset[str], dict[str, list[str]]]] = {
         _GITHUB,
         {_CARGO_DENY: [r"^ +CARGO_DENY_SHA256: (.*)$"]},
     ),
+    "zizmor": ("zizmorcore/zizmor", "v1.33.1", _GITHUB, {_ZIZMOR: [r"^ +ZIZMOR_SHA256: (.*)$"]}),
     "node": ("node", "24.21.0", _NODE, {_BASE: _arg("NODE_SHA256", "NPM_VERSION")}),
     "chrome-headless-shell": (
         "chrome-headless-shell",
@@ -125,6 +127,7 @@ _PACKAGE_FILES = {
     "rhysd/actionlint": _WORKFLOW,
     "aquasecurity/trivy": _SECURITY,
     "EmbarkStudios/cargo-deny": _CARGO_DENY,
+    "zizmorcore/zizmor": _ZIZMOR,
     "pingdotgg/t3code": _MANIFEST,
 }
 _SESSION_CONTRACT = ".github/contracts/session-runtime.toml"

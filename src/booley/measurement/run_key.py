@@ -7,14 +7,9 @@ an amended commit with the same tree finds the same runs, and changing only a ru
 changes the key while the project tree (the base lookup) stays the same.
 
 Whether the rules come from a Versioned Booley Directory is decided by the
-invoking checkout's structure, as in the commit export; only the in-tree
-placement is read from the measured commit.
-
-Contract for the caller (``booley measure``, #3507): resolve the key without
-``booley_commit`` for the lookup before the export, then again with
-``booley_commit=CommitExport.paired_commit`` for the run it stores, so a stored
-key names the Booley Directory tree the rules were actually read from even if
-the Paired Checkout's ``HEAD`` moved in between.
+invoking checkout's structure; only the in-tree placement is read from the
+measured commit. Commit exports refuse such a checkout, so there the key only
+looks up stored runs.
 """
 
 from __future__ import annotations

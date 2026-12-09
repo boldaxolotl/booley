@@ -7,8 +7,6 @@ commit without disturbing the caller's working tree.
 
 from __future__ import annotations
 
-import io
-import logging
 import subprocess
 import tempfile
 import tomllib
@@ -128,11 +126,6 @@ def _make_baseline_topology_project(tmp_path: Path, topology: str) -> tuple[Path
         b"    file_type: verilogSource\n"
     )
     symlink_or_skip(booley_dir / "cores/ip/rtl", Path("../../../rtl"), target_is_directory=True)
-    if topology == "stealth-versioned":
-        _git(booley_dir, "init", "-q", "-b", "main")
-        _git(booley_dir, "config", "user.email", "t@example.com")
-        _git(booley_dir, "config", "user.name", "Test")
-        _commit_all(booley_dir, "stealth cores")
     return project, revision, Path(".booley/cores/ip/rtl/top.v")
 
 
@@ -285,43 +278,6 @@ def test_stealth_cores_copied_into_worktree(tmp_path: Path) -> None:
     assert (stealth / "top.core").is_file()
 
 
-def test_paired_project_uses_ticket_fork_recipe(tmp_path: Path) -> None:
-    """A ticket's Paired Checkout contributes its old Target definition."""
-    outer = tmp_path / "outer"
-    outer.mkdir()
-    _init_repo(outer)
-    (outer / ".git" / "info" / "exclude").write_text("/.booley\n", encoding="utf-8")
-
-    project = outer / ".booley"
-    (project / "cores").mkdir(parents=True)
-    _git(project, "init", "-q")
-    _git(project, "config", "user.email", "t@example.com")
-    _git(project, "config", "user.name", "Test")
-    (project / ".gitignore").write_text("/worktrees/\n", encoding="utf-8")
-    core = project / "cores" / "top.core"
-    core.write_text("recipe: baseline\n", encoding="utf-8")
-    _add_private_project_submodule(project, tmp_path / "dependency")
-    _commit_all(project, "project baseline")
-
-    ticket = project / "worktrees" / "ticket"
-    _git(outer, "worktree", "add", "-b", "ticket", str(ticket), "HEAD")
-    paired = ticket / ".booley"
-    _git(project, "worktree", "add", "-b", "booley-ticket/ticket", str(paired), "master")
-    _git(paired, "branch", "--set-upstream-to=master")
-    _git(paired / "vendor/dependency", "clone", "-q", str(tmp_path / "dependency"), ".")
-    (paired / "cores" / "top.core").write_text("recipe: current\n", encoding="utf-8")
-    _commit_all(paired, "change target recipe")
-
-    with baseline_worktree(ticket, "HEAD") as baseline:
-        frozen = baseline / ".booley" / "cores" / "top.core"
-        assert frozen.read_text(encoding="utf-8") == "recipe: baseline\n"
-        assert not (baseline / ".booley" / ".git").exists()
-        dependency_file = baseline / ".booley/vendor/dependency/f.txt"
-        assert dependency_file.read_text(encoding="utf-8") == "v2\n"
-
-    assert (paired / "cores" / "top.core").read_text(encoding="utf-8") == "recipe: current\n"
-
-
 def _stealth_core_linking_to_rtl(repo: Path, link_name: str = "rtl") -> Path:
     """A stealth core dir whose fileset reaches repo-root ``rtl/`` via a
     core-relative resolution link (ADR 0036). Returns the link path."""
@@ -447,15 +403,17 @@ def test_stealth_core_inputs_elsewhere_in_booley_directory_are_mirrored(tmp_path
         assert not list(mirrored.glob(".baseline-wt-*"))
 
 
-@pytest.mark.parametrize("versioned", [True, False], ids=["versioned", "snapshot"])
-def test_snapshot_and_versioned_booley_dir_exclusions(tmp_path: Path, versioned: bool) -> None:
-    """Versioned Booley Directories export only committed files; Snapshots skip transient/unclassified."""
+@pytest.mark.parametrize("repository", [False, True], ids=["plain", "repository"])
+def test_baseline_snapshot_and_booley_directory_repository_refusal(
+    tmp_path: Path, repository: bool
+) -> None:
+    """A Snapshot skips transient/unclassified paths; a nested repository refuses the baseline."""
     _init_repo(tmp_path)
     (tmp_path / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
     project = tmp_path / ".booley"
     (project / "cores").mkdir()
     (project / "cores" / "top.core").write_text("CAPI=2:\n", encoding="utf-8")
-    if versioned:
+    if repository:
         _git(project, "init", "-q")
         _git(project, "config", "user.name", "Test")
         _git(project, "config", "user.email", "t@example.invalid")
@@ -465,35 +423,23 @@ def test_snapshot_and_versioned_booley_dir_exclusions(tmp_path: Path, versioned:
     (project / "runtime").mkdir()
     (project / "runtime" / "state.json").write_text("{}\n", encoding="utf-8")
 
+    if repository:
+        refs, index = _git(project, "for-each-ref"), (project / ".git/index").read_bytes()
+        with (
+            pytest.raises(BaselineWorktreeError, match=r"its own Git repository.*booley doctor"),
+            baseline_worktree(tmp_path, "HEAD"),
+        ):
+            pytest.fail("a nested Booley Directory repository must refuse before yielding")
+        assert (_git(project, "for-each-ref"), (project / ".git/index").read_bytes()) == (
+            refs,
+            index,
+        )
+        return
     with baseline_worktree(tmp_path, "HEAD") as wt:
         mirrored = wt / ".booley"
         assert (mirrored / "cores" / "top.core").is_file()
         assert not (mirrored / "unclassified").exists()
         assert not (mirrored / "runtime").exists()
-        assert not (mirrored / ".git").exists()
-
-
-def test_versioned_booley_directory_submodule_is_mirrored(tmp_path: Path) -> None:
-    """A submodule inside the Booley Directory is copied as content, not as a file."""
-    _init_repo(tmp_path)
-    (tmp_path / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
-    project = tmp_path / ".booley"
-    (project / "cores").mkdir()
-    (project / "cores" / "top.core").write_text("CAPI=2:\n", encoding="utf-8")
-    _git(project, "init", "-q")
-    _git(project, "config", "user.name", "Test")
-    _git(project, "config", "user.email", "t@example.invalid")
-    library = tmp_path.parent / f"{tmp_path.name}-library"
-    library.mkdir()
-    _init_repo(library)
-    _git(
-        project, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(library), "lib"
-    )
-    _commit_all(project, "cores and library")
-
-    with baseline_worktree(tmp_path, "HEAD") as wt:
-        mirrored = wt / ".booley" / "lib"
-        assert (mirrored / "f.txt").read_text(encoding="utf-8") == "v2\n"
         assert not (mirrored / ".git").exists()
 
 
@@ -571,11 +517,10 @@ def test_post_setup_hook_runs_in_the_baseline_checkout(tmp_path: Path, fails: bo
             assert (baseline / "gen.txt").read_text() == "built\n"
 
 
-@pytest.mark.parametrize("layout", ["snapshot", "paired"])
 @pytest.mark.parametrize("runtime", ["host", "sandbox"])
 @pytest.mark.parametrize("with_cores", [True, False], ids=["stealth-cores", "config-only"])
 def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
-    tmp_path: Path, monkeypatch, with_cores: bool, runtime: str, layout: str
+    tmp_path: Path, monkeypatch, with_cores: bool, runtime: str
 ) -> None:
     """A linked worktree's baseline reads that worktree's cores and configuration.
 
@@ -583,11 +528,10 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
     baseline of a worktree must still be built from the worktree's own files.
     """
     from booley.core.booley_dir import BooleyPaths
-    from booley.evidence.acceptance import PairedProjectBaseline
     from booley.runtime.worktrees import untracked_common_paths
     from tests.booley_checkouts_support import linked_worktree
 
-    main, worktree = linked_worktree(tmp_path, monkeypatch, layout=layout, runtime=runtime)
+    main, worktree = linked_worktree(tmp_path, monkeypatch, layout="snapshot", runtime=runtime)
     own = worktree / ".booley"
     (main / ".booley" / "booley.toml").write_text("# main\n", encoding="utf-8")
     (own / "booley.toml").write_text("# worktree\n", encoding="utf-8")
@@ -598,13 +542,9 @@ def test_linked_worktree_baseline_mirrors_its_own_booley_directory(
             (core / "top.core").write_text(
                 f"CAPI=2:\nname: {label}:ip:top:1.0\n", encoding="utf-8"
             )
-    pair = PairedProjectBaseline.standalone()
-    if layout == "paired":  # a Paired Checkout's baseline reads a commit of its own repository
-        _commit_all(own, "worktree files")
-        pair = PairedProjectBaseline.entry_pinned(_git(own, "rev-parse", "HEAD"))
 
     temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
-    with baseline_worktree(worktree, "HEAD", paired_project=pair) as baseline:
+    with baseline_worktree(worktree, "HEAD") as baseline:
         assert baseline.resolve().is_relative_to(temp_root.resolve())
         assert not (baseline / ".git").exists()
         assert untracked_common_paths(worktree, own) == []
@@ -661,11 +601,6 @@ def test_standalone_project_baseline_copies_stealth_cores(
     _git(dependency, "checkout", "--detach", "refs/remotes/origin/HEAD")
     _commit_all(root, "current RTL")
     link = _stealth_core_linking_to_rtl(root)
-    project = root / ".booley"
-    _git(project, "init", "-q")
-    _git(project, "config", "user.name", "Test")
-    _git(project, "config", "user.email", "test@example.invalid")
-    _commit_all(project, "stealth cores")
 
     with baseline_worktree(root, "HEAD~1") as baseline:
         copied = baseline / ".booley/cores/ip"
@@ -678,7 +613,7 @@ def test_standalone_project_baseline_copies_stealth_cores(
     assert not baseline.exists()
 
 
-def _project_topology_checkout(tmp_path: Path, monkeypatch, topology: str) -> tuple[Path, str]:
+def _project_topology_checkout(tmp_path: Path, monkeypatch) -> tuple[Path, str]:
     """Real historical RTL and authored Targets shared by baseline caller regressions."""
 
     outer = tmp_path / "topology-source"
@@ -709,12 +644,6 @@ def _project_topology_checkout(tmp_path: Path, monkeypatch, topology: str) -> tu
         "[flows.fpga]\nenabled = true\n[jobs.seats]\nvivado = 1\n",
         encoding="utf-8",
     )
-    _git(project, "init", "-q", "-b", "project-owner")
-    _git(project, "config", "user.name", "Test")
-    _git(project, "config", "user.email", "test@example.invalid")
-    _commit_all(project, "Project configuration")
-    if topology == "linked":
-        _link_project_checkout(tmp_path, project)
     monkeypatch.setenv("BOOLEY_DIR", str(project))
     return outer, revision
 
@@ -732,11 +661,11 @@ def _assert_topology_baseline(root: Path, candidate: Path, selector: str) -> Non
 
 @pytest.mark.parametrize("failure", ["body", "planning"])
 def test_standalone_project_baseline_failure_cleans_worktree(tmp_path, monkeypatch, failure):
-    root, revision = _project_topology_checkout(tmp_path, monkeypatch, "standalone")
+    root, revision = _project_topology_checkout(tmp_path, monkeypatch)
     if failure == "planning":
         (root / "missing.v").write_text("generated\n", encoding="utf-8")
-        (root / ".booley/missing").symlink_to("../missing.v")
-        _commit_all(root / ".booley", "link missing target")
+        (root / ".booley/cores/ip").mkdir(parents=True)
+        (root / ".booley/cores/ip/missing").symlink_to("../../../missing.v")
         with (
             pytest.raises(BaselineWorktreeError, match="no source for Booley Directory link"),
             baseline_worktree(root, revision),
@@ -751,16 +680,6 @@ def test_standalone_project_baseline_failure_cleans_worktree(tmp_path, monkeypat
             raise RuntimeError("body failed")
         assert not baseline.exists()
     assert not list((root / ".booley").glob(".baseline-wt-*"))
-
-
-def _link_project_checkout(tmp_path: Path, project: Path) -> None:
-    from booley.core.directories import safe_rmtree
-
-    source = tmp_path / "paired-owner"
-    _git(project, "clone", "-q", "-c", "core.symlinks=true", str(project), str(source))
-    safe_rmtree(project, protect_git_root=False)
-    _git(source, "worktree", "add", "-b", "paired", str(project), "HEAD")
-    _git(project, "branch", "--set-upstream-to=project-owner")
 
 
 def _baseline_implementation_unit(target, _recipe, *, role, revision):
@@ -798,308 +717,6 @@ def test_external_standalone_project_baseline_copies_cores(tmp_path, monkeypatch
         assert not (baseline / ".booley/.git").exists()
         assert (project / ".git").is_dir()
     assert not baseline.exists()
-
-
-def _paired_checkout_without_upstream(tmp_path: Path) -> tuple[Path, Path, str]:
-    """An outer worktree whose Paired Checkout branch has no upstream (a linked worktree).
-
-    Returns the outer worktree, its Paired Checkout, and the paired
-    commit recorded at entry, which a later commit then moves past.
-    """
-    outer = tmp_path / "outer"
-    outer.mkdir()
-    _init_repo(outer)
-    (outer / ".git" / "info" / "exclude").write_text("/.booley\n", encoding="utf-8")
-    project = outer / ".booley"
-    (project / "cores").mkdir(parents=True)
-    _git(project, "init", "-q", "-b", "project-source")
-    _git(project, "config", "user.email", "t@example.com")
-    _git(project, "config", "user.name", "Test")
-    (project / ".gitignore").write_text("/worktrees/\n", encoding="utf-8")
-    (project / "cores" / "top.core").write_text("recipe: entry\n", encoding="utf-8")
-    _commit_all(project, "project at entry")
-    goal = project / "worktrees" / "goal"
-    _git(outer, "worktree", "add", "-b", "goal", str(goal), "HEAD")
-    paired = goal / ".booley"
-    _git(project, "worktree", "add", "-b", "goal-project", str(paired), "HEAD")
-    entry_sha = _git(paired, "rev-parse", "HEAD")
-    (paired / "cores" / "top.core").write_text("recipe: later\n", encoding="utf-8")
-    _commit_all(paired, "change after entry")
-    return goal, paired, entry_sha
-
-
-def test_entry_pinned_paired_project_needs_no_upstream(tmp_path: Path) -> None:
-    """A caller pins the paired revision; no upstream fork point is guessed."""
-    from booley.evidence.acceptance import PairedProjectBaseline
-
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-
-    with baseline_worktree(
-        goal, "HEAD", paired_project=PairedProjectBaseline.entry_pinned(entry_sha)
-    ) as baseline:
-        frozen = baseline / ".booley" / "cores" / "top.core"
-        assert frozen.read_text(encoding="utf-8") == "recipe: entry\n"
-
-    assert (paired / "cores" / "top.core").read_text(encoding="utf-8") == "recipe: later\n"
-
-
-def test_standalone_paired_project_without_upstream_is_refused(tmp_path: Path) -> None:
-    """A branch without a recorded base or upstream still refuses."""
-    goal, paired, _entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _assert_paired_baseline_refuses(goal, paired, "no baseline upstream")
-
-
-def _assert_paired_baseline_refuses(goal: Path, paired: Path, message: str) -> None:
-    registrations = (_git(goal, "worktree", "list"), _git(paired, "worktree", "list"))
-    with pytest.raises(BaselineWorktreeError, match=message), baseline_worktree(goal, "HEAD"):
-        pytest.fail("invalid baseline must refuse before yielding")
-    assert (_git(goal, "worktree", "list"), _git(paired, "worktree", "list")) == registrations
-
-
-def _assert_paired_baseline(goal: Path, paired: Path, expected: str, rule: str, caplog) -> None:
-    registrations = (_git(goal, "worktree", "list"), _git(paired, "worktree", "list"))
-    candidate = _git(paired, "rev-parse", "HEAD")
-    recipe = (paired / "cores/top.core").read_bytes()
-    caplog.set_level(logging.INFO, logger="booley.flows.baseline_worktree")
-    with baseline_worktree(goal, "HEAD") as baseline:
-        assert not (baseline / ".booley/.git").exists()
-        assert (baseline / ".booley/cores/top.core").read_text().strip() == _git(
-            paired, "show", f"{expected}:cores/top.core"
-        )
-    assert f"Paired Checkout baseline: {rule} -> {expected}" in caplog.text
-    assert not baseline.exists()
-    assert (_git(goal, "worktree", "list"), _git(paired, "worktree", "list")) == registrations
-    assert _git(paired, "rev-parse", "HEAD") == candidate
-    assert (paired / "cores/top.core").read_bytes() == recipe
-
-
-def test_standalone_recorded_base_wins_after_push(tmp_path, caplog):
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _git(paired, "config", "branch.goal-project.booleyBase", entry_sha)
-    remote = tmp_path / "remote.git"
-    _git(paired, "init", "--bare", str(remote))
-    _git(paired, "remote", "add", "origin", str(remote))
-    _git(paired, "push", "-u", "origin", "goal-project")
-    pushed = _git(paired, "rev-parse", "@{upstream}")
-    (paired / "cores/top.core").write_text("recipe: after push\n", encoding="utf-8")
-    _commit_all(paired, "after push")
-    assert pushed != entry_sha
-    assert _git(paired, "rev-parse", "HEAD") != pushed
-    _assert_paired_baseline(goal, paired, entry_sha, "recorded base", caplog)
-
-
-@pytest.mark.parametrize("operation", ["merge", "rebase"])
-def test_standalone_recorded_base_survives_new_source_commits(tmp_path, caplog, operation):
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _git(paired, "config", "branch.goal-project.booleyBase", entry_sha)
-    source = goal.parent.parent
-    (source / "new-source.txt").write_text("source update\n", encoding="utf-8")
-    _commit_all(source, "new source commit")
-    _git(paired, operation, "project-source")
-    assert (paired / "new-source.txt").is_file()
-    _assert_paired_baseline(goal, paired, entry_sha, "recorded base", caplog)
-    assert _git(paired, "config", "branch.goal-project.booleyBase") == entry_sha
-
-
-def test_standalone_without_recorded_base_uses_upstream(tmp_path, caplog):
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _git(paired, "branch", "--set-upstream-to=project-source")
-    _assert_paired_baseline(goal, paired, entry_sha, "upstream", caplog)
-
-
-def test_standalone_detached_paired_head_uses_checked_out_commit(tmp_path, caplog):
-    goal, paired, _entry_sha = _paired_checkout_without_upstream(tmp_path)
-    current = _git(paired, "rev-parse", "HEAD")
-    _git(paired, "checkout", "--detach", current)
-    _assert_paired_baseline(goal, paired, current, "detached HEAD", caplog)
-
-
-def test_colliding_tag_does_not_hide_recorded_branch_base(tmp_path, caplog):
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _git(paired, "config", "branch.goal-project.booleyBase", entry_sha)
-    _git(paired, "tag", "goal-project")
-    _git(paired, "branch", "--set-upstream-to=project-source")
-    # Make upstream newer than the recorded base so fallback is observable.
-    source = goal.parent.parent
-    (source / "source.txt").write_text("new source\n", encoding="utf-8")
-    _commit_all(source, "new source")
-    _git(paired, "merge", "project-source")
-    _assert_paired_baseline(goal, paired, entry_sha, "recorded base", caplog)
-
-
-@pytest.mark.parametrize("upstream", [False, True])
-@pytest.mark.parametrize(
-    "recorded",
-    ["missing-commit", "f" * 40, "", "HEAD", "project-source", "--help", "blob", "short"],
-)
-def test_invalid_recorded_pairing_base_is_refused(tmp_path, caplog, recorded, upstream):
-    goal, paired, _entry_sha = _paired_checkout_without_upstream(tmp_path)
-    if recorded == "blob":
-        recorded = _git(paired, "rev-parse", "HEAD:cores/top.core")
-    elif recorded == "short":
-        recorded = _git(paired, "rev-parse", "--short", "HEAD")
-    _git(paired, "config", "branch.goal-project.booleyBase", recorded)
-    if upstream:
-        _git(paired, "branch", "--set-upstream-to=project-source")
-    _assert_paired_baseline_refuses(goal, paired, "invalid recorded pairing base")
-    assert "Paired Checkout baseline:" not in caplog.text
-
-
-@pytest.mark.parametrize("source", ["recorded base", "upstream"])
-def test_standalone_unrelated_history_refuses_without_fallback(tmp_path, source):
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _git(paired, "config", "branch.goal-project.booleyBase", entry_sha)
-    _git(paired, "checkout", "--orphan", "unrelated")
-    _git(paired, "commit", "-qm", "unrelated root")
-    if source == "recorded base":
-        _git(paired, "config", "branch.unrelated.booleyBase", entry_sha)
-        _git(paired, "branch", "--set-upstream-to=unrelated")
-    else:
-        _git(paired, "branch", "--set-upstream-to=project-source")
-    _assert_paired_baseline_refuses(goal, paired, "fork point")
-
-
-def test_nonancestor_recorded_base_uses_older_common_ancestor(tmp_path, caplog):
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    recorded = _git(paired, "rev-parse", "HEAD")
-    _git(paired, "config", "branch.goal-project.booleyBase", recorded)
-    _git(paired, "reset", "--hard", entry_sha)
-    (paired / "cores/top.core").write_text("recipe: rewritten\n", encoding="utf-8")
-    _commit_all(paired, "rewritten history")
-    _assert_paired_baseline(goal, paired, entry_sha, "recorded base", caplog)
-    assert _git(paired, "config", "branch.goal-project.booleyBase") == recorded
-
-
-@pytest.mark.parametrize("detached", [False, True])
-def test_explicit_pairing_pin_bypasses_standalone_policy(tmp_path, caplog, detached):
-    from booley.evidence.acceptance import PairedProjectBaseline
-
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _git(paired, "config", "branch.goal-project.booleyBase", "invalid")
-    _git(paired, "branch", "--set-upstream-to=project-source")
-    if detached:
-        _git(paired, "checkout", "--detach", "HEAD")
-    policy = PairedProjectBaseline.entry_pinned(entry_sha)
-    with baseline_worktree(goal, "HEAD", paired_project=policy) as baseline:
-        assert not (baseline / ".booley/.git").exists()
-        assert (baseline / ".booley/cores/top.core").read_text().strip() == _git(
-            paired, "show", f"{entry_sha}:cores/top.core"
-        )
-    assert not baseline.exists()
-    assert "Paired Checkout baseline:" not in caplog.text
-
-
-@pytest.mark.parametrize("probe", ["symbolic-ref", "config"])
-@pytest.mark.parametrize("failure", ["timeout", "os", "status"])
-def test_pairing_probe_failure_never_selects_another_source(tmp_path, monkeypatch, probe, failure):
-    from booley.flows import baseline_worktree as module
-
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _git(paired, "config", "branch.goal-project.booleyBase", entry_sha)
-    _git(paired, "branch", "--set-upstream-to=project-source")
-    # Private seam: only the pairing probes fail here, which no real git
-    # repository can be made to do on demand, so the test wraps the helper.
-    real_git = module._git
-
-    def failing_git(cwd, *args, timeout):
-        if cwd == paired and args[0] == probe:
-            if failure == "timeout":
-                raise subprocess.TimeoutExpired(["git", *args], timeout)
-            if failure == "os":
-                raise OSError("cannot launch Git")
-            return subprocess.CompletedProcess(["git", *args], 1, "", "probe failed")
-        return real_git(cwd, *args, timeout=timeout)
-
-    monkeypatch.setattr(module, "_git", failing_git)
-    _assert_paired_baseline_refuses(goal, paired, "Paired Checkout")
-
-
-def test_symbolic_head_outside_branch_namespace_refuses(tmp_path):
-    goal, paired, _entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _git(paired, "tag", "elsewhere")
-    _git(paired, "symbolic-ref", "HEAD", "refs/tags/elsewhere")
-    _assert_paired_baseline_refuses(goal, paired, "Paired Checkout")
-
-
-@pytest.mark.parametrize("rule", ["recorded base", "upstream", "detached HEAD"])
-def test_paired_baseline_selection_reaches_flow_progress_without_info_logging(tmp_path, rule):
-    from booley.flows.terminal_progress import TerminalProgress
-
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    expected = entry_sha
-    if rule == "recorded base":
-        _git(paired, "config", "branch.goal-project.booleyBase", entry_sha)
-    elif rule == "upstream":
-        _git(paired, "branch", "--set-upstream-to=project-source")
-    else:
-        _git(paired, "checkout", "--detach", "HEAD")
-        expected = _git(paired, "rev-parse", "HEAD")
-    stream = io.StringIO()
-    observer = TerminalProgress("synth", "synth_core", goal, stream=stream)
-    logger = logging.getLogger("booley.flows.baseline_worktree")
-    previous = logger.level
-    logger.setLevel(logging.WARNING)
-    try:
-        with observer.installed(), baseline_worktree(goal, "HEAD"):
-            pass
-    finally:
-        logger.setLevel(previous)
-    assert f"baseline: Paired Checkout {rule} -> {expected}" in stream.getvalue()
-
-
-def test_paired_baseline_without_progress_observer_emits_no_direct_output(tmp_path, capsys):
-    goal, paired, entry_sha = _paired_checkout_without_upstream(tmp_path)
-    _git(paired, "config", "branch.goal-project.booleyBase", entry_sha)
-    with baseline_worktree(goal, "HEAD"):
-        pass
-    captured = capsys.readouterr()
-    assert captured.out == ""
-    assert captured.err == ""
-
-
-@pytest.mark.parametrize("case", ["project-rtl", "booley-authored"])
-def test_versioned_booley_dir_missing_link_target_is_refused(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    temp_root = _isolate_tmpdir(tmp_path, monkeypatch)
-    outer = tmp_path / "outer"
-    outer.mkdir()
-    _init_repo(outer)
-    (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
-    (outer / "rtl").mkdir()
-    (outer / "rtl/top.v").write_text("module top; endmodule\n", encoding="utf-8")
-    _commit_all(outer, "add rtl")
-
-    project = outer / ".booley"
-    (project / "cores/ip").mkdir(parents=True)
-    _git(project, "init", "-q")
-    _git(project, "config", "user.email", "t@example.com")
-    _git(project, "config", "user.name", "Test")
-    (project / ".gitignore").write_text("/worktrees/\n", encoding="utf-8")
-    (project / "cores/ip/top.core").write_text("CAPI=2:\nname: x:ip:top:1\n", encoding="utf-8")
-    if case == "project-rtl":
-        symlink_or_skip(project / "cores/ip/rtl", Path("../../../rtl"), target_is_directory=True)
-        expected_link = r"\.booley[\\/]cores[\\/]ip[\\/]rtl"
-        ref = "HEAD~1"
-    else:
-        symlink_or_skip(project / "cores/tools", Path("../tools"), target_is_directory=True)
-        expected_link = r"\.booley[\\/]cores[\\/]tools"
-        ref = "HEAD"
-    _commit_all(project, "project baseline")
-
-    ticket = project / "worktrees/ticket"
-    _git(outer, "worktree", "add", "-b", "ticket", str(ticket), "HEAD")
-    paired = ticket / ".booley"
-    _git(project, "worktree", "add", "-b", "booley-ticket/ticket", str(paired), "master")
-    _git(paired, "branch", "--set-upstream-to=master")
-    if case == "booley-authored":
-        (paired / "tools").mkdir()
-        (paired / "tools/top.sdc").write_text("create_clock clk\n", encoding="utf-8")
-        _commit_all(paired, "add tools on ticket")
-
-    with pytest.raises(BaselineWorktreeError, match=expected_link), baseline_worktree(ticket, ref):
-        pass
-    assert list(temp_root.iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -1183,13 +800,11 @@ def test_transient_booley_target_uses_booley_dir_class(
     project = outer / ".booley"
     project.mkdir(parents=True)
     _init_repo(outer)
-    _init_repo(project)
     (outer / ".git/info/exclude").write_text("/.booley\n", encoding="utf-8")
     (project / "cores/ip").mkdir(parents=True)
     symlink_or_skip(
         project / "cores/ip/cache", Path("../../result-cache/entry"), target_is_directory=True
     )
-    _commit_all(project, "add result-cache link")
     (project / "result-cache/entry").mkdir(parents=True)
     (project / "result-cache/entry/data.txt").write_text("live-cache\n", encoding="utf-8")
     _isolate_tmpdir(tmp_path, monkeypatch)
@@ -1198,20 +813,6 @@ def test_transient_booley_target_uses_booley_dir_class(
         assert (wt / ".booley/cores/ip/cache/data.txt").read_text(
             encoding="utf-8"
         ) == "live-cache\n"
-
-    # Missing authored VERSIONED path matching unanchored 'tmp/' must be refused, not read live.
-    symlink_or_skip(
-        project / "cores/ip/tmp_input", Path("../../tools/tmp/input.v"), target_is_directory=False
-    )
-    _commit_all(project, "add authored tools/tmp link")
-    (project / "tools/tmp").mkdir(parents=True)
-    (project / "tools/tmp/input.v").write_text("live-only\n", encoding="utf-8")
-
-    with (
-        pytest.raises(BaselineWorktreeError, match=r"\.booley[/\\]cores[/\\]ip[/\\]tmp_input"),
-        baseline_worktree(outer, "HEAD"),
-    ):
-        pass
 
 
 def test_main_booley_dir_ignores_other_project_env(

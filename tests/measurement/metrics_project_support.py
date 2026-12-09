@@ -110,7 +110,7 @@ SYNTH = "[synth_core.synth]\n"
 AREA = "area_kge_max = 60\n"
 
 
-def versioned_case(tmp_path: Path, layout: str) -> tuple[Path, Path]:
+def versioned_case(tmp_path: Path) -> tuple[Path, Path]:
     """A Versioned Booley Directory whose branch raises a ``_max`` and edits ``booley.toml``."""
     from tests.runtime.test_commit_export import (
         commit_all,
@@ -119,16 +119,12 @@ def versioned_case(tmp_path: Path, layout: str) -> tuple[Path, Path]:
         write,
     )
 
-    checkout, booley = make_versioned_booley_directory(tmp_path, layout)
-    default_branch = booley if layout == "standalone" else tmp_path / "main" / ".booley"
-    write(default_branch / "metrics.toml", SYNTH + AREA)
-    write(default_branch / "tests.toml", "[smoke]\n")
-    git(default_branch, "add", "metrics.toml", "tests.toml")
-    commit_all(default_branch, "baseline", staged_only=True)
-    if layout == "standalone":
-        git(booley, "checkout", "-q", "-b", "feature")
-    else:
-        git(booley, "merge", "-q", "--no-edit", "main")
+    checkout, booley = make_versioned_booley_directory(tmp_path)
+    write(booley / "metrics.toml", SYNTH + AREA)
+    write(booley / "tests.toml", "[smoke]\n")
+    git(booley, "add", "metrics.toml", "tests.toml")
+    commit_all(booley, "baseline", staged_only=True)
+    git(booley, "checkout", "-q", "-b", "feature")
     write(booley / "metrics.toml", SYNTH + "area_kge_max = 80\n")
     write(booley / "booley.toml", "[submodules]\npaths = []\n# edited\n")
     git(booley, "add", "metrics.toml", "booley.toml")

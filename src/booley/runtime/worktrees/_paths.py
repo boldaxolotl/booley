@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import os
-import re
-import subprocess
 from pathlib import Path, PurePosixPath
 
-from booley.core import sandbox_layout
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
-from booley.runtime import platform_paths
 from booley.runtime.worktrees._errors import WorktreeError
 
 
@@ -36,48 +32,6 @@ def worktree_state_dir(project_root: Path, *, booley_dir: Path | None = None) ->
     except (OSError, ValueError):
         pass
     return selected
-
-
-def relative_worktree_paths(project_root: Path) -> bool:
-    """Whether this layout can carry relative links between host and Sandbox."""
-    root = project_root.resolve()
-    if not _git_supports_relative_paths() or (root / ".git").is_file():
-        return False
-    try:
-        # Git writes relative metadata from physical paths, so test the physical location.
-        worktree_state_dir(root).resolve().relative_to(root)
-    except ValueError:
-        return False
-    if root == Path("/work"):
-        alias = Path(sandbox_layout.BOOLEY_DIR_TARGET)
-        return (
-            alias.is_symlink()
-            and alias.readlink() == Path(sandbox_layout.PROJECT_DATA_MOUNT_PATH)
-            and alias.lstat().st_uid == 0
-            and Path("/").stat().st_uid == 0
-            and not Path("/").stat().st_mode & 0o022
-        )
-    return True
-
-
-def worktree_creation_config(project_root: Path) -> tuple[str, ...]:
-    """Override only this creation when the selected topology is not portable."""
-    return (
-        () if relative_worktree_paths(project_root) else ("-c", "worktree.useRelativePaths=false")
-    )
-
-
-def _git_supports_relative_paths() -> bool:
-    try:
-        result = platform_paths.run_captured_bounded(
-            ["git", "--version"], timeout=10, errors="strict"
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    match = re.match(r"git version (\d+)\.(\d+)", result.stdout)
-    return (
-        result.returncode == 0 and match is not None and tuple(map(int, match.groups())) >= (2, 48)
-    )
 
 
 def _is_same_directory(first: Path, second: Path) -> bool:

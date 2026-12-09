@@ -3841,7 +3841,7 @@ def test_concise_reporter_suppresses_only_pass_rendering(tmp_path, monkeypatch, 
         monkeypatch, lambda argv: "booley.flows.lint" in argv, returncode=3, stderr="boom"
     )
 
-    result = run_doctor(tmp_path, concise=True)
+    result = run_doctor(tmp_path, concise=True, skip_agent_checks=True)
 
     lines = colors.strip_ansi(capsys.readouterr().out).splitlines()
     # The counts table's "✓ passed" row always prints; only the pass message rows are hidden.
@@ -3850,7 +3850,10 @@ def test_concise_reporter_suppresses_only_pass_rendering(tmp_path, monkeypatch, 
     assert any(
         line.startswith("  !  ") and "fusesoc.worktree-core-shadow" in line for line in lines
     )
-    assert any(line.startswith("  ·  ") and " skipped - " in line for line in lines)
+    assert any(
+        line.startswith("  ·  ") and line.endswith(" skipped by --skip-agent-checks")
+        for line in lines
+    )
     assert "  ✗  lint dry-run [lint_fast] failed with exit 3" in lines
     [passed] = [line for line in lines if re.fullmatch(r"  ✓ passed +\d+", line)]
     assert int(passed.split()[-1]) == result.counts["pass"] > 0
@@ -4933,7 +4936,7 @@ def _assert_symlink_refusal_text(text: str, entry: Path, target: Path) -> None:
         str(entry),
         str(target.resolve()),
         "booley init",
-        "Versioned Booley Directory",
+        "Project repository",
         "recreate",
     ):
         assert expected in text
@@ -4944,7 +4947,7 @@ def _assert_symlink_doctor_finding(result: doctor.DoctorRunResult, entry: Path, 
     finding = result.findings[0]
     assert finding.severity is Severity.FAIL and finding.check_id == "project.booley-dir-link"
     assert str(entry) in finding.message and str(ext.resolve()) in finding.message
-    assert all(s in finding.fix for s in ("booley init", "Versioned Booley Directory", "recreate"))
+    assert all(s in finding.fix for s in ("booley init", "Project repository", "recreate"))
     assert finding.fix not in finding.message
 
 

@@ -237,7 +237,6 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             request=self.args,
             request_type=self.request_type,
             pairs=self._target_pairs,
-            paired_project=self._paired_project_baseline,
             flow_tools=self._baseline_reuse_tools,
             reconstruct_metrics=self._reconstruct_baseline_metrics,
             payload_matches=self._baseline_payload_matches,
@@ -397,9 +396,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             self._baseline_full_sha = full_sha
         self._project_root = project_root
         try:
-            with baseline_worktree(
-                project_root, baseline_ref, paired_project=self._paired_project_baseline
-            ) as worktree:
+            with baseline_worktree(project_root, baseline_ref) as worktree:
                 handles = getattr(self, "_target_handles", {})
                 refs = getattr(self, "_target_execution_refs", {})
                 role = getattr(self, "_execution_role", "candidate")

@@ -47,6 +47,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -183,6 +185,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read version
         id: version
@@ -331,6 +335,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Read version
         id: version
@@ -475,6 +481,8 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -567,6 +575,8 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -589,7 +599,7 @@ jobs:
       - name: Verify OpenROAD physical runtime
         env:
           VALIDATION_TMP: ${{ runner.temp }}/openroad-evidence
-        run: |
+        run: | # zizmor: ignore[template-injection] expands only this workflow's own job and step outputs and github.workspace, no event data
           install -d -m 0777 "${VALIDATION_TMP}"
           .github/scripts/run_with_container_cleanup.sh \
             booley-release-${{ github.run_id }}-${{ github.run_attempt }}-openroad \
@@ -625,6 +635,8 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -659,7 +671,7 @@ jobs:
           echo "DOCTOR_GID=${doctor_gid}" >> "${GITHUB_ENV}"
           sudo chown -R "1000:${doctor_gid}" "${root}"
       - name: Run isolated host validation
-        run: |
+        run: | # zizmor: ignore[template-injection] expands only this workflow's own job and step outputs and github.workspace, no event data
           runner_groups="$(id -G | tr ' ' ',')"
           sudo /usr/bin/setpriv \
             --reuid=1000 --regid="${DOCTOR_GID}" \
@@ -698,11 +710,13 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Prepare exact reviewed demo contract
-        uses: ./.github/actions/prepare-picorv32-demo
+        uses: ./.github/actions/prepare-picorv32-demo # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
         with:
           materialize: true
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -713,7 +727,7 @@ jobs:
       - name: Run Simulation Doctor self-tests
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build-and-push.outputs.image-digest }}
-        run: |
+        run: | # zizmor: ignore[template-injection] expands only this workflow's own job and step outputs and github.workspace, no event data
           mkdir -p "${RUNNER_TEMP}/simulation-evidence"
           cp -a demo "${RUNNER_TEMP}/simulation-project"
           project_config="${RUNNER_TEMP}/simulation-project/.booley/booley.toml"
@@ -764,6 +778,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -787,6 +803,8 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -864,12 +882,14 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Read version
         id: version
         run: echo "version=$(cat VERSION)" >> "${GITHUB_OUTPUT}"
       - name: Prepare exact reviewed demo contract
         id: demo
-        uses: ./.github/actions/prepare-picorv32-demo
+        uses: ./.github/actions/prepare-picorv32-demo # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
@@ -879,7 +899,7 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.RISCV_IMAGE_NAME }}@${{ needs.build-and-push-riscv.outputs.image-digest }}
           EXPECTED_VERSION: ${{ steps.version.outputs.version }}
-        run: |
+        run: | # zizmor: ignore[template-injection] expands only this workflow's own job and step outputs and github.workspace, no event data
           mkdir -p "${RUNNER_TEMP}/demo-surface-evidence"
           sudo chown -R 1000:1000 demo "${RUNNER_TEMP}/demo-surface-evidence"
           .github/scripts/run_with_container_cleanup.sh \
@@ -923,12 +943,14 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
       - name: Prepare exact reviewed demo contract
         id: demo
-        uses: ./.github/actions/prepare-picorv32-demo
+        uses: ./.github/actions/prepare-picorv32-demo # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
       - name: Provision pinned Nangate45 PDK
         id: nangate
         run: |
@@ -943,7 +965,7 @@ jobs:
         env:
           IMAGE: ${{ env.REGISTRY }}/${{ env.RISCV_IMAGE_NAME }}@${{ needs.build-and-push-riscv.outputs.image-digest }}
           BOOLEY_RUN_PICORV32_FLOWS: "1"
-        run: |
+        run: | # zizmor: ignore[template-injection] expands only this workflow's own job and step outputs and github.workspace, no event data
           mkdir -p "${RUNNER_TEMP}/picorv32-evidence"
           sudo chown -R 1000:1000 demo "${RUNNER_TEMP}/picorv32-evidence"
           .github/scripts/run_with_container_cleanup.sh \
@@ -998,6 +1020,8 @@ jobs:
       packages: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Prepare exact reviewed Ibex candidate
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

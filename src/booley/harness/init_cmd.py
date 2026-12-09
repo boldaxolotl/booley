@@ -1593,7 +1593,7 @@ def _step_project_trackability(ctx: InitContext) -> None:
     inspection = inspect_project_trackability(ctx.project_root, selected)
     for group in inspection.ignored:
         warn(group.message)
-        hint(fix())
+        hint(fix(ctx.project_root))
     for error in inspection.errors:
         warn(error)
     problems = len(inspection.ignored) + len(inspection.errors)

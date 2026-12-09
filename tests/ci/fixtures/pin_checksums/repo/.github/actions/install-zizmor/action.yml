@@ -1,0 +1,11 @@
+runs:
+  using: composite
+  steps:
+    - name: Install zizmor v1.33.1
+      shell: bash
+      env:
+        ZIZMOR_SHA256: a379b458ea63ce82b42c2c8bc2f0c9bf1c0f6ce655ad81ed7c169480a1ed7351
+      run: |
+        curl --fail --location --output zizmor.tar.gz \
+          https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz
+        echo "${ZIZMOR_SHA256}  zizmor.tar.gz" | sha256sum --check --strict

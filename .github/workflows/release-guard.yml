@@ -2,7 +2,7 @@ name: Release guard
 
 # Default-branch release PR guard: detects non-Mergify commits/tampering and
 # publishes commit-exact approval status without pre-caching on draft/pending PRs.
-on:
+on: # zizmor: ignore[dangerous-triggers] acts only on same-repository release branches or main runs and checks out main
   pull_request_target:
     branches: [main]
     types:
