@@ -6,6 +6,7 @@ import errno
 import ipaddress
 import os
 import threading
+from pathlib import Path
 
 import pytest
 
@@ -64,7 +65,7 @@ def _rows(root, needle):
     ("mode", "resolves", "needle", "severity", "check_id", "fix", "flag"),
     [
         ("unproxied", False, "Unproxied Sandbox", Severity.WARN, "sandbox.unproxied", "", False),
-        (None, False, "does not resolve", Severity.FAIL, None, "BOOLEY_EGRESS=unproxied", False),
+        (None, False, "does not resolve", Severity.FAIL, None, "`booley session up`", False),
         (None, True, "booley-proxy", Severity.PASS, None, "", False),
         ("bogus", True, "BOOLEY_EGRESS", Severity.FAIL, None, "`proxy` or `unproxied`", False),
         ("unproxied", True, "Unproxied Sandbox", Severity.WARN, "sandbox.unproxied", "", True),
@@ -120,10 +121,9 @@ def test_egress_mode_row(
 
 def test_unproxied_warning_is_waivable(sandbox_doctor, monkeypatch, network):
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
-    waiver = (
-        b'version=1\n[[waiver]]\ncheck="sandbox.unproxied"\nreason="No proxy."\npermanent=true\n'
-    )
-    (sandbox_doctor / ".booley" / "doctor-waivers.toml").write_bytes(waiver)
+    doc = (Path(__file__).parents[2] / "docs/user/DOCTOR.md").read_text(encoding="utf-8")
+    example = doc.split("```toml\n", 1)[1].split("```", 1)[0]
+    (sandbox_doctor / ".booley" / "doctor-waivers.toml").write_bytes(example.encode())
 
     [row] = _rows(sandbox_doctor, "Unproxied Sandbox")
 
@@ -247,7 +247,7 @@ _BLOCK_OPEN = os.strerror(errno.EADDRNOTAVAIL)
             {_PROXY: ConnectionRefusedError()},
             "sandbox.egress-proxy",
             "refused",
-            "BOOLEY_EGRESS=unproxied",
+            "`booley session up`",
         ),
         (
             "http://proxy.corp:3128",
