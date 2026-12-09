@@ -103,7 +103,7 @@ def patch_doctor_environment(
     issued = session_issuance.IssuedSandboxSpec(
         sandbox_spec.SandboxSpec(image=issuance.image), issuance
     )
-    monkeypatch.setattr(session_issuance, "validate_issued", lambda _root: issued)
+    monkeypatch.setattr(session_issuance, "validate_issued", lambda _root, **_kw: issued)
     monkeypatch.setattr(session_issuance, "requested_license", lambda _root: None)
     monkeypatch.setattr(
         session_runtime, "up_without_recovery", lambda _root: "booley-session-test"

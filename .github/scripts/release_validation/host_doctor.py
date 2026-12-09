@@ -1,4 +1,4 @@
-"""Exercise Host Bootstrap, Project Initialization, and plain Doctor in isolation."""
+"""Exercise Host Bootstrap, Project Initialization, and host Doctor in isolation."""
 
 from __future__ import annotations
 
@@ -214,7 +214,7 @@ def validate(
                 "Project Initialization reported a warning or failure:\n" + "\n".join(problems)
             )
         checks.append({"id": "project-initialization.clean", "status": "pass"})
-        doctor = _run([str(booley), "doctor"], project=project, env=env)
+        doctor = _run([str(booley), "host", "doctor"], project=project, env=env)
         checks.extend(_assert_host_doctor_readiness(doctor))
     finally:
         for probe in probes:
