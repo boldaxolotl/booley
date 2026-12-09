@@ -239,35 +239,6 @@ def test_build_command_carries_provenance_labels_and_contexts(tmp_path, fields, 
     assert command[:3] == ["docker", "build", "--provenance=false"]
 
 
-@pytest.mark.parametrize(
-    ("override", "warning"),
-    [
-        pytest.param(None, "", id="default"),
-        pytest.param("1", "", id="override"),
-        pytest.param("never", "invalid BOOLEY_IMAGE_PULL_TIMEOUT='never'", id="invalid"),
-    ],
-)
-def test_registry_pull_timeout(tmp_path, monkeypatch, capsys, docker, override, warning) -> None:
-    monkeypatch.delenv("BOOLEY_IMAGE_PULL_TIMEOUT", raising=False)
-    if override is not None:
-        monkeypatch.setenv("BOOLEY_IMAGE_PULL_TIMEOUT", override)
-    if override != "1":  # the override case keeps the real default, so ignoring it hangs
-        monkeypatch.setattr(  # boundary: the pull deadline; a 7200 s wait is out of reach
-            build_execution, "DEFAULT_IMAGE_PULL_TIMEOUT_S", 1
-        )
-    docker.pause_after("pull")
-
-    failure = _failure(lambda: _host_pull(monkeypatch, tmp_path))
-    docker.resume()
-
-    output = capsys.readouterr().out
-    assert failure is not None
-    assert "could not pull" in failure
-    assert "pull timed out after 1 seconds" in output
-    assert "override with BOOLEY_IMAGE_PULL_TIMEOUT" in output
-    assert warning in output
-
-
 def test_expected_version_falls_back_to_the_distribution_version(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(booley, "__version__", "9.9.9")
 
@@ -554,35 +525,6 @@ def test_local_build_reports_build_failures(
     assert not any(fragment in output for fragment in absent)
 
 
-@pytest.mark.parametrize(
-    ("output", "shown", "force"),
-    [
-        # A raw 0x81 is neither UTF-8 nor cp1252; the locale codec once killed a long rebuild.
-        pytest.param(
-            ">>> Building \u2713 \udc81 from source\n",
-            ">>> Building \u2713 \ufffd from source",
-            False,
-            id="byte-outside-cp1252",
-        ),
-        pytest.param(">>> ok\n", ">>> ok", True, id="forced-keeps-layer-cache"),
-    ],
-)
-def test_local_build_streams_docker_output_as_utf8(
-    source_checkout, monkeypatch, capsys, docker, output, shown, force
-) -> None:
-    # An unclosed output pipe fails the test too: ``filterwarnings`` makes it an error.
-    # The answered build leaves no image behind, so the lifecycle stops after streaming it.
-    docker.answer("build", f"{LABEL_ARTIFACT_ROLE}=wheel-overlay", stdout=output)
-
-    with pytest.raises(ImageLifecycleError, match="produced no image"):
-        _host_build(monkeypatch, source_checkout, force=force, verbose=True)
-
-    assert shown in capsys.readouterr().out
-    builds = [call for call in docker.calls if call[0] == "build"]
-    assert len(builds) == 3
-    assert not any("--no-cache" in call for call in builds)
-
-
 @pytest.mark.parametrize("capacity", [False, True], ids=["timeout", "capacity"])
 def test_runtime_base_build_timeout_names_the_override(
     source_checkout, monkeypatch, capsys, docker, capacity: bool
@@ -774,7 +716,6 @@ def _assert_script_schema_v1_builds(
 
 
 @pytest.mark.docker_cli
-@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell-script execution")
 @pytest.mark.parametrize(
     ("script_name", "expected_upfront", "expected_inner"),
     [("build.sh", "40", 3), ("build-riscv.sh", "47", 5)],

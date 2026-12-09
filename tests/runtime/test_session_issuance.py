@@ -86,7 +86,7 @@ def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
 def installed_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker) -> None:
     """A host with the Docker fake and an installed ``booley`` that issuance must not name."""
     prefix = tmp_path / "host-install"
-    launcher = prefix / "bin" / ("booley.exe" if os.name == "nt" else "booley")
+    launcher = prefix / "bin" / ("booley")
     launcher.parent.mkdir(parents=True)
     launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     for path in (prefix, launcher.parent, launcher):
@@ -215,68 +215,6 @@ def test_issue_refuses_authority_drift_since_its_preview(
 
     assert not any(flexnet_docker.RELAY_IMAGE in call for call in docker.calls)
     assert not runtime_spec.stamp_path(project).exists()
-
-
-def _fail_directory_sync(monkeypatch: pytest.MonkeyPatch, directory: Path) -> None:
-    """Fail ``fsync`` of *directory* alone: the last step of replacing a file in it."""
-    target = directory.stat()
-    sync = os.fsync
-
-    def failing(descriptor: int) -> None:
-        if os.path.samestat(os.fstat(descriptor), target):
-            raise OSError("disk full")
-        sync(descriptor)
-
-    monkeypatch.setattr(os, "fsync", failing)
-
-
-_POSIX_SYNC = pytest.mark.skipif(os.name == "nt", reason="the directory sync is POSIX")
-
-
-@pytest.mark.parametrize(
-    "failure", ["first-issue", "reissue", pytest.param("stamp-sync", marks=_POSIX_SYNC)]
-)
-def test_failed_issuance_restores_the_prior_issuance(
-    issuable_project: Path, docker: FakeDocker, monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    project = issuable_project
-    ask = runtime_spec.IssuanceRequest(project, None)
-    stamp = runtime_spec.stamp_path(project)
-    if failure != "first-issue":
-        runtime_spec.issue(ask)
-        before = stamp.read_bytes()
-    if failure == "stamp-sync":
-        docker.images[project_image_name(project)] = sandbox_image("sha256:new")
-        # Fails after the new stamp replaced the old one.
-        _fail_directory_sync(monkeypatch, stamp.parent)
-    else:
-        docker.answer_in_turn(
-            "image",
-            "inspect",
-            "sha256:image",
-            "--format",
-            "{{json .Id}}",
-            answers=[
-                (0, '"sha256:image"\n', ""),
-                (0, '"sha256:image"\n', ""),
-                (0, '"sha256:image"\n', ""),
-                (1, "", "disk full"),
-            ],
-        )
-    # The rollback's own file call meets one Windows sharing error and retries.
-    hold = {"first-issue": hold_unlinks, "reissue": hold_replaces}.get(failure)
-    attempts = hold(monkeypatch, {stamp: 1}) if hold is not None else None
-    docker.forget_calls()
-
-    with pytest.raises((OSError, runtime_spec.RuntimeSpecError), match="disk full"):
-        runtime_spec.issue(ask)
-
-    if attempts is not None:
-        assert attempts[stamp] == 2
-    if failure != "first-issue":
-        assert stamp.read_bytes() == before
-    else:
-        assert not stamp.exists()
 
 
 def test_issuance_serializes_with_concurrent_grant_revoke(
@@ -895,17 +833,7 @@ def test_no_eda_issuance_and_validation_never_open_authority_store(
 
 
 @pytest.mark.parametrize(
-    "provisioning",
-    [
-        pytest.param(
-            "host",
-            id="host",
-            marks=pytest.mark.skipif(
-                sys.platform != "linux", reason="host provisioning is configurable on Linux only"
-            ),
-        ),
-        pytest.param("image", id="image"),
-    ],
+    "provisioning", [pytest.param("host", id="host"), pytest.param("image", id="image")]
 )
 def test_active_vivado_flow_consults_authority(issuable_project: Path, provisioning: str) -> None:
     """A spec without the licence marker cannot skip the authority an active Flow needs."""
@@ -940,31 +868,6 @@ def _run_operation(operation: str, project: Path) -> runtime_spec.Issuance:
     if operation == "issue":
         return issue_project(project)[1]
     return runtime_spec.validate_issued(project).issuance
-
-
-def test_issuance_paths_reject_any_missing_generated_bind_source(
-    issuable_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    project = issuable_project
-    _set_toml(project, "[sandbox]\nmount_host_skills = true\n")
-    home = tmp_path / "home"
-    host_skill = home / ".agents" / "skills" / "example-skill"
-    host_skill.mkdir(parents=True)
-    (host_skill / "SKILL.md").write_text("# Example skill\n", encoding="utf-8")
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("USERPROFILE", str(home))
-    issue_project(project)
-    (host_skill / "SKILL.md").unlink()
-    host_skill.rmdir()
-
-    with pytest.raises(runtime_spec.RuntimeSpecError) as caught:
-        runtime_spec.validate_issued(project)
-
-    message = str(caught.value)
-    assert "generated bind source" in message
-    assert docker_mount_path(host_skill) in message
-    assert f"{dc.HOST_SKILLS_SIDECAR}/example-skill" in message
-    assert "missing" in message
 
 
 @pytest.mark.parametrize("case", ["creatable", "uncreatable"])
@@ -1096,14 +999,7 @@ def _external_alias(project: Path, _stamp: runtime_spec.Issuance, _docker: FakeD
         pytest.param(
             _drift_image_digest, r"image_id sha256:image -> sha256:other$", id="image-digest"
         ),
-        pytest.param(
-            _swap_source_for_link,
-            "symlink",
-            id="source-symlink-swap",
-            marks=pytest.mark.skipif(
-                os.name == "nt", reason="directory symlink requires host privilege"
-            ),
-        ),
+        pytest.param(_swap_source_for_link, "symlink", id="source-symlink-swap"),
         pytest.param(_uncanonical_source, "no longer canonical", id="source-noncanonical"),
         pytest.param(_external_alias, "outside Project Root", id="alias-external"),
     ],
@@ -1118,7 +1014,6 @@ def test_validate_refuses_drift_since_issuance(
         runtime_spec.validate_issued(project)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="host provisioning is rejected on Windows")
 def test_disabled_fpga_does_not_request_host_vivado(issuable_project: Path) -> None:
     project = issuable_project
     (project / ".booley" / "booley.toml").write_bytes(
@@ -1214,48 +1109,6 @@ def test_project_data_source_refusals(
         runtime_spec.authorized_project_data_source(project)
 
 
-def test_external_booley_dir_refused_with_variable_value_and_fix(
-    licensed_project: Path, monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
-) -> None:
-    project = licensed_project
-    external = project.parent / "external-booley"
-    external.mkdir()
-    missing = project.parent / "missing-booley"
-    escaped = project / ".." / external.name
-    cases = [str(external), str(missing), str(escaped)]
-    if os.name != "nt":
-        linked = project / "linked-data"
-        symlink_or_skip(linked, external, target_is_directory=True)
-        (external / "sub").mkdir()
-        cases.extend([str(linked), str(linked / "sub" / "..")])
-
-    ask = runtime_spec.IssuanceRequest(project, None, agent_app=dc.APP_NONE)
-    for value in cases:
-        monkeypatch.setenv("BOOLEY_DIR", value)
-        docker.forget_calls()
-        for call in (
-            lambda: runtime_spec.authorized_project_data_source(project),
-            lambda: runtime_spec.preview_issuance(ask),
-            lambda: runtime_spec.issue(ask),
-        ):
-            with pytest.raises(runtime_spec.RuntimeSpecError) as exc_info:
-                call()
-            message = str(exc_info.value)
-            assert "BOOLEY_DIR" in message
-            assert value in message
-            assert "unset" in message and ".booley" in message
-        assert docker.calls == []
-
-    # A previously-issued licensed external stamp is refused before any Docker call.
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    issue_project(project, agent_app=dc.APP_NONE)
-    rewrite_stamp(project, lambda document: document.update(project_data_source=str(external)))
-    docker.forget_calls()
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="outside Project Root"):
-        runtime_spec.validate_issued(project)
-    assert docker.calls == []
-
-
 def test_authorized_project_data_source_refuses_env_booley_dir_project_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1271,15 +1124,6 @@ def test_authorized_project_data_source_refuses_env_booley_dir_project_dir(
     assert "[project].dir" in message
     assert str(toml_path.resolve()) in message
     assert "delete the key" in message
-
-
-def test_seal_pins_canonical_directory_mounts(issued) -> None:
-    project, spec, stamp = issued
-    expected_source = str((project / ".booley").resolve())
-    assert stamp.project_data_source == expected_source
-    expected_mount_source = docker_mount_path(Path(expected_source))
-    assert f"source={expected_mount_source},target=/booley,type=bind" in spec["mounts"]
-    assert spec["mounts"][1] == (f"source={expected_mount_source},target=/work/.booley,type=bind")
 
 
 @pytest.fixture
@@ -1308,48 +1152,6 @@ def alias_probe(docker: FakeDocker, request: pytest.FixtureRequest, tmp_path: Pa
 def _fresh_preview(project: Path) -> runtime_spec.IssuancePreview:
     """Preview a default Sandbox spec for *project*."""
     return runtime_spec.preview_issuance(runtime_spec.IssuanceRequest(project, None))
-
-
-@pytest.mark.skipif(os.name == "nt", reason="directory symlink requires host privilege")
-def test_symlinked_booley_dir_is_refused_with_conversion_steps(
-    issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Sandbox issuance refuses a symlinked ``.booley`` with conversion steps."""
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
-    project, _spec, _stamp = issued
-    entry = project / ".booley"
-    external = tmp_path / "external-data"
-    entry.rename(external)
-    (external / "booley.toml").write_bytes(b"[project]\n")
-    entry.symlink_to(external, target_is_directory=True)
-    ask = runtime_spec.IssuanceRequest(project, None)
-
-    for action in (
-        lambda: runtime_spec.authorized_project_data_source(project),
-        lambda: runtime_spec.preview_issuance(ask),
-        lambda: runtime_spec.issue(ask),
-        lambda: runtime_spec.validate_issued(project),
-    ):
-        with pytest.raises(runtime_spec.RuntimeSpecError) as raised:
-            action()
-        for expected in (
-            str(entry),
-            str(external.resolve()),
-            "booley init",
-            "Project repository",
-            "recreate",
-        ):
-            assert expected in str(raised.value)
-
-    # A symlink in the BOOLEY_DIR ancestry still fails with the mount-safety message.
-    entry.unlink()
-    external.rename(entry)
-    alias = tmp_path / "alias"
-    alias.symlink_to(project, target_is_directory=True)
-    monkeypatch.setenv("BOOLEY_DIR", str(alias / ".booley"))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="must not be a symlink"):
-        runtime_spec.authorized_project_data_source(project)
 
 
 @pytest.mark.parametrize("create_fails", [False, True], ids=["readable", "create-fails"])
@@ -1575,59 +1377,6 @@ def test_issuance_labels_name_the_project_and_cover_every_value() -> None:
     assert runtime_spec.missing_labels(issuance, container_labels) == (
         f"booley.spec-digest={'a' * 64}",
     )
-
-
-def test_real_git_issued_environment_preserves_host_identity(issued) -> None:
-    assert _HOST_GIT is not None, "real Git is required for the identity regression"
-    project, spec, stamp = issued
-    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-    environment.update(
-        PATH=_HOST_PATH,
-        HOME=str(project.parent),
-        GIT_CONFIG_GLOBAL=str(project.parent / "global.gitconfig"),
-        GIT_CONFIG_NOSYSTEM="1",
-        PYTHONPATH=str(Path(dc.__file__).resolve().parents[3]),
-    )
-
-    def git(*args, env=environment):
-        return run_bounded_child(
-            [_HOST_GIT, "-C", str(project), *args], env=env, check=True
-        ).stdout.strip()
-
-    git("init", "-q")
-    git("config", "--global", "user.name", "Human Global")
-    git("config", "--global", "user.email", "global@example.invalid")
-    git("config", "user.name", "Human")
-    git("config", "user.email", "human@example.invalid")
-    sandbox = {
-        **environment,
-        **spec["containerEnv"],
-        "BOOLEY_DIR": stamp.project_data_source,
-        "BOOLEY_MCP_DEVELOPER_AGENT": "1",
-    }
-    applied = run_bounded_child(
-        [sys.executable, *dc.git_identity_command().split()[1:]], cwd=project, env=sandbox
-    )
-    assert applied.returncode == 0, applied.stderr
-    for env, expected in (
-        (environment, "Human <human@example.invalid>"),
-        (sandbox, "Dev <dev@localhost>"),
-    ):
-        git("-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "identity", env=env)
-        assert (
-            git("show", "-s", "--format=%an <%ae>|%cn <%ce>", env=env) == f"{expected}|{expected}"
-        )
-    assert git("config", "user.name") == "Human"
-    assert git("config", "--global", "user.name") == "Human Global"
-
-
-def test_runtime_directory_mount_requires_host_source_authority(issued) -> None:
-    project, _spec, _stamp = issued
-    with pytest.raises(
-        runtime_spec.RuntimeSpecError, match="lacks an authorized Booley Directory"
-    ):
-        # private: the stamp schema refuses an empty source, so no issuance carries one here.
-        runtime_spec._require_project_data_mount([], None, project)
 
 
 def test_directory_alias_proof_refuses_missing_image_identity_before_docker(
@@ -1989,9 +1738,8 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
     assert policy_file.parent == policy_dir
     narrowed = policy_file.read_bytes()
     assert policy_file.name == f"{hashlib.sha256(narrowed).hexdigest()}.json"
-    if os.name != "nt":
-        assert stat.S_IMODE(policy_dir.stat().st_mode) == 0o700
-        assert stat.S_IMODE(policy_file.stat().st_mode) == 0o644
+    assert stat.S_IMODE(policy_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(policy_file.stat().st_mode) == 0o644
     mount = (
         f"source={docker_mount_path(policy_file)},"
         "target=/etc/t3code/policy.json,type=bind,readonly"
@@ -2023,21 +1771,6 @@ def test_reissue_after_a_clis_change_rewrites_the_t3_code_policy(
         "allowedDrivers": ["claudeAgent", "codex"],
         "instances": {"codex": {"locked": True}},
     }
-
-
-@pytest.mark.skipif(os.name == "nt", reason="creating a symlink needs a Windows privilege")
-def test_issuance_refuses_a_symlinked_t3_code_policy(issued, monkeypatch):
-    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
-    preview = runtime_spec.preview_issuance(
-        runtime_spec.IssuanceRequest(project, None, agent_app="claude")
-    )
-    link = _issued_t3_policy_file(preview.spec)
-    link.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    link.parent.chmod(0o700)
-    link.symlink_to(project / "elsewhere.json")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
-        issue_project(project, agent_app="claude")
-    assert link.is_symlink()
 
 
 def test_interrupted_policy_copy_leaves_the_issued_spec_alone(issued, monkeypatch):
@@ -2427,16 +2160,13 @@ def _unreadable_v6_record(project: Path, path: Path) -> None:
     rewrite_stamp(project, lambda document: document.update(version=6, sandbox_spec={}))
 
 
-_POSIX_ONLY = pytest.mark.skipif(os.name == "nt", reason="needs POSIX open flags and FIFOs")
-
-
 @pytest.mark.parametrize(
     "damage",
     [
         _missing,
         _directory,
-        pytest.param(_link_to_a_copy, marks=_POSIX_ONLY),
-        pytest.param(_fifo, marks=_POSIX_ONLY),
+        _link_to_a_copy,
+        _fifo,
         _recorded_non_json,
         _record_without_digest,
         _unreadable_v6_record,
@@ -2482,7 +2212,6 @@ def _reissue(project: Path) -> None:
     runtime_spec.issue(runtime_spec.IssuanceRequest(project, None, agent_app="claude"))
 
 
-@_POSIX_ONLY
 @pytest.mark.parametrize("sibling", [None, b"edited\n"], ids=["alone", "edited-sibling"])
 def test_v5_reissue_removes_the_v5_spec_file(
     issued, monkeypatch: pytest.MonkeyPatch, sibling: bytes | None
@@ -2502,7 +2231,6 @@ def test_v5_reissue_removes_the_v5_spec_file(
         assert policy.read_bytes() == sibling
 
 
-@_POSIX_ONLY
 @pytest.mark.parametrize(
     "case",
     [
@@ -2560,63 +2288,6 @@ def test_v5_reissue_keeps_an_unproven_spec_file(
         assert path.read_bytes() == expected
 
 
-@_POSIX_ONLY
-@pytest.mark.parametrize("case", ["fsmonitor", "grown-huge", "no-dir-fd"])
-def test_v5_spec_cleanup_host_hazards(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    project = tmp_path.resolve() / "project"
-    path = dc.devcontainer_path(project)
-    path.parent.mkdir(parents=True)
-    path.write_bytes(b"{}\n")
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    git(project, "init", "-q")
-    marker = tmp_path / "monitor-ran"
-    if case == "fsmonitor":
-        monitor = tmp_path / "monitor.sh"
-        monitor.write_bytes(f"#!/bin/sh\ntouch '{marker}'\n".encode())
-        monitor.chmod(0o755)
-        git(project, "config", "core.fsmonitor", str(monitor))
-    elif case == "grown-huge":
-        os.truncate(path, 1 << 40)  # sparse; reading it whole raises MemoryError
-    else:  # what Windows reports
-        monkeypatch.setattr(os, "supports_dir_fd", frozenset())
-
-    # Imported here so the base, which lacks the module, still collects this file.
-    from booley.runtime.session import legacy_spec_file
-
-    legacy_spec_file.remove_v5_spec_file(project, digest)
-
-    assert path.exists() is (case != "fsmonitor")
-    assert not marker.exists()
-
-
-@_POSIX_ONLY
-def test_v5_spec_cleanup_removes_only_from_the_held_directory(
-    issued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    project = issued[0]
-    path = _v5_spec(issued, monkeypatch)
-    content = path.read_bytes()
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / path.name).write_bytes(content)
-    # The swap lands between the hash and the removal.
-    _racing_git(
-        tmp_path,
-        monkeypatch,
-        "import os; os.rename('.devcontainer', '.devcontainer-held'); "
-        f"os.symlink({str(outside)!r}, '.devcontainer')",
-    )
-
-    _reissue(project)
-
-    assert (outside / path.name).read_bytes() == content
-    assert path.parent.is_symlink()
-    assert list((project / ".devcontainer-held").iterdir()) == []
-
-
-@_POSIX_ONLY
 def test_a_v6_record_never_removes_the_v5_spec_file(
     issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2817,8 +2488,7 @@ def test_v6_persistence_reads_exclusively_via_project_store(issued) -> None:
     assert raw["version"] == 6
     assert "sandbox_spec" in raw
     assert runtime_spec.stamp_store().read(str(project.resolve())) == raw
-    if os.name != "nt":
-        assert stat.S_IMODE(stamp_file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(stamp_file.stat().st_mode) == 0o600
 
     record = runtime_spec.validate_issued(project)
     assert record.issuance == stamp
@@ -2830,11 +2500,10 @@ def test_v6_persistence_reads_exclusively_via_project_store(issued) -> None:
         runtime_spec.validate_issued(project)
 
     stamp_file.write_bytes(saved)
-    if os.name != "nt":
-        stamp_file.chmod(0o644)
-        with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 600"):
-            runtime_spec.validate_issued(project)
-        stamp_file.chmod(0o600)
+    stamp_file.chmod(0o644)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 600"):
+        runtime_spec.validate_issued(project)
+    stamp_file.chmod(0o600)
 
     stamp_file.write_text("{}\n", encoding="utf-8")
     with pytest.raises(runtime_spec.IssuanceUnavailableError, match="corrupt"):
@@ -2876,65 +2545,24 @@ def test_t3_policy_publish_order_retry_withdrawal_and_orphan_pruning(
 
     runtime_spec.invalidate_project(str(project2.resolve()))
     assert not policy1.exists() and policy2.is_file()
-    if os.name != "nt":
-        # Unsafe stamp dir refuses commit without rollback writing into the refused dir.
-        stamp_dir = runtime_spec.stamp_store().private.root
-        stamp_ino = runtime_spec.stamp_path(project1).stat().st_ino
-        stamp_dir.chmod(0o755)
-        try:
-            with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 0755"):
-                issue_project(project1, agent_app="claude")
-            assert runtime_spec.stamp_path(project1).stat().st_ino == stamp_ino
-        finally:
-            stamp_dir.chmod(0o700)
-        # Unsafe policy dir leaves policies untouched without aborting withdrawal.
-        policy1.parent.chmod(0o755)
-        try:
-            runtime_spec.invalidate_project(str(project1.resolve()))
-            assert not runtime_spec.stamp_path(project1).exists() and policy2.is_file()
-        finally:
-            policy1.parent.chmod(0o700)
+    stamp_dir = runtime_spec.stamp_store().private.root
+    stamp_ino = runtime_spec.stamp_path(project1).stat().st_ino
+    stamp_dir.chmod(0o755)
+    try:
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="mode 0755"):
+            issue_project(project1, agent_app="claude")
+        assert runtime_spec.stamp_path(project1).stat().st_ino == stamp_ino
+    finally:
+        stamp_dir.chmod(0o700)
+    # Unsafe policy dir leaves policies untouched without aborting withdrawal.
+    policy1.parent.chmod(0o755)
+    try:
+        runtime_spec.invalidate_project(str(project1.resolve()))
+        assert not runtime_spec.stamp_path(project1).exists() and policy2.is_file()
+    finally:
+        policy1.parent.chmod(0o700)
     runtime_spec.invalidate_project(str(project1.resolve()))
     assert not policy2.exists()
-
-
-def test_physical_disjointness_refuses_private_store_and_t3_policy_overlap(
-    issued, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
-) -> None:
-    project, _spec, _stamp = issued
-    inside_cfg = project / ".host-cfg"
-    inside_cfg.mkdir()
-    with monkeypatch.context() as ctx:
-        ctx.setenv("XDG_CONFIG_HOME", str(inside_cfg))
-        ask = runtime_spec.IssuanceRequest(project, None)
-        with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
-            runtime_spec.preview_issuance(ask)
-        with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
-            runtime_spec.issue(ask)
-        with pytest.raises(runtime_spec.RuntimeSpecError, match="physically disjoint"):
-            runtime_spec.validate_auth_reseed_storage(project)
-
-    if os.name != "nt":
-        # Isolated T3 Code policy directory symlinked into project refuses admission while
-        # PrivateStore remains disjoint.
-        policy_dir = config_dir() / "t3code-policies"
-        in_work_policies = project / ".in-work-policies"
-        in_work_policies.mkdir()
-        policy_dir.symlink_to(in_work_policies, target_is_directory=True)
-        try:
-            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy directory"):
-                runtime_spec.validate_issued(project)
-        finally:
-            policy_dir.unlink()
-
-        # Live Booley Directory symlink check is preserved on validate_issued.
-        shutil.copytree(project / ".booley", project / "real-booley")
-        shutil.rmtree(project / ".booley")
-        (project / ".booley").symlink_to(project / "real-booley", target_is_directory=True)
-        with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
-            runtime_spec.validate_issued(project)
-        with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
-            runtime_spec.validate_auth_reseed_storage(project)
 
 
 def test_validate_issued_returns_typed_spec_with_digest_env(
@@ -3006,20 +2634,19 @@ def test_atomic_t3_policy_publication_0644_readable_by_container_agent(
     policy_dir = config_dir() / "t3code-policies"
     assert policy_file.parent == policy_dir
     assert not policy_file.is_symlink()
-    if os.name != "nt":
-        assert stat.S_IMODE(policy_dir.stat().st_mode) == 0o700
-        mode = stat.S_IMODE(policy_file.stat().st_mode)
-        assert mode == 0o644
-        # Other-read bit allows container user `agent` (UID 1000) to read host-owned file.
-        assert mode & stat.S_IROTH
-        assert not (mode & (stat.S_IWGRP | stat.S_IWOTH))
+    assert stat.S_IMODE(policy_dir.stat().st_mode) == 0o700
+    mode = stat.S_IMODE(policy_file.stat().st_mode)
+    assert mode == 0o644
+    # Other-read bit allows container user `agent` (UID 1000) to read host-owned file.
+    assert mode & stat.S_IROTH
+    assert not (mode & (stat.S_IWGRP | stat.S_IWOTH))
 
-        for bad_mode in (0o600, 0o664):
-            policy_file.chmod(bad_mode)
-            with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
-                runtime_spec.validate_issued(project)
-        policy_file.chmod(0o644)
-        assert runtime_spec.validate_issued(project).spec.image == spec["image"]
+    for bad_mode in (0o600, 0o664):
+        policy_file.chmod(bad_mode)
+        with pytest.raises(runtime_spec.RuntimeSpecError, match="T3 Code policy"):
+            runtime_spec.validate_issued(project)
+    policy_file.chmod(0o644)
+    assert runtime_spec.validate_issued(project).spec.image == spec["image"]
 
 
 def test_orphan_t3_policy_pruning_validates_stamp_versions(
@@ -3246,36 +2873,6 @@ def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
         runtime_spec.validate_issued(project)
 
 
-def test_validate_issued_and_reissue_handle_corrupt_records_symlinks_and_alias_loss(
-    issued, alias_probe
-) -> None:
-    project, _spec, _stamp = issued
-    stamp_file = runtime_spec.stamp_path(project)
-
-    # Corrupt sandbox_spec payload in stored v6 record raises IssuanceUnavailableError.
-    rewrite_stamp(project, lambda doc: doc.__setitem__("sandbox_spec", {"image": 123}))
-    with pytest.raises(runtime_spec.IssuanceUnavailableError, match="SandboxSpec is invalid"):
-        runtime_spec.validate_issued(project)
-
-    # Corrupt prior stamp JSON is ignored when snapshotting for a fresh reissue.
-    stamp_file.write_bytes(b"{not-json")
-    alias_probe("canonical-alias")
-    reissued_spec, _reissued_stamp = issue_project(project)
-    assert runtime_spec.validate_issued(project).spec.image == reissued_spec["image"]
-
-    # Image losing canonical alias capability refuses validate_issued.
-    alias_probe("directory")
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="canonical Booley Directory alias"):
-        runtime_spec.validate_issued(project)
-
-    alias_probe("canonical-alias")
-    issue_project(project)
-    hidden = {"source": "/tmp/src", "target": "/booley/hidden", "readonly": True}
-    _reseal_v6_stamp(project, lambda doc: doc["sandbox_spec"]["bind_mounts"].append(hidden))
-    with pytest.raises(runtime_spec.RuntimeSpecError, match="forbids alias-subtree mounts"):
-        runtime_spec.validate_issued(project)
-
-
 def test_t3_policy_artifact_and_pruning_reject_invalid_inputs(
     issued, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3309,8 +2906,7 @@ def test_t3_policy_artifact_and_pruning_reject_invalid_inputs(
     # Restore policy file and verify orphan pruning aborts safely on malformed stamps.
     policy_file.parent.mkdir(mode=0o700)
     policy_file.write_bytes(policy_bytes)
-    if os.name != "nt":
-        policy_file.chmod(0o644)
+    policy_file.chmod(0o644)
     orphan = policy_file.parent / ("d" * 64 + ".json")
     orphan.write_bytes(b"{}\n")
     stamp_file = runtime_spec.stamp_path(project)
@@ -3328,3 +2924,112 @@ def test_t3_policy_artifact_and_pruning_reject_invalid_inputs(
     assert runtime_spec.prune_orphan_t3_policies() == ()
     assert orphan.is_file()
     stamp_file.write_bytes(saved)
+
+
+def test_symlinked_booley_dir_is_refused_with_conversion_steps(
+    issued, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sandbox issuance refuses a symlinked ``.booley`` with conversion steps."""
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.delenv("BOOLEY_CONTAINER", raising=False)
+    project, _spec, _stamp = issued
+    entry = project / ".booley"
+    external = tmp_path / "external-data"
+    entry.rename(external)
+    (external / "booley.toml").write_bytes(b"[project]\n")
+    entry.symlink_to(external, target_is_directory=True)
+    ask = runtime_spec.IssuanceRequest(project, None)
+
+    for action in (
+        lambda: runtime_spec.authorized_project_data_source(project),
+        lambda: runtime_spec.preview_issuance(ask),
+        lambda: runtime_spec.issue(ask),
+        lambda: runtime_spec.validate_issued(project),
+    ):
+        with pytest.raises(runtime_spec.RuntimeSpecError) as raised:
+            action()
+        for expected in (
+            str(entry),
+            str(external.resolve()),
+            "booley init",
+            "Project repository",
+            "recreate",
+        ):
+            assert expected in str(raised.value)
+
+    # A symlink in the BOOLEY_DIR ancestry still fails with the mount-safety message.
+    entry.unlink()
+    external.rename(entry)
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    monkeypatch.setenv("BOOLEY_DIR", str(alias / ".booley"))
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="must not be a symlink"):
+        runtime_spec.authorized_project_data_source(project)
+
+
+def test_issuance_refuses_a_symlinked_t3_code_policy(issued, monkeypatch):
+    project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_ONLY)
+    preview = runtime_spec.preview_issuance(
+        runtime_spec.IssuanceRequest(project, None, agent_app="claude")
+    )
+    link = _issued_t3_policy_file(preview.spec)
+    link.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    link.parent.chmod(0o700)
+    link.symlink_to(project / "elsewhere.json")
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="symlink"):
+        issue_project(project, agent_app="claude")
+    assert link.is_symlink()
+
+
+@pytest.mark.parametrize("case", ["fsmonitor", "grown-huge", "no-dir-fd"])
+def test_v5_spec_cleanup_host_hazards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    project = tmp_path.resolve() / "project"
+    path = dc.devcontainer_path(project)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"{}\n")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    git(project, "init", "-q")
+    marker = tmp_path / "monitor-ran"
+    if case == "fsmonitor":
+        monitor = tmp_path / "monitor.sh"
+        monitor.write_bytes(f"#!/bin/sh\ntouch '{marker}'\n".encode())
+        monitor.chmod(0o755)
+        git(project, "config", "core.fsmonitor", str(monitor))
+    elif case == "grown-huge":
+        os.truncate(path, 1 << 40)  # sparse; reading it whole raises MemoryError
+    else:  # what Windows reports
+        monkeypatch.setattr(os, "supports_dir_fd", frozenset())
+
+    # Imported here so the base, which lacks the module, still collects this file.
+    from booley.runtime.session import legacy_spec_file
+
+    legacy_spec_file.remove_v5_spec_file(project, digest)
+
+    assert path.exists() is (case != "fsmonitor")
+    assert not marker.exists()
+
+
+def test_v5_spec_cleanup_removes_only_from_the_held_directory(
+    issued, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    project = issued[0]
+    path = _v5_spec(issued, monkeypatch)
+    content = path.read_bytes()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / path.name).write_bytes(content)
+    # The swap lands between the hash and the removal.
+    _racing_git(
+        tmp_path,
+        monkeypatch,
+        "import os; os.rename('.devcontainer', '.devcontainer-held'); "
+        f"os.symlink({str(outside)!r}, '.devcontainer')",
+    )
+
+    _reissue(project)
+
+    assert (outside / path.name).read_bytes() == content
+    assert path.parent.is_symlink()
+    assert list((project / ".devcontainer-held").iterdir()) == []

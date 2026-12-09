@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -236,7 +235,7 @@ class _OptionalCustomTimeoutFlow(_CustomTimeoutFlow):
 
 def _unusable_report_dir(kind: str, root: Path) -> Path | None:
     if kind == "unwritable":
-        if sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        if os.geteuid() == 0:
             return None  # directory permissions are not enforced here
         locked = root / "locked"
         locked.mkdir()
@@ -288,10 +287,7 @@ def test_typed_request_with_unusable_report_dir_is_refused(tmp_path: Path) -> No
         LintFlow().execute(request)
 
 
-@pytest.mark.skipif(
-    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
-    reason="directory permissions are not enforced here",
-)
+@pytest.mark.skipif(os.geteuid() == 0, reason="directory permissions are not enforced here")
 def test_report_dir_that_cannot_be_inspected_is_refused(tmp_path: Path) -> None:
     locked = tmp_path / "locked"
     locked.mkdir()

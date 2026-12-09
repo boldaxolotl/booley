@@ -761,7 +761,7 @@ def test_an_unlistable_directory_leaves_no_snapshot_to_compare(tmp_path: Path) -
         "data/sub/f.txt": _snapshot_entry(sub / "f.txt")
     }
     assert project_snapshot(tmp_path / "absent", frozenset()) is None
-    if os.name == "nt" or os.geteuid() == 0:
+    if os.geteuid() == 0:
         return
     sub.chmod(0)
     try:

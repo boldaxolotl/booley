@@ -957,7 +957,6 @@ def test_nightly_manual_and_release_runs_keep_every_job(
     assert _required(outputs) == set(ALL_JOBS) - {STRESS_JOB, "riscv-image"}
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Win32 rejects newlines in path components")
 def test_rust_fixture_and_nul_unsafe_filename_are_not_lost(tmp_path: Path) -> None:
     repo, base = _repository(tmp_path)
     _write(repo, "crates/bwave/tests/fixtures/trace.fst")

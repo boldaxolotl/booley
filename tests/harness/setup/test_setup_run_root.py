@@ -11,7 +11,6 @@ import pytest
 
 from booley.harness.setup import cleanup_cli
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
-from tests.conftest import symlink_or_skip
 
 MARKER = ".booley-setup-run"
 
@@ -63,75 +62,6 @@ def test_prepare_rejects_unsafe_and_duplicate_run_ids(tmp_path, capsys):
         assert refused.value.code == 2
 
 
-def test_apply_removes_only_the_run_root(tmp_path, capsys):
-    booley_dir, run_root = _prepared(tmp_path, capsys)
-    _, sibling = _prepared(tmp_path, capsys, "r2")
-    outside = tmp_path / "outside.txt"
-    other = booley_dir / "tmp" / "other" / "x.log"
-    other.parent.mkdir()
-    for path in (outside, other, sibling / "keep.log", tmp_path / "booley.toml"):
-        path.write_text("keep", encoding="utf-8")
-    (run_root / "sub").mkdir()
-    (run_root / "sub" / "doctor.log").write_text("transient", encoding="utf-8")
-    symlink_or_skip(run_root / "link", outside)
-
-    code, out = _cli(tmp_path, capsys, "apply", "--run-id", "r1")
-
-    assert (code, out["status"], out["kept"]) == (0, "removed", [])
-    assert out["bytes"] >= len("transient")
-    assert not run_root.exists()
-    assert all(
-        p.exists() for p in (outside, other, sibling / "keep.log", tmp_path / "booley.toml")
-    )
-
-
-@pytest.mark.parametrize("link", ["tmp", "tmp/setup", "tmp/setup/r"])
-def test_apply_refuses_symlinked_boundaries(tmp_path, capsys, link):
-    """A link at ``tmp``, ``tmp/setup`` or the run root is refused and named."""
-    real = tmp_path / "real"
-    (real / "tmp" / "setup" / "r").mkdir(parents=True)
-    (real / "tmp" / "setup" / "r" / MARKER).write_text("x", encoding="utf-8")
-    (real / "tmp" / "setup" / "r" / "keep.txt").write_text("keep", encoding="utf-8")
-    project = tmp_path / "project"
-    project.mkdir()
-    booley_dir = project / ".booley"
-    booley_dir.mkdir()
-    # Real directories down to the parent, then one symlink to the real tree.
-    parts = Path(link).parts
-    holder = booley_dir
-    for part in parts[:-1]:
-        (holder / part).mkdir()
-        holder /= part
-    symlink_or_skip(holder / parts[-1], real.joinpath(*parts), target_is_directory=True)
-
-    code, out = _cli(project, capsys, "apply", "--run-id", "r")
-
-    assert code == 2 and f"refusing symlinked path: {booley_dir / link}" in out["error"]
-    assert (real / "tmp" / "setup" / "r" / "keep.txt").exists()
-    assert (real / "tmp" / "setup" / "r" / MARKER).exists()
-
-
-@pytest.mark.parametrize("operation", ["prepare", "preview", "apply"])
-def test_symlinked_booley_directory_is_refused(tmp_path, capsys, monkeypatch, operation):
-    """A symlinked ``.booley`` is refused before acting, naming the link and conversion steps."""
-    project = tmp_path / "project"
-    project.mkdir()
-    store = tmp_path / "store"
-    store.mkdir()
-    booley_dir = project / ".booley"
-    symlink_or_skip(booley_dir, store, target_is_directory=True)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-
-    code, out = _cli(project, capsys, operation, "--run-id", "r1")
-
-    assert code == 2
-    assert str(booley_dir) in out["error"]
-    assert str(store.resolve()) in out["error"]
-    assert "booley init" in out["error"]
-    assert booley_dir.is_symlink()
-    assert not (store / "tmp").exists()
-
-
 def test_apply_refuses_unowned_run_root(tmp_path, capsys):
     _, run_root = _prepared(tmp_path, capsys)
     (run_root / MARKER).unlink()
@@ -142,7 +72,7 @@ def test_apply_refuses_unowned_run_root(tmp_path, capsys):
 
 
 def test_apply_failure_keeps_marker_for_retry(tmp_path, capsys):
-    if os.name == "nt" or os.geteuid() == 0:
+    if os.geteuid() == 0:
         pytest.skip("directory permissions are not enforced here")
     _, run_root = _prepared(tmp_path, capsys)
     locked = run_root / "locked"

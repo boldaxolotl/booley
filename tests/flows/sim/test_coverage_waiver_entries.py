@@ -272,9 +272,7 @@ def test_non_toml_file_changes_nothing(tmp_path: Path) -> None:
     assert _load(roots).digest != before.digest
 
 
-@pytest.mark.skipif(
-    os.name == "nt" or os.geteuid() == 0, reason="needs a directory mode that denies reading"
-)
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a directory mode that denies reading")
 def test_unreadable_waiver_subdirectory_blocks(tmp_path: Path) -> None:
     roots = _roots(tmp_path)
     locked = _write_waivers(roots, _line_entry()).parent / "locked"
@@ -436,7 +434,7 @@ _FILE_ERRORS: dict[str, tuple[bytes, str]] = {
 def test_file_level_error_blocks_with_exit_2(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    if case == "unreadable" and (os.name == "nt" or os.geteuid() == 0):
+    if case == "unreadable" and os.geteuid() == 0:
         pytest.skip("needs a file mode that denies reading")
     content, code = _FILE_ERRORS[case]
     waiver_file = _waiver_project(tmp_path, monkeypatch)
