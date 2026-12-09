@@ -870,9 +870,11 @@ class LaneStepMachine(JobSlotStepMachine):
             record.lanes.append(Lane(len(record.lanes) + 1, item, worker, str(child_id)))
             _record_attempt(run.store, record.manifest, attempt, child_id)
 
-        def execute(_attempt: Any, child_id: str | None) -> None:
+        def execute(attempt: Any, child_id: str | None) -> None:
             worker = self.scheduler.current_worker()
             lane = next(x for x in record.lanes if x.worker is worker and not x.returned)
+            if attempt.build_settled is not None:  # its build settles at once
+                attempt.build_settled()
             # Private: no public entry point hands the scheduler's permit to the item it runs.
             held = record.capacity._held.values()
             lane.permit = next((p for p in held if str(p.child_execution_id) == child_id), None)
@@ -1747,6 +1749,55 @@ def test_a_cancel_during_promotion_retires_the_scheduled_lane_as_an_abort(
     assert isinstance(run.error, (ClaimAbortedError, ClaimLostError)), repr(run.error)
     assert all(LaneStepMachine._is_terminal_record(_lane_record(machine, lane)) for lane in lanes)
     assert machine.read_entries() == {}
+
+
+@pytest.mark.parametrize("waiter_state", ["queued", "promoted", "queued-after-build"])
+def test_no_item_starts_after_an_item_failed(
+    build_machine: Callable[[], LaneStepMachine], waiter_state: str
+) -> None:
+    """A failed item stops the record before its slot frees: a waiting item never starts."""
+    machine = build_machine()
+    if waiter_state == "queued-after-build":  # the first item builds under the Flow's claim
+        claims: list[Any] = [None]
+        machine.record.open_capacity(
+            claim=lambda _item: claims.pop() if claims else _planned(_CLAIM)
+        )
+    claimant = machine.actors[0]
+    for op in ("submit", "refresh"):  # holds one slot: one item runs, the other queues
+        machine.scheduler.finish(machine.start_operation(claimant, op, ROLE_INTERACTIVE, 0))
+    failing: list[Lane] = []
+    run = machine.run_scheduler(finish=lambda lane: lane in failing and _raise_item_failed())
+
+    def queued() -> list[Worker]:
+        return [w for w in run.lane_workers(machine.scheduler) if w.pending == ("sleep", "")]
+
+    machine.run_lanes(run, lambda: bool(queued() and machine._idle_lanes()))
+    (waiting,) = queued()
+    (held,) = machine._idle_lanes()
+    (waiter,) = (lane for lane in machine.record.lanes if lane.worker is waiting)
+    assert held.permit is not None and held.worker is not None
+    if waiter_state == "promoted":  # granted its slot, it has not yet started its item
+        machine.scheduler.finish(machine.start_operation(claimant, "release", ROLE_INTERACTIVE, 0))
+        while _holders(machine) < 3:  # the Flow's, the held item's, then the promoted claim
+            machine.scheduler.grant(waiting)
+    failing.append(held)
+    machine.command_lane(held, "close")
+    while not machine.record.store.token_absent(held.permit.token):  # the failed slot frees
+        machine.scheduler.grant(held.worker)
+    for _ in range(DRAIN_STEP_CAP):  # then the waiting lane alone takes its turns
+        if waiter.idle or waiting.pending is None or waiting.pending[0] in LOCK_WAIT_KINDS:
+            break
+        machine.scheduler.grant(waiting)
+    assert not waiter.idle, "an item started after another item failed"
+    _end_run(machine, run)
+    assert isinstance(run.error, RuntimeError) and str(run.error) == "item failed"
+    assert waiter.permit is None
+    assert LaneStepMachine._is_terminal_record(_lane_record(machine, waiter))
+    assert [claim["execution_id"] for claim in _execution_claims(machine)] == []
+
+
+def _raise_item_failed() -> None:
+    raise RuntimeError("item failed")
 
 
 @pytest.mark.parametrize("lanes_in", ["main", "checkout"])  # "checkout": recorded before #5913
