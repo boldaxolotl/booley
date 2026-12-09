@@ -1,4 +1,4 @@
-"""The run-directory sweep's entry checks, which run on a Windows host too."""
+"""The run-directory sweep's entry checks, which must also pass on a Windows host."""
 
 from __future__ import annotations
 
