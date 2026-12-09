@@ -33,6 +33,7 @@ PUBLIC_COMMANDS: list[str] = [
     "auth",
     "bootstrap",
     "eda",
+    "host",
     "projects",
 ]
 
@@ -126,6 +127,15 @@ def test_root_help_fits_the_width_without_cutting(
             assert help_line in flat
 
 
+def test_the_host_group_holds_only_doctor() -> None:
+    """Dispatch exempts all of `booley host`; a new subcommand must decide its own rules."""
+    commands = next(a for a in actions(root_parser()) if isinstance(a, argparse._SubParsersAction))
+    host = next(
+        a for a in actions(commands.choices["host"]) if isinstance(a, argparse._SubParsersAction)
+    )
+    assert list(host.choices) == ["doctor"]
+
+
 def test_cli_reference_has_the_same_public_inventory() -> None:
     reference = Path(__file__).parents[2] / "docs/user/CLI-REFERENCE.md"
     rows = re.findall(
@@ -142,7 +152,7 @@ def test_cli_reference_has_the_same_public_inventory() -> None:
 COMMAND_LOCATION_TABLE = {
     "Sandbox": "dashboard flow specialist measure review worktree",
     "either": "cheat coverage doctor help cleanup upgrade resources targets init",
-    "host": "auth bootstrap eda projects session",
+    "host": "auth bootstrap eda host projects session",
 }
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import re
 from collections import deque
 from pathlib import Path
 
@@ -12,6 +13,7 @@ import pytest
 
 from booley.audit.diagnostic_results import Findings, Severity
 from booley.config.sandbox import project_image_name
+from booley.core.user_paths import config_dir
 from booley.harness import doctor
 from booley.harness.setup import readiness
 from booley.runtime import images, session
@@ -19,8 +21,14 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_spec import SandboxSpec
 from tests.architecture.import_graph import analyze_imports
 from tests.docker_cli_guard import docker_cli_answers
+from tests.harness.booley_cli_support import run_booley
 from tests.harness.doctor_environment_support import answer_image_check, patch_doctor_environment
-from tests.harness.doctor_run_support import finding_messages, runtime_setup, write_project
+from tests.harness.doctor_run_support import (
+    enter_sandbox,
+    finding_messages,
+    runtime_setup,
+    write_project,
+)
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import SANDBOX_IMAGE_ID, store_issued_spec
 
@@ -294,6 +302,17 @@ def test_host_doctor_and_doctor_module_boundaries() -> None:
                 queue.append(nxt)
     assert "booley.harness.doctor" not in seen
 
+    # The `booley host doctor` command shares Doctor's report policy, not its checks.
+    command_direct = edges.get("booley.harness.host_doctor_cmd", set())
+    assert "booley.harness.doctor_shared" in command_direct
+    reached: set[str] = set()
+    pending = ["booley.harness.host_doctor_cmd"]
+    while pending:
+        for nxt in edges.get(pending.pop(), set()) - reached:
+            reached.add(nxt)
+            pending.append(nxt)
+    assert "booley.harness.doctor" not in reached
+
     doctor_direct = edges.get("booley.harness.doctor", set())
     assert not doctor_direct.intersection(
         {
@@ -361,3 +380,208 @@ def test_booley_doctor_dispatches_to_host_and_sandbox_producers_preserving_cli(
         assert any("BOOLEY_CONTAINER=1" in m for m in finding_messages(result, Severity.PASS))
         assert not finding_messages(result, check_id="session.agent-on-host")
         assert not finding_messages(result, check_id="sandbox.image-stale")
+
+
+# `container create`/`cp`/`rm` are absent: the issuance rebuild that uses them is faked here and
+# runs for real in test_inspection_spec_drift.py::test_doctor_and_init_check_write_nothing.
+_READ_ONLY_DOCKER = (
+    ("image", "inspect"),
+    ("image", "ls"),
+    ("container", "inspect"),
+    ("container", "ls"),
+    ("volume", "ls"),
+    ("network", "inspect"),
+    ("context", "inspect"),
+    ("ps",),
+    ("info",),
+    ("version",),
+    ("exec",),
+    ("run", "--rm"),
+)
+
+
+def _host_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, image_exists: bool = True
+) -> tuple[Path, list[list[str]]]:
+    """A Project on a healthy fake host, entered; returns its Booley Directory and commands."""
+    # A short image name keeps the Summary table from wrapping its rows.
+    booley_dir = write_project(tmp_path, sandbox_image="unit-image")
+    commands = patch_doctor_environment(
+        monkeypatch, tmp_path, booley_dir, image_exists=image_exists
+    )
+    monkeypatch.chdir(tmp_path)
+    return booley_dir, commands
+
+
+def _tree(*roots: Path) -> dict[Path, bytes | None]:
+    return {
+        path: path.read_bytes() if path.is_file() else None
+        for root in roots
+        for path in sorted(root.rglob("*"))
+    }
+
+
+def _assert_read_only_docker(commands: list[list[str]]) -> None:
+    calls = [command for command in commands if Path(command[0]).name == "docker"]
+    assert calls
+    for call in calls:
+        assert any(tuple(call[1 : 1 + len(verb)]) == verb for verb in _READ_ONLY_DOCKER), call
+        if call[1] == "run":
+            assert "--pull=never" in call, call
+
+
+@pytest.mark.parametrize("case", ["host", "container-host", "missing-image"])
+def test_host_doctor_checks_the_host_without_changing_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    _, commands = _host_project(tmp_path, monkeypatch, image_exists=case != "missing-image")
+    place(monkeypatch, RuntimeLocation.HOST, container_host=case == "container-host")
+
+    Path.home()  # the fixture creates its home on first use
+    before = _tree(tmp_path, config_dir())
+
+    code = run_booley(monkeypatch, "host", "doctor")
+    out = capsys.readouterr().out
+
+    assert code == (1 if case == "missing-image" else 0), out
+    assert "Host checks" in out
+    assert "failed" in out.split("Summary")[-1]
+    if case == "missing-image":
+        assert "image missing" in out.split("Summary")[-1]
+    else:
+        for row in ("image present", "bakes BOOLEY_CONTAINER=1", "has valid host issuance"):
+            assert row in out
+    assert ("BOOLEY_CONTAINER=0 set" in out) is (case == "container-host")
+    assert _tree(tmp_path, config_dir()) == before
+    _assert_read_only_docker(commands)
+    # Every other host-only command keeps refusing this noncanonical installation.
+    assert run_booley(monkeypatch, "projects") == 2
+    assert "booley bootstrap" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("case", ["concise", "waived-stale"])
+def test_host_doctor_shares_doctors_report_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str
+) -> None:
+    booley_dir, _ = _host_project(tmp_path, monkeypatch)
+    if case == "waived-stale":
+        answer_image_check(monkeypatch, images.Status.STALE, diagnostics=("base changed",))
+        (booley_dir / "doctor-waivers.toml").write_bytes(
+            b'version = 1\n[[waiver]]\ncheck = "sandbox.image-stale"\n'
+            b'reason = "pinned"\npermanent = true\n'
+        )
+        # A waiver for a check only `booley doctor` runs is not unmatched here.
+        with (booley_dir / "doctor-waivers.toml").open("ab") as waivers:
+            waivers.write(
+                b'[[waiver]]\ncheck = "sim.trace-unavailable"\n'
+                b'reason = "no trace"\npermanent = true\n'
+            )
+    argv = ["--concise"] if case == "concise" else ["--verbose"]
+
+    code = run_booley(monkeypatch, "host", "doctor", *argv)
+    out = capsys.readouterr().out
+
+    assert code == 0, out
+    checks, summary = out.split("Summary")
+    assert "passed" in summary and "failed" in summary
+    if case == "concise":
+        assert "\u2713" not in checks
+    else:
+        assert "did not match" not in out
+        assert "sandbox.image-stale:unit-image" in checks
+        assert "~  " in checks
+        assert re.search(r"waived\s+1\b", summary)
+
+
+@pytest.mark.parametrize(
+    ("table", "finding"),
+    [
+        ("[jobs]\nmax_heavy = 2\n", "max_heavy"),
+        ('[features]\nenable = ["no-such-flag"]\n', "unknown Feature Flag 'no-such-flag'"),
+    ],
+    ids=["retired", "features"],
+)
+def test_host_doctor_reports_refused_project_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    table: str,
+    finding: str,
+) -> None:
+    booley_dir, _ = _host_project(tmp_path, monkeypatch)
+    config = booley_dir / "booley.toml"
+    config.write_bytes(config.read_bytes() + table.encode("utf-8"))
+
+    code = run_booley(monkeypatch, "host", "doctor")
+    output = capsys.readouterr()
+
+    assert code == 1, output.out
+    assert finding in output.out
+    assert "ERROR:" not in output.err
+    assert run_booley(monkeypatch, "targets") == 2
+    assert "ERROR:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "location",
+    [RuntimeLocation.ISSUED_SANDBOX, RuntimeLocation.HAND_WRITTEN_SANDBOX],
+    ids=["issued", "hand-written"],
+)
+def test_host_doctor_refuses_inside_a_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    location: RuntimeLocation,
+) -> None:
+    _host_project(tmp_path, monkeypatch)
+    enter_sandbox(monkeypatch, location)
+
+    assert run_booley(monkeypatch, "host", "doctor") == 2
+    output = capsys.readouterr()
+
+    assert "`booley host` is a host-side command" in output.err
+    assert "Host checks" not in output.out
+
+
+@pytest.mark.parametrize(
+    ("case", "code", "expected"),
+    [
+        ("unreadable-config", 1, "Sandbox checks skipped - no valid project config"),
+        ("linked-booley-dir", 1, "project.booley-dir-link"),
+        ("corrupt-recovery-journal", 1, "cannot check for pending Sandbox recovery"),
+        # Auditing [agent] auth stays with `booley doctor`; this run only drops the note.
+        ("retired-auth", 0, "Sandbox setup checks"),
+    ],
+)
+def test_host_doctor_stops_where_the_project_cannot_be_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    code: int,
+    expected: str,
+) -> None:
+    booley_dir, _ = _host_project(tmp_path, monkeypatch)
+    config = booley_dir / "booley.toml"
+    if case == "corrupt-recovery-journal":
+        session.prepare_invalidation(str(tmp_path))
+        for journal in (config_dir() / "runtime" / "issuance-invalidations").glob("*.json"):
+            journal.write_bytes(b"{not-json\n")
+    elif case == "unreadable-config":
+        config.write_bytes(b"[project\n")
+    elif case == "retired-auth":
+        config.write_bytes(config.read_bytes().replace(b'"subscription"', b'"auto"'))
+    else:
+        moved = booley_dir.rename(tmp_path / "elsewhere")
+        try:
+            booley_dir.symlink_to(moved, target_is_directory=True)
+        except OSError:
+            pytest.skip("symlinks are unavailable")
+
+    assert run_booley(monkeypatch, "host", "doctor") == code
+    out = capsys.readouterr().out
+
+    assert expected in out
+    # Without a declared policy that signs in inside the Sandbox, there is no such note.
+    if case != "corrupt-recovery-journal":
+        assert "subscription sign-in is checked" not in out

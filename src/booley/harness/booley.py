@@ -93,6 +93,7 @@ COMMAND_LOCATIONS = {
     "auth": CommandLocation.HOST,
     "session": CommandLocation.HOST,
     "projects": CommandLocation.HOST,
+    "host": CommandLocation.HOST,
     "upgrade": CommandLocation.EITHER,
     "targets": CommandLocation.EITHER,
     "resources": CommandLocation.EITHER,
@@ -132,6 +133,7 @@ COMMAND_PROJECT_BINDINGS = {
     "auth": ProjectBinding.OPTIONAL,
     "session": ProjectBinding.REQUIRED,
     "projects": ProjectBinding.INDEPENDENT,
+    "host": ProjectBinding.REQUIRED,
     "upgrade": ProjectBinding.REQUIRED,
     "targets": ProjectBinding.REQUIRED,
     "resources": ProjectBinding.REQUIRED,
@@ -152,6 +154,10 @@ RETIRED_COMMAND_POINTERS = {
 
 # Command word -> the Feature Flag that hides it (ADR 0095).
 GATED_COMMANDS: dict[str, str] = {"review": "reviewed-commits"}
+
+# The diagnostic commands: dispatch lets them report a problem other commands refuse on.
+# `host` has one subcommand, `doctor`; a second one would need its own entry rules.
+_DOCTOR_COMMANDS = frozenset({"doctor", "host"})
 
 
 def _gated_off(command: str, features: frozenset[str]) -> bool:
@@ -638,6 +644,32 @@ def _add_auth_subparser(sub) -> None:
     )
 
 
+def _add_report_mode_arguments(doctor_p) -> None:
+    """Add Doctor's output modes."""
+    output = doctor_p.add_mutually_exclusive_group()
+    output.add_argument("--verbose", "-v", action="store_true")
+    output.add_argument(
+        "--concise",
+        action="store_true",
+        help="Hide successful check rows while preserving findings and final counts",
+    )
+
+
+def _add_host_subparser(sub) -> None:
+    """Add the host-only diagnostics group."""
+    help_text = "Check host readiness for the Sandbox without changing it"
+    host_p = sub.add_parser("host", help=help_text, description=f"{help_text}.")
+    host_sub = host_p.add_subparsers(dest="host_command", required=True)
+    doctor_p = host_sub.add_parser(
+        "doctor",
+        help=help_text,
+        parents=[_project_root_parent("_cli_project_host_doctor")],
+        description="Check host, Docker, Sandbox Image and Sandbox Issuance readiness. "
+        "It changes nothing and never starts the Sandbox.",
+    )
+    _add_report_mode_arguments(doctor_p)
+
+
 def _add_doctor_subparser(sub) -> None:
     """Add setup and environment diagnostics."""
     doctor_p = sub.add_parser(
@@ -646,13 +678,7 @@ def _add_doctor_subparser(sub) -> None:
         parents=[_project_root_parent("_cli_project_doctor")],
         description="Check setup and environment health. Deep checks may invoke a Specialist provider authorization and memory probe unless skipped.",
     )
-    output = doctor_p.add_mutually_exclusive_group()
-    output.add_argument("--verbose", "-v", action="store_true")
-    output.add_argument(
-        "--concise",
-        action="store_true",
-        help="Hide successful check rows while preserving findings and final counts",
-    )
+    _add_report_mode_arguments(doctor_p)
     doctor_p.add_argument(
         "--deep",
         action="store_true",
@@ -1045,6 +1071,7 @@ def _add_utility_subparsers(sub) -> None:
     eda_cli.add_subparser(sub)
     _add_auth_subparser(sub)
     _add_doctor_subparser(sub)
+    _add_host_subparser(sub)
     _add_bootstrap_subparser(sub)
     _add_init_subparser(sub)
     _add_flow_subparser(sub)
@@ -1995,6 +2022,13 @@ def _cmd_doctor(args: argparse.Namespace, project_root: Path) -> int:
     return run_doctor(args, project_root)
 
 
+def _cmd_host(args: argparse.Namespace, project_root: Path) -> int:
+    """Dispatch `booley host doctor`; its audits load only when it runs."""
+    from booley.harness.host_doctor_cmd import run_host_doctor
+
+    return run_host_doctor(args, project_root)
+
+
 def _cmd_init(args: argparse.Namespace, project_root: Path) -> int:
     """Dispatch `booley init`; the init module loads only when it runs."""
     from booley.harness.init_cmd import run_init
@@ -2017,6 +2051,7 @@ def _cmd_auth(args: argparse.Namespace, project_root: Path | None) -> int:
 _EARLY_COMMANDS: dict[str, Callable] = {
     "cheat": _cmd_cheat,
     "doctor": _cmd_doctor,
+    "host": _cmd_host,
     "init": _cmd_init,
     "auth": _cmd_auth,
     "shell": _cmd_shell,
@@ -2080,7 +2115,8 @@ def _reject_source_project_command(command: str, project_root: Path) -> int | No
 # Runtime-location table (ADR 0028 Decision 2): where each command may run.
 # Container-only commands ARE the Booley workflow — they act on the Session
 # Runtime. Host-only commands create/serve the container boundary itself.
-# `doctor` is dual (context-aware checks inside); `cheat` runs anywhere.
+# `doctor` is dual (context-aware checks inside); `host doctor` diagnoses the host
+# from the host; `cheat` runs anywhere.
 # `shell` needs host Docker too, but keeps its own tailored refusal in
 # _cmd_shell ("you are already inside a sandbox — just use this shell").
 _CONTAINER_ONLY_COMMANDS = frozenset(
@@ -2122,7 +2158,8 @@ def _host_install_authority_error(command: str | None) -> str | None:
     host_install_governed = command in _HOST_ONLY_COMMANDS or (
         command == "init" and not runtime_context.inside_session_runtime()
     )
-    if not host_install_governed or command == "bootstrap":
+    # Bootstrap repairs the installation and `host doctor` reports it as a finding.
+    if not host_install_governed or command in {"bootstrap", "host"}:
         return None
     from booley.runtime.host_install import host_install_error
     from booley.runtime.paths import skills_dir
@@ -2145,7 +2182,7 @@ def _checkout_root_at(start: Path) -> Path:
 
 def _command_project_root(command: str) -> Path:
     """Resolve the Project Root for *command*."""
-    if command in {"init", "doctor"}:
+    if command == "init" or command in _DOCTOR_COMMANDS:
         # Init/Doctor must reach their layout boundary even for an old-only Project.
         return _checkout_root_at(Path.cwd())
     return find_project_root()
@@ -2186,7 +2223,7 @@ def _require_command_project(command: str, project_root: Path) -> None:
     # Initialization creates the context this guard requires, including in non-Git folders.
     if command == "init":
         return
-    if command == "doctor" and _doctor_reports_layout_failure(project_root):
+    if command in _DOCTOR_COMMANDS and _doctor_reports_layout_failure(project_root):
         return
     local_symlink = (project_root / BOOLEY_DIR_NAME).is_symlink()
     try:
@@ -2205,11 +2242,11 @@ def _require_command_project(command: str, project_root: Path) -> None:
     except SymlinkedBooleyDirError:
         # Doctor reports this checkout's own symlinked .booley as a FAIL; an ancestor's
         # symlink is not Doctor's to report, so it refuses like any other command.
-        if command != "doctor" or not local_symlink:
+        if command not in _DOCTOR_COMMANDS or not local_symlink:
             raise
         present = True
     except BooleyLayoutError:
-        if command == "doctor":
+        if command in _DOCTOR_COMMANDS:
             return  # run_doctor reports the refusal as a FAIL
         raise
     if not present:
@@ -2306,7 +2343,7 @@ def _selected_project_root(
         try:
             return _resolve_cli_selection(args)
         except BooleyLayoutError:
-            if command in {"init", "doctor"}:
+            if command == "init" or command in _DOCTOR_COMMANDS:
                 return _checkout_root_at(Path(args._cli_selection.value))
             raise
     if getattr(args, "project_root", None):
@@ -2399,7 +2436,10 @@ def _dispatch_main() -> int:
         _require_command_project(command, project_root)
     # Doctor reports retired config as a FAIL; upgrade and session open the
     # Developer Agent chat where booley-heal removes it. Flows and MCP tools refuse.
-    exempt = command in {"doctor", "upgrade", "session"} or binding is ProjectBinding.INDEPENDENT
+    exempt = (
+        command in {*_DOCTOR_COMMANDS, "upgrade", "session"}
+        or binding is ProjectBinding.INDEPENDENT
+    )
     if project_root is not None and not exempt:
         refuse_retired_config(project_root)
     if project_root is not None and binding is not ProjectBinding.INDEPENDENT:
@@ -2410,7 +2450,7 @@ def _dispatch_main() -> int:
 
 def _refuse_gated_command(command: str, project_root: Path) -> None:
     """Validate the selected Project's ``[features]`` and refuse a command it keeps off."""
-    if command in {"doctor", "init"}:
+    if command == "init" or command in _DOCTOR_COMMANDS:
         return  # Doctor reports an invalid table as a FAIL; init creates the Project.
     try:
         selected = enabled_features(project_root)
@@ -2459,7 +2499,7 @@ def _dispatch_selected(args: argparse.Namespace, command: str, project_root: Pat
             logger.debug("proxy env was absent in-container — defaulted to booley-proxy")
     except runtime_context.EgressModeError:
         # Doctor must still run to report the invalid declaration as a FAIL.
-        if command != "doctor":
+        if command not in _DOCTOR_COMMANDS:
             raise
 
     if _outer_endpoint_selection(args) and command in {"flow", "specialist"}:
