@@ -154,7 +154,6 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
-            .github/ci/requirements-build.txt
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -162,7 +161,7 @@ jobs:
         timeout-minutes: 3
         run: python -m pip cache purge
       - name: Install worktree test environment
-        run: pip install -e ".[test]" -c .github/ci/constraints.txt -r .github/ci/requirements-build.txt
+        run: pip install -e ".[test]" -c .github/ci/constraints.txt
       - name: Build canonical Sandbox Image
         id: build-image
         shell: bash
