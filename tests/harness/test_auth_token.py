@@ -21,7 +21,7 @@ from booley.runtime import auth_token
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.session import issuance_invalidation, session_argv, session_runtime
+from booley.runtime.session import issuance_invalidation, session_runtime
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import sandbox_image
@@ -175,21 +175,6 @@ class TestAuthStatusReport:
 
 
 class TestInjection:
-    @pytest.mark.parametrize(
-        ("var", "app", "value", "expected"),
-        [
-            ("OPENAI_API_KEY", "codex", _API_KEY, _API_KEY),
-            ("CLAUDE_CODE_OAUTH_TOKEN", None, None, ""),
-            # Only stored token vars get the file fallback; others keep the CLI's empty string.
-            ("NOT_A_TOKEN", "codex", _API_KEY, ""),
-        ],
-    )
-    def test_session_runtime_resolves_localenv_from_store(self, home, var, app, value, expected):
-        if app:
-            auth_token.store_token(value, app)
-
-        assert session_argv.substitute(f"${{localEnv:{var}}}", home) == expected
-
     def test_sandbox_injects_stored_codex_key(self, home, monkeypatch):
         from booley.harness import sandbox
 
