@@ -18,8 +18,7 @@ from tests.time_budget import scaled
 from booley.config.host_config import host_config_path
 from booley.core import host_shell
 from booley.core.user_paths import config_dir
-from booley.runtime import platform_paths, sandbox_apply
-from booley.runtime.session import devcontainer as dc
+from booley.runtime import platform_paths, sandbox_apply, sandbox_spec
 from booley.runtime.session import session_admission, session_runtime
 from booley.runtime.session.session_runtime import session_container_name
 
@@ -40,7 +39,7 @@ def _vscode_inspection(
             "Labels": {
                 "booley.role": "interactive",
                 "devcontainer.local_folder": str(project),
-                "booley.project-id": project_id or dc.canonical_project_id(project),
+                "booley.project-id": project_id or sandbox_spec.canonical_project_id(project),
             }
         },
         "State": {"Running": running, "StartedAt": started},
@@ -241,7 +240,7 @@ def test_workspace_revalidation_reports_a_failed_second_inspection(
     project = tmp_path / "project"
     project.mkdir()
     document = _headless_inspection("abc", "existing", project)
-    project_id = dc.canonical_project_id(project)
+    project_id = sandbox_spec.canonical_project_id(project)
     document["Config"]["Labels"]["booley.project-id"] = project_id
     row = f"abc\texisting\t\t{project_id}\tinteractive\n"
     docker.answer("ps", stdout=row)
@@ -421,14 +420,16 @@ def test_project_inventory_still_inspects_possible_sandboxes(
 
 def _relay_hinted_row(project: Path) -> str:
     """A listing row hinted `license-relay` under a name other than the local Sandbox's."""
-    return f"hinted-id\thinted\t\t{dc.canonical_project_id(project)}\tlicense-relay"
+    return f"hinted-id\thinted\t\t{sandbox_spec.canonical_project_id(project)}\tlicense-relay"
 
 
 def _hinted_document(project: Path, *, workspace_bind: bool) -> dict:
     """Inspect document for the hinted row: a relay without `/work`, or an interactive Sandbox."""
     labels = {
         "booley.role": "interactive" if workspace_bind else "license-relay",
-        "booley.project-id": dc.canonical_project_id(project) if workspace_bind else "relay",
+        "booley.project-id": sandbox_spec.canonical_project_id(project)
+        if workspace_bind
+        else "relay",
     }
     mounts = [{"Type": "bind", "Source": str(project), "Destination": "/work"}]
     return {

@@ -40,8 +40,10 @@ from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
 from booley.audit.diagnostic_results import Severity
+from booley.config.agent import SANDBOX_IMAGE
 from booley.config.host_config import host_config_path
 from booley.config.sandbox import project_image_name
+from booley.core.sandbox_layout import devcontainer_path
 from booley.core.user_paths import config_dir
 from booley.eda.provisioning import authority
 from booley.eda.provisioning import session_requirements as eda_requirements
@@ -55,7 +57,6 @@ from booley.runtime import auth_token, sandbox_spec
 from booley.runtime import host_docker as idk
 from booley.runtime.images import project_image
 from booley.runtime.platform_paths import docker_mount_path, host_path_from_docker_mount
-from booley.runtime.session import devcontainer as dc
 from booley.runtime.session import (
     inspection,
     issuance_invalidation,
@@ -79,7 +80,7 @@ def docker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeDocker:
     """A Docker host holding the Sandbox Image the issuance tests pin."""
     image = sandbox_image("sha256:image")
     # A built spec names the base image or, for an Agent CLI spec, the Project's tag.
-    images = {dc.SANDBOX_IMAGE: image, project_image_name(tmp_path / "project"): image}
+    images = {SANDBOX_IMAGE: image, project_image_name(tmp_path / "project"): image}
     return install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images=images)
 
 
@@ -182,7 +183,7 @@ def test_licensed_preview_carries_the_licence_and_writes_nothing(licensed_projec
     before = authority.state_path().read_bytes()
 
     preview = runtime_spec.preview_issuance(
-        runtime_spec.IssuanceRequest(project, None, agent_app=dc.APP_NONE)
+        runtime_spec.IssuanceRequest(project, None, agent_app=sandbox_spec.APP_NONE)
     )
 
     assert preview.spec.image == "sha256:image"
@@ -208,7 +209,7 @@ def test_issue_refuses_authority_drift_since_its_preview(
     licensed_project: Path, docker: FakeDocker
 ) -> None:
     project = licensed_project
-    ask = runtime_spec.IssuanceRequest(project, None, agent_app=dc.APP_NONE)
+    ask = runtime_spec.IssuanceRequest(project, None, agent_app=sandbox_spec.APP_NONE)
     before = runtime_spec.preview_issuance(ask)
     eda_grant_support.revoke_grant(project, "vivado")
     other = eda_grant_support.register_license("other")
@@ -295,7 +296,7 @@ def test_issuance_serializes_with_concurrent_grant_revoke(
 
     def run_issue() -> None:
         try:
-            ask = runtime_spec.IssuanceRequest(project, None, agent_app=dc.APP_NONE)
+            ask = runtime_spec.IssuanceRequest(project, None, agent_app=sandbox_spec.APP_NONE)
             stamps.append(runtime_spec.issue(ask).issuance)
         except RuntimeError as exc:  # pragma: no cover - asserted below
             errors.append(exc)
@@ -828,7 +829,7 @@ _HAND_WRITTEN_SPEC = b'{"name": "codespaces"}\n'
 
 
 def _write_hand_written_devcontainer(project: Path) -> Path:
-    path = dc.devcontainer_path(project)
+    path = devcontainer_path(project)
     path.parent.mkdir(exist_ok=True)
     path.write_bytes(_HAND_WRITTEN_SPEC)
     return path
@@ -891,7 +892,7 @@ def test_no_eda_issuance_and_validation_never_open_authority_store(
     assert PREVIOUS_EDITOR_KEYS.keys().isdisjoint(spec.to_dict())
 
     assert runtime_spec.validate_issued(project).issuance == stamp
-    docker.networks[dc.EGRESS_NETWORK] = {}
+    docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
     authority.state_dir().chmod(0o500)
     try:
         assert session_runtime.up(project).startswith("booley-session-")
@@ -929,7 +930,7 @@ def test_active_vivado_flow_consults_authority(issuable_project: Path, provision
         runtime_spec.issue(ask)
     with pytest.raises(runtime_spec.RuntimeSpecError, match=refusal):
         runtime_spec.preview_issuance(ask)
-    assert not dc.devcontainer_path(project).exists()
+    assert not devcontainer_path(project).exists()
 
 
 def test_requested_license_requires_issued_profile_identity(issuable_project: Path) -> None:
@@ -970,7 +971,7 @@ def test_issuance_paths_reject_any_missing_generated_bind_source(
     message = str(caught.value)
     assert "generated bind source" in message
     assert docker_mount_path(host_skill) in message
-    assert f"{dc.HOST_SKILLS_SIDECAR}/example-skill" in message
+    assert f"{sandbox_spec.HOST_SKILLS_SIDECAR}/example-skill" in message
     assert "missing" in message
 
 
@@ -1038,7 +1039,7 @@ def test_missing_vivado_bind_names_source_and_target(
 
     monkeypatch.setattr(authority, "resolve_for_inspection", lambda *_args: (installation, None))
     monkeypatch.setattr(authority, "resolve_for_issuance", resolved)
-    issue_project(project, agent_app=dc.APP_NONE)
+    issue_project(project, agent_app=sandbox_spec.APP_NONE)
     vivado_root.rmdir()
 
     @contextmanager
@@ -1154,7 +1155,9 @@ def test_licensed_seal_gives_vscode_and_headless_the_same_networks_and_labels(
         _set_host_egress("unproxied")
     ask = runtime_spec.IssuanceRequest(project, None, agent_app="claude")
     spec = runtime_spec.preview_issuance(ask).spec
-    shared = dc.UNPROXIED_NETWORK if egress == "unproxied" else dc.EGRESS_NETWORK
+    shared = (
+        sandbox_spec.UNPROXIED_NETWORK if egress == "unproxied" else sandbox_spec.EGRESS_NETWORK
+    )
     private = flexnet_docker.resources_for_session(str(project.resolve())).private_network
 
     def flag_values(argv: list[str], flag: str) -> set[str]:
@@ -1236,7 +1239,7 @@ def test_external_booley_dir_refused_with_variable_value_and_fix(
         (external / "sub").mkdir()
         cases.extend([str(linked), str(linked / "sub" / "..")])
 
-    ask = runtime_spec.IssuanceRequest(project, None, agent_app=dc.APP_NONE)
+    ask = runtime_spec.IssuanceRequest(project, None, agent_app=sandbox_spec.APP_NONE)
     for value in cases:
         monkeypatch.setenv("BOOLEY_DIR", value)
         docker.forget_calls()
@@ -1255,7 +1258,7 @@ def test_external_booley_dir_refused_with_variable_value_and_fix(
 
     # A previously-issued licensed external stamp is refused before any Docker call.
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    issue_project(project, agent_app=dc.APP_NONE)
+    issue_project(project, agent_app=sandbox_spec.APP_NONE)
     rewrite_stamp(project, lambda document: document.update(project_data_source=str(external)))
     docker.forget_calls()
     with pytest.raises(runtime_spec.RuntimeSpecError, match="outside Project Root"):
@@ -1299,7 +1302,7 @@ def alias_probe(docker: FakeDocker, request: pytest.FixtureRequest, tmp_path: Pa
     probe. Clearing the cache models a later process: production caches per image ID.
     """
     # The real sources name the Project's image tag, which the probe resolves to the full ID.
-    for name in (dc.SANDBOX_IMAGE, project_image_name(tmp_path / "project")):
+    for name in (SANDBOX_IMAGE, project_image_name(tmp_path / "project")):
         docker.images[name] = sandbox_image(SANDBOX_IMAGE_ID)
     request.addfinalizer(project_image.project_data_alias_capable.cache_clear)
 
@@ -1593,7 +1596,7 @@ def test_real_git_issued_environment_preserves_host_identity(issued) -> None:
         HOME=str(project.parent),
         GIT_CONFIG_GLOBAL=str(project.parent / "global.gitconfig"),
         GIT_CONFIG_NOSYSTEM="1",
-        PYTHONPATH=str(Path(dc.__file__).resolve().parents[3]),
+        PYTHONPATH=str(Path(sandbox_spec.__file__).resolve().parents[2]),
     )
 
     def git(*args, env=environment):
@@ -1613,7 +1616,9 @@ def test_real_git_issued_environment_preserves_host_identity(issued) -> None:
         "BOOLEY_MCP_DEVELOPER_AGENT": "1",
     }
     applied = run_bounded_child(
-        [sys.executable, *dc.git_identity_command().split()[1:]], cwd=project, env=sandbox
+        [sys.executable, *sandbox_spec.git_identity_command().split()[1:]],
+        cwd=project,
+        env=sandbox,
     )
     assert applied.returncode == 0, applied.stderr
     for env, expected in (
@@ -1772,7 +1777,7 @@ def test_refresh_keeps_a_current_sandbox_and_replaces_a_drifted_one(
     issued, init_host: Path, docker: FakeDocker
 ) -> None:
     project, _spec, stamp = issued
-    docker.networks[dc.EGRESS_NETWORK] = {}
+    docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
 
     first = session_refresh.refresh(project, _HeldImages(stamp.image_id))
     kept = session_refresh.refresh(project, _HeldImages(stamp.image_id))
@@ -1846,7 +1851,7 @@ def test_refresh_sees_relay_drift_behind_an_unchanged_spec(
 
 def test_disabled_flow_still_checks_the_issued_grant(licensed_project: Path) -> None:
     project = licensed_project
-    issue_project(project, agent_app=dc.APP_NONE)
+    issue_project(project, agent_app=sandbox_spec.APP_NONE)
     _set_toml(project, "[flows.fpga]\nenabled = false\n")
     assert runtime_spec.validate_issued(project).issuance.license_profile == "site"
 
@@ -2189,17 +2194,17 @@ def test_multi_cli_spec_issues_and_validates(
 
     assert spec.cli_policies == policies
     assert spec.env["BOOLEY_PRIMARY_AUTH"] == primary
-    project_id = dc.canonical_project_id(project)
+    project_id = sandbox_spec.canonical_project_id(project)
     for cli, policy in policies.items():
-        assert dc.state_volume_mount(cli, project_id, policy) in _volumes(spec)
+        assert sandbox_spec.state_volume_mount(cli, project_id, policy) in _volumes(spec)
     issue_project(project, agent_app=app)
     runtime_spec.validate_issued(project)
 
 
 # Login seed targets in the Sandbox home.
-_CLAUDE_CREDS_SEED = f"{dc.AGENT_HOME}/.claude-creds-seed.json"
-_CODEX_LOGIN_SEED = f"{dc.AGENT_HOME}/.codex-auth-seed.json"
-_CODEX_TOKEN_SEED = f"{dc.AGENT_HOME}/{auth_token.TOKEN_SEED_BASENAME['codex']}"
+_CLAUDE_CREDS_SEED = f"{sandbox_spec.AGENT_HOME}/.claude-creds-seed.json"
+_CODEX_LOGIN_SEED = f"{sandbox_spec.AGENT_HOME}/.codex-auth-seed.json"
+_CODEX_TOKEN_SEED = f"{sandbox_spec.AGENT_HOME}/{auth_token.TOKEN_SEED_BASENAME['codex']}"
 
 
 @pytest.mark.parametrize(
@@ -2265,11 +2270,11 @@ def test_init_path_seeds_each_listed_cli_under_its_own_policy(issued, monkeypatc
     assert _CLAUDE_CREDS_SEED not in targets  # subscription never copies host logins
     assert _CODEX_TOKEN_SEED in targets
     assert _CODEX_LOGIN_SEED not in targets  # api_key leaves the Codex login behind
-    project_id = dc.canonical_project_id(project)
+    project_id = sandbox_spec.canonical_project_id(project)
     assert _volumes(spec) == [
-        dc.state_volume_mount("claude", project_id),
-        dc.state_volume_mount("codex", project_id, "api_key"),
-        dc.t3_state_volume_mount(project_id),
+        sandbox_spec.state_volume_mount("claude", project_id),
+        sandbox_spec.state_volume_mount("codex", project_id, "api_key"),
+        sandbox_spec.t3_state_volume_mount(project_id),
     ]
     assert ".codex/auth.json" not in _hooks(spec)
     assert ".claude/.credentials.json" not in _hooks(spec)
@@ -2286,14 +2291,15 @@ def test_single_cli_spec_seeds_only_claude_as_before(issued, monkeypatch, auth):
     assert spec.forwarded_env_keys == ()
     assert _CODEX_LOGIN_SEED not in _targets(spec)
     assert _CLAUDE_CREDS_SEED not in _targets(spec)
-    project_id = dc.canonical_project_id(project)
+    project_id = sandbox_spec.canonical_project_id(project)
     assert _volumes(spec) == [
-        dc.state_volume_mount("claude", project_id),
-        dc.t3_state_volume_mount(project_id),
+        sandbox_spec.state_volume_mount("claude", project_id),
+        sandbox_spec.t3_state_volume_mount(project_id),
     ]
     assert ".codex" not in _hooks(spec)
     assert (
-        spec.post_start_command == f"{dc.git_identity_command()} && {dc.mcp_post_start_command()}"
+        spec.post_start_command
+        == f"{sandbox_spec.git_identity_command()} && {sandbox_spec.mcp_post_start_command()}"
     )
 
 
@@ -2357,7 +2363,7 @@ def _record_v5_issuance(project: Path, volume: str) -> Path:
     mounts = _volumes(preview.spec)
     mounts[0] = volume
     digest = hashlib.sha256(write_v5_spec_file(project, mounts)).hexdigest()
-    path = dc.devcontainer_path(project)
+    path = devcontainer_path(project)
 
     def to_v5(document: dict) -> None:
         document["version"] = 5
@@ -2371,14 +2377,14 @@ def _record_v5_issuance(project: Path, volume: str) -> Path:
 @pytest.mark.parametrize("edited", [False, True], ids=["v5-spec", "v5-spec-edited"])
 def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch, edited: bool):
     project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)
-    project_id = dc.canonical_project_id(project)
-    legacy = dc.state_volume_mount("claude", project_id, "subscription", legacy=True)
+    project_id = sandbox_spec.canonical_project_id(project)
+    legacy = sandbox_spec.state_volume_mount("claude", project_id, "subscription", legacy=True)
     path = _record_v5_issuance(project, legacy)
     expected = legacy
     if edited:
         # Bytes the v5 record does not vouch for are no evidence: the shared volume.
         path.write_bytes(path.read_bytes() + b"\n")
-        expected = dc.state_volume_mount("claude", project_id, "subscription")
+        expected = sandbox_spec.state_volume_mount("claude", project_id, "subscription")
 
     for _refresh in range(2):  # the v5-to-v6 re-issue, then one from the v6 record
         runtime_spec.issue(runtime_spec.IssuanceRequest(project, None, agent_app="claude"))
@@ -2388,7 +2394,7 @@ def test_reissue_keeps_a_legacy_subscription_volume(issued, monkeypatch, edited:
 
     # Moving the CLI off ``subscription`` takes the policy's own volume.
     spec = _multi_cli_project(issued, monkeypatch, _CLAUDE_API_KEY)[1]
-    assert _claude_volume(spec) == dc.state_volume_mount("claude", project_id, "api_key")
+    assert _claude_volume(spec) == sandbox_spec.state_volume_mount("claude", project_id, "api_key")
 
 
 def _missing(project: Path, path: Path) -> None:
@@ -2443,21 +2449,21 @@ def test_reissue_takes_the_shared_volume_without_legacy_evidence(
     issued, monkeypatch: pytest.MonkeyPatch, damage: Callable[[Path, Path], None]
 ) -> None:
     project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)
-    project_id = dc.canonical_project_id(project)
-    legacy = dc.state_volume_mount("claude", project_id, "subscription", legacy=True)
+    project_id = sandbox_spec.canonical_project_id(project)
+    legacy = sandbox_spec.state_volume_mount("claude", project_id, "subscription", legacy=True)
     damage(project, _record_v5_issuance(project, legacy))
 
     runtime_spec.issue(runtime_spec.IssuanceRequest(project, None, agent_app="claude"))
 
-    shared = dc.state_volume_mount("claude", project_id, "subscription")
+    shared = sandbox_spec.state_volume_mount("claude", project_id, "subscription")
     assert _issued_claude_volume(project) == shared
 
 
 def _v5_spec(issued, monkeypatch: pytest.MonkeyPatch) -> Path:
     """The spec file of a Project a v5 Booley issued; no Git on ``PATH`` yet."""
     project, _home = _multi_cli_host(issued, monkeypatch, _CLAUDE_SUBSCRIPTION)
-    project_id = dc.canonical_project_id(project)
-    legacy = dc.state_volume_mount("claude", project_id, "subscription", legacy=True)
+    project_id = sandbox_spec.canonical_project_id(project)
+    legacy = sandbox_spec.state_volume_mount("claude", project_id, "subscription", legacy=True)
     return _record_v5_issuance(project, legacy)
 
 
@@ -2563,7 +2569,7 @@ def test_v5_spec_cleanup_host_hazards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
     project = tmp_path.resolve() / "project"
-    path = dc.devcontainer_path(project)
+    path = devcontainer_path(project)
     path.parent.mkdir(parents=True)
     path.write_bytes(b"{}\n")
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
@@ -2689,7 +2695,7 @@ _VIVADO_TOML = '[flows.fpga]\nenabled = true\n[eda.vivado]\nprovisioning = "imag
 def test_preview_reports_a_missing_relay_image_as_a_mismatch(
     licensed_project: Path, docker: FakeDocker
 ) -> None:
-    ask = runtime_spec.IssuanceRequest(licensed_project, None, agent_app=dc.APP_NONE)
+    ask = runtime_spec.IssuanceRequest(licensed_project, None, agent_app=sandbox_spec.APP_NONE)
     runtime_spec.issue(ask)
     stamp = runtime_spec.stamp_path(licensed_project)
     stamp_bytes = stamp.read_bytes()
@@ -3210,7 +3216,7 @@ def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
 
     # The Codex token seed belongs to a stored-credential policy, not the gateway.
     stamp_file.write_bytes(saved)
-    token_seed = {"source": "/tmp/src", "target": dc.APP_TOKEN_SEED_TARGET["codex"]}
+    token_seed = {"source": "/tmp/src", "target": sandbox_spec.APP_TOKEN_SEED_TARGET["codex"]}
     _reseal_v6_stamp(
         project,
         lambda doc: doc["sandbox_spec"]["bind_mounts"].append({**token_seed, "readonly": True}),
@@ -3223,7 +3229,7 @@ def test_validate_issued_rejects_gateway_cli_and_policy_mount_drift(
     with pytest.raises(runtime_spec.RuntimeSpecError, match=r"differ from \[agent\] clis"):
         runtime_spec.validate_issued(project)
 
-    issue_project(project, agent_app=dc.APP_NONE)
+    issue_project(project, agent_app=sandbox_spec.APP_NONE)
     _reseal_v6_stamp(
         project,
         lambda doc: doc["sandbox_spec"]["bind_mounts"].insert(

@@ -26,11 +26,11 @@ from tests.license_evidence import (
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
+from booley.config.agent import SANDBOX_IMAGE
 from booley.eda.provisioning import authority
 from booley.eda.provisioning.licensing.flexnet_docker import resources_for_session
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
-from booley.runtime import host_docker
-from booley.runtime.session import devcontainer as dc
+from booley.runtime import host_docker, sandbox_spec
 from booley.runtime.session import session_issuance as runtime_spec
 from booley.runtime.session import session_runtime
 
@@ -115,9 +115,11 @@ def _issue(workspace: Path, p: Prerequisites) -> None:
     )
 
     # The fixture enables the fpga Flow, so issuance requests the registered Vivado and licence.
-    image_id = host_docker.image_id(dc.SANDBOX_IMAGE)
+    image_id = host_docker.image_id(SANDBOX_IMAGE)
     assert image_id is not None
-    runtime_spec.issue(runtime_spec.IssuanceRequest(workspace, image_id, agent_app=dc.APP_NONE))
+    runtime_spec.issue(
+        runtime_spec.IssuanceRequest(workspace, image_id, agent_app=sandbox_spec.APP_NONE)
+    )
 
 
 def _flow(container: str, *, timeout_ms: int = _FLOW_MS) -> subprocess.CompletedProcess[str]:
