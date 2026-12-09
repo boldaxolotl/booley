@@ -39,9 +39,10 @@ would be stale and large.
   assign the subclass to their `CoreManager` instead. Directories are compared
   by identity, not spelling, so a symlinked Booley Directory and a
   case-insensitive file system behave as the plain case.
-- **The launcher imports only FuseSoC and the standard library**: it runs
-  where `booley` cannot be imported (a Measured Commit's environment, the
-  preflight of a checkout run). An architecture test enforces it.
+- **The launcher imports only FuseSoC and the standard library**, plus its
+  sibling module that loads simplesat on Python 3.15, by path: it runs where
+  `booley` cannot be imported (a Measured Commit's environment, the preflight
+  of a checkout run). An architecture test enforces it for both files.
 - **Running `fusesoc` by hand against Stealth cores is unsupported.**
 
 ## Consequences

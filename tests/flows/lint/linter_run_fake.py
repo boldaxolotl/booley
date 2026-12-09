@@ -117,6 +117,7 @@ def isolated_verible_fusesoc(root: Path, spelling: str) -> list[str]:
         "from edalize.flows.lint import Lint; "
         f"options = Lint.get_tool_options({{'tool': {spelling!r}}}); "
         "assert 'rules' in options and 'ruleset' in options; "
+        "import booley.fusesoc; "  # installs the simplesat compat (#7146)
         "from fusesoc.main import main; main()"
     )
     return [sys.executable, "-c", script]
