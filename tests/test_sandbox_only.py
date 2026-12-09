@@ -36,6 +36,11 @@ def _pytest(tmp_path: Path, *arguments: str) -> subprocess.CompletedProcess[str]
     ("marker", "marked"),
     [
         pytest.param("sandbox_only", _MARKED_MODULE, id="sandbox_only"),
+        pytest.param(
+            "sandbox_only",
+            "tests/flows/test_baseline_worktree_errors.py",
+            id="sandbox_only-baseline-worktree-errors",
+        ),
         pytest.param("os_specific", "tests/runtime/test_pipe.py", id="os_specific"),
     ],
 )
