@@ -36,6 +36,10 @@ What a security update cannot do:
   version gets no PR: security updates use `rangeStrategy` `update-lockfile`,
   and `pyproject.toml` has no lock file. Shipped images install the `==` pins
   in the requirement files, and those do get PRs.
+- A fix for a package that only `.github/ci/requirements-build.lock` pins
+  (a dependency of twine, say) gets no PR: Renovate manages the lock's input,
+  not the lock. Regenerate the lock as
+  [the CI policy](../../../.github/ci/README.md#dependency-constraints) says.
 - SHA-pinned GitHub Actions raise no alerts; their fixes arrive through the
   weekly ci-tooling group.
 - Renovate applies the security settings with `force`, over every matching
