@@ -19,11 +19,21 @@ from tests.subprocess_budget import run_bounded_child
 
 from booley.core.resources import package_data_dir
 from booley.dev_support import dockerfile_syntax
-from booley.runtime.host_docker import EGRESS_NETWORK
-from booley.runtime.session.session_issuance import _FIXED_RUN_ARGS
 
 _IMAGE = os.environ.get("BOOLEY_CHROME_E2E_IMAGE", "booley-sandbox")
 _CHROME = "/opt/chrome-headless-shell/chrome-headless-shell"
+# The Sandbox's hardening flags, with no network.
+_HARDENING_FLAGS = (
+    "--init",
+    "--network",
+    "none",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--pids-limit",
+    "4096",
+)
 _SCRIPT = f"""set -eu
 test "$(id -u)" -ne 0
 test "${{T3CODE_SERVER_BROWSER_SANDBOX:-}}" = 0 || {{ echo "T3CODE_SERVER_BROWSER_SANDBOX is not 0" >&2; exit 1; }}
@@ -48,7 +58,6 @@ def _image_command(*, mount_source: bool = False) -> list[str]:
     docker = shutil.which("docker")
     if docker is None:
         pytest.skip("docker not available")
-    flags = ["none" if arg == EGRESS_NETWORK else arg for arg in _FIXED_RUN_ARGS]
     extra: list[str] = []
     if mount_source:
         source = Path(__file__).resolve().parents[2] / "src"
@@ -61,7 +70,15 @@ def _image_command(*, mount_source: bool = False) -> list[str]:
 
     def command() -> list[str]:
         name = next_ci_container_name()
-        return [docker, "run", "--rm", *(["--name", name] if name else []), *flags, *extra, _IMAGE]
+        return [
+            docker,
+            "run",
+            "--rm",
+            *(["--name", name] if name else []),
+            *_HARDENING_FLAGS,
+            *extra,
+            _IMAGE,
+        ]
 
     probe = run_bounded_child([*command(), "test", "-x", _CHROME])
     if probe.returncode != 0:
