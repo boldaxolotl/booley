@@ -75,6 +75,7 @@ from tests.canned_process_support import canned_command, measured_flow
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session, split_invoker
 from tests.flows.sim.prepared_group import run_prepared_group
+from tests.flows.sim.simulation_record_test_support import publish_record, recorded_manifest
 from tests.flows.sim.test_verilator_build_reuse_engine import _edit_keeping_mtime
 from tests.fusesoc_test_support import is_fusesoc_command
 from tests.subprocess_budget import run_bounded_child
@@ -3311,9 +3312,9 @@ def test_unified_execution_path_serves_record_and_private_runs(tmp_path: Path) -
     )
     from booley.flows.endpoint_admission import AdmissionContext
     from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
+    from booley.flows.sim.record.bundle_store import SimulatorBundleStore
     from booley.flows.sim.record.coordinator import SimulationRecordPolicy, WorkExecutionRequest
     from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
-    from booley.flows.sim.record.store import SimulationRecordStore
     from booley.flows.test_runs import build_test_run
 
     project = tmp_path / "project"
@@ -3334,16 +3335,16 @@ def test_unified_execution_path_serves_record_and_private_runs(tmp_path: Path) -
         execution_id=str(uuid.uuid4()),
         trace=False,
     )
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(plan.manifest)
-    manifest = store.load_manifest()
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, plan.manifest, tmp_path)
+    manifest = recorded_manifest(store)
     work_item = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])[0]
     attempt_id = str(uuid.uuid4())
     attempt_ordinal, attempt_dir = store.allocate_attempt_directory(
         cast(str, work_item["work_item_id"]), attempt_id
     )
     request = WorkExecutionRequest(
-        store=store,
+        bundle_store=store,
         manifest=manifest,
         work_item=work_item,
         attempt_id=attempt_id,

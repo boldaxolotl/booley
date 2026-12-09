@@ -16,9 +16,7 @@ from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.record_files import read_json_object
 from booley.flows.sim.record_reports import report_link_ancestor
 
-from .artifact_reference import build_artifact_reference, encode_artifact_reference
 from .codec import (
-    MANIFEST_MAX_BYTES,
     MANIFEST_SCHEMA,
     OlderBooleyRecordError,
     SimulationRecordIntegrityError,
@@ -28,7 +26,11 @@ from .codec import (
 )
 from .model import SimulationAttempt, SimulationRecordManifest, SimulationResult
 from .planning import manifest_digest
-from .projection import SIMULATION_CHECKPOINT_SCHEMA, SIMULATION_PROJECTION_SCHEMA
+from .projection import (
+    READABLE_PROJECTION_SCHEMAS,
+    SIMULATION_CHECKPOINT_SCHEMA,
+    SIMULATION_PROJECTION_SCHEMA,
+)
 
 CHECKPOINT_MAX_BYTES = 64 * 1024 * 1024  # 16 MiB manifest + 1,000 results + 4,000 observations
 _MAX_INLINE_EVIDENCE_BYTES = 4 * 1024
@@ -272,7 +274,7 @@ def recover_simulation_checkpoint(path: Path) -> CheckpointRecovery:
 def probe_simulation_checkpoint(
     path: Path, *, allow_elab_only: bool = True
 ) -> CheckpointRecovery | None:
-    """Decode *path* strictly, returning ``None`` for absent, complete v4, or Elaboration Check files."""
+    """Decode *path* strictly, returning ``None`` for absent, complete projection, or Elaboration Check files."""
     if report_link_ancestor(path) is not None:
         raise SimulationRecordIntegrityError(
             f"simulation.json path must not contain links: {path}"
@@ -282,7 +284,7 @@ def probe_simulation_checkpoint(
     env = read_json_object(path, limit=CHECKPOINT_MAX_BYTES, error=SimulationRecordIntegrityError)
     raise_if_retired(env)
     if "checkpoint" not in env:
-        if env.get("$schema") == SIMULATION_PROJECTION_SCHEMA and env.get("complete") is True:
+        if env.get("$schema") in READABLE_PROJECTION_SCHEMAS and env.get("complete") is True:
             return None
         if (
             allow_elab_only
@@ -381,7 +383,6 @@ class SimulationCheckpointWriter:
         target_dir: Path,
         manifest: SimulationRecordManifest,
         *,
-        manifest_path: Path,
         checkout_root: Path,
         recovery_items: Sequence[CheckpointWorkItemRecovery] = (),
     ) -> SimulationCheckpointWriter:
@@ -401,14 +402,6 @@ class SimulationCheckpointWriter:
         )
         needs_sync = False if complete_on_disk else (existing is None or reconciled)
         t = cast(Mapping[str, str], manifest.document["target"])
-        ref = build_artifact_reference(
-            manifest_path,
-            base_name="origin_target",
-            base=target_dir,
-            kind="simulation_record_manifest",
-            owner=rid,
-            maximum=MANIFEST_MAX_BYTES,
-        )
         env: dict[str, object] = {
             "$schema": SIMULATION_PROJECTION_SCHEMA,
             "flow": "sim",
@@ -420,7 +413,6 @@ class SimulationCheckpointWriter:
             "tests": [],
             "test_runs": [],
             "simulation_record_id": rid,
-            "simulation_record_manifest": encode_artifact_reference(ref),
             "complete": False,
             "checkpoint": cp,
         }

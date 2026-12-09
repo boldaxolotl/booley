@@ -16,19 +16,22 @@ from booley.core.atomic_files import atomic_write_json
 from booley.flows.endpoint_admission import AdmissionGate
 from booley.flows.sim.config import parse_run_cwd_template, resolve_pre_sim_build_access
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record import SimulationCheckpointWriter
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
-from booley.flows.sim.record.codec import SimulationRecordIntegrityError
+from booley.flows.sim.record.codec import (
+    SimulationRecordIntegrityError,
+    encode_simulation_record_document,
+)
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordCancellationError,
     SimulationRecordPolicy,
-    WorkExecutionRequest,
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.record.resume import ValidatedManifestNode, ValidatedResumeManifest
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.request import SimRequest
 from booley.runtime.endpoint_execution import EXIT_CANCELLED, EXIT_ERROR
 from booley.runtime.execution_records import ExecutionId, execution_paths
@@ -41,6 +44,9 @@ from tests.flows.sim.simulation_record_test_support import (
     _own_attempt_run_directory,
     _request,
     _SimulationRecordAdmissionEndpoint,
+    publish_record,
+    recorded_manifest,
+    recovery_of,
 )
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record as _interrupted_project_record,
@@ -73,7 +79,6 @@ def test_interrupted_managed_simulation_record_exact_resume_preserves_parent_ide
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime_execution_id: str | None
 ) -> None:
     case = _interrupted_simulation_record(tmp_path, monkeypatch, runtime_execution_id)
-    assert not case.store.summary_path.exists()
     assert len(case.state.completion_order) == 3
     parent_ids = _child_parent_ids(case.project)
     # Private seam: _invocation_id is the invocation id this stub admission endpoint carries;
@@ -88,18 +93,18 @@ def test_interrupted_managed_simulation_record_exact_resume_preserves_parent_ide
     ExecutionId(next(iter(parent_ids)))
 
     case.fault_enabled[0] = False
-    summaries, outcomes = _resume_simulation_record_twice(case, runtime_execution_id)
-    assert summaries[0] == summaries[1]
+    checkpoints, outcomes = _resume_simulation_record_twice(case, runtime_execution_id)
+    assert checkpoints[0] == checkpoints[1]
     assert all(outcome.complete for outcome in outcomes)
     assert len(case.state.completion_order) == 3
-    assert case.store.load_manifest().document["origin"]["execution_id"] == (
+    assert recorded_manifest(case.store).document["origin"]["execution_id"] == (
         runtime_execution_id or ""
     )
     assert case.slots.snapshot(CLASS_MEMORY) == ([], [])
 
 
 def _resume_simulation_record_twice(case, runtime_execution_id):
-    summaries = []
+    checkpoints = []
     outcomes = []
     for _ in range(2):
         with AdmissionGate(
@@ -118,70 +123,33 @@ def _resume_simulation_record_twice(case, runtime_execution_id):
                     )
                 )
             )
-        summaries.append(case.store.summary_path.read_bytes())
-    return summaries, outcomes
+        checkpoints.append((case.store.root.parent / "simulation.json").read_bytes())
+    return checkpoints, outcomes
 
 
 def _seed_authenticated_states(
-    store: SimulationRecordStore, project: Path, executor: _NoEdaExecutor
+    store: SimulatorBundleStore, project: Path, executor: _NoEdaExecutor
 ) -> None:
-    manifest = store.load_manifest()
+    """Leave the first work item complete and the second interrupted."""
+    manifest = recorded_manifest(store)
+    writer = SimulationCheckpointWriter.open(store.root.parent, manifest, checkout_root=project)
     items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
     for index, item in enumerate(items[:2]):
-        attempt_id = str(uuid.uuid4())
         item_id = cast(str, item["work_item_id"])
-        digest = item_id.rsplit(":", 1)[-1]
-        item_root = store.root / "work-items" / f"{cast(int, item['ordinal']) + 1:04d}-{digest}"
-        directory = item_root / "attempts" / f"0001-{attempt_id}"
-        directory.mkdir(parents=True)
-        request = WorkExecutionRequest(
-            store,
-            manifest,
-            item,
-            attempt_id,
-            1,
-            directory,
-            1,
-            SimulationRecordPolicy(),
-            _admission(),
-            project,
-        )
-        attempt, build_attempt, build_result, result = executor.documents(request, validate=False)
+        request = _request(store, manifest, item, project, invocation=1)
+        attempt, build_attempt, build_result, result = executor.documents(request)
         executor.calls += 1
-        build_root = directory / "private-build"
+        build_root = request.attempt_directory / "private-build"
         build_root.mkdir()
-        (directory / "attempt.json").write_bytes(attempt.canonical_bytes())
-        (build_root / "build-attempt.json").write_bytes(build_attempt.canonical_bytes())
-        (build_root / "build-result.json").write_bytes(build_result.canonical_bytes())
+        store.publish_build_attempt(build_root, build_attempt)
+        store.publish_build_result(build_root, build_result)
+        writer.record_active_attempt(attempt)
         if index < 1:
-            (item_root / "result.json").write_bytes(result.canonical_bytes())
-
-    from booley.flows.sim.record import CheckpointWorkItemRecovery, SimulationCheckpointWriter
-
-    manifest = store.load_manifest()
-    recovery = store.scan(manifest)
-    interrupted = store.interrupted_attempts(recovery)
-    items = tuple(
-        CheckpointWorkItemRecovery(
-            i.work_item_id,
-            i.state,
-            i.attempt_count,
-            interrupted.get(i.work_item_id),
-            None if i.result is None else i.result.document,
-        )
-        for i in recovery.items
-    )
-    SimulationCheckpointWriter.open(
-        store.root.parent,
-        manifest,
-        manifest_path=store.manifest_path,
-        checkout_root=project,
-        recovery_items=items,
-    ).publish_initial()
+            writer.record_result(item_id, result)
 
 
-def _validated_manifest(store: SimulationRecordStore) -> ValidatedResumeManifest:
-    manifest = store.load_manifest()
+def _validated_manifest(store: SimulatorBundleStore) -> ValidatedResumeManifest:
+    manifest = recorded_manifest(store)
     return ValidatedResumeManifest(
         ValidatedManifestNode(
             store.root.parent / "simulation.json", manifest, manifest_digest(manifest)
@@ -201,12 +169,12 @@ def test_maximum_simulation_record_inspects_mixed_resume_without_eda(
     project.mkdir()
     (project / ".booley").mkdir()
     invocation = tmp_path / "reports" / "sim" / "1"
-    store = SimulationRecordStore(invocation / "targets" / "sim" / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(invocation / "targets" / "sim" / "record")
+    publish_record(store.root, manifest, tmp_path)
     executor = _NoEdaExecutor()
     _seed_authenticated_states(store, project, executor)
-    recovery = store.scan()
-    assert (len(recovery.complete), len(recovery.interrupted), len(recovery.pending)) == (
+    recovery = recovery_of(store)
+    assert (len(recovery.completed), len(recovery.interrupted), len(recovery.pending)) == (
         1,
         1,
         998,
@@ -215,19 +183,14 @@ def test_maximum_simulation_record_inspects_mixed_resume_without_eda(
 
     started = time.monotonic()
     status = SimulationRecord().inspect_resume(validated)
-    first = store.regenerate_summary()
     elapsed = time.monotonic() - started
-    first_bytes = store.summary_path.read_bytes()
-    second = store.regenerate_summary()
 
     assert executor.calls == 2
     assert status.manifest_path == store.root.parent / "simulation.json"
-    assert status.manifest_sha256 == store.manifest_sha256()
-    assert status.completed == recovery.complete
+    assert status.manifest_sha256 == manifest_digest(manifest)
+    assert status.completed == recovery.completed
     assert status.interrupted == recovery.interrupted
     assert status.pending == recovery.pending
-    assert first == second
-    assert store.summary_path.read_bytes() == first_bytes
     assert elapsed < scaled(15)
 
 
@@ -236,8 +199,8 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, cancelled: bool
 ) -> None:
     reports, sim_json, _executions = _interrupted_project_record(tmp_path, monkeypatch)
-    store = SimulationRecordStore(sim_json.parent / "record")
-    pending_before = store.scan().pending
+    store = SimulatorBundleStore(sim_json.parent / "record")
+    pending_before = recovery_of(store).pending
     assert pending_before
 
     def fail_after_attempts(_executor: object, _request: object) -> None:
@@ -267,7 +230,7 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
     assert result.outcome.detail["completed"] == []
     assert result.outcome.detail["pending"] == []
     assert result.outcome.detail["interrupted"] == [
-        item["work_item_id"] for item in store.load_manifest().document["work_items"]
+        item["work_item_id"] for item in recorded_manifest(store).document["work_items"]
     ]
 
 
@@ -275,10 +238,10 @@ def test_resume_endpoint_refreshes_recovery_after_failure(
 def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_batch: bool) -> None:
     project = tmp_path / "project"
     (project / ".booley").mkdir(parents=True)
-    store = SimulationRecordStore(tmp_path / "reports/sim/1/targets/sim/record")
-    store.publish_manifest(_manifest_for(("a", "b", "c")))
+    store = SimulatorBundleStore(tmp_path / "reports/sim/1/targets/sim/record")
+    publish_record(store.root, _manifest_for(("a", "b", "c")), project)
     _seed_authenticated_states(store, project, _NoEdaExecutor())  # complete, interrupted
-    manifest_bytes = store.manifest_path.read_bytes()
+    manifest_bytes = encode_simulation_record_document(recorded_manifest(store))
     document = json.loads(manifest_bytes)
     del document["fingerprints"]
     # What a re-planned new run of the same workload differs in.
@@ -288,6 +251,11 @@ def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_bat
         "origin": {"execution_id": "", "invocation_id": 2},
     }
     replanned = create_simulation_record_plan(finalize_manifest(document))
+    simulation = store.root.parent / "simulation.json"
+    envelope = json.loads(simulation.read_bytes())
+    # The checkpoint was first written inside a v4 envelope.
+    envelope |= {"$schema": "booley.simulation-projection/v4", "simulation_record_manifest": {}}
+    atomic_write_json(simulation, envelope)
 
     for number, ran in ((2, 2), (3, 0)):
         executor = _NoEdaExecutor()
@@ -305,17 +273,20 @@ def test_a_new_run_request_continues_the_record_it_names(tmp_path: Path, via_bat
             next(coordinator.iter_batch([request])) if via_batch else coordinator.run(request)
         )
         assert executor.calls == ran
-        assert outcome.manifest_path == store.manifest_path
+        assert outcome.recovery.manifest_path == store.root.parent / "simulation.json"
         assert len(outcome.recovery.completed) == 3
 
-    assert store.manifest_path.read_bytes() == manifest_bytes
+    assert encode_simulation_record_document(recorded_manifest(store)) == manifest_bytes
+    continued = json.loads(simulation.read_bytes())
+    assert continued["$schema"] == "booley.simulation-projection/v5"
+    assert "simulation_record_manifest" not in continued
 
 
 @pytest.mark.parametrize("write", [SimulationRecord.publish_new, SimulationRecord.run])
-def test_a_continued_record_without_its_manifest_is_refused(tmp_path: Path, write) -> None:
+def test_a_continued_record_without_its_checkpoint_is_refused(tmp_path: Path, write) -> None:
     project = tmp_path / "project"
     (project / ".booley").mkdir(parents=True)
-    store = SimulationRecordStore(tmp_path / "reports/sim/1/targets/sim/record")
+    store = SimulatorBundleStore(tmp_path / "reports/sim/1/targets/sim/record")
     store.root.mkdir(parents=True)
     request = NewSimulationRecordRunRequest(
         create_simulation_record_plan(_manifest_for(("a",))),
@@ -330,38 +301,25 @@ def test_a_continued_record_without_its_manifest_is_refused(tmp_path: Path, writ
     with pytest.raises(SimulationRecordIntegrityError):
         write(SimulationRecord(_NoEdaExecutor()), request)
 
-    assert not store.manifest_path.exists()
+    assert not (store.root.parent / "simulation.json").exists()
 
 
 def test_resume_recovers_interrupted_lanes_before_it_runs_pending_items(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import shutil
-
-    from booley.flows.sim.record import SimulationCheckpointWriter
-    from booley.flows.sim.record.codec import canonical_json_bytes, decode_simulation_attempt
-
     project = tmp_path / "project"
     (project / ".booley").mkdir(parents=True)
-    store = SimulationRecordStore(tmp_path / "reports/sim/1/targets/sim/record")
+    store = SimulatorBundleStore(tmp_path / "reports/sim/1/targets/sim/record")
     manifest = _manifest_for(("smoke",))
-    store.publish_manifest(manifest)
+    publish_record(store.root, manifest, tmp_path)
     item = manifest.document["work_items"][0]
     interrupted = _request(store, manifest, item, project, invocation=1)
     attempt = _NoEdaExecutor().documents(interrupted)[0]
-    store.publish_attempt(interrupted.attempt_directory, attempt)
+    SimulationCheckpointWriter.open(
+        store.root.parent, manifest, checkout_root=project
+    ).record_active_attempt(attempt)
     lane = uuid.uuid4().hex
     run_directory, _ = _own_attempt_run_directory(tmp_path, store, item["work_item_id"], lane)
-    attempt_with_lane = decode_simulation_attempt(
-        canonical_json_bytes({**attempt.document, "child_execution_id": lane})
-    )
-    writer = SimulationCheckpointWriter.open(
-        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=project
-    )
-    writer.publish_initial()
-    writer.record_active_attempt(attempt_with_lane)
-    # Remove legacy attempts so recovery authority must come from simulation.json.
-    shutil.rmtree(store.work_item_directory(item["work_item_id"]) / "attempts")
     record = execution_paths(ExecutionId(lane), booley_dir=project / ".booley").record
     record.parent.mkdir(parents=True)
     atomic_write_json(record, {"state": "waiting", "tree_terminal": False})
@@ -384,22 +342,3 @@ def test_resume_recovers_interrupted_lanes_before_it_runs_pending_items(
 
     assert executor.calls == 0
     assert run_directory.exists()
-
-
-def test_resume_inspection_scans_the_validated_manifest_without_rereading(tmp_path: Path) -> None:
-    from booley.flows.sim.record import SimulationCheckpointWriter
-
-    store = SimulationRecordStore(
-        tmp_path / "reports" / "sim" / "1" / "targets" / "sim" / "record"
-    )
-    manifest = _manifest_for(("smoke",))
-    store.publish_manifest(manifest)
-    SimulationCheckpointWriter.open(
-        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=tmp_path
-    ).publish_initial()
-    validated = _validated_manifest(store)
-    store.manifest_path.unlink()
-
-    status = SimulationRecord().inspect_resume(validated)
-
-    assert status.manifest_sha256 == validated.sha256

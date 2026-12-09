@@ -17,7 +17,7 @@ import os
 import sys
 import threading
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -42,6 +42,7 @@ from booley.flows.sim.build_session import (
 )
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import capacity, coordinator
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.capacity import LeaseLostError, SimulationRecordCapacity
 from booley.flows.sim.record.checkpoint import SimulationCheckpointWriter
 from booley.flows.sim.record.codec import canonical_json_bytes
@@ -53,7 +54,6 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.model import SimulationRecordManifest, create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import (
@@ -80,6 +80,11 @@ from tests.flows.sim.simulation_record_test_support import (
     _ParallelExecution,
     _ParallelGroup,
     _scheduled_attempt,
+    announced_attempts,
+    committed_results,
+    publish_record,
+    recorded_manifest,
+    recovery_of,
 )
 from tests.flows.test_endpoint_admission import _selection_prepared
 from tests.job_slot_steps import (
@@ -187,6 +192,8 @@ class _Scenario:
     admission: AdmissionContext
     store: job_slots.SlotStore
     seen: dict[str, dict[str, list[object]]] = field(default_factory=dict)
+    # Every attempt the executor announced to the checkpoint.
+    attempts: list[Mapping[str, Any]] = field(default_factory=list)
     hooks: dict[str, Callable[[], None]] = field(default_factory=dict)
     # Per item: does its own child execution hold a Memory Reservation while it runs?
     holds_own: dict[str, bool] = field(default_factory=dict)
@@ -263,8 +270,8 @@ class _Scenario:
             with self._gate:
                 self.active -= 1
 
-    def record(self) -> SimulationRecordStore:
-        return SimulationRecordStore(self.tmp_path / "reports" / "000001" / "targets/sim/record")
+    def record(self) -> SimulatorBundleStore:
+        return SimulatorBundleStore(self.tmp_path / "reports" / "000001" / "targets/sim/record")
 
     def request(
         self, manifest: SimulationRecordManifest, number: int = 1
@@ -294,8 +301,8 @@ _Stepped = Callable[..., AbstractContextManager[_Scenario]]
 
 def _own_lanes(scenario: _Scenario) -> list[bool]:
     """Per item in manifest order: did it run as a lane of its own (child execution)?"""
-    paths = sorted(scenario.record().root.glob("work-items/*/attempts/*/attempt.json"))
-    return [json.loads(path.read_bytes())["child_execution_id"] is not None for path in paths]
+    attempts = sorted(scenario.attempts, key=lambda a: (a["work_item_id"], a["attempt_ordinal"]))
+    return [attempt["child_execution_id"] is not None for attempt in attempts]
 
 
 def _held(token: job_slots.SlotToken) -> object:
@@ -355,6 +362,7 @@ def _scenario(
     if machine is not None:
         admission = _machine_admission(machine, monkeypatch, booley_dir, flow_requests)
         scenario = _Scenario(tmp_path, project, state, admission, machine.record.store)
+        scenario.attempts = announced_attempts(monkeypatch)
         state.observe, state.running = scenario.observe, scenario.running
         _remember_item_tokens(monkeypatch, scenario, machine)
         yield scenario
@@ -365,6 +373,7 @@ def _scenario(
     store = job_slots.SlotStore(job_slots.slots_dir(booley_dir))
     with AdmissionGate(AsicSynthesizeFlow(), prepared).enter() as admission:  # type: ignore[arg-type]
         scenario = _Scenario(tmp_path, project, state, admission, store)
+        scenario.attempts = announced_attempts(monkeypatch)
         state.observe = scenario.observe
         state.running = scenario.running
         yield scenario
@@ -668,12 +677,9 @@ def test_resumed_simulation_record_items_take_their_own_claims_after_the_build(
     manifest = finalize_manifest(document)
     with _scenario(tmp_path, monkeypatch, flow_requests=None, history=history) as scenario:
         store = scenario.record()
-        store.publish_manifest(manifest)
+        publish_record(store.root, manifest, tmp_path)
         SimulationCheckpointWriter.open(
-            store.root.parent,
-            manifest,
-            manifest_path=store.manifest_path,
-            checkout_root=scenario.project,
+            store.root.parent, manifest, checkout_root=scenario.project
         ).publish_initial()
         invocation = scenario.tmp_path / "reports" / "000001"
         outcome = scenario.simulation_record().run(
@@ -784,8 +790,8 @@ def test_stepped_front_run_item_starts_before_a_later_job(
         "private-build": _private_manifest,
         "shared-build": lambda: _manifest_for(NAMES),
     }[case]()
-    record_store = SimulationRecordStore(tmp_path / "record-store")
-    record_store.publish_manifest(manifest)
+    record_store = SimulatorBundleStore(tmp_path / "record-store")
+    publish_record(record_store.root, manifest, tmp_path)
     later = machine.actors[0]
     started_before_item: list[bool] = []
     holders: list[object] = []
@@ -1132,11 +1138,11 @@ def test_stepped_lost_item_lease_stops_only_that_item(
     # that timed out raised before its simulator ran, so it never completes.
     finished = [name for name in names if name != lost] if fault == "lease-timeout" else names
     assert sorted(scenario.state.completion_order) == sorted(finished)
-    assert len(list(scenario.record().root.glob("work-items/*/result.json"))) == len(names) - 1
+    assert len(committed_results(scenario.record())) == len(names) - 1
     if fault == "lease-timeout":
         # The item is left interrupted, so a later resume runs it.
-        manifest = scenario.record().load_manifest()
-        (interrupted,) = scenario.record().scan(manifest).interrupted
+        manifest = recorded_manifest(scenario.record())
+        (interrupted,) = recovery_of(scenario.record()).interrupted
         (item,) = (i for i in manifest.document["work_items"] if i["work_item_id"] == interrupted)
         assert list(item["selection"]["names"]) == [lost]
 
@@ -1240,13 +1246,12 @@ def test_stepped_record_queues_one_item_claim_at_a_time(
 def _item_attempts(scenario: _Scenario) -> dict[str, tuple[int, dict]]:
     """Per item name: how many attempt directories it has, and its one published result."""
     found: dict[str, tuple[int, dict]] = {}
-    for directory in sorted(scenario.record().root.glob("work-items/*")):
-        results = list(directory.glob("result.json"))
-        assert len(results) == 1, f"{directory.name} has {len(results)} results"
-        result = json.loads(results[0].read_bytes())
-        found[result["observations"][0]["test"]] = (
-            len(list(directory.glob("attempts/*/attempt.json"))),
-            result,
+    for item in recovery_of(scenario.record()).items:
+        assert item.result is not None, f"{item.work_item_id} has no result"
+        directory = scenario.record().work_item_directory(item.work_item_id)
+        found[item.result["observations"][0]["test"]] = (
+            len(list(directory.glob("attempts/*"))),
+            dict(item.result),
         )
     return found
 

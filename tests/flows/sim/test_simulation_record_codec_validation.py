@@ -9,9 +9,8 @@ import pytest
 
 from booley.flows.sim.record import codec
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
-from tests.flows.sim.test_simulation_record_codec_golden import _BUILD_READY, _simulation_result
+from tests.flows.sim.test_simulation_record_codec_golden import _BUILD_READY
 from tests.flows.sim.test_simulation_record_manifest_codec import _manifest
-from tests.flows.sim.test_simulation_record_model import _attempt
 
 
 def test_codec_rejects_non_json_wrong_shape_and_wrong_schema() -> None:
@@ -27,7 +26,7 @@ def test_codec_rejects_non_json_wrong_shape_and_wrong_schema() -> None:
 
 def test_encoder_and_path_type_guards() -> None:
     with pytest.raises(SimulationRecordIntegrityError, match="expected"):
-        codec.encode_simulation_result(codec.decode_bundle_build_result(_BUILD_READY))  # type: ignore[arg-type]
+        codec.encode_simulator_bundle(codec.decode_bundle_build_result(_BUILD_READY))  # type: ignore[arg-type]
     with pytest.raises(SimulationRecordIntegrityError, match="unsupported"):
         codec.encode_simulation_record_document(object())  # type: ignore[arg-type]
     with pytest.raises(SimulationRecordIntegrityError, match="1 KiB"):
@@ -37,14 +36,6 @@ def test_encoder_and_path_type_guards() -> None:
 def _fixture_document(name: str) -> dict[str, object]:
     files = Path(__file__).parents[1] / "fixtures/simulation_record"
     return json.loads((files / name).read_bytes())
-
-
-def _tamper_attempt(document: dict[str, object]) -> None:
-    document["pre_sim_build_access"] = "mutable"
-    document["attempt_ordinal"] = 10_001
-    document["run_directory"]["kind"] = "unknown"  # type: ignore[index]
-    document["child_execution_id"] = None
-    document["child_entry_sha256"] = "not-a-digest"
 
 
 def _tamper_build_attempt(document: dict[str, object]) -> None:
@@ -60,14 +51,6 @@ def _tamper_build_result(document: dict[str, object]) -> None:
 def _tamper_bundle(document: dict[str, object]) -> None:
     document["inventory_sha256"] = "sha256:" + "f" * 64
     document["artifacts"][0]["kind"] = "log"  # type: ignore[index]
-
-
-def _tamper_result(document: dict[str, object]) -> None:
-    document["state"] = "unknown"
-    document["grade"] = "unknown"
-    document["build_result"]["path"] = "../escape"  # type: ignore[index]
-    document["observations"][0]["execution"] = "unknown"  # type: ignore[index]
-    document["diagnostics"] = [{}]
 
 
 def _tamper_manifest(document: dict[str, object]) -> None:
@@ -102,7 +85,6 @@ def _tamper_manifest(document: dict[str, object]) -> None:
     ("decode", "make_document", "tamper"),
     [
         (codec.decode_simulation_record_manifest, _manifest, _tamper_manifest),
-        (codec.decode_simulation_attempt, _attempt, _tamper_attempt),
         (
             codec.decode_bundle_build_attempt,
             lambda: _fixture_document("build-attempt-private.json"),
@@ -110,25 +92,21 @@ def _tamper_manifest(document: dict[str, object]) -> None:
         ),
         (codec.decode_bundle_build_result, lambda: json.loads(_BUILD_READY), _tamper_build_result),
         (codec.decode_simulator_bundle, lambda: _fixture_document("bundle.json"), _tamper_bundle),
-        (
-            codec.decode_simulation_result,
-            lambda: json.loads(_simulation_result("completed")),
-            _tamper_result,
-        ),
     ],
-    ids=["manifest", "attempt", "build_attempt", "build_result", "bundle", "result"],
+    ids=["manifest", "build_attempt", "build_result", "bundle"],
 )
 def test_record_decoders_do_not_revalidate_nested_fields(decode, make_document, tamper) -> None:
     """These records get only the boundary check; their consumers guard what they use (#1743)."""
     document = make_document()
     tamper(document)
     raw = json.dumps(document, indent=1).encode()  # not canonical
-    assert decode(raw).canonical_bytes() == codec.canonical_json_bytes(document)
+    decoded = codec.encode_simulation_record_document(decode(raw))
+    assert decoded == codec.canonical_json_bytes(document)
 
 
 @pytest.mark.parametrize("error", ["truncated", "schema", "missing"])
 def test_reader_rejects_corrupt_record(error):
-    """All six readers share one decode path, so the manifest reader stands for them."""
+    """All four readers share one decode path, so the manifest reader stands for them."""
     document = _manifest()
     codec.decode_simulation_record_manifest(codec.canonical_json_bytes(document))
     if error == "schema":

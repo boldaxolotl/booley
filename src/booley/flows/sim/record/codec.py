@@ -21,10 +21,8 @@ from booley.flows.sim.record_files import canonical_json
 from .model import (
     BundleBuildAttempt,
     BundleBuildResult,
-    SimulationAttempt,
     SimulationRecordDocument,
     SimulationRecordManifest,
-    SimulationResult,
     SimulatorBundle,
 )
 
@@ -32,7 +30,6 @@ JsonScalar: TypeAlias = str | int | float | bool | None
 FrozenJson: TypeAlias = JsonScalar | tuple["FrozenJson", ...] | Mapping[str, "FrozenJson"]
 
 MANIFEST_MAX_BYTES = 16 * 1024 * 1024
-SUMMARY_MAX_BYTES = 16 * 1024 * 1024
 RECORD_MAX_BYTES = 1024 * 1024
 MAX_WORK_ITEMS = 1_000
 MAX_OBSERVATIONS = 4_000
@@ -122,9 +119,10 @@ def canonical_json_bytes(value: object) -> bytes:
 # identities in disclosures. It is the only version written and read.
 MANIFEST_SCHEMA = "booley.simulation-record-manifest/v1"
 
-# v5 = the Simulation Record identity key, on top of v3's required ``test_run`` of every observation: the resolved name of the
-# Test Run it observed (ADR 0072), and ``bundle_verification``, the in-place check of the
-# launched bundle. Observations are unique by Test Run.
+# The schema of an in-memory Simulation Result; the checkpoint stores selected fields. v5 = the
+# Simulation Record identity key, on top of v3's required ``test_run`` of every observation: the
+# resolved name of the Test Run it observed (ADR 0072), and ``bundle_verification``, the
+# in-place check of the launched bundle. Observations are unique by Test Run.
 RESULT_SCHEMA = "booley.simulation-result/v5"
 
 # Formats an older Booley wrote. They are recognised only to be refused.
@@ -171,25 +169,6 @@ _MANIFEST_FIELDS = frozenset(
         "fingerprints",
     }
 )
-_ATTEMPT_FIELDS = frozenset(
-    {
-        "$schema",
-        "simulation_record_id",
-        "manifest_sha256",
-        "workload_sha256",
-        "work_item_id",
-        "attempt_id",
-        "attempt_ordinal",
-        "producer_invocation_id",
-        "build_variant_id",
-        "run_directory",
-        "child_execution_id",
-        "child_entry_sha256",
-        "pre_sim_build_access",
-        "policy",
-        "started_at",
-    }
-)
 _BUILD_ATTEMPT_FIELDS = frozenset(
     {
         "$schema",
@@ -220,29 +199,6 @@ _BUILD_RESULT_FIELDS = frozenset(
         "elapsed_seconds",
         "bundle",
         "observation",
-        "evidence",
-    }
-)
-_RESULT_FIELDS = frozenset(
-    {
-        "$schema",
-        "simulation_record_id",
-        "manifest_sha256",
-        "workload_sha256",
-        "work_item_id",
-        "attempt_id",
-        "attempt_ordinal",
-        "producer_invocation_id",
-        "state",
-        "build_result",
-        "bundle_id",
-        "finished_at",
-        "elapsed_seconds",
-        "bundle_verification",
-        "runtime_inputs",
-        "observations",
-        "grade",
-        "diagnostics",
         "evidence",
     }
 )
@@ -321,14 +277,12 @@ def _decode(
 
 _DOCUMENT_SPECS: dict[type[SimulationRecordDocument], tuple[str, frozenset[str], int]] = {
     SimulationRecordManifest: (MANIFEST_SCHEMA, _MANIFEST_FIELDS, MANIFEST_MAX_BYTES),
-    SimulationAttempt: ("booley.simulation-attempt/v2", _ATTEMPT_FIELDS, RECORD_MAX_BYTES),
     BundleBuildAttempt: (
         "booley.bundle-build-attempt/v2",
         _BUILD_ATTEMPT_FIELDS,
         RECORD_MAX_BYTES,
     ),
     BundleBuildResult: ("booley.bundle-build-result/v2", _BUILD_RESULT_FIELDS, RECORD_MAX_BYTES),
-    SimulationResult: (RESULT_SCHEMA, _RESULT_FIELDS, RECORD_MAX_BYTES),
     SimulatorBundle: ("booley.simulator-bundle/v3", _BUNDLE_FIELDS, MANIFEST_MAX_BYTES),
 }
 
@@ -342,20 +296,12 @@ def decode_simulation_record_manifest(raw: bytes) -> SimulationRecordManifest:
     return _decode_registered(raw, SimulationRecordManifest)
 
 
-def decode_simulation_attempt(raw: bytes) -> SimulationAttempt:
-    return _decode_registered(raw, SimulationAttempt)
-
-
 def decode_bundle_build_attempt(raw: bytes) -> BundleBuildAttempt:
     return _decode_registered(raw, BundleBuildAttempt)
 
 
 def decode_bundle_build_result(raw: bytes) -> BundleBuildResult:
     return _decode_registered(raw, BundleBuildResult)
-
-
-def decode_simulation_result(raw: bytes) -> SimulationResult:
-    return _decode_registered(raw, SimulationResult)
 
 
 def decode_simulator_bundle(raw: bytes) -> SimulatorBundle:
@@ -371,24 +317,12 @@ def _encode_checked(value: SimulationRecordDocument, expected_type: type[T]) -> 
     return raw
 
 
-def encode_simulation_record_manifest(value: SimulationRecordManifest) -> bytes:
-    return _encode_checked(value, SimulationRecordManifest)
-
-
-def encode_simulation_attempt(value: SimulationAttempt) -> bytes:
-    return _encode_checked(value, SimulationAttempt)
-
-
 def encode_bundle_build_attempt(value: BundleBuildAttempt) -> bytes:
     return _encode_checked(value, BundleBuildAttempt)
 
 
 def encode_bundle_build_result(value: BundleBuildResult) -> bytes:
     return _encode_checked(value, BundleBuildResult)
-
-
-def encode_simulation_result(value: SimulationResult) -> bytes:
-    return _encode_checked(value, SimulationResult)
 
 
 def encode_simulator_bundle(value: SimulatorBundle) -> bytes:

@@ -29,6 +29,7 @@ from booley.flows.sim.build import PreparedSimulationBuild
 from booley.flows.sim.execution import engine
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
 from booley.flows.sim.flow import SimRequest, SimulateFlow
+from booley.flows.sim.record.checkpoint import recover_simulation_checkpoint
 from booley.flows.sim.record.coverage_execution import _coverage_observation
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
@@ -1716,11 +1717,11 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
     observations = _observations(report)
     assert observations
     assert {(item["log"], item["trace"]) for item in observations} == {(None, None)}
-    results = list((invocation / "targets").rglob("result.json"))
     kinds = {
         entry["kind"]
-        for path in results
-        for entry in json.loads(path.read_text(encoding="utf-8")).get("evidence", [])
+        for path in (invocation / "targets").rglob("simulation.json")
+        for item in recover_simulation_checkpoint(path).items
+        for entry in (item.result or {}).get("evidence", [])
     }
     assert kinds == {"coverage_record_manifest", "coverage_point_store"}
 

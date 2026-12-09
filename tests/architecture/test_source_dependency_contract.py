@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim import record
-from booley.flows.sim.record import codec
+from booley.flows.sim.record import codec, model
 from tests.architecture import booley_contract, import_graph, test_private_name_ratchet
 from tests.architecture import contract as contract_module
 from tests.architecture.booley_contract import (
@@ -32,22 +32,9 @@ _SOURCE_ROOT = Path(__file__).parents[2] / "src" / "booley"
 _TESTS_ROOT = Path(__file__).parents[1]
 _SEED = Path("seed.py")
 
-_SIMULATION_RECORD_STORAGE_TYPES = frozenset(
-    {
-        "SimulationRecordStore",
-        "SimulatorBundleStore",
-        "SimulationRecordRecovery",
-        "WorkItemRecovery",
-        "SharedBuildRecovery",
-    }
-)
+_SIMULATION_RECORD_STORAGE_TYPES = frozenset({"SimulatorBundleStore", "SharedBuildRecovery"})
 _SIMULATION_RECORD_STORAGE_OWNERS = frozenset(
-    {
-        "booley.flows.sim.record.store",
-        "booley.flows.sim.record.bundle_store",
-        "booley.flows.sim.record.coordinator",
-        "booley.flows.sim.record.inspection",
-    }
+    {"booley.flows.sim.record.bundle_store", "booley.flows.sim.record.coordinator"}
 )
 _SIMULATION_RECORD_PREFIX = "booley.flows.sim.record"
 _SIMULATION_RECORD_SCAN = "simulation-record-storage-types"
@@ -313,22 +300,22 @@ def _resolved_import_from(module: str, is_package: bool, node: ast.ImportFrom) -
 
 
 _ESCAPE_SOURCES = (
-    "from booley.flows.sim.record.coordinator import SimulationRecordStore\n",
-    "from booley.flows.sim.record.coordinator import SimulationRecordStore as Store\n",
+    "from booley.flows.sim.record.coordinator import SimulatorBundleStore\n",
+    "from booley.flows.sim.record.coordinator import SimulatorBundleStore as Store\n",
     "from booley.flows.sim.record.bundle_store import SimulatorBundleStore\n",
     "from booley.flows.sim.record.bundle_store import SharedBuildRecovery\n",
     "import booley.flows.sim.record.coordinator\n"
-    "booley.flows.sim.record.coordinator.SimulationRecordRecovery\n",
-    "import booley.flows.sim.record.coordinator as coordinator\ncoordinator.WorkItemRecovery\n",
+    "booley.flows.sim.record.coordinator.SharedBuildRecovery\n",
+    "import booley.flows.sim.record.coordinator as coordinator\ncoordinator.SimulatorBundleStore\n",
     "from booley.flows.sim.record import coordinator\ncoordinator.SharedBuildRecovery\n",
-    "def deferred():\n    from booley.flows.sim.record.coordinator import SimulationRecordStore\n",
-    "if enabled:\n    from booley.flows.sim.record.coordinator import SimulationRecordRecovery\n",
+    "def deferred():\n    from booley.flows.sim.record.coordinator import SimulatorBundleStore\n",
+    "if enabled:\n    from booley.flows.sim.record.coordinator import SharedBuildRecovery\n",
     "from typing import TYPE_CHECKING\n"
     "if TYPE_CHECKING:\n"
-    "    from booley.flows.sim.record.coordinator import WorkItemRecovery\n",
+    "    from booley.flows.sim.record.coordinator import SharedBuildRecovery\n",
 )
-_RELATIVE_SOURCE = "from .record.coordinator import SimulationRecordStore\n"
-_PUBLIC_IMPORT = "from booley.flows.sim.record.store import SimulationRecordStore\n"
+_RELATIVE_SOURCE = "from .record.coordinator import SimulatorBundleStore\n"
+_PUBLIC_IMPORT = "from booley.flows.sim.record.bundle_store import SimulatorBundleStore\n"
 
 
 @pytest.mark.parametrize(
@@ -1276,9 +1263,27 @@ def test_images_subpackage_has_no_module_cycles_or_private_leaks(
     assert not private_leaks, f"Private-name leaks involving {_IMAGES_PREFIX}: {private_leaks}"
 
 
-_RETIRED_RESULTS_READER_PATTERN = re.compile(
+_RETIRED_RECORD_STORE_PATTERN = re.compile(
     r"\b(?:"
-    r"simulation_record_results"
+    r"SimulationRecordStore"
+    r"|WorkItemRecovery"
+    r"|SimulationRecordRecovery"
+    r"|authenticate_work_item"
+    r"|SimulationRecordWorkItemError"
+    r"|publish_summary"
+    r"|regenerate_summary"
+    r"|summary_path"
+    r"|SUMMARY_MAX_BYTES"
+    r"|encode_simulation_attempt"
+    r"|decode_simulation_attempt"
+    r"|encode_simulation_result"
+    r"|decode_simulation_result"
+    r"|encode_simulation_record_manifest"
+    r"|summary_replace"
+    r"|simulation-record-summary"
+    r"|sim\.record\.store"
+    r"|sim\.record\.inspection"
+    r"|simulation_record_results"
     r"|read_durable_results"
     r"|DurableSimulationRecordResults"
     r"|SimulationRecordResultsReader"
@@ -1287,28 +1292,45 @@ _RETIRED_RESULTS_READER_PATTERN = re.compile(
 )
 
 
-def test_retired_simulation_record_results_reader_is_deleted() -> None:
-    """The unused durable-results reader module, function, and types are deleted."""
+def test_retired_simulation_record_store_and_readers_are_deleted() -> None:
+    """The legacy record store, its readers, codecs, and exports are deleted."""
+    for module in ("store", "inspection"):
+        assert importlib.util.find_spec(f"booley.flows.sim.record.{module}") is None
+    for name in (
+        "encode_simulation_attempt",
+        "decode_simulation_attempt",
+        "encode_simulation_result",
+        "decode_simulation_result",
+        "encode_simulation_record_manifest",
+        "SUMMARY_MAX_BYTES",
+    ):
+        assert not hasattr(codec, name), name
+    assert not hasattr(model.SimulationRecordDocument, "canonical_bytes")
+    assert not set(record.__all__) & {
+        "authenticate_work_item",
+        "encode_simulation_record_manifest",
+        "SimulationRecordWorkItemError",
+    }
     assert importlib.util.find_spec("booley.flows.simulation_record_results") is None
     assert not (_SOURCE_ROOT / "flows" / "simulation_record_results.py").exists()
     assert codec.OlderBooleyRecordError.__module__ != "booley.flows.simulation_record_results"
     assert not hasattr(record, "read_durable_results")
-    inspection = importlib.import_module("booley.flows.sim.record.inspection")
-    assert not hasattr(inspection, "read_durable_results")
 
     this_file = Path(__file__).resolve()
     repo_root = _SOURCE_ROOT.parents[1]
     hits: list[str] = []
+    # ``tests/qa`` validates captured Booley 0.5 evidence, which still holds the old schemas.
+    captured = _TESTS_ROOT / "qa"
     for root in (_SOURCE_ROOT, _TESTS_ROOT):
         for path in sorted(root.rglob("*.py")):
-            if path.resolve() == this_file:
+            if path.resolve() == this_file or path.is_relative_to(captured):
                 continue
             for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-                if _RETIRED_RESULTS_READER_PATTERN.search(line):
+                if _RETIRED_RECORD_STORE_PATTERN.search(line):
                     hits.append(
                         f"{path.relative_to(repo_root).as_posix()}:{lineno}: {line.strip()}"
                     )
-    assert not hits, "References to retired results reader remain:\n" + "\n".join(hits)
+    assert not hits, "References to the retired record store remain:\n" + "\n".join(hits)
 
 
 _STALE_DOCKERFILE_SYNTAX_PATTERN = re.compile(

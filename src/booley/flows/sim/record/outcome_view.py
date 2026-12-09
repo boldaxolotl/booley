@@ -219,14 +219,6 @@ class SimulationRecordOutcomeView:
         return origin["invocation_id"]
 
     @property
-    def manifest_path(self) -> Path:
-        return self.outcome.manifest_path
-
-    @property
-    def summary_path(self) -> Path:
-        return self.outcome.summary_path
-
-    @property
     def target_root(self) -> Path:
         """The Target's report directory, which holds the record directory."""
         if self.outcome.target_root is None:

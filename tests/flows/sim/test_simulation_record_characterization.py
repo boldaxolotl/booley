@@ -25,14 +25,14 @@ from booley.flows.sim.execution.contract import (
     SimulationInfrastructureFailure,
 )
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
-from booley.flows.sim.record.codec import decode_simulation_result, encode_simulation_result
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordPolicy,
 )
 from booley.flows.sim.record.flow_planning import plan_ordinary_hdl_simulation_record
-from booley.flows.sim.record.store import SimulationRecordStore
+from booley.flows.sim.record.model import SimulationResult
 from booley.flows.sim.trace_recipe import TraceMode
 from booley.flows.test_runs import build_test_run
 from booley.fusesoc.fusesoc_registry import ResolvedTarget
@@ -41,7 +41,7 @@ from booley.targets.domain import TargetHandle
 from tests.flows.report_headline import final_report_omits_headline
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.simulation_record_boundary import run_simulation_record_sim
-from tests.flows.sim.simulation_record_test_support import _admission, _facts, _plan
+from tests.flows.sim.simulation_record_test_support import _admission, _facts, _plan, recovery_of
 from tests.flows.sim.test_flow import SimulateFlow
 
 
@@ -263,6 +263,13 @@ class _NativeAdapterExecution(_AdapterAbortExecution):
         return SimulationExecution._completed_group(self, *args, **kwargs)
 
 
+def _committed_result(invocation: Path) -> SimulationResult:
+    """The first work item's result as the checkpoint committed it."""
+    result = recovery_of(SimulatorBundleStore(invocation / "targets/sim/record")).items[0].result
+    assert result is not None
+    return SimulationResult(result)
+
+
 def _run_simulation_record_result(tmp_path: Path, plan: Any, execution: Any) -> Any:
     """Run ``plan`` through the ordinary executor and return the scanned result."""
     executor = SimulationRecordExecutor(
@@ -276,11 +283,7 @@ def _run_simulation_record_result(tmp_path: Path, plan: Any, execution: Any) -> 
         )
     )
     assert outcome.complete
-    result = SimulationRecordStore(invocation / "targets/sim/record").scan().items[0].result
-    assert result is not None
-    # Publish encodes and scan decodes: the record round-trips by construction.
-    assert decode_simulation_result(encode_simulation_result(result)) == result
-    return result
+    return _committed_result(invocation)
 
 
 def _native_execution(**fields: Any) -> _NativeAdapterExecution:
@@ -534,9 +537,7 @@ def test_cleanup_failure_preserves_completed_tests_and_guard(tmp_path, monkeypat
 
     monkeypatch.setattr(Path, "unlink", denied_partial)
     test_infrastructure_guard_publishes_terminal_simulation_record(tmp_path, "disk_budget", True)
-    store = SimulationRecordStore(tmp_path / "reports/1/targets/sim/record")
-    result = store.scan().items[0].result
-    assert result is not None
+    result = _committed_result(tmp_path / "reports/1")
     assert any(
         item["code"] == "artifact_persistence" and "cleanup denied" in item["message"]
         for item in result.document["diagnostics"]
@@ -564,21 +565,6 @@ def test_standalone_simulation_record_final_report_is_run_local(tmp_path, monkey
     flow = run.flow
     with flow.publication_resources:
         final_report_omits_headline(flow, run.result.outcome)
-
-
-def test_simulation_record_scan_takes_a_published_infrastructure_verdict_as_published(
-    tmp_path,
-) -> None:
-    test_infrastructure_guard_publishes_terminal_simulation_record(tmp_path, "disk_budget", False)
-    store = SimulationRecordStore(tmp_path / "reports/1/targets/sim/record")
-    published = store.scan().items[0].result
-    assert published is not None
-    for reference in published.document["evidence"]:
-        if reference["kind"] == "simulation_adapter_result":
-            (attempt,) = (store.root / "work-items").glob("*/attempts/*")
-            (attempt / reference["path"]).unlink()
-
-    assert store.scan().items[0].result == published
 
 
 @pytest.mark.parametrize(
@@ -636,9 +622,7 @@ def test_backend_timeout_on_simulation_record_path_preserves_detail_and_adds_hin
     )
     assert f"{backend_detail} (rc=" in timeout_line
     assert hint in timeout_line
-    simulation_record = SimulationRecordStore(tmp_path / "reports/sim/1/targets/sim/record").scan()
-    published = simulation_record.items[0].result
-    assert published is not None
+    published = _committed_result(tmp_path / "reports/sim/1")
     assert published.document["state"] == "timeout"
     for observation in published.document["observations"]:
         assert observation["execution"] == "timeout"

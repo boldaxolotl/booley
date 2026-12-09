@@ -175,7 +175,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
     ) -> SimulationResult:
         """Compile one record/invocation variant and launch one isolated item."""
         key = (
-            request.store.root,
+            request.bundle_store.root,
             cast(str, request.work_item["build_variant_id"]),
             request.producer_invocation_id,
         )
@@ -288,7 +288,7 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         ready = self._shared_ready.get(key)
         if ready is not None:
             return ready
-        recovered = request.store.recover_shared_build(key[1], key[2])
+        recovered = request.bundle_store.recover_shared_build(key[1], key[2])
         if recovered is None:
             return None
         if recovered.result.document["state"] == "design_failure":
@@ -322,7 +322,9 @@ class SimulationRecordExecutor(SerialWorkExecutor):
         started: float,
     ) -> tuple[_SharedReady, PreparedOrdinaryGroup] | SimulationResult:
         build_id = str(uuid.uuid4())
-        ordinal, directory = request.store.allocate_build_attempt_directory(key[1], build_id)
+        ordinal, directory = request.bundle_store.allocate_build_attempt_directory(
+            key[1], build_id
+        )
         attempt = publish_build_attempt(request, directory, BuildScope.shared(build_id, ordinal))
         with execution.ordinary_group(
             handle, names, work_item_test_runs(request.work_item)

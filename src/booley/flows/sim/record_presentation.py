@@ -48,7 +48,7 @@ from .record import (
     SimulationRecordOutcomeView,
 )
 from .record.artifact_reference import report_artifact_reference
-from .record.codec import MANIFEST_MAX_BYTES
+from .record.checkpoint import CHECKPOINT_MAX_BYTES
 from .record.coordinator import (
     SimulationRecordPublicationError,
     SimulationRecordPublicationFailure,
@@ -437,15 +437,13 @@ def _simulation_record_report_detail(
         external_origin_target=view.target_root,
         owner=owner,
     )
-    local = report_invocation is not None and outcome.manifest_path.is_relative_to(
-        report_invocation
-    )
+    local = report_invocation is not None and view.target_root.is_relative_to(report_invocation)
     detail: dict[str, object] = {
         "simulation_record_id": owner,
         "manifest_sha256": facts.get("manifest_sha256"),
         "origin_invocation_id": origin.get("invocation_id"),
         "dependency": "local_record" if local else "external_origin_record",
-        "dependency_available": "manifest" in artifacts,
+        "dependency_available": "simulation" in artifacts,
         "artifacts": artifacts,
         "grade": outcome.aggregate_grade,
         "complete": outcome.complete,
@@ -507,8 +505,7 @@ def _simulation_record_artifact_paths(
     view: SimulationRecordOutcomeView,
 ) -> dict[str, tuple[Path, str, int]]:
     paths = {
-        "manifest": (view.manifest_path, "simulation_record_manifest", MANIFEST_MAX_BYTES),
-        "simulation": (view.simulation_report_path, "simulation_projection", MANIFEST_MAX_BYTES),
+        "simulation": (view.simulation_report_path, "simulation_projection", CHECKPOINT_MAX_BYTES)
     }
     if view.coverage_reference is not None:
         paths["coverage"] = (
