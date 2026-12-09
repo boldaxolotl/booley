@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from booley.fusesoc import selftest_overlay
+from booley.core import doctor_selftest
 from booley.harness import doctor
 from booley.harness import doctor_deep as deep
 from booley.runtime.session import issuance_invalidation
@@ -192,7 +192,7 @@ def _deep_run(booley_dir, monkeypatch, on_bad=None):
     launches = []
 
     def answer(argv, env):
-        kind = env.get(selftest_overlay.INTERNAL_KIND_ENV)
+        kind = env.get(doctor_selftest.INTERNAL_KIND_ENV)
         if kind is None:
             return None
         flow = "sim" if "booley.flows.sim" in argv else "lint"

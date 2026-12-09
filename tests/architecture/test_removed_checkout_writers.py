@@ -25,6 +25,8 @@ ALLOWED = {
     ("flows/sim/compiler_cache.py", "_cache_blocker"),
     ("flows/sim/record/run_directory.py", "_create_run_directory"),
     ("flows/sim/record/run_directory.py", "_create_marked_chain"),
+    ("flows/sim/selftest_overlay.py", "stage_bad_overlay"),
+    ("flows/sim/selftest_overlay.py", "_mirror_runtime_dir"),
     ("runtime/agents/_codex_backend.py", "_create_nested_codex_home"),
     ("specialists/specialist_workspace.py", "_copy_path"),
 }

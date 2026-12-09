@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from booley.fusesoc import selftest_overlay
+from booley.core import doctor_selftest
+from booley.flows.sim import selftest_overlay
 from tests.time_budget import hang_guard_s
 
 _SYMLINKS = pytest.mark.skipif(
@@ -441,7 +442,7 @@ def test_sim_doctor_overlay_reads_the_checkouts_selftest(
     build_root = tmp_path / "build"
     build_root.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(other))
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     # private: the sim build stages the overlay inside a larger build; no lighter public entry.
     build._stage_doctor_overlay(checkout, build_root)
 
@@ -472,6 +473,6 @@ def test_prepared_group_runtime_view_reads_the_checkouts_selftest(
         prepared=SimpleNamespace(work_root=work_root)
     )
     monkeypatch.setenv("BOOLEY_DIR", str(other))
-    monkeypatch.setenv(selftest_overlay.INTERNAL_KIND_ENV, selftest_overlay.BAD_KIND)
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     with group.runtime_view(run_cwd, "e" * 32) as view:
         assert (view / "bad.hex").read_text(encoding="utf-8") == "bad\n"
