@@ -10,9 +10,9 @@ import pytest
 
 from booley.flows.sim.record import projection
 from booley.flows.sim.record import run_directory_sweep as sweep_module
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import canonical_json_bytes
 from booley.flows.sim.record.run_directory import restore_run_directory_from_project_data
-from booley.flows.sim.record.store import SimulationRecordStore
 from tests.flows.sim import simulation_record_test_support as support
 
 _ATTEMPT_MARKER = ".booley-simulation-attempt.json"
@@ -59,8 +59,8 @@ def _seed_pre_checkpoint_interrupted(
     from booley.flows.sim.record import coordinator
 
     manifest = support._manifest_for(("reset",))
-    st = SimulationRecordStore(target_dir / "record")
-    st.publish_manifest(manifest)
+    st = SimulatorBundleStore(target_dir / "record")
+    st.ensure_root()  # a record that never published its checkpoint
     item = cast(dict[str, object], manifest.document["work_items"][0])
     wid = cast(str, item["work_item_id"])
     aid = "11111111-1111-4111-8111-111111111111"
@@ -78,7 +78,6 @@ def _seed_pre_checkpoint_interrupted(
         project_root,
     )
     attempt, _, _, _ = support._NoEdaExecutor().documents(exec_req)
-    st.publish_attempt(attempt_dir, attempt)
     run = restore_run_directory_from_project_data(
         cast(Mapping[str, object], attempt.document["run_directory"]),
         project_data=project_root / ".booley",
@@ -118,7 +117,7 @@ def test_sweep_skips_elab_only_complete_v4_and_pre_checkpoint_records(
             "elab_standalone",
             {"flow": "sim", "mode": "elab_only_standalone", "target": "e2", "passed": True},
         ),
-        ("complete_v4", {"$schema": projection.SIMULATION_PROJECTION_SCHEMA, "complete": True}),
+        ("complete_v4", {"$schema": "booley.simulation-projection/v4", "complete": True}),
     ):
         (targets / name).mkdir(parents=True)
         (targets / name / "simulation.json").write_bytes(json.dumps(payload).encode("utf-8"))

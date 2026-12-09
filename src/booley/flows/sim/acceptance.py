@@ -23,7 +23,7 @@ from booley.flows.sim.record import (
     encode_artifact_reference,
     read_existing_checkpoint_payload,
 )
-from booley.flows.sim.record.codec import MANIFEST_MAX_BYTES, SimulationRecordIntegrityError
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.model import ExecutionObservation
 from booley.flows.sim.record.test_run_files import simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import evidence_test_run_rows
@@ -80,13 +80,6 @@ def _simulation_record_projection(outcome: SimulationRecordOutcome) -> dict[str,
         "tests": _simulation_record_test_projections(outcome, test_runs, target_directory),
         "test_runs": test_runs,
         "simulation_record_id": simulation_record_id,
-        "simulation_record_manifest": _artifact_document(
-            outcome.manifest_path,
-            base=target_directory,
-            kind="simulation_record_manifest",
-            owner=simulation_record_id,
-            maximum=MANIFEST_MAX_BYTES,
-        ),
     }
     if view.coverage_reference is not None:
         projection.update(

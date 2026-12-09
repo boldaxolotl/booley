@@ -95,8 +95,6 @@ component):
   progress.json
   targets/<target>/
     record/
-      manifest.json                    planned manifest companion file
-      summary.json                     generated summary
       build-variants/.../              shared simulator builds (launched read-only by every attempt) and their results
       work-items/.../attempts/.../     one directory per test or batch, with its attempts
     simulation.json                    versioned checkpoint, resume authority, and final Target results
@@ -118,7 +116,6 @@ An attempt directory (`work-items/<id>/attempts/<ordinal>-<attempt id>/`) keeps
 each evidence file once:
 
 ```text
-attempt.json
 execution-evidence/    the run log, the trace and the adapter result, where the run wrote them
 evidence/              files Booley derives, and copies of files written outside the attempt
 private-build/         builds made per test only
@@ -142,6 +139,7 @@ canonical `manifest_sha256`, active-attempt ownership, and committed work-item
 results. Resume checks the checkpoint's embedded manifest digest
 (`manifest_sha256`), plus the Target's current sources and test suite, before
 it runs anything, and refuses when the suite or sources changed.
+`simulation.json` itself is `booley.simulation-projection/v5`.
 
 A typed reference stores a relative `path` and names its base in `path_base`:
 

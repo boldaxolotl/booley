@@ -20,12 +20,16 @@ from booley.flows.sim.adapter_transport import (
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import collect_pre_sim_firings
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.launched_work import launched_work
-from tests.flows.sim.simulation_record_test_support import _forge_firing_identity
+from tests.flows.sim.simulation_record_test_support import (
+    _forge_firing_identity,
+    committed_results,
+)
 from tests.flows.sim.test_simulation_record_characterization import _AdapterAbortExecution, _plan
 from tests.sandbox_venue_fake import place
 from tests.time_budget import hang_guard_s
@@ -1007,7 +1011,7 @@ def _assert_coverage_fault(fault, result, reports, returned, terminal_phases, mo
     elif fault == "cancel":
         assert "targets" not in detail and "records" not in detail
         assert all(row[0]["cycle_count"] is None for row in report["cycle_counts"].values())
-        coverage_record = (returned[0].manifest_path.parents[1] / "coverage.json").resolve()
+        coverage_record = (returned[0].target_root / "coverage.json").resolve()
         assert f"  Coverage Record: {coverage_record}" in result.outcome.report_text.splitlines()
         assert _coverage_uncovered_exit(monkeypatch, capsys, coverage_record) == 0
     elif fault == "projection":
@@ -1101,7 +1105,7 @@ def test_coverage_target_fault_keeps_completed_targets(tmp_path, monkeypatch, ca
     def run(simulation_record, request):
         if len(returned) == 1 and fault != "progress":
             # The second Target is starting: the first one is already readable.
-            first = returned[0].manifest_path.parents[1] / "coverage.json"
+            first = returned[0].target_root / "coverage.json"
             readable.append(_coverage_uncovered_exit(monkeypatch, capsys, first))
         if len(returned) == 1 and fault == "run":
             raise RuntimeError("second run failed before outcome")
@@ -1111,7 +1115,7 @@ def test_coverage_target_fault_keeps_completed_targets(tmp_path, monkeypatch, ca
         returned.append(outcome)
         if fault == "retention" and len(returned) == 2:
             # The real Coverage Record authentication rejects an empty record.
-            (outcome.manifest_path.parents[1] / "coverage.json").write_text("{}")
+            (outcome.target_root / "coverage.json").write_text("{}")
         return outcome
 
     def checkpoint(progress, *, complete=False, phase=None):
@@ -1218,11 +1222,11 @@ def test_public_ordinary_prepared_endpoint_reports_each_shared_build_launch(
     assert (tmp_path / "reports/sim/1/report.json").read_bytes() == (
         tmp_path / "reports/sim.json"
     ).read_bytes()
-    manifest = tmp_path / "reports/sim/1/targets/sim_a/record/manifest.json"
+    target_root = tmp_path / "reports/sim/1/targets/sim_a"
 
-    firings = collect_pre_sim_firings(manifest.parents[1] / "simulation.json")
+    firings = collect_pre_sim_firings(target_root / "simulation.json")
     assert len(firings) == 2
-    simulation_record_root = manifest.parent
+    simulation_record_root = target_root / "record"
     # One shared build for immutable access; legacy access builds privately per test.
     shared_builds = simulation_record_root.glob("build-variants/*/attempts/*/build-result.json")
     assert len(list(shared_builds)) == (1 if access == "immutable" else 0)
@@ -1639,10 +1643,7 @@ def test_prepared_simulation_record_active_write_failure_preserves_durable_succe
     assert control.exit_code == 0, control.outcome.report_text
     control_simulation_record = control_reports / "sim/1/targets/sim_a/record"
     control_records = sorted(
-        (
-            json.loads(path.read_text())
-            for path in control_simulation_record.glob("work-items/*/result.json")
-        ),
+        committed_results(SimulatorBundleStore(control_simulation_record)).values(),
         key=lambda record: record["observations"][0]["test"],
     )
     publish = live_progress.write_progress_json
@@ -1662,9 +1663,7 @@ def test_prepared_simulation_record_active_write_failure_preserves_durable_succe
     assert "observation_error" in result.outcome.detail
     assert "campaign_error" not in result.outcome.detail
     simulation_record = reports / "sim/1/targets/sim_a/record"
-    results = [
-        json.loads(path.read_text()) for path in simulation_record.glob("work-items/*/result.json")
-    ]
+    results = list(committed_results(SimulatorBundleStore(simulation_record)).values())
     assert len(results) == 2
     assert all(record["grade"] == "pass" for record in results)
     results.sort(key=lambda record: record["observations"][0]["test"])
@@ -1716,7 +1715,7 @@ def test_hook_success_survives_build_failure(tmp_path, monkeypatch):
     assert firing.document["stdout_tail"] == "hook-out\n"
     assert firing.document["stderr_tail"] == "hook-err\n"
     assert "rc=0" in result.detail["pre_sim_lines"][0]
-    terminal = json.loads((firing.path.parents[3] / "result.json").read_text())
+    (terminal,) = committed_results(SimulatorBundleStore(firing.target_root / "record")).values()
     assert terminal["state"] == "blocked_by_build"
     build = json.loads((firing.path.parent.parent / "private-build/build-result.json").read_text())
     assert build["state"] == "design_failure"

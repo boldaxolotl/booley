@@ -1,4 +1,4 @@
-"""Existing-store persistence, bundle verification, and document builders for Simulation Records."""
+"""Bundle-store persistence, bundle verification, and document builders for Simulation Records."""
 
 from __future__ import annotations
 
@@ -153,10 +153,9 @@ class PreparedAttempts:
         """Publish the Simulation Attempt of *request* between its boundaries."""
         attempt, run_directory = simulation_attempt(request)
         faults.fault_point("before:simulation_attempt")
-        request.store.publish_attempt(request.attempt_directory, attempt)
-        faults.fault_point("after:simulation_attempt")
         if request.attempt_published is not None:
             request.attempt_published(attempt)
+        faults.fault_point("after:simulation_attempt")
         with self._gate:
             self._run_directories[request.attempt_directory] = run_directory
 
@@ -211,7 +210,7 @@ def publish_build_attempt(
     """Publish the build attempt of *scope* between its publication boundaries."""
     attempt = bundle_build_attempt(request, scope)
     faults.fault_point("before:build_attempt")
-    request.store.publish_build_attempt(directory, attempt)
+    request.bundle_store.publish_build_attempt(directory, attempt)
     faults.fault_point("after:build_attempt")
     return attempt
 
@@ -397,7 +396,7 @@ def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt
         project_root=request.project_root,
         simulation_record_id=cast(str, request.manifest.document["simulation_record_id"]),
         target_key=target_run_key(target["selector"]),
-        work_item_key=request.store.work_item_directory(
+        work_item_key=request.bundle_store.work_item_directory(
             cast(str, request.work_item["work_item_id"])
         ).name,
         attempt_key=f"{request.attempt_ordinal:04d}-{request.attempt_id}",
@@ -602,13 +601,13 @@ def publish_ready_build_result(
     """
     bundle = _simulator_bundle(request, build_attempt, artifacts)
     bundle_raw = encode_simulator_bundle(bundle)
-    request.store.publish_bundle_manifest(build_directory, bundle)
+    request.bundle_store.publish_bundle_manifest(build_directory, bundle)
     document = _ready_result_document(
         request, build_directory, build_attempt, bundle, bundle_raw, execution_ref, elapsed
     )
     # freeze_json checks the values when the document is constructed.
     result = BundleBuildResult(cast(Mapping[str, FrozenJson], document))
-    request.store.publish_build_result(build_directory, result)
+    request.bundle_store.publish_build_result(build_directory, result)
     return result, bundle
 
 
@@ -755,7 +754,7 @@ def publish_failed_build_result(
     result = _failed_build_result(
         request, build_directory, build_attempt, outcome, elapsed, infrastructure=infrastructure
     )
-    request.store.publish_build_result(build_directory, result)
+    request.bundle_store.publish_build_result(build_directory, result)
     faults.fault_point("after:build_result")
     return result
 
@@ -1027,7 +1026,10 @@ def simulation_result(
         "observations": observations,
         "grade": grade or _result_grade(observations),
         "diagnostics": _result_diagnostics(diagnostics, trace_warnings),
-        "evidence": [*evidence, *request.store.pre_sim_references(request.attempt_directory)],
+        "evidence": [
+            *evidence,
+            *request.bundle_store.pre_sim_references(request.attempt_directory),
+        ],
     }
     return SimulationResult(document)
 
@@ -1524,11 +1526,11 @@ def _build_result_ref(
         if isinstance(bundle, Mapping)
         else (
             "shared_variant"
-            if build_directory.is_relative_to(request.store.root / "build-variants")
+            if build_directory.is_relative_to(request.bundle_store.root / "build-variants")
             else "private_work_item"
         )
     )
-    root = request.store.root if sharing == "shared_variant" else request.attempt_directory
+    root = request.bundle_store.root if sharing == "shared_variant" else request.attempt_directory
     return record_reference(
         build_directory / "build-result.json",
         root,

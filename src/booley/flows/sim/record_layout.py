@@ -10,7 +10,8 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-# ``<invocation>/targets/<Target>/record/manifest.json`` is the Simulation Record.
+# ``<invocation>/targets/<Target>/record/`` holds the Simulation Record's attempts and bundles;
+# ``<invocation>/targets/<Target>/simulation.json`` is its authority.
 RECORD_DIRECTORY = "record"
 # ``.../attempts/<attempt>/coverage-record/`` is one attempt's Coverage Record.
 COVERAGE_RECORD_DIRECTORY = "coverage-record"

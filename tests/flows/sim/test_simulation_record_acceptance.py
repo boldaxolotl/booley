@@ -184,7 +184,7 @@ def test_public_simulation_record_outcome_replays_exact_projection(
     outcome, _invocation = _one_item_outcome(tmp_path)
 
     publish_simulation_record_projections((outcome,))
-    projection = outcome.manifest_path.parents[1] / "simulation.json"
+    projection = outcome.target_root / "simulation.json"
     projection_document = json.loads(projection.read_bytes())
     assert projection_document["tests"][0]["error_tail"] == "synthetic no-EDA build failure"
     first_projection = projection.read_bytes()

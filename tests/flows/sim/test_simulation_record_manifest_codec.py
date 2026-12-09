@@ -12,13 +12,20 @@ import pytest
 
 from booley.flows.sim.execution.contract import SimulationTestOutcome
 from booley.flows.sim.flow import PreparedSimulationEndpoint, SimulateFlow
-from booley.flows.sim.record import planning, store_records
+from booley.flows.sim.record import (
+    CheckpointWorkItemRecovery,
+    SimulationCheckpointWriter,
+    planning,
+    recover_simulation_checkpoint,
+    store_records,
+)
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
     MANIFEST_SCHEMA,
     SimulationRecordIntegrityError,
     canonical_json_bytes,
     decode_simulation_record_manifest,
-    encode_simulation_record_manifest,
+    encode_simulation_record_document,
 )
 from booley.flows.sim.record.model import SimulationRecordPlan, create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
@@ -27,7 +34,6 @@ from booley.flows.sim.record.resume import (
     ValidatedResumeManifest,
     validate_resume_manifest,
 )
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.request import SimRequest
 from booley.flows.test_runs import build_test_run, test_run_document
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
@@ -262,11 +268,10 @@ def _stub_resume_target(monkeypatch: pytest.MonkeyPatch, manifest) -> None:
     )
 
 
-def _publish_checkpoint(store: SimulationRecordStore, manifest, checkout_root: Path) -> Path:
-    from booley.flows.sim.record import SimulationCheckpointWriter
-
+def _publish_checkpoint(store: SimulatorBundleStore, manifest, checkout_root: Path) -> Path:
+    store.ensure_root()
     SimulationCheckpointWriter.open(
-        store.root.parent, manifest, manifest_path=store.manifest_path, checkout_root=checkout_root
+        store.root.parent, manifest, checkout_root=checkout_root
     ).publish_initial()
     return store.root.parent / "simulation.json"
 
@@ -276,8 +281,7 @@ def test_resume_rejects_linked_manifest_paths_without_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, defect: str
 ) -> None:
     manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    real = SimulationRecordStore(tmp_path / "real/000001/targets/sim/record")
-    real.publish_manifest(manifest)
+    real = SimulatorBundleStore(tmp_path / "real/000001/targets/sim/record")
     real_sim = _publish_checkpoint(real, manifest, tmp_path / "source")
     view = tmp_path / "view/000001/targets/sim"
     if defect == "ancestor_symlink":
@@ -301,8 +305,7 @@ def test_resume_validation_discards_a_staged_link_of_the_manifest(
 ) -> None:
     """A kill between link and unlink leaves simulation.json whole with a second link."""
     manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    published = SimulationRecordStore(tmp_path / "reports/000001/targets/sim/record")
-    published.publish_manifest(manifest)
+    published = SimulatorBundleStore(tmp_path / "reports/000001/targets/sim/record")
     sim_json = _publish_checkpoint(published, manifest, tmp_path)
     staged = sim_json.with_name(".simulation.json.x.booley-staged")
     os.link(sim_json, staged)
@@ -319,8 +322,7 @@ def test_validated_resume_manifest_names_its_record_origin_and_report_root(
 ) -> None:
     manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
     record = tmp_path / "reports/sim/7/targets/sim/record"
-    published = SimulationRecordStore(record)
-    published.publish_manifest(manifest)
+    published = SimulatorBundleStore(record)
     sim_json = _publish_checkpoint(published, manifest, tmp_path)
     _stub_resume_target(monkeypatch, manifest)
 
@@ -336,7 +338,7 @@ def test_simulation_record_store_rejects_linked_root_before_lock_write(tmp_path:
     outside.mkdir()
     linked = tmp_path / "linked"
     linked.symlink_to(outside, target_is_directory=True)
-    store = SimulationRecordStore(linked / "record")
+    store = SimulatorBundleStore(linked / "record")
 
     with (
         pytest.raises(SimulationRecordIntegrityError, match="contains a link"),
@@ -382,7 +384,7 @@ def _source_equal_revision_drift(tmp_path: Path) -> tuple[Path, str]:
     return root, original
 
 
-def _publish_stale_candidate_manifest(tmp_path: Path, revision: str) -> SimulationRecordStore:
+def _publish_stale_candidate_manifest(tmp_path: Path, revision: str) -> SimulatorBundleStore:
     document = _manifest()
     target = dict(document["target"])  # type: ignore[arg-type]
     target["revision"] = revision
@@ -394,8 +396,7 @@ def _publish_stale_candidate_manifest(tmp_path: Path, revision: str) -> Simulati
     document["work_items"] = items
     document.pop("fingerprints")
     manifest = finalize_manifest(document)
-    store = SimulationRecordStore(tmp_path / "000001" / "targets" / "sim" / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "000001" / "targets" / "sim" / "record")
     _publish_checkpoint(store, manifest, tmp_path)
     return store
 
@@ -438,13 +439,18 @@ def test_resume_of_a_non_coverage_record_with_an_interrupted_item_is_not_refused
     item["kind"] = kind
     _seal_item(item)
     manifest = finalize_manifest(document)
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    sim_json = _publish_checkpoint(store, manifest, tmp_path)
     work_item_id = manifest.document["work_items"][0]["work_item_id"]  # type: ignore[index]
-    store.allocate_attempt_directory(work_item_id, "550e8400-e29b-41d4-a716-446655440001")
-    assert store.scan().interrupted == (work_item_id,)
+    SimulationCheckpointWriter.open(
+        store.root.parent,
+        manifest,
+        checkout_root=tmp_path,
+        recovery_items=(CheckpointWorkItemRecovery(work_item_id, "interrupted", 1),),
+    ).publish_initial()
+    assert recover_simulation_checkpoint(sim_json).interrupted == (work_item_id,)
     validated = ValidatedResumeManifest(
-        ValidatedManifestNode(store.manifest_path, manifest, "0" * 64), (object(),)
+        ValidatedManifestNode(sim_json, manifest, "0" * 64), (object(),)
     )
 
     def forbidden(*_args: object) -> None:
@@ -455,7 +461,7 @@ def test_resume_of_a_non_coverage_record_with_an_interrupted_item_is_not_refused
     )
     monkeypatch.setattr("booley.flows.sim.flow_resume.SimulationRecord.inspect_resume", forbidden)
     flow = SimulateFlow()
-    flow._args = SimRequest(target="", work_dir=tmp_path, resume_from=store.manifest_path)
+    flow._args = SimRequest(target="", work_dir=tmp_path, resume_from=sim_json)
 
     prepared = flow.prepare_simulation_endpoint()
 
@@ -624,8 +630,8 @@ def test_manifest_with_recorded_flow_option_defines_still_decodes_and_compares()
     legacy_doc["workload"]["source_recipe"]["defines"] = ["LEGACY=1"]
 
     stored = _finalize_diagnostic_document(legacy_doc)
-    encoded = encode_simulation_record_manifest(stored)
-    assert encode_simulation_record_manifest(decode_simulation_record_manifest(encoded)) == (
+    encoded = encode_simulation_record_document(stored)
+    assert encode_simulation_record_document(decode_simulation_record_manifest(encoded)) == (
         encoded
     )
     planning.verify_workload(stored, stored)
@@ -665,8 +671,7 @@ def test_prepared_manifest_pair_corpus(case):
 def test_image_alias_resume_returns_canonical_manifest(project_alias, monkeypatch):
     alias, root = project_alias
     manifest = decode_simulation_record_manifest(canonical_json_bytes(_manifest()))
-    store = SimulationRecordStore(root / "sim/1/targets/sim/record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(root / "sim/1/targets/sim/record")
     sim_json = _publish_checkpoint(store, manifest, root)
     _stub_resume_target(monkeypatch, manifest)
     validated = validate_resume_manifest(alias / sim_json.relative_to(root), project_root=root)
@@ -680,4 +685,6 @@ def test_finalize_manifest_writes_the_planned_fingerprints() -> None:
     """Planning computes the same seven fingerprints an independent helper does."""
     document = _manifest()
     document.pop("fingerprints")
-    assert finalize_manifest(document).canonical_bytes() == canonical_json_bytes(_manifest())
+    assert encode_simulation_record_document(finalize_manifest(document)) == canonical_json_bytes(
+        _manifest()
+    )
