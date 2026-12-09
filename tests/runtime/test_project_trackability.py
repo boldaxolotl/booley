@@ -307,9 +307,9 @@ def _doctor_findings(root, selected):
     A full Doctor run also needs Docker, the Sandbox and agent backends, and this
     check's mapping of inspection results to check ids is not reachable alone.
     """
-    from booley.harness import doctor
+    from booley.harness import doctor, doctor_shared
 
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._check_project_trackability(root, selected, reporter.warn_)
     return reporter.findings or []
 

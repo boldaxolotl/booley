@@ -318,7 +318,14 @@ def _inspect_git_versions(
     _report_git_version("host Git", current, report)
     sandbox = (
         _git_version_at(
-            request.docker_exe, "run", "--rm", request.sandbox_image, "git", "--version"
+            request.docker_exe,
+            "run",
+            "--rm",
+            # Inspection never pulls: a missing image leaves its Git unverified.
+            "--pull=never",
+            request.sandbox_image,
+            "git",
+            "--version",
         )
         if request.docker_exe
         else None

@@ -26,7 +26,7 @@ from booley.eda.provisioning.licensing.flexnet_docker import (
     RelayDockerError,
     resources_for_session,
 )
-from booley.harness import doctor
+from booley.harness import doctor_shared
 from booley.runtime import auth_token, sandbox_spec
 from booley.runtime import host_docker as idk
 from booley.runtime.images import image_identity, image_inspection, project_image
@@ -100,7 +100,7 @@ def live_sandbox(tmp_path, monkeypatch, docker):
     )
     # The issuance validator needs a Booley-issued record; the stub hands it back.
     issued = runtime_spec.IssuedSandboxSpec(spec, issuance)
-    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root: issued)
+    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root, **_kw: issued)
     labels["booley.role"] = "interactive"  # the inventory lists Sandboxes by this label
     state.update({"Id": "id-runtime-1", "Name": "/runtime-1", "State": {"Running": True}})
     return SimpleNamespace(
@@ -161,7 +161,7 @@ def test_host_doctor_compares_only_exported_gateway_variables(
         forwarded_env_keys=keys,
     )
     issued = runtime_spec.IssuedSandboxSpec(spec, live_sandbox.issuance)
-    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root: issued)
+    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root, **_kw: issued)
     for key in gateway.GATEWAY_ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
     if exported_url:
@@ -251,9 +251,9 @@ def test_retained_resources_treat_an_unlistable_volume_inventory_as_empty(
 def test_verbose_doctor_lists_orphan_volumes(tmp_path, retained_docker, capsys) -> None:
     retained_docker(["booley-codex-state-someoldproject"])
     report = inspection.inspect_retained_resources(tmp_path, "docker")
-    # _Reporter: verbose detail rendering is reachable publicly only through a whole
+    # Reporter: verbose detail rendering is reachable publicly only through a whole
     # Doctor run over a Project.
-    doctor._Reporter.create(verbose=True).diagnostics(report)
+    doctor_shared.Reporter.create(verbose=True).diagnostics(report)
     assert "booley-codex-state-someoldproject" in capsys.readouterr().out
 
 
@@ -592,7 +592,7 @@ def test_relay_repair_names_owner_workflow(live_sandbox, monkeypatch, case):
         server_ipv4="10.0.0.1", server_hostid="h", lmgrd_port=1, vendor_port=2
     )
     issued = runtime_spec.IssuedSandboxSpec(SandboxSpec(image=issuance.image), issuance)
-    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root: issued)
+    monkeypatch.setattr(runtime_spec, "validate_issued", lambda _root, **_kw: issued)
     # A licensed Sandbox needs a host EDA License Profile and a live relay that Docker validates.
     monkeypatch.setattr(runtime_spec, "requested_license", lambda _root: profile)
 

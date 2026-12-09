@@ -48,7 +48,8 @@ class VersionAttribution:
         if root is None or not (root / ".git").exists():
             return "", ""
         revision = _git_output(root, "rev-parse", "--short", "HEAD")
-        if revision and _git_output(root, "status", "--porcelain"):
+        # Without optional locks, `status` does not rewrite the checkout's index.
+        if revision and _git_output(root, "--no-optional-locks", "status", "--porcelain"):
             revision += "+dirty"
         updated_at = _git_output(root, "log", "-1", "--format=%cI", "HEAD")
         return revision, updated_at

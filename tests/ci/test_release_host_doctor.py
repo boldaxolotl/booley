@@ -61,7 +61,7 @@ def _fake_booley(
     home = str((root / "home").resolve())
     fake.answer("bootstrap", script=f"HOME = {home!r}\n{_BOOTSTRAP}")
     fake.answer("init", stdout=f"{init_output}\n", script=_INIT)
-    fake.answer("doctor", stdout=doctor_output)
+    fake.answer("host", "doctor", stdout=doctor_output)
     return fake
 
 
@@ -83,13 +83,13 @@ def _validate(root: Path, booley: PathToolFake, **overrides: Path) -> dict[str, 
 def test_no_failure_check_reads_real_doctor_counts(
     scenario: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from booley.harness import doctor
+    from booley.harness import doctor_shared
     from booley.presentation import colors
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", scenario == "colored")
-    # Doctor prints its counts table only from ``_Reporter.finish``; the public ``run_doctor``
+    # Doctor prints its counts table only from ``Reporter.finish``; the public ``run_doctor``
     # needs a whole host Project for a clean run.
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     reporter.pass_("fine")
     if scenario == "failing":
         reporter.fail_("broken")
@@ -128,7 +128,7 @@ def test_host_doctor_uses_isolated_paths_and_records_evidence(
             "api-key",
             "--skip-credentials",
         ],
-        ["doctor"],
+        ["host", "doctor"],
     ]
     assert git(project, "rev-parse", "--is-inside-work-tree") == "true"
     assert evidence["schema"] == 1

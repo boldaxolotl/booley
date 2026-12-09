@@ -110,24 +110,22 @@ def issued_environment(request, tmp_path, monkeypatch):
     return inspection_request, observations, calls
 
 
-def test_inspection_preserves_stamp_and_conditional_authority_effects(issued_environment):
+def test_inspection_preserves_stamp_and_creates_no_authority_store(issued_environment):
     request, _, calls = issued_environment
     stamp = session_issuance.stamp_path(request.project_root)
     before = stamp.read_bytes()
     # No registered grants: removing this test-only empty store lets inspection
-    # demonstrate its conditional directory/lock effects from a clean state.
+    # show it is read-only: it neither creates nor locks the authority store.
     if authority.state_dir().exists():
         shutil.rmtree(authority.state_dir())
     report = inspection.inspect_runtime(request).issuance
     assert all(f.severity is Severity.PASS for f in report.findings)
     assert stamp.read_bytes() == before
-    assert authority.state_dir().exists() is request.fpga_enabled
+    assert not authority.state_dir().exists()
     assert not authority.state_path().exists()
-    if request.fpga_enabled:
-        assert list(authority.state_dir().glob("*.lock"))
-        # The authority owner can immediately reacquire its lock after inspection.
-        with authority.resolve_for_issuance(request.project_root, False):
-            pass
+    # The authority owner can still acquire its lock after inspection.
+    with authority.resolve_for_issuance(request.project_root, False):
+        pass
     identity_call = next(
         (argv, kw)
         for argv, kw in calls

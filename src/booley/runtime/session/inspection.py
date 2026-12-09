@@ -1,7 +1,7 @@
 """Complete Sandbox observations, independent of Doctor presentation.
 
 Inspection validates current issuance; it never issues or repairs a Runtime.
-Host validation may create/lock the private authority store when EDA is active.
+Host validation reads the private authority store without creating or locking it.
 In-runtime validation probes mounted Vivado (90s), without host authority access.
 A CLI timeout does not itself prove remote container cleanup. Live execution
 must independently validate authority; a diagnostic report grants no authority.
@@ -433,7 +433,7 @@ def _check_issued_session_runtime(request: RuntimeInspectionRequest, report: Fin
         _inspect_current_runtime(request, report)
         return
     try:
-        issued = runtime_spec.validate_issued(request.project_root)
+        issued = runtime_spec.validate_issued(request.project_root, read_only=True)
     except (OSError, ValueError, runtime_spec.RuntimeSpecError) as exc:
         if isinstance(exc, runtime_spec.ProjectConfigError):
             remedy = f"fix {exc.location}, then rerun `booley doctor`"
