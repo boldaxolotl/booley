@@ -58,11 +58,10 @@ testbench edits:
 | [taxi](https://github.com/fpganinja/taxi) | 10G Ethernet MAC | cocotb under pytest | — |
 
 **Use the public projects as references.** Each one publishes the `.booley/`
-and `.core` files that setup produced; copy them onto the upstream checkout and
-commit them, as its README shows. When you set up your own design, compare your
-[`booley.toml`](CONFIG.md), [`.core` files](TARGETS.md), and
-[`tests.toml`](TESTS.md) with theirs. PicoRV32 is the small one; Caliptra shows a large SoC with firmware
-tests.
+and `.core` files that setup produced. When you set up your own design,
+compare your [`booley.toml`](CONFIG.md), [`.core` files](TARGETS.md), and
+[`tests.toml`](TESTS.md) with theirs. PicoRV32 is the small one; Caliptra shows
+a large SoC with firmware tests.
 
 The upstream build systems have nothing in common, which is the useful part:
 the real requirement is just RTL that some EDA tool can already build. If your
@@ -434,8 +433,7 @@ prune-stamps <root>...`, to remove them. The images and state volumes stay
 These files configure a Booley Project. Setup writes `booley.toml`, the
 `.core` files, `tests.toml` and `AGENTS.md`. All but the `.core` files and the
 host `config.toml` live in the Booley Directory, `.booley/` at the top of your
-repository. Commit `.booley/` with your RTL; its own `.gitignore` keeps runs,
-logs, and caches out.
+repository.
 
 | File | What it holds | Reference |
 |---|---|---|

@@ -48,8 +48,7 @@ over that severity bug with a project waiver.
 4. During iteration, exercise an affected Flow and Target directly when a live
    check is needed; reserve the full deep matrix for the final gate.
 5. **Commit `.booley/`** — see below.
-   This can create or change `doctor-waivers.toml`, so it precedes the final
-   evidence runs.
+   It precedes the final evidence runs, so Doctor sees the committed state.
 6. Run plain Doctor once on the **host** (`booley doctor` from the Project Root there). Each side checks what only it can see — host-side
    Docker/network/image checks never run in the container. Expect a few
    Sandbox-specific SKIPs on each side; a *FAIL* that exists on one side only
@@ -200,13 +199,14 @@ the user report.
 ## Commit `.booley/`
 
 Setup is not finished until `.booley/` is committed in the Project repository:
-the config, hooks and authored cores under it are real work, and nothing else
+the config and hooks under it are real work, and nothing else
 versions them. Do this once, at the end, when the config has stopped moving.
 
 - `SETUP-PLAN.md` lives under `.booley/` and is committed with it as the setup
   audit trail. Say so in the report, so nobody is surprised to find it in the
   tracked tree. Nothing else Booley-generated joins the tracked tree.
-- **A leftover `.booley/.git` is the user's to resolve.** Inspect it with
+- **A leftover `.booley/.git` is the user's to resolve; never delete
+  it.** Inspect it with
   `git -C .booley rev-list --all --count`, `git -C .booley remote -v`, and
   `git -C .booley status --short`. Existing commits, remotes, or staged history
   need the user to archive or clone it and remove it by hand: stop and hand

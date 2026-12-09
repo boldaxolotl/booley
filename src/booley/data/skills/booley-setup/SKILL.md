@@ -58,8 +58,9 @@ refers to its parts:
 - **`status:`** — `draft` → `approved` | `auto-approved` → `executing` →
   `complete`. Drives phase detection.
 - **§1 Feasibility** — the per-flow verdict table plus determinant evidence.
-- **§2 Decision sheet** — numbered decision rows (row 7 is the sandbox image,
-  …), each with a plain-English label, explanation, internal key, value,
+- **§2 Decision sheet** — numbered decision rows
+  (row 7 is the sandbox image), each with a plain-English label,
+  explanation, internal key, value,
   **resolution mode**, confidence, and evidence (resolution and
   confidence are separate columns — see `steps/0-plan.md`, "How a row
   resolves") — followed by the **execution-time checks** list: planned
