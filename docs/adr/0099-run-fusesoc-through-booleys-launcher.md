@@ -20,8 +20,9 @@ would change what the engineer wrote.
   directly.
 - **The launcher applies the patch** to that one run. It replaces FuseSoC's
   `Edalizer` for the process with a subclass that applies the patch after
-  FuseSoC's own filters of the build description (EDAM) and before the backend configures; added files
-  are named by absolute path and the Project's cores stay unchanged.
+  FuseSoC's own filters of the build description (EDAM) and before the backend
+  configures; added files are named by absolute path and the Project's cores
+  stay unchanged.
 - **The patch is a leading command-line option**, not an environment variable:
   a recorded command explains itself, and nothing leaks into generators or
   hooks. The rest of the command line is FuseSoC's own.
@@ -50,5 +51,5 @@ description.
 - **An EDAM filter** (`--filter`): it needs a module planted in FuseSoC's
   package and a FuseSoC argument, and runs before the patch point, so a
   later filter could undo the patch.
-- **Overlay cores** written into the Project under a renamed core name (VLNV): the
-  Project tree would change.
+- **Overlay cores** written into the Project under a renamed core name
+  (VLNV): the Project tree would change.
