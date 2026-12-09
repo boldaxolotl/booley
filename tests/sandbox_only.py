@@ -60,6 +60,7 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/flows/sim/test_simulation_record_lane_pool.py",
     "tests/flows/sim/test_simulation_record_lane_progress.py",
     "tests/flows/sim/test_simulation_record_large_build_output.py",
+    "tests/flows/sim/test_simulation_record_planning_resume.py",
     "tests/flows/sim/test_simulation_record_protocol_rejections.py",
     "tests/flows/sim/test_simulation_record_run_cwd_preflight.py",
     "tests/flows/sim/test_simulation_record_run_directory_branches.py",
