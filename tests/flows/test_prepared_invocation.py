@@ -9,9 +9,9 @@ from typing import Any
 
 import pytest
 
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.endpoint_state import EndpointState
 from booley.flows.lint.flow import LintFlow
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.runtime.endpoint_execution import EndpointOutcome
 from tests.flows.report_headline import assert_paired_headline
@@ -126,7 +126,8 @@ def test_prepared_invocation_kind_drives_lifecycle(
     kind: str, session_runtime: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runtime = session_runtime
-    from booley.flows.prepared_invocation import OrdinaryRunInvocation, TargetSelectionInvocation
+    from booley.flows.base import TargetSelectionInvocation
+    from booley.flows.prepared_invocation import OrdinaryRunInvocation
     from booley.flows.sim.record_invocation import SimulationRecordInvocation
 
     expected_type = {

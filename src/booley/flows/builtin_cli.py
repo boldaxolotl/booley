@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from booley.config.feature_flags import readable_features
 from booley.flows.cli_help import SurfaceHelp
@@ -21,11 +21,35 @@ from booley.flows.request import FlowRequest, RequestFieldError
 from booley.runtime.endpoint_execution import ExecutionResult
 
 if TYPE_CHECKING:
-    from booley.flows.base import BuiltinFlow
+    from booley.flows.cli_arguments import BuiltinArguments
+    from booley.flows.terminal_progress import TerminalProgress
+
+
+class BuiltinCliFlow(Protocol):
+    """Built-in Flow surface consumed by the typed CLI adapter."""
+
+    request_type: ClassVar[type[FlowRequest]]
+    argument_adapter: ClassVar[type[BuiltinArguments]]
+    name: str
+    description: str
+    target_required: bool
+    accepts_target: bool
+    target_help: str
+    target_metavar: str
+    terminal_progress: TerminalProgress | None
+    _cli_invocation: CliInvocation | None
+    _raw_argv: list[str] | None
+    _console_publication_requested: bool
+
+    @property
+    def endpoint_kind(self) -> str: ...
+
+    def _start_invocation(self, request: FlowRequest | None = None) -> None: ...
+    def execute_prepared(self) -> ExecutionResult: ...
 
 
 def build_parser(
-    flow: BuiltinFlow,
+    flow: BuiltinCliFlow,
     *,
     human: bool = False,
     project: Path | None = None,
@@ -66,7 +90,7 @@ def build_parser(
 
 
 def build_cli_parser(
-    flow: BuiltinFlow, invocation: CliInvocation | None = None
+    flow: BuiltinCliFlow, invocation: CliInvocation | None = None
 ) -> argparse.ArgumentParser:
     """Layer human presentation onto a fresh parser, outside the MCP schema."""
     from booley.flows.cli_help import add_quiet
@@ -86,7 +110,7 @@ def _cli_flag(field: str) -> str:
 
 
 def prepare_request(
-    flow: BuiltinFlow, argv: list[str] | None, invocation: CliInvocation
+    flow: BuiltinCliFlow, argv: list[str] | None, invocation: CliInvocation
 ) -> tuple[FlowRequest, bool]:
     """Parse *argv* into the typed request and the ``--quiet`` choice; changes no environment.
 
@@ -110,7 +134,7 @@ def prepare_request(
     return request, quiet
 
 
-def _parse_cli(flow: BuiltinFlow, argv: list[str] | None, invocation: CliInvocation):
+def _parse_cli(flow: BuiltinCliFlow, argv: list[str] | None, invocation: CliInvocation):
     request, quiet = prepare_request(flow, argv, invocation)
     try:
         apply_environment(request, flow.endpoint_kind)
@@ -119,11 +143,11 @@ def _parse_cli(flow: BuiltinFlow, argv: list[str] | None, invocation: CliInvocat
     return request, quiet
 
 
-def parse_request(flow: BuiltinFlow, argv: list[str] | None = None) -> FlowRequest:
+def parse_request(flow: BuiltinCliFlow, argv: list[str] | None = None) -> FlowRequest:
     return _parse_cli(flow, argv, CliInvocation.of(flow))[0]
 
 
-def execute_cli(flow: BuiltinFlow, argv: list[str] | None = None) -> ExecutionResult:
+def execute_cli(flow: BuiltinCliFlow, argv: list[str] | None = None) -> ExecutionResult:
     invocation = CliInvocation.of(flow)
     request, quiet = _parse_cli(flow, argv, invocation)
     flow._start_invocation(request)

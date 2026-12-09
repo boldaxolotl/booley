@@ -29,9 +29,8 @@ from booley.flows.base import ResultCardLink
 from booley.flows.cli_help import CliHelp
 from booley.flows.display import format_flow_display_label
 from booley.flows.endpoint_admission import AdmissionContext
-from booley.flows.endpoint_session import PreparedExecution
 from booley.flows.job_estimates import JobRequest, sim_job_request, sim_resource_flags
-from booley.flows.prepared_invocation import PreparedInvocation
+from booley.flows.prepared_invocation import PreparedExecution, PreparedInvocation
 from booley.flows.progress_lifecycle import (
     ProgressLifecycle,
     ProgressPublicationError,
