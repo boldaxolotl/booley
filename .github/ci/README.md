@@ -381,7 +381,7 @@ has drifted from the runtime base: republish it by editing the stage.
 The `Security scans` workflow (`security-scans.yml`) runs weekly and on
 `workflow_dispatch`. It holds the checks whose result changes with no repository
 change, each scan in its own jobs. A job that runs a scanner holds no write
-token, and only the upload job has `security-events: write`.
+token, and only the upload jobs have `security-events: write`.
 
 The Sandbox Image scan resolves the `latest` tag of each published
 [Sandbox Image](../../docs/GLOSSARY.md#using-booley) flavor to a digest and
@@ -418,6 +418,49 @@ advisory or crate, because run pages are public. To see them, run the [local
 command](#rust-dependency-policy) with `advisories`. No merge waits for this
 job. Renovate updates the cargo-deny pin, in
 `.github/actions/install-cargo-deny`, the same way as the Trivy pin.
+
+The `workflow-audit` job runs zizmor over the workflows and composite actions
+with its online audits, which the
+[offline check in `lint`](#workflow-lint-zizmor) skips. It is advisory: findings
+do not fail the run. They appear in Security → Code scanning under tool
+`zizmor`, category `zizmor`. The job runs only on `main`.
+Its SARIF passes to the upload job as a public artifact kept for one day.
+
+## Workflow lint (zizmor)
+
+The `lint` job in `test.yml` runs zizmor offline over `.github/workflows` and
+`.github/actions`. Any unsuppressed finding fails `lint`, and so `ci-required`.
+To run the same check, use the release pinned in
+`.github/actions/install-zizmor`, from the repository root:
+
+```bash
+zizmor --offline --no-config --strict-collection .github/workflows .github/actions
+```
+
+Fix a finding by following the audit's link in the output, and keep the
+workflow's behavior. To accept one instead, put this comment on the line zizmor
+reports:
+
+```yaml
+# zizmor: ignore[<rule>] <reason>
+```
+
+- Name one rule and give a reason. The file is public, so give public facts
+  only.
+- For `template-injection` in a `run` block, put the comment on the `run:` line,
+  after `|` or `>-`. Inside a folded block it would comment out the rest of the
+  command.
+- That comment covers the whole block, so check it again when you edit the step.
+- `lint` passes `--no-config`: a zizmor configuration file has no effect.
+
+Report an exploitable finding privately, as
+[SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.
+
+A new zizmor release can flag code already on `main`, and the output of `lint`
+is public. So Renovate opens a zizmor update only after approval on the
+Dependency Dashboard. Before you approve it, run the new release over `main`
+locally and report any exploitable finding privately. `pin_checksums.py`
+rewrites the download's checksum.
 
 ## Rust dependency policy
 
