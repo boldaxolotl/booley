@@ -2620,7 +2620,8 @@ def _copy_from_image(image_id: str, sources: Mapping[str, Path], *, refusal: str
             if copied.returncode != 0:
                 raise RuntimeSpecError(refusal.format(source=source))
     finally:
-        removed = docker.run_docker(["container", "rm", "-f", container], timeout=30)
+        # -v also removes the anonymous volumes an image's VOLUME paths get.
+        removed = docker.run_docker(["container", "rm", "-f", "-v", container], timeout=30)
         if removed.returncode != 0:
             raise RuntimeSpecError(
                 f"inert Sandbox Image inspection container could not be removed: {container}"
@@ -2794,7 +2795,7 @@ def _seal_sandbox_spec(
 
 @contextlib.contextmanager
 def _typed_issuance_requirements(
-    project_root: Path, spec: sandbox_spec.SandboxSpec, prior: Issuance
+    project_root: Path, spec: sandbox_spec.SandboxSpec, prior: Issuance, *, read_only: bool
 ) -> Iterator[eda_requirements.SessionEdaRequirements]:
     prior_eda = (
         "XILINXD_LICENSE_FILE" in spec.env
@@ -2805,6 +2806,11 @@ def _typed_issuance_requirements(
         vivado_enabled = flow_enabled("fpga", project_root)
     except BooleyLayoutError as exc:
         raise RuntimeSpecError(str(exc)) from exc
+    if read_only:
+        yield eda_requirements.observe_requirements(
+            project_root, vivado_enabled=vivado_enabled, prior_eda=prior_eda
+        )
+        return
     with eda_requirements.lease_requirements(
         project_root, vivado_enabled=vivado_enabled, prior_eda=prior_eda
     ) as leased:
@@ -3001,8 +3007,12 @@ def _validate_typed_env_and_labels(
     _validate_typed_forwarded_and_labels(spec, stamp, t3_label_sha)
 
 
-def validate_issued(project_root: Path) -> IssuedSandboxSpec:
-    """Validate the persisted v6 SandboxSpec in ProjectStore against live host authority."""
+def validate_issued(project_root: Path, *, read_only: bool = False) -> IssuedSandboxSpec:
+    """Validate the persisted v6 SandboxSpec in ProjectStore against live host authority.
+
+    *read_only* reads EDA authority without taking its lock, so inspection
+    creates no host state; a caller about to start the Sandbox leaves it off.
+    """
     project = project_root.resolve(strict=True)
     egress = _host_egress_mode()
     record = load_issued_record(project)
@@ -3025,7 +3035,7 @@ def validate_issued(project_root: Path) -> IssuedSandboxSpec:
     ]
     with (
         _authority_errors({"mounts": raw_binds}),
-        _typed_issuance_requirements(project, spec, stamp) as leased,
+        _typed_issuance_requirements(project, spec, stamp, read_only=read_only) as leased,
     ):
         _validate_image_identity_value(spec.image, stamp)
         requirements = eda_requirements.with_relay_identity(

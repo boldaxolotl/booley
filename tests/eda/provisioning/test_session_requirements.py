@@ -54,6 +54,8 @@ def test_corrupt_authority_fails_requirements(project: Path) -> None:
         requirements.lease_requirements(project, vivado_enabled=True),
     ):
         pass
+    with pytest.raises(requirements.SessionRequirementsError, match="invalid top-level schema"):
+        requirements.observe_requirements(project, vivado_enabled=True)
 
 
 def test_requested_license_translates_config_failure(project: Path) -> None:

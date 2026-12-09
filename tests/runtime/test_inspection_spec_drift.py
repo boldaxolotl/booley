@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from tests import eda_grant_support
 from tests.docker_host_support import fake_docker_host
-from tests.fake_docker_executable import install_fake_docker
+from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import rewrite_stamp, sandbox_image
 from tests.subprocess_budget import run_bounded_child
@@ -687,18 +687,27 @@ def _tree(*roots: Path) -> dict[Path, bytes | None]:
     }
 
 
-@pytest.mark.parametrize("licensed", [False, True], ids=["unlicensed", "licensed"])
-def test_doctor_and_init_check_write_nothing(project: Path, licensed: bool) -> None:
+@pytest.mark.parametrize("case", ["unlicensed", "licensed", "declares-volume"])
+def test_doctor_and_init_check_write_nothing(
+    project: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    licensed = case == "licensed"
     if licensed:
         eda_grant_support.register_license("site")
         eda_grant_support.add_grant(project, "vivado", license_profile="site")
     _seed(project, dc.APP_CLAUDE, extra_toml=_VIVADO if licensed else "", force=False)
     (authority.state_dir() / "authority.lock").unlink(missing_ok=True)
+    docker = FakeDocker(project.parent / "docker-bin" / "docker")
+    if case == "declares-volume":
+        docker.images[_IMAGE_A] = dict(docker.images[_IMAGE_A]) | {"Volumes": ["/data"]}
     before = _tree(project, config_dir())
+    resources = (dict(docker.containers), dict(docker.volumes))
     ctx = InitContext(project_root=project, check_only=True, verbose=False)
 
     _host(project)(_IMAGE_A)
     init_cmd._step_sandbox(ctx, agent_app=dc.APP_CLAUDE, runtime_image_id=_IMAGE_A)
+    _inspect(project, monkeypatch, expected_spec=_host(project))
 
     assert _tree(project, config_dir()) == before
+    assert (dict(docker.containers), dict(docker.volumes)) == resources
     assert ctx.results[-1] == init_cmd.StepResult("interactive", "current", "current")

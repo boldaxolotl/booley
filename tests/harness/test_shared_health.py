@@ -13,7 +13,7 @@ from mcp.types import TextContent
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.core.timefmt import rfc3339_from_datetime
-from booley.harness import auto_doctor, doctor
+from booley.harness import auto_doctor, doctor, doctor_shared
 from booley.harness import booley as cli
 from booley.runtime import health, health_presentation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
@@ -31,8 +31,8 @@ def project(tmp_path, monkeypatch):
 
 
 def _result(severity: Severity) -> doctor.DoctorRunResult:
-    # private: `run_doctor_result` would run every real probe; the reporter renders one result.
-    reporter = doctor._Reporter.create()
+    # `run_doctor_result` would run every real probe; the reporter renders one result.
+    reporter = doctor_shared.Reporter.create()
     observation = DiagnosticFinding(
         severity,
         "probe unavailable" if severity is Severity.FAIL else "observed",
@@ -250,8 +250,8 @@ def test_automatic_crash_becomes_shared_machinery_failure(project, monkeypatch):
 
 def test_interpreted_lint_design_findings_remain_healthy(project):
     root, directory = project
-    # private: `run_doctor_result` would run every real probe.
-    reporter = doctor._Reporter.create()
+    # `run_doctor_result` would run every real probe.
+    reporter = doctor_shared.Reporter.create()
     findings = Findings()
     result = subprocess.CompletedProcess(["lint"], 1, "RESULT: WARN (58 warnings)", "")
     # private: the public flow check runs a Sandbox command; grading its result is all this needs.

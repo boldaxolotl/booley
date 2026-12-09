@@ -294,7 +294,7 @@ DIRECTION_RULES = (
     #   `runtime.host_docker`, `audit.output_excerpt`) and the value module
     #   `audit.diagnostic_results` stay outside D26.
     # - Doctor builds the request, calls the owner, and renders each report with
-    #   `_Reporter.diagnostics` at the check's position. A moved check keeps its message, fix
+    #   `Reporter.diagnostics` at the check's position. A moved check keeps its message, fix
     #   text, severity, check ID, waiver behavior, order, and exit code. An owner exposes one
     #   operation per position at which its checks render.
     # - Tests assert on the returned report and patch no private Doctor name.

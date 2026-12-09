@@ -3284,7 +3284,7 @@ def project_sandbox_resolution(workspace, monkeypatch, fake_docker):
         validate=validate,
     )
 
-    def _validate_issued(project: Path) -> runtime_spec.IssuedSandboxSpec:
+    def _validate_issued(project: Path, **_kw: bool) -> runtime_spec.IssuedSandboxSpec:
         return runtime_spec.IssuedSandboxSpec(fixture.spec, validate(project))
 
     # The host issuance store and its stamp lie outside these entry points.

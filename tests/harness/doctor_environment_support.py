@@ -103,7 +103,7 @@ def patch_doctor_environment(
     issued = session_issuance.IssuedSandboxSpec(
         sandbox_spec.SandboxSpec(image=issuance.image), issuance
     )
-    monkeypatch.setattr(session_issuance, "validate_issued", lambda _root: issued)
+    monkeypatch.setattr(session_issuance, "validate_issued", lambda _root, **_kw: issued)
     monkeypatch.setattr(session_issuance, "requested_license", lambda _root: None)
     monkeypatch.setattr(
         session_runtime, "up_without_recovery", lambda _root: "booley-session-test"
@@ -190,6 +190,15 @@ def _other_command(cmd, payload: dict, runtime_booley_version: str):  # noqa: PL
             cmd, 0, stdout=f"[[CORE_RESOLVE_JSON]]{verdicts}\n", stderr=""
         )
     return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+
+def forbid_sandbox_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail the test when the run under test starts a Sandbox."""
+
+    def start(_root: Path) -> str:
+        raise AssertionError("this run must not start a Sandbox")
+
+    monkeypatch.setattr(session_runtime, "up_without_recovery", start)  # boundary: Sandbox start
 
 
 def answer_image_check(

@@ -46,6 +46,18 @@ prints its findings but doesn't update them.
 | `--skip-agent-checks` | With `--deep`, skip the agent credential check and the model-provider probes |
 | `-C PATH`, `--project PATH` | Check the Project at `PATH` instead of the one containing the current directory |
 
+### Check the host only
+
+Run `booley host doctor` in a host terminal to check the host without changing
+anything: the Booley install, Docker, the Project configuration, the Sandbox
+Image, Sandbox Issuance, and Booley UI's relay. It never starts the Sandbox and
+saves no health record. It also runs before `booley bootstrap` and reports a
+missing or mismatched install.
+
+Results, [waivers](#doctor-waivers-doctor-waiverstoml), and the exit code work
+as [below](#read-the-result). It takes `--concise`, `--verbose`, and `-C PATH`,
+and has no `--deep`.
+
 ## Read the result
 
 Each line starts with a glyph:

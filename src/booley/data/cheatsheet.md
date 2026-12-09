@@ -38,6 +38,7 @@ requires the Sandbox.
 | `booley auth` | Configure or inspect Developer Agent and Specialist credentials |
 | `booley bootstrap` | Check or reconcile reusable host resources |
 | `booley eda` | Manage host commercial-EDA installations, grants, and licenses |
+| `booley host` | `booley host doctor` checks Docker, the Sandbox Image and Sandbox Issuance; changes nothing |
 | `booley projects` | List remembered Project paths and their Grants |
 
 The [Skills](#skills) are guided workflows you start in a Developer Agent chat,

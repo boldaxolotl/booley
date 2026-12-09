@@ -35,12 +35,14 @@ from booley.harness import (
     developer_probe,
     doctor,
     doctor_deep,
+    doctor_shared,
     host_diagnostics,
     host_doctor,
     web_isolation,
     worktree_cmd,
 )
 from booley.harness.setup import readiness
+from booley.harness.setup.docker_image import DOCKER_IMAGE
 from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.presentation import colors
 from booley.runtime import agents as runtime_agents
@@ -2263,7 +2265,7 @@ def _staleness_run(
     """
     booley_dir = write_project(tmp_path, sandbox_image=image)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    names = {"base": doctor.DOCKER_IMAGE, "derived": project_image_name(tmp_path)}
+    names = {"base": DOCKER_IMAGE, "derived": project_image_name(tmp_path)}
     for role, stamp in created.items():
         name = names.get(role, role)
         _answer_command(
@@ -3829,7 +3831,7 @@ def test_doctor_reports_no_target_style_advisories(tmp_path, monkeypatch):
 class TestReporterAcceptsFixHints:
     def test_plain_warning_without_stable_id_is_rejected(self):
         # Private seam: no check passes a plain string, so no whole run reaches this guard.
-        reporter = doctor._Reporter.create()
+        reporter = doctor_shared.Reporter.create()
         with pytest.raises(TypeError, match="stable check ID"):
             reporter.warn_("just a warning")
 
@@ -4546,7 +4548,7 @@ def test_project_checks_run_custom_endpoint_checks_and_no_criteria_check(tmp_pat
         "_check_agent_backend_health",
     ):
         monkeypatch.setattr(doctor, name, lambda *args, **kwargs: None)
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._run_project_checks(doctor.ProjectAudit(tmp_path, project, {}, None), reporter)
     findings = reporter.findings or []
     assert [f for f in findings if f.severity == "fail"] == []
@@ -4574,7 +4576,7 @@ def test_missing_pinned_credential_fails_even_without_cli(tmp_path, monkeypatch)
         first_target="",
     )
     # Private: a Project with no installed Agent CLI is not reachable through a whole run (see the stub above).
-    reporter = doctor._Reporter.create()
+    reporter = doctor_shared.Reporter.create()
     doctor._run_agent_credential_checks(audit, reporter)
     assert any(
         f.severity.value == "fail" and f.check_id == "agent.credential-missing"
@@ -5074,7 +5076,7 @@ class TestDoctorCommonStateFromWorktree:
             "_check_custom_endpoints",
         ):
             monkeypatch.setattr(doctor, name, lambda *_args, **_kwargs: None)
-        reporter = doctor._Reporter.create()
+        reporter = doctor_shared.Reporter.create()
         reporter.agent_check_enabled = lambda _name: False  # type: ignore[method-assign]
 
         doctor._run_project_checks(project, reporter)

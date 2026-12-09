@@ -60,6 +60,23 @@ def inspect_build_requirements(
     return _requirements(project, installation, profile)
 
 
+def observe_requirements(
+    project_root: Path, *, vivado_enabled: bool, prior_eda: bool = False
+) -> SessionEdaRequirements:
+    """Read what :func:`lease_requirements` would lease, creating no authority state."""
+    project = project_root.resolve(strict=True)
+    config = _load_vivado_config(project)
+    if not _uses_authority(config, vivado_enabled, prior_eda):
+        return _requirements(project, None, None)
+    try:
+        installation, profile = authority.resolve_for_inspection(
+            project, _host_provisioned(config, vivado_enabled)
+        )
+    except authority.AuthorityError as exc:
+        raise SessionRequirementsError(str(exc)) from exc
+    return _requirements(project, installation, profile)
+
+
 @contextmanager
 def lease_requirements(
     project_root: Path, *, vivado_enabled: bool, prior_eda: bool = False
@@ -72,18 +89,24 @@ def lease_requirements(
     """
     project = project_root.resolve(strict=True)
     config = _load_vivado_config(project)
-    active = config is not None and vivado_enabled
-    if not active and not prior_eda:
+    if not _uses_authority(config, vivado_enabled, prior_eda):
         yield _requirements(project, None, None)
         return
-    host_provisioning = (
-        config is not None and vivado_enabled and config.provisioning == PROVISIONING_HOST
-    )
+    host_provisioning = _host_provisioned(config, vivado_enabled)
     try:
         with authority.resolve_for_issuance(project, host_provisioning) as (installation, profile):
             yield _requirements(project, installation, profile)
     except authority.AuthorityError as exc:
         raise SessionRequirementsError(str(exc)) from exc
+
+
+def _uses_authority(config: EdaConfig | None, vivado_enabled: bool, prior_eda: bool) -> bool:
+    """Whether an enabled Vivado Flow or the prior issuance needs the authority store."""
+    return (config is not None and vivado_enabled) or prior_eda
+
+
+def _host_provisioned(config: EdaConfig | None, vivado_enabled: bool) -> bool:
+    return config is not None and vivado_enabled and config.provisioning == PROVISIONING_HOST
 
 
 def _load_vivado_config(project: Path) -> EdaConfig | None:

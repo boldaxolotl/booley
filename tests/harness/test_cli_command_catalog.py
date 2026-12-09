@@ -33,6 +33,7 @@ PUBLIC_COMMANDS: list[str] = [
     "auth",
     "bootstrap",
     "eda",
+    "host",
     "projects",
 ]
 
@@ -142,7 +143,7 @@ def test_cli_reference_has_the_same_public_inventory() -> None:
 COMMAND_LOCATION_TABLE = {
     "Sandbox": "dashboard flow specialist measure review worktree",
     "either": "cheat coverage doctor help cleanup upgrade resources targets init",
-    "host": "auth bootstrap eda projects session",
+    "host": "auth bootstrap eda host projects session",
 }
 
 

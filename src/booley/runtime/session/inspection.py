@@ -433,7 +433,7 @@ def _check_issued_session_runtime(request: RuntimeInspectionRequest, report: Fin
         _inspect_current_runtime(request, report)
         return
     try:
-        issued = runtime_spec.validate_issued(request.project_root)
+        issued = runtime_spec.validate_issued(request.project_root, read_only=True)
     except (OSError, ValueError, runtime_spec.RuntimeSpecError) as exc:
         if isinstance(exc, runtime_spec.ProjectConfigError):
             remedy = f"fix {exc.location}, then rerun `booley doctor`"

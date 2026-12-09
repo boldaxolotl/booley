@@ -17,7 +17,7 @@ in the wrong place stops and prints how to run it in the right one.
 |---|---|
 | Sandbox | `dashboard`, `flow`, `measure`, `specialist`, `worktree` |
 | Either | `cheat`, `coverage`, `doctor`, `help`, `init`, `resources`, `targets` |
-| Host-only | `auth`, `bootstrap`, `eda`, `projects` |
+| Host-only | `auth`, `bootstrap`, `eda`, `host`, `projects` |
 
 `booley flow` and `booley specialist` run and list only in the Sandbox, but
 `booley flow <name> --help` and `booley specialist <name> --help` also work on
@@ -44,7 +44,12 @@ booley init                       # set up the Project in the current directory
 booley auth --cli codex           # save an OpenAI API key for Codex
 booley auth --cli codex --clear   # remove the saved Codex API key
 booley auth --status              # show auth status (run in Sandbox for subscription)
+booley host doctor                # check the host's readiness; change nothing
+booley host doctor --concise      # hide passed checks
 ```
+
+`booley host doctor` also runs before Host Bootstrap
+([Check the host only](DOCTOR.md#check-the-host-only)).
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);
 `init` and its options in [SETUP.md](SETUP.md); logins and billing in
