@@ -47,7 +47,7 @@ def _fixed_location_glob(root: Path, pattern: str) -> str:
     path = PurePosixPath(pattern)
     if path.is_relative_to(WORK_DIR):
         path = path.relative_to(WORK_DIR)
-    return (Path(glob.escape(str(root))) / path).as_posix()
+    return (Path(glob.escape(str(root))) / str(path)).as_posix()
 
 
 def _stale_output_patterns(
