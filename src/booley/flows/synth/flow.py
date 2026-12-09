@@ -103,6 +103,7 @@ from booley.flows.synth.backends.pipeline import (
 from booley.flows.synth.backends.yosys.core import (
     DEFAULT_FRONTEND,
     NAND2_AREA_UM2,
+    adds_slang_keep_hierarchy,
     echoed_source_lines,
     load_timing_config,
     resolve_frontend,
@@ -2068,6 +2069,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         self._record_boundary_diagnostics(
             target, metrics, proc_result, elapsed, output, project_paths
         )
+        _add_keep_hierarchy_hint(metrics, outcome, plan.spec)
 
         return metrics, output
 
@@ -2934,6 +2936,25 @@ def _error_excerpt(output: str, max_lines: int = 12) -> str:
     """Retain the bounded nonempty tail of the failing tool's output, minus markers."""
     lines = [line.rstrip() for line in strip_failure_markers(output).splitlines() if line.strip()]
     return "\n".join(lines[-max_lines:])
+
+
+_KEEP_HIERARCHY_HINT = (
+    "hint: flattening is off, so the slang frontend read the RTL with "
+    "--keep-hierarchy, which Yosys marks experimental. If this failure "
+    "comes from keeping the hierarchy, rerun with --flatten."
+)
+
+
+def _add_keep_hierarchy_hint(metrics: SynthMetrics, outcome: Any, spec: Any) -> None:
+    """Point a failed Yosys stage that kept the slang hierarchy at ``--flatten``."""
+    if (
+        metrics.termination != "completed"
+        and getattr(outcome, "stage", None) == "yosys"
+        and adds_slang_keep_hierarchy(spec)
+    ):
+        metrics.failure_output = "\n".join(
+            part for part in (metrics.failure_output, _KEEP_HIERARCHY_HINT) if part
+        )
 
 
 if __name__ == "__main__":

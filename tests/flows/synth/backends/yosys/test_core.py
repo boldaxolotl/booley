@@ -1060,6 +1060,22 @@ class TestFormalCellRemoval:
         assert "chformal" not in _script(tmp_path, frontend="sv2v")
 
 
+@pytest.mark.parametrize(
+    ("slang_options", "expected"),
+    [
+        pytest.param(("--single-unit",), ["--keep-hierarchy", "--single-unit"], id="added"),
+        pytest.param(("-keep-hierarchy",), ["-keep-hierarchy"], id="user-single-dash"),
+        pytest.param(("--keep-hierarchy=true",), ["--keep-hierarchy=true"], id="user-value"),
+        pytest.param(("--best-effort-hierarchy",), ["--best-effort-hierarchy"], id="best-effort"),
+    ],
+)
+def test_unflattened_slang_read_requests_hierarchy_once(tmp_path, slang_options, expected):
+    """read_slang rejects a repeated hierarchy option, so a user's own one wins."""
+    script = _script(tmp_path, frontend="slang", flatten=False, slang_options=slang_options)
+    read = next(line for line in script.splitlines() if line.startswith("read_slang"))
+    assert read.split()[3:] == expected
+
+
 class TestSv2vArgv:
     """`sv2v_argv` — one transpile command line for every caller (F-31)."""
 

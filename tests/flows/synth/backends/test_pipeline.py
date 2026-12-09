@@ -18,6 +18,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -708,6 +709,40 @@ def test_stage_checks_are_classified_from_python(tmp_path, monkeypatch, case):
         "empty_output": ["sv2v"],
     }[case]
     assert (ran.read_text().split() if ran.exists() else []) == expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the stage fakes are POSIX shell scripts")
+@pytest.mark.parametrize("flatten", [False, True])
+def test_slang_failure_while_keeping_hierarchy_suggests_flatten(tmp_path, monkeypatch, flatten):
+    spec = dataclasses.replace(
+        _spec(tmp_path, mode="logical", frontend="slang"), flatten=flatten, params={}
+    )
+    # Yosys 0.70 read_slang --keep-hierarchy on a cross-module reference.
+    # The first branch answers the Flow's read_slang probe.
+    yosys = (
+        'if [ "$1" = -Q ]; then exit 0; fi\n'
+        "echo 'h.sv:8: ERROR: hierarchical reference across preserved module boundary'\n"
+        "echo 'ERROR: Design elaboration failed; see full log for details'\n"
+        "exit 1"
+    )
+    _, run, metrics, _ = _run_fake_tools(tmp_path, monkeypatch, spec, {"yosys": yosys})
+    assert (run.stage, run.result.returncode) == ("yosys", 1)
+    assert metrics.termination != "completed"
+    assert "preserved module boundary" in metrics.failure_output
+    assert ("rerun with --flatten" in metrics.failure_output) is not flatten
+
+
+@pytest.mark.parametrize(
+    ("termination", "stage"), [("completed", "yosys"), ("infrastructure_error", "openroad")]
+)
+def test_keep_hierarchy_hint_needs_a_failed_yosys_stage(tmp_path, termination, stage):
+    from booley.flows.synth.flow import SynthMetrics, _add_keep_hierarchy_hint
+
+    spec = dataclasses.replace(_spec(tmp_path, frontend="slang"), flatten=False)
+    metrics = SynthMetrics(termination=termination)
+    # Private seam: an OpenROAD-stage or completed run needs a whole fake backend otherwise.
+    _add_keep_hierarchy_hint(metrics, SimpleNamespace(stage=stage), spec)
+    assert metrics.failure_output == ""
 
 
 @pytest.mark.parametrize("stage", ["sv2v", "yosys", "openroad"])
