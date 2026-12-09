@@ -4,7 +4,7 @@ Three properties are checked here, because a regression in any of them is a supp
 chain hole (coding principle 14, "Repository pins"): the GitHub App token reaches no
 update-branch code, nothing automerges, and post-upgrade commands stay within the
 runner's allowlist. Renovate's own validator (the ``renovate-config`` CI job) checks
-the rest of the configuration.
+the rest of the configuration. Separately, zizmor updates must wait for approval (#7054).
 """
 
 from __future__ import annotations

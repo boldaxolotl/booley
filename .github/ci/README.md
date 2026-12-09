@@ -381,7 +381,7 @@ has drifted from the runtime base: republish it by editing the stage.
 The `Security scans` workflow (`security-scans.yml`) runs weekly and on
 `workflow_dispatch`. It holds the checks whose result changes with no repository
 change, each scan in its own jobs. A job that runs a scanner holds no write
-token, and only the upload job has `security-events: write`.
+token, and only the upload jobs have `security-events: write`.
 
 The Sandbox Image scan resolves the `latest` tag of each published
 [Sandbox Image](../../docs/GLOSSARY.md#using-booley) flavor to a digest and
@@ -420,9 +420,10 @@ job. Renovate updates the cargo-deny pin, in
 `.github/actions/install-cargo-deny`, the same way as the Trivy pin.
 
 The `workflow-audit` job runs zizmor over the workflows and composite actions
-with its online audits, which the [offline gate](#workflow-lint-zizmor) skips.
-It is advisory: findings do not fail the run. They appear in Security → Code
-scanning under tool `zizmor`, category `zizmor`. The job runs only on `main`.
+with its online audits, which the
+[offline check in `lint`](#workflow-lint-zizmor) skips. It is advisory: findings
+do not fail the run. They appear in Security → Code scanning under tool
+`zizmor`, category `zizmor`. The job runs only on `main`.
 Its SARIF passes to the upload job as a public artifact kept for one day.
 
 ## Workflow lint (zizmor)
@@ -450,7 +451,7 @@ reports:
   after `|` or `>-`. Inside a folded block it would comment out the rest of the
   command.
 - That comment covers the whole block, so check it again when you edit the step.
-- The gate passes `--no-config`: a zizmor configuration file has no effect.
+- `lint` passes `--no-config`: a zizmor configuration file has no effect.
 
 Report an exploitable finding privately, as
 [SECURITY.md](../../SECURITY.md) describes, never in an issue or pull request.

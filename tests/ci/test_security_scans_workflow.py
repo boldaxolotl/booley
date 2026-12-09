@@ -148,8 +148,8 @@ def test_zizmor_gates_lint_and_reports_to_code_scanning() -> None:
     arguments = gate["run"].split()
     assert {"--offline", "--no-config", ".github/workflows", ".github/actions"} <= set(arguments)
     # Each of these would hide a finding or the exit code (the default shell has no pipefail).
-    for weakening in ("--no-exit-codes", "sarif", "--min-", "--config", "|", ";"):
-        assert not any(argument.startswith(weakening) for argument in arguments), weakening
+    for weakening in ("--no-exit-codes", "sarif", "--min-", "--config", "|", ";", "&&"):
+        assert not any(weakening in argument for argument in arguments), weakening
 
     jobs = _scans()["jobs"]
     [online] = [step for job in jobs.values() for step in _zizmor_audits(job)]
