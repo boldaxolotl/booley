@@ -378,10 +378,11 @@ def test_prepare_refuses_project_dir_key(location: str, tmp_path: Path, capsys) 
 
 @pytest.mark.parametrize("layout", ["tracked", "snapshot", "repository"])
 def test_prepare_gives_the_worktree_its_booley_directory(layout: str, request, capsys) -> None:
+    uncommitted = b"changed after the last commit\r\n"
     if layout == "repository":
         root = request.getfixturevalue("versioned_project")
         source = root / ".booley"
-        _write(source / "cores/top.core", "changed after the last commit\n")
+        (source / "cores/top.core").write_bytes(uncommitted)
         refs = _git(source, "for-each-ref").stdout
     else:
         root = request.getfixturevalue("project")
@@ -402,7 +403,7 @@ def test_prepare_gives_the_worktree_its_booley_directory(layout: str, request, c
             "cores/runtime/local.core" in files and "runtime/sessions/s1/state.json" not in files
         )
     else:
-        assert files["cores/top.core"] == b"changed after the last commit\n"
+        assert files["cores/top.core"] == uncommitted
         assert not (nested / ".git").exists()
         assert _git(source, "for-each-ref").stdout == refs
         assert _listed(source).count("worktree ") == 1
