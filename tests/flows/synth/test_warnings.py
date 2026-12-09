@@ -305,6 +305,30 @@ def test_real_yosys_v070_check_output_is_counted() -> None:
     assert yosys.count("Found and reported") == 2
 
 
+def test_constant_conflict_is_multi_driven() -> None:
+    # Captured from Yosys 0.71: a net driven by the constant 1'0 and by a plain
+    # input. Yosys words it differently from "multiple conflicting drivers", but
+    # it is the same short (#7057), so it must fail the run, not end it WARN.
+    final_check = (
+        "Checking module dut...\n"
+        "Warning: Drivers conflicting with a constant 1'0 driver:\n"
+        "    module input d[0]\n"
+        "Found and reported 1 problems.\n"
+    )
+
+    premap_check = "Checking module dut...\nFound and reported 0 problems.\n"
+
+    diagnostics = parse_synth_diagnostics(
+        {"yosys": "", "premap_check": premap_check, "final_check": final_check}
+    )
+
+    assert diagnostics.structural.complete is True
+    assert diagnostics.structural.multi_driven == 1
+    assert diagnostics.warnings.by_category == {"multi_driver": 1}
+    assert diagnostics.warnings.by_disposition == {"structural": 1}
+    assert diagnostics.warnings.advisory_warnings == 0
+
+
 @pytest.mark.parametrize(
     ("fixture", "comb_loops", "disposition"),
     [
