@@ -46,6 +46,8 @@ from tests.harness.test_doctor import (
     _line_endings_repo,
     _prepared_worktree,
     _recheckout,
+    _stale_findings,
+    _stale_output_project,
 )
 from tests.runtime.test_sandbox_remedy_workflows import EXTERNAL, HEADLESS_RESEED
 from tests.sandbox_venue_fake import place
@@ -858,3 +860,44 @@ def test_doctor_ignores_retired_ticket_leftovers_and_legacy_stashes(
         (f.check_id, f.subject) for f in result.findings
     }
     assert importlib.util.find_spec("booley.agent_workspace.legacy_stashes") is None
+
+
+@pytest.mark.parametrize(
+    ("tracked", "named"),
+    [
+        ((), "SIM.VCD, boot.hex, dump.vcd, lut[1].hex, results.xml, wave.ghw"),
+        (("dump.vcd",), "SIM.VCD, boot.hex, lut[1].hex, results.xml, wave.ghw"),
+    ],
+    ids=["untracked", "tracked"],
+)
+def test_stale_top_level_sim_outputs_are_named_for_deletion(tmp_path, monkeypatch, tracked, named):
+    _stale_output_project(tmp_path, monkeypatch, tracked=tracked)
+
+    [finding] = _stale_findings(run_doctor(tmp_path))
+
+    assert finding.severity is Severity.WARN
+    assert finding.message.endswith(f": {named}")
+    assert "can be deleted" in finding.fix
+
+
+def test_stale_sim_output_finding_needs_run_views_and_a_stale_file(tmp_path, monkeypatch):
+    config = _stale_output_project(tmp_path, monkeypatch) / "booley.toml"
+    default_toml = config.read_text(encoding="utf-8")
+    assert len(_stale_findings(run_doctor(tmp_path))) == 1
+
+    config.write_text(
+        default_toml.replace("[flows.sim]\n", '[flows.sim]\nrun_cwd = "runs/{attempt}"\n'),
+        encoding="utf-8",
+    )
+    assert not _stale_findings(run_doctor(tmp_path))
+
+    config.write_text(default_toml, encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os, "symlink", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied"))
+        )
+        assert not _stale_findings(run_doctor(tmp_path))
+
+    for name in ["SIM.VCD", "boot.hex", "dump.vcd", "lut[1].hex", "results.xml", "wave.ghw"]:
+        (tmp_path / name).unlink()
+    assert not _stale_findings(run_doctor(tmp_path))

@@ -4141,47 +4141,6 @@ def _stale_findings(result: doctor.DoctorRunResult) -> list:
     return [f for f in result.findings if f.check_id == "sim.stale-output"]
 
 
-@pytest.mark.parametrize(
-    ("tracked", "named"),
-    [
-        ((), "SIM.VCD, boot.hex, dump.vcd, lut[1].hex, results.xml, wave.ghw"),
-        (("dump.vcd",), "SIM.VCD, boot.hex, lut[1].hex, results.xml, wave.ghw"),
-    ],
-    ids=["untracked", "tracked"],
-)
-def test_stale_top_level_sim_outputs_are_named_for_deletion(tmp_path, monkeypatch, tracked, named):
-    _stale_output_project(tmp_path, monkeypatch, tracked=tracked)
-
-    [finding] = _stale_findings(run_doctor(tmp_path))
-
-    assert finding.severity is Severity.WARN
-    assert finding.message.endswith(f": {named}")
-    assert "can be deleted" in finding.fix
-
-
-def test_stale_sim_output_finding_needs_run_views_and_a_stale_file(tmp_path, monkeypatch):
-    config = _stale_output_project(tmp_path, monkeypatch) / "booley.toml"
-    default_toml = config.read_text(encoding="utf-8")
-    assert len(_stale_findings(run_doctor(tmp_path))) == 1
-
-    config.write_text(
-        default_toml.replace("[flows.sim]\n", '[flows.sim]\nrun_cwd = "runs/{attempt}"\n'),
-        encoding="utf-8",
-    )
-    assert not _stale_findings(run_doctor(tmp_path))
-
-    config.write_text(default_toml, encoding="utf-8")
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            os, "symlink", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied"))
-        )
-        assert not _stale_findings(run_doctor(tmp_path))
-
-    for name in ["SIM.VCD", "boot.hex", "dump.vcd", "lut[1].hex", "results.xml", "wave.ghw"]:
-        (tmp_path / name).unlink()
-    assert not _stale_findings(run_doctor(tmp_path))
-
-
 def test_stale_sim_output_check_skips_when_git_cannot_list_files(tmp_path, monkeypatch):
     _stale_output_project(tmp_path, monkeypatch, git=False)
 
