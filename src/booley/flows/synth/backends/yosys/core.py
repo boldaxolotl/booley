@@ -27,11 +27,7 @@ from booley.flows.synth.backends.yosys.discovery import (
     abc_dont_use_cells,
     resolve_liberty,
 )
-from booley.flows.synth.backends.yosys.parsing import (
-    NAND2_AREA_UM2,
-    area_to_kge,
-    parse_area_from_stat,
-)
+from booley.flows.synth.backends.yosys.parsing import NAND2_AREA_UM2, area_to_kge
 from booley.flows.synth.mode import SYNTH_MODE_CHOICES, SynthMode
 from booley.flows.synth.timing import (
     DEFAULT_STA_UTILIZATION_PCT,
@@ -75,7 +71,6 @@ __all__ = [
     "effective_params_filename",
     "enabled_define_names",
     "parse_abc_mapped_delay_ps",
-    "parse_area_from_stat",
     "parse_effective_parameters",
     "resolve_frontend",
     "resolve_liberty",
