@@ -3,9 +3,16 @@ read_verilog sv2v_converted.v
 hierarchy -libdir ./ -check -top dut
 proc
 tee -o effective_params_dut.il dump -n dut
+tribuf
+opt_clean t:$tribuf %m
+tribuf -merge
 synth -top dut -noabc
+tribuf -logic
+techmap
 tee -q -o ./premap_check_dut.txt check
 dfflibmap -liberty <WORK>/pdk/cell/lib/NangateOpenCellLibrary_typical_ccs.lib
+tee -q -o tristate_ports_dut.txt select -list t:$_TBUF_ %co:+[Y] %a x:* %i
+select -assert-none t:$_TBUF_
 tee -o ./log_abc_dut.txt abc -liberty <WORK>/pdk/cell/lib/NangateOpenCellLibrary_typical_ccs.lib -dont_use FA_X1 -dont_use HA_X1
 opt
 select -assert-none =A:booley_check_library=1
