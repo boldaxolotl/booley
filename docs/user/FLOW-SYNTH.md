@@ -145,77 +145,12 @@ Ask the agent to synthesize with `--no-flatten`, then check the
 `design hierarchy` section of `run.log` for mapped area by module. Keeping
 hierarchy with `slang` is experimental.
 
-To see how much logic feeds the slowest endpoints, see
-[Measuring the logic that feeds critical endpoints](#measuring-the-logic-that-feeds-critical-endpoints).
-
 ### Measuring the logic that feeds critical endpoints
 
-The timing reports list the worst paths one gate at a time. To see how much
-logic feeds each endpoint of the register-to-register report, its fan-in cone
-(every cell with a timing path to it), run OpenROAD on the files a
-physical-mode run leaves in the build directory. Logical mode runs no OpenROAD
-and leaves none of them. A design with no timed register-to-register path gets
-no such report.
-
-1. **Ask the agent to synthesize the Target with `--no-flatten`.** The script
-   also works on a flattened run, but then every name is generated
-   (`_5589_/D`); with the hierarchy kept, a name inside a submodule starts with
-   its instance path (`u_mul/_4923_/D`).
-2. **Save the script below as `cone.tcl` in the Project Root.** In the `cd`
-   line, use your Target's folder name under `.booley/.runtime/edalize/synth/`.
-   Replace the lines from `read_lef` to the last `read_sdc` with the same lines
-   of `run_openroad.tcl` in the build directory, every `read_sdc` included: they
-   name the cell library, design, and constraints of your run. Then point
-   `read_verilog` at `openroad_<design>.v`, the netlist OpenROAD wrote after
-   optimization.
-3. **Run it inside the Sandbox, from the Project Root,** before the Target's
-   next run deletes the build directory:
-
-    ```bash
-    openroad -no_init -exit cone.tcl
-    ```
-
-```tcl
-cd .booley/.runtime/edalize/synth/synth_core/synth
-read_lef {/opt/pdk/nangate45/Nangate45_tech.lef}
-read_lef {/opt/pdk/nangate45/Nangate45_stdcell.lef}
-read_liberty {/opt/pdk/cell/lib/NangateOpenCellLibrary_typical_ccs.lib}
-read_verilog {openroad_core.v}
-link_design core
-read_sdc {sdc/0_core.sdc}
-# Endpoints and slacks come from the run's register-to-register report.
-set f [open reports/timing/reg2reg.rpt]
-set report [read $f]
-close $f
-set ends [regexp -all -inline {(\S+) \(\S+\)\n +\S+ +data arrival time} $report]
-set slacks [regexp -all -inline {(\S+) +slack \(} $report]
-foreach {- pin} $ends {- slack} $slacks {
-  set cells 0
-  set area 0.0
-  foreach c [get_fanin -to [get_pins $pin] -only_cells -trace_arcs timing] {
-    set lc [get_property $c liberty_cell]
-    if {$lc eq "NULL"} continue   ;# the top-level instance: not a cell
-    incr cells
-    set area [expr {$area + [get_property $lc area]}]
-  }
-  puts [format "%-20s slack=%-6s cone_cells=%-5d cone_area=%.1f" $pin $slack $cells $area]
-}
-```
-
-When a cone reaches a top-level input, `get_fanin` also returns the top-level
-instance, which has no cell; the script skips it. For more endpoints, raise
-[`timing_report_paths`](#configuration-flowssynth) and synthesize again.
-
-Example (OpenROAD), a small multiply-accumulate core:
-
-```text
-u_mul/_4931_/D       slack=1.35   cone_cells=2360  cone_area=2356.0
-u_mul/_4923_/D       slack=1.35   cone_cells=2100  cone_area=2107.5
-u_mul/_4930_/D       slack=1.35   cone_cells=2345  cone_area=2343.5
-```
-
-Slack is in ns and area in µm². Neighboring cones share cells, so their areas
-don't add up.
+After a physical synthesis run, ask the Developer Agent to use OpenROAD and the
+run's register-to-register timing report to trace the logic feeding the most
+timing-critical endpoints. Ask for the cell count and area of each fan-in cone,
+and keep hierarchy if you want to identify the modules involved.
 
 ## Synthesis Target
 
