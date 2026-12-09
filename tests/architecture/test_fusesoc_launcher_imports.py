@@ -11,7 +11,7 @@ import pytest
 _FUSESOC_PACKAGE = Path(__file__).parents[2] / "src/booley/fusesoc"
 
 
-# The launcher loads simplesat_compat.py by path, so it has the same constraint.
+# The launcher loads simplesat_compat.py by path, so it has the same constraint (#7146).
 @pytest.mark.parametrize("module", ["launcher.py", "simplesat_compat.py"])
 def test_launcher_imports_only_fusesoc_and_the_standard_library(module: str) -> None:
     source = (_FUSESOC_PACKAGE / module).read_bytes()

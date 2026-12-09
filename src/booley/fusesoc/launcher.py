@@ -41,7 +41,7 @@ def _install_simplesat_compat() -> None:
     module.install()
 
 
-# Imported as booley.fusesoc.launcher, the package has already installed it.
+# Imported as booley.fusesoc.launcher, the package has already installed it (#7146).
 if __name__ == "__main__":
     _install_simplesat_compat()
 

@@ -12,7 +12,8 @@ Until simplesat releases that fix, ``install`` makes the import system compile
 that module from its installed source with the same two edits. This is a
 maintainer-approved exception to coding principle 3 (no monkey-patching).
 Once a simplesat release carries the fix, the edits match nothing; delete this
-module, its call in ``booley.fusesoc``, and its test.
+module and every line that cites #7146: the installs in ``booley.fusesoc`` and
+the launcher, the test helpers, the architecture-test entry, and ADR 0099.
 """
 
 from __future__ import annotations
