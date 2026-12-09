@@ -935,3 +935,140 @@ def test_managed_tag_ownership_and_project_purge_plan() -> None:
     assert plan.ignored_dangling_ids == (_img("8"), _img("9"), _img("a"), _img("b"), _img("c"))
     assert plan.removable_volumes == ("demo-state-old",)
     assert plan.retained_in_use_volumes == ("demo-state-live",)
+
+
+def _run_image_contract_cli(repo: Path, *extra: str) -> tuple[int, str, str]:
+    import sys
+
+    from tests.subprocess_budget import run_bounded_child
+
+    res = run_bounded_child(
+        [
+            sys.executable,
+            "-S",
+            "-m",
+            "booley.runtime.images.image_contract",
+            "--repo",
+            str(repo),
+            *extra,
+        ],
+        env=dict(os.environ, PYTHONPATH=str(repo / "src")),
+        check=False,
+    )
+    return res.returncode, res.stdout.strip(), res.stderr.strip()
+
+
+def _assert_repo_symlink_rejections(tmp_path: Path) -> None:
+    from booley.runtime.images import image_contract as c
+
+    if os.name == "nt":
+        return
+    sym_repo = tmp_path / "sym-repo"
+    (sym_repo / "src/booley/data/docker").mkdir(parents=True)
+    (sym_repo / "src/booley/data/edalize").mkdir(parents=True)
+    (sym_repo / "src/booley/data/edalize/verible.py").write_bytes(b"pass\n")
+    target = tmp_path / "outside.dockerfile"
+    target.write_bytes(b"FROM scratch\n")
+    (sym_repo / "src/booley/data/docker/Dockerfile.substrate").symlink_to(target)
+    with pytest.raises(c.ImageContractError):
+        c.repo_layer_inputs(sym_repo, c.ImageLayer.STANDARD_SUBSTRATE, parent_id=_img("a"))
+    dir_repo = tmp_path / "dir-sym-repo"
+    (dir_repo / "real-docker").mkdir(parents=True)
+    (dir_repo / "real-docker/Dockerfile.substrate").write_bytes(b"FROM scratch\n")
+    (dir_repo / "src/booley/data").mkdir(parents=True)
+    (dir_repo / "src/booley/data/docker").symlink_to(dir_repo / "real-docker")
+    (dir_repo / "src/booley/data/edalize").mkdir(parents=True)
+    (dir_repo / "src/booley/data/edalize/verible.py").write_bytes(b"pass\n")
+    with pytest.raises(c.ImageContractError):
+        c.repo_layer_inputs(dir_repo, c.ImageLayer.STANDARD_SUBSTRATE, parent_id=_img("a"))
+
+
+def test_repo_layer_inputs_and_cli_contract(tmp_path: Path) -> None:
+    from booley.runtime.images import docker_base_contract
+    from booley.runtime.images import image_contract as c
+
+    repo = Path(__file__).resolve().parents[2]
+    base_inputs = c.repo_layer_inputs(repo, c.ImageLayer.RUNTIME_BASE)
+    assert base_inputs.flavor is c.SandboxFlavor.STANDARD and base_inputs.parent_id is None
+    assert base_inputs.build_args == {} and base_inputs.tooling_pins == {}
+    assert "src/booley/data/docker/Dockerfile.base" not in base_inputs.context_file_digests
+    expected_pyproject = hashlib.sha256(
+        docker_base_contract.contract_contents(
+            "pyproject.toml", (repo / "pyproject.toml").read_bytes()
+        )
+    ).hexdigest()
+    assert base_inputs.context_file_digests["pyproject.toml"] == expected_pyproject
+
+    std_inputs = c.repo_layer_inputs(repo, c.ImageLayer.STANDARD_SUBSTRATE, parent_id=_img("a"))
+    assert "src/booley/data/edalize/verible.py" in std_inputs.context_file_digests
+
+    pin = f"ghcr.io/boldaxolotl/booley-sandbox-base@{_img('c')}"
+    riscv_local = c.repo_layer_inputs(repo, c.ImageLayer.RISCV_SUBSTRATE, parent_id=_img("b"))
+    riscv_pinned = c.repo_layer_inputs(
+        repo,
+        c.ImageLayer.RISCV_SUBSTRATE,
+        parent_id=_img("b"),
+        tooling_pins={"riscv-tooling": pin},
+    )
+    assert riscv_local.flavor is c.SandboxFlavor.RISCV and riscv_local.context_file_digests == {}
+    assert c.compute_input_hash(riscv_local) != c.compute_input_hash(riscv_pinned)
+
+    wheel_inputs = c.repo_layer_inputs(
+        repo,
+        c.ImageLayer.WHEEL_OVERLAY,
+        flavor=c.SandboxFlavor.RISCV,
+        parent_id=_img("d"),
+        wheel_source_fingerprint="f" * 64,
+    )
+    assert ".github/scripts/validate_installed_artifact.py" in wheel_inputs.context_file_digests
+    assert "crates/bwave/Cargo.toml" in wheel_inputs.context_file_digests
+
+    for bad_call in (
+        lambda: c.repo_layer_inputs(repo, c.ImageLayer.PROJECT_SUBSTRATE, parent_id=_img("a")),
+        lambda: c.repo_layer_inputs(repo, c.ImageLayer.RUNTIME_BASE, parent_id=_img("a")),
+        lambda: c.repo_layer_inputs(
+            repo, c.ImageLayer.STANDARD_SUBSTRATE, parent_id=_img("a"), tooling_pins={"k": pin}
+        ),
+        lambda: c.repo_layer_inputs(
+            repo,
+            c.ImageLayer.RISCV_SUBSTRATE,
+            parent_id=_img("b"),
+            tooling_pins={"riscv-tooling": f"docker-image://{pin}"},
+        ),
+        lambda: c.repo_layer_inputs(
+            repo,
+            c.ImageLayer.RISCV_SUBSTRATE,
+            parent_id=_img("b"),
+            tooling_pins={"riscv_tooling": pin},
+        ),
+        lambda: c.repo_layer_inputs(tmp_path / "missing-repo", c.ImageLayer.RUNTIME_BASE),
+    ):
+        with pytest.raises(c.ImageContractError):
+            bad_call()
+
+    _assert_repo_symlink_rejections(tmp_path)
+
+    rc, out, err = _run_image_contract_cli(repo, "--layer", "runtime-base")
+    assert rc == 0 and out == c.compute_input_hash(base_inputs), err
+    rc, out, err = _run_image_contract_cli(
+        repo,
+        "--layer",
+        "riscv-substrate",
+        "--parent-id",
+        _img("b"),
+        "--tooling-pin",
+        f"riscv-tooling={pin}",
+    )
+    assert rc == 0 and out == c.compute_input_hash(riscv_pinned), err
+    rc, _, err = _run_image_contract_cli(
+        repo,
+        "--layer",
+        "riscv-substrate",
+        "--parent-id",
+        _img("b"),
+        "--tooling-pin",
+        f"riscv-tooling={pin}",
+        "--tooling-pin",
+        f"riscv-tooling={pin}",
+    )
+    assert rc == 2 and err

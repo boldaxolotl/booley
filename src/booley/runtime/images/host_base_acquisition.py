@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from booley.core.boundary import parse_positive_int_arg
@@ -15,6 +16,14 @@ from booley.runtime.images.docker_build import (
     run_docker_build,
 )
 from booley.runtime.images.image_build_contracts import source_image_build_contracts
+from booley.runtime.images.image_contract import (
+    LABEL_IMAGE_INPUT_HASH,
+    LABEL_IMAGE_PARENT_ID,
+    LABEL_IMAGE_SCHEMA,
+    ImageLayer,
+    build_contract_labels,
+    repo_layer_inputs,
+)
 from booley.runtime.images.image_inspection import inspect_image_metadata
 from booley.runtime.images.image_lifecycle import runtime_base_provenance_labels
 from booley.runtime.images.image_provenance import LABEL_RUNTIME_BASE_CONTRACT
@@ -24,8 +33,17 @@ REFERENCE = "booley-runtime-base:local"
 
 
 def _labels(root: Path) -> dict[str, str]:
-    return runtime_base_provenance_labels(
-        source_image_build_contracts(root), root / "src/booley/data/docker"
+    return {
+        **runtime_base_provenance_labels(
+            source_image_build_contracts(root), root / "src/booley/data/docker"
+        ),
+        **build_contract_labels(repo_layer_inputs(root, ImageLayer.RUNTIME_BASE)),
+    }
+
+
+def _has_expected_labels(labels: Mapping[str, str], expected: Mapping[str, str]) -> bool:
+    return LABEL_IMAGE_PARENT_ID not in labels and all(
+        labels.get(key) == value for key, value in expected.items()
     )
 
 
@@ -60,6 +78,10 @@ def _build(
     command += [
         "--build-arg",
         f"BOOLEY_BASE_CONTRACT={labels[LABEL_RUNTIME_BASE_CONTRACT]}",
+        "--build-arg",
+        f"BOOLEY_IMAGE_SCHEMA={labels[LABEL_IMAGE_SCHEMA]}",
+        "--build-arg",
+        f"BOOLEY_IMAGE_INPUT_HASH={labels[LABEL_IMAGE_INPUT_HASH]}",
         "-t",
         REFERENCE,
         "-f",
@@ -91,7 +113,7 @@ def acquire(
     if (
         installed is not None
         and not rebuild
-        and all(installed.labels.get(key) == value for key, value in expected_labels.items())
+        and _has_expected_labels(installed.labels, expected_labels)
     ):
         return installed.image_id
     action = "Rebuilding" if installed is not None else "Building"
@@ -108,9 +130,7 @@ def acquire(
     if outcome.returncode != 0 or outcome.timed_out:
         raise RuntimeBaseBuildError("runtime-base docker build failed", outcome)
     result = inspect_image_metadata(REFERENCE)
-    if result is None or any(
-        result.labels.get(key) != value for key, value in expected_labels.items()
-    ):
+    if result is None or not _has_expected_labels(result.labels, expected_labels):
         raise RuntimeError("Bootstrap runtime-base build has incomplete provenance")
     return result.image_id
 
