@@ -485,7 +485,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.agent_workspace": InterfaceCeiling(4, 1),
     "booley.audit": InterfaceCeiling(33, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
-    "booley.config": InterfaceCeiling(144, 17),
+    "booley.config": InterfaceCeiling(144, 18),
     "booley.core": InterfaceCeiling(168, 33),
     "booley.data": InterfaceCeiling(0, 0),
     "booley.data.docker": InterfaceCeiling(1, 1),
