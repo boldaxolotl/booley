@@ -471,3 +471,15 @@ entry would carry every older wheel forward. Windows Python 3.11 is frozen at
 against about 180 MB fresh and pushed other caches out of the repository's 50 GB
 limit. `test_pip_caches_start_empty_after_a_prefix_restore` in
 `tests/ci/test_ci_requirements.py` requires the step.
+
+## Release jobs restore no cache
+
+Jobs in `publish.yml` and `docker-publish.yml` build and push release
+artifacts, so they restore no Actions cache: no setup-python `cache:`, no
+`rust-cache`, no `actions/cache`, and no Docker `cache-from`. A tag run can
+restore entries that another run saved, and these jobs would build from them
+unchecked. Each build starts cold instead; BWave and the image's small
+substrate and wheel layers rebuild in minutes. The one exception is the
+candidate stable-base build in `docker-publish.yml`, which runs only on a
+dispatch and is never promoted. `tests/ci/test_release_cache_isolation.py`
+enforces this.
