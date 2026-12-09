@@ -4,12 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from booley.flows.sim.record.codec import (
-    decode_bundle_build_result,
-    decode_simulation_result,
-    encode_bundle_build_result,
-    encode_simulation_result,
-)
+from booley.flows.sim.record.codec import decode_bundle_build_result, encode_bundle_build_result
 
 _BUILD_READY = b'{"$schema":"booley.bundle-build-result/v2","build_attempt":{"build_attempt_id":"550e8400-e29b-41d4-a716-446655440000","bytes":1,"kind":"bundle_build_attempt","owner":"550e8400-e29b-41d4-a716-446655440000","path":"build-attempt.json","sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"build_variant_id":"variant:3333333333333333333333333333333333333333333333333333333333333333","bundle":{"artifacts":[{"bytes":1,"kind":"simulator_executable","path":"simv","sha256":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}],"bundle_id":"6ba7b810-9dad-41d1-80b4-00c04fd430c8","manifest_bytes":1,"manifest_path":"evidence/bundle.json","manifest_sha256":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","sharing":"shared_variant"},"elapsed_seconds":1.0,"evidence":[],"finished_at":"2026-09-21T10:00:01Z","manifest_sha256":"sha256:1111111111111111111111111111111111111111111111111111111111111111","observation":null,"phase":"ready","simulation_record_id":"f47ac10b-58cc-4372-a567-0e02b2c3d479","state":"ready","workload_sha256":"sha256:2222222222222222222222222222222222222222222222222222222222222222"}\n'
 _BUILD_DESIGN = b'{"$schema":"booley.bundle-build-result/v2","build_attempt":{"build_attempt_id":"550e8400-e29b-41d4-a716-446655440000","bytes":1,"kind":"bundle_build_attempt","owner":"550e8400-e29b-41d4-a716-446655440000","path":"build-attempt.json","sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"build_variant_id":"variant:3333333333333333333333333333333333333333333333333333333333333333","bundle":null,"elapsed_seconds":1.0,"evidence":[],"finished_at":"2026-09-21T10:00:01Z","manifest_sha256":"sha256:1111111111111111111111111111111111111111111111111111111111111111","observation":{"class":"design","code":"compile","detail":{},"message":"compile failed"},"phase":"compile","simulation_record_id":"f47ac10b-58cc-4372-a567-0e02b2c3d479","state":"design_failure","workload_sha256":"sha256:2222222222222222222222222222222222222222222222222222222222222222"}\n'
@@ -19,7 +14,6 @@ _BUILD_INFRA = b'{"$schema":"booley.bundle-build-result/v2","build_attempt":{"bu
 @pytest.mark.parametrize("raw", [_BUILD_READY, _BUILD_DESIGN, _BUILD_INFRA])
 def test_build_result_golden_discriminators(raw: bytes) -> None:
     value = decode_bundle_build_result(raw)
-    assert value.canonical_bytes() == raw
     assert encode_bundle_build_result(value) == raw
 
 
@@ -53,13 +47,3 @@ def _simulation_result(state: str) -> bytes:
         f'"bundle_id":{bundle_id},"bundle_verification":{verification},"diagnostics":[],"elapsed_seconds":1.0,"evidence":[],"finished_at":"2026-09-21T10:00:02Z","grade":"{grade}","manifest_sha256":"sha256:1111111111111111111111111111111111111111111111111111111111111111",'
         f'"observations":[{{"assertion_count":0,"assertions":{assertions},"cycle_count":null,"detail":{{}},"execution":"{execution}","failure_class":{failure},"functional":{functional},"test":"smoke","test_run":"smoke"}}],"producer_invocation_id":1,"runtime_inputs":[],"simulation_record_id":"f47ac10b-58cc-4372-a567-0e02b2c3d479","state":"{state}","work_item_id":"item:0000:0123456789abcdef","workload_sha256":"sha256:2222222222222222222222222222222222222222222222222222222222222222"}}\n'
     ).encode()
-
-
-@pytest.mark.parametrize(
-    "state", ["completed", "timeout", "crash", "aborted", "setup_error", "blocked_by_build"]
-)
-def test_simulation_result_golden_discriminators(state: str) -> None:
-    raw = _simulation_result(state)
-    value = decode_simulation_result(raw)
-    assert value.canonical_bytes() == raw
-    assert encode_simulation_result(value) == raw

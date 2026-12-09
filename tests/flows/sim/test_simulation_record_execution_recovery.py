@@ -23,12 +23,9 @@ from booley.flows.sim.execution.contract import (
 )
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.record import collect_pre_sim_firings
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.child_protocol import ChildExecutionRegistry
-from booley.flows.sim.record.codec import (
-    RECORD_MAX_BYTES,
-    SimulationRecordIntegrityError,
-    canonical_json_bytes,
-)
+from booley.flows.sim.record.codec import SimulationRecordIntegrityError, canonical_json_bytes
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
     SimulationRecord,
@@ -43,7 +40,6 @@ from booley.flows.sim.record.run_directory import (
     claimed_run_directory,
     cleanup_interrupted_run_directory,
 )
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.runtime.execution_records import ExecutionId, execution_paths, read_json
 from booley.runtime.supervised_execution import (
@@ -54,9 +50,7 @@ from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import require_symlinks, symlink_or_skip
 from tests.execution_test_support import run_with_recovery_between_read_and_write
 from tests.flows.sim.simulation_record_test_support import (
-    _BAD_DIGEST,
     _admission,
-    _completed,
     _Execution,
     _executor,
     _handle,
@@ -65,12 +59,13 @@ from tests.flows.sim.simulation_record_test_support import (
     _manifest_for,
     _NoEdaExecutor,
     _publish_request_hook,
-    _read,
     _request,
     _run_coverage_simulation_record,
     _run_identity,
     _two_item_manifest,
-    _write,
+    announced_attempts,
+    publish_record,
+    recovery_of,
 )
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_endpoint_record_lifecycle import _pre_sim_plan
@@ -93,8 +88,8 @@ def _published_request(tmp_path: Path, manifest: Any, **request_options: Any) ->
     A project directory that already exists under ``tmp_path`` is reused.
     """
     project, build_root = _project_with_build(tmp_path)
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, manifest, tmp_path)
     request = _request(
         store,
         manifest,
@@ -265,9 +260,8 @@ def test_immutable_hook_compile_surface_mutation_stops_before_snapshot_launch(
 
     assert counters["compile"] == 1
     assert counters["launch"] == 0
-    store = SimulationRecordStore(invocation / "targets/sim/record")
-    assert len(store.scan().interrupted) == 1
-    assert not tuple(store.root.glob("work-items/*/result.json"))
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    assert len(recovery_of(store).interrupted) == 1
 
 
 def test_scope_stop_after_real_hook_retains_firing_without_simulator_launch(tmp_path, monkeypatch):
@@ -308,7 +302,7 @@ def test_scope_stop_after_real_hook_retains_firing_without_simulator_launch(tmp_
     assert len(firings) == 1
     assert firings[0].document["returncode"] == 0
     assert firings[0].document["stdout_tail"] == "actual-hook\n"
-    assert not (request.attempt_directory.parent.parent / "result.json").exists()
+    assert recovery_of(store).completed == ()
 
 
 def test_request_replacement_reauthenticates_manifest_and_attempt(tmp_path, monkeypatch):
@@ -327,7 +321,7 @@ def test_request_replacement_reauthenticates_manifest_and_attempt(tmp_path, monk
     copied = replace(first, pre_sim_firing_published=lambda _key: None)
     changed = replace(
         first,
-        store=second.store,
+        bundle_store=second.bundle_store,
         manifest=second.manifest,
         work_item=second.work_item,
         attempt_id=second.attempt_id,
@@ -341,7 +335,7 @@ def test_request_replacement_reauthenticates_manifest_and_attempt(tmp_path, monk
     _publish_request_hook(first)
     _publish_request_hook(changed, "gamma")
     assert len(calls) == 4
-    records = collect_pre_sim_firings(changed.store.root.parent / "simulation.json")
+    records = collect_pre_sim_firings(changed.bundle_store.root.parent / "simulation.json")
     assert records[0].document["manifest_sha256"] == changed.pre_sim_decoder.manifest_sha256
     assert records[0].document["producer_invocation_id"] == 2
 
@@ -406,7 +400,10 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     project, plan, disclosures = _project_relative_hook_simulation_record(
         tmp_path, route, configured
     )
-    store, _project, build, request = _published_request(tmp_path, plan.manifest)
+    announced = announced_attempts(monkeypatch)
+    store, _project, build, request = _published_request(
+        tmp_path, plan.manifest, checkpointed=True
+    )
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _handle: {})
     result = _executor(build, counters, disclosures=disclosures).execute(request)
@@ -422,7 +419,7 @@ def test_simulation_record_pre_sim_project_relative_hook_uses_project_root(
     own = configured == "own"
     assert captured["link"] is own  # the hook sees the Project's file through its own directory
     if route != "legacy-per-test" or "{" in configured or own:
-        attempt = json.loads((request.attempt_directory / "attempt.json").read_text())
+        (attempt,) = announced
         assert run.resolve() == Path(attempt["run_directory"]["resolved"]).resolve()
         assert run.resolve() != project.resolve()
     else:
@@ -454,49 +451,13 @@ def test_store_refuses_any_symlink(tmp_path, linked):
         outside = tmp_path / "outside"
         outside.mkdir()
         symlink_or_skip(entry / "flow-reports", outside, target_is_directory=True)
-    store = SimulationRecordStore(
+    store = SimulatorBundleStore(
         entry / "flow-reports" / "sim" / "1" / "targets" / "sim" / "record"
     )
     manifest = _manifest_for(("smoke",))
 
     with pytest.raises(SimulationRecordIntegrityError, match="contains a link"):
-        store.publish_manifest(manifest)
-
-
-@pytest.mark.parametrize(
-    "defect", ["manifest", "workload", "work_item", "attempt", "replace", "symlink", "resize"]
-)
-def test_scan_fails_closed_on_a_defective_complete_result(tmp_path: Path, defect: str) -> None:
-    """The scan binds a complete result to its manifest, item and final attempt, and to one file."""
-    (tmp_path / ".booley").mkdir()
-    completed = _completed(tmp_path)
-    path = completed.store.work_item_directory(completed.item_id) / "result.json"
-    message: str | None = "result identity disagrees"
-    if defect in {"manifest", "workload", "work_item", "attempt"}:
-        result = _read(path)
-        if defect in {"manifest", "workload"}:
-            # Not a production name: the document key is built as "<defect>_sha256".
-            result[f"{defect}_sha256"] = _BAD_DIGEST
-        elif defect == "work_item":
-            result["work_item_id"] = "item:9999:" + "e" * 16
-        else:
-            result["attempt_id"] = str(uuid.uuid4())
-            message = "result"
-        _write(path, result)
-    else:
-        original = path.with_name("original-result.json")
-        path.rename(original)
-        if defect == "replace":
-            replacement = json.loads(original.read_bytes())
-            replacement["attempt_id"] = "0" * 32
-            path.write_bytes(canonical_json_bytes(replacement))
-        elif defect == "symlink":
-            path.symlink_to(original.name)
-        else:
-            path.write_bytes(b"x" * (RECORD_MAX_BYTES + 1))
-        message = None
-    with pytest.raises(SimulationRecordIntegrityError, match=message):
-        completed.store.scan()
+        publish_record(store.root, manifest, tmp_path)
 
 
 @pytest.mark.parametrize("marker", ["owned", "missing", "mismatched"])
@@ -566,9 +527,9 @@ def test_coverage_aggregate_preserves_pre_sim_failure_observation(tmp_path: Path
     )
 
     assert outcome.complete is True
-    result = store.scan().items[0].result
+    result = recovery_of(store).items[0].result
     assert result is not None
-    observations = result.document["observations"]
+    observations = result["observations"]
     assert observations[0]["execution"] == "completed"
     assert observations[0]["detail"]["reason"] == (
         "Pre-Sim Commands failed (failed): vector generator rejected input"
@@ -584,7 +545,7 @@ def test_coverage_aggregate_preserves_pre_sim_failure_observation(tmp_path: Path
     assert all(f.terminal for f in firings)
     assert [
         reference["path"]
-        for reference in result.document["evidence"]
+        for reference in result["evidence"]
         if reference["kind"] == "pre_sim_commands"
     ] == ["pre-sim/0001.json", "pre-sim/0002.json"]
 
@@ -618,7 +579,7 @@ def test_coverage_aggregate_preserves_spawn_error_detail_and_aborts(tmp_path: Pa
     assert "termination" not in never_run
 
     # This injected external adapter has no observed process exit status.
-    store = SimulationRecordStore(tmp_path / "reports/1/targets/sim_0/record")
+    store = SimulatorBundleStore(tmp_path / "reports/1/targets/sim_0/record")
     (firing,) = collect_pre_sim_firings(store.root.parent / "simulation.json")
     assert firing.document["status"] == "spawn_error"
     assert firing.document["returncode"] is None
@@ -669,10 +630,6 @@ def test_foreign_attempt_result_fails_closed_at_the_read_boundary(tmp_path: Path
         with pytest.raises(SimulationRecordIntegrityError, match=expected_match):
             SimulationRecord(_ForeignAttemptExecutor()).run(request)
 
-        record_root = invocation / "targets" / "sim" / "record"
-        assert not list(record_root.glob("work-items/*/result.json")), (
-            f"forged {field} must fail before result.json publication"
-        )
         checkpoint = recover_simulation_checkpoint(
             invocation / "targets" / "sim" / "simulation.json"
         )

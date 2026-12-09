@@ -23,7 +23,10 @@ import pytest
 from booley.flows.sim import build_reuse
 from booley.flows.sim.build_session import simulation_build_slot
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.codec import encode_simulation_record_document
 from booley.flows.sim.request import SimRequest
+from tests.flows.sim.simulation_record_test_support import recorded_manifest
 from tests.flows.sim.test_verilator_build_reuse_engine import (
     _clear_ambient_toolchain_env,
     _edit_keeping_mtime,
@@ -260,8 +263,9 @@ def test_stealth_booley_directory_accepts_declared_source_below_entry(
 
     reports = tmp_path / "reports"
     _assert_built(_flow_sim(flow_project, reports, "first"), "missing provenance")
-    (manifest,) = reports.glob("sim/*/targets/sim/record/manifest.json")
-    document = json.loads(manifest.read_text(encoding="utf-8"))
+    (record,) = reports.glob("sim/*/targets/sim/record")
+    manifest = recorded_manifest(SimulatorBundleStore(record))
+    document = json.loads(encode_simulation_record_document(manifest))
     closure = [item["path"] for item in document["build_variants"][0]["source_closure"]]
     assert ".booley/sim/helper.cpp" in closure
     # The planned sources are named as in any Stealth Project: the export name,

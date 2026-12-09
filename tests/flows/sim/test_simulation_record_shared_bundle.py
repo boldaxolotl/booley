@@ -28,7 +28,9 @@ from booley.flows.sim.execution.contract import SimulationOptions
 from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, SimulationBuildSlotError
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record import SimulationCheckpointWriter
 from booley.flows.sim.record.bundle import verify_bundle_in_place
+from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
     MANIFEST_MAX_BYTES,
     MANIFEST_SCHEMA,
@@ -46,7 +48,6 @@ from booley.flows.sim.record.coordinator import (
 )
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
-from booley.flows.sim.record.store import SimulationRecordStore
 from booley.flows.sim.record.store_records import capture_private_image
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputError,
@@ -79,7 +80,11 @@ from tests.flows.sim.simulation_record_test_support import (
     _TestExecution,
     _two_item_manifest,
     _write_cocotb_core,
+    handed_results,
     mutate_bundle_directory,
+    publish_record,
+    recorded_manifest,
+    recovery_of,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
 from tests.flows.sim.test_simulation_record_manifest_codec import _selection_test_runs, _sha
@@ -108,15 +113,18 @@ def test_shareable_variant_compiles_once_and_isolates_attempt_runtime_inputs(
     executor = _shared_executor(
         build_root, run_log, _handle(project), launches, compile_count, bindings
     )
+    handed = handed_results(monkeypatch)
     outcome, store = _run_new_simulation_record(
         tmp_path, monkeypatch, _two_item_manifest(), executor, project=project
     )
     invocation = tmp_path / "reports" / "000001"
-    _assert_shared_simulation_record(outcome, compile_count[0], launches, bindings, invocation)
+    _assert_shared_simulation_record(
+        outcome, compile_count[0], launches, bindings, invocation, handed
+    )
     assert [item["cycle_count"] for item in outcome.observations] == [1234, 1234]
-    assert store.load_manifest().document["$schema"] == MANIFEST_SCHEMA
+    assert recorded_manifest(store).document["$schema"] == MANIFEST_SCHEMA
     results = _completed_result_documents(store)
-    assert all(result["$schema"] == RESULT_SCHEMA for result in results)
+    assert all(result.document["$schema"] == RESULT_SCHEMA for result in handed)
     assert [result["observations"][0]["test_run"] for result in results] == ["alpha", "beta"]
 
 
@@ -128,7 +136,7 @@ def _run_new_simulation_record(
     *,
     literal_run: bool = False,
     project: Path | None = None,
-) -> tuple[Any, SimulationRecordStore]:
+) -> tuple[Any, SimulatorBundleStore]:
     """Run ``manifest`` as a new Simulation Record under ``executor``; return outcome and store."""
     plan = create_simulation_record_plan(manifest)
     project = project or tmp_path / "project"
@@ -147,19 +155,20 @@ def _run_new_simulation_record(
             plan, project, invocation.parent, SimulationRecordPolicy(), invocation, _admission()
         )
     )
-    return outcome, SimulationRecordStore(invocation / "targets/sim/record")
+    return outcome, SimulatorBundleStore(invocation / "targets/sim/record")
 
 
-def _assert_one_shared_failure(store: SimulationRecordStore, results: list[Any]) -> None:
+def _assert_one_shared_failure(store: SimulatorBundleStore, results: list[Any]) -> None:
     """Every blocked item reports the one failed shared build, published once."""
     assert len(tuple(store.root.glob("build-variants/*/attempts/*/build-result.json"))) == 1
-    assert len({result["build_result"]["sha256"] for result in results}) == 1
+    assert len({result.document["build_result"]["sha256"] for result in results}) == 1
 
 
 def test_failed_shared_build_blocks_each_named_work_item_with_its_own_selection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     counters = {"compile": 0, "launch": 0}
+    handed = handed_results(monkeypatch)
     outcome, store = _run_new_simulation_record(
         tmp_path,
         monkeypatch,
@@ -176,11 +185,11 @@ def test_failed_shared_build_blocks_each_named_work_item_with_its_own_selection(
     assert all(
         result["observations"][0]["detail"]["reason"] == "compiler reason" for result in results
     )
-    _assert_one_shared_failure(store, results)
+    _assert_one_shared_failure(store, handed)
 
 
 def test_recovered_failed_shared_build_blocks_each_pending_item_with_its_own_selection(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = _named_manifest(("tail", "quick", "smoke"))
     plan = create_simulation_record_plan(manifest)  # type: ignore[arg-type]
@@ -189,7 +198,8 @@ def test_recovered_failed_shared_build_blocks_each_pending_item_with_its_own_sel
     _write_cocotb_core(project)
     invocation = tmp_path / "reports" / "000001"
     invocation.mkdir(parents=True)
-    store = SimulationRecordStore(invocation / "targets/sim/record")
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
+    handed = handed_results(monkeypatch)
     _, seed_counters = _seed_failed_simulation_record(
         store, manifest, project, tmp_path / "seed-build"
     )
@@ -220,7 +230,7 @@ def test_recovered_failed_shared_build_blocks_each_pending_item_with_its_own_sel
         "compiler tail",
         "compiler tail",
     ]
-    _assert_one_shared_failure(store, results)
+    _assert_one_shared_failure(store, handed)
 
 
 @pytest.mark.parametrize(
@@ -248,30 +258,19 @@ def test_shared_build_failure_preserves_each_selection_identity(
 
 
 def _seed_failed_simulation_record(store, manifest, project, build_root):
-    store.publish_manifest(manifest)
+    publish_record(store.root, manifest, project)
     items = manifest.document["work_items"]
     counters = {"compile": 0, "launch": 0}
     request = _request(store, manifest, items[0], project, invocation=1)
     result = _failed_shared_executor(build_root, counters).execute(request)
-    store.publish_result(items[0]["work_item_id"], result)
-    from booley.flows.sim.record import CheckpointWorkItemRecovery, SimulationCheckpointWriter
-
     SimulationCheckpointWriter.open(
-        store.root.parent,
-        manifest,
-        manifest_path=store.manifest_path,
-        checkout_root=project,
-        recovery_items=(
-            CheckpointWorkItemRecovery(
-                items[0]["work_item_id"], "complete", 1, None, result.document
-            ),
-        ),
-    ).publish_initial()
+        store.root.parent, manifest, checkout_root=project
+    ).record_result(items[0]["work_item_id"], result)
     return items, counters
 
 
 def _assert_shared_simulation_record(
-    outcome, compile_count, launches, bindings, invocation
+    outcome, compile_count, launches, bindings, invocation, handed
 ) -> None:
     assert outcome.complete is True
     assert compile_count == 1
@@ -280,13 +279,10 @@ def _assert_shared_simulation_record(
     assert launches[0][1] != launches[1][1]
     assert [item[2] for item in launches] == [b"pristine", b"pristine"]
     assert all(not item[1].exists() for item in launches)
-    store = SimulationRecordStore(invocation / "targets/sim/record")
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
     build_results = tuple(store.root.glob("build-variants/*/attempts/*/build-result.json"))
     assert len(build_results) == 1
-    result_documents = [
-        json.loads((store.work_item_directory(item) / "result.json").read_text())
-        for item in store.scan().complete
-    ]
+    result_documents = [result.document for result in handed]
     assert {item["build_result"]["sha256"] for item in result_documents} == {
         "sha256:" + hashlib.sha256(build_results[0].read_bytes()).hexdigest()
     }
@@ -397,8 +393,8 @@ def test_shared_recovery_refuses_two_settled_builds_of_one_invocation(tmp_path: 
 def test_reused_shared_bundle_changed_on_disk_is_refused_at_launch(tmp_path: Path) -> None:
     manifest = _manifest_for(("alpha", "beta"))
     project, build_root = _project_with_build(tmp_path)
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, manifest, tmp_path)
     items = manifest.document["work_items"]
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     _executor(build_root, counters).execute(
@@ -456,7 +452,7 @@ def _compatibility_manifest():
 
 
 def _normalized_result(result: object) -> dict[str, object]:
-    document = json.loads(result.canonical_bytes())  # type: ignore[attr-defined]
+    document = json.loads(canonical_json_bytes(result.document))  # type: ignore[attr-defined]
     observation = document["observations"][0]
     assert observation["test_run"] == observation["test"]
     observation["test"] = observation["test_run"] = "selected"
@@ -476,8 +472,8 @@ def test_recovered_bundle_preserves_verdict_log_trace_timeout_and_launch_contrac
     tmp_path: Path,
 ) -> None:
     manifest = _compatibility_manifest()
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, manifest, tmp_path)
     project = tmp_path / "project"
     project.mkdir()
     build_root = _create_build_root(tmp_path / "engine-build")
@@ -541,8 +537,8 @@ def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation
 ) -> None:
     manifest = _manifest_for(("alpha", "beta"))
     project, build_root = _project_with_build(tmp_path)
-    store = SimulationRecordStore(tmp_path / "record")
-    store.publish_manifest(manifest)
+    store = SimulatorBundleStore(tmp_path / "record")
+    publish_record(store.root, manifest, tmp_path)
     items = manifest.document["work_items"]
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     launched: list[Path] = []
@@ -636,6 +632,7 @@ def test_legacy_mode_builds_and_discloses_each_work_item_privately(
 
     monkeypatch.setattr(record_executor, "run_pre_sim_commands", record_hook)
     monkeypatch.setattr(record_executor, "simulation_target_environment", lambda _handle: {})
+    handed = handed_results(monkeypatch)
     outcome, store = _run_new_simulation_record(
         tmp_path,
         monkeypatch,
@@ -644,7 +641,7 @@ def test_legacy_mode_builds_and_discloses_each_work_item_privately(
         project=project,
     )
     invocation = tmp_path / "reports" / "000001"
-    _assert_private_legacy_results(outcome, store, counters, hooks, launched)
+    _assert_private_legacy_results(outcome, store, counters, hooks, launched, handed)
     if mapped:
         resumed = SimulationRecord(_executor(build_root, counters, disclosures=disclosures)).run(
             NewSimulationRecordRunRequest(
@@ -659,10 +656,10 @@ def test_legacy_mode_builds_and_discloses_each_work_item_privately(
         )
         assert resumed.complete
         assert counters["compile"] == 2
-        assert store.load_manifest() == manifest
+        assert recorded_manifest(store) == manifest
 
 
-def _assert_private_legacy_results(outcome, store, counters, hooks, launched) -> None:
+def _assert_private_legacy_results(outcome, store, counters, hooks, launched, handed) -> None:
     assert outcome.complete is True
     assert counters["compile"] == 2
     assert counters["durable_reuse"] == 0
@@ -677,12 +674,9 @@ def _assert_private_legacy_results(outcome, store, counters, hooks, launched) ->
     # Each attempt launches, in place, the private build it made.
     assert sorted(launched) == sorted(path.parent for path in private_results)
     assert not tuple(store.root.glob("build-variants/*/attempts/*/build-result.json"))
-    assert {
-        json.loads((store.work_item_directory(item) / "result.json").read_text())["build_result"][
-            "sharing"
-        ]
-        for item in store.scan().complete
-    } == {"private_work_item"}
+    assert {result.document["build_result"]["sharing"] for result in handed} == {
+        "private_work_item"
+    }
 
 
 _BUNDLE_KINDS = {
@@ -762,7 +756,7 @@ def test_shared_bundle_stores_the_simulator_once_and_every_attempt_launches_it(
         spy.setattr(Path, "open", spy_open)
         assert run().complete is True  # type: ignore[attr-defined]
 
-    store = SimulationRecordStore(invocation / "targets/sim/record")
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
     (bundle,) = _bundle_directories(invocation, "shared")
     assert read_opens.count((bundle / "simv").resolve()) == 1
     assert counters == {"compile": 1, "durable_reuse": 0, "launch": 3}
@@ -799,12 +793,12 @@ def test_bundle_mutation_fails_closed(
     with inject_faults(hook), pytest.raises(SimulationRecordIntegrityError, match=expected):
         run()
 
-    store = SimulationRecordStore(invocation / "targets/sim/record")
+    store = SimulatorBundleStore(invocation / "targets/sim/record")
     assert counters["launch"] == (0 if before_launch else 1)
     if not before_launch:
-        assert store.scan().pending == ()
-        assert len(store.scan().interrupted) == 1
-    assert not tuple(store.root.glob("work-items/*/result.json"))
+        assert recovery_of(store).pending == ()
+        assert len(recovery_of(store).interrupted) == 1
+    assert recovery_of(store).completed == ()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX permission bits")
