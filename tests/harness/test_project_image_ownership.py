@@ -559,6 +559,11 @@ def test_release_overlay_preserves_lone_user_requirements(tmp_path, monkeypatch)
     scope = lifecycle.ProjectImageScope(root)
     planned = lifecycle.plan(scope, docker=docker, artifact_policy=policy)
     assert not (directory / "Dockerfile").exists()
+    packaged = planned.nodes[-1].recipe
+    assert packaged.name == "Dockerfile.project-overlay"
+    recipe_text = packaged.read_text(encoding="utf-8")
+    assert "RUN --mount=type=cache,target=/root/.cache/pip" in recipe_text
+    assert "--no-cache-dir" not in recipe_text
     prepared = lifecycle.prepare(
         planned, docker=docker, builder=_PreservingDependencyBuilder(root, docker)
     )

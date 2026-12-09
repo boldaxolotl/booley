@@ -39,6 +39,11 @@ from booley.runtime.images.image_build_contracts import (
     ImageBuildContracts,
     expected_image_build_contracts,
 )
+from booley.runtime.images.image_contract import (
+    OwnershipKind,
+    SandboxFlavor,
+    classify_configured_image,
+)
 from booley.runtime.images.image_identity import (
     ImageMetadata,
     logical_selection_fingerprint_for_chain,
@@ -626,7 +631,17 @@ def _logical_reference(project_root: Path) -> str:
 
 def is_externally_managed(project_root: Path) -> bool:
     """Whether ``[sandbox].image`` names an image Booley neither builds nor refreshes."""
-    return _logical_reference(project_root) not in {BASE_IMAGE, *FLAVOR_RECIPES}
+    kind = classify_configured_image(
+        _configured_image(project_root), project_identity=str(project_root.resolve())
+    )
+    return kind is OwnershipKind.EXTERNAL
+
+
+def project_sandbox_flavor(project_root: Path) -> SandboxFlavor:
+    """The flavor of the shipped image the Project's layers build on."""
+    if _logical_reference(project_root) in FLAVOR_RECIPES:
+        return SandboxFlavor.RISCV
+    return SandboxFlavor.STANDARD
 
 
 def _manual_parent(project_root: Path) -> str | None:

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 from booley.core.booley_dir import BooleyPaths
 from booley.core.boundary import as_str
+from booley.core.file_hash import file_sha256
 from booley.core.timefmt import format_duration
 from booley.runtime.build_metadata import embedded_payload_fingerprint
 from booley.runtime.guarded_write import SymlinkTargetError, replace_regular_file
@@ -51,6 +52,13 @@ from booley.runtime.images.docker_build import (
     run_docker_build,
 )
 from booley.runtime.images.image_build_contracts import source_image_build_contracts
+from booley.runtime.images.image_contract import (
+    ImageContractError,
+    ImageLayer,
+    LayerInputs,
+    build_contract_labels,
+    collect_context_digests,
+)
 from booley.runtime.images.image_lifecycle import (
     BASE_IMAGE,
     FLAVOR_RECIPES,
@@ -658,7 +666,10 @@ class _IncrementalBuildAdapter:
                 build_contexts=contexts,
                 build_args=build_args,
                 parent_artifact=parent_id,
-                labels=tuple(self._build_labels(node, parent_id)),
+                labels=(
+                    *self._build_labels(node, parent_id),
+                    *self._contract_labels(node, recipe, prepared_context, parent_id),
+                ),
                 build_note=f"preparing {_built_role(node).value}",
                 required_gib=THIN_OVERLAY_REQUIRED_GIB,
             )
@@ -681,11 +692,33 @@ class _IncrementalBuildAdapter:
             for name, body in node.generated_files:
                 target = context / name
                 target.unlink(missing_ok=True)
-                target.write_text(body, encoding="utf-8")
+                target.write_bytes(body.encode("utf-8"))
             recipe = (
                 context / "Dockerfile" if node.role is ImageRole.PROJECT_SUBSTRATE else node.recipe
             )
             yield recipe, context
+
+    def _contract_labels(
+        self, node: ImageNode, recipe: Path, context: Path, parent_id: str | None
+    ) -> tuple[tuple[str, str], ...]:
+        """Schema-1 provenance labels for a Project layer; other roles get none here."""
+        role = _built_role(node)
+        if role not in {ImageRole.PROJECT_SUBSTRATE, ImageRole.PROJECT_OVERLAY}:
+            return ()
+        assert self.project_root is not None, "only a Project build has Project layers"
+        try:
+            digests = collect_context_digests(context)
+            inputs = LayerInputs(
+                layer=ImageLayer(role.value),
+                flavor=runtime_lifecycle.project_sandbox_flavor(self.project_root),
+                dockerfile_sha256=file_sha256(recipe),
+                context_file_digests=digests,
+                parent_id=parent_id,
+                requirements_sha256=digests["requirements.txt"] if node.generated_files else None,
+            )
+            return tuple(build_contract_labels(inputs).items())
+        except ImageContractError as exc:
+            raise ImageLifecycleError(f"{role.value} build inputs rejected: {exc}") from exc
 
     def _inherited_wheel_sha(self, node: ImageNode, parent_id: str | None) -> str:
         if node.role is ImageRole.PROJECT_OVERLAY and parent_id is not None:
