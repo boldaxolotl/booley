@@ -74,6 +74,9 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/flows/sim/test_test_run_resolution_errors.py",
     "tests/flows/sim/test_verilator_build_reuse_engine.py",
     "tests/flows/sim/test_verilator_build_reuse_record.py",
+    # Baseline worktree error paths: worktree code runs only in the Sandbox; the host imports
+    # it only for endpoint help, and tests/flows/test_baseline_worktree.py covers it on Windows.
+    "tests/flows/test_baseline_worktree_errors.py",
     # Other built-in Flow tests whose subject is MCP adapter or Sandbox-tool plumbing.
     "tests/flows/lint/test_adapters.py",
     "tests/flows/test_string_parameter_eda.py",
