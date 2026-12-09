@@ -150,10 +150,10 @@ def _assert_callers_issue_through_requests() -> None:
     assert printed == [], "Sandbox Issuance prints"
 
 
-def test_only_session_issuance_imports_the_legacy_devcontainer_module(
+def test_no_production_module_imports_the_legacy_devcontainer_module(
     production_source: SourceTreeAnalysis,
 ) -> None:
-    """Remove with the module (#6785), whose only remaining job is writing devcontainer.json."""
+    """Remove with the module (#7087), which only tests still use."""
     legacy = "booley.runtime.session.devcontainer"
     importers = {
         dependency.source
@@ -161,7 +161,7 @@ def test_only_session_issuance_imports_the_legacy_devcontainer_module(
         if dependency.target == legacy
     }
 
-    assert importers - {legacy} == {"booley.runtime.session.session_issuance"}
+    assert importers - {legacy} == set()
 
 
 def test_production_source_interface_widths_match_their_ceilings(

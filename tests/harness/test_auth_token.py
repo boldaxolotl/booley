@@ -21,7 +21,6 @@ from booley.runtime import auth_token
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import issuance_invalidation, session_runtime
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
@@ -624,10 +623,18 @@ def _auth_reseed_boundaries(project, monkeypatch, issue_error=None):
     # Image lookups run Docker; no shared fake covers issuance's Docker calls yet.
     monkeypatch.setattr(session_issuance, "_resolve_image_id", lambda _: "sha256:" + "a" * 64)
     monkeypatch.setattr(session_issuance, "_project_data_alias_capable", lambda *a: False)
-    unsealed = SandboxSpec(image="sha256:" + "a" * 64)
     # private: sealing checks a real image and host files; this test is about reseeding.
-    monkeypatch.setattr(session_issuance, "_seal_with_requirements", lambda *a: unsealed)
-    issued = SimpleNamespace(license_profile=None, project_data_layout="legacy")
+    monkeypatch.setattr(
+        session_issuance, "_seal_with_requirements", lambda _project, spec, *_rest: spec
+    )
+    issued = SimpleNamespace(
+        project_root=str(project),
+        spec_sha256="a" * 64,
+        policy_revision=1,
+        installation=None,
+        license_profile=None,
+        project_data_layout="legacy",
+    )
     monkeypatch.setattr(session_issuance, "_issuance", lambda *a, **k: issued)
 
     # Capture the fresh prepared spec the reseed would persist.
@@ -651,11 +658,9 @@ class TestAuthReseed:
         assert not calls, "auth invoked full Host Bootstrap"
         assert rc == 0
         assert len(captured) == 1
-        assert any(
-            docker_mount_path(auth_token.token_path()) in mount
-            for mount in captured[0].spec["mounts"]
-        )
-        assert captured[0].spec["remoteEnv"]["BOOLEY_PRIMARY_AUTH"] == "api_key"
+        spec = captured[0].sandbox_spec
+        assert docker_mount_path(auth_token.token_path()) in {m.source for m in spec.bind_mounts}
+        assert spec.env["BOOLEY_PRIMARY_AUTH"] == "api_key"
 
     @pytest.mark.parametrize(
         ("agent", "expected"),
@@ -712,10 +717,8 @@ class TestAuthReseed:
         assert rc == 0
         assert not auth_token.token_path(auth_token.APP_CODEX).exists()
         assert len(captured) == 1
-        assert all(
-            docker_mount_path(auth_token.token_path(auth_token.APP_CODEX)) not in mount
-            for mount in captured[0].spec["mounts"]
-        )
+        seed = docker_mount_path(auth_token.token_path(auth_token.APP_CODEX))
+        assert seed not in {m.source for m in captured[0].sandbox_spec.bind_mounts}
         assert "rebuild" in capsys.readouterr().out
 
 

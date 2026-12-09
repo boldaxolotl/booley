@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from tests import eda_grant_support
+from tests.devcontainer_spec_support import build_spec
 from tests.docker_host_support import fake_docker_host
 from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
@@ -135,10 +136,11 @@ def _seed(
     return runtime_spec.load_issued_record(root).spec
 
 
-def _built_spec(root: Path, app: str) -> dict:
-    """The ``devcontainer.json`` form of the spec `_seed` issued, as a user would write it."""
-    request = runtime_spec.IssuanceRequest(root, _IMAGE_A, agent_app=app)
-    return runtime_spec.preview_issuance(request).spec
+def _built_spec(app: str) -> dict:
+    """A ``devcontainer.json`` as a user would write it, naming the image `_seed` issued."""
+    spec = build_spec(app, image=_IMAGE_A)
+    spec["containerEnv"][runtime_spec.SANDBOX_IMAGE_ID_ENV] = _IMAGE_A
+    return spec
 
 
 def _write(root: Path, spec: dict) -> None:
@@ -546,7 +548,7 @@ def test_hand_written_spec_is_not_compared(
 ) -> None:
     _seed(project, dc.APP_CLAUDE)
     if case != "missing-spec":
-        spec = _built_spec(project, dc.APP_CLAUDE)
+        spec = _built_spec(dc.APP_CLAUDE)
         spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto" if case == "auto" else "claude"
         spec["name"] = "drifted"
         _write(project, spec)
@@ -582,7 +584,7 @@ def test_inconclusive_image_comparison_names_host_doctor_only_off_a_hand_written
 ) -> None:
     _seed(project, dc.APP_NONE)
     if hand_written:
-        _write(project, _built_spec(project, dc.APP_NONE))
+        _write(project, _built_spec(dc.APP_NONE))
         place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     monkeypatch.setattr(
         image_inspection,
@@ -601,7 +603,7 @@ def test_hand_written_sandbox_keeps_compatibility_checks(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _seed(project, dc.APP_CLAUDE)
-    spec = _built_spec(project, dc.APP_CLAUDE)
+    spec = _built_spec(dc.APP_CLAUDE)
     spec["remoteEnv"]["BOOLEY_AGENT_APP"] = "auto"
     _write(project, spec)
     place(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -332,3 +333,124 @@ def test_shared_constants_and_helpers_reexported_from_devcontainer() -> None:
     assert sandbox_spec.spec_name(["claude", "codex"], "claude") == (
         "Booley Interactive (claude, codex)"
     )
+
+
+def _build(app: str = "claude", policy: str = "subscription", token: str | None = None, **options):
+    from booley.runtime import auth_token, sandbox_spec
+
+    plan = auth_token.CredentialPlan(app, policy, None, (), (), token_seed=token and Path(token))
+    return sandbox_spec.build_sandbox_spec(
+        app,
+        cli_seeds=[sandbox_spec.CliSeeds(plan, token)],
+        image="img",
+        workspace_source="/repo",
+        booley_dir_source="/repo/.booley",
+        project_id="proj",
+        project_label="label",
+        **options,
+    )
+
+
+_BASE_BINDS = (("/repo", "/work", False), ("/repo/.booley", "/booley", False))
+_CLAUDE_VOLUMES = (
+    ("booley-claude-state-proj", "/home/agent/.claude"),
+    ("booley-t3-state-proj", "/home/agent/.t3"),
+)
+
+
+@pytest.mark.parametrize(
+    ("options", "binds", "volumes"),
+    [
+        pytest.param(
+            {"mask_paths": (".booley/private", "notes/"), "mask_source": "/empty"},
+            (
+                ("/empty", "/work/.booley/private", True),
+                ("/empty", "/booley/private", True),
+                ("/empty", "/work/notes", True),
+            ),
+            _CLAUDE_VOLUMES,
+            id="masks",
+        ),
+        pytest.param(
+            {"host_skills": (("custom", "/skills/custom"),)},
+            (("/skills/custom", "/home/agent/.booley-host-skills/custom", True),),
+            _CLAUDE_VOLUMES,
+            id="host-skills",
+        ),
+        pytest.param(
+            {
+                "host_skills": (("custom", "/skills/custom"),),
+                "trusted_eda_mounts": (
+                    ("/xilinx", "/opt/booley-eda/vivado"),
+                    ("/pdk", "/opt/pdk"),
+                ),
+            },
+            (
+                ("/skills/custom", "/home/agent/.booley-host-skills/custom", True),
+                ("/xilinx", "/opt/booley-eda/vivado", True),
+                ("/pdk", "/opt/pdk", True),
+            ),
+            _CLAUDE_VOLUMES,
+            id="eda",
+        ),
+        pytest.param(
+            {"app": "codex", "policy": "api_key", "token": "/key"},
+            (("/key", "/home/agent/.booley-api-key-seed", True),),
+            (
+                ("booley-codex-state-proj-api_key", "/home/agent/.codex"),
+                ("booley-t3-state-proj", "/home/agent/.t3"),
+            ),
+            id="codex-api-key-seed",
+        ),
+        pytest.param(
+            {"legacy_clis": frozenset({"claude"})},
+            (),
+            (("booley-claude-state-proj-subscription", "/home/agent/.claude"), _CLAUDE_VOLUMES[1]),
+            id="legacy-subscription-volume",
+        ),
+    ],
+)
+def test_build_sandbox_spec_mounts_each_setting(options, binds, volumes) -> None:
+    spec = _build(**options)
+
+    assert tuple((m.source, m.target, m.readonly) for m in spec.bind_mounts) == _BASE_BINDS + binds
+    assert tuple((m.source, m.target) for m in spec.volume_mounts) == volumes
+
+
+_PROXY = "http://booley-proxy:8080"
+
+
+@pytest.mark.parametrize(
+    ("options", "network", "env", "limits"),
+    [
+        pytest.param(
+            {}, "booley-egress-v2", {"HTTPS_PROXY": _PROXY, "BOOLEY_EGRESS": None}, ("", "")
+        ),
+        pytest.param(
+            {"egress": "unproxied"},
+            "booley-unproxied-v1",
+            {"HTTPS_PROXY": None, "BOOLEY_EGRESS": "unproxied"},
+            ("", ""),
+        ),
+        pytest.param(
+            {"memory": "8g", "memory_swap": "10g"},
+            "booley-egress-v2",
+            {"HTTPS_PROXY": _PROXY},
+            ("8g", "10g"),
+        ),
+    ],
+    ids=["proxy", "unproxied", "memory"],
+)
+def test_build_sandbox_spec_egress_limits_and_hardening(options, network, env, limits) -> None:
+    spec = _build(**options)
+
+    assert spec.network == network
+    assert {key: spec.env.get(key) for key in env} == env
+    assert (spec.memory, spec.memory_swap) == limits
+    assert (spec.init, spec.pids_limit) == (True, 4096)
+    assert (spec.cap_drop, spec.security_opt) == (("ALL",), ("no-new-privileges:true",))
+    start = (
+        "python -m booley.runtime.incontainer_git_identity_cleanup"
+        " && python -m booley.harness.incontainer_register"
+    )
+    assert (spec.post_create_command, spec.post_start_command) == (start, start)
